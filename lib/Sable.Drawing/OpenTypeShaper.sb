@@ -61,15 +61,22 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// ("tr"), or none for the script's default.
     public var language: String?
 
+    /// How many units the em is of the positions made, or none for the
+    /// font's units. Each of the font's values is scaled by itself and
+    /// rounded, as HarfBuzz scales a font of that size: a sum of them can
+    /// be a unit from the sum scaled.
+    public var size: Int?
+
     /// The shaper, with the features turned on or off.
-    public init(features: [Feature: Bool] = [:], script: String? = none, language: String? = none) {
+    public init(features: [Feature: Bool] = [:], script: String? = none, language: String? = none, size: Int? = none) {
         self.features = features
         self.script = script
         self.language = language
+        self.size = size
     }
 
     public fn shape(_ text: String, font: Font, direction: TextDirection?) -> ShapedGlyph[>..] {
-        if !font.hasLayoutTables && (direction ?? textDirection(text)) == .LeftToRight {
+        if size == none && !font.hasLayoutTables && (direction ?? textDirection(text)) == .LeftToRight {
             if let plain = shapePlain(text, font) {
                 return plain
             }
@@ -82,7 +89,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
         let layout = try? OpenTypeLayout(font)
         let gdef = layout?.gdef ?? GlyphDefinitions(LayoutBytes(font.bytes, none))
-        let languageTag: U32? = language == none ? none : openTypeLanguage(language!)
+        let languageTags = language == none ? [] : openTypeLanguages(language!)
         // The glyphs of the whole text, and where each script's run starts.
         var glyphs: LayoutGlyph[>..] = []
         glyphs.reserveCapacity(text.utf8Count)
@@ -93,6 +100,11 @@ public struct OpenTypeShaper: Shaper, Sendable {
         // there: marks or glyphs the font lacks (normalization), and
         // fraction slashes.
         var needs = 0
+        // The range of scriptRanges the last scalar was in, which the next
+        // is most often in too.
+        var rangeFirst = 1
+        var rangeLast = 0
+        var rangeTag: U32 = 0
         for c in text.scalars {
             let code = c.codePoint
             if strong == 0 {
@@ -101,7 +113,23 @@ public struct OpenTypeShaper: Shaper, Sendable {
             }
 
             if script == none {
-                let s = scriptTag(code)
+                var s = rangeTag
+                if code < rangeFirst || code > rangeLast {
+                    let k = code < 0x80 ? -1 : rangeIndex(scriptRanges, 3, code)
+                    if k >= 0 {
+                        rangeFirst = scriptRanges[3 * k]
+                        rangeLast = scriptRanges[3 * k + 1]
+                        rangeTag = U32(scriptRanges[3 * k + 2])
+                        s = rangeTag
+                    } else {
+                        s = scriptTag(code)
+                    }
+                }
+
+                if s == 0x61726162 && isArabicCommon(code) {
+                    s = 0
+                }
+
                 if s != 0 && s != scripts[scripts.count - 1] {
                     if scripts[scripts.count - 1] == 0 {
                         scripts[scripts.count - 1] = s
@@ -124,7 +152,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
         var result: ShapedGlyph[>..] = []
         result.reserveCapacity(glyphs.count)
         if starts.count == 1 {
-            shapeRun(&glyphs, scripts[0] == 0 ? layoutTag("DFLT") : scripts[0], rightToLeft, needs, languageTag, layout, gdef, font, &result)
+            shapeRun(&glyphs, scripts[0] == 0 ? layoutTag("DFLT") : scripts[0], rightToLeft, needs, languageTags, layout, gdef, font, &result)
             return result
         }
 
@@ -138,7 +166,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
             }
 
             bounds.append(result.count)
-            shapeRun(&run, scripts[k], rightToLeft, needs, languageTag, layout, gdef, font, &result)
+            shapeRun(&run, scripts[k], rightToLeft, needs, languageTags, layout, gdef, font, &result)
         }
 
         if !rightToLeft {
@@ -268,7 +296,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
         var mark = false
         var nonspacing = false
         if code >= 0x300 {
-            let category = c.generalCategory
+            let category = shapingCategory(code)
             mark = category.isMark
             nonspacing = category == GeneralCategory.NonspacingMark
         }
@@ -277,7 +305,8 @@ public struct OpenTypeShaper: Shaper, Sendable {
         var markClass = 0
         if gdef.hasClasses {
             glyphClass = gdef.glyphClass(glyph)
-            markClass = gdef.markClass(glyph)
+            // A mark's alone is ever looked at.
+            markClass = glyphClass == 3 ? gdef.markClass(glyph) : 0
         }
 
         var cluster = offset
@@ -285,7 +314,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
             cluster = previous
         }
 
-        return LayoutGlyph(glyph: glyph, cluster: cluster, glyphClass: glyphClass, markClass: markClass, ligature: 0, component: 0, components: 1, multiplied: false, ignorable: ignorable, space: space, code: code)
+        return LayoutGlyph(glyph: glyph, cluster: cluster, glyphClass: glyphClass, markClass: markClass, ligature: 0, component: 0, components: 1, multiplied: false, ignorable: ignorable, space: space, code: code, mark: mark)
     }
 
     /// The glyph made the scalar's, in the cluster it is in: what
@@ -345,15 +374,17 @@ public struct OpenTypeShaper: Shaper, Sendable {
             }
         }
 
+        let kinds = featureManualJoiners | featureRandom
         for (n, tag) in tags.enumerated() {
             let mask = featureMask(tag)
-            let joiners = manual[n] ? featureManualJoiners : 0
+            // `rand` as the shaper turns it on picks at random.
+            let joiners = (manual[n] ? featureManualJoiners : 0) | (tag == layoutTag("rand") && features[Feature(tag: tag)] == none ? featureRandom : 0)
             for index in table.lookups(system, [tag], includingRequired: false) {
                 var found = false
                 for k in 0..<lookups.count {
                     if lookups[k] == index {
-                        let kept = masks[k] & ~featureManualJoiners
-                        masks[k] = (kept == 0 || mask == 0 ? 0 : kept | mask) | (masks[k] & featureManualJoiners)
+                        let kept = masks[k] & ~kinds
+                        masks[k] = (kept == 0 || mask == 0 ? 0 : kept | mask) | (masks[k] & kinds)
                         found = true
                         break
                     }
@@ -385,7 +416,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// the font has no `rclt`.
     fn substitutionStages(_ shaper: Int, _ rightToLeft: Bool, _ scriptTag: U32, _ table: LayoutTable, _ system: Int) -> String[>..][>..] {
         var first: String[>..] = rightToLeft ? ["rtla", "rtlm"] : ["ltra", "ltrm"]
-        first.append(contentsOf: ["frac", "numr", "dnom"])
+        first.append(contentsOf: ["frac", "numr", "dnom", "rand"])
         if shaper != arabicShaper {
             first.append(contentsOf: ["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "*"])
             return [first]
@@ -425,7 +456,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// in the order they are drawn from the left: right to left
     /// (`rightToLeft`) or left to right. `needs` is what the text has, as
     /// `runNeeds` says.
-    fn shapeRun(_ glyphs: inout LayoutGlyph[>..], _ scriptTag: U32, _ rightToLeft: Bool, _ needs: Int, _ languageTag: U32?, _ layout: OpenTypeLayout?, _ gdef: GlyphDefinitions, _ font: Font, _ result: inout ShapedGlyph[>..]) {
+    fn shapeRun(_ glyphs: inout LayoutGlyph[>..], _ scriptTag: U32, _ rightToLeft: Bool, _ needs: Int, _ languageTags: U32[:], _ layout: OpenTypeLayout?, _ gdef: GlyphDefinitions, _ font: Font, _ result: inout ShapedGlyph[>..]) {
         let shaper = shaperOf(scriptTag)
         let native = nativeDirection(scriptTag)
         // The run is shaped as its script is written, from its end where
@@ -449,6 +480,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
         // where they are.
         glyphs = []
         engine.rightToLeft = backward
+        engine.scale = LayoutScale(size: size ?? 0, units: font.metrics.unitsPerEm)
         let kernOn = features[Feature("kern")] ?? true
         var gposKern = false
         var positioning = false
@@ -459,14 +491,14 @@ public struct OpenTypeShaper: Shaper, Sendable {
             var gposMarks = false
             if positioning && shaper == hebrewShaper {
                 // Whether marks are GPOS's, which decides the compositions.
-                let system = l.gpos.languageSystem(l.gpos.script(scriptTag), languageTag)
+                let system = l.gpos.languageSystem(l.gpos.script(scriptTag), languageTags)
                 gposMarks = l.gpos.featureTags(system).contains(element: layoutTag("mark"))
             }
 
             let fractions = prepare(&engine.glyphs, shaper, gposMarks, needs, backward, gdef, font)
             let staged = rightToLeft || shaper == arabicShaper || fractions
             if l.hasSubstitutions {
-                let system = l.gsub.languageSystem(l.gsub.script(scriptTag), languageTag)
+                let system = l.gsub.languageSystem(l.gsub.script(scriptTag), languageTags)
                 engine.applyLookups(l.gsub.lookups(system, wanted(["rvrn"], others: false)))
                 if staged {
                     let stages = substitutionStages(shaper, rightToLeft, scriptTag, l.gsub, system)
@@ -484,7 +516,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
                     // the presentation forms after `rlig`, where it has
                     // none of their features.
                     var stretching = shaper == arabicShaper && !joinsAsUniversal(scriptTag) && l.gsub.hasFeature(0x73746368, in: system) && (features[Feature("stch")] ?? true)
-                    let fallback = shaper == arabicShaper && scriptTag == 0x61726162 && !hasJoiningForms(l.gsub, system) ? arabicFallback(l, scriptTag, languageTag, font) : none
+                    let fallback = shaper == arabicShaper && scriptTag == 0x61726162 && !hasJoiningForms(l.gsub, system) ? arabicFallback(l, scriptTag, languageTags, font) : none
                     for stage in stages {
                         stageLookups(l.gsub, system, stage, defaults, &lookups, &masks)
                         engine.applyLookups(lookups, masks: masks)
@@ -498,19 +530,31 @@ public struct OpenTypeShaper: Shaper, Sendable {
                         }
                     }
                 } else {
-                    engine.applyLookups(l.gsub.lookups(system, wanted(["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "ltra", "ltrm"]), includingRequired: false))
+                    let lookups = l.gsub.lookups(system, wanted(["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "ltra", "ltrm", "rand"]), includingRequired: false)
+                    var masks: U16[>..] = []
+                    if features[Feature("rand")] == none {
+                        // `rand` as the shaper turns it on picks at random.
+                        let randoms = l.gsub.lookups(system, [layoutTag("rand")], includingRequired: false)
+                        if !randoms.isEmpty {
+                            for index in lookups {
+                                masks.append(randoms.contains(element: index) ? featureRandom : 0)
+                            }
+                        }
+                    }
+
+                    engine.applyLookups(lookups, masks: masks)
                 }
             } else if shaper == arabicShaper && scriptTag == 0x61726162 {
-                if let f = arabicFallback(l, scriptTag, languageTag, font) {
+                if let f = arabicFallback(l, scriptTag, languageTags, font) {
                     applyFallback(&engine, f)
                 }
             }
 
-            engine.positions = advances(engine.glyphs, font)
+            engine.positions = advances(engine.glyphs, font, engine.scale)
             if positioning {
                 gposKern = l.gpos.hasFeature(layoutTag("kern"))
                 engine.use(l.gpos)
-                let system = l.gpos.languageSystem(l.gpos.script(scriptTag), languageTag)
+                let system = l.gpos.languageSystem(l.gpos.script(scriptTag), languageTags)
                 if staged {
                     var stage: String[>..] = rightToLeft ? ["rtla", "rtlm"] : ["ltra", "ltrm"]
                     stage.append(contentsOf: ["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern"])
@@ -534,7 +578,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 }
             }
 
-            engine.positions = advances(engine.glyphs, font)
+            engine.positions = advances(engine.glyphs, font, engine.scale)
         }
 
         if kernOn && !gposKern && font.hasKerning {
@@ -592,9 +636,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// The presentation forms' GSUB (`arabicFallbackTable`) for an Arabic
     /// run whose font's GPOS has none of the joining features either (its
     /// GSUB checked first); none for one that has any.
-    fn arabicFallback(_ layout: OpenTypeLayout, _ scriptTag: U32, _ languageTag: U32?, _ font: Font) -> LayoutTable? {
+    fn arabicFallback(_ layout: OpenTypeLayout, _ scriptTag: U32, _ languageTags: U32[:], _ font: Font) -> LayoutTable? {
         let gpos = layout.gpos
-        if hasJoiningForms(gpos, gpos.languageSystem(gpos.script(scriptTag), languageTag)) {
+        if hasJoiningForms(gpos, gpos.languageSystem(gpos.script(scriptTag), languageTags)) {
             return none
         }
 
@@ -755,7 +799,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
         var marks = false
         var missing = false
         for g in glyphs {
-            if g.code >= 0x300 && isMarkScalar(Int(g.code)) {
+            if g.markScalar {
                 marks = true
             }
 
@@ -779,8 +823,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 }
 
                 for code in parts {
-                    output.append(remapped(g, code, gdef, font))
-                    if isMarkScalar(code) {
+                    let part = remapped(g, code, gdef, font)
+                    output.append(part)
+                    if part.markScalar {
                         marks = true
                     }
                 }
@@ -797,7 +842,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
         var classes: Int[>..] = []
         classes.reserveCapacity(glyphs.count)
         for g in glyphs {
-            classes.append(isMarkScalar(Int(g.code)) ? modifiedCombiningClass(Int(g.code)) : 0)
+            classes.append(g.markScalar ? modifiedCombiningClass(Int(g.code), mark: true) : 0)
         }
 
         var i = 0
@@ -853,7 +898,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
         for k in 0..<glyphs.count {
             let g = glyphs[k]
             let cls = classes[k]
-            if k > 0 && isMarkScalar(Int(g.code)) && (starter == kept - 1 || classes[kept - 1] < cls) {
+            if k > 0 && g.markScalar && (starter == kept - 1 || classes[kept - 1] < cls) {
                 let composite = composeForShaping(Int(glyphs[starter].code), Int(g.code), shaper, gposMarks)
                 if composite >= 0 && font.glyph(for: Char.fromCodePoint(value: composite)!) != none {
                     glyphs[kept] = g
@@ -935,7 +980,7 @@ fn runNeeds(_ g: LayoutGlyph) -> Int {
         needs |= 8
     }
 
-    if g.code >= 0x300 && isMarkScalar(Int(g.code)) {
+    if g.markScalar {
         needs |= 1
     }
 
@@ -955,8 +1000,7 @@ fn numbersAlone(_ glyphs: LayoutGlyph[:]) -> Bool {
     var found = false
     for g in glyphs {
         let code = Int(g.code)
-        guard let c = Char.fromCodePoint(value: code) else { continue }
-        let category = c.generalCategory
+        let category = shapingCategory(code)
         if category.isLetter {
             return false
         }
@@ -1002,13 +1046,13 @@ fn strongDirection(_ c: Char) -> Int {
 
 /// The glyphs' advances from `hmtx`, a space drawn by the space glyph
 /// as wide as its kind is.
-fn advances(_ glyphs: LayoutGlyph[:], _ font: Font) -> LayoutPosition[>..] {
+fn advances(_ glyphs: LayoutGlyph[:], _ font: Font, _ scale: LayoutScale) -> LayoutPosition[>..] {
     var result: LayoutPosition[>..] = []
     result.reserveCapacity(glyphs.count)
     for g in glyphs {
-        var advance = font.advance(of: GlyphID(U16(g.glyph)))
+        var advance = scale.scaled(font.advance(of: GlyphID(U16(g.glyph))))
         if g.space != 0 {
-            advance = spaceWidth(g.space, advance, font)
+            advance = spaceWidth(g.space, advance, font, scale)
         }
 
         result.append(LayoutPosition(xAdvance: advance, yAdvance: 0, xOffset: 0, yOffset: 0, chain: 0, attachment: 0))
@@ -1039,9 +1083,10 @@ fn spaceKind(_ c: Int) -> Int {
     }
 }
 
-/// The width of a space of the kind, `advance` being the space glyph's.
-fn spaceWidth(_ kind: Int, _ advance: Int, _ font: Font) -> Int {
-    let em = font.metrics.unitsPerEm
+/// The width of a space of the kind, `advance` being the space glyph's, at
+/// the scale's size.
+fn spaceWidth(_ kind: Int, _ advance: Int, _ font: Font, _ scale: LayoutScale = LayoutScale(size: 0, units: 1)) -> Int {
+    let em = scale.size == 0 ? font.metrics.unitsPerEm : scale.size
     if kind <= 16 {
         return (em + kind / 2) / kind
     }
@@ -1053,7 +1098,7 @@ fn spaceWidth(_ kind: Int, _ advance: Int, _ font: Font) -> Int {
     if kind == 19 {
         for c in ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'] {
             if let g = font.glyph(for: c) {
-                return font.advance(of: g)
+                return scale.scaled(font.advance(of: g))
             }
         }
     }
@@ -1061,7 +1106,7 @@ fn spaceWidth(_ kind: Int, _ advance: Int, _ font: Font) -> Int {
     if kind == 20 {
         for c in ['.', ','] {
             if let g = font.glyph(for: c) {
-                return font.advance(of: g)
+                return scale.scaled(font.advance(of: g))
             }
         }
     }
@@ -1084,7 +1129,13 @@ let defaultIgnorables: Int[>..] = [
 
 /// Whether the character is default ignorable: not drawn and taking no
 /// room.
-fn isDefaultIgnorable(_ c: Int) -> Bool => c >= 0xAD && rangeIndex(defaultIgnorables, 2, c) >= 0
+fn isDefaultIgnorable(_ c: Int) -> Bool {
+    if c < 0x17B4 {
+        return c == 0xAD || c == 0x34F || c == 0x61C
+    }
+
+    return rangeIndex(defaultIgnorables, 2, c) >= 0
+}
 
 /// The ranges of the scripts shaped by their own tag, first, last and
 /// their OpenType tag, sorted: the first tier's (`latn`, `grek`, `copt`,
@@ -1093,7 +1144,7 @@ fn isDefaultIgnorable(_ c: Int) -> Bool => c >= 0xAD && rangeIndex(defaultIgnora
 /// `phag`, `mani`, `phlp`, `rohg`, `sogd`, `ougr`, `chrs`, `adlm`), with
 /// `thaa` and `samr`, written right to left. A block is taken whole, its
 /// common punctuation with it, but for the Arabic characters of every
-/// script (`arabicCommon`).
+/// script (`isArabicCommon`).
 let scriptRanges: Int[>..] = [
     0x41, 0x5A, 0x6C61746E, 0x61, 0x7A, 0x6C61746E, 0xAA, 0xAA, 0x6C61746E, 0xBA, 0xBA, 0x6C61746E,
     0xC0, 0xD6, 0x6C61746E, 0xD8, 0xF6, 0x6C61746E, 0xF8, 0x2B8, 0x6C61746E, 0x370, 0x37D, 0x6772656B,
@@ -1121,7 +1172,12 @@ let scriptRanges: Int[>..] = [
 /// parentheses and the byte order mark. A text of them and no Arabic
 /// letter is of no script, as HarfBuzz guesses it, and not shaped as
 /// Arabic.
-let arabicCommon: Int[>..] = [0x605, 0x60C, 0x61B, 0x61F, 0x640, 0x6DD, 0x8E2, 0xFD3E, 0xFD3F, 0xFEFF]
+fn isArabicCommon(_ c: Int) -> Bool {
+    return match c {
+        case 0x605, 0x60C, 0x61B, 0x61F, 0x640, 0x6DD, 0x8E2, 0xFD3E, 0xFD3F, 0xFEFF => true
+        case _                                                                       => false
+    }
+}
 
 /// The index of the range of `width` numbers a row (first and last the
 /// first two) the code is in, or -1.
@@ -1156,7 +1212,7 @@ fn scriptTag(_ c: Int) -> U32 {
     let k = rangeIndex(scriptRanges, 3, c)
     if k >= 0 {
         let tag = U32(scriptRanges[3 * k + 2])
-        if tag == 0x61726162 && (c < 0x641 || c > 0x6DC) && arabicCommon.contains(element: c) {
+        if tag == 0x61726162 && isArabicCommon(c) {
             return 0
         }
 
@@ -1167,39 +1223,84 @@ fn scriptTag(_ c: Int) -> U32 {
         return 0
     }
 
-    if let ch = Char.fromCodePoint(value: c) {
-        if !ch.generalCategory.isLetter {
-            return 0
-        }
+    if !shapingCategory(c).isLetter {
+        return 0
     }
 
     return 0x44464C54
 }
 
-/// The OpenType language system tag of a BCP 47 language ("tr" is "TRK ")
-/// or of a tag given as one ("TRK"): the languages tier 1 has systems
-/// for in common fonts, else the letters upper-cased.
-fn openTypeLanguage(_ language: String) -> U32 {
-    let known: [String: String] = [
-        "en": "ENG", "de": "DEU", "fr": "FRA", "es": "ESP", "it": "ITA", "pt": "PTG", "nl": "NLD", "ca": "CAT",
-        "ro": "ROM", "mo": "MOL", "pl": "PLK", "cs": "CSY", "sk": "SKY", "hu": "HUN", "tr": "TRK", "az": "AZE",
-        "crh": "CRT", "tt": "TAT", "kk": "KAZ", "ba": "BSH", "cv": "CHU", "ru": "RUS", "uk": "UKR", "be": "BEL",
-        "bg": "BGR", "sr": "SRB", "mk": "MKD", "el": "ELL", "ja": "JAN", "ko": "KOR", "zh": "ZHS", "zh-hans": "ZHS",
-        "zh-hant": "ZHT", "zh-tw": "ZHT", "zh-hk": "ZHH", "vi": "VIT", "is": "ISL", "fi": "FIN", "sv": "SVE",
-        "da": "DAN", "nb": "NOR", "no": "NOR", "ga": "IRI", "cy": "WEL", "eu": "EUQ", "hr": "HRV", "sl": "SLV",
-        "lt": "LTH", "lv": "LVI", "et": "ETI", "mt": "MTS", "sq": "SQI", "ky": "KIR", "mn": "MNG", "tg": "TAJ",
-    ]
-    let lower = language.lowercased()
-    if let tag = known[lower] {
-        return layoutTag(tag)
+/// The OpenType language systems of a BCP 47 language, in the order a
+/// font's are tried ("dv" is `DIV ` then `DHV `), as HarfBuzz maps them
+/// (`openTypeLanguageSubtags`, and Chinese's regions and scripts); a tag
+/// given as one ("TRK") is itself.
+fn openTypeLanguages(_ language: String) -> U32[>..] {
+    var upper = language.utf8Count >= 3 && language.utf8Count <= 4
+    for b in language.utf8 {
+        upper = upper && ((b >= 0x41 && b <= 0x5A) || (b >= 0x30 && b <= 0x39) || b == 0x20)
     }
 
-    let parts = lower.split(separator: '-')
-    if parts.count > 1 {
-        if let tag = known[String(parts[0])] {
-            return layoutTag(tag)
+    if upper {
+        return [layoutTag(language)]
+    }
+
+    let lower = language.lowercased().replacing("_", with: "-")
+    let subtags = lower.split(separator: '-')
+    if subtags[0] == "zh" && subtags.count > 1 {
+        // HarfBuzz's cases of Chinese: a script, then a region.
+        if lower == "zh-min" || lower == "zh-min-nan" {
+            return [layoutTag("ZHS")]
+        }
+
+        if subtags[1] == "hant" && subtags.count > 2 && (subtags[2] == "hk" || subtags[2] == "mo") {
+            return subtags[2] == "hk" ? [layoutTag("ZHH")] : [layoutTag("ZHTM"), layoutTag("ZHH")]
+        }
+
+        if subtags[1] == "hans" || subtags[1] == "hant" {
+            return [layoutTag(subtags[1] == "hans" ? "ZHS" : "ZHT")]
+        }
+
+        for k in 1..<subtags.count {
+            if subtags[k] == "hk" {
+                return [layoutTag("ZHH")]
+            } else if subtags[k] == "mo" {
+                return [layoutTag("ZHTM"), layoutTag("ZHH")]
+            } else if subtags[k] == "tw" {
+                return [layoutTag("ZHT")]
+            }
         }
     }
 
-    return layoutTag(language.uppercased())
+    // An extended language subtag ("zh-yue") is the language.
+    let first = subtags.count > 1 && lower.utf8Count >= 6 && subtags[1].utf8Count == 3 && subtags[1].allSatisfy({ $0.isAsciiLetter }) ? subtags[1] : subtags[0]
+    var tags: U32[>..] = []
+    if first.utf8Count == 2 || first.utf8Count == 3 {
+        let key = layoutTag(first)
+        var low = 0
+        var high = openTypeLanguageSubtags.count
+        while low < high {
+            let mid = (low + high) / 2
+            if openTypeLanguageSubtags[mid] < key {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        if low < openTypeLanguageSubtags.count && openTypeLanguageSubtags[low] == key {
+            while low < openTypeLanguageSubtags.count && openTypeLanguageSubtags[low] == key && openTypeLanguageSystems[low] != 0 {
+                tags.append(openTypeLanguageSystems[low])
+                low += 1
+            }
+
+            return tags
+        }
+    }
+
+    if subtags[0].utf8Count == 3 {
+        // Taken as ISO 639-3, upper-cased.
+        tags.append(layoutTag(subtags[0].uppercased()))
+    }
+
+    return tags
 }

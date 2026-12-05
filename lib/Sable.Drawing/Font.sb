@@ -224,10 +224,12 @@ public struct Font: Sendable {
         collectionIndex = index
         isVariable = directory.find("fvar") != none
         guard let head = directory.find("head") else { throw .Corrupt("no head table") }
-        guard let hhea = directory.find("hhea") else { throw .Corrupt("no hhea table") }
+        // Without `hhea` and `hmtx` together, each glyph advances half an
+        // em, as HarfBuzz has it.
+        let hhea = directory.find("hhea")
         guard let maxp = directory.find("maxp") else { throw .Corrupt("no maxp table") }
-        guard let hmtx = directory.find("hmtx") else { throw .Corrupt("no hmtx table") }
-        if head.length < 54 || hhea.length < 36 || maxp.length < 6 {
+        let hmtx = hhea == none ? none : directory.find("hmtx")
+        if head.length < 54 || (hhea?.length ?? 36) < 36 || maxp.length < 6 {
             throw .Corrupt("a head, hhea or maxp table too short")
         }
 
@@ -237,20 +239,24 @@ public struct Font: Sendable {
         }
 
         header = FontHeader(bytes, head.offset)
-        horizontalHeader = FontHorizontalHeader(bytes, hhea.offset)
+        horizontalHeader = hhea == none ? FontHorizontalHeader() : FontHorizontalHeader(bytes, hhea!.offset)
 
         longLoca = fontI16(bytes, head.offset + 50) == 1
         glyphCount = fontU16(bytes, maxp.offset + 4)
-        metricCount = fontU16(bytes, hhea.offset + 34)
-        if metricCount == 0 || metricCount > glyphCount {
-            throw .Corrupt("\(metricCount) horizontal metrics for \(glyphCount) glyphs")
-        }
+        metricCount = 0
+        hmtxOffset = 0
+        if let h = hhea, let m = hmtx {
+            metricCount = fontU16(bytes, h.offset + 34)
+            if metricCount == 0 || metricCount > glyphCount {
+                throw .Corrupt("\(metricCount) horizontal metrics for \(glyphCount) glyphs")
+            }
 
-        if hmtx.length < 4 * metricCount + 2 * (glyphCount - metricCount) {
-            throw .Corrupt("an hmtx table too short")
-        }
+            if m.length < 4 * metricCount + 2 * (glyphCount - metricCount) {
+                throw .Corrupt("an hmtx table too short")
+            }
 
-        hmtxOffset = hmtx.offset
+            hmtxOffset = m.offset
+        }
 
         locaOffset = 0
         glyfOffset = 0
@@ -290,9 +296,11 @@ public struct Font: Sendable {
             }
         }
 
-        var ascender = fontI16(bytes, hhea.offset + 4)
-        var descender = fontI16(bytes, hhea.offset + 6)
-        var lineGap = fontI16(bytes, hhea.offset + 8)
+        // With no `hhea`, OS/2's typographic metrics, else the bounds of
+        // `head` and no gap, as FreeType falls back.
+        var ascender = hhea == none ? fontI16(bytes, head.offset + 42) : fontI16(bytes, hhea!.offset + 4)
+        var descender = hhea == none ? fontI16(bytes, head.offset + 38) : fontI16(bytes, hhea!.offset + 6)
+        var lineGap = hhea == none ? 0 : fontI16(bytes, hhea!.offset + 8)
         var xHeight: Int? = none
         var capHeight: Int? = none
         weight = 400
@@ -309,7 +317,7 @@ public struct Font: Sendable {
                     page = fontU16(bytes, o + 62) & 0xFF00
                 }
 
-                if (fontU16(bytes, o + 62) & 0x80) != 0 {
+                if (fontU16(bytes, o + 62) & 0x80) != 0 || hhea == none {
                     ascender = fontI16(bytes, o + 68)
                     descender = fontI16(bytes, o + 70)
                     lineGap = fontI16(bytes, o + 72)
@@ -515,7 +523,8 @@ public struct Font: Sendable {
             return 0
         }
 
-        let advance = fontU16(bytes, hmtxOffset + 4 * (g < metricCount ? g : metricCount - 1))
+        // Without `hmtx`, half an em.
+        let advance = metricCount == 0 ? metrics.unitsPerEm / 2 : fontU16(bytes, hmtxOffset + 4 * (g < metricCount ? g : metricCount - 1))
         if coordinates.isEmpty {
             return advance
         }
@@ -526,7 +535,7 @@ public struct Font: Sendable {
     /// How far the glyph's left edge is from the pen, in font units.
     public fn leftSideBearing(of glyph: GlyphID) -> Int {
         let g = Int(glyph.value)
-        if g >= glyphCount {
+        if g >= glyphCount || metricCount == 0 {
             return 0
         }
 

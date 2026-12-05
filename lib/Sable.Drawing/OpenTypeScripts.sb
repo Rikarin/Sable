@@ -67,6 +67,45 @@ fn reverseClusters(_ glyphs: inout LayoutGlyph[>..]) {
     }
 }
 
+// ---- What the shaper knows of a scalar --------------------------------
+
+/// The scalar's value in ShapingTables.sb (tools/shaping-tables.py says
+/// what it is): its general category in the low five bits. One load from
+/// each of the table's two stages, where `Char.generalCategory` searches.
+@inline(always)
+fn shapingProperties(_ code: Int) -> Int {
+    let block = code >> shapingShift
+    if block >= shapingLimit {
+        return 29
+    }
+
+    let names = shapingIndex.utf8
+    let at = block * 2 + (block >> 6)
+    let line = Int(names[at]) + Int(names[at + 1]) * 64 - 48 * 65
+    let start = line * ((shapingWidth << shapingShift) + 1) + (code & ((1 << shapingShift) - 1)) * shapingWidth
+    if shapingWidth == 1 {
+        return Int(shapingBlocks.utf8[start]) - 48
+    }
+
+    // A digit's byte less '0' is its six bits: those bits of each byte, put
+    // side by side.
+    let digits = shapingBlocks.utf8.readU64(at: start, endian: .Little) &- 0x3030_3030_3030_3030
+    var value = digits & 0x3F | digits >> 2 & 0xFC0
+    if shapingWidth > 2 {
+        value |= digits >> 4 & 0x3_F000
+    }
+
+    if shapingWidth > 3 {
+        value |= digits >> 6 & 0xFC_0000
+    }
+
+    return Int(value)
+}
+
+/// The scalar's general category, from ShapingTables.sb.
+@inline(always)
+fn shapingCategory(_ code: Int) -> GeneralCategory => U8(shapingProperties(code) & 0x1F) as GeneralCategory
+
 // ---- Arabic joining ----------------------------------------------------
 
 /// The scalar's class for joining: 0 non-joining, 1 left-joining, 2
@@ -187,8 +226,8 @@ let modifiedClasses: Int[>..] = [
 ]
 
 /// The scalar's combining class as HarfBuzz orders marks by it (0 for a
-/// scalar that is not a mark).
-fn modifiedCombiningClass(_ code: Int) -> Int {
+/// scalar that is not a mark); `mark` where it is known to be one.
+fn modifiedCombiningClass(_ code: Int, mark: Bool = false) -> Int {
     if code < 0x300 {
         return 0
     }
@@ -203,7 +242,7 @@ fn modifiedCombiningClass(_ code: Int) -> Int {
 
     guard let c = Char.fromCodePoint(value: code) else { return 0 }
     let ccc = c.canonicalCombiningClass
-    if ccc == 0 || !c.generalCategory.isMark {
+    if ccc == 0 || (!mark && !shapingCategory(code).isMark) {
         return 0
     }
 
@@ -219,16 +258,6 @@ fn modifiedCombiningClass(_ code: Int) -> Int {
         case 132 => 131
         case _   => ccc
     }
-}
-
-/// Whether the scalar is a mark (Mn, Mc or Me).
-fn isMarkScalar(_ code: Int) -> Bool {
-    if code < 0x300 {
-        return false
-    }
-
-    guard let c = Char.fromCodePoint(value: code) else { return false }
-    return c.generalCategory.isMark
 }
 
 /// Arabic's modifier combining marks (UTR #53): hamza above and below and
@@ -403,8 +432,7 @@ fn isDecimalDigit(_ code: Int) -> Bool {
         return code >= 0x30 && code <= 0x39
     }
 
-    guard let c = Char.fromCodePoint(value: code) else { return false }
-    return c.generalCategory == .DecimalNumber
+    return shapingCategory(code) == .DecimalNumber
 }
 
 // ---- stch -----------------------------------------------------------------
@@ -413,8 +441,7 @@ fn isDecimalDigit(_ code: Int) -> Bool {
 /// the word an `stch` sign is stretched over: a letter other than a cased
 /// one, a mark, a number, a symbol, or one unassigned or for private use.
 fn isStretchedOver(_ code: Int) -> Bool {
-    guard let c = Char.fromCodePoint(value: code) else { return false }
-    return match c.generalCategory {
+    return match shapingCategory(code) {
         case .Unassigned, .PrivateUse, .ModifierLetter, .OtherLetter, .SpacingMark, .EnclosingMark, .NonspacingMark   => true
         case .DecimalNumber, .LetterNumber, .OtherNumber, .CurrencySymbol, .ModifierSymbol, .MathSymbol, .OtherSymbol => true
         case _                                                                                                        => false
@@ -474,7 +501,7 @@ extension LayoutEngine {
             let end = i
             while i > 0 && glyphs[i - 1].stretch != 0 {
                 i -= 1
-                let width = font.advance(of: GlyphID(U16(glyphs[i].glyph)))
+                let width = scale.scaled(font.advance(of: GlyphID(U16(glyphs[i].glyph))))
                 if glyphs[i].stretch == 1 {
                     fixed += width
                 } else {
@@ -513,7 +540,7 @@ extension LayoutEngine {
             var x = remaining / 2
             var k = end
             while k > start {
-                let width = font.advance(of: GlyphID(U16(glyphs[k - 1].glyph)))
+                let width = scale.scaled(font.advance(of: GlyphID(U16(glyphs[k - 1].glyph))))
                 let times = glyphs[k - 1].stretch == 2 ? 1 + copies : 1
                 positions[k - 1].xAdvance = 0
                 for n in 0..<times {

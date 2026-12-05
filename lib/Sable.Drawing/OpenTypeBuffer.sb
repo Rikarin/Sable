@@ -20,13 +20,13 @@ struct LayoutGlyph {
     var props: U64
 
     // Multiplied (bit 0), ignorable (bit 1), the space's kind (2 to 7),
-    // hidden (8), a zero width non-joiner (9), a zero width joiner (10), and
-    // what `stch` made it (11 and 12).
+    // hidden (8), a zero width non-joiner (9), a zero width joiner (10),
+    // what `stch` made it (11 and 12), and the scalar a mark (13).
     var flags: U16
     var mask: U16
     var code: I32
 
-    init(glyph: Int, cluster: Int, glyphClass: Int, markClass: Int, ligature: Int, component: Int, components: Int, multiplied: Bool, ignorable: Bool, space: Int, code: Int = 0) {
+    init(glyph: Int, cluster: Int, glyphClass: Int, markClass: Int, ligature: Int, component: Int, components: Int, multiplied: Bool, ignorable: Bool, space: Int, code: Int = 0, mark: Bool = false) {
         self.glyph = glyph
         self.cluster = cluster
         props = 0
@@ -41,6 +41,10 @@ struct LayoutGlyph {
         self.multiplied = multiplied
         self.ignorable = ignorable
         self.space = space
+        if mark {
+            flags |= 0x2000
+        }
+
         if ignorable {
             // HarfBuzz hides the Mongolian variation selectors, the tags
             // and the combining grapheme joiner: default ignorables that a
@@ -113,6 +117,10 @@ struct LayoutGlyph {
     }
 
     var joiner: Bool => (flags & 0x400) != 0
+
+    /// Whether the scalar the glyph is of (`code`) is a mark (Mn, Mc or
+    /// Me), found once when the glyph is made.
+    var markScalar: Bool => (flags & 0x2000) != 0
 }
 
 // The features that apply to some glyphs only, as LayoutGlyph.mask's bits:
@@ -133,6 +141,45 @@ let featureFraction: U16 = 256
 let featureNumerator: U16 = 512
 let featureDenominator: U16 = 1024
 let featureManualJoiners: U16 = 0x8000
+
+// A lookup's mask has `featureRandom` too where it is the `rand` feature's
+// as the shaper turns it on: an alternate substitution takes an alternate at
+// random, as HarfBuzz's generator picks it.
+let featureRandom: U16 = 0x1000
+
+/// How the font's units are made those of a size, `size` of them to the em
+/// (0: the font's own), as HarfBuzz scales a font's values: each by itself,
+/// `scaled` to the nearest unit (a half up), and `fractional` as a 32-bit
+/// float, which anchors are, rounded where they are taken from each other.
+struct LayoutScale {
+    let size: Int
+    let mult: Int
+    let multf: F32
+
+    init(size: Int, units: Int) {
+        self.size = size
+        mult = size == 0 ? 0 : Int(F32(size << 16) / F32(units))
+        multf = size == 0 ? 1 : F32(size) / F32(units)
+    }
+
+    /// The value scaled, as HarfBuzz's `em_scale`.
+    fn scaled(_ v: Int) -> Int => size == 0 ? v : (v * mult + 32768) >> 16
+
+    /// The value scaled, as HarfBuzz's `em_fscale`.
+    fn fractional(_ v: Int) -> F32 => F32(v) * multf
+
+    /// The extents scaled as HarfBuzz scales a glyph's: out to the whole
+    /// units around them.
+    fn extents(_ e: GlyphExtents) -> GlyphExtents {
+        if size == 0 {
+            return e
+        }
+
+        let x = Int(fractional(e.x).floor())
+        let y = Int(fractional(e.y).floor())
+        return GlyphExtents(x: x, y: y, width: Int(fractional(e.x + e.width).ceiling()) - x, height: Int(fractional(e.y + e.height).ceiling()) - y)
+    }
+}
 
 /// A glyph's position as it is made: its advance and offset, and the
 /// glyph it is attached to (`chain` from it, 0 none; `attachment` 1 a
@@ -265,6 +312,16 @@ struct LayoutEngine {
     var manualJoiners: Bool
     var rightToLeft: Bool
 
+    /// Whether the lookup being applied picks its alternates at random, and
+    /// the state of the generator that picks them (HarfBuzz's: the
+    /// "minimal standard" one of Park and Miller from 1, its product cut to
+    /// 32 bits).
+    var random: Bool
+    var randomState: Int
+
+    /// The size the positions are made at.
+    var scale: LayoutScale
+
     init(_ glyphs: LayoutGlyph[>..], gdef: GlyphDefinitions, table: LayoutTable) {
         self.glyphs = glyphs
         positions = []
@@ -280,6 +337,9 @@ struct LayoutEngine {
         lookupMask = 0
         manualJoiners = false
         rightToLeft = false
+        random = false
+        randomState = 1
+        scale = LayoutScale(size: 0, units: 1)
     }
 
     /// The table's lookups applied from here on: GPOS's after GSUB's.
@@ -555,7 +615,8 @@ struct LayoutEngine {
     mutating fn applyLookups(_ lookups: Int[:], masks: U16[:] = []) {
         for (n, index) in lookups.enumerated() {
             let given = n < masks.count ? masks[n] : 0
-            lookupMask = given & ~featureManualJoiners
+            lookupMask = given & ~(featureManualJoiners | featureRandom)
+            random = (given & featureRandom) != 0
             manualJoiners = (given & featureManualJoiners) != 0
             let lookup = table.lookup(index)
             if lookup.subtables.isEmpty {

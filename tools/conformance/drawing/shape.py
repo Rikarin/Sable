@@ -16,7 +16,8 @@ case the first two tiers cover, in the direction hb-shape is given or would
 guess (that of the first character of a script, Arabic's and Hebrew's right
 to left), and its glyphs written as hb-shape writes them: names from the
 font's `post` table (or gidN), clusters as code point indices, offsets and
-advances scaled to the font size. A case is skipped, with the reason, when
+advances at the font size (OpenTypeShaper's `size`, which scales each of the
+font's values as HarfBuzz does). A case is skipped, with the reason, when
 it needs what the tiers have not: a script of tier 3 (Indic, the USE,
 Hangul jamo, Thai...), a vertical direction, variations, AAT tables, a
 cluster level other than 0, context before or after the text, a font
@@ -159,7 +160,7 @@ class Sfnt:
 
 
 # The characters of Arabic's blocks of every script (Common in Scripts.txt),
-# as OpenTypeShaper.sb's arabicCommon has them.
+# as OpenTypeShaper.sb's isArabicCommon has them.
 ARABIC_COMMON = {0x605, 0x60C, 0x61B, 0x61F, 0x640, 0x6DD, 0x8E2, 0xFD3E, 0xFD3F, 0xFEFF}
 
 
@@ -294,21 +295,12 @@ def written(font, answer, codes, want):
         offsets.append(at)
         at += len(chr(c).encode("utf-8"))
     index = {o: k for k, o in enumerate(offsets)}
-    scale = want["size"] or font.units
-
-    def scaled(v):
-        if scale == font.units:
-            return v
-        mult = (scale << 16) // font.units
-        return (v * mult + 32768) >> 16
-
     parts = []
     x = y = 0
     for item in answer.split(";"):
         if not item:
             continue
         glyph, cluster, xa, ya, xo, yo = (int(v) for v in item.split())
-        xa, ya, xo, yo = scaled(xa), scaled(ya), scaled(xo), scaled(yo)
         text = font.name(glyph) if want["names"] else str(glyph)
         if want["clusters"]:
             text += f"={cluster if want['utf8'] else index.get(cluster, cluster)}"
@@ -434,7 +426,8 @@ def main(args):
         except Skip as why:
             tally.skip(part, str(why))
             continue
-        requests.append("\t".join(["shape", str(load), features, script, language, direction, ",".join(f"{c:X}" for c in codes)]))
+        size = str(want["size"]) if want["size"] else "-"
+        requests.append("\t".join(["shape", str(load), features, script, language, direction, ",".join(f"{c:X}" for c in codes), size]))
         pending.append((part, path, number, font, codes, want, expected))
         request_features[f"{path.name}:{number}"] = features
         request_directions[f"{path.name}:{number}"] = direction

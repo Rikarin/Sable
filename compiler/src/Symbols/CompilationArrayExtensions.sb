@@ -17,16 +17,14 @@ import Sable.Collections
 import Sable.Syntax
 
 /// What looking a member up on an array found, or the requirement that kept
-/// it from being found. TODO(#496): the C#'s Substitution, a
-/// TypeSubstitution, is the map here,
-/// src/Sable.Symbols/Compilation.ArrayExtensions.cs:385
+/// it from being found.
 struct ArrayMemberLookup {
     let members: Symbol[>..]
     let owner: NamedTypeSymbol?
-    let substitution: Dictionary<TypeParameterSymbol, TypeSymbol>
+    let substitution: TypeSubstitution
     let unmet: String?
 
-    init(_ members: Symbol[>..], _ owner: NamedTypeSymbol?, _ substitution: Dictionary<TypeParameterSymbol, TypeSymbol>, _ unmet: String?) {
+    init(_ members: Symbol[>..], _ owner: NamedTypeSymbol?, _ substitution: TypeSubstitution, _ unmet: String?) {
         self.members = members
         self.owner = owner
         self.substitution = substitution
@@ -137,7 +135,7 @@ extension Compilation {
         // Each parameter is the element, or in it: one the array does not
         // mention could never be inferred.
         for parameter in carrier.typeParameters {
-            if !Compilation.mentions(array.elementType, parameter) {
+            if !TypeSubstitution.mentions(array.elementType, parameter) {
                 reportDeclaration(
                     .ERR_MalformedArrayExtension,
                     parameter.declaringSyntax[0].span,
@@ -232,10 +230,7 @@ extension Compilation {
     /// own members before another's, which is an extension of arrays it does
     /// not know, and does not change what its conformance means.
     fn findArrayMembers(_ carrier: NamedTypeSymbol) {
-        // TODO(#496): NamedTypeSymbol has no ArrayMembersNamed to set yet
-        // (TypeSymbol.sb); it is
-        // 'carrier.arrayMembersNamed = { self.orderedArrayMembers(carrier, $0) }',
-        // src/Sable.Symbols/Compilation.ArrayExtensions.cs:207
+        carrier.arrayMembersNamed = { name in self.orderedArrayMembers(carrier, name) }
     }
 
     /// What FindArrayMembers' closure gives: the members an array has by this
@@ -319,13 +314,13 @@ extension Compilation {
                     owner = carrier
                 }
 
-                for (parameter, argument) in substitution {
-                    map[parameter] = argument
+                for parameter in substitution.parameters {
+                    map[parameter] = substitution.lookup(parameter)!
                 }
             }
 
             if owner != none {
-                return ArrayMemberLookup(members, owner, map, none)
+                return ArrayMemberLookup(members, owner, TypeSubstitution(map), none)
             }
         }
 
@@ -333,7 +328,7 @@ extension Compilation {
             return none
         }
 
-        return ArrayMemberLookup([], none, [:], requirement)
+        return ArrayMemberLookup([], none, TypeSubstitution.empty, requirement)
     }
 
     /// Every member an array has, for completion: the kind's own first, as
@@ -357,9 +352,22 @@ extension Compilation {
         return own
     }
 
+    /// The array extension that conforms this array to the protocol, and
+    /// what its parameters stand for here; none when the array does not
+    /// conform, or its element does not meet the extension's constraints.
+    static fn arrayConformance(_ array: ArrayTypeSymbol, _ proto: NamedTypeSymbol) -> (carrier: NamedTypeSymbol, substitution: TypeSubstitution)? {
+        for carrier in proto.originalDefinition.arrayConformers {
+            if let substitution = Compilation.matchArray(carrier, array), Compilation.unmet(carrier, substitution) == none {
+                return (carrier: carrier, substitution: substitution)
+            }
+        }
+
+        return none
+    }
+
     /// The first constraint of the extension the element does not meet,
     /// said as the extension says it.
-    static fn unmet(_ carrier: NamedTypeSymbol, _ substitution: Dictionary<TypeParameterSymbol, TypeSymbol>) -> String? {
+    static fn unmet(_ carrier: NamedTypeSymbol, _ substitution: TypeSubstitution) -> String? {
         // TODO(#496): whether each argument satisfies its parameter's
         // constraints (Conversions.Satisfies, PlainData.Because); until then
         // every element meets them,
@@ -370,7 +378,7 @@ extension Compilation {
     /// What an array extension's parameters stand for on this array, or none
     /// when the extension is not for it: the kinds must agree (a slice's
     /// extension is every kind's) and the elements match.
-    public static fn matchArray(_ carrier: NamedTypeSymbol, _ type: TypeSymbol) -> Dictionary<TypeParameterSymbol, TypeSymbol>? {
+    public static fn matchArray(_ carrier: NamedTypeSymbol, _ type: TypeSymbol) -> TypeSubstitution? {
         let definition = carrier.originalDefinition
         guard let pattern = definition.extendedArray, let array = type as? ArrayTypeSymbol else {
             return none
@@ -381,7 +389,7 @@ extension Compilation {
         }
 
         var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-        return Compilation.unify(pattern.elementType, array.elementType, definition, &map) ? map : none
+        return Compilation.unify(pattern.elementType, array.elementType, definition, &map) ? TypeSubstitution(map) : none
     }
 
     static fn unify(_ pattern: TypeSymbol, _ actual: TypeSymbol, _ carrier: NamedTypeSymbol, _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>) -> Bool {
@@ -430,140 +438,5 @@ extension Compilation {
         }
 
         return pattern.equals(actual)
-    }
-
-    /// True when a type is, or is built from, the parameter
-    /// (TypeSubstitution.Mentions).
-    static fn mentions(_ type: TypeSymbol, _ parameter: TypeParameterSymbol) -> Bool {
-        if let p = type as? TypeParameterSymbol {
-            return p === parameter
-        }
-
-        if let member = type as? DependentMemberTypeSymbol {
-            return Compilation.mentions(member.baseType, parameter)
-        }
-
-        if let array = type as? ArrayTypeSymbol {
-            return Compilation.mentions(array.elementType, parameter)
-        }
-
-        if let optional = type as? OptionalTypeSymbol {
-            return Compilation.mentions(optional.underlyingType, parameter)
-        }
-
-        if let reference = type as? ReferenceTypeSymbol {
-            return Compilation.mentions(reference.referencedType, parameter)
-        }
-
-        if let tuple = type as? TupleTypeSymbol {
-            return tuple.elementTypes.contains(where: { Compilation.mentions($0, parameter) })
-        }
-
-        if let named = type as? NamedTypeSymbol {
-            return named.typeArguments.contains(where: { Compilation.mentions($0, parameter) })
-        }
-
-        if let function = type as? FunctionTypeSymbol {
-            return function.parameterTypes.contains(where: { Compilation.mentions($0, parameter) }) || Compilation.mentions(function.returnType, parameter)
-        }
-
-        if let metatype = type as? MetatypeTypeSymbol {
-            return Compilation.mentions(metatype.instanceType, parameter)
-        }
-
-        return false
-    }
-
-    /// What a construction's parameters stand for (TypeSubstitution.For).
-    /// TODO(#496): TypeSubstitution, src/Sable.Symbols/TypeSubstitution.cs
-    static fn substitutionFor(_ type: NamedTypeSymbol) -> Dictionary<TypeParameterSymbol, TypeSymbol> {
-        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-        let parameters = type.originalDefinition.typeParameters
-        var i = 0
-        while i < parameters.count && i < type.typeArguments.count {
-            map[parameters[i]] = type.typeArguments[i]
-            i += 1
-        }
-
-        return map
-    }
-
-    /// A type with the parameters a map names replaced (TypeSubstitution.Apply,
-    /// for the shapes declaring meets). TODO(#496): TypeSubstitution,
-    /// src/Sable.Symbols/TypeSubstitution.cs:75
-    static fn substitute(_ type: TypeSymbol, _ map: Dictionary<TypeParameterSymbol, TypeSymbol>) -> TypeSymbol {
-        if map.isEmpty {
-            return type
-        }
-
-        if let parameter = type as? TypeParameterSymbol {
-            return map[parameter] ?? type
-        }
-
-        if let named = type as? NamedTypeSymbol, !named.typeArguments.isEmpty {
-            var arguments: TypeSymbol[>..] = []
-            for argument in named.typeArguments {
-                arguments.append(Compilation.substitute(argument, map))
-            }
-
-            return TypeSymbol.same(arguments, named.typeArguments) ? named : named.originalDefinition.construct(arguments)
-        }
-
-        if let array = type as? ArrayTypeSymbol {
-            let element = Compilation.substitute(array.elementType, map)
-            var capacity = array.capacity
-            var capacityParameter = array.capacityParameter
-            if let parameter = capacityParameter, let count = map[parameter] {
-                capacity = none
-                if let value = count as? ValueTypeArgumentSymbol {
-                    capacity = I32.truncating(value.value)
-                }
-
-                capacityParameter = count as? TypeParameterSymbol
-            }
-
-            return ArrayTypeSymbol(element, array.arrayKind, capacity: capacity, capacityParameter: capacityParameter)
-        }
-
-        if let optional = type as? OptionalTypeSymbol {
-            return OptionalTypeSymbol(Compilation.substitute(optional.underlyingType, map), isImplicitlyUnwrapped: optional.isImplicitlyUnwrapped)
-        }
-
-        if let reference = type as? ReferenceTypeSymbol {
-            return ReferenceTypeSymbol(Compilation.substitute(reference.referencedType, map), relativeWidth: reference.relativeWidth, pool: reference.pool)
-        }
-
-        if let tuple = type as? TupleTypeSymbol {
-            var elements: TypeSymbol[>..] = []
-            for element in tuple.elementTypes {
-                elements.append(Compilation.substitute(element, map))
-            }
-
-            return TupleTypeSymbol(elements, tuple.elementNames)
-        }
-
-        if let function = type as? FunctionTypeSymbol {
-            var parameters: TypeSymbol[>..] = []
-            for parameter in function.parameterTypes {
-                parameters.append(Compilation.substitute(parameter, map))
-            }
-
-            var thrown: TypeSymbol? = none
-            if let written = function.thrownType {
-                thrown = Compilation.substitute(written, map)
-            }
-
-            let made = FunctionTypeSymbol(parameters, Compilation.substitute(function.returnType, map), isAsync: function.isAsync, thrownType: thrown)
-            made.isRethrows = function.isRethrows
-            made.inOutParameters = function.inOutParameters
-            made.escapingParameters = function.escapingParameters
-            return made
-        }
-
-        if let metatype = type as? MetatypeTypeSymbol {
-            return MetatypeTypeSymbol(Compilation.substitute(metatype.instanceType, map))
-        }
-
-        return type
     }
 }

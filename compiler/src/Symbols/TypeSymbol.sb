@@ -102,6 +102,11 @@ public final class NamedTypeSymbol: TypeSymbol {
     /// For a protocol, the array extensions that conform arrays to it.
     public var arrayConformers: NamedTypeSymbol[>..] = []
 
+    /// For the type an array extension declares its members on, the members
+    /// an array has by a name, from every array extension: what meets its
+    /// conformances' requirements.
+    public var arrayMembersNamed: ((String) -> Symbol[>..])? = none
+
     /// For a protocol, the extensions of Sable.Core's Optional that conform
     /// optionals to it.
     public var optionalConformances: ExtensionSymbol[>..] = []
@@ -907,10 +912,9 @@ public final class ExistentialTypeSymbol: TypeSymbol {
 
 /// 'some P': one concrete type, hidden from the caller. A parameter's has
 /// no origin; a result's or a local's is the function or local that
-/// chooses the type.
-///
-/// Not yet ported: the substitution of the origin's type parameters where
-/// it is used (the C#'s Context), which bodies need.
+/// chooses the type. A generic function's hidden type may mention its type
+/// parameters, so the opaque type carries what they stand for where it is
+/// used, in 'context'.
 public final class OpaqueTypeSymbol: TypeSymbol {
     public let constraint: TypeSymbol
 
@@ -922,11 +926,56 @@ public final class OpaqueTypeSymbol: TypeSymbol {
     /// in the order the protocol declares them.
     public let arguments: TypeSymbol[>..]
 
-    public init(_ constraint: TypeSymbol, origin: Symbol? = none, arguments: TypeSymbol[>..] = []) {
+    /// What the origin's type parameters stand for where this type is used.
+    public let context: TypeSubstitution
+
+    public init(_ constraint: TypeSymbol, origin: Symbol? = none, context: TypeSubstitution? = none, arguments: TypeSymbol[>..] = []) {
         self.constraint = constraint
         self.origin = origin
+        self.context = context ?? TypeSubstitution.empty
         self.arguments = arguments
         super.init(none)
+    }
+
+    /// What the arguments make an associated type of the constraint, or
+    /// none where they say nothing.
+    public fn argumentFor(_ associated: TypeParameterSymbol) -> TypeSymbol? {
+        guard !arguments.isEmpty, let proto = constraint as? NamedTypeSymbol, proto.typeKind == .Protocol else {
+            return none
+        }
+
+        let declared = proto.originalDefinition.associatedTypes
+        var i = 0
+        while i < arguments.count && i < declared.count {
+            if declared[i] === associated {
+                return arguments[i]
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    /// The concrete type behind it, which only code generation may look
+    /// at; none for a parameter, or before the origin's body is bound.
+    public var hiddenType: TypeSymbol? {
+        get {
+            var hidden: TypeSymbol? = none
+            if let function = origin as? FunctionSymbol {
+                hidden = function.hiddenResultType
+            } else if let local = origin as? LocalSymbol {
+                hidden = local.hiddenType
+            } else if let property = origin as? FieldSymbol {
+                hidden = property.hiddenType
+            }
+
+            guard let found = hidden else {
+                return none
+            }
+
+            return context.apply(found)
+        }
     }
 
     public override var kind: SymbolKind => .OpaqueType
@@ -936,8 +985,8 @@ public final class OpaqueTypeSymbol: TypeSymbol {
     public override var typeKind: TypeKind => .Struct
 
     /// The same opaque type, of another origin.
-    public fn withOrigin(_ origin: Symbol?) -> OpaqueTypeSymbol {
-        return OpaqueTypeSymbol(constraint, origin: origin, arguments: arguments)
+    public fn withOrigin(_ origin: Symbol?, context: TypeSubstitution? = none) -> OpaqueTypeSymbol {
+        return OpaqueTypeSymbol(constraint, origin: origin, context: context, arguments: arguments)
     }
 
     public override fn toDisplayString() -> String {
@@ -954,7 +1003,7 @@ public final class OpaqueTypeSymbol: TypeSymbol {
         }
 
         let sameOrigin = opaque.origin == none ? origin == none : origin != none && opaque.origin! === origin!
-        return sameOrigin && opaque.constraint.equals(constraint) && TypeSymbol.same(opaque.arguments, arguments)
+        return sameOrigin && opaque.constraint.equals(constraint) && TypeSymbol.same(opaque.arguments, arguments) && opaque.context.sameAs(context)
     }
 }
 

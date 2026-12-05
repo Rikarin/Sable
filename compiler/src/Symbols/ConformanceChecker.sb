@@ -1,0 +1,345 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/ConformanceChecker.cs: what a conformer makes a
+// protocol's associated types.
+//
+// TODO(#496): the checks themselves (Check, CheckProtocol, CheckInheritance
+// and what they report) are not ported yet; TypeBinder.sb says where they
+// run.
+
+import Sable.Collections
+
+/// A conformer and an associated type being inferred, so inference never
+/// asks itself.
+struct Inferring {
+    let conformer: NamedTypeSymbol
+    let associated: TypeParameterSymbol
+}
+
+public struct ConformanceChecker {
+    /// What inference is asking now (the C#'s s_inferring).
+    static var inferring: Inferring[>..] = []
+
+    /// What 'conformer' makes 'associated': a member of that name (an alias
+    /// or a nested type), or a base class's. Failing that its witnesses
+    /// say: 'fn get() -> Int' meeting 'fn get() -> Item' makes Item an Int.
+    /// Failing that the declaration's own default applies, and failing that
+    /// the conformance is not met.
+    ///
+    /// A type that inherits from itself (S3026), directly or through
+    /// others, is still asked: the binder resolves associated types in
+    /// programs with errors. Each type in the chain is asked once, so a
+    /// cycle ends where it comes back round instead of overflowing the
+    /// stack.
+    public static fn resolveAssociated(_ conformer: NamedTypeSymbol, _ associated: TypeParameterSymbol) -> TypeSymbol? {
+        var asked = Set<Symbol>()
+        return ConformanceChecker.resolveAssociated(conformer, associated, &asked)
+    }
+
+    static fn resolveAssociated(_ conformer: NamedTypeSymbol, _ associated: TypeParameterSymbol, _ asked: inout Set<Symbol>) -> TypeSymbol? {
+        for member in conformer.members(named: associated.name) {
+            if let aliasSymbol = member as? AliasSymbol {
+                return aliasSymbol.aliasedType
+            }
+
+            if let nested = member as? NamedTypeSymbol {
+                return nested
+            }
+        }
+
+        for baseType in conformer.baseTypes {
+            guard let baseClass = baseType as? NamedTypeSymbol, baseClass.typeKind != .Protocol else {
+                continue
+            }
+
+            if asked.isEmpty {
+                _ = asked.insert(conformer.originalDefinition)
+            }
+
+            if asked.insert(baseClass.originalDefinition), let inherited = ConformanceChecker.resolveAssociated(baseClass, associated, &asked) {
+                return inherited
+            }
+        }
+
+        return ConformanceChecker.inferAssociated(conformer, associated) ?? associated.defaultType
+    }
+
+    /// An associated type read off the conformer's witnesses: the first
+    /// requirement that mentions it, matched against the conformer's own
+    /// member of that name and shape.
+    static fn inferAssociated(_ given: NamedTypeSymbol, _ associated: TypeParameterSymbol) -> TypeSymbol? {
+        guard let proto = associated.containingSymbol as? NamedTypeSymbol, proto.typeKind == .Protocol else {
+            return none
+        }
+
+        let conformer = given.originalDefinition
+        for asking in ConformanceChecker.inferring {
+            if asking.conformer === conformer && asking.associated === associated {
+                return none
+            }
+        }
+
+        ConformanceChecker.inferring.append(Inferring(conformer: conformer, associated: associated))
+        defer {
+            ConformanceChecker.forget(conformer, associated)
+        }
+
+        let inferrable: TypeParameterSymbol[>..] = [associated]
+        for requirement in proto.members {
+            for witness in ConformanceChecker.findMembers(conformer, requirement.name) {
+                // A protocol's default speaks of the associated type
+                // itself, so it says nothing about what it is.
+                if let owner = witness.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
+                    continue
+                }
+
+                if let ext = witness.containingSymbol as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol {
+                    continue
+                }
+
+                var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+                let view = ConformanceChecker.arrayWitnessView(witness, conformer)
+                var fits = false
+                if let wanted = requirement as? FunctionSymbol, wanted.isAbstract, let found = witness as? FunctionSymbol {
+                    fits = wanted.isStatic == found.isStatic && wanted.parameters.count == found.parameters.count
+                    var i = 0
+                    while fits && i < wanted.parameters.count {
+                        fits = TypeSubstitution.unify(wanted.parameters[i].type, view.apply(found.parameters[i].type), inferrable, &map)
+                        i += 1
+                    }
+
+                    fits = fits && TypeSubstitution.unify(wanted.returnType, view.apply(found.returnType), inferrable, &map)
+
+                    // 'next() throws(IoError)' makes Failure an IoError; one
+                    // that throws nothing leaves it to its default, Never.
+                    if fits, let wantedThrown = wanted.thrownType, let foundThrown = found.thrownType {
+                        fits = TypeSubstitution.unify(wantedThrown, view.apply(foundThrown), inferrable, &map)
+                    }
+                } else if let wanted = requirement as? FieldSymbol, wanted.isAbstract, let found = witness as? FieldSymbol {
+                    fits = TypeSubstitution.unify(wanted.type, view.apply(found.type), inferrable, &map)
+                }
+
+                if fits, let inferred = map[associated], !inferred.isError {
+                    return inferred
+                }
+            }
+        }
+
+        return ConformanceChecker.inferFromRequirements(conformer, proto, associated)
+    }
+
+    static fn forget(_ conformer: NamedTypeSymbol, _ associated: TypeParameterSymbol) {
+        var i = ConformanceChecker.inferring.count - 1
+        while i >= 0 {
+            let asking = ConformanceChecker.inferring[i]
+            if asking.conformer === conformer && asking.associated === associated {
+                _ = ConformanceChecker.inferring.remove(at: i)
+                return
+            }
+
+            i -= 1
+        }
+    }
+
+    /// An associated type a same-type requirement says is another the
+    /// conformer has said: with 'Iter.Element == Element', a sequence's
+    /// Element is its iterator's.
+    static fn inferFromRequirements(_ conformer: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ associated: TypeParameterSymbol) -> TypeSymbol? {
+        // The protocol's own requirements, and those of the protocols the
+        // conformer meets that refine it: Collection may say what a
+        // Sequence's Element is.
+        var selfType: TypeSymbol = TypeBinder.ownConstruction(conformer)
+        if let array = conformer.extendedArray {
+            selfType = array
+        }
+
+        var owners: NamedTypeSymbol[>..] = [proto]
+        for other in ConformanceChecker.protocolsOf(conformer) {
+            owners.append(other.originalDefinition)
+        }
+
+        for owner in owners {
+            for requirement in owner.sameTypeRequirements {
+                var other: TypeSymbol? = none
+                if requirement.left === associated {
+                    other = requirement.right
+                } else if requirement.right === associated {
+                    other = requirement.left
+                }
+
+                guard let said = other else {
+                    continue
+                }
+
+                let inferred = AssociatedTypes.throughBase(owner, selfType, said).apply(said)
+                if !inferred.isError && !ConformanceChecker.mentionsAssociated(inferred, conformer, selfType) {
+                    return inferred
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// What the conformer has not said: a protocol's own associated type,
+    /// or one read through the conformer itself, or through another
+    /// construction of it: a slice's, through the growable array the same
+    /// extension conforms. Said, it would be what asks what it is.
+    /// 'Base.Iter.Element', through a parameter of the conformer's, is said.
+    static fn mentionsAssociated(_ type: TypeSymbol, _ conformer: NamedTypeSymbol, _ selfType: TypeSymbol) -> Bool {
+        if let member = type as? DependentMemberTypeSymbol {
+            let root = ConformanceChecker.rootOf(member)
+            return ConformanceChecker.isConformer(root, conformer, selfType) || ConformanceChecker.mentionsAssociated(root, conformer, selfType)
+        }
+
+        if let parameter = type as? TypeParameterSymbol {
+            if let owner = parameter.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
+                return true
+            }
+
+            return false
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeArguments.contains(where: { ConformanceChecker.mentionsAssociated($0, conformer, selfType) })
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return ConformanceChecker.mentionsAssociated(optional.underlyingType, conformer, selfType)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return ConformanceChecker.mentionsAssociated(array.elementType, conformer, selfType)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { ConformanceChecker.mentionsAssociated($0, conformer, selfType) })
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return function.parameterTypes.contains(where: { ConformanceChecker.mentionsAssociated($0, conformer, selfType) })
+                || ConformanceChecker.mentionsAssociated(function.returnType, conformer, selfType)
+        }
+
+        return false
+    }
+
+    static fn isConformer(_ root: TypeSymbol, _ conformer: NamedTypeSymbol, _ selfType: TypeSymbol) -> Bool {
+        if root.equals(selfType) {
+            return true
+        }
+
+        if let named = root as? NamedTypeSymbol, named.originalDefinition === conformer {
+            return true
+        }
+
+        return conformer.extendedArray != none && Compilation.matchArray(conformer, root) != none
+    }
+
+    static fn rootOf(_ member: DependentMemberTypeSymbol) -> TypeSymbol {
+        if let inner = member.baseType as? DependentMemberTypeSymbol {
+            return ConformanceChecker.rootOf(inner)
+        }
+
+        return member.baseType
+    }
+
+    /// Every protocol a type conforms to: those it names, those they
+    /// refine, and its base classes'.
+    static fn protocolsOf(_ type: NamedTypeSymbol) -> NamedTypeSymbol[>..] {
+        var found: NamedTypeSymbol[>..] = []
+        var seen: NamedTypeSymbol[>..] = []
+        var queue: NamedTypeSymbol[>..] = [type]
+        var next = 0
+        while next < queue.count {
+            let current = queue[next]
+            next += 1
+            if seen.contains(where: { $0.equals(current) }) {
+                continue
+            }
+
+            seen.append(current)
+            if current.typeKind == .Protocol {
+                found.append(current)
+            }
+
+            for baseType in current.baseTypes {
+                if let named = baseType as? NamedTypeSymbol {
+                    queue.append(named)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// A witness of an array's conformance declared by another array
+    /// extension, as the conforming one reads it: the slice's 'count', say,
+    /// with the slice extension's Element as this one's.
+    static fn arrayWitnessView(_ witness: Symbol, _ conformer: NamedTypeSymbol) -> TypeSubstitution {
+        var owner: NamedTypeSymbol? = none
+        if let ext = witness.containingSymbol as? ExtensionSymbol {
+            owner = ext.extendedType
+        } else if let named = witness.containingSymbol as? NamedTypeSymbol {
+            owner = named
+        }
+
+        guard let array = conformer.extendedArray, let found = owner, found.extendedArray != none, found !== conformer else {
+            return TypeSubstitution.empty
+        }
+
+        return Compilation.matchArray(found, array) ?? TypeSubstitution.empty
+    }
+
+    /// Members of a type or anything it inherits from that could implement
+    /// a requirement. A protocol's own requirement is skipped (it is the
+    /// thing being asked about, not an answer to it) while a protocol's
+    /// default implementation counts, because that is what a default is
+    /// for.
+    ///
+    /// TODO(#496): the C#'s 'hasBuiltins' parameter, which leaves out a
+    /// builtin family for a type without builtins, comes with CheckProtocol.
+    static fn findMembers(_ type: NamedTypeSymbol, _ name: String) -> Symbol[>..] {
+        var found: Symbol[>..] = []
+        var seen: NamedTypeSymbol[>..] = []
+        var queue: NamedTypeSymbol[>..] = [type]
+        var next = 0
+        while next < queue.count {
+            let current = queue[next]
+            next += 1
+            if seen.contains(where: { $0.equals(current) }) {
+                continue
+            }
+
+            seen.append(current)
+
+            // An array's members are every array extension's, this one's among them.
+            var own: Symbol[>..] = []
+            if let arrayMembers = current.arrayMembersNamed {
+                own = arrayMembers(name)
+            } else {
+                own = current.members(named: name)
+            }
+
+            for member in own {
+                if let function = member as? FunctionSymbol, function.isAbstract {
+                    continue
+                }
+
+                if let field = member as? FieldSymbol, field.isAbstract {
+                    continue
+                }
+
+                found.append(member)
+            }
+
+            for baseType in current.baseTypes {
+                if let named = baseType as? NamedTypeSymbol {
+                    queue.append(named)
+                }
+            }
+        }
+
+        return found
+    }
+}

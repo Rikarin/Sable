@@ -144,6 +144,23 @@ program binds against Sable.Core declared from source (`Compilation.cs`,
 The C# driver has `symbols`; `bound` is added there before the port
 reaches bodies, as `tokens` was before the parser.
 
+Where it stands: the port answers `sable dump symbols`. `Compilation*.sb`,
+`TypeBinder.sb`, `TypeSubstitution.sb`, `TypeEquivalence.sb`,
+`AssociatedTypes.sb` and the associated-type half of `ConformanceChecker.sb`
+are ported. It reads lib/ from the directory it runs in, not by `#embed`
+yet. Over examples/, tests/corpus and the first 40 files of tests/negative,
+55 of 62 files are identical to the C# compiler's at `-O0`. The rest differ
+where something is not ported yet, each marked `TODO(#496)` where it would
+go:
+
+- the late checks (conformance, inheritance, variance, layout, cycles);
+- `Conversions.Satisfies`, taken as always met;
+- generator functions (`isGenerator`);
+- the library's generators (examples/06-shop, 10-orders-controllers).
+
+TypeEquivalence's union-find is a list searched with `equals`, because types
+hash by identity here.
+
 ## The library inside the compiler
 
 The C# driver carries lib/, the runtime's C and the diagnostics' docs as .NET

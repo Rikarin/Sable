@@ -1198,7 +1198,7 @@ public final class TypeBinder {
 
         seen.append(type)
         if type is TypeParameterSymbol || type is DependentMemberTypeSymbol {
-            for constraint in TypeBinder.constraintsOf(type) {
+            for constraint in AssociatedTypes.constraintsOf(type) {
                 if TypeBinder.leadsBack(constraint, subject, requirements, &seen) {
                     return true
                 }
@@ -1455,7 +1455,7 @@ public final class TypeBinder {
     /// context's own requirements have it, so 'Pair<X, Y>' is fine inside a
     /// function that says 'where X == Y'.
     public fn checkTypeArguments(_ definition: NamedTypeSymbol, _ arguments: TypeSymbol[>..], _ span: TextSpan, _ context: Symbol? = none, _ at: SyntaxNode? = none) {
-        if arguments.contains(where: { TypeBinder.containsError($0) }) {
+        if arguments.contains(where: { TypeSubstitution.containsError($0) }) {
             return
         }
 
@@ -1470,6 +1470,9 @@ public final class TypeBinder {
             map[definition.typeParameters[i]] = arguments[i]
             i += 1
         }
+
+        let substitution = TypeSubstitution(map)
+        let equivalence = TypeEquivalence.forSymbol(context)
 
         i = 0
         while i < arguments.count && i < definition.typeParameters.count {
@@ -1499,7 +1502,7 @@ public final class TypeBinder {
             }
 
             for constraint in parameter.constraints {
-                if TypeBinder.satisfies(arguments[i], TypeBinder.substitute(map, constraint), context) {
+                if TypeBinder.satisfies(arguments[i], substitution.apply(constraint), equivalence) {
                     continue
                 }
 
@@ -1568,9 +1571,9 @@ public final class TypeBinder {
         }
 
         for requirement in definition.sameTypeRequirements {
-            let leftType = TypeBinder.substitute(map, requirement.left)
-            let rightType = TypeBinder.substitute(map, requirement.right)
-            if TypeBinder.areSame(leftType, rightType, context) {
+            let leftType = substitution.apply(requirement.left)
+            let rightType = substitution.apply(requirement.right)
+            if equivalence.areSame(leftType, rightType) {
                 continue
             }
 
@@ -1583,8 +1586,8 @@ public final class TypeBinder {
         }
 
         for requirement in definition.conformanceRequirements {
-            let subjectType = TypeBinder.substitute(map, requirement.subject)
-            if TypeBinder.satisfies(subjectType, TypeBinder.substitute(map, requirement.constraint), context) {
+            let subjectType = substitution.apply(requirement.subject)
+            if TypeBinder.satisfies(subjectType, substitution.apply(requirement.constraint), equivalence) {
                 continue
             }
 
@@ -1988,24 +1991,24 @@ public final class TypeBinder {
         // 'C.Item' where C is constrained: the associated type of whatever
         // protocol declares it, read through C — so that A.Item and B.Item
         // stay different types. 'C.Slice.Element' reads through C.Slice.
-        if TypeBinder.isAbstractType(left) {
+        if AssociatedTypes.isAbstract(left) {
             let wanted = right.identifier.text
 
             var constraints: TypeSymbol[>..] = []
-            if TypeBinder.isProtocolSelf(left) {
+            if AssociatedTypes.isProtocolSelf(left) {
                 constraints = [(left.containingSymbol as? TypeSymbol)!]
             } else {
-                constraints = TypeBinder.constraintsOf(left)
+                constraints = AssociatedTypes.constraintsOf(left)
             }
 
             // 'extension Sequence where Element: Sequence' makes an
             // Element.Element: what the declarations around require counts.
-            if TypeBinder.findAssociated(constraints, wanted) == none {
-                constraints = TypeBinder.constraintsOf(left, context)
+            if AssociatedTypes.find(constraints, wanted) == none {
+                constraints = AssociatedTypes.constraintsOf(left, TypeEquivalence.forSymbol(context))
             }
 
-            if let associated = TypeBinder.findAssociated(constraints, wanted) {
-                return TypeBinder.associatedMember(left, associated)
+            if let associated = AssociatedTypes.find(constraints, wanted) {
+                return AssociatedTypes.member(left, associated)
             }
 
             return error(
@@ -2027,8 +2030,8 @@ public final class TypeBinder {
 
         // 'Three.Element' where Three says what Element is by its witnesses,
         // or by a requirement, rather than by an alias.
-        if nested == none && named.typeKind != .Protocol, let inferred = TypeBinder.findAssociated(named.baseTypes, right.identifier.text) {
-            let resolvedMember = TypeBinder.associatedMember(named, inferred)
+        if nested == none && named.typeKind != .Protocol, let inferred = AssociatedTypes.find(named.baseTypes, right.identifier.text) {
+            let resolvedMember = AssociatedTypes.member(named, inferred)
             if !(resolvedMember is DependentMemberTypeSymbol) {
                 return resolvedMember
             }
@@ -2083,13 +2086,16 @@ public final class TypeBinder {
             map[aliasSymbol.typeParameters[i]] = arguments[i]
         }
 
+        let substitution = TypeSubstitution(map)
+
         // Resolving the target binds the parameters' constraints,
         // which each argument must meet: 'Channel<T: Sendable>'.
         let aliased = aliasSymbol.aliasedType
-        if !arguments.contains(where: { TypeBinder.containsError($0) }) {
+        if !arguments.contains(where: { TypeSubstitution.containsError($0) }) {
+            let equivalence = TypeEquivalence.forSymbol(context)
             for i in 0..<arguments.count {
                 for constraint in aliasSymbol.typeParameters[i].constraints {
-                    if !TypeBinder.satisfies(arguments[i], TypeBinder.substitute(map, constraint), context) {
+                    if !TypeBinder.satisfies(arguments[i], substitution.apply(constraint), equivalence) {
                         diagnosticBag.error(
                             .ERR_DoesNotConform,
                             span,
@@ -2101,7 +2107,7 @@ public final class TypeBinder {
             }
         }
 
-        return TypeBinder.substitute(map, aliased)
+        return substitution.apply(aliased)
     }
 
     fn applyTypeArguments(_ symbol: Symbol, _ argumentList: TypeArgumentListSyntax?, _ context: Symbol, _ scope: FileScope?, _ span: TextSpan) -> TypeSymbol {
@@ -2256,7 +2262,7 @@ public final class TypeBinder {
                 // A protocol's members speak of what the protocols it
                 // refines declare as well: Collection's subscript gives
                 // Sequence's Element.
-                if type.typeKind == .Protocol, let inherited = TypeBinder.findAssociated([type], name) {
+                if type.typeKind == .Protocol, let inherited = AssociatedTypes.find([type], name) {
                     return inherited
                 }
 
@@ -3088,341 +3094,13 @@ public final class TypeBinder {
         }
     }
 
-    /// TODO(#496): Conversions.Satisfies(argument, constraint,
-    /// TypeEquivalence.ForSymbol(context)) (src/Sable.Symbols/Conversions.cs),
-    /// used at src/Sable.Symbols/TypeBinder.cs:1152, 1215 and 1669. Until
+    /// TODO(#496): Conversions.Satisfies(argument, constraint, equivalence)
+    /// (src/Sable.Symbols/Conversions.cs), used at
+    /// src/Sable.Symbols/TypeBinder.cs:1152, 1215 and 1669. Until
     /// conversions are ported every constraint is taken as met, so
     /// ERR_DoesNotConform is never reported from here.
-    static fn satisfies(_ type: TypeSymbol, _ constraint: TypeSymbol, _ context: Symbol?) -> Bool {
+    static fn satisfies(_ type: TypeSymbol, _ constraint: TypeSymbol, _ equivalence: TypeEquivalence?) -> Bool {
         return true
-    }
-
-    /// TODO(#496): TypeEquivalence.ForSymbol(context).AreSame
-    /// (src/Sable.Symbols/TypeEquivalence.cs:320), used at
-    /// src/Sable.Symbols/TypeBinder.cs:1201: the context's own 'where A == B'
-    /// are not consulted yet, only the types' equality.
-    static fn areSame(_ left: TypeSymbol, _ right: TypeSymbol, _ context: Symbol?) -> Bool {
-        return left.equals(right)
-    }
-
-    /// TODO(#496): TypeSubstitution(map).Apply (src/Sable.Symbols/TypeSubstitution.cs:72),
-    /// used at src/Sable.Symbols/TypeBinder.cs:1152, 1199-1215, 1669 and
-    /// 1681, and by AssociatedTypes.ThroughBase. The structural cases only:
-    /// an opaque result's Context is not composed.
-    static fn substitute(_ map: Dictionary<TypeParameterSymbol, TypeSymbol>, _ type: TypeSymbol) -> TypeSymbol {
-        if map.isEmpty {
-            return type
-        }
-
-        if let parameter = type as? TypeParameterSymbol {
-            return map[parameter] ?? type
-        }
-
-        if let named = type as? NamedTypeSymbol {
-            if named.typeArguments.isEmpty {
-                return type
-            }
-
-            let arguments = TypeBinder.substituteAll(map, named.typeArguments)
-            return TypeSymbol.same(named.typeArguments, arguments) ? named : named.originalDefinition.construct(arguments)
-        }
-
-        if let array = type as? ArrayTypeSymbol {
-            let element = TypeBinder.substitute(map, array.elementType)
-
-            // 'T[N]': the count an instance gives N, or the parameter it passes on.
-            var capacity = array.capacity
-            var capacityParameter = array.capacityParameter
-            if let parameter = capacityParameter, let count = map[parameter] {
-                capacity = (count as? ValueTypeArgumentSymbol).map { I32($0.value) }
-                capacityParameter = count as? TypeParameterSymbol
-            }
-
-            if element.equals(array.elementType) && capacity == array.capacity && TypeSymbol.sameParameter(capacityParameter, array.capacityParameter) {
-                return array
-            }
-
-            return ArrayTypeSymbol(element, array.arrayKind, capacity: capacity, capacityParameter: capacityParameter)
-        }
-
-        if let optional = type as? OptionalTypeSymbol {
-            let underlying = TypeBinder.substitute(map, optional.underlyingType)
-            return underlying.equals(optional.underlyingType) ? optional : OptionalTypeSymbol(underlying, isImplicitlyUnwrapped: optional.isImplicitlyUnwrapped)
-        }
-
-        if let reference = type as? ReferenceTypeSymbol {
-            let referenced = TypeBinder.substitute(map, reference.referencedType)
-            return referenced.equals(reference.referencedType) ? reference : ReferenceTypeSymbol(referenced, relativeWidth: reference.relativeWidth, pool: reference.pool)
-        }
-
-        if let tuple = type as? TupleTypeSymbol {
-            let elements = TypeBinder.substituteAll(map, tuple.elementTypes)
-            return TypeSymbol.same(tuple.elementTypes, elements) ? tuple : TupleTypeSymbol(elements, tuple.elementNames)
-        }
-
-        if let function = type as? FunctionTypeSymbol {
-            let parameters = TypeBinder.substituteAll(map, function.parameterTypes)
-            let returnType = TypeBinder.substitute(map, function.returnType)
-            let thrown = function.thrownType.map { TypeBinder.substitute(map, $0) }
-            var sameThrown = thrown == none && function.thrownType == none
-            if let t = thrown {
-                sameThrown = t.equals(function.thrownType)
-            }
-
-            if TypeSymbol.same(function.parameterTypes, parameters) && returnType.equals(function.returnType) && sameThrown {
-                return function
-            }
-
-            let made = FunctionTypeSymbol(parameters, returnType, isAsync: function.isAsync, thrownType: thrown)
-            made.isRethrows = function.isRethrows
-            made.inOutParameters = function.inOutParameters
-            made.escapingParameters = function.escapingParameters
-            return made
-        }
-
-        if let structural = type as? StructuralUnionTypeSymbol {
-            return StructuralUnionTypeSymbol.create(TypeBinder.substituteAll(map, structural.cases))
-        }
-
-        if let composition = type as? CompositionTypeSymbol {
-            return CompositionTypeSymbol(TypeBinder.substituteAll(map, composition.parts))
-        }
-
-        if let existential = type as? ExistentialTypeSymbol {
-            return ExistentialTypeSymbol(TypeBinder.substitute(map, existential.constraint))
-        }
-
-        if let metatype = type as? MetatypeTypeSymbol {
-            let instance = TypeBinder.substitute(map, metatype.instanceType)
-            return instance.equals(metatype.instanceType) ? metatype : MetatypeTypeSymbol(instance)
-        }
-
-        if let opaque = type as? OpaqueTypeSymbol {
-            return OpaqueTypeSymbol(TypeBinder.substitute(map, opaque.constraint), origin: opaque.origin, arguments: TypeBinder.substituteAll(map, opaque.arguments))
-        }
-
-        if let member = type as? DependentMemberTypeSymbol {
-            // 'C.Item' with C = WordBag is whatever WordBag says Item is;
-            // with C = D, another parameter, it is D.Item.
-            let baseType = TypeBinder.substitute(map, member.baseType)
-            return baseType.equals(member.baseType) ? member : TypeBinder.associatedMember(baseType, member.associated)
-        }
-
-        return type
-    }
-
-    static fn substituteAll(_ map: Dictionary<TypeParameterSymbol, TypeSymbol>, _ types: TypeSymbol[>..]) -> TypeSymbol[>..] {
-        var all: TypeSymbol[>..] = []
-        for type in types {
-            all.append(TypeBinder.substitute(map, type))
-        }
-
-        return all
-    }
-
-    /// TODO(#496): TypeSubstitution.ContainsError (src/Sable.Symbols/TypeSubstitution.cs:356),
-    /// used at src/Sable.Symbols/TypeBinder.cs:1114 and 1665.
-    static fn containsError(_ type: TypeSymbol) -> Bool {
-        if type.isError {
-            return true
-        }
-
-        if let named = type as? NamedTypeSymbol {
-            return named.typeArguments.contains(where: { TypeBinder.containsError($0) })
-        }
-
-        if let array = type as? ArrayTypeSymbol {
-            return TypeBinder.containsError(array.elementType)
-        }
-
-        if let optional = type as? OptionalTypeSymbol {
-            return TypeBinder.containsError(optional.underlyingType)
-        }
-
-        if let metatype = type as? MetatypeTypeSymbol {
-            return TypeBinder.containsError(metatype.instanceType)
-        }
-
-        if let reference = type as? ReferenceTypeSymbol {
-            return TypeBinder.containsError(reference.referencedType)
-        }
-
-        if let tuple = type as? TupleTypeSymbol {
-            return tuple.elementTypes.contains(where: { TypeBinder.containsError($0) })
-        }
-
-        if let function = type as? FunctionTypeSymbol {
-            return function.parameterTypes.contains(where: { TypeBinder.containsError($0) }) || TypeBinder.containsError(function.returnType)
-        }
-
-        return false
-    }
-
-    /// TODO(#496): AssociatedTypes.All (src/Sable.Symbols/AssociatedTypes.cs:14):
-    /// a protocol's associated types together with those of every protocol it
-    /// refines.
-    static fn allAssociated(_ proto: NamedTypeSymbol) -> TypeParameterSymbol[>..] {
-        var all: TypeParameterSymbol[>..] = []
-        var seen = Set<Symbol>()
-        var pending: NamedTypeSymbol[>..] = [proto]
-        while !pending.isEmpty {
-            let current = pending.removeLast()
-            if !seen.insert(current.originalDefinition) {
-                continue
-            }
-
-            for associated in current.associatedTypes {
-                all.append(associated)
-            }
-
-            for refined in current.baseTypes {
-                if let parent = refined as? NamedTypeSymbol, parent.typeKind == .Protocol {
-                    pending.append(parent)
-                }
-            }
-        }
-
-        return all
-    }
-
-    /// TODO(#496): AssociatedTypes.Find (src/Sable.Symbols/AssociatedTypes.cs:53):
-    /// the associated type called 'name' that these constraints provide.
-    static fn findAssociated(_ constraints: TypeSymbol[>..], _ name: String) -> TypeParameterSymbol? {
-        for constraint in constraints {
-            for part in CompositionTypeSymbol.partsOf(constraint) {
-                guard let proto = part as? NamedTypeSymbol, proto.typeKind == .Protocol else {
-                    continue
-                }
-
-                for associated in TypeBinder.allAssociated(proto) {
-                    if associated.name == name {
-                        return associated
-                    }
-                }
-            }
-        }
-
-        return none
-    }
-
-    /// TODO(#496): AssociatedTypes.IsProtocolSelf (src/Sable.Symbols/AssociatedTypes.cs:74).
-    static fn isProtocolSelf(_ type: TypeSymbol) -> Bool {
-        guard let parameter = type as? TypeParameterSymbol, let proto = parameter.containingSymbol as? NamedTypeSymbol, proto.typeKind == .Protocol else {
-            return false
-        }
-
-        guard let own = proto.selfTypeParameter else {
-            return false
-        }
-
-        return own === parameter
-    }
-
-    /// TODO(#496): AssociatedTypes.IsAbstract (src/Sable.Symbols/AssociatedTypes.cs:80).
-    static fn isAbstractType(_ type: TypeSymbol) -> Bool {
-        return type is TypeParameterSymbol || type is DependentMemberTypeSymbol
-    }
-
-    /// TODO(#496): AssociatedTypes.ConstraintsOf(type, TypeEquivalence)
-    /// (src/Sable.Symbols/AssociatedTypes.cs:87): the context's extra
-    /// constraints (TypeEquivalence.ExtraConstraints) are not consulted yet.
-    static fn constraintsOf(_ type: TypeSymbol, _ context: Symbol?) -> TypeSymbol[>..] {
-        return TypeBinder.constraintsOf(type)
-    }
-
-    /// TODO(#496): AssociatedTypes.ConstraintsOf (src/Sable.Symbols/AssociatedTypes.cs:92):
-    /// what a generic type is known to conform to.
-    static fn constraintsOf(_ type: TypeSymbol) -> TypeSymbol[>..] {
-        if let parameter = type as? TypeParameterSymbol {
-            // A protocol's Self is whatever conforms to it.
-            if TypeBinder.isProtocolSelf(parameter), let proto = parameter.containingSymbol as? NamedTypeSymbol {
-                var all: TypeSymbol[>..] = [proto]
-                for constraint in parameter.constraints {
-                    all.append(constraint)
-                }
-
-                return all
-            }
-
-            return parameter.constraints
-        }
-
-        // 'some Sequence<Int>' is a Sequence, and what its arguments say.
-        if let opaque = type as? OpaqueTypeSymbol {
-            return [opaque.constraint]
-        }
-
-        if let member = type as? DependentMemberTypeSymbol {
-            let constraints = member.associated.constraints
-            guard !constraints.isEmpty, let proto = member.associated.containingSymbol as? NamedTypeSymbol else {
-                return constraints
-            }
-
-            // 'associatedtype Slice: Collection<Element>' speaks of the
-            // protocol's own Element; through C it is C.Element.
-            let map = TypeBinder.throughBase(proto, member.baseType)
-            return TypeBinder.substituteAll(map, constraints)
-        }
-
-        return []
-    }
-
-    /// TODO(#496): AssociatedTypes.ThroughBase (src/Sable.Symbols/AssociatedTypes.cs:123):
-    /// the substitution that reads a protocol's own 'Self' and associated
-    /// types through a generic base.
-    static fn throughBase(_ proto: NamedTypeSymbol, _ baseType: TypeSymbol) -> Dictionary<TypeParameterSymbol, TypeSymbol> {
-        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-        if let own = proto.selfTypeParameter {
-            map[own] = baseType
-        }
-
-        for associated in TypeBinder.allAssociated(proto) {
-            map[associated] = TypeBinder.associatedMember(baseType, associated)
-        }
-
-        return map
-    }
-
-    /// TODO(#496): AssociatedTypes.Member (src/Sable.Symbols/AssociatedTypes.cs:186):
-    /// 'Base.Associated'. Not yet resolved through a concrete conformer
-    /// (ConformanceChecker.ResolveAssociated) or an array's conforming
-    /// extension (Compilation.ArrayConformance): those stay dependent members.
-    static fn associatedMember(_ baseType: TypeSymbol, _ associated: TypeParameterSymbol) -> TypeSymbol {
-        if baseType.isError {
-            return baseType
-        }
-
-        // Inside a protocol, 'Self.Item' is just 'Item'.
-        if TypeBinder.isProtocolSelf(baseType) {
-            return associated
-        }
-
-        // 'some Sequence<Int>' says its Element is an Int.
-        if let opaque = baseType as? OpaqueTypeSymbol, let argument = TypeBinder.argumentFor(opaque, associated) {
-            return argument
-        }
-
-        return DependentMemberTypeSymbol(baseType, associated)
-    }
-
-    /// TODO(#496): OpaqueTypeSymbol.ArgumentFor (src/Sable.Symbols/TypeSymbol.cs:1082),
-    /// which belongs on OpaqueTypeSymbol in TypeSymbol.sb.
-    static fn argumentFor(_ opaque: OpaqueTypeSymbol, _ associated: TypeParameterSymbol) -> TypeSymbol? {
-        guard !opaque.arguments.isEmpty, let proto = opaque.constraint as? NamedTypeSymbol, proto.typeKind == .Protocol else {
-            return none
-        }
-
-        let declared = proto.originalDefinition.associatedTypes
-        var i = 0
-        while i < opaque.arguments.count && i < declared.count {
-            if declared[i] === associated {
-                return opaque.arguments[i]
-            }
-
-            i += 1
-        }
-
-        return none
     }
 
     /// TODO(#496): Visibility.ModuleOf (src/Sable.Symbols/Visibility.cs:18):

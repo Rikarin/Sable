@@ -2943,10 +2943,13 @@ public sealed partial class LlvmEmitter {
         ///     so the frame does not grow as it runs.
         /// </summary>
         string OpaqueBuffer(SilType type) {
-            // One whose layout is known: storage of its type.
+            // One whose layout is known: storage of its type, live where it
+            // is used (LlvmLifetimes): a struct a call returns, or one made
+            // to pass by value, shares memory with others never live with it.
             if (!SilType.IsIndirect(type)) {
                 var storage = Fresh();
                 _entryAllocas.Append($"  {storage} = alloca {Type(type)}, align {Math.Max(16, Align(type))}\n");
+                _lifetimeSlots.Add(storage);
                 return storage;
             }
 
@@ -3423,9 +3426,15 @@ public sealed partial class LlvmEmitter {
             Line($"call void {code}({string.Join(", ", addresses.Select(static a => $"ptr {a}"))}, ptr {metadata})");
         }
 
+        /// <summary>
+        ///     A slot made where the function starts, its lifetime marked where
+        ///     it is used (LlvmLifetimes), so that scratch never live at once
+        ///     shares memory.
+        /// </summary>
         string Scratch(string type, int align = 0) {
             var name = Fresh();
             _entryAllocas.Append("  ").Append(name).Append(" = alloca ").Append(type).Append(align > 0 ? $", align {align}" : "").Append('\n');
+            _lifetimeSlots.Add(name);
             return name;
         }
 

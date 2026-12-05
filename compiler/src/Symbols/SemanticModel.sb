@@ -3,12 +3,10 @@ module Compiler.Symbols
 // src/Sable.Symbols/SemanticModel.cs: one file's bodies, bound, and what
 // binding them reports. What 'sable dump bound' reads (GetBoundRoots).
 //
-// TODO(#496): what is not here yet, each where the C# has it: a lazy
-// property's and an observed one's written accessors (BindLazy,
-// BindObserved), '@logMessage' bodies, parameters' default values
-// (BindParameterDefaults), the checks run on a body once it is bound
-// (CompileTimeRules, CheckForeignSignature, CheckForeignVariable,
-// CheckReferenceKind, CheckConvenience, CheckTestFunctions, constant
+// TODO(#496): what is not here yet, each where the C# has it:
+// '@logMessage' bodies, parameters' default values (BindParameterDefaults),
+// the checks run on a body once it is bound (CompileTimeRules,
+// CheckForeignSignature, CheckConvenience, CheckTestFunctions, constant
 // folding), types declared inside bodies, and the questions the tooling
 // asks (GetSymbolOf of an expression, data and control flow).
 
@@ -44,6 +42,10 @@ public final class SemanticModel {
     /// dictionary, which iterates in that order.
     var initializerFields: FieldSymbol[>..] = []
     var initializers: Dictionary<FieldSymbol, BoundExpression> = [:]
+
+    /// The bodies the compiler wrote: a lazy or observed property's getter
+    /// and setter, and a '@logMessage' function's.
+    var writtenBodies: Dictionary<FunctionSymbol, BoundBlock> = [:]
 
     public init(_ compilation: Compilation, _ tree: SourceFile) {
         self.compilation = compilation
@@ -222,12 +224,179 @@ public final class SemanticModel {
             return
         }
 
-        // TODO(#496): a lazy property's accessors (BindLazy).
+        diagnostics.append(contentsOf: compilation.checkForeignVariable(field, declaration))
+
+        if field.isLazy, let lazyAccessors = compilation.lazyProperties[field], let computed = declaration.declarator.initializer {
+            bindLazy(declaration, field, lazyAccessors, computed.value, scope)
+            checkReferenceKind(declaration, field)
+            return
+        }
+
+        // A property kept in 'field', or observed, starts with its initial
+        // value in its storage.
+        //
+        // TODO(#496): 'defaultOf: field' (src/Sable.Symbols/SemanticModel.cs:640).
         if let initializer = declaration.declarator.initializer {
             bindInitializer(initializer.value, field.backingField ?? field, field.type, scope)
         }
 
         bindAccessors(declaration.accessors, field, field.type, scope)
+        checkReferenceKind(declaration, field)
+
+        if let observed = compilation.observedProperties[field] {
+            bindObserved(declaration, field, observed)
+        }
+    }
+
+    /// An observed property's getter, 'return self.storage', and its
+    /// setter, written here:
+    ///
+    ///     self.willSet(newValue)
+    ///     let oldValue = self.storage
+    ///     self.storage = newValue
+    ///     self.didSet(oldValue)
+    ///
+    /// with only the observers it has. The observers are the accessors
+    /// written in source, bound with the others.
+    fn bindObserved(_ declaration: FieldDeclarationSyntax, _ field: FieldSymbol, _ accessors: LazyAccessors) {
+        guard let backing = field.backingField else {
+            return
+        }
+
+        let at = declaration.declarator.node
+        let type = field.containingSymbol as? NamedTypeSymbol
+
+        writtenBodies[accessors.getter] = BoundBlock(at, [], [BoundReturn(at, observedStorage(at, field, type, backing, false))])
+
+        var willSet: AccessorSyntax? = none
+        var didSet: AccessorSyntax? = none
+        if let list = declaration.accessors {
+            for accessor in list.accessors {
+                if accessor.keyword.kind == SableKind.WillSetKeyword.raw {
+                    willSet = accessor
+                } else if accessor.keyword.kind == SableKind.DidSetKeyword.raw {
+                    didSet = accessor
+                }
+            }
+        }
+
+        let setter = accessors.setter
+        var locals: LocalSymbol[>..] = []
+        var statements: BoundStatement[>..] = []
+        if let observer = willSet {
+            statements.append(observe(at, observer, field, type, BoundParameterAccess(at, setter.parameters[0])))
+        }
+
+        var oldValue: LocalSymbol? = none
+        if didSet != none {
+            let made = LocalSymbol("oldValue", setter, at, false)
+            let valueType = field.type
+            made.typeResolver = { valueType }
+            locals.append(made)
+            statements.append(BoundLocalDeclaration(at, made, observedStorage(at, field, type, backing, false)))
+            oldValue = made
+        }
+
+        statements.append(BoundExpressionStatement(at, BoundAssignment(at, observedStorage(at, field, type, backing, true), BoundParameterAccess(at, setter.parameters[0]))))
+        if let observer = didSet, let old = oldValue {
+            statements.append(observe(at, observer, field, type, BoundLocalAccess(at, old)))
+        }
+
+        writtenBodies[setter] = BoundBlock(at, locals, statements)
+    }
+
+    /// An observed property's storage, through self where it has one.
+    fn observedStorage(_ at: SyntaxNode, _ field: FieldSymbol, _ type: NamedTypeSymbol?, _ backing: FieldSymbol, _ mutable: Bool) -> BoundFieldAccess {
+        var receiver: BoundExpression? = none
+        if !field.isStatic, let owner = type {
+            receiver = BoundSelfAccess(at, owner, isMutable: mutable)
+        }
+
+        return BoundFieldAccess(at, receiver, backing)
+    }
+
+    /// A call of an observer, 'self.willSet(newValue)'.
+    fn observe(_ at: SyntaxNode, _ observer: AccessorSyntax, _ field: FieldSymbol, _ type: NamedTypeSymbol?, _ value: BoundExpression) -> BoundStatement {
+        let function = accessorFunction(observer, field, field.type)
+        var receiver: BoundExpression? = none
+        if !field.isStatic, let owner = type {
+            receiver = BoundSelfAccess(at, owner, isMutable: true)
+        }
+
+        return BoundExpressionStatement(at, BoundCall(at, receiver, function, [value], type: compilation.core.void))
+    }
+
+    /// The body the compiler wrote for a lazy or observed property's getter
+    /// or setter, or a '@logMessage' function.
+    public fn getWrittenBody(_ accessor: FunctionSymbol) -> BoundBlock? {
+        ensureBound()
+        return writtenBodies[accessor]
+    }
+
+    /// A lazy property's accessors, written here: the getter
+    ///
+    ///     if let stored = self.storage { return stored }
+    ///     let made = initialiser
+    ///     self.storage = made
+    ///     return made
+    ///
+    /// the initialiser bound in it, so that it sees 'self'; and the setter,
+    /// 'self.storage = newValue'. The storage starts as none.
+    fn bindLazy(_ declaration: FieldDeclarationSyntax, _ field: FieldSymbol, _ accessors: LazyAccessors, _ initializer: ExpressionSyntax, _ scope: FileScope) {
+        guard let backing = field.backingField, let type = field.containingSymbol as? NamedTypeSymbol else {
+            return
+        }
+
+        let at = declaration.declarator.node
+        let binder = Binder(compilation, scope, accessors.getter)
+        let value = binder.bindInitializer(initializer, field.type)
+        collect(binder)
+
+        if initializers[backing] == none {
+            initializerFields.append(backing)
+        }
+
+        initializers[backing] = BoundLiteral(at, backing.type, none)
+
+        let valueType = field.type
+        let stored = LocalSymbol("stored", accessors.getter, at, false)
+        stored.typeResolver = { valueType }
+        let made = LocalSymbol("made", accessors.getter, at, false)
+        made.typeResolver = { valueType }
+        let check = BoundIf(
+            at,
+            BoundConditionBinding(at, compilation.core.bool, BoundFieldAccess(at, BoundSelfAccess(at, type, isMutable: false), backing), none, stored),
+            BoundBlock(at, [], [BoundReturn(at, BoundLocalAccess(at, stored))]),
+            none
+        )
+        let store = BoundAssignment(at, BoundFieldAccess(at, BoundSelfAccess(at, type, isMutable: true), backing), BoundConversion(at, backing.type, BoundLocalAccess(at, made), .OptionalWrap))
+        writtenBodies[accessors.getter] = BoundBlock(at, [stored, made], [
+            check,
+            BoundLocalDeclaration(at, made, value),
+            BoundExpressionStatement(at, store),
+            BoundReturn(at, BoundLocalAccess(at, made)),
+        ])
+
+        let setStore = BoundAssignment(at, BoundFieldAccess(at, BoundSelfAccess(at, type, isMutable: true), backing), BoundConversion(at, backing.type, BoundParameterAccess(at, accessors.setter.parameters[0]), .OptionalWrap))
+        writtenBodies[accessors.setter] = BoundBlock(at, [], [BoundExpressionStatement(at, setStore)])
+    }
+
+    /// 'weak' holds an object that may go, so it is a 'var' of an optional
+    /// class type, which becomes none when it does; 'unowned' holds an
+    /// object it assumes outlives it, of a class type.
+    fn checkReferenceKind(_ declaration: FieldDeclarationSyntax, _ field: FieldSymbol) {
+        let span = declaration.declarator.node.span
+        let classInside = (field.type as? OptionalTypeSymbol).map { $0.underlyingType.typeKind == .Class } ?? false
+        if field.referenceKind == .Weak && (!field.isMutable || !classInside) {
+            let what = field.isMutable ? "'\(field.type.toDisplayString())'" : "a 'let'"
+            diagnostics.append(SableDiagnostic.error(.ERR_WeakNeedsOptionalClass, span, "'weak' needs a 'var' of an optional class type, since it becomes none when its object goes; '\(field.name)' is \(what)"))
+        } else if field.referenceKind == .Unowned && field.type.typeKind != .Class {
+            let optional = classInside ? " (an optional one is 'unowned(unsafe)' or 'weak')" : ""
+            diagnostics.append(SableDiagnostic.error(.ERR_UnownedNeedsClass, span, "'unowned' needs a class type; '\(field.name)' is '\(field.type.toDisplayString())'\(optional)"))
+        } else if field.referenceKind == .UnownedUnsafe && field.type.typeKind != .Class && !classInside {
+            // 'unowned(unsafe)' is an address: of a class, or none.
+            diagnostics.append(SableDiagnostic.error(.ERR_UnownedNeedsClass, span, "'unowned(unsafe)' needs a class type or an optional one; '\(field.name)' is '\(field.type.toDisplayString())'"))
+        }
     }
 
     fn bindConstant(_ declaration: ConstDeclarationSyntax, _ scope: FileScope) {

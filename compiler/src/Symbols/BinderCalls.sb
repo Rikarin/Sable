@@ -9,7 +9,7 @@ module Compiler.Symbols
 //
 // TODO(#496): not ported yet, each where it would go: 'r.toOwned()' of a
 // reference (OwnedCopy), 'move(x)' as a call (MoveWrittenAsCall), an open
-// alias's initialiser (InferAlias), '@flags' arrays, 'some P' parameters,
+// '@flags' arrays, 'some P' parameters,
 // what a call marks for actors and Sendable, and the checks on what a
 // default or a call may use (ReportUnmetDerivation, Copyability).
 
@@ -369,7 +369,7 @@ extension Binder {
     /// conversion or a call of one of its initialisers.
     fn bindInitializerCall(_ syntax: InvocationExpressionSyntax, _ typeExpression: BoundTypeExpression, _ named: NamedTypeSymbol, _ arguments: BoundExpression[>..], _ labels: String?[>..], _ syntaxes: ExpressionSyntax[>..], _ expectedType: TypeSymbol?) -> BoundExpression {
         let node = syntax.node
-        let namedType = named
+        var namedType = named
 
         // 'U64(x)': a numeric conversion, as 'x as U64'; 'U64(1)': a literal of that type.
         if core.isNumeric(namedType) && arguments.count == 1 && (labels[0] == none || labels[0] == Binder.trailingClosureLabel) && core.isNumeric(arguments[0].type) {
@@ -428,9 +428,14 @@ extension Binder {
             return BoundError(node, arguments)
         }
 
-        // TODO(#496): 'Pairs(4, 5)' for 'alias Pairs<T> = Pair<T, T>' (InferAlias).
-        if typeExpression.openAlias != none {
-            return BoundError(node, arguments)
+        // 'Pairs(4, 5)' for 'alias Pairs<T> = Pair<T, T>': the alias's
+        // parameters are what the arguments say they must be.
+        if let openAlias = typeExpression.openAlias {
+            guard let inferred = inferAlias(openAlias, namedType, initializers, arguments, labels, node, expectedType) as? NamedTypeSymbol else {
+                return BoundError(node, arguments)
+            }
+
+            namedType = inferred
         }
 
         // A generic type's initialiser sees the type's parameters as the
@@ -544,6 +549,64 @@ extension Binder {
         }
 
         return BoundIndirectCall(node, type.returnType, callee, converted)
+    }
+
+    /// 'Pairs(4, 5)' for 'alias Pairs<T> = Pair<T, T>': what the alias's
+    /// parameters must be for the arguments, the context and the
+    /// initialisers' constrained extensions; none, reported, where one is
+    /// left open.
+    fn inferAlias(_ aliasSymbol: AliasSymbol, _ aliased: NamedTypeSymbol, _ initializers: FunctionSymbol[>..], _ arguments: BoundExpression[>..], _ labels: String?[>..], _ syntax: SyntaxNode, _ expectedType: TypeSymbol?) -> TypeSymbol? {
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        let outer = aliased.typeArguments.isEmpty ? TypeSubstitution.empty : TypeSubstitution.forType(aliased)
+        if let wanted = Binder.expand(expectedType) {
+            _ = TypeSubstitution.unify(aliased, wanted, aliasSymbol.typeParameters, &map)
+        }
+
+        for initializer in initializers {
+            if initializer.parameters.count < arguments.count {
+                continue
+            }
+
+            let slots = Binder.align(initializer, labels, arguments.count)
+            var mislabelled = false
+            for (i, slot) in slots.enumerated() {
+                if slot < initializer.parameters.count && i < labels.count && !Binder.labelFits(initializer.parameters[slot], labels[i]) {
+                    mislabelled = true
+                    break
+                }
+            }
+
+            if mislabelled {
+                continue
+            }
+
+            for i in 0..<arguments.count {
+                if slots[i] < initializer.parameters.count && !(arguments[i] is BoundUnboundClosure) {
+                    _ = TypeSubstitution.unify(outer.apply(initializer.parameters[slots[i]].type), arguments[i].type, aliasSymbol.typeParameters, &map)
+                }
+            }
+        }
+
+        // What a constrained extension's initialiser says the type is.
+        for initializer in initializers {
+            if initializer.parameters.count == arguments.count && Binder.labelsFit(initializer, labels), let extended = initializer.containingSymbol as? ExtensionSymbol {
+                for requirement in extended.sameTypeRequirements {
+                    _ = TypeSubstitution.unify(outer.apply(requirement.left), outer.apply(requirement.right), aliasSymbol.typeParameters, &map)
+                }
+            }
+        }
+
+        var typeArguments: TypeSymbol[>..] = []
+        for parameter in aliasSymbol.typeParameters {
+            guard let found = map[parameter] else {
+                error(.ERR_CannotInferTypeArgument, syntax.span, "cannot infer '\(parameter.name)' of '\(aliasSymbol.name)' from these arguments")
+                return none
+            }
+
+            typeArguments.append(found)
+        }
+
+        return compilation.typeBinder.applyAlias(aliasSymbol, typeArguments, containingSymbol, syntax.span)
     }
 
     fn bindCallToGroup(_ syntax: SyntaxNode, _ group: BoundFunctionGroup, _ arguments: BoundExpression[>..], _ labels: String?[>..], _ syntaxes: ExpressionSyntax[>..], _ expectedType: TypeSymbol?) -> BoundExpression {

@@ -22,8 +22,10 @@ import Sable.Text
 /// `blws`, `psts`, `haln`), each applied within a syllable: a vowel written
 /// before its consonant moved before it, a reph after the base.
 ///
-/// Each run of one script is shaped with the font's language system for
-/// it (`latn`, `cyrl`, `grek`, `hani`, `kana`, `hang`, `arab`, `hebr`,
+/// The text is cut into runs of one script as UAX #24 has them
+/// (`String.scriptRuns`: Common and Inherited characters in the run around
+/// them, a closing bracket in its opener's). Each run is shaped with the
+/// font's language system for it (`latn`, `cyrl`, `grek`, `hani`, `kana`, `hang`, `arab`, `hebr`,
 /// `thai`, `lao `...,
 /// falling back to `DFLT`), or for the `script` and `language` given.
 /// Its scalars are normalized first as HarfBuzz normalizes them: one the
@@ -111,16 +113,21 @@ public struct OpenTypeShaper: Shaper, Sendable {
         glyphs.reserveCapacity(text.utf8Count)
         var starts: Int[>..] = [0]
         var scripts: U32[>..] = [script == none ? 0 : layoutTag(script!)]
+        // The script of the text's scalars of a script of their own (not
+        // Common, Inherited or Unknown), and whether it has two such, or a
+        // scalar of none used with some scripts only (Script_Extensions)
+        // but not with that one: a text of one script and neither is one
+        // run, which `String.scriptRuns` need not be asked. `extended`: such
+        // a scalar before the first of a script, which gives a text of no
+        // script its run's script.
+        var only = Script.Common
+        var mixed = false
+        var extended = false
         var offset = 0
         // What the text has that a run's shaping looks for only where it is
         // there: marks or glyphs the font lacks (normalization), and
         // fraction slashes.
         var needs = 0
-        // The range of scriptRanges the last scalar was in, which the next
-        // is most often in too.
-        var rangeFirst = 1
-        var rangeLast = 0
-        var rangeTag: U32 = 0
         for c in text.scalars {
             let code = c.codePoint
             if strong == 0 {
@@ -128,31 +135,24 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 rightToLeft = strong == 2
             }
 
-            if script == none {
-                var s = rangeTag
-                if code < rangeFirst || code > rangeLast {
-                    let k = code < 0x80 ? -1 : rangeIndex(scriptRanges, 3, code)
-                    if k >= 0 {
-                        rangeFirst = scriptRanges[3 * k]
-                        rangeLast = scriptRanges[3 * k + 1]
-                        rangeTag = U32(scriptRanges[3 * k + 2])
-                        s = rangeTag
-                    } else {
-                        s = scriptTag(code)
+            if script == none && !mixed {
+                var s = Script.Common
+                if code >= 0x80 {
+                    s = c.script
+                    if (s == .Common || s == .Inherited || s == .Unknown) && !c.hasScript(s) {
+                        if only == .Common {
+                            extended = true
+                        } else if !c.hasScript(only) {
+                            mixed = true
+                        }
                     }
+                } else if (code | 0x20) >= 0x61 && (code | 0x20) <= 0x7A {
+                    s = .Latin
                 }
 
-                if s == 0x61726162 && isArabicCommon(code) {
-                    s = 0
-                }
-
-                if s != 0 && s != scripts[scripts.count - 1] {
-                    if scripts[scripts.count - 1] == 0 {
-                        scripts[scripts.count - 1] = s
-                    } else {
-                        starts.append(glyphs.count)
-                        scripts.append(s)
-                    }
+                if s != .Common && s != .Inherited && s != .Unknown && s != only {
+                    mixed = only != .Common
+                    only = s
                 }
             }
 
@@ -165,10 +165,18 @@ public struct OpenTypeShaper: Shaper, Sendable {
             offset += code < 0x80 ? 1 : (code < 0x800 ? 2 : (code < 0x10000 ? 3 : 4))
         }
 
+        if script == none {
+            if mixed || (extended && only == .Common) {
+                splitRuns(text, &starts, &scripts)
+            } else {
+                scripts[0] = only.openTypeTag
+            }
+        }
+
         var result: ShapedGlyph[>..] = []
         result.reserveCapacity(glyphs.count)
         if starts.count == 1 {
-            shapeRun(&glyphs, scripts[0] == 0 ? layoutTag("DFLT") : scripts[0], rightToLeft, needs, languageTags, layout, gdef, font, &result)
+            shapeRun(&glyphs, scripts[0] == 0 ? 0x44464C54 : scripts[0], rightToLeft, needs, languageTags, layout, gdef, font, &result)
             return result
         }
 
@@ -205,6 +213,38 @@ public struct OpenTypeShaper: Shaper, Sendable {
         return visual
     }
 
+    /// The text's runs of one script as UAX #24 has them
+    /// (`String.scriptRuns`): where each starts (its first scalar's index)
+    /// and its tag, runs of one tag (Hiragana's and Katakana's `kana`)
+    /// taken as one.
+    fn splitRuns(_ text: String, _ starts: inout Int[>..], _ scripts: inout U32[>..]) {
+        starts.removeAll(keepingCapacity: true)
+        scripts.removeAll(keepingCapacity: true)
+        var index = 0
+        var offset = 0
+        var scalars = text.scalars.makeIterator()
+        for run in text.scriptRuns {
+            let start = run.range.lowerBound.utf8Offset
+            while offset < start {
+                guard let c = scalars.next() else { break }
+                let code = c.codePoint
+                offset += code < 0x80 ? 1 : (code < 0x800 ? 2 : (code < 0x10000 ? 3 : 4))
+                index += 1
+            }
+
+            let tag = run.script.openTypeTag
+            if scripts.isEmpty || scripts[scripts.count - 1] != tag {
+                starts.append(index)
+                scripts.append(tag)
+            }
+        }
+
+        if scripts.isEmpty {
+            starts.append(0)
+            scripts.append(0x44464C54)
+        }
+    }
+
     /// The text shaped left to right in a font without GSUB, GPOS or GDEF,
     /// as `shapeRun` would shape it, in one pass and without its buffers:
     /// the cmap's glyphs, the `kern` pairs split, marks without advances
@@ -219,6 +259,10 @@ public struct OpenTypeShaper: Shaper, Sendable {
         result.reserveCapacity(text.utf8Count)
         var offset = 0
         var previous = -1
+        // The last script of a scalar past ASCII, and whether a shaper of
+        // its own or right to left shapes it.
+        var lastScript = Script.Common
+        var ownShaper = false
         for c in text.scalars {
             let code = c.codePoint
             // An ASCII character the font has is a base of its own cluster.
@@ -241,8 +285,17 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 }
             }
 
-            if code >= 0x300 && (c.canonicalCombiningClass != 0 || shaperOf(scriptTag(code)) != defaultShaper || nativeDirection(scriptTag(code)) == 2) {
-                return none
+            if code >= 0x300 {
+                let s = c.script
+                if s != lastScript {
+                    lastScript = s
+                    let tag = s.openTypeTag
+                    ownShaper = shaperOf(tag) != defaultShaper || nativeDirection(tag) == 2
+                }
+
+                if ownShaper || c.canonicalCombiningClass != 0 {
+                    return none
+                }
             }
 
             if font.variationsAt != 0 && isVariationSelector(code) {
@@ -1553,74 +1606,6 @@ fn isDefaultIgnorable(_ c: Int) -> Bool {
     return rangeIndex(defaultIgnorables, 2, c) >= 0
 }
 
-/// The ranges of the scripts shaped by their own tag, first, last and
-/// their OpenType tag, sorted: the first tier's (`latn`, `grek`, `copt`,
-/// `cyrl`, `hani`, `kana`, `hang`) and the second's (`arab`, `hebr`, and
-/// the scripts the Arabic shaper joins: `syrc`, `nko `, `mand`, `mong`,
-/// `phag`, `mani`, `phlp`, `rohg`, `sogd`, `ougr`, `chrs`, `adlm`), with
-/// `thaa` and `samr`, written right to left, and the third's (`thai`,
-/// `lao `, `khmr`, `mym2`, the Indic shaper's `dev2`, `bng2`, `gur2`,
-/// `gjr2`, `ory2`, `tml2`, `tel2`, `knd2` and `mlm2` (Devanagari's dandas
-/// of no script), and those of the Universal Shaping Engine:
-/// `tibt`, `sinh`, `java`, `bali` and the others HarfBuzz gives it). A
-/// block is taken whole, its common punctuation with it, but for the
-/// Arabic characters of every script (`isArabicCommon`).
-let scriptRanges: Int[>..] = [
-    0x41, 0x5A, 0x6C61746E, 0x61, 0x7A, 0x6C61746E, 0xAA, 0xAA, 0x6C61746E, 0xBA, 0xBA, 0x6C61746E,
-    0xC0, 0xD6, 0x6C61746E, 0xD8, 0xF6, 0x6C61746E, 0xF8, 0x2B8, 0x6C61746E, 0x370, 0x37D, 0x6772656B,
-    0x37F, 0x386, 0x6772656B, 0x388, 0x3E1, 0x6772656B, 0x3E2, 0x3EF, 0x636F7074, 0x3F0, 0x3FF, 0x6772656B,
-    0x400, 0x52F, 0x6379726C, 0x591, 0x5FF, 0x68656272, 0x600, 0x6FF, 0x61726162, 0x700, 0x74F, 0x73797263,
-    0x750, 0x77F, 0x61726162, 0x780, 0x7BF, 0x74686161, 0x7C0, 0x7FF, 0x6E6B6F20, 0x800, 0x83F, 0x73616D72,
-    0x840, 0x85F, 0x6D616E64, 0x860, 0x86F, 0x73797263, 0x870, 0x8FF, 0x61726162, 0x900, 0x963, 0x64657632, 0x966, 0x97F, 0x64657632, 0x980, 0x9FF, 0x626E6732, 0xA00, 0xA7F, 0x67757232, 0xA80, 0xAFF, 0x676A7232, 0xB00, 0xB7F, 0x6F727932, 0xB80, 0xBFF, 0x746D6C32, 0xC00, 0xC7F, 0x74656C32, 0xC80, 0xCFF, 0x6B6E6432, 0xD00, 0xD7F, 0x6D6C6D32, 0xD80, 0xDFF, 0x73696E68,
-    0xE01, 0xE5B, 0x74686169, 0xE81, 0xEDF, 0x6C616F20, 0xF00, 0xFFF, 0x74696274, 0x1000, 0x109F, 0x6D796D32,
-    0x1100, 0x11FF, 0x68616E67, 0x1700, 0x171F, 0x74676C67, 0x1720, 0x173F, 0x68616E6F, 0x1740, 0x175F, 0x62756864,
-    0x1760, 0x177F, 0x74616762, 0x1780, 0x17FF, 0x6B686D72, 0x1800, 0x18AF, 0x6D6F6E67, 0x1900, 0x194F, 0x6C696D62,
-    0x1950, 0x197F, 0x74616C65, 0x19E0, 0x19FF, 0x6B686D72, 0x1A00, 0x1A1F, 0x62756769, 0x1A20, 0x1AAF, 0x6C616E61,
-    0x1B00, 0x1B7F, 0x62616C69, 0x1B80, 0x1BBF, 0x73756E64, 0x1BC0, 0x1BFF, 0x6261746B, 0x1C00, 0x1C4F, 0x6C657063,
-    0x1C80, 0x1C8F, 0x6379726C, 0x1CC0, 0x1CCF, 0x73756E64, 0x1D00, 0x1D25, 0x6C61746E, 0x1D26, 0x1D2A, 0x6772656B,
-    0x1D2B, 0x1D2B, 0x6379726C, 0x1E00, 0x1EFF, 0x6C61746E, 0x1F00, 0x1FFE, 0x6772656B, 0x2C60, 0x2C7F, 0x6C61746E,
-    0x2D30, 0x2D7F, 0x74666E67, 0x2DE0, 0x2DFF, 0x6379726C, 0x2E80, 0x2FDF, 0x68616E69, 0x3005, 0x3005, 0x68616E69,
-    0x3007, 0x3007, 0x68616E69, 0x3021, 0x3029, 0x68616E69, 0x3038, 0x303B, 0x68616E69, 0x3041, 0x309F, 0x6B616E61,
-    0x30A1, 0x30FA, 0x6B616E61, 0x30FD, 0x30FF, 0x6B616E61, 0x3131, 0x318E, 0x68616E67, 0x31F0, 0x31FF, 0x6B616E61,
-    0x3400, 0x4DBF, 0x68616E69, 0x4E00, 0x9FFF, 0x68616E69, 0xA640, 0xA69F, 0x6379726C, 0xA722, 0xA7FF, 0x6C61746E,
-    0xA800, 0xA82F, 0x73796C6F, 0xA840, 0xA87F, 0x70686167, 0xA880, 0xA8DF, 0x73617572, 0xA8E0, 0xA8FF, 0x64657632, 0xA900, 0xA92F, 0x6B616C69,
-    0xA930, 0xA95F, 0x726A6E67, 0xA960, 0xA97F, 0x68616E67, 0xA980, 0xA9DF, 0x6A617661, 0xA9E0, 0xA9FF, 0x6D796D32,
-    0xAA00, 0xAA5F, 0x6368616D, 0xAA60, 0xAA7F, 0x6D796D32, 0xAA80, 0xAADF, 0x74617674, 0xAAE0, 0xAAFF, 0x6D746569,
-    0xAB30, 0xAB64, 0x6C61746E, 0xABC0, 0xABFF, 0x6D746569, 0xAC00, 0xD7AF, 0x68616E67, 0xD7B0, 0xD7FF, 0x68616E67,
-    0xF900, 0xFAFF, 0x68616E69, 0xFB00, 0xFB06, 0x6C61746E, 0xFB1D, 0xFB4F, 0x68656272, 0xFB50, 0xFDFF, 0x61726162,
-    0xFE70, 0xFEFF, 0x61726162, 0xFF21, 0xFF3A, 0x6C61746E, 0xFF41, 0xFF5A, 0x6C61746E, 0xFF66, 0xFF9D, 0x6B616E61,
-    0x10570, 0x105BF, 0x76697468, 0x105C0, 0x105FF, 0x746F6472, 0x10A00, 0x10A5F, 0x6B686172, 0x10AC0, 0x10AFF, 0x6D616E69,
-    0x10B80, 0x10BAF, 0x70686C70, 0x10D00, 0x10D3F, 0x726F6867, 0x10D40, 0x10D8F, 0x67617261, 0x10E60, 0x10E7F, 0x61726162,
-    0x10E80, 0x10EBF, 0x79657A69, 0x10EC0, 0x10EFF, 0x61726162, 0x10F00, 0x10F2F, 0x736F676F, 0x10F30, 0x10F6F, 0x736F6764,
-    0x10F70, 0x10FAF, 0x6F756772, 0x10FB0, 0x10FDF, 0x63687273, 0x10FE0, 0x10FFF, 0x656C796D, 0x11000, 0x1107F, 0x62726168,
-    0x11080, 0x110CF, 0x6B746869, 0x11100, 0x1114F, 0x63616B6D, 0x11150, 0x1117F, 0x6D61686A, 0x11180, 0x111DF, 0x73687264,
-    0x111E0, 0x111FF, 0x73696E68, 0x11200, 0x1124F, 0x6B686F6A, 0x11280, 0x112AF, 0x6D756C74, 0x112B0, 0x112FF, 0x73696E64,
-    0x11300, 0x1137F, 0x6772616E, 0x11380, 0x113FF, 0x74757467, 0x11400, 0x1147F, 0x6E657761, 0x11480, 0x114DF, 0x74697268,
-    0x11580, 0x115FF, 0x73696464, 0x11600, 0x1165F, 0x6D6F6469, 0x11660, 0x1167F, 0x6D6F6E67, 0x11680, 0x116CF, 0x74616B72,
-    0x11700, 0x1174F, 0x61686F6D, 0x11800, 0x1184F, 0x646F6772, 0x11900, 0x1195F, 0x6469616B, 0x119A0, 0x119FF, 0x6E616E64,
-    0x11A00, 0x11A4F, 0x7A616E62, 0x11A50, 0x11AAF, 0x736F796F, 0x11BC0, 0x11BFF, 0x73756E75, 0x11C00, 0x11C6F, 0x62686B73,
-    0x11C70, 0x11CBF, 0x6D617263, 0x11D00, 0x11D5F, 0x676F6E6D, 0x11D60, 0x11DAF, 0x676F6E67, 0x11EE0, 0x11EFF, 0x6D616B61,
-    0x11F00, 0x11F5F, 0x6B617769, 0x12F90, 0x12FFF, 0x63706D6E, 0x13000, 0x1342F, 0x65677970, 0x13430, 0x1345F, 0x65677970,
-    0x13460, 0x143FF, 0x65677970, 0x16100, 0x1613F, 0x67756B68, 0x16A70, 0x16ACF, 0x746E7361, 0x16B00, 0x16B8F, 0x686D6E67,
-    0x16D40, 0x16D7F, 0x6B726169, 0x16E40, 0x16E9F, 0x6D656466, 0x16F00, 0x16F9F, 0x706C7264, 0x18B00, 0x18CFF, 0x6B697473,
-    0x1BC00, 0x1BC9F, 0x6475706C, 0x1E100, 0x1E14F, 0x686D6E70, 0x1E290, 0x1E2BF, 0x746F746F, 0x1E2C0, 0x1E2FF, 0x7763686F,
-    0x1E4D0, 0x1E4FF, 0x6E61676D, 0x1E5D0, 0x1E5FF, 0x6F6E616F, 0x1E900, 0x1E95F, 0x61646C6D, 0x1EE00, 0x1EEFF, 0x61726162,
-    0x20000, 0x3FFFF, 0x68616E69,
-]
-
-/// The characters of Arabic's blocks that Scripts.txt has of every script
-/// (Common): the number mark above, the comma, semicolon and question
-/// mark, tatweel, the end of ayah and its disputed form, the ornate
-/// parentheses and the byte order mark. A text of them and no Arabic
-/// letter is of no script, as HarfBuzz guesses it, and not shaped as
-/// Arabic.
-fn isArabicCommon(_ c: Int) -> Bool {
-    return match c {
-        case 0x605, 0x60C, 0x61B, 0x61F, 0x640, 0x6DD, 0x8E2, 0xFD3E, 0xFD3F, 0xFEFF => true
-        case _                                                                       => false
-    }
-}
-
 /// The index of the range of `width` numbers a row (first and last the
 /// first two) the code is in, or -1.
 fn rangeIndex(_ ranges: Int[:], _ width: Int, _ c: Int) -> Int {
@@ -1638,38 +1623,6 @@ fn rangeIndex(_ ranges: Int[:], _ width: Int, _ c: Int) -> Int {
     }
 
     return -1
-}
-
-/// The OpenType script tag of the character's script, for the scripts of
-/// the first tier, `DFLT` for another script's letter; 0 for a character
-/// of every script (punctuation, digits, spaces) or of its base's (a
-/// combining mark).
-fn scriptTag(_ c: Int) -> U32 {
-    if c < 0x80 {
-        // ASCII's letters are Latin, its others of no script.
-        let lower = c | 0x20
-        return lower >= 0x61 && lower <= 0x7A ? 0x6C61746E : 0
-    }
-
-    let k = rangeIndex(scriptRanges, 3, c)
-    if k >= 0 {
-        let tag = U32(scriptRanges[3 * k + 2])
-        if tag == 0x61726162 && isArabicCommon(c) {
-            return 0
-        }
-
-        return tag
-    }
-
-    if c < 0x370 {
-        return 0
-    }
-
-    if !shapingCategory(c).isLetter {
-        return 0
-    }
-
-    return 0x44464C54
 }
 
 /// The OpenType language systems of a BCP 47 language, in the order a

@@ -426,9 +426,7 @@ cluster levels 1 to 3, context before or after the text, ranges of
 features, CFF glyph names, and the tests HarfBuzz's `DISABLED` files list. A CFF font's case is shaped from a TrueType-flavoured copy, its
 outlines left out (shaping reads none).
 
-Of 5,923 cases, 1,288 pass, one fails and 4,634 are skipped. The failure:
-Grantha's nukta in Tamil text, which HarfBuzz shapes in the run of the
-letters around it (`indic-script-extensions`). A case
+Of 5,923 cases, 1,289 pass, none fails and 4,634 are skipped. A case
 of hb-shape's `--font-size` is shaped at that size (`OpenTypeShaper.size`),
 each of the font's values scaled by itself as HarfBuzz scales it, and
 `--disabled` runs the tests HarfBuzz's `DISABLED` files list too: Unicode's
@@ -438,7 +436,7 @@ names past the glyph count, as HarfBuzz does (FreeType drops it), reads a
 Mac cmap as Mac Roman or, where its language is Turkish, Mac Turkish, and
 reads `kern` tables of Apple's version and format 2. `shape.py --pick`
 wrote `tests/lib/Sable.Drawing/shaping/cases.txt`, 213 of the AOTS and
-text-rendering-tests cases that pass and 537 of the in-house cases that
+text-rendering-tests cases that pass and 538 of the in-house cases that
 pass (Arabic, Hebrew, Mongolian, Phags-pa, cursive and fractions; Thai and
 Lao, Indic, Khmer, Myanmar and the Universal Shaping Engine's, but for those
 of fonts over 90 KB), with their fonts

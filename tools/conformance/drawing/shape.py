@@ -251,8 +251,7 @@ class Sfnt:
         return bytes(out + body)
 
 
-# The characters of Arabic's blocks of every script (Common in Scripts.txt),
-# as OpenTypeShaper.sb's isArabicCommon has them.
+# The characters of Arabic's blocks of every script (Common in Scripts.txt).
 ARABIC_COMMON = {0x605, 0x60C, 0x61B, 0x61F, 0x640, 0x6DD, 0x8E2, 0xFD3E, 0xFD3F, 0xFEFF}
 
 

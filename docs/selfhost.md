@@ -168,33 +168,31 @@ and the interpreter; until then these two files are expected to differ, and
 nothing stands in for the generators' output. What else is left is marked `TODO(#496)` where it would go:
 quick fixes on diagnostics and the program's own attributes' values.
 
-`sable dump bound` has begun: `BoundTree.sb` (every node), `BoundDump.sb`,
-`SemanticModel.sb` (which roots are bound and in what order), `Conversions`'
-classification, and a first slice of `Binder.sb`: blocks, local
-declarations, expression statements and returns; literals, interpolated
-strings, locals, parameters and parentheses; the conversions they need.
-A second slice binds names (`BinderNames.sb`: `self`, `super`, generic
-names, module members, member lookup through protocols and extensions,
-access), member access (`BinderMembers.sb`), calls (`BinderCalls.sb`:
-arguments, initializers, calls to values and to groups, default
-arguments) and overload resolution with inference (`BinderOverloads.sb`).
-A third binds assignment and operators (`BinderOperators.sb`), statements
-(`BinderStatements.sb`: `if`, `guard`, conditions and what they narrow,
-loops, jumps), patterns and `match` (`BinderPatterns.sb`, with
-`Exhaustiveness.sb`), and tuple, array, dictionary and record literals
-(`BinderLiterals.sb`); `ControlFlowGraph.sb` and `FlowAnalysis.sb` say
-whether a branch leaves. Closures, effects (`try`, `throw`, `await`),
-implicit members, element access, opened existentials and union cases are
-`TODO(#496)` in those files' headers.
-What it cannot bind yet is an `Error` node (an `ErrorStatement` for a
-statement). Over the same 147 files, every root is written but for local
-types' members, and 1,577 of 2,107 bodies and 37 files are identical to
-the C# compiler's at `-O0`; the first node that differs is most often a
-closure, a `try`, a union case's construction, an element access or a
-`throw`, which are the next slices.
+`sable dump bound` is ported: `BoundTree.sb`, `BoundDump.sb`,
+`SemanticModel.sb` (the roots and their order, parameter defaults, lazy and
+observed properties, constants with `CompileTimeRules.sb` and
+`ConstantFolding.sb`, local types' members), and the binder whole, in
+`Binder*.sb` by area: names, members, calls and overloads, operators,
+statements, patterns and `match`, literals, closures, effects (`try`,
+`throw`, `await`, `defer`, `yield`), casts, element access, union cases,
+builtins, actors and tasks (`BinderActors.sb`), generators, and the checks
+run once a body is bound (flow, definite assignment, escapes, scopes).
+Over the same 147 files, 144 and 2,105 of 2,107 bodies are identical to the
+C# compiler's at `-O0`. The other three are examples/06-shop and
+10-orders-controllers, which need the library's generators (above), and
+tests/negative/87-fuzz-targets, whose checks (`Compilation.Testing.cs`,
+`Compilation.Fuzzing.cs`) are being ported. What is left in the binder is
+marked `TODO(#496)` in its files' headers: `@logMessage` bodies, quick
+fixes, the comptime blocks lowering runs, and the tooling's questions.
 
 TypeEquivalence's union-find is a list searched with `equals`, because types
 hash by identity here.
+
+### Step 3: SIL
+
+The SIL model and its printer are ported (`compiler/src/SIL`, module
+`Compiler.SIL`); SilGen, the passes, the verifier and the interpreter are
+next, held to `sable dump sil --each-pass` at `-O0`.
 
 ## The library inside the compiler
 

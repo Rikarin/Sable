@@ -1229,8 +1229,9 @@ Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     replace in one vectorised pass; at parity with .NET's
                     StringBuilder); Base64 (standard and URL-safe, padded
                     or not, streamed by Base64Encoder/Base64Decoder),
-                    Base32 (and base32hex) and Hex, RFC 4648, strict, a
-                    DecodeError naming the offset, encoded in place
+                    Base32 (and base32hex) and Hex, RFC 4648, strict, and
+                    PDF's Ascii85, a DecodeError naming the offset,
+                    encoded in place
 Sable.Globalization Locale (BCP 47; current, invariant), numbers, money,
                     dates and times written and read by one, PluralRules,
                     ListFormatter, Collator (UCA, the CLDR's root and
@@ -1311,7 +1312,8 @@ Sable.IO.Ports      SerialPort (termios, a COM port's DCB: rate, frames,
 Sable.IO.Compression Deflate Zlib Gzip Zstd Brotli (below), all at once, as they come
                     (Compressor, Decompressor) and as readers and writers
                     that compress, async ones too, with limits on what is
-                    decompressed
+                    decompressed; PDF's and TIFF's Lzw and RunLength, all at
+                    once
 Sable.IO.Hashing    the non-cryptographic hashes, System.IO.Hashing's: Crc32
                     (IEEE 802.3 and Castagnoli), Crc64 (ECMA-182 and NVMe),
                     Adler32, XxHash32, XxHash64, XxHash3 and XxHash128, at
@@ -1690,7 +1692,8 @@ Sable.Web.Grpc      gRPC services on Sable.Web (below): GrpcService (the
                     calls answered in their mode. Not yet: descriptor.proto
                     served by reflection
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
-                    Insecure.Md5 and Sha1; SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
+                    Insecure.Md5 and Sha1, and the cipher Insecure.Rc4;
+                    SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
                     AesCcm, ChaCha20Poly1305, XChaCha20Poly1305
                     (AuthenticatedCipher, SealedBox); AesKeyWrap;

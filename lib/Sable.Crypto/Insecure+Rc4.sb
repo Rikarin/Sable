@@ -1,0 +1,111 @@
+module Sable.Crypto
+
+extension Insecure {
+    /// RC4 (ARCFOUR), the stream cipher of old formats: PDF's standard
+    /// security handler of revisions 2 to 4 (ISO 32000-1 §7.6.2), old TLS and
+    /// WEP. Its stream is biased from its first bytes on and nothing shows a
+    /// change of a bit: for reading and writing those formats only, never to
+    /// hide anything new. Enciphering and deciphering are the same, the bytes
+    /// exclusive-ored with the key's stream, which goes on from one call to
+    /// the next: a long message may be given a piece at a time.
+    ///
+    /// ```sable
+    /// var cipher = try! Insecure.Rc4(key: "Key".utf8Bytes())
+    /// let ciphertext = cipher.process("Plaintext".utf8Bytes())
+    /// assert(ciphertext == [0xBB, 0xF3, 0x16, 0xE8, 0xD9, 0x40, 0xAF, 0x0A, 0xD3])
+    /// var decipher = try! Insecure.Rc4(key: "Key".utf8Bytes())
+    /// assert(decipher.process(ciphertext) == "Plaintext".utf8Bytes())
+    /// ```
+    public struct Rc4: Sendable {
+        // The permutation of the 256 byte values, and the two indices into
+        // it: the whole of the cipher's state.
+        var permutation: U8[>..]
+        var i: Int
+        var j: Int
+
+        /// The cipher under a key of 1 to 256 bytes (PDF's are 5 to 16), at
+        /// the start of its stream.
+        ///
+        /// ```sable
+        /// _ = try! Insecure.Rc4(key: [1, 2, 3, 4, 5])
+        /// do {
+        ///     _ = try Insecure.Rc4(key: [])
+        ///     assertionFailure("no key")
+        /// } catch {
+        ///     assert(error.description() == "an RC4 key has 1 to 256 bytes, not 0")
+        /// }
+        /// ```
+        public init(key: U8[:]) throws(CryptoError) {
+            if key.count < 1 || key.count > 256 {
+                throw CryptoError.InvalidParameter(reason: "an RC4 key has 1 to 256 bytes, not \(key.count)")
+            }
+
+            permutation = Insecure.Rc4.schedule(key)
+            i = 0
+            j = 0
+        }
+
+        // The key schedule: the byte values in order, each swapped with one
+        // the key picks.
+        static fn schedule(_ key: U8[:]) -> U8[>..] {
+            var s = U8[>..](repeating: 0, count: 256)
+            for k in 0..<256 {
+                s[k] = k unchecked as U8
+            }
+
+            var other = 0
+            for k in 0..<256 {
+                other = (other + Int(s[k]) + Int(key[k % key.count])) & 0xFF
+                let value = s[k]
+                s[k] = s[other]
+                s[other] = value
+            }
+
+            return s
+        }
+
+        /// The bytes enciphered, or deciphered, by the next of the stream.
+        ///
+        /// ```sable
+        /// var cipher = try! Insecure.Rc4(key: "Secret".utf8Bytes())
+        /// let whole = cipher.process("Attack at dawn".utf8Bytes())
+        /// var pieces = try! Insecure.Rc4(key: "Secret".utf8Bytes())
+        /// var joined = pieces.process("Attack".utf8Bytes())
+        /// joined.append(contentsOf: pieces.process(" at dawn".utf8Bytes()))
+        /// assert(joined == whole)
+        /// ```
+        public mutating fn process(_ bytes: U8[:]) -> U8[>..] {
+            var copy = bytes.toArray()
+            process(inPlace: &copy)
+            return copy
+        }
+
+        /// The same in place.
+        ///
+        /// ```sable
+        /// var bytes: U8[>..] = [0, 0, 0, 0]
+        /// var cipher = try! Insecure.Rc4(key: [1, 2, 3, 4, 5])
+        /// cipher.process(inPlace: &bytes)
+        /// assert(bytes == [0xB2, 0x39, 0x63, 0x05])
+        /// ```
+        public mutating fn process(inPlace bytes: inout U8[:]) {
+            var x = i
+            var y = j
+            var at = 0
+            let count = bytes.count
+            while at < count {
+                x = (x &+ 1) & 0xFF
+                let a = permutation[x]
+                y = (y &+ Int(a)) & 0xFF
+                let b = permutation[y]
+                permutation[x] = b
+                permutation[y] = a
+                bytes[at] ^= permutation[Int(a &+ b)]
+                at &+= 1
+            }
+
+            i = x
+            j = y
+        }
+    }
+}

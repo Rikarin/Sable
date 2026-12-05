@@ -1,0 +1,351 @@
+module Sable.IO.Compression
+
+/// LZW as PDF (ISO 32000-1 §7.4.4, `/LZWDecode`) and TIFF (TIFF 6.0 §13)
+/// have it: codes of 9 to 12 bits, the high bit first, 256 to clear the
+/// table and 257 to end the data. With `earlyChange`, PDF's default and
+/// TIFF's only kind, a code is one bit wider a code early; without it, PDF's
+/// `/EarlyChange 0`, when the table needs it. Decoding stops at the end of
+/// the data or at code 257, and goes on with a full table where no code
+/// clears it; encoding clears the table first and before it is full. GIF's
+/// LZW, whose codes are low bit first, is its own (`Gif`).
+///
+/// ```sable
+/// let text = "-----A---B".utf8Bytes()
+/// let packed = Lzw.encode(text)
+/// assert(packed == [0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01])
+/// assert(try! Lzw.decode(packed) == text)
+/// assert(try! Lzw.decode(Lzw.encode(text, earlyChange: false), earlyChange: false) == text)
+/// ```
+public struct Lzw {
+    private init() { }
+
+    /// The bytes decoded, to no more than the limits allow.
+    ///
+    /// ```sable
+    /// let bomb = Lzw.encode(U8[>..](repeating: 0, count: 1_000_000))
+    /// do {
+    ///     _ = try Lzw.decode(bomb, limits: DecompressionLimits(maximumLength: 1000))
+    ///     assertionFailure("a bomb")
+    /// } catch {
+    ///     assert(error == .LimitExceeded)
+    /// }
+    /// ```
+    public static fn decode(_ bytes: U8[:], earlyChange: Bool = true, limits: DecompressionLimits = DecompressionLimits()) throws(CompressionError) -> U8[>..] {
+        var table = LzwTable()
+        var state = LzwState()
+        var output: U8[>..] = []
+        let first = bytes.count < (Int.max - 4097) / 3 ? bytes.count * 3 + 4097 : Int.max
+        output.append(repeating: 0, count: first < limits.maximumLength ? first : limits.maximumLength)
+        while !(try lzwDecode(bytes, &output, &table, &state, earlyChange: earlyChange, clip: false)) {
+            // A string that does not fit: room for it, and for as many again.
+            let wanted = state.made + state.pending
+            if !limits.allows(written: wanted, read: bytes.count) {
+                throw .LimitExceeded
+            }
+
+            var grown = output.count * 2 > wanted ? output.count * 2 : wanted
+            if grown > limits.maximumLength {
+                grown = limits.maximumLength
+            }
+
+            output.append(repeating: 0, count: grown - output.count)
+        }
+
+        if !limits.allows(written: state.made, read: bytes.count) {
+            throw .LimitExceeded
+        }
+
+        output.removeLast(output.count - state.made)
+        return output
+    }
+
+    /// The bytes decoded into the output, as much of them as it holds: how
+    /// many it was given, fewer where the data ends first. The table is
+    /// kept from one call to the next, so that many pieces, such as TIFF's
+    /// strips, are decoded without allocating each time.
+    ///
+    /// ```sable
+    /// let packed = Lzw.encode("abcabcabc".utf8Bytes())
+    /// var table = LzwTable()
+    /// var room = U8[>..](repeating: 0, count: 4)
+    /// assert(try! Lzw.decode(packed, into: &room, table: &table) == 4)
+    /// assert(room == "abca".utf8Bytes())
+    /// var more = U8[>..](repeating: 0, count: 20)
+    /// assert(try! Lzw.decode(packed, into: &more, table: &table) == 9)
+    /// ```
+    @discardable
+    public static fn decode(_ bytes: U8[:], into output: inout U8[:], earlyChange: Bool = true, table: inout LzwTable) throws(CompressionError) -> Int {
+        var state = LzwState()
+        _ = try lzwDecode(bytes, &output, &table, &state, earlyChange: earlyChange, clip: true)
+        return state.made
+    }
+
+    /// The bytes encoded: a code to clear the table first, and again before
+    /// it is full, and the end-of-data code last.
+    ///
+    /// ```sable
+    /// let bytes = U8[>..](repeating: 7, count: 100)
+    /// assert(Lzw.encode(bytes).count < 20)
+    /// assert(Lzw.encode([]) == [0x80, 0x40, 0x40])
+    /// ```
+    public static fn encode(_ bytes: U8[:], earlyChange: Bool = true) -> U8[>..] {
+        var writer = LzwCodeWriter()
+        writer.output.reserveCapacity(bytes.count / 2 + 8)
+        let early = earlyChange ? 1 : 0
+        var width = 9
+        writer.put(256, width)
+        if bytes.isEmpty {
+            writer.put(257, width)
+            return writer.finish()
+        }
+
+        // Open addressing: each slot a code and a byte after it, and the
+        // code of the two.
+        let slots = 8191
+        var keys = I32[>..](repeating: -1, count: slots)
+        var codes = U16[>..](repeating: 0, count: slots)
+        var next = 258
+        // Whether no code has been written since the table was cleared.
+        var fresh = true
+        var parent = Int(bytes[0])
+        for i in 1..<bytes.count {
+            let c = Int(bytes[i])
+            let key = I32(parent << 8 | c)
+            var slot = (parent << 5 ^ c) % slots
+            var found = -1
+            while keys[slot] >= 0 {
+                if keys[slot] == key {
+                    found = Int(codes[slot])
+                    break
+                }
+
+                slot = slot + 1 == slots ? 0 : slot + 1
+            }
+
+            if found >= 0 {
+                parent = found
+                continue
+            }
+
+            writer.put(parent, width)
+            fresh = false
+            keys[slot] = key
+            codes[slot] = U16(next)
+            next += 1
+            // The decoder makes this entry a code later: a code early, its
+            // width is wider when the next code could need it.
+            if next + early > 1 << width && width < 12 {
+                width += 1
+            }
+
+            if next == 4094 {
+                writer.put(256, width)
+                for k in 0..<slots {
+                    keys[k] = -1
+                }
+
+                width = 9
+                next = 258
+                fresh = true
+            }
+
+            parent = c
+        }
+
+        writer.put(parent, width)
+        // The decoder adds an entry after the last code, as it does after
+        // every one but the first of a table.
+        if !fresh {
+            next += 1
+            if next + early > 1 << width && width < 12 {
+                width += 1
+            }
+        }
+
+        writer.put(257, width)
+        return writer.finish()
+    }
+}
+
+/// The table an LZW decoder builds, kept from one `Lzw.decode(_:into:)` to
+/// the next so that each does not allocate it.
+///
+/// ```sable
+/// var table = LzwTable()
+/// var room = U8[>..](repeating: 0, count: 3)
+/// _ = try! Lzw.decode(Lzw.encode([1, 2, 3]), into: &room, table: &table)
+/// assert(room == [1, 2, 3])
+/// ```
+public struct LzwTable {
+    // A code of the table is a string the output has already: where it
+    // starts (the first 4096) and its length (the next), as GIF's decoder
+    // holds it (`lzwRun`).
+    var entries: U32[>..]
+
+    /// A table, allocated when first used.
+    public init() {
+        entries = []
+    }
+}
+
+// Where a decoding is, between calls of lzwDecode.
+struct LzwState {
+    var width = 9
+    var next = 258
+    var previousStart = 0
+    var previousLength = 0
+    var bits: U64 = 0
+    var held = 0
+    var at = 0
+    var made = 0
+
+    // The length of the string that did not fit, when one did not.
+    var pending = 0
+}
+
+// The codes of 'data' decoded into 'output' from where 'state' is: until
+// the end-of-data code or the end of the data, true. A string that does not
+// fit in the output is cut short and ends it, with 'clip', also true; without
+// it, the code is given back, its string's length in 'pending', and false.
+fn lzwDecode(_ data: U8[:], _ output: inout U8[:], _ table: inout LzwTable, _ state: inout LzwState, earlyChange: Bool, clip: Bool) throws(CompressionError) -> Bool {
+    if table.entries.count < 8192 {
+        table.entries = U32[>..](repeating: 0, count: 8192)
+    }
+
+    let early = earlyChange ? 1 : 0
+    let count = output.count
+    var width = state.width
+    var next = state.next
+    var previousStart = state.previousStart
+    var previousLength = state.previousLength
+    var bits = state.bits
+    var held = state.held
+    var at = state.at
+    var made = state.made
+    var finished = true
+    while !clip || made < count {
+        if held < width {
+            // Four bytes at a time where there are four, else one.
+            if at &+ 4 <= data.count {
+                bits = bits << 32 | U64(data.readU32(at: at, endian: .Big))
+                at &+= 4
+                held &+= 32
+            } else {
+                while held < width && at < data.count {
+                    bits = bits << 8 | U64(data[at])
+                    at &+= 1
+                    held &+= 8
+                }
+
+                if held < width {
+                    break
+                }
+            }
+        }
+
+        let code = Int((bits >> U64(held &- width)) & ((1 << U64(width)) &- 1))
+        held &-= width
+        if code == 256 {
+            width = 9
+            next = 258
+            previousLength = 0
+            continue
+        }
+
+        if code == 257 {
+            break
+        }
+
+        var length = 1
+        if code >= 256 {
+            if previousLength == 0 {
+                throw .Corrupt("LZW code \(code) before any entry")
+            } else if code < next {
+                length = Int(table.entries[4096 &+ code])
+            } else if code == next && next < 4096 {
+                length = previousLength &+ 1
+            } else {
+                throw .Corrupt("LZW code \(code) of \(next) in use")
+            }
+        }
+
+        if !clip && length > count &- made {
+            held &+= width
+            state.pending = length
+            finished = false
+            break
+        }
+
+        if code < 256 {
+            output[made] = U8(code)
+        } else if code < next {
+            let n = length < count &- made ? length : count &- made
+            lzwCopy(&output, Int(table.entries[code]), made, n)
+        } else {
+            let n = previousLength < count &- made ? previousLength : count &- made
+            lzwCopy(&output, previousStart, made, n)
+            if made &+ previousLength < count {
+                output[made &+ previousLength] = output[previousStart]
+            }
+        }
+
+        if previousLength > 0 && next < 4096 {
+            table.entries[next] = U32(previousStart)
+            table.entries[4096 &+ next] = U32(previousLength &+ 1)
+            next &+= 1
+        }
+
+        if next &+ early >= 1 << width && width < 12 {
+            width &+= 1
+        }
+
+        previousStart = made
+        previousLength = length
+        made = length < count &- made ? made &+ length : count
+    }
+
+    state.width = width
+    state.next = next
+    state.previousStart = previousStart
+    state.previousLength = previousLength
+    state.bits = bits
+    state.held = held
+    state.at = at
+    state.made = made
+    return finished
+}
+
+// The 'n' bytes at 'source' copied to 'target', which is at or after their
+// end: at indices the loop is checked for once, before it.
+@inline(always)
+fn lzwCopy(_ output: inout U8[:], _ source: Int, _ target: Int, _ n: Int) {
+    for k in 0..<n {
+        output[target &+ k] = output[source &+ k]
+    }
+}
+
+// Codes written the high bit first.
+struct LzwCodeWriter {
+    var output: U8[>..] = []
+    var bits: U64 = 0
+    var held = 0
+
+    mutating fn put(_ code: Int, _ width: Int) {
+        bits = bits << U64(width) | U64(code)
+        held += width
+        while held >= 8 {
+            held -= 8
+            output.append(U8(bits >> U64(held) & 0xFF))
+        }
+    }
+
+    // The bytes, the last padded with zeros.
+    mutating fn finish() -> U8[>..] {
+        if held > 0 {
+            output.append(U8(bits << U64(8 - held) & 0xFF))
+            held = 0
+        }
+
+        return output
+    }
+}

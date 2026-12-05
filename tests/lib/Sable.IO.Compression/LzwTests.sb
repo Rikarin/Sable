@@ -1,0 +1,231 @@
+module LzwTests
+
+// Lzw: ISO 32000-1's examples of §7.4.1 and §7.4.4.2, codes put together by
+// hand at every width's edge and past a full table, our encoding of every
+// kind of bytes with and without the early change, what is damaged, and what
+// limits stop.
+
+import CompressionData
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Testing
+import Sable.Text
+
+/// Codes put together high bit first at the widths a decoder reads them at:
+/// 9 bits after a clear, one more as its table needs, a code early with
+/// `early`. A model of the decoder of its own, apart from the library's.
+fn pack(_ codes: Int[>..], early: Bool = true) -> U8[>..] {
+    var bytes: U8[>..] = []
+    var bits = 0
+    var held = 0
+    var width = 9
+    var next = 258
+    var first = true
+    for code in codes {
+        bits = bits << width | code
+        held += width
+        while held >= 8 {
+            held -= 8
+            bytes.append(U8(bits >> held & 0xFF))
+        }
+
+        bits &= (1 << held) - 1
+        if code == 256 {
+            width = 9
+            next = 258
+            first = true
+            continue
+        }
+
+        if !first && next < 4096 {
+            next += 1
+        }
+
+        first = false
+        if next + (early ? 1 : 0) >= 1 << width && width < 12 {
+            width += 1
+        }
+    }
+
+    if held > 0 {
+        bytes.append(U8(bits << (8 - held) & 0xFF))
+    }
+
+    return bytes
+}
+
+@test
+fn theStandardsExample2IsWrittenAndRead() throws(CompressionError) {
+    // §7.4.4.2: "-----A---B" is 256 45 258 258 65 259 66 257.
+    let text = "-----A---B".utf8Bytes()
+    let packed = hex("800B6050220C0C8501")
+    expect(Lzw.encode(text) == packed)
+    expect(pack([256, 45, 258, 258, 65, 259, 66, 257]) == packed)
+    expect((try Lzw.decode(packed)) == text)
+    // Nine-bit codes all: the same without the early change.
+    expect(Lzw.encode(text, earlyChange: false) == packed)
+    expect((try Lzw.decode(packed, earlyChange: false)) == text)
+}
+
+@test
+fn theStandardsExample3IsReadAsFarAsItIsPrintedWhole() throws {
+    // §7.4.1's EXAMPLE 3: a content stream after LZW and ASCII85. Its first
+    // 200 digits, as the standard prints them; it prints what follows
+    // damaged.
+    let digits = #"J..)6T`?p&<!J9%_[umg"B7/Z7KNXbN'S+,*Q/&"OLT'FLIDK#!n`$"<Atdi`\Vn%b%)&'cA*VnK\CJY(sF>c!Jnl@RM]WM;jjH6Gnc75idkL5]+cPZKEBPWdR>FF(kj1_R%W_d&/jS!;iuad7h?[L-F$+]]0A3Ck*$I0KZ?;<)CJtqi65XbVc3\n5ua:Q/=0$W<#N3U"#
+    let packed = try Ascii85.decode(digits)
+    let expected = "2 J \rBT\r/F1 12 Tf\r0 Tc 0 Tw 72.5 712 TD [ (Unencoded streams can be read easily)65 (,)] TJ\r0 -14 TD [ (b)20 (ut generally tak)10 (e more space than \\311)] TJ\rT* (encoded streams."
+    expect((try Lzw.decode(packed)) == expected.utf8Bytes())
+}
+
+@test(arguments: [true, false])
+fn everyKindOfBytesRoundTrips(_ early: Bool) throws(CompressionError) {
+    var table = LzwTable()
+    for kind in 0..<8 {
+        for count in [0, 1, 2, 3, 300, 5000, 70_000] {
+            let bytes = sample(kind, count)
+            let packed = Lzw.encode(bytes, earlyChange: early)
+            expect((try Lzw.decode(packed, earlyChange: early)) == bytes, "kind \(kind), \(count) bytes")
+            var room = U8[>..](repeating: 0, count: bytes.count)
+            expect((try Lzw.decode(packed, into: &room, earlyChange: early, table: &table)) == bytes.count)
+            expect(room == bytes, "kind \(kind), \(count) bytes into a slice")
+        }
+    }
+}
+
+@test(arguments: [true, false])
+fn aTableThatFillsWithNoClearGoesOn(_ early: Bool) throws(CompressionError) {
+    // Bytes alone, each code making an entry of it and the next; past 4096
+    // codes in use, at 12 bits, and the last entry used.
+    var codes: Int[>..] = [256]
+    var bytes: U8[>..] = []
+    for k in 0..<4000 {
+        let byte = (k * 37 + k / 256) & 0xFF
+        codes.append(byte)
+        bytes.append(U8(byte))
+    }
+
+    // Entry 4095 is the 3838th byte and the 3839th.
+    codes.append(4095)
+    bytes.append(bytes[3837])
+    bytes.append(bytes[3838])
+    codes.append(65)
+    bytes.append(65)
+    codes.append(257)
+    expect((try Lzw.decode(pack(codes, early: early), earlyChange: early)) == bytes)
+}
+
+@test(arguments: [true, false])
+fn widthsChangeAtTheirEdges(_ early: Bool) throws(CompressionError) {
+    // As many bytes alone as take the table to each width's edge, then a code
+    // of the new width, an entry's.
+    for last in [509, 510, 511, 512, 1021, 1022, 1023, 1024, 2045, 2046, 2047, 2048] {
+        var codes: Int[>..] = [256]
+        var bytes: U8[>..] = []
+        for k in 0..<last - 256 {
+            codes.append(k & 0xFF)
+            bytes.append(U8(k & 0xFF))
+        }
+
+        codes.append(258)
+        bytes.append(contentsOf: [0, 1])
+        codes.append(257)
+        expect((try Lzw.decode(pack(codes, early: early), earlyChange: early)) == bytes, "to \(last)")
+    }
+}
+
+@test
+fn aCodeOfTheEntryBeingMadeRepeatsTheLastString() throws(CompressionError) {
+    // "abababa": a, b, then 258 (ab), then 260 (aba), the entry being made.
+    expect((try Lzw.decode(pack([256, 97, 98, 258, 260, 257]))) == "abababa".utf8Bytes())
+    var room = U8[>..](repeating: 0, count: 6)
+    var table = LzwTable()
+    expect((try Lzw.decode(pack([256, 97, 98, 258, 260, 257]), into: &room, table: &table)) == 6)
+    expect(room == "ababab".utf8Bytes())
+    room = U8[>..](repeating: 0, count: 5)
+    expect((try Lzw.decode(pack([256, 97, 98, 258, 260, 257]), into: &room, table: &table)) == 5)
+    expect(room == "ababa".utf8Bytes())
+}
+
+@test
+fn theDataMayEndWithNoEndCodeOrNoClear() throws(CompressionError) {
+    expect((try Lzw.decode(pack([256, 65, 66]))) == "AB".utf8Bytes())
+    expect((try Lzw.decode(pack([65, 66, 257]))) == "AB".utf8Bytes())
+    expect((try Lzw.decode([])) == [])
+    expect((try Lzw.decode(pack([256, 257]))) == [])
+    // What follows the end code is not read.
+    expect((try Lzw.decode(join(pack([256, 67, 257]), [0xFF, 0xFF, 0xFF]))) == "C".utf8Bytes())
+    // Cut anywhere, what there is is decoded.
+    let bytes = sample(4, 3000)
+    let packed = Lzw.encode(bytes)
+    for cut in [1, 2, 7, 100, packed.count / 2, packed.count - 1] {
+        let part = try Lzw.decode(packed[..<cut])
+        expect(part.count <= bytes.count && part == bytes[..<part.count].toArray(), "cut at \(cut)")
+    }
+}
+
+@test
+fn clearsAnywhereStartTheTableAgain() throws(CompressionError) {
+    expect((try Lzw.decode(pack([256, 256, 120, 257]))) == "x".utf8Bytes())
+    let error = expectThrows(CompressionError.self) { _ = try Lzw.decode(pack([256, 97, 98, 256, 258, 257])) }
+    expect(error == .Corrupt("LZW code 258 before any entry"))
+    expect((try Lzw.decode(pack([256, 97, 98, 258, 256, 99, 100, 258, 257]))) == "ababcdcd".utf8Bytes())
+}
+
+@test
+fn wrongCodesAreSaid() {
+    let cases: (U8[>..], CompressionError)[>..] = [
+        (pack([256, 300, 257]), .Corrupt("LZW code 300 before any entry")),
+        (pack([256, 65, 260, 257]), .Corrupt("LZW code 260 of 258 in use")),
+        (pack([256, 65, 66, 261, 257]), .Corrupt("LZW code 261 of 259 in use")),
+    ]
+    for (packed, error) in cases {
+        expectThrows(error) { _ = try Lzw.decode(packed) }
+        var room = U8[>..](repeating: 0, count: 10)
+        var table = LzwTable()
+        expectThrows(error) { _ = try Lzw.decode(packed, into: &room, table: &table) }
+    }
+}
+
+@test
+fn limitsAreKept() throws(CompressionError) {
+    let bytes = U8[>..](repeating: 0x55, count: 200_000)
+    let packed = Lzw.encode(bytes)
+    expect((try Lzw.decode(packed, limits: DecompressionLimits(maximumLength: 200_000))) == bytes)
+    expectThrows(CompressionError.LimitExceeded) { _ = try Lzw.decode(packed, limits: DecompressionLimits(maximumLength: 199_999)) }
+    expectThrows(CompressionError.LimitExceeded) { _ = try Lzw.decode(packed, limits: DecompressionLimits(maximumLength: 10)) }
+    expectThrows(CompressionError.LimitExceeded) { _ = try Lzw.decode(packed, limits: DecompressionLimits(maximumRatio: 10)) }
+    expect((try Lzw.decode(packed, limits: DecompressionLimits(maximumRatio: 1000))) == bytes)
+    // Short of the limit's first 64 KiB, any ratio.
+    let small = U8[>..](repeating: 0x55, count: 60_000)
+    expect((try Lzw.decode(Lzw.encode(small), limits: DecompressionLimits(maximumRatio: 1))) == small)
+    expect((try Lzw.decode(Lzw.encode([1, 2, 3]), limits: DecompressionLimits(maximumLength: 3))) == [1, 2, 3])
+    expectThrows(CompressionError.LimitExceeded) { _ = try Lzw.decode(Lzw.encode([1, 2, 3]), limits: DecompressionLimits(maximumLength: 2)) }
+    expect((try Lzw.decode(Lzw.encode([]), limits: DecompressionLimits(maximumLength: 0))) == [])
+}
+
+@test
+fn aSliceTakesAsMuchAsItHolds() throws(CompressionError) {
+    let bytes = sample(5, 10_000)
+    let packed = Lzw.encode(bytes)
+    var table = LzwTable()
+    for count in [0, 1, 255, 4096, 9999, 10_000, 10_001] {
+        var room = U8[>..](repeating: 0xEE, count: count)
+        let made = try Lzw.decode(packed, into: &room, table: &table)
+        let expected = count < bytes.count ? count : bytes.count
+        expect(made == expected && room[..<made].toArray() == bytes[..<made].toArray(), "into \(count)")
+    }
+}
+
+@test
+fn theEncoderClearsBeforeTheTableIsFull() throws(CompressionError) {
+    // Bytes that make an entry with each: the table fills many times over.
+    let bytes = sample(0, 100_000)
+    for early in [true, false] {
+        let packed = Lzw.encode(bytes, earlyChange: early)
+        expect((try Lzw.decode(packed, earlyChange: early)) == bytes)
+        // Read with the other rule, it is not the same.
+        let other = try? Lzw.decode(packed, earlyChange: !early)
+        expect(other != bytes)
+    }
+}

@@ -1,0 +1,300 @@
+module Sable.Math.Sparse
+
+// Approximate minimum degree (Amestoy, Davis and Duff) on a quotient graph:
+// each step eliminates a variable of least approximate external degree,
+// which becomes an element — a clique kept as the list of its variables
+// rather than as its edges — and absorbs the elements it was adjacent to.
+// A variable's degree is bounded as AMD bounds it, by its variable
+// neighbours, the new element's size and each other element's variables
+// outside the new one (|Le \ Lp|), all with nothing but counts.
+//
+// AMD starts from the symmetric graph of A + Aᵀ and no element. COLAMD is
+// the same elimination started from the matrix's rows as elements over its
+// columns: minimum degree on AᵀA without forming it. Dense variables (more
+// than 10√n neighbours at the start, and at least 16) are left out and
+// ordered last, as AMD and COLAMD leave them.
+//
+// Ties go to the variable that last reached the least degree; nothing
+// depends on anything but the pattern, so the order is the same on every run.
+
+final class QuotientGraph {
+    let variableCount: Int
+    var alive: Bool[>..]
+    var variableNeighbours: Int[>..][>..]
+    var variableElements: Int[>..][>..]
+    var elementVariables: Int[>..][>..]
+    var elementAlive: Bool[>..]
+    var degree: Int[>..]
+
+    // Doubly linked lists of the variables of each degree.
+    var head: Int[>..]
+    var next: Int[>..]
+    var previous: Int[>..]
+    var least: Int
+
+    // Stamps that mark a set without clearing it.
+    var inPivot: Int[>..]
+    var weightStamp: Int[>..]
+    var weight: Int[>..]
+    var stamp: Int
+
+    init(_ variables: Int, _ neighbours: Int[>..][>..], _ elements: Int[>..][>..]) {
+        variableCount = variables
+        alive = Bool[>..](repeating: true, count: variables)
+        variableNeighbours = neighbours
+        variableElements = Int[>..][>..](repeating: [], count: variables)
+        elementVariables = elements
+        // A variable eliminated becomes element `elements.count + itself`.
+        for _ in 0..<variables {
+            elementVariables.append([])
+        }
+
+        elementAlive = Bool[>..](repeating: true, count: elementVariables.count)
+        for e in 0..<elements.count {
+            for v in elements[e] {
+                variableElements[v].append(e)
+            }
+        }
+
+        for e in elements.count..<elementVariables.count {
+            elementAlive[e] = false
+        }
+
+        degree = Int[>..](repeating: 0, count: variables)
+        head = Int[>..](repeating: -1, count: variables + 1)
+        next = Int[>..](repeating: -1, count: variables)
+        previous = Int[>..](repeating: -1, count: variables)
+        least = variables
+        inPivot = Int[>..](repeating: 0, count: variables)
+        weightStamp = Int[>..](repeating: 0, count: elementVariables.count)
+        weight = Int[>..](repeating: 0, count: elementVariables.count)
+        stamp = 0
+    }
+
+    fn insert(_ v: Int, _ d: Int) {
+        degree[v] = d
+        previous[v] = -1
+        next[v] = head[d]
+        if head[d] >= 0 {
+            previous[head[d]] = v
+        }
+
+        head[d] = v
+        if d < least {
+            least = d
+        }
+    }
+
+    fn remove(_ v: Int) {
+        if previous[v] >= 0 {
+            next[previous[v]] = next[v]
+        } else {
+            head[degree[v]] = next[v]
+        }
+
+        if next[v] >= 0 {
+            previous[next[v]] = previous[v]
+        }
+    }
+
+    fn popLeast() -> Int {
+        while head[least] < 0 {
+            least += 1
+        }
+
+        let v = head[least]
+        remove(v)
+        return v
+    }
+
+    // Eliminates `p`, `remaining` variables being left before it.
+    fn eliminate(_ p: Int, _ remaining: Int) {
+        stamp += 1
+        let pivotStamp = stamp
+        let element = elementVariables.count - variableCount + p
+        var members: Int[>..] = []
+        inPivot[p] = pivotStamp
+        for v in variableNeighbours[p] {
+            if alive[v] && inPivot[v] != pivotStamp {
+                inPivot[v] = pivotStamp
+                members.append(v)
+            }
+        }
+
+        for e in variableElements[p] {
+            if elementAlive[e] {
+                for v in elementVariables[e] {
+                    if alive[v] && inPivot[v] != pivotStamp {
+                        inPivot[v] = pivotStamp
+                        members.append(v)
+                    }
+                }
+
+                elementAlive[e] = false
+                elementVariables[e] = []
+            }
+        }
+
+        alive[p] = false
+        variableNeighbours[p] = []
+        variableElements[p] = []
+        elementVariables[element] = members
+        elementAlive[element] = true
+        for v in members {
+            remove(v)
+        }
+
+        // |Le \ Lp| of each element next to the pivot's variables.
+        stamp += 1
+        let weightRound = stamp
+        for v in members {
+            for e in variableElements[v] {
+                if elementAlive[e] {
+                    if weightStamp[e] != weightRound {
+                        weightStamp[e] = weightRound
+                        weight[e] = elementVariables[e].count
+                    }
+
+                    weight[e] -= 1
+                }
+            }
+        }
+
+        let size = members.count
+        for v in members {
+            // Its elements: the live ones, less those inside the new one
+            // (absorbed), and the new one.
+            var outside = 0
+            var kept: Int[>..] = []
+            for e in variableElements[v] {
+                if elementAlive[e] {
+                    if weight[e] == 0 {
+                        elementAlive[e] = false
+                        elementVariables[e] = []
+                    } else {
+                        kept.append(e)
+                        outside += weight[e]
+                    }
+                }
+            }
+
+            kept.append(element)
+            variableElements[v] = kept
+            // Its variable neighbours, less the pivot's: the new element
+            // holds those edges now.
+            var neighbours: Int[>..] = []
+            for u in variableNeighbours[v] {
+                if alive[u] && inPivot[u] != pivotStamp {
+                    neighbours.append(u)
+                }
+            }
+
+            variableNeighbours[v] = neighbours
+            var d = neighbours.count + size - 1 + outside
+            let grown = degree[v] + size - 1
+            d = grown < d ? grown : d
+            let bound = remaining - 1
+            d = bound < d ? bound : d
+            insert(v, d < 0 ? 0 : d)
+        }
+    }
+}
+
+// The order of the variables, given their neighbours and the elements they
+// start in; the dense ones last.
+fn minimumDegreeOrder(_ variables: Int, _ neighbours: Int[>..][>..], _ elements: Int[>..][>..]) -> Int[>..] {
+    var order: Int[>..] = []
+    order.reserveCapacity(variables)
+    if variables == 0 {
+        return order
+    }
+
+    let graph = QuotientGraph(variables, neighbours, elements)
+    var root = 1
+    while (root + 1) * (root + 1) <= variables {
+        root += 1
+    }
+
+    let denseAbove = 10 * root > 16 ? 10 * root : 16
+    var dense: Int[>..] = []
+    var counts = Int[>..](repeating: 0, count: variables)
+    for v in 0..<variables {
+        var d = neighbours[v].count
+        for e in graph.variableElements[v] {
+            d += elements[e].count - 1
+        }
+
+        counts[v] = d
+    }
+
+    for v in 0..<variables {
+        if counts[v] > denseAbove {
+            dense.append(v)
+            graph.alive[v] = false
+        }
+    }
+
+    for v in 0..<variables {
+        if graph.alive[v] {
+            let d = counts[v] < variables - 1 ? counts[v] : variables - 1
+            graph.insert(v, d)
+        }
+    }
+
+    var remaining = variables - dense.count
+    while remaining > 0 {
+        let p = graph.popLeast()
+        order.append(p)
+        graph.eliminate(p, remaining)
+        remaining -= 1
+    }
+
+    for v in dense {
+        order.append(v)
+    }
+
+    return order
+}
+
+// AMD's order of a square matrix: of the graph of A + Aᵀ.
+fn approximateMinimumDegree(_ matrix: SparseMatrix<F64>) -> Int[>..] {
+    let graph = symmetricGraph(matrix)
+    var neighbours: Int[>..][>..] = []
+    for row in 0..<graph.rowCount {
+        var list: Int[>..] = []
+        for index in graph.rowStart[row]..<graph.rowStart[row + 1] {
+            list.append(graph.columnIndex[index])
+        }
+
+        neighbours.append(list)
+    }
+
+    return minimumDegreeOrder(graph.rowCount, neighbours, [])
+}
+
+// COLAMD's order of a matrix's columns: minimum degree on AᵀA from the rows
+// as elements, a dense row (more than 10√n entries, and at least 16) left
+// out, as it would make AᵀA dense and tell nothing of the order.
+fn columnApproximateMinimumDegree<T: SparseScalar>(_ matrix: SparseMatrix<T>) -> Int[>..] {
+    let n = matrix.columnCount
+    var root = 1
+    while (root + 1) * (root + 1) <= n {
+        root += 1
+    }
+
+    let denseRow = 10 * root > 16 ? 10 * root : 16
+    var elements: Int[>..][>..] = []
+    for row in 0..<matrix.rowCount {
+        let count = matrix.rowStart[row + 1] - matrix.rowStart[row]
+        if count > 1 && count <= denseRow {
+            var list: Int[>..] = []
+            for index in matrix.rowStart[row]..<matrix.rowStart[row + 1] {
+                list.append(matrix.columnIndex[index])
+            }
+
+            elements.append(list)
+        }
+    }
+
+    return minimumDegreeOrder(n, Int[>..][>..](repeating: [], count: n), elements)
+}

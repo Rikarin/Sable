@@ -94,6 +94,18 @@ public sealed class StatementTerminatorTests {
         Assert.Equal(["x"], Terminators("return x\nlet y = 1").Take(1).ToList());
     }
 
+    // #551: an effect ends a signature, so a function with no body is a
+    // declaration of its own; a continuation token still carries it on.
+    [Theory]
+    [InlineData("throws")]
+    [InlineData("rethrows")]
+    [InlineData("async")]
+    public void AnEffectCanEndASignature(string effect) {
+        Assert.Equal([effect, ")"], Terminators($"fn f() {effect}\nprint()\n"));
+        Assert.Empty(Terminators($"let f: (Int) {effect}\n    -> Int"));
+        Assert.Equal(["}"], Terminators($"fn f<T>() {effect}\n    where T: P {{ }}\nlet x = T"));
+    }
+
     [Fact]
     public void GenericTypeClosingAngleCanEndAStatement() {
         Assert.Equal([">"], Terminators("var xs: List<Int>\nvar y = 1").Take(1).ToList());

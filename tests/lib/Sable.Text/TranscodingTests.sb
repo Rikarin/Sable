@@ -251,3 +251,206 @@ fn aLoneSurrogateAtEveryPosition(_ n: Int) {
         }
     }
 }
+
+// Utf16.validate, sixteen units a vector, against a unit at a time: every
+// length from 0 to 130, from four starts, with a lone surrogate of each
+// kind at every position, and a pair the slice's end cuts (#229).
+@test
+fn aLoneSurrogateInEveryLengthFromEveryStart() {
+    for start in 0..<4 {
+        for n in 0...130 {
+            var units = U16[>..](repeating: 0x61, count: start + n + 1)
+            // Past the end: a high surrogate the slice must not pair with what is beyond.
+            units[start + n] = 0xDE00
+            assertEqual(Utf16.validate(units[start..<start + n]) ?? -1, -1, "\(n) from \(start)")
+            for at in 0..<n {
+                for surrogate in [0xD800, 0xDFFF] as U16[>..] {
+                    units[start + at] = surrogate
+                    assertEqual(Utf16.validate(units[start..<start + n]) ?? -1, at, "\(n) from \(start), at \(at)")
+                }
+
+                units[start + at] = 0x61
+            }
+
+            if n > 0 {
+                units[start + n - 1] = 0xD83D
+                assertEqual(Utf16.validate(units[start..<start + n]) ?? -1, n - 1, "\(n) from \(start), cut")
+                assertEqual(Utf16.validate(units[start..<start + n + 1]) ?? -1, -1, "\(n) from \(start), whole")
+                units[start + n - 1] = 0x61
+            }
+        }
+    }
+}
+
+// The code points of an ASCII string, widened sixteen at a time, against a
+// byte at a time, at every length from 0 to 130 (#229).
+@test
+fn anAsciiStringsCodePointsAtEveryLength() {
+    var text = ""
+    for n in 0...130 {
+        let codes = text.utf32Units()
+        let bytes = text.utf8Bytes()
+        assertEqual(codes.count, n)
+        for i in 0..<n {
+            assertEqual(codes[i], U32(bytes[i]))
+        }
+
+        text += String.fromChar(Char.fromCodePoint(0x21 + n * 13 % 94)!)
+    }
+}
+
+// ---- Every length from every start, a scalar at a time (#229) ------------
+
+// A scalar's UTF-8 and UTF-16, from its code point, as the standard writes them.
+fn appendUtf8Plainly(_ code: Int, to bytes: inout U8[>..]) {
+    if code < 0x80 {
+        bytes.append(U8(code))
+    } else if code < 0x800 {
+        bytes.append(U8(0xC0 + code / 64))
+        bytes.append(U8(0x80 + code % 64))
+    } else if code < 0x10000 {
+        bytes.append(U8(0xE0 + code / 4096))
+        bytes.append(U8(0x80 + code / 64 % 64))
+        bytes.append(U8(0x80 + code % 64))
+    } else {
+        bytes.append(U8(0xF0 + code / 262144))
+        bytes.append(U8(0x80 + code / 4096 % 64))
+        bytes.append(U8(0x80 + code / 64 % 64))
+        bytes.append(U8(0x80 + code % 64))
+    }
+}
+
+fn appendUtf16Plainly(_ code: Int, to units: inout U16[>..]) {
+    if code < 0x10000 {
+        units.append(U16(code))
+    } else {
+        units.append(U16(0xD800 + (code - 0x10000) / 1024))
+        units.append(U16(0xDC00 + (code - 0x10000) % 1024))
+    }
+}
+
+// A code point of so many UTF-8 bytes, any of them.
+fn codeOfWidth(_ width: Int, using random: inout SeededRandomNumberGenerator) -> Int {
+    if width == 1 {
+        return Int.random(in: 0..<0x80, using: &random)
+    }
+
+    if width == 2 {
+        return Int.random(in: 0x80..<0x800, using: &random)
+    }
+
+    if width == 3 {
+        // Either side of the surrogates, their edges often.
+        let code = Int.random(in: 0x800..<0xF800, using: &random)
+        return code < 0xD800 ? code : code + 0x800
+    }
+
+    return Int.random(in: 0x10000..<0x110000, using: &random)
+}
+
+// The code points of a text of exactly n UTF-8 bytes, or UTF-16 units, of
+// one kind: ASCII alone (0), ASCII with now and then another scalar (1),
+// scalars of every width (2), or of two, three or four bytes alone (3 to 5).
+fn codesFilling(_ n: Int, units: Bool, kind: Int, using random: inout SeededRandomNumberGenerator) -> Int[>..] {
+    var codes: Int[>..] = []
+    var size = 0
+    while size < n {
+        var width = kind == 0 ? 1 : kind == 1 ? (Int.random(in: 0..<20, using: &random) == 0 ? Int.random(in: 2...4, using: &random) : 1) : kind == 2 ? Int.random(in: 1...4, using: &random) : kind - 1
+        let left = n - size
+        if units {
+            // A unit left: not a pair.
+            width = left == 1 && width == 4 ? 3 : width
+        } else {
+            width = width > left ? left : width
+        }
+
+        let code = codeOfWidth(width, using: &random)
+        codes.append(code)
+        size += units ? (code < 0x10000 ? 1 : 2) : width
+    }
+
+    return codes
+}
+
+// Utf8.toUtf16 and Utf8.fromUtf16, sixteen units a vector while they are
+// ASCII, against a scalar at a time: every length from 0 to 130 bytes and
+// units of text of each kind, from four starts in a longer array, between
+// units that are ill-formed if read: what is there already stays.
+@test
+fn everyLengthFromEveryStartIsTranscodedAsAScalarAtATime() {
+    var random = SeededRandomNumberGenerator(seed: 229)
+    for start in 0..<4 {
+        for n in 0...130 {
+            for kind in 0..<6 {
+                var bytes = U8[>..](repeating: 0x80, count: start)
+                var expectedUnits: U16[>..] = [7]
+                for code in codesFilling(n, units: false, kind: kind, using: &random) {
+                    appendUtf8Plainly(code, to: &bytes)
+                    appendUtf16Plainly(code, to: &expectedUnits)
+                }
+
+                bytes.append(contentsOf: [0xF0, 0x9F] as U8[>..])
+                var gotUnits: U16[>..] = [7]
+                let toUnits = Utf8.toUtf16(bytes[start..<start + n], into: &gotUnits, replacingInvalid: false)
+                if toUnits.status != .Done || toUnits.read != n || gotUnits != expectedUnits {
+                    fail("\(n) bytes from \(start), of kind \(kind)")
+                }
+
+                var units = U16[>..](repeating: 0xDC00, count: start)
+                var expectedBytes: U8[>..] = [9]
+                for code in codesFilling(n, units: true, kind: kind, using: &random) {
+                    appendUtf16Plainly(code, to: &units)
+                    appendUtf8Plainly(code, to: &expectedBytes)
+                }
+
+                units.append(0xD800)
+                var gotBytes: U8[>..] = [9]
+                let toBytes = Utf8.fromUtf16(units[start..<start + n], into: &gotBytes, replacingInvalid: false)
+                if toBytes.status != .Done || toBytes.read != n || gotBytes != expectedBytes {
+                    fail("\(n) units from \(start), of kind \(kind)")
+                }
+            }
+        }
+    }
+}
+
+// An ASCII text with one scalar of each other width at every position, from
+// four starts, both ways: each breaks a run of ASCII where it is.
+@test
+fn aScalarAtEveryPositionOfEveryLengthFromEveryStart() {
+    let others = [0xE9, 0x7FF, 0x800, 0x4E16, 0xFFFF, 0x1F600, 0x10FFFF] as Int[>..]
+    for start in 0..<4 {
+        for n in 0...130 {
+            for at in 0..<n {
+                let code = others[(at + n) % others.count]
+                var codes: Int[>..] = []
+                for i in 0..<n {
+                    codes.append(i == at ? code : 0x41 + (i + n) % 58)
+                }
+
+                var bytes = U8[>..](repeating: 0xBF, count: start)
+                var units = U16[>..](repeating: 0xDFFF, count: start)
+                for c in codes {
+                    appendUtf8Plainly(c, to: &bytes)
+                    appendUtf16Plainly(c, to: &units)
+                }
+
+                let byteCount = bytes.count - start
+                let unitCount = units.count - start
+                bytes.append(0xE2)
+                units.append(0xDBFF)
+                var gotUnits: U16[>..] = []
+                let toUnits = Utf8.toUtf16(bytes[start..<start + byteCount], into: &gotUnits, replacingInvalid: false)
+                if toUnits.status != .Done || toUnits.read != byteCount || gotUnits != units[start..<start + unitCount] {
+                    fail("\(byteCount) bytes from \(start), U+\(code:#x) at \(at)")
+                }
+
+                var gotBytes: U8[>..] = []
+                let toBytes = Utf8.fromUtf16(units[start..<start + unitCount], into: &gotBytes, replacingInvalid: false)
+                if toBytes.status != .Done || toBytes.read != unitCount || gotBytes != bytes[start..<start + byteCount] {
+                    fail("\(unitCount) units from \(start), U+\(code:#x) at \(at)")
+                }
+            }
+        }
+    }
+}

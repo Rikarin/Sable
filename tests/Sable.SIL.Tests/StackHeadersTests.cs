@@ -219,23 +219,43 @@ public sealed class StackHeadersTests {
                               let e = [s, s]
                               return e.count
                           }
+
+                          fn grownInALoop(_ i: Int) -> Int {
+                              var g: Int[>..] = [i, 2]
+                              for k in 0..<i {
+                                  g.append(k)
+                              }
+                              return g.count
+                          }
+
+                          fn grownAndLent(_ i: Int) -> Int {
+                              var h: Int[>..] = [i, 2]
+                              h.append(i)
+                              if i > 2 {
+                                  h.append(i)
+                              }
+                              return total(h)
+                          }
                           """;
 
     /// <summary>
     ///     An array literal in the frame that is only counted, read and
     ///     written in place, or iterated (the loop borrows it), is its
-    ///     elements alone, though they be strings; one grown keeps its
-    ///     header, and one lent to a callee that only reads it has a header
-    ///     written in the frame with no call.
+    ///     elements alone, though they be strings; one grown a counted number
+    ///     of times, none in a loop, is its count and room for the appends,
+    ///     and one grown in a loop keeps its header; one lent to a callee that
+    ///     only reads it has a header written in the frame with no call.
     /// </summary>
     [Theory]
-    [InlineData("M.read", true, false)]
-    [InlineData("M.written", true, false)]
-    [InlineData("M.iterated", true, false)]
-    [InlineData("M.grown", false, false)]
-    [InlineData("M.lent", true, true)]
-    [InlineData("M.names", true, false)]
-    public void AnArrayLiteralOnlyReadAndWrittenInPlaceHasNoHeader(string function, bool headerless, bool lent) {
+    [InlineData("M.read", true, false, 0)]
+    [InlineData("M.written", true, false, 0)]
+    [InlineData("M.iterated", true, false, 0)]
+    [InlineData("M.grown", true, false, 1)]
+    [InlineData("M.grownInALoop", false, false, 0)]
+    [InlineData("M.grownAndLent", true, true, 2)]
+    [InlineData("M.lent", true, true, 0)]
+    [InlineData("M.names", true, false, 0)]
+    public void AnArrayLiteralOnlyReadAndWrittenInPlaceHasNoHeader(string function, bool headerless, bool lent, int appends) {
         var module = Lowered(Arrays, SilPassManager.Default);
         var literals = module.Find(function)!.Blocks.SelectMany(static b => b.Instructions.OfType<BuiltinInst>())
             .Where(static b => b.Name is "array_literal_stack")
@@ -244,5 +264,6 @@ public sealed class StackHeadersTests {
         var arrays = StackHeaders.FindArrays(module.Find(function)!, () => StackHeaders.Summarise(module));
         Assert.All(literals, l => Assert.Equal(headerless, arrays.Arrays.Contains(l)));
         Assert.All(literals, l => Assert.Equal(lent, arrays.Lent.Contains(l)));
+        Assert.All(literals, l => Assert.Equal(appends, arrays.Appended.GetValueOrDefault(l)));
     }
 }

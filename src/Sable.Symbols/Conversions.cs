@@ -328,6 +328,13 @@ internal sealed class Conversions(CoreTypes core) {
                 : PlainData.Why(source) is null;
         }
 
+        // AnyObject too: a class or an actor is one, by what it is (#578).
+        if (ClassBound.IsAnyObjectProtocol(constraint)) {
+            return source is NamedTypeSymbol { TypeKind: TypeKind.Protocol } || source is CompositionTypeSymbol
+                ? ClassBound.Refines(source)
+                : ClassBound.Is(source, context);
+        }
+
         // CSignature is met by a function type C can have, by what it takes
         // and gives (Compilation.Interop.cs).
         if (source is FunctionTypeSymbol && Compilation.IsCSignatureProtocol(constraint)) {

@@ -1,0 +1,203 @@
+module WeakKeyDictionaryTests
+
+// WeakKeyDictionary (Sable.Collections, #578): objects to values, the keys
+// held weakly and compared by identity. Run with
+//     tools/stdlib-coverage.sh Sable.Collections
+
+import Sable.Collections
+import Sable.Testing
+
+class Node {
+    var name: String
+    init(_ name: String) { self.name = name }
+}
+
+/// Equal by name: the dictionary must not ask it.
+class Named: Equatable {
+    var name: String
+    init(_ name: String) { self.name = name }
+    operator == (lhs: Named, rhs: Named) -> Bool => lhs.name == rhs.name
+}
+
+/// Counts its deinits, to see when a value is released.
+class Note {
+    var released: Counter
+    init(_ released: Counter) { self.released = released }
+    deinit { released.count += 1 }
+}
+
+class Counter {
+    var count = 0
+}
+
+class Watch {
+    weak var watched: Node? = none
+}
+
+@test
+fn anEmptyDictionaryHasNoKeys() {
+    let table = WeakKeyDictionary<Node, Int>()
+    let node = Node("a")
+    assertEqual(table.count, 0)
+    expect(table.isEmpty)
+    expect(table[node] == none)
+    expect(!table.contains(node))
+    var copy = table
+    expect(copy.remove(node) == none)
+    var iterator = copy.makeIterator()
+    expect(iterator.next() == none)
+}
+
+@test
+fn keysAreSetReadChangedAndRemoved() {
+    var table = WeakKeyDictionary<Node, Int>()
+    let a = Node("a")
+    let b = Node("b")
+    table[a] = 1
+    table[b] = 2
+    assertEqual(table.count, 2)
+    expect(!table.isEmpty)
+    assertEqual(table[a] ?? 0, 1)
+    expect(table.contains(b))
+    table[a] = 10
+    assertEqual(table[a] ?? 0, 10)
+    assertEqual(table.count, 2)
+    assertEqual(table.remove(a) ?? 0, 10)
+    expect(table.remove(a) == none)
+    table[b] = none
+    expect(!table.contains(b))
+    expect(table.isEmpty)
+}
+
+@test
+fn keysAreComparedByIdentityNotEquality() {
+    var table = WeakKeyDictionary<Named, String>()
+    let first = Named("x")
+    let second = Named("x")
+    expect(first == second)
+    table[first] = "first"
+    expect(table[second] == none)
+    expect(!table.contains(second))
+    table[second] = "second"
+    assertEqual(table.count, 2)
+    assertEqual(table[first] ?? "", "first")
+    assertEqual(table[second] ?? "", "second")
+}
+
+@test
+fn aKeyGoneIsNotFoundCountedOrGoneThrough() {
+    var table = WeakKeyDictionary<Node, Int>()
+    let kept = Node("kept")
+    var gone: Node? = Node("gone")
+    table[kept] = 1
+    table[gone!] = 2
+    assertEqual(table.count, 2)
+    gone = none
+    assertEqual(table.count, 1)
+    var names: String[>..] = []
+    for (key, value) in table {
+        names.append("\(key.name)=\(value)")
+    }
+
+    expect(names == ["kept=1"])
+}
+
+@test
+fn theKeysAreNotKeptAlive() {
+    var table = WeakKeyDictionary<Node, Node>()
+    let watch = Watch()
+    do {
+        let key = Node("key")
+        watch.watched = key
+        table[key] = Node("value")
+        expect(watch.watched !== none)
+    }
+
+    expect(watch.watched === none)
+    expect(table.isEmpty)
+}
+
+@test
+fn aGoneKeysValueIsReleasedWhenSwept() {
+    let released = Counter()
+    var table = WeakKeyDictionary<Node, Note>()
+    do {
+        let key = Node("key")
+        table[key] = Note(released)
+    }
+
+    assertEqual(released.count, 0)
+    table.removeDead()
+    assertEqual(released.count, 1)
+}
+
+@test
+fn addingSweepsTheGoneKeysAsItGrows() {
+    let released = Counter()
+    var table = WeakKeyDictionary<Node, Note>()
+    let kept = Node("kept")
+    table[kept] = Note(released)
+    for _ in 0..<100 {
+        table[Node("passing")] = Note(released)
+    }
+
+    expect(released.count > 90)
+    assertEqual(table.count, 1)
+    expect(table.contains(kept))
+}
+
+@test
+fn removeAllReleasesEveryValue() {
+    let released = Counter()
+    var table = WeakKeyDictionary<Node, Note>()
+    let a = Node("a")
+    table[a] = Note(released)
+    table.removeAll()
+    assertEqual(released.count, 1)
+    expect(!table.contains(a))
+}
+
+@test
+fn orInsertWithMakesAValueOnce() {
+    var table = WeakKeyDictionary<Node, Int>()
+    let node = Node("a")
+    var made = 0
+    assertEqual(table.orInsertWith(node) {
+        made += 1
+        return 7
+    }, 7)
+
+    assertEqual(table.orInsertWith(node) {
+        made += 1
+        return 8
+    }, 7)
+
+    assertEqual(made, 1)
+}
+
+@test
+fn aCopyIsItsOwn() {
+    var table = WeakKeyDictionary<Node, Int>()
+    let a = Node("a")
+    table[a] = 1
+    var copy = table
+    copy[a] = 2
+    assertEqual(table[a] ?? 0, 1)
+    assertEqual(copy[a] ?? 0, 2)
+}
+
+@test
+fn manyKeysEachKeepTheirValue() {
+    var table = WeakKeyDictionary<Node, Int>()
+    var nodes: Node[>..] = []
+    for i in 0..<500 {
+        let node = Node("\(i)")
+        nodes.append(node)
+        table[node] = i
+    }
+
+    assertEqual(table.count, 500)
+    for (i, node) in nodes.enumerated() {
+        assertEqual(table[node] ?? -1, i)
+    }
+}

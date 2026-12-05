@@ -1,0 +1,127 @@
+module Sable.Math.Sparse
+
+import Sable.Concurrency
+
+extension SparseMatrixBuilder {
+    /// The triplets of a matrix, row by row and in each row by column: its
+    /// coordinate form, which `build()` turns back into the same matrix.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(rows: 2, columns: 2, dense: [0, 3, 4, 0])
+    /// let triplets = SparseMatrixBuilder(a)
+    /// assert(triplets.rows == [0, 1] && triplets.columns == [1, 0] && triplets.values == [3, 4])
+    /// assert(triplets.build() == a)
+    /// ```
+    public init(_ matrix: SparseMatrix<T>) {
+        self.init(rowCount: matrix.rowCount, columnCount: matrix.columnCount)
+        reserveCapacity(matrix.nonZeroCount)
+        for row in 0..<matrix.rowCount {
+            for index in matrix.rowStart[row]..<matrix.rowStart[row + 1] {
+                add(row, matrix.columnIndex[index], matrix.value[index])
+            }
+        }
+    }
+}
+
+extension SparseMatrix {
+    /// The matrix with each stored value changed by `transform`, the
+    /// pattern kept: from F64 to F32 and back, to complex numbers, or a
+    /// scaling of its own.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(rows: 1, columns: 2, dense: [0.5, 2])
+    /// let single = a.mapValues { F32($0) }
+    /// assert(single[0, 1] == 2 && single.nonZeroCount == 2)
+    /// ```
+    public fn mapValues<U: SparseScalar>(_ transform: (T) -> U) -> SparseMatrix<U> {
+        var values: U[>..] = []
+        values.reserveCapacity(nonZeroCount)
+        for v in value {
+            values.append(transform(v))
+        }
+
+        return SparseMatrix<U>(rowCount, columnCount, rowStart, columnIndex, values)
+    }
+
+    /// `A·X`, where `X` is a dense matrix of `columnCount` rows and
+    /// `columns` columns, row by row: a dense matrix of `rowCount` rows,
+    /// row by row. Each of its entries is summed by one thread in the order
+    /// of the row's columns, so it is the same bits on any number of threads.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(rows: 2, columns: 2, dense: [1, 2, 0, 3])
+    /// // X has two rows, each [1, 2].
+    /// assert(a.multiply(dense: [1, 2, 1, 2], columns: 2) == [3, 6, 3, 6])
+    /// ```
+    public fn multiply(dense x: T[:], columns: Int, degree: Int = 0, grain: Int = 0) -> T[>..] {
+        precondition(columns >= 0 && x.count == columnCount * columns, "a dense matrix of \(x.count) values for \(columnCount) rows of \(columns)")
+        precondition(degree >= 0 && grain >= 0, "a degree of \(degree) and a grain of \(grain)")
+        var product = T[>..](repeating: T.zero, count: rowCount * columns)
+        let matrix = self
+        product.parallelModifyChunks(of: denseBatch(product.count, degree, grain), degree: degree) { chunk in
+            let first = chunk.startIndex
+            for i in 0..<chunk.count {
+                let at = first + i
+                let row = at / columns
+                let column = at % columns
+                var sum = T.zero
+                for index in matrix.rowStart[row]..<matrix.rowStart[row + 1] {
+                    sum = sum + matrix.value[index] * x[matrix.columnIndex[index] * columns + column]
+                }
+
+                chunk[i] = sum
+            }
+        }
+
+        return product
+    }
+
+    /// `X·A`, where `X` is a dense matrix of `rows` rows and `rowCount`
+    /// columns, row by row: a dense matrix of `columnCount` columns, row by
+    /// row. Each entry is summed by one thread in the order of `A`'s rows.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(rows: 2, columns: 3, dense: [1, 0, 2, 0, 3, 0])
+    /// assert(a.leftMultiply(dense: [1, 1], rows: 1) == [1, 3, 2])
+    /// ```
+    public fn leftMultiply(dense x: T[:], rows: Int, degree: Int = 0, grain: Int = 0) -> T[>..] {
+        precondition(rows >= 0 && x.count == rows * rowCount, "a dense matrix of \(x.count) values for \(rows) rows of \(rowCount)")
+        precondition(degree >= 0 && grain >= 0, "a degree of \(degree) and a grain of \(grain)")
+        let transpose = transposed()
+        let width = rowCount
+        let height = columnCount
+        var product = T[>..](repeating: T.zero, count: rows * height)
+        product.parallelModifyChunks(of: denseBatch(product.count, degree, grain), degree: degree) { chunk in
+            let first = chunk.startIndex
+            for i in 0..<chunk.count {
+                let at = first + i
+                let row = at / height
+                let column = at % height
+                var sum = T.zero
+                for index in transpose.rowStart[column]..<transpose.rowStart[column + 1] {
+                    sum = sum + x[row * width + transpose.columnIndex[index]] * transpose.value[index]
+                }
+
+                chunk[i] = sum
+            }
+        }
+
+        return product
+    }
+}
+
+// How many entries of a dense product a thread takes at a time: all of a
+// small one, else as a sparse product shares its rows out.
+fn denseBatch(_ count: Int, _ degree: Int, _ grain: Int) -> Int {
+    if grain > 0 {
+        return grain
+    }
+
+    if degree == 1 || count < 4096 {
+        return count > 0 ? count : 1
+    }
+
+    let workers = degree == 0 ? WorkerPool.count : degree
+    let share = count / ((workers + 1) * 4) + 1
+    return share > 256 ? share : 256
+}

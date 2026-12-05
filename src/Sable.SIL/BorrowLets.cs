@@ -480,14 +480,64 @@ public sealed class BorrowLets : ISilPass {
             _ => false,
         };
 
-    static bool Lent(SilValue reference, SilFunction function) =>
+    /// <summary>
+    ///     An object the caller keeps alive for the whole call: a parameter
+    ///     it lends; an object a field of one holds — a struct's, as
+    ///     <c>self.tree</c> in a method of <c>struct Pass { let tree: Tree }</c>,
+    ///     or an object's <c>let</c>; or what a local holds every store of
+    ///     which is one of these, <c>let tree = p.tree</c> (#568). Which
+    ///     object it is matters not to what may write its fields:
+    ///     <see cref="ObjectWrites" /> names a field by its class, whatever
+    ///     reaches it.
+    /// </summary>
+    static bool Lent(SilValue reference, SilFunction function, HashSet<AllocStackInst>? seen = null) =>
         reference switch {
             SilArgument argument => argument.Block == function.Entry && SilVerifier.OwnershipOf(argument) == Ownership.Guaranteed,
-            UpcastInst upcast => Lent(upcast.Value, function),
-            UncheckedRefCastInst cast => Lent(cast.Value, function),
+            UpcastInst upcast => Lent(upcast.Value, function, seen),
+            UncheckedRefCastInst cast => Lent(cast.Value, function, seen),
+            CopyValueInst copy => Lent(copy.Value, function, seen),
+            // A field of a struct or a tuple the caller lends.
+            StructExtractInst extract => Lent(extract.Value, function, seen),
+            TupleExtractInst extract => Lent(extract.Value, function, seen),
             // An object held in a 'let' field of what is lent, as a closure's
             // context holds what it captured: alive, and the same, for the call.
-            LoadBorrowInst { Address: RefElementAddrInst held } when BorrowHeld.LetField(held) == held => Lent(held.Reference, function),
+            LoadBorrowInst { Address: RefElementAddrInst held } when BorrowHeld.LetField(held) == held => Lent(held.Reference, function, seen),
+            LoadBorrowInst { Address: AllocStackInst slot } => SlotLent(slot, function, seen ?? []),
+            LoadInst { Kind: LoadKind.Copy, Address: AllocStackInst slot } => SlotLent(slot, function, seen ?? []),
             _ => false,
         };
+
+    /// <summary>
+    ///     True when a stack slot holds only what is lent: stored, each time
+    ///     with a lent value, and otherwise only read, destroyed or let go.
+    ///     What is read from it is then one of those values.
+    /// </summary>
+    static bool SlotLent(AllocStackInst slot, SilFunction function, HashSet<AllocStackInst> seen) {
+        if (!seen.Add(slot)) {
+            return false;
+        }
+
+        var stored = false;
+        foreach (var instruction in function.Blocks.SelectMany(static b => b.Instructions)) {
+            if (!instruction.Operands.Any(o => ReferenceEquals(o, slot))) {
+                continue;
+            }
+
+            switch (instruction) {
+                case StoreInst store when ReferenceEquals(store.Address, slot) && !ReferenceEquals(store.Value, slot):
+                    if (!Lent(store.Value, function, seen)) {
+                        return false;
+                    }
+
+                    stored = true;
+                    break;
+                case LoadBorrowInst or LoadInst { Kind: LoadKind.Copy } or DestroyAddrInst or DeallocStackInst:
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        return stored;
+    }
 }

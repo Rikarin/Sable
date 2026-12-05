@@ -73,12 +73,19 @@ public struct FontMetrics: Sendable {
 /// A TrueType or OpenType font (an sfnt), read from its bytes: its
 /// characters' glyphs (`cmap`), their advances (`hmtx`) and outlines
 /// (`glyf`), the kerning of pairs (`kern`), its metrics (`head`, `hhea`,
-/// `OS/2`, `post`) and names (`name`). A font is untrusted: every read is
+/// `OS/2`, `post`) and names (`name`), and its colour glyphs (`COLR`,
+/// `CPAL`, `CBDT`/`CBLC`, `sbix`, `SVG `, in Font+Color.sb). A font of
+/// bitmaps alone (CBDT or sbix, no glyf) has no outlines. A font is
+/// untrusted: every read is
 /// bounded, and what is malformed throws a `FontError`, at once for the
 /// tables, or when a glyph is outlined for its data. Outlines are glyf's
 /// quadratics or, in an OpenType font of CFF outlines ('OTTO'), the `CFF `
 /// table's cubics; CFF2's (variable fonts) are not read, and throw
-/// `.Unsupported`.
+/// `.Unsupported`. A font without `cmap` (as a subset for a PDF may be)
+/// maps no character. A face of a collection (`.ttc`) is read by its index
+/// (`Font(_:index:)`); its tables, names and the fields of `head`, `hhea`
+/// and `OS/2` that a PDF writer describes a font by are public
+/// (Font+Tables.sb).
 ///
 /// ```sable
 /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
@@ -91,6 +98,29 @@ public struct FontMetrics: Sendable {
 /// ```
 public struct Font: Sendable {
     let bytes: U8[>..]
+
+    // The face's table directory: offsets into `bytes`, of the collection
+    // for a face of one.
+    var tables: FontTable[>..]
+
+    /// Which face of a collection it is: 0 for a font of one face.
+    public internal(set) var collectionIndex: Int
+
+    /// The `name` table's PostScript name (name 6), and its full name (4):
+    /// Windows' in US English first, then another Unicode one, then the
+    /// Mac's Roman; none where the font has none.
+    public internal(set) var postScriptName: String?
+    public internal(set) var fullName: String?
+
+    /// The fields of `head`, `hhea` and `OS/2` as the font stores them;
+    /// none for a font without `OS/2`.
+    public internal(set) var header: FontHeader
+    public internal(set) var horizontalHeader: FontHorizontalHeader
+    public internal(set) var os2: FontOS2?
+
+    /// Whether it is a variable font (it has an `fvar` table): what is
+    /// read and drawn of it is its default instance.
+    public internal(set) var isVariable: Bool
 
     /// How many glyphs it has.
     public internal(set) var glyphCount: Int
@@ -130,7 +160,7 @@ public struct Font: Sendable {
 
     // The cmap subtable read: its offset, its format (-1 for a symbol
     // one that looks a character up again, whose format is then
-    // `symbolFormat`), where the cmap ends, and of the Mac's: none (0),
+    // `symbolFormat`; -2 for none, of a font without cmap), where the cmap ends, and of the Mac's: none (0),
     // Roman (1), Turkish (2), or a language of another encoding, of which
     // ASCII alone is read (3).
     var cmapAt: Int
@@ -155,8 +185,17 @@ public struct Font: Sendable {
     var kernValues: Int[>..]
     var kernClasses: Int[>..]
 
-    /// The font in the file.
-    public static fn load(_ path: some PathLike) throws(FontError) -> Font {
+    // A variable font's tables (Font+Variations.sb) and where it is in its
+    // design space: each axis's coordinate, normalized to -1 to 1 and
+    // mapped through avar; empty at the default.
+    var variable: FontVariationTables
+    var coordinates: F32[>..] = []
+
+    // Where the colour tables are (Font+Color.sb).
+    var colorTables: ColorTables
+
+    /// The font in the file: of a collection, the face of the index.
+    public static fn load(_ path: some PathLike, index: Int = 0) throws(FontError) -> Font {
         var bytes: U8[>..] = []
         do {
             bytes = try File.readBytes(path)
@@ -164,20 +203,33 @@ public struct Font: Sendable {
             throw .Io(error.description())
         }
 
-        return try Font(bytes)
+        return try Font(bytes, index: index)
     }
 
     /// The font in the bytes: its tables are found and checked, and what
-    /// is wrong with them thrown.
-    public init(_ bytes: U8[>..]) throws(FontError) {
+    /// is wrong with them thrown. Of a collection (`.ttc`), the face of the
+    /// index, 0 to `collectionCount(_:)` - 1; of one font, the index must
+    /// be 0.
+    ///
+    /// ```sable
+    /// let bytes = try! File.readBytes("tests/lib/Sable.Drawing/fonts/SableTestPair.ttc")
+    /// assert(try! Font.collectionCount(bytes) == 2)
+    /// let second = try! Font(bytes, index: 1)
+    /// assert(second.collectionIndex == 1 && second.outlineFormat == .Cff)
+    /// ```
+    public init(_ bytes: U8[>..], index: Int = 0) throws(FontError) {
         self.bytes = bytes
-        let directory = try FontDirectory(bytes)
+        let directory = try FontDirectory(bytes, index)
+        tables = directory.tables
+        collectionIndex = index
+        isVariable = directory.find("fvar") != none
         guard let head = directory.find("head") else { throw .Corrupt("no head table") }
-        guard let hhea = directory.find("hhea") else { throw .Corrupt("no hhea table") }
+        // Without `hhea` and `hmtx` together, each glyph advances half an
+        // em, as HarfBuzz has it.
+        let hhea = directory.find("hhea")
         guard let maxp = directory.find("maxp") else { throw .Corrupt("no maxp table") }
-        guard let hmtx = directory.find("hmtx") else { throw .Corrupt("no hmtx table") }
-        guard let cmap = directory.find("cmap") else { throw .Corrupt("no cmap table") }
-        if head.length < 54 || hhea.length < 36 || maxp.length < 6 {
+        let hmtx = hhea == none ? none : directory.find("hmtx")
+        if head.length < 54 || (hhea?.length ?? 36) < 36 || maxp.length < 6 {
             throw .Corrupt("a head, hhea or maxp table too short")
         }
 
@@ -186,18 +238,25 @@ public struct Font: Sendable {
             throw .Corrupt("0 units to the em")
         }
 
+        header = FontHeader(bytes, head.offset)
+        horizontalHeader = hhea == none ? FontHorizontalHeader() : FontHorizontalHeader(bytes, hhea!.offset)
+
         longLoca = fontI16(bytes, head.offset + 50) == 1
         glyphCount = fontU16(bytes, maxp.offset + 4)
-        metricCount = fontU16(bytes, hhea.offset + 34)
-        if metricCount == 0 || metricCount > glyphCount {
-            throw .Corrupt("\(metricCount) horizontal metrics for \(glyphCount) glyphs")
-        }
+        metricCount = 0
+        hmtxOffset = 0
+        if let h = hhea, let m = hmtx {
+            metricCount = fontU16(bytes, h.offset + 34)
+            if metricCount == 0 || metricCount > glyphCount {
+                throw .Corrupt("\(metricCount) horizontal metrics for \(glyphCount) glyphs")
+            }
 
-        if hmtx.length < 4 * metricCount + 2 * (glyphCount - metricCount) {
-            throw .Corrupt("an hmtx table too short")
-        }
+            if m.length < 4 * metricCount + 2 * (glyphCount - metricCount) {
+                throw .Corrupt("an hmtx table too short")
+            }
 
-        hmtxOffset = hmtx.offset
+            hmtxOffset = m.offset
+        }
 
         locaOffset = 0
         glyfOffset = 0
@@ -213,6 +272,8 @@ public struct Font: Sendable {
             }
 
             cff = try CffOutlines(bytes, table.offset, table.length, glyphCount)
+        } else if directory.find("glyf") == none && (directory.find("CBLC") != none || directory.find("sbix") != none) {
+            // Bitmaps alone, as Noto Color Emoji's: no outlines.
         } else {
             guard let loca = directory.find("loca") else { throw .Corrupt("no loca table") }
             guard let glyf = directory.find("glyf") else { throw .Corrupt("no glyf table") }
@@ -235,30 +296,34 @@ public struct Font: Sendable {
             }
         }
 
-        var ascender = fontI16(bytes, hhea.offset + 4)
-        var descender = fontI16(bytes, hhea.offset + 6)
-        var lineGap = fontI16(bytes, hhea.offset + 8)
+        // With no `hhea`, OS/2's typographic metrics, else the bounds of
+        // `head` and no gap, as FreeType falls back.
+        var ascender = hhea == none ? fontI16(bytes, head.offset + 42) : fontI16(bytes, hhea!.offset + 4)
+        var descender = hhea == none ? fontI16(bytes, head.offset + 38) : fontI16(bytes, hhea!.offset + 6)
+        var lineGap = hhea == none ? 0 : fontI16(bytes, hhea!.offset + 8)
         var xHeight: Int? = none
         var capHeight: Int? = none
         weight = 400
         // The Windows 3.1 code page of OS/2 version 0, in fsSelection's
         // high byte, as HarfBuzz reads it.
         var page = 0
-        if let os2 = directory.find("OS/2") {
-            if os2.length >= 78 {
-                let o = os2.offset
+        os2 = none
+        if let table = directory.find("OS/2") {
+            if table.length >= 78 {
+                let o = table.offset
+                os2 = FontOS2(bytes, o, table.length)
                 weight = fontU16(bytes, o + 4)
                 if fontU16(bytes, o) == 0 {
                     page = fontU16(bytes, o + 62) & 0xFF00
                 }
 
-                if (fontU16(bytes, o + 62) & 0x80) != 0 {
+                if (fontU16(bytes, o + 62) & 0x80) != 0 || hhea == none {
                     ascender = fontI16(bytes, o + 68)
                     descender = fontI16(bytes, o + 70)
                     lineGap = fontI16(bytes, o + 72)
                 }
 
-                if fontU16(bytes, o) >= 2 && os2.length >= 90 {
+                if fontU16(bytes, o) >= 2 && table.length >= 90 {
                     xHeight = fontI16(bytes, o + 86)
                     capHeight = fontI16(bytes, o + 88)
                 }
@@ -280,22 +345,29 @@ public struct Font: Sendable {
             }
         }
 
-        let chosen = try chooseCmap(bytes, cmap.offset, cmap.length)
-        cmapAt = chosen.0
-        cmapFormat = chosen.1
-        macEncoding = chosen.2
+        cmapAt = 0
+        cmapFormat = -2
+        macEncoding = 0
         symbolRemap = 0
         symbolFormat = 0
-        if chosen.3 {
-            symbolRemap = page == 0 ? 1 : (page == 0xB200 ? 2 : (page == 0xB300 ? 3 : 0))
-            if symbolRemap != 0 {
-                symbolFormat = cmapFormat
-                cmapFormat = -1
+        cmapEnd = 0
+        variationsAt = 0
+        if let cmap = directory.find("cmap") {
+            let chosen = try chooseCmap(bytes, cmap.offset, cmap.length)
+            cmapAt = chosen.0
+            cmapFormat = chosen.1
+            macEncoding = chosen.2
+            if chosen.3 {
+                symbolRemap = page == 0 ? 1 : (page == 0xB200 ? 2 : (page == 0xB300 ? 3 : 0))
+                if symbolRemap != 0 {
+                    symbolFormat = cmapFormat
+                    cmapFormat = -1
+                }
             }
-        }
 
-        cmapEnd = cmap.offset + cmap.length
-        variationsAt = findVariationSequences(bytes, cmap.offset, cmap.length)
+            cmapEnd = cmap.offset + cmap.length
+            variationsAt = findVariationSequences(bytes, cmap.offset, cmap.length)
+        }
 
         let kern = try readKern(bytes, directory.find("kern"))
         kernKeys = kern.0
@@ -305,6 +377,10 @@ public struct Font: Sendable {
         let names = try readNames(bytes, directory.find("name"))
         family = names.0
         style = names.1
+        postScriptName = names.2
+        fullName = names.3
+        variable = FontVariationTables(directory, glyfOffset != 0)
+        colorTables = try ColorTables(bytes, directory, glyphCount)
     }
 
     /// The glyph the font draws the character with: none where its cmap
@@ -323,6 +399,10 @@ public struct Font: Sendable {
     /// assert(font.glyph(for: 'S') != none && font.glyph(for: '\u{1F600}') == none)
     /// ```
     public fn glyph(for character: Char) -> GlyphID? {
+        if cmapFormat == -2 {
+            return none
+        }
+
         var c = character.codePoint
         if macEncoding != 0 && c >= 128 {
             c = macCode(c, macEncoding)
@@ -443,13 +523,19 @@ public struct Font: Sendable {
             return 0
         }
 
-        return fontU16(bytes, hmtxOffset + 4 * (g < metricCount ? g : metricCount - 1))
+        // Without `hmtx`, half an em.
+        let advance = metricCount == 0 ? metrics.unitsPerEm / 2 : fontU16(bytes, hmtxOffset + 4 * (g < metricCount ? g : metricCount - 1))
+        if coordinates.isEmpty {
+            return advance
+        }
+
+        return advance + Int(advanceDelta(g).rounded())
     }
 
     /// How far the glyph's left edge is from the pen, in font units.
     public fn leftSideBearing(of glyph: GlyphID) -> Int {
         let g = Int(glyph.value)
-        if g >= glyphCount {
+        if g >= glyphCount || metricCount == 0 {
             return 0
         }
 
@@ -519,6 +605,12 @@ public struct Font: Sendable {
 
     /// Whether the font has a `kern` pair at all.
     public var hasKerning: Bool => !kernKeys.isEmpty || !kernClasses.isEmpty
+
+    /// The face's table of the tag, its four characters.
+    fn findTable(_ tag: String) -> FontTable? => findFontTable(tables, tag)
+
+    /// Whether it has a GSUB, GPOS or GDEF table.
+    var hasLayoutTables: Bool => findTable("GSUB") != none || findTable("GPOS") != none || findTable("GDEF") != none
 }
 
 /// A table of the directory: where it is in the bytes.
@@ -533,34 +625,31 @@ struct FontDirectory {
     var tables: FontTable[>..]
     var cff: Bool
 
-    init(_ bytes: U8[:]) throws(FontError) {
-        if bytes.count < 4 {
-            throw .Truncated
-        }
-
-        let version = fontU32(bytes, 0)
+    /// The directory of the font in the bytes, or of a collection's face
+    /// of the index.
+    init(_ bytes: U8[:], _ index: Int) throws(FontError) {
+        let start = try fontFaceOffset(bytes, index)
+        let version = fontU32(bytes, start)
         if version == 0x4F54544F {
             cff = true
         } else if version == 0x00010000 || version == 0x74727565 {
             cff = false
-        } else if version == 0x74746366 {
-            throw .Unsupported("font collections")
         } else {
             throw .UnknownFormat
         }
 
-        if bytes.count < 12 {
+        if bytes.count - start < 12 {
             throw .Truncated
         }
 
-        let count = fontU16(bytes, 4)
-        if 12 + 16 * count > bytes.count {
+        let count = fontU16(bytes, start + 4)
+        if 12 + 16 * count > bytes.count - start {
             throw .Truncated
         }
 
         tables = []
         for k in 0..<count {
-            let at = 12 + 16 * k
+            let at = start + 12 + 16 * k
             let offset = fontU32(bytes, at + 8)
             let length = fontU32(bytes, at + 12)
             if offset > bytes.count || length > bytes.count - offset {
@@ -572,20 +661,75 @@ struct FontDirectory {
     }
 
     /// The table of the tag, its four characters: the first of them.
-    fn find(_ tag: String) -> FontTable? {
-        var key: U32 = 0
-        for b in tag.utf8 {
-            key = key << 8 | U32(b)
-        }
+    fn find(_ tag: String) -> FontTable? => findFontTable(tables, tag)
+}
 
-        for t in tables {
-            if t.tag == key {
-                return t
-            }
-        }
-
-        return none
+/// Of the tables, the first of the tag, its four characters.
+fn findFontTable(_ tables: FontTable[:], _ tag: String) -> FontTable? {
+    var key: U32 = 0
+    for b in tag.utf8 {
+        key = key << 8 | U32(b)
     }
+
+    for t in tables {
+        if t.tag == key {
+            return t
+        }
+    }
+
+    return none
+}
+
+/// Where the sfnt of the face of the index starts: 0 for a font that is no
+/// collection (whose index must be 0), else the collection's offset of it.
+fn fontFaceOffset(_ bytes: U8[:], _ index: Int) throws(FontError) -> Int {
+    if bytes.count < 4 {
+        throw .Truncated
+    }
+
+    if fontU32(bytes, 0) != 0x74746366 {
+        if index != 0 {
+            throw .Corrupt("face \(index) of a font that is no collection")
+        }
+
+        return 0
+    }
+
+    let faces = try fontFaceCount(bytes)
+    if index < 0 || index >= faces {
+        throw .Corrupt("face \(index) of a collection of \(faces)")
+    }
+
+    let start = fontU32(bytes, 12 + 4 * index)
+    if start > bytes.count - 4 {
+        throw .Truncated
+    }
+
+    if fontU32(bytes, start) == 0x74746366 {
+        throw .Corrupt("a collection's face that is a collection")
+    }
+
+    return start
+}
+
+/// How many faces a collection (its tag checked by the caller) has, its
+/// offsets checked to be in the bytes.
+fn fontFaceCount(_ bytes: U8[:]) throws(FontError) -> Int {
+    if bytes.count < 12 {
+        throw .Truncated
+    }
+
+    let major = fontU16(bytes, 4)
+    if major != 1 && major != 2 {
+        throw .Unsupported("collection version \(major)")
+    }
+
+    let faces = fontU32(bytes, 8)
+    if faces == 0 || faces > (bytes.count - 12) / 4 {
+        throw faces == 0 ? .Corrupt("a collection of no face") : .Truncated
+    }
+
+    return faces
 }
 
 /// The cmap subtable to read, by its platform and encoding, as HarfBuzz
@@ -964,17 +1108,19 @@ fn readKern(_ bytes: U8[:], _ table: FontTable?) throws(FontError) -> (U32[>..],
 /// The family and the style the `name` table names: the typographic names
 /// (16, 17) where there are, else the legacy ones (1, 2); of each, Windows'
 /// in US English first, then another Unicode one, then the Mac's Roman.
-fn readNames(_ bytes: U8[:], _ table: FontTable?) throws(FontError) -> (String, String) {
-    guard let t = table else { return ("", "") }
+/// Then the PostScript name (6) and the full name (4), ranked as they are.
+fn readNames(_ bytes: U8[:], _ table: FontTable?) throws(FontError) -> (String, String, String?, String?) {
+    guard let t = table else { return ("", "", none, none) }
     if t.length < 6 {
         throw .Corrupt("a name table too short")
     }
 
     let count = fontU16(bytes, t.offset + 2)
     let strings = fontU16(bytes, t.offset + 4)
-    // The best rank found for each of names 1, 2, 16 and 17, and where.
-    var rank: Int[>..] = [9, 9, 9, 9]
-    var found: (Int, Int, Bool)[>..] = [(0, 0, false), (0, 0, false), (0, 0, false), (0, 0, false)]
+    // The best rank found for each of names 1, 2, 16, 17, 6 and 4, and
+    // where.
+    var rank: Int[>..] = [9, 9, 9, 9, 9, 9]
+    var found: (Int, Int, Bool)[>..] = [(0, 0, false), (0, 0, false), (0, 0, false), (0, 0, false), (0, 0, false), (0, 0, false)]
     for k in 0..<count {
         let r = t.offset + 6 + 12 * k
         if 6 + 12 * k + 12 > t.length {
@@ -987,7 +1133,16 @@ fn readNames(_ bytes: U8[:], _ table: FontTable?) throws(FontError) -> (String, 
         let id = fontU16(bytes, r + 6)
         let length = fontU16(bytes, r + 8)
         let offset = fontU16(bytes, r + 10)
-        let slot = id == 1 ? 0 : (id == 2 ? 1 : (id == 16 ? 2 : (id == 17 ? 3 : -1)))
+        let slot = match id {
+            case 1  => 0
+            case 2  => 1
+            case 16 => 2
+            case 17 => 3
+            case 6  => 4
+            case 4  => 5
+            case _  => -1
+        }
+
         if slot < 0 || strings + offset + length > t.length {
             continue
         }
@@ -1011,11 +1166,12 @@ fn readNames(_ bytes: U8[:], _ table: FontTable?) throws(FontError) -> (String, 
 
     let family = rank[2] < 9 ? nameText(bytes, found[2]) : (rank[0] < 9 ? nameText(bytes, found[0]) : "")
     let style = rank[3] < 9 ? nameText(bytes, found[3]) : (rank[1] < 9 ? nameText(bytes, found[1]) : "")
-    return (family, style)
+    let postScript: String? = rank[4] < 9 ? nameText(bytes, found[4]) : none
+    let full: String? = rank[5] < 9 ? nameText(bytes, found[5]) : none
+    return (family, style, postScript, full)
 }
 
-/// A name's text: UTF-16 big-endian, or the Mac's single bytes, read as
-/// Latin-1.
+/// A name's text: UTF-16 big-endian, or the Mac's Roman bytes.
 fn nameText(_ bytes: U8[:], _ place: (Int, Int, Bool)) -> String {
     let (at, length, wide) = place
     var units: U16[>..] = []
@@ -1025,7 +1181,8 @@ fn nameText(_ bytes: U8[:], _ place: (Int, Int, Bool)) -> String {
         }
     } else {
         for k in 0..<length {
-            units.append(U16(bytes[at + k]))
+            let b = bytes[at + k]
+            units.append(b < 128 ? U16(b) : macRomanCodes[Int(b) - 128])
         }
     }
 

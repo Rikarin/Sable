@@ -265,7 +265,8 @@ public static partial class Bindgen {
             return null;
         }
 
-        if (type is "CFloat" or "CDouble" or "F32" or "F64") {
+        var scalar = Scalar(type, context);
+        if (scalar is "CFloat" or "CDouble" or "F32" or "F64") {
             // The initialiser's literal, under the casts and the parentheses C puts around it.
             var init = node["inner"]?.AsArray().OfType<JsonObject>().LastOrDefault();
             while (init is not null && Kind(init) is "ImplicitCastExpr" or "ParenExpr" or "ConstantExpr") {
@@ -273,7 +274,7 @@ public static partial class Bindgen {
             }
 
             var literal = init is not null && Kind(init) is "FloatingLiteral" or "IntegerLiteral" ? init["value"]?.GetValue<string>() : null;
-            if (FloatConstant(type, probed?.Float ?? 0, literal) is { } value) {
+            if (FloatConstant(scalar, probed?.Float ?? 0, literal) is { } value) {
                 return (type, value);
             }
 
@@ -282,17 +283,17 @@ public static partial class Bindgen {
         }
 
         if (probed?.Bits is not { } bits) {
-            reason = IsInteger(type) || type == "Bool" ? "its value is not a constant" : $"its value is a '{type}'";
+            reason = IsInteger(scalar) || scalar == "Bool" ? "its value is not a constant" : $"its value is a '{type}'";
             return null;
         }
 
         var signed = Signed(Strip(probed.Type["desugaredQualType"]?.GetValue<string>() ?? probed.Type["qualType"]!.GetValue<string>())) ?? false;
         var number = signed ? ((long)bits).ToString(CultureInfo.InvariantCulture) : bits.ToString(CultureInfo.InvariantCulture);
-        if (type == "Bool") {
+        if (scalar == "Bool") {
             return (type, bits != 0 ? "true" : "false");
         }
 
-        if (IsInteger(type)) {
+        if (IsInteger(scalar)) {
             return (type, number);
         }
 
@@ -380,7 +381,7 @@ public static partial class Bindgen {
         // Of a cast to a type the header names ('EGL_CAST(EGLint, -1)'): of that type.
         var number = signed ? ((long)bits).ToString(CultureInfo.InvariantCulture) : bits.ToString(CultureInfo.InvariantCulture);
         if (named != spelled && MapSpelling(named, context, unbindable, 0).Sable is { } typed) {
-            if (IsInteger(typed)) {
+            if (IsInteger(Scalar(typed, context))) {
                 return (typed, number);
             }
 

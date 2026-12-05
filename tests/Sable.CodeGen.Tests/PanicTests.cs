@@ -491,6 +491,196 @@ public sealed class PanicTests {
         }
     }
 
+    // ---- Catching a panic ------------------------------------------------
+
+    /// <summary>
+    ///     Run both ways, natively with no leak check: what a caught panic's
+    ///     calls held is leaked by design (SYNTAX.md §18), which the check
+    ///     would report (<see cref="ACaughtPanicsLeakIsReportedAsSuch" />).
+    /// </summary>
+    static Execution Caught(string source) =>
+        AssertAgree(source, environment: new Dictionary<string, string> { ["SABLE_CHECK_LEAKS"] = "0" });
+
+    /// <summary>The leak check says what a caught panic left, and why.</summary>
+    [Fact]
+    public void ACaughtPanicsLeakIsReportedAsSuch() {
+        if (!CanBuild) {
+            return;
+        }
+
+        var run = BuildAndRun(Hooked("", """
+                do {
+                    _ = try Task.catchingPanic { () -> Int in fatalError("gave up at \(blackBox(3))") }
+                } catch {
+                    print("caught")
+                }
+            """));
+        Assert.Equal("caught\n", run.Stdout);
+        Assert.Contains("note: 1 panic(s) caught by Task.catchingPanic leaked what their calls held\n", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    ///     Task.catchingPanic gives the body's value, or throws the panic it
+    ///     caught — its message and place — and the program goes on: the
+    ///     next call is fine, and so is the thousandth.
+    /// </summary>
+    [Fact]
+    public void APanicCaughtLeavesTheNextCallFine() {
+        var run = Caught(Hooked("", """
+                let answer = try! Task.catchingPanic { 6 * 7 }
+                print(answer)
+                do {
+                    _ = try Task.catchingPanic { () -> Int in fatalError("gave up") }
+                    print("not caught")
+                } catch {
+                    print("caught: \(error.message) at \(error.site)")
+                }
+                print(try! Task.catchingPanic { "fine again" })
+                var total = 0
+                for i in 0..<1000 {
+                    do {
+                        total += try Task.catchingPanic { () -> Int in
+                            precondition(i % 2 == 1, "even")
+                            return i
+                        }
+                    } catch {
+                        total += 1
+                    }
+                }
+                print(total)
+            """));
+        Assert.Equal("42\ncaught: gave up at test.sb:9:51\nfine again\n250500\n", run.Stdout);
+        Assert.Equal("", run.Stderr);
+    }
+
+    /// <summary>Every trap with a place in the source is caught: the compiled code's, the library's, the runtime's at a call.</summary>
+    [Theory]
+    [InlineData("    let values = [1, 2]\n    return values[blackBox(5)]", "index out of range")]
+    [InlineData("    return blackBox(Int.max) + 1", "overflow")]
+    [InlineData("    let maybe: Int? = blackBox(none)\n    return maybe!", "none")]
+    [InlineData("    precondition(index: 3, inBounds: 2)\n    return 0", "index 3 is out of range for count 2")]
+    [InlineData("    let text = \"abc\"\n    let byte = text.utf8[blackBox(9)]\n    return byte == 0 ? 1 : 2", "out of range")]
+    public void EveryKindOfPanicIsCaught(string body, string expected) {
+        var run = Caught(Hooked($"fn risky() -> Int {{\n{body}\n}}\n", """
+                do {
+                    print(try Task.catchingPanic { risky() })
+                } catch {
+                    print("caught: \(error.message)")
+                }
+                print("after")
+            """));
+        Assert.StartsWith("caught: ", run.Stdout, StringComparison.Ordinal);
+        Assert.Contains(expected, run.Stdout, StringComparison.Ordinal);
+        Assert.EndsWith("after\n", run.Stdout, StringComparison.Ordinal);
+        Assert.Equal("", run.Stderr);
+    }
+
+    /// <summary>
+    ///     The panic hook does not run for a panic caught; one caught inside
+    ///     another catch goes to the innermost, and the outer goes on.
+    /// </summary>
+    [Fact]
+    public void TheInnermostCatchTakesThePanicAndNoHookRuns() {
+        var run = Caught(Hooked("", """
+                Panic.setHook { info in print("hook: \(info.message)") }
+                let outer = try! Task.catchingPanic { () -> String in
+                    do {
+                        return try Task.catchingPanic { () -> String in fatalError("inner") }
+                    } catch {
+                        return "inner caught: \(error.message)"
+                    }
+                }
+                print(outer)
+                fatalError("the end")
+            """));
+        Assert.Equal("inner caught: inner\nhook: the end\n", run.Stdout);
+        Assert.Equal("", run.Stderr);
+    }
+
+    /// <summary>
+    ///     An exclusive access the panicking calls began ends with them: the
+    ///     storage they were changing is free to change again.
+    /// </summary>
+    [Fact]
+    public void TheAccessesOfTheCallsDroppedEnd() {
+        var run = Caught(Hooked("""
+            var counter = 0
+
+            fn bump(_ value: inout Int) {
+                value += 1
+                fatalError("in the middle")
+            }
+            """, """
+                do {
+                    try Task.catchingPanic { bump(&counter) }
+                } catch {
+                    print("caught: \(error.message)")
+                }
+                counter += 10
+                print(counter)
+            """));
+        Assert.Equal("caught: in the middle\n11\n", run.Stdout);
+    }
+
+    /// <summary>In an actor's method, on its task, as in any synchronous code; and the actor serves the next call.</summary>
+    [Fact]
+    public void APanicIsCaughtInAnActorsMethod() {
+        var run = Caught("""
+                              module Test
+                              import Sable.Diagnostics
+
+                              actor Supervisor {
+                                  var failures = 0
+
+                                  fn run(_ n: Int) -> Int {
+                                      do {
+                                          return try Task.catchingPanic { () -> Int in
+                                              precondition(n > 0, "n is \(n)")
+                                              return n * 2
+                                          }
+                                      } catch {
+                                          failures += 1
+                                          print("caught: \(error.message)")
+                                          return -1
+                                      }
+                                  }
+                              }
+
+                              @main
+                              fn main() async {
+                                  let supervisor = Supervisor()
+                                  print(await supervisor.run(4))
+                                  print(await supervisor.run(-1))
+                                  let task = Task.spawn { await supervisor.run(5) }
+                                  print(await task.value)
+                                  print(await supervisor.failures)
+                              }
+                              """);
+        Assert.Equal("8\ncaught: precondition failed: n is -1\n-1\n10\n1\n", run.Stdout);
+        Assert.Equal("", run.Stderr);
+    }
+
+    /// <summary>A panic in a task the body starts is not caught: it ends the program, as any does.</summary>
+    [Fact]
+    public void APanicInAnotherTaskIsNotCaught() {
+        var run = Caught("""
+                              module Test
+                              import Sable.Diagnostics
+
+                              fn fail() async -> Int {
+                                  fatalError("in the task")
+                              }
+
+                              @main
+                              fn main() async {
+                                  let task = try! Task.catchingPanic { Task.spawn { await fail() } }
+                                  print(await task.value)
+                              }
+                              """);
+        Assert.Equal("", run.Stdout);
+        Assert.Equal("fatal error: in the task\n  at test.sb:5:5\n", run.Stderr);
+    }
+
     // ---- The debugger ----------------------------------------------------
 
     /// <summary>With no debugger attached, isAttached is false and break() does nothing: the program goes on.</summary>

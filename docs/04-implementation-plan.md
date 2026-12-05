@@ -859,15 +859,26 @@ callee that only counts, reads or iterates its parameter (the summary of
 `StackHeaders.Summarise`, extended to arrays) is written in the frame with
 its header and elements together, the header's count, capacity and
 elements' address stored inline, with no call to the runtime and no
-destroy of the header. One appended to, sliced, changed while a loop goes
-over it, handed to the runtime or to a callee that may keep or grow it, of
-elements of a size known only at run time, or built with debug
-information keeps the runtime's header. Appended to, its count is no
-longer the literal's but state the inline append and every read find in
-the header (its count, capacity and elements' address), and the runtime's
-growth rewrites; so it is given room in the frame for each append to its
-slot when none is in a loop (`StackHeaders.Room`), its capacity theirs
-too, and appends there, inline, nothing moved to the heap. Sliced, it is
+destroy of the header. One appended to a counted number of times, none
+in a loop (at most 16), is its count and its elements with room for one
+more for each append: the count, the one part of the header that changes,
+is kept before the elements (in the header written for a callee, for one
+lent), and the append writes the element and the count where they are,
+with no call; it can never need more room than it was given, so nothing
+moves to the heap and no header is needed for the runtime to grow it. A
+literal of constants, a constant of the program that is copied to the
+heap the first time it is changed, is made in the frame when it is
+changed there (written, or appended to so), so that the change allocates
+nothing. One appended to in a loop, sliced, changed while a loop goes
+over it, handed to the runtime or to a callee that may keep or grow it,
+of elements of a size known only at run time, or built with debug
+information keeps the runtime's header. Appended to in a loop, it may
+outgrow any room, and the runtime's growth reads and rewrites the header
+(its count, capacity, elements' address and the flag that it is in the
+frame) and moves the elements to the heap; one appended to a counted
+number of times that also keeps its header (sliced, say) is still given
+room in the frame for the appends (`StackHeaders.Room`), its capacity
+theirs too, and appends there, inline. Sliced, it is
 made in the frame when no slice outlives the function (a slice followed
 as a copy is): a slice is a counted reference to the header, through
 which it reads the elements' address, so its destroys stay counted and a
@@ -881,8 +892,16 @@ frame, it is written there with no call (its header's type the runtime's
 `sable_frame_block_metadata`, its count one, flagged as in the frame), no
 leak bookkeeping, and its destroy a test of that type, with no call while
 it stays in the frame. The header's 16 bytes stay: the block's bytes are
-at a fixed offset from its address, and the runtime's growth of it reads
-the count and the flags. The JSON program loses
+at a fixed offset from its address, the same for a block in the frame
+and one on the heap, which its slot may come to hold; a callee it is lent
+to may copy it, counting it in the header (the copy on write that follows
+releases that count); and the runtime's growth of it reads the count and
+the flags. What the header holds for a slice, the runtime or a callee
+that keeps or grows the array is the array itself: an array value is the
+address of its header, and each of these is handed that address and may
+keep it, so a frame array without one would need a value of another
+shape, made into a heap array (an allocation) where one of them is
+reached. The JSON program loses
 187 allocations; the order record of §3.8 loses all of them. A loop of
 100,000 turns that calls a closure capturing its counter, makes an object,
 and reads an array literal made 500,001 allocations and makes 1. Orders' four
@@ -905,6 +924,19 @@ literal in its frame, so the arrays' change leaves these as they are.
 | shapes       | 480 (704)   | 320 (544)  | 320 (528)  |
 | sort         | 464 (1152)  | 304 (992)  | 320 (928)  |
 | words        | 544 (1040)  | 416 (912)  | 400 (640)  |
+
+n-body's instructions were 0.2% more after the headers went, and none of
+it is n-body's own code: built `-O2` for x86-64 by the compiler before the
+headers went (e6d34be1's parent) and after it with typed GEPs (dde6b6b1),
+the program's functions differ only in five `sable_stack_object` calls of
+`run`, after its loop, that are gone, 35 instructions fewer and none of
+them in the loop. The loop (`advance` and `sqrtApprox`, inlined) is the
+same bytes at the same offset. What moved is outside the program's code:
+the library and the harness that run it, or the iterations the harness
+chose by time, over which an operation's instructions are counted; which
+of these was not measured (it was looked at on Windows, whose counters
+give cycles alone). The Benchmarks run of 47447861576 has n-body at 1.01×
+Rust and 0.99× C.
 
 ### 3.8 Exit criteria
 
@@ -1625,7 +1657,12 @@ loop versioning, simplification again (#179, #228).
   callee may write that field: `ObjectWrites` summarises, per function
   and over its calls, the fields of objects it may write, each named by
   the class that declares it — or anything, for a release that could run
-  a deinit or a call of what is not known (#526). The same holds an array's element bound by
+  a deinit or a call of what is not known (#526). The object is one the
+  caller keeps alive for the call: a parameter, an object a field of one
+  holds (`self.tree` in a method of `struct Pass { let tree: Tree }`, an
+  object's `let`), or a local every store of which is one of these
+  (`let tree = p.tree`, #568); which object it is does not matter, since a
+  field is named by its class. The same holds an array's element bound by
   `let p = items[i]` — a struct of any number of references, only read
   through its fields — where the array was: no copy and no destroy, as
   `for p in items` holds one, when the array is lent or its storage stays
@@ -1647,7 +1684,19 @@ loop versioning, simplification again (#179, #228).
   is read in place when the array's borrow outlives the switch, a load switched on is borrowed
   when the case it does not destroy in only traps (`!`), and a copy loaded
   out of a slot destroyed after it is put away whole — into an enum, an
-  array — is taken instead (`entries[i]!.value = v`).
+  array — is taken instead (`entries[i]!.value = v`). A closure made in the
+  frame holds what it captures without a count where something else keeps
+  it longer (#573, `BorrowCaptures`): `tree.cast(ray) { self.triangle($0) }`
+  in a method of a struct of arrays copied `self` into its context on every
+  query, counts every thread sharing the tree wrote, so ten threads ran
+  slower than one. The context does not outlive the frame, the closure's
+  code only reads the field, and what was copied is a parameter, a value
+  held until after each destroy of the closure, or a local's slot nothing
+  writes meanwhile: the field is stored without the copy and is left out
+  when the context is destroyed (`sil_class … unmanaged(0)`). The field is
+  the context class's, so every context of the class made must be such a
+  one (TriangleTree's queries, 131K retains to 0 a run of 16K rays and
+  points; ten threads 3.5× quicker than before, 8.6× quicker than one).
 - **Simplification.** Constant folding (now division, remainder and shifts
   that cannot trap, and extracts of what the function made), decided
   branches and checks, dominator-scoped common subexpressions over trivial
@@ -1780,8 +1829,14 @@ call and no trap in the body.
   `OneLatch` in `CanonicalLoops`): the loop has the shape of the hand-written
   one beside it, and is versioned as it is. Linq's chain: 1.02G instructions
   to 0.456G, its hand-written twin's count; `filter { $0 > k }.reduce`
-  vectorises, as the hand-written loop does. (A map's `$0 * 2` in one arm
-  does not, by hand or chained: the copy keeps early exits.) A closure with a
+  vectorises, as the hand-written loop does. A map's `$0 * 2` in the arm,
+  by hand or chained, leaves no early exit either (its overflow kept as a
+  running `or`); written out, it vectorises where the target compares
+  64-bit lanes, in the AVX2 and AVX-512 builds of a `@vectorised` function
+  (the chain's loop is `reduce`'s copy, which such a function does not
+  build again). At x86-64's baseline, SSE2, which has no 64-bit comparison,
+  and on NEON, LLVM's cost model keeps it scalar, as it keeps the same loop
+  in C; Linq's own `% m` divides, which no vector unit does. A closure with a
   context given as the argument itself (a sort's comparison) is not copied
   for: the copies cost FrozenCreate 1.5 %, Collate 0.4 % and OffsetAllocators
   0.3 % more instructions.
@@ -3164,15 +3219,51 @@ and lets the plugin find a dynamic type by the name in its metadata.
 A class reference shows its dynamic class's fields and `[strong]`, its
 reference count; an existential its dynamic type and `[value]`; a closure its
 function, and its captures as children. Load it with `command script import
-tools/lldb/sable_lldb.py` (or put that in `~/.lldbinit`). On macOS `sable
-build -g` also copies it into the `.dSYM` (`Contents/Resources/Python`), which
-lldb loads after `settings set target.load-script-from-symbol-file true`;
-Linux has no such place — lldb does not read `.debug_gdb_scripts` — so it is
-imported by hand there. `sable debug <file.sb> [--batch] [-o <command>]… [--
+tools/lldb/sable_lldb.py`. On macOS `sable build -g` also copies it into the
+`.dSYM` (`Contents/Resources/Python`), which lldb loads after `settings set
+target.load-script-from-symbol-file true`. Linux has no such place: lldb
+loads a program's Python only from a `.dSYM`, and reads no
+`.debug_gdb_scripts`; the formatter sections of lldb 20 and later
+(`.lldbformatters`) hold bytecode, not Python, which these formatters,
+reading the runtime's layouts with loops and checks, are well beyond, and
+CI's lldb 18 has none. There `sable debug --lldbinit >> ~/.lldbinit` keeps
+the plugin in `$SABLE_HOME/lldb/` and adds the line that loads it into every
+lldb (run again after an upgrade, it rewrites the plugin the line names).
+`sable debug <file.sb> [--batch] [-o <command>]… [--
 <arguments>]` builds with `-g` into a temporary directory and starts lldb
 (`$LLDB`, else `lldb`) with the plugin loaded; in a package, `sable debug
 [--bin name] [-p member]` builds the binary with the dev profile, as `sable
-run` would, and debugs that.
+run` would, and debugs that. `--write-plugin <path.py>` writes the plugin
+out, for an editor's debugger.
+
+*gdb.* A Linux build with debug information carries gdb's printers
+(`tools/gdb/sable_gdb.py`, the lldb plugin's port to gdb's pretty-printer
+API) in its `.debug_gdb_scripts` section, as an inline script (kind 4) in a
+comdat global every unit has, so a program of many units has one copy. gdb
+loads it from a program in a directory it trusts (`add-auto-load-safe-path`,
+or `set auto-load safe-path` in `~/.config/gdb/gdbinit`); from any other it
+says how to trust it, and shows the values as C's. `sable debug --gdb`
+starts gdb (`$GDB`, else `gdb`) trusting the program; `--write-plugin
+<path.py> --gdb` writes the printers out, for `source`. They show what the
+lldb plugin shows, in gdb's form:
+
+```
+greeting = "hello, world"
+numbers = count = 3 = {10, 20, 30}
+rect = Rect(width: 2, height: 3)
+pet = Values.Dog = {[value] = {breed = "collie"}}
+node = Values.Node = {value = 7, label = "seven", next = none, [strong] = 2}
+ages = count = 1 = {["ann"] = 31}
+times = Values.main$closure0 = {scale = 3}
+```
+
+gdb names a function by its linkage name (`Demo.describe<Int>`), and `break
+Steps.triple` finds one that is no generic's; `sable-break Demo.describe`
+sets a breakpoint in every instance of a generic (`rbreak` by a POSIX basic
+regular expression). A cycle of objects is shown to gdb's `print
+max-depth`. Not in gdb: `p` in Sable's syntax (gdb's `print` reads C), and
+an unspecialised frame named for its type arguments. `GdbTests` drives gdb
+on Linux and is skipped, with why, where there is none.
 `tests/Sable.CodeGen.Tests/DebuggerFormatterTests.cs` drives the real lldb;
 it passes vacuously where lldb cannot trace a process — as in the emulated
 x64 container on an arm64 Mac, where lldb 21 launches the program but it
@@ -3193,17 +3284,33 @@ backtrace, and for `b 'Demo.describe<Int>'` (the symbol is still
 `sable.Demo.describe$of$Int`). An `@inline_layout` value is described as the
 block holding its bytes (`S$inline`, over `$block`: header, length,
 capacity, then its fixed-size fields packed as `InlineLayout` lays them
-out), which the plugin shows as those fields; a pointer into the bytes is a
-pointer to the fields. The standard library's files are in the compiler, not
+out, then `$varying`, a union of its variable-size fields in storage order:
+`S.f$inline_bounded<w>`, `S.f$inline_grow`, a nested `S$inline_value`, each
+with a size, which a PDB keeps), which the plugin shows as those fields,
+walking the variable-size ones' bytes as `runtime/inline_layout.c` does
+(bounded counts, LEB128 counts, arrays of fixed- and variable-size structs);
+a pointer into the bytes is a pointer to the fields. The standard library's files are in the compiler, not
 on disk: their text is carried in the DWARF 5 line table
 (`DW_LNCT_LLVM_source`, `Pipeline.EmbeddedSources`), so stepping into the
 library shows its lines. An optimised build's unit says `isOptimized`.
 For Windows the same nodes are written as CodeView (the
 `"CodeView"` module flag), which lld gathers into the PDB beside the
 executable, and which Windows' debuggers read (`AWindowsTargetIsDescribedInCodeView`
-compiles a Windows object and finds `.debug$S` in it, no DWARF); the debugger
-tests still drive lldb with the plugin's DWARF-shaped names, and are run on
-macOS and Linux only.
+compiles a Windows object and finds `.debug$S` in it, no DWARF). CodeView
+has no place for a file's text: the library's files are written out once to
+`$SABLE_HOME/sources/<hash of name and text>/` (`LibrarySourceFiles`), and
+the PDB names them there. lldb reads the PDB (lldb 23 on Windows, with its
+Python), and the debugger tests run there too, but CodeView keeps no typedef
+of a variable's type, the Sable name: lldb names a scalar by C (`Int` is
+`long long`, `Char` `char32_t`), an optional class is the class, and it names
+a function by its public symbol (`sable.Steps.triple`). The plugin names the
+rest as Sable writes them — a list, a union, an optional, a class, a closure
+by its type less its suffix (`[Int]$list` is `[Int]`), `SableString *` as
+`String` — and a function without the `sable.`, and its `b` allows it; an
+enum's enumeration is named as the enum in CodeView. lldb does not find
+`sable.debug.types` in a PDB (its `S_LDATA32` is there), so an existential
+shows its dynamic type and not its value. The tests a PDB cannot pass are
+skipped on Windows, each with its reason.
 
 *Values whose type only metadata knows* (#297 stage 9). In code compiled once
 (`-generics=unspecialised`) a variable of a type laid out at run time — `T`,
@@ -3295,42 +3402,19 @@ Not yet:
   run it with `SBFrame.EvaluateExpression` on a C call of the symbol, or by
   `SBThread` stepping a hand-made call frame; a computed property is a call
   of its getter.
-- An `@inline_layout` value's variable-size fields (bounded and grow-only
-  arrays, nested variable-size structs), whose offsets are only found by
-  walking the bytes. The runtime's descriptor (`SableInlineLayout`,
-  `@"sable.inline.<type>"`) has the walk's kinds, widths and counts, but not
-  what the plugin needs besides: the block holds no pointer to it, it has no
-  field names, and a scalar's kind does not say signed, unsigned or float.
-  The DWARF needs, for each variable-size field, a member of an
-  `S$variable` struct named by the field, typed for its element (a scalar
-  as itself, a struct as its `$fields`) with its count's encoding (a bounded
-  array's width, a varint); and the descriptor a `DIGlobalVariable`
-  (`S$layout`) for the plugin to walk the slots by, as `skip_value` does.
-- The library's text under CodeView, which has no place for it; debugger
-  tests against a PDB on Windows, which need a Windows runner with
-  `lldb.exe` or `cdb` and the PDB the linker writes (`/DEBUG`), and a test
-  of what
-  `cdb` shows of the `$ref`/`$list` typedefs, which no formatter there reads
-  (a `.natvis` file would be its plugin: one `<Type>` per suffix above,
-  embedded with `/NATVIS`).
-- The plugin loaded without importing it on Linux. lldb loads a program's
-  scripts only from a macOS `.dSYM`; on ELF it reads neither
-  `.debug_gdb_scripts` (gdb's) nor any other section of Python. Recent
-  lldbs (from about 19 and 20) read summary strings from an
-  `.lldbsummaries` section and formatter bytecode from `.lldbformatters`,
-  neither of which runs Python (not checked here: macOS's lldb loads the
-  `.dSYM`'s script): the formatters would have to be recompiled into that bytecode
-  (`lldb/examples/python/formatter_bytecode.py` compiles a subset of
-  Python), which these, reading the runtime's layouts with loops and
-  checks, are well beyond. What is left is `sable debug`, which imports
-  it, and a line in `~/.lldbinit`.
-- gdb (not tried here; there is none on this machine): the same DWARF
-  should read in gdb, but a dotted name is likely read as a member access
-  in C, so a breakpoint by name needs quoting or a command of its own; it needs the formatters as gdb's Python pretty
-  printers (`gdb.printing.RegexpCollectionPrettyPrinter` over the same
-  suffixes, `gdb.Value` in place of `SBValue`), loaded from a
-  `.debug_gdb_scripts` section the build writes on ELF, and the
-  breakpoint and `p` commands as `gdb.Command`s.
+- A scalar's Sable name from a PDB (`Int`, not `long long`), and an optional
+  class told from the class there: CodeView keeps no typedef of a
+  variable's type, and lldb gives a formatter no way to rename a C scalar.
+  A `.natvis` file (one `<Type>` per suffix above, embedded with `/NATVIS`)
+  would be Visual Studio's and WinDbg's plugin; not tried.
+- In gdb: `p` in Sable's syntax, and an unspecialised frame named for its
+  type arguments (a frame decorator).
+- A Sable language code. lldb 19 shows variables for a unit of `DW_LANG_C`,
+  `C11`, `C_plus_plus_14`, `Rust`, `D`, `Pascal83` and `Dylan`, and none for
+  `Swift`, `Zig` or `Mojo` ("no plugin for the language"); clang 19 takes no
+  `DW_LANG_Odin` or `Nim`. The codes that keep the variables are other
+  languages', which gdb and other tools would read as those: the unit stays
+  `DW_LANG_C` until a debugger reads a code of Sable's own.
 
 ### Incremental builds, as implemented
 

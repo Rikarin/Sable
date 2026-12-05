@@ -120,11 +120,14 @@ internal static partial class TestRunner {
 
         var (chosen, filteredOut) = Parse(described.Output);
 
-        // The seed the run's property tests make their cases from, if one was given.
-        var seed = harnessArguments.SkipWhile(static a => a != "--seed").Take(2).ToList();
+        // The seed the run's property tests make their cases from, and what
+        // their cases are scaled by, as the harness chose them: every process
+        // is given the same, a seed of 'random' chosen once.
+        var (seed, scale) = PropertySettings(described.Output);
+        List<string> properties = seed is null || scale is null ? [..Valued(harnessArguments, "--seed"), ..Valued(harnessArguments, "--cases-scale")] : ["--seed", seed, "--cases-scale", scale];
         var events = settings.Events ? new TestEvents(output) : null;
         if (events is null) {
-            output.WriteLine($"running {chosen.Count} test{Plural(chosen.Count)}");
+            output.WriteLine($"running {chosen.Count} test{Plural(chosen.Count)}{(seed is null || scale is null ? "" : $" (seed {seed}, cases scale {scale})")}");
         } else {
             events.Begin(chosen);
         }
@@ -160,7 +163,7 @@ internal static partial class TestRunner {
 
         var run = new BatchRun(
             executable,
-            seed,
+            properties,
             settings,
             test => {
                 lock (gate) {
@@ -213,6 +216,29 @@ internal static partial class TestRunner {
 
         return failures.Count == 0 ? 0 : 1;
     }
+
+    /// <summary>
+    ///     The seed and the cases' scale the harness's property tests use, as
+    ///     <c>--describe</c>'s last line gives them; null where it does not.
+    /// </summary>
+    internal static (string? Seed, string? Scale) PropertySettings(string described) {
+        foreach (var line in described.Split('\n')) {
+            if (!line.StartsWith("{\"filteredOut\"", StringComparison.Ordinal)) {
+                continue;
+            }
+
+            using var parsed = JsonDocument.Parse(line);
+            var settings = parsed.RootElement;
+            var seed = settings.TryGetProperty("seed", out var number) ? number.GetRawText() : null;
+            var scale = settings.TryGetProperty("casesScale", out var factor) ? factor.GetString() : null;
+            return (seed, scale);
+        }
+
+        return (null, null);
+    }
+
+    /// <summary>An option and its value, as the arguments give it; nothing where they do not.</summary>
+    static IEnumerable<string> Valued(IReadOnlyList<string> arguments, string option) => arguments.SkipWhile(a => a != option).Take(2);
 
     /// <summary>
     ///     The tests <c>--describe</c> printed, a JSON object a line, and how
@@ -335,7 +361,7 @@ internal static partial class TestRunner {
     static readonly TimeSpan TellGrace = TimeSpan.FromSeconds(3);
 
     /// <summary>Runs the tests of batches.</summary>
-    sealed class BatchRun(string executable, IReadOnlyList<string> seed, Settings settings, Action<TestEntry> started, Action<TestEntry> runningLong, Action<Outcome> note) {
+    sealed class BatchRun(string executable, IReadOnlyList<string> properties, Settings settings, Action<TestEntry> started, Action<TestEntry> runningLong, Action<Outcome> note) {
         public void Run(IReadOnlyList<TestEntry> batch) {
             var left = batch.ToList();
             while (left.Count > 0) {
@@ -354,7 +380,7 @@ internal static partial class TestRunner {
 
         /// <summary>A process for the tests: what came of as many as it ran, at least the first.</summary>
         List<Outcome> RunSome(IReadOnlyList<TestEntry> tests, int attempt, bool announce) {
-            List<string> arguments = ["--run-tests", "--grace", "60000000000", ..seed];
+            List<string> arguments = ["--run-tests", "--grace", "60000000000", ..properties];
             if (attempt > 1) {
                 arguments.AddRange(["--attempt", attempt.ToString(CultureInfo.InvariantCulture)]);
             }

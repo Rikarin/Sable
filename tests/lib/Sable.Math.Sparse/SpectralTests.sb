@@ -1,0 +1,178 @@
+module SpectralTests
+
+// Lanczos and Chebyshev: eigenpairs against the Poisson grid's known
+// spectrum, the iteration as a solver, a smoother and a preconditioner.
+
+import Sable.Math
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+@test
+fn lanczosFindsThePoissonGridsExtremeEigenvalues() {
+    let extent = 12
+    let a = poisson(extent)
+    let (values, vectors) = Lanczos.eigenpairs(of: a, count: 2, largest: false, steps: 60)
+    assertNear(values[0], eigenvalue(extent, 1, 1), 1e-10)
+    assertNear(values[1], eigenvalue(extent, 1, 2), 1e-8)
+    // The vector is the mode, up to its sign and length.
+    let mode = eigenvector(extent, 1, 1)
+    let scale = norm2(mode)
+    let sign = vectors[0][0] * mode[0] > 0 ? 1.0 : -1.0
+    for i in 0..<mode.count {
+        assertNear(vectors[0][i] * sign, mode[i] / scale, 1e-8)
+    }
+
+    let (top, _) = Lanczos.eigenpairs(of: a, count: 1, largest: true, steps: 60)
+    assertNear(top[0], eigenvalue(extent, extent, extent), 1e-10)
+    let bounds = Lanczos.bounds(of: a, steps: 60)
+    assertNear(bounds.lower, values[0], 1e-10)
+    assertNear(bounds.upper, top[0], 1e-10)
+}
+
+@test
+fn eigenpairsAreEigenpairs() {
+    var random = SeededRandomNumberGenerator(seed: 3)
+    let size = 9
+    let dense = indefiniteSymmetric(&random, size)
+    let a = SparseMatrix<F64>(rows: size, columns: size, dense: dense)
+    let (values, vectors) = Lanczos.eigenpairs(of: a, count: size, largest: true, steps: size)
+    assertEqual(values.count, size)
+    for k in 0..<size {
+        let av = product(a, vectors[k])
+        assertClose(av, times(vectors[k], values[k]), 1e-9)
+        assertNear(norm2(vectors[k]), 1, 1e-12)
+        if k > 0 {
+            expect(values[k] <= values[k - 1])
+        }
+    }
+}
+
+@test
+fn anInvariantSpaceEndsTheProcessEarly() {
+    // Two distinct eigenvalues: the Krylov space is two vectors whatever
+    // the start.
+    let a = SparseMatrix<F64>(diagonal: [2, 2, 2, 5, 5, 5])
+    let (values, _) = Lanczos.eigenpairs(of: a, count: 6, largest: false, steps: 6)
+    assertEqual(values.count, 2)
+    assertNear(values[0], 2, 1e-12)
+    assertNear(values[1], 5, 1e-12)
+    let empty = SparseMatrixBuilder<F64>(rowCount: 0, columnCount: 0).build()
+    expect(Lanczos.bounds(of: empty, steps: 3) == (lower: 0.0, upper: 0.0))
+    expect(Lanczos.eigenpairs(of: empty, count: 1, largest: true, steps: 3).values.count == 0)
+    expectPanic("not square") { _ = Lanczos.bounds(of: rectangular(3, 2)) }
+}
+
+@test
+fn lanczosIsTheSameBitsAtAnyDegree() {
+    let a = poisson(70)
+    let serial = Lanczos.eigenpairs(of: a, count: 1, largest: true, steps: 8, degree: 1)
+    for degree in [0, 2, 16] {
+        let other = Lanczos.eigenpairs(of: a, count: 1, largest: true, steps: 8, degree: degree, grain: 37)
+        assertSameBits(other.values, serial.values)
+        assertSameBits(other.vectors[0], serial.vectors[0])
+    }
+}
+
+@test
+fn chebyshevWithTheExactBoundsSolvesThePoissonGrid() {
+    let extent = 16
+    let a = poisson(extent)
+    let chebyshev = Chebyshev(a, lower: eigenvalue(extent, 1, 1), upper: eigenvalue(extent, extent, extent))
+    let right = exactRight(a.rowCount)
+    var x = F64[>..](repeating: 0, count: a.rowCount)
+    let report = chebyshev.solve(right, &x, iterations: 400, tolerance: SolveTolerance(relative: 1e-10))
+    expect(report.converged, "\(report)")
+    var y = F64[>..](repeating: 0, count: a.rowCount)
+    _ = ConjugateGradient(a).solve(right, &y, iterations: 400)
+    assertClose(x, y, 1e-8)
+}
+
+@test
+fn chebyshevWithEstimatedBoundsAndAPreconditionerConverges() {
+    let a = poisson(12)
+    let right = exactRight(a.rowCount)
+    var x = F64[>..](repeating: 0, count: a.rowCount)
+    let jacobi = Preconditioner(a, kind: .Jacobi)
+    let chebyshev = Chebyshev.estimating(a, preconditioner: jacobi, lanczosSteps: 40, lowerShare: 0.9)
+    let report = chebyshev.solve(right, &x, iterations: 600, tolerance: SolveTolerance(relative: 1e-9))
+    expect(report.converged, "\(report)")
+    assertEqual(report.preconditioner, .Jacobi)
+    var plain = F64[>..](repeating: 0, count: a.rowCount)
+    expect(Chebyshev.estimating(a, lanczosSteps: 40, lowerShare: 0.9).solve(right, &plain, iterations: 600, tolerance: SolveTolerance(relative: 1e-9)).converged)
+}
+
+@test
+fn anIntervalOfOnePointIsRichardsonsIteration() {
+    let a = SparseMatrix<F64>(diagonal: [3, 3, 3])
+    var x = F64[>..](repeating: 0, count: 3)
+    let report = Chebyshev(a, lower: 3, upper: 3).solve([3, 6, 9], &x, iterations: 2)
+    assertEqual(x, [1, 2, 3])
+    assertEqual(report.residual, 0)
+}
+
+@test
+fn chebyshevSmoothsTheHighFrequencies() {
+    let extent = 16
+    let a = poisson(extent)
+    let smoother = Chebyshev.smoothing(a, steps: 3)
+    // Three steps damp every mode of the interval by at least 1/T₃(σ),
+    // σ = (upper + lower)/(upper − lower); the smoothest, below it, least.
+    let sigma = (smoother.upper + smoother.lower) / (smoother.upper - smoother.lower)
+    let bound = 1 / (4 * sigma * sigma * sigma - 3 * sigma)
+    var ratios: F64[>..] = []
+    for mode in [1, 8, 12, 16] {
+        let error = eigenvector(extent, mode, mode)
+        var x = error
+        smoother.smooth(F64[>..](repeating: 0, count: a.rowCount), &x, sweeps: 3)
+        let ratio = norm2(x) / norm2(error)
+        ratios.append(ratio)
+        if eigenvalue(extent, mode, mode) >= smoother.lower {
+            expect(ratio <= bound * (1 + 1e-9), "mode \(mode) fell to \(ratio), not \(bound)")
+        }
+    }
+
+    expect(ratios[0] > bound && ratios[0] < 1, "the smoothest mode fell to \(ratios[0])")
+}
+
+@test
+fn aChebyshevPolynomialPreconditionsConjugateGradients() {
+    let a = poisson(20)
+    let right = exactRight(a.rowCount)
+    let polynomial = Chebyshev.estimating(a, lanczosSteps: 30, lowerShare: 0.5, steps: 6)
+    var x = F64[>..](repeating: 0, count: a.rowCount)
+    let preconditioned = ConjugateGradient(a as any LinearOperator, preconditioner: polynomial).solve(right, &x, iterations: 400, tolerance: SolveTolerance(relative: 1e-10))
+    var y = F64[>..](repeating: 0, count: a.rowCount)
+    let plain = ConjugateGradient(a, kind: .None).solve(right, &y, iterations: 400, tolerance: SolveTolerance(relative: 1e-10))
+    expect(preconditioned.converged && plain.converged)
+    expect(preconditioned.iterations * 3 < plain.iterations * 2, "\(preconditioned.iterations) against \(plain.iterations)")
+    assertEqual(preconditioned.preconditioner, .Custom)
+    assertClose(x, y, 1e-8)
+}
+
+@test
+fn chebyshevIsTheSameBitsAtAnyDegreeAndGrain() {
+    let a = poisson(70)
+    let chebyshev = Chebyshev(a, lower: 0.01, upper: 8)
+    let right = smoothRight(a.rowCount)
+    var serial = F64[>..](repeating: 0, count: a.rowCount)
+    _ = chebyshev.solve(right, &serial, iterations: 10, degree: 1)
+    for (degree, grain) in [(0, 0), (2, 1), (4, 37), (16, 512)] {
+        var x = F64[>..](repeating: 0, count: a.rowCount)
+        _ = chebyshev.solve(right, &x, iterations: 10, degree: degree, grain: grain)
+        assertSameBits(x, serial)
+    }
+}
+
+@test
+fn badIntervalsAndShapesAreRefused() {
+    let a = poisson(3)
+    expectPanic("eigenvalues in") { _ = Chebyshev(a, lower: 0, upper: 1) }
+    expectPanic("eigenvalues in") { _ = Chebyshev(a, lower: 2, upper: 1) }
+    expectPanic("a polynomial of 0 steps") { _ = Chebyshev(a, lower: 1, upper: 2, steps: 0) }
+    expectPanic("not square") { _ = Chebyshev(rectangular(3, 2), lower: 1, upper: 2) }
+    expectPanic("a lower share of") { _ = Chebyshev.estimating(a, lowerShare: 0) }
+    var x: F64[>..] = []
+    let empty = SparseMatrixBuilder<F64>(rowCount: 0, columnCount: 0).build()
+    assertEqual(Chebyshev(empty, lower: 1, upper: 2).solve([], &x, iterations: 3).iterations, 0)
+}

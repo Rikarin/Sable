@@ -1,0 +1,97 @@
+module Sable.Math.Sparse
+
+/// A symmetric matrix kept as its lower triangle, diagonal included: about
+/// half a `SparseMatrix`'s entries for a mesh's Laplacian. The entry above
+/// the diagonal at `(i, j)` is the one kept at `(j, i)`.
+///
+/// Its product `A·x` is the lower triangle's rows, shared out between
+/// threads as a `SparseMatrix`'s are, and then the strict triangle's
+/// transpose, added on this thread in row order: the same bits on any
+/// number of threads, though not the same bits as the full matrix's
+/// product, whose sums run in another order.
+///
+/// ```sable
+/// let full = SparseMatrix<F64>(rows: 2, columns: 2, dense: [4, 1, 1, 3])
+/// let a = SymmetricSparseMatrix(full)
+/// assert(a.lower.nonZeroCount == 3 && a[0, 1] == 1 && a.toFull() == full)
+/// var y = F64[>..](repeating: 0, count: 2)
+/// a.multiply([1, 1], into: &y)
+/// assert(y == [5, 4])
+/// ```
+@derive(Equatable, Debug)
+public struct SymmetricSparseMatrix<T: SparseScalar>: Sendable {
+    /// The lower triangle, diagonal included: every entry kept.
+    public let lower: SparseMatrix<T>
+
+    /// The lower triangle of a square matrix, which is taken to be
+    /// symmetric: what is above the diagonal is not read.
+    public init(_ matrix: SparseMatrix<T>) {
+        precondition(matrix.isSquare, "a symmetric matrix of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        lower = matrix.lowerTriangle()
+    }
+
+    /// A lower triangle as it is; an entry above the diagonal traps.
+    ///
+    /// ```sable
+    /// let l = SparseMatrix<F64>(rows: 2, columns: 2, dense: [2, 0, -1, 2])
+    /// assert(SymmetricSparseMatrix(lower: l).toFull()[0, 1] == -1)
+    /// ```
+    public init(lower triangle: SparseMatrix<T>) {
+        precondition(triangle.isSquare, "a symmetric matrix of \(triangle.rowCount) by \(triangle.columnCount), which is not square")
+        for row in 0..<triangle.rowCount {
+            let end = triangle.rowStart[row + 1]
+            precondition(end == triangle.rowStart[row] || triangle.columnIndex[end - 1] <= row, "row \(row) has an entry above the diagonal")
+        }
+
+        lower = triangle
+    }
+
+    /// How many rows it has.
+    public var rowCount: Int => lower.rowCount
+
+    /// How many columns it has: as many as rows.
+    public var columnCount: Int => lower.rowCount
+
+    /// How many entries are kept: the lower triangle's.
+    public var nonZeroCount: Int => lower.nonZeroCount
+
+    /// The entry of a row and a column, either side of the diagonal.
+    public subscript(row: Int, column: Int) -> T {
+        get {
+            return row >= column ? lower[row, column] : lower[column, row]
+        }
+    }
+
+    /// Both triangles, as a `SparseMatrix`.
+    public fn toFull() -> SparseMatrix<T> {
+        return lower + lower.lowerTriangle(offset: -1).transposed()
+    }
+
+    /// Writes `A·x` into `y`, as the type's summary says.
+    public fn multiply(_ x: T[:], into y: inout T[:], degree: Int = 0, grain: Int = 0) {
+        multiplyBoth(x, &y, degree, grain)
+    }
+
+    fn multiplyBoth(_ x: T[:], _ y: inout T[:], _ degree: Int, _ grain: Int) {
+        lower.multiply(x, into: &y, degree: degree, grain: grain)
+        for row in 0..<lower.rowCount {
+            let xr = x[row]
+            for index in lower.rowStart[row]..<lower.rowStart[row + 1] {
+                let column = lower.columnIndex[index]
+                if column < row {
+                    y[column] = y[column] + lower.value[index] * xr
+                }
+            }
+        }
+    }
+}
+
+extension SymmetricSparseMatrix: LinearOperator where T == F64 {
+    // The generic product's name, for the protocol (see SparseMatrix's).
+    public fn multiply(_ x: F64[:], into y: inout F64[:], degree: Int, grain: Int) {
+        multiplyBoth(x, &y, degree, grain)
+    }
+
+    /// Itself.
+    public var transpose: (any LinearOperator)? => self
+}

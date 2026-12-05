@@ -1,0 +1,701 @@
+module Sable.Drawing
+
+// A variable font: its axes (fvar), each axis's value normalized to -1 to 1
+// about its default and mapped through avar's segments, its glyphs' points
+// moved by gvar's deltas, each tuple's scaled by how far the coordinates
+// are within its region (points a tuple leaves out moved by interpolating
+// those it names, contour by contour), and its advances by HVAR's item
+// variation store. Every read is checked against its table's end: what is
+// malformed varies nothing. CFF2 outlines are not read (Font refuses them).
+
+/// An axis of a variable font's design space, from fvar: its tag ("wght",
+/// "wdth", "slnt", "opsz", "ital" or one of the font's own) and the values
+/// it takes, in the axis's own units.
+public struct FontAxis: Sendable {
+    public var tag: String
+    public var minimum: F32
+    public var defaultValue: F32
+    public var maximum: F32
+
+    public init(tag: String, minimum: F32, defaultValue: F32, maximum: F32) {
+        self.tag = tag
+        self.minimum = minimum
+        self.defaultValue = defaultValue
+        self.maximum = maximum
+    }
+}
+
+/// Where a variable font's tables are, as offsets into its bytes and the
+/// ends of each; 0 for one it has not.
+struct FontVariationTables: Sendable {
+    var fvar: Int = 0
+    var fvarEnd: Int = 0
+    var avar: Int = 0
+    var avarEnd: Int = 0
+    var gvar: Int = 0
+    var gvarEnd: Int = 0
+    var hvar: Int = 0
+    var hvarEnd: Int = 0
+
+    init() { }
+
+    init(_ directory: FontDirectory, _ glyf: Bool) {
+        if let t = directory.find("fvar") {
+            fvar = t.offset
+            fvarEnd = t.offset + t.length
+        }
+
+        if let t = directory.find("avar") {
+            avar = t.offset
+            avarEnd = t.offset + t.length
+        }
+
+        if glyf {
+            if let t = directory.find("gvar") {
+                gvar = t.offset
+                gvarEnd = t.offset + t.length
+            }
+        }
+
+        if let t = directory.find("HVAR") {
+            hvar = t.offset
+            hvarEnd = t.offset + t.length
+        }
+    }
+}
+
+extension Font {
+    /// The axes of a variable font, in fvar's order: none for a font of one
+    /// design.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestVar.ttf")
+    /// assert(font.axes.map { $0.tag } == ["wght", "wdth"])
+    /// assert(font.axes[0].minimum == 100 && font.axes[0].defaultValue == 400 && font.axes[0].maximum == 900)
+    /// let plain = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// assert(plain.axes.isEmpty)
+    /// ```
+    public var axes: FontAxis[>..] {
+        get {
+            var found: FontAxis[>..] = []
+            let f = variable.fvar
+            if f == 0 || f + 16 > variable.fvarEnd {
+                return found
+            }
+
+            let at = f + fontU16(bytes, f + 4)
+            let count = fontU16(bytes, f + 8)
+            let size = fontU16(bytes, f + 10)
+            if size < 20 || at + count * size > variable.fvarEnd {
+                return found
+            }
+
+            for k in 0..<count {
+                let a = at + k * size
+                let tag = String.fromUtf8Lossy(bytes[a..<a + 4])
+
+                let low = F32(fontI32(bytes, a + 4)) / 65536
+                let mid = F32(fontI32(bytes, a + 8)) / 65536
+                let high = F32(fontI32(bytes, a + 12)) / 65536
+                if low > mid || mid > high {
+                    return []
+                }
+
+                found.append(FontAxis(tag: tag, minimum: low, defaultValue: mid, maximum: high))
+            }
+
+            return found
+        }
+    }
+
+    /// The font at the given values of its axes, each clamped to its axis,
+    /// a later value of a tag over an earlier one; tags the font has no
+    /// axis of are ignored, and axes not given keep their defaults. The
+    /// outlines (gvar) and advances (HVAR) are those of that design; other
+    /// metrics, kerning and positioning stay the default's.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestVar.ttf")
+    /// let box = font.glyph(for: 'I')!
+    /// let bold = font.varied([("wght", 900)])
+    /// assert(bold.advance(of: box) > font.advance(of: box))
+    /// let thin = try! font.outline(of: box).bounds.width
+    /// assert(try! bold.outline(of: box).bounds.width > thin)
+    /// assert(font.varied([("wght", 400)]).advance(of: box) == font.advance(of: box))
+    /// ```
+    public fn varied(_ settings: (String, F32)[:]) -> Font {
+        var result = self
+        let list = axes
+        if list.isEmpty {
+            return result
+        }
+
+        var values: F32[>..] = []
+        for axis in list {
+            values.append(axis.defaultValue)
+        }
+
+        for (tag, value) in settings {
+            for k in 0..<list.count {
+                if list[k].tag == tag && value == value {
+                    values[k] = value
+                }
+            }
+        }
+
+        var normalized: F32[>..] = []
+        var varies = false
+        for k in 0..<list.count {
+            let a = list[k]
+            let v = values[k] < a.minimum ? a.minimum : (values[k] > a.maximum ? a.maximum : values[k])
+            var n: F32 = 0
+            if v < a.defaultValue {
+                n = (v - a.defaultValue) / (a.defaultValue - a.minimum)
+            } else if v > a.defaultValue {
+                n = (v - a.defaultValue) / (a.maximum - a.defaultValue)
+            }
+
+            n = avarMapped(k, f2dot14Rounded(n))
+            normalized.append(n)
+            varies = varies || n != 0
+        }
+
+        result.coordinates = varies ? normalized : []
+        return result
+    }
+
+    /// The coordinate mapped through avar's segment map of the axis: the
+    /// coordinate itself where there is none, or it is malformed.
+    fn avarMapped(_ axis: Int, _ v: F32) -> F32 {
+        let a = variable.avar
+        if a == 0 || a + 8 > variable.avarEnd || axis >= fontU16(bytes, a + 6) {
+            return v
+        }
+
+        var at = a + 8
+        for _ in 0..<axis {
+            if at + 2 > variable.avarEnd {
+                return v
+            }
+
+            at += 2 + 4 * fontU16(bytes, at)
+        }
+
+        if at + 2 > variable.avarEnd {
+            return v
+        }
+
+        let count = fontU16(bytes, at)
+        at += 2
+        if count == 0 || at + 4 * count > variable.avarEnd {
+            return v
+        }
+
+        var lastFrom: F32 = 0
+        var lastTo: F32 = 0
+        for k in 0..<count {
+            let from = F32(fontI16(bytes, at + 4 * k)) / 16384
+            let to = F32(fontI16(bytes, at + 4 * k + 2)) / 16384
+            if v == from {
+                return to
+            }
+
+            if v < from {
+                if k == 0 || from == lastFrom {
+                    return k == 0 ? v : to
+                }
+
+                return f2dot14Rounded(lastTo + (to - lastTo) * (v - lastFrom) / (from - lastFrom))
+            }
+
+            lastFrom = from
+            lastTo = to
+        }
+
+        return v
+    }
+
+    /// The glyph's advance varied by HVAR, in font units, unrounded: 0
+    /// without HVAR, or where it is malformed.
+    fn advanceDelta(_ glyph: Int) -> F32 {
+        let h = variable.hvar
+        let end = variable.hvarEnd
+        if h == 0 || h + 20 > end {
+            return 0
+        }
+
+        let store = fontU32(bytes, h + 4)
+        let mapping = fontU32(bytes, h + 8)
+        var outer = 0
+        var inner = glyph
+        if mapping != 0 {
+            let m = h + mapping
+            if m + 4 > end {
+                return 0
+            }
+
+            let format = Int(bytes[m])
+            let entry = Int(bytes[m + 1])
+            var count = 0
+            var data = 0
+            if format == 0 {
+                count = fontU16(bytes, m + 2)
+                data = m + 4
+            } else if format == 1 && m + 6 <= end {
+                count = fontU32(bytes, m + 2)
+                data = m + 6
+            } else {
+                return 0
+            }
+
+            if count == 0 {
+                return 0
+            }
+
+            let size = ((entry >> 4) & 3) + 1
+            let innerBits = (entry & 0x0F) + 1
+            let at = data + size * (glyph < count ? glyph : count - 1)
+            if at + size > end {
+                return 0
+            }
+
+            var value = 0
+            for i in 0..<size {
+                value = value << 8 | Int(bytes[at + i])
+            }
+
+            outer = value >> innerBits
+            inner = value & ((1 << innerBits) - 1)
+        }
+
+        return store == 0 ? 0 : itemDelta(h + store, end, outer, inner)
+    }
+
+    /// The delta of the item (outer, inner) of the item variation store
+    /// at `s`: its deltas, each scaled by its region's scalar, summed.
+    fn itemDelta(_ s: Int, _ end: Int, _ outer: Int, _ inner: Int) -> F32 {
+        if s + 8 > end || outer >= fontU16(bytes, s + 6) || s + 8 + 4 * (outer + 1) > end {
+            return 0
+        }
+
+        let regions = s + fontU32(bytes, s + 2)
+        let d = s + fontU32(bytes, s + 8 + 4 * outer)
+        if regions + 4 > end || d + 6 > end {
+            return 0
+        }
+
+        let axisCount = fontU16(bytes, regions)
+        let regionCount = fontU16(bytes, regions + 2)
+        if regions + 4 + 6 * axisCount * regionCount > end {
+            return 0
+        }
+
+        let items = fontU16(bytes, d)
+        let words = fontU16(bytes, d + 2)
+        let long = (words & 0x8000) != 0
+        let wordCount = words & 0x7FFF
+        let indexCount = fontU16(bytes, d + 4)
+        if inner >= items || wordCount > indexCount {
+            return 0
+        }
+
+        let rowSize = long ? 4 * wordCount + 2 * (indexCount - wordCount) : 2 * wordCount + (indexCount - wordCount)
+        let row = d + 6 + 2 * indexCount + inner * rowSize
+        if row + rowSize > end {
+            return 0
+        }
+
+        var sum: F32 = 0
+        var at = row
+        for j in 0..<indexCount {
+            var delta = 0
+            if j < wordCount {
+                delta = long ? fontI32(bytes, at) : fontI16(bytes, at)
+                at += long ? 4 : 2
+            } else {
+                delta = long ? fontI16(bytes, at) : Int(bytes[at] unchecked as I8)
+                at += long ? 2 : 1
+            }
+
+            let which = fontU16(bytes, d + 6 + 2 * j)
+            if delta == 0 || which >= regionCount {
+                continue
+            }
+
+            sum += F32(delta) * regionScalar(regions + 4 + 6 * axisCount * which, axisCount)
+        }
+
+        return sum
+    }
+
+    /// How far the coordinates are within the region at `at`: each axis's
+    /// (start, peak, end) a tent, their product.
+    fn regionScalar(_ at: Int, _ axisCount: Int) -> F32 {
+        var scalar: F32 = 1
+        for i in 0..<axisCount {
+            let start = F32(fontI16(bytes, at + 6 * i)) / 16384
+            let peak = F32(fontI16(bytes, at + 6 * i + 2)) / 16384
+            let end = F32(fontI16(bytes, at + 6 * i + 4)) / 16384
+            let v = i < coordinates.count ? coordinates[i] : 0
+            scalar *= tent(v, start, peak, end)
+            if scalar == 0 {
+                return 0
+            }
+        }
+
+        return scalar
+    }
+
+    /// The gvar deltas of the glyph's `count` points (its own, or one per
+    /// component, then the four phantom points), added into `dx` and `dy`;
+    /// `xs`, `ys` and `ends` are its own points and where its contours end,
+    /// for points a tuple leaves out. False where it has none.
+    fn glyphDeltas(_ glyph: Int, _ count: Int, _ xs: F32[:], _ ys: F32[:], _ ends: Int[:], _ dx: inout F32[>..], _ dy: inout F32[>..]) -> Bool {
+        let g = variable.gvar
+        let end = variable.gvarEnd
+        if g == 0 || coordinates.isEmpty || g + 20 > end {
+            return false
+        }
+
+        let axisCount = fontU16(bytes, g + 4)
+        let sharedCount = fontU16(bytes, g + 6)
+        let shared = g + fontU32(bytes, g + 8)
+        let glyphs = fontU16(bytes, g + 12)
+        let long = (fontU16(bytes, g + 14) & 1) != 0
+        let array = g + fontU32(bytes, g + 16)
+        if glyph >= glyphs || g + 20 + (long ? 4 : 2) * (glyph + 2) > end || shared + 2 * axisCount * sharedCount > end {
+            return false
+        }
+
+        let from = array + (long ? fontU32(bytes, g + 20 + 4 * glyph) : 2 * fontU16(bytes, g + 20 + 2 * glyph))
+        let to = array + (long ? fontU32(bytes, g + 24 + 4 * glyph) : 2 * fontU16(bytes, g + 22 + 2 * glyph))
+        if to <= from + 4 || to > end {
+            return false
+        }
+
+        dx.removeAll(keepingCapacity: true)
+        dy.removeAll(keepingCapacity: true)
+        for _ in 0..<count {
+            dx.append(0)
+            dy.append(0)
+        }
+
+        let header = fontU16(bytes, from)
+        let tuples = header & 0x0FFF
+        var data = from + fontU16(bytes, from + 2)
+        var reader = GvarReader(bytes: bytes, at: data, end: to)
+        // Without shared point numbers, a tuple without its own moves all.
+        var sharedPoints: Int[>..]? = []
+        if (header & 0x8000) != 0 {
+            sharedPoints = reader.points(count)
+            data = reader.at
+        }
+
+        var at = from + 4
+        var tx: F32[>..] = []
+        var ty: F32[>..] = []
+        var touched: Bool[>..] = []
+        for _ in 0..<tuples {
+            if at + 4 > to {
+                return true
+            }
+
+            let size = fontU16(bytes, at + 0)
+            let index = fontU16(bytes, at + 2)
+            at += 4
+            var peak = shared + 2 * axisCount * (index & 0x0FFF)
+            if (index & 0x8000) != 0 {
+                peak = at
+                at += 2 * axisCount
+            } else if (index & 0x0FFF) >= sharedCount {
+                return true
+            }
+
+            var startAt = -1
+            var endAt = -1
+            if (index & 0x4000) != 0 {
+                startAt = at
+                endAt = at + 2 * axisCount
+                at += 4 * axisCount
+            }
+
+            if at > to {
+                return true
+            }
+
+            let body = data
+            data += size
+            if data > to {
+                return true
+            }
+
+            var scalar: F32 = 1
+            for i in 0..<axisCount {
+                let p = F32(fontI16(bytes, peak + 2 * i)) / 16384
+                let v = i < coordinates.count ? coordinates[i] : 0
+                if startAt < 0 {
+                    if p == 0 {
+                        continue
+                    }
+
+                    if v == 0 || v < (p < 0 ? p : 0) || v > (p > 0 ? p : 0) {
+                        scalar = 0
+                    } else {
+                        scalar *= v / p
+                    }
+                } else {
+                    scalar *= tent(v, F32(fontI16(bytes, startAt + 2 * i)) / 16384, p, F32(fontI16(bytes, endAt + 2 * i)) / 16384)
+                }
+
+                if scalar == 0 {
+                    break
+                }
+            }
+
+            if scalar == 0 {
+                continue
+            }
+
+            var r = GvarReader(bytes: bytes, at: body, end: data)
+            var named = sharedPoints
+            if (index & 0x2000) != 0 {
+                named = r.points(count)
+            }
+
+            guard let points = named else { return true }
+            let n = points.isEmpty ? count : points.count
+            guard let xd = r.deltas(n) else { return true }
+            guard let yd = r.deltas(n) else { return true }
+            if points.isEmpty {
+                for i in 0..<count {
+                    dx[i] += scalar * F32(xd[i])
+                    dy[i] += scalar * F32(yd[i])
+                }
+
+                continue
+            }
+
+            tx.removeAll(keepingCapacity: true)
+            ty.removeAll(keepingCapacity: true)
+            touched.removeAll(keepingCapacity: true)
+            for _ in 0..<count {
+                tx.append(0)
+                ty.append(0)
+                touched.append(false)
+            }
+
+            for k in 0..<n {
+                let p = points[k]
+                if p < count {
+                    tx[p] = F32(xd[k])
+                    ty[p] = F32(yd[k])
+                    touched[p] = true
+                }
+            }
+
+            interpolateUntouched(xs, ys, ends, &tx, &ty, touched)
+            for i in 0..<count {
+                dx[i] += scalar * tx[i]
+                dy[i] += scalar * ty[i]
+            }
+        }
+
+        return true
+    }
+}
+
+/// How far `v` is within the tent of (start, peak, end): 1 at the peak, 0
+/// outside; an axis whose tent is malformed, or whose peak is 0, does not
+/// limit it.
+fn tent(_ v: F32, _ start: F32, _ peak: F32, _ end: F32) -> F32 {
+    if peak == 0 || start > peak || peak > end || (start < 0 && end > 0) {
+        return 1
+    }
+
+    if v < start || v > end {
+        return 0
+    }
+
+    if v == peak {
+        return 1
+    }
+
+    return v < peak ? (v - start) / (peak - start) : (end - v) / (end - peak)
+}
+
+/// The value rounded to F2Dot14's step, as fonts store a coordinate.
+fn f2dot14Rounded(_ v: F32) -> F32 => (v * 16384).rounded() / 16384
+
+/// The deltas of the points a tuple left out, contour by contour, from the
+/// two named points about each (their coordinates and deltas, per axis):
+/// one between them in coordinate takes the delta interpolated between
+/// theirs, one beyond the delta of the nearer; a contour with one named
+/// point moves wholly by its delta; one with none does not move.
+fn interpolateUntouched(_ xs: F32[:], _ ys: F32[:], _ ends: Int[:], _ dx: inout F32[>..], _ dy: inout F32[>..], _ touched: Bool[:]) {
+    var start = 0
+    for end in ends {
+        if end > xs.count || end > touched.count {
+            return
+        }
+
+        var first = -1
+        for i in start..<end {
+            if touched[i] {
+                first = i
+                break
+            }
+        }
+
+        if first >= 0 {
+            var previous = first
+            var i = first + 1
+            var steps = 0
+            while steps < end - start {
+                let k = i >= end ? i - (end - start) : i
+                if touched[k] {
+                    fillBetween(xs, previous, k, start, end, &dx, touched)
+                    fillBetween(ys, previous, k, start, end, &dy, touched)
+                    previous = k
+                }
+
+                i = k + 1
+                steps += 1
+            }
+        }
+
+        start = end
+    }
+}
+
+/// The deltas of the untouched points after `a` up to `b` (around the
+/// contour from `start` to `end`) on one axis.
+fn fillBetween(_ c: F32[:], _ a: Int, _ b: Int, _ start: Int, _ end: Int, _ d: inout F32[>..], _ touched: Bool[:]) {
+    let ca = c[a]
+    let cb = c[b]
+    let da = d[a]
+    let db = d[b]
+    let low = ca < cb ? ca : cb
+    let high = ca < cb ? cb : ca
+    let dLow = ca < cb ? da : db
+    let dHigh = ca < cb ? db : da
+    var i = a + 1 >= end ? start : a + 1
+    while i != b {
+        if !touched[i] {
+            let v = c[i]
+            if ca == cb {
+                d[i] = da == db ? da : 0
+            } else if v <= low {
+                d[i] = dLow
+            } else if v >= high {
+                d[i] = dHigh
+            } else {
+                d[i] = dLow + (v - low) * (dHigh - dLow) / (high - low)
+            }
+        }
+
+        i = i + 1 >= end ? start : i + 1
+    }
+}
+
+/// A reader of gvar's packed point numbers and deltas, each read checked
+/// against the end of its data.
+struct GvarReader {
+    let bytes: U8[:]
+    var at: Int
+    let end: Int
+
+    /// The point numbers: empty for all of them; none where they are
+    /// malformed or name more than `limit`.
+    mutating fn points(_ limit: Int) -> Int[>..]? {
+        if at >= end {
+            return none
+        }
+
+        var count = Int(bytes[at])
+        at += 1
+        if count == 0 {
+            return []
+        }
+
+        if (count & 0x80) != 0 {
+            if at >= end {
+                return none
+            }
+
+            count = (count & 0x7F) << 8 | Int(bytes[at])
+            at += 1
+        }
+
+        if count > limit {
+            return none
+        }
+
+        var found: Int[>..] = []
+        found.reserveCapacity(count)
+        var last = 0
+        while found.count < count {
+            if at >= end {
+                return none
+            }
+
+            let control = Int(bytes[at])
+            at += 1
+            let run = (control & 0x7F) + 1
+            let words = (control & 0x80) != 0
+            for _ in 0..<run {
+                if found.count >= count {
+                    break
+                }
+
+                if at + (words ? 2 : 1) > end {
+                    return none
+                }
+
+                last += words ? fontU16(bytes, at) : Int(bytes[at])
+                at += words ? 2 : 1
+                found.append(last)
+            }
+        }
+
+        return found
+    }
+
+    /// `count` deltas, or none where they are malformed.
+    mutating fn deltas(_ count: Int) -> Int[>..]? {
+        var found: Int[>..] = []
+        found.reserveCapacity(count)
+        while found.count < count {
+            if at >= end {
+                return none
+            }
+
+            let control = Int(bytes[at])
+            at += 1
+            let run = (control & 0x3F) + 1
+            let size = (control & 0xC0) == 0xC0 ? 4 : ((control & 0x80) != 0 ? 0 : ((control & 0x40) != 0 ? 2 : 1))
+            for _ in 0..<run {
+                if found.count >= count {
+                    break
+                }
+
+                if at + size > end {
+                    return none
+                }
+
+                var v = 0
+                if size == 1 {
+                    v = Int(bytes[at] unchecked as I8)
+                } else if size == 2 {
+                    v = fontI16(bytes, at)
+                } else if size == 4 {
+                    v = fontI32(bytes, at)
+                }
+
+                at += size
+                found.append(v)
+            }
+        }
+
+        return found
+    }
+}

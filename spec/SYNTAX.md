@@ -944,6 +944,13 @@ extension U8[:] { fn toString() -> String { } }
   closure, a reference or an array with a buffer. Conformance is by what a
   type is made of, as Sendable's is; a type that declares it is held to it
   (S3490).
+- `AnyObject` (Sable.Core) is met by a class instance: every class and actor,
+  and a type parameter constrained to `AnyObject`, to a protocol that refines
+  it (`protocol Delegate: AnyObject`) or to a class — not an existential, which
+  is a box, and not a struct or an enum, even one that names it (S3023). Such a
+  parameter compares with `===`, is held `weak` or `unowned`
+  (`weak var key: Key?`), and has an `ObjectIdentity`, the object's identity as
+  a `Hashable` value (#578).
 - It may conform the arrays to protocols, `extension<Element: Debug>
   Element[:]: Debug`, and conforms them where its element meets its
   constraints. So every kind of array, and a slice, is Equatable, Hashable and
@@ -2106,8 +2113,45 @@ program's. A file that imports Sable.Testing means that module's `assert` by
 the bare name, as an import's names come before Sable.Core's: a test's
 assertion, checked in every build.
 
-Panics are not catchable in normal code. `Task.catchingPanic { }` exists for
-supervisors and test harnesses only.
+Panics are not catchable in normal code. `Task.catchingPanic { }`
+(Sable.Diagnostics) exists for supervisors and test harnesses only: it runs
+its closure and gives what it returns, or throws the panic's `PanicInfo` — its
+message, place and backtrace — if the closure panicked, and the program goes
+on.
+
+```sable
+do {
+    results.append(try Task.catchingPanic { compile(file) })
+} catch {
+    report("\(error.message) at \(error.site)")    // and the next file
+}
+```
+
+Panics still do not unwind (§18's errors are returns, and there are no
+unwind tables), so a caught panic leaves this behind:
+
+- Nothing is unwound. The calls between the panic and the catch are dropped
+  as they are: the references they held are leaked, their `deinit`s never
+  run; a lock they held (a `Mutex`, an `RwLock`) stays held, so whoever waits
+  for it waits for ever; and what they were changing that outlives them — what
+  the closure captured, a global, an object it reached — may be left half
+  changed. A supervisor drops that state rather than use it again.
+- The runtime's own per-thread state is put back as it was where the catch
+  began: the exclusive accesses in progress, the nesting of releases, the
+  epoch pinned.
+- Only a panic in the closure's own calls, on its own thread, is caught: one
+  with a place in the source (`fatalError`, `precondition`, `assert`, an
+  index out of range, overflow, a none unwrapped). A panic in a task or a
+  thread the closure starts, or in a parallel loop it runs, goes past no
+  executor, loop or C frames that hold state of their own, and ends the
+  program as ever; so do traps with no place (memory run out, every task
+  waiting), a stack overflow and an error that leaves `main`.
+- The closure is synchronous. Called in an async function or an actor's
+  method, it catches what panics in it on that task.
+- The panic hook (`Panic.setHook`) does not run for a panic caught.
+- Under WASI it is unsupported, there being no way to go back up the stack:
+  the closure runs, and a panic in it ends the program, its report saying it
+  was not caught.
 
 ---
 
@@ -2417,6 +2461,9 @@ unsafe {
     let buf = UnsafeBuffer<F32>.viewing(ptr, count: n)
 }
 ```
+
+Where a value is wanted, an `unsafe` block gives its last line, as an `if`'s
+branch does: `let first = unsafe { p.load(as: U8.self) }`.
 
 Sable.Core's raw memory: `RawPtr<T>`, an address and the type of what is
 there (`RawPtr<Opaque>` for C's `void *`), and `NonNull<T>`, one that is not

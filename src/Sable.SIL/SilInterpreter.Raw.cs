@@ -520,6 +520,9 @@ public sealed partial class SilInterpreter {
 
     long _nextLock = 1;
 
+    /// <summary>The last object's <c>object_address</c>: each is 16 past it, as allocations are aligned natively.</summary>
+    long _nextIdentity = 0x1000;
+
     /// <summary>
     ///     A lock or a condition, interpreted: one thread runs every task
     ///     here, so a lock already held would never be released, and a wait

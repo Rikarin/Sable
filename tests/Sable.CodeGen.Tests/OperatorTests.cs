@@ -211,6 +211,51 @@ public sealed class OperatorTests {
             """
         );
 
+    /// <summary>
+    ///     #563: a value of a type parameter bounded by a class is one of
+    ///     that class's objects, so '===' compares it with the class's, an
+    ///     optional, or another of the parameter's: the objects themselves,
+    ///     one reference compared with the other.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void IdentityComparesAValueOfATypeParameterBoundedByAClass(GenericsMode generics) {
+        using var _ = SilGen.UseGenerics(generics);
+        var source = Program(
+            """
+            class Node {
+                init() { }
+            }
+            final class Leaf: Node { }
+            fn index<T: Node>(of wanted: Node, in items: T[:]) -> Int {
+                for at in 0..<items.count {
+                    if items[at] === wanted {
+                        return at
+                    }
+                }
+                return -1
+            }
+            fn differ<T: Node>(_ a: T, _ b: T?, _ c: Node?) -> String {
+                return "\(a !== b) \(b === c) \(a === a) \(c !== a)"
+            }
+            """,
+            """
+                let a = Leaf()
+                let b = Leaf()
+                let items: Leaf[>..] = [a, b]
+                print("\(index(of: b, in: items)) \(index(of: Node(), in: items))")
+                print(differ(a, b, a))
+                print(differ(a, none, none))
+            """
+        );
+        Assert.Equal("1 -1\ntrue false true false\ntrue true true true\n", AssertAgree(source).Stdout);
+
+        var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb")).Sil!);
+        var index = sil.Split("sil @Test.index$")[1].Split("\n}")[0];
+        Assert.Contains("builtin \"ref_identical\"", index, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void LiteralsInArgumentsAndArraysTakeTheParametersOrTheOthersType() =>
         Prints(

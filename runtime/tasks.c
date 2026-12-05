@@ -2754,6 +2754,9 @@ static void step(SableTask *task) {
 
     SableTask *previous = current_task;
     switch_to(task);
+    // A trap in the task goes back no further than a place set in it
+    // (Task.catchingPanic): past here is the executor's.
+    panic_barrier_enter();
     if (task->frame == NULL) {
         task->frame = task->start(task->context);
     }
@@ -2767,6 +2770,7 @@ static void step(SableTask *task) {
 
     __atomic_store_n(&task->suspended, PENDING_NONE, __ATOMIC_RELEASE);
     bool finished = task->resume(task->frame) & 1;
+    panic_barrier_leave();
     if (apart || sable_access_state.count > 0) {
         accesses_swap(&task->accesses);
     }

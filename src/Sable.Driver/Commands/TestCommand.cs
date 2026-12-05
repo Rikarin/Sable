@@ -15,7 +15,7 @@ public sealed class TestCommand : HarnessCommand {
     public override string Summary => "run the @test functions (and, with --doc, the doc examples)";
 
     public override string Usage => """
-        usage: sable test [<file.sb>|<directory>...] [filter...] [--filter <expression>] [--doc] [--bless] [--list] [--exact] [--show-output] [--release] [-g] [-- <harness options>]
+        usage: sable test [<file.sb>|<directory>...] [filter...] [--filter <expression>] [--doc] [--bless] [--list] [--exact] [--show-output] [--release] [-g] [--deny-warnings] [-- <harness options>]
 
         Without a file, tests the package in this directory or the nearest above it: its
         library with the files under tests/, and its dependencies. Its executables are built
@@ -39,6 +39,8 @@ public sealed class TestCommand : HarnessCommand {
           --show-output      show what passing tests print, too
           --release          build optimised (tests build without the optimiser by default)
           -g                 build with debug information
+          --deny-warnings    run nothing, and fail, if building the tests reported any warning: the
+                             compiler's, a manifest's, a generator's (the lints are 'sable check''s)
           --exclusivity=...  keep or drop the dynamic exclusivity checks (kept by default)
           --explicit         run the tests marked explicit too (a test named with --exact is run anyway)
           -j, --jobs <n>     run n tests at once (default: one per processor); --max-parallel is the same
@@ -46,6 +48,8 @@ public sealed class TestCommand : HarnessCommand {
                              over 60 s is said to be); a test's own @test(timeout:) wins
           --seed <n>         make the property tests' cases from this seed, as a failure's report gives it,
                              or from one chosen, with 'random' (default: the same each run)
+          --cases-scale <f>  multiply every property test's cases by f, rounded up, as a nightly run does
+                             (default: SABLE_TEST_CASES_SCALE, else 1); shown beside the seed
           --junit <path>     write the results there too, as JUnit's XML
           --trx <path>       write the results there too, as Visual Studio's TRX
           --json <path>      write the results there too, a JSON object a line; with '-', print the run
@@ -54,7 +58,7 @@ public sealed class TestCommand : HarnessCommand {
           --in-process       run the tests one after another in one process, the first failure ending it
           --harness-out <p>  build the harness to p, with '-g' to debug it ('<p> --run-test <name>'), and run nothing
           --target <triple>  build the files' harness for a phone and run it there: arm64-apple-ios-simulator
-                             on a booted simulator, in one process (as --in-process), aarch64-linux-android
+                             on a booted simulator, in one process (as --in-process), aarch64- or x86_64-linux-android
                              on the device or emulator adb lists; or for WASI (wasm32-wasi,
                              wasm32-wasip1-threads, wasm32-wasip2), run by wasmtime in one process; or
                              for the browser (wasm32-browser), run by Node in a page's stead, in one process
@@ -68,6 +72,8 @@ public sealed class TestCommand : HarnessCommand {
           --lcov <path>      write the LCOV file there instead
           --cobertura <path> write Cobertura's XML there too
         """;
+
+    public override bool TakesDenyWarnings => true;
 
     int _jobs;
     TimeSpan? _timeout;
@@ -403,5 +409,6 @@ public sealed class TestCommand : HarnessCommand {
         ["--explicit"] = false,
         ["--filter"] = true,
         ["--seed"] = true,
+        ["--cases-scale"] = true,
     };
 }

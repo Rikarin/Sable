@@ -114,21 +114,97 @@ public struct Color: Sendable {
     }
 
     /// The colour CSS writes so, or none: `#rgb`, `#rgba`, `#rrggbb` or
-    /// `#rrggbbaa` in hexadecimal, `transparent`, or one of CSS's named
-    /// colours, in any case.
+    /// `#rrggbbaa` in hexadecimal; `rgb()` or `rgba()` of numbers to 255 or
+    /// percentages, `hsl()` or `hsla()` of a hue in degrees and
+    /// percentages, each with an alpha (a number to 1 or a percentage) or
+    /// without, separated by commas or by spaces and a `/`; `transparent`;
+    /// or one of CSS's named colours, in any case. White space around it is
+    /// allowed.
     ///
     /// ```sable
     /// assert(Color.parse("#3366ff80")!.a == F32(0x80) / 255)
     /// assert(Color.parse("CornflowerBlue")! == Color.rgb(hex: 0x6495ED))
-    /// assert(Color.parse("#12345") == none && Color.parse("nocolour") == none)
+    /// assert(Color.parse(" rgb(255, 0, 0) ")! == Color.red && Color.parse("rgba(0 0 255 / 50%)")! == Color.blue.withAlpha(0.5))
+    /// assert(Color.parse("rgb(100%, 50%, 0%)")!.rgba8 == Rgba8(r: 255, g: 128, b: 0) && Color.parse("hsl(120, 100%, 25%)")!.rgba8 == Rgba8(r: 0, g: 128, b: 0))
+    /// assert(Color.parse("#12345") == none && Color.parse("nocolour") == none && Color.parse("rgb(1, 2)") == none)
     /// ```
     public static fn parse(_ text: String) -> Color? {
-        let bytes = text.utf8Bytes()
+        let bytes = text.trimmed().utf8Bytes()
         if bytes.count > 0 && bytes[0] == 0x23 {
             return parseHex(bytes)
         }
 
-        return named(text)
+        if bytes.count > 0 && bytes[bytes.count - 1] == 0x29 {
+            return parseFunction(bytes)
+        }
+
+        return named(text.trimmed())
+    }
+
+    /// `rgb()`, `rgba()`, `hsl()` or `hsla()`, the closing parenthesis last.
+    static fn parseFunction(_ bytes: U8[>..]) -> Color? {
+        var paren = 0
+        while paren < bytes.count && bytes[paren] != 0x28 {
+            paren += 1
+        }
+
+        if paren >= bytes.count {
+            return none
+        }
+
+        let name = String.fromUtf8Lossy(bytes[0..<paren]).trimmed().lowercased()
+        let hsl = name == "hsl" || name == "hsla"
+        if !hsl && name != "rgb" && name != "rgba" {
+            return none
+        }
+
+        // Each argument a number and whether it is a percentage.
+        var values: F32[>..] = []
+        var percent: Bool[>..] = []
+        var i = paren + 1
+        let end = bytes.count - 1
+        while i < end {
+            let b = bytes[i]
+            if b == 0x20 || b == 0x2C || b == 0x2F || (b >= 0x09 && b <= 0x0D) {
+                i += 1
+                continue
+            }
+
+            var reader = PathDataReader(bytes: bytes[i..<end].toArray())
+            guard let n = reader.number() else { return none }
+            i += reader.at
+            var isPercent = false
+            if i < end && bytes[i] == 0x25 {
+                isPercent = true
+                i += 1
+            } else if i + 2 < end && bytes[i] == 0x64 && bytes[i + 1] == 0x65 && bytes[i + 2] == 0x67 {
+                i += 3
+            }
+
+            values.append(n)
+            percent.append(isPercent)
+        }
+
+        if values.count != 3 && values.count != 4 {
+            return none
+        }
+
+        var alpha: F32 = 1
+        if values.count == 4 {
+            alpha = clamp(percent[3] ? values[3] / 100 : values[3])
+        }
+
+        if hsl {
+            return Color.hsl(values[0], clamp(values[1] / 100), clamp(values[2] / 100), alpha)
+        }
+
+        var c: F32[>..] = []
+        for k in 0..<3 {
+            let v = percent[k] ? values[k] * 255 / 100 : values[k]
+            c.append(v.maximum(0).minimum(255).rounded() / 255)
+        }
+
+        return Color(r: c[0], g: c[1], b: c[2], a: alpha)
     }
 
     /// The colour of 8-bit components, each rounded.

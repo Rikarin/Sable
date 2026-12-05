@@ -640,6 +640,20 @@ public sealed class SilParser {
             type.EmptyFrom = Count("the first field that may start empty");
         }
 
+        if (Accept("unmanaged")) {
+            Expect("(");
+            do {
+                var field = Count("a field held without being owned");
+                if (field >= type.Fields.Count) {
+                    throw Error($"the class {type.Name} has no field {field}");
+                }
+
+                type.UnmanagedFields.Add(field);
+            } while (Accept(","));
+
+            Expect(")");
+        }
+
         ParseDescribed(type);
     }
 
@@ -1371,9 +1385,11 @@ public sealed class SilParser {
                 instruction = new StrongCopyWeakValueInst(Defined(Operand(0), opcode, line));
                 break;
 
-            case "strong_copy_unowned_value":
-                instruction = new StrongCopyUnownedValueInst(Defined(Operand(0), opcode, line));
+            case "strong_copy_unowned_value": {
+                var borrowed = AcceptFlag("borrowed");
+                instruction = new StrongCopyUnownedValueInst(Defined(Operand(0), opcode, line)) { Borrowed = borrowed };
                 break;
+            }
 
             case "destroy_value": {
                 var uncounted = AcceptFlag("uncounted");

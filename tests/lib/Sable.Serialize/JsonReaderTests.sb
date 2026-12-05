@@ -724,3 +724,178 @@ fn stringsOfEveryLengthFromEveryStartAreReadAndWrittenAsAByteAtATime() {
         }
     }
 }
+
+// A string's body as a byte-at-a-time loop reads it, from the byte after
+// its opening quote: its value and the quote that ends it, or the control
+// character it may not hold (-1 for none).
+struct ReferenceString {
+    var value: U8[>..] = []
+    var end: Int = -1
+    var control: Int = -1
+}
+
+fn hexDigitValue(_ byte: U8) -> Int {
+    return byte <= 0x39 ? Int(byte) - 0x30 : Int(byte | 0x20) - 0x61 + 10
+}
+
+fn referenceString(_ bytes: U8[:], _ start: Int) -> ReferenceString {
+    var made = ReferenceString()
+    var i = start
+    while i < bytes.count {
+        let byte = bytes[i]
+        if byte == 0x22 {
+            made.end = i
+            return made
+        }
+
+        if byte < 0x20 {
+            made.control = i
+            return made
+        }
+
+        if byte != 0x5C {
+            made.value.append(byte)
+            i += 1
+            continue
+        }
+
+        let letter = bytes[i + 1]
+        if letter == 0x75 {
+            var code = 0
+            for j in 2..<6 {
+                code = code * 16 + hexDigitValue(bytes[i + j])
+            }
+
+            // No surrogate is written here.
+            if code < 0x80 {
+                made.value.append(U8.truncating(code))
+            } else if code < 0x800 {
+                made.value.append(U8.truncating(0xC0 | code >> 6))
+                made.value.append(U8.truncating(0x80 | code & 0x3F))
+            } else {
+                made.value.append(U8.truncating(0xE0 | code >> 12))
+                made.value.append(U8.truncating(0x80 | code >> 6 & 0x3F))
+                made.value.append(U8.truncating(0x80 | code & 0x3F))
+            }
+
+            i += 6
+            continue
+        }
+
+        let escaped: U8 = match letter {
+            case 0x62 => 0x08
+            case 0x66 => 0x0C
+            case 0x6E => 0x0A
+            case 0x72 => 0x0D
+            case 0x74 => 0x09
+            default   => letter
+        }
+
+        made.value.append(escaped)
+        i += 2
+    }
+
+    return made
+}
+
+// Which case of everyStopOfAString... failed.
+fn stopPlace(_ n: Int, _ start: Int, _ lead: Bool, _ p: Int, _ kind: U8[:]) -> String {
+    return "length \(n), start \(start)\(lead ? " after é" : ""), at \(p): \(kind)"
+}
+
+// Whether reading the next token throws.
+fn nextThrows(_ reader: inout JsonReader) -> Bool {
+    do {
+        _ = try reader.next()
+        return false
+    } catch {
+        return true
+    }
+}
+
+@test
+fn everyStopOfAStringAtEveryPlaceFromEveryStartIsWhereAByteLoopFindsIt() {
+    // (#229) The scans of a string (its plain run, sixteen bytes a step with
+    // what is past ASCII; then, once one stops it, the runs between escapes)
+    // against referenceString: a string of 0 to 130 bytes from 0 to 3 bytes
+    // on, plain or after an 'é' (which ends the plain run at once), with
+    // nothing in it or one of each kind of stop, or of byte next to one, at
+    // each place. The reader's value or error, and the decoder's, must be
+    // the reference's. Each escape, control byte and scalar of 2 to 4 bytes
+    // is at every place of some lengths.
+    let kinds: U8[>..][>..] = [[0x22], [0x5C], [0x00], [0x1F], [0xFF], [0xFE], [0xFD]]
+    let escapes: U8[>..][>..] = [[0x5C, 0x22], [0x5C, 0x5C], [0x5C, 0x6E], [0x5C, 0x75, 0x30, 0x30, 0x65, 0x39], [0x5C, 0x2F]]
+    var controls: U8[>..] = []
+    for code in 0x01...0x1E {
+        controls.append(U8.truncating(code))
+    }
+
+    let nearMisses: U8[>..] = [0x20, 0x21, 0x23, 0x2F, 0x5B, 0x5D, 0x7F, 0x5D]
+    let wide: U8[>..][>..] = [[0xC3, 0xA9], [0xE2, 0x80, 0xA8], [0xF0, 0x9F, 0x98, 0x80], [0xEF, 0xBF, 0xBF], [0xDF, 0xBF]]
+    for start in 0..<4 {
+        for n in 0...130 {
+            for lead in [false, true] {
+                let original = utf8(String("   ".prefix(start)) + "\"" + (lead ? "é" : "") + plain(n) + "\"")
+                var bytes = original
+                let body = start + 1
+                let base = body + (lead ? 2 : 0)
+                for p in -1..<n {
+                    for k in 0..<kinds.count {
+                        if p < 0 && k > 0 {
+                            break
+                        }
+
+                        // An escape, a control byte, a byte next to a stop,
+                        // and a scalar past ASCII: each of a few taken in
+                        // turn.
+                        var kind = kinds[k]
+                        if kind[0] == 0x5C {
+                            kind = escapes[(p + n + start) % escapes.count]
+                        } else if kind[0] == 0xFF {
+                            kind = [controls[(p + n + start) % controls.count]]
+                        } else if kind[0] == 0xFE {
+                            kind = [nearMisses[(p + n + start) % nearMisses.count]]
+                        } else if kind[0] == 0xFD {
+                            kind = wide[(p + n) % wide.count]
+                        }
+
+                        if p >= 0 && p + kind.count > n {
+                            continue
+                        }
+
+                        if p >= 0 {
+                            for j in 0..<kind.count {
+                                bytes[base + p + j] = kind[j]
+                            }
+                        }
+
+                        let wanted = referenceString(bytes, body)
+                        var reader = JsonReader(bytes)
+                        do {
+                            let token = try reader.next()
+                            require(wanted.control < 0, "\(stopPlace(n, start, lead, p, kind)): read as \(token), not an error at \(wanted.control)")
+                            require(token == .String, "\(stopPlace(n, start, lead, p, kind)): \(token)")
+                            let value = try reader.string()
+                            require(value == Runtime.decodeUtf8(bytes: wanted.value)!, "\(stopPlace(n, start, lead, p, kind)): read \(value)")
+                            let whole = wanted.end == bytes.count - 1
+                            require(nextThrows(&reader) != whole, "\(stopPlace(n, start, lead, p, kind)): the string ends at \(wanted.end)")
+                            let decoded = try? Json.decode(String.self, fromBytes: bytes)
+                            require(whole ? decoded == Runtime.decodeUtf8(bytes: wanted.value) : decoded == none, "\(stopPlace(n, start, lead, p, kind)): decoded \(decoded)")
+                        } catch {
+                            // A control character, where it is: the 'é' is one scalar.
+                            let offset = wanted.control - (lead && wanted.control >= 0 ? 1 : 0)
+                            require(wanted.control >= 0 && positionOf(error).offset == offset, "\(stopPlace(n, start, lead, p, kind)): \(error), not at \(wanted.control)")
+                            require((try? Json.decode(String.self, fromBytes: bytes)) == none, "\(stopPlace(n, start, lead, p, kind)): decoded")
+                        }
+
+                        if p >= 0 {
+                            for j in 0..<kind.count {
+                                bytes[base + p + j] = original[base + p + j]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

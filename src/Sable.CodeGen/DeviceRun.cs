@@ -89,6 +89,11 @@ public static class DeviceRun {
                     return null;
                 }
 
+                if (AndroidAbis(adb, serial) is [var own, ..] abis && !abis.Contains(AndroidAbi(target))) {
+                    error = $"{serial} runs {string.Join(", ", abis)}, not {AndroidAbi(target)}: build for {(own == "x86_64" ? "x86_64" : "aarch64")}-linux-android";
+                    return null;
+                }
+
                 return RunOnAndroid(adb, serial, executable, arguments, environment, capture, out error);
             }
             case NativePlatform.Wasi: {
@@ -453,6 +458,23 @@ public static class DeviceRun {
                 .FirstOrDefault(static parts => parts.Length == 2 && parts[1] == "device")?[0];
         } catch (System.ComponentModel.Win32Exception) {
             return null;
+        }
+    }
+
+    /// <summary>
+    ///     The Android ABI a target's code is, as an APK's <c>lib/</c> and a
+    ///     device's <c>ro.product.cpu.abilist</c> name it: <c>arm64-v8a</c>,
+    ///     or <c>x86_64</c> (the emulator's on an x86-64 host).
+    /// </summary>
+    public static string AndroidAbi(NativeTarget target) => target.Arch == "x86_64" ? "x86_64" : "arm64-v8a";
+
+    /// <summary>The ABIs a device runs, its own first (<c>ro.product.cpu.abilist</c>); empty when adb cannot say.</summary>
+    public static string[] AndroidAbis(string adb, string serial) {
+        try {
+            var (exitCode, output, _) = Exec(adb, ["-s", serial, "shell", "getprop", "ro.product.cpu.abilist"], null, capture: true);
+            return exitCode == 0 ? output.Trim().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
+        } catch (System.ComponentModel.Win32Exception) {
+            return [];
         }
     }
 

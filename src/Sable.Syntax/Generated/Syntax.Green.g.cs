@@ -1073,6 +1073,30 @@ internal sealed class IfExpressionGreen : GreenNode
         new IfExpressionSyntax(this, parent, position);
 }
 
+/// <summary>Green node for <see cref="UnsafeExpressionSyntax"/>.</summary>
+internal sealed class UnsafeExpressionGreen : GreenNode
+{
+    private readonly GreenNode? _statement;
+
+    public UnsafeExpressionGreen(GreenNode? statement)
+        : base(SyntaxKind.UnsafeExpression, 0)
+    {
+        _statement = statement;
+        FullWidth = (statement?.FullWidth ?? 0);
+    }
+
+    public override int SlotCount => 1;
+
+    public override GreenNode? GetSlot(int index) => index switch
+    {
+        0 => _statement,
+        _ => null,
+    };
+
+    public override SyntaxNode CreateRed(SyntaxNode? parent, int position) =>
+        new UnsafeExpressionSyntax(this, parent, position);
+}
+
 /// <summary>Green node for <see cref="ThrowExpressionSyntax"/>.</summary>
 internal sealed class ThrowExpressionGreen : GreenNode
 {

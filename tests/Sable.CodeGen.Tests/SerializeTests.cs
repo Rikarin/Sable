@@ -95,6 +95,66 @@ public sealed class SerializeTests {
                 """).Stdout
         );
 
+    /// <summary>
+    ///     A '@flags' enum is stored as the integer it is: a number in JSON,
+    ///     an unsigned integer in CBOR, and any set of its bits reads back,
+    ///     named or not (#574).
+    /// </summary>
+    [Fact]
+    public void AFlagsEnumRoundTripsAsItsInteger() =>
+        Assert.Equal(
+            """
+            3
+            {"both":3,"empty":0}
+            Bits.Both Bits(9) true
+            3. 25.1.44.
+            Bits.Both Bits(300) true
+
+            """,
+            AssertAgree("""
+                module P
+                import Sable.Serialize
+
+                @flags
+                @derive(Equatable, Debug, Serializable)
+                public enum Bits: U16 {
+                    None = 0
+                    A = 1
+                    B = 2
+                    Both = A | B
+                }
+
+                @derive(Equatable, Serializable)
+                struct Holder {
+                    var both: Bits
+                    var empty: Bits
+                }
+
+                fn octets(_ bytes: U8[>..]) -> String {
+                    var text = ""
+                    for byte in bytes {
+                        text += "\(byte)."
+                    }
+                    return text
+                }
+
+                @main
+                fn main() throws(SerializeError) {
+                    print(try Json.encode(Bits.Both))
+                    let holder = Holder(both: [.A, .B], empty: [])
+                    let json = try Json.encode(holder)
+                    print(json)
+                    let both = try Json.decode(Bits.self, from: "3")
+                    let odd = try Json.decode(Bits.self, from: "9")
+                    print("\(both.debugDescription()) \(odd.debugDescription()) \(try Json.decode(Holder.self, from: json) == holder)")
+                    print("\(octets(try Cbor.encode(Bits.Both))) \(octets(try Cbor.encode(300 as Bits)))")
+                    let cbor = try Cbor.decode(Bits.self, from: try Cbor.encode(Bits.Both))
+                    let wide = try Cbor.decode(Bits.self, from: try Cbor.encode(300 as Bits))
+                    print("\(cbor.debugDescription()) \(wide.debugDescription()) \(try Cbor.decode(Holder.self, from: try Cbor.encode(holder)) == holder)")
+                }
+                """).Stdout
+        );
+
     /// <summary>A union that holds itself, and a generic struct with what it is of flattened, compiled each way.</summary>
     [Theory]
     [InlineData(GenericsMode.Specialised)]

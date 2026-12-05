@@ -13,43 +13,61 @@ namespace Sable.Driver.Commands;
 ///     <c>sable run</c> would; given a file, just that file with <c>-g</c>.
 /// </summary>
 /// <remarks>
-///     lldb is <c>$LLDB</c> when it is set, otherwise <c>lldb</c> on the path.
-///     <c>--batch</c> and <c>-o</c> are handed to it, for scripts and tests:
+///     lldb is <c>$LLDB</c> when it is set, otherwise <c>lldb</c> on the path;
+///     with <c>--gdb</c>, gdb (<c>$GDB</c>, else <c>gdb</c>), which loads its
+///     printers from the program's <c>.debug_gdb_scripts</c> section once
+///     told to trust the program. <c>--batch</c> and <c>-o</c> are handed to
+///     it, for scripts and tests:
 ///     <c>sable debug x.sb --batch -o "b x.sb:3" -o run -o "frame variable"</c>.
 /// </remarks>
 public sealed class DebugCommand : PackageCommand {
     public override string Name => "debug";
-    public override string Summary => "build with debug information and run it under lldb, with Sable's formatters";
+    public override string Summary => "build with debug information and run it under lldb or gdb, with Sable's formatters";
 
     public override string Usage => """
-        usage: sable debug [-p <package>] [--bin <name>] [--features <a,b>] [--batch] [-o <lldb command>]... [-- <arguments>]
-               sable debug <file.sb> [--batch] [-o <lldb command>]... [-- <arguments>]
-               sable debug --write-plugin <path.py>
+        usage: sable debug [-p <package>] [--bin <name>] [--features <a,b>] [--gdb] [--batch] [-o <command>]... [-- <arguments>]
+               sable debug <file.sb> [--gdb] [--batch] [-o <command>]... [-- <arguments>]
+               sable debug --write-plugin <path.py> [--gdb]
+               sable debug --lldbinit
 
           (no file)          in a package: build its binary with the dev profile, and debug that
           -p, --bin, --features, --no-default-features, --all-features, --locked
                              choose the binary and its features, as 'sable run' does
-          --batch            have lldb run the -o commands and exit, as 'lldb --batch' does
-          -o <command>       an lldb command to run once the program is loaded; repeatable
+          --gdb              debug under gdb, not lldb ('rbreak', 'sable-break' for a generic)
+          --batch            have the debugger run the -o commands and exit, as 'lldb --batch' does
+          -o <command>       a debugger command to run once the program is loaded; repeatable
           what follows '--' is passed to the program
-          --write-plugin     write the lldb formatter plugin to <path.py> and exit, for an
-                             editor's debugger to load with 'command script import'
+          --write-plugin     write the lldb formatter plugin (gdb's printers with --gdb) to
+                             <path.py> and exit, for an editor's debugger to load with
+                             'command script import' ('source' in gdb)
+          --lldbinit         keep the lldb plugin in $SABLE_HOME and print the line that
+                             loads it, for ~/.lldbinit: sable debug --lldbinit >> ~/.lldbinit
+                             (gdb needs none: a program built with -g on Linux carries its
+                             printers, which gdb loads from a directory it trusts)
         """;
 
     static string LldbPath => System.Environment.GetEnvironmentVariable("LLDB") is { Length: > 0 } lldb ? lldb : "lldb";
 
-    public override int Run(IReadOnlyList<string> arguments) {
-        if (arguments is ["--write-plugin", var pluginPath]) {
-            if (Path.GetDirectoryName(Path.GetFullPath(pluginPath)) is { } parent) {
-                Directory.CreateDirectory(parent);
-            }
+    static string GdbPath => System.Environment.GetEnvironmentVariable("GDB") is { Length: > 0 } gdb ? gdb : "gdb";
 
-            File.WriteAllText(pluginPath, NativeBuild.LldbPluginSource);
+    public override int Run(IReadOnlyList<string> arguments) {
+        if (arguments is ["--write-plugin", _] or ["--write-plugin", _, "--gdb"] or ["--gdb", "--write-plugin", _]) {
+            var gdbFirst = arguments[0] == "--gdb";
+            WritePlugin(arguments[gdbFirst ? 2 : 1], arguments.Count == 3 ? NativeBuild.GdbPluginSource : NativeBuild.LldbPluginSource);
+            return 0;
+        }
+
+        if (arguments is ["--lldbinit"]) {
+            // Written again each time, so that the line keeps loading this compiler's plugin.
+            var kept = Path.Combine(NativeBuild.SableHome, "lldb", "sable_lldb.py");
+            WritePlugin(kept, NativeBuild.LldbPluginSource);
+            Console.Out.WriteLine($"command script import \"{kept}\"");
             return 0;
         }
 
         string? input = null;
         var batch = false;
+        var gdb = false;
         var commands = new List<string>();
         var programArguments = new List<string>();
         var packageOptions = new List<string>();
@@ -60,6 +78,7 @@ public sealed class DebugCommand : PackageCommand {
                     i = arguments.Count;
                     break;
                 case "--batch": batch = true; break;
+                case "--gdb": gdb = true; break;
                 case "-o" when i + 1 < arguments.Count: commands.Add(arguments[++i]); break;
                 case "-p" or "--package" or "--bin" or "--features" or "-F" when i + 1 < arguments.Count:
                     packageOptions.Add(arguments[i]);
@@ -88,7 +107,7 @@ public sealed class DebugCommand : PackageCommand {
                 executable = BuildPackage(request);
                 return executable is null ? 1 : 0;
             });
-            return built != 0 ? built : Launch(executable!, batch, commands, programArguments);
+            return built != 0 ? built : Launch(executable!, gdb, batch, commands, programArguments);
         }
 
         if (packageOptions.Count > 0) {
@@ -132,7 +151,7 @@ public sealed class DebugCommand : PackageCommand {
                 return 1;
             }
 
-            return Launch(executable, batch, commands, programArguments);
+            return Launch(executable, gdb, batch, commands, programArguments);
         } finally {
             directory.Delete(true);
         }
@@ -164,8 +183,20 @@ public sealed class DebugCommand : PackageCommand {
         return PackageBuilder.Build(workspace, Environment, request with { Package = member.Name, Bin = bin.Name }) is [var binary] ? binary.Path : null;
     }
 
-    /// <summary>Starts lldb on <paramref name="executable" /> with the formatters, and waits for it.</summary>
-    static int Launch(string executable, bool batch, IReadOnlyList<string> commands, IReadOnlyList<string> programArguments) {
+    static void WritePlugin(string path, string text) {
+        if (Path.GetDirectoryName(Path.GetFullPath(path)) is { } parent) {
+            Directory.CreateDirectory(parent);
+        }
+
+        File.WriteAllText(path, text);
+    }
+
+    /// <summary>Starts lldb, or gdb, on <paramref name="executable" /> with the formatters, and waits for it.</summary>
+    static int Launch(string executable, bool gdb, bool batch, IReadOnlyList<string> commands, IReadOnlyList<string> programArguments) {
+        if (gdb) {
+            return LaunchGdb(executable, batch, commands, programArguments);
+        }
+
         var directory = Directory.CreateTempSubdirectory("sable-debug-plugin-");
         try {
             var plugin = Path.Combine(directory.FullName, "sable_lldb.py");
@@ -208,6 +239,44 @@ public sealed class DebugCommand : PackageCommand {
             }
         } finally {
             directory.Delete(true);
+        }
+    }
+
+    /// <summary>
+    ///     Starts gdb on <paramref name="executable" />, trusting it, so that
+    ///     gdb loads the printers its <c>.debug_gdb_scripts</c> section
+    ///     carries, and waits for it.
+    /// </summary>
+    static int LaunchGdb(string executable, bool batch, IReadOnlyList<string> commands, IReadOnlyList<string> programArguments) {
+        var start = new ProcessStartInfo(GdbPath);
+        if (batch) {
+            start.ArgumentList.Add("-batch");
+        }
+
+        start.ArgumentList.Add("-iex");
+        start.ArgumentList.Add($"add-auto-load-safe-path {Path.GetFullPath(executable)}");
+        foreach (var command in commands) {
+            start.ArgumentList.Add("-ex");
+            start.ArgumentList.Add(command);
+        }
+
+        start.ArgumentList.Add("--args");
+        start.ArgumentList.Add(executable);
+        foreach (var argument in programArguments) {
+            start.ArgumentList.Add(argument);
+        }
+
+        Process process;
+        try {
+            process = Process.Start(start) ?? throw new InvalidOperationException();
+        } catch (System.ComponentModel.Win32Exception) {
+            Console.Error.WriteLine($"sable: cannot run '{GdbPath}'; install gdb or set GDB to it");
+            return 1;
+        }
+
+        using (process) {
+            process.WaitForExit();
+            return process.ExitCode;
         }
     }
 }

@@ -1,0 +1,133 @@
+module Sable.Math.Sparse
+
+// What the solvers share: reductions in index order on one thread, and
+// the preconditioner a solver was given, applied and described.
+
+// Sums in index order, on this thread: every reduction of the solvers.
+@inline(always)
+fn dot(_ x: F64[:], _ y: F64[:]) -> F64 {
+    var sum = 0.0
+    var i = 0
+    let n = x.count
+    while i < n {
+        sum = sum + x[i] * y[i]
+        i += 1
+    }
+
+    return sum
+}
+
+@inline(always)
+fn norm(_ x: F64[:]) -> F64 => dot(x, x).squareRoot()
+
+fn zeros(_ count: Int) -> F64[>..] => F64[>..](repeating: 0, count: count)
+
+// The solvers' element-wise updates take their vectors `inout`: a loop that
+// writes a class's array field element by element is several times slower
+// than the same loop through a parameter.
+
+// y = y + s·x.
+fn addScaled(_ y: inout F64[:], _ s: F64, _ x: F64[:]) {
+    for i in 0..<y.count {
+        y[i] = y[i] + s * x[i]
+    }
+}
+
+// y = x + s·y.
+fn scaleAndAdd(_ y: inout F64[:], _ s: F64, _ x: F64[:]) {
+    for i in 0..<y.count {
+        y[i] = x[i] + s * y[i]
+    }
+}
+
+// y = s·y.
+fn scale(_ y: inout F64[:], _ s: F64) {
+    for i in 0..<y.count {
+        y[i] = s * y[i]
+    }
+}
+
+// y = (s, s, …).
+fn fill(_ y: inout F64[:], _ s: F64) {
+    for i in 0..<y.count {
+        y[i] = s
+    }
+}
+
+// y = x.
+fn copy(_ x: F64[:], into y: inout F64[:]) {
+    for i in 0..<y.count {
+        y[i] = x[i]
+    }
+}
+
+// y = x·d, element by element.
+fn multiplied(_ x: F64[:], by d: F64[:], into y: inout F64[:]) {
+    for i in 0..<y.count {
+        y[i] = x[i] * d[i]
+    }
+}
+
+// y = b − p.
+fn difference(_ b: F64[:], _ p: F64[:], into y: inout F64[:]) {
+    for i in 0..<y.count {
+        y[i] = b[i] - p[i]
+    }
+}
+
+// y = b − A·x, of an operator.
+fn residualOf(_ op: any LinearOperator, _ right: F64[:], _ x: F64[:], _ product: inout F64[>..], _ residual: inout F64[>..], _ degree: Int, _ grain: Int) {
+    op.multiply(x, into: &product, degree: degree, grain: grain)
+    difference(right, product, into: &residual)
+}
+
+fn checkBudget(_ iterations: Int, _ degree: Int, _ grain: Int) {
+    precondition(iterations >= 0, "a budget of \(iterations) iterations")
+    precondition(degree >= 0 && grain >= 0, "a degree of \(degree) and a grain of \(grain)")
+}
+
+// What a preconditioner brought along reports itself as: a built one its
+// kind, any other `Custom`, none `None`.
+fn describe(_ preconditioner: (any Preconditioning)?) -> (PreconditionerKind, Bool) {
+    guard let p = preconditioner else {
+        return (.None, false)
+    }
+
+    if let built = p as? Preconditioner {
+        return (built.kind, built.fellBack)
+    }
+
+    return (.Custom, false)
+}
+
+// z = M⁻¹r, or r where there is no preconditioner.
+fn preconditioned(_ preconditioner: (any Preconditioning)?, _ r: F64[:], _ z: inout F64[>..]) {
+    if let p = preconditioner {
+        p.apply(r, into: &z)
+    } else {
+        copy(r, into: &z)
+    }
+}
+
+// Sorts indices ascending: a short list (a row's) by insertion, which
+// allocates nothing, a long one by the library's sort.
+fn sortIndices(_ a: inout Int[>..]) {
+    let n = a.count
+    if n > 32 {
+        a.sort()
+        return
+    }
+
+    var index = 1
+    while index < n {
+        let value = a[index]
+        var slot = index - 1
+        while slot >= 0 && a[slot] > value {
+            a[slot + 1] = a[slot]
+            slot -= 1
+        }
+
+        a[slot + 1] = value
+        index += 1
+    }
+}

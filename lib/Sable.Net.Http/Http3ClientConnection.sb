@@ -674,14 +674,7 @@ final class Http3ClientConnection {
             }
         }
 
-        var stream: QuicStream? = none
-        do {
-            stream = try await quic.openStream(bidirectional: true)
-        } catch {
-            throw HttpError.Http3(.requestRejected, "the connection ended before the request was sent: \(error.description())")
-        }
-
-        let requestStream = stream!
+        let requestStream = try await openRequestStream()
         if let last = state.withLock({ $0.goaway }), requestStream.id >= last {
             requestStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
             throw HttpError.Http3(.requestRejected, "the server is ending the connection")
@@ -798,6 +791,25 @@ final class Http3ClientConnection {
         }
     }
 
+    /// A new request stream, once the server allows another. Where the
+    /// connection ends first, the request was not sent: it may go again on
+    /// another (H3_REQUEST_REJECTED) — unless this end ended it for a fault
+    /// of the server's, which is then the request's error too, as it is of
+    /// the requests already sent. A request that found the connection
+    /// sound, then came here as `fail` closed it, would otherwise go again
+    /// on a new connection.
+    fn openRequestStream() async throws(HttpError) -> QuicStream {
+        do {
+            return try await quic.openStream(bidirectional: true)
+        } catch {
+            if case .Application(let code, _, let byPeer) = error, !byPeer && code != Http3ErrorCode.noError.code {
+                throw HttpError.of(error)
+            }
+
+            throw HttpError.Http3(.requestRejected, "the connection ended before the request was sent: \(error.description())")
+        }
+    }
+
     /// The fields of a section of the stream's, once the entries of the
     /// server's dynamic table it needs have come; the server told it was
     /// decoded. A section QPACK cannot decode ends the connection.
@@ -894,14 +906,7 @@ final class Http3ClientConnection {
             _ = await waiter.receive()
         }
 
-        var stream: QuicStream? = none
-        do {
-            stream = try await quic.openStream(bidirectional: true)
-        } catch {
-            throw HttpError.Http3(.requestRejected, "the connection ended before the request was sent: \(error.description())")
-        }
-
-        let tunnelStream = stream!
+        let tunnelStream = try await openRequestStream()
         var fields = HttpHeaders()
         fields.add(":method", "CONNECT")
         fields.add(":protocol", name)

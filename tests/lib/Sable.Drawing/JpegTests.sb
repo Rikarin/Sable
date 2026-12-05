@@ -97,7 +97,7 @@ fn refusesWhatIsNotHuffmanCoded() {
 @test
 fn readsTheHeadersOfAnyJpeg() throws(ImageError) {
     let info = try ImageInfo.read(image("jpeg-420.jpg"))
-    expect(info == ImageInfo(width: 37, height: 23, format: .Jpeg, bitDepth: 8, hasAlpha: false))
+    expect(info == ImageInfo(width: 37, height: 23, format: .Jpeg, bitDepth: 8, hasAlpha: false, jpeg: JpegInfo(components: 3, colour: .YCbCr, adobeTransform: none, process: .Baseline, arithmetic: false, decodable: true)))
     let progressive = try ImageInfo.read(image("jpeg-progressive.jpg"))
     expect(progressive.width == 37 && progressive.height == 23 && progressive.format == .Jpeg)
     expectThrows(ImageError.Truncated) { _ = try ImageInfo.read(image("jpeg-420.jpg")[0..<100]) }
@@ -667,4 +667,84 @@ fn orientationsTurnAsExifSays(_ orientation: ImageOrientation, _ width: Int, _ h
     expect(turned.row(0).map { Int($0.value) } == firstRow, "\(orientation)")
     expect(ImageOrientation.fromExif(orientation.exif) == orientation)
     expect(orientation.swapsSides == (width == 2))
+}
+
+/// Where the first marker of the second byte is: its 0xFF.
+fn markerAt(_ bytes: U8[:], _ marker: U8) -> Int {
+    var at = 2
+    while !(bytes[at] == 0xFF && bytes[at + 1] == marker) {
+        at += 1
+    }
+
+    return at
+}
+
+@test(arguments: [
+    ("jpeg-420.jpg", 3, JpegColour.YCbCr, -1, JpegProcess.Baseline),
+    ("jpeg-grey.jpg", 1, .Grey, -1, .Baseline),
+    ("jpeg-rgb.jpg", 3, .Rgb, 0, .Baseline),
+    ("jpeg-cmyk.jpg", 4, .Cmyk, 0, .Baseline),
+    ("jpeg-progressive.jpg", 3, .YCbCr, -1, .Progressive),
+    ("jpeg-progressive-grey.jpg", 1, .Grey, -1, .Progressive),
+])
+fn jpegColourAndCodingAreRead(_ name: String, _ components: Int, _ colour: JpegColour, _ adobe: Int, _ process: JpegProcess) throws(ImageError) {
+    let info = try ImageInfo.read(image(name))
+    expect(info.jpeg == JpegInfo(components: components, colour: colour, adobeTransform: adobe < 0 ? none : adobe, process: process, arithmetic: false, decodable: true))
+    expect(info.png == none)
+}
+
+@test
+fn jpegsThatAreNotDecodedAreKnownFromTheirHeaders() throws(ImageError) {
+    let arithmetic = try ImageInfo.read(image("jpeg-arithmetic.jpg")).jpeg!
+    expect(arithmetic.arithmetic && arithmetic.process == .Extended && !arithmetic.decodable)
+    var bytes = image("jpeg-420.jpg")
+    let sof = markerAt(bytes, 0xC0)
+    for (marker, process) in [(0xC1 as U8, JpegProcess.Extended), (0xC3, .Lossless), (0xC6, .Hierarchical), (0xCA, .Progressive), (0xCB, .Lossless), (0xCF, .Hierarchical)] {
+        bytes[sof + 1] = marker
+        let info = try ImageInfo.read(bytes).jpeg!
+        expect(info.process == process && info.arithmetic == (marker >= 0xC9), "SOF \(marker)")
+        expect(info.decodable == (marker == 0xC1), "SOF \(marker) decodable")
+    }
+
+    // Of 12 bits: its precision is the bit depth.
+    bytes[sof + 1] = 0xC1
+    bytes[sof + 4] = 12
+    let twelve = try ImageInfo.read(bytes)
+    expect(twelve.bitDepth == 12 && twelve.jpeg?.decodable == false && twelve.jpeg?.process == .Extended)
+}
+
+@test
+fn jpegColourIsGuessedAsLibjpegGuessesIt() throws(ImageError) {
+    // Of Adobe's transform 2, four components are YCCK.
+    var ycck = image("jpeg-cmyk.jpg")
+    let app14 = markerAt(ycck, 0xEE)
+    ycck[app14 + 15] = 2
+    expect(try ImageInfo.read(ycck).jpeg == JpegInfo(components: 4, colour: .Ycck, adobeTransform: 2, process: .Baseline, arithmetic: false, decodable: true))
+    expect(try Jpeg.decode(ycck) as Image<Rgb8> != Jpeg.decode(image("jpeg-cmyk.jpg")) as Image<Rgb8>)
+    // Of Adobe's transform 1, three are YCbCr.
+    var adobe = image("jpeg-rgb.jpg")
+    adobe[markerAt(adobe, 0xEE) + 15] = 1
+    expect(try ImageInfo.read(adobe).jpeg?.colour == .YCbCr)
+    // Without JFIF or Adobe, three are RGB where they are named R, G and B.
+    var bare = Jpeg.encode(Image<Rgb8>(width: 8, height: 8, fill: Rgb8(r: 200, g: 10, b: 10)), quality: 90)
+    bare[markerAt(bare, 0xE0) + 1] = 0xEF
+    expect(try ImageInfo.read(bare).jpeg?.colour == .YCbCr)
+    let sof = markerAt(bare, 0xC0)
+    for (k, id) in [0x52 as U8, 0x47, 0x42].enumerated() {
+        bare[sof + 10 + 3 * k] = id
+    }
+
+    expect(try ImageInfo.read(bare).jpeg?.colour == .Rgb)
+    // Of two components, no colour libjpeg knows: refused by the decoder.
+    var two = image("jpeg-grey.jpg")
+    let frame = markerAt(two, 0xC0)
+    two[frame + 2] = 0
+    two[frame + 3] = 14
+    two[frame + 9] = 2
+    for b in [0 as U8, 0x11, 2] {
+        two.insert(b, at: frame + 13)
+    }
+
+    let info = try ImageInfo.read(two).jpeg!
+    expect(info.components == 2 && info.colour == .YCbCr && !info.decodable)
 }

@@ -472,7 +472,7 @@ fn greyIsWrittenAtTheFewestBitsItsValuesAllow(_ values: U8[>..], _ depth: U8) th
     let bytes = Png.encode(img)
     expect(layout(bytes) == (depth, 0, false))
     expect(try Png.decode(bytes) as Image<L8> == img)
-    expect(try ImageInfo.read(bytes) == ImageInfo(width: 13, height: 3, format: .Png, bitDepth: Int(depth), hasAlpha: false))
+    expect(try ImageInfo.read(bytes) == ImageInfo(width: 13, height: 3, format: .Png, bitDepth: Int(depth), hasAlpha: false, png: PngInfo(colourType: 0, interlaced: false)))
 }
 
 @test
@@ -482,7 +482,10 @@ fn fewColoursAreWrittenThroughAPalette() throws(ImageError) {
     let bytes = Png.encode(three)
     expect(layout(bytes) == (2, 3, true))
     expect(try Png.decode(bytes) as Image<Rgba8> == three)
-    expect(try ImageInfo.read(bytes) == ImageInfo(width: 20, height: 20, format: .Png, bitDepth: 2, hasAlpha: true))
+    let palette = [Rgba8(r: 9, g: 8, b: 7, a: 100), Rgba8(r: 1, g: 2, b: 3), Rgba8(r: 255, g: 255, b: 255)]
+    let info = try ImageInfo.read(bytes)
+    expect(info == ImageInfo(width: 20, height: 20, format: .Png, bitDepth: 2, hasAlpha: true, png: PngInfo(colourType: 3, interlaced: false, palette: info.png!.palette)))
+    expect(info.png!.palette.count == 3 && palette.allSatisfy { info.png!.palette.contains($0) })
     // Two hundred opaque colours: 8 bits an index, no tRNS.
     let many = Image<Rgb8>(width: 40, height: 40) { x, y in Rgb8(r: U8((x * 40 + y) % 200), g: 0, b: 1) }
     expect(layout(Png.encode(many)) == (8, 3, false))
@@ -510,7 +513,7 @@ fn imageInfoReadsHeadersAlone() throws(ImageError) {
     let rgba = Image<Rgba8>(width: 7, height: 5) { x, y in Rgba8(r: U8(x * 30), g: U8(y * 40), b: U8(x * y), a: U8(x * 20)) }
     expect(try ImageInfo.read(Qoi.encode(rgba)) == ImageInfo(width: 7, height: 5, format: .Qoi, bitDepth: 8, hasAlpha: true))
     expect(try ImageInfo.read(Bmp.encode(rgba)) == ImageInfo(width: 7, height: 5, format: .Bmp, bitDepth: 8, hasAlpha: true))
-    expect(try ImageInfo.read(Png.encode(Image<Rgba16>(converting: rgba))) == ImageInfo(width: 7, height: 5, format: .Png, bitDepth: 16, hasAlpha: true))
+    expect(try ImageInfo.read(Png.encode(Image<Rgba16>(converting: rgba))) == ImageInfo(width: 7, height: 5, format: .Png, bitDepth: 16, hasAlpha: true, png: PngInfo(colourType: 6, interlaced: false)))
     expect(try ImageInfo.read(bitmap(2, 1, 16, rows: [0, 0, 0, 0])).bitDepth == 5)
     expect(try ImageInfo.read(bitmap(1, 1, 16, compression: 3, masks: [0xF800, 0x07E0, 0x001F], rows: [0, 0, 0, 0])).bitDepth == 6)
     // A key, of grey or of colour, is alpha.
@@ -518,7 +521,7 @@ fn imageInfoReadsHeadersAlone() throws(ImageError) {
     let animation = Animation(frames: [AnimationFrame(image: rgba, delay: 1), AnimationFrame(image: rgba.cropped(Rect(x: 0, y: 0, width: 7, height: 5)), delay: 2)])
     expect(try ImageInfo.read(Png.encodeAnimation(animation)).frameCount == 2)
     // The pixels are not read: a PNG whose data is not zlib still has a size.
-    expect(try ImageInfo.read(png([ihdr(3, 4), chunk("IDAT", [1, 2, 3]), iend()])) == ImageInfo(width: 3, height: 4, format: .Png, bitDepth: 8, hasAlpha: false))
+    expect(try ImageInfo.read(png([ihdr(3, 4), chunk("IDAT", [1, 2, 3]), iend()])) == ImageInfo(width: 3, height: 4, format: .Png, bitDepth: 8, hasAlpha: false, png: PngInfo(colourType: 0, interlaced: false)))
     let cases: (U8[>..], ImageError)[>..] = [
         ([1, 2, 3], .UnknownFormat),
         ([0x71, 0x6F, 0x69, 0x66, 0], .Truncated),
@@ -548,4 +551,83 @@ fn pngUnfiltersFourBytesAPixel() throws(ImageError) {
     expect(average.pixels == [Rgba8(r: 10, g: 20, b: 30, a: 40), Rgba8(r: 9, g: 14, b: 19, a: 24)])
     let paeth = try Png.decode(png([ihdr(2, 1, colour: 6), data([4, 10, 20, 30, 40, 4, 4, 4, 4]), iend()])) as Image<Rgba8>
     expect(paeth.pixels == [Rgba8(r: 10, g: 20, b: 30, a: 40), Rgba8(r: 14, g: 24, b: 34, a: 44)])
+}
+
+/// A chunk's data of a big-endian word.
+fn be32(_ v: Int) -> U8[>..] => [U8(v >> 24 & 0xFF), U8(v >> 16 & 0xFF), U8(v >> 8 & 0xFF), U8(v & 0xFF)]
+
+/// An iCCP chunk of the name (Latin-1) and the profile, compressed, or of
+/// `method`.
+fn iccp(_ name: U8[>..], _ profile: U8[>..], method: U8 = 0) -> U8[>..] {
+    var body = name
+    body.append(contentsOf: [0, method])
+    body.append(contentsOf: Zlib.compress(profile))
+    return chunk("iCCP", body)
+}
+
+fn latin1(_ text: String) -> U8[>..] => text.utf8.toArray()
+
+@test
+fn pngColourChunksAreRead() throws(ImageError) {
+    let profile: U8[>..] = (0..<300).map { U8($0 % 251) }
+    var chrm: U8[>..] = []
+    for v in [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000] {
+        chrm.append(contentsOf: be32(v))
+    }
+
+    let bytes = png([ihdr(2, 1, colour: 2), iccp(latin1("Display P3"), profile), chunk("sRGB", [1]), chunk("gAMA", be32(45455)), chunk("cHRM", chrm), data([0, 1, 2, 3, 4, 5, 6]), iend()])
+    let info = try ImageInfo.read(bytes)
+    expect(info.iccProfile == profile)
+    let expected = PngInfo(colourType: 2, interlaced: false, iccProfileName: "Display P3", renderingIntent: 1, gamma: 45455, chromaticities: [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000])
+    expect(info.png == expected)
+    expect(try Png.decode(bytes) as Image<Rgb8> == Image<Rgb8>(width: 2, height: 1) { x, _ in Rgb8(r: U8(3 * x + 1), g: U8(3 * x + 2), b: U8(3 * x + 3)) })
+    // A name is Latin-1: 0xE9 is é.
+    let latin = try ImageInfo.read(png([ihdr(1, 1), iccp([0x63, 0x61, 0x66, 0xE9], profile), data([0, 0]), iend()]))
+    expect(latin.png?.iccProfileName == "café")
+}
+
+@test
+fn pngColourChunksBrokenOrLateArePassedOver() throws(ImageError) {
+    let profile: U8[>..] = [1, 2, 3]
+    let late = png([ihdr(1, 1), data([0, 0]), chunk("gAMA", be32(45455)), chunk("sRGB", [0]), iccp(latin1("late"), profile), iend()])
+    expect(try ImageInfo.read(late).png == PngInfo(colourType: 0, interlaced: false))
+    expect(try ImageInfo.read(late).iccProfile.isEmpty)
+    // After PLTE too.
+    let palette = png([ihdr(1, 1, colour: 3), chunk("PLTE", [1, 2, 3]), chunk("gAMA", be32(45455)), data([0, 0]), iend()])
+    expect(try ImageInfo.read(palette).png?.gamma == none)
+    expect(try ImageInfo.read(palette).png?.palette == [Rgba8(r: 1, g: 2, b: 3)])
+    // Of the wrong length, of an intent of 4, a gamma of 0, a name too long
+    // or empty, or a method not 0.
+    let broken = png([ihdr(1, 1), chunk("sRGB", [4]), chunk("sRGB", [0, 0]), chunk("gAMA", be32(0)), chunk("gAMA", [1, 2]), chunk("cHRM", [1, 2, 3]), iccp([], profile), iccp(U8[>..](repeating: 0x6E, count: 80), profile), iccp(latin1("method"), profile, method: 1), data([0, 0]), iend()])
+    let info = try ImageInfo.read(broken)
+    expect(info.png == PngInfo(colourType: 0, interlaced: false) && info.iccProfile.isEmpty)
+    // Of two of a kind, the first.
+    let twice = png([ihdr(1, 1), chunk("sRGB", [3]), chunk("sRGB", [2]), chunk("gAMA", be32(100000)), chunk("gAMA", be32(45455)), iccp(latin1("first"), profile), iccp(latin1("second"), [9]), data([0, 0]), iend()])
+    let first = try ImageInfo.read(twice)
+    expect(first.png?.renderingIntent == 3 && first.png?.gamma == 100000 && first.png?.iccProfileName == "first" && first.iccProfile == profile)
+    // A profile whose data does not decompress is none, its name kept.
+    let bad = png([ihdr(1, 1), chunk("iCCP", [0x41, 0, 0, 1, 2, 3]), data([0, 0]), iend()])
+    let badInfo = try ImageInfo.read(bad)
+    expect(badInfo.iccProfile.isEmpty && badInfo.png?.iccProfileName == "A")
+    // The decoder reads the pixels regardless.
+    expect(try Png.decode(broken) as Image<L8> == Image<L8>(width: 1, height: 1, fill: L8(value: 0)))
+}
+
+@test
+fn pngImageDataIsTheIdatChunksJoined() throws(ImageError) {
+    let rows: U8[>..] = [0, 10, 20, 30, 1, 5, 5, 5]
+    let stream = Zlib.compress(rows)
+    let half = stream.count / 2
+    let bytes = png([ihdr(3, 2), chunk("IDAT", stream[0..<half].toArray()), chunk("tEXt", [0x41, 0, 0x42]), chunk("IDAT", stream[half..<stream.count].toArray()), iend()])
+    expect(try Png.imageData(bytes) == stream)
+    expect(try Png.decode(bytes) as Image<L8> == Image<L8>(width: 3, height: 2) { x, y in L8(value: U8((y == 0 ? 10 : 5) * (x + 1))) })
+    let encoded = Png.encode(Image<Rgb8>(width: 4, height: 3) { x, y in Rgb8(r: U8(x * 60), g: U8(y * 90), b: U8(x * y * 10)) })
+    let info = try ImageInfo.read(encoded)
+    expect(info.png?.colourType == 2 && info.png?.interlaced == false && info.bitDepth == 8)
+    var raw = ByteBuffer()
+    try! Zlib.decompress(Png.imageData(encoded), into: &raw)
+    // A filter byte and 4 pixels of 3 bytes a row.
+    expect(raw.count == 3 * 13)
+    expect(try ImageInfo.read(image("basi0g02.png")).png?.interlaced == true)
+    expectThrows(ImageError.Corrupt("no IDAT")) { _ = try Png.imageData(png([ihdr(1, 1), iend()])) }
 }

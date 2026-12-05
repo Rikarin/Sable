@@ -127,3 +127,304 @@ public fn inPieces<H: NonCryptographicHash>(_ hash: H, _ bytes: U8[:], _ sizes: 
 
 /// The piece sizes the incremental tests give bytes in.
 public let pieceSizes: Int[>..][>..] = [[1], [7], [16, 1, 31], [64], [100, 3], [255, 1, 2], [1024]]
+
+/// The bytes the same as these, from an offset in a longer array whose other
+/// bytes are not them: a slice at an unaligned start.
+public fn placed(_ bytes: U8[:], at start: Int) -> U8[>..] {
+    var room = U8[>..](repeating: 0xA5, count: start + bytes.count + 5)
+    for i in 0..<bytes.count {
+        room[start + i] = bytes[i]
+    }
+
+    return room
+}
+
+// ---- XXH3, a word at a time as xxHash's specification writes it ----------------
+//
+// xxHash's doc/xxhash_spec.md and xxhash.h (v0.8)'s scalar code: the words
+// assembled a byte at a time, the long input's lanes an array, accumulated and
+// scrambled a lane at a time. Nothing of the library's but U64's arithmetic,
+// so the tests check its vectorised lanes and unaligned loads against it.
+
+let refPrime32a: U64 = 0x9E37_79B1
+let refPrime32b: U64 = 0x85EB_CA77
+let refPrime32c: U64 = 0xC2B2_AE3D
+let refPrime64a: U64 = 0x9E37_79B1_85EB_CA87
+let refPrime64b: U64 = 0xC2B2_AE3D_27D4_EB4F
+let refPrime64c: U64 = 0x1656_67B1_9E37_79F9
+let refPrime64d: U64 = 0x85EB_CA77_C2B2_AE63
+let refPrime64e: U64 = 0x27D4_EB2F_1656_67C5
+let refPrimeMx1: U64 = 0x1656_6791_9E37_79F9
+let refPrimeMx2: U64 = 0x9FB2_1C65_1E98_DF25
+
+/// kSecret, the default secret: 192 bytes, as 24 little-endian words.
+let refSecretWords: U64[>..] = [
+    0xBE4B_A423_396C_FEB8, 0x1CAD_21F7_2C81_017C, 0xDB97_9083_E96D_D4DE, 0x1F67_B3B7_A4A4_4072,
+    0x78E5_C0CC_4EE6_79CB, 0x2172_FFCC_7DD0_5A82, 0x8E24_43F7_7446_08B8, 0x4C26_3A81_E690_35E0,
+    0xCB00_C391_BB52_283C, 0xA32E_531B_8B65_D088, 0x4EF9_0DA2_9748_6471, 0xD8AC_DEA9_46EF_1938,
+    0x3F34_9CE3_3F76_FAA8, 0x1D4F_0BC7_C7BB_DCF9, 0x3159_B4CD_4BE0_518A, 0x6473_78D9_C97E_9FC8,
+    0xC3EB_D334_83AC_C5EA, 0xEB63_13FA_FFA0_81C5, 0x49DA_F0B7_51DD_0D17, 0x9E68_D429_2655_16D3,
+    0xFCA1_477D_58BE_162B, 0xCE31_D07A_D1B8_F88F, 0x2804_1695_8F3A_CB45, 0x7E40_4BBB_CAFB_D7AF,
+]
+
+/// The secret: the default one, or for a long input with a seed, each pair
+/// of its words the first plus the seed and the second less it.
+fn refSecret(seed: U64) -> U8[>..] {
+    var secret: U8[>..] = []
+    for i in 0..<refSecretWords.count {
+        let keyed = i % 2 == 0 ? refSecretWords[i] &+ seed : refSecretWords[i] &- seed
+        for k in 0..<8 {
+            secret.append((keyed >> U64(8 * k)) unchecked as U8)
+        }
+    }
+
+    return secret
+}
+
+fn refRead64(_ bytes: U8[:], _ at: Int) -> U64 {
+    var word: U64 = 0
+    for k in 0..<8 {
+        word |= U64(bytes[at + k]) << U64(8 * k)
+    }
+
+    return word
+}
+
+fn refRead32(_ bytes: U8[:], _ at: Int) -> U64 {
+    var word: U64 = 0
+    for k in 0..<4 {
+        word |= U64(bytes[at + k]) << U64(8 * k)
+    }
+
+    return word
+}
+
+fn refSwap64(_ value: U64) -> U64 {
+    var swapped: U64 = 0
+    for k in 0..<8 {
+        swapped = (swapped << 8) | ((value >> U64(8 * k)) & 0xFF)
+    }
+
+    return swapped
+}
+
+fn refSwap32(_ value: U64) -> U64 => refSwap64(value) >> 32
+
+fn refMultiply(_ a: U64, _ b: U64) -> (U64, U64) {
+    let product = U128(a) * U128(b)
+    return ((product >> 64) unchecked as U64, product unchecked as U64)
+}
+
+fn refFold(_ a: U64, _ b: U64) -> U64 {
+    let (high, low) = refMultiply(a, b)
+    return high ^ low
+}
+
+fn refXxh64Avalanche(_ value: U64) -> U64 {
+    var hash = (value ^ (value >> 33)) &* refPrime64b
+    hash = (hash ^ (hash >> 29)) &* refPrime64c
+    return hash ^ (hash >> 32)
+}
+
+fn refAvalanche(_ value: U64) -> U64 {
+    let hash = (value ^ (value >> 37)) &* refPrimeMx1
+    return hash ^ (hash >> 32)
+}
+
+fn refMix16(_ input: U8[:], _ at: Int, _ secret: U8[:], _ key: Int, _ seed: U64) -> U64 {
+    return refFold(refRead64(input, at) ^ (refRead64(secret, key) &+ seed), refRead64(input, at + 8) ^ (refRead64(secret, key + 8) &- seed))
+}
+
+/// The eight lanes after more than 240 bytes: a stripe of 64 bytes each lane
+/// a word, the secret on 8 bytes a stripe, scrambled each 16 stripes.
+fn refLongLanes(_ input: U8[:], _ secret: U8[:]) -> U64[>..] {
+    var lanes: U64[>..] = [refPrime32c, refPrime64a, refPrime64b, refPrime64c, refPrime64d, refPrime32b, refPrime64e, refPrime32a]
+    let length = input.count
+    let blocks = (length - 1) / 1024
+    for n in 0..<blocks {
+        for s in 0..<16 {
+            refStripe(&lanes, input, 1024 * n + 64 * s, secret, 8 * s)
+        }
+
+        for i in 0..<8 {
+            lanes[i] = (lanes[i] ^ (lanes[i] >> 47) ^ refRead64(secret, 128 + 8 * i)) &* refPrime32a
+        }
+    }
+
+    for s in 0..<(length - 1 - 1024 * blocks) / 64 {
+        refStripe(&lanes, input, 1024 * blocks + 64 * s, secret, 8 * s)
+    }
+
+    refStripe(&lanes, input, length - 64, secret, 192 - 64 - 7)
+    return lanes
+}
+
+/// One stripe: each lane its word keyed, the halves multiplied, and the word
+/// added to its neighbour.
+fn refStripe(_ lanes: inout U64[>..], _ input: U8[:], _ at: Int, _ secret: U8[:], _ key: Int) {
+    for i in 0..<8 {
+        let data = refRead64(input, at + 8 * i)
+        let keyed = data ^ refRead64(secret, key + 8 * i)
+        lanes[i ^ 1] = lanes[i ^ 1] &+ data
+        lanes[i] = lanes[i] &+ (keyed & 0xFFFF_FFFF) &* (keyed >> 32)
+    }
+}
+
+fn refMerge(_ lanes: U64[:], _ secret: U8[:], _ key: Int, _ start: U64) -> U64 {
+    var result = start
+    for i in 0..<4 {
+        result = result &+ refFold(lanes[2 * i] ^ refRead64(secret, key + 16 * i), lanes[2 * i + 1] ^ refRead64(secret, key + 16 * i + 8))
+    }
+
+    return refAvalanche(result)
+}
+
+/// XXH3's 64 bits, the specification's way.
+public fn referenceXxh3(_ input: U8[:], seed: U64 = 0) -> U64 {
+    let length = input.count
+    let n = U64(length)
+    if length > 240 {
+        let secret = refSecret(seed: seed)
+        return refMerge(refLongLanes(input, secret), secret, 11, n &* refPrime64a)
+    }
+
+    let secret = refSecret(seed: 0)
+    if length == 0 {
+        return refXxh64Avalanche(seed ^ refRead64(secret, 56) ^ refRead64(secret, 64))
+    }
+
+    if length <= 3 {
+        let combined = (U64(input[0]) << 16) | (U64(input[length >> 1]) << 24) | U64(input[length - 1]) | (n << 8)
+        return refXxh64Avalanche(combined ^ ((refRead32(secret, 0) ^ refRead32(secret, 4)) &+ seed))
+    }
+
+    if length <= 8 {
+        let mixed = seed ^ (refSwap32(seed & 0xFFFF_FFFF) << 32)
+        let word = refRead32(input, length - 4) &+ (refRead32(input, 0) << 32)
+        var hash = word ^ ((refRead64(secret, 8) ^ refRead64(secret, 16)) &- mixed)
+        hash ^= hash.rotatedLeft(by: 49) ^ hash.rotatedLeft(by: 24)
+        hash = hash &* refPrimeMx2
+        hash ^= (hash >> 35) &+ n
+        hash = hash &* refPrimeMx2
+        return hash ^ (hash >> 28)
+    }
+
+    if length <= 16 {
+        let low = refRead64(input, 0) ^ ((refRead64(secret, 24) ^ refRead64(secret, 32)) &+ seed)
+        let high = refRead64(input, length - 8) ^ ((refRead64(secret, 40) ^ refRead64(secret, 48)) &- seed)
+        return refAvalanche(n &+ refSwap64(low) &+ high &+ refFold(low, high))
+    }
+
+    var acc = n &* refPrime64a
+    if length <= 128 {
+        // The pairs from the ends inwards, as many as the length has.
+        for i in 0..<(length - 1) / 32 + 1 {
+            acc = acc &+ refMix16(input, 16 * i, secret, 32 * i, seed)
+            acc = acc &+ refMix16(input, length - 16 * (i + 1), secret, 32 * i + 16, seed)
+        }
+
+        return refAvalanche(acc)
+    }
+
+    for i in 0..<8 {
+        acc = acc &+ refMix16(input, 16 * i, secret, 16 * i, seed)
+    }
+
+    acc = refAvalanche(acc)
+    for i in 8..<length / 16 {
+        acc = acc &+ refMix16(input, 16 * i, secret, 16 * (i - 8) + 3, seed)
+    }
+
+    acc = acc &+ refMix16(input, length - 16, secret, 136 - 17, seed)
+    return refAvalanche(acc)
+}
+
+/// XXH128, the specification's way.
+public fn referenceXxh128(_ input: U8[:], seed: U64 = 0) -> U128 {
+    let length = input.count
+    let n = U64(length)
+    if length > 240 {
+        let secret = refSecret(seed: seed)
+        let lanes = refLongLanes(input, secret)
+        return refWide(refMerge(lanes, secret, 192 - 64 - 11, ~(n &* refPrime64b)), refMerge(lanes, secret, 11, n &* refPrime64a))
+    }
+
+    let secret = refSecret(seed: 0)
+    if length == 0 {
+        return refWide(refXxh64Avalanche(seed ^ refRead64(secret, 80) ^ refRead64(secret, 88)), refXxh64Avalanche(seed ^ refRead64(secret, 64) ^ refRead64(secret, 72)))
+    }
+
+    if length <= 3 {
+        let low = (U64(input[0]) << 16) | (U64(input[length >> 1]) << 24) | U64(input[length - 1]) | (n << 8)
+        let high = ((refSwap32(low) << 13) | (refSwap32(low) >> 19)) & 0xFFFF_FFFF
+        return refWide(refXxh64Avalanche(high ^ ((refRead32(secret, 8) ^ refRead32(secret, 12)) &- seed)), refXxh64Avalanche(low ^ ((refRead32(secret, 0) ^ refRead32(secret, 4)) &+ seed)))
+    }
+
+    if length <= 8 {
+        let mixed = seed ^ (refSwap32(seed & 0xFFFF_FFFF) << 32)
+        let word = refRead32(input, 0) &+ (refRead32(input, length - 4) << 32)
+        var (high, low) = refMultiply(word ^ ((refRead64(secret, 16) ^ refRead64(secret, 24)) &+ mixed), refPrime64a &+ (n << 2))
+        high = high &+ (low << 1)
+        low ^= high >> 3
+        low ^= low >> 35
+        low = low &* refPrimeMx2
+        low ^= low >> 28
+        return refWide(refAvalanche(high), low)
+    }
+
+    if length <= 16 {
+        let inputLow = refRead64(input, 0)
+        let inputHigh = refRead64(input, length - 8) ^ ((refRead64(secret, 48) ^ refRead64(secret, 56)) &+ seed)
+        var (high, low) = refMultiply(inputLow ^ refRead64(input, length - 8) ^ ((refRead64(secret, 32) ^ refRead64(secret, 40)) &- seed), refPrime64a)
+        low = low &+ ((n - 1) << 54)
+        high = high &+ inputHigh &+ (inputHigh & 0xFFFF_FFFF) &* (refPrime32b - 1)
+        low ^= refSwap64(high)
+        let (hHigh, hLow) = refMultiply(low, refPrime64b)
+        return refWide(refAvalanche(hHigh &+ high &* refPrime64b), refAvalanche(hLow))
+    }
+
+    var low = n &* refPrime64a
+    var high: U64 = 0
+    if length <= 128 {
+        var i = (length - 1) / 32
+        while i >= 0 {
+            refMix32(&low, &high, input, secret, 16 * i, length - 16 * (i + 1), 32 * i, seed)
+            i -= 1
+        }
+    } else {
+        for i in 0..<4 {
+            refMix32(&low, &high, input, secret, 32 * i, 32 * i + 16, 32 * i, seed)
+        }
+
+        low = refAvalanche(low)
+        high = refAvalanche(high)
+        for i in 4..<length / 32 {
+            refMix32(&low, &high, input, secret, 32 * i, 32 * i + 16, 32 * (i - 4) + 3, seed)
+        }
+
+        refMix32(&low, &high, input, secret, length - 16, length - 32, 136 - 17 - 16, 0 &- seed)
+    }
+
+    return refWide(0 &- refAvalanche(low &* refPrime64a &+ high &* refPrime64d &+ (n &- seed) &* refPrime64b), refAvalanche(low &+ high))
+}
+
+fn refMix32(_ low: inout U64, _ high: inout U64, _ input: U8[:], _ secret: U8[:], _ first: Int, _ second: Int, _ key: Int, _ seed: U64) {
+    low = low &+ refMix16(input, first, secret, key, seed)
+    low ^= refRead64(input, second) &+ refRead64(input, second + 8)
+    high = high &+ refMix16(input, second, secret, key + 16, seed)
+    high ^= refRead64(input, first) &+ refRead64(input, first + 8)
+}
+
+fn refWide(_ high: U64, _ low: U64) -> U128 => (U128(high) << 64) | U128(low)
+
+/// The integers of the ranges, one after another.
+public fn joinedRanges(_ ranges: ClosedRange<Int>[:]) -> Int[>..] {
+    var all: Int[>..] = []
+    for range in ranges {
+        for n in range {
+            all.append(n)
+        }
+    }
+
+    return all
+}

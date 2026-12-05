@@ -7,7 +7,7 @@ public sealed class BindgenCommand : Command {
 
     public override string Usage => """
         usage: sable bindgen [--objc] <header.h>... [-o <file.sb>] [--module <name>] [--bind-from <dir>]...
-                             [--dynamic <Table>] [--internal] [-- <clang arguments>]
+                             [--import <Module>=<dir>]... [--dynamic <Table>] [--internal] [-- <clang arguments>]
                sable bindgen --cpp <header>... [-o <file.sb>] [--shim <file.cpp>] [--module <name>]
                              [--bind <name,...>] [-- <clang arguments>]
 
@@ -17,6 +17,10 @@ public sealed class BindgenCommand : Command {
                              protocols are bound too, each message a method that sends it
           --bind-from <dir>  bind too what the headers include from there: an umbrella header's
                              (SDL3/SDL.h, with --bind-from <include>/SDL3)
+          --import <Module>=<dir>
+                             what the headers include from there is Module's, which binds it: a
+                             type of it is Module's (Vulkan.VkInstance, with
+                             --import Vulkan=<include>/vulkan), imported and not declared again
           --dynamic <Table>  for a library opened as the program runs: no @extern function, but a
                              struct Table of every function, made from a DynamicLibrary, or from
                              a loader of a name alone (Table(loader:), GL's eglGetProcAddress)
@@ -28,7 +32,8 @@ public sealed class BindgenCommand : Command {
         its storage with a property for each member; bit-fields are the units C packs them in,
         with a property each. A struct under #pragma pack, or aligned its own way, is as clang
         lays it out: as any struct, @packed or @align(n), else not bound. An enum named ...FlagBits... is a @flags enum, and its ...Flags
-        typedef an alias of it; another enum is a struct of its integer. A typedef of a pointer
+        typedef an alias of it; another enum is a struct of its integer. A typedef of a number
+        is an alias of it (typedef uint32_t VkBool32 is alias VkBool32 = U32). A typedef of a pointer
         to a struct the header never defines is a handle of its own. A #define is a constant: of
         an integer literal, of a string, or of what clang works out of it (SDL_UINT64_C(0x20)),
         a cast of the type cast to (EGL_CAST(EGLDisplay, 0) is a null RawPtr<Opaque>), a limit
@@ -59,6 +64,7 @@ public sealed class BindgenCommand : Command {
         var internalOnly = false;
         string? dynamic = null;
         var bindFrom = new List<string>();
+        var imports = new List<BindgenImport>();
         var headers = new List<string>();
         var bind = new List<string>();
         var clang = new List<string>();
@@ -75,6 +81,13 @@ public sealed class BindgenCommand : Command {
                 case "--internal": internalOnly = true; break;
                 case "--dynamic" when i + 1 < arguments.Count: dynamic = arguments[++i]; break;
                 case "--bind-from" when i + 1 < arguments.Count: bindFrom.Add(arguments[++i]); break;
+                case "--import" when i + 1 < arguments.Count:
+                    if (arguments[++i].Split('=', 2) is not [{ Length: > 0 } importedModule, { Length: > 0 } directory]) {
+                        return BadUsage();
+                    }
+
+                    imports.Add(new(importedModule, directory));
+                    break;
                 case "--shim" when i + 1 < arguments.Count: shim = arguments[++i]; break;
                 case "--bind" when i + 1 < arguments.Count: bind.AddRange(arguments[++i].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)); break;
                 default:
@@ -89,7 +102,7 @@ public sealed class BindgenCommand : Command {
         }
 
         if (cpp) {
-            return headers.Count == 0 || objc || internalOnly || dynamic is not null || bindFrom.Count > 0 ? BadUsage() : RunCpp(headers, output, shim, module, bind, clang);
+            return headers.Count == 0 || objc || internalOnly || dynamic is not null || bindFrom.Count > 0 || imports.Count > 0 ? BadUsage() : RunCpp(headers, output, shim, module, bind, clang);
         }
 
         if (header is null || shim is not null || bind.Count > 0) {
@@ -98,7 +111,7 @@ public sealed class BindgenCommand : Command {
 
         string text;
         try {
-            text = Bindgen.Generate(headers, module ?? Bindgen.ModuleNameFor(headers[^1]), clang, objc, new() { BindFrom = bindFrom, Dynamic = dynamic, Internal = internalOnly });
+            text = Bindgen.Generate(headers, module ?? Bindgen.ModuleNameFor(headers[^1]), clang, objc, new() { BindFrom = bindFrom, Imports = imports, Dynamic = dynamic, Internal = internalOnly });
         } catch (BindgenException e) {
             Console.Error.WriteLine($"error: {e.Message}");
             return 1;

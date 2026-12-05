@@ -141,7 +141,7 @@ public sealed partial class DebuggerFormatterTests {
         }
     }
 
-    const string Instances = """
+    internal const string Instances = """
                              module Demo
 
                              struct Box<T> {

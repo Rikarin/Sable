@@ -52,13 +52,13 @@ jobs:
         with:
           dotnet-version: "11.0.x"
 
-      # Native code is compiled with clang, and the debugger tests drive lldb;
-      # macOS has both with Xcode.
+      # Native code is compiled with clang, and the debugger tests drive lldb
+      # and, on Linux, gdb; macOS has clang and lldb with Xcode.
       - name: Install clang and lldb
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lldb
+          sudo apt-get install -y -qq clang lldb gdb
 
       # The Windows image has LLVM's clang and lld, and Visual Studio's C
       # runtime and Windows SDK, which clang finds by itself.
@@ -94,28 +94,49 @@ jobs:
             --blame-hang-timeout 30m --blame-hang-dump-type none
 
       # The library's vectorised code at each width the processor can be held
-      # to (docs/06 §6.4, "SIMD"; #229): the baseline, its '@vectorised'
-      # functions' SSE2 builds and the runtime's portable kernels
-      # (SABLE_PORTABLE=1); AVX2 (SABLE_PORTABLE=avx2); and the widest the
-      # runner has, AVX-512 where it has it, which the log says. On Linux
-      # arm64, NEON. The modules are those with #229's vectorised code.
+      # to (docs/06 §6.4, "SIMD"; #229), each pass on purpose: 16 bytes, the
+      # baseline, its '@vectorised' functions' SSE2 builds and the runtime's
+      # portable kernels (SABLE_PORTABLE=1); 32, AVX2 (SABLE_PORTABLE=avx2);
+      # and 64, AVX-512, the processor not held back. SABLE_VECTOR_BYTES says
+      # which build each pass must run, and PlatformTests checks that it is
+      # the one chosen. A runner without AVX-512 runs only that test in the
+      # last pass, which is skipped and says so. On Linux arm64, NEON. The
+      # modules are those with #229's vectorised code. Without any vector
+      # unit, see the WASI job.
       - name: Vectorised library code at each width
         if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-24.04-arm'
         run: |
+          modules="Sable.Core Sable.Collections Sable.IO.Hashing Sable.Math Sable.Text Sable.Serialize"
           if [ "${{ matrix.os }}" = ubuntu-24.04 ]; then
-            grep -q -m1 avx512bw /proc/cpuinfo && echo "This runner has AVX-512." || echo "This runner has no AVX-512: its build is not run."
-            widths="1 avx2 widest"
+            widths="16 32 64"
           else
-            widths="widest"
+            widths="16"
           fi
+          avx512=no
+          for flag in avx512f avx512vl avx512bw avx512dq; do
+            grep -q -m1 -w "$flag" /proc/cpuinfo || { avx512=no; break; }
+            avx512=yes
+          done
           failed=()
           for width in $widths; do
-            for module in Sable.Core Sable.Collections Sable.IO.Hashing Sable.Math Sable.Text Sable.Serialize; do
-              echo "::group::$module ($width)"
-              if [ "$width" = widest ]; then
-                src/Sable.Driver/bin/Release/net11.0/sable test "tests/lib/$module" || failed+=("$module ($width)")
+            case "$width" in
+              16) portable=1 ;;
+              32) portable=avx2 ;;
+              *) portable= ;;
+            esac
+            paths=()
+            if [ "$width" = 64 ] && [ "$avx512" = no ]; then
+              echo "This runner has no AVX-512 (F, VL, BW and DQ): its builds are not run."
+              paths=(tests/lib/Sable.Core/PlatformTests.sb)
+            else
+              for module in $modules; do paths+=("tests/lib/$module"); done
+            fi
+            for path in "${paths[@]}"; do
+              echo "::group::$path ($width bytes)"
+              if [ -n "$portable" ]; then
+                SABLE_PORTABLE="$portable" SABLE_VECTOR_BYTES="$width" src/Sable.Driver/bin/Release/net11.0/sable test "$path" || failed+=("$path ($width)")
               else
-                SABLE_PORTABLE="$width" src/Sable.Driver/bin/Release/net11.0/sable test "tests/lib/$module" || failed+=("$module ($width)")
+                SABLE_VECTOR_BYTES="$width" src/Sable.Driver/bin/Release/net11.0/sable test "$path" || failed+=("$path ($width)")
               fi
               echo "::endgroup::"
             done
@@ -237,7 +258,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lldb
+          sudo apt-get install -y -qq clang lldb gdb
 
       # VulkanTriangleTests (examples/vulkan-triangle) needs a Vulkan loader
       # with a driver, glslc for its shaders and the Khronos validation
@@ -405,6 +426,23 @@ jobs:
           src/Sable.Driver/bin/Release/net11.0/sable test --target wasm32-wasi
           tests/lib/Sable.Math/Fixed32Tests.sb tests/lib/Sable.Math/Fixed64Tests.sb
 
+      # The library's vectorised code with no vector unit at all (#229): wasm32
+      # is compiled without simd128, so LLVM works on each vector a lane at a
+      # time, and the runtime's C kernels are its portable ones. The tests of
+      # the vectorised functions, against their loops, from 0 to 130 elements
+      # and several starts.
+      - name: Vectorised library code without SIMD, under wasmtime
+        run: |
+          sable=src/Sable.Driver/bin/Release/net11.0/sable
+          $sable test --target wasm32-wasi \
+            "tests/lib/Sable.Core/Array+VectorSearchTests.sb" "tests/lib/Sable.Core/Array+AggregatesTests.sb" \
+            "tests/lib/Sable.Core/Array+ReorderTests.sb" "tests/lib/Sable.Core/Array+AsciiTests.sb"
+          $sable test --target wasm32-wasi tests/lib/Sable.Text/Base64Tests.sb tests/lib/Sable.Text/HexTests.sb \
+            tests/lib/Sable.Text/AsciiTests.sb tests/lib/Sable.Text/Utf8Tests.sb tests/lib/Sable.Text/TextSupport.sb
+          $sable test --target wasm32-wasi tests/lib/Sable.IO.Hashing/Adler32Tests.sb tests/lib/Sable.IO.Hashing/Crc32Tests.sb \
+            tests/lib/Sable.IO.Hashing/Crc64Tests.sb tests/lib/Sable.IO.Hashing/HashingSupport.sb
+          $sable test --target wasm32-wasi tests/lib/Sable.Math/VectorKernelsTests.sb
+
       # The same in the browser's module, run by Node as by a page.
       - name: Sable.Math's fixed-point tests in the browser's module under Node
         run: >-
@@ -489,15 +527,21 @@ jobs:
           tests/lib/Sable.Math.Geometry/ExactPredicatesTests.sb tests/lib/Sable.Math.Geometry/ExactArithmetic.sb
           tests/lib/Sable.Math.Geometry/DelaunayTriangulationTests.sb tests/lib/Sable.Math.Geometry/DelaunayTetrahedralizationTests.sb
 
-  # Programs built for aarch64-linux-android with the NDK the image has
-  # (ANDROID_NDK_LATEST_HOME). Not run: an arm64 emulator needs an arm64
-  # host with hardware virtualisation, which neither the x86-64 runners
-  # (KVM, but x86-64 images only) nor the macOS arm64 ones (no nested
-  # virtualisation) give; docs/05 §5.2.13 says what a run needs.
+  # Programs built for Android with the NDK the image has
+  # (ANDROID_NDK_LATEST_HOME), run on an emulator the job boots
+  # (docs/05 §5.2.13): x86_64-linux-android on an x86_64 system image, which
+  # the runner's KVM runs at its own speed (an arm64 image would need an
+  # arm64 host with hardware virtualisation, which no hosted runner gives).
+  # aarch64-linux-android, a phone's, is built. The SDK's own tools only:
+  # sdkmanager, avdmanager, the emulator and adb.
   android:
-    name: Android (aarch64, built)
+    name: Android (x86_64 emulator)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
+    env:
+      # MobileTests fail, rather than pass vacuously, without a booted emulator.
+      SABLE_MOBILE_TESTS: android
+      SYSTEM_IMAGE: system-images;android-35;default;x86_64
     steps:
       - uses: actions/checkout@v4
 
@@ -505,18 +549,54 @@ jobs:
         with:
           dotnet-version: "11.0.x"
 
-      - name: The NDK's clang
+      - name: The NDK's clang and the SDK's tools
         run: |
           echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
           echo "CC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+
+      # The emulator runs on KVM, which the runner's user may not open.
+      - name: Let the emulator use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # avdmanager and the emulator are told the one place for the device.
+      - name: Boot an emulator
+        timeout-minutes: 15
+        env:
+          ANDROID_AVD_HOME: ${{ runner.temp }}/avd
+        run: |
+          mkdir -p "$ANDROID_AVD_HOME"
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install emulator platform-tools "$SYSTEM_IMAGE" "platforms;android-35" > /dev/null
+          echo no | avdmanager create avd --force --name sable --package "$SYSTEM_IMAGE"
+          emulator -list-avds
+          ls -l /dev/kvm
+          nohup emulator -avd sable -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on \
+            > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          timeout 300 adb wait-for-device || { cat "$RUNNER_TEMP/emulator.log"; exit 1; }
+          for _ in $(seq 120); do
+            if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then
+              break
+            fi
+            sleep 5
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 || { tail -50 "$RUNNER_TEMP/emulator.log"; exit 1; }
+          adb shell getprop ro.product.cpu.abilist
 
       - name: Runtime compiles for Android
         run: |
-          "$CC" --target=aarch64-linux-android28 --sysroot="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot" \
-            -c -O2 -Wall -Wextra runtime/sable_runtime.c -o "$RUNNER_TEMP/sable_runtime.o"
+          for arch in aarch64 x86_64; do
+            "$CC" --target=$arch-linux-android28 --sysroot="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot" \
+              -c -O2 -Wall -Wextra runtime/sable_runtime.c -o "$RUNNER_TEMP/sable_runtime-$arch.o"
+          done
 
       - name: Build
-        run: dotnet build tests/Sable.CodeGen.Tests -c Release
+        run: dotnet build Sable.slnx -c Release -m:2
 
       - name: Mobile tests
         run: >-
@@ -528,14 +608,31 @@ jobs:
         run: |
           src/Sable.Driver/bin/Release/net11.0/sable build examples/01-hello.sb --target aarch64-linux-android -o "$RUNNER_TEMP/hello"
           file "$RUNNER_TEMP/hello"
+          src/Sable.Driver/bin/Release/net11.0/sable run examples/01-hello.sb --target x86_64-linux-android
 
-      # Built, not run, as above: the predicate and Delaunay tests (#320).
-      - name: Sable.Math.Geometry's predicate and Delaunay tests build for Android
+      - name: Sable.Core's tests on the emulator
+        run: src/Sable.Driver/bin/Release/net11.0/sable test tests/lib/Sable.Core --target x86_64-linux-android
+
+      # The exact predicates and the Delaunay meshes on them (#320).
+      - name: Sable.Math.Geometry's predicate and Delaunay tests on the emulator
+        run: >-
+          src/Sable.Driver/bin/Release/net11.0/sable test --target x86_64-linux-android
+          tests/lib/Sable.Math.Geometry/ExactPredicatesTests.sb tests/lib/Sable.Math.Geometry/ExactArithmetic.sb
+          tests/lib/Sable.Math.Geometry/DelaunayTriangulationTests.sb tests/lib/Sable.Math.Geometry/DelaunayTetrahedralizationTests.sb
+
+      # tools/android/apk.sh: a NativeActivity app, installed and started; its status is the app's.
+      - name: An app on the emulator
+        env:
+          SABLE: src/Sable.Driver/bin/Release/net11.0/sable
         run: |
-          src/Sable.Driver/bin/Release/net11.0/sable test --target aarch64-linux-android --harness-out "$RUNNER_TEMP/geometry-tests" \
-            tests/lib/Sable.Math.Geometry/ExactPredicatesTests.sb tests/lib/Sable.Math.Geometry/ExactArithmetic.sb \
-            tests/lib/Sable.Math.Geometry/DelaunayTriangulationTests.sb tests/lib/Sable.Math.Geometry/DelaunayTetrahedralizationTests.sb
-          file "$RUNNER_TEMP/geometry-tests"
+          tools/android/apk.sh tools/android/hello.sb "$RUNNER_TEMP/app" | tee "$RUNNER_TEMP/app.log"
+          grep -q "hello from Sable on android x86_64" "$RUNNER_TEMP/app.log"
+
+      - name: The emulator's log
+        if: failure()
+        run: |
+          tail -100 "$RUNNER_TEMP/emulator.log" || true
+          adb logcat -d -t 200 || true
 
   # A program cross-built for arm64 Linux on the x86-64 runner, with the
   # sysroot 'sable target add' provides (docs/05 §5.2.14), and run on the

@@ -176,6 +176,46 @@ public sealed class LintTests {
         Assert.Contains("'B'", unused.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    ///     A name a doc example writes is a use, since the example is compiled
+    ///     with the file's imports; one in an ignored block, or in another
+    ///     language's, is not (#575).
+    /// </summary>
+    [Fact]
+    public void AnImportADocExampleUsesIsUsed() {
+        var compilation = Compilation.Create(
+            "module A\npublic struct Vector { public static let zero = 0 }\n",
+            "module B\npublic fn other() -> Int { return 2 }\n",
+            "module C\npublic fn third() -> Int { return 3 }\n",
+            """
+            module Repro
+
+            import A
+            import B
+            import C
+
+            /// A kind.
+            ///
+            /// ```sable
+            /// assert(Vector.zero == 0)
+            /// ```
+            ///
+            /// ```sable ignore
+            /// other()
+            /// ```
+            ///
+            /// ```text
+            /// third()
+            /// ```
+            public enum Kind {
+                Union
+                Difference
+            }
+            """);
+        var found = Lints.Run(compilation, LintConfiguration.Default, [compilation.SyntaxTrees[3]]);
+        Assert.Equal(["'B'", "'C'"], found.Where(static d => d.Code == ErrorCode.LNT_UnusedImport).Select(static d => d.Message.Split(' ')[2]));
+    }
+
     [Fact]
     public void ConfigurationSetsTheLevel() {
         const string source = "module M\nfn f() {\n    let x = 1\n}\n";

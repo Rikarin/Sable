@@ -352,8 +352,9 @@ public sealed class StackPromotionTests {
             static i => i is DestroyValueInst { Uncounted: true, Value: PartialApplyInst });
         if (CanBuild) {
             var stats = BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" }).Stderr;
-            // The box's, captured, and the printed lines': none of the loop's thousand closures.
-            Assert.Matches(@"retains 1, releases [0-9]\b", stats);
+            // None: the closure made in the frame holds the box unowned (#573), and none of the loop's
+            // thousand closures is counted.
+            Assert.Matches(@"retains 0, releases [0-9]\b", stats);
         }
     }
 
@@ -600,7 +601,8 @@ public sealed class StackPromotionTests {
             Assert.DoesNotContain("@sable_destroy_uncounted(", Body(ir, function), StringComparison.Ordinal);
         }
 
-        Assert.Contains("@sable_stack_array(", Body(ir, "grown"), StringComparison.Ordinal);
+        // Appended to once: its count, and room for one more (AnArrayLiteralAppendedToACountedNumberOfTimesHasNoHeader).
+        Assert.Contains("alloca { i64, [3 x i64] }", Body(ir, "grown"), StringComparison.Ordinal);
         Assert.DoesNotContain("@sable_stack_array(", Body(ir, "lent"), StringComparison.Ordinal);
 
         Assert.Contains("@sable_stack_array(", Body(LlvmEmitter.EmitWithDebugInfo(compiled.Sil!, "."), "written"), StringComparison.Ordinal);
@@ -791,8 +793,9 @@ public sealed class StackPromotionTests {
     ///     frame (#188): the slice is a counted reference to its header there,
     ///     so its destroys stay counted, and a write through the slice copies
     ///     the run first. One appended to a counted number of times, none in
-    ///     a loop, has room for them in the frame and appends there; one
-    ///     appended to in a loop grows onto the heap as before.
+    ///     a loop, has room for them in the frame and appends there, its count
+    ///     before its elements and no header; one appended to in a loop grows
+    ///     onto the heap as before.
     /// </summary>
     [Fact]
     public void ASlicedOrBoundedlyGrownArrayLiteralStaysInTheFrame() {
@@ -863,9 +866,118 @@ public sealed class StackPromotionTests {
             Assert.DoesNotContain("@sable_destroy_uncounted(", Body(function), StringComparison.Ordinal);
         }
 
-        Assert.Contains("[4 x ", Body("grown"), StringComparison.Ordinal);
-        Assert.Contains("store i64 4, ptr", Body("grown"), StringComparison.Ordinal);
+        Assert.Contains("{ i64, [4 x ptr] }", Body("grown"), StringComparison.Ordinal);
+        Assert.DoesNotContain("@sable_stack_array(", Body("grown"), StringComparison.Ordinal);
+        Assert.DoesNotContain("@sable_array_append_slot(", Body("grown"), StringComparison.Ordinal);
         Assert.Contains("{ [48 x i8], [2 x i64] }", Body("grownInALoop"), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    ///     An array literal appended to a counted number of times, none in a
+    ///     loop, is its count and its elements with room for the appends, no
+    ///     header (#188): appended to where it is, counted, read, iterated and
+    ///     lent to a function that only reads it with no call to the runtime.
+    ///     One of constants, a constant of the program until it is changed,
+    ///     is made in the frame when it is changed there: before, the first
+    ///     change copied it to the heap.
+    /// </summary>
+    [Fact]
+    public void AnArrayLiteralAppendedToACountedNumberOfTimesHasNoHeader() {
+        var source = Program(
+            """
+            @inline(never)
+            fn total(_ a: Int[>..]) -> Int {
+                var t = 0
+                for x in a {
+                    t += x
+                }
+                return t + a.count
+            }
+
+            @inline(never)
+            fn constants(_ k: Int) -> Int {
+                var a: Int[>..] = [1, 2, 3]
+                a.append(k)
+                if k > 2 {
+                    a.append(k * 2)
+                }
+                var t = 0
+                for x in a {
+                    t += x
+                }
+                return t + a.count * 100 + a[a.count - 1]
+            }
+
+            @inline(never)
+            fn written(_ k: Int) -> Int {
+                var a: Int[>..] = [1, 2, 3]
+                a[1] = k
+                return a[0] + a[1] + a[2]
+            }
+
+            @inline(never)
+            fn strings(_ k: Int) -> Int {
+                var a: String[>..] = ["a", "bb"]
+                a.append("cc")
+                if k > 5 {
+                    a.append("dddd")
+                }
+                var t = 0
+                for s in a {
+                    t += s.count
+                }
+                return t * 10 + a.count
+            }
+
+            @inline(never)
+            fn lent(_ k: Int) -> Int {
+                var a: Int[>..] = [k, k + 1]
+                a.append(10)
+                if k > 1 {
+                    a.append(20)
+                }
+                return total(a) * 100 + a[a.count - 1]
+            }
+            """,
+            """
+                var sum = 0
+                for i in 0..<1000 {
+                    sum += constants(i % 4) + written(i) + strings(i % 8) + lent(i % 3)
+                }
+                print(sum)
+                print(constants(1))
+                print(constants(3))
+                print(strings(2))
+                print(strings(9))
+                print(lent(1))
+                print(lent(2))
+            """
+        );
+        var run = AssertAgree(source, stepLimit: 50_000_000);
+        Assert.Equal("3315430\n408\n521\n53\n94\n1610\n3920\n", run.Stdout);
+
+        var ir = Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).LlvmIr!;
+        string Body(string function) {
+            var start = ir.LastIndexOf("define", ir.IndexOf($"@\"sable.Test.{function}\"(", StringComparison.Ordinal), StringComparison.Ordinal);
+            return ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+        }
+
+        foreach (var function in new[] { "constants", "strings", "lent", "written" }) {
+            var body = Body(function);
+            Assert.DoesNotContain("@sable_stack_array(", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("@sable_array_append_slot(", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("@sable_destroy_uncounted(", body, StringComparison.Ordinal);
+        }
+
+        Assert.Contains("{ i64, [5 x i64] }", Body("constants"), StringComparison.Ordinal);
+        Assert.Contains("{ i64, [4 x ptr] }", Body("strings"), StringComparison.Ordinal);
+        Assert.Contains("{ %SableArrayHeader, [4 x i64] }", Body("lent"), StringComparison.Ordinal);
+
+        // Nothing allocated: the strings are the program's constants, the arrays in the frame.
+        if (CanBuild) {
+            var stats = BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" }).Stderr;
+            Assert.Contains("allocations 0,", stats, StringComparison.Ordinal);
+        }
     }
 
     /// <summary>

@@ -1,0 +1,238 @@
+module LeastSquaresSolverTests
+
+// LeastSquaresSolver (CGLS): Vixen's LeastSquaresSolverTests (8 + 1) and
+// WarmStartTests' least-squares one, then the C# oracle's bits.
+
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+@test
+fn aLineFitMatchesTheArithmetic() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 3, columnCount: 2)
+    for row in 0..<3 {
+        builder.add(row, 0, 1)
+        builder.add(row, 1, F64(row + 1))
+    }
+
+    var x = F64[>..](repeating: 0, count: 2)
+    let report = LeastSquaresSolver(builder.build()).solve([1, 2, 2], &x, iterations: 32)
+    assertNear(x[0], 2.0 / 3, 1e-10)
+    assertNear(x[1], 0.5, 1e-10)
+    expect(!report.preconditionerFellBack)
+    assertEqual(report.preconditioner, .Jacobi)
+}
+
+@test
+fn aConsistentSystemIsSolvedExactly() {
+    let a = SparseMatrix<F64>(rows: 3, columns: 3, dense: [2, 1, 0, 0, 3, -1, 1, 0, 4])
+    var x = F64[>..](repeating: 0, count: 3)
+    let report = LeastSquaresSolver(a).solve([5, 5, 9], &x, iterations: 64)
+    expect(report.residual < 1e-8, "the residual is \(report.residual)")
+    assertClose(product(a, x), [5, 5, 9], 1e-8)
+}
+
+fn agreesWithTheNormalEquations(preconditioned: Bool) {
+    forAll(cases: 150) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let columns = 2 + Int(random.next(upperBound: U64(7)))
+        let rows = columns + Int(random.next(upperBound: U64(9)))
+        let dense = fullRank(&random, rows, columns)
+        let right = randomVector(&random, rows, -4, 4)
+        let expected = solveNormalEquations(dense, right, rows, columns)
+        var x = F64[>..](repeating: 0, count: columns)
+        let report = LeastSquaresSolver(SparseMatrix<F64>(rows: rows, columns: columns, dense: dense), preconditioned: preconditioned).solve(right, &x, iterations: columns * 40)
+        for v in x {
+            expect(v.isFinite)
+        }
+
+        let reference = denseResidual(dense, right, expected, rows, columns)
+        expect(report.residual <= reference * (1 + 1e-6) + 1e-9, "a residual of \(report.residual) where elimination left \(reference)")
+    }
+}
+
+@test
+fn itAgreesWithTheDenseNormalEquations() {
+    agreesWithTheNormalEquations(preconditioned: true)
+}
+
+@test
+fn itAgreesWithTheDenseNormalEquationsUnpreconditioned() {
+    agreesWithTheNormalEquations(preconditioned: false)
+}
+
+@test
+fn anUnreferencedColumnIsLeftWhereTheWarmStartPutIt() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 3, columnCount: 3)
+    builder.add(0, 0, 1)
+    builder.add(1, 0, 1)
+    builder.add(2, 2, 2)
+    var x: F64[>..] = [0, -4.5, 0]
+    let report = LeastSquaresSolver(builder.build()).solve([2, 2, 6], &x, iterations: 32)
+    assertNear(x[0], 2, 1e-10)
+    assertEqual(x[1], -4.5)
+    assertNear(x[2], 3, 1e-10)
+    expect(report.residual.isFinite)
+}
+
+@test
+fn aMatrixOfZerosStopsRatherThanProducingANaN() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 3, columnCount: 2)
+    builder.add(0, 0, 0)
+    builder.add(1, 1, 0)
+    var x = F64[>..](repeating: 0, count: 2)
+    let report = LeastSquaresSolver(builder.build()).solve([1, 2, 3], &x, iterations: 16)
+    expect(report.stoppedEarly)
+    for v in x {
+        expect(v.isFinite)
+    }
+}
+
+@test
+fn aBudgetFarPastConvergenceDoesNotRunAway() {
+    let a = SparseMatrix<F64>(rows: 3, columns: 2, dense: [41.0 / 14, 27.0 / 14, -1, 2, 57.0 / 32, 0])
+    let right: F64[>..] = [2.109171695124708, 34.0 / 33, -2]
+    var near = F64[>..](repeating: 0, count: 2)
+    let nearReport = LeastSquaresSolver(a, preconditioned: false).solve(right, &near, iterations: 8)
+    var far = F64[>..](repeating: 0, count: 2)
+    let farReport = LeastSquaresSolver(a, preconditioned: false).solve(right, &far, iterations: 4000)
+    expect(farReport.stoppedEarly, "the floor never fired, so this proves nothing")
+    assertClose(far, near, 1e-10)
+    assertNear(farReport.residual, nearReport.residual, 1e-10)
+}
+
+@test
+fn aRightHandSideNearlyOrthogonalToTheColumnsDoesNotRunAway() {
+    let dense: F64[>..] = [1, 0, -1.5737297494940137, 2.5737297494940137, 0, 1, 0, 1.340878896323332, 0, 0, 0, 0, 0, 0, 0, -1, 0, -2, 0, -1.7939783038167443]
+    let right: F64[>..] = [0, 0, 26.0 / 69, 2.694218410329402, 0, 4, -1, -3, 0.5269647119219467, 3.321654550839906]
+    let a = SparseMatrix<F64>(rows: 10, columns: 2, dense: dense)
+    var near = F64[>..](repeating: 0, count: 2)
+    let nearReport = LeastSquaresSolver(a, preconditioned: false).solve(right, &near, iterations: 8)
+    var far = F64[>..](repeating: 0, count: 2)
+    let farReport = LeastSquaresSolver(a, preconditioned: false).solve(right, &far, iterations: 4000)
+    expect(farReport.stoppedEarly, "the floor never fired, so this proves nothing")
+    assertClose(far, near, 1e-12)
+    assertNear(farReport.residual, nearReport.residual, 1e-10)
+    let reference = denseResidual(dense, right, solveNormalEquations(dense, right, 10, 2), 10, 2)
+    expect(farReport.residual <= reference * (1 + 1e-6) + 1e-9)
+}
+
+@test(arguments: [1e-3, 1e3])
+fn theFitIsTheSameAtAnyScale(_ scale: F64) {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 4, columnCount: 2)
+    var scaledBuilder = SparseMatrixBuilder<F64>(rowCount: 4, columnCount: 2)
+    for row in 0..<4 {
+        builder.add(row, 0, 1)
+        builder.add(row, 1, F64(row))
+        scaledBuilder.add(row, 0, scale)
+        scaledBuilder.add(row, 1, F64(row) * scale)
+    }
+
+    let right: F64[>..] = [1, 3, 4, 6]
+    var plain = F64[>..](repeating: 0, count: 2)
+    _ = LeastSquaresSolver(builder.build()).solve(right, &plain, iterations: 32)
+    var scaled = F64[>..](repeating: 0, count: 2)
+    _ = LeastSquaresSolver(scaledBuilder.build()).solve(times(right, scale), &scaled, iterations: 32)
+    assertClose(scaled, plain, 1e-8)
+}
+
+@test
+fn aLeastSquaresWarmStartNeedsStrictlyFewerIterations() {
+    let matrix = poisson(24)
+    let solver = LeastSquaresSolver(matrix)
+    var converged = F64[>..](repeating: 0, count: matrix.columnCount)
+    _ = solver.solve(smoothRight(matrix.rowCount), &converged, iterations: matrix.columnCount)
+    let second = smoothRight(matrix.rowCount, drift: 0.02)
+    let target = norm2(second) * 1e-7
+    var warm = Int.max
+    var cold = Int.max
+    for b in 0...matrix.rowCount {
+        var x = converged
+        if warm == Int.max && solver.solve(second, &x, iterations: b).residual <= target {
+            warm = b
+        }
+
+        var y = F64[>..](repeating: 0, count: matrix.columnCount)
+        if cold == Int.max && solver.solve(second, &y, iterations: b).residual <= target {
+            cold = b
+        }
+
+        if warm != Int.max && cold != Int.max {
+            break
+        }
+    }
+
+    expect(cold > 0)
+    expect(warm < cold, "a warm start took \(warm) and a cold one \(cold)")
+}
+
+@test
+fn wrongShapesAndBudgetsAreRefused() {
+    let solver = LeastSquaresSolver(rectangular(4, 2))
+    expectPanic("a right-hand side of 3") {
+        var x = F64[>..](repeating: 0, count: 2)
+        _ = solver.solve(F64[>..](repeating: 0, count: 3), &x, iterations: 1)
+    }
+
+    expectPanic("a solution of 4") {
+        var x = F64[>..](repeating: 0, count: 4)
+        _ = solver.solve(F64[>..](repeating: 0, count: 4), &x, iterations: 1)
+    }
+
+    expectPanic("a budget of -2") {
+        var x = F64[>..](repeating: 0, count: 2)
+        _ = solver.solve(F64[>..](repeating: 0, count: 4), &x, iterations: -2)
+    }
+}
+
+@test
+fn anEmptyMatrixFitsNothing() {
+    var x: F64[>..] = [3]
+    let report = LeastSquaresSolver(SparseMatrixBuilder<F64>(rowCount: 0, columnCount: 1).build()).solve([], &x, iterations: 8)
+    assertEqual(report.iterations, 0)
+    assertEqual(x, [3])
+}
+
+@test
+fn aToleranceOnTheGradientStopsTheFit() {
+    let a = rectangular(300, 120)
+    let right = exactRight(300)
+    var x = F64[>..](repeating: 0, count: 120)
+    let report = LeastSquaresSolver(a).solve(right, &x, iterations: 500, tolerance: SolveTolerance(relative: 1e-6))
+    expect(report.converged && !report.stoppedEarly)
+    expect(report.iterations < 40, "took \(report.iterations)")
+    var y = F64[>..](repeating: 0, count: 120)
+    let exact = LeastSquaresSolver(a).solve(right, &y, iterations: report.iterations, tolerance: SolveTolerance(relative: 1e-6))
+    expect(exact.converged)
+}
+
+// The bits of Vixen's C#.
+
+@test(arguments: [
+    (true, 16, 16, false, U64(0x400CDC4D5CA10BA3), U64(0x17CFDC76D46351E7)),
+    (true, 400, 400, false, U64(0x3E1A204570B27F51), U64(0x563059AFAC30B9F6)),
+    (false, 16, 16, false, U64(0x400CEB1B699C1AA2), U64(0x03495FD6C756D035)),
+    (false, 400, 345, true, U64(0x3D78B37CB106D583), U64(0xE122CC15C0484CC2)),
+])
+fn aPoissonFitIsTheBitsOfTheCSharp(_ preconditioned: Bool, _ budget: Int, _ iterations: Int, _ stopped: Bool, _ residual: U64, _ hash: U64) {
+    let matrix = poisson(24)
+    var x = F64[>..](repeating: 0, count: matrix.columnCount)
+    let report = LeastSquaresSolver(matrix, preconditioned: preconditioned).solve(exactRight(matrix.rowCount), &x, iterations: budget)
+    assertEqual(report.iterations, iterations)
+    assertEqual(report.stoppedEarly, stopped)
+    assertEqual(report.residual.bits, residual)
+    assertEqual(bitHash(x), hash)
+}
+
+@test(arguments: [
+    (10000, 4000, 200, 28, U64(0x4073F778D4B0F3BD), U64(0x424E223C3CB23ACA)),
+    (300, 120, 500, 40, U64(0x403CDD92A4EA6E25), U64(0xC63EC75D70673517)),
+])
+fn aRectangularFitIsTheBitsOfTheCSharp(_ rows: Int, _ columns: Int, _ budget: Int, _ iterations: Int, _ residual: U64, _ hash: U64) {
+    var x = F64[>..](repeating: 0, count: columns)
+    let report = LeastSquaresSolver(rectangular(rows, columns)).solve(exactRight(rows), &x, iterations: budget)
+    assertEqual(report.iterations, iterations)
+    expect(report.stoppedEarly)
+    assertEqual(report.residual.bits, residual)
+    assertEqual(bitHash(x), hash)
+}

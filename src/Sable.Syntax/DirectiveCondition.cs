@@ -194,9 +194,7 @@ internal sealed class DirectiveCondition {
     string ReadIdentifier() {
         SkipWhitespace();
         var start = _position;
-        while (_position < _text.Length && SyntaxFacts.IsIdentifierContinue(_text[_position])) {
-            _position++;
-        }
+        _position += SyntaxFacts.IdentifierContinueLength(_text.AsSpan(_position));
 
         return _text[start.._position];
     }

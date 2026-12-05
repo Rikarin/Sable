@@ -1,0 +1,180 @@
+module LsmrTests
+
+// LSMR against the dense normal equations, damped and not, its stopping
+// rules, and the residual histories and condition estimates every solver
+// offers.
+
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+@test
+fn lsmrAgreesWithTheNormalEquations() {
+    forAll(cases: 150) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let columns = 2 + Int(random.next(upperBound: U64(7)))
+        let rows = columns + Int(random.next(upperBound: U64(9)))
+        let dense = fullRank(&random, rows, columns)
+        let right = randomVector(&random, rows, -4, 4)
+        var x = F64[>..](repeating: 0, count: columns)
+        _ = Lsmr(SparseMatrix<F64>(rows: rows, columns: columns, dense: dense)).solve(right, &x, iterations: columns * 4)
+        assertClose(x, solveNormalEquations(dense, right, rows, columns), 1e-8)
+    }
+}
+
+@test(arguments: [0.1, 1.0, 10.0])
+fn dampedLsmrSolvesTheRegularisedNormalEquations(_ damping: F64) {
+    var random = SeededRandomNumberGenerator(seed: 43)
+    let rows = 12
+    let columns = 5
+    let dense = fullRank(&random, rows, columns)
+    let right = randomVector(&random, rows, -3, 3)
+    var x = F64[>..](repeating: 0, count: columns)
+    _ = Lsmr(SparseMatrix<F64>(rows: rows, columns: columns, dense: dense), damping: damping).solve(right, &x, iterations: 40, tolerance: SolveTolerance(relative: 1e-14))
+    assertClose(x, solveDampedNormalEquations(dense, right, rows, columns, damping), 1e-9)
+}
+
+@test
+fn lsmrsResidualEstimateIsTheTrueResidual() {
+    let a = rectangular(80, 30)
+    let right = exactRight(80)
+    var x = F64[>..](repeating: 0, count: 30)
+    let report = Lsmr(a).solve(right, &x, iterations: 12, recordingHistory: true)
+    assertEqual(report.residualHistory.count, 13)
+    assertNear(report.residualHistory[0], norm2(right), 1e-12)
+    assertNear(report.residualHistory[12], report.residual, 1e-9 * report.residual)
+    // ‖Aᵀr‖ falls at every step; ‖r‖ never rises.
+    for i in 1..<13 {
+        expect(report.residualHistory[i] <= report.residualHistory[i - 1] * (1 + 1e-12))
+    }
+}
+
+@test
+fn lsmrMeetsItsTolerancesAndStopsWhereThereIsNothingToFit() {
+    let a = poisson(8)
+    let right = exactRight(64)
+    var x = F64[>..](repeating: 0, count: 64)
+    let consistent = Lsmr(a).solve(right, &x, iterations: 500, tolerance: SolveTolerance(relative: 1e-9))
+    expect(consistent.converged)
+    expect(consistent.residual <= 1e-9 * norm2(right) * 1.01, "a residual of \(consistent.residual)")
+    let fit = rectangular(300, 120)
+    var y = F64[>..](repeating: 0, count: 120)
+    let gradient = Lsmr(fit).solve(exactRight(300), &y, iterations: 500, tolerance: SolveTolerance(relative: 1e-6))
+    expect(gradient.converged && gradient.iterations < 60, "\(gradient)")
+    var zero = F64[>..](repeating: 0, count: 3)
+    let nothing = Lsmr(rectangular(5, 3)).solve(F64[>..](repeating: 0, count: 5), &zero, iterations: 10)
+    expect(nothing.iterations == 0 && !nothing.stoppedEarly)
+    var w: F64[>..] = [0]
+    let orthogonal = Lsmr(SparseMatrix<F64>(rows: 2, columns: 1, dense: [1, 0])).solve([0, 1], &w, iterations: 10)
+    expect(orthogonal.stoppedEarly && w == [0] && orthogonal.residual == 1)
+    var z: F64[>..] = [0]
+    let exact = Lsmr(SparseMatrix<F64>(rows: 1, columns: 1, dense: [2])).solve([4], &z, iterations: 10)
+    expect(exact.stoppedEarly && exact.iterations == 1)
+    assertEqual(z, [2])
+}
+
+@test
+fn lsmrWarmStartsAndRunsOnAnOperator() {
+    let a = rectangular(60, 25)
+    let right = exactRight(60)
+    // A relative tolerance is relative to the start's gradient; an
+    // absolute one, met by the first solve, is met at once by the second.
+    let tolerance = SolveTolerance(absolute: 1e-8)
+    var cold = F64[>..](repeating: 0, count: 25)
+    let first = Lsmr(a).solve(right, &cold, iterations: 200, tolerance: tolerance)
+    var warm = cold
+    let again = Lsmr(a).solve(right, &warm, iterations: 200, tolerance: tolerance)
+    expect(first.converged && first.iterations > 5 && again.iterations <= 1, "\(first) then \(again)")
+    let at = a.transposed()
+    let free = MatrixFreeOperator(rowCount: 60, columnCount: 25, transpose: { (x, y) in at.multiply(x, into: &y, degree: 1) }) { (x, y) in a.multiply(x, into: &y, degree: 1) }
+    var stored = F64[>..](repeating: 0, count: 25)
+    let storedReport = Lsmr(a).solve(right, &stored, iterations: 30)
+    var operated = F64[>..](repeating: 0, count: 25)
+    let operatedReport = Lsmr(free).solve(right, &operated, iterations: 30)
+    assertSameBits(operated, stored)
+    assertEqual(operatedReport, storedReport)
+    expectPanic("with no transpose") { _ = Lsmr(MatrixFreeOperator(rowCount: 2, columnCount: 2) { (_, _) in }) }
+    expectPanic("a damping of") { _ = Lsmr(a, damping: -1) }
+    expectPanic("a right-hand side of") {
+        var x = F64[>..](repeating: 0, count: 25)
+        _ = Lsmr(a).solve(F64[>..](repeating: 0, count: 3), &x, iterations: 1)
+    }
+}
+
+// Every solver's history: its first entry before any iteration, one after
+// each, and nothing at all unless asked for.
+@test
+fn everySolverRecordsItsResidualsOnlyWhenAsked() {
+    let a = poisson(10)
+    let right = exactRight(100)
+    let tall = rectangular(60, 25)
+    let tallRight = exactRight(60)
+    fn check(_ name: String, _ plain: SolveReport, _ recorded: SolveReport) {
+        expect(plain.residualHistory.isEmpty, "\(name) recorded unasked")
+        expect(recorded.residualHistory.count == recorded.iterations + 1, "\(name): \(recorded.residualHistory.count) for \(recorded.iterations) iterations")
+        expect(recorded.residualHistory[recorded.residualHistory.count - 1] <= recorded.residualHistory[0], "\(name) did not fall")
+        expect(plain.iterations == recorded.iterations && plain.residual == recorded.residual, "\(name) changed by recording")
+    }
+
+    fn zero(_ n: Int) -> F64[>..] => F64[>..](repeating: 0, count: n)
+
+    var x = zero(100)
+    var y = zero(100)
+    check("CG", ConjugateGradient(a).solve(right, &x, iterations: 8), ConjugateGradient(a).solve(right, &y, iterations: 8, recordingHistory: true))
+    x = zero(100)
+    y = zero(100)
+    check("MINRES", Minres(a).solve(right, &x, iterations: 8), Minres(a).solve(right, &y, iterations: 8, recordingHistory: true))
+    x = zero(100)
+    y = zero(100)
+    check("BiCGSTAB", BiCgStab(a).solve(right, &x, iterations: 8), BiCgStab(a).solve(right, &y, iterations: 8, recordingHistory: true))
+    x = zero(100)
+    y = zero(100)
+    check("GMRES", Gmres(a, restart: 5).solve(right, &x, iterations: 12), Gmres(a, restart: 5).solve(right, &y, iterations: 12, recordingHistory: true))
+    x = zero(100)
+    y = zero(100)
+    check("Chebyshev", Chebyshev.estimating(a).solve(right, &x, iterations: 8), Chebyshev.estimating(a).solve(right, &y, iterations: 8, recordingHistory: true))
+    x = zero(100)
+    y = zero(100)
+    check("relaxation", Relaxation(a).solve(right, &x, iterations: 8), Relaxation(a).solve(right, &y, iterations: 8, recordingHistory: true))
+    x = zero(100)
+    y = zero(100)
+    check("multigrid", AlgebraicMultigrid(a).solve(right, &x, iterations: 3), AlgebraicMultigrid(a).solve(right, &y, iterations: 3, recordingHistory: true))
+    var u = zero(25)
+    var v = zero(25)
+    check("CGLS", LeastSquaresSolver(tall).solve(tallRight, &u, iterations: 8), LeastSquaresSolver(tall).solve(tallRight, &v, iterations: 8, recordingHistory: true))
+    u = zero(25)
+    v = zero(25)
+    check("LSQR", Lsqr(tall).solve(tallRight, &u, iterations: 8), Lsqr(tall).solve(tallRight, &v, iterations: 8, recordingHistory: true))
+    u = zero(25)
+    v = zero(25)
+    check("LSMR", Lsmr(tall).solve(tallRight, &u, iterations: 8), Lsmr(tall).solve(tallRight, &v, iterations: 8, recordingHistory: true))
+}
+
+@test
+fn aHistoryEndsWhereTheSolveStopped() {
+    let a = poisson(6)
+    let right = exactRight(36)
+    var x = F64[>..](repeating: 0, count: 36)
+    let converged = ConjugateGradient(a).solve(right, &x, iterations: 500, tolerance: SolveTolerance(relative: 1e-10), recordingHistory: true)
+    expect(converged.converged)
+    expect(converged.residualHistory[converged.residualHistory.count - 1] <= 1e-10 * norm2(right))
+    var y = F64[>..](repeating: 0, count: 36)
+    let relaxed = Relaxation(a).solve(right, &y, iterations: 500, tolerance: SolveTolerance(relative: 1e-6), recordingHistory: true)
+    expect(relaxed.converged && relaxed.residualHistory.count == relaxed.iterations + 1)
+    var z = F64[>..](repeating: 0, count: 36)
+    let chebyshev = Chebyshev.estimating(a).solve(right, &z, iterations: 500, tolerance: SolveTolerance(relative: 1e-8), recordingHistory: true)
+    expect(chebyshev.converged && chebyshev.residualHistory.count == chebyshev.iterations + 1)
+    var w = F64[>..](repeating: 0, count: 36)
+    let stable = BiCgStab(a).solve(right, &w, iterations: 500, tolerance: SolveTolerance(relative: 1e-10), recordingHistory: true)
+    expect(stable.converged && stable.residualHistory.count >= stable.iterations)
+}
+
+@test
+fn theConditionNumberIsThePoissonGridsOwn() {
+    let extent = 12
+    let a = poisson(extent)
+    let exact = eigenvalue(extent, extent, extent) / eigenvalue(extent, 1, 1)
+    let estimate = Lanczos.conditionNumber(of: a, steps: 60)
+    expect(estimate <= exact * (1 + 1e-9) && estimate > exact * 0.99, "\(estimate) for \(exact)")
+    expect(Lanczos.conditionNumber(of: ShiftedOperator(a, shift: 4), steps: 60) == F64.infinity)
+}

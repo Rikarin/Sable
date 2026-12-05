@@ -8,9 +8,16 @@ import Sable.Time
 
 extension DateTimeFormatter {
     /// The date the text writes as the locale does, its whole: the pattern's
-    /// fields, each number in the locale's digits or ASCII ones, each name in
-    /// any case and of any length. A year of two digits is of 1950 to 2049,
-    /// as it is to `Date.parse(_:pattern:)`, unless the pattern has an era. A weekday must be the date's.
+    /// fields, in the formatter's calendar, each number in the locale's
+    /// digits or ASCII ones (or the letters or numerals the locale's
+    /// pattern says), each name in any case and of any length. A Gregorian
+    /// year of two digits is of 1950 to 2049, as it is to
+    /// `Date.parse(_:pattern:)`, unless the pattern has an era, and another
+    /// calendar's is of the hundred years about its year of 2000; a year
+    /// with no era is of the calendar's latest era. A Chinese calendar's
+    /// year is its related Gregorian year (`r`), or where only its year of
+    /// the sixty is written, that of 1984 to 2043; a leap month is read by
+    /// its name. A weekday must be the date's.
     ///
     /// ```sable
     /// let french = DateTimeFormatter(date: .Full, locale: Locale.of("fr")!)
@@ -18,7 +25,7 @@ extension DateTimeFormatter {
     /// assert((try? french.parseDate("lundi 17 novembre 2026")) == none)
     /// ```
     public fn parseDate(_ text: String) throws(ParseError) -> Date {
-        return try read(text).date()
+        return try read(text).date(calendar)
     }
 
     /// The time the text writes as the locale does, its whole.
@@ -41,7 +48,7 @@ extension DateTimeFormatter {
     /// ```
     public fn parseDateTime(_ text: String) throws(ParseError) -> LocalDateTime {
         let fields = try read(text)
-        return LocalDateTime(date: try fields.date(), time: try fields.time())
+        return LocalDateTime(date: try fields.date(calendar), time: try fields.time())
     }
 
     fn read(_ text: String) throws(ParseError) -> DateFields {
@@ -65,23 +72,93 @@ extension DateTimeFormatter {
             match token.letter {
                 case ' ' => { try reader.literal(token.text) }
                 case 'G' => {
-                    let era = try reader.name([data.items("era")])
-                    fields.beforeChrist = era == 0
+                    if calendar.isChinese {
+                        fields.era = try reader.number(4)
+                    } else {
+                        let place = try reader.name([eraNames(data, calendar, "era"), eraNames(data, calendar, "era.wide"), eraNames(data, calendar, "era.narrow")])
+                        fields.era = calendar == .Japanese && place >= 2 ? place + 230 : place
+                    }
                 }
                 case 'y', 'u' => {
                     let before = reader.at
-                    let year = try reader.number(packed && n > 1 ? n : 6)
-                    fields.year = !hasEra && n <= 2 && reader.at - before == 2 ? year + (year < 50 ? 2000 : 1900) : year
+                    let system = systems[index - 1]
+                    var year = try reader.number(packed && n > 1 ? n : 6, system)
+                    if system == "hebr" && year < 1000 {
+                        // The thousands left out.
+                        year += 5000
+                    }
+
+                    if calendar.isChinese {
+                        // The year of the sixty.
+                        fields.cyclicYear = year
+                    }
+
+                    let shortened = system.isEmpty && n <= 2 && reader.at - before == 2 && !calendar.isChinese && calendar != .Japanese
+                    fields.year = shortened && !hasEra && calendar == .Gregorian ? year + (year < 50 ? 2000 : 1900) : year
+                    fields.twoDigits = shortened && calendar != .Gregorian
+                    fields.yearAt = start
+                    fields.extended = token.letter == 'u'
+                }
+                case 'r' => {
+                    fields.relatedYear = try reader.number(packed && n > 1 ? n : 6)
                     fields.yearAt = start
                 }
+                case 'U' => {
+                    if calendar.isChinese {
+                        let names = calendarItems(data, calendar, "years")
+                        fields.cyclicYear = names.isEmpty ? try reader.number(2) : try reader.name([names, calendarItems(data, calendar, "years.wide")]) + 1
+                        fields.yearAt = start
+                    } else {
+                        fields.year = try reader.number(6)
+                        fields.yearAt = start
+                    }
+                }
                 case 'M', 'L' => {
-                    fields.month = n < 3
-                        ? try reader.number(2)
-                        : try reader.name([data.items("months"), data.items("months.alone"), data.items("months.short"), data.items("months.alone.short")]) + 1
+                    if n < 3 {
+                        // A Chinese calendar's leap month: its number, as
+                        // the locale marks it ("{0}bis", "閏{0}").
+                        var before = ""
+                        var after = ""
+                        if calendar.isChinese {
+                            let leap = calendarItems(data, calendar, "leap")
+                            if leap.count > 6 {
+                                if let (b, a) = leap[6].splitOnce("{0}") {
+                                    before = b.toString()
+                                    after = a.toString()
+                                }
+                            }
+                        }
+
+                        fields.isLeapMonth = !before.isEmpty && reader.optional(before)
+                        fields.month = try reader.number(2)
+                        fields.isLeapMonth = fields.isLeapMonth || (!after.isEmpty && reader.optional(after))
+                        fields.ordinalMonth = true
+                    } else {
+                        var lists: String[>..][>..] = [calendarItems(data, calendar, "months"), calendarItems(data, calendar, "months.alone"), calendarItems(data, calendar, "months.short"), calendarItems(data, calendar, "months.alone.short")]
+                        let plain = lists.count
+                        if calendar.isChinese {
+                            // The leap months, after the plain ones.
+                            let leap = calendarItems(data, calendar, "leap")
+                            for i in 0..<plain {
+                                var named: String[>..] = []
+                                for name in lists[i] {
+                                    named.append(leap[i == 2 ? 1 : (i == 3 ? 4 : (i == 1 ? 3 : 0))].replacing("{0}", with: name))
+                                }
+
+                                lists.append(named)
+                            }
+                        }
+
+                        let (month, list) = try reader.namePlace(lists)
+                        fields.isLeapMonth = list >= plain
+                        // Adar II, after Elul.
+                        fields.month = calendar == .Hebrew && month == 13 ? 7 : month + 1
+                    }
+
                     fields.monthAt = start
                 }
                 case 'd' => {
-                    fields.day = try reader.number(2)
+                    fields.day = try reader.number(2, systems[index - 1])
                     fields.dayAt = start
                 }
                 case 'D' => {
@@ -89,7 +166,13 @@ extension DateTimeFormatter {
                     fields.dayAt = start
                 }
                 case 'E', 'e', 'c' => {
-                    fields.weekday = try reader.name([data.items("days"), data.items("days.alone"), data.items("days.short"), data.items("days.alone.short")]) + 1
+                    if token.letter != 'E' && n <= 2 {
+                        fields.weekday = locale.firstDayOfWeek.adding(try reader.number(1) - 1).number
+                    } else {
+                        fields.weekday = try reader.name([data.items("days"), data.items("days.alone"), data.items("days.short"), data.items("days.alone.short"),
+                            weekdayNames(data, "days.shorter"), weekdayNames(data, "days.alone.shorter")]) + 1
+                    }
+
                     fields.weekdayAt = start
                 }
                 case 'B' where data.fields["parts"] != none => {
@@ -139,9 +222,9 @@ extension DateTimeFormatter {
 
     fn isNumeric(_ token: DateToken) -> Bool {
         return match token.letter {
-            case 'M', 'L'                                              => token.count < 3
-            case 'y', 'u', 'd', 'D', 'h', 'H', 'k', 'K', 'm', 's', 'S' => true
-            case _                                                     => false
+            case 'M', 'L'                                                   => token.count < 3
+            case 'y', 'u', 'r', 'd', 'D', 'h', 'H', 'k', 'K', 'm', 's', 'S' => true
+            case _                                                          => false
         }
     }
 }
@@ -150,8 +233,25 @@ extension DateTimeFormatter {
 struct DateFields {
     var year: Int = 1
     var yearAt: Int = 0
-    var beforeChrist: Bool = false
+
+    /// The era named, by the CLDR's number; none for the calendar's latest.
+    var era: Int? = none
+
+    /// Whether the year is the extended year (`u`), of no era.
+    var extended: Bool = false
+
+    /// Whether the year was two digits of another calendar's: of the
+    /// hundred years about its year of 2000.
+    var twoDigits: Bool = false
+    var relatedYear: Int? = none
+
+    /// A Chinese calendar's year in its cycle of sixty, 1 to 60.
+    var cyclicYear: Int? = none
     var month: Int = 1
+
+    /// Whether the month was a number: the Hebrew months' place in the year.
+    var ordinalMonth: Bool = false
+    var isLeapMonth: Bool = false
     var monthAt: Int = 0
     var day: Int = 1
     var dayAt: Int = 0
@@ -174,13 +274,19 @@ struct DateFields {
 
     init() { }
 
-    fn date() throws(ParseError) -> Date {
-        if month < 1 || month > 12 {
-            throw .Invalid(at: monthAt)
+    fn date(_ calendar: Calendar) throws(ParseError) -> Date {
+        var found: Date? = none
+        if calendar == .Gregorian {
+            if month < 1 || month > 12 {
+                throw .Invalid(at: monthAt)
+            }
+
+            let astronomical = era == 0 && !extended ? 1 - year : year
+            found = dayOfYear > 0 ? Date.of(year: astronomical, dayOfYear: dayOfYear) : Date.of(year: astronomical, month: month, day: day)
+        } else {
+            found = try otherDate(calendar)
         }
 
-        let astronomical = beforeChrist ? 1 - year : year
-        let found = dayOfYear > 0 ? Date.of(year: astronomical, dayOfYear: dayOfYear) : Date.of(year: astronomical, month: month, day: day)
         guard let date = found else {
             throw .Invalid(at: dayAt)
         }
@@ -190,6 +296,58 @@ struct DateFields {
         }
 
         return date
+    }
+
+    /// The date of another calendar's fields.
+    fn otherDate(_ calendar: Calendar) throws(ParseError) -> Date? {
+        var named = era ?? latestEra(calendar)
+        var y = year
+        if twoDigits {
+            // Of the era of 2000, about its year then.
+            let then = calendar.date(Date.of(year: 2000, month: 1, day: 1)!)
+            if era == none || era! == then.era {
+                let base = then.year - 50
+                y = base + (year - base).remEuclid(100)
+            }
+        }
+
+        if calendar.isChinese {
+            var related = 0
+            if let r = relatedYear {
+                related = r
+            } else if let cyclic = cyclicYear {
+                // Of the cycle of 1984 to 2043.
+                related = 1983 + cyclic
+            } else {
+                throw .Invalid(at: yearAt)
+            }
+
+            let extended = related + chineseEpoch(calendar)
+            named = (extended - 1).divFloor(60) + 1
+            y = (related - 4).remEuclid(60) + 1
+        } else if extended {
+            // The year counted on through the eras: that of the era it is in.
+            let shown = calendar.date(Date.of(year: 2000, month: 1, day: 1)!)
+            named = shown.era
+            y = year - shown.extendedYear + shown.year
+        }
+
+        var m = month
+        // A common year has no Adar I: its sixth month is Adar.
+        if calendar == .Hebrew && ordinalMonth && m >= 6 && !hebrewIsLeap(y) {
+            m += 1
+        }
+
+        if dayOfYear > 0 {
+            guard let first = calendar.date(era: named, year: y, month: 1, day: 1) else {
+                return none
+            }
+
+            let date = first.adding(days: dayOfYear - 1)
+            return calendar.date(date).dayOfYear == dayOfYear ? date : none
+        }
+
+        return calendar.date(era: named, year: y, month: m, isLeapMonth: isLeapMonth, day: day)
     }
 
     fn time() throws(ParseError) -> TimeOfDay {
@@ -235,7 +393,7 @@ struct DateFields {
 /// A text being read from its start.
 struct DateReader {
     let chars: ReadChar[>..]
-    let digits: Char[>..]
+    var digits: Char[>..]
     let length: Int
     var at: Int = 0
 
@@ -279,6 +437,93 @@ struct DateReader {
         }
     }
 
+    /// Whether the text comes next, read if it does.
+    mutating fn optional(_ text: String) -> Bool {
+        let saved = at
+        if (try? literal(text)) != none {
+            return true
+        }
+
+        at = saved
+        return false
+    }
+
+    /// A number of at most so many digits, or written in the numbering
+    /// system a pattern says for its field: Hebrew letters ("hebr"), the
+    /// Chinese calendar's days ("hanidays"), or another system's digits.
+    mutating fn number(_ most: Int, _ system: String) throws(ParseError) -> Int {
+        if system == "hebr" {
+            return try hebrew()
+        }
+
+        if system == "jpanyear" && optional("元") {
+            // The first year of an era.
+            return 1
+        }
+
+        if system == "hanidays" {
+            var days: String[>..] = []
+            for day in 1...30 {
+                days.append(haniDay(day))
+            }
+
+            return try name([days]) + 1
+        }
+
+        guard let own = listed(numberingSystems, system) else {
+            return try number(most)
+        }
+
+        let saved = digits
+        digits = own.toArray()
+        let value = try? number(most)
+        digits = saved
+        guard let found = value else {
+            throw .InvalidDigit(at: position)
+        }
+
+        return found
+    }
+
+    /// A number in Hebrew letters, its marks passed over.
+    mutating fn hebrew() throws(ParseError) -> Int {
+        skipSpaces()
+        let letters = "אבגדהוזחטיכלמנסעפצקרשת".toArray()
+        var value = 0
+        var count = 0
+        while at < chars.count {
+            let c = chars[at].char
+            if c == '\u{5F3}' || c == '\u{5F4}' || c == '"' || c == '\'' {
+                at += 1
+                continue
+            }
+
+            // The final forms are worth their letters.
+            let place = match c {
+                case 'ך' => 10
+                case 'ם' => 12
+                case 'ן' => 13
+                case 'ף' => 16
+                case 'ץ' => 17
+                case _   => letters.firstIndex(of: c) ?? -1
+            }
+
+            if place < 0 {
+                break
+            }
+
+            value += place < 9 ? place + 1 : (place < 18 ? (place - 8) * 10 : (place - 17) * 100)
+            count += 1
+            at += 1
+        }
+
+        if count == 0 {
+            throw .InvalidDigit(at: position)
+        }
+
+        return value
+    }
+
     /// A number of at most so many digits.
     mutating fn number(_ most: Int) throws(ParseError) -> Int {
         skipSpaces()
@@ -305,20 +550,31 @@ struct DateReader {
 
     /// The place in its list of the longest name that comes next.
     mutating fn name(_ lists: String[>..][>..]) throws(ParseError) -> Int {
+        return try namePlace(lists).0
+    }
+
+    /// The place in its list of the longest name that comes next, and the
+    /// place of the list.
+    mutating fn namePlace(_ lists: String[>..][>..]) throws(ParseError) -> (Int, Int) {
         skipSpaces()
         var best = -1
+        var bestList = 0
         var longest = 0
+        var l = 0
         for names in lists {
             var i = 0
             for name in names {
                 let wanted = readable(name)
                 if wanted.count > longest && at + wanted.count <= chars.count && matches(wanted) {
                     best = i
+                    bestList = l
                     longest = wanted.count
                 }
 
                 i += 1
             }
+
+            l += 1
         }
 
         if best < 0 {
@@ -326,7 +582,7 @@ struct DateReader {
         }
 
         at += longest
-        return best
+        return (best, bestList)
     }
 
     fn matches(_ wanted: ReadChar[>..]) -> Bool {
@@ -350,5 +606,14 @@ struct DateReader {
         while at < chars.count && chars[at].char != ' ' && chars[at].char != ')' {
             at += 1
         }
+    }
+}
+
+/// The era a year with no era is of: the calendar's latest.
+fn latestEra(_ calendar: Calendar) -> Int {
+    return match calendar {
+        case .Gregorian, .Coptic, .Ethiopic, .Roc => 1
+        case .Japanese                            => 231 + japaneseEraStarts.count
+        case _                                    => 0
     }
 }

@@ -3,7 +3,8 @@ module Sable.Concurrency
 /// A run of an array's elements, which one thread changes where they are while
 /// others change the rest: what `parallelModifyChunks` gives its body. Not
 /// Sendable, and empty once the body has returned, so that nothing reaches the
-/// array's elements after.
+/// array's elements after. Its element `i` is the array's at
+/// `startIndex + i * stride`: a run one after another, or a column of rows.
 ///
 /// ```sable
 /// var xs = [4, 3, 2, 1]
@@ -17,6 +18,7 @@ public final class ArrayChunk<Element: Sendable> {
     let array: RawPtr<Element>
     var first: Int = 0
     var length: Int = 0
+    var step: Int = 1
 
     init(_ array: RawPtr<Element>) {
         self.array = array
@@ -28,27 +30,39 @@ public final class ArrayChunk<Element: Sendable> {
     /// How many elements the chunk has.
     public var count: Int => length
 
+    /// How far apart in the array its elements are: 1 for a run, a row's
+    /// length for a column.
+    ///
+    /// ```sable
+    /// var grid = [1, 2, 3, 4, 5, 6]
+    /// grid.parallelModifyChunks(columnsOf: 3) { column in
+    ///     assert(column.stride == 3 && column.count == 2)
+    ///     column[1] += column[0]
+    /// }
+    /// assert(grid == [1, 2, 3, 5, 7, 9])
+    /// ```
+    public var stride: Int => step
+
     /// The chunk's element at a place, from 0.
     public subscript(index: Int) -> Element {
         get {
             check(index)
             unsafe {
-                return array.load(at: first + index)
+                return array.load(at: first + index * step)
             }
         }
         set {
             check(index)
             unsafe {
-                array.store(newValue, at: first + index)
+                array.store(newValue, at: first + index * step)
             }
         }
     }
 
     /// Changes each element where it is, in order.
     public fn modifyEach<E: Error>(_ body: (inout Element) throws(E) -> Void) throws(E) {
-        let start = first
-        let end = first + length
-        var i = start
+        let end = first + length * step
+        var i = first
         while i < end {
             unsafe {
                 var element = array.move(at: i)
@@ -61,7 +75,7 @@ public final class ArrayChunk<Element: Sendable> {
                 }
             }
 
-            i += 1
+            i += step
         }
     }
 
@@ -71,9 +85,11 @@ public final class ArrayChunk<Element: Sendable> {
         check(j)
         if i != j {
             unsafe {
-                let held = array.move(at: first + i)
-                array.initialize(to: array.move(at: first + j), at: first + i)
-                array.initialize(to: held, at: first + j)
+                let a = first + i * step
+                let b = first + j * step
+                let held = array.move(at: a)
+                array.initialize(to: array.move(at: b), at: a)
+                array.initialize(to: held, at: b)
             }
         }
     }
@@ -82,12 +98,90 @@ public final class ArrayChunk<Element: Sendable> {
         precondition(index >= 0 && index < length, "index \(index) is out of range for a chunk of \(length)")
     }
 
-    fn cover(_ first: Int, _ end: Int) {
-        self.first = first
-        length = end - first
+    // The piece of the layout that starts at `piece`, and goes on to `after`;
+    // none of it where the array is not there (empty, of several).
+    fn cover(_ layout: ChunkLayout, _ piece: Int, _ after: Int, _ present: Bool) {
+        if layout.width > 0 {
+            first = piece
+            step = layout.width
+            length = present ? layout.total / layout.width : 0
+        } else {
+            let each = layout.size == 0 ? 1 : layout.size
+            first = piece * each
+            step = 1
+            let end = after * each
+            length = present ? (end < layout.total ? end : layout.total) - first : 0
+        }
     }
 
     fn end() {
         length = 0
+    }
+}
+
+// Where the chunks lie in arrays of `total` elements: runs of `size` one after
+// another (0: each range of them a thread takes, as one), or, where `width` is
+// more than 0, the columns of rows `width` long.
+struct ChunkLayout: Sendable {
+    let total: Int
+    let size: Int
+    let width: Int
+
+    init(_ total: Int, size: Int) {
+        precondition(size >= 0, "a chunk of \(size) elements")
+        self.total = total
+        self.size = size
+        width = 0
+    }
+
+    init(_ total: Int, columnsOf width: Int) {
+        precondition(width > 0, "columns of rows of \(width) elements")
+        precondition(total % width == 0, "\(total) elements are not rows of \(width)")
+        self.total = total
+        size = 0
+        self.width = width
+    }
+
+    // How many pieces there are: chunks, or the numbers a size of 0 hands out.
+    var pieces: Int {
+        get {
+            if width > 0 {
+                return total == 0 ? 0 : width
+            }
+
+            let each = size == 0 ? 1 : size
+            return total / each + (total % each == 0 ? 0 : 1)
+        }
+    }
+
+    // Where the chunk that starts at `piece` of those a thread took ends.
+    fn next(_ piece: Int, _ taken: Range<Int>) -> Int {
+        return width == 0 && size == 0 ? taken.upperBound : piece + 1
+    }
+
+    // The arrays' common count: each has it, or none (a channel not there).
+    static fn common(_ counts: Int[:]) -> Int {
+        var total = 0
+        for count in counts {
+            total = count > total ? count : total
+        }
+
+        for count in counts {
+            precondition(count == total || count == 0, "arrays of \(count) and \(total) elements")
+        }
+
+        return total
+    }
+}
+
+// What the elements hold may be one object, which several threads then count.
+fn shareElements<Element>(_ start: RawPtr<Element>, _ count: Int) {
+    var i = 0
+    while i < count {
+        unsafe {
+            Runtime.share(start.load(at: i))
+        }
+
+        i += 1
     }
 }

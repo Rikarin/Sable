@@ -592,6 +592,253 @@ public sealed class ArcTests {
     }
 
     /// <summary>
+    ///     #568's repro: <c>let style = tree.styles[i]</c> in a method of a
+    ///     struct that holds the tree in a <c>let</c>, and in a function that
+    ///     copies the tree out of the struct into a local first, is held where
+    ///     the array holds it across a call that touches no object — a style
+    ///     of references and one of plain data alike. Where the callee writes
+    ///     the array, through the struct's tree or a global, the copy stays,
+    ///     and what the array held is released, its deinit run, as before.
+    /// </summary>
+    [Fact]
+    public void AnElementOfAnObjectInAStructsLetIsBorrowedAcrossACallThatTouchesNoObject() {
+        var source = Program(
+            """
+            final class Tag {
+                let n: Int
+                init(_ n: Int) { self.n = n }
+                deinit { print("gone \(n)") }
+            }
+
+            struct Heavy {
+                var a: F32 = 0
+                var b: F32 = 0
+                var list: Int[>..] = []
+                var tag: Tag? = none
+            }
+
+            struct Plain {
+                var a: F32 = 0
+                var b: F32 = 0
+            }
+
+            final class Tree {
+                var styles: Heavy[>..] = []
+                var plains: Plain[>..] = []
+            }
+
+            var shared: Tree? = none
+
+            @inline(never)
+            fn opaque(_ x: F32) -> F32 { return x + 1 }
+
+            @inline(never)
+            fn restyle(_ tree: Tree, _ i: Int) -> F32 {
+                tree.styles[i] = Heavy()
+                return 0
+            }
+
+            @inline(never)
+            fn restyleShared(_ i: Int) -> F32 {
+                if let tree = shared {
+                    tree.styles[i] = Heavy()
+                }
+                return 0
+            }
+
+            struct Pass {
+                let tree: Tree
+
+                @inline(never)
+                fn viaPure(_ i: Int) -> F32 {
+                    let style = tree.styles[i]
+                    let x = opaque(style.a)
+                    return x + style.b
+                }
+
+                @inline(never)
+                fn plainPure(_ i: Int) -> F32 {
+                    let style = tree.plains[i]
+                    let x = opaque(style.a)
+                    return x + style.b
+                }
+
+                @inline(never)
+                fn viaWrite(_ i: Int) -> String {
+                    let style = tree.styles[i]
+                    _ = restyle(tree, i)
+                    return "\(style.b) \(style.list.count) \(style.tag?.n ?? 0)"
+                }
+
+                @inline(never)
+                fn viaGlobal(_ i: Int) -> String {
+                    let style = tree.styles[i]
+                    _ = restyleShared(i)
+                    return "\(style.b) \(style.list.count) \(style.tag?.n ?? 0)"
+                }
+            }
+
+            @inline(never)
+            fn viaLocal(_ p: Pass, _ i: Int) -> F32 {
+                let tree = p.tree
+                let style = tree.styles[i]
+                let x = opaque(style.a)
+                return x + style.b
+            }
+
+            @inline(never)
+            fn plainLocal(_ p: Pass, _ i: Int) -> F32 {
+                let tree = p.tree
+                let style = tree.plains[i]
+                let x = opaque(style.a)
+                return x + style.b
+            }
+            """,
+            """
+                let t = Tree()
+                t.styles.append(Heavy(a: 1, b: 2, list: [7, 8], tag: Tag(1)))
+                t.styles.append(Heavy(a: 3, b: 4, list: [9], tag: Tag(2)))
+                t.plains.append(Plain(a: 5, b: 6))
+                let p = Pass(tree: t)
+                print(p.viaPure(0) + viaLocal(p, 1))
+                print(p.plainPure(0) + plainLocal(p, 0))
+                print(p.viaWrite(0))
+                shared = t
+                print(p.viaGlobal(1))
+                print("\(t.styles[0].b) \(t.styles[1].b)")
+            """
+        );
+        Assert.Equal("12.0\n24.0\ngone 1\n2.0 2 1\ngone 2\n4.0 1 2\n0.0 0.0\n", AssertAgree(source).Stdout);
+
+        var compiled = Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true);
+        var sil = SilPrinter.Print(compiled.Sil!);
+        string Of(string function) => sil.Split($"sil @Test.{function} ")[1].Split("\n}")[0];
+        foreach (var function in new[] { "Pass.viaPure", "viaLocal" }) {
+            Assert.Contains("builtin \"array_get_borrowed\"", Of(function), StringComparison.Ordinal);
+            Assert.DoesNotContain("builtin \"array_get\"", Of(function), StringComparison.Ordinal);
+            Assert.DoesNotContain("destroy_addr", Of(function), StringComparison.Ordinal);
+        }
+
+        foreach (var function in new[] { "Pass.plainPure", "plainLocal" }) {
+            Assert.DoesNotContain("destroy_", Of(function), StringComparison.Ordinal);
+            Assert.DoesNotContain("copy_value", Of(function), StringComparison.Ordinal);
+        }
+
+        foreach (var function in new[] { "Pass.viaWrite", "Pass.viaGlobal" }) {
+            Assert.Contains("builtin \"array_get\"", Of(function), StringComparison.Ordinal);
+        }
+
+        // A plain element is two floats read where they are, not the struct moved whole.
+        var ir = compiled.LlvmIr!;
+        foreach (var function in new[] { "Test.Pass.plainPure", "Test.plainLocal" }) {
+            var body = ir[ir.IndexOf($"@\"sable.{function}\"(", StringComparison.Ordinal)..];
+            body = body[..body.IndexOf("\n}\n", StringComparison.Ordinal)];
+            Assert.DoesNotContain("llvm.memmove", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("llvm.memcpy", body, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
+    ///     #573: a closure made in the frame — <c>visit { self.points[$0] &gt; limit }</c>
+    ///     in a struct's method, and one over a local the function holds past
+    ///     it — holds what it captures unowned: a thousand calls retain none
+    ///     of the struct's references, where each retained both. A closure
+    ///     kept in a local, and one that escapes, still copy theirs, and each
+    ///     object's deinit runs when it did, natively, interpreted and built
+    ///     in units.
+    /// </summary>
+    [Fact]
+    public void AClosureMadeInTheFrameRetainsNothingItCaptures() {
+        var source = Program(
+            """
+            final class Tag {
+                let n: Int
+                init(_ n: Int) { self.n = n }
+                deinit { print("gone \(n)") }
+            }
+
+            struct Mesh {
+                let points: Int[>..]
+                let tag: Tag
+
+                @inline(never)
+                fn visit(_ body: (Int) -> Bool) -> Int {
+                    var hits = 0
+                    for i in 0..<points.count {
+                        if body(i) {
+                            hits += 1
+                        }
+                    }
+                    return hits
+                }
+
+                @inline(never)
+                fn above(_ limit: Int) -> Int {
+                    return visit { self.points[$0] > limit && self.tag.n > 0 }
+                }
+            }
+
+            var kept: (() -> Int)? = none
+
+            @inline(never)
+            fn keep(_ body: @escaping () -> Int) {
+                kept = body
+            }
+
+            @inline(never)
+            fn local(_ n: Int) -> Int {
+                let mesh = Mesh(points: [1, 5, n], tag: Tag(n))
+                return mesh.visit { mesh.points[$0] >= n }
+            }
+
+            @inline(never)
+            fn held(_ n: Int) -> Int {
+                let mesh = Mesh(points: [n, n], tag: Tag(n))
+                let count = { mesh.points.count + mesh.tag.n }
+                return count() + count()
+            }
+
+            @inline(never)
+            fn escapes(_ mesh: Mesh) {
+                keep { mesh.points.count + mesh.tag.n }
+            }
+            """,
+            """
+                let mesh = Mesh(points: [3, 9, 4, 12], tag: Tag(1))
+                var total = 0
+                for limit in 0..<1000 {
+                    total += mesh.above(limit % 10)
+                }
+                print(total)
+                print(local(7))
+                print(held(20))
+                escapes(Mesh(points: [1, 2, 3], tag: Tag(30)))
+                print(kept!())
+                kept = none
+                print("end")
+            """
+        );
+        Assert.Equal("2600\ngone 7\n1\ngone 20\n44\n33\ngone 30\nend\ngone 1\n", AssertAgree(source).Stdout);
+
+        var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).Sil!);
+        Assert.Contains("sil_class Test.Mesh.above$closure0$context { self: $Test.Mesh, limit: $Int } unmanaged(0)", sil, StringComparison.Ordinal);
+        Assert.Contains("sil_class Test.local$closure0$context { mesh: $Test.Mesh, n: $Int } unmanaged(0)", sil, StringComparison.Ordinal);
+        string Of(string function) => sil.Split($"sil @Test.{function} ")[1].Split("\n}")[0];
+        Assert.DoesNotContain("copy_value", Of("Mesh.above"), StringComparison.Ordinal);
+        Assert.DoesNotContain("load [copy]", Of("local"), StringComparison.Ordinal);
+        Assert.Contains("load [copy]", Of("held"), StringComparison.Ordinal);
+
+        if (CanBuild) {
+            // Was 1007: 'above' copied the mesh, its array and its tag, into its closure each call.
+            var stats = BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" }).Stderr;
+            Assert.Contains("retains 5,", stats, StringComparison.Ordinal);
+
+            // Built in units, each of which may hold its own closures' captures unowned, leak-checked.
+            Assert.Equal("2600\ngone 7\n1\ngone 20\n44\n33\ngone 30\nend\ngone 1\n", BuildSeparatelyAndRun(source).Stdout);
+        }
+    }
+
+    /// <summary>
     ///     Part of an object's array element, read in an optimised build,
     ///     copies nothing whole (#486): an entry of an inline array in the
     ///     element is read where it is, a call between notwithstanding, and an
@@ -1549,6 +1796,229 @@ public sealed class ArcTests {
             // Only 'byCounting', whose closure writes a global, retains the array, once a call.
             var stats = BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" }).Stderr;
             Assert.Contains("retains 2,", stats, StringComparison.Ordinal);
+        }
+    }
+
+    // #577: the shapes of Anbu's markup binding, utility generation and data
+    // grid, each held to the retains and allocations 0.7.0 made, or fewer.
+    static Execution Counted(string source) {
+        Assert.Equal(Interpret(source).Output, BuildAndRun(source).Stdout);
+        return BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" });
+    }
+
+    static string Counts(Execution run) =>
+        Regex.Match(run.Stderr, @"allocations \d+, retains \d+").Value;
+
+    /// <summary>
+    ///     An object read through an <c>unowned(unsafe)</c> reference only
+    ///     to be looked at, or lent to a call, is not retained: the program
+    ///     vouches that it outlives what reads it. A red node's fields read
+    ///     through its handle, and the node asked for a child, are such reads.
+    /// </summary>
+    [Fact]
+    public void AnUnownedUnsafeReadOnlyLookedAtOrLentIsNotRetained() {
+        var source = Program(
+            """
+            final class Node {
+                let value: Int
+                let tags: String[>..]
+                init(_ value: Int) {
+                    self.value = value
+                    self.tags = ["a\(value)"]
+                }
+
+                fn weight(_ k: Int) -> Int => value * k + tags.count
+            }
+
+            struct Handle {
+                let keeper: Node
+                unowned(unsafe) let node: Node
+
+                fn read() -> Int => node.value + node.tags.count
+                fn lend(_ k: Int) -> Int => node.weight(k)
+            }
+            """,
+            """
+                let node = Node(3)
+                let handle = Handle { keeper: node, node: node }
+                var sum = 0
+                var i = 0
+                while i < 1000 {
+                    sum += handle.read() + handle.lend(i)
+                    i += 1
+                }
+                print(sum)
+            """
+        );
+        var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).Sil!);
+        Assert.Contains("strong_copy_unowned_value [borrowed]", sil, StringComparison.Ordinal);
+        Assert.DoesNotMatch(@"strong_copy_unowned_value %", sil);
+        if (CanBuild) {
+            // The node, its tags and their string, made; nothing retained (0.7.0: 4,001 retains).
+            Assert.Equal("allocations 4, retains 0", Counts(Counted(source)));
+        }
+    }
+
+    /// <summary>
+    ///     <c>x!</c> of an owned optional takes its payload: the none case
+    ///     only traps, and need not destroy the optional, so the payload is
+    ///     not copied out of it and the optional released.
+    /// </summary>
+    [Fact]
+    public void ForcingAnOwnedOptionalTakesItsPayload() {
+        var source = Program(
+            """
+            final class Item {
+                let size: Int
+                init(_ size: Int) {
+                    self.size = size
+                }
+            }
+
+            final class Shelf {
+                let items: Item[>..]
+                init() {
+                    var made: Item[>..] = []
+                    var i = 0
+                    while i < 8 {
+                        made.append(Item(i))
+                        i += 1
+                    }
+                    self.items = made
+                }
+
+                fn find(_ size: Int) -> Item? => size < items.count ? items[size] : none
+            }
+            """,
+            """
+                let shelf = Shelf()
+                var sum = 0
+                var i = 0
+                while i < 1000 {
+                    sum += shelf.find(i % 8)!.size
+                    i += 1
+                }
+                print(sum)
+            """
+        );
+        var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).Sil!);
+        Assert.Contains("switch_enum [take]", sil, StringComparison.Ordinal);
+        if (CanBuild) {
+            // Each found item retained once, for the optional find returns; none copied out of it.
+            Assert.Equal("allocations 9, retains 1001", Counts(Counted(source)));
+        }
+    }
+
+    const string Markup = """
+                          module Test
+
+                          import Sable.Syntax
+
+                          @syntax
+                          union Mark {
+                              Name
+                              Text
+                              Open
+                              Close
+                              Equals
+
+                              @trivia
+                              Space
+
+                              Attribute(name: SyntaxToken, equals: SyntaxToken, value: SyntaxToken)
+
+                              @category("Content")
+                              Element(open: SyntaxToken, name: SyntaxToken, attributes: SyntaxList<AttributeSyntax>, content: SyntaxList<ContentSyntax>, close: SyntaxToken)
+
+                              @category("Content")
+                              Words(text: SyntaxToken)
+                          }
+
+                          fn token(_ kind: MarkKind, _ text: String) -> GreenNode {
+                              return GreenNode.token(kind.raw, text, trailing: [GreenNode.trivia(MarkKind.Space.raw, " ")])
+                          }
+
+                          fn element(_ depth: Int) -> GreenNode {
+                              var attributes: GreenNode[>..] = []
+                              for i in 0..<2 {
+                                  attributes.append(AttributeSyntax.make(name: token(.Name, "a\(i)"), equals: token(.Equals, "="), value: token(.Text, "v")))
+                              }
+
+                              var content: GreenNode[>..] = []
+                              content.append(WordsSyntax.make(text: token(.Text, "hello")))
+                              if depth > 0 {
+                                  for _ in 0..<3 {
+                                      content.append(element(depth - 1))
+                                  }
+                              }
+
+                              return ElementSyntax.make(`open`: token(.Open, "<"), name: token(.Name, "e"), attributes: GreenNode.list(attributes), content: GreenNode.list(content), close: token(.Close, ">"))
+                          }
+
+                          fn bind(_ e: ElementSyntax) -> Int {
+                              var n = e.name.text.count + e.node.span.start
+                              let attributes = e.attributes
+                              for i in 0..<attributes.count {
+                                  let a = attributes[i]
+                                  n += a.name.text.count + a.value.text.count + a.node.span.length
+                              }
+
+                              let content = e.content
+                              for i in 0..<content.count {
+                                  let c = content[i]
+                                  if let inner = c.asElement {
+                                      n += bind(inner)
+                                  } else if let words = c.asWords {
+                                      n += words.text.text.count + words.node.span.start
+                                  }
+                              }
+
+                              return n
+                          }
+
+                          fn walk(_ n: SyntaxNode) -> Int {
+                              var count = 1
+                              for c in n.childNodes {
+                                  count += walk(c)
+                              }
+
+                              for c in n.children {
+                                  count += c.node == none ? 1 : 0
+                              }
+
+                              return count
+                          }
+
+                          @main
+                          fn main() {
+                              let root = SyntaxNode(GreenNode.node(MarkKind.Name.raw, [element(3)]))
+                              var total = 0
+                              for _ in 0..<ROUNDS {
+                                  total += bind(ElementSyntax.cast(root.childNode(0)!)!) + walk(root)
+                              }
+
+                              print(total)
+                          }
+                          """;
+
+    /// <summary>
+    ///     A markup document bound, as Anbu's binder does, through
+    ///     <c>@syntax</c> views — names, spans, lists and casts — and walked
+    ///     through its children (#577). 0.8.0's red nodes, kept by their
+    ///     parents, are made on the first walk: each costs the reads of its
+    ///     handle (borrowed, unowned(unsafe)), not retains a step. The
+    ///     counts are the tree's and the walks', to compare with 0.7.0's:
+    ///     made once and walked once, 0.7.0 made 3,012 objects and 8,558
+    ///     retains (0.8.0: 2,815 and 23,376); walked ten times, 12,750 and
+    ///     73,691 (0.8.0: 6,073 and 206,625).
+    /// </summary>
+    [Theory]
+    [InlineData(1, "allocations 2815, retains 7930")]
+    [InlineData(10, "allocations 6073, retains 62983")]
+    public void BindingAMarkupTreeRetainsNoMoreThanItDidIn070(int rounds, string counts) {
+        var source = Markup.Replace("ROUNDS", rounds.ToString(), StringComparison.Ordinal);
+        if (CanBuild) {
+            Assert.Equal(counts, Counts(Counted(source)));
         }
     }
 }

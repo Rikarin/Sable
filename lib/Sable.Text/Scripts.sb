@@ -1,0 +1,547 @@
+module Sable.Text
+
+// Scripts (UAX #24): the Script and Script_Extensions properties, from
+// UnicodeTextTables.sb's script tables, and the text's runs of one script,
+// Common and Inherited scalars resolved to the script around them.
+
+extension Script {
+    /// The script's ISO 15924 code, its short name in the Unicode Character
+    /// Database: "Latn" for Latin, "Zyyy" for Common.
+    ///
+    /// ```sable
+    /// assert(Script.Latin.abbreviation == "Latn")
+    /// assert(Script.Inherited.abbreviation == "Zinh")
+    /// ```
+    public var abbreviation: String {
+        get {
+            let at = Int(self as U8) * 4
+            return scriptAbbreviations.slice(from: at, to: at + 4)
+        }
+    }
+
+    /// The script whose ISO 15924 code is the text, case ignored ("Latn",
+    /// "arab"); none for a code of no script Unicode has.
+    ///
+    /// ```sable
+    /// assert(Script.fromAbbreviation("Cyrl") == .Cyrillic)
+    /// assert(Script.fromAbbreviation("hani") == .Han)
+    /// assert(Script.fromAbbreviation("Qaaa") == none)
+    /// ```
+    public static fn fromAbbreviation(_ code: String) -> Script? {
+        if code.utf8Count != 4 {
+            return none
+        }
+
+        let wanted = code.utf8
+        let codes = scriptAbbreviations.utf8
+        var raw = 0
+        while raw * 4 < codes.count {
+            var same = true
+            var k = 0
+            while k < 4 && same {
+                same = (codes[raw * 4 + k] | 0x20) == (wanted[k] | 0x20)
+                k += 1
+            }
+
+            if same {
+                return U8(raw) as Script
+            }
+
+            raw += 1
+        }
+
+        return none
+    }
+
+    /// The OpenType script tags a font may have the script's features
+    /// under, the one to try first first: an Indic script's (and
+    /// Myanmar's) second version, then its first ("dev2", "deva"); one for
+    /// every other script, `DFLT` for Common, Inherited and Unknown. A tag
+    /// is its four letters, the first in the high byte.
+    ///
+    /// ```sable
+    /// assert(Script.Latin.openTypeTags == [0x6C61746E])   // "latn"
+    /// assert(Script.Devanagari.openTypeTags == [0x64657632, 0x64657661])   // "dev2", "deva"
+    /// assert(Script.Hiragana.openTypeTags == [0x6B616E61])   // "kana"
+    /// assert(Script.Common.openTypeTags == [0x44464C54])   // "DFLT"
+    /// ```
+    public var openTypeTags: U32[>..] {
+        get {
+            let first = oldOpenTypeTag(self)
+            let second = newOpenTypeTag(self)
+            return second == 0 ? [first] : [second, first]
+        }
+    }
+
+    /// The first of `openTypeTags`, the tag to try first, without making
+    /// the array.
+    ///
+    /// ```sable
+    /// assert(Script.Devanagari.openTypeTag == 0x64657632)   // "dev2"
+    /// assert(Script.Arabic.openTypeTag == 0x61726162)   // "arab"
+    /// ```
+    public var openTypeTag: U32 {
+        get {
+            let second = newOpenTypeTag(self)
+            return second == 0 ? oldOpenTypeTag(self) : second
+        }
+    }
+}
+
+/// The script's second version's OpenType tag (an Indic script's and
+/// Myanmar's: "dev2"); 0 for a script of one.
+fn newOpenTypeTag(_ script: Script) -> U32 {
+    let tag = match script {
+        case .Bengali    => "bng2"
+        case .Devanagari => "dev2"
+        case .Gujarati   => "gjr2"
+        case .Gurmukhi   => "gur2"
+        case .Kannada    => "knd2"
+        case .Malayalam  => "mlm2"
+        case .Myanmar    => "mym2"
+        case .Oriya      => "ory2"
+        case .Tamil      => "tml2"
+        case .Telugu     => "tel2"
+        case _           => ""
+    }
+
+    return tag.isEmpty ? 0 : openTypeTag(tag)
+}
+
+/// The script's OpenType tag of its first version: its ISO 15924 code in
+/// lower case, but for those OpenType spells otherwise.
+fn oldOpenTypeTag(_ script: Script) -> U32 {
+    let tag = match script {
+        case .Unknown, .Common, .Inherited  => "DFLT"
+        case .Hiragana, .KatakanaOrHiragana => "kana"
+        case .Lao                           => "lao "
+        case .Nko                           => "nko "
+        case .Vai                           => "vai "
+        case .Yi                            => "yi  "
+        case _                              => ""
+    }
+
+    if !tag.isEmpty {
+        return openTypeTag(tag)
+    }
+
+    let codes = scriptAbbreviations.utf8
+    let at = Int(script as U8) * 4
+    var result: U32 = 0
+    for k in 0..<4 {
+        result = result << 8 | U32(codes[at + k] | 0x20)
+    }
+
+    return result
+}
+
+/// The four letters as an OpenType tag, the first in the high byte.
+fn openTypeTag(_ letters: String) -> U32 {
+    var tag: U32 = 0
+    for b in letters.utf8 {
+        tag = tag << 8 | U32(b)
+    }
+
+    return tag
+}
+
+/// The scalar's Script, as Script's raw value.
+fn scriptOf(_ code: Int) -> Int {
+    return Int(textStaged(scriptIndex, scriptBlocks, shift: scriptShift, limit: scriptLimit, width: 2, code))
+}
+
+/// Where the scalar's Script_Extensions start in scriptExtensionSets, + 1;
+/// 0 where they are its Script alone.
+fn scriptExtensionsOf(_ code: Int) -> Int {
+    return Int(textStaged(scriptExtensionsIndex, scriptExtensionsBlocks, shift: scriptExtensionsShift, limit: scriptExtensionsLimit, width: 2, code))
+}
+
+/// How many scripts the set of scriptExtensionSets at 'at' has.
+fn scriptSetCount(_ at: Int) -> Int => Int(scriptExtensionSets.utf8[at]) - 48
+
+/// The set's k-th script, as Script's raw value.
+fn scriptSetMember(_ at: Int, _ k: Int) -> Int => Int(textNumber(scriptExtensionSets, at + 1 + 2 * k, 2))
+
+extension Char {
+    /// The scalar's Script, from Unicode's Scripts.txt: Common for one many
+    /// scripts use (punctuation, digits, spaces), Inherited for one that
+    /// takes the script of the scalar before it (a combining mark), and
+    /// Unknown for an unassigned or private-use code point.
+    ///
+    /// ```sable
+    /// assert('a'.script == .Latin)
+    /// assert('я'.script == .Cyrillic)
+    /// assert('ب'.script == .Arabic)
+    /// assert('日'.script == .Han)
+    /// assert('1'.script == .Common)
+    /// assert('\u{0301}'.script == .Inherited)
+    /// ```
+    public var script: Script => U8(scriptOf(self.codePoint)) as Script
+
+    /// The scripts the scalar is used with (Script_Extensions, from
+    /// ScriptExtensions.txt), its Script first where it is one of them:
+    /// the Arabic comma is used in Arabic, Syriac, Thaana and others; a
+    /// scalar the file does not list has its Script alone.
+    ///
+    /// ```sable
+    /// assert('a'.scriptExtensions == [.Latin])
+    /// assert('\u{060C}'.scriptExtensions.contains(element: .Syriac))
+    /// assert('\u{30FC}'.scriptExtensions == [.Hiragana, .Katakana])
+    /// assert('\u{0660}'.scriptExtensions[0] == .Arabic)
+    /// ```
+    public var scriptExtensions: Script[>..] {
+        get {
+            let code = self.codePoint
+            let pointer = scriptExtensionsOf(code)
+            if pointer == 0 {
+                return [U8(scriptOf(code)) as Script]
+            }
+
+            var scripts: Script[>..] = []
+            let count = scriptSetCount(pointer - 1)
+            scripts.reserveCapacity(count)
+            for k in 0..<count {
+                scripts.append(U8(scriptSetMember(pointer - 1, k)) as Script)
+            }
+
+            return scripts
+        }
+    }
+
+    /// Whether the scalar is used with the script: whether its
+    /// Script_Extensions have it.
+    ///
+    /// ```sable
+    /// assert('\u{0640}'.hasScript(.Arabic) && '\u{0640}'.hasScript(.Syriac))
+    /// assert(!'\u{0640}'.hasScript(.Latin))
+    /// assert('a'.hasScript(.Latin))
+    /// ```
+    public fn hasScript(_ script: Script) -> Bool {
+        let code = self.codePoint
+        let wanted = Int(script as U8)
+        let pointer = scriptExtensionsOf(code)
+        if pointer == 0 {
+            return scriptOf(code) == wanted
+        }
+
+        for k in 0..<scriptSetCount(pointer - 1) {
+            if scriptSetMember(pointer - 1, k) == wanted {
+                return true
+            }
+        }
+
+        return false
+    }
+}
+
+/// A run of text in one script: what a shaper shapes with one script's
+/// features.
+///
+/// ```sable
+/// let text = "abc אבג"
+/// let run = text.scriptRuns.toArray()[1]
+/// assert(text[run.range].toString() == "אבג")
+/// assert(run.script == .Hebrew)
+/// assert(run == ScriptRun(range: String.Index(utf8Offset: 4)..<text.endIndex, script: .Hebrew))
+/// ```
+public struct ScriptRun: Equatable, Debug {
+    // Where the run starts and ends, in bytes.
+    let start: U32
+    let end: U32
+
+    /// The script the run is in: Common only for a text of nothing but
+    /// Common, Inherited and Unknown scalars.
+    public let script: Script
+
+    /// The run of the range, in the script.
+    public init(range: Range<String.Index>, script: Script) {
+        precondition(range.upperBound.utf8Offset <= 0xFFFF_FFFF,
+            "a run of \(range.lowerBound.utf8Offset)..<\(range.upperBound.utf8Offset)")
+        self.start = U32(range.lowerBound.utf8Offset)
+        self.end = U32(range.upperBound.utf8Offset)
+        self.script = script
+    }
+
+    init(_ start: Int, _ end: Int, _ script: Script) {
+        self.start = U32(start)
+        self.end = U32(end)
+        self.script = script
+    }
+
+    /// Where the run is in the text.
+    public var range: Range<String.Index> => String.Index(utf8Offset: Int(start))..<String.Index(utf8Offset: Int(end))
+
+    public operator == (lhs: ScriptRun, rhs: ScriptRun) -> Bool {
+        return lhs.start == rhs.start && lhs.end == rhs.end && lhs.script == rhs.script
+    }
+
+    public fn debugDescription() -> String {
+        return "ScriptRun(\(start)..<\(end), \(script.abbreviation))"
+    }
+}
+
+extension String {
+    /// The text's runs of one script, from the first, as a shaper wants
+    /// them (UAX #24, as ICU's and Chromium's script itemisers find them).
+    /// A Common or Inherited scalar (a space, a digit, a mark) is in the
+    /// run of the script before it, or of the first after it at the start;
+    /// a closing bracket is in the run of the script of its opening one,
+    /// so that "a (日本) b" keeps both brackets in Latin. A scalar used with
+    /// several scripts (Script_Extensions) stays in a run of any of them,
+    /// and an Unknown one (unassigned, private use) in any run.
+    ///
+    /// ```sable
+    /// let runs = "Hello, мир! 日本語".scriptRuns.toArray()
+    /// assert(runs.map { $0.script } == [.Latin, .Cyrillic, .Han])
+    /// assert("Hello, мир! 日本語"[runs[1].range].toString() == "мир! ")
+    /// assert("".scriptRuns.toArray().isEmpty)
+    /// ```
+    public var scriptRuns: ScriptRunView => ScriptRunView { text: self }
+}
+
+/// The runs of one script of a text: `String.scriptRuns`.
+public struct ScriptRunView: Sequence {
+    public alias Element = ScriptRun
+    public alias Iter = ScriptRunIterator
+
+    let text: String
+
+    public fn makeIterator() -> ScriptRunIterator {
+        return ScriptRunIterator(text)
+    }
+}
+
+/// The deepest brackets are kept open: past it the outermost are dropped,
+/// as ICU drops them.
+const scriptBracketDepth = 64
+
+/// Gives the runs of one script of a text, from the first.
+///
+/// The run's script is the first of its candidates: the scripts all its
+/// scalars of a script of their own are used with, the first such scalar's
+/// Script first. Brackets open are kept as their closing bracket's code
+/// point, times 256, + the script of their run, set when the run ends
+/// (those from `runBrackets` on are the current run's).
+public struct ScriptRunIterator: Iterator {
+    let text: String
+    var offset: Int
+    var start: Int
+    var candidates: Int[>..]
+
+    // The script of a single script a Common scalar is used with, at the
+    // start of a run whose script is not known yet; Common for none.
+    var preferred: Int
+    var brackets: Int[>..]
+    var runBrackets: Int
+
+    // What a scalar that breaks the run starts the next with.
+    var incoming: Int[>..]
+
+    init(_ text: String) {
+        self.text = text
+        self.offset = 0
+        self.start = 0
+        self.candidates = []
+        self.preferred = scriptCommon
+        self.brackets = []
+        self.runBrackets = 0
+        self.incoming = []
+    }
+
+    public mutating fn next() -> ScriptRun? {
+        let count = text.utf8Count
+        while offset < count {
+            let index = String.Index(utf8Offset: offset)
+            let at = offset
+            let code = text[index].codePoint
+            offset = text.index(after: index).utf8Offset
+            if take(code) {
+                let script = runScript()
+                for i in runBrackets..<brackets.count {
+                    brackets[i] = brackets[i] & ~255 | script
+                }
+
+                let run = ScriptRun(start, at, U8(script) as Script)
+                start = at
+                runBrackets = brackets.count
+                candidates.removeAll(keepingCapacity: true)
+                candidates.append(contentsOf: incoming)
+                preferred = scriptCommon
+                return run
+            }
+        }
+
+        if start >= count {
+            return none
+        }
+
+        let run = ScriptRun(start, count, U8(runScript()) as Script)
+        start = count
+        return run
+    }
+
+    /// The current run's script, as far as it is known.
+    fn runScript() -> Int {
+        return candidates.isEmpty ? preferred : candidates[0]
+    }
+
+    /// Takes the scalar into the current run, or says that it starts the
+    /// next, with the candidates in 'incoming'.
+    mutating fn take(_ code: Int) -> Bool {
+        let script = scriptOf(code)
+        if script == scriptCommon {
+            let bidi = bidiClassOf(code)
+            if (bidi & 32) != 0 {
+                openBracket(code)
+                return false
+            }
+
+            if (bidi & 64) != 0 {
+                return closeBracket(code)
+            }
+        }
+
+        let pointer = scriptExtensionsOf(code)
+        if script <= scriptInherited {
+            // Unknown, Common and Inherited scalars never end a run; those
+            // used with some scripts narrow its candidates to them.
+            if pointer == 0 {
+                return false
+            }
+
+            if candidates.isEmpty {
+                if preferred == scriptCommon && scriptSetCount(pointer - 1) == 1 {
+                    preferred = scriptSetMember(pointer - 1, 0)
+                }
+
+                return false
+            }
+
+            narrow(pointer, script)
+            if !incoming.isEmpty {
+                candidates.removeAll(keepingCapacity: true)
+                candidates.append(contentsOf: incoming)
+            }
+
+            return false
+        }
+
+        if candidates.isEmpty {
+            setOf(pointer, script, into: &candidates)
+            return false
+        }
+
+        narrow(pointer, script)
+        if incoming.isEmpty {
+            setOf(pointer, script, into: &incoming)
+            return true
+        }
+
+        candidates.removeAll(keepingCapacity: true)
+        candidates.append(contentsOf: incoming)
+        return false
+    }
+
+    /// The scalar's scripts, of its Script_Extensions or its Script.
+    fn setOf(_ pointer: Int, _ script: Int, into set: inout Int[>..]) {
+        set.removeAll(keepingCapacity: true)
+        if pointer == 0 {
+            set.append(script)
+            return
+        }
+
+        for k in 0..<scriptSetCount(pointer - 1) {
+            set.append(scriptSetMember(pointer - 1, k))
+        }
+    }
+
+    /// The candidates the scalar is used with, in 'incoming', in their
+    /// order: empty for none.
+    mutating fn narrow(_ pointer: Int, _ script: Int) {
+        incoming.removeAll(keepingCapacity: true)
+        for s in candidates {
+            var used = false
+            if pointer == 0 {
+                used = s == script
+            } else {
+                for k in 0..<scriptSetCount(pointer - 1) {
+                    if scriptSetMember(pointer - 1, k) == s {
+                        used = true
+                        break
+                    }
+                }
+            }
+
+            if used {
+                incoming.append(s)
+            }
+        }
+    }
+
+    mutating fn openBracket(_ code: Int) {
+        if brackets.count == scriptBracketDepth {
+            _ = brackets.remove(at: 0)
+            if runBrackets > 0 {
+                runBrackets -= 1
+            }
+        }
+
+        let pair = code + bidiMirrorOf(code) - 4096
+        brackets.append(canonicalBracket(pair) << 8)
+    }
+
+    /// Takes a closing bracket: in the run of its opening one's script,
+    /// which it ends if that is not one of the candidates.
+    mutating fn closeBracket(_ code: Int) -> Bool {
+        let key = canonicalBracket(code)
+        var k = brackets.count - 1
+        while k >= 0 && brackets[k] >> 8 != key {
+            k -= 1
+        }
+
+        if k < 0 {
+            return false
+        }
+
+        let opened = brackets[k] & 255
+        brackets.removeLast(brackets.count - k)
+        if k >= runBrackets {
+            return false
+        }
+
+        runBrackets = k
+        if opened <= scriptInherited {
+            return false
+        }
+
+        for s in candidates {
+            if s == opened {
+                candidates.removeAll(keepingCapacity: true)
+                candidates.append(opened)
+                return false
+            }
+        }
+
+        incoming.removeAll(keepingCapacity: true)
+        incoming.append(opened)
+        return true
+    }
+}
+
+/// Script's raw values of Common and Inherited: Unknown is 0.
+const scriptCommon = 1
+const scriptInherited = 2
+
+/// The bracket, or the one canonically equivalent to it: U+2329 and
+/// U+232A are U+3008 and U+3009.
+fn canonicalBracket(_ code: Int) -> Int {
+    if code == 0x2329 {
+        return 0x3008
+    }
+
+    if code == 0x232A {
+        return 0x3009
+    }
+
+    return code
+}

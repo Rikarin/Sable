@@ -362,6 +362,9 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
         /// <summary>The entry its weak references share, made when the first is.</summary>
         public WeakEntry? Side;
+
+        /// <summary>Its <c>object_address</c>, given when first asked for; 0 until then.</summary>
+        public long Identity;
     }
 
     /// <summary>What weak references to one object point to: the object, until it goes.</summary>
@@ -454,12 +457,15 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
     ///     optional of it), retained. One that is gone traps here, where
     ///     natively reading it is undefined.
     /// </summary>
-    object? UnsafeUnowned(SilType type, object? held) {
+    object? UnsafeUnowned(SilType type, object? held, bool retain = true) {
         if ((held is EnumValue optional ? optional.Payload : held) is HeapObject target && (target.Deinited || target.Freed || target.Deferred)) {
             throw new SilTrap("read an unowned(unsafe) reference to an object that is gone");
         }
 
-        Retain(type, held);
+        if (retain) {
+            Retain(type, held);
+        }
+
         return held;
     }
 
@@ -723,8 +729,11 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                     }
                 }
 
+                // A field held without being owned (BorrowCaptures) is not released.
                 for (var i = instance.Fields.Length - 1; i >= 0; i--) {
-                    Release(instance.Type.Fields[i].Type, instance.Fields[i], depth);
+                    if (!instance.Type.UnmanagedFields.Contains(i)) {
+                        Release(instance.Type.Fields[i].Type, instance.Fields[i], depth);
+                    }
                 }
 
                 // Unowned references hold the memory, but not the object, until they go.
@@ -1018,6 +1027,20 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
     /// <summary>The panic hook the program set (<c>trap_hook_set</c>), or null for the default report.</summary>
     ClosureValue? _trapHook;
 
+    /// <summary>
+    ///     How deep the interpreter is in a task's step, a thread or a
+    ///     parallel loop: a trap is caught (<c>panic_catch</c>) only where
+    ///     it is as deep as it was as the catch began, as the runtime's
+    ///     <c>panic_barrier</c> has it.
+    /// </summary>
+    int _panicBarrier;
+
+    /// <summary>
+    ///     How many panics <c>panic_catch</c> caught: what their calls held
+    ///     is leaked by design, and counted in <see cref="LiveObjects" />.
+    /// </summary>
+    public int PanicsCaught { get; private set; }
+
     static readonly FunctionType TrapHookSignature = new([SilType.String, SilType.String, new ArrayType(SilType.String)], SilType.Unit);
 
     /// <summary>
@@ -1255,7 +1278,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                         break;
 
                     case StrongCopyUnownedValueInst { Value.Type: UnownedStorageType { IsUnsafe: true } } unsafeRead:
-                        values[unsafeRead] = UnsafeUnowned(unsafeRead.Type, Get(unsafeRead.Value));
+                        values[unsafeRead] = UnsafeUnowned(unsafeRead.Type, Get(unsafeRead.Value), retain: !unsafeRead.Borrowed);
                         break;
 
                     case LoadUnownedInst { Address.Type: AddressType { Pointee: UnownedStorageType { IsUnsafe: true } } } unsafeLoad:
@@ -1624,6 +1647,17 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
             case "string_concat_many":
                 return Allocate(new HeapString(string.Concat(operands.Select(o => Text(o).Value))));
+
+            // A number for each object, given when first asked for, that no
+            // other has: an address, natively (ObjectIdentity).
+            case "object_address": {
+                var identified = Alive((HeapObject)operands[0]!);
+                if (identified.Identity == 0) {
+                    identified.Identity = Interlocked.Add(ref _nextIdentity, 16);
+                }
+
+                return identified.Identity;
+            }
 
             case "ref_identical":
                 return ReferenceEquals(Alive((HeapObject)operands[0]!), Alive((HeapObject)operands[1]!));
@@ -2025,6 +2059,25 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                 return taken;
             }
 
+            // Task.catchingPanic: the closure run, borrowed, and a trap in it
+            // with a place in the source caught, as the runtime's
+            // sable_panic_catch does — none past a task's step, a thread or
+            // a parallel loop it ran (_panicBarrier) — and given as its
+            // message, its place and no frames. What the frames dropped held
+            // is leaked; the accesses they began end.
+            case "panic_catch": {
+                var (accesses, barrier) = (_accesses.Count, _panicBarrier);
+                try {
+                    var (body, passed) = Callee((ClosureValue)operands[0]!, []);
+                    Call(body, passed, depth + 1);
+                    return Allocate(new HeapArray(new ArrayType(SilType.String), []));
+                } catch (SilTrap trap) when (trap is { Located: true, Exits: false, ExitStatus: 134 } && _panicBarrier == barrier) {
+                    _accesses.RemoveRange(accesses, _accesses.Count - accesses);
+                    PanicsCaught++;
+                    return Allocate(new HeapArray(new ArrayType(SilType.String), [Allocate(new HeapString(trap.Message)), Allocate(new HeapString(trap.Site ?? ""))]));
+                }
+            }
+
             // Nothing debugs the interpreted program, as a debugger traces a process.
             case "debugger_attached":
                 return false;
@@ -2292,6 +2345,8 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                     0 => Environment.ProcessorCount,
                     1 => Environment.SystemPageSize,
                     2 => GC.GetGCMemoryInfo().TotalAvailableMemoryBytes,
+                    // The baseline's registers: the interpreter's vector_bytes.
+                    3 => 16L,
                     _ => 0L,
                 };
 

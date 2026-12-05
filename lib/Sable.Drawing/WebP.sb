@@ -17,7 +17,8 @@ module Sable.Drawing
 ///
 /// `encode` writes VP8L: subtract-green and the predictor transform,
 /// backward references found through a hash chain, and a colour cache, so
-/// that `decode` reads back each pixel exactly.
+/// that `decode` reads back each pixel exactly; or, of a quality, VP8, its
+/// alpha in ALPH.
 ///
 /// ```sable
 /// let img = Image<Rgba8>(width: 16, height: 8) { x, y in Rgba8(r: U8(x * 16), g: U8(y * 32), b: 77, a: U8(255 - x)) }
@@ -63,12 +64,39 @@ public struct WebP {
         return Animation(frames: frames, loopCount: header.animated ? header.loopCount : 1)
     }
 
-    /// The image in lossless WebP (VP8L), its pixels as `rgba8` gives them,
-    /// straight. A simple file, or an extended one where the image has an
-    /// ICC profile to keep.
-    public static fn encode<P: Pixel>(_ image: Image<P>, iccProfile: U8[:] = []) -> U8[>..] {
+    /// The image in WebP, its pixels as `rgba8` gives them, straight: of
+    /// `quality` none, lossless (VP8L), so that `decode` reads back each
+    /// pixel exactly; else lossy (VP8) of the quality, 0 to 100 as libwebp's
+    /// (`cwebp -q`), its alpha, where any pixel is not opaque, in an ALPH
+    /// chunk, compressed losslessly. A simple file, or an extended one
+    /// where there is alpha with VP8 or an ICC profile to keep.
+    ///
+    /// A lossy image is of one key frame, its macroblocks' modes chosen for
+    /// the least distortion and rate together, and smaller for a lower
+    /// quality: at 100, of the finest quantiser, it is still lossy. An
+    /// image VP8 cannot hold, 16384 wide or high, or too large for its
+    /// modes to fit VP8's first partition (of more than about 14000 by
+    /// 14000), is written losslessly.
+    ///
+    /// ```sable
+    /// let img = Image<Rgba8>(width: 48, height: 32) { x, y in Rgba8(r: U8(x * 5), g: U8(y * 8), b: 100, a: x < 4 ? 0 : 255) }
+    /// let small = WebP.encode(img, quality: 25)
+    /// let fine = WebP.encode(img, quality: 90)
+    /// assert(small.count < fine.count)
+    /// let read = try! WebP.decode(fine) as Image<Rgba8>
+    /// assert(read[0, 0].a == 0 && read[40, 20].a == 255)
+    /// let r = Int(read[40, 20].r)
+    /// assert(r >= 194 && r <= 206)
+    /// ```
+    public static fn encode<P: Pixel>(_ image: Image<P>, quality: Int? = none, iccProfile: U8[:] = []) -> U8[>..] {
         precondition(image.width >= 1 && image.height >= 1 && image.width <= 16384 && image.height <= 16384, "a WebP of \(image.width) by \(image.height)")
         let argb = webpArgb(image)
+        if let q = quality {
+            if let frame = vp8Encode(argb, image.width, image.height, q) {
+                return lossy(frame, argb, image.width, image.height, iccProfile)
+            }
+        }
+
         let stream = vp8lEncode(argb, image.width, image.height)
         var output = ByteBuffer(endian: .Little)
         output.write(bytes: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
@@ -83,6 +111,41 @@ public struct WebP {
         }
 
         writeRiffChunk(&output, [0x56, 0x50, 0x38, 0x4C], stream)
+        return finishRiff(&output)
+    }
+
+    /// A VP8 frame in a file: simple where it is opaque and of no profile,
+    /// else extended, with its ICC profile and its alpha (ALPH), the alpha
+    /// as VP8L's green, without VP8L's header, and not filtered.
+    static fn lossy(_ frame: U8[:], _ argb: U32[:], _ width: Int, _ height: Int, _ iccProfile: U8[:]) -> U8[>..] {
+        var alpha = false
+        for p in argb {
+            alpha = alpha || p >> 24 != 255
+        }
+
+        var output = ByteBuffer(endian: .Little)
+        output.write(bytes: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
+        if alpha || !iccProfile.isEmpty {
+            writeVp8x(&output, width, height, (alpha ? 0x10 : 0) | (iccProfile.isEmpty ? 0 : 0x20))
+        }
+
+        if !iccProfile.isEmpty {
+            writeRiffChunk(&output, [0x49, 0x43, 0x43, 0x50], iccProfile)
+        }
+
+        if alpha {
+            var green = U32[>..](repeating: 0, count: argb.count)
+            for i in 0..<argb.count {
+                green[i] = 0xFF00_0000 | (argb[i] >> 24) << 8
+            }
+
+            let stream = vp8lEncode(green, width, height)
+            var alph: U8[>..] = [1]
+            alph.append(contentsOf: stream[5..<stream.count])
+            writeRiffChunk(&output, [0x41, 0x4C, 0x50, 0x48], alph)
+        }
+
+        writeRiffChunk(&output, [0x56, 0x50, 0x38, 0x20], frame)
         return finishRiff(&output)
     }
 

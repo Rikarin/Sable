@@ -1,0 +1,211 @@
+module Sable.Math.Sparse
+
+/// Preconditioned conjugate gradients, for `Ax = b` where `A` is symmetric
+/// positive-definite: a mesh's cotangent Laplacian, a grid's Poisson
+/// matrix. A solve starts from what the solution vector holds (a warm
+/// start: a good guess leaves less to do), runs at most its budget of
+/// iterations, and stops early where its next step would divide by
+/// nothing:
+///
+/// - where `ρ = rᵀM⁻¹r` is not above a floor, `1e-30` times the `ρ` a cold
+///   start would have begun with (which catches 0 and NaN), or
+/// - where the curvature `pᵀAp` is not above 0.
+///
+/// The floor is far below where the iteration still makes progress, so it
+/// does not cut a solve short; it stops one that has run out of digits from
+/// dividing noise by noise. A row of the matrix with no entries leaves its
+/// unknown where the warm start put it: its residual is masked, as nothing
+/// the iteration does reaches it. The report's residual is the true one,
+/// such rows included.
+///
+/// Built from a `SparseMatrix` with a `PreconditionerKind` (IC(0) by
+/// default, which falls back to Jacobi where it breaks down), or from any
+/// `LinearOperator` with any `Preconditioning`.
+///
+/// ```sable
+/// // -x[i-1] + 2x[i] - x[i+1] = b[i]: the 1-D Laplacian.
+/// var builder = SparseMatrixBuilder<F64>(rowCount: 3, columnCount: 3)
+/// for i in 0..<3 {
+///     builder.add(i, i, 2)
+///     if i > 0 { builder.add(i, i - 1, -1) }
+///     if i < 2 { builder.add(i, i + 1, -1) }
+/// }
+/// let solver = ConjugateGradient(builder.build())
+/// var x = F64[>..](repeating: 0, count: 3)
+/// let report = solver.solve([1, 0, 1], &x, iterations: 24)
+/// assert((x[0] - 1).abs() < 1e-12 && (x[1] - 1).abs() < 1e-12 && report.stoppedEarly)
+/// ```
+public final class ConjugateGradient {
+    /// The ratio of `ρ` to the cold start's below which a solve has run
+    /// out of digits, and stops.
+    public static let exhausted = 1e-30
+
+    /// The operator solved with.
+    public let matrix: any LinearOperator
+
+    /// The preconditioner it runs with: the one asked for, or Jacobi where
+    /// that broke down; `Custom` for one brought.
+    public let preconditionerKind: PreconditionerKind
+
+    /// Whether the preconditioner asked for broke down, and Jacobi's runs.
+    public let preconditionerFellBack: Bool
+
+    let preconditioner: (any Preconditioning)?
+    let unconstrained: Int[>..]
+    var residual: F64[>..]
+    var applied: F64[>..]
+    var direction: F64[>..]
+    var product: F64[>..]
+
+    /// A solver of a square matrix, with its preconditioner built. Traps
+    /// on a rectangular one: that is `LeastSquaresSolver`'s.
+    public init(_ matrix: SparseMatrix<F64>, kind: PreconditionerKind = .IncompleteCholesky) {
+        precondition(matrix.isSquare, "conjugate gradients of a matrix of \(matrix.rowCount) by \(matrix.columnCount), which is not square; LeastSquaresSolver solves that")
+        let built = Preconditioner(matrix, kind: kind)
+        var empty: Int[>..] = []
+        for row in 0..<matrix.rowCount {
+            if matrix.rowStart[row] == matrix.rowStart[row + 1] {
+                empty.append(row)
+            }
+        }
+
+        self.matrix = matrix
+        preconditionerKind = built.kind
+        preconditionerFellBack = built.fellBack
+        preconditioner = built.kind == .None ? none : built
+        unconstrained = empty
+        residual = zeros(matrix.rowCount)
+        applied = zeros(matrix.rowCount)
+        direction = zeros(matrix.rowCount)
+        product = zeros(matrix.rowCount)
+    }
+
+    /// A solver of a square operator, preconditioned by what is given, or
+    /// not at all. No row is masked: an operator's rows are not seen. A
+    /// `Preconditioner` reports its kind; another, `Custom`.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(diagonal: [2, 4])
+    /// let solver = ConjugateGradient(a as any LinearOperator, preconditioner: Preconditioner(a, kind: .Jacobi))
+    /// var x = F64[>..](repeating: 0, count: 2)
+    /// _ = solver.solve([2, 2], &x, iterations: 4)
+    /// assert(x == [1, 0.5] && solver.preconditionerKind == .Jacobi)
+    /// ```
+    public init(_ matrix: any LinearOperator, preconditioner: (any Preconditioning)? = none) {
+        precondition(matrix.rowCount == matrix.columnCount, "conjugate gradients of an operator of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        self.matrix = matrix
+        let (kind, fell) = describe(preconditioner)
+        preconditionerKind = kind
+        preconditionerFellBack = fell
+        self.preconditioner = preconditioner
+        unconstrained = []
+        residual = zeros(matrix.rowCount)
+        applied = zeros(matrix.rowCount)
+        direction = zeros(matrix.rowCount)
+        product = zeros(matrix.rowCount)
+    }
+
+    /// Solves `Ax = b` from what `solution` holds, in at most `iterations`
+    /// iterations (0 leaves it as it is), stopping early once `tolerance`
+    /// is met by the residual of the rows that have entries. Products run on
+    /// at most `degree` threads, `grain` rows at a time, as
+    /// `SparseMatrix.multiply` does, and the answer is the same bits for any
+    /// of them. A vector of the wrong length or a negative budget traps.
+    public fn solve(_ right: F64[:], _ solution: inout F64[:], iterations: Int, tolerance: SolveTolerance = SolveTolerance(), recordingHistory: Bool = false, degree: Int = 0, grain: Int = 0) -> SolveReport {
+        checkBudget(iterations, degree, grain)
+        let size = matrix.rowCount
+        precondition(right.count == size, "a right-hand side of \(right.count) for \(size) rows")
+        precondition(solution.count == size, "a solution of \(solution.count) for \(size) rows")
+        if size == 0 {
+            return SolveReport(iterations: 0, preconditioner: preconditionerKind, preconditionerFellBack: preconditionerFellBack, stoppedEarly: false, converged: tolerance.isSet, residual: 0)
+        }
+
+        // What a cold start would have worked through, which the floor is
+        // measured against.
+        copy(right, into: &residual)
+
+        mask(&residual)
+        applyPreconditioner()
+        let floor = ConjugateGradient.exhausted * dot(residual, applied)
+        let threshold = tolerance.threshold(forRightHandSideNorm: norm(residual))
+        // r = b − Ax: where the warm start is spent.
+        matrix.multiply(solution, into: &product, degree: degree, grain: grain)
+        difference(right, product, into: &residual)
+
+        mask(&residual)
+        applyPreconditioner()
+        copy(applied, into: &direction)
+
+        var rho = dot(residual, applied)
+        var history: F64[>..] = []
+        if recordingHistory {
+            history.append(norm(residual))
+        }
+
+        var ran = 0
+        var stopped = false
+        var converged = false
+        while ran < iterations {
+            if tolerance.isSet && norm(residual) <= threshold {
+                converged = true
+                break
+            }
+
+            // Not a convergence test: `!(rho > floor)` is true of 0 and NaN
+            // too, and either would put an infinity in the solution.
+            if !(rho > floor) {
+                stopped = true
+                break
+            }
+
+            matrix.multiply(direction, into: &product, degree: degree, grain: grain)
+            let curvature = dot(direction, product)
+            if !(curvature > 0) {
+                stopped = true
+                break
+            }
+
+            let step = rho / curvature
+            addScaled(&solution, step, direction)
+            addScaled(&residual, -step, product)
+
+            mask(&residual)
+            applyPreconditioner()
+            let next = dot(residual, applied)
+            let beta = next / rho
+            rho = next
+            scaleAndAdd(&direction, beta, applied)
+
+            ran += 1
+            if recordingHistory {
+                history.append(norm(residual))
+            }
+        }
+
+        if !converged && !stopped && tolerance.isSet && norm(residual) <= threshold {
+            converged = true
+        }
+
+        return SolveReport(iterations: ran, preconditioner: preconditionerKind, preconditionerFellBack: preconditionerFellBack, stoppedEarly: stopped, converged: converged, residual: trueNorm(right), residualHistory: history)
+    }
+
+    // applied = M⁻¹·residual.
+    fn applyPreconditioner() {
+        preconditioned(preconditioner, residual, &applied)
+    }
+
+    fn mask(_ vector: inout F64[>..]) {
+        for row in unconstrained {
+            vector[row] = 0
+        }
+    }
+
+    fn trueNorm(_ right: F64[:]) -> F64 {
+        var sum = dot(residual, residual)
+        for row in unconstrained {
+            sum = sum + right[row] * right[row]
+        }
+
+        return sum.squareRoot()
+    }
+}

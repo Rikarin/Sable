@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Collections.Frozen;
+using System.Text;
 
 namespace Sable.Syntax;
 
@@ -194,6 +196,16 @@ public static class SyntaxFacts {
             SyntaxKind.NoneKeyword => true,
             SyntaxKind.GetKeyword => true,
             SyntaxKind.SetKeyword => true,
+
+            // The effects that end a function's signature, so that
+            // 'fn f() throws' without a body is a declaration of its own
+            // (S3112), not the start of the next line's statement. Nothing
+            // continues after them on the next line but what a continuation
+            // token begins ('->', 'where'); 'throws(E)' and 'async let' are
+            // on one line.
+            SyntaxKind.ThrowsKeyword => true,
+            SyntaxKind.RethrowsKeyword => true,
+            SyntaxKind.AsyncKeyword => true,
 
             // Jump keywords terminate even when bare; see AlwaysTerminates.
             SyntaxKind.ReturnKeyword => true,
@@ -412,9 +424,61 @@ public static class SyntaxFacts {
         return null;
     }
 
-    /// <summary>XID_Start, approximated by Unicode letter categories plus '_'.</summary>
-    public static bool IsIdentifierStart(char c) => c == '_' || char.IsLetter(c);
+    /// <summary>
+    ///     Whether <paramref name="rune" /> may begin an identifier: '_' or
+    ///     XID_Start (UAX #31, spec/lexical.md §3).
+    /// </summary>
+    public static bool IsIdentifierStart(Rune rune) =>
+        rune.Value < 0x80
+            ? rune.Value == '_' || char.IsAsciiLetter((char)rune.Value)
+            : UnicodeTables.IsXidStart(rune.Value);
 
-    /// <summary>XID_Continue, approximated by letter/digit categories plus '_'.</summary>
-    public static bool IsIdentifierContinue(char c) => c == '_' || char.IsLetterOrDigit(c);
+    /// <summary>
+    ///     Whether <paramref name="rune" /> may continue an identifier:
+    ///     XID_Continue (UAX #31, spec/lexical.md §3), so combining marks,
+    ///     connectors and the digits of every script as well as letters.
+    /// </summary>
+    public static bool IsIdentifierContinue(Rune rune) =>
+        rune.Value < 0x80
+            ? rune.Value == '_' || char.IsAsciiLetterOrDigit((char)rune.Value)
+            : UnicodeTables.IsXidContinue(rune.Value);
+
+    /// <summary>
+    ///     The length, in UTF-16 units, of the identifier start at the front of
+    ///     <paramref name="text" />, or 0 when it does not begin with one.
+    /// </summary>
+    public static int IdentifierStartLength(ReadOnlySpan<char> text) =>
+        Rune.DecodeFromUtf16(text, out var rune, out var length) == OperationStatus.Done
+        && IsIdentifierStart(rune)
+            ? length
+            : 0;
+
+    /// <summary>
+    ///     The length, in UTF-16 units, of the run of identifier characters
+    ///     (XID_Continue) at the front of <paramref name="text" />. A surrogate
+    ///     pair is taken whole or not at all.
+    /// </summary>
+    public static int IdentifierContinueLength(ReadOnlySpan<char> text) {
+        var i = 0;
+        while (i < text.Length) {
+            var c = text[i];
+            if (c < 0x80) {
+                if (c != '_' && !char.IsAsciiLetterOrDigit(c)) {
+                    break;
+                }
+
+                i++;
+                continue;
+            }
+
+            if (Rune.DecodeFromUtf16(text[i..], out var rune, out var length) != OperationStatus.Done
+                || !IsIdentifierContinue(rune)) {
+                break;
+            }
+
+            i += length;
+        }
+
+        return i;
+    }
 }

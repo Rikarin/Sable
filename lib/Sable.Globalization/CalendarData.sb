@@ -1,0 +1,221 @@
+module Sable.Globalization
+
+// The calendars' names and patterns: the records of CalendarTables.sb, which
+// tools/locale-tables.py --cldr generates and describes. A record has only
+// what its locale says that its parent's does not, and a calendar only what
+// the one it falls back to does not say; these functions look for a field
+// as the script does when it leaves fields out, so the two must agree.
+
+/// The places of the calendar records a locale record's data is looked for
+/// in: its own, its ancestors' that have one, and the root's last.
+fn calendarChain(_ tag: String) -> Int[>..] {
+    var chain: Int[>..] = []
+    var at = tag
+    while at != "und" {
+        if let index = localeRecordIndex(at) {
+            chain.append(index)
+        }
+
+        if let parent = parentLocale(at) {
+            at = parent
+        } else {
+            let parts = at.split('-')
+            at = parts.count > 1 ? parts[0..<parts.count - 1].joined(separator: "-") : "und"
+        }
+    }
+
+    chain.append(localeRecordCount)
+    return chain
+}
+
+/// The calendars whose fields a calendar's fall back to, by their names in
+/// the CLDR: itself first, then the one it varies, then the generic
+/// calendar's patterns, then the Gregorian's.
+fn calendarFallbacks(_ calendar: Calendar, pattern: Bool) -> String[>..] {
+    var chain: String[>..] = [calendar.cldrName]
+    match calendar {
+        case .Dangi                                                       => { chain.append("chinese") }
+        case .EthiopicAmeteAlem                                           => { chain.append("ethiopic") }
+        case .IslamicCivil, .IslamicRgsa, .IslamicTbla, .IslamicUmmAlQura => { chain.append("islamic") }
+        case _                                                            => { }
+    }
+
+    if calendar != .Gregorian {
+        if pattern {
+            chain.append("generic")
+        }
+
+        chain.append("gregorian")
+    }
+
+    return chain
+}
+
+/// The field a field falls back to in the same calendar, before another
+/// calendar's: a name that stands alone is the one in a date, an
+/// abbreviation the name.
+fn alternativeField(_ key: String) -> String? {
+    return match key {
+        case "months.alone"        => "months"
+        case "months.alone.short"  => "months.short"
+        case "months.alone.narrow" => "months.narrow"
+        case "months.short"        => "months"
+        case "era.wide"            => "era"
+        case "era.narrow"          => "era"
+        case "years.wide"          => "years"
+        case "years.narrow"        => "years"
+        case _                     => none
+    }
+}
+
+/// The field of a locale record (LocaleTables.sb) a Gregorian field is, or
+/// falls back to: the record's narrow names stand alone.
+fn recordField(_ key: String) -> String? {
+    return match key {
+        case "era", "months", "months.short", "months.alone", "months.alone.short", "dates", "times", "joins" => key
+        case "months.alone.narrow", "months.narrow"                                                           => "months.narrow"
+        case "days.narrow"                                                                                    => "days.narrow"
+        case _                                                                                                => none
+    }
+}
+
+/// The items of a calendar's field in the locale: its names of eras or
+/// months ("months", "months.alone.short"), its patterns ("dates", "times",
+/// "joins"), its "append" items. Empty where nothing has it.
+fn calendarItems(_ data: LocaleData, _ calendar: Calendar, _ key: String) -> String[>..] {
+    // What a locale record has, a Gregorian calendar's record never says
+    // again.
+    if calendar == .Gregorian && key != "months.narrow" && key != "days.narrow" {
+        if let field = recordField(key) {
+            return data.items(field)
+        }
+    }
+
+    let chain = calendarChain(data.tag)
+    let pattern = key == "dates" || key == "times" || key == "joins" || key == "append"
+    for name in calendarFallbacks(calendar, pattern: pattern) {
+        var field: String? = key
+        while let wanted = field {
+            let full = "\(name).\(wanted)"
+            for index in chain {
+                if let found = listed(calendarRecord(at: index), full) {
+                    return found.split('|')
+                }
+            }
+
+            field = alternativeField(wanted)
+        }
+
+        if name == "gregorian" {
+            if let own = recordField(key) {
+                return data.items(own)
+            }
+        }
+    }
+
+    return []
+}
+
+/// The names of the weekdays, Monday first, of a field: those of the locale
+/// record ("days", "days.short", "days.alone", "days.alone.short",
+/// "days.alone.narrow"), or of the Gregorian calendar's ("days.narrow",
+/// "days.shorter", "days.alone.shorter"). Every calendar's are these.
+fn weekdayNames(_ data: LocaleData, _ key: String) -> String[>..] {
+    return match key {
+        case "days", "days.short", "days.alone", "days.alone.short" => data.items(key)
+        case "days.alone.narrow"                                    => data.items("days.narrow")
+        case _                                                      => calendarItems(data, .Gregorian, key)
+    }
+}
+
+/// What the locale calls each of the sixteen fields a skeleton has, for an
+/// "append" item's {2}.
+fn calendarFieldNames(_ data: LocaleData) -> String[>..] {
+    for index in calendarChain(data.tag) {
+        if let found = listed(calendarRecord(at: index), "fields") {
+            return found.split('|')
+        }
+    }
+
+    return []
+}
+
+/// A calendar's skeletons in a locale and their patterns (its
+/// availableFormats), by skeleton in their order.
+final class CalendarSkeletons {
+    let skeletons: String[>..]
+    let patterns: String[>..]
+
+    init(_ data: LocaleData, _ calendar: Calendar) {
+        let chain = calendarChain(data.tag)
+        var found: [String: String] = [:]
+        for name in calendarFallbacks(calendar, pattern: true) {
+            for index in chain {
+                guard let line = listed(calendarRecord(at: index), "\(name).skeletons") else {
+                    continue
+                }
+
+                for item in line.split('|') {
+                    if let (skeleton, pattern) = item.splitOnce(':') {
+                        let key = skeleton.toString()
+                        if found[key] == none {
+                            found[key] = pattern.toString()
+                        }
+                    }
+                }
+            }
+        }
+
+        var skeletons: String[>..] = []
+        var patterns: String[>..] = []
+        var keys: String[>..] = []
+        for (key, _) in found {
+            keys.append(key)
+        }
+
+        for key in keys.sorted() {
+            let pattern = found[key]!
+            // An empty pattern is a skeleton the calendar has not.
+            if !pattern.isEmpty {
+                skeletons.append(key)
+                patterns.append(pattern)
+            }
+        }
+
+        self.skeletons = skeletons
+        self.patterns = patterns
+    }
+}
+
+/// Each record's calendars' skeletons, read the first time they are asked
+/// for: a place for each calendar of each record, then the root's.
+static let calendarSkeletonSlots: OnceSlots<CalendarSkeletons> = OnceSlots<CalendarSkeletons>(count: (localeRecordCount + 1) * 17)
+
+fn calendarSkeletons(_ data: LocaleData, _ calendar: Calendar) -> CalendarSkeletons {
+    let record = localeRecordIndex(data.tag) ?? localeRecordCount
+    return calendarSkeletonSlots.getOrInit(record * 17 + calendar.index) { CalendarSkeletons(data, calendar) }
+}
+
+/// The calendar a region keeps: the Gregorian, unless calendarPreferences
+/// names another.
+fn regionCalendar(_ place: String?) -> Calendar {
+    if let r = place {
+        if let name = listed(calendarPreferences, r) {
+            return Calendar.of(name) ?? Calendar.Gregorian
+        }
+    }
+
+    return Calendar.Gregorian
+}
+
+/// The hours a region writes first, as the skeleton letter 'C' asks:
+/// "H", "h", "hB", "hb", "K", "k" or "HB".
+fn regionHourFormat(_ place: String?) -> String {
+    if let r = place {
+        if let found = listed(regionHours, r) {
+            return found
+        }
+    }
+
+    return "H"
+}

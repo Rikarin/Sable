@@ -706,6 +706,12 @@ public sealed class ForwardCopies : ISilPass {
                         break;
                     }
 
+                    if (block.Instructions[i] is StrongCopyUnownedValueInst { Borrowed: false, Value.Type: UnownedStorageType { IsUnsafe: true } } unsafeRead
+                        && TryBorrowedUnsafeRead(block, i, unsafeRead, uses)) {
+                        changed = true;
+                        break;
+                    }
+
                     if (block.Instructions[i] is not CopyValueInst copy) {
                         continue;
                     }
@@ -722,6 +728,102 @@ public sealed class ForwardCopies : ISilPass {
                 }
             }
         } while (changed);
+    }
+
+    /// <summary>
+    ///     An object read out of an <c>unowned(unsafe)</c> reference only to
+    ///     be looked at, or passed borrowed to a call, then destroyed in the
+    ///     same block, is read without a retain: a red node's fields, read
+    ///     through the handle that holds it so, and the node asked for a
+    ///     child (docs/02 §2.2). The program vouches that the object outlives
+    ///     what reads it; nothing else between the read and the destroy may
+    ///     release anything, and nothing borrowed from it is used after.
+    /// </summary>
+    static bool TryBorrowedUnsafeRead(SilBlock block, int index, StrongCopyUnownedValueInst read, Uses uses) {
+        DestroyValueInst? destroy = null;
+        foreach (var user in uses.Of(read)) {
+            if (user.Block != block) {
+                return false;
+            }
+
+            if (user is DestroyValueInst { Uncounted: false } found && destroy is null) {
+                destroy = found;
+                continue;
+            }
+
+            if (user.IsTerminator || Uses.Consumes(user, read)) {
+                return false;
+            }
+        }
+
+        if (destroy is null) {
+            return false;
+        }
+
+        // A copy loaded out of the object's own fields may be let go: the
+        // object still holds what it copied.
+        var end = block.Instructions.IndexOf(destroy);
+        var ownFields = new List<LoadInst>();
+        for (var k = index + 1; k < end; k++) {
+            var between = block.Instructions[k];
+            if (between is LoadInst { Kind: LoadKind.Copy, Address: RefElementAddrInst { Reference: var of } } fieldCopy && ReferenceEquals(of, read)) {
+                ownFields.Add(fieldCopy);
+                continue;
+            }
+
+            // Arithmetic, which may trap but releases nothing, too.
+            if (!Inert(between) && between is not (LoadInst { Kind: LoadKind.Copy } or BuiltinInst { Name: "array_get" or "array_count" })
+                && !(between is BuiltinInst && between.Operands.All(static o => o.Type.IsTrivial))
+                && !(between is ApplyInst && between.Operands.Skip(1).Any(o => ReferenceEquals(o, read)))
+                && !(between is DestroyValueInst { Uncounted: false } released && released.Value is LoadInst copied && ownFields.Contains(copied))) {
+                return false;
+            }
+        }
+
+        // What is borrowed from it, or an address in it, is used before the
+        // destroy and in the block; a copy loaded from it lives on its own.
+        var borrowed = new List<SilValue> { read };
+        for (var n = 0; n < borrowed.Count; n++) {
+            foreach (var user in uses.Of(borrowed[n])) {
+                if (ReferenceEquals(user, destroy)) {
+                    continue;
+                }
+
+                if (user.Block != block || block.Instructions.IndexOf(user) > end || user.IsTerminator) {
+                    return false;
+                }
+
+                if ((user.Type is AddressType || SilVerifier.OwnershipOf(user) == Ownership.Guaranteed) && !borrowed.Contains(user)) {
+                    borrowed.Add(user);
+                }
+            }
+        }
+
+        read.Borrowed = true;
+        block.Instructions.Remove(destroy);
+
+        // A copy of a 'let' field of it, only lent and let go before the
+        // read would have been, is borrowed where it is: nothing writes the
+        // field, and the object outlives it.
+        foreach (var load in ownFields) {
+            var field = (RefElementAddrInst)load.Address;
+            if (field.Reference.Type is not ClassType { } type || !type.LetFields.Contains(field.Field)) {
+                continue;
+            }
+
+            var released = uses.Of(load).Where(static u => u is DestroyValueInst).ToList();
+            if (released is not [DestroyValueInst { Uncounted: false } letGo] || letGo.Block != block || block.Instructions.IndexOf(letGo) > end
+                || uses.Of(load).Any(u => u.Block != block || u.IsTerminator || !ReferenceEquals(u, letGo) && (Uses.Consumes(u, load) || block.Instructions.IndexOf(u) > block.Instructions.IndexOf(letGo)))) {
+                continue;
+            }
+
+            var borrow = new LoadBorrowInst(field) { Block = block, Location = load.Location };
+            block.Instructions[block.Instructions.IndexOf(load)] = borrow;
+            Uses.Replace(block.Function, load, borrow);
+            block.Instructions[block.Instructions.IndexOf(letGo)] = new EndBorrowInst(borrow) { Block = block, Location = letGo.Location };
+        }
+
+        return true;
     }
 
     /// <summary>

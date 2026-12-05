@@ -64,6 +64,14 @@ public final class Binder {
     /// 'if let' and 'is' narrow a binding's type within what they guard.
     var narrowed: Dictionary<Symbol, TypeSymbol>[>..] = []
 
+    /// Mutable bindings that a closure or local function writes from
+    /// outside its own body. Such a body can run during any call, so a call
+    /// ends whatever a test established about them: after
+    /// 'let clear = () => { p = none }', 'if p != none { clear(); p.x }' must
+    /// not read 'p' as narrowed. A list searched with '===' (the C#'s
+    /// HashSet).
+    var writtenByNestedBodies: Symbol[>..] = []
+
     /// Set when a member was not found only because the type does not meet
     /// the requirements of the extension that declares it: what the
     /// requirement is.
@@ -223,6 +231,65 @@ public final class Binder {
         names.symbols.append(symbol)
     }
 
+    fn pushNarrowing(_ frame: Dictionary<Symbol, TypeSymbol>) {
+        narrowed.append(frame)
+    }
+
+    fn popNarrowing() {
+        _ = narrowed.removeLast()
+    }
+
+    /// Forgets what was known about a binding that has been written.
+    fn dropNarrowing(_ symbol: Symbol) {
+        for i in 0..<narrowed.count {
+            _ = narrowed[i].remove(symbol)
+        }
+    }
+
+    /// A call may run a nested body that writes these, so forget them.
+    fn afterCall(_ call: BoundExpression) -> BoundExpression {
+        for symbol in writtenByNestedBodies {
+            dropNarrowing(symbol)
+        }
+
+        return call
+    }
+
+    /// Enters a closure or local function body, which keeps only the
+    /// narrowings that cannot go stale: the body runs later, when a 'var'
+    /// may hold something else, but what was learnt about a 'let' stays
+    /// true.
+    fn enterNestedBody() -> Dictionary<Symbol, TypeSymbol>[>..] {
+        let saved = narrowed
+        var stable: Dictionary<Symbol, TypeSymbol> = [:]
+        for frame in saved {
+            for (symbol, type) in frame {
+                if Binder.isStableBinding(symbol) {
+                    stable[symbol] = type
+                }
+            }
+        }
+
+        narrowed = [stable]
+        return saved
+    }
+
+    fn exitNestedBody(_ saved: Dictionary<Symbol, TypeSymbol>[>..]) {
+        narrowed = saved
+    }
+
+    static fn isStableBinding(_ symbol: Symbol) -> Bool {
+        if let local = symbol as? LocalSymbol {
+            return !local.isMutable
+        }
+
+        if let parameter = symbol as? ParameterSymbol {
+            return parameter.modifier != .InOut && parameter.modifier != .Out
+        }
+
+        return false
+    }
+
     fn lookupLocal(_ name: String) -> Symbol? {
         var i = locals.count - 1
         while i >= 0 {
@@ -271,6 +338,11 @@ public final class Binder {
 
     fn bindBlock(_ block: BlockSyntax) -> BoundBlock {
         pushScope()
+
+        // What a 'guard', or an 'if' that leaves, establishes for the rest
+        // of a block ends with it: a 'break' out of a loop's body is a way
+        // past the test with it false.
+        pushNarrowing([:])
         var statements: BoundStatement[>..] = []
         for statement in block.statements {
             statements.append(bindStatement(statement))
@@ -283,6 +355,7 @@ public final class Binder {
             }
         }
 
+        popNarrowing()
         popScope()
         let result = BoundBlock(block.node, declared, statements)
         record(block.node, result)
@@ -433,9 +506,7 @@ public final class Binder {
         }
 
         if let invocation = InvocationExpressionSyntax.cast(node) {
-            // TODO(#496): AfterCall, which forgets narrowings a nested body
-            // may have made stale.
-            return bindInvocation(invocation, expectedType)
+            return afterCall(bindInvocation(invocation, expectedType))
         }
 
         // TODO(#496): the other expressions of BindExpressionCore.

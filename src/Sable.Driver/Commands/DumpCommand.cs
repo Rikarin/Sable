@@ -1,5 +1,6 @@
 using System.Text;
 using Sable.CodeGen;
+using Sable.Driver.Generators;
 using Sable.SIL;
 using Sable.Symbols;
 using Sable.Syntax;
@@ -18,6 +19,7 @@ public sealed class DumpCommand : Command {
     public override string Usage => """
         usage: sable dump tokens <file.sb|directory>... [-O] [--target <triple>]
                sable dump tree <file.sb|directory>... [-O] [--target <triple>]
+               sable dump symbols <file.sb|directory>... [-O] [--target <triple>]
                sable dump diagnostics <file.sb|directory>... [-O] [--target <triple>]
                sable dump interface <Module>... [-O] [--target <triple>]
                sable dump sil <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [--each-pass] [--target <triple>]
@@ -28,6 +30,10 @@ public sealed class DumpCommand : Command {
           tree          each file's green tree and its syntax diagnostics (Sable.Syntax's
                         SyntaxDump): kinds, spans in UTF-8 bytes, tokens with their text,
                         value and trivia
+          symbols       what declaring makes of each file, with the library it imports: its
+                        module's symbol table as the interface holds it, a line each
+                        ('#index', the header's values, '|', the body's), then what
+                        declaring and binding the signatures report; no body is bound
           diagnostics   what 'sable check <file>' reports of each file, errors then
                         warnings, as the command line prints them
           interface     a standard library module's interface (docs/05 §5.4): its files'
@@ -115,6 +121,13 @@ public sealed class DumpCommand : Command {
                 }
 
                 break;
+            case "symbols":
+                foreach (var input in inputs) {
+                    Header(output, input, inputs.Count);
+                    Symbols(output, Parse(input, optimise, target));
+                }
+
+                break;
             case "interface":
                 foreach (var module in inputs) {
                     Header(output, module, inputs.Count);
@@ -180,6 +193,39 @@ public sealed class DumpCommand : Command {
     static void Header(StringBuilder output, string input, int count) {
         if (count > 1) {
             output.Append("=== ").Append(input.Replace('\\', '/')).Append('\n');
+        }
+    }
+
+    /// <summary>
+    ///     What declaring makes of a file, with what it imports of the
+    ///     library: the symbols of its module as <see cref="SymbolInterface.WriteText" />
+    ///     writes them, then the diagnostics of declaring and of binding the
+    ///     signatures, by position, as the tree's are written. No body is
+    ///     bound; a diagnostic outside the file is written by its code and
+    ///     message alone.
+    /// </summary>
+    static void Symbols(StringBuilder output, SyntaxTree tree) {
+        var (program, reported, _) = LibraryGenerators.Expand([tree]);
+        if (reported.Count > 0) {
+            foreach (var error in reported) {
+                output.Append(error).Append("\n\n");
+            }
+
+            return;
+        }
+
+        var compilation = Compilation.Create([..program, ..Library.For(program)]);
+        output.Append(SymbolInterface.WriteText([compilation.GetFileScope(tree).Module], compilation.Modules));
+        var text = tree.Text.Text;
+        var diagnostics = compilation.GetDiagnostics()
+            .OrderBy(static d => d.Span.Start)
+            .ThenBy(static d => d.Span.Length)
+            .ThenBy(static d => d.Id, StringComparer.Ordinal)
+            .ThenBy(static d => d.Message, StringComparer.Ordinal);
+        foreach (var diagnostic in diagnostics) {
+            output.Append(diagnostic.Span.End <= text.Length
+                ? SyntaxDump.Diagnostic(diagnostic, text)
+                : $"{diagnostic.Severity.ToString().ToLowerInvariant()} {diagnostic.Id} elsewhere {diagnostic.Message}").Append('\n');
         }
     }
 

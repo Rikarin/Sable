@@ -234,6 +234,9 @@ public sealed class CliTests {
 
         var tree = SableProcess.Run(fixture.Root, fixture.Home, "dump", "tree", "main.sb", "main.sb");
         Assert.StartsWith("=== main.sb\nCompilationUnit 0..", tree.Output, StringComparison.Ordinal);
+        var symbols = SableProcess.Run(fixture.Root, fixture.Home, "dump", "symbols", "main.sb");
+        Assert.True(symbols.ExitCode == 0, symbols.Errors);
+        Assert.StartsWith("#0 ", symbols.Output, StringComparison.Ordinal);
         Assert.Equal(2, SableProcess.Run(fixture.Root, fixture.Home, "dump", "bytecode", "main.sb").ExitCode);
     }
 

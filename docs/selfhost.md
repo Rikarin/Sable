@@ -15,6 +15,7 @@ whatever the machine, the time, the cache or the order anything ran in:
 |---|---|---|
 | `tokens <file>…` | each file's tokens as the lexer gives them, then the lexer's diagnostics | `Sable.Syntax.SyntaxDump` |
 | `tree <file>…` | each file's green tree, then its syntax diagnostics | `Sable.Syntax.SyntaxDump` |
+| `symbols <file>…` | what declaring makes of each file: its module's symbol table as the interface holds it, a line each, then the diagnostics of declaring and binding signatures; no body is bound | `Sable.Symbols.SymbolInterface.WriteText` |
 | `diagnostics <file>…` | what `sable check <file>` reports, errors then warnings, as printed | the driver |
 | `interface <Module>…` | a standard library module's interface (docs/05 §5.4) | the driver |
 | `sil <file> [--each-pass]` | the program's SIL after the passes, or after lowering and each pass | `SilPrinter` |
@@ -140,8 +141,8 @@ program binds against Sable.Core declared from source (`Compilation.cs`,
    generators, SIL checks and constant evaluation with it, so it is reached
    with the SIL layer.
 
-Neither of the first two exists in the C# driver yet; each is added there
-first, as `tokens` was.
+The C# driver has `symbols`; `bound` is added there before the port
+reaches bodies, as `tokens` was before the parser.
 
 ## The library inside the compiler
 

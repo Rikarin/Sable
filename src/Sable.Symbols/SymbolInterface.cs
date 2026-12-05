@@ -97,6 +97,42 @@ public static class SymbolInterface {
         return writer.Write();
     }
 
+    /// <summary>
+    ///     What <see cref="Write(IEnumerable{ModuleSymbol}, IEnumerable{ModuleSymbol}?)" />
+    ///     writes, as text: a line for each declaration in the table's order,
+    ///     <c>#index</c>, its header's values, <c>|</c> and its body's, each
+    ///     value as the bytes hold it (a string quoted as <c>sable dump tree</c>
+    ///     quotes one). What <c>sable dump symbols</c> writes (#496): the
+    ///     declarations a compiler made, before any body is bound.
+    /// </summary>
+    public static string WriteText(IEnumerable<ModuleSymbol> modules, IEnumerable<ModuleSymbol>? context = null) =>
+        new SymbolWriter([..modules], context?.ToList(), []).WriteText();
+
+    /// <summary>A <see cref="BinaryWriter" /> that writes each value as text, a space before it.</summary>
+    sealed class TextValueWriter(StringBuilder text) : BinaryWriter(Stream.Null) {
+        public override void Write(bool value) => text.Append(value ? " true" : " false");
+        public override void Write(byte value) => text.Append(' ').Append(value);
+        public override void Write(sbyte value) => text.Append(' ').Append(value);
+        public override void Write(short value) => text.Append(' ').Append(value);
+        public override void Write(ushort value) => text.Append(' ').Append(value);
+        public override void Write(int value) => text.Append(' ').Append(value);
+        public override void Write(uint value) => text.Append(' ').Append(value);
+        public override void Write(long value) => text.Append(' ').Append(value);
+        public override void Write(ulong value) => text.Append(' ').Append(value);
+        public override void Write(char value) => Write(value.ToString());
+        public override void Write(float value) => text.Append(" 0x").Append(BitConverter.SingleToUInt32Bits(value).ToString("x8"));
+        public override void Write(double value) => text.Append(" 0x").Append(BitConverter.DoubleToUInt64Bits(value).ToString("x16"));
+        public override void Write(decimal value) => text.Append(' ').Append(value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        public override void Write(byte[] buffer) => Write(buffer.AsSpan());
+        public override void Write(byte[] buffer, int index, int count) => Write(buffer.AsSpan(index, count));
+        public override void Write(ReadOnlySpan<byte> buffer) => text.Append(" bytes=").Append(Convert.ToHexStringLower(buffer));
+
+        public override void Write(string value) {
+            text.Append(' ');
+            Sable.Syntax.SyntaxDump.Quote(text, value);
+        }
+    }
+
     sealed class SymbolWriter(List<ModuleSymbol> modules, List<ModuleSymbol>? context, List<Symbol> roots) {
         public IReadOnlyList<Symbol> Table => _table;
 
@@ -108,6 +144,40 @@ public static class SymbolInterface {
         readonly List<NamedTypeSymbol> _missing = [];
 
         public byte[] Write() {
+            Declare();
+            using var stream = new MemoryStream();
+            using var output = new BinaryWriter(stream, Encoding.UTF8);
+            output.Write(Version);
+            output.Write(_table.Count);
+            foreach (var symbol in _table) {
+                WriteHeader(output, symbol);
+            }
+
+            foreach (var symbol in _table) {
+                WriteBody(output, symbol);
+            }
+
+            output.Flush();
+            return stream.ToArray();
+        }
+
+        public string WriteText() {
+            Declare();
+            var text = new StringBuilder();
+            using var output = new TextValueWriter(text);
+            for (var i = 0; i < _table.Count; i++) {
+                text.Append('#').Append(i);
+                WriteHeader(output, _table[i]);
+                text.Append(" |");
+                WriteBody(output, _table[i]);
+                text.Append('\n');
+            }
+
+            return text.ToString();
+        }
+
+        /// <summary>The table: every declaration written, in order.</summary>
+        void Declare() {
             // Every module first: a type of one may be extended by another.
             foreach (var module in modules) {
                 _ids[module] = _table.Count;
@@ -147,21 +217,6 @@ public static class SymbolInterface {
 
                 _missing.Clear();
             }
-
-            using var stream = new MemoryStream();
-            using var output = new BinaryWriter(stream, Encoding.UTF8);
-            output.Write(Version);
-            output.Write(_table.Count);
-            foreach (var symbol in _table) {
-                WriteHeader(output, symbol);
-            }
-
-            foreach (var symbol in _table) {
-                WriteBody(output, symbol);
-            }
-
-            output.Flush();
-            return stream.ToArray();
         }
 
         /// <summary>The extensions a module declares of types that are not its own, in the order they extend them.</summary>

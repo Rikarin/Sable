@@ -11,10 +11,9 @@ module Compiler.Symbols
 // reference (OwnedCopy), 'move(x)' as a call (MoveWrittenAsCall), a union
 // case's construction (BindUnionCaseConstruction), an implicit member as
 // the callee (BindImplicitMemberAccess), an open alias's initialiser
-// (InferAlias), 'operator ()' (BindOperatorCall), '@autoclosure'
-// arguments, closures' parameter types and what they settle, '@flags'
-// arrays, shared ('T&') arguments, 'some P' parameters, what a call
-// marks for actors and Sendable, the checks on what a
+// (InferAlias), 'operator ()' (BindOperatorCall), '@flags' arrays, shared
+// ('T&') arguments, 'some P' parameters, what a call marks for actors and
+// Sendable, the checks on what a
 // default or a call may use (ReportUnmetDerivation, CheckUnsafeUse,
 // Copyability), a call that opens a Type (OpenedCall,
 // CapturingExpression), and the inout and marker checks.
@@ -614,10 +613,8 @@ extension Binder {
         let slots = Binder.align(resolved, labels, arguments.count)
 
         // An argument bound as a question is bound for real, now that its
-        // parameter is known.
-        //
-        // TODO(#496): an '@autoclosure' one's as the body of the closure the
-        // callee is passed (BindAutoclosure).
+        // parameter is known: an '@autoclosure' one's as the body of the
+        // closure the callee is passed.
         if !speculated.isEmpty && syntaxes.contains(where: { isSpeculated($0) }) {
             for i in 0..<arguments.count {
                 if i >= syntaxes.count || !removeSpeculated(syntaxes[i]) {
@@ -625,6 +622,11 @@ extension Binder {
                 }
 
                 let parameter = Binder.parameterFor(resolved, slots, i)
+                if let deferred = parameter, deferred.isAutoclosure, let lazyType = substitution.apply(deferred.type) as? FunctionTypeSymbol, lazyType.parameterTypes.isEmpty {
+                    arguments[i] = bindAutoclosure(syntaxes[i], lazyType)
+                    continue
+                }
+
                 arguments[i] = bindExpression(syntaxes[i], expectedType: Binder.takesParameterType(syntaxes[i]) ? Binder.parameterTypeFor(parameter, substitution, resolved) : none)
             }
         }
@@ -634,10 +636,8 @@ extension Binder {
         var untold: BoundExpression[>..] = []
 
         // Now that a signature is chosen, the closures have parameter types.
-        //
-        // TODO(#496): what a closure alone settled, held to its constraints
-        // (the C# checks each type parameter it settled after binding).
         if arguments.contains(where: { $0 is BoundUnboundClosure }) {
+            let settled = substitution
             let saved = openTypeParameters
             openTypeParameters = inferrable.filter { substitution.lookup($0) == none }
             for i in 0..<arguments.count {
@@ -664,7 +664,12 @@ extension Binder {
                 }
 
                 let reported = diagnosticBag.items.count + diagnosticBag.suppressedErrors
-                arguments[i] = bindExpression(syntaxes[i], expectedType: expected)
+                if slots[i] < resolved.parameters.count && resolved.parameters[slots[i]].isAutoclosure, let lazyType = expected as? FunctionTypeSymbol, lazyType.parameterTypes.isEmpty {
+                    arguments[i] = bindAutoclosure(syntaxes[i], lazyType)
+                } else {
+                    arguments[i] = bindExpression(syntaxes[i], expectedType: expected)
+                }
+
                 if diagnosticBag.items.count + diagnosticBag.suppressedErrors == reported && (isLiteral || Binder.givesNone(arguments[i])) {
                     untold.append(arguments[i])
                 }
@@ -680,8 +685,32 @@ extension Binder {
             openTypeParameters = saved
 
             // A closure's return type can settle a type parameter nothing
-            // else mentions, so inference runs again with them bound.
+            // else mentions, so inference runs again with them bound. What a
+            // closure alone settled is held to its constraints here: the
+            // overload was chosen before it was known (score).
             substitution = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType))
+            for typeParameter in resolved.typeParameters {
+                guard settled.lookup(typeParameter) == none, let became = substitution.lookup(typeParameter), !TypeSubstitution.containsError(became), !Binder.containsUninferred(became, resolved) else {
+                    continue
+                }
+
+                for written in typeParameter.constraints {
+                    let constraint = substitution.apply(written)
+
+                    // What a closure throws, 'A | B', is an error as each of them is.
+                    if constraint.equals(core.error), let thrown = became as? StructuralUnionTypeSymbol, thrown.cases.allSatisfy({ Conversions.satisfies($0, constraint, conversions.equivalence) }) {
+                        continue
+                    }
+
+                    if !Binder.containsUninferred(constraint, resolved) && !Conversions.satisfies(became, constraint, conversions.equivalence) {
+                        error(
+                            .ERR_NoMatchingOverload,
+                            syntax.span,
+                            "'\(resolved.name)' cannot be called with these arguments: '\(typeParameter.name)' would be '\(became.toDisplayString())', which is not '\(constraint.toDisplayString())'\(PlainData.because(became, constraint))"
+                        )
+                    }
+                }
+            }
         }
 
         var converted: BoundExpression[>..] = []
@@ -728,9 +757,14 @@ extension Binder {
                 continue
             }
 
-            // TODO(#496): '@flags' arrays (CombineFlags), shared arguments
-            // (SharedArgument) and autoclosures (WrapAutoclosure).
-            converted.append(convert(arguments[i], wanted, arguments[i].syntax))
+            // TODO(#496): '@flags' arrays (CombineFlags) and shared arguments
+            // (SharedArgument).
+            let madeAlready = (arguments[i] as? BoundClosure).map { $0.isAutoclosure } ?? false
+            if taking.isAutoclosure && !madeAlready, let lazyWanted = wanted as? FunctionTypeSymbol, lazyWanted.parameterTypes.isEmpty {
+                converted.append(wrapAutoclosure(arguments[i], lazyWanted))
+            } else {
+                converted.append(convert(arguments[i], wanted, arguments[i].syntax))
+            }
 
             // TODO(#496): a 'some P' parameter bound to its argument's type.
         }
@@ -1013,8 +1047,8 @@ extension Binder {
     ///
     /// TODO(#496): a memberwise initialiser's field default (FieldDefault),
     /// '#expression', a default that needs itself (AlreadyDefaulting), the
-    /// declaration's type arguments read through the call (Within, Sub),
-    /// and an '@autoclosure' default.
+    /// and the declaration's type arguments read through the call (Within,
+    /// Sub).
     fn defaultArgument(_ call: SyntaxNode, _ parameter: ParameterSymbol, _ substitution: TypeSubstitution) -> BoundExpression? {
         guard parameter.declaringSyntax.count == 1, let declared = ParameterSyntax.cast(parameter.declaringSyntax[0]), let clause = declared.defaultValue else {
             return none
@@ -1034,7 +1068,7 @@ extension Binder {
         }
 
         let inner = Binder(compilation, fileScope, container)
-        return inner.bindInitializer(clause.value, substitution.apply(parameter.type))
+        return inner.bindDefaultValue(clause.value, parameter, substitution.apply(parameter.type))
     }
 
     /// A number written with literals and operators alone: 'U128(1 << 100)'.

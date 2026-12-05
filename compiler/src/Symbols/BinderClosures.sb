@@ -1,0 +1,887 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs: closures in both spellings, what they
+// capture and the type their body gives (Dropped to BindHeldCapture,
+// 8603-9114; BindImplicitParameter, IsOpen and MentionsOpen, 9131-9170),
+// '@autoclosure' arguments (BindAutoclosure, WrapAutoclosure, 6493-6575;
+// BindDefaultValue, 6463), a named function taken as a value
+// (Materialize, InferFromFunctionType, 11552-11680), and local functions
+// and types (HoistLocalTypes, LocalTypeDeclarations,
+// BindDeclarationStatement, 1540-1631).
+//
+// TODO(#496):
+// - The effects around a closure body (SaveEffects, RestoreEffects,
+//   SeedRethrowSources, _declaredThrows, _rethrows, _tryDepth, _catchDepth,
+//   _threwInTry, _thrownInBody, _threwOwnError; Binder.cs:8802-8842 and
+//   8939-8944): only 'inAsyncContext' and 'awaitDepth' are saved here, and
+//   what the body throws is not known, so 'closureThrows' stays none.
+// - A generator closure (StartGenerator, Binder.Generators.cs:67; an opaque
+//   result given the closure as its origin, Binder.cs:8813).
+// - A type written in a default put into a call (Sub, Binder.cs:6613) is
+//   read as written.
+// - Materialize: a method of an actor taken as a value (OnMainActor,
+//   IsActorIsolated, IsolatedFromHere, Binder.cs:11626) and CheckUnsafeUse
+//   (Binder.cs:11636).
+// - BindDeclarationStatement: a '@logMessage' local function's body
+//   (BindLogMessage, Binder.LogMessage.cs).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Binder {
+    // -----------------------------------------------------------------------
+    // Autoclosures
+    // -----------------------------------------------------------------------
+
+    /// An argument for an '@autoclosure () -> T' parameter: the expression,
+    /// a 'T', bound as the body of a closure that takes nothing and gives
+    /// it, so that it is worked out when the callee calls the closure, and
+    /// not at all if it never does (SYNTAX.md §5).
+    fn bindAutoclosure(_ syntax: ExpressionSyntax, _ type: FunctionTypeSymbol) -> BoundExpression {
+        let bare = Binder.unparenthesised(syntax).node
+
+        // '{ x }' is a closure already, and not the T it would be wrapped
+        // as: the argument is written as the value.
+        if ClosureExpressionSyntax.cast(bare) != none || BraceClosureExpressionSyntax.cast(bare) != none {
+            let closure = bindExpression(syntax)
+            return convert(closure, type.returnType, syntax.node)
+        }
+
+        // 'assert(c)' for an '@autoclosure' 'c' passes a closure where its
+        // value is wanted: forwarding it is calling it, in the new closure.
+        if let name = IdentifierNameSyntax.cast(bare), let forwarded = lookupLocal(name.identifier.text) as? ParameterSymbol, forwarded.isAutoclosure,
+            conversions.classify(forwarded.type, type.returnType, false) == none {
+            error(
+                .ERR_AutoclosureForwarded,
+                syntax.node.span,
+                "'\(forwarded.name)' is an @autoclosure parameter, so a closure, and its value, of type '\(type.returnType.toDisplayString())', is wanted here: "
+                + "pass '\(forwarded.name)()', which is still worked out only when it is asked for"
+            )
+            return BoundError(syntax.node)
+        }
+
+        let symbol = FunctionSymbol("", containingSymbol, syntax.node, .Private, .Ordinary)
+        symbol.parameters = []
+        var thrown = type.thrownType
+        if let unsettled = type.thrownType, isOpen(unsettled) {
+            thrown = core.anyError
+        }
+
+        symbol.thrownTypeResolver = { thrown }
+        let returnType = type.returnType
+        symbol.returnTypeResolver = { returnType }
+
+        let outerNarrowing = enterNestedBody()
+        let body = bindClosureBody(symbol, syntax.node, type.returnType, inferring: false, captures: [])
+        exitNestedBody(outerNarrowing)
+
+        // What the body throws is the closure's only where the parameter
+        // lets it throw; elsewhere it was reported as having nowhere to go.
+        let closure = BoundClosure(syntax.node, FunctionTypeSymbol([], type.returnType, isAsync: false, thrownType: type.thrownType == none ? none : closureThrows), symbol, [], body)
+        closure.isAutoclosure = true
+        return closure
+    }
+
+    /// An argument already bound, wrapped as an '@autoclosure''s closure:
+    /// for a call whose arguments were not bound as a question first, as
+    /// an operator's are not.
+    fn wrapAutoclosure(_ argument: BoundExpression, _ type: FunctionTypeSymbol) -> BoundExpression {
+        let value = convert(argument, type.returnType, argument.syntax)
+        let symbol = FunctionSymbol("", containingSymbol, argument.syntax, .Private, .Ordinary)
+        symbol.parameters = []
+        symbol.thrownTypeResolver = { none }
+        let returnType = type.returnType
+        symbol.returnTypeResolver = { returnType }
+        var statement: BoundStatement = BoundReturn(argument.syntax, value)
+        if type.returnType.equals(core.void) {
+            statement = BoundExpressionStatement(argument.syntax, value)
+        }
+
+        let closure = BoundClosure(argument.syntax, FunctionTypeSymbol([], type.returnType, isAsync: false, thrownType: none), symbol, [], BoundBlock(argument.syntax, [], [statement]))
+        closure.isAutoclosure = true
+        return closure
+    }
+
+    /// A parameter's default value, against its type: an '@autoclosure'
+    /// one's is the body of the closure passed for it, worked out only if
+    /// the callee asks, as an argument written there is.
+    fn bindDefaultValue(_ value: ExpressionSyntax, _ parameter: ParameterSymbol, _ type: TypeSymbol) -> BoundExpression {
+        if parameter.isAutoclosure, let deferred = type as? FunctionTypeSymbol, deferred.parameterTypes.isEmpty {
+            return bindAutoclosure(value, deferred)
+        }
+
+        return bindInitializer(value, type)
+    }
+
+    // -----------------------------------------------------------------------
+    // Closures
+    // -----------------------------------------------------------------------
+
+    /// A value a statement drops: a closure made there and dropped is never
+    /// run, which nothing could mean (#518). Braces around an arrow
+    /// closure, '{ (x: Int) -> Void => print(x) }', make a closure of none
+    /// that makes it, so it is reported, as is an arrow closure written
+    /// alone as a statement.
+    fn dropped(_ syntax: ExpressionSyntax, _ value: BoundExpression) -> BoundExpression {
+        let closure = Binder.unparenthesised(syntax).node
+        let isArrow = ClosureExpressionSyntax.cast(closure) != none
+        if !isArrow && BraceClosureExpressionSyntax.cast(closure) == none || value is BoundError {
+            return value
+        }
+
+        var braced = false
+        if isArrow, let parent = Compilation.syntaxParent(syntax.node), ExpressionStatementSyntax.cast(parent) != none, let outer = Compilation.syntaxParent(parent),
+            let brace = BraceClosureExpressionSyntax.cast(outer), brace.header == none, brace.statements.count == 1 {
+            braced = true
+        }
+
+        error(
+            .ERR_ClosureDropped,
+            closure.span,
+            braced
+            ? "the braces around this closure make a closure of their own, which makes it and drops it, so it never runs; write it without the braces, or as '{ (x: T) -> U in ... }'"
+            : "this closure is made and dropped, so it never runs; call it, or keep it"
+        )
+        return value
+    }
+
+    /// '(x) => x * 2': a closure written with an arrow.
+    fn bindArrowClosure(_ closure: ClosureExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let signature = closure.signature
+        return bindClosure(
+            ExpressionSyntax.cast(closure.node)!,
+            closure.captureList,
+            signature.parameters,
+            signature.throwsSpec,
+            signature.returnType,
+            closure.body,
+            expectedType,
+            hasParameterList: signature.openParenToken != none
+        )
+    }
+
+    fn bindBraceClosure(_ syntax: BraceClosureExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let header = syntax.header
+        return bindClosure(
+            ExpressionSyntax.cast(syntax.node)!,
+            syntax.captureList,
+            header?.parameters ?? SeparatedSyntaxList<ClosureParameterSyntax>(none),
+            header?.throwsSpec,
+            header?.returnType,
+            syntax.node,
+            expectedType,
+            hasParameterList: header != none
+        )
+    }
+
+    /// Binds a closure in either spelling, against the type the context
+    /// wants.
+    ///
+    /// A closure parameter may leave its type out, in which case the
+    /// expected function type supplies it. When the closure declares no
+    /// parameters at all the expected type supplies them whole, under the
+    /// names '$0', '$1' and so on, which is what the shorthand refers to.
+    fn bindClosure(
+        _ syntax: ExpressionSyntax,
+        _ captureList: CaptureListSyntax?,
+        _ declared: SeparatedSyntaxList<ClosureParameterSyntax>,
+        _ throwsSpec: ThrowsSpecSyntax?,
+        _ returnTypeSyntax: TypeSyntax?,
+        _ body: SyntaxNode,
+        _ expectedType: TypeSymbol?,
+        hasParameterList: Bool
+    ) -> BoundExpression {
+        let expected = Binder.expand(expectedType) as? FunctionTypeSymbol
+
+        let symbol = FunctionSymbol("", containingSymbol, syntax.node, .Private, .Ordinary)
+        symbol.isAsync = expected?.isAsync ?? false
+
+        // A closure passed where '() throws -> T' is wanted may throw. Where
+        // the error type is the call's to infer, '() throws(E) -> T', it may
+        // throw anything, and what it does throw is what E becomes. One that
+        // says what it throws, 'throws(ParseError)', throws that, whatever
+        // its body does; bare 'throws' is 'throws(any Error)'.
+        let declaredThrown = bindClosureThrows(throwsSpec, symbol)
+        var thrown = declaredThrown
+        if thrown == none {
+            thrown = expected?.thrownType
+            if let unsettled = thrown, isOpen(unsettled) {
+                thrown = core.anyError
+            }
+        }
+
+        let symbolThrows = thrown
+        symbol.thrownTypeResolver = { symbolThrows }
+
+        // Captures are bound in the enclosing scope, before the closure's own
+        // scope exists, because that is where their names are written.
+        let captures = bindCaptures(captureList)
+
+        var parameters: ParameterSymbol[>..] = []
+        let count = declared.count
+        for i in 0..<count {
+            let parameterSyntax = declared[i]
+
+            // '(v: inout Int) in' changes the caller's Int where it is; so
+            // does a 'v' whose type the context gives as '(inout Int) -> ()'.
+            var inOut = parameterSyntax.modifierToken != none
+            if !inOut && parameterSyntax.type == none, let wanted = expected {
+                inOut = wanted.isInOut(i)
+            }
+
+            // '(k: @escaping () -> Int) in' may keep the closure it is given;
+            // so may a 'k' whose type the context gives as
+            // '(@escaping () -> Int) -> ()'.
+            let parameter = ParameterSymbol(parameterSyntax.identifier.text, none, symbol, parameterSyntax.node, i)
+            parameter.modifier = inOut ? .InOut : .None
+            if let written = parameterSyntax.type {
+                parameter.isEscaping = TypeBinder.isEscaping(written)
+            } else {
+                parameter.isEscaping = expected?.isEscaping(i) ?? false
+            }
+
+            var parameterType: TypeSymbol = ErrorTypeSymbol.instance
+            if let annotation = parameterSyntax.type {
+                parameterType = compilation.typeBinder.bindType(annotation, symbol, scope)
+            } else if let wanted = expected, i < wanted.parameterTypes.count, !isOpen(wanted.parameterTypes[i]) {
+                parameterType = wanted.parameterTypes[i]
+            } else {
+                error(.ERR_CannotInferType, parameterSyntax.node.span, "the type of '\(parameterSyntax.identifier.text)' cannot be inferred here, so write it")
+            }
+
+            let resolvedType = parameterType
+            parameter.typeResolver = { resolvedType }
+            parameters.append(parameter)
+        }
+
+        // No parameter list at all: the expected type names them, and '$0'
+        // finds them. An empty one that was written means no parameters.
+        if count == 0 && !hasParameterList, let wanted = expected, !wanted.parameterTypes.contains(where: { isOpen($0) }) {
+            for i in 0..<wanted.parameterTypes.count {
+                let implicitType = wanted.parameterTypes[i]
+                let parameter = ParameterSymbol("$\(i)", none, symbol, none, i)
+                parameter.modifier = wanted.isInOut(i) ? .InOut : .None
+                parameter.isEscaping = wanted.isEscaping(i)
+                parameter.typeResolver = { implicitType }
+                parameters.append(parameter)
+            }
+        }
+
+        symbol.parameters = parameters
+
+        var returnType: TypeSymbol? = none
+        if let declaredReturn = returnTypeSyntax {
+            returnType = compilation.typeBinder.bindType(declaredReturn, symbol, scope)
+        } else if let wanted = expected, !mentionsOpen(wanted.returnType) {
+            returnType = wanted.returnType
+        }
+
+        let inferring = returnType == none
+        let provisional = returnType ?? core.void
+        symbol.returnTypeResolver = { provisional }
+
+        let outerNarrowing = enterNestedBody()
+        let bound = bindClosureBody(symbol, body, provisional, inferring: inferring, captures: captures)
+        exitNestedBody(outerNarrowing)
+
+        var types: TypeSymbol[>..] = []
+        var inOuts: Bool[>..] = []
+        var escaping: Bool[>..] = []
+        for parameter in symbol.parameters {
+            types.append(parameter.type)
+            inOuts.append(parameter.modifier == .InOut)
+            escaping.append(parameter.isEscaping)
+        }
+
+        let type = FunctionTypeSymbol(types, symbol.returnType, isAsync: symbol.isAsync, thrownType: declaredThrown ?? closureThrows)
+        type.inOutParameters = FunctionTypeSymbol.inOutOf(inOuts)
+        type.escapingParameters = TypeBinder.escapingOf(escaping, types)
+
+        let result = BoundClosure(syntax.node, type, symbol, captures, bound)
+        record(syntax.node, result)
+        return result
+    }
+
+    /// What a closure's header says it throws, or none when it says
+    /// nothing. A closure does not rethrow: what it throws is in its type.
+    fn bindClosureThrows(_ spec: ThrowsSpecSyntax?, _ closure: FunctionSymbol) -> TypeSymbol? {
+        guard let written = spec else {
+            return none
+        }
+
+        if written.throwsKeyword.kind == SableKind.RethrowsKeyword.raw {
+            error(.ERR_ClosureRethrows, written.node.span, "a closure does not rethrow: write 'throws(E)' for the error it throws, or leave it out and let its body say")
+            return none
+        }
+
+        if let errorType = written.errorType {
+            return compilation.typeBinder.bindType(errorType, closure, scope)
+        }
+
+        return core.anyError
+    }
+
+    /// Binds a closure's body with its parameters in scope.
+    fn bindClosureBody(_ symbol: FunctionSymbol, _ body: SyntaxNode, _ given: TypeSymbol, inferring: Bool, captures: BoundCapture[>..], tryAndAwait: Bool = false) -> BoundBlock {
+        let savedSymbol = containingSymbol
+        let savedReturn = returnType
+        let savedInferring = inferringReturn
+        let savedLoopDepth = loopDepth
+        let savedSwitchCases = switchCases
+        let savedOpen = openTypeParameters
+
+        // TODO(#496): SaveEffects, and what the body around has thrown
+        // (_thrownInBody, _threwOwnError), Binder.cs:8802-8803. Until then
+        // only these two are saved.
+        let savedAsync = inAsyncContext
+        let savedAwait = awaitDepth
+
+        containingSymbol = symbol
+        returnType = given
+        inferringReturn = inferring
+
+        // A closure whose result is 'some Sequence<T>' and whose body yields
+        // is a generator, its result its own.
+        //
+        // TODO(#496): StartGenerator, Binder.Generators.cs:67, and the
+        // opaque result given its origin, Binder.cs:8813. Until then a body
+        // that yields is only kept from the check that every path returns,
+        // as the C# keeps a generator's and one refused as a generator.
+        let generating = Generators.yields(body) && !(inferring ? core.void : given).isError
+
+        loopDepth = 0
+        switchCases = []
+        openTypeParameters = []
+
+        // TODO(#496): _declaredThrows, _rethrows, SeedRethrowSources,
+        // _tryDepth, _catchDepth, _threwInTry, _thrownInBody and
+        // _threwOwnError, Binder.cs:8823-8842.
+        inAsyncContext = symbol.isAsync
+
+        // An 'async let''s child is its initialiser, which needs neither
+        // 'try' nor 'await': the reads of the 'async let' are marked instead.
+        awaitDepth = tryAndAwait ? 1 : 0
+
+        pushScope()
+        for parameter in symbol.parameters {
+            declare(parameter.name, parameter)
+        }
+
+        // '[name = value]' introduces a name the body sees and the scope
+        // around it does not.
+        for capture in captures {
+            if let local = capture.symbol as? LocalSymbol {
+                declare(local.name, local)
+            }
+        }
+
+        hoistLocalTypes(body)
+
+        var bound = BoundBlock(body, [], [])
+        if BraceClosureExpressionSyntax.cast(body) == none, let expression = ExpressionSyntax.cast(body) {
+            var value = bindExpression(expression, expectedType: inferring ? none : returnType)
+            if inferring {
+                value = asValue(value)
+                returnType = value.type.equals(core.never) ? core.void : value.type
+                inferringReturn = false
+            } else if !returnType.equals(core.void) {
+                value = convert(value, returnType, body)
+            }
+
+            let statement: BoundStatement = returnType.equals(core.void) ? BoundExpressionStatement(body, dropped(expression, value)) : BoundReturn(body, value)
+            bound = BoundBlock(body, [], [statement])
+        } else if let block = BlockSyntax.cast(body) {
+            bound = bindBlock(block)
+        } else if let brace = BraceClosureExpressionSyntax.cast(body) {
+            bound = bindBraceBody(brace, inferring)
+        }
+
+        // Nothing returned a value, so the closure returns nothing.
+        if inferringReturn {
+            returnType = core.void
+        }
+
+        if !generating {
+            checkClosureFlow(body, bound)
+        }
+
+        let resolved = returnType
+        symbol.returnTypeResolver = { resolved }
+
+        // What the closure's type claims is what its body can actually let
+        // out, not what the context would have allowed: a closure that does
+        // not throw is not a throwing closure, which is what 'rethrows'
+        // reads.
+        //
+        // TODO(#496): '_closureThrows = _thrownInBody', and what the body
+        // around had thrown restored, Binder.cs:8939-8941. No throw is
+        // recorded yet, so the closure throws nothing.
+        closureThrows = none
+
+        popScope()
+
+        // TODO(#496): RestoreEffects, Binder.cs:8944.
+        inAsyncContext = savedAsync
+        awaitDepth = savedAwait
+        openTypeParameters = savedOpen
+        loopDepth = savedLoopDepth
+        switchCases = savedSwitchCases
+        inferringReturn = savedInferring
+        returnType = savedReturn
+        containingSymbol = savedSymbol
+        return bound
+    }
+
+    /// A brace closure's statements, in the closure's own scope.
+    fn bindBraceBody(_ brace: BraceClosureExpressionSyntax, _ inferring: Bool) -> BoundBlock {
+        let node = brace.node
+
+        // '{ $0 * 2 }' is a value, not a statement that throws one away: a
+        // brace closure whose body is one expression returns it, which is
+        // what makes the shorthand mean anything.
+        if brace.statements.count == 1, let only = ExpressionStatementSyntax.cast(brace.statements[0].node),
+            MatchExpressionSyntax.cast(only.expression.node) == none && AssignmentExpressionSyntax.cast(only.expression.node) == none {
+            var value = bindExpression(only.expression, expectedType: inferring ? none : returnType)
+            if inferring {
+                value = asValue(value)
+                returnType = value.type.equals(core.never) ? core.void : value.type
+                inferringReturn = false
+            } else if !returnType.equals(core.void) {
+                value = convert(value, returnType, only.expression.node)
+            }
+
+            let statement: BoundStatement = returnType.equals(core.void) ? BoundExpressionStatement(only.node, dropped(only.expression, value)) : BoundReturn(only.node, value)
+            return BoundBlock(node, [], [statement])
+        }
+
+        var statements: BoundStatement[>..] = []
+        for statement in brace.statements {
+            statements.append(bindStatement(statement))
+        }
+
+        var declared: LocalSymbol[>..] = []
+        for symbol in locals[locals.count - 1].symbols {
+            if let local = symbol as? LocalSymbol {
+                declared.append(local)
+            }
+        }
+
+        return BoundBlock(node, declared, statements)
+    }
+
+    /// A closure with a result returns on every path, like anything else.
+    fn checkClosureFlow(_ body: SyntaxNode, _ bound: BoundBlock) {
+        if returnType.equals(core.void) || returnType.isError {
+            return
+        }
+
+        if FlowAnalysis.alwaysExits(bound) {
+            return
+        }
+
+        var span = body.span
+        if let brace = BraceClosureExpressionSyntax.cast(body) {
+            span = brace.closeBraceToken.span
+        } else if let block = BlockSyntax.cast(body) {
+            span = block.closeBraceToken.span
+        }
+
+        error(.ERR_NotAllPathsReturn, span, "this closure returns '\(returnType.toDisplayString())', so every path through it needs a value")
+    }
+
+    /// A member reached implicitly through 'self', in a closure that
+    /// captured 'self' weakly or unowned: through the closure's own name
+    /// for it, which a weak capture must first unwrap. None where 'self'
+    /// is the ordinary one.
+    fn capturedSelf(_ syntax: SyntaxNode, _ member: String) -> BoundExpression? {
+        guard let captured = lookupLocal("self") as? LocalSymbol else {
+            return none
+        }
+
+        let seen = narrowedType(captured) ?? captured.type
+        if let optional = seen as? OptionalTypeSymbol {
+            error(
+                .ERR_NameNotFound,
+                syntax.span,
+                "'\(member)' is reached through 'self', which this closure holds weakly, as '\(optional.toDisplayString())': unwrap it first, with 'guard let self'"
+            )
+        }
+
+        return BoundLocalAccess(syntax, captured, narrowed: narrowedType(captured))
+    }
+
+    fn bindCaptures(_ captureList: CaptureListSyntax?) -> BoundCapture[>..] {
+        guard let list = captureList else {
+            return []
+        }
+
+        var captures: BoundCapture[>..] = []
+        for item in list.items {
+            let specifier = item.specifierToken?.kind
+            var kind: CaptureKind = item.expression == none ? .Default : .ByValue
+            if specifier == SableKind.WeakKeyword.raw {
+                kind = .Weak
+            } else if specifier == SableKind.UnownedKeyword.raw {
+                kind = .Unowned
+            }
+
+            let name = item.identifier.text
+            if kind == .Weak || kind == .Unowned {
+                if let held = bindHeldCapture(item, name, kind) {
+                    captures.append(held)
+                }
+
+                continue
+            }
+
+            if let expression = item.expression {
+                let value = bindExpression(expression)
+                let local = LocalSymbol(name, containingSymbol, item.node, false)
+                let type = value.type
+                local.typeResolver = { type }
+                captures.append(BoundCapture(item.node, local, kind, value))
+                continue
+            }
+
+            // A bare name in a capture list has to name something already in
+            // scope; 'self' is the one that needs no local.
+            if name == "self" || item.identifier.kind == SableKind.SelfKeyword.raw {
+                if let enclosing = enclosingType() {
+                    captures.append(BoundCapture(item.node, enclosing, kind, BoundSelfAccess(item.node, Binder.selfTypeOf(enclosing), isMutable: selfIsMutable(enclosing))))
+                }
+
+                continue
+            }
+
+            let captured = bindNameAsValue(name, item.node)
+            var symbol: Symbol? = none
+            if let local = captured as? BoundLocalAccess {
+                symbol = local.local
+            } else if let parameter = captured as? BoundParameterAccess {
+                symbol = parameter.parameter
+            } else if let field = captured as? BoundFieldAccess {
+                symbol = field.field
+            }
+
+            if let found = symbol {
+                captures.append(BoundCapture(item.node, found, kind, captured))
+            }
+        }
+
+        return captures
+    }
+
+    /// '[weak x]', '[unowned self]', '[weak x = e]': an object the closure
+    /// holds without keeping it alive, under a name of the closure's own,
+    /// optional for a weak one, which reads as none once the object is
+    /// gone, so the body unwraps it: 'guard let self else { … }'.
+    fn bindHeldCapture(_ item: CaptureItemSyntax, _ name: String, _ kind: CaptureKind) -> BoundCapture? {
+        var value: BoundExpression
+        if let expression = item.expression {
+            value = bindExpression(expression)
+        } else if item.identifier.kind == SableKind.SelfKeyword.raw || name == "self" {
+            if let outer = lookupLocal("self") as? LocalSymbol {
+                value = BoundLocalAccess(item.node, outer, narrowed: narrowedType(outer))
+            } else if let enclosing = enclosingType() {
+                value = BoundSelfAccess(item.node, Binder.selfTypeOf(enclosing), isMutable: selfIsMutable(enclosing))
+            } else {
+                error(.ERR_SelfOutsideType, item.identifier.span, "'self' is only available inside a type")
+                return none
+            }
+        } else {
+            value = bindNameAsValue(name, item.node)
+        }
+
+        if value.hasError || value.type.isError {
+            return none
+        }
+
+        let isWeak = kind == .Weak
+        var objectType = value.type
+        if isWeak, let optional = value.type as? OptionalTypeSymbol {
+            objectType = optional.underlyingType
+        }
+
+        if objectType.typeKind != .Class && objectType.typeKind != .Actor {
+            error(
+                isWeak ? .ERR_WeakNeedsOptionalClass : .ERR_UnownedNeedsClass,
+                item.node.span,
+                "'\(item.specifierToken?.text ?? "")' holds an object without keeping it alive, so it captures a class instance; '\(name)' is '\(value.type.toDisplayString())'"
+            )
+            return none
+        }
+
+        let type: TypeSymbol = isWeak ? OptionalTypeSymbol(objectType) : objectType
+        let local = LocalSymbol(name, containingSymbol, item.node, false)
+        local.typeResolver = { type }
+        return BoundCapture(item.node, local, kind, convert(value, type, item.node))
+    }
+
+    fn bindImplicitParameter(_ syntax: ImplicitParameterExpressionSyntax) -> BoundExpression {
+        let name = "$" + syntax.numberToken.text
+        if let parameter = lookupLocal(name) as? ParameterSymbol {
+            return BoundParameterAccess(syntax.node, parameter)
+        }
+
+        error(.ERR_NameNotFound, syntax.node.span, "'\(name)' is only available inside a closure whose parameter types are known")
+        return BoundError(syntax.node)
+    }
+
+    /// True for a type inference has not settled yet.
+    fn isOpen(_ type: TypeSymbol) -> Bool {
+        guard let parameter = type as? TypeParameterSymbol else {
+            return false
+        }
+
+        return openTypeParameters.contains(where: { $0 === parameter })
+    }
+
+    /// True for a type with one inference has not settled in it: a closure
+    /// for '(T) -> U?' gives what its body gives, from which U is inferred,
+    /// as one for '(T) -> U' does.
+    fn mentionsOpen(_ type: TypeSymbol) -> Bool {
+        if type is TypeParameterSymbol {
+            return isOpen(type)
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeArguments.contains(where: { mentionsOpen($0) })
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return mentionsOpen(optional.underlyingType)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return mentionsOpen(array.elementType)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { mentionsOpen($0) })
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return function.parameterTypes.contains(where: { mentionsOpen($0) }) || mentionsOpen(function.returnType)
+        }
+
+        return false
+    }
+
+    // -----------------------------------------------------------------------
+    // Functions as values
+    // -----------------------------------------------------------------------
+
+    /// Turns a named function into a value of function type.
+    ///
+    /// A bare name that resolves to functions is a group until something
+    /// says which one is meant. A call says it by its arguments; everywhere
+    /// else the expected type says it, and with no expected type the group
+    /// has to hold exactly one function.
+    fn materialize(_ group: BoundFunctionGroup, _ expected: TypeSymbol?) -> BoundExpression {
+        // A static member of an 'any P.Type' is of a type opened for one call.
+        if let opened = group.receiver as? BoundConversion, opened.conversionKind == .Open {
+            error(.ERR_NotAValue, group.syntax.span, "'\(group.candidates[0].name)' of a type known only at run time is not a value: call it here, or in a closure")
+            return BoundError(group.syntax, [opened])
+        }
+
+        var substitution = group.substitution ?? TypeSubstitution.empty
+        var chosen: FunctionSymbol? = none
+
+        if let wanted = Binder.expand(expected) as? FunctionTypeSymbol {
+            for candidate in group.candidates {
+                // A generic function's own type parameters are what the type
+                // wanted makes them: 'let f: (Int) -> Int = id' is id<Int>.
+                guard let inferred = inferFromFunctionType(candidate, substitution, wanted) else {
+                    continue
+                }
+
+                let type = Binder.apply(Binder.functionTypeOf(candidate), inferred)
+                if !conversions.hasImplicitConversion(type, wanted) {
+                    continue
+                }
+
+                chosen = candidate
+                substitution = inferred
+                break
+            }
+        } else if group.candidates.count == 1 {
+            let only = group.candidates[0]
+            chosen = only
+
+            // Nothing says what a generic function's own type parameters are.
+            if !only.typeParameters.isEmpty {
+                error(
+                    .ERR_CannotInferTypeArgument,
+                    group.syntax.span,
+                    "cannot infer '\(only.typeParameters[0].name)' of '\(only.name)' taken as a value; say which function type is wanted, as in 'let f: (Int) -> Int = ...'"
+                )
+                return BoundError(group.syntax)
+            }
+        }
+
+        guard let function = chosen else {
+            if group.candidates.count > 1 {
+                error(.ERR_AmbiguousOverload, group.syntax.span, "several overloads of '\(group.candidates[0].name)' could be meant here; say which with a type annotation")
+            } else {
+                error(.ERR_TypeMismatch, group.syntax.span, "this function does not have the type wanted here")
+            }
+
+            return BoundError(group.syntax)
+        }
+
+        // 'counter.bump' would change a copy the closure keeps, not counter.
+        if let receiver = group.receiver, function.isMutating && !receiver.type.isReferenceType {
+            error(
+                .ERR_NotAValue,
+                group.syntax.span,
+                "'\(function.name)' changes the value it is called on, so it cannot be taken with it as a value; call it in a closure instead"
+            )
+            return BoundError(group.syntax)
+        }
+
+        // TODO(#496): 'counter.bump' of an actor, isolated from here
+        // (OnMainActor, IsActorIsolated, IsolatedFromHere, Isolation),
+        // Binder.cs:11626, and CheckUnsafeUse, Binder.cs:11636.
+        let reference = BoundFunctionReference(group.syntax, Binder.apply(Binder.functionTypeOf(function), substitution), group.receiver, function)
+        reference.substitution = substitution
+        return reference
+    }
+
+    /// What a function's own type parameters are when it is taken as a
+    /// value of the function type wanted, added to what the group already
+    /// knows (its receiver's type arguments); none when the type cannot
+    /// settle them all, or settles one to a type its constraints refuse.
+    fn inferFromFunctionType(_ candidate: FunctionSymbol, _ known: TypeSubstitution, _ wanted: FunctionTypeSymbol) -> TypeSubstitution? {
+        if candidate.typeParameters.isEmpty {
+            return known
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        if !TypeSubstitution.unify(Binder.apply(Binder.functionTypeOf(candidate), known), wanted, candidate.typeParameters, &map)
+            || candidate.typeParameters.contains(where: { map[$0] == none }) {
+            return none
+        }
+
+        let inferred = Binder.combine(known, TypeSubstitution(map))
+        for typeParameter in candidate.typeParameters {
+            let settled = map[typeParameter]!
+            if typeParameter.constraints.contains(where: { !Conversions.satisfies(settled, inferred.apply($0), conversions.equivalence) }) {
+                return none
+            }
+        }
+
+        return inferred
+    }
+
+    // -----------------------------------------------------------------------
+    // Local functions and types
+    // -----------------------------------------------------------------------
+
+    /// Declares the types written in this body before any of it is bound,
+    /// so a local type can be used above the line that declares it, as a
+    /// local function can.
+    ///
+    /// A closure or local function hoists its own when its body is bound, so
+    /// the walk stops at both. It also stops at a local type: whatever that
+    /// declares belongs to its members, not to this body.
+    fn hoistLocalTypes(_ body: SyntaxNode) {
+        guard let function = containingSymbol as? FunctionSymbol else {
+            return
+        }
+
+        var declared = false
+        for statement in Binder.localTypeDeclarations(body) {
+            // Binding the same body again (the language server binds one
+            // member at a time, and again to see what is in scope) finds
+            // its types declared already.
+            if compilation.getDeclaredSymbol(statement.declaration.node) != none {
+                continue
+            }
+
+            _ = compilation.declareLocalType(statement.declaration.node, function, scope)
+            declared = true
+        }
+
+        // The body is about to use them, so their signatures and
+        // conformances are settled now rather than at the end with
+        // everything else. Every file-scope signature was forced before any
+        // body was bound, so only these are waiting.
+        if declared {
+            compilation.typeBinder.forceAll()
+        }
+    }
+
+    static fn localTypeDeclarations(_ node: SyntaxNode) -> DeclarationStatementSyntax[>..] {
+        var found: DeclarationStatementSyntax[>..] = []
+        for child in node.childNodes {
+            if let statement = DeclarationStatementSyntax.cast(child) {
+                if FunctionDeclarationSyntax.cast(statement.declaration.node) == none {
+                    found.append(statement)
+                }
+
+                continue
+            }
+
+            if ClosureExpressionSyntax.cast(child) != none || BraceClosureExpressionSyntax.cast(child) != none {
+                continue
+            }
+
+            found.append(contentsOf: Binder.localTypeDeclarations(child))
+        }
+
+        return found
+    }
+
+    fn bindDeclarationStatement(_ statement: DeclarationStatementSyntax) -> BoundStatement {
+        // A type was hoisted when the body began; its members are bound by
+        // the semantic model, like any other type's. Here it is only a mark.
+        guard let declaration = FunctionDeclarationSyntax.cast(statement.declaration.node) else {
+            let mark = BoundBlock(statement.node, [], [])
+            record(statement.node, mark)
+            return mark
+        }
+
+        for attribute in declaration.attributes {
+            let name = attribute.name.node.text.trimmed()
+            if name == "extern" || name == "export" {
+                error(.ERR_MalformedForeign, attribute.node.span, "an '@\(name)' function is one of the module's: C has no local functions")
+            }
+        }
+
+        let function = compilation.declareLocalFunction(declaration, containingSymbol, scope)
+
+        // Declared before the body is bound, so the function can call itself.
+        declare(function.name, function)
+
+        let logMessage = Compilation.attributesOf(declaration.node).first(where: { Compilation.attributeName($0) == Compilation.logMessageAttribute })
+        var body: BoundBlock? = none
+        let outerNarrowing = enterNestedBody()
+        if let block = declaration.body {
+            body = bindFunctionBody(function, block)
+        } else if let expression = declaration.expressionBody {
+            body = bindExpressionBody(function, expression)
+        } else if logMessage != none {
+            // TODO(#496): BindLogMessage, src/Sable.Symbols/Binder.LogMessage.cs,
+            // which writes the body; until then the function has none.
+        } else if !declaration.node.descendantTokens().contains(where: { $0.isMissing }) && !declaration.attributes.contains(where: { $0.name.node.text.trimmed() == "extern" }) {
+            // A local function is no requirement: it has a body, or it is
+            // '@logMessage' (above). '@extern' is reported above; a
+            // declaration the parser could not make sense of had its error
+            // there.
+            error(.ERR_MissingBody, declaration.identifier.span, Compilation.missingBodyMessage("'\(function.name)'"))
+        }
+
+        // A '@logMessage' function written with a body of its own
+        // (Binder.LogMessage.cs LogMessageWithBody).
+        if declaration.body != none || declaration.expressionBody != none, let written = logMessage {
+            error(.ERR_AttributeDoesNotApply, written.node.span, "'@logMessage' writes the function's body, so the function is written without one")
+        }
+
+        exitNestedBody(outerNarrowing)
+
+        let result = BoundLocalFunction(statement.node, function, body)
+        record(statement.node, result)
+        return result
+    }
+}

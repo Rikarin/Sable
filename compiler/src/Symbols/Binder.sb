@@ -197,6 +197,13 @@ public final class Binder {
     /// so cannot yield.
     var deferDepth: Int = 0
 
+    // Closures
+
+    /// True inside a closure body whose return type was not written and
+    /// could not be read off the context: the first 'return' with a value
+    /// fixes it, and the rest are checked against that.
+    var inferringReturn: Bool = false
+
     public init(_ compilation: Compilation, _ scope: FileScope, _ containingSymbol: Symbol) {
         self.compilation = compilation
         self.scope = scope
@@ -255,6 +262,7 @@ public final class Binder {
             declare(parameter.name, parameter)
         }
 
+        hoistLocalTypes(body.node)
         let block = bindBlock(body)
 
         // TODO(#496): ControlFlowGraph, CheckFlow, DefiniteAssignment and
@@ -437,7 +445,7 @@ public final class Binder {
         }
 
         if let expression = ExpressionStatementSyntax.cast(node) {
-            let value = bindExpression(expression.expression)
+            let value = dropped(expression.expression, bindExpression(expression.expression))
             let result = BoundExpressionStatement(node, value)
             record(node, result)
             return result
@@ -489,6 +497,10 @@ public final class Binder {
 
         if let labeled = LabeledStatementSyntax.cast(node) {
             return bindLabeled(labeled)
+        }
+
+        if let declaration = DeclarationStatementSyntax.cast(node) {
+            return bindDeclarationStatement(declaration)
         }
 
         if let doStatement = DoStatementSyntax.cast(node) {
@@ -591,14 +603,24 @@ public final class Binder {
     fn bindReturn(_ statement: ReturnStatementSyntax) -> BoundStatement {
         let node = statement.node
 
-        // TODO(#496): an initialiser's 'return', a generator's, and a
-        // closure's whose result is being inferred.
+        // TODO(#496): an initialiser's 'return' and a generator's.
         guard let returned = statement.expression else {
             if !returnType.equals(core.void) && !returnType.isError {
                 error(.ERR_ReturnValueRequired, statement.node.span, "this function returns '\(returnType.toDisplayString())', so 'return' needs a value")
             }
 
             let result = BoundReturn(node, none)
+            record(node, result)
+            return result
+        }
+
+        // A closure whose result is not written: the first value returned
+        // says what it is.
+        if inferringReturn {
+            let inferred = asValue(bindExpression(returned))
+            returnType = inferred.type
+            inferringReturn = false
+            let result = BoundReturn(node, inferred)
             record(node, result)
             return result
         }
@@ -724,6 +746,18 @@ public final class Binder {
             return bindDictionary(dictionary, expectedType)
         }
 
+        if let closure = ClosureExpressionSyntax.cast(node) {
+            return bindArrowClosure(closure, expectedType)
+        }
+
+        if let brace = BraceClosureExpressionSyntax.cast(node) {
+            return bindBraceClosure(brace, expectedType)
+        }
+
+        if let implicitParameter = ImplicitParameterExpressionSyntax.cast(node) {
+            return bindImplicitParameter(implicitParameter)
+        }
+
         if let tried = TryExpressionSyntax.cast(node) {
             return bindTry(tried, expectedType)
         }
@@ -821,11 +855,16 @@ public final class Binder {
         return BoundInterpolatedString(syntax.node, core.string, parts, formats)
     }
 
-    /// An expression used where nothing says what type it should be.
-    ///
-    /// TODO(#496): a named function, materialised as a value (Materialize).
+    /// An expression used where nothing says what type it should be: a
+    /// named function is materialised as a value.
     fn asValue(_ expression: BoundExpression) -> BoundExpression {
-        return expression
+        guard let group = expression as? BoundFunctionGroup else {
+            return expression
+        }
+
+        let value = materialize(group, none)
+        record(group.syntax, value)
+        return value
     }
 
     // -----------------------------------------------------------------------
@@ -835,12 +874,16 @@ public final class Binder {
     /// An expression converted to the type its place wants, or an error
     /// where there is no conversion.
     ///
-    /// TODO(#496): what Convert does with a function group (Materialize),
-    /// an argument's array literal, a union case without its payload, array
+    /// TODO(#496): what Convert does with an argument's array literal, a union case without its payload, array
     /// and range literals taking their element type, a variable-size value
     /// held as an existential, a 'T!', a conditional reference, and a
     /// reference to something that is not a place.
-    fn convert(_ expression: BoundExpression, _ target: TypeSymbol, _ syntax: SyntaxNode) -> BoundExpression {
+    fn convert(_ given: BoundExpression, _ target: TypeSymbol, _ syntax: SyntaxNode) -> BoundExpression {
+        var expression = given
+        if let group = expression as? BoundFunctionGroup {
+            expression = materialize(group, target)
+        }
+
         if expression.type.equals(target) {
             return expression
         }

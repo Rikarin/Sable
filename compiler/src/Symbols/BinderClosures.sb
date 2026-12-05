@@ -10,11 +10,6 @@ module Compiler.Symbols
 // BindDeclarationStatement, 1540-1631).
 //
 // TODO(#496):
-// - The effects around a closure body (SaveEffects, RestoreEffects,
-//   SeedRethrowSources, _declaredThrows, _rethrows, _tryDepth, _catchDepth,
-//   _threwInTry, _thrownInBody, _threwOwnError; Binder.cs:8802-8842 and
-//   8939-8944): only 'inAsyncContext' and 'awaitDepth' are saved here, and
-//   what the body throws is not known, so 'closureThrows' stays none.
 // - A generator closure (StartGenerator, Binder.Generators.cs:67; an opaque
 //   result given the closure as its origin, Binder.cs:8813).
 // - A type written in a default put into a call (Sub, Binder.cs:6613) is
@@ -331,15 +326,17 @@ extension Binder {
         let savedSwitchCases = switchCases
         let savedOpen = openTypeParameters
 
-        // TODO(#496): SaveEffects, and what the body around has thrown
-        // (_thrownInBody, _threwOwnError), Binder.cs:8802-8803. Until then
-        // only these two are saved.
-        let savedAsync = inAsyncContext
-        let savedAwait = awaitDepth
+        let savedEffects = saveEffects()
+        let savedThrown = thrownInBody
+        let savedOwn = threwOwnError
 
         containingSymbol = symbol
         returnType = given
         inferringReturn = inferring
+        let savedNotGenerator = notGenerator
+        let savedDeferDepth = deferDepth
+        notGenerator = none
+        deferDepth = 0
 
         // A closure whose result is 'some Sequence<T>' and whose body yields
         // is a generator, its result its own.
@@ -354,14 +351,24 @@ extension Binder {
         switchCases = []
         openTypeParameters = []
 
-        // TODO(#496): _declaredThrows, _rethrows, SeedRethrowSources,
-        // _tryDepth, _catchDepth, _threwInTry, _thrownInBody and
-        // _threwOwnError, Binder.cs:8823-8842.
+        // TODO(#496): a generator's body throws what its 'next()' does
+        // (_generator.BodyThrown, Binder.cs:8823).
+        declaredThrows = symbol.thrownType
+        rethrowing = symbol.isRethrows
         inAsyncContext = symbol.isAsync
+        seedRethrowSources(symbol)
 
         // An 'async let''s child is its initialiser, which needs neither
         // 'try' nor 'await': the reads of the 'async let' are marked instead.
+        tryDepth = tryAndAwait ? 1 : 0
         awaitDepth = tryAndAwait ? 1 : 0
+        catchDepth = 0
+        threwInTry = false
+
+        // What the closure throws, it throws where it is called, and the body
+        // around it only if that is there: not for being written in it.
+        thrownInBody = none
+        threwOwnError = false
 
         pushScope()
         for parameter in symbol.parameters {
@@ -413,20 +420,19 @@ extension Binder {
         // out, not what the context would have allowed: a closure that does
         // not throw is not a throwing closure, which is what 'rethrows'
         // reads.
-        //
-        // TODO(#496): '_closureThrows = _thrownInBody', and what the body
-        // around had thrown restored, Binder.cs:8939-8941. No throw is
-        // recorded yet, so the closure throws nothing.
-        closureThrows = none
+        closureThrows = thrownInBody
+
+        // And what it throws is not thrown around it: what else is, is.
+        thrownInBody = savedThrown
+        threwOwnError = savedOwn
 
         popScope()
-
-        // TODO(#496): RestoreEffects, Binder.cs:8944.
-        inAsyncContext = savedAsync
-        awaitDepth = savedAwait
+        restoreEffects(savedEffects)
         openTypeParameters = savedOpen
         loopDepth = savedLoopDepth
         switchCases = savedSwitchCases
+        notGenerator = savedNotGenerator
+        deferDepth = savedDeferDepth
         inferringReturn = savedInferring
         returnType = savedReturn
         containingSymbol = savedSymbol

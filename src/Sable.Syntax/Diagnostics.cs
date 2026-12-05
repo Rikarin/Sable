@@ -305,6 +305,8 @@ public enum ErrorCode {
     ERR_AvailableFromLaterVersion = 3668,
     ERR_InvalidModifyAccessor = 3669,
     ERR_LogTemplate = 3670,
+    // '#embed': what it names cannot be read, or is named wrongly (S3690, #496).
+    ERR_Embed = 3690,
 
     // ---- Patterns and flow (S6000-S6999) ---------------------------------
     ERR_PatternTypeMismatch = 6000,

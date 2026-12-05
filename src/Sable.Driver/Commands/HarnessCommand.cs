@@ -406,7 +406,7 @@ public abstract class HarnessCommand : Command {
             var directory = Path.GetDirectoryName(Path.GetFullPath(options.Files[0]))!;
             // Each file by its name, from the first one's directory: those
             // under it or beside it are told apart.
-            List<SyntaxTree> named = [..options.Files.Select(f => SyntaxTree.Parse(new SourceText(File.ReadAllText(f), Path.GetRelativePath(directory, Path.GetFullPath(f)).Replace('\\', '/')), parseOptions))];
+            List<SyntaxTree> named = [..options.Files.Select(f => SyntaxTree.Parse(new SourceText(File.ReadAllText(f), Path.GetRelativePath(directory, Path.GetFullPath(f)).Replace('\\', '/')) { Directory = BuildCommand.DirectoryOf(f) }, parseOptions))];
             return new(named, directory, null, [], "", Path.Combine(directory, "target"), named.Select(static t => t.Text.FileName).ToHashSet(StringComparer.Ordinal));
         }
 

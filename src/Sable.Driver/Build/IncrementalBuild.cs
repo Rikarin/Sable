@@ -14,6 +14,9 @@ namespace Sable.Driver.Build;
 ///     at, and the package it belongs to, whose modules are its own.
 /// </summary>
 public sealed record SourceFile(string Path, string Name, IReadOnlyList<string> Features, string? Workspace = null, string? Package = null) {
+    /// <summary>The directory the file is in: where its <c>#embed</c>s are found.</summary>
+    public string Directory => System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(Path))!;
+
     /// <summary>The attributes the package's generators answer to, and those they read on members (docs/08).</summary>
     public GeneratorAttributes Generators { get; init; } = GeneratorAttributes.None;
 
@@ -319,7 +322,7 @@ public static class IncrementalBuild {
                 var (i, j, file) = item;
                 var text = File.ReadAllText(file.Path);
                 texts[i][j] = text;
-                fileHashes[i][j] = Hash($"{file.Name}\n{string.Join(",", file.Features.Order(StringComparer.Ordinal))}\n{file.Generators}\n{text}");
+                fileHashes[i][j] = Hash($"{file.Name}\n{string.Join(",", file.Features.Order(StringComparer.Ordinal))}\n{file.Generators}\n{EmbeddedFiles.Fingerprint(file.Directory, text)}\n{text}");
             });
         }
 
@@ -424,7 +427,7 @@ public static class IncrementalBuild {
             Parallel.ForEach(all, GlobalOptions.Current.ParallelOptions, item => {
                 var (i, j, file) = item;
                 var text = known[i] is { } face ? face.Files[j].Interface.Source : texts[i][j];
-                Trees[i][j] = SyntaxTree.Parse(new SourceText(text, file.Name), options(file));
+                Trees[i][j] = SyntaxTree.Parse(new SourceText(text, file.Name) { Directory = file.Directory }, options(file));
             });
             Parsed += all.Count;
         }
@@ -441,7 +444,7 @@ public static class IncrementalBuild {
                 for (var i = 0; i < plans.Count; i++) {
                     if (_fromInterface[i] && Array.IndexOf(Trees[i], t) is >= 0 and var j) {
                         Interlocked.Increment(ref Parsed);
-                        return SyntaxTree.Parse(new SourceText(texts[i][j], plans[i].Files[j].Name), options(plans[i].Files[j]));
+                        return SyntaxTree.Parse(new SourceText(texts[i][j], plans[i].Files[j].Name) { Directory = plans[i].Files[j].Directory }, options(plans[i].Files[j]));
                     }
                 }
 
@@ -453,7 +456,7 @@ public static class IncrementalBuild {
             if (_fromInterface[unit]) {
                 var files = plans[unit].Files;
                 Parallel.For(0, files.Count, GlobalOptions.Current.ParallelOptions, j =>
-                    Trees[unit][j] = SyntaxTree.Parse(new SourceText(texts[unit][j], files[j].Name), options(files[j])));
+                    Trees[unit][j] = SyntaxTree.Parse(new SourceText(texts[unit][j], files[j].Name) { Directory = files[j].Directory }, options(files[j])));
                 Interlocked.Add(ref Parsed, files.Count);
                 _fromInterface[unit] = false;
             }
@@ -469,7 +472,7 @@ public static class IncrementalBuild {
         public IReadOnlyList<SyntaxTree> Deferred(int unit) {
             var files = plans[unit].Files;
             for (var j = 0; j < files.Count; j++) {
-                Trees[unit][j] = SyntaxTree.Deferred(new SourceText(texts[unit][j], files[j].Name), options(files[j]));
+                Trees[unit][j] = SyntaxTree.Deferred(new SourceText(texts[unit][j], files[j].Name) { Directory = files[j].Directory }, options(files[j]));
             }
 
             _fromInterface[unit] = false;

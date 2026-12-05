@@ -173,6 +173,42 @@ public sealed class CliTests {
     }
 
     [Fact]
+    public void EmbedPutsFilesInTheProgramAndTheirChangesInTheBuild() {
+        // spec/SYNTAX.md §21.1 (#496): a file's text, and a directory's files by path.
+        using var fixture = new PackageFixture();
+        fixture.Write("res/a.txt", "héllo");
+        fixture.Write("res/sub/b.txt", "two");
+        fixture.Write("res/c.md", "not taken");
+        fixture.Write("main.sb", """
+            module Main
+
+            let greeting = #embed("res/a.txt")
+
+            fn main() {
+                print(greeting)
+                for file in #embed(directory: "res", matching: "**/*.txt") {
+                    print("\(file.path) \(file.text)")
+                }
+                print(#embed(directory: "res").count)
+            }
+
+            """);
+        var ran = SableProcess.Run(fixture.Root, fixture.Home, "run", "main.sb");
+        Assert.True(ran.ExitCode == 0, ran.Errors);
+        // The fixture ends each file with a line feed, which is part of its text.
+        Assert.Equal("héllo\n\na.txt héllo\n\nsub/b.txt two\n\n3\n", ran.Output.ReplaceLineEndings("\n"));
+
+        // What is embedded is part of the build.
+        fixture.Write("res/a.txt", "changed");
+        Assert.StartsWith("changed\n", SableProcess.Run(fixture.Root, fixture.Home, "run", "main.sb").Output.ReplaceLineEndings("\n"), StringComparison.Ordinal);
+
+        fixture.Write("bad.sb", "module Main\n\nfn main() {\n    print(#embed(\"missing.txt\"))\n}\n");
+        var bad = SableProcess.Run(fixture.Root, fixture.Home, "check", "bad.sb");
+        Assert.Equal(1, bad.ExitCode);
+        Assert.Contains("error[S3690]: there is no file 'missing.txt' to embed", bad.Errors, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void DumpIsTheSameWhateverTheCacheHeld() {
         // The first build in a cache checks and lowers the standard library
         // whole; 'sable dump' is the same from a cold cache as from a warm one (#496).

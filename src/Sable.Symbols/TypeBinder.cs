@@ -539,6 +539,12 @@ internal sealed class TypeBinder(Compilation compilation) {
             case InterpolatedStringExpressionSyntax:
                 return core.String;
 
+            // '#embed("file")' is a string literal; '#embed(directory: "dir")' an array of them, by path.
+            case BuiltinExpressionSyntax { NameToken.Text: "embed", ArgumentList: { Arguments: [var first, ..] } }:
+                return first.NameToken.IsNone
+                    ? core.String
+                    : new ArrayTypeSymbol(new TupleTypeSymbol([core.String, core.String], ["path", "text"]), ArrayKind.Grow);
+
             case ArrayExpressionSyntax { Elements.Count: > 0 } array
                 when InferFromSyntax(array.Elements[0], context, scope) is { } element:
                 return new ArrayTypeSymbol(element, ArrayKind.Grow);

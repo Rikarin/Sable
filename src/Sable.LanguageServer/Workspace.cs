@@ -75,7 +75,7 @@ internal sealed class Workspace {
     }
 
     /// <summary>A file's text parsed as its package builds it: with its features.</summary>
-    public SyntaxTree Parse(string path, string text) => SyntaxTree.Parse(new SourceText(text, path), Current.Layout.OptionsFor(path));
+    public SyntaxTree Parse(string path, string text) => SyntaxTree.Parse(SourceText.OfFile(text, path), Current.Layout.OptionsFor(path));
 
     /// <summary>
     ///     The packages are now these: every document is parsed again whose
@@ -87,7 +87,7 @@ internal sealed class Workspace {
             foreach (var (key, document) in current.Documents) {
                 var options = layout.OptionsFor(PathOf(document.Uri));
                 if (!ProjectLayout.SameFeatures(options, document.Tree.Options)) {
-                    builder[key] = document with { Tree = SyntaxTree.Parse(new SourceText(document.Tree.Text.Text, document.Tree.Text.FileName), options) };
+                    builder[key] = document with { Tree = SyntaxTree.Parse(new SourceText(document.Tree.Text.Text, document.Tree.Text.FileName) { Directory = document.Tree.Text.Directory }, options) };
                 }
             }
 
@@ -107,7 +107,7 @@ internal sealed class Workspace {
                 // Parsed for an older layout, while the packages were read again.
                 var parsed = ProjectLayout.SameFeatures(tree.Options, current.Layout.OptionsFor(path))
                     ? tree
-                    : SyntaxTree.Parse(new SourceText(tree.Text.Text, path), current.Layout.OptionsFor(path));
+                    : SyntaxTree.Parse(SourceText.OfFile(tree.Text.Text, path), current.Layout.OptionsFor(path));
                 builder[key] = new(UriOf(path), parsed, null, false);
             }
 
@@ -116,7 +116,7 @@ internal sealed class Workspace {
 
     public WorkspaceSnapshot Open(string uri, string text, int? version) =>
         Update(current => {
-            var tree = SyntaxTree.Parse(new SourceText(text, PathOf(uri) ?? uri), current.Layout.OptionsFor(PathOf(uri)));
+            var tree = SyntaxTree.Parse((PathOf(uri) is { } opened ? SourceText.OfFile(text, opened) : new SourceText(text, uri)), current.Layout.OptionsFor(PathOf(uri)));
             return current.Documents.SetItem(KeyOf(uri), new(uri, tree, version, true));
         });
 
@@ -138,7 +138,7 @@ internal sealed class Workspace {
             var tree = document.Tree;
             foreach (var (range, text) in changes) {
                 if (range is not { } r) {
-                    tree = SyntaxTree.Parse(new SourceText(text, tree.Text.FileName), tree.Options);
+                    tree = SyntaxTree.Parse(new SourceText(text, tree.Text.FileName) { Directory = tree.Text.Directory }, tree.Options);
                     continue;
                 }
 
@@ -161,7 +161,7 @@ internal sealed class Workspace {
         var path = PathOf(uri);
         if (path is not null && File.Exists(path) && IsSource(path, folders)) {
             var text = File.ReadAllText(path);
-            return Update(current => current.Documents.SetItem(key, new(uri, SyntaxTree.Parse(new SourceText(text, path), current.Layout.OptionsFor(path)), null, false)));
+            return Update(current => current.Documents.SetItem(key, new(uri, SyntaxTree.Parse(SourceText.OfFile(text, path), current.Layout.OptionsFor(path)), null, false)));
         }
 
         return Update(current => current.Documents.Remove(key));
@@ -202,7 +202,7 @@ internal sealed class Workspace {
         }
 
         var text = File.ReadAllText(path);
-        return Update(current => current.Documents.SetItem(key, new(uri, SyntaxTree.Parse(new SourceText(text, path), current.Layout.OptionsFor(path)), null, false)));
+        return Update(current => current.Documents.SetItem(key, new(uri, SyntaxTree.Parse(SourceText.OfFile(text, path), current.Layout.OptionsFor(path)), null, false)));
     }
 
     /// <summary>Whether a file is one <see cref="SourceFilesUnder" /> finds under one of the folders.</summary>

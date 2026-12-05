@@ -231,6 +231,9 @@ public class BuildCommand : Command {
         return 0;
     }
 
+    /// <summary>The directory a file on disk is in: where its <c>#embed</c>s are found.</summary>
+    internal static string DirectoryOf(string file) => Path.GetDirectoryName(Path.GetFullPath(file))!;
+
     /// <summary>The library <c>--emit</c> asks for, if it asks for one.</summary>
     static LibraryKind? LibraryKindOf(string? emit) => emit switch {
         "staticlib" => LibraryKind.Static,
@@ -245,7 +248,7 @@ public class BuildCommand : Command {
             return 1;
         }
 
-        var source = new SourceText(File.ReadAllText(options.Input), Path.GetFileName(options.Input));
+        var source = new SourceText(File.ReadAllText(options.Input), Path.GetFileName(options.Input)) { Directory = DirectoryOf(options.Input) };
         var target = options.Target ?? NativeTarget.Host;
         foreach (var file in options.Shared) {
             if (!File.Exists(file)) {
@@ -256,7 +259,7 @@ public class BuildCommand : Command {
 
         // A plugin, or a program that loads plugins (#243): what each says of
         // the modules they share, which the other is checked against.
-        var sharedTrees = options.Shared.Select(file => SyntaxTree.Parse(new SourceText(File.ReadAllText(file), Path.GetFileName(file)), Pipeline.ParseOptionsFor(options.Optimise, target))).ToList();
+        var sharedTrees = options.Shared.Select(file => SyntaxTree.Parse(new SourceText(File.ReadAllText(file), Path.GetFileName(file)) { Directory = DirectoryOf(file) }, Pipeline.ParseOptionsFor(options.Optimise, target))).ToList();
         string? manifest = null;
         if (options.PluginHost || options.Hot || options.Emit is "plugin" or "patch") {
             if (!target.HasRuntime || target.Family == NativePlatform.Wasi) {
@@ -426,7 +429,7 @@ public class BuildCommand : Command {
         try {
             var sources = new List<SourceFile> { new(input, Path.GetFileName(options.Input), []) };
             // What the library's generators write for it is compiled with it.
-            var tree = SyntaxTree.Parse(new SourceText(File.ReadAllText(input), Path.GetFileName(options.Input)), Pipeline.ParseOptionsFor(options.Optimise, target));
+            var tree = SyntaxTree.Parse(new SourceText(File.ReadAllText(input), Path.GetFileName(options.Input)) { Directory = DirectoryOf(input) }, Pipeline.ParseOptionsFor(options.Optimise, target));
             var (_, errors, warnings) = LibraryGenerators.Expand([tree]);
             Report(warnings);
             if (errors.Count > 0) {

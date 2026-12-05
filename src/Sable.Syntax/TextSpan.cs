@@ -32,6 +32,17 @@ public sealed class SourceText {
     public string Text { get; }
     public string FileName { get; }
 
+    /// <summary>
+    ///     The directory the file is in on disk, where what its <c>#embed</c>
+    ///     names is found; null for a text that is no file of a directory
+    ///     (one made in memory, or embedded in the compiler).
+    /// </summary>
+    public string? Directory { get; init; }
+
+    /// <summary>The text of the file at <paramref name="path" />, named by it, in the directory it is in.</summary>
+    public static SourceText OfFile(string text, string path) =>
+        new(text, path) { Directory = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(path)) };
+
     public SourceText(string text, string fileName = "<unknown>") {
         Text = text ?? throw new ArgumentNullException(nameof(text));
         FileName = fileName;
@@ -58,7 +69,7 @@ public sealed class SourceText {
             Text.AsSpan(change.Span.End)
         );
 
-        return new(updated, FileName);
+        return new(updated, FileName) { Directory = Directory };
     }
 
     public ReadOnlySpan<char> Slice(TextSpan span) => Text.AsSpan(span.Start, span.Length);

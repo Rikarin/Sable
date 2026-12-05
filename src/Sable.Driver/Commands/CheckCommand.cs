@@ -30,7 +30,7 @@ public sealed class CheckCommand : PackageCommand {
             }
 
             // Checked as a debug build is: 'DEBUG' is defined.
-            var tree = SyntaxTree.Parse(new SourceText(File.ReadAllText(file), Path.GetFileName(file)), Pipeline.ParseOptionsFor(optimise: false));
+            var tree = SyntaxTree.Parse(new SourceText(File.ReadAllText(file), Path.GetFileName(file)) { Directory = BuildCommand.DirectoryOf(file) }, Pipeline.ParseOptionsFor(optimise: false));
             var (errors, warnings) = Pipeline.CheckAndLint([tree], LintConfiguration.Default, [tree]);
             foreach (var diagnostic in errors.Concat(warnings)) {
                 Console.Error.WriteLine(diagnostic);
@@ -82,7 +82,7 @@ public sealed class CheckCommand : PackageCommand {
             var text = File.ReadAllText(path);
             var name = Path.GetRelativePath(Directory.GetCurrentDirectory(), path).Replace('\\', '/');
             var module = SourceHeader.Scan(text) is { } header ? header.Module : SyntaxTree.Parse(new SourceText(text, name), options).Header.Module;
-            trees.Add(SyntaxTree.Parse(new SourceText(text, name), CoreLibrary.IsStandardLibrary(module) ? options with { Workspace = "sable" } : options));
+            trees.Add(SyntaxTree.Parse(new SourceText(text, name) { Directory = BuildCommand.DirectoryOf(path) }, CoreLibrary.IsStandardLibrary(module) ? options with { Workspace = "sable" } : options));
         }
 
         return trees.Count == 0 ? (["error: no .sb files under '" + directory + "'"], []) : Pipeline.Diagnose(trees);

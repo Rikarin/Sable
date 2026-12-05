@@ -88,6 +88,26 @@ compiler that does not run at all (an exit code other than 0 or 1) is an
 error, never agreement. The fuzzers' corpora are generated, not committed:
 pass their directory to compare them.
 
+## The library inside the compiler
+
+The C# driver carries lib/, the runtime's C and the diagnostics' docs as .NET
+resources. The Sable compiler carries them with `#embed` (spec/SYNTAX.md
+§21.1), which the C# compiler implements so that the Sable one can be built
+by it:
+
+```sable
+let library = #embed(directory: "../../lib", matching: "**/*.sb")     // [(path: String, text: String)]
+let runtime = #embed(directory: "../../runtime", matching: "*.c")
+```
+
+What is embedded is string literals: the binder turns `#embed` into them, so
+SIL, the interface and IR see constants, a library's interface carries them
+in its SIL, and nothing is read at run time. A build is keyed by what each
+file embeds as well as by its text (`EmbeddedFiles.Fingerprint`). Not yet:
+bytes rather than text (no file the compiler carries needs them), and
+`#embed` in a file of the standard library itself, which is no file on disk
+inside the compiler (S3690).
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts
@@ -99,7 +119,7 @@ LLVM is used as text: IR is written and `clang`/`lld` run as processes.
 
 | .NET | Where | For | Sable |
 |---|---|---|---|
-| `GetManifestResourceNames/Stream`, `<EmbeddedResource>` | 7 files: `Driver/Library.cs`, `CodeGen/NativeBuild.cs`, `Symbols/CoreLibrary.cs`, `Symbols/LibraryTiers.cs`, `Driver/DiagnosticDocs.cs`, `CodeGen/BuildCache.cs` | the standard library's source, its generators and `package.sb`; the runtime's C, `runtime/browser/*.mjs`, `sable_lldb.py`; `docs/diagnostics/*.md`; all hashed into the compiler's identity | **Gap 1** (below): nothing embeds files in a program |
+| `GetManifestResourceNames/Stream`, `<EmbeddedResource>` | 7 files: `Driver/Library.cs`, `CodeGen/NativeBuild.cs`, `Symbols/CoreLibrary.cs`, `Symbols/LibraryTiers.cs`, `Driver/DiagnosticDocs.cs`, `CodeGen/BuildCache.cs` | the standard library's source, its generators and `package.sb`; the runtime's C, `runtime/browser/*.mjs`, `sable_lldb.py`; `docs/diagnostics/*.md`; all hashed into the compiler's identity | `#embed` (above; was gap 1) |
 | `AssemblyInformationalVersion`, `ModuleVersionId` | 7 files: `CodeGen/BuildCache.cs`, `Driver/Toolchains.cs`, `Driver/Packages/*`, `SIL/LibraryInterface.cs` | the compiler's version and build identity, keying every cache | **Gap 2**: no build identity; hashing the executable (`Environment.executablePath`, Sable.Crypto `Sha256`) would do |
 | `Assembly.GetTypes`, `Activator.CreateInstance` | `Driver/Commands/Command.cs` | finding the commands | Sable.Core `Type.callableSubtypes()` with `@reflectable(callable)`, or a list |
 | `AssemblyLoadContext` | `Symbols/Lints/Lints.cs` | lint plugins as .NET assemblies | Sable.Interop `PluginContext` |
@@ -176,7 +196,7 @@ casts: in Sable a `union` of value kinds.
 ### Gaps
 
 1. **Embedding files in a program**: the library's source, the runtime's C,
-   the diagnostics' docs. Step 0's own item; see below.
+   the diagnostics' docs. Closed by `#embed`, above.
 2. **A build identity** for cache keys: hashing the executable would do.
 3. **Hashing by identity**: ~170 `ReferenceEqualityComparer` uses key maps
    and sets by object. Nothing in Sable hashes a class reference by address.

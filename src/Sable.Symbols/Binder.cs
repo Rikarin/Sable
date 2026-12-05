@@ -9261,6 +9261,64 @@ public sealed partial class Binder {
             : Record(syntax, new BoundBuiltin(syntax, Core.Bool, "available", version));
     }
 
+    /// <summary>
+    ///     <c>#embed("file")</c>, a file's text as a <c>String</c>; and
+    ///     <c>#embed(directory: "dir", matching: "*.sb")</c>, every file of a
+    ///     directory as an array of <c>(path: String, text: String)</c> by path
+    ///     (<see cref="EmbeddedFiles" />): literals, read as the program is
+    ///     compiled, so nothing else of the compiler sees them as anything else.
+    /// </summary>
+    BoundExpression BindEmbed(BuiltinExpressionSyntax syntax, TypeSymbol? expectedType) {
+        BoundExpression Fail(TextSpan span, string message) {
+            _diagnostics.Error(ErrorCode.ERR_Embed, span, message);
+            return new BoundError(syntax);
+        }
+
+        if (syntax.ArgumentList is not { } list) {
+            return Fail(syntax.Span, "'#embed' names what it embeds: '#embed(\"file\")' or '#embed(directory: \"dir\", matching: \"*.txt\")'");
+        }
+
+        var arguments = new List<(string? Label, string Value)>();
+        foreach (var argument in list.Arguments) {
+            if (argument.Expression is not LiteralExpressionSyntax { Token.Value: string value }) {
+                return Fail(argument.Span, "what '#embed' embeds is named by a string literal");
+            }
+
+            arguments.Add((argument.NameToken.IsNone ? null : argument.NameToken.Text, value));
+        }
+
+        var directory = (_compilation.TreeOf(syntax) ?? _scope?.Tree)?.Text.Directory;
+        switch (arguments) {
+            case [(null, var path)]:
+                if (directory is null) {
+                    return Fail(syntax.Span, "a file that is not on disk embeds nothing: there is no directory its paths are in");
+                }
+
+                return EmbeddedFiles.Text(directory, path, out var error) is { } text
+                    ? Record(syntax, new BoundLiteral(syntax, Core.String, text))
+                    : Fail(list.Span, error!);
+            case [("directory", _)] or [("directory", _), ("matching", _)]: {
+                var path = arguments[0].Value;
+                if (directory is null) {
+                    return Fail(syntax.Span, "a file that is not on disk embeds nothing: there is no directory its paths are in");
+                }
+
+                if (EmbeddedFiles.Directory(directory, path, arguments.Count > 1 ? arguments[1].Value : null, out var problem) is not { } files) {
+                    return Fail(list.Span, problem!);
+                }
+
+                var element = new TupleTypeSymbol([Core.String, Core.String], ["path", "text"]);
+                var elements = files
+                    .Select(f => (BoundExpression)new BoundTuple(syntax, element, [new BoundLiteral(syntax, Core.String, f.Path), new BoundLiteral(syntax, Core.String, f.Text)]))
+                    .ToImmutableArray();
+                var kind = expectedType is ArrayTypeSymbol expected ? expected.ArrayKind : ArrayKind.Fixed;
+                return Record(syntax, new BoundArray(syntax, new ArrayTypeSymbol(element, kind), elements));
+            }
+            default:
+                return Fail(list.Span, "'#embed' takes a file, '#embed(\"file\")', or a directory and what of it, '#embed(directory: \"dir\", matching: \"*.txt\")'");
+        }
+    }
+
     /// <summary>Binds <c>#file</c> and the rest, per spec/lexical.md §9.</summary>
     BoundExpression BindBuiltin(BuiltinExpressionSyntax syntax, TypeSymbol? expectedType) {
         var name = syntax.NameToken.Text;
@@ -9271,6 +9329,10 @@ public sealed partial class Binder {
 
         if (name == "available") {
             return BindAvailable(syntax);
+        }
+
+        if (name == "embed") {
+            return BindEmbed(syntax, expectedType);
         }
 
         TypeSymbol type = name switch {

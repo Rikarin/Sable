@@ -304,6 +304,15 @@ public sealed class DirectiveTests {
     }
 
     [Fact]
+    public void EmbedIsABuiltinWithArgumentsEvenFirstOnItsLine() {
+        var tree = SyntaxTree.Parse("let notes =\n    #embed(directory: \"notes\", matching: \"*.txt\")\n");
+        Assert.False(tree.HasErrors, tree.FormatDiagnostics());
+        var builtin = tree.Root.DescendantNodes().OfType<BuiltinExpressionSyntax>().Single();
+        Assert.Equal("embed", builtin.NameToken.Text);
+        Assert.Equal(["directory", "matching"], builtin.ArgumentList!.Arguments.Select(static a => a.NameToken.Text));
+    }
+
+    [Fact]
     public void ADirectiveMustBeFirstOnItsLine() {
         // 'let x = #line' is a builtin, not a directive.
         var tree = SyntaxTree.ParseStatement("let x = #line");

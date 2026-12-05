@@ -1256,7 +1256,11 @@ internal sealed class Parser {
                 var builtin = At(SyntaxKind.ModuleKeyword) ? EatToken() : EatIdentifier();
 
                 // '#available(macos: "14", *)' is the builtin with arguments: the platforms, as '@available' has them.
-                return new BuiltinExpressionGreen(hash, builtin, builtin.Text == "available" && At(SyntaxKind.OpenParenToken) ? ParseAvailabilityArguments() : null);
+                // '#embed("file.txt")' takes a call's arguments: what to embed (docs/selfhost.md).
+                return new BuiltinExpressionGreen(hash, builtin, !At(SyntaxKind.OpenParenToken) ? null
+                    : builtin.Text == "available" ? ParseAvailabilityArguments()
+                    : builtin.Text == "embed" ? ParseArgumentList(SyntaxKind.OpenParenToken, SyntaxKind.CloseParenToken)
+                    : null);
             }
 
             case SyntaxKind.DotToken: {

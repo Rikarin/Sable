@@ -1276,7 +1276,7 @@ public sealed class TypeExpressionSyntax : ExpressionSyntax
     public override void Accept(SyntaxVisitor visitor) => visitor.VisitTypeExpression(this);
 }
 
-/// <summary>A compiler builtin: `#file`, `#line`, `#column`, `#function`, `#module`, `#expression`; and `#available(macos: "14", *)`, the one with arguments.</summary>
+/// <summary>A compiler builtin: `#file`, `#line`, `#column`, `#function`, `#module`, `#expression`; and those with arguments, `#available(macos: "14", *)` and `#embed("file.txt")`.</summary>
 public sealed class BuiltinExpressionSyntax : ExpressionSyntax
 {
     private ArgumentListSyntax? _argumentList;

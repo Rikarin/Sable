@@ -158,7 +158,7 @@ internal sealed class DependencyTrees {
 
             var key = (file.Path, string.Join(",", file.Features.Order(StringComparer.Ordinal)) + ";" + string.Join(",", file.GeneratorAttributes) + ";" + string.Join(",", file.GeneratorMemberAttributes));
             if (!_trees.TryGetValue(key, out var tree) || tree.Text.Text != text) {
-                _trees[key] = tree = SyntaxTree.Parse(new SourceText(text, file.Path), options);
+                _trees[key] = tree = SyntaxTree.Parse(SourceText.OfFile(text, file.Path), options);
             }
 
             trees.Add(tree);

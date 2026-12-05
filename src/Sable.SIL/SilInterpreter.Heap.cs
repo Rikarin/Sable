@@ -42,7 +42,8 @@ public sealed partial class SilInterpreter {
 
     /// <summary>
     ///     The heap as <c>sable_heap_report</c> writes it: 0 what the innermost
-    ///     watch saw made and still alive, with its cycles; 1 every object
+    ///     watch saw made and still alive, with its cycles and the bytes they
+    ///     take (<see cref="BytesOf" />); 1 every object
     ///     alive by type, which the runtime keeps only under
     ///     SABLE_CHECK_LEAKS — nor does the interpreter keep it.
     /// </summary>
@@ -107,8 +108,23 @@ public sealed partial class SilInterpreter {
             WriteCycle(text, objects, edges, component, i);
         }
 
+        text.Append("total\t").Append(objects.Sum(BytesOf)).Append('\n');
         return text.ToString();
     }
+
+    /// <summary>
+    ///     The bytes an object takes, as the runtime's <c>object_bytes</c>
+    ///     counts them on a 64-bit target: a header of 16, then a class's
+    ///     fields a word each, an array's elements so, a string's UTF-8; an
+    ///     estimate, as the interpreter's values have no layout.
+    /// </summary>
+    static long BytesOf(Counted counted) =>
+        counted switch {
+            HeapObject instance => 16 + 8L * instance.Fields.Length,
+            HeapArray array => 32 + 8L * array.Elements.Count,
+            HeapString text => 32 + Encoding.UTF8.GetByteCount(text.Value),
+            _ => 16,
+        };
 
     string LiveTypes() {
         var text = new StringBuilder();

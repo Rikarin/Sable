@@ -5909,12 +5909,94 @@ public sealed partial class Binder {
             : InitializerOwnerTypeParameters(group, outer);
 
         try {
+            // 'count<Int>()': the type arguments written are the function's
+            // own type parameters, given rather than inferred.
+            if (ExplicitTypeArguments(group) is { } written) {
+                if (GiveTypeArguments(group, written, outer) is not var (given, withGiven)) {
+                    foreach (var argumentSyntax in syntaxes.Where(IsClosure)) {
+                        BindExpression(argumentSyntax);
+                    }
+
+                    return new BoundError(syntax, arguments.ToArray());
+                }
+
+                group = given;
+                outer = withGiven;
+            }
+
             var call = BindResolvedCall(syntax, group, arguments, labels, syntaxes, expectedType, outer);
             CheckLogTemplate(call);
             return call;
         } finally {
             _ownerTypeParameters = savedOwner;
         }
+    }
+
+    /// <summary>
+    ///     The type arguments written on the function a group names,
+    ///     <c>count&lt;Int&gt;</c> or <c>s.get&lt;Int&gt;</c>; null where none
+    ///     are, or where they are a generic type's, whose initialisers the
+    ///     group holds: <c>Stack&lt;Int&gt;()</c>.
+    /// </summary>
+    static TypeArgumentListSyntax? ExplicitTypeArguments(BoundFunctionGroup group) {
+        var written = group.Syntax switch {
+            GenericNameSyntax generic => generic.TypeArgumentList,
+            MemberAccessExpressionSyntax { Name: GenericNameSyntax generic } => generic.TypeArgumentList,
+            ImplicitMemberAccessExpressionSyntax { Name: GenericNameSyntax generic } => generic.TypeArgumentList,
+            _ => null,
+        };
+
+        return written is not null && group.Candidates.All(static c => c.FunctionKind != FunctionKind.Initializer)
+            ? written
+            : null;
+    }
+
+    /// <summary>
+    ///     The candidates of a group that take as many type parameters as
+    ///     were written, and the substitution that binds each of theirs to
+    ///     what was written, on top of the receiver's. What a type argument
+    ///     must meet is checked with the arguments, as an inferred one's is
+    ///     (Score). Null, and reported, where no candidate takes that many.
+    /// </summary>
+    (BoundFunctionGroup Group, TypeSubstitution Substitution)? GiveTypeArguments(
+        BoundFunctionGroup group,
+        TypeArgumentListSyntax written,
+        TypeSubstitution outer
+    ) {
+        var types = written.Arguments.Select(a => Sub(_compilation.TypeBinder.BindType(a, _containingSymbol, _scope))).ToImmutableArray();
+        var fitting = group.Candidates.Where(c => c.TypeParameters.Length == types.Length).ToImmutableArray();
+        if (fitting.IsEmpty) {
+            var name = group.Candidates[0].Name;
+            var takes = group.Candidates.Select(static c => c.TypeParameters.Length).Distinct().Order().ToList();
+            var counts = takes.Count == 1
+                ? Plural(takes[0], "type argument")
+                : $"{string.Join(", ", takes.Take(takes.Count - 1))} or {Plural(takes[^1], "type argument")}";
+            _diagnostics.Error(
+                takes is [0] ? ErrorCode.ERR_TypeArgumentsOnNonGeneric : ErrorCode.ERR_WrongTypeArgumentCount,
+                written.Span,
+                takes is [0]
+                    ? $"'{name}' is not generic and takes no type arguments"
+                    : $"'{name}' takes {counts}, and {types.Length} {(types.Length == 1 ? "is" : "are")} given"
+            );
+            return null;
+        }
+
+        if (types.Any(TypeSubstitution.ContainsError)) {
+            return null;
+        }
+
+        var map = new Dictionary<TypeParameterSymbol, TypeSymbol>();
+        foreach (var candidate in fitting) {
+            for (var i = 0; i < types.Length; i++) {
+                map[candidate.TypeParameters[i]] = types[i];
+            }
+        }
+
+        var given = new BoundFunctionGroup(group.Syntax, group.Receiver, fitting) {
+            Substitution = group.Substitution,
+            IsOptionalChain = group.IsOptionalChain,
+        };
+        return (given, Combine(outer, new(map)));
     }
 
     /// <summary>

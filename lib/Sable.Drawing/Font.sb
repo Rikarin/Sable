@@ -78,7 +78,8 @@ public struct FontMetrics: Sendable {
 /// tables, or when a glyph is outlined for its data. Outlines are glyf's
 /// quadratics or, in an OpenType font of CFF outlines ('OTTO'), the `CFF `
 /// table's cubics; CFF2's (variable fonts) are not read, and throw
-/// `.Unsupported`. A face of a collection (`.ttc`) is read by its index
+/// `.Unsupported`. A font without `cmap` (as a subset for a PDF may be)
+/// maps no character. A face of a collection (`.ttc`) is read by its index
 /// (`Font(_:index:)`); its tables, names and the fields of `head`, `hhea`
 /// and `OS/2` that a PDF writer describes a font by are public
 /// (Font+Tables.sb).
@@ -156,7 +157,7 @@ public struct Font: Sendable {
 
     // The cmap subtable read: its offset, its format (-1 for a symbol
     // one that looks a character up again, whose format is then
-    // `symbolFormat`), where the cmap ends, and of the Mac's: none (0),
+    // `symbolFormat`; -2 for none, of a font without cmap), where the cmap ends, and of the Mac's: none (0),
     // Roman (1), Turkish (2), or a language of another encoding, of which
     // ASCII alone is read (3).
     var cmapAt: Int
@@ -214,7 +215,6 @@ public struct Font: Sendable {
         guard let hhea = directory.find("hhea") else { throw .Corrupt("no hhea table") }
         guard let maxp = directory.find("maxp") else { throw .Corrupt("no maxp table") }
         guard let hmtx = directory.find("hmtx") else { throw .Corrupt("no hmtx table") }
-        guard let cmap = directory.find("cmap") else { throw .Corrupt("no cmap table") }
         if head.length < 54 || hhea.length < 36 || maxp.length < 6 {
             throw .Corrupt("a head, hhea or maxp table too short")
         }
@@ -323,22 +323,29 @@ public struct Font: Sendable {
             }
         }
 
-        let chosen = try chooseCmap(bytes, cmap.offset, cmap.length)
-        cmapAt = chosen.0
-        cmapFormat = chosen.1
-        macEncoding = chosen.2
+        cmapAt = 0
+        cmapFormat = -2
+        macEncoding = 0
         symbolRemap = 0
         symbolFormat = 0
-        if chosen.3 {
-            symbolRemap = page == 0 ? 1 : (page == 0xB200 ? 2 : (page == 0xB300 ? 3 : 0))
-            if symbolRemap != 0 {
-                symbolFormat = cmapFormat
-                cmapFormat = -1
+        cmapEnd = 0
+        variationsAt = 0
+        if let cmap = directory.find("cmap") {
+            let chosen = try chooseCmap(bytes, cmap.offset, cmap.length)
+            cmapAt = chosen.0
+            cmapFormat = chosen.1
+            macEncoding = chosen.2
+            if chosen.3 {
+                symbolRemap = page == 0 ? 1 : (page == 0xB200 ? 2 : (page == 0xB300 ? 3 : 0))
+                if symbolRemap != 0 {
+                    symbolFormat = cmapFormat
+                    cmapFormat = -1
+                }
             }
-        }
 
-        cmapEnd = cmap.offset + cmap.length
-        variationsAt = findVariationSequences(bytes, cmap.offset, cmap.length)
+            cmapEnd = cmap.offset + cmap.length
+            variationsAt = findVariationSequences(bytes, cmap.offset, cmap.length)
+        }
 
         let kern = try readKern(bytes, directory.find("kern"))
         kernKeys = kern.0
@@ -368,6 +375,10 @@ public struct Font: Sendable {
     /// assert(font.glyph(for: 'S') != none && font.glyph(for: '\u{1F600}') == none)
     /// ```
     public fn glyph(for character: Char) -> GlyphID? {
+        if cmapFormat == -2 {
+            return none
+        }
+
         var c = character.codePoint
         if macEncoding != 0 && c >= 128 {
             c = macCode(c, macEncoding)

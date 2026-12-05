@@ -2,6 +2,7 @@
 """Sable.Drawing's fonts against a TrueType and CFF reader written apart from them.
 
     python3 -I tools/conformance/drawing/font.py check <font>...
+    python3 -I tools/conformance/drawing/font.py subsets <font>...
     python3 -I tools/conformance/drawing/font.py expect <font> <out>
     python3 -I tools/conformance/drawing/font.py subset <font> <out> <text> [<family>]
     python3 -I tools/conformance/drawing/font.py ops <out>
@@ -12,6 +13,14 @@ of it: the metrics and names, the glyph of each character the cmap maps, the
 advance and outline of every glyph, and every pair of the `kern` table; each
 must be what the reader below reads. A font Sable refuses must be one the
 reader refuses too, or one it says is unsupported (CFF2 outlines).
+
+`subsets` asks Sable for subsets of each font (every glyph, and every 7th
+with its ids retained and numbered anew, with a cmap, of CFF as OpenType),
+and checks each with the reader: its table checksums and checkSumAdjustment,
+and of each glyph kept its advance, side bearing and outline, and of each
+character the cmap maps to one, the glyph, against the original's. It is for
+large fonts, which are not committed: download one (Liberation Sans, Source
+Sans 3, Source Han Sans) into a scratch directory and give its path.
 
 `expect` writes the same as text, for FontTests to compare with what it
 reads of the committed font. `subset` keeps of a font the glyphs of the text
@@ -895,6 +904,55 @@ def check(paths):
     tally.finish()
 
 
+def subsets(paths):
+    sys.path.insert(0, str(HERE.parent))
+    import tempfile
+    from common import Tally, ask, build
+    program = build(HERE / "fontanswer.sb")
+    tally = Tally()
+    cases = [("1", 1), ("1", 7), ("0", 7)]
+    with tempfile.TemporaryDirectory(prefix="sable-subset-") as scratch:
+        requests = []
+        for k, path in enumerate(paths):
+            for retain, step in cases:
+                out = pathlib.Path(scratch) / f"{k}-{retain}-{step}.font"
+                requests.append((path, out, f"subset\t{path}\t{out}\t{retain}\t{step}"))
+        for (path, out, _), answer in zip(requests, ask(program, [r[2] for r in requests])):
+            name = f"{pathlib.Path(path).name} {out.stem}"
+            if answer != "ok":
+                tally.check("subset", False, f"{name}: {answer}")
+                continue
+            data = out.read_bytes()
+            tally.check("checksums", checksums_verify(data), name)
+            original = Font(pathlib.Path(path).read_bytes())
+            sub = Font(data)
+            olds = [int(v) for v in pathlib.Path(str(out) + ".map").read_text().split()]
+            tally.check("count", len(olds) == sub.glyph_count, f"{name}: {len(olds)} for {sub.glyph_count}")
+            for new, old in enumerate(olds):
+                if old < 0:
+                    continue
+                same_glyph = (sub.advances[new] == original.advances[old] and sub.bearings[new] == original.bearings[old]
+                              and path_text(sub.outline(new)) == path_text(original.outline(old)))
+                tally.check("glyph", same_glyph, f"{name}: glyph {new}, once {old}")
+            new_of = {old: new for new, old in enumerate(olds) if old >= 0}
+            for c, g in original.cmap.items():
+                if g in new_of and g != 0:
+                    tally.check("cmap", sub.cmap.get(c) == new_of[g], f"{name}: U+{c:04X}")
+    tally.finish()
+
+
+def checksums_verify(data):
+    count = struct.unpack_from(">H", data, 4)[0]
+    for k in range(count):
+        tag, sum_, at, length = struct.unpack_from(">4sIII", data, 12 + 16 * k)
+        table = bytearray(data[at:at + length])
+        if tag == b"head":
+            table[8:12] = b"\0\0\0\0"
+        if checksum(bytes(table)) != sum_:
+            return False
+    return checksum(data) == 0xB1B0AFBA
+
+
 def same(a, b):
     """Lines equal, numbers within 1/1000."""
     x, y = a.split(" "), b.split(" ")
@@ -916,6 +974,8 @@ def main(args):
         sys.exit(__doc__)
     if args[0] == "check":
         check(args[1:])
+    elif args[0] == "subsets":
+        subsets(args[1:])
     elif args[0] == "expect":
         pathlib.Path(args[2]).write_text("\n".join(describe(Font(pathlib.Path(args[1]).read_bytes()))) + "\n")
     elif args[0] == "subset":

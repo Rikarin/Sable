@@ -2544,17 +2544,52 @@ public sealed partial class LlvmEmitter {
         BuiltinInst? FrameArray(SilValue value) => FrameArrays.Holders.GetValueOrDefault(value);
 
         /// <summary>The layout of a headerless array lent to a function: a header, of which that function reads the count and the elements' address, and the elements.</summary>
-        string LentArrayType(BuiltinInst literal) => $"{{ %SableArrayHeader, [{literal.Operands.Count} x {Type(((ArrayType)literal.Type).Element)}] }}";
+        string LentArrayType(BuiltinInst literal) => $"{{ %SableArrayHeader, [{FrameCapacity(literal)} x {Type(((ArrayType)literal.Type).Element)}] }}";
 
-        /// <summary>The elements of a headerless array, where the value or a slot holding it points: past its header, for one lent.</summary>
+        /// <summary>The elements a headerless array has room for: its own, and one for each append to it.</summary>
+        int FrameCapacity(BuiltinInst literal) => literal.Operands.Count + FrameArrays.Appended.GetValueOrDefault(literal);
+
+        /// <summary>
+        ///     The layout of a headerless array appended to: its count, and its
+        ///     elements with room for as many more as it is appended to.
+        /// </summary>
+        string CountedArrayType(BuiltinInst literal) =>
+            $"{{ i64, [{FrameCapacity(literal)} x {Type(((ArrayType)literal.Type).Element)}] }}";
+
+        /// <summary>The elements of a headerless array, where the value or a slot holding it points: past its header, for one lent, or its count, for one appended to.</summary>
         string FrameElements(BuiltinInst literal, string array) {
-            if (!FrameArrays.Lent.Contains(literal)) {
+            var layout = FrameArrays.Lent.Contains(literal) ? LentArrayType(literal)
+                : FrameArrays.Appended.ContainsKey(literal) ? CountedArrayType(literal)
+                : null;
+            if (layout is null) {
                 return array;
             }
 
             var elements = Fresh();
-            Line($"{elements} = getelementptr inbounds {LentArrayType(literal)}, ptr {array}, i32 0, i32 1");
+            Line($"{elements} = getelementptr inbounds {layout}, ptr {array}, i32 0, i32 1");
             return elements;
+        }
+
+        /// <summary>The count of a headerless array: the literal's, or for one appended to, what it holds.</summary>
+        string FrameCount(BuiltinInst literal, string array) {
+            if (!FrameArrays.Appended.ContainsKey(literal)) {
+                return literal.Operands.Count.ToString(CultureInfo.InvariantCulture);
+            }
+
+            var count = Fresh();
+            Line($"{count} = load i64, ptr {FrameCountAddress(literal, array)}, !tbaa {TbaaHeader}");
+            return count;
+        }
+
+        /// <summary>Where a headerless array appended to keeps its count: first, or in the header of one lent.</summary>
+        string FrameCountAddress(BuiltinInst literal, string array) {
+            if (!FrameArrays.Lent.Contains(literal)) {
+                return array;
+            }
+
+            var field = Fresh();
+            Line($"{field} = getelementptr inbounds %SableArrayHeader, ptr {array}, i32 0, i32 1");
+            return field;
         }
 
         /// <summary>An element's address in a headerless array: its index checked against the literal's count, unless proved in range.</summary>
@@ -2562,7 +2597,7 @@ public sealed partial class LlvmEmitter {
             var element = ((ArrayType)literal.Type).Element;
             var elements = FrameElements(literal, array);
             if (check) {
-                IndexTraps(index, literal.Operands.Count.ToString(CultureInfo.InvariantCulture), 1);
+                IndexTraps(index, FrameCount(literal, array), 1);
             }
 
             var address = Fresh();
@@ -2594,12 +2629,38 @@ public sealed partial class LlvmEmitter {
             }
 
             var elements = FrameElements(literal, array);
-            for (var i = 0; i < literal.Operands.Count; i++) {
+            if (FrameArrays.Appended.ContainsKey(literal)) {
+                // As many as it holds: a loop over them.
+                var count = FrameCount(literal, array);
+                var entry = _currentLabel;
+                var head = NewLabel("releasehead");
+                var body = NewLabel("releasebody");
+                var after = NewLabel("released");
+                Line($"br label %{head}");
+                Continue(head);
+                var index = Fresh();
+                var next = Fresh();
+                var more = Fresh();
+                Line($"{index} = phi i64 [ 0, %{entry} ], [ {next}, %{body} ]");
+                Line($"{more} = icmp slt i64 {index}, {count}");
+                Line($"br i1 {more}, label %{body}, label %{after}");
+                Continue(body);
                 var at = Fresh();
                 var value = Fresh();
-                Line($"{at} = {ElementAt(element, elements, i.ToString(CultureInfo.InvariantCulture))}");
+                Line($"{at} = {ElementAt(element, elements, index)}");
                 Line($"{value} = load {Type(element)}, ptr {at}, !tbaa {TbaaOf(Type(element))}");
                 Own(false, element, value);
+                Line($"{next} = add nuw nsw i64 {index}, 1");
+                Line($"br label %{head}");
+                Continue(after);
+            } else {
+                for (var i = 0; i < literal.Operands.Count; i++) {
+                    var at = Fresh();
+                    var value = Fresh();
+                    Line($"{at} = {ElementAt(element, elements, i.ToString(CultureInfo.InvariantCulture))}");
+                    Line($"{value} = load {Type(element)}, ptr {at}, !tbaa {TbaaOf(Type(element))}");
+                    Own(false, element, value);
+                }
             }
 
             if (done is not null) {
@@ -7499,10 +7560,17 @@ public sealed partial class LlvmEmitter {
                         Line($"{countField} = getelementptr inbounds %SableArrayHeader, ptr {lent}, i32 0, i32 1");
                         Line($"store i64 {operands.Length}, ptr {countField}, !tbaa {TbaaHeader}");
                         Line($"{capacityField} = getelementptr inbounds %SableArrayHeader, ptr {lent}, i32 0, i32 2");
-                        Line($"store i64 {operands.Length}, ptr {capacityField}, !tbaa {TbaaHeader}");
+                        Line($"store i64 {FrameCapacity(builtin)}, ptr {capacityField}, !tbaa {TbaaHeader}");
                         Line($"{elementsField} = getelementptr inbounds %SableArrayHeader, ptr {lent}, i32 0, i32 3");
                         Line($"store ptr {memory}, ptr {elementsField}, !tbaa {TbaaHeader}");
                         _names[builtin] = lent;
+                    } else if (FrameArrays.Appended.ContainsKey(builtin)) {
+                        // Appended to: its count before its elements and their room.
+                        var countedArray = Scratch(CountedArrayType(builtin), HeapAlign);
+                        Line($"store i64 {operands.Length}, ptr {countedArray}, !tbaa {TbaaHeader}");
+                        memory = Fresh();
+                        Line($"{memory} = getelementptr inbounds {CountedArrayType(builtin)}, ptr {countedArray}, i32 0, i32 1");
+                        _names[builtin] = countedArray;
                     } else {
                         memory = Scratch($"[{operands.Length} x {Type(element)}]", HeapAlign);
                         _names[builtin] = memory;
@@ -7518,8 +7586,25 @@ public sealed partial class LlvmEmitter {
                 }
 
                 case "array_count" when FrameArray(builtin.Operands[0]) is { } inFrame:
-                    _names[builtin] = inFrame.Operands.Count.ToString(CultureInfo.InvariantCulture);
+                    _names[builtin] = FrameCount(inFrame, operands[0]);
                     return;
+
+                // Appended to where it is: the room for it was left when it
+                // was made, one element for each append, none in a loop.
+                case "array_append" when FrameArray(builtin.Operands[0]) is { } appended: {
+                    var element = ((ArrayType)appended.Type).Element;
+                    var array = Fresh();
+                    Line($"{array} = load ptr, ptr {operands[0]}, !tbaa {TbaaReference}");
+                    var count = FrameCount(appended, array);
+                    var elements = FrameElements(appended, array);
+                    var at = Fresh();
+                    Line($"{at} = {ElementAt(element, elements, count)}");
+                    StoreElement(element, operands[1], at);
+                    var grown = Fresh();
+                    Line($"{grown} = add nuw nsw i64 {count}, 1");
+                    Line($"store i64 {grown}, ptr {FrameCountAddress(appended, array)}, !tbaa {TbaaHeader}");
+                    return;
+                }
 
                 case "array_get" or "array_get_borrowed" when FrameArray(builtin.Operands[0]) is { } frameRead: {
                     var element = FrameElement(frameRead, operands[0], operands[1], check: !builtin.InBounds);

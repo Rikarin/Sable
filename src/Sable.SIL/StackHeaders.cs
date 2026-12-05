@@ -183,6 +183,10 @@ public static class StackHeaders {
     ///     so made when it, the slots it is kept in, and what is borrowed or
     ///     taken out of one are used for only these. A loop over it borrows
     ///     it (<see cref="BorrowLets" />), into a slot that only reads it.
+    ///     Appended to a counted number of times, none in a loop, it is its
+    ///     count and room for as many elements more: the count the one piece
+    ///     of the header that changes, written by the append in place, which
+    ///     can never need more room than that.
     /// </summary>
     public static HeaderlessArrays FindArrays(SilFunction function, Func<IReadOnlyDictionary<string, bool[]>> summarise) {
         var literals = function.Blocks.SelectMany(static b => b.Instructions)
@@ -217,9 +221,20 @@ public static class StackHeaders {
                 continue;
             }
 
+            // Appended to: its count is run-time state, kept before its
+            // elements (in the header a callee reads, for one lent). One
+            // that would grow past what the frame gives it keeps the runtime's.
+            if (flow.Appends > MostAppends) {
+                continue;
+            }
+
             result.Arrays.Add(literal);
             if (flow.Lent) {
                 result.Lent.Add(literal);
+            }
+
+            if (flow.Appends > 0) {
+                result.Appended[literal] = flow.Appends;
             }
 
             foreach (var holder in flow.Values.Concat(flow.Slots)) {
@@ -233,6 +248,9 @@ public static class StackHeaders {
 
         return result;
     }
+
+    /// <summary>The most appends a headerless array is given room for in the frame.</summary>
+    const int MostAppends = 16;
 
     /// <summary>An array whose elements are held in registers: one that may be its elements alone.</summary>
     static bool InRegisters(SilType type) => type is ArrayType { Element: var element } && !SilType.IsIndirect(element) && !SilType.IsInMemory(element);
@@ -320,6 +338,12 @@ public static class StackHeaders {
                         break;
 
                     case DeallocStackInst:
+                        break;
+
+                    // Appended to, outside any loop: counted, so that the
+                    // array is given room for them and grows where it is.
+                    case BuiltinInst { Name: "array_append" } append when !parameter && First(append, slot) && !Cycles(append.Block!):
+                        flow.Appends++;
                         break;
 
                     // Written or addressed in place: the only reference, its elements where they were made.
@@ -444,6 +468,9 @@ public static class StackHeaders {
 
         /// <summary>A callee is handed the object: it needs its usual layout, though not its header.</summary>
         public bool Lent;
+
+        /// <summary>The appends to a slot holding the array, none in a loop: how many elements past its own it may come to hold.</summary>
+        public int Appends;
     }
 
     /// <summary>Where an object — made here, or a parameter — goes in the function, and whether anything there may read its header.</summary>
@@ -716,6 +743,13 @@ public sealed class HeaderlessArrays {
     ///     count, the capacity and the elements' address written.
     /// </summary>
     public HashSet<BuiltinInst> Lent { get; } = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>
+    ///     Those appended to, each with the number of appends, none in a loop:
+    ///     laid out as their count and room for their elements and as many
+    ///     more, the count read and written there.
+    /// </summary>
+    public Dictionary<BuiltinInst, int> Appended { get; } = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>The values that are such an array, and the slots that hold one.</summary>
     public Dictionary<SilValue, BuiltinInst> Holders { get; } = new(ReferenceEqualityComparer.Instance);

@@ -1371,11 +1371,11 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     WebSocket (RFC 6455), client and server, with
                     permessage-deflate (RFC 7692), fragments, a keep-alive
                     of pings on a Clock, its messages an AsyncSequence and
-                    a server's end over an HTTP/2 stream (RFC 8441);
-                    ServerSentEvent and ServerSentEventReader (HTML's
-                    text/event-stream, as an EventSource reads it). Not
-                    yet: QPACK's dynamic table, HTTP/3 server push,
-                    WebSocket over HTTP/3, a client's WebSocket over HTTP/2
+                    over a stream of HTTP/2 (RFC 8441), and a client's
+                    over HTTP/3's too (RFC 9220); ServerSentEvent and
+                    ServerSentEventReader (HTML's text/event-stream, as an
+                    EventSource reads it). Not yet: QPACK's dynamic table,
+                    HTTP/3 server push, a server's WebSocket over HTTP/3
 Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     and its connections, or any HttpHandler, as a
                     FakeHttpHandler in tests), GrpcCall (unary, a server's
@@ -2506,8 +2506,10 @@ as good as `zstd --train`'s.
 - **Tar** refuses sparse files, and a header's records of more than a
   megabyte. What ustar has no room for is written as pax's records, or as GNU
   tar's, as the format asks. Nothing is said of owners as files are made.
-- Not there: encryption, archives in parts, other methods of zip's, and
-  zlib-wrapped or brotli tars known by their bytes.
+- **Zip encryption** is WinZip's AES (128, 192 or 256 bits), read and
+  written, and PKWARE's ZipCrypto, read only (`ZipEncryption`).
+- Not there: archives in parts, other methods of zip's, and zlib-wrapped or
+  brotli tars known by their bytes.
 
 ### Syntax trees
 

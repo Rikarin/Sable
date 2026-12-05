@@ -173,11 +173,19 @@ quick fixes on diagnostics and the program's own attributes' values.
 classification, and a first slice of `Binder.sb`: blocks, local
 declarations, expression statements and returns; literals, interpolated
 strings, locals, parameters and parentheses; the conversions they need.
+A second slice binds names (`BinderNames.sb`: `self`, `super`, generic
+names, module members, member lookup through protocols and extensions,
+access), member access (`BinderMembers.sb`), calls (`BinderCalls.sb`:
+arguments, initializers, calls to values and to groups, default
+arguments) and overload resolution with inference (`BinderOverloads.sb`).
+Closures, effects, implicit members, opened existentials and union cases
+are `TODO(#496)` in those files' headers.
 What it cannot bind yet is an `Error` node (an `ErrorStatement` for a
 statement). Over the same 147 files, every root is written but for local
-types' members, and 456 of 2,107 bodies and 11 files are identical to the
-C# compiler's at `-O0`; the first node that differs is most often a call,
-an assignment, a `match` or an operator, which are the next slices.
+types' members, and 877 of 2,107 bodies and 17 files are identical to the
+C# compiler's at `-O0`; the first node that differs is most often an
+assignment, an operator, a `match`, a record expression or a closure,
+which are the next slices.
 
 TypeEquivalence's union-find is a list searched with `equals`, because types
 hash by identity here.

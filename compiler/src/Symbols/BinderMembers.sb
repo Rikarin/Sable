@@ -1,0 +1,375 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs: 'x.name', a member reached through a value,
+// a type, 'super', a module or an optional chain (BindMemberAccess).
+//
+// TODO(#496): not ported yet: an 'any P.Type''s static members, opened
+// (OpenedMember); which requirements a call through 'any P' can reach
+// (SpeaksOfSelf, ERR_SelfRequirementOnExistential and
+// ERR_ExistentialResultNotErasable); a default value's type parameters
+// read through the call (Sub).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Binder {
+    fn bindMemberAccess(_ syntax: MemberAccessExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let node = syntax.node
+        let isDot = syntax.operatorToken.kind == SableKind.DotToken.raw
+
+        // 'Sable.Math.gcd' and 'M.gcd': the left names a module, not a value.
+        if isDot, let named = moduleNamedBy(syntax.expression) {
+            return bindModuleMember(syntax, named, Binder.writtenName(syntax.name.node, raw: true))
+        }
+
+        var receiver = bindExpression(syntax.expression)
+
+        // A member of a reference is the member of what it refers to.
+        if let reference = receiver.type as? ReferenceTypeSymbol {
+            receiver = BoundConversion(syntax.expression.node, reference.referencedType, receiver, .Dereference)
+        }
+
+        // 's.`lazy`' names what 's.lazy' does: the member called 'lazy'.
+        let name = Binder.writtenName(syntax.name.node, raw: false)
+
+        // 'p.' with the name missing: the parser has said so.
+        if receiver.hasError {
+            return BoundError(node, [receiver])
+        }
+
+        if let missing = IdentifierNameSyntax.cast(syntax.name.node), missing.identifier.isMissing {
+            return BoundError(node, [receiver])
+        }
+
+        // TODO(#496): an 'any P.Type' reaches the static members of P, on
+        // the type it holds (OpenedMember).
+
+        // An 'any P.Type' is a Type to whatever asks it what a Type is asked.
+        if let existential = receiver.type as? ExistentialTypeSymbol, existential.metatypeOf != none, name != "self" {
+            receiver = convert(receiver, core.type, syntax.expression.node)
+        }
+
+        // A name the type has no static member of, but a 'Type' has, is the
+        // Type's: 'Int.self.name'.
+        if let metatype = receiver.type as? MetatypeTypeSymbol, name != "self" {
+            var isStatic = false
+            if let statics = lookupMemberOfKind(metatype.instanceType, name, instance: false) {
+                isStatic = statics.members.contains(where: { Binder.isStaticMember($0) })
+            }
+
+            if !isStatic && lookupMember(core.type, name, { !Binder.isStaticMember($0) }) != none {
+                receiver = convert(receiver, core.type, syntax.expression.node)
+            } else if receiver is BoundMetatype || receiver is BoundLocalAccess || receiver is BoundParameterAccess {
+                receiver = BoundTypeExpression(syntax.expression.node, metatype.instanceType)
+            }
+        }
+
+        // 'T.self' is the type itself, as a value of type 'T.Type'.
+        if var typeExpression = receiver as? BoundTypeExpression {
+            if name == "self" {
+                // 'Stack.self': the generic type itself, its arguments left open.
+                if let definition = typeExpression.referencedType as? NamedTypeSymbol, !definition.isConstructed, !definition.typeParameters.isEmpty,
+                    let sableCore = compilation.getModule("Sable.Core"), let genericType = sableCore.members(named: "GenericType").first(where: { $0 is NamedTypeSymbol }) as? NamedTypeSymbol {
+                    return BoundGenericType(node, definition, genericType)
+                }
+
+                return BoundMetatype(node, typeExpression.referencedType)
+            }
+
+            // 'Complex.i' where a Complex<F64> is wanted: a static property
+            // of the type named bare is the instance's the context asks for.
+            if let bare = typeExpression.referencedType as? NamedTypeSymbol, !bare.isConstructed, !bare.typeParameters.isEmpty,
+                let wanted = Binder.expand(expectedType) as? NamedTypeSymbol, wanted.isConstructed, wanted.originalDefinition === bare.originalDefinition,
+                let bareMembers = lookupMemberOfKind(bare, name, instance: false), bareMembers.members.contains(where: { Binder.isStaticMember($0) }),
+                bareMembers.members.allSatisfy({ !Binder.isStaticMember($0) || !($0 is FunctionSymbol) }) {
+                typeExpression = BoundTypeExpression(syntax.expression.node, wanted)
+            }
+
+            // A type parameter reaches the static members of its
+            // constraints, so the lookup is the same one a value uses.
+            unmetRequirement = none
+            namedType = typeExpression.referencedType
+            let onNamed = lookupMemberOfKind(typeExpression.referencedType, name, instance: false)
+            namedType = none
+            if let onType = onNamed {
+                let statics = onType.members.filter { Binder.isStaticMember($0) }
+                if !statics.isEmpty {
+                    guard let seen = accessible(statics, syntax.name.node) else {
+                        return BoundError(node, [receiver])
+                    }
+
+                    return bindMemberGroup(node, none, seen, onType.owner, onType.substitution)
+                }
+
+                error(.ERR_MemberAccessMismatch, syntax.name.node.span, "'\(name)' is an instance member of '\(typeExpression.referencedType.toDisplayString())', so it needs a value to read it from")
+                return BoundError(node, [receiver])
+            }
+
+            if let unmetOnType = unmetRequirement {
+                error(.ERR_DoesNotConform, syntax.name.node.span, "'\(typeExpression.referencedType.toDisplayString())' has '\(name)' only where \(unmetOnType)")
+            } else {
+                error(.ERR_NameNotFound, syntax.name.node.span, "'\(typeExpression.referencedType.toDisplayString())' has no member named '\(name)'")
+            }
+
+            return BoundError(node, [receiver])
+        }
+
+        if let superAccess = receiver as? BoundSuperAccess {
+            let baseMembers = superAccess.baseType.members(named: name)
+            if !baseMembers.isEmpty {
+                return bindMemberGroup(node, receiver, baseMembers, superAccess.baseType, TypeSubstitution.forType(superAccess.baseType))
+            }
+
+            // A member the superclass inherits rather than declares.
+            if name != "init", let inherited = lookupMember(superAccess.baseType, name), !inherited.members.isEmpty {
+                return bindMemberGroup(node, receiver, inherited.members, inherited.owner, inherited.substitution)
+            }
+
+            error(.ERR_NameNotFound, syntax.name.node.span, "'\(superAccess.baseType.toDisplayString())' has no member named '\(name)'")
+            return BoundError(node, [receiver])
+        }
+
+        // 'self.init(…)', in an initialiser: the work handed to another of
+        // the type's own initialisers.
+        if name == "init" && receiver is BoundSelfAccess, let initializer = enclosingFunction(), initializer.functionKind == .Initializer, let owner = Binder.initializedType(initializer) {
+            var initializers: Symbol[>..] = []
+            for member in owner.members(named: "init") {
+                if let function = member as? FunctionSymbol, function !== initializer {
+                    initializers.append(function)
+                }
+            }
+
+            if !initializers.isEmpty {
+                return bindMemberGroup(node, receiver, initializers, owner, TypeSubstitution.forType(receiver.type))
+            }
+        }
+
+        // 'x.count' of an 'x: String!' reaches the String it holds.
+        let isChain = syntax.operatorToken.kind == SableKind.QuestionDotToken.raw
+        if !isChain {
+            receiver = Binder.implicitlyUnwrapped(receiver)
+        }
+
+        var receiverType = receiver.type
+        var optionalChain = false
+
+        if let optional = receiverType as? OptionalTypeSymbol {
+            // 'a?.items.first': a '.' after a link of the chain is still in
+            // the chain, reaching what the link holds.
+            let throughChain = isChain || continuesChain(syntax.expression, receiver)
+
+            // The optional's own members are reached with '.'.
+            if !throughChain, let own = lookupMember(optional, name) {
+                let ownMembers = own.members.filter { !Binder.isStaticMember($0) }
+                if !ownMembers.isEmpty {
+                    guard let seen = accessible(ownMembers, syntax.name.node) else {
+                        return BoundError(node, [receiver])
+                    }
+
+                    return bindMemberGroup(node, receiver, seen, own.owner, own.substitution)
+                }
+            }
+
+            // Reaching through an optional is written down: 'p?.x'.
+            if !throughChain {
+                error(.ERR_NotOptional, syntax.operatorToken.span, "'\(receiverType.toDisplayString())' may hold nothing, so reach through it with '?.' or unwrap it first")
+                return BoundError(node, [receiver])
+            }
+
+            receiverType = optional.underlyingType
+            optionalChain = true
+        }
+
+        if let tuple = receiverType as? TupleTypeSymbol {
+            let element = bindTupleElementAccess(syntax, receiver, tuple, name)
+
+            // 'pair?.0' is optional, as any member reached through '?.' is.
+            if optionalChain, let chained = element as? BoundTupleElementAccess, !(chained.type is OptionalTypeSymbol) {
+                return BoundTupleElementAccess(node, OptionalTypeSymbol(chained.type), receiver, chained.index)
+            }
+
+            return element
+        }
+
+        unmetRequirement = none
+        guard let found = lookupMemberOfKind(receiverType, name, instance: true) else {
+            if let unmet = unmetRequirement {
+                error(.ERR_DoesNotConform, syntax.name.node.span, "'\(receiverType.toDisplayString())' has '\(name)' only where \(unmet)")
+                return BoundError(node, [receiver])
+            }
+
+            // A Type is known only at run time.
+            let throughType = receiverType.equals(core.type)
+                ? "; a 'Type' is known only at run time, so it reaches no static member of the type it holds: pass a 'T.Type' to reach them"
+                : ""
+            error(.ERR_NameNotFound, syntax.name.node.span, "'\(receiverType.toDisplayString())' has no member named '\(name)'\(throughType)")
+            return BoundError(node, [receiver])
+        }
+
+        // A subscript is reached by indexing, never by its name.
+        var instanceMembers = found.members.filter { member in
+            if let function = member as? FunctionSymbol, function.functionKind == .Subscript {
+                return false
+            }
+
+            return !Binder.isStaticMember(member)
+        }
+
+        if instanceMembers.isEmpty && found.members.allSatisfy({ ($0 as? FunctionSymbol)?.functionKind == .Subscript }) {
+            error(.ERR_NameNotFound, syntax.name.node.span, "'\(found.owner.toDisplayString())' has no member named '\(name)'; a subscript is reached by indexing")
+            return BoundError(node, [receiver])
+        }
+
+        if instanceMembers.isEmpty {
+            error(.ERR_MemberAccessMismatch, syntax.name.node.span, "'\(name)' is a static member of '\(found.owner.toDisplayString())', so it is reached through the type rather than a value")
+            return BoundError(node, [receiver])
+        }
+
+        // A property and methods may share a name: called, the name is the
+        // methods; otherwise, the property.
+        if instanceMembers.contains(where: { $0 is FunctionSymbol }) && instanceMembers.contains(where: { !($0 is FunctionSymbol) }) {
+            var called = false
+            if let parent = Compilation.syntaxParent(node), let invocation = InvocationExpressionSyntax.cast(parent), invocation.expression.node == node {
+                called = true
+            }
+
+            instanceMembers = instanceMembers.filter { ($0 is FunctionSymbol) == called }
+        }
+
+        // What this code cannot see is not a candidate.
+        guard let seen = accessible(instanceMembers, syntax.name.node) else {
+            return BoundError(node, [receiver])
+        }
+
+        instanceMembers = seen
+
+        // TODO(#496): through 'any P', the requirements that take Self or an
+        // associated type are not callable (SpeaksOfSelf).
+        let member = bindMemberGroup(node, receiver, instanceMembers, found.owner, found.substitution)
+        if !optionalChain {
+            return member
+        }
+
+        // Reaching through an optional gives an optional; a member that is
+        // optional already is given as it is.
+        if let field = member as? BoundFieldAccess {
+            let chained = BoundFieldAccess(node, field.receiver, field.field, type: field.type is OptionalTypeSymbol ? field.type : OptionalTypeSymbol(field.type))
+            chained.flattensChain = field.type is OptionalTypeSymbol
+            return chained
+        }
+
+        // A call through the chain is optional too, which the group carries
+        // until the call is bound.
+        if let group = member as? BoundFunctionGroup {
+            let chained = BoundFunctionGroup(node, group.receiver, group.candidates)
+            chained.substitution = group.substitution
+            chained.isOptionalChain = true
+            return chained
+        }
+
+        return member
+    }
+
+    /// The name a member access writes: an identifier's or a generic name's.
+    /// With 'raw', as written, backticks and all ('M.`lazy`' finds nothing
+    /// else in a module); otherwise the name it stands for.
+    static fn writtenName(_ name: SyntaxNode, raw: Bool) -> String {
+        var token: SyntaxToken? = none
+        if let identifier = IdentifierNameSyntax.cast(name) {
+            token = identifier.identifier
+        } else if let generic = GenericNameSyntax.cast(name) {
+            token = generic.identifier
+        }
+
+        guard let written = token else {
+            return ""
+        }
+
+        if !raw, let value = written.green.value {
+            match value {
+                case .Text(let text) => return text
+                default              => { }
+            }
+        }
+
+        return written.text
+    }
+
+    /// True when 'receiver' is optional only because a '?.' before it made
+    /// it so: a link of a chain, written without parentheses.
+    fn continuesChain(_ written: ExpressionSyntax, _ receiver: BoundExpression) -> Bool {
+        if ParenthesizedExpressionSyntax.cast(written.node) != none {
+            return false
+        }
+
+        if let field = receiver as? BoundFieldAccess, !field.flattensChain, let held = field.receiver, held.type is OptionalTypeSymbol {
+            return true
+        }
+
+        if let conversion = receiver as? BoundConversion, conversion.conversionKind == .OptionalWrap, let call = conversion.operand as? BoundCall, let held = call.receiver, held.type is OptionalTypeSymbol {
+            if let owner = call.function.containingSymbol as? NamedTypeSymbol, owner.originalDefinition === core.optional {
+                return false
+            }
+
+            return true
+        }
+
+        if let element = receiver as? BoundTupleElementAccess, let optional = element.receiver.type as? OptionalTypeSymbol, let tuple = optional.underlyingType as? TupleTypeSymbol {
+            return !(tuple.elementTypes[element.index] is OptionalTypeSymbol)
+        }
+
+        return false
+    }
+
+    fn bindTupleElementAccess(_ syntax: MemberAccessExpressionSyntax, _ receiver: BoundExpression, _ tuple: TupleTypeSymbol, _ name: String) -> BoundExpression {
+        var index = -1
+        for i in 0..<tuple.elementNames.count {
+            if let elementName = tuple.elementNames[i], elementName == name {
+                index = i
+                break
+            }
+        }
+
+        if index < 0, let position = try? Int.parse(name) {
+            index = position
+        }
+
+        if index < 0 || index >= tuple.elementTypes.count {
+            error(.ERR_NameNotFound, syntax.name.node.span, "'\(tuple.toDisplayString())' has no element named '\(name)'")
+            return BoundError(syntax.node, [receiver])
+        }
+
+        return BoundTupleElementAccess(syntax.node, tuple.elementTypes[index], receiver, index)
+    }
+
+    /// Of the members of a name, those the code here may see; none, the
+    /// first reported, when it sees none of them.
+    fn accessible(_ members: Symbol[>..], _ syntax: SyntaxNode) -> Symbol[>..]? {
+        let seen = members.filter { isAccessible($0) }
+        if !seen.isEmpty {
+            return seen
+        }
+
+        reportInaccessible(members[0], syntax)
+        return none
+    }
+
+    /// A 'T!' read as the T it holds.
+    static fn implicitlyUnwrapped(_ expression: BoundExpression) -> BoundExpression {
+        if let optional = expression.type as? OptionalTypeSymbol, optional.isImplicitlyUnwrapped {
+            return BoundConversion(expression.syntax, optional.underlyingType, expression, .Explicit)
+        }
+
+        return expression
+    }
+
+    /// An optional's underlying type; anything else as it is.
+    static fn expand(_ type: TypeSymbol?) -> TypeSymbol? {
+        if let optional = type as? OptionalTypeSymbol {
+            return optional.underlyingType
+        }
+
+        return type
+    }
+}

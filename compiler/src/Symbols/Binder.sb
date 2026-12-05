@@ -45,7 +45,7 @@ public final class Binder {
     let compilation: Compilation
     let scope: FileScope
     var conversions: Conversions
-    var diagnosticList: SableDiagnostic[>..] = []
+    let diagnosticBag = DiagnosticBag()
     var locals: NameScope[>..] = []
     var bound: Dictionary<SyntaxNode, BoundNode> = [:]
 
@@ -60,6 +60,41 @@ public final class Binder {
     /// converted to its parameter's type.
     var uncheckedArguments: BoundLiteral[>..] = []
 
+    /// What tests have established about bindings, innermost frame last:
+    /// 'if let' and 'is' narrow a binding's type within what they guard.
+    var narrowed: Dictionary<Symbol, TypeSymbol>[>..] = []
+
+    /// Set when a member was not found only because the type does not meet
+    /// the requirements of the extension that declares it: what the
+    /// requirement is.
+    var unmetRequirement: String? = none
+
+    /// The type a static member is being looked up through by name.
+    var namedType: TypeSymbol? = none
+
+    /// A bare generic type's parameters, inferred along with a call's own:
+    /// 'Box.make(4)', 'Box("z")'.
+    var ownerTypeParameters: TypeParameterSymbol[>..] = []
+
+    /// The type parameters a call has not settled yet, while its closures
+    /// are bound.
+    var openTypeParameters: TypeParameterSymbol[>..] = []
+
+    /// The arguments bound only to choose an overload, by their node: bound
+    /// again for real once the call has chosen.
+    var speculated: SyntaxNode[>..] = []
+
+    /// How many arguments the last candidate 'score' looked at takes as a
+    /// view of the array they are, its whole cost if it has no other.
+    var arrayViews: Int = 0
+
+    /// Why the last candidate 'score' looked at was rejected.
+    var rejection: String? = none
+
+    /// The types calls open their 'Type' arguments as, one for each
+    /// argument and type parameter (the C#'s _openedTypes).
+    var openedTypes: OpenedTypeEntry[>..] = []
+
     public init(_ compilation: Compilation, _ scope: FileScope, _ containingSymbol: Symbol) {
         self.compilation = compilation
         self.scope = scope
@@ -69,7 +104,7 @@ public final class Binder {
         returnType = compilation.core.void
     }
 
-    public var diagnostics: SableDiagnostic[>..] => diagnosticList
+    public var diagnostics: SableDiagnostic[>..] => diagnosticBag.items
 
     /// Everything this binder bound, for the semantic model to keep.
     public var boundNodes: Dictionary<SyntaxNode, BoundNode> => bound
@@ -88,7 +123,7 @@ public final class Binder {
     }
 
     fn error(_ code: ErrorCode, _ span: TextSpan, _ message: String) {
-        diagnosticList.append(SableDiagnostic.error(code, span, message))
+        diagnosticBag.error(code, span, message)
     }
 
     // -----------------------------------------------------------------------
@@ -180,7 +215,7 @@ public final class Binder {
                 diagnostic.related.append(related)
             }
 
-            diagnosticList.append(diagnostic)
+            diagnosticBag.add(diagnostic)
             return
         }
 
@@ -300,13 +335,17 @@ public final class Binder {
         return result
     }
 
-    /// 'none', as a literal.
+    /// 'none', as written, through what converted it.
     static fn isNone(_ expression: BoundExpression) -> Bool {
-        guard let literal = expression as? BoundLiteral else {
+        if let conversion = expression as? BoundConversion {
+            return Binder.isNone(conversion.operand)
+        }
+
+        guard let literal = LiteralExpressionSyntax.cast(expression.syntax) else {
             return false
         }
 
-        return literal.value == none && literal.type is OptionalTypeSymbol
+        return literal.token.kind == SableKind.NoneKeyword.raw
     }
 
     fn bindReturn(_ statement: ReturnStatementSyntax) -> BoundStatement {
@@ -373,8 +412,30 @@ public final class Binder {
             return bindNameAsValue(name.identifier.text, node)
         }
 
+        if let generic = GenericNameSyntax.cast(node) {
+            return bindGenericName(generic)
+        }
+
+        if let selfExpression = SelfExpressionSyntax.cast(node) {
+            return bindSelf(selfExpression)
+        }
+
+        if let superExpression = SuperExpressionSyntax.cast(node) {
+            return bindSuper(superExpression)
+        }
+
+        if let member = MemberAccessExpressionSyntax.cast(node) {
+            return bindMemberAccess(member, expectedType)
+        }
+
         if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
             return bindExpression(parenthesized.expression, expectedType: expectedType)
+        }
+
+        if let invocation = InvocationExpressionSyntax.cast(node) {
+            // TODO(#496): AfterCall, which forgets narrowings a nested body
+            // may have made stale.
+            return bindInvocation(invocation, expectedType)
         }
 
         // TODO(#496): the other expressions of BindExpressionCore.
@@ -468,33 +529,6 @@ public final class Binder {
         }
 
         return BoundInterpolatedString(syntax.node, core.string, parts, formats)
-    }
-
-    /// A name used as a value.
-    ///
-    /// TODO(#496): the rest of BindNameAsValue: local types, 'field', the
-    /// enclosing type's members, the module, imports, Sable.Core, type
-    /// parameters, and the diagnostics for a name that is hidden or not
-    /// there.
-    fn bindNameAsValue(_ name: String, _ syntax: SyntaxNode) -> BoundExpression {
-        if let local = lookupLocal(name) {
-            if let symbol = local as? LocalSymbol {
-                // TODO(#496): an 'async let', read awaited (AwaitedLocal).
-                return BoundLocalAccess(syntax, symbol)
-            }
-
-            if let parameter = local as? ParameterSymbol {
-                return BoundParameterAccess(syntax, parameter)
-            }
-
-            if let function = local as? FunctionSymbol {
-                return BoundFunctionGroup(syntax, none, [function])
-            }
-
-            return BoundError(syntax)
-        }
-
-        return BoundError(syntax)
     }
 
     /// An expression used where nothing says what type it should be.

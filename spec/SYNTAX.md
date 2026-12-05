@@ -944,6 +944,13 @@ extension U8[:] { fn toString() -> String { } }
   closure, a reference or an array with a buffer. Conformance is by what a
   type is made of, as Sendable's is; a type that declares it is held to it
   (S3490).
+- `AnyObject` (Sable.Core) is met by a class instance: every class and actor,
+  and a type parameter constrained to `AnyObject`, to a protocol that refines
+  it (`protocol Delegate: AnyObject`) or to a class — not an existential, which
+  is a box, and not a struct or an enum, even one that names it (S3023). Such a
+  parameter compares with `===`, is held `weak` or `unowned`
+  (`weak var key: Key?`), and has an `ObjectIdentity`, the object's identity as
+  a `Hashable` value (#578).
 - It may conform the arrays to protocols, `extension<Element: Debug>
   Element[:]: Debug`, and conforms them where its element meets its
   constraints. So every kind of array, and a slice, is Equatable, Hashable and

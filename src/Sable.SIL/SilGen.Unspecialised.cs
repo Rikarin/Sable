@@ -589,8 +589,8 @@ public sealed partial class SilGen {
         && ProtocolClosure([protocol]).All(static p => p.TypeParameters.IsEmpty)
         && Bases(protocol).All(static b => !b.IsConstructed);
 
-    /// <summary>Sendable and PlainData, which have no witnesses: what a type is made of meets them.</summary>
-    static bool IsMarker(NamedTypeSymbol protocol) => protocol is { Name: "Sendable" or "PlainData", ContainingSymbol: ModuleSymbol { Name: "Sable.Core" } };
+    /// <summary>Sendable, PlainData and AnyObject, which have no witnesses: what a type is made of meets them.</summary>
+    static bool IsMarker(NamedTypeSymbol protocol) => protocol is { Name: "Sendable" or "PlainData" or "AnyObject", ContainingSymbol: ModuleSymbol { Name: "Sable.Core" } };
 
     static IEnumerable<NamedTypeSymbol> Bases(NamedTypeSymbol protocol) =>
         protocol.OriginalDefinition.BaseTypes.OfType<NamedTypeSymbol>().Where(static b => b.TypeKind == TypeKind.Protocol);
@@ -1930,6 +1930,11 @@ public sealed partial class SilGen {
 
             if (callee.ContainingSymbol is NamedTypeSymbol { TypeKind: TypeKind.Protocol }) {
                 return RequirementAllowed(call);
+            }
+
+            // An object's address is of the class it is, so the code is made for each.
+            if (IsCompilerWritten(callee) && callee is { Name: "objectAddress", ContainingSymbol: NamedTypeSymbol { Name: "RawMemory", ContainingSymbol: ModuleSymbol { Name: "Sable.Core" } } }) {
+                return !Mentions(call.Arguments[0].Type);
             }
 
             // Raw memory's values, and one shared between tasks: copied, moved and shared by its value witnesses.

@@ -362,6 +362,9 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
         /// <summary>The entry its weak references share, made when the first is.</summary>
         public WeakEntry? Side;
+
+        /// <summary>Its <c>object_address</c>, given when first asked for; 0 until then.</summary>
+        public long Identity;
     }
 
     /// <summary>What weak references to one object point to: the object, until it goes.</summary>
@@ -1630,6 +1633,17 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
             case "string_concat_many":
                 return Allocate(new HeapString(string.Concat(operands.Select(o => Text(o).Value))));
+
+            // A number for each object, given when first asked for, that no
+            // other has: an address, natively (ObjectIdentity).
+            case "object_address": {
+                var identified = Alive((HeapObject)operands[0]!);
+                if (identified.Identity == 0) {
+                    identified.Identity = Interlocked.Add(ref _nextIdentity, 16);
+                }
+
+                return identified.Identity;
+            }
 
             case "ref_identical":
                 return ReferenceEquals(Alive((HeapObject)operands[0]!), Alive((HeapObject)operands[1]!));

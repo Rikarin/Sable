@@ -6526,6 +6526,10 @@ public sealed partial class LlvmEmitter {
                     Line($"{Result()} = icmp eq ptr {operands[0]}, {operands[1]}");
                     return;
 
+                case "object_address":
+                    Line($"{Result()} = ptrtoint ptr {operands[0]} to i64");
+                    return;
+
                 // An empty assembly statement given the slot, that may read
                 // and write any memory: LLVM must store the value before and
                 // load it after, knowing nothing of either.

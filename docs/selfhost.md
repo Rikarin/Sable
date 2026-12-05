@@ -153,8 +153,7 @@ Parameters' default values and attributes' arguments are not written yet.
 
 Where it stands: the port answers `sable dump symbols`. Declaring is ported:
 `Compilation*.sb`, `TypeBinder.sb`, `TypeSubstitution.sb`, `TypeEquivalence.sb`,
-`AssociatedTypes.sb`, `Conversions.sb` (what `Satisfies` needs; classifying
-conversions comes with bodies), `Sendability.sb`, `PlainData.sb`,
+`AssociatedTypes.sb`, `Conversions.sb`, `Sendability.sb`, `PlainData.sb`,
 `Availability.sb`, and the late checks (`ConformanceChecker.sb`,
 `VarianceChecker.sb`, `LayoutChecker.sb`, `CycleChecker.sb`). The port reads
 lib/ from the directory it runs in, not by `#embed` yet. Over examples/,
@@ -167,8 +166,18 @@ bound, lowered to SIL and run by `SilInterpreter`
 (`SourceGenerators.Execute`). So the port runs them once it has bodies, SIL
 and the interpreter; until then these two files are expected to differ, and
 nothing stands in for the generators' output. What else is left is marked `TODO(#496)` where it would go:
-quick fixes on diagnostics, the program's own attributes' values, and
-binding bodies.
+quick fixes on diagnostics and the program's own attributes' values.
+
+`sable dump bound` has begun: `BoundTree.sb` (every node), `BoundDump.sb`,
+`SemanticModel.sb` (which roots are bound and in what order), `Conversions`'
+classification, and a first slice of `Binder.sb`: blocks, local
+declarations, expression statements and returns; literals, interpolated
+strings, locals, parameters and parentheses; the conversions they need.
+What it cannot bind yet is an `Error` node (an `ErrorStatement` for a
+statement). Over the same 147 files, every root is written but for local
+types' members, and 456 of 2,107 bodies and 11 files are identical to the
+C# compiler's at `-O0`; the first node that differs is most often a call,
+an assignment, a `match` or an operator, which are the next slices.
 
 TypeEquivalence's union-find is a list searched with `equals`, because types
 hash by identity here.

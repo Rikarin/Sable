@@ -1,0 +1,425 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/BoundDump.cs: the bound tree as text, for 'sable dump
+// bound'. One line a node, indented two spaces a level: its kind, its span
+// in bytes, an expression's type or a pattern's input type, and what the
+// node settled. Children are 'children', but for a 'switch''s cases and a
+// 'do''s catches, which are written with what they test.
+
+import Compiler.Syntax
+import Sable.Syntax
+import Sable.Text
+
+public struct BoundDump {
+    /// Each of the file's bound bodies, under a line that names what owns it.
+    public static fn of(_ model: SemanticModel) -> String {
+        let builder = TextBuilder()
+        for root in model.getBoundRoots() {
+            builder.append(root.node is BoundBlock ? "body " : "initializer ")
+            builder.append(SyntaxDump.kindName(root.owner.kind))
+            builder.append(" ")
+            SyntaxDump.span(builder, root.owner.span.start, root.owner.span.end)
+            if let symbol = BoundDump.owner(model, root.owner) {
+                builder.append(" ")
+                builder.append(BoundDump.describe(symbol))
+            }
+
+            builder.append("\n")
+            BoundDump.write(builder, root.node, 1)
+        }
+
+        return builder.build()
+    }
+
+    static fn owner(_ model: SemanticModel, _ owner: SyntaxNode) -> Symbol? {
+        if AccessorSyntax.cast(owner) != none {
+            return model.getAccessorSymbol(owner)
+        }
+
+        return model.getSymbolOf(owner)
+    }
+
+    /// A symbol as the C#'s ToString writes it: a function by its qualified
+    /// name and signature, anything else by its qualified name.
+    static fn describe(_ symbol: Symbol) -> String {
+        guard let function = symbol as? FunctionSymbol else {
+            return symbol.qualifiedName
+        }
+
+        let text = TextBuilder()
+        text.append(function.qualifiedName)
+        text.append("(")
+        for (i, parameter) in function.parameters.enumerated() {
+            text.append(i == 0 ? "" : ", ")
+            text.append(parameter.type.toDisplayString())
+        }
+
+        text.append(") -> ")
+        text.append(function.returnType.toDisplayString())
+        return text.build()
+    }
+
+    static fn write(_ builder: TextBuilder, _ node: BoundNode, _ depth: Int) {
+        BoundDump.line(builder, depth, BoundDump.kind(node), node.syntax)
+        if let expression = node as? BoundExpression {
+            builder.append(" : ")
+            builder.append(expression.type.toDisplayString())
+        } else if let pattern = node as? BoundPattern {
+            builder.append(" : ")
+            builder.append(pattern.inputType.toDisplayString())
+        }
+
+        BoundDump.details(builder, node)
+        builder.append("\n")
+
+        if let switchStatement = node as? BoundSwitch {
+            BoundDump.write(builder, switchStatement.subject, depth + 1)
+            for each in switchStatement.cases {
+                BoundDump.line(builder, depth + 1, each.values.isEmpty ? "Default" : "SwitchCase", each.syntax)
+                builder.append("\n")
+                for value in each.values {
+                    BoundDump.write(builder, value, depth + 2)
+                }
+
+                for statement in each.statements {
+                    BoundDump.write(builder, statement, depth + 2)
+                }
+            }
+
+            return
+        }
+
+        if let doStatement = node as? BoundDo {
+            BoundDump.write(builder, doStatement.body, depth + 1)
+            for each in doStatement.catches {
+                BoundDump.line(builder, depth + 1, "Catch", each.syntax)
+                if let error = each.errorLocal {
+                    builder.append(" ")
+                    BoundDump.local(builder, error)
+                }
+
+                builder.append("\n")
+                if let pattern = each.pattern {
+                    BoundDump.write(builder, pattern, depth + 2)
+                }
+
+                if let guardExpression = each.guardExpression {
+                    BoundDump.write(builder, guardExpression, depth + 2)
+                }
+
+                BoundDump.write(builder, each.body, depth + 2)
+            }
+
+            return
+        }
+
+        for child in node.children {
+            BoundDump.write(builder, child, depth + 1)
+        }
+    }
+
+    static fn line(_ builder: TextBuilder, _ depth: Int, _ kind: String, _ syntax: SyntaxNode) {
+        for _ in 0..<depth {
+            builder.append("  ")
+        }
+
+        builder.append(kind)
+        builder.append(" ")
+        SyntaxDump.span(builder, syntax.span.start, syntax.span.end)
+    }
+
+    /// The node's class without 'Bound', as the C# writes it.
+    static fn kind(_ node: BoundNode) -> String {
+        if node is BoundLiteral { return "Literal" }
+        if node is BoundInterpolatedString { return "InterpolatedString" }
+        if node is BoundFormatSpec { return "FormatSpec" }
+        if node is BoundLocalAccess { return "LocalAccess" }
+        if node is BoundParameterAccess { return "ParameterAccess" }
+        if node is BoundFieldAccess { return "FieldAccess" }
+        if node is BoundSelfAccess { return "SelfAccess" }
+        if node is BoundSuperAccess { return "SuperAccess" }
+        if node is BoundTypeExpression { return "TypeExpression" }
+        if node is BoundValueParameter { return "ValueParameter" }
+        if node is BoundMetatype { return "Metatype" }
+        if node is BoundGenericType { return "GenericType" }
+        if node is BoundCall { return "Call" }
+        if node is BoundUnionCaseConstruction { return "UnionCaseConstruction" }
+        if node is BoundBinaryOperator { return "BinaryOperator" }
+        if node is BoundUnaryOperator { return "UnaryOperator" }
+        if node is BoundConditional { return "Conditional" }
+        if node is BoundThrowExpression { return "ThrowExpression" }
+        if node is BoundIfExpression { return "IfExpression" }
+        if node is BoundAssignment { return "Assignment" }
+        if node is BoundDiscard { return "Discard" }
+        if node is BoundConversion { return "Conversion" }
+        if node is BoundTypeTest { return "TypeTest" }
+        if node is BoundRange { return "Range" }
+        if node is BoundDictionary { return "Dictionary" }
+        if node is BoundBuiltin { return "Builtin" }
+        if node is BoundRecordExpression { return "RecordExpression" }
+        if node is BoundTuple { return "Tuple" }
+        if node is BoundArray { return "Array" }
+        if node is BoundTupleElementAccess { return "TupleElementAccess" }
+        if node is BoundIndexAccess { return "IndexAccess" }
+        if node is BoundError { return "Error" }
+        if node is BoundBlock { return "Block" }
+        if node is BoundPatternDeclaration { return "PatternDeclaration" }
+        if node is BoundLocalDeclaration { return "LocalDeclaration" }
+        if node is BoundExpressionStatement { return "ExpressionStatement" }
+        if node is BoundIf { return "If" }
+        if node is BoundWhile { return "While" }
+        if node is BoundRepeat { return "Repeat" }
+        if node is BoundForEach { return "ForEach" }
+        if node is BoundReturn { return "Return" }
+        if node is BoundThrow { return "Throw" }
+        if node is BoundYield { return "Yield" }
+        if node is BoundBreak { return "Break" }
+        if node is BoundContinue { return "Continue" }
+        if node is BoundDefer { return "Defer" }
+        if node is BoundTry { return "Try" }
+        if node is BoundSwitch { return "Switch" }
+        if node is BoundFallthrough { return "Fallthrough" }
+        if node is BoundScopedBlock { return "ScopedBlock" }
+        if node is BoundDo { return "Do" }
+        if node is BoundConditionBinding { return "ConditionBinding" }
+        if node is BoundFunctionReference { return "FunctionReference" }
+        if node is BoundIndirectCall { return "IndirectCall" }
+        if node is BoundClosure { return "Closure" }
+        if node is BoundUnboundClosure { return "UnboundClosure" }
+        if node is BoundLocalFunction { return "LocalFunction" }
+        if node is BoundErrorStatement { return "ErrorStatement" }
+        if node is BoundFunctionGroup { return "FunctionGroup" }
+        if node is BoundUnionCaseGroup { return "UnionCaseGroup" }
+        if node is BoundWildcardPattern { return "WildcardPattern" }
+        if node is BoundBindingPattern { return "BindingPattern" }
+        if node is BoundLiteralPattern { return "LiteralPattern" }
+        if node is BoundRangePattern { return "RangePattern" }
+        if node is BoundTuplePattern { return "TuplePattern" }
+        if node is BoundUnionCasePattern { return "UnionCasePattern" }
+        if node is BoundSomePattern { return "SomePattern" }
+        if node is BoundEnumCasePattern { return "EnumCasePattern" }
+        if node is BoundRecordPattern { return "RecordPattern" }
+        if node is BoundArrayPattern { return "ArrayPattern" }
+        if node is BoundTypeTestPattern { return "TypeTestPattern" }
+        if node is BoundOrPattern { return "OrPattern" }
+        if node is BoundErrorPattern { return "ErrorPattern" }
+        if node is BoundMatchArm { return "MatchArm" }
+        if node is BoundMatch { return "Match" }
+        return "Node"
+    }
+
+    /// What the node settled, after its type.
+    static fn details(_ builder: TextBuilder, _ node: BoundNode) {
+        if let literal = node as? BoundLiteral {
+            builder.append(" ")
+            BoundDump.value(builder, literal.value)
+        } else if let access = node as? BoundLocalAccess {
+            builder.append(" ")
+            BoundDump.local(builder, access.local)
+            BoundDump.flag(builder, access.isNarrowed, "narrowed")
+        } else if let access = node as? BoundParameterAccess {
+            builder.append(" ")
+            builder.append(access.parameter.name)
+            BoundDump.flag(builder, access.isNarrowed, "narrowed")
+        } else if let access = node as? BoundFieldAccess {
+            builder.append(" ")
+            builder.append(access.field.qualifiedName)
+            BoundDump.flag(builder, access.flattensChain, "flattens")
+        } else if let selfAccess = node as? BoundSelfAccess {
+            BoundDump.flag(builder, selfAccess.isMutable, "mutable")
+        } else if let parameter = node as? BoundValueParameter {
+            builder.append(" ")
+            builder.append(parameter.parameter.name)
+        } else if let generic = node as? BoundGenericType {
+            builder.append(" ")
+            builder.append(generic.definition.qualifiedName)
+        } else if let call = node as? BoundCall {
+            builder.append(" ")
+            builder.append(BoundDump.describe(call.function))
+        } else if let construction = node as? BoundUnionCaseConstruction {
+            builder.append(" ")
+            builder.append(construction.unionCase.qualifiedName)
+        } else if let binary = node as? BoundBinaryOperator {
+            builder.append(" \(binary.operatorKind)")
+            if let method = binary.method {
+                builder.append(" ")
+                builder.append(BoundDump.describe(method))
+            }
+
+            BoundDump.flag(builder, binary.structural != none, "structural")
+        } else if let unary = node as? BoundUnaryOperator {
+            builder.append(" \(unary.operatorKind)")
+            if let method = unary.method {
+                builder.append(" ")
+                builder.append(BoundDump.describe(method))
+            }
+        } else if let conversion = node as? BoundConversion {
+            builder.append(" \(conversion.conversionKind)")
+            BoundDump.flag(builder, conversion.isUnchecked, "unchecked")
+        } else if let test = node as? BoundTypeTest {
+            builder.append(" ")
+            builder.append(test.testedType.toDisplayString())
+        } else if let range = node as? BoundRange {
+            BoundDump.flag(builder, range.isInclusive, "inclusive")
+        } else if let builtin = node as? BoundBuiltin {
+            builder.append(" ")
+            builder.append(builtin.name)
+            if let version = builtin.version {
+                builder.append(" ")
+                builder.append(BoundDump.versionText(version))
+            }
+        } else if let record = node as? BoundRecordExpression {
+            for field in record.fields {
+                builder.append(" ")
+                builder.append(field.field.name)
+            }
+        } else if let element = node as? BoundTupleElementAccess {
+            builder.append(" \(element.index)")
+        } else if let index = node as? BoundIndexAccess {
+            if let function = index.subscriptFunction {
+                builder.append(" ")
+                builder.append(BoundDump.describe(function))
+            }
+        } else if let block = node as? BoundBlock {
+            for each in block.locals {
+                builder.append(" ")
+                BoundDump.local(builder, each)
+            }
+        } else if let declaration = node as? BoundLocalDeclaration {
+            builder.append(" ")
+            BoundDump.local(builder, declaration.local)
+        } else if let each = node as? BoundForEach {
+            if let element = each.element {
+                builder.append(" ")
+                BoundDump.local(builder, element)
+            }
+        } else if let jump = node as? BoundBreak {
+            if let label = jump.label {
+                builder.append(" ")
+                builder.append(label)
+            }
+        } else if let jump = node as? BoundContinue {
+            if let label = jump.label {
+                builder.append(" ")
+                builder.append(label)
+            }
+        } else if let attempt = node as? BoundTry {
+            builder.append(" \(attempt.tryKind)")
+            if let error = attempt.errorLocal {
+                builder.append(" ")
+                BoundDump.local(builder, error)
+            }
+        } else if let scoped = node as? BoundScopedBlock {
+            builder.append(" \(scoped.scopeKind)")
+            if let name = scoped.name {
+                builder.append(" ")
+                BoundDump.local(builder, name)
+            }
+        } else if let binding = node as? BoundConditionBinding {
+            if let local = binding.local {
+                builder.append(" ")
+                BoundDump.local(builder, local)
+            }
+        } else if let reference = node as? BoundFunctionReference {
+            builder.append(" ")
+            builder.append(BoundDump.describe(reference.function))
+        } else if let closure = node as? BoundClosure {
+            BoundDump.flag(builder, closure.isAutoclosure, "autoclosure")
+            for capture in closure.captures {
+                builder.append(" capture ")
+                builder.append(capture.symbol.name)
+                builder.append(" \(capture.captureKind)")
+            }
+        } else if let function = node as? BoundLocalFunction {
+            builder.append(" ")
+            builder.append(BoundDump.describe(function.symbol))
+        } else if let group = node as? BoundFunctionGroup {
+            for candidate in group.candidates {
+                builder.append(" candidate ")
+                builder.append(BoundDump.describe(candidate))
+            }
+        } else if let group = node as? BoundUnionCaseGroup {
+            builder.append(" ")
+            builder.append(group.unionCase.qualifiedName)
+        } else if let pattern = node as? BoundBindingPattern {
+            builder.append(" ")
+            BoundDump.local(builder, pattern.local)
+        } else if let pattern = node as? BoundLiteralPattern {
+            builder.append(" ")
+            BoundDump.value(builder, pattern.value)
+            BoundDump.flag(builder, pattern.isNegative, "negative")
+        } else if let pattern = node as? BoundUnionCasePattern {
+            builder.append(" ")
+            builder.append(pattern.unionCase.qualifiedName)
+        } else if let pattern = node as? BoundEnumCasePattern {
+            builder.append(" ")
+            builder.append(pattern.enumCase.qualifiedName)
+        } else if let pattern = node as? BoundRecordPattern {
+            for field in pattern.fields {
+                builder.append(" ")
+                builder.append(field.field.name)
+            }
+
+            BoundDump.flag(builder, pattern.testsType, "tests-type")
+            BoundDump.flag(builder, pattern.isIncomplete, "incomplete")
+        } else if let pattern = node as? BoundArrayPattern {
+            if pattern.restIndex >= 0 {
+                builder.append(" rest \(pattern.restIndex)")
+            }
+        } else if let pattern = node as? BoundTypeTestPattern {
+            builder.append(" ")
+            builder.append(pattern.testedType.toDisplayString())
+            if let local = pattern.local {
+                builder.append(" ")
+                BoundDump.local(builder, local)
+            }
+        } else if let arm = node as? BoundMatchArm {
+            BoundDump.flag(builder, arm.isDefault, "default")
+        }
+    }
+
+    /// A literal's value as SyntaxDump.Value writes it, 'none' for none.
+    static fn value(_ builder: TextBuilder, _ value: LiteralValue?) {
+        guard let known = value else {
+            builder.append("none")
+            return
+        }
+
+        match known {
+            case .Token(let token) => SyntaxDump.value(builder, token)
+            case .Int64(let n)     => builder.append("Int64 \(n)")
+            case .Int128(let n)    => builder.append("Int128 \(n)")
+        }
+    }
+
+    /// A System.Version as its ToString writes it: the numbers it has.
+    static fn versionText(_ version: OsVersion) -> String {
+        var text = "\(version.major).\(version.minor)"
+        if version.build >= 0 {
+            text += ".\(version.build)"
+            if version.revision >= 0 {
+                text += ".\(version.revision)"
+            }
+        }
+
+        return text
+    }
+
+    static fn flag(_ builder: TextBuilder, _ set: Bool, _ name: String) {
+        if set {
+            builder.append(" ")
+            builder.append(name)
+        }
+    }
+
+    /// A local, by its name and the byte its declaration starts at.
+    static fn local(_ builder: TextBuilder, _ local: LocalSymbol) {
+        builder.append(local.name)
+        builder.append("@")
+        if let declaration = local.declarations.first {
+            builder.append("\(declaration.span.start)")
+        } else {
+            builder.append("-")
+        }
+    }
+}

@@ -1,0 +1,427 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/SemanticModel.cs: one file's bodies, bound, and what
+// binding them reports. What 'sable dump bound' reads (GetBoundRoots).
+//
+// TODO(#496): what is not here yet, each where the C# has it: a lazy
+// property's and an observed one's written accessors (BindLazy,
+// BindObserved), '@logMessage' bodies, parameters' default values
+// (BindParameterDefaults), the checks run on a body once it is bound
+// (CompileTimeRules, CheckForeignSignature, CheckForeignVariable,
+// CheckReferenceKind, CheckConvenience, CheckTestFunctions, constant
+// folding), types declared inside bodies, and the questions the tooling
+// asks (GetSymbolOf of an expression, data and control flow).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// A body the file has, bound, with the syntax that owns it.
+public struct BoundRoot {
+    public let owner: SyntaxNode
+    public let node: BoundNode
+
+    public init(_ owner: SyntaxNode, _ node: BoundNode) {
+        self.owner = owner
+        self.node = node
+    }
+}
+
+/// Answers questions about one file: what its bodies bind to, and what is
+/// wrong with them.
+public final class SemanticModel {
+    let compilation: Compilation
+    public let tree: SourceFile
+
+    var diagnostics: SableDiagnostic[>..] = []
+    var bound: Dictionary<SyntaxNode, BoundNode> = [:]
+    var bodiesBound: Bool = false
+
+    /// Each accessor's function, made once (keyed by the accessor's node).
+    var accessors: Dictionary<SyntaxNode, FunctionSymbol> = [:]
+
+    /// Each stored property's initial value, in the order bound: the C#'s
+    /// dictionary, which iterates in that order.
+    var initializerFields: FieldSymbol[>..] = []
+    var initializers: Dictionary<FieldSymbol, BoundExpression> = [:]
+
+    public init(_ compilation: Compilation, _ tree: SourceFile) {
+        self.compilation = compilation
+        self.tree = tree
+    }
+
+    /// Diagnostics from binding this file's bodies.
+    public fn getDiagnostics() -> SableDiagnostic[>..] {
+        ensureBound()
+        return diagnostics
+    }
+
+    /// The bound node for a piece of syntax, if there is one.
+    public fn getBoundNode(_ syntax: SyntaxNode) -> BoundNode? {
+        ensureBound()
+        return bound[syntax]
+    }
+
+    /// The function an accessor's body was bound as.
+    public fn getAccessorSymbol(_ accessor: SyntaxNode) -> FunctionSymbol? {
+        ensureBound()
+        return accessors[accessor]
+    }
+
+    /// The symbol a declaration introduced.
+    ///
+    /// TODO(#496): the rest of GetSymbolOf, for names and expressions.
+    public fn getSymbolOf(_ syntax: SyntaxNode) -> Symbol? {
+        return compilation.getDeclaredSymbol(syntax)
+    }
+
+    /// A stored property's initial value, bound and converted to its type.
+    public fn getFieldInitializer(_ field: FieldSymbol) -> BoundExpression? {
+        ensureBound()
+        return initializers[field]
+    }
+
+    /// What the file's bodies are bound to, in the order they are written:
+    /// each body a declaration or an accessor carries, and each stored
+    /// property's initial value, with the syntax that owns it. A local
+    /// function is in the body around it.
+    public fn getBoundRoots() -> BoundRoot[>..] {
+        ensureBound()
+        var roots: BoundRoot[>..] = []
+        var pending: SyntaxNode[>..] = [tree.root]
+        while !pending.isEmpty {
+            let node = pending.removeLast()
+            if DeclarationSyntax.cast(node) != none || AccessorSyntax.cast(node) != none {
+                let local = Compilation.syntaxParent(node).map { DeclarationStatementSyntax.cast($0) != none } ?? false
+                if !local, let body = bound[node], body is BoundBlock {
+                    roots.append(BoundRoot(node, body))
+                }
+            }
+
+            let children = node.childNodes
+            var i = children.count - 1
+            while i >= 0 {
+                pending.append(children[i])
+                i -= 1
+            }
+        }
+
+        for field in initializerFields {
+            if let owner = field.declarations.first, let value = initializers[field] {
+                roots.append(BoundRoot(owner, value))
+            }
+        }
+
+        // By where the owner starts, the bodies first where they tie: a
+        // stable sort, as the C#'s OrderBy.
+        var sorted: BoundRoot[>..] = []
+        for root in roots {
+            var at = sorted.count
+            while at > 0 && sorted[at - 1].owner.span.start > root.owner.span.start {
+                at -= 1
+            }
+
+            sorted.insert(root, at: at)
+        }
+
+        return sorted
+    }
+
+    fn ensureBound() {
+        if bodiesBound {
+            return
+        }
+
+        bodiesBound = true
+        compilation.typeBinder.forceAll()
+        let scope = compilation.getFileScope(tree)
+        guard let unit = CompilationUnitSyntax.cast(tree.root) else {
+            return
+        }
+
+        bindAll(unit.members, scope)
+
+        compilation.typeBinder.forceAll()
+    }
+
+    fn bindMember(_ member: SyntaxNode, _ scope: FileScope) {
+        if let declaration = FunctionDeclarationSyntax.cast(member) {
+            bindBody(member, declaration.body?.node, declaration.expressionBody?.node, scope)
+        } else if let declaration = InitDeclarationSyntax.cast(member) {
+            bindBody(member, declaration.body?.node, none, scope)
+        } else if let declaration = DeinitDeclarationSyntax.cast(member) {
+            bindBody(member, declaration.body?.node, none, scope)
+        } else if let declaration = OperatorDeclarationSyntax.cast(member) {
+            bindBody(member, declaration.body?.node, declaration.expressionBody?.node, scope)
+        } else if let declaration = SubscriptDeclarationSyntax.cast(member) {
+            bindSubscript(declaration, scope)
+        } else if let declaration = FieldDeclarationSyntax.cast(member) {
+            bindField(declaration, scope)
+        } else if let declaration = ConstDeclarationSyntax.cast(member) {
+            bindConstant(declaration, scope)
+        } else if let declaration = ComptimeDeclarationSyntax.cast(member) {
+            bindComptime(declaration, scope)
+        } else if let type = StructDeclarationSyntax.cast(member) {
+            bindAll(type.members, scope)
+        } else if let type = ClassDeclarationSyntax.cast(member) {
+            bindAll(type.members, scope)
+        } else if let type = ActorDeclarationSyntax.cast(member) {
+            bindAll(type.members, scope)
+        } else if let type = ProtocolDeclarationSyntax.cast(member) {
+            bindAll(type.members, scope)
+        } else if let type = UnionDeclarationSyntax.cast(member) {
+            bindAll(type.members, scope)
+        } else if let type = EnumDeclarationSyntax.cast(member) {
+            bindAll(type.members, scope)
+        } else if let type = ExtensionDeclarationSyntax.cast(member) {
+            bindAll(type.members, scope)
+        }
+    }
+
+    fn bindAll<Member: SyntaxView>(_ members: SyntaxList<Member>, _ scope: FileScope) {
+        for member in members {
+            bindMember(member.node, scope)
+        }
+    }
+
+    /// Binds whichever body a member declaration carries.
+    fn bindBody(_ declaration: SyntaxNode, _ body: SyntaxNode?, _ expressionBody: SyntaxNode?, _ scope: FileScope) {
+        guard let function = compilation.getDeclaredSymbol(declaration) as? FunctionSymbol else {
+            return
+        }
+
+        if body == none && expressionBody == none {
+            return
+        }
+
+        let binder = Binder(compilation, scope, function)
+        if let block = body.flatMap({ BlockSyntax.cast($0) }) {
+            bound[declaration] = binder.bindFunctionBody(function, block)
+        } else if let expression = expressionBody.flatMap({ ExpressionSyntax.cast($0) }) {
+            bound[declaration] = binder.bindExpressionBody(function, expression)
+        }
+
+        collect(binder)
+    }
+
+    fn bindSubscript(_ declaration: SubscriptDeclarationSyntax, _ scope: FileScope) {
+        if let expression = declaration.expressionBody {
+            bindBody(declaration.node, none, expression.node, scope)
+            return
+        }
+
+        guard let subscriptFunction = compilation.getDeclaredSymbol(declaration.node) as? FunctionSymbol else {
+            return
+        }
+
+        bindAccessors(declaration.accessors, subscriptFunction, subscriptFunction.returnType, scope)
+    }
+
+    fn bindField(_ declaration: FieldDeclarationSyntax, _ scope: FileScope) {
+        guard let field = compilation.getDeclaredSymbol(declaration.node) as? FieldSymbol else {
+            return
+        }
+
+        // TODO(#496): a lazy property's accessors (BindLazy).
+        if let initializer = declaration.declarator.initializer {
+            bindInitializer(initializer.value, field.backingField ?? field, field.type, scope)
+        }
+
+        bindAccessors(declaration.accessors, field, field.type, scope)
+    }
+
+    fn bindConstant(_ declaration: ConstDeclarationSyntax, _ scope: FileScope) {
+        guard let constant = compilation.getDeclaredSymbol(declaration.node) as? FieldSymbol else {
+            return
+        }
+
+        bindInitializer(declaration.initializer.value, constant, constant.type, scope)
+    }
+
+    fn bindComptime(_ declaration: ComptimeDeclarationSyntax, _ scope: FileScope) {
+        // In a type, it sees the type's static members, as a static method would.
+        var owner: Symbol = scope.moduleSymbol
+        if let parent = Compilation.syntaxParent(declaration.node), let type = compilation.getDeclaredSymbol(parent) as? NamedTypeSymbol {
+            owner = type
+        }
+
+        let function = FunctionSymbol("comptime", owner, declaration.node, .Private, .Ordinary)
+        function.isStatic = owner is NamedTypeSymbol
+        function.isConst = true
+        let void = compilation.core.void
+        function.returnTypeResolver = { void }
+        let binder = Binder(compilation, scope, function)
+        bound[declaration.node] = binder.bindFunctionBody(function, declaration.body)
+        collect(binder)
+    }
+
+    /// Binds the accessors of a computed member, each as a little function.
+    fn bindAccessors(_ list: AccessorListSyntax?, _ owner: Symbol, _ valueType: TypeSymbol, _ scope: FileScope) {
+        guard let list = list else {
+            return
+        }
+
+        for accessor in list.accessors {
+            // A property's 'modify' is refused as it is declared: it has no function.
+            let ownerFunction = owner as? FunctionSymbol
+            if SyntaxFacts.isModifyAccessor(accessor.keyword) && !(ownerFunction != none && ownerFunction.functionKind == .Subscript) {
+                continue
+            }
+
+            if accessor.body == none && accessor.expressionBody == none {
+                // A property kept in 'field': 'get' and 'set' written alone
+                // are the plain ones, reading and writing it.
+                if SemanticModel.isPlainAccessor(accessor, owner), let property = owner as? FieldSymbol, let backing = property.backingField {
+                    bound[accessor.node] = SemanticModel.plainAccessor(accessor, accessorFunction(accessor, owner, valueType), property, backing)
+                }
+
+                continue
+            }
+
+            let function = accessorFunction(accessor, owner, valueType)
+            let binder = Binder(compilation, scope, function)
+            if let body = accessor.body {
+                bound[accessor.node] = binder.bindFunctionBody(function, body)
+            } else if let expression = accessor.expressionBody {
+                bound[accessor.node] = binder.bindExpressionBody(function, expression)
+            }
+
+            collect(binder)
+        }
+    }
+
+    /// A bodiless 'get' or 'set' of a property kept in 'field'.
+    static fn isPlainAccessor(_ accessor: AccessorSyntax, _ owner: Symbol) -> Bool {
+        guard accessor.body == none && accessor.expressionBody == none, let field = owner as? FieldSymbol, field.backingField != none else {
+            return false
+        }
+
+        let keyword = accessor.keyword.kind
+        return keyword == SableKind.GetKeyword.raw || keyword == SableKind.SetKeyword.raw
+    }
+
+    /// The body a plain accessor has: 'return field', or 'field = newValue'.
+    static fn plainAccessor(_ accessor: AccessorSyntax, _ function: FunctionSymbol, _ property: FieldSymbol, _ backing: FieldSymbol) -> BoundBlock {
+        var receiver: BoundExpression? = none
+        if !property.isStatic, let type = property.containingSymbol as? NamedTypeSymbol {
+            receiver = BoundSelfAccess(accessor.node, type, isMutable: function.isMutating)
+        }
+
+        let storage = BoundFieldAccess(accessor.node, receiver, backing)
+        var statement: BoundStatement = BoundReturn(accessor.node, storage)
+        if accessor.keyword.kind != SableKind.GetKeyword.raw {
+            let value = BoundParameterAccess(accessor.node, function.parameters[function.parameters.count - 1])
+            statement = BoundExpressionStatement(accessor.node, BoundAssignment(accessor.node, storage, value))
+        }
+
+        return BoundBlock(accessor.node, [], [statement])
+    }
+
+    /// An accessor's function, made the first time it is asked for.
+    ///
+    /// TODO(#496): a library's accessors read from its interface
+    /// (InterfaceAccessors), and a 'modify' that yields.
+    fn accessorFunction(_ accessor: AccessorSyntax, _ owner: Symbol, _ valueType: TypeSymbol) -> FunctionSymbol {
+        if let existing = accessors[accessor.node] {
+            return existing
+        }
+
+        let isGetter = accessor.keyword.kind == SableKind.GetKeyword.raw
+        var parameterName: String? = none
+        if !isGetter && !SyntaxFacts.isModifyAccessor(accessor.keyword) {
+            if let name = accessor.parameterName {
+                parameterName = name.text
+            } else {
+                parameterName = accessor.keyword.kind == SableKind.DidSetKeyword.raw ? "oldValue" : "newValue"
+            }
+        }
+
+        let name = SemanticModel.accessorName(accessor.keyword)
+        let isAsync = isGetter && Symbol.hasModifier(accessor.modifiers, .AsyncKeyword)
+        let function = SemanticModel.accessor(compilation, name, owner, accessor.node, isAsync, parameterName, valueType)
+        accessors[accessor.node] = function
+        return function
+    }
+
+    /// What an accessor is called: its keyword's text, which a getter whose
+    /// keyword is not written, 'var area: F64 => w * h', has all the same.
+    static fn accessorName(_ keyword: SyntaxToken) -> String {
+        let kind = keyword.kind
+        if kind == SableKind.GetKeyword.raw {
+            return "get"
+        }
+
+        if kind == SableKind.SetKeyword.raw {
+            return "set"
+        }
+
+        if kind == SableKind.WillSetKeyword.raw {
+            return "willSet"
+        }
+
+        if kind == SableKind.DidSetKeyword.raw {
+            return "didSet"
+        }
+
+        return keyword.text
+    }
+
+    /// A property's or a subscript's accessor: 'valueName' is what a setter
+    /// calls its incoming value, none for a getter.
+    static fn accessor(_ compilation: Compilation, _ name: String, _ owner: Symbol, _ accessor: SyntaxNode?, _ isAsync: Bool, _ valueName: String?, _ valueType: TypeSymbol) -> FunctionSymbol {
+        let function = FunctionSymbol(name, owner, accessor, owner.declaredAccessibility, .Accessor)
+        let ownerFunction = owner as? FunctionSymbol
+        let isModify = name == SyntaxFacts.modifyAccessorName && ownerFunction != none && ownerFunction.functionKind == .Subscript
+        function.isMutating = valueName != none || isModify
+        function.isAsync = isAsync
+        function.isStatic = (owner as? FieldSymbol)?.isStatic ?? false
+
+        // A subscript's accessors see its indices.
+        var parameters: ParameterSymbol[>..] = []
+        if let subscriptFunction = ownerFunction, subscriptFunction.functionKind == .Subscript {
+            for parameter in subscriptFunction.parameters {
+                parameters.append(parameter)
+            }
+        }
+
+        if let valueName = valueName {
+            let parameter = ParameterSymbol(valueName, none, function, accessor, parameters.count)
+            parameter.typeResolver = { valueType }
+            parameters.append(parameter)
+        }
+
+        function.parameters = parameters
+        let void = compilation.core.void
+        if isModify {
+            function.returnTypeResolver = { ReferenceTypeSymbol(valueType) }
+        } else if valueName == none {
+            function.returnTypeResolver = { valueType }
+        } else {
+            function.returnTypeResolver = { void }
+        }
+
+        return function
+    }
+
+    fn bindInitializer(_ value: ExpressionSyntax, _ owner: Symbol, _ expected: TypeSymbol, _ scope: FileScope) {
+        let binder = Binder(compilation, scope, owner)
+        let value = binder.bindInitializer(value, expected)
+        if let field = owner as? FieldSymbol {
+            if initializers[field] == none {
+                initializerFields.append(field)
+            }
+
+            initializers[field] = value
+        }
+
+        collect(binder)
+    }
+
+    fn collect(_ binder: Binder) {
+        for (syntax, node) in binder.boundNodes {
+            bound[syntax] = node
+        }
+
+        diagnostics.append(contentsOf: binder.diagnostics)
+    }
+}

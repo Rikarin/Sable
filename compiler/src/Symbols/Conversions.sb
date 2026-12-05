@@ -7,10 +7,6 @@ module Compiler.Symbols
 // implicit numeric widening, no array covariance, no structural record
 // subtyping.
 //
-// Only the static part is here, what declaring asks: whether a type meets
-// a constraint ('satisfies') and what that rests on. The instance part,
-// Classify, HasImplicitConversion, IsLiteralCompatible and Cost, belongs to
-// body binding and is ported with it.
 
 /// One question being answered through a type's own constraints: whether
 /// 'source' meets 'constraint'.
@@ -20,6 +16,239 @@ struct ConstraintQuestion {
 }
 
 public struct Conversions {
+    /// What the binder converts with: the core's types.
+    let core: CoreTypes
+
+    /// The same-type requirements in force where the conversion happens:
+    /// inside 'where A.Item == B.Item' the two are one type.
+    public var equivalence: TypeEquivalence = TypeEquivalence.empty
+
+    public init(_ core: CoreTypes) {
+        self.core = core
+    }
+
+    /// The conversion from source to target, or none when there is none.
+    public fn classify(_ source: TypeSymbol, _ target: TypeSymbol, _ sourceIsLiteral: Bool) -> ConversionKind? {
+        // An error on either side converts, so one mistake stays one mistake.
+        if source.isError || target.isError {
+            return .Identity
+        }
+
+        let source = equivalence.canonical(source)
+        let target = equivalence.canonical(target)
+
+        if source.equals(target) {
+            return .Identity
+        }
+
+        // Inside a generic type, 'self' is of the definition, which is the
+        // type over its own parameters.
+        if Conversions.isOwnConstruction(source, target) || Conversions.isOwnConstruction(target, source) {
+            return .Identity
+        }
+
+        // A reference stored as a relative one, or read back as absolute.
+        if Conversions.sameReferent(source, target) {
+            return .Identity
+        }
+
+        // A 'T!' is the T it holds wherever a T, or what a T converts to, is
+        // wanted.
+        if let unwrapped = source as? OptionalTypeSymbol, unwrapped.isImplicitlyUnwrapped, !(target is OptionalTypeSymbol),
+            classify(unwrapped.underlyingType, target, false) != none {
+            return .Explicit
+        }
+
+        // Every kind of array can be viewed as a slice of its elements.
+        if let array = source as? ArrayTypeSymbol, array.arrayKind != .Slice, let slice = target as? ArrayTypeSymbol, slice.arrayKind == .Slice,
+            array.elementType.equals(slice.elementType) {
+            return .ArrayView
+        }
+
+        // 'Int.self' where a 'Type' is wanted.
+        if source is MetatypeTypeSymbol && target.equals(core.type) {
+            return .MetatypeErasure
+        }
+
+        // 'any P.Type': a type that conforms to P as one, and as a 'Type' any.
+        if let existential = target as? ExistentialTypeSymbol, let conformed = existential.metatypeOf {
+            if let metatype = source as? MetatypeTypeSymbol, !(metatype.instanceType is ExistentialTypeSymbol), Conversions.satisfies(metatype.instanceType, conformed) {
+                return .MetatypeErasure
+            }
+
+            if let held = (source as? ExistentialTypeSymbol)?.metatypeOf, Conversions.satisfies(held, conformed) {
+                return .MetatypeErasure
+            }
+
+            return none
+        }
+
+        if let existential = source as? ExistentialTypeSymbol, existential.metatypeOf != none, target.equals(core.type) {
+            return .MetatypeErasure
+        }
+
+        // A 'Type' given for a generic callee's 'T.Type', which inference
+        // bound to the type it holds at run time: opened.
+        let isType = source.equals(core.type) || (source as? ExistentialTypeSymbol)?.metatypeOf != none
+        if isType, let metatype = target as? MetatypeTypeSymbol, let opened = metatype.instanceType as? TypeParameterSymbol, opened.openedFrom != none {
+            return .Open
+        }
+
+        // 'Never' is the bottom type.
+        if source.equals(core.never) {
+            return .Bottom
+        }
+
+        if sourceIsLiteral && isLiteralCompatible(source, target) {
+            return .LiteralTyping
+        }
+
+        // A string literal as inline bytes: 'customer: "Ann"' for a 'U8[..32]'.
+        if sourceIsLiteral && source.equals(core.string), let bytes = target as? ArrayTypeSymbol,
+            bytes.arrayKind == .Inline || bytes.arrayKind == .Grow, bytes.elementType.equals(core.u8) {
+            return .LiteralTyping
+        }
+
+        // An array literal has no storage kind of its own.
+        if sourceIsLiteral, let sourceArray = source as? ArrayTypeSymbol, let targetArray = target as? ArrayTypeSymbol {
+            if sourceArray.elementType.equals(targetArray.elementType) || isLiteralCompatible(sourceArray.elementType, targetArray.elementType)
+                || sourceArray.elementType is MetatypeTypeSymbol && targetArray.elementType.equals(core.type) {
+                return .LiteralTyping
+            }
+        }
+
+        // A range of literals has bounds of no type of their own yet.
+        if sourceIsLiteral, let sourceRange = source as? NamedTypeSymbol, let targetRange = target as? NamedTypeSymbol,
+            sourceRange.typeArguments.count == 1, targetRange.typeArguments.count == 1, core.isAnyRange(sourceRange),
+            sourceRange.originalDefinition === targetRange.originalDefinition,
+            isLiteralCompatible(sourceRange.typeArguments[0], targetRange.typeArguments[0]) {
+            return .LiteralTyping
+        }
+
+        if let optional = target as? OptionalTypeSymbol {
+            if source.equals(optional.underlyingType) || Conversions.sameReferent(source, optional.underlyingType) {
+                return .OptionalWrap
+            }
+
+            if sourceIsLiteral && isLiteralCompatible(source, optional.underlyingType) {
+                return .OptionalWrap
+            }
+
+            // Promotion composes with what gets a value to the underlying type.
+            if !(source is OptionalTypeSymbol) && classify(source, optional.underlyingType, sourceIsLiteral) != none {
+                return .OptionalWrap
+            }
+
+            // A 'Derived?' where a 'Base?' is wanted.
+            if let wrapped = source as? OptionalTypeSymbol, let held = wrapped.underlyingType as? NamedTypeSymbol, held.typeKind == .Class || held.typeKind == .Actor,
+                let wanted = optional.underlyingType as? NamedTypeSymbol, wanted.typeKind == .Class || wanted.typeKind == .Actor,
+                Conversions.isDerivedFrom(held, wanted) {
+                return .Upcast
+            }
+        }
+
+        if let joined = StructuralUnionTypeSymbol.of(target) {
+            for unionCase in joined.cases {
+                if source.equals(unionCase) {
+                    return .UnionInjection
+                }
+
+                if sourceIsLiteral && isLiteralCompatible(source, unionCase) {
+                    return .UnionInjection
+                }
+            }
+        }
+
+        // A function that throws less, or does not suspend, fits where one
+        // that may is wanted. Parameters and result stay invariant.
+        if let from = source as? FunctionTypeSymbol, let to = target as? FunctionTypeSymbol, from.parameterTypes.count == to.parameterTypes.count,
+            from.returnType.equals(to.returnType), !from.isAsync || to.isAsync, from.thrownType == none || to.thrownType != none {
+            var parametersMatch = true
+            for i in 0..<from.parameterTypes.count {
+                if from.parameterTypes[i].equals(to.parameterTypes[i]) && from.isInOut(i) == to.isInOut(i) && (!from.isEscaping(i) || to.isEscaping(i)) {
+                    continue
+                }
+
+                parametersMatch = false
+                break
+            }
+
+            if parametersMatch {
+                return .Upcast
+            }
+        }
+
+        // 'any P' and 'some P' accept whatever conforms to P.
+        if let existential = target as? ExistentialTypeSymbol {
+            return Conversions.satisfies(source, existential.constraint, equivalence) || Conversions.conformsVariantly(source, existential.constraint) ? .Existential : none
+        }
+
+        if let opaque = target as? OpaqueTypeSymbol {
+            // A result's or a local's 'some P' is a type of its own, which
+            // only the origin's own definition gives values of.
+            if opaque.origin != none {
+                return none
+            }
+
+            return Conversions.satisfies(source, opaque.constraint, equivalence) && Conversions.meetsArguments(source, opaque, equivalence) ? .Existential : none
+        }
+
+        if target is CompositionTypeSymbol && Conversions.satisfies(source, target, equivalence) {
+            return .Existential
+        }
+
+        if Conversions.isDerivedFrom(source, target) {
+            return .Upcast
+        }
+
+        // A reference reads as what it refers to; a place, where a reference
+        // is wanted, is referred to.
+        if let reference = source as? ReferenceTypeSymbol, reference.relativeWidth == none, reference.referencedType.equals(target) {
+            return .Dereference
+        }
+
+        if let wanted = target as? ReferenceTypeSymbol, wanted.relativeWidth == none, source.equals(wanted.referencedType) {
+            return .Reference
+        }
+
+        return none
+    }
+
+    public fn hasImplicitConversion(_ source: TypeSymbol, _ target: TypeSymbol, sourceIsLiteral: Bool = false) -> Bool {
+        return classify(source, target, sourceIsLiteral) != none
+    }
+
+    /// How much a conversion costs, for choosing between overloads.
+    public static fn cost(_ kind: ConversionKind) -> Int {
+        match kind {
+            case .Identity        => return 0
+            case .LiteralTyping   => return 1
+            case .ArrayView       => return 1
+            case .MetatypeErasure => return 2
+            case .Open            => return 6
+            case .Upcast          => return 2
+            case .OptionalWrap    => return 3
+            case .UnionInjection  => return 4
+            case .Existential     => return 5
+            case .Bottom          => return 0
+            default               => return 10
+        }
+    }
+
+    /// A literal has no type of its own; an integer literal fits any integer
+    /// type and a floating one any float type, provided the value fits.
+    fn isLiteralCompatible(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
+        if source.equals(core.int) {
+            return core.isInteger(target) || core.floats.contains(where: { $0.equals(target) })
+        }
+
+        if source.equals(core.f64) {
+            return core.floats.contains(where: { $0.equals(target) })
+        }
+
+        return false
+    }
+
     /// The questions being answered through a type's own constraints, and
     /// what they were asked of (the C#'s _asking).
     static var asking: ConstraintQuestion[>..] = []

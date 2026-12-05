@@ -1,0 +1,590 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs: binds statements and expressions, resolving
+// every name to a symbol and every expression to a type.
+//
+// Scopes are a stack of name tables rather than a chain of binder objects:
+// here they only carry names. Lookup order for a bare name: locals
+// innermost first, then the containing function's parameters, then the
+// members of the enclosing type, then the module, then imports, then
+// Sable.Core.
+//
+// TODO(#496): ported so far, the first slice of body binding: function and
+// expression bodies, initial values, blocks, local declarations of one
+// name, expression statements, 'return', literals, interpolated strings,
+// names of locals and parameters, parentheses, and Convert. What a body
+// holds beyond that is bound to a BoundError, without a diagnostic, where
+// the C#'s BindStatementCore and BindExpressionCore would go on; and the
+// checks run after binding (flow, definite assignment, escapes,
+// generators, effects) are not run.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// One scope's names, in the order declared: a block's locals are its
+/// table's, in that order (the C#'s Dictionary iterates so).
+final class NameScope {
+    var names: String[>..] = []
+    var symbols: Symbol[>..] = []
+
+    init() { }
+
+    fn lookup(_ name: String) -> Symbol? {
+        for (i, each) in names.enumerated() {
+            if each == name {
+                return symbols[i]
+            }
+        }
+
+        return none
+    }
+}
+
+public final class Binder {
+    let compilation: Compilation
+    let scope: FileScope
+    var conversions: Conversions
+    var diagnosticList: SableDiagnostic[>..] = []
+    var locals: NameScope[>..] = []
+    var bound: Dictionary<SyntaxNode, BoundNode> = [:]
+
+    /// The declaration whose body is being bound (set through 'enter', which
+    /// brings its same-type requirements into force).
+    var containingSymbol: Symbol
+
+    var returnType: TypeSymbol
+
+    /// Integer literals bound as a call's arguments before the call's
+    /// parameter types are known, whose range is checked when each is
+    /// converted to its parameter's type.
+    var uncheckedArguments: BoundLiteral[>..] = []
+
+    public init(_ compilation: Compilation, _ scope: FileScope, _ containingSymbol: Symbol) {
+        self.compilation = compilation
+        self.scope = scope
+        conversions = Conversions(compilation.core)
+        self.containingSymbol = containingSymbol
+        conversions.equivalence = TypeEquivalence.forSymbol(containingSymbol)
+        returnType = compilation.core.void
+    }
+
+    public var diagnostics: SableDiagnostic[>..] => diagnosticList
+
+    /// Everything this binder bound, for the semantic model to keep.
+    public var boundNodes: Dictionary<SyntaxNode, BoundNode> => bound
+
+    var core: CoreTypes => compilation.core
+
+    /// Makes 'symbol' the declaration being bound, with its same-type
+    /// requirements in force.
+    fn enter(_ symbol: Symbol) {
+        containingSymbol = symbol
+        conversions.equivalence = TypeEquivalence.forSymbol(symbol)
+    }
+
+    fn record(_ syntax: SyntaxNode, _ node: BoundNode) {
+        bound[syntax] = node
+    }
+
+    fn error(_ code: ErrorCode, _ span: TextSpan, _ message: String) {
+        diagnosticList.append(SableDiagnostic.error(code, span, message))
+    }
+
+    // -----------------------------------------------------------------------
+    // Entry points
+    // -----------------------------------------------------------------------
+
+    /// Binds a function body against its signature.
+    public fn bindFunctionBody(_ function: FunctionSymbol, _ body: BlockSyntax) -> BoundBlock {
+        let savedSymbol = containingSymbol
+        let savedReturn = returnType
+        enter(function)
+        returnType = function.returnType
+
+        pushScope()
+        for parameter in function.parameters {
+            declare(parameter.name, parameter)
+        }
+
+        let block = bindBlock(body)
+
+        // TODO(#496): ControlFlowGraph, CheckFlow, DefiniteAssignment and
+        // CheckEscapes, run here over the body.
+        popScope()
+        enter(savedSymbol)
+        returnType = savedReturn
+        return block
+    }
+
+    /// Binds an expression-bodied function, as if it returned its value.
+    public fn bindExpressionBody(_ function: FunctionSymbol, _ expression: ExpressionSyntax) -> BoundBlock {
+        let savedSymbol = containingSymbol
+        let savedReturn = returnType
+        enter(function)
+        returnType = function.returnType
+
+        pushScope()
+        for parameter in function.parameters {
+            declare(parameter.name, parameter)
+        }
+
+        var value = bindExpression(expression, expectedType: returnType)
+        if !returnType.equals(core.void) {
+            value = convertResult(value, expression.node)
+        }
+
+        popScope()
+        enter(savedSymbol)
+        returnType = savedReturn
+        return BoundBlock(expression.node, [], [BoundReturn(expression.node, value)])
+    }
+
+    /// Binds a stored member's initialiser against its declared type.
+    ///
+    /// TODO(#496): FirstSelfUse's check, that a field's initial value does
+    /// not use self.
+    public fn bindInitializer(_ value: ExpressionSyntax, _ expected: TypeSymbol) -> BoundExpression {
+        pushScope()
+        var result = bindExpression(value, expectedType: expected.isError ? none : expected)
+        if !expected.isError {
+            result = convert(result, expected, value.node)
+        }
+
+        popScope()
+        return result
+    }
+
+    // -----------------------------------------------------------------------
+    // Scopes
+    // -----------------------------------------------------------------------
+
+    fn pushScope() {
+        locals.append(NameScope())
+    }
+
+    fn popScope() {
+        _ = locals.removeLast()
+    }
+
+    fn declare(_ name: String, _ symbol: Symbol) {
+        // '_' names nothing.
+        if name == "" || name == "_" || locals.isEmpty {
+            return
+        }
+
+        let names = locals[locals.count - 1]
+        if let earlier = names.lookup(name) {
+            var diagnostic = SableDiagnostic.error(.ERR_DuplicateDeclaration, symbol.location ?? TextSpan(start: 0, length: 0), "'\(name)' is already declared in this scope")
+            if let related = earlier.declaredHere("declared first here") {
+                diagnostic.related.append(related)
+            }
+
+            diagnosticList.append(diagnostic)
+            return
+        }
+
+        names.names.append(name)
+        names.symbols.append(symbol)
+    }
+
+    fn lookupLocal(_ name: String) -> Symbol? {
+        var i = locals.count - 1
+        while i >= 0 {
+            if let symbol = locals[i].lookup(name) {
+                return symbol
+            }
+
+            i -= 1
+        }
+
+        return none
+    }
+
+    // -----------------------------------------------------------------------
+    // Statements
+    // -----------------------------------------------------------------------
+
+    public fn bindStatement(_ statement: StatementSyntax) -> BoundStatement {
+        let node = statement.node
+        if let block = BlockSyntax.cast(node) {
+            return bindBlock(block)
+        }
+
+        if let declaration = LocalDeclarationStatementSyntax.cast(node) {
+            return bindLocalDeclaration(declaration)
+        }
+
+        if let expression = ExpressionStatementSyntax.cast(node) {
+            let value = bindExpression(expression.expression)
+            let result = BoundExpressionStatement(node, value)
+            record(node, result)
+            return result
+        }
+
+        if let returned = ReturnStatementSyntax.cast(node) {
+            return bindReturn(returned)
+        }
+
+        if EmptyStatementSyntax.cast(node) != none {
+            return BoundBlock(node, [], [])
+        }
+
+        // TODO(#496): the other statements of BindStatementCore.
+        return BoundErrorStatement(node)
+    }
+
+    fn bindBlock(_ block: BlockSyntax) -> BoundBlock {
+        pushScope()
+        var statements: BoundStatement[>..] = []
+        for statement in block.statements {
+            statements.append(bindStatement(statement))
+        }
+
+        var declared: LocalSymbol[>..] = []
+        for symbol in locals[locals.count - 1].symbols {
+            if let local = symbol as? LocalSymbol {
+                declared.append(local)
+            }
+        }
+
+        popScope()
+        let result = BoundBlock(block.node, declared, statements)
+        record(block.node, result)
+        return result
+    }
+
+    fn bindLocalDeclaration(_ declaration: LocalDeclarationStatementSyntax) -> BoundStatement {
+        let declarator = declaration.declarator
+        let isMutable = declaration.letOrVarKeyword.kind == SableKind.VarKeyword.raw
+        guard let binding = BindingPatternSyntax.cast(declarator.pattern.node) else {
+            // TODO(#496): BindPatternDeclaration.
+            return BoundErrorStatement(declaration.node)
+        }
+
+        var declaredType: TypeSymbol? = none
+        if let annotation = declarator.typeAnnotation {
+            declaredType = compilation.typeBinder.bindType(annotation.type, containingSymbol, scope)
+        }
+
+        // TODO(#496): 'async let'.
+        var initializer: BoundExpression? = none
+        if let initSyntax = declarator.initializer {
+            var value = bindExpression(initSyntax.value, expectedType: declaredType)
+            if let declared = declaredType {
+                value = convert(value, declared, initSyntax.value.node)
+            }
+
+            initializer = value
+        }
+
+        var type: TypeSymbol = declaredType ?? initializer.map { $0.type } ?? ErrorTypeSymbol.instance
+        let name = binding.identifier.text
+        if declaredType == none && initializer == none {
+            error(.ERR_CannotInferType, binding.identifier.span, "'\(name)' needs either a type annotation or an initialiser")
+        } else if declaredType == none, let value = initializer, Binder.isNone(value), let optional = value.type as? OptionalTypeSymbol, optional.underlyingType.isError {
+            error(.ERR_CannotInferType, binding.identifier.span, "'\(name)' needs a type annotation: 'none' alone does not say what it is optional of")
+            type = ErrorTypeSymbol.instance
+        }
+
+        let local = LocalSymbol(name, containingSymbol, declaration.node, isMutable)
+        let resolved = type
+        local.typeResolver = { resolved }
+        if let value = initializer, type is ReferenceTypeSymbol {
+            local.isWritableReference = BoundExpression.isWritableReference(value) && !(local.isMutable && BoundExpression.isRegionAllocation(value))
+        }
+
+        declare(local.name, local)
+        let result = BoundLocalDeclaration(declaration.node, local, initializer)
+        record(declaration.node, result)
+        return result
+    }
+
+    /// 'none', as a literal.
+    static fn isNone(_ expression: BoundExpression) -> Bool {
+        guard let literal = expression as? BoundLiteral else {
+            return false
+        }
+
+        return literal.value == none && literal.type is OptionalTypeSymbol
+    }
+
+    fn bindReturn(_ statement: ReturnStatementSyntax) -> BoundStatement {
+        let node = statement.node
+
+        // TODO(#496): an initialiser's 'return', a generator's, and a
+        // closure's whose result is being inferred.
+        guard let returned = statement.expression else {
+            if !returnType.equals(core.void) && !returnType.isError {
+                error(.ERR_ReturnValueRequired, statement.node.span, "this function returns '\(returnType.toDisplayString())', so 'return' needs a value")
+            }
+
+            let result = BoundReturn(node, none)
+            record(node, result)
+            return result
+        }
+
+        var value = bindExpression(returned, expectedType: returnType)
+        if returnType.equals(core.void) {
+            error(.ERR_ReturnValueNotAllowed, returned.node.span, "this function returns nothing, so 'return' takes no value")
+        } else {
+            value = convertResult(value, returned.node)
+        }
+
+        let result = BoundReturn(node, value)
+        record(node, result)
+        return result
+    }
+
+    /// Converts what a 'return' gives to the function's result type.
+    ///
+    /// TODO(#496): a 'some P' result (CheckOpaqueReturn, IsOwnResult).
+    fn convertResult(_ value: BoundExpression, _ syntax: SyntaxNode) -> BoundExpression {
+        return convert(value, returnType, syntax)
+    }
+
+    // -----------------------------------------------------------------------
+    // Expressions
+    // -----------------------------------------------------------------------
+
+    public fn bindExpression(_ expression: ExpressionSyntax, expectedType: TypeSymbol? = none) -> BoundExpression {
+        let result = bindExpressionCore(expression, expectedType)
+        bound[expression.node] = result
+        return result
+    }
+
+    fn bindExpressionCore(_ expression: ExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let node = expression.node
+        if let literal = LiteralExpressionSyntax.cast(node) {
+            return bindLiteral(literal, expectedType)
+        }
+
+        if let interpolated = InterpolatedStringExpressionSyntax.cast(node) {
+            return bindInterpolatedString(interpolated)
+        }
+
+        if let name = IdentifierNameSyntax.cast(node) {
+            // A name the parser had to make up stands for an expression it
+            // has already reported missing.
+            if name.identifier.isMissing {
+                return BoundError(node)
+            }
+
+            return bindNameAsValue(name.identifier.text, node)
+        }
+
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
+            return bindExpression(parenthesized.expression, expectedType: expectedType)
+        }
+
+        // TODO(#496): the other expressions of BindExpressionCore.
+        return BoundError(node)
+    }
+
+    fn bindLiteral(_ literal: LiteralExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let token = literal.token
+        let kind = token.kind
+        var type: TypeSymbol = ErrorTypeSymbol.instance
+        if kind == SableKind.IntegerLiteralToken.raw {
+            type = core.int
+        } else if kind == SableKind.FloatLiteralToken.raw {
+            type = core.f64
+        } else if kind == SableKind.CharLiteralToken.raw {
+            type = core.char
+        } else if kind == SableKind.StringLiteralToken.raw || kind == SableKind.MultilineStringLiteralToken.raw || kind == SableKind.RawStringLiteralToken.raw {
+            type = core.string
+        } else if kind == SableKind.TrueKeyword.raw || kind == SableKind.FalseKeyword.raw {
+            type = core.bool
+        } else if kind == SableKind.NoneKeyword.raw {
+            type = (expectedType as? OptionalTypeSymbol) ?? OptionalTypeSymbol(ErrorTypeSymbol.instance)
+        }
+
+        // A numeric literal takes the type the context asked for.
+        if let expected = expectedType, kind == SableKind.IntegerLiteralToken.raw || kind == SableKind.FloatLiteralToken.raw {
+            let target = (expected as? OptionalTypeSymbol)?.underlyingType ?? expected
+            if conversions.classify(type, target, true) == .LiteralTyping {
+                type = target
+            }
+        }
+
+        let result = BoundLiteral(literal.node, type, token.green.value.map { LiteralValue.Token($0) })
+
+        // '-128' is checked as a whole, where it is negated. An argument with
+        // no type asked of it yet is checked against its parameter's, once
+        // the call has chosen one.
+        if expectedType == none && Binder.isArgumentLiteral(literal.node) {
+            uncheckedArguments.append(result)
+        } else if !Binder.isNegated(literal.node) {
+            checkIntegerFits(result, type)
+        }
+
+        return result
+    }
+
+    /// Whether a literal is an argument's, or an element of an array literal
+    /// that is.
+    static fn isArgumentLiteral(_ literal: SyntaxNode) -> Bool {
+        guard let parent = Compilation.syntaxParent(literal) else {
+            return false
+        }
+
+        if ArgumentSyntax.cast(parent) != none {
+            return true
+        }
+
+        guard ArrayExpressionSyntax.cast(parent) != none, let outer = Compilation.syntaxParent(parent) else {
+            return false
+        }
+
+        return ArgumentSyntax.cast(outer) != none
+    }
+
+    /// Whether a literal is the operand of a prefix '-'.
+    static fn isNegated(_ literal: SyntaxNode) -> Bool {
+        guard let parent = Compilation.syntaxParent(literal), let unary = PrefixUnaryExpressionSyntax.cast(parent) else {
+            return false
+        }
+
+        return unary.operatorToken.kind == SableKind.MinusToken.raw
+    }
+
+    /// Reports an integer literal that its type cannot hold.
+    ///
+    /// TODO(#496): the check itself, with Core.IntegerRange, once a value
+    /// beyond an I128 can be compared here (the C# uses BigInteger).
+    fn checkIntegerFits(_ literal: BoundLiteral, _ type: TypeSymbol) { }
+
+    fn bindInterpolatedString(_ syntax: InterpolatedStringExpressionSyntax) -> BoundExpression {
+        var parts: BoundExpression[>..] = []
+        var formats: BoundFormatSpec?[>..] = []
+        for content in syntax.contents {
+            if let hole = InterpolationSyntax.cast(content.node) {
+                let part = asValue(bindExpression(hole.expression))
+                parts.append(part)
+
+                // TODO(#496): BindFormatSpec.
+                formats.append(none)
+            }
+        }
+
+        return BoundInterpolatedString(syntax.node, core.string, parts, formats)
+    }
+
+    /// A name used as a value.
+    ///
+    /// TODO(#496): the rest of BindNameAsValue: local types, 'field', the
+    /// enclosing type's members, the module, imports, Sable.Core, type
+    /// parameters, and the diagnostics for a name that is hidden or not
+    /// there.
+    fn bindNameAsValue(_ name: String, _ syntax: SyntaxNode) -> BoundExpression {
+        if let local = lookupLocal(name) {
+            if let symbol = local as? LocalSymbol {
+                // TODO(#496): an 'async let', read awaited (AwaitedLocal).
+                return BoundLocalAccess(syntax, symbol)
+            }
+
+            if let parameter = local as? ParameterSymbol {
+                return BoundParameterAccess(syntax, parameter)
+            }
+
+            if let function = local as? FunctionSymbol {
+                return BoundFunctionGroup(syntax, none, [function])
+            }
+
+            return BoundError(syntax)
+        }
+
+        return BoundError(syntax)
+    }
+
+    /// An expression used where nothing says what type it should be.
+    ///
+    /// TODO(#496): a named function, materialised as a value (Materialize).
+    fn asValue(_ expression: BoundExpression) -> BoundExpression {
+        return expression
+    }
+
+    // -----------------------------------------------------------------------
+    // Conversions
+    // -----------------------------------------------------------------------
+
+    /// An expression converted to the type its place wants, or an error
+    /// where there is no conversion.
+    ///
+    /// TODO(#496): what Convert does with a function group (Materialize),
+    /// an argument's array literal, a union case without its payload, array
+    /// and range literals taking their element type, a variable-size value
+    /// held as an existential, a 'T!', a conditional reference, and a
+    /// reference to something that is not a place.
+    fn convert(_ expression: BoundExpression, _ target: TypeSymbol, _ syntax: SyntaxNode) -> BoundExpression {
+        if expression.type.equals(target) {
+            return expression
+        }
+
+        let conversion = conversions.classify(expression.type, target, Binder.isLiteral(expression))
+        guard let kind = conversion else {
+            if !expression.hasError && !target.isError {
+                error(.ERR_TypeMismatch, syntax.span, Binder.describeMismatch(target, expression.type))
+            }
+
+            return BoundError(syntax, [expression])
+        }
+
+        if kind == .Identity {
+            return expression
+        }
+
+        if kind == .Open {
+            return BoundConversion(syntax, target, expression, .Open)
+        }
+
+        // An array as a slice of it, a metatype as a Type: the same value,
+        // with the wanted type.
+        if kind == .ArrayView || kind == .MetatypeErasure {
+            let viewed = BoundConversion(syntax, target, expression, .Identity)
+            if syntax == expression.syntax {
+                bound[syntax] = viewed
+            }
+
+            return viewed
+        }
+
+        var operand = expression
+        if kind == .OptionalWrap, let promoted = target as? OptionalTypeSymbol {
+            if let step = conversions.classify(expression.type, promoted.underlyingType, Binder.isLiteral(expression)), step != .Identity {
+                operand = convert(expression, promoted.underlyingType, syntax)
+            }
+        }
+
+        let converted = BoundConversion(syntax, target, operand, kind)
+        if syntax == expression.syntax {
+            bound[syntax] = converted
+        }
+
+        return converted
+    }
+
+    /// Whether an expression is a literal, whose type the context may give.
+    static fn isLiteral(_ expression: BoundExpression) -> Bool {
+        if expression is BoundLiteral || expression is BoundArray || expression is BoundDictionary {
+            return true
+        }
+
+        guard let range = expression as? BoundRange else {
+            return false
+        }
+
+        return (range.lower == none || range.lower! is BoundLiteral) && (range.upper == none || range.upper! is BoundLiteral)
+    }
+
+    static fn describeMismatch(_ target: TypeSymbol, _ found: TypeSymbol) -> String {
+        let wanted = target.toDisplayString()
+        let actual = found.toDisplayString()
+        if wanted != actual {
+            return "expected '\(wanted)' but found '\(actual)'"
+        }
+
+        // TODO(#496): two 'some P' of different origins (DescribeOpaqueOrigin).
+        return "expected '\(wanted)' but found a different type also written '\(actual)'"
+    }
+}

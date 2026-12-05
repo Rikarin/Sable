@@ -496,10 +496,7 @@ public static class SyntaxFormatter {
 
             var inactive = before >= 0 && trivia[before].Kind == SyntaxKind.DisabledTextTrivia;
             var text = trivia[index].Text.AsSpan(1);
-            var length = 0;
-            while (length < text.Length && SyntaxFacts.IsIdentifierContinue(text[length])) {
-                length++;
-            }
+            var length = SyntaxFacts.IdentifierContinueLength(text);
 
             switch (text[..length]) {
                 case "if":

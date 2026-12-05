@@ -274,6 +274,86 @@ public sealed class LexerTests {
         Assert.Contains(diagnostics, static d => d.Code == ErrorCode.ERR_UnexpectedCharacter);
     }
 
+    // ---- Identifiers are UAX #31 (spec/lexical.md §3) -----------------------
+
+    [Theory]
+    [InlineData("café")] // e + COMBINING ACUTE ACCENT
+    [InlineData("x̣̃")] // two combining marks
+    [InlineData("\U0001D465")] // MATHEMATICAL ITALIC SMALL X, outside the BMP
+    [InlineData("a\U0001D7D9")] // MATHEMATICAL DOUBLE-STRUCK DIGIT ONE continues
+    [InlineData("\U00020000\U0002A6D6")] // CJK ideographs in plane 2
+    [InlineData("क्ष")] // Devanagari, with a virama
+    [InlineData("a‿⁀b")] // connector punctuation continues
+    [InlineData("x·y")] // MIDDLE DOT is Other_ID_Continue
+    [InlineData("℘")] // SCRIPT CAPITAL P is Other_ID_Start
+    [InlineData("Ⅰ")] // ROMAN NUMERAL ONE is a letter number
+    public void LexesUax31Identifiers(string text) {
+        var (tokens, diagnostics) = TestHelpers.LexWithDiagnostics(text);
+        Assert.Empty(diagnostics);
+        var token = Assert.Single(tokens, static t => t.Kind != SyntaxKind.EndOfFile);
+        Assert.Equal(SyntaxKind.IdentifierToken, token.Kind);
+        Assert.Equal(text, token.Text);
+    }
+
+    [Fact]
+    public void ADecomposedIdentifierCarriesItsNfcName() {
+        var decomposed = TestHelpers.LexSingle("café");
+        var precomposed = TestHelpers.LexSingle("café");
+
+        Assert.Equal("café", decomposed.Text);
+        Assert.Equal("café", decomposed.Value);
+        Assert.Null(precomposed.Value);
+        Assert.Equal(precomposed.Text, decomposed.Value);
+    }
+
+    [Theory]
+    [InlineData("́x")] // a combining mark cannot begin a name
+    [InlineData("٣")] // ARABIC-INDIC DIGIT THREE cannot begin one either
+    [InlineData("ⸯ")] // VERTICAL TILDE is a letter, but Pattern_Syntax
+    [InlineData("ͺ")] // GREEK YPOGEGRAMMENI: its NFKC form begins with a space
+    [InlineData("ﱞ")] // an Arabic ligature whose NFKC form begins with a space
+    public void RejectsWhatCannotBeginAnIdentifier(string text) {
+        var (tokens, diagnostics) = TestHelpers.LexWithDiagnostics(text);
+        Assert.Contains(diagnostics, static d => d.Code == ErrorCode.ERR_UnexpectedCharacter);
+        Assert.Equal(SyntaxKind.BadToken, tokens[0].Kind);
+    }
+
+    [Theory]
+    [InlineData("aͺb")]
+    [InlineData("aﹰb")]
+    [InlineData("a\U0001F600b")]
+    public void StopsAnIdentifierAtWhatCannotContinueIt(string text) {
+        var (tokens, diagnostics) = TestHelpers.LexWithDiagnostics(text);
+        Assert.Single(diagnostics, static d => d.Code == ErrorCode.ERR_UnexpectedCharacter);
+        Assert.Equal(
+            [SyntaxKind.IdentifierToken, SyntaxKind.BadToken, SyntaxKind.IdentifierToken, SyntaxKind.EndOfFile],
+            tokens.Select(static t => t.Kind)
+        );
+        Assert.Equal("a", tokens[0].Text);
+    }
+
+    [Fact]
+    public void AnUnexpectedCharacterOutsideTheBmpIsReportedOnce() {
+        var (tokens, diagnostics) = TestHelpers.LexWithDiagnostics("let x = \U0001F600");
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal(ErrorCode.ERR_UnexpectedCharacter, diagnostic.Code);
+        Assert.Equal("unexpected character '\U0001F600' (U+1F600)", diagnostic.Message);
+        Assert.Equal(new TextSpan(8, 2), diagnostic.Span);
+        Assert.Single(tokens, static t => t.Kind == SyntaxKind.BadToken);
+    }
+
+    [Fact]
+    public void AnUnpairedSurrogateIsReportedByItsCodeUnit() {
+        var (_, diagnostics) = TestHelpers.LexWithDiagnostics("let x = \uD835");
+        Assert.Equal("unexpected unpaired surrogate U+D835", Assert.Single(diagnostics).Message);
+    }
+
+    [Fact]
+    public void AnInvisibleUnexpectedCharacterIsNamedByCodePoint() {
+        var (_, diagnostics) = TestHelpers.LexWithDiagnostics("let x​ = 1");
+        Assert.Equal("unexpected character U+200B", Assert.Single(diagnostics).Message);
+    }
+
     [Fact]
     public void DiagnosticFormatsWithCaret() {
         var source = new SourceText("let x = §\n", "test.sb");

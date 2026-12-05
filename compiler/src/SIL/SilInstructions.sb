@@ -1,0 +1,1725 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilModel.cs, its second part: values, locations, and every
+// instruction; and SharedStorage, the storage dynamic exclusivity checks.
+//
+// A value is equal only to itself, and hashed by a number of its own given
+// as it is made (as Symbol is in Compiler.Symbols): the C# keys its tables
+// of values by reference, and Sable has no hashing by identity yet
+// (docs/selfhost.md, gap 3).
+//
+// An instruction's 'block' is optional here: the C#'s is a non-null
+// property set when the instruction is appended ('null!' before).
+//
+// The C#'s Clone copies an instruction with MemberwiseClone; here each
+// instruction class writes its own copy ('copied()'), which 'clone' then
+// gives its operands and targets.
+//
+// Renamed from the C#, for keywords: an instruction's Field is
+// 'fieldIndex', its Case 'caseIndex', SwitchEnumInst's Default
+// 'defaultTarget' and its cases' Case 'caseIndex'. A property the C#
+// stores in place of an overridden Type is 'storedType'.
+
+import Sable.Collections
+
+/// Something an instruction can use: a block argument, or an instruction's result.
+public abstract class SilValue: Hashable {
+    static var made: Int = 0
+
+    /// The order it was made in, which keys it in a table.
+    public let serial: Int
+
+    init() {
+        SilValue.made += 1
+        serial = SilValue.made
+    }
+
+    public abstract var type: SilType { get }
+
+    public operator == (lhs: SilValue, rhs: SilValue) -> Bool {
+        return lhs === rhs
+    }
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(serial)
+    }
+}
+
+/// How a value is held (docs/04 §2.1). A trivial value has nothing to
+/// track. An owned one must be consumed exactly once on every path — by a
+/// store, a return, a branch, an aggregate taking it in, or
+/// 'destroy_value'. A guaranteed one is borrowed: it may be used, and
+/// copied, while whatever it was borrowed from is alive, but never consumed.
+public enum Ownership {
+    Trivial
+    Owned
+    Guaranteed
+}
+
+/// A value passed into a block: a function's parameters, or what a branch sends.
+///
+/// A function's parameters are guaranteed: the caller keeps them alive for
+/// the call. Other arguments are owned, except where a 'switch_enum' hands
+/// a block the payload it borrows from the enum, marked '@guaranteed' in
+/// SIL text.
+public final class SilArgument: SilValue {
+    public unowned let block: SilBlock
+    let argumentType: SilType
+
+    /// True for an argument that borrows rather than owns, outside the entry block.
+    public let isGuaranteed: Bool
+
+    public init(_ block: SilBlock, _ type: SilType, guaranteed: Bool = false) {
+        self.block = block
+        argumentType = type
+        isGuaranteed = guaranteed
+        super.init()
+    }
+
+    public override var type: SilType => argumentType
+}
+
+/// Where in the source an instruction came from: one-based line and column,
+/// and the lexical scope it is in — 0 for the function's own, otherwise one
+/// of SilFunction.scopes, counted from 1.
+///
+/// Code the inliner copied keeps the call's position, which is what every
+/// pass and a trap's message go by; 'inlined' says where in the callee it
+/// was written, for a debugger to show the inlined frame.
+public struct SilLocation {
+    public let line: Int
+    public let column: Int
+    public let scope: Int
+
+    /// For code inlined at this position: the function it was copied from,
+    /// and its place there; none for code written here.
+    public var inlined: SilInlined? = none
+
+    public init(_ line: Int, _ column: Int, scope: Int = 0, inlined: SilInlined? = none) {
+        self.line = line
+        self.column = column
+        self.scope = scope
+        self.inlined = inlined
+    }
+
+    public var description: String => "\(line):\(column)"
+}
+
+/// Where inlined code was written: in 'callee', at 'at' — whose own
+/// 'inlined' goes on, for code the callee had inlined in turn.
+public final class SilInlined {
+    public let callee: SilFunction
+    public let at: SilLocation
+
+    public init(_ callee: SilFunction, _ at: SilLocation) {
+        self.callee = callee
+        self.at = at
+    }
+}
+
+/// A block of a function's source that its locals can be declared in: the
+/// scope it is inside (0 for the function's), and where it starts.
+public struct SilScope {
+    public let parent: Int
+    public let line: Int
+    public let column: Int
+
+    public init(_ parent: Int, _ line: Int, _ column: Int) {
+        self.parent = parent
+        self.line = line
+        self.column = column
+    }
+}
+
+/// How unspecialised code finds an associated type's metadata (#297): the
+/// 'index'-th associated type of 'protocolName' in the witness table of
+/// 'base''s conformance to it — the table the function is given as its
+/// parameter 'table', through the bases 'path' names, or, with no table
+/// given, the registry's for the base's metadata. 'name' and 'base' are
+/// OpaqueType names.
+public struct SilAssociatedMetadata {
+    public let name: String
+    public let base: String
+    public let protocolName: String
+    public let index: Int
+    public let table: String?
+    public let path: Int[>..]
+
+    public init(_ name: String, _ base: String, _ protocolName: String, _ index: Int, _ table: String?, _ path: Int[>..]) {
+        self.name = name
+        self.base = base
+        self.protocolName = protocolName
+        self.index = index
+        self.table = table
+        self.path = path
+    }
+}
+
+/// One SIL instruction. An instruction that produces a value is itself the
+/// value, as in Swift's SIL, so a use names the instruction.
+public abstract class SilInstruction: SilValue {
+    var operandList: SilValue[>..]
+
+    init(_ operands: SilValue[>..] = []) {
+        operandList = operands
+        super.init()
+    }
+
+    /// The block it is in, once appended to one.
+    public internal(set) weak var block: SilBlock? = none
+
+    /// Where a trap here happened, as 'file:line:column', for an
+    /// instruction inlined from another function: its place there, which
+    /// its 'location', the call's, no longer says. None for one in the
+    /// function it was written in.
+    public var inlinedSite: String? = none
+
+    /// The place a trap at this instruction reports: where it was written,
+    /// or none when that is not known.
+    public fn trapSite(_ function: SilFunction) -> String? {
+        if let site = inlinedSite {
+            return site
+        }
+
+        if let at = location, let file = function.sourceFile {
+            return "\(file):\(at.line):\(at.column)"
+        }
+
+        return none
+    }
+
+    /// The source position it was lowered from, for debug information.
+    public var location: SilLocation? = none
+
+    public var operands: SilValue[>..] => operandList
+
+    fn setOperand(_ index: Int, _ value: SilValue) {
+        operandList[index] = value
+    }
+
+    /// All its operands replaced: a call's, given other arguments (ExplodeArguments).
+    fn replaceOperands(_ operands: SilValue[>..]) {
+        operandList = operands
+    }
+
+    /// The instruction made again with the same fields: the C#'s
+    /// MemberwiseClone, but for its block, location and operands, which
+    /// 'clone' sets.
+    abstract fn copied() -> SilInstruction
+
+    /// A copy, for another block — what the inliner makes of a callee's
+    /// body: the same operands, each passed through 'value', and the same
+    /// targets, through 'block'.
+    fn clone(_ value: (SilValue) -> SilValue, _ block: (SilBlock) -> SilBlock) -> SilInstruction {
+        var copy: SilInstruction
+        if let switchEnum = self as? SwitchEnumInst {
+            var cases: (caseIndex: Int, target: SilBlock)[>..] = []
+            for c in switchEnum.cases {
+                cases.append((caseIndex: c.caseIndex, target: block(c.target)))
+            }
+
+            var fallback: SilBlock? = none
+            if let target = switchEnum.defaultTarget {
+                fallback = block(target)
+            }
+
+            let made = SwitchEnumInst(switchEnum.value, cases, fallback)
+            made.takes = switchEnum.takes
+            copy = made
+        } else {
+            copy = copied()
+        }
+
+        var operands: SilValue[>..] = []
+        for operand in operandList {
+            operands.append(value(operand))
+        }
+
+        copy.operandList = operands
+        copy.block = none
+        copy.inlinedSite = inlinedSite
+        copy.location = location
+        if let branch = copy as? BranchInst {
+            branch.target = block(branch.target)
+        } else if let conditional = copy as? CondBranchInst {
+            conditional.whenTrue = block(conditional.whenTrue)
+            conditional.whenFalse = block(conditional.whenFalse)
+        } else if let tryApply = copy as? TryApplyInst {
+            tryApply.normal = block(tryApply.normal)
+            tryApply.error = block(tryApply.error)
+        }
+
+        return copy
+    }
+
+    /// The text that names the instruction in SIL: 'apply', 'cond_br'.
+    public abstract var opcode: String { get }
+
+    /// True when the instruction produces a value that can be named.
+    public open var hasResult: Bool => true
+
+    /// True for an instruction that ends a block.
+    public open var isTerminator: Bool => false
+
+    public override var type: SilType => SilType.unit
+}
+
+/// 'integer_literal $Int, 42', or '$Bool, 1' for true.
+///
+/// A 128-bit literal keeps all its bits in 'wideValue', read as signed: a
+/// 'U128' past 'I128''s range is held as the negative number with the same
+/// bits, as a 'U64' is in 'value'.
+public final class IntegerLiteralInst: SilInstruction {
+    let storedType: SilType
+
+    public let wideValue: I128
+
+    public init(_ type: SilType, _ value: Int) {
+        storedType = type
+        wideValue = I128(value)
+        super.init()
+    }
+
+    public init(_ type: SilType, wide value: I128) {
+        storedType = type
+        wideValue = value
+        super.init()
+    }
+
+    public override var type: SilType => storedType
+
+    /// The value's low 64 bits: all of it for any type narrower than 128 bits.
+    public var value: Int => Int.truncating(wideValue)
+
+    public override var opcode: String => "integer_literal"
+
+    override fn copied() -> SilInstruction => IntegerLiteralInst(storedType, wide: wideValue)
+}
+
+/// 'float_literal $F64, 1.5'.
+public final class FloatLiteralInst: SilInstruction {
+    let storedType: SilType
+    public let value: F64
+
+    public init(_ value: F64, _ type: SilType? = none) {
+        self.value = value
+        storedType = type ?? SilType.f64
+        super.init()
+    }
+
+    public override var type: SilType => storedType
+
+    public override var opcode: String => "float_literal"
+
+    override fn copied() -> SilInstruction => FloatLiteralInst(value, storedType)
+}
+
+/// 'metadata $T': the type's metadata (docs/06 §6.2) — its kind, layout,
+/// value witnesses, fields and conformances, as TypeMetadata describes
+/// them. Natively a constant record, one per type in the program; in the
+/// interpreter, its model.
+public final class MetadataInst: SilInstruction {
+    public let described: SilType
+
+    public init(_ described: SilType) {
+        self.described = described
+        super.init()
+    }
+
+    public override var type: SilType => SilType.metadata
+
+    public override var opcode: String => "metadata"
+
+    override fn copied() -> SilInstruction => MetadataInst(described)
+}
+
+/// 'string_literal "hello"': an immortal string.
+public final class StringLiteralInst: SilInstruction {
+    public let value: String
+
+    public init(_ value: String) {
+        self.value = value
+        super.init()
+    }
+
+    public override var type: SilType => SilType.string
+
+    public override var opcode: String => "string_literal"
+
+    override fn copied() -> SilInstruction => StringLiteralInst(value)
+}
+
+/// 'builtin "add_Int"(%0, %1) : $Int': an operation the compiler knows,
+/// named in SilBuiltins. One that gives '()', such as 'print_String', is
+/// run for its effect and names nothing.
+public final class BuiltinInst: SilInstruction {
+    public private(set) var name: String
+    let storedType: SilType
+
+    /// 'builtin [in_bounds]': an element access whose index a pass has
+    /// proved in range — once, before a loop (VersionLoops) — so that it is
+    /// not checked again: no compare, no trap, nothing to stop LLVM
+    /// vectorising the loop. On a division or remainder of an integer, its
+    /// divisor checked so before the loop: neither 0 nor, if signed, -1, so
+    /// that it cannot trap.
+    public var inBounds: Bool = false
+
+    /// 'builtin [no_overflow]': wrapping arithmetic of an Int a pass has
+    /// proved never wraps (ProveNoOverflow), so that LLVM is told so
+    /// ('add nsw') as the checked operation told it: what it knew of an
+    /// index's range it keeps.
+    public var noOverflow: Bool = false
+
+    /// An element access in a loop that writes one array only, made in the
+    /// function just before the loop and seen by nothing else in it
+    /// (CanonicalLoops): on that array's 'array_set_unique', the array's
+    /// number, from 1; on an 'array_get' in the loop, the number of the
+    /// array it is not. LLVM is told so (scoped noalias metadata), and
+    /// checks no overlap at run time. Zero for any other access. Known
+    /// within a build alone; SIL read as text does not say so.
+    public var aliasScope: Int = 0
+
+    /// 'builtin [reassoc]': a floating-point addition, subtraction,
+    /// multiplication or division written in a function marked
+    /// '@reassociate', which may be regrouped (LLVM's 'reassoc'): a float
+    /// sum then vectorises, adding in another order, with results that may
+    /// differ in their last bits. Kept on the instruction, so that it goes
+    /// with it where it is inlined, and no further.
+    public var reassociate: Bool = false
+
+    public init(_ name: String, _ type: SilType, _ operands: SilValue[>..] = []) {
+        self.name = name
+        storedType = type
+        super.init(operands)
+    }
+
+    /// The same operation, differently made: 'inline_new' on the stack.
+    public fn rename(_ name: String) {
+        self.name = name
+    }
+
+    /// Whether a builtin is the floating-point arithmetic '@reassociate' lets regroup.
+    public static fn reassociable(_ name: String) -> Bool {
+        match name {
+            case "add_F64", "sub_F64", "mul_F64", "div_F64", "add_F32", "sub_F32", "mul_F32", "div_F32" => return true
+            default                                                                                     => return false
+        }
+    }
+
+    public override var type: SilType => storedType
+
+    public override var hasResult: Bool => type != SilType.unit
+
+    public override var opcode: String => "builtin"
+
+    override fn copied() -> SilInstruction {
+        let copy = BuiltinInst(name, storedType, operandList)
+        copy.inBounds = inBounds
+        copy.noOverflow = noOverflow
+        copy.aliasScope = aliasScope
+        copy.reassociate = reassociate
+        return copy
+    }
+}
+
+/// 'struct $Point (%0, %1)': a struct from its fields, in order.
+public final class StructInst: SilInstruction {
+    public let structType: StructType
+
+    /// 'struct [borrowed]': made of fields it borrows, and itself borrowed,
+    /// as long as they are — consuming none, never destroyed: what an
+    /// unmanaged slot holds of a view of borrowed storage,
+    /// 'let bytes = text.utf8' (BorrowLets, #477).
+    public var borrowed: Bool = false
+
+    public init(_ type: StructType, _ fields: SilValue[>..]) {
+        structType = type
+        super.init(fields)
+    }
+
+    public override var type: SilType => structType
+
+    public override var opcode: String => "struct"
+
+    override fn copied() -> SilInstruction {
+        let copy = StructInst(structType, operandList)
+        copy.borrowed = borrowed
+        return copy
+    }
+}
+
+/// 'struct_extract %0, #x': one field of a struct value.
+public final class StructExtractInst: SilInstruction {
+    public let fieldIndex: Int
+
+    public init(_ value: SilValue, _ field: Int) {
+        fieldIndex = field
+        super.init([value])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public override var type: SilType => (value.type as! StructType).fields[fieldIndex].type
+
+    public override var opcode: String => "struct_extract"
+
+    override fn copied() -> SilInstruction => StructExtractInst(value, fieldIndex)
+}
+
+/// 'struct_extract [take] %0, #bytes': the one field of an owned struct
+/// that needs destroying, taken out of it — the struct, which has no deinit
+/// and only trivial fields besides, is consumed. What 'copy_value' of a
+/// 'struct_extract', then 'destroy_value' of the struct, comes to
+/// (OwnUpcasts): a digest's bytes kept from the digest a function gave.
+public final class StructTakeInst: SilInstruction {
+    public let fieldIndex: Int
+
+    public init(_ value: SilValue, _ field: Int) {
+        fieldIndex = field
+        super.init([value])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public override var type: SilType => (value.type as! StructType).fields[fieldIndex].type
+
+    public override var opcode: String => "struct_extract"
+
+    /// Whether a field can be taken out of a struct of the type: the only
+    /// one with anything to destroy, of a struct with no deinit, held as a
+    /// value.
+    public static fn canTake(_ type: SilType, _ field: Int) -> Bool {
+        guard let structType = type as? StructType, structType.deinitFunction == none, !structType.isInline, !structType.isNoncopyable else {
+            return false
+        }
+
+        if SilType.isIndirect(structType) || SilType.isInMemory(structType) || field >= structType.fields.count {
+            return false
+        }
+
+        for (i, f) in structType.fields.enumerated() {
+            if i != field && !f.type.isTrivial {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    override fn copied() -> SilInstruction => StructTakeInst(value, fieldIndex)
+}
+
+/// 'struct_element_addr %0, #x': the address of one field of a struct in memory.
+public final class StructElementAddrInst: SilInstruction {
+    public let fieldIndex: Int
+
+    public init(_ address: SilValue, _ field: Int) {
+        fieldIndex = field
+        super.init([address])
+    }
+
+    public var address: SilValue => operands[0]
+
+    public override var type: SilType => SilType.address(((address.type as! AddressType).pointee as! StructType).fields[fieldIndex].type)
+
+    public override var opcode: String => "struct_element_addr"
+
+    override fn copied() -> SilInstruction => StructElementAddrInst(address, fieldIndex)
+}
+
+/// 'tuple $(Int, Bool) (%0, %1)'.
+public final class TupleInst: SilInstruction {
+    public let tupleType: TupleType
+
+    public init(_ type: TupleType, _ elements: SilValue[>..]) {
+        tupleType = type
+        super.init(elements)
+    }
+
+    public override var type: SilType => tupleType
+
+    public override var opcode: String => "tuple"
+
+    override fn copied() -> SilInstruction => TupleInst(tupleType, operandList)
+}
+
+/// 'tuple_extract %0, 1'.
+public final class TupleExtractInst: SilInstruction {
+    public let element: Int
+
+    public init(_ value: SilValue, _ element: Int) {
+        self.element = element
+        super.init([value])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public override var type: SilType => (value.type as! TupleType).elements[element]
+
+    public override var opcode: String => "tuple_extract"
+
+    override fn copied() -> SilInstruction => TupleExtractInst(value, element)
+}
+
+/// 'tuple_element_addr %0, 1'.
+public final class TupleElementAddrInst: SilInstruction {
+    public let element: Int
+
+    public init(_ address: SilValue, _ element: Int) {
+        self.element = element
+        super.init([address])
+    }
+
+    public var address: SilValue => operands[0]
+
+    public override var type: SilType => SilType.address(((address.type as! AddressType).pointee as! TupleType).elements[element])
+
+    public override var opcode: String => "tuple_element_addr"
+
+    override fn copied() -> SilInstruction => TupleElementAddrInst(address, element)
+}
+
+/// 'enum_payload_addr %0, #Some': the address of the payload of an enum in
+/// memory, which holds that case — a switch on it said so — for a change of
+/// the payload where it is, as a field's is changed through
+/// 'struct_element_addr': 'entries[i]?.value = v', with no copy of the
+/// payload taken out and written back. Nothing may store another case into
+/// the enum while the address is used.
+public final class EnumPayloadAddrInst: SilInstruction {
+    public let caseIndex: Int
+
+    public init(_ address: SilValue, _ caseIndex: Int) {
+        self.caseIndex = caseIndex
+        super.init([address])
+    }
+
+    public var address: SilValue => operands[0]
+
+    public var enumType: EnumType => (address.type as! AddressType).pointee as! EnumType
+
+    public override var type: SilType {
+        get {
+            if let pointer = address.type as? AddressType, let enumType = pointer.pointee as? EnumType, caseIndex < enumType.cases.count, let payload = enumType.cases[caseIndex].payload {
+                return SilType.address(payload)
+            }
+
+            return SilType.unit
+        }
+    }
+
+    public override var opcode: String => "enum_payload_addr"
+
+    override fn copied() -> SilInstruction => EnumPayloadAddrInst(address, caseIndex)
+}
+
+/// 'enum $Shape, #Circle, %0', or without a payload for a case that has none.
+public final class EnumInst: SilInstruction {
+    public let enumType: EnumType
+    public let caseIndex: Int
+
+    public init(_ type: EnumType, _ caseIndex: Int, _ payload: SilValue?) {
+        enumType = type
+        self.caseIndex = caseIndex
+        if let value = payload {
+            super.init([value])
+        } else {
+            super.init([])
+        }
+    }
+
+    public var payload: SilValue? => operands.isEmpty ? none : operands[0]
+
+    public override var type: SilType => enumType
+
+    public override var opcode: String => "enum"
+
+    override fn copied() -> SilInstruction => EnumInst(enumType, caseIndex, payload)
+}
+
+/// 'cond_fail %0, "message"': stops the program with the message when the condition is true.
+public final class CondFailInst: SilInstruction {
+    public let message: String
+
+    public init(_ condition: SilValue, _ message: String) {
+        self.message = message
+        super.init([condition])
+    }
+
+    public var condition: SilValue => operands[0]
+
+    public override var hasResult: Bool => false
+
+    public override var opcode: String => "cond_fail"
+
+    override fn copied() -> SilInstruction => CondFailInst(condition, message)
+}
+
+/// 'alloc_stack $T': storage in the current frame, popped by 'dealloc_stack'.
+///
+/// Storage for a non-trivial type starts empty, holding no value and
+/// nothing to release: 'store [assign]' into it destroys nothing, and
+/// 'destroy_addr' of it does nothing. So a slot can be assigned on every
+/// path without knowing whether it was assigned before, and destroyed once
+/// where the function leaves. Natively, empty is all zeros.
+public final class AllocStackInst: SilInstruction {
+    public let elementType: SilType
+
+    /// The source variable the slot holds, for a debugger; none for a
+    /// temporary. Set as it is made (the C#'s init).
+    public var variableName: String? = none
+
+    /// 'alloc_stack [unmanaged]': holds a reference without owning it —
+    /// stored without a copy, never destroyed — where something else
+    /// provably keeps it alive (BorrowFields).
+    public var unmanaged: Bool = false
+
+    public init(_ elementType: SilType, variableName: String? = none) {
+        self.elementType = elementType
+        self.variableName = variableName
+        super.init()
+    }
+
+    public override var type: SilType => SilType.address(elementType)
+
+    public override var opcode: String => "alloc_stack"
+
+    override fn copied() -> SilInstruction {
+        let copy = AllocStackInst(elementType, variableName: variableName)
+        copy.unmanaged = unmanaged
+        return copy
+    }
+}
+
+/// 'dealloc_stack %0': frees the most recent 'alloc_stack'.
+public final class DeallocStackInst: SilInstruction {
+    public init(_ address: SilValue) {
+        super.init([address])
+    }
+
+    public var address: SilValue => operands[0]
+
+    public override var hasResult: Bool => false
+
+    public override var opcode: String => "dealloc_stack"
+
+    override fn copied() -> SilInstruction => DeallocStackInst(address)
+}
+
+public enum LoadKind {
+    /// A trivial value: its bits.
+    Trivial
+
+    /// A copy of the value, which the storage keeps.
+    Copy
+
+    /// The value itself, leaving the storage empty.
+    Take
+}
+
+/// 'load [trivial|copy|take] %0': reads the value at an address.
+public final class LoadInst: SilInstruction {
+    /// Unless given, trivial for a trivial type and a copy otherwise.
+    public let kind: LoadKind
+
+    public init(_ address: SilValue, _ kind: LoadKind? = none) {
+        if let given = kind {
+            self.kind = given
+        } else if let pointer = address.type as? AddressType, !pointer.pointee.isTrivial {
+            self.kind = .Copy
+        } else {
+            self.kind = .Trivial
+        }
+
+        super.init([address])
+    }
+
+    public var address: SilValue => operands[0]
+
+    public override var type: SilType {
+        get {
+            if let pointer = address.type as? AddressType {
+                return pointer.pointee
+            }
+
+            return SilType.unit
+        }
+    }
+
+    public override var opcode: String => "load"
+
+    override fn copied() -> SilInstruction => LoadInst(address, kind)
+}
+
+public enum StoreKind {
+    /// The storage held nothing before.
+    Init
+
+    /// The storage may hold a value, which this destroys and replaces.
+    Assign
+}
+
+/// 'store %1 to [init] %0'.
+public final class StoreInst: SilInstruction {
+    public let kind: StoreKind
+
+    /// Stores into an object just made, which nothing else has seen
+    /// (InitFields): it is not shared with another task, so neither need
+    /// the value be. Known within a build alone; SIL read as text does not
+    /// say so.
+    public var intoFresh: Bool = false
+
+    public init(_ value: SilValue, _ address: SilValue, _ kind: StoreKind) {
+        self.kind = kind
+        super.init([value, address])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public var address: SilValue => operands[1]
+
+    public override var hasResult: Bool => false
+
+    public override var opcode: String => "store"
+
+    override fn copied() -> SilInstruction {
+        let copy = StoreInst(value, address, kind)
+        copy.intoFresh = intoFresh
+        return copy
+    }
+}
+
+/// 'load_borrow %0': the value in storage, borrowed rather than copied — no
+/// retain — until 'end_borrow'. Nothing may write the storage in between,
+/// which the verifier checks for a stack slot.
+public final class LoadBorrowInst: SilInstruction {
+    public init(_ address: SilValue) {
+        super.init([address])
+    }
+
+    public var address: SilValue => operands[0]
+
+    public override var type: SilType {
+        get {
+            if let pointer = address.type as? AddressType {
+                return pointer.pointee
+            }
+
+            return SilType.unit
+        }
+    }
+
+    public override var opcode: String => "load_borrow"
+
+    override fn copied() -> SilInstruction => LoadBorrowInst(address)
+}
+
+/// 'end_borrow %1': the end of a 'load_borrow'.
+public final class EndBorrowInst: SilInstruction {
+    public init(_ borrowed: SilValue) {
+        super.init([borrowed])
+    }
+
+    public var borrowed: SilValue => operands[0]
+
+    public override var hasResult: Bool => false
+
+    public override var opcode: String => "end_borrow"
+
+    override fn copied() -> SilInstruction => EndBorrowInst(borrowed)
+}
+
+/// 'load_weak %0': the object a weak reference holds, retained, or none if it is gone.
+public final class LoadWeakInst: SilInstruction {
+    public init(_ address: SilValue) {
+        super.init([address])
+    }
+
+    public var address: SilValue => operands[0]
+
+    // The verifier rejects the rest.
+    public override var type: SilType {
+        get {
+            if let pointer = address.type as? AddressType, let weakStorage = pointer.pointee as? WeakStorageType {
+                return weakStorage.optional
+            }
+
+            return SilType.unit
+        }
+    }
+
+    public override var opcode: String => "load_weak"
+
+    override fn copied() -> SilInstruction => LoadWeakInst(address)
+}
+
+/// 'store_weak %1 to %0': holds an optional's object weakly, borrowing the optional.
+public final class StoreWeakInst: SilInstruction {
+    public init(_ value: SilValue, _ address: SilValue) {
+        super.init([value, address])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public var address: SilValue => operands[1]
+
+    public override var hasResult: Bool => false
+
+    public override var opcode: String => "store_weak"
+
+    override fn copied() -> SilInstruction => StoreWeakInst(value, address)
+}
+
+/// 'load_unowned %0': the object an unowned reference holds, retained; a trap if it is gone.
+public final class LoadUnownedInst: SilInstruction {
+    public init(_ address: SilValue) {
+        super.init([address])
+    }
+
+    public var address: SilValue => operands[0]
+
+    // The verifier rejects the rest.
+    public override var type: SilType {
+        get {
+            if let pointer = address.type as? AddressType, let unownedStorage = pointer.pointee as? UnownedStorageType {
+                return unownedStorage.value
+            }
+
+            return SilType.unit
+        }
+    }
+
+    public override var opcode: String => "load_unowned"
+
+    override fn copied() -> SilInstruction => LoadUnownedInst(address)
+}
+
+/// 'store_unowned %1 to %0': holds an object without keeping it alive, borrowing it.
+public final class StoreUnownedInst: SilInstruction {
+    public init(_ value: SilValue, _ address: SilValue) {
+        super.init([value, address])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public var address: SilValue => operands[1]
+
+    public override var hasResult: Bool => false
+
+    public override var opcode: String => "store_unowned"
+
+    override fn copied() -> SilInstruction => StoreUnownedInst(value, address)
+}
+
+/// 'weak_copy_value %0': an optional's object held weakly, as a value —
+/// what a struct's 'weak' field holds — borrowing the optional. Its own
+/// until stored in the struct, or destroyed.
+public final class WeakCopyValueInst: SilInstruction {
+    public init(_ value: SilValue) {
+        super.init([value])
+    }
+
+    public var value: SilValue => operands[0]
+
+    // The verifier rejects the rest.
+    public override var type: SilType {
+        get {
+            if let optional = value.type as? EnumType {
+                return WeakStorageType(optional)
+            }
+
+            return value.type
+        }
+    }
+
+    public override var opcode: String => "weak_copy_value"
+
+    override fn copied() -> SilInstruction => WeakCopyValueInst(value)
+}
+
+/// 'unowned_copy_value %0': an object held unowned, as a value — what a
+/// struct's 'unowned' field holds — borrowing it.
+public final class UnownedCopyValueInst: SilInstruction {
+    /// The storage it makes, when it is not the class's counted one: an unsafe one's.
+    public let storage: UnownedStorageType?
+
+    public init(_ value: SilValue, _ storage: UnownedStorageType? = none) {
+        self.storage = storage
+        super.init([value])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public override var type: SilType {
+        get {
+            if let made = storage {
+                return made
+            }
+
+            if let referent = value.type as? ClassType {
+                return UnownedStorageType(referent)
+            }
+
+            return value.type
+        }
+    }
+
+    public override var opcode: String => "unowned_copy_value"
+
+    override fn copied() -> SilInstruction => UnownedCopyValueInst(value, storage)
+}
+
+/// 'strong_copy_weak_value %0': the object a weak value holds, retained, or
+/// none if it is gone — 'load_weak' of a value.
+public final class StrongCopyWeakValueInst: SilInstruction {
+    public init(_ value: SilValue) {
+        super.init([value])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public override var type: SilType {
+        get {
+            if let weakStorage = value.type as? WeakStorageType {
+                return weakStorage.optional
+            }
+
+            return value.type
+        }
+    }
+
+    public override var opcode: String => "strong_copy_weak_value"
+
+    override fn copied() -> SilInstruction => StrongCopyWeakValueInst(value)
+}
+
+/// 'strong_copy_unowned_value %0': the object an unowned value holds,
+/// retained; a trap if it is gone.
+public final class StrongCopyUnownedValueInst: SilInstruction {
+    public init(_ value: SilValue) {
+        super.init([value])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public override var type: SilType {
+        get {
+            if let unownedStorage = value.type as? UnownedStorageType {
+                return unownedStorage.value
+            }
+
+            return value.type
+        }
+    }
+
+    public override var opcode: String => "strong_copy_unowned_value"
+
+    override fn copied() -> SilInstruction => StrongCopyUnownedValueInst(value)
+}
+
+/// 'copy_value %0': a new owned copy of a value — a retain, for a reference.
+public final class CopyValueInst: SilInstruction {
+    public init(_ value: SilValue) {
+        super.init([value])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public override var type: SilType => value.type
+
+    public override var opcode: String => "copy_value"
+
+    override fn copied() -> SilInstruction => CopyValueInst(value)
+}
+
+/// 'destroy_value %0': consumes an owned value — a release, for a reference.
+public final class DestroyValueInst: SilInstruction {
+    /// 'destroy_value [uncounted]': the only reference to an object made in
+    /// the frame (docs/04 §3.7), which nothing ever copied: it is destroyed
+    /// where it is, its count neither read nor written. One that turns out
+    /// to be on the heap — a block that outgrew its room — is released as
+    /// any is.
+    public var uncounted: Bool = false
+
+    public init(_ value: SilValue) {
+        super.init([value])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public override var hasResult: Bool => false
+
+    public override var opcode: String => "destroy_value"
+
+    override fn copied() -> SilInstruction {
+        let copy = DestroyValueInst(value)
+        copy.uncounted = uncounted
+        return copy
+    }
+}
+
+/// 'destroy_addr %0': destroys the value in storage, leaving it empty.
+public final class DestroyAddrInst: SilInstruction {
+    /// 'destroy_addr [uncounted]': the storage holds only uncounted
+    /// objects; see DestroyValueInst.uncounted.
+    public var uncounted: Bool = false
+
+    public init(_ address: SilValue) {
+        super.init([address])
+    }
+
+    public var address: SilValue => operands[0]
+
+    public override var hasResult: Bool => false
+
+    public override var opcode: String => "destroy_addr"
+
+    override fn copied() -> SilInstruction {
+        let copy = DestroyAddrInst(address)
+        copy.uncounted = uncounted
+        return copy
+    }
+}
+
+/// 'alloc_ref $Node': a new object, its count one and every field empty.
+public final class AllocRefInst: SilInstruction {
+    public let classType: ClassType
+
+    /// 'alloc_ref [stack]': made in the frame, which it does not outlive (docs/04 §3.7).
+    public var onStack: Bool = false
+
+    /// 'alloc_ref [unassigned]': the box of a local declared without a
+    /// value, made where it is declared and kept in its slot before its
+    /// first assignment. Its field stays zero until then, as an unassigned
+    /// local's slot does, and is destroyed as one is: definite assignment
+    /// keeps it from being read.
+    public var unassigned: Bool = false
+
+    public init(_ type: ClassType) {
+        classType = type
+        super.init()
+    }
+
+    public override var type: SilType => classType
+
+    public override var opcode: String => "alloc_ref"
+
+    override fn copied() -> SilInstruction {
+        let copy = AllocRefInst(classType)
+        copy.onStack = onStack
+        copy.unassigned = unassigned
+        return copy
+    }
+}
+
+/// 'ref_element_addr %0, #next': the address of a field inside an object.
+public final class RefElementAddrInst: SilInstruction {
+    public let fieldIndex: Int
+
+    public init(_ reference: SilValue, _ field: Int) {
+        fieldIndex = field
+        super.init([reference])
+    }
+
+    public var reference: SilValue => operands[0]
+
+    public override var type: SilType => SilType.address((reference.type as! ClassType).fields[fieldIndex].type)
+
+    public override var opcode: String => "ref_element_addr"
+
+    override fn copied() -> SilInstruction => RefElementAddrInst(reference, fieldIndex)
+}
+
+/// 'partial_apply %f(%context) : $@thick (Int) -> Int': a closure — the
+/// code, whose last parameter takes the context, with the context object,
+/// which it consumes. With no context, the closure captured nothing and its
+/// context is null.
+public final class PartialApplyInst: SilInstruction {
+    let storedType: ThickFunctionType
+
+    public init(_ function: SilValue, _ context: SilValue?, _ type: ThickFunctionType) {
+        storedType = type
+        if let given = context {
+            super.init([function, given])
+        } else {
+            super.init([function])
+        }
+    }
+
+    public var function: SilValue => operands[0]
+
+    public var context: SilValue? => operands.count > 1 ? operands[1] : none
+
+    public override var type: SilType => storedType
+
+    public var thickType: ThickFunctionType => storedType
+
+    public override var opcode: String => "partial_apply"
+
+    override fn copied() -> SilInstruction => PartialApplyInst(function, context, storedType)
+}
+
+/// 'unchecked_ref_cast %0 : $Context': an 'Object' seen as the class it is
+/// known to be — a closure's context, inside its code. The result is
+/// borrowed from the operand.
+public final class UncheckedRefCastInst: SilInstruction {
+    let storedType: ClassType
+
+    public init(_ value: SilValue, _ type: ClassType) {
+        storedType = type
+        super.init([value])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public override var type: SilType => storedType
+
+    public override var opcode: String => "unchecked_ref_cast"
+
+    override fn copied() -> SilInstruction => UncheckedRefCastInst(value, storedType)
+}
+
+/// 'upcast %0 : $Base': an object seen as one of its superclasses. The
+/// result is borrowed from the operand; something that must own it copies
+/// it.
+public final class UpcastInst: SilInstruction {
+    let storedType: ClassType
+
+    public init(_ value: SilValue, _ type: ClassType) {
+        storedType = type
+        super.init([value])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public override var type: SilType => storedType
+
+    public override var opcode: String => "upcast"
+
+    override fn copied() -> SilInstruction => UpcastInst(value, storedType)
+}
+
+/// 'upcast [owned] %0 : $Base': an owned object, taken, as one of its
+/// superclasses — the same reference, owned now as the superclass: what
+/// 'copy_value' of an 'upcast', then 'destroy_value %0', comes to, a retain
+/// and a release fewer (OwnUpcasts).
+public final class OwnedUpcastInst: SilInstruction {
+    let storedType: ClassType
+
+    public init(_ value: SilValue, _ type: ClassType) {
+        storedType = type
+        super.init([value])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public override var type: SilType => storedType
+
+    public override var opcode: String => "upcast"
+
+    override fn copied() -> SilInstruction => OwnedUpcastInst(value, storedType)
+}
+
+/// 'class_method %0, #describe : $(Node) -> String': the code of a method
+/// for the class the object actually is, from its vtable.
+public final class ClassMethodInst: SilInstruction {
+    var storedType: FunctionType
+    public let method: String
+
+    public init(_ reference: SilValue, _ method: String, _ type: FunctionType) {
+        self.method = method
+        storedType = type
+        super.init([reference])
+    }
+
+    public var reference: SilValue => operands[0]
+
+    public override var type: SilType => storedType
+
+    /// The method seen with another signature: an async one's, as the start
+    /// of its frame (AsyncLowering).
+    fn retype(_ type: FunctionType) {
+        storedType = type
+    }
+
+    public override var opcode: String => "class_method"
+
+    override fn copied() -> SilInstruction => ClassMethodInst(reference, method, storedType)
+}
+
+/// Storage more than one part of a program can reach (docs/02 §2.3): a
+/// global, or a field of an object — a class's, a closure's context, a
+/// captured variable's box — whoever holds a reference to it. An access to
+/// it the compiler cannot prove exclusive is checked as the program runs:
+/// an inout or ref argument's for the length of its call, and a plain read
+/// or write at the moment it happens. Storage on the stack is the
+/// function's alone, and an address passed in is the caller's access.
+public struct SharedStorage {
+    public static fn contains(_ address: SilValue) -> Bool {
+        if address is RefElementAddrInst || address is GlobalAddrInst {
+            return true
+        }
+
+        if let element = address as? StructElementAddrInst {
+            return SharedStorage.contains(element.address)
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return SharedStorage.contains(element.address)
+        }
+
+        if let element = address as? EnumPayloadAddrInst {
+            return SharedStorage.contains(element.address)
+        }
+
+        return false
+    }
+
+    /// The builtins that change an array where it is: its count, its
+    /// buffer, an element.
+    static let arrayWrites: String[>..] = [
+        "array_append", "array_set", "array_set_unique", "array_make_unique", "array_remove_last", "array_clear", "array_truncate", "array_reserve", "array_rotate",
+        "array_store_slice", "array_lend_range", "array_return_range", "slice_lend_range", "slice_return_range", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore",
+        "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_append_all", "array_element_addr", "array_element_addr_unique",
+    ]
+
+    /// The plain read or write an instruction makes of storage, as it runs:
+    /// where, and whether it changes it. None for one that makes none.
+    public static fn accessOf(_ instruction: SilInstruction) -> (address: SilValue, modify: Bool)? {
+        if let load = instruction as? LoadInst {
+            return (address: load.address, modify: load.kind == .Take)
+        }
+
+        if let borrow = instruction as? LoadBorrowInst {
+            return (address: borrow.address, modify: false)
+        }
+
+        if let store = instruction as? StoreInst {
+            return (address: store.address, modify: true)
+        }
+
+        if let weakStorage = instruction as? LoadWeakInst {
+            return (address: weakStorage.address, modify: false)
+        }
+
+        if let weakStorage = instruction as? StoreWeakInst {
+            return (address: weakStorage.address, modify: true)
+        }
+
+        if let unownedStorage = instruction as? LoadUnownedInst {
+            return (address: unownedStorage.address, modify: false)
+        }
+
+        if let unownedStorage = instruction as? StoreUnownedInst {
+            return (address: unownedStorage.address, modify: true)
+        }
+
+        if let builtin = instruction as? BuiltinInst {
+            // An array changed where it is: its count, its buffer, an element.
+            if SharedStorage.arrayWrites.contains(builtin.name) || builtin.name.hasPrefix("bytes_store_array_") {
+                return (address: builtin.operands[0], modify: true)
+            }
+        }
+
+        return none
+    }
+
+    /// The plain access an instruction makes of shared storage, which a
+    /// checked build checks; none for none.
+    public static fn checkedAccessOf(_ instruction: SilInstruction) -> (address: SilValue, modify: Bool)? {
+        if let access = SharedStorage.accessOf(instruction), SharedStorage.contains(access.address) {
+            return access
+        }
+
+        return none
+    }
+
+    /// Storage that nothing changes once it can be read — an object's 'let'
+    /// field, a 'let' global (set as the program starts,
+    /// SilModule.constantGlobals), or a part of one — so that no read of it
+    /// can overlap a change.
+    static fn isImmutable(_ silModule: SilModule, _ address: SilValue) -> Bool {
+        if let field = address as? RefElementAddrInst {
+            if let type = field.reference.type as? ClassType {
+                return type.letFields.contains(field.fieldIndex)
+            }
+
+            return false
+        }
+
+        if let global = address as? GlobalAddrInst {
+            return silModule.constantGlobals.contains(global.global)
+        }
+
+        if let element = address as? StructElementAddrInst {
+            return SharedStorage.isImmutable(silModule, element.address)
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return SharedStorage.isImmutable(silModule, element.address)
+        }
+
+        if let element = address as? EnumPayloadAddrInst {
+            return SharedStorage.isImmutable(silModule, element.address)
+        }
+
+        return false
+    }
+
+    /// Puts an 'access_check_read' or 'access_check_modify' before every
+    /// plain access to shared storage, as lowered, but a read of what never
+    /// changes: an object's 'let' field, a 'let' global. Explicit, the
+    /// checks are what the passes move and copy: inlined, a callee's access
+    /// through an inout parameter becomes one through the caller's field,
+    /// which is the access in progress and must not be checked against
+    /// itself. A build without the checks drops them, with the markers,
+    /// before its passes run (dropChecks).
+    public static fn insertChecks(_ silModule: SilModule) {
+        for function in silModule.functions {
+            for block in function.blocks {
+                var i = 0
+                while i < block.instructions.count {
+                    guard let access = SharedStorage.checkedAccessOf(block.instructions[i]) else {
+                        i += 1
+                        continue
+                    }
+
+                    if !access.modify && SharedStorage.isImmutable(silModule, access.address) {
+                        i += 1
+                        continue
+                    }
+
+                    let check = BuiltinInst(access.modify ? "access_check_modify" : "access_check_read", SilType.unit, [access.address])
+                    check.block = block
+                    check.location = block.instructions[i].location
+                    block.instructions.insert(check, at: i)
+                    i += 2
+                }
+            }
+        }
+    }
+
+    /// The dynamic exclusivity markers and checks, gone: a build that does not keep them.
+    public static fn dropChecks(_ silModule: SilModule) {
+        for function in silModule.functions {
+            for block in function.blocks {
+                var kept: SilInstruction[>..] = []
+                for instruction in block.instructions {
+                    if let builtin = instruction as? BuiltinInst, SharedStorage.isMarker(builtin.name) {
+                        continue
+                    }
+
+                    kept.append(instruction)
+                }
+
+                block.instructions = kept
+            }
+        }
+    }
+
+    /// The builtins of dynamic exclusivity: an access begun and ended, and a plain one checked.
+    public static fn isMarker(_ name: String) -> Bool {
+        match name {
+            case "access_begin_read", "access_begin_modify", "access_end", "access_check_read", "access_check_modify" => return true
+            default                                                                                                   => return false
+        }
+    }
+}
+
+/// 'global_addr @M.total : $*Int': where a global lives — a module-level
+/// variable or a type's static stored property, for the whole of the
+/// program.
+public final class GlobalAddrInst: SilInstruction {
+    public let global: String
+    public let valueType: SilType
+
+    public init(_ global: String, _ type: SilType) {
+        self.global = global
+        valueType = type
+        super.init()
+    }
+
+    public override var type: SilType => SilType.address(valueType)
+
+    public override var opcode: String => "global_addr"
+
+    override fn copied() -> SilInstruction => GlobalAddrInst(global, valueType)
+}
+
+/// 'function_ref @f : $(Int) -> Int': a function as a value.
+public final class FunctionRefInst: SilInstruction {
+    var storedType: FunctionType
+    public let function: String
+
+    public init(_ function: String, _ type: FunctionType) {
+        self.function = function
+        storedType = type
+        super.init()
+    }
+
+    public override var type: SilType => storedType
+
+    /// The function seen with another signature: its own, once
+    /// AsyncLowering has changed it.
+    fn retype(_ type: FunctionType) {
+        storedType = type
+    }
+
+    public override var opcode: String => "function_ref"
+
+    override fn copied() -> SilInstruction => FunctionRefInst(function, storedType)
+}
+
+/// 'apply %f(%0, %1) : $Int': calls a function value.
+public final class ApplyInst: SilInstruction {
+    let storedType: SilType
+
+    /// 'apply [lent 1]': the closure arguments the callee's type says it
+    /// does not keep, its parameters not '@escaping'; empty when the
+    /// callee's type says nothing of them. What the root checker reads for
+    /// a callee whose body it does not see (a closure, a method an override
+    /// may replace, a requirement).
+    public var lent: Int[>..] = []
+
+    public init(_ callee: SilValue, _ resultType: SilType, _ arguments: SilValue[>..] = []) {
+        storedType = resultType
+        var all: SilValue[>..] = [callee]
+        for argument in arguments {
+            all.append(argument)
+        }
+
+        super.init(all)
+    }
+
+    public var callee: SilValue => operands[0]
+
+    public var arguments: SilValue[>..] {
+        get {
+            var all: SilValue[>..] = []
+            for i in 1..<operandList.count {
+                all.append(operandList[i])
+            }
+
+            return all
+        }
+    }
+
+    public override var type: SilType => storedType
+
+    public override var hasResult: Bool => type != SilType.unit
+
+    public override var opcode: String => "apply"
+
+    override fn copied() -> SilInstruction {
+        let copy = ApplyInst(callee, storedType, arguments)
+        copy.lent = lent
+        return copy
+    }
+}
+
+/// 'br bb2(%0)': jumps, passing values to the target's arguments.
+public final class BranchInst: SilInstruction {
+    public internal(set) var target: SilBlock
+
+    public init(_ target: SilBlock, _ arguments: SilValue[>..] = []) {
+        self.target = target
+        super.init(arguments)
+    }
+
+    public override var hasResult: Bool => false
+
+    public override var isTerminator: Bool => true
+
+    public override var opcode: String => "br"
+
+    override fn copied() -> SilInstruction => BranchInst(target, operandList)
+}
+
+/// 'cond_br %c, bb1(%a), bb2'.
+public final class CondBranchInst: SilInstruction {
+    public internal(set) var whenTrue: SilBlock
+    public internal(set) var whenFalse: SilBlock
+    public let trueArgumentCount: Int
+
+    public init(_ condition: SilValue, _ whenTrue: SilBlock, _ trueArguments: SilValue[>..], _ whenFalse: SilBlock, _ falseArguments: SilValue[>..]) {
+        self.whenTrue = whenTrue
+        self.whenFalse = whenFalse
+        trueArgumentCount = trueArguments.count
+        var all: SilValue[>..] = [condition]
+        for argument in trueArguments {
+            all.append(argument)
+        }
+
+        for argument in falseArguments {
+            all.append(argument)
+        }
+
+        super.init(all)
+    }
+
+    public var condition: SilValue => operands[0]
+
+    public var trueArguments: SilValue[>..] {
+        get {
+            var all: SilValue[>..] = []
+            for i in 1..<(1 + trueArgumentCount) {
+                all.append(operandList[i])
+            }
+
+            return all
+        }
+    }
+
+    public var falseArguments: SilValue[>..] {
+        get {
+            var all: SilValue[>..] = []
+            for i in (1 + trueArgumentCount)..<operandList.count {
+                all.append(operandList[i])
+            }
+
+            return all
+        }
+    }
+
+    public override var hasResult: Bool => false
+
+    public override var isTerminator: Bool => true
+
+    public override var opcode: String => "cond_br"
+
+    override fn copied() -> SilInstruction => CondBranchInst(condition, whenTrue, trueArguments, whenFalse, falseArguments)
+}
+
+/// 'return %0', or a bare 'return' from a function returning '()'.
+public final class ReturnInst: SilInstruction {
+    public init(_ value: SilValue?) {
+        if let given = value {
+            super.init([given])
+        } else {
+            super.init([])
+        }
+    }
+
+    public var value: SilValue? => operands.isEmpty ? none : operands[0]
+
+    public override var hasResult: Bool => false
+
+    public override var isTerminator: Bool => true
+
+    public override var opcode: String => "return"
+
+    override fn copied() -> SilInstruction => ReturnInst(value)
+}
+
+/// 'switch_enum %0, case #A: bb1, case #B: bb2, default bb3': branches on
+/// an enum's case. A case block takes the payload as its one argument when
+/// the case has one; the default block takes nothing.
+public final class SwitchEnumInst: SilInstruction {
+    public var cases: (caseIndex: Int, target: SilBlock)[>..]
+    public internal(set) var defaultTarget: SilBlock?
+
+    /// 'switch_enum [take]': the switch consumes the enum, an owned one,
+    /// and gives each case its payload owned, not borrowed. Its default may
+    /// stand only for cases that carry nothing to destroy.
+    public var takes: Bool = false
+
+    public init(_ value: SilValue, _ cases: (caseIndex: Int, target: SilBlock)[>..], _ defaultTarget: SilBlock?) {
+        self.cases = cases
+        self.defaultTarget = defaultTarget
+        super.init([value])
+    }
+
+    public var value: SilValue => operands[0]
+
+    public override var hasResult: Bool => false
+
+    public override var isTerminator: Bool => true
+
+    public override var opcode: String => "switch_enum"
+
+    override fn copied() -> SilInstruction {
+        let copy = SwitchEnumInst(value, cases, defaultTarget)
+        copy.takes = takes
+        return copy
+    }
+}
+
+/// 'throw %0': leaves a 'throws' function with an error.
+public final class ThrowInst: SilInstruction {
+    public init(_ error: SilValue) {
+        super.init([error])
+    }
+
+    public var error: SilValue => operands[0]
+
+    public override var hasResult: Bool => false
+
+    public override var isTerminator: Bool => true
+
+    public override var opcode: String => "throw"
+
+    override fn copied() -> SilInstruction => ThrowInst(error)
+}
+
+/// 'try_apply %f(%0) : $Int, normal bb1, error bb2': calls a throwing
+/// function. The normal block takes the result (nothing for '()'); the
+/// error block takes the error.
+public final class TryApplyInst: SilInstruction {
+    public let resultType: SilType
+    public internal(set) var normal: SilBlock
+    public internal(set) var error: SilBlock
+
+    /// The closure arguments the callee does not keep (ApplyInst.lent).
+    public var lent: Int[>..] = []
+
+    public init(_ callee: SilValue, _ resultType: SilType, _ arguments: SilValue[>..], _ normal: SilBlock, _ error: SilBlock) {
+        self.resultType = resultType
+        self.normal = normal
+        self.error = error
+        var all: SilValue[>..] = [callee]
+        for argument in arguments {
+            all.append(argument)
+        }
+
+        super.init(all)
+    }
+
+    public var callee: SilValue => operands[0]
+
+    public var arguments: SilValue[>..] {
+        get {
+            var all: SilValue[>..] = []
+            for i in 1..<operandList.count {
+                all.append(operandList[i])
+            }
+
+            return all
+        }
+    }
+
+    public override var hasResult: Bool => false
+
+    public override var isTerminator: Bool => true
+
+    public override var opcode: String => "try_apply"
+
+    override fn copied() -> SilInstruction {
+        let copy = TryApplyInst(callee, resultType, arguments, normal, error)
+        copy.lent = lent
+        return copy
+    }
+}
+
+/// 'unreachable': control cannot get here.
+public final class UnreachableInst: SilInstruction {
+    public init() {
+        super.init()
+    }
+
+    public override var hasResult: Bool => false
+
+    public override var isTerminator: Bool => true
+
+    public override var opcode: String => "unreachable"
+
+    override fn copied() -> SilInstruction => UnreachableInst()
+}

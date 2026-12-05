@@ -1,0 +1,266 @@
+module Compiler.SIL
+
+// src/Sable.SIL/TypeMetadata.cs, as far as the SIL model and its printer
+// need it: MetadataKind, what kind of metadata a type has and the tests it
+// is made of, and SilWitnessTable.
+//
+// TODO(#496): the rest of TypeMetadata (src/Sable.SIL/TypeMetadata.cs:40
+// onwards: the type flags, the value witnesses, layouts, the display
+// names) is not ported; it comes with the interpreter and the emitter.
+//
+// Renamed from the C#, for a keyword: SilWitnessTable's Protocol is
+// 'protocolName', as are the Protocol members of its lists.
+
+import Sable.Collections
+
+/// What a type's metadata says it is: the runtime's 'SABLE_KIND_*'.
+public enum MetadataKind {
+    Class
+    Struct
+    Enum
+    Union
+    Optional
+    Tuple
+    Function
+    Array
+    Slice
+    Existential
+
+    /// A type as a value: 'Type', and every 'T.Type'.
+    Metatype
+
+    /// A number, a Bool, a Char, '()'.
+    Scalar
+
+    String
+
+    /// A weak or unowned reference, as a field holds it.
+    Reference
+
+    /// What the runtime holds without describing: a closure's context, a
+    /// region, a view of inline bytes.
+    Opaque
+
+    /// 'T[k]' or 'T[..k]': elements held where the value is (#304). Its
+    /// argument is its element; its size says how many fit.
+    InlineArray
+
+    /// The runtime's number for the kind: the C#'s enum value.
+    public var value: Int {
+        get {
+            match self {
+                case .Class       => return 1
+                case .Struct      => return 2
+                case .Enum        => return 3
+                case .Union       => return 4
+                case .Optional    => return 5
+                case .Tuple       => return 6
+                case .Function    => return 7
+                case .Array       => return 8
+                case .Slice       => return 9
+                case .Existential => return 10
+                case .Metatype    => return 11
+                case .Scalar      => return 12
+                case .String      => return 13
+                case .Reference   => return 14
+                case .Opaque      => return 15
+                case .InlineArray => return 16
+            }
+        }
+    }
+
+    /// The kind's name, as the C#'s ToString writes it.
+    public var name: String {
+        get {
+            match self {
+                case .Class       => return "Class"
+                case .Struct      => return "Struct"
+                case .Enum        => return "Enum"
+                case .Union       => return "Union"
+                case .Optional    => return "Optional"
+                case .Tuple       => return "Tuple"
+                case .Function    => return "Function"
+                case .Array       => return "Array"
+                case .Slice       => return "Slice"
+                case .Existential => return "Existential"
+                case .Metatype    => return "Metatype"
+                case .Scalar      => return "Scalar"
+                case .String      => return "String"
+                case .Reference   => return "Reference"
+                case .Opaque      => return "Opaque"
+                case .InlineArray => return "InlineArray"
+            }
+        }
+    }
+}
+
+/// What a type's metadata says (docs/06 §6.2): here, only its kind and the
+/// tests that kind is made of.
+public struct TypeMetadata {
+    /// True for what 'any P' lowers to: the box, the metadata, and a witness
+    /// table per protocol.
+    public static fn isExistential(_ type: SilType) -> Bool {
+        if let structType = type as? StructType {
+            return structType.name.hasPrefix("any$")
+        }
+
+        return false
+    }
+
+    /// True for an optional: 'Optional$…', some and none.
+    public static fn isOptional(_ type: SilType) -> Bool {
+        guard let enumType = type as? EnumType, enumType.name.hasPrefix("Optional$"), enumType.cases.count == 2 else {
+            return false
+        }
+
+        return enumType.cases[0].name == "Some" && enumType.cases[1].name == "None" && enumType.cases[1].payload == none
+    }
+
+    /// True for a structural union, 'A | B' (SilGen.LowerUnion).
+    public static fn isStructuralUnion(_ type: SilType) -> Bool {
+        if let enumType = type as? EnumType {
+            return enumType.isUnion && enumType.name.hasPrefix("Union$")
+        }
+
+        return false
+    }
+
+    public static fn kindOf(_ type: SilType) -> MetadataKind {
+        if type == SilType.string {
+            return .String
+        }
+
+        if type == SilType.metadata {
+            return .Metatype
+        }
+
+        if type == SilType.object || type == SilType.regionType || type == SilType.witnessTable {
+            return .Opaque
+        }
+
+        if type is OpaqueType {
+            return .Opaque
+        }
+
+        if type is ScalarType {
+            return .Scalar
+        }
+
+        if type is ClassType {
+            return .Class
+        }
+
+        if type is StructType {
+            return TypeMetadata.isExistential(type) ? .Existential : .Struct
+        }
+
+        if let enumType = type as? EnumType {
+            if TypeMetadata.isOptional(type) {
+                return .Optional
+            }
+
+            return enumType.isUnion ? .Union : .Enum
+        }
+
+        if type is TupleType {
+            return .Tuple
+        }
+
+        if type is FunctionType || type is ThickFunctionType {
+            return .Function
+        }
+
+        if type is ArrayType {
+            return .Array
+        }
+
+        if type is SliceType {
+            return .Slice
+        }
+
+        if type is FixedArrayType {
+            return .InlineArray
+        }
+
+        if type is WeakStorageType || type is UnownedStorageType {
+            return .Reference
+        }
+
+        return .Opaque
+    }
+
+    /// The wrapped type, for an optional.
+    public static fn optionalPayload(_ type: EnumType) -> SilType? {
+        if !type.name.hasPrefix("Optional$") || type.cases.count != 2 {
+            return none
+        }
+
+        if type.cases[0].name == "Some", let payload = type.cases[0].payload, type.cases[1].name == "None", type.cases[1].payload == none {
+            return payload
+        }
+
+        return none
+    }
+}
+
+/// A conformance's witness table (docs/06 §6.2, #299): one entry per
+/// requirement the protocol itself declares, in declaration order, each the
+/// function that meets it for the conforming type in the generic calling
+/// convention — what unspecialised code and a call through an existential
+/// both call; then the tables of the protocols it refines, and the type's
+/// associated types with what each must conform to.
+///
+/// Natively a constant the conformer's metadata's conformance record points
+/// at, so that 'sable_conformance' finds it from any value's metadata:
+/// 'e as? any Q' and 'e is any Q' are lookups in that registry. An
+/// existential holds a pointer to it for each of its protocols.
+public final class SilWitnessTable {
+    /// The conforming type.
+    public let conformer: SilType
+
+    /// The protocol, by the name its descriptor has: 'M.Shape'.
+    public let protocolName: String
+
+    /// A generic type's table for every instance of it made at run time
+    /// (SilGen.Templates.cs): its conformer is the instance with the type's
+    /// own parameters opaque, and its entries read the type arguments from
+    /// Self's metadata. Registered by the type's name. Set as it is made
+    /// (the C#'s init).
+    public var isTemplate: Bool = false
+
+    /// A template's functions that give each associated type's metadata
+    /// from Self's, in the order of 'associatedTypes': an instance made at
+    /// run time has a table of its own, with them asked. Empty when it has
+    /// no associated type and refines no protocol that has.
+    public var accessors: String[>..] = []
+
+    /// Each requirement the protocol itself declares, in declaration order,
+    /// with its witness in the generic calling convention (#297, #299):
+    /// 'self' (its storage's address, for one that changes it) unless it is
+    /// static, its parameters, where a result of 'Self' goes, then 'Self''s
+    /// metadata. A value of 'Self' is an OpaqueType, borrowed where its
+    /// caller holds it. None where no witness is made: a requirement that
+    /// convention cannot pass.
+    public var entries: (requirement: String, function: String?, type: FunctionType?)[>..] = []
+
+    /// The protocols the protocol refines directly, in the order it names
+    /// them (#297): natively the conformer's table for each follows, so
+    /// that unspecialised code given this table reaches a refined
+    /// protocol's ('witness_base:i') without asking the registry. Made in an
+    /// unspecialised build.
+    public var bases: String[>..] = []
+
+    /// Each associated type the protocol has, by name, as the conformance binds it.
+    public var associatedTypes: (name: String, type: SilType)[>..] = []
+
+    /// What each associated type must conform to, by its index among
+    /// 'associatedTypes' and the protocol's name: found in the registry
+    /// from the associated type's metadata.
+    public var associatedConformances: (associatedType: Int, protocolName: String)[>..] = []
+
+    public init(_ conformer: SilType, _ protocolName: String, isTemplate: Bool = false) {
+        self.conformer = conformer
+        self.protocolName = protocolName
+        self.isTemplate = isTemplate
+    }
+}

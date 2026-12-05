@@ -1,0 +1,130 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilVerifier.cs, as far as the SIL printer needs it: the
+// blocks in reverse postorder, and each block's dominators.
+//
+// TODO(#496): the verifier itself (src/Sable.SIL/SilVerifier.cs, all but
+// ReversePostorder at line 891 and Dominators at line 927, and
+// SilVerifier.Objects.cs) is not ported; it comes with the passes.
+
+import Sable.Collections
+
+public struct SilVerifier {
+    /// The blocks reachable from the entry, in reverse postorder: a depth-
+    /// first walk of the successors, each block after all it leads to,
+    /// reversed.
+    public static fn reversePostorder(_ function: SilFunction) -> SilBlock[>..] {
+        var visited = Set<SilBlock>()
+        _ = visited.insert(function.entry)
+        var postorder: SilBlock[>..] = []
+
+        // The C#'s stack of (block, successor enumerator): each block with
+        // its successors and how many of them have been taken.
+        var stackBlocks: SilBlock[>..] = [function.entry]
+        var stackSuccessors: SilBlock[>..][>..] = [function.entry.successors]
+        var stackNext: Int[>..] = [0]
+        while !stackBlocks.isEmpty {
+            let top = stackBlocks.count - 1
+            if stackNext[top] < stackSuccessors[top].count {
+                let successor = stackSuccessors[top][stackNext[top]]
+                stackNext[top] += 1
+                if visited.insert(successor) {
+                    stackBlocks.append(successor)
+                    stackSuccessors.append(successor.successors)
+                    stackNext.append(0)
+                }
+
+                continue
+            }
+
+            postorder.append(stackBlocks.removeLast())
+            _ = stackSuccessors.removeLast()
+            _ = stackNext.removeLast()
+        }
+
+        postorder.reverse()
+        return postorder
+    }
+
+    /// For each block reachable from the entry, the blocks that dominate
+    /// it, itself included.
+    ///
+    /// Each block's immediate dominator first, by Cooper, Harvey and
+    /// Kennedy's iteration over the blocks in reverse postorder ("A Simple,
+    /// Fast Dominance Algorithm"), which settles in a pass or two; then
+    /// each block's set, its immediate dominator's with itself added.
+    /// Iterating on the sets themselves, every one starting as every block,
+    /// is quadratic in the blocks on every pass, which a large function —
+    /// and the verifier runs after every pass, on every function — makes
+    /// slow.
+    public static fn dominators(_ function: SilFunction) -> Dictionary<SilBlock, Set<SilBlock>> {
+        let order = SilVerifier.reversePostorder(function)
+        var index: Dictionary<SilBlock, Int> = [:]
+        for i in 0..<order.count {
+            index[order[i]] = i
+        }
+
+        var predecessors: Int[>..][>..] = []
+        for _ in 0..<order.count {
+            predecessors.append([])
+        }
+
+        for i in 0..<order.count {
+            for successor in order[i].successors {
+                predecessors[index[successor]!].append(i)
+            }
+        }
+
+        // By position in reverse postorder: the entry is 0, and a block's
+        // immediate dominator comes before it. -1 is not yet known.
+        var immediate = Int[>..](repeating: -1, count: order.count)
+        immediate[0] = 0
+        var changed = true
+        while changed {
+            changed = false
+            for i in 1..<order.count {
+                var found = -1
+                for predecessor in predecessors[i] {
+                    if immediate[predecessor] < 0 {
+                        continue
+                    }
+
+                    found = found < 0 ? predecessor : SilVerifier.intersect(immediate, predecessor, found)
+                }
+
+                if found != immediate[i] {
+                    immediate[i] = found
+                    changed = true
+                }
+            }
+        }
+
+        var dominators: Dictionary<SilBlock, Set<SilBlock>> = [:]
+        var first = Set<SilBlock>()
+        _ = first.insert(order[0])
+        dominators[order[0]] = first
+        for i in 1..<order.count {
+            var above = dominators[order[immediate[i]]]!
+            _ = above.insert(order[i])
+            dominators[order[i]] = above
+        }
+
+        return dominators
+    }
+
+    static fn intersect(_ immediate: Int[>..], _ from: Int, _ to: Int) -> Int {
+        var a = from
+        var b = to
+        while a != b {
+            while a > b {
+                a = immediate[a]
+            }
+
+            while b > a {
+                b = immediate[b]
+            }
+        }
+
+        return a
+    }
+}

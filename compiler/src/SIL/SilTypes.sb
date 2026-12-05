@@ -1,0 +1,1413 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilModel.cs, its first part: the SIL types — what a value
+// is at the level of storage and calling convention — and how an
+// '@inline_layout' struct is laid out (InlineLayout).
+//
+// A SilType is equal to another, and hashed, by its text, as the C#'s
+// Equals and GetHashCode go by ToString: a type is a key of a Dictionary
+// or a Set as it is.
+//
+// Renamed from the C#, for keywords: SilType.Region is 'regionType';
+// StructType's and ClassType's Deinit is 'deinitFunction'; InlineLayout's
+// Slot.Field is 'fieldIndex'. A tuple's or a list's members that the C#
+// names Protocol are 'protocolName'.
+//
+// The C# caches InlineLayout.Of in a ConditionalWeakTable; with no weak
+// table (docs/selfhost.md, gap 4), the layout is kept on its struct
+// ('StructType.inlineLayoutCache').
+
+import Sable.Collections
+
+/// A SIL type: what a value is at the level of storage and calling
+/// convention, after the language's types have been lowered.
+///
+/// Scalars, addresses, functions, tuples, structs, enums, classes and
+/// arrays. Written with a leading '$' in SIL text: '$Int', '$*Int',
+/// '$(Int, Bool) -> Int', '$[String]'.
+public abstract class SilType: Hashable {
+    init() { }
+
+    public static let int: SilType = ScalarType("Int")
+    public static let bool: SilType = ScalarType("Bool")
+    public static let f64: SilType = ScalarType("F64")
+    public static let f32: SilType = ScalarType("F32")
+    public static let f16: SilType = ScalarType("F16")
+
+    /// bfloat16: an F32's 8 exponent bits with 7 of its fraction's, what machine learning stores.
+    public static let bf16: SilType = ScalarType("BF16")
+
+    // The sized integers (docs/03 §3.1): the widths inline layout stores.
+    public static let i8: SilType = ScalarType("I8")
+    public static let i16: SilType = ScalarType("I16")
+    public static let i32: SilType = ScalarType("I32")
+    public static let i64: SilType = ScalarType("I64")
+    public static let u8: SilType = ScalarType("U8")
+    public static let u16: SilType = ScalarType("U16")
+    public static let u32: SilType = ScalarType("U32")
+    public static let u64: SilType = ScalarType("U64")
+    public static let uInt: SilType = ScalarType("UInt")
+    public static let i128: SilType = ScalarType("I128")
+    public static let u128: SilType = ScalarType("U128")
+
+    /// Every integer type, 'Int' first.
+    public static var integers: SilType[>..] => [SilType.int, SilType.i8, SilType.i16, SilType.i32, SilType.i64, SilType.u8, SilType.u16, SilType.u32, SilType.u64, SilType.uInt, SilType.i128, SilType.u128]
+
+    /// The floating-point types, widest first.
+    public static var floats: SilType[>..] => [SilType.f64, SilType.f32, SilType.f16, SilType.bf16]
+
+    /// What an atomic operation works on: every integer up to 64 bits, and Bool.
+    public static var atomicTypes: SilType[>..] => [SilType.int, SilType.i8, SilType.i16, SilType.i32, SilType.i64, SilType.u8, SilType.u16, SilType.u32, SilType.u64, SilType.uInt, SilType.bool]
+
+    /// The integer and floating-point types.
+    public static var numbers: SilType[>..] {
+        get {
+            var all = SilType.integers
+            for real in SilType.floats {
+                all.append(real)
+            }
+
+            return all
+        }
+    }
+
+    /// An integer type's width in bits and whether it is signed; none for anything else.
+    public static fn integerInfo(_ type: SilType) -> (bits: Int, signed: Bool)? {
+        guard let scalar = type as? ScalarType else {
+            return none
+        }
+
+        match scalar.name {
+            case "Int", "I64"  => return (bits: 64, signed: true)
+            case "I8"          => return (bits: 8, signed: true)
+            case "I16"         => return (bits: 16, signed: true)
+            case "I32"         => return (bits: 32, signed: true)
+            case "U8"          => return (bits: 8, signed: false)
+            case "U16"         => return (bits: 16, signed: false)
+            case "U32"         => return (bits: 32, signed: false)
+            case "U64", "UInt" => return (bits: 64, signed: false)
+            case "I128"        => return (bits: 128, signed: true)
+            case "U128"        => return (bits: 128, signed: false)
+            default            => return none
+        }
+    }
+
+    public static fn isInteger(_ type: SilType) -> Bool => SilType.integerInfo(type) != none
+
+    public static fn isFloat(_ type: SilType) -> Bool => type == SilType.f64 || type == SilType.f32 || type == SilType.f16 || type == SilType.bf16
+
+    /// A floating-point type's width in bits; none for anything else.
+    public static fn floatBits(_ type: SilType) -> Int? {
+        if type == SilType.f64 {
+            return 64
+        }
+
+        if type == SilType.f32 {
+            return 32
+        }
+
+        if type == SilType.f16 || type == SilType.bf16 {
+            return 16
+        }
+
+        return none
+    }
+
+    /// One Unicode scalar value.
+    public static let char: SilType = ScalarType("Char")
+
+    /// A string: a reference to a counted heap object holding UTF-8 bytes.
+    /// A literal is an immortal object (docs/02 §2.2), whose count is never
+    /// touched; a built one is freed when its last reference goes.
+    public static let string: SilType = ScalarType("String", trivial: false)
+
+    /// A reference to some counted object, of a type not known here: a
+    /// closure's context, as the closure's implementation receives it. It
+    /// may be null, for a closure that captured nothing.
+    public static let object: SilType = ScalarType("Object", trivial: false)
+
+    /// A region (docs/02 §2.1): a counted arena that values are
+    /// bump-allocated into and released with all at once, when its last
+    /// reference goes — at the end of its 'region' block. The C#'s Region.
+    public static let regionType: SilType = ScalarType("Region", trivial: false)
+
+    /// A type's metadata (docs/06 §6.2, TypeMetadata): a pointer to a
+    /// constant record, never counted. What 'metadata $T' gives, and what a
+    /// 'TypeMetadata' value is.
+    public static let metadata: SilType = ScalarType("Metadata")
+
+    /// A conformance's witness table (docs/06 §6.2, SilWitnessTable), or
+    /// null where a type does not conform: a pointer to a constant record,
+    /// never counted. What the conformance registry gives.
+    public static let witnessTable: SilType = ScalarType("WitnessTable")
+
+    /// '()': no value. What a function that returns nothing returns.
+    public static let unit: SilType = ScalarType("()")
+
+    public static fn address(_ pointee: SilType) -> SilType => AddressType(pointee)
+
+    public static fn function(_ parameters: SilType[>..], _ result: SilType) -> SilType => FunctionType(parameters, result)
+
+    public static fn tuple(_ elements: SilType[>..]) -> SilType {
+        if elements.isEmpty {
+            return SilType.unit
+        }
+
+        return TupleType(elements)
+    }
+
+    /// True for a value with no ownership to track: copied by copying its bits.
+    public open var isTrivial: Bool => true
+
+    /// The type as SIL text writes it, after its '$': the C#'s ToString.
+    public abstract var description: String { get }
+
+    public operator == (lhs: SilType, rhs: SilType) -> Bool {
+        return lhs === rhs || lhs.description == rhs.description
+    }
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(description)
+    }
+
+    /// Whether two types are the same but for which type parameter each
+    /// OpaqueType in them names: how a call's arguments match a callee's
+    /// parameters, whose opaque types are its own.
+    public static fn sameErasingOpaque(_ a: SilType, _ b: SilType) -> Bool {
+        return a == b || SilType.erasedOpaque(a.description) == SilType.erasedOpaque(b.description)
+    }
+
+    /// With 'opaqueOnly': whether two types differ only where one has an
+    /// opaque type and the other any type — an array of a type parameter's
+    /// values and an array of Ints, laid out alike.
+    public static fn sameErasingOpaque(_ a: SilType, _ b: SilType, opaqueOnly: Bool) -> Bool {
+        if a == b {
+            return true
+        }
+
+        if a is OpaqueType || b is OpaqueType {
+            return opaqueOnly
+        }
+
+        // A function's convention differs where a value is indirect: only another opaque type's name may.
+        if a is ThickFunctionType && b is ThickFunctionType {
+            return SilType.erasedOpaque(a.description) == SilType.erasedOpaque(b.description)
+        }
+
+        if let x = a as? ArrayType, let y = b as? ArrayType {
+            return SilType.sameErasingOpaque(x.element, y.element, opaqueOnly: opaqueOnly)
+        }
+
+        if let x = a as? SliceType, let y = b as? SliceType {
+            return SilType.sameErasingOpaque(x.element, y.element, opaqueOnly: opaqueOnly)
+        }
+
+        if let x = a as? AddressType, let y = b as? AddressType {
+            return SilType.sameErasingOpaque(x.pointee, y.pointee, opaqueOnly: opaqueOnly)
+        }
+
+        if let x = a as? StructType, let y = b as? StructType {
+            return x.fields.count == y.fields.count && (SilType.mentionsOpaque(x) || SilType.mentionsOpaque(y)) && SilType.genericBase(x.name) == SilType.genericBase(y.name)
+                && SilType.sameFields(x.fields, y.fields, opaqueOnly)
+        }
+
+        if let x = a as? TupleType, let y = b as? TupleType {
+            if x.elements.count != y.elements.count {
+                return false
+            }
+
+            for i in 0..<x.elements.count {
+                if !SilType.sameErasingOpaque(x.elements[i], y.elements[i], opaqueOnly: opaqueOnly) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        // A generic class's reference, its fields laid out alike whatever its arguments.
+        if let x = a as? ClassType, let y = b as? ClassType {
+            return x.fields.count == y.fields.count && (SilType.mentionsOpaque(x) || SilType.mentionsOpaque(y)) && SilType.genericBase(x.name) == SilType.genericBase(y.name)
+                && SilType.sameFields(x.fields, y.fields, opaqueOnly)
+        }
+
+        if let x = a as? EnumType, let y = b as? EnumType {
+            if x.cases.count != y.cases.count || !(SilType.mentionsOpaque(x) || SilType.mentionsOpaque(y)) {
+                return false
+            }
+
+            for i in 0..<x.cases.count {
+                let first = x.cases[i]
+                let second = y.cases[i]
+                if first.name != second.name {
+                    return false
+                }
+
+                // 'Void?' carries nothing, where a 'T?' carries a T that is nothing.
+                if let p = first.payload, let q = second.payload {
+                    if !SilType.sameErasingOpaque(p, q, opaqueOnly: opaqueOnly) {
+                        return false
+                    }
+                } else if !(first.payload == second.payload || opaqueOnly && (first.payload ?? second.payload) is OpaqueType) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        return false
+    }
+
+    static fn sameFields(_ x: (name: String, type: SilType)[>..], _ y: (name: String, type: SilType)[>..], _ opaqueOnly: Bool) -> Bool {
+        for i in 0..<x.count {
+            if x[i].name != y[i].name || !SilType.sameErasingOpaque(x[i].type, y[i].type, opaqueOnly: opaqueOnly) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// A generic type's name without its type arguments: 'M.Box' of 'M.Box$of$Int'.
+    static fn genericBase(_ name: String) -> String {
+        if let at = name.firstRange(of: "$of$") {
+            return String(name[..<at.lowerBound])
+        }
+
+        return name
+    }
+
+    /// The text with each '@opaque(…)' made '@opaque' and each
+    /// '$opaque$Name$' made '$opaque$': the C#'s two regular expressions,
+    /// '@opaque\([^)]*\)' and '\$opaque\$\w*?\$', written out.
+    static fn erasedOpaque(_ text: String) -> String {
+        if !text.contains("opaque") {
+            return text
+        }
+
+        // '@opaque\([^)]*\)' → '@opaque'.
+        var chars: Char[>..] = []
+        for c in text {
+            chars.append(c)
+        }
+
+        var first: Char[>..] = []
+        let opener = SilType.charsOf("@opaque(")
+        var i = 0
+        while i < chars.count {
+            if SilType.startsAt(chars, i, opener) {
+                var j = i + opener.count
+                while j < chars.count && chars[j] != ')' {
+                    j += 1
+                }
+
+                if j < chars.count {
+                    for c in SilType.charsOf("@opaque") {
+                        first.append(c)
+                    }
+
+                    i = j + 1
+                    continue
+                }
+            }
+
+            first.append(chars[i])
+            i += 1
+        }
+
+        // '\$opaque\$\w*?\$' → '$opaque$': '\w' takes no '$', so the
+        // shortest run of word characters is the run up to the next '$'.
+        var second: Char[>..] = []
+        let marker = SilType.charsOf("$opaque$")
+        i = 0
+        while i < first.count {
+            if SilType.startsAt(first, i, marker) {
+                var j = i + marker.count
+                while j < first.count && SilType.isWordCharacter(first[j]) {
+                    j += 1
+                }
+
+                if j < first.count && first[j] == '$' {
+                    for c in marker {
+                        second.append(c)
+                    }
+
+                    i = j + 1
+                    continue
+                }
+            }
+
+            second.append(first[i])
+            i += 1
+        }
+
+        return String(second)
+    }
+
+    static fn charsOf(_ text: String) -> Char[>..] {
+        var chars: Char[>..] = []
+        for c in text {
+            chars.append(c)
+        }
+
+        return chars
+    }
+
+    static fn startsAt(_ chars: Char[>..], _ at: Int, _ part: Char[>..]) -> Bool {
+        if at + part.count > chars.count {
+            return false
+        }
+
+        for k in 0..<part.count {
+            if chars[at + k] != part[k] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// '\w' of .NET's regular expressions: a letter, a digit, a joining
+    /// punctuation mark ('_') or a mark.
+    static fn isWordCharacter(_ c: Char) -> Bool {
+        return c == '_' || c.isLetter || c.isNumeric
+    }
+
+    /// True when the type is, or holds, an OpaqueType: in its parts, or in
+    /// an optional's or a tuple's made in unspecialised code, whose names
+    /// say so ('Optional$$opaque$T$').
+    public static fn mentionsOpaque(_ type: SilType) -> Bool {
+        let text = type.description
+        return text.contains("@opaque(") || text.contains("$opaque$")
+    }
+
+    /// True for a type unspecialised code holds indirectly, as it holds a
+    /// type parameter's value (#297): an OpaqueType, or an optional, an enum
+    /// or a tuple with one among its parts — not behind a reference, as an
+    /// array's elements are — whose layout its metadata, made at run time
+    /// from its parts', says. A value of one is the address of a buffer of
+    /// that size.
+    public static fn isIndirect(_ type: SilType) -> Bool {
+        if type is OpaqueType {
+            return true
+        }
+
+        if let tuple = type as? TupleType {
+            return tuple.elements.contains(where: { SilType.isIndirect($0) })
+        }
+
+        if let structType = type as? StructType {
+            return SilType.mentionsOpaque(structType) && structType.fields.contains(where: { SilType.isIndirect($0.type) })
+        }
+
+        if let enumType = type as? EnumType {
+            return SilType.mentionsOpaque(enumType) && enumType.cases.contains(where: { c in
+                if let payload = c.payload {
+                    return SilType.isIndirect(payload)
+                }
+
+                return false
+            })
+        }
+
+        return false
+    }
+
+    /// True for a type whose values are held in memory rather than as SSA
+    /// values natively: an inline array (FixedArrayType), or a struct, a
+    /// tuple or an enum holding one by value. A value of one is the address
+    /// of storage of its size, as an opaque value is.
+    public static fn isInMemory(_ type: SilType) -> Bool {
+        var seen = Set<SilType>()
+        return SilType.holdsFixedArray(type, &seen)
+    }
+
+    /// True for a type whose values are copied by copying their bits and
+    /// destroyed by doing nothing: a trivial one, an inline array of such,
+    /// or a struct, tuple or enum that holds only such.
+    public static fn isBitwise(_ type: SilType) -> Bool {
+        if type.isTrivial {
+            return true
+        }
+
+        if let array = type as? FixedArrayType {
+            return SilType.isBitwise(array.element)
+        }
+
+        if let structType = type as? StructType, !structType.isInline, !structType.isNoncopyable, structType.deinitFunction == none {
+            return structType.fields.allSatisfy({ SilType.isBitwise($0.type) })
+        }
+
+        if let tuple = type as? TupleType {
+            return tuple.elements.allSatisfy({ SilType.isBitwise($0) })
+        }
+
+        if let enumType = type as? EnumType, !enumType.isNoncopyable {
+            return enumType.cases.allSatisfy({ c in
+                if let payload = c.payload {
+                    return SilType.isBitwise(payload)
+                }
+
+                return true
+            })
+        }
+
+        return false
+    }
+
+    /// The C#'s HoldsFixedArray, its set made at the first aggregate.
+    static fn holdsFixedArray(_ type: SilType, _ seen: inout Set<SilType>) -> Bool {
+        if type is FixedArrayType {
+            return true
+        }
+
+        let aggregate = (type is StructType && !(type as! StructType).isInline) || type is TupleType || type is EnumType
+        if !aggregate {
+            return false
+        }
+
+        if !seen.insert(type) {
+            return false
+        }
+
+        if let structType = type as? StructType {
+            for f in structType.fields {
+                if SilType.holdsFixedArray(f.type, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if let tuple = type as? TupleType {
+            for e in tuple.elements {
+                if SilType.holdsFixedArray(e, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if let enumType = type as? EnumType {
+            for c in enumType.cases {
+                if let payload = c.payload, SilType.holdsFixedArray(payload, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        return false
+    }
+}
+
+/// '@opaque(T)': a value of a type unspecialised generic code knows only
+/// by its metadata (#297, docs/06 §6.2) — the metadata the function it is
+/// in is given as its parameter '$metadata.T'. Its size is known only at
+/// run time, so it is held indirectly: natively a value of it is the
+/// address of a buffer of the metadata's size in the caller's or the
+/// function's frame, and copying, moving and destroying one go through the
+/// metadata's value witnesses. A parameter of it is borrowed, the caller's
+/// storage; a result of it is written to an address the caller passes
+/// ('$*@opaque(T)').
+///
+/// Its name says only where its metadata is in the function at hand: at a
+/// call, a callee's '@opaque(T)' takes a caller's '@opaque(U)', as
+/// SilType.sameErasingOpaque compares them.
+public final class OpaqueType: SilType {
+    public let name: String
+
+    public init(_ name: String) {
+        self.name = name
+        super.init()
+    }
+
+    public override var isTrivial: Bool => false
+
+    public override var description: String => "@opaque(\(name))"
+}
+
+public final class ScalarType: SilType {
+    public let name: String
+    let trivial: Bool
+
+    public init(_ name: String, trivial: Bool = true) {
+        self.name = name
+        self.trivial = trivial
+        super.init()
+    }
+
+    public override var isTrivial: Bool => trivial
+
+    public override var description: String => name
+}
+
+/// '@flags("ShaderStage", U32)': a '@flags' enum, as its metadata and its
+/// witness tables know it (#506). Its values are the integer it is
+/// (FlagsType.stored), but its metadata, its tables and its describer are
+/// its own, so that code given one writes it out as the enum does, and
+/// code given the integer as a number. The type of a metadata and a
+/// table's conformer, never of a value.
+public final class FlagsType: SilType {
+    /// The enum's name, as a value's type names it.
+    public let name: String
+
+    /// The integer its values are.
+    public let raw: SilType
+
+    public init(_ name: String, _ raw: SilType) {
+        self.name = name
+        self.raw = raw
+        super.init()
+    }
+
+    public override var isTrivial: Bool => true
+
+    public override var description: String => "@flags(\"\(name)\", \(raw.description))"
+
+    /// What a value of the type is held as: a '@flags' enum's integer, an
+    /// array of them an array of it; any other type itself.
+    public static fn stored(_ type: SilType) -> SilType {
+        if let flags = type as? FlagsType {
+            return flags.raw
+        }
+
+        if let array = type as? ArrayType, let flags = array.element as? FlagsType {
+            return ArrayType(flags.raw)
+        }
+
+        if let slice = type as? SliceType, let flags = slice.element as? FlagsType {
+            return SliceType(flags.raw)
+        }
+
+        return type
+    }
+}
+
+/// '[T]': a growable array with value semantics — a reference to a counted
+/// buffer, copied on write when shared. The empty array is no buffer at all.
+public final class ArrayType: SilType {
+    public let element: SilType
+
+    public init(_ element: SilType) {
+        self.element = element
+        super.init()
+    }
+
+    public override var isTrivial: Bool => false
+
+    public override var description: String => "[\(element.description)]"
+
+    /// The element of an array or of a slice — what reading one gives — or
+    /// none for any other type.
+    public static fn elementOf(_ type: SilType?) -> SilType? {
+        if let array = type as? ArrayType {
+            return array.element
+        }
+
+        if let slice = type as? SliceType {
+            return slice.element
+        }
+
+        if let fixedArray = type as? FixedArrayType {
+            return fixedArray.element
+        }
+
+        return none
+    }
+}
+
+/// '@fixed_array(T, k)', 'T[k]', and '@bounded_array(T, k)', 'T[..k]'
+/// (docs/02 §2.5, "The array family"): the elements held by value where the
+/// array is — in a local, a field, a payload — with no buffer to share. A
+/// fixed one is laid out as '[k x T]'; a bounded one as its count and then
+/// room for 'k', of which the first count are elements. Copying one copies
+/// its elements, destroying it destroys them.
+///
+/// Its values are held in memory: natively, a value of it (or of a struct,
+/// tuple or enum holding one by value, SilType.isInMemory) is the address
+/// of storage the frame holds, as an opaque value is, and a parameter of it
+/// is its caller's storage, borrowed. Its members are the array builtins,
+/// given the value or its address; viewed as a slice it lends itself
+/// ('slice_of', 'fixed_lend', docs/02).
+public final class FixedArrayType: SilType {
+    public let element: SilType
+
+    /// How many elements a fixed one has, or a bounded one has room for.
+    public let count: Int
+
+    /// 'T[..k]': a count of its own, up to 'count'.
+    public let isBounded: Bool
+
+    public init(_ element: SilType, _ count: Int, _ bounded: Bool) {
+        self.element = element
+        self.count = count
+        isBounded = bounded
+        super.init()
+    }
+
+    /// Never trivial, whatever its elements: a value of it is storage, and
+    /// its ownership is tracked so that a read of it borrows that storage
+    /// ('load_borrow') rather than copying every element. One of trivial
+    /// elements copies as bits and destroys as nothing (SilType.isBitwise).
+    public override var isTrivial: Bool => false
+
+    public override var description: String => "@\(isBounded ? "bounded" : "fixed")_array(\(element.description), \(count))"
+}
+
+/// '[T:]': a slice ('T[:]') — a view of a run of an array's elements, with
+/// no copy of them: the array's buffer, where the run starts in it and how
+/// many elements it has.
+///
+/// The view holds a strong reference to the buffer (docs/02 §2.5, "The
+/// array family"): the array copies on its next write while a slice shares
+/// it, so the elements a slice sees never change under it, and a slice may
+/// be stored or returned like any value. The empty slice is no buffer at
+/// all. A write through a slice makes it the only reference to its run
+/// first, as an array's does to its buffer.
+public final class SliceType: SilType {
+    public let element: SilType
+
+    public init(_ element: SilType) {
+        self.element = element
+        super.init()
+    }
+
+    public override var isTrivial: Bool => false
+
+    public override var description: String => "[\(element.description):]"
+
+    /// How a slice is laid out: the buffer, the start and the count — as a tuple of them is.
+    public var parts: TupleType => TupleType([ArrayType(element), SilType.int, SilType.int])
+}
+
+/// '*T': the address of storage holding a 'T'.
+public final class AddressType: SilType {
+    public let pointee: SilType
+
+    public init(_ pointee: SilType) {
+        self.pointee = pointee
+        super.init()
+    }
+
+    public override var description: String => "*\(pointee.description)"
+}
+
+/// A function's type.
+///
+/// A parameter is guaranteed — borrowed for the call — unless marked
+/// '@owned': then the caller hands it over, and the callee must consume
+/// it. An initialiser's are owned, since it usually stores them.
+public final class FunctionType: SilType {
+    public let parameters: SilType[>..]
+    public let result: SilType
+
+    /// An 'async' function: one that may suspend. Lowering and the passes
+    /// treat a call to one as any other call; AsyncLowering, last, makes
+    /// each such function a coroutine — a frame on its task's slab and a
+    /// resume function — and each call to one the start of a frame and the
+    /// polling of it.
+    public let isAsync: Bool
+
+    /// The error a 'throws(E)' function may throw, or none when it cannot.
+    public let thrown: SilType?
+
+    /// For each parameter, whether it is owned; empty when none is.
+    public let owned: Bool[>..]
+
+    public init(_ parameters: SilType[>..], _ result: SilType, thrown: SilType? = none, owned: Bool[>..] = [], isAsync: Bool = false) {
+        self.parameters = parameters
+        self.result = result
+        self.thrown = thrown
+        self.owned = owned.contains(true) ? owned : []
+        self.isAsync = isAsync
+        super.init()
+    }
+
+    /// The same, async or not.
+    public fn withAsync(_ isAsync: Bool) -> FunctionType {
+        if isAsync == self.isAsync {
+            return self
+        }
+
+        return FunctionType(parameters, result, thrown: thrown, owned: owned, isAsync: isAsync)
+    }
+
+    public fn isOwned(_ parameter: Int) -> Bool => !owned.isEmpty && owned[parameter]
+
+    public override var description: String {
+        get {
+            var texts: String[>..] = []
+            for (i, p) in parameters.enumerated() {
+                texts.append(isOwned(i) ? "@owned \(p.description)" : p.description)
+            }
+
+            var effects = isAsync ? " async" : ""
+            if let error = thrown {
+                effects += " throws(\(error.description))"
+            }
+
+            return "(\(texts.joined(separator: ", ")))\(effects) -> \(result.description)"
+        }
+    }
+}
+
+/// '@thick (Int) -> Int': a function as a value of the language — code and
+/// a counted context holding what it captured. Calling one calls the code
+/// with the arguments and then the context, so its code has the
+/// 'implementation' type: the same with an 'Object' last.
+public final class ThickFunctionType: SilType {
+    public let signature: FunctionType
+
+    public init(_ signature: FunctionType) {
+        self.signature = signature
+        super.init()
+    }
+
+    public var implementation: FunctionType {
+        get {
+            var parameters = signature.parameters
+            parameters.append(SilType.object)
+            var owned: Bool[>..] = []
+            if !signature.owned.isEmpty {
+                owned = signature.owned
+                owned.append(false)
+            }
+
+            return FunctionType(parameters, signature.result, thrown: signature.thrown, owned: owned, isAsync: signature.isAsync)
+        }
+    }
+
+    public override var isTrivial: Bool => false
+
+    public override var description: String => "@thick \(signature.description)"
+}
+
+/// '@sil_weak Optional$Node': what a 'weak' field holds — a reference that
+/// does not keep its object alive and reads as none once the object is
+/// gone. Only storage has this type; reading it with 'load_weak' gives the
+/// optional.
+public final class WeakStorageType: SilType {
+    public let optional: EnumType
+
+    public init(_ optional: EnumType) {
+        self.optional = optional
+        super.init()
+    }
+
+    public var referent: ClassType => optional.cases[optional.caseIndex("Some")].payload! as! ClassType
+
+    public override var isTrivial: Bool => false
+
+    public override var description: String => "@sil_weak \(optional.description)"
+}
+
+/// '@sil_unowned Node': what an 'unowned' field holds — a reference that
+/// does not keep its object alive; reading it with 'load_unowned' once the
+/// object is gone traps. '@sil_unowned(unsafe) Node', or of 'Node?': what
+/// an 'unowned(unsafe)' field holds — the object's address alone, never
+/// counted or checked, so trivial; read, the object is retained.
+public final class UnownedStorageType: SilType {
+    public let referent: ClassType
+
+    /// Whether it is 'unowned(unsafe)': an address, counted by nothing.
+    public let isUnsafe: Bool
+
+    /// For an unsafe one, the optional it reads as, or none for the class.
+    public let optional: EnumType?
+
+    public init(_ referent: ClassType, isUnsafe: Bool = false, optional: EnumType? = none) {
+        self.referent = referent
+        self.isUnsafe = isUnsafe
+        self.optional = optional
+        super.init()
+    }
+
+    /// What it reads as: the class, or the optional.
+    public var value: SilType {
+        get {
+            if let wrapped = optional {
+                return wrapped
+            }
+
+            return referent
+        }
+    }
+
+    public override var isTrivial: Bool => isUnsafe
+
+    public override var description: String => isUnsafe ? "@sil_unowned(unsafe) \(value.description)" : "@sil_unowned \(referent.description)"
+}
+
+/// '(Int, Bool)': a tuple, laid out inline. The empty tuple is SilType.unit.
+public final class TupleType: SilType {
+    public let elements: SilType[>..]
+
+    public init(_ elements: SilType[>..]) {
+        self.elements = elements
+        super.init()
+    }
+
+    public override var isTrivial: Bool => elements.allSatisfy({ $0.isTrivial })
+
+    public override var description: String {
+        get {
+            var texts: String[>..] = []
+            for e in elements {
+                texts.append(e.description)
+            }
+
+            return "(\(texts.joined(separator: ", ")))"
+        }
+    }
+}
+
+/// A named type a module declares: a struct, an enum or a class.
+public abstract class NominalType: SilType {
+    public let name: String
+
+    /// A generic type's instance as Sable writes it — 'M.Box<Int>', where
+    /// 'name' is 'M.Box$of$Int' — for a debugger to show; none for any
+    /// other type, whose name is already the one written.
+    public var displayName: String? = none
+
+    /// A move-only struct or enum: a value of it is never copied, so it has
+    /// ownership even when its parts are trivial.
+    public var isNoncopyable: Bool = false
+
+    /// The protocols the type conforms to by its own declaration or its
+    /// extensions', each by its qualified name, with those they refine: its
+    /// metadata's conformance records (docs/06 §6.2). A class's
+    /// superclass's are its superclass's.
+    public var conformances: String[>..] = []
+
+    /// A generic type's conformances that hold only where its type
+    /// arguments conform to protocols ('extension Box: P where T: P'), each
+    /// with what they must conform to, by argument index: what an instance
+    /// made at run time is given records by (#297). An instance whose
+    /// arguments are known has those that hold among 'conformances'.
+    public var conditionalConformances: (protocolName: String, requirements: (argument: Int, protocolName: String)[>..])[>..] = []
+
+    /// A generic type's instance: its type arguments, as its metadata lists
+    /// them — what metadata made at run time will be cached by (#297);
+    /// empty for any other type.
+    public var typeArguments: SilType[>..] = []
+
+    init(_ name: String) {
+        self.name = name
+        super.init()
+    }
+
+    public override var description: String => name
+}
+
+/// A struct: named fields laid out inline, in order. Declared in SIL text
+/// as 'sil_struct Point { x: $Int, y: $Int }'.
+public final class StructType: NominalType {
+    public var fields: (name: String, type: SilType)[>..] = []
+
+    /// A move-only struct's deinit, run as a value of it is destroyed,
+    /// before its fields; or none. The C#'s Deinit.
+    public var deinitFunction: String? = none
+
+    /// '@inline_layout' (docs/02 §2.5): a value of it is one contiguous,
+    /// pointer-free block of bytes, held in a counted buffer that is copied
+    /// on write — its fields are read and written in place, at the offsets
+    /// InlineLayout gives, never as SSA values.
+    public var isInline: Bool = false
+
+    /// '@packed': its fields one after another, with no padding between
+    /// them, and the struct aligned to a byte (or to 'alignment', when that
+    /// is given too).
+    public var isPacked: Bool = false
+
+    /// '@align(n)': the struct is aligned to at least n bytes, and its size
+    /// is a multiple of that; 0 when it is aligned as its fields are.
+    public var alignment: Int = 0
+
+    /// Its InlineLayout, once asked for: the C#'s ConditionalWeakTable,
+    /// kept on its key (docs/selfhost.md, gap 4).
+    var inlineLayoutCache: InlineLayout? = none
+
+    public override init(_ name: String) {
+        super.init(name)
+    }
+
+    public fn fieldIndex(_ field: String) -> Int => fields.firstIndex(where: { $0.name == field }) ?? -1
+
+    public override var isTrivial: Bool => !isInline && !isNoncopyable && fields.allSatisfy({ $0.type.isTrivial })
+}
+
+/// An inline array field of an '@inline_layout' struct: 'T[..k]', bounded
+/// at 'k', or 'T[>..]', grow-only. Its count and then its elements are
+/// stored in place; there is no SSA value of it, only a pointer to where it
+/// is.
+public final class InlineArrayType: SilType {
+    public let element: SilType
+
+    /// The bound of 'T[..k]'; none for the grow-only kind.
+    public let capacity: Int?
+
+    public init(_ element: SilType, _ capacity: Int?) {
+        self.element = element
+        self.capacity = capacity
+        super.init()
+    }
+
+    public override var description: String {
+        get {
+            if let k = capacity {
+                return "@inline_array(\(element.description), \(k))"
+            }
+
+            return "@inline_array(\(element.description))"
+        }
+    }
+}
+
+/// A relative reference field, 'T&<u32>?': a signed offset from the field's
+/// own address to the start of a 'T' in the same block, 2 or 4 bytes; 0 is
+/// null.
+public final class RelativeReferenceType: SilType {
+    public let target: StructType
+    public let width: Int
+    public let optional: Bool
+
+    public init(_ target: StructType, _ width: Int, _ optional: Bool) {
+        self.target = target
+        self.width = width
+        self.optional = optional
+        super.init()
+    }
+
+    public override var description: String => "@relative\(optional ? "_optional" : "")(\(target.description), \(width))"
+}
+
+/// A view into inline bytes: where an inline struct, an inline array or a
+/// scalar of one is, inside some block. Like an address, it borrows: it is
+/// valid while the block it points into is neither freed nor changed.
+public final class InlinePointerType: SilType {
+    public let pointee: SilType
+
+    public init(_ pointee: SilType) {
+        self.pointee = pointee
+        super.init()
+    }
+
+    public override var description: String => "*inline \(pointee.description)"
+}
+
+/// A tagged union: cases, each with at most one payload — several values
+/// are one tuple. Unions, enums and optionals all lower to it. Declared as
+/// 'sil_enum Shape { Circle($F64), Empty }'.
+public final class EnumType: NominalType {
+    public var cases: (name: String, payload: SilType?)[>..] = []
+
+    /// A union case's payload fields' names, by case, for a debugger to
+    /// show ('Rect(width: 2, height: 3)'); only for a case whose fields all
+    /// have one. The payload itself is the bare value or tuple.
+    public var payloadLabels: Dictionary<String, String[>..]> = [:]
+
+    /// A union, 'A | B' or a declared one, rather than an enum of cases
+    /// alone: what its metadata's kind says.
+    public var isUnion: Bool = false
+
+    public override init(_ name: String) {
+        super.init(name)
+    }
+
+    public fn caseIndex(_ name: String) -> Int => cases.firstIndex(where: { $0.name == name }) ?? -1
+
+    public override var isTrivial: Bool {
+        get {
+            if isNoncopyable {
+                return false
+            }
+
+            return cases.allSatisfy({ c in
+                if let payload = c.payload {
+                    return payload.isTrivial
+                }
+
+                return true
+            })
+        }
+    }
+}
+
+/// A class: a reference to a counted heap object with identity, whose
+/// fields live in the object. Declared as
+/// 'sil_class Node { value: $Int, next: $Optional$Node }'; a field may name
+/// the class itself, since it is reached through a reference.
+///
+/// A subclass's fields start with its superclass's, in the same places, so
+/// a field's index is the same in every class that has it. Its vtable
+/// likewise starts with its superclass's methods, an override in its base
+/// method's slot.
+public final class ClassType: NominalType {
+    public var fields: (name: String, type: SilType)[>..] = []
+
+    /// What a box's name starts with: 'Box$of$Int', the one a captured 'Int' lives in.
+    public static let boxPrefix: String = "Box$of$"
+
+    public var superclass: ClassType? = none
+
+    /// The fields declared 'let', a superclass's among them: written once,
+    /// by the initialiser, before anything else can read them. Known from
+    /// lowering alone; SIL read as text says none.
+    public var letFields: Set<Int> = Set<Int>()
+
+    /// The first field that may be left empty when the object is made — all
+    /// zeros, holding nothing — or none when every field must be stored
+    /// first: a generator's frame, whose slots fill as its body runs.
+    public var emptyFrom: Int? = none
+
+    /// An async function's frame (AsyncLowering): made on its task's frame
+    /// slab, not the heap, and given back by 'async_frame_free' once its
+    /// function has finished — never counted. Its fields hold what the
+    /// function keeps while it is suspended, as bits: they are never
+    /// destroyed with it. Set as it is made (the C#'s init).
+    public var isCoroutineFrame: Bool = false
+
+    /// In an unspecialised async function's frame (#297), the fields that
+    /// each hold the address of storage sized at run time — a slot of a
+    /// type parameter's type, or such a value live across a suspension:
+    /// buffers after the frame's fixed part, on the slab with it, sized by
+    /// the metadata its start function is given, empty when it is made.
+    public var tailSlots: Int[>..] = []
+
+    /// The methods called through the vtable: each slot's name, and the
+    /// function in it for this class.
+    public var vTable: (method: String, function: String)[>..] = []
+
+    /// The function that runs as an object dies, before its fields are
+    /// destroyed, or none. The C#'s Deinit.
+    public var deinitFunction: String? = none
+
+    /// A generic class, its type arguments known only at run time, whose
+    /// declaration has a deinit: what makes its objects there finds it by
+    /// the class's name (SilModule.genericDeinits).
+    public var hasGenericDeinit: Bool = false
+
+    public override init(_ name: String) {
+        super.init(name)
+    }
+
+    /// What a box holds — the one-field class a local captured by reference
+    /// lives in, shared by the frame and every closure — or none for any
+    /// other class.
+    public var boxed: SilType? {
+        get {
+            if fields.count == 1 && fields[0].name == "value" && name.hasPrefix(ClassType.boxPrefix) {
+                return fields[0].type
+            }
+
+            return none
+        }
+    }
+
+    public fn fieldIndex(_ field: String) -> Int => fields.firstIndex(where: { $0.name == field }) ?? -1
+
+    /// A generic class whose objects unspecialised code lays out at run
+    /// time (#297): a field holds a type parameter's value by value, so
+    /// where each field is depends on the metadata of its type arguments.
+    /// Not a closure's context or a frame, whose field of a type
+    /// parameter's type holds the address of a value held elsewhere.
+    public var isLaidOutAtRunTime: Bool => isGenericInstance && fields.contains(where: { SilType.isIndirect($0.type) })
+
+    /// An instance of a generic class the program declares,
+    /// 'Test.Slot<Int, String>': not a box, a context or a frame.
+    public var isGenericInstance: Bool {
+        get {
+            if typeArguments.isEmpty {
+                return false
+            }
+
+            if let display = displayName {
+                return display.contains("<")
+            }
+
+            return false
+        }
+    }
+
+    public fn methodIndex(_ method: String) -> Int => vTable.firstIndex(where: { $0.method == method }) ?? -1
+
+    /// True when this class is the given one or inherits from it.
+    public fn isSubclassOf(_ other: ClassType) -> Bool {
+        var type: ClassType? = self
+        while let at = type {
+            if at === other {
+                return true
+            }
+
+            type = at.superclass
+        }
+
+        return false
+    }
+
+    public override var isTrivial: Bool => false
+}
+
+/// How an '@inline_layout' struct is laid out: its fixed-size fields first,
+/// packed in declaration order — the prefix, each at an offset known here —
+/// and then its variable-size fields in declaration order, each found by
+/// walking past the ones before it. Scalars are little-endian; a bounded
+/// array's count is the fewest bytes that hold its bound, a grow-only one's
+/// a LEB128 varint; a relative reference is a signed offset from itself.
+/// The emitter writes this as a descriptor the runtime walks; the
+/// interpreter walks it here.
+public final class InlineLayout {
+    public static let scalarKind: Int = 0
+    public static let boolKind: Int = 1
+    public static let charKind: Int = 2
+    public static let referenceKind: Int = 3
+    public static let structKind: Int = 4
+    public static let boundedKind: Int = 5
+    public static let growKind: Int = 6
+
+    /// One field as stored. The C#'s Field is 'fieldIndex'.
+    public struct Slot {
+        public let fieldIndex: Int
+        public let name: String
+        public unowned let type: SilType
+        public let offset: Int
+        public let kind: Int
+        public let width: Int
+        public let optional: Bool
+        public let capacity: Int
+        public let elementKind: Int
+        public let elementWidth: Int
+        public unowned(unsafe) let layout: StructType?
+
+        public init(_ fieldIndex: Int, _ name: String, _ type: SilType, _ offset: Int, _ kind: Int, _ width: Int, _ optional: Bool, _ capacity: Int, _ elementKind: Int, _ elementWidth: Int, _ layout: StructType?) {
+            self.fieldIndex = fieldIndex
+            self.name = name
+            self.type = type
+            self.offset = offset
+            self.kind = kind
+            self.width = width
+            self.optional = optional
+            self.capacity = capacity
+            self.elementKind = elementKind
+            self.elementWidth = elementWidth
+            self.layout = layout
+        }
+
+        public var isFixed: Bool => offset >= 0
+    }
+
+    public unowned let type: StructType
+
+    /// The fields in the order they are stored: fixed ones first.
+    public let slots: Slot[>..]
+
+    /// What offsets from the start of a value its fixed part is laid out at
+    /// multiples of: its own '@align(n)', or a nested struct's; 1 when
+    /// neither says, and the fields are packed.
+    public let alignment: Int
+
+    /// The bytes the fixed-size fields take, at the start, padding to the
+    /// alignment included.
+    public let prefixSize: Int
+
+    /// The size of every value of it, when that does not vary.
+    public let fixedSize: Int?
+
+    init(_ type: StructType) {
+        self.type = type
+        var fixedSlots: Slot[>..] = []
+        var variableSlots: Slot[>..] = []
+        var offset = 0
+        var alignment = type.alignment > 1 ? type.alignment : 1
+        for i in 0..<type.fields.count {
+            let name = type.fields[i].name
+            let fieldType = type.fields[i].type
+            if let size = InlineLayout.fixedSizeOf(fieldType) {
+                // An '@align(n)' struct, nested, starts at a multiple of n
+                // from the start of the value, after zero bytes.
+                var fieldAlignment = 1
+                if let nested = fieldType as? StructType, nested.isInline {
+                    fieldAlignment = InlineLayout.of(nested).alignment
+                }
+
+                if fieldAlignment > alignment {
+                    alignment = fieldAlignment
+                }
+
+                offset = (offset + fieldAlignment - 1) / fieldAlignment * fieldAlignment
+                fixedSlots.append(InlineLayout.describe(i, name, fieldType, offset))
+                offset += size
+            } else {
+                variableSlots.append(InlineLayout.describe(i, name, fieldType, -1))
+            }
+        }
+
+        // The fixed fields are rounded up to the alignment, so a value of a
+        // fixed size is a multiple of it: a record format's fixed stride.
+        self.alignment = alignment
+        offset = (offset + alignment - 1) / alignment * alignment
+        prefixSize = offset
+        var all = fixedSlots
+        for slot in variableSlots {
+            all.append(slot)
+        }
+
+        slots = all
+        fixedSize = variableSlots.isEmpty ? offset : none
+    }
+
+    public fn slotOf(_ field: Int) -> Int => slots.firstIndex(where: { $0.fieldIndex == field }) ?? -1
+
+    /// The empty value's size: every count zero, and so on down.
+    public var emptySize: Int {
+        get {
+            var size = prefixSize
+            for s in slots {
+                if s.isFixed {
+                    continue
+                }
+
+                if s.kind == InlineLayout.boundedKind {
+                    size += s.width
+                } else if s.kind == InlineLayout.growKind {
+                    size += 1
+                } else {
+                    size += InlineLayout.of(s.layout!).emptySize
+                }
+            }
+
+            return size
+        }
+    }
+
+    /// Whether a value of it can hold a relative reference, here or nested.
+    public var hasReferences: Bool {
+        get {
+            var seen: StructType[>..] = []
+            return InlineLayout.holdsReferences(self, &seen)
+        }
+    }
+
+    /// The C#'s HashSet<StructType> is a list here, searched by '==' as the
+    /// set compares (by the type's name).
+    static fn holdsReferences(_ layout: InlineLayout, _ seen: inout StructType[>..]) -> Bool {
+        if seen.contains(where: { $0 == layout.type }) {
+            return false
+        }
+
+        seen.append(layout.type)
+        for s in layout.slots {
+            if s.kind == InlineLayout.referenceKind {
+                return true
+            }
+
+            if let nested = s.layout, InlineLayout.holdsReferences(InlineLayout.of(nested), &seen) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    public static fn of(_ type: StructType) -> InlineLayout {
+        if let cached = type.inlineLayoutCache {
+            return cached
+        }
+
+        let layout = InlineLayout(type)
+        type.inlineLayoutCache = layout
+        return layout
+    }
+
+    /// A scalar's kind and width, as stored inline; none for anything that is not one.
+    public static fn scalar(_ type: SilType) -> (kind: Int, width: Int)? {
+        if type == SilType.bool {
+            return (kind: InlineLayout.boolKind, width: 1)
+        }
+
+        if type == SilType.char {
+            return (kind: InlineLayout.charKind, width: 4)
+        }
+
+        if type == SilType.f64 {
+            return (kind: InlineLayout.scalarKind, width: 8)
+        }
+
+        if type == SilType.f32 {
+            return (kind: InlineLayout.scalarKind, width: 4)
+        }
+
+        if type == SilType.f16 || type == SilType.bf16 {
+            return (kind: InlineLayout.scalarKind, width: 2)
+        }
+
+        if let info = SilType.integerInfo(type) {
+            return (kind: InlineLayout.scalarKind, width: info.bits / 8)
+        }
+
+        return none
+    }
+
+    /// The bytes a value of the type always takes inline; none when that varies.
+    public static fn fixedSizeOf(_ type: SilType) -> Int? {
+        if let known = InlineLayout.scalar(type) {
+            return known.width
+        }
+
+        if let reference = type as? RelativeReferenceType {
+            return reference.width
+        }
+
+        if let nested = type as? StructType, nested.isInline {
+            return InlineLayout.of(nested).fixedSize
+        }
+
+        return none
+    }
+
+    /// The fewest bytes that hold a bounded array's count.
+    public static fn countWidth(_ capacity: Int) -> Int => capacity < 256 ? 1 : capacity < 65536 ? 2 : 4
+
+    /// An inline array's description, as the runtime walks one: its count, its elements.
+    public static fn describeArray(_ array: InlineArrayType) -> Slot => InlineLayout.describe(-1, "", array, -1)
+
+    static fn describe(_ field: Int, _ name: String, _ type: SilType, _ offset: Int) -> Slot {
+        if let reference = type as? RelativeReferenceType {
+            return Slot(field, name, type, offset, InlineLayout.referenceKind, reference.width, reference.optional, 0, 0, 0, reference.target)
+        }
+
+        if let nested = type as? StructType, nested.isInline {
+            return Slot(field, name, type, offset, InlineLayout.structKind, 0, false, 0, 0, 0, nested)
+        }
+
+        if let array = type as? InlineArrayType {
+            var elementKind = InlineLayout.structKind
+            var elementWidth = 0
+            var layout: StructType? = none
+            if let known = InlineLayout.scalar(array.element) {
+                elementKind = known.kind
+                elementWidth = known.width
+            } else {
+                layout = array.element as! StructType
+            }
+
+            if let capacity = array.capacity {
+                return Slot(field, name, type, offset, InlineLayout.boundedKind, InlineLayout.countWidth(capacity), false, capacity, elementKind, elementWidth, layout)
+            }
+
+            return Slot(field, name, type, offset, InlineLayout.growKind, 0, false, 0, elementKind, elementWidth, layout)
+        }
+
+        guard let known = InlineLayout.scalar(type) else {
+            fatalError("\(type.description) is not stored inline")
+        }
+
+        return Slot(field, name, type, offset, known.kind, known.width, false, 0, 0, 0, none)
+    }
+}

@@ -204,6 +204,9 @@ public final class Binder {
     /// The 'error' the inline catch being bound introduced.
     var catchError: LocalSymbol? = none
 
+    /// The generator whose body is being bound; none in any other body.
+    var generator: GeneratorSymbols? = none
+
     /// Why the body being bound may not yield, when it does and is not a
     /// generator: said at each 'yield'.
     var notGenerator: String? = none
@@ -266,11 +269,16 @@ public final class Binder {
         inAsyncContext = function.isAsync
         seedRethrowSources(function)
 
-        // TODO(#496): StartGenerator (src/Sable.Symbols/Binder.cs:180), and
-        // a generator's body throwing what its 'next()' does.
-        let savedGenerator = (notGenerator, deferDepth)
-        notGenerator = none
+        let savedGenerator = (generator, notGenerator, deferDepth)
+        let started = startGenerator(function, function.returnType, body.node)
+        generator = started.0
+        notGenerator = started.1
         deferDepth = 0
+
+        // A generator's body throws what its 'next()' does.
+        if let generating = generator {
+            declaredThrows = generating.bodyThrown
+        }
 
         pushScope()
         for parameter in function.parameters {
@@ -301,8 +309,9 @@ public final class Binder {
         checkEscapes(block, function)
         popScope()
         restoreEffects(savedEffects)
-        notGenerator = savedGenerator.0
-        deferDepth = savedGenerator.1
+        generator = savedGenerator.0
+        notGenerator = savedGenerator.1
+        deferDepth = savedGenerator.2
         enter(savedSymbol)
         returnType = savedReturn
         return block
@@ -397,10 +406,7 @@ public final class Binder {
         }
 
         // A generator ends when its body does: it returns nothing.
-        //
-        // TODO(#496): '_generator is not null', once generators are bound
-        // (src/Sable.Symbols/Binder.cs:262).
-        if function.returnType.equals(core.void) || function.returnType.isError || notGenerator != none {
+        if function.returnType.equals(core.void) || function.returnType.isError || generator != none || notGenerator != none {
             return
         }
 
@@ -432,7 +438,8 @@ public final class Binder {
         rethrowing = function.isRethrows
         inAsyncContext = function.isAsync
         seedRethrowSources(function)
-        let savedGenerator = (notGenerator, deferDepth)
+        let savedGenerator = (generator, notGenerator, deferDepth)
+        generator = none
         notGenerator = none
         deferDepth = 0
 
@@ -449,8 +456,9 @@ public final class Binder {
 
         popScope()
         restoreEffects(savedEffects)
-        notGenerator = savedGenerator.0
-        deferDepth = savedGenerator.1
+        generator = savedGenerator.0
+        notGenerator = savedGenerator.1
+        deferDepth = savedGenerator.2
         enter(savedSymbol)
         returnType = savedReturn
         let block = BoundBlock(expression.node, [], [BoundReturn(expression.node, value)])
@@ -881,8 +889,17 @@ public final class Binder {
             return result
         }
 
-        // TODO(#496): a generator's 'return' ends it; what it gives, it
-        // yields (ERR_ReturnValueInGenerator), src/Sable.Symbols/Binder.cs:2567.
+        // A generator's 'return' ends it; what it gives, it yields.
+        if generator != none {
+            if let given = statement.expression {
+                error(.ERR_ReturnValueInGenerator, given.node.span, "a generator gives its elements by 'yield', and 'return' only ends it: write 'yield' for the value, then 'return'")
+                _ = bindExpression(given)
+            }
+
+            let result = BoundReturn(node, none)
+            record(node, result)
+            return result
+        }
 
         // An initialiser's bare 'return' stops with what it has built.
         guard let returned = statement.expression else {

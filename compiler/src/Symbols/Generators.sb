@@ -1,11 +1,9 @@
 module Compiler.Symbols
 
-// src/Sable.Symbols/Binder.Generators.cs, what declaring needs of it: whether
-// a body yields, which makes its function a generator (spec/SYNTAX.md §5,
-// "Generators").
-//
-// TODO(#496): the rest, binding a generator's body (StartGenerator and
-// what follows), comes with the binder's bodies.
+// src/Sable.Symbols/Binder.Generators.cs: whether a body yields, which
+// makes its function a generator (spec/SYNTAX.md §5, "Generators"), and
+// the generator a body starts as it is bound (StartGenerator). Its
+// 'defer' and 'yield' are BinderEffects.sb's.
 
 import Compiler.Syntax
 import Sable.Syntax
@@ -50,5 +48,81 @@ public struct Generators {
         }
 
         return false
+    }
+}
+
+extension Binder {
+    /// Starts binding a body: when it yields, the generator its result
+    /// makes it — or, when its result makes it none, why not, for each
+    /// yield to say.
+    fn startGenerator(_ function: FunctionSymbol, _ result: TypeSymbol, _ body: SyntaxNode) -> (GeneratorSymbols?, String?) {
+        if !Generators.yields(body) || SemanticModel.isYieldingModify(function) {
+            return (none, none)
+        }
+
+        if result.isError {
+            return (none, none)
+        }
+
+        let what = function.name.isEmpty ? "this closure" : "'\(function.name)'"
+        if function.functionKind == .Initializer || function.functionKind == .Deinitializer || function.functionKind == .Subscript {
+            return (none, "\(what) is not a function, method, computed property or closure whose result is a sequence it could yield")
+        }
+
+        guard let found = compilation.generatorKindOf(result) else {
+            if let bare = result as? OpaqueTypeSymbol, bare.arguments.isEmpty {
+                return (none, "\(what) yields, so its result must name what it yields: '\(bare.toDisplayString())<T>'")
+            }
+
+            let given = result.equals(core.void) ? "but it returns nothing" : "not '\(result.toDisplayString())'"
+            return (none, "\(what) yields, so its result must be 'some Sequence<T>' or 'some Iterator<T>' (or, async, 'some AsyncSequence<T>' or 'some AsyncIterator<T>'), \(given)")
+        }
+
+        let kind = found.0
+        let element = found.1
+        let isAsync = kind == .AsyncSequence || kind == .AsyncIterator
+        if isAsync != function.isAsync {
+            if function.isAsync {
+                return (none, "\(what) is async, so what it yields is waited for: its result must be 'some AsyncSequence<T>' or 'some AsyncIterator<T>'")
+            }
+
+            return (none, "\(what) is not async, so it cannot give '\(result.toDisplayString())', whose elements are waited for: declare it 'async', or give 'some Sequence<T>'")
+        }
+
+        // Its arguments are captured by value as it is called, and the body
+        // runs later: there is no caller's variable left to change.
+        for parameter in function.parameters {
+            if parameter.modifier == .InOut || parameter.modifier == .Out, let declared = parameter.declarations.first {
+                let modifier = parameter.modifier == .InOut ? "inout" : "out"
+                error(.ERR_InoutParameterInGenerator, declared.span, "'\(parameter.name)' is '\(modifier)', but \(what) yields: a generator's body runs as its elements are asked for, after the call has returned, so it takes its arguments by value")
+            }
+        }
+
+        // What its 'next()' throws is its sequence's Failure: a function's
+        // 'throws(E)' (its result's Failure, unless the result says
+        // otherwise); a closure's, what its result says.
+        var failure = function.thrownType
+        if let opaque = result as? OpaqueTypeSymbol, let proto = opaque.constraint as? NamedTypeSymbol, proto.typeKind == .Protocol {
+            let at = TypeBinder.indexOfFailure(proto)
+            if at >= 0 && at < opaque.arguments.count {
+                failure = opaque.arguments[at]
+            }
+        }
+
+        var thrown: TypeSymbol? = none
+        if let fails = failure, !fails.equals(core.never) {
+            thrown = fails
+        }
+
+        let made = compilation.declareGenerator(function, kind, element, thrown)
+        function.hiddenResultType = made.result
+
+        // A computed property's 'some Sequence<T>' hides what its getter
+        // makes.
+        if let opaque = result as? OpaqueTypeSymbol, let property = opaque.origin as? FieldSymbol, function.containingSymbol === property {
+            property.hiddenType = made.result
+        }
+
+        return (made, none)
     }
 }

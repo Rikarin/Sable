@@ -1,0 +1,335 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Compilation.Generators.cs: the symbols of a generator
+// (spec/SYNTAX.md §5, "Generators"), its sequence and iterator types and
+// their members, made once for each function whose body yields; and what
+// kind of generator a result type makes a yielding body.
+//
+// The C# keeps its tables behind a lock, for bodies bound on several
+// threads; the port binds on one, so it has none. The tables are stored on
+// the Compilation class (Compilation.sb, "Generators"): an extension holds
+// no stored fields.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What a generator's result is: the protocol its 'some' names.
+public enum GeneratorKind: U8 {
+    /// 'some Sequence<T>': each 'makeIterator()' runs the body afresh.
+    Sequence
+
+    /// 'some Iterator<T>': the body runs once, as 'next()' is called.
+    Iterator
+
+    /// 'some AsyncSequence<T>', of an 'async' body.
+    AsyncSequence
+
+    /// 'some AsyncIterator<T>', of an 'async' body.
+    AsyncIterator
+}
+
+/// A generator (spec/SYNTAX.md §5, "Generators"): a function, method,
+/// computed property or closure whose result is 'some Sequence<T>' (or an
+/// iterator, or their async kinds) and whose body yields. Its result hides
+/// two types the compilation makes for it: the sequence, a struct holding
+/// what the call captured — its arguments, and 'self' — and the iterator,
+/// which runs the body a step at a time. They are generic over every type
+/// parameter the body may name, the generator's own and those of the types
+/// around it, so that each construction is the generator for those types.
+///
+/// Only their members are symbols here: 'makeIterator()' and 'next()',
+/// through which conformance and generic code find them. What they hold,
+/// and the code of both, are SIL lowering's.
+public final class GeneratorSymbols {
+    /// The generator: what declares the body.
+    public let function: FunctionSymbol
+
+    public let kind: GeneratorKind
+
+    /// What each 'yield' gives, in terms of 'typeParameters'.
+    public let element: TypeSymbol
+
+    /// What each 'yield' gives, as the body names it: in terms of
+    /// 'bodyTypeParameters'.
+    public let bodyElement: TypeSymbol
+
+    /// What the body may throw, as it names it: what 'next' throws, in
+    /// terms of 'bodyTypeParameters'.
+    public let bodyThrown: TypeSymbol?
+
+    /// Every type parameter the body may name: the sequence's and the
+    /// iterator's own.
+    public let typeParameters: TypeParameterSymbol[>..]
+
+    /// What the body names for each of 'typeParameters': the same, but for
+    /// a protocol's 'Self', which the sequence and the iterator have a
+    /// parameter of their own for. A call of a protocol's requirement on
+    /// them binds the protocol's Self to them, and theirs is the conforming
+    /// type their generator was called on.
+    public let bodyTypeParameters: TypeParameterSymbol[>..]
+
+    /// The sequence a call makes; none for an iterator generator, whose
+    /// call makes the iterator.
+    public let sequenceType: NamedTypeSymbol?
+
+    /// The iterator, which runs the body.
+    public let iteratorType: NamedTypeSymbol
+
+    /// The sequence's 'makeIterator()' (or 'makeAsyncIterator()').
+    public let makeIterator: FunctionSymbol?
+
+    /// The iterator's 'next()'.
+    public let next: FunctionSymbol
+
+    init(
+        _ function: FunctionSymbol,
+        _ kind: GeneratorKind,
+        _ element: TypeSymbol,
+        _ bodyElement: TypeSymbol,
+        _ bodyThrown: TypeSymbol?,
+        _ typeParameters: TypeParameterSymbol[>..],
+        _ bodyTypeParameters: TypeParameterSymbol[>..],
+        _ sequenceType: NamedTypeSymbol?,
+        _ iteratorType: NamedTypeSymbol,
+        _ makeIterator: FunctionSymbol?,
+        _ next: FunctionSymbol
+    ) {
+        self.function = function
+        self.kind = kind
+        self.element = element
+        self.bodyElement = bodyElement
+        self.bodyThrown = bodyThrown
+        self.typeParameters = typeParameters
+        self.bodyTypeParameters = bodyTypeParameters
+        self.sequenceType = sequenceType
+        self.iteratorType = iteratorType
+        self.makeIterator = makeIterator
+        self.next = next
+    }
+
+    /// What 'typeParameters' stand for where the body is:
+    /// 'bodyTypeParameters', for a construction of its types.
+    public fn bodySubstitution(_ construction: NamedTypeSymbol) -> TypeSubstitution {
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        var i = 0
+        while i < typeParameters.count && i < construction.typeArguments.count {
+            map[typeParameters[i]] = construction.typeArguments[i]
+            map[bodyTypeParameters[i]] = construction.typeArguments[i]
+            i += 1
+        }
+
+        return TypeSubstitution(map)
+    }
+
+    public var isAsync: Bool => kind == .AsyncSequence || kind == .AsyncIterator
+
+    /// What a call gives: the sequence, or the iterator, of the type
+    /// parameters the body names — for one in a protocol's extension, of
+    /// the protocol's Self, which the call says is what it was called on.
+    public var result: NamedTypeSymbol {
+        get {
+            var arguments: TypeSymbol[>..] = []
+            for parameter in bodyTypeParameters {
+                arguments.append(parameter)
+            }
+
+            return (sequenceType ?? iteratorType).construct(arguments)
+        }
+    }
+}
+
+extension Compilation {
+    /// Every generator whose body has been bound, in the order they were.
+    public var generators: GeneratorSymbols[>..] => generatorList
+
+    /// The generator a symbol is, or is part of: the generator itself, its
+    /// sequence or iterator type, or their 'makeIterator()' or 'next()'.
+    /// None for anything else.
+    public fn getGenerator(_ symbol: Symbol) -> GeneratorSymbols? {
+        var looked = symbol
+        if let named = symbol as? NamedTypeSymbol {
+            looked = named.originalDefinition
+        }
+
+        if let function = looked as? FunctionSymbol, let generator = generatorsByFunction[function] {
+            return generator
+        }
+
+        return generatorParts[looked]
+    }
+
+    /// The generator a function's body makes it, made once: its types and
+    /// their members.
+    fn declareGenerator(_ function: FunctionSymbol, _ kind: GeneratorKind, _ bodyElement: TypeSymbol, _ bodyThrown: TypeSymbol?) -> GeneratorSymbols {
+        if let existing = generatorsByFunction[function] {
+            return existing
+        }
+
+        let bodyTypeParameters = Compilation.generatorTypeParameters(function)
+        var element = bodyElement
+        var thrown = bodyThrown
+        var typeParameters = bodyTypeParameters
+
+        // In a protocol's extension the body names the protocol's
+        // associated types bare; through the iterator they are Self's. That
+        // Self is a parameter of the iterator's own, not the protocol's,
+        // which a requirement called on the iterator binds.
+        if let first = bodyTypeParameters.first, let owner = first.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol, owner.selfTypeParameter === first {
+            let own = TypeParameterSymbol("Self", function, none, 0)
+            var constraints: TypeSymbol[>..] = [owner]
+            for constraint in first.constraints {
+                constraints.append(constraint)
+            }
+
+            own.constraints = constraints
+            typeParameters[0] = own
+            let throughOwn = AssociatedTypes.throughBase(owner, own)
+            element = throughOwn.apply(element)
+            if let given = thrown {
+                thrown = throughOwn.apply(given)
+            }
+        }
+
+        let owningModule = Compilation.generatorModuleOf(function)
+        var position = generatorList.count
+        if let declaration = function.declarations.first {
+            position = declaration.span.start
+        }
+
+        let name = (function.name.isEmpty ? "closure" : function.name) + "$\(position)"
+
+        let isAsync = kind == .AsyncSequence || kind == .AsyncIterator
+        let iterator = NamedTypeSymbol(name + "$Iterator", .Struct, owningModule, none, .Public)
+        iterator.typeParameters = typeParameters
+        if let iteratorProtocol = coreProtocol(isAsync ? "AsyncIterator" : "Iterator") {
+            iterator.baseTypes = [iteratorProtocol]
+        } else {
+            iterator.baseTypes = []
+        }
+
+        iterator.addMember(Compilation.generatorAlias("Element", iterator, element))
+
+        let next = FunctionSymbol("next", iterator, none, .Public, .Ordinary)
+        next.isMutating = true
+        next.isAsync = isAsync
+        let optional: TypeSymbol = OptionalTypeSymbol(element)
+        next.returnTypeResolver = { optional }
+        let nextThrown = thrown
+        next.thrownTypeResolver = { nextThrown }
+        iterator.addMember(next)
+
+        var sequence: NamedTypeSymbol? = none
+        var makeIterator: FunctionSymbol? = none
+        if kind == .Sequence || kind == .AsyncSequence {
+            let made = NamedTypeSymbol(name + "$Sequence", .Struct, owningModule, none, .Public)
+            made.typeParameters = typeParameters
+            if let sequenceProtocol = coreProtocol(isAsync ? "AsyncSequence" : "Sequence") {
+                made.baseTypes = [sequenceProtocol]
+            } else {
+                made.baseTypes = []
+            }
+
+            let iteratorMade: TypeSymbol = TypeBinder.ownConstruction(iterator)
+            made.addMember(Compilation.generatorAlias("Element", made, element))
+            made.addMember(Compilation.generatorAlias("Iter", made, iteratorMade))
+            let making = FunctionSymbol(isAsync ? "makeAsyncIterator" : "makeIterator", made, none, .Public, .Ordinary)
+            making.returnTypeResolver = { iteratorMade }
+            made.addMember(making)
+            sequence = made
+            makeIterator = making
+        }
+
+        let generator = GeneratorSymbols(function, kind, element, bodyElement, bodyThrown, typeParameters, bodyTypeParameters, sequence, iterator, makeIterator, next)
+        generatorsByFunction[function] = generator
+        generatorParts[iterator] = generator
+        generatorParts[next] = generator
+        if let made = sequence, let making = makeIterator {
+            generatorParts[made] = generator
+            generatorParts[making] = generator
+        }
+
+        generatorList.append(generator)
+        return generator
+    }
+
+    /// The kind of generator a result type makes a yielding body, and what
+    /// it yields: 'some Sequence<Int>' is a sequence of Ints. None for a
+    /// result that names no sequence or iterator of Sable.Core's, or names
+    /// no element.
+    fn generatorKindOf(_ result: TypeSymbol) -> (GeneratorKind, TypeSymbol)? {
+        guard let opaque = result as? OpaqueTypeSymbol, let proto = opaque.constraint as? NamedTypeSymbol, proto.typeKind == .Protocol, !opaque.arguments.isEmpty else {
+            return none
+        }
+
+        let protocols: (String, GeneratorKind)[>..] = [("Sequence", .Sequence), ("Iterator", .Iterator), ("AsyncSequence", .AsyncSequence), ("AsyncIterator", .AsyncIterator)]
+        for (name, kind) in protocols {
+            if let found = coreProtocol(name), found === proto.originalDefinition {
+                return (kind, opaque.arguments[0])
+            }
+        }
+
+        return none
+    }
+
+    static fn generatorAlias(_ name: String, _ container: NamedTypeSymbol, _ type: TypeSymbol) -> AliasSymbol {
+        let named = AliasSymbol(name, container, none, .Public)
+        named.typeResolver = { type }
+        return named
+    }
+
+    /// The module a symbol is declared in, its containers followed up (the
+    /// C#'s Compilation.ModuleOf, which an extension's own module does not
+    /// stop, as TypeBinder.moduleOf's does).
+    static fn generatorModuleOf(_ symbol: Symbol) -> ModuleSymbol? {
+        var current: Symbol? = symbol
+        while let here = current {
+            if let found = here as? ModuleSymbol {
+                return found
+            }
+
+            current = here.containingSymbol
+        }
+
+        return none
+    }
+
+    /// Every type parameter a body may name, outermost first: those of the
+    /// type it is a member of (a protocol's Self among them), then each
+    /// enclosing function's and its own.
+    static fn generatorTypeParameters(_ function: FunctionSymbol) -> TypeParameterSymbol[>..] {
+        var parameters: TypeParameterSymbol[>..] = []
+        var current: Symbol? = function
+        while let here = current {
+            // A 'some P' parameter is a generic one: the sequence holds what
+            // the call was given, of whatever type that is.
+            if let enclosing = here as? FunctionSymbol {
+                var front = enclosing.typeParameters
+                front.append(contentsOf: enclosing.opaqueTypeParameters)
+                front.append(contentsOf: parameters)
+                parameters = front
+            } else if let ext = here as? ExtensionSymbol {
+                return Compilation.ownerTypeParameters(ext.extendedType.originalDefinition, parameters)
+            } else if let type = here as? NamedTypeSymbol {
+                return Compilation.ownerTypeParameters(type.originalDefinition, parameters)
+            }
+
+            current = here.containingSymbol
+        }
+
+        return parameters
+    }
+
+    /// A type's own parameters, its Self first for a protocol, put before
+    /// those of the functions in it.
+    static fn ownerTypeParameters(_ type: NamedTypeSymbol, _ inner: TypeParameterSymbol[>..]) -> TypeParameterSymbol[>..] {
+        var parameters: TypeParameterSymbol[>..] = []
+        if type.typeKind == .Protocol, let own = type.selfTypeParameter {
+            parameters.append(own)
+        }
+
+        parameters.append(contentsOf: type.typeParameters)
+        parameters.append(contentsOf: inner)
+        return parameters
+    }
+}

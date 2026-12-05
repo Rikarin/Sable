@@ -10,8 +10,6 @@ module Compiler.Symbols
 // BindDeclarationStatement, 1540-1631).
 //
 // TODO(#496):
-// - A generator closure (StartGenerator, Binder.Generators.cs:67; an opaque
-//   result given the closure as its origin, Binder.cs:8813).
 // - A type written in a default put into a call (Sub, Binder.cs:6613) is
 //   read as written.
 // - Materialize: a method of an actor taken as a value (OnMainActor,
@@ -333,27 +331,31 @@ extension Binder {
         containingSymbol = symbol
         returnType = given
         inferringReturn = inferring
-        let savedNotGenerator = notGenerator
-        let savedDeferDepth = deferDepth
+        let savedGenerator = (generator, notGenerator, deferDepth)
+        generator = none
         notGenerator = none
         deferDepth = 0
 
         // A closure whose result is 'some Sequence<T>' and whose body yields
         // is a generator, its result its own.
-        //
-        // TODO(#496): StartGenerator, Binder.Generators.cs:67, and the
-        // opaque result given its origin, Binder.cs:8813. Until then a body
-        // that yields is only kept from the check that every path returns,
-        // as the C# keeps a generator's and one refused as a generator.
-        let generating = Generators.yields(body) && !(inferring ? core.void : given).isError
+        if Generators.yields(body) {
+            if !inferring, let closureOpaque = returnType as? OpaqueTypeSymbol, closureOpaque.origin == none {
+                returnType = closureOpaque.withOrigin(symbol)
+            }
+
+            let started = startGenerator(symbol, inferring ? core.void : returnType, body)
+            generator = started.0
+            notGenerator = started.1
+        }
 
         loopDepth = 0
         switchCases = []
         openTypeParameters = []
-
-        // TODO(#496): a generator's body throws what its 'next()' does
-        // (_generator.BodyThrown, Binder.cs:8823).
         declaredThrows = symbol.thrownType
+        if let generating = generator {
+            declaredThrows = generating.bodyThrown
+        }
+
         rethrowing = symbol.isRethrows
         inAsyncContext = symbol.isAsync
         seedRethrowSources(symbol)
@@ -409,9 +411,7 @@ extension Binder {
             returnType = core.void
         }
 
-        if !generating {
-            checkClosureFlow(body, bound)
-        }
+        checkClosureFlow(body, bound)
 
         let resolved = returnType
         symbol.returnTypeResolver = { resolved }
@@ -431,8 +431,9 @@ extension Binder {
         openTypeParameters = savedOpen
         loopDepth = savedLoopDepth
         switchCases = savedSwitchCases
-        notGenerator = savedNotGenerator
-        deferDepth = savedDeferDepth
+        generator = savedGenerator.0
+        notGenerator = savedGenerator.1
+        deferDepth = savedGenerator.2
         inferringReturn = savedInferring
         returnType = savedReturn
         containingSymbol = savedSymbol
@@ -478,7 +479,7 @@ extension Binder {
 
     /// A closure with a result returns on every path, like anything else.
     fn checkClosureFlow(_ body: SyntaxNode, _ bound: BoundBlock) {
-        if returnType.equals(core.void) || returnType.isError {
+        if returnType.equals(core.void) || returnType.isError || generator != none || notGenerator != none {
             return
         }
 

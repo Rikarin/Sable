@@ -313,6 +313,33 @@ public sealed partial class SemanticModel {
         return _bound.TryGetValue(declaration, out var node) ? node as BoundBlock : null;
     }
 
+    /// <summary>
+    ///     What the file's bodies are bound to, in the order they are written:
+    ///     each body a declaration or an accessor carries, and each stored
+    ///     property's initial value, with the syntax that owns it. A local
+    ///     function is in the body around it. What <c>sable dump bound</c>
+    ///     writes.
+    /// </summary>
+    public IReadOnlyList<(SyntaxNode Owner, BoundNode Node)> GetBoundRoots() {
+        EnsureBound();
+        var roots = new List<(SyntaxNode Owner, BoundNode Node)>();
+        foreach (var node in SyntaxTree.Root.DescendantNodesAndSelf()) {
+            if (node is DeclarationSyntax or AccessorSyntax
+                && node.Parent is not DeclarationStatementSyntax
+                && _bound.TryGetValue(node, out var bound) && bound is BoundBlock) {
+                roots.Add((node, bound));
+            }
+        }
+
+        foreach (var (field, value) in _initializers) {
+            if (field.DeclaringSyntax is [var owner, ..]) {
+                roots.Add((owner, value));
+            }
+        }
+
+        return [..roots.OrderBy(static r => r.Owner.Span.Start)];
+    }
+
     void EnsureBound() {
         if (_bodiesBound) {
             return;

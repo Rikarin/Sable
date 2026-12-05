@@ -141,8 +141,15 @@ program binds against Sable.Core declared from source (`Compilation.cs`,
    generators, SIL checks and constant evaluation with it, so it is reached
    with the SIL layer.
 
-The C# driver has `symbols`; `bound` is added there before the port
-reaches bodies, as `tokens` was before the parser.
+The C# driver has `symbols` and `bound`. `bound` writes the roots
+`SemanticModel.GetBoundRoots` gives, in the order written: each body a
+declaration or an accessor carries (a local function's is in the body
+around it) and each stored property's initial value, then every node a
+line (`BoundDump`): its kind, its span in bytes, an expression's type or a
+pattern's input type, and what the node settled, the symbol a call or an
+access names, the operator, the conversion. A local is written with the
+byte its declaration starts at, `x@41`, as two locals may share a name.
+Parameters' default values and attributes' arguments are not written yet.
 
 Where it stands: the port answers `sable dump symbols`. Declaring is ported:
 `Compilation*.sb`, `TypeBinder.sb`, `TypeSubstitution.sb`, `TypeEquivalence.sb`,

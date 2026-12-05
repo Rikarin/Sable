@@ -190,7 +190,8 @@ public static class SyntaxDump {
         builder.Append(']');
     }
 
-    static void Value(StringBuilder builder, object value) {
+    /// <summary>A token's value as the dump writes it.</summary>
+    public static void Value(StringBuilder builder, object value) {
         switch (value) {
             case bool b:
                 builder.Append(b ? "true" : "false");
@@ -220,7 +221,8 @@ public static class SyntaxDump {
         }
     }
 
-    static void Span(StringBuilder builder, Utf8Offsets offsets, int start, int end) =>
+    /// <summary>A span as the dump writes it: in bytes, from <paramref name="start" /> to <paramref name="end" />.</summary>
+    public static void Span(StringBuilder builder, Utf8Offsets offsets, int start, int end) =>
         builder.Append(offsets.Of(start).ToString(CultureInfo.InvariantCulture)).Append("..").Append(offsets.Of(end).ToString(CultureInfo.InvariantCulture));
 
     /// <summary><paramref name="text" /> quoted as the dump quotes text.</summary>
@@ -250,7 +252,7 @@ public static class SyntaxDump {
     }
 
     /// <summary>UTF-16 offsets into a text, as UTF-8 offsets.</summary>
-    sealed class Utf8Offsets(string text) {
+    public sealed class Utf8Offsets(string text) {
         readonly int[] _prefix = Build(text);
 
         static int[] Build(string text) {

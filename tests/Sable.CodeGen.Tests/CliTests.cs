@@ -237,6 +237,9 @@ public sealed class CliTests {
         var symbols = SableProcess.Run(fixture.Root, fixture.Home, "dump", "symbols", "main.sb");
         Assert.True(symbols.ExitCode == 0, symbols.Errors);
         Assert.StartsWith("#0 ", symbols.Output, StringComparison.Ordinal);
+        var bound = SableProcess.Run(fixture.Root, fixture.Home, "dump", "bound", "main.sb");
+        Assert.True(bound.ExitCode == 0, bound.Errors);
+        Assert.StartsWith("body FunctionDeclaration ", bound.Output, StringComparison.Ordinal);
         Assert.Equal(2, SableProcess.Run(fixture.Root, fixture.Home, "dump", "bytecode", "main.sb").ExitCode);
     }
 

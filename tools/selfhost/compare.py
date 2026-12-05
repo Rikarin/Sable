@@ -13,6 +13,7 @@ Layers:
     tokens        the lexer's tokens and diagnostics, each file alone
     tree          green trees and syntax diagnostics, each file alone
     symbols       what declaring makes of each file: its symbols and diagnostics
+    bound         each file's bodies bound, a node a line, and their diagnostics
     diagnostics   what `sable check <file>` reports of each file
     interface     each standard library module's interface
     sil           each program's SIL after every pass (--each-pass)
@@ -23,14 +24,14 @@ Options:
                           Debug build, or $SABLE_REFERENCE)
     --candidate <sable>   the compiler being made to agree (required)
     -O <levels>           comma-separated opt-levels for sil and ir
-                          (default 0,2); for tokens, tree, symbols and diagnostics, a level
+                          (default 0,2); for tokens, tree, symbols, bound and diagnostics, a level
                           but 0 is the files parsed as a release build's
     --generics <modes>    comma-separated SABLE_GENERICS modes for sil, ir and
                           interface (default specialised,unspecialised)
     --target <triple>     the target files are parsed and built for
     --keep-going          compare everything and count, rather than stopping
                           at the first difference
-    --batch <n>           files given to one run of tokens, tree, symbols or diagnostics
+    --batch <n>           files given to one run of tokens, tree, symbols, bound or diagnostics
                           (default 200)
 
 The paths are files or directories (every .sb file under one); the default
@@ -46,7 +47,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CORPUS = ["lib", "tests", "examples", "benchmarks", "tools/fuzz"]
-LAYERS = ["tokens", "tree", "symbols", "diagnostics", "interface", "sil", "ir"]
+LAYERS = ["tokens", "tree", "symbols", "bound", "diagnostics", "interface", "sil", "ir"]
 
 
 def default_reference():
@@ -200,7 +201,7 @@ def main(argv):
 
     comparison = Comparison(keep_going)
     going = True
-    if layer in ("tokens", "tree", "symbols", "diagnostics"):
+    if layer in ("tokens", "tree", "symbols", "bound", "diagnostics"):
         names = files_of(paths or [p for p in CORPUS if os.path.exists(os.path.join(ROOT, p))])
         for release in [r for r in ("0", "-O") if r in {"0" if level == "0" else "-O" for level in levels}]:
             flag = [] if release == "0" else ["-O"]

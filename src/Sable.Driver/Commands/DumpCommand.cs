@@ -20,6 +20,7 @@ public sealed class DumpCommand : Command {
         usage: sable dump tokens <file.sb|directory>... [-O] [--target <triple>]
                sable dump tree <file.sb|directory>... [-O] [--target <triple>]
                sable dump symbols <file.sb|directory>... [-O] [--target <triple>]
+               sable dump bound <file.sb|directory>... [-O] [--target <triple>]
                sable dump diagnostics <file.sb|directory>... [-O] [--target <triple>]
                sable dump interface <Module>... [-O] [--target <triple>]
                sable dump sil <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [--each-pass] [--target <triple>]
@@ -34,6 +35,9 @@ public sealed class DumpCommand : Command {
                         module's symbol table as the interface holds it, a line each
                         ('#index', the header's values, '|', the body's), then what
                         declaring and binding the signatures report; no body is bound
+          bound         each body of each file bound, in the order written, a node a line
+                        (kind, span, type, what it settled), then what declaring and
+                        binding the bodies report
           diagnostics   what 'sable check <file>' reports of each file, errors then
                         warnings, as the command line prints them
           interface     a standard library module's interface (docs/05 §5.4): its files'
@@ -128,6 +132,13 @@ public sealed class DumpCommand : Command {
                 }
 
                 break;
+            case "bound":
+                foreach (var input in inputs) {
+                    Header(output, input, inputs.Count);
+                    Bound(output, Parse(input, optimise, target));
+                }
+
+                break;
             case "interface":
                 foreach (var module in inputs) {
                     Header(output, module, inputs.Count);
@@ -216,15 +227,44 @@ public sealed class DumpCommand : Command {
 
         var compilation = Compilation.Create([..program, ..Library.For(program)]);
         output.Append(SymbolInterface.WriteText([compilation.GetFileScope(tree).Module], compilation.Modules));
-        var text = tree.Text.Text;
+        Diagnostics(output, compilation, tree, compilation.GetDiagnostics());
+    }
 
-        // A related place in another file, the library's say, is written in
-        // that file's offsets.
+    /// <summary>
+    ///     Each body of a file bound (<see cref="BoundDump" />), with the
+    ///     library it imports and the library's generators run first, then
+    ///     the diagnostics of declaring and of binding the file's bodies,
+    ///     as <see cref="Symbols" /> writes them.
+    /// </summary>
+    static void Bound(StringBuilder output, SyntaxTree tree) {
+        var (program, reported, _) = LibraryGenerators.Expand([tree]);
+        if (reported.Count > 0) {
+            foreach (var error in reported) {
+                output.Append(error).Append("\n\n");
+            }
+
+            return;
+        }
+
+        var compilation = Compilation.Create([..program, ..Library.For(program)]);
+        var model = compilation.GetSemanticModel(tree);
+        output.Append(BoundDump.Of(model, tree.Text.Text));
+        Diagnostics(output, compilation, tree, [..compilation.GetDiagnostics(), ..model.GetDiagnostics()]);
+    }
+
+    /// <summary>
+    ///     Diagnostics by position, as the tree's are written; a related place
+    ///     in another file, the library's say, in that file's offsets, and a
+    ///     diagnostic outside the file by its code and message alone.
+    /// </summary>
+    static void Diagnostics(StringBuilder output, Compilation compilation, SyntaxTree tree, IEnumerable<Diagnostic> reported) {
+        var text = tree.Text.Text;
         var texts = new Dictionary<SyntaxNode, string>(ReferenceEqualityComparer.Instance);
         foreach (var each in compilation.SyntaxTrees) {
             texts[each.Root] = each.Text.Text;
         }
-        var diagnostics = compilation.GetDiagnostics()
+
+        var diagnostics = reported
             .OrderBy(static d => d.Span.Start)
             .ThenBy(static d => d.Span.Length)
             .ThenBy(static d => d.Id, StringComparer.Ordinal)

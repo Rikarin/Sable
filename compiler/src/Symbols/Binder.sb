@@ -649,7 +649,31 @@ public final class Binder {
     // -----------------------------------------------------------------------
 
     public fn bindExpression(_ expression: ExpressionSyntax, expectedType: TypeSymbol? = none) -> BoundExpression {
-        let result = bindExpressionCore(expression, expectedType)
+        // An argument marked '&' or 'out' is written by the call: a
+        // subscript chosen for it, or for what it is a part of, must store.
+        var written: SyntaxNode[>..]? = none
+        if let parent = Compilation.syntaxParent(expression.node), let argument = ArgumentSyntax.cast(parent), let modifier = argument.modifierToken,
+            modifier.kind == SableKind.AmpersandToken.raw || modifier.kind == SableKind.OutKeyword.raw, argument.expression.node == expression.node {
+            written = Binder.spine(expression)
+        }
+
+        if let spine = written {
+            Binder.addAll(&inoutSpine, spine)
+        }
+
+        var result = bindExpressionCore(expression, expectedType)
+        if let spine = written {
+            Binder.removeAll(&inoutSpine, spine)
+        }
+
+        // 'E.Bad' names a case that carries a value. Called, it makes one;
+        // anywhere else ('let x = E.Bad', 'throw .Bad', '(E.Bad, 1)') it is
+        // not a value of the union, whatever the context expects.
+        if let unionCase = result as? BoundUnionCaseGroup, unionCase.unionCase.hasPayload, !Binder.isCallee(expression) {
+            error(.ERR_WrongPayloadCount, expression.node.span, "'\(unionCase.unionCase.name)' carries \(unionCase.unionCase.payload.count) value(s), so it needs them here")
+            result = BoundError(expression.node)
+        }
+
         bound[expression.node] = result
         return result
     }
@@ -694,8 +718,16 @@ public final class Binder {
             return bindExpression(parenthesized.expression, expectedType: expectedType)
         }
 
+        if let implicitMember = ImplicitMemberAccessExpressionSyntax.cast(node) {
+            return bindImplicitMemberAccess(implicitMember, expectedType)
+        }
+
         if let invocation = InvocationExpressionSyntax.cast(node) {
             return afterCall(bindInvocation(invocation, expectedType))
+        }
+
+        if let element = ElementAccessExpressionSyntax.cast(node) {
+            return bindElementAccess(element)
         }
 
         if let binary = BinaryExpressionSyntax.cast(node) {

@@ -3,11 +3,8 @@ module Compiler.Symbols
 // src/Sable.Symbols/Binder.cs: 'x.name', a member reached through a value,
 // a type, 'super', a module or an optional chain (BindMemberAccess).
 //
-// TODO(#496): not ported yet: an 'any P.Type''s static members, opened
-// (OpenedMember); which requirements a call through 'any P' can reach
-// (SpeaksOfSelf, ERR_SelfRequirementOnExistential and
-// ERR_ExistentialResultNotErasable); a default value's type parameters
-// read through the call (Sub).
+// TODO(#496): not ported yet: a default value's type parameters read
+// through the call (Sub).
 
 import Compiler.Syntax
 import Sable.Collections
@@ -42,8 +39,12 @@ extension Binder {
             return BoundError(node, [receiver])
         }
 
-        // TODO(#496): an 'any P.Type' reaches the static members of P, on
-        // the type it holds (OpenedMember).
+        // An 'any P.Type' reaches the static members of P, on the type it
+        // holds (SYNTAX.md "Opening a type").
+        if let existential = receiver.type as? ExistentialTypeSymbol, let conformed = existential.metatypeOf, name != "self", lookupMember(core.type, name, { !Binder.isStaticMember($0) }) == none,
+            let ofProtocol = lookupMemberOfKind(conformed, name, instance: false), let heldSelf = ofProtocol.owner.selfTypeParameter, ofProtocol.members.contains(where: { Binder.isStaticMember($0) }) {
+            return openedMember(syntax, receiver, conformed, heldSelf, name)
+        }
 
         // An 'any P.Type' is a Type to whatever asks it what a Type is asked.
         if let existential = receiver.type as? ExistentialTypeSymbol, existential.metatypeOf != none, name != "self" {
@@ -244,8 +245,29 @@ extension Binder {
 
         instanceMembers = seen
 
-        // TODO(#496): through 'any P', the requirements that take Self or an
-        // associated type are not callable (SpeaksOfSelf).
+        // Through 'any P', Self and P's associated types are some conformer's,
+        // and which one is not known: 'a.same(b)' could compare two different
+        // types. A requirement that takes them is reached only through a
+        // generic parameter, which names one conformer; one that only gives
+        // one back opens the existential, and its result is erased again
+        // (SE-0352): 'shape.doubled()' is an 'any Shape'.
+        if conversions.equivalence.canonical(receiverType) is ExistentialTypeSymbol {
+            let callable = instanceMembers.filter { speaksOfSelf($0) == .Callable }
+            if callable.count < instanceMembers.count {
+                if callable.isEmpty && instanceMembers.allSatisfy({ speaksOfSelf($0) == .NotErasable }) {
+                    error(.ERR_ExistentialResultNotErasable, syntax.name.node.span, "'\(name)' gives back or throws an associated type of '\(found.owner.toDisplayString())', which through '\(receiverType.toDisplayString())' has no existential to be erased to (it is constrained to a protocol that is generic, or to 'Error'); reach it through a generic parameter 'T: \(found.owner.toDisplayString())' instead")
+                    return BoundError(node, [receiver])
+                }
+
+                if callable.isEmpty {
+                    error(.ERR_SelfRequirementOnExistential, syntax.name.node.span, "'\(name)' takes or gives 'Self' or an associated type of '\(found.owner.toDisplayString())', which '\(receiverType.toDisplayString())' does not know; reach it through a generic parameter 'T: \(found.owner.toDisplayString())' instead")
+                    return BoundError(node, [receiver])
+                }
+
+                instanceMembers = callable
+            }
+        }
+
         let member = bindMemberGroup(node, receiver, instanceMembers, found.owner, found.substitution)
         if !optionalChain {
             return member

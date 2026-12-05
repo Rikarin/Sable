@@ -8,15 +8,12 @@ module Compiler.Symbols
 // overload is BinderOverloads.sb.
 //
 // TODO(#496): not ported yet, each where it would go: 'r.toOwned()' of a
-// reference (OwnedCopy), 'move(x)' as a call (MoveWrittenAsCall), a union
-// case's construction (BindUnionCaseConstruction), an implicit member as
-// the callee (BindImplicitMemberAccess), an open alias's initialiser
-// (InferAlias), 'operator ()' (BindOperatorCall), '@flags' arrays, shared
-// ('T&') arguments, 'some P' parameters, what a call marks for actors and
-// Sendable, the checks on what a
-// default or a call may use (ReportUnmetDerivation, CheckUnsafeUse,
-// Copyability), a call that opens a Type (OpenedCall,
-// CapturingExpression), and the inout and marker checks.
+// reference (OwnedCopy), 'move(x)' as a call (MoveWrittenAsCall), an open
+// alias's initialiser (InferAlias), '@flags' arrays, shared ('T&')
+// arguments, 'some P' parameters, what a call marks for actors and
+// Sendable, the checks on what a default or a call may use
+// (ReportUnmetDerivation, CheckUnsafeUse, Copyability), a call given
+// '#expression' (CapturingExpression), and the inout and marker checks.
 
 import Compiler.Syntax
 import Sable.Collections
@@ -251,7 +248,9 @@ extension Binder {
     fn bindInvocationArguments(_ syntax: InvocationExpressionSyntax, _ expectedType: TypeSymbol?, speculative: Bool) -> BoundExpression {
         let node = syntax.node
 
-        // TODO(#496): '.Some(x)' where an optional is wanted (BindOptionalSome).
+        if let wrapped = bindOptionalSome(syntax, expectedType) {
+            return wrapped
+        }
 
         // A closure argument is left unbound: its parameter types come from
         // the signature that is chosen.
@@ -300,11 +299,8 @@ extension Binder {
             return bindCallToGroup(node, group, arguments, labels, syntaxes, expectedType)
         }
 
-        if callee is BoundUnionCaseGroup {
-            // TODO(#496): BindUnionCaseConstruction.
-            var children: BoundExpression[>..] = [callee]
-            children.append(contentsOf: arguments)
-            return BoundError(node, children)
+        if let unionCase = callee as? BoundUnionCaseGroup {
+            return bindUnionCaseConstruction(syntax, unionCase, arguments, labels, syntaxes, expectedType)
         }
 
         if let functionType = callee.type as? FunctionTypeSymbol {
@@ -357,7 +353,11 @@ extension Binder {
             }
         }
 
-        // TODO(#496): 'm(3)' on a value whose type declares 'operator ()'.
+        // 'm(3)' on a value whose type declares 'operator ()'.
+        if !callee.hasError, let called = bindOperatorCall(node, "()", callee, arguments, labels, syntaxes) {
+            return called
+        }
+
         if !callee.hasError {
             error(.ERR_NotCallable, syntax.expression.node.span, "'\(callee.type.toDisplayString())' is not callable")
         }
@@ -490,13 +490,12 @@ extension Binder {
         return bindCallToGroup(node, group, arguments, labels, syntaxes, expectedType)
     }
 
-    /// Binds what is being called.
-    ///
-    /// TODO(#496): a leading-dot callee, '.Ok(value: 1)', names a member of
-    /// the type the context wants (BindImplicitMemberAccess).
-    fn bindCallee(_ syntax: ExpressionSyntax, _ _expectedType: TypeSymbol?) -> BoundExpression {
-        if ImplicitMemberAccessExpressionSyntax.cast(syntax.node) != none {
-            let result = BoundError(syntax.node)
+    /// Binds what is being called. A leading-dot callee, '.Ok(value: 1)',
+    /// names a member of the type the call's context wants, so it is the one
+    /// callee that needs to see that type.
+    fn bindCallee(_ syntax: ExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        if let implicitMember = ImplicitMemberAccessExpressionSyntax.cast(syntax.node) {
+            let result = bindImplicitMemberAccess(implicitMember, expectedType)
             record(syntax.node, result)
             return result
         }
@@ -961,12 +960,17 @@ extension Binder {
         let call = BoundCall(syntax, group.receiver, resolved, converted, type: result)
         call.substitution = substitution
 
+        // A call that opens a Type: its result erased.
+        // TODO(#496): CapturingExpression, tried first, src/Sable.Symbols/Binder.Expressions.cs:78.
+        let made = openedCall(call, resolved, substitution, syntax)
+        result = made.type
+
         // A call through '?.' that gives an optional already gives that one.
         if group.isOptionalChain && !(result is OptionalTypeSymbol) {
-            return BoundConversion(syntax, OptionalTypeSymbol(result), call, .OptionalWrap)
+            return BoundConversion(syntax, OptionalTypeSymbol(result), made, .OptionalWrap)
         }
 
-        return call
+        return made
     }
 
     /// Whether the code being bound is in the declaration a type parameter

@@ -1,0 +1,391 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs: 'a[i]' and 'a?[i]': an array's own
+// indexing, slicing by a range of integers or one counted from the end, a
+// type's 'subscript' chosen as an overload, and 'operator []'
+// (BindElementAccess, BindElementAccessCore, MismatchedRange,
+// IsSlicingRange, IsReplacedRange, IsPlaceBeingWritten,
+// IndexesThroughSubscript, CheckEndAsElement, BindUnbound,
+// BindOperatorCall, CheckIndices).
+//
+// TODO(#496): CheckIsolatedField, the other reader of 'assignedSpine', an
+// actor's stored property reached from outside it, which needs the actor
+// isolation (IsolatedFromHere, Symbol.IsOnMainActor and IsInEntryPoint)
+// and the effects (MarkAsync, CheckSendable) not ported yet
+// (src/Sable.Symbols/Binder.cs:3210).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Binder {
+    fn bindElementAccess(_ syntax: ElementAccessExpressionSyntax) -> BoundExpression {
+        let node = syntax.node
+        let receiver = bindExpression(syntax.expression)
+
+        // '[]' and 'none' are no particular type until the subscript chosen
+        // says which: 'groups[key, default: []]'. They are bound once it is.
+        var indices: BoundExpression[>..] = []
+        for argument in syntax.argumentList.arguments {
+            if Binder.isClosure(argument.expression) && !(receiver.type is ArrayTypeSymbol) {
+                indices.append(BoundUnboundClosure(argument.expression.node))
+            } else {
+                indices.append(bindExpression(argument.expression))
+            }
+        }
+
+        if receiver.hasError {
+            var children: BoundExpression[>..] = [receiver]
+            children.append(contentsOf: bindUnbound(indices))
+            return BoundError(node, children)
+        }
+
+        // 'd?[k]' indexes through an optional and gives an optional back.
+        if let optional = receiver.type as? OptionalTypeSymbol {
+            if syntax.questionToken.isNone {
+                error(.ERR_NotOptional, node.span, "'\(receiver.type.toDisplayString())' may hold nothing, so index it with '?[...]' or unwrap it first")
+                var children: BoundExpression[>..] = [receiver]
+                children.append(contentsOf: indices)
+                return BoundError(node, children)
+            }
+
+            let unwrapped = BoundConversion(syntax.expression.node, optional.underlyingType, receiver, .Explicit)
+            let inner = bindElementAccessCore(syntax, unwrapped, indices)
+            if inner.hasError || inner.type is OptionalTypeSymbol {
+                return inner
+            }
+
+            return BoundConversion(node, OptionalTypeSymbol(inner.type), inner, .OptionalWrap)
+        }
+
+        return bindElementAccessCore(syntax, receiver, indices)
+    }
+
+    fn bindElementAccessCore(_ syntax: ElementAccessExpressionSyntax, _ given: BoundExpression, _ written: BoundExpression[>..]) -> BoundExpression {
+        let node = syntax.node
+        var indices = written
+        checkEndAsElement(syntax)
+
+        // An element of what a reference refers to: 'c.column()[i]'.
+        let receiver = Binder.dereferenced(given)
+
+        // 'xs[1..<3]', 'xs[1..<^1]', 'xs[2...]': the elements in the range,
+        // as a slice, the compiler's own slicing, by a range of integers of
+        // any shape or one counted from the end (SYNTAX.md §11). As a place,
+        // 'f(&xs[1..<^1])', 'xs[2...].sort()', 'xs[1..<3] = v', the slice is
+        // read out and written back over the range (§5, "A range of an array
+        // as a place"), except a store straight to a range of a growable
+        // array, which the RangeReplaceableCollection subscript's setter
+        // replaces with as many elements as are stored.
+        if let placed = receiver.type as? ArrayTypeSymbol, isSlicingRange(indices), !isReplacedRange(syntax, placed, indices) {
+            return BoundIndexAccess(node, ArrayTypeSymbol(placed.elementType, .Slice), receiver, indices)
+        }
+
+        // 'xs[^1]' and a range of another RangeExpression are the collection
+        // protocols' subscripts, an array's as any collection's, written over
+        // its own indexing.
+        if let array = receiver.type as? ArrayTypeSymbol, !indexesThroughSubscript(indices), !isReplacedRange(syntax, array, indices) {
+            indices = bindUnbound(indices)
+            indices = checkIndices(indices, core.int, node)
+            return BoundIndexAccess(node, array.elementType, receiver, indices)
+        }
+
+        // A type may declare its own indexing with 'subscript'.
+        if let found = lookupMember(receiver.type, "subscript") {
+            var candidates: FunctionSymbol[>..] = []
+            for member in found.members {
+                if let function = member as? FunctionSymbol {
+                    candidates.append(function)
+                }
+            }
+
+            if !candidates.isEmpty {
+                // Stored through, 'xs[^1] = v' and 'xs[^1].x = v' want a
+                // subscript with a setter, of those whose labels fit.
+                let use: SubscriptUse = isPlaceBeingWritten(node) ? .Store : .Read
+
+                // The labels written choose among subscripts, as a call's do:
+                // 'g[sum: 1, 2, scale: 3]' is not 'g[1, 2, 3]' (#349).
+                var labels: String?[>..] = []
+                if syntax.argumentList.arguments.contains(where: { !$0.nameToken.isNone }) {
+                    for argument in syntax.argumentList.arguments {
+                        labels.append(argument.nameToken?.text)
+                    }
+                }
+
+                guard let resolved = resolveOverload(candidates, indices, labels, node, found.substitution, use: use) else {
+                    var children: BoundExpression[>..] = [receiver]
+                    children.append(contentsOf: bindUnbound(indices))
+                    return BoundError(node, children)
+                }
+
+                if mismatchedRange(syntax, receiver, indices, resolved) {
+                    var children: BoundExpression[>..] = [receiver]
+                    children.append(contentsOf: indices)
+                    return BoundError(node, children)
+                }
+
+                var converted: BoundExpression[>..] = []
+                var at = 0
+                for p in 0..<resolved.parameters.count {
+                    let wanted = found.substitution.apply(resolved.parameters[p].type)
+                    if resolved.parameters[p].isVariadic, let variadic = wanted as? ArrayTypeSymbol {
+                        // A variadic parameter's indices, each one of its
+                        // elements, as a call's arguments are (#349).
+                        var elements: BoundExpression[>..] = []
+                        let last = indices.count - (resolved.parameters.count - 1 - p)
+                        while at < last {
+                            elements.append(convertIndex(indices[at], variadic.elementType))
+                            at += 1
+                        }
+
+                        // Gathered here, as the setter has 'newValue' after them.
+                        let pack = BoundArray(elements.count > 0 ? elements[0].syntax : node, wanted, elements)
+                        pack.isVariadicPack = true
+                        converted.append(pack)
+                        continue
+                    }
+
+                    if at >= indices.count {
+                        break
+                    }
+
+                    converted.append(convertIndex(indices[at], wanted))
+                    at += 1
+                }
+
+                let access = BoundIndexAccess(node, found.substitution.apply(resolved.returnType), receiver, converted)
+                access.subscriptFunction = resolved
+                access.substitution = found.substitution
+                return access
+            }
+        }
+
+        // Or with 'operator []', the alternative form (SYNTAX.md §13).
+        var syntaxes: ExpressionSyntax[>..] = []
+        for argument in syntax.argumentList.arguments {
+            syntaxes.append(argument.expression)
+        }
+
+        if let indexed = bindOperatorCall(node, "[]", receiver, indices, [], syntaxes) {
+            return indexed
+        }
+
+        error(.ERR_NotIndexable, node.span, "'\(receiver.type.toDisplayString())' cannot be indexed")
+        var children: BoundExpression[>..] = [receiver]
+        children.append(contentsOf: bindUnbound(indices))
+        return BoundError(node, children)
+    }
+
+    /// An index converted to what its subscript's parameter wants, bound
+    /// now if it waited for that type.
+    fn convertIndex(_ given: BoundExpression, _ wanted: TypeSymbol) -> BoundExpression {
+        var index = given
+        if given is BoundUnboundClosure {
+            index = bindExpression(ExpressionSyntax.cast(given.syntax)!, expectedType: wanted)
+        }
+
+        return convert(index, wanted, index.syntax)
+    }
+
+    /// A range of one kind of index given to a slicing subscript, which
+    /// takes any RangeExpression, of a collection with another: a range of
+    /// Ints slicing a String, whose positions are String.Index. The range's
+    /// bounds are the collection's positions as they are, so the two must be
+    /// the same type.
+    fn mismatchedRange(_ _syntax: ElementAccessExpressionSyntax, _ receiver: BoundExpression, _ indices: BoundExpression[>..], _ subscriptFunction: FunctionSymbol) -> Bool {
+        guard indices.count == 1, let range = indices[0].type as? NamedTypeSymbol, range.typeArguments.count == 1, core.isAnyRange(range), subscriptFunction.parameters.count == 1 else {
+            return false
+        }
+
+        let index = indices[0]
+        let bound = range.typeArguments[0]
+        if let named = subscriptFunction.parameters[0].type as? NamedTypeSymbol, core.isAnyRange(named) {
+            return false
+        }
+
+        guard let collection = core.collection, let associated = AssociatedTypes.all(collection).first(where: { $0.name == "Index" }), Conversions.satisfies(receiver.type, collection, conversions.equivalence) else {
+            return false
+        }
+
+        let position = AssociatedTypes.member(receiver.type, associated)
+        if position.isError || bound.isError || position is DependentMemberTypeSymbol || conversions.equivalence.areSame(position, bound) {
+            return false
+        }
+
+        error(.ERR_TypeMismatch, index.syntax.span, "a range of '\(bound.toDisplayString())' cannot slice '\(receiver.type.toDisplayString())', whose positions are '\(Binder.qualified(position))'")
+        return true
+    }
+
+    /// 'String.Index', not 'Index'.
+    static fn qualified(_ type: TypeSymbol) -> String {
+        if let named = type as? NamedTypeSymbol {
+            if let outer = named.containingSymbol as? NamedTypeSymbol {
+                return "\(Binder.qualified(outer)).\(type.toDisplayString())"
+            }
+
+            if let declaredIn = named.containingSymbol as? ExtensionSymbol {
+                return "\(Binder.qualified(declaredIn.extendedType)).\(type.toDisplayString())"
+            }
+        }
+
+        return type.toDisplayString()
+    }
+
+    /// A range an array is sliced by where the slice is a place: one of
+    /// integers, of any shape, or one with a bound counted from the end.
+    fn isSlicingRange(_ indices: BoundExpression[>..]) -> Bool {
+        guard indices.count == 1, let type = indices[0].type as? NamedTypeSymbol else {
+            return false
+        }
+
+        if core.isAnyRange(type) && type.typeArguments.count == 1 && type.typeArguments[0].equals(core.int) {
+            return true
+        }
+
+        guard let relative = core.relativeRange else {
+            return false
+        }
+
+        return type.equals(relative)
+    }
+
+    /// A store straight to a range of a growable array, 'xs[1..<3] = v':
+    /// the RangeReplaceableCollection subscript's setter replaces it.
+    fn isReplacedRange(_ syntax: ElementAccessExpressionSyntax, _ array: ArrayTypeSymbol, _ indices: BoundExpression[>..]) -> Bool {
+        guard let target = storeTarget, target == syntax.node else {
+            return false
+        }
+
+        return (array.arrayKind == .Grow || array.arrayKind == .GrowShrink) && isSlicingRange(indices)
+    }
+
+    /// True for what an assignment stores to or an '&' passes inout, and for
+    /// anything either changes a part of.
+    fn isPlaceBeingWritten(_ syntax: SyntaxNode) -> Bool {
+        return assignedSpine.contains(where: { $0 == syntax }) || inoutSpine.contains(where: { $0 == syntax })
+    }
+
+    /// An index an array does not take itself: a position from the end, or
+    /// a range that is not one of integers, which the subscripts every
+    /// collection has (Collection+FromEnd.sb, Array+Collection.sb) take.
+    fn indexesThroughSubscript(_ indices: BoundExpression[>..]) -> Bool {
+        guard indices.count == 1 else {
+            return false
+        }
+
+        let type = indices[0].type
+        if core.isFromEnd(type) {
+            return true
+        }
+
+        guard !core.isAnyRange(type), let rangeExpression = core.rangeExpression, type is NamedTypeSymbol else {
+            return false
+        }
+
+        return Conversions.satisfies(type, rangeExpression, conversions.equivalence)
+    }
+
+    /// 'xs[^0]': the end, which is no element, so reading there always
+    /// traps. Written so, it is refused (S3090).
+    fn checkEndAsElement(_ syntax: ElementAccessExpressionSyntax) {
+        guard syntax.argumentList.arguments.count == 1 else {
+            return
+        }
+
+        var index = syntax.argumentList.arguments[0].expression
+        while let parenthesized = ParenthesizedExpressionSyntax.cast(index.node) {
+            index = parenthesized.expression
+        }
+
+        guard let unary = PrefixUnaryExpressionSyntax.cast(index.node), unary.operatorToken.kind == SableKind.CaretToken.raw, let literal = LiteralExpressionSyntax.cast(unary.operand.node),
+            literal.token.kind == SableKind.IntegerLiteralToken.raw, let value = literal.token.green.value else {
+            return
+        }
+
+        match value {
+            case .Integer(let digits) => {
+                if digits == 0 {
+                    error(.ERR_EndIsNoElement, index.node.span, "'^0' is the end, past the last element, so there is no element to read there; the last is '^1'")
+                }
+            }
+            default => { }
+        }
+    }
+
+    /// Indices left unbound for a subscript's parameters to type, bound with
+    /// none, where there is no subscript.
+    fn bindUnbound(_ indices: BoundExpression[>..]) -> BoundExpression[>..] {
+        var all: BoundExpression[>..] = []
+        for index in indices {
+            if index is BoundUnboundClosure, let unbound = ExpressionSyntax.cast(index.syntax) {
+                all.append(bindExpression(unbound))
+            } else {
+                all.append(index)
+            }
+        }
+
+        return all
+    }
+
+    /// 'm["x"]' and 'm(3)' on a type that declares 'operator []' or
+    /// 'operator ()': a call to it, with the value first, as a binary
+    /// operator's left operand is. None when the type declares no such
+    /// operator.
+    fn bindOperatorCall(_ syntax: SyntaxNode, _ symbol: String, _ receiver: BoundExpression, _ arguments: BoundExpression[>..], _ labels: String?[>..], _ syntaxes: ExpressionSyntax[>..]) -> BoundExpression? {
+        guard let named = receiver.type as? NamedTypeSymbol else {
+            return none
+        }
+
+        var candidates: FunctionSymbol[>..] = []
+        for member in named.originalDefinition.members {
+            if let function = member as? FunctionSymbol, function.functionKind == .Operator, function.name == symbol, function.parameters.count >= 1 {
+                candidates.append(function)
+            }
+        }
+
+        if candidates.isEmpty {
+            return none
+        }
+
+        let substitution = TypeSubstitution.forType(named)
+        var all: BoundExpression[>..] = [receiver]
+        all.append(contentsOf: arguments)
+        var allLabels: String?[>..] = []
+        if !labels.isEmpty {
+            allLabels.append(none)
+            allLabels.append(contentsOf: labels)
+        }
+
+        guard let resolved = resolveOverload(candidates, all, allLabels, syntax, substitution) else {
+            return BoundError(syntax, all)
+        }
+
+        var converted: BoundExpression[>..] = []
+        var i = 0
+        while i < all.count && i < resolved.parameters.count {
+            let wanted = substitution.apply(resolved.parameters[i].type)
+            var argument = all[i]
+            if all[i] is BoundUnboundClosure {
+                argument = bindExpression(syntaxes[i - 1], expectedType: wanted)
+            }
+
+            converted.append(convert(argument, wanted, argument.syntax))
+            i += 1
+        }
+
+        let call = BoundCall(syntax, none, resolved, converted, type: substitution.apply(resolved.returnType))
+        call.substitution = substitution
+        return call
+    }
+
+    /// An index has a type too, and it is the one the receiver wants.
+    fn checkIndices(_ indices: BoundExpression[>..], _ expected: TypeSymbol, _ syntax: SyntaxNode) -> BoundExpression[>..] {
+        if indices.count != 1 {
+            error(.ERR_NotIndexable, syntax.span, "this takes one index, not \(indices.count)")
+            return indices
+        }
+
+        return [convert(indices[0], expected, indices[0].syntax)]
+    }
+}

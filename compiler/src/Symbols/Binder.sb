@@ -270,8 +270,25 @@ public final class Binder {
         hoistLocalTypes(body.node)
         let block = bindBlock(body)
 
-        // TODO(#496): ControlFlowGraph, CheckFlow, DefiniteAssignment and
-        // CheckEscapes, run here over the body.
+        // One graph serves all three flow checks.
+        // An 'out' parameter comes in with no value: the body gives it one.
+        let initialized = initializedSelfOf(function)
+        var parameters: Symbol[>..] = []
+        for parameter in function.parameters {
+            if parameter.modifier != .Out {
+                parameters.append(parameter)
+            }
+        }
+
+        let graph = ControlFlowGraph.build(block, parameters: parameters, initialized: initialized)
+        checkFlow(function, body, graph)
+        var initializer = body.node.span
+        if function.declaringSyntax.count > 0, let declaration = InitDeclarationSyntax.cast(function.declaringSyntax[0]) {
+            initializer = declaration.initKeyword.span
+        }
+
+        DefiniteAssignment.analyze(graph, diagnosticBag, owner: function, initialized: initialized, initializer: initializer)
+        checkEscapes(block, function)
         popScope()
         restoreEffects(savedEffects)
         notGenerator = savedGenerator.0
@@ -279,6 +296,119 @@ public final class Binder {
         enter(savedSymbol)
         returnType = savedReturn
         return block
+    }
+
+    /// For an initialiser of a struct, class or actor, the stored fields its
+    /// body has to set: those without an initial value, as a record literal
+    /// has to give them (S3028). A value with one unset would hold whatever
+    /// bytes were there, and a reference field would be followed to nothing.
+    /// A subclass's has to call 'super.init(…)' too (S3143), for the
+    /// superclass's fields.
+    fn initializedSelfOf(_ function: FunctionSymbol) -> InitializedSelf? {
+        if function.functionKind != .Initializer {
+            return none
+        }
+
+        // One in an extension of a type with no fields of its own to set —
+        // a built-in type, an enum, a union — gives self its value whole.
+        // A growable array's starts as '[]'.
+        var type: NamedTypeSymbol? = none
+        if let extended = function.containingSymbol as? ExtensionSymbol {
+            let extendedType = extended.extendedType
+            if extendedType.extendedArray == none {
+                let kind = extendedType.typeKind
+                if kind == .Builtin || kind == .Enum || kind == .Union {
+                    return InitializedSelf(extendedType, [], whole: function)
+                }
+
+                if kind == .Struct || kind == .Class || kind == .Actor {
+                    type = extendedType
+                }
+            }
+        } else if let named = function.containingSymbol as? NamedTypeSymbol {
+            // A struct's, in its body or an extension, sets its fields; a
+            // class's extension's delegates to one that does.
+            let kind = named.typeKind
+            if kind == .Struct || kind == .Class || kind == .Actor {
+                type = named
+            }
+        }
+
+        guard let building = type else {
+            return none
+        }
+
+        var fields: FieldSymbol[>..] = []
+        for member in building.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, !field.hasInitializer {
+                fields.append(field)
+            }
+        }
+
+        // A subclass's object is the superclass's too, which only its own
+        // initialiser, called as 'super.init(…)', builds.
+        var superclass: NamedTypeSymbol? = none
+        if building.typeKind == .Class {
+            for base in building.baseTypes {
+                if let named = base as? NamedTypeSymbol, named.typeKind == .Class {
+                    superclass = named
+                    break
+                }
+            }
+        }
+
+        if fields.isEmpty && superclass == none {
+            return none
+        }
+
+        var implicitInit = false
+        if let parent = superclass {
+            for member in parent.originalDefinition.members(named: "init") {
+                if let made = member as? FunctionSymbol, made.isSynthesized, made.parameters.isEmpty, compilation.inheritedInitializers[made] == none {
+                    implicitInit = true
+                    break
+                }
+            }
+        }
+
+        return InitializedSelf(building, fields, superclass: superclass, superclassInitIsImplicit: implicitInit)
+    }
+
+    /// Checks that a function returns on every path, and warns on dead code.
+    fn checkFlow(_ function: FunctionSymbol, _ body: BlockSyntax, _ graph: ControlFlowGraph) {
+        if let unreachable = FlowAnalysis.firstUnreachable(graph: graph) {
+            diagnosticBag.add(SableDiagnostic.warning(.WRN_UnreachableCode, unreachable.syntax.span, "this statement can never be reached"))
+        }
+
+        // An initialiser's "return type" is the type being built; it is not
+        // something the body returns.
+        if function.functionKind == .Initializer || function.functionKind == .Deinitializer {
+            return
+        }
+
+        // A generator ends when its body does: it returns nothing.
+        //
+        // TODO(#496): '_generator is not null', once generators are bound
+        // (src/Sable.Symbols/Binder.cs:262).
+        if function.returnType.equals(core.void) || function.returnType.isError || notGenerator != none {
+            return
+        }
+
+        if !graph.endIsReachable {
+            return
+        }
+
+        // Point at the closing brace, which is where the path runs out.
+        error(.ERR_NotAllPathsReturn, body.closeBraceToken.span, "not all paths return a value of type '\(function.returnType.toDisplayString())'")
+    }
+
+    /// What may not outlive the call, does not. A local function's body is
+    /// checked with the function around it, which sees what it captures.
+    fn checkEscapes(_ body: BoundBlock, _ function: FunctionSymbol) {
+        if !(function.containingSymbol is FunctionSymbol) {
+            EscapeChecker.check(body, function, diagnosticBag)
+            ScopeChecker.check(body, function, diagnosticBag)
+        }
     }
 
     /// Binds an expression-bodied function, as if it returned its value.
@@ -312,7 +442,9 @@ public final class Binder {
         deferDepth = savedGenerator.1
         enter(savedSymbol)
         returnType = savedReturn
-        return BoundBlock(expression.node, [], [BoundReturn(expression.node, value)])
+        let block = BoundBlock(expression.node, [], [BoundReturn(expression.node, value)])
+        checkEscapes(block, function)
+        return block
     }
 
     /// Binds a stored member's initialiser against its declared type.

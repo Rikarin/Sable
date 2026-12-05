@@ -44,6 +44,17 @@ public sealed class SyntaxDumpTests {
     }
 
     [Fact]
+    public void TokensAreTheLexersALineEachThenItsDiagnostics() {
+        var dump = SyntaxDump.Tokens(new SourceText("let x = >>\"a\n"), ParseOptions.Default);
+        var lines = dump.TrimEnd('\n').Split('\n');
+        Assert.Equal("""LetKeyword 0..3 "let" trailing=[WhitespaceTrivia 3..4 " "]""", lines[0]);
+        // '>>' is one token until the parser splits it.
+        Assert.Equal("""GreaterGreaterToken 8..10 ">>" """.TrimEnd(), lines[3]);
+        Assert.StartsWith("StringLiteralToken 10..", lines[4]);
+        Assert.Matches("""^error S\d{4} 10\.\.\d+ ".+"$""", lines[^1]);
+    }
+
+    [Fact]
     public void ControlCharactersAreEscaped() {
         var builder = new System.Text.StringBuilder();
         SyntaxDump.Quote(builder, "a\tb\u0001\"\\");

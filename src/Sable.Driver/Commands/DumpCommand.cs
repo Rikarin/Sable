@@ -16,12 +16,15 @@ public sealed class DumpCommand : Command {
     public override string Summary => "print a layer's output as text, for comparing compilers (#496)";
 
     public override string Usage => """
-        usage: sable dump tree <file.sb|directory>... [-O] [--target <triple>]
+        usage: sable dump tokens <file.sb|directory>... [-O] [--target <triple>]
+               sable dump tree <file.sb|directory>... [-O] [--target <triple>]
                sable dump diagnostics <file.sb|directory>... [-O] [--target <triple>]
                sable dump interface <Module>... [-O] [--target <triple>]
                sable dump sil <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [--each-pass] [--target <triple>]
                sable dump ir <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [--target <triple>]
 
+          tokens        each file's tokens as the lexer gives them, written as the tree
+                        writes a token, then the lexer's diagnostics
           tree          each file's green tree and its syntax diagnostics (Sable.Syntax's
                         SyntaxDump): kinds, spans in UTF-8 bytes, tokens with their text,
                         value and trivia
@@ -90,6 +93,13 @@ public sealed class DumpCommand : Command {
         var output = new StringBuilder();
         var status = 0;
         switch (layer) {
+            case "tokens":
+                foreach (var input in inputs) {
+                    Header(output, input, inputs.Count);
+                    output.Append(SyntaxDump.Tokens(Source(input), Pipeline.ParseOptionsFor(optimise, target)));
+                }
+
+                break;
             case "tree" or "diagnostics":
                 foreach (var input in inputs) {
                     Header(output, input, inputs.Count);
@@ -175,7 +185,10 @@ public sealed class DumpCommand : Command {
 
     /// <summary>A file as a build parses it, named as it was given, with '/' between directories.</summary>
     static SyntaxTree Parse(string path, bool optimise, NativeTarget target) =>
-        SyntaxTree.Parse(new SourceText(File.ReadAllText(path), path.Replace('\\', '/')), Pipeline.ParseOptionsFor(optimise, target));
+        SyntaxTree.Parse(Source(path), Pipeline.ParseOptionsFor(optimise, target));
+
+    static SourceText Source(string path) =>
+        new(File.ReadAllText(path), path.Replace('\\', '/')) { Directory = BuildCommand.DirectoryOf(path) };
 
     /// <summary>A module of the standard library's interface, built from the source embedded in the compiler.</summary>
     static LibraryInterface? Interface(string module, bool optimise, NativeTarget target) {

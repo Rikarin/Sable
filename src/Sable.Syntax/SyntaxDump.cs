@@ -43,6 +43,29 @@ public static class SyntaxDump {
     }
 
     /// <summary>
+    ///     The lexer's tokens of a text, a line each as <see cref="Of" /> writes
+    ///     a token, before the parser has split or rebuilt any; then the
+    ///     lexer's diagnostics. The layer under the tree, which a port of the
+    ///     lexer is held to before there is a parser to make trees.
+    /// </summary>
+    public static string Tokens(SourceText text, ParseOptions options) {
+        var tokens = Lexer.TokenizeGreen(text, options, out var diagnostics, out _);
+        var builder = new StringBuilder();
+        var offsets = new Utf8Offsets(text.Text);
+        var position = 0;
+        foreach (var token in tokens) {
+            WriteToken(builder, token, position, offsets);
+            position += token.FullWidth;
+        }
+
+        foreach (var diagnostic in diagnostics) {
+            builder.Append(Diagnostic(diagnostic, offsets)).Append('\n');
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>
     ///     A diagnostic as a line: its severity, code, span in UTF-8 bytes and
     ///     message, then each related place as <c>  related start..end message</c>.
     /// </summary>

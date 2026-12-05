@@ -13,6 +13,7 @@ whatever the machine, the time, the cache or the order anything ran in:
 
 | `sable dump …` | What | Written by |
 |---|---|---|
+| `tokens <file>…` | each file's tokens as the lexer gives them, then the lexer's diagnostics | `Sable.Syntax.SyntaxDump` |
 | `tree <file>…` | each file's green tree, then its syntax diagnostics | `Sable.Syntax.SyntaxDump` |
 | `diagnostics <file>…` | what `sable check <file>` reports, errors then warnings, as printed | the driver |
 | `interface <Module>…` | a standard library module's interface (docs/05 §5.4) | the driver |

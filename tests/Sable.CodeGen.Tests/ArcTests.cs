@@ -1798,4 +1798,227 @@ public sealed class ArcTests {
             Assert.Contains("retains 2,", stats, StringComparison.Ordinal);
         }
     }
+
+    // #577: the shapes of Anbu's markup binding, utility generation and data
+    // grid, each held to the retains and allocations 0.7.0 made, or fewer.
+    static Execution Counted(string source) {
+        Assert.Equal(Interpret(source).Output, BuildAndRun(source).Stdout);
+        return BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" });
+    }
+
+    static string Counts(Execution run) =>
+        Regex.Match(run.Stderr, @"allocations \d+, retains \d+").Value;
+
+    /// <summary>
+    ///     An object read through an <c>unowned(unsafe)</c> reference only
+    ///     to be looked at, or lent to a call, is not retained: the program
+    ///     vouches that it outlives what reads it. A red node's fields read
+    ///     through its handle, and the node asked for a child, are such reads.
+    /// </summary>
+    [Fact]
+    public void AnUnownedUnsafeReadOnlyLookedAtOrLentIsNotRetained() {
+        var source = Program(
+            """
+            final class Node {
+                let value: Int
+                let tags: String[>..]
+                init(_ value: Int) {
+                    self.value = value
+                    self.tags = ["a\(value)"]
+                }
+
+                fn weight(_ k: Int) -> Int => value * k + tags.count
+            }
+
+            struct Handle {
+                let keeper: Node
+                unowned(unsafe) let node: Node
+
+                fn read() -> Int => node.value + node.tags.count
+                fn lend(_ k: Int) -> Int => node.weight(k)
+            }
+            """,
+            """
+                let node = Node(3)
+                let handle = Handle { keeper: node, node: node }
+                var sum = 0
+                var i = 0
+                while i < 1000 {
+                    sum += handle.read() + handle.lend(i)
+                    i += 1
+                }
+                print(sum)
+            """
+        );
+        var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).Sil!);
+        Assert.Contains("strong_copy_unowned_value [borrowed]", sil, StringComparison.Ordinal);
+        Assert.DoesNotMatch(@"strong_copy_unowned_value %", sil);
+        if (CanBuild) {
+            // The node, its tags and their string, made; nothing retained (0.7.0: 4,001 retains).
+            Assert.Equal("allocations 4, retains 0", Counts(Counted(source)));
+        }
+    }
+
+    /// <summary>
+    ///     <c>x!</c> of an owned optional takes its payload: the none case
+    ///     only traps, and need not destroy the optional, so the payload is
+    ///     not copied out of it and the optional released.
+    /// </summary>
+    [Fact]
+    public void ForcingAnOwnedOptionalTakesItsPayload() {
+        var source = Program(
+            """
+            final class Item {
+                let size: Int
+                init(_ size: Int) {
+                    self.size = size
+                }
+            }
+
+            final class Shelf {
+                let items: Item[>..]
+                init() {
+                    var made: Item[>..] = []
+                    var i = 0
+                    while i < 8 {
+                        made.append(Item(i))
+                        i += 1
+                    }
+                    self.items = made
+                }
+
+                fn find(_ size: Int) -> Item? => size < items.count ? items[size] : none
+            }
+            """,
+            """
+                let shelf = Shelf()
+                var sum = 0
+                var i = 0
+                while i < 1000 {
+                    sum += shelf.find(i % 8)!.size
+                    i += 1
+                }
+                print(sum)
+            """
+        );
+        var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).Sil!);
+        Assert.Contains("switch_enum [take]", sil, StringComparison.Ordinal);
+        if (CanBuild) {
+            // Each found item retained once, for the optional find returns; none copied out of it.
+            Assert.Equal("allocations 9, retains 1001", Counts(Counted(source)));
+        }
+    }
+
+    const string Markup = """
+                          module Test
+
+                          import Sable.Syntax
+
+                          @syntax
+                          union Mark {
+                              Name
+                              Text
+                              Open
+                              Close
+                              Equals
+
+                              @trivia
+                              Space
+
+                              Attribute(name: SyntaxToken, equals: SyntaxToken, value: SyntaxToken)
+
+                              @category("Content")
+                              Element(open: SyntaxToken, name: SyntaxToken, attributes: SyntaxList<AttributeSyntax>, content: SyntaxList<ContentSyntax>, close: SyntaxToken)
+
+                              @category("Content")
+                              Words(text: SyntaxToken)
+                          }
+
+                          fn token(_ kind: MarkKind, _ text: String) -> GreenNode {
+                              return GreenNode.token(kind.raw, text, trailing: [GreenNode.trivia(MarkKind.Space.raw, " ")])
+                          }
+
+                          fn element(_ depth: Int) -> GreenNode {
+                              var attributes: GreenNode[>..] = []
+                              for i in 0..<2 {
+                                  attributes.append(AttributeSyntax.make(name: token(.Name, "a\(i)"), equals: token(.Equals, "="), value: token(.Text, "v")))
+                              }
+
+                              var content: GreenNode[>..] = []
+                              content.append(WordsSyntax.make(text: token(.Text, "hello")))
+                              if depth > 0 {
+                                  for _ in 0..<3 {
+                                      content.append(element(depth - 1))
+                                  }
+                              }
+
+                              return ElementSyntax.make(`open`: token(.Open, "<"), name: token(.Name, "e"), attributes: GreenNode.list(attributes), content: GreenNode.list(content), close: token(.Close, ">"))
+                          }
+
+                          fn bind(_ e: ElementSyntax) -> Int {
+                              var n = e.name.text.count + e.node.span.start
+                              let attributes = e.attributes
+                              for i in 0..<attributes.count {
+                                  let a = attributes[i]
+                                  n += a.name.text.count + a.value.text.count + a.node.span.length
+                              }
+
+                              let content = e.content
+                              for i in 0..<content.count {
+                                  let c = content[i]
+                                  if let inner = c.asElement {
+                                      n += bind(inner)
+                                  } else if let words = c.asWords {
+                                      n += words.text.text.count + words.node.span.start
+                                  }
+                              }
+
+                              return n
+                          }
+
+                          fn walk(_ n: SyntaxNode) -> Int {
+                              var count = 1
+                              for c in n.childNodes {
+                                  count += walk(c)
+                              }
+
+                              for c in n.children {
+                                  count += c.node == none ? 1 : 0
+                              }
+
+                              return count
+                          }
+
+                          @main
+                          fn main() {
+                              let root = SyntaxNode(GreenNode.node(MarkKind.Name.raw, [element(3)]))
+                              var total = 0
+                              for _ in 0..<ROUNDS {
+                                  total += bind(ElementSyntax.cast(root.childNode(0)!)!) + walk(root)
+                              }
+
+                              print(total)
+                          }
+                          """;
+
+    /// <summary>
+    ///     A markup document bound, as Anbu's binder does, through
+    ///     <c>@syntax</c> views — names, spans, lists and casts — and walked
+    ///     through its children (#577). 0.8.0's red nodes, kept by their
+    ///     parents, are made on the first walk: each costs the reads of its
+    ///     handle (borrowed, unowned(unsafe)), not retains a step. The
+    ///     counts are the tree's and the walks', to compare with 0.7.0's:
+    ///     made once and walked once, 0.7.0 made 3,012 objects and 8,558
+    ///     retains (0.8.0: 2,815 and 23,376); walked ten times, 12,750 and
+    ///     73,691 (0.8.0: 6,073 and 206,625).
+    /// </summary>
+    [Theory]
+    [InlineData(1, "allocations 2815, retains 7930")]
+    [InlineData(10, "allocations 6073, retains 62983")]
+    public void BindingAMarkupTreeRetainsNoMoreThanItDidIn070(int rounds, string counts) {
+        var source = Markup.Replace("ROUNDS", rounds.ToString(), StringComparison.Ordinal);
+        if (CanBuild) {
+            Assert.Equal(counts, Counts(Counted(source)));
+        }
+    }
 }

@@ -454,12 +454,15 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
     ///     optional of it), retained. One that is gone traps here, where
     ///     natively reading it is undefined.
     /// </summary>
-    object? UnsafeUnowned(SilType type, object? held) {
+    object? UnsafeUnowned(SilType type, object? held, bool retain = true) {
         if ((held is EnumValue optional ? optional.Payload : held) is HeapObject target && (target.Deinited || target.Freed || target.Deferred)) {
             throw new SilTrap("read an unowned(unsafe) reference to an object that is gone");
         }
 
-        Retain(type, held);
+        if (retain) {
+            Retain(type, held);
+        }
+
         return held;
     }
 
@@ -1258,7 +1261,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                         break;
 
                     case StrongCopyUnownedValueInst { Value.Type: UnownedStorageType { IsUnsafe: true } } unsafeRead:
-                        values[unsafeRead] = UnsafeUnowned(unsafeRead.Type, Get(unsafeRead.Value));
+                        values[unsafeRead] = UnsafeUnowned(unsafeRead.Type, Get(unsafeRead.Value), retain: !unsafeRead.Borrowed);
                         break;
 
                     case LoadUnownedInst { Address.Type: AddressType { Pointee: UnownedStorageType { IsUnsafe: true } } } unsafeLoad:

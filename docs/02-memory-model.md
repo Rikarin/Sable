@@ -107,9 +107,11 @@ ARC follows Swift closely, because Swift's design is correct and well-trodden.
 - **`unowned`** references do not and read as `T` — a dangling read traps in
   debug builds and is UB in release (`unowned(safe)` is the default, which keeps
   the trap in release too). `unowned(unsafe)` opts out of the count and the
-  check: the field holds the object's address alone, which a read retains, and
-  may be optional (`unowned(unsafe) let parent: Node?`). The program vouches
-  that the object outlives it; the interpreter traps on a dead one. What it
+  check: the field holds the object's address alone, which a read retains —
+  unless what is read is only looked at, or lent to a call, and then let go —
+  and may be optional (`unowned(unsafe) let parent: Node?`). The program
+  vouches that the object outlives it, and what reads it; the interpreter
+  traps on a dead one. What it
   names is not shared through it, nor followed by the leak report: something
   else must hold the object.
 - **`@immortal`** marks objects never released — string literals, singletons,

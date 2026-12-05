@@ -4488,7 +4488,10 @@ public sealed partial class LlvmEmitter {
 
                 case StrongCopyUnownedValueInst { Value.Type: UnownedStorageType { IsUnsafe: true } } unsafeRead:
                     _names[unsafeRead] = Name(unsafeRead.Value);
-                    Own(true, unsafeRead.Type, _names[unsafeRead]);
+                    if (!unsafeRead.Borrowed) {
+                        Own(true, unsafeRead.Type, _names[unsafeRead]);
+                    }
+
                     return;
 
                 case LoadUnownedInst { Address.Type: AddressType { Pointee: UnownedStorageType { IsUnsafe: true } } } unsafeLoad: {

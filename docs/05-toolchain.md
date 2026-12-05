@@ -16,7 +16,7 @@ sable run [-- args...]             build and execute
 sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  run @test functions and doc examples
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json f]  run @bench functions; compare with a baseline, a commit or another build
 sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimise
-sable check                        type-check only, no codegen (fast)
+sable check [--deny-warnings]      type-check and lint, no codegen (fast)
 sable fix [--check]                apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
 sable doc [--open] [--json]        generate documentation + symbol graph
@@ -51,6 +51,19 @@ object a line on standard output — `severity`, `code`, `message`, `file`,
 `line`, `column`, `rendered` — for editors and CI), `-j <n>` and
 `--offline`; and `sable -V` prints the version. None of them changes what a
 build produces.
+
+`sable check`, `sable build` and `sable test` also take `--deny-warnings`
+(#580), as `rustc -D warnings` and `dotnet build -warnaserror` do: any
+warning the command reports — a lint's at the `warn` level, the compiler's
+(`#warning`, unreachable code), a manifest's, a generator's — makes it exit
+with status 1, after `error: N warnings, and --deny-warnings makes any
+warning an error`. The warnings are still written as warnings, and nothing
+else about the build changes; `sable test` runs no test then. Only `sable
+check` runs the lints, so a lint alone fails `check`, not `build`; the
+`[lints]` table makes a lint an error everywhere it runs. A build that
+reuses what it compiled says that unit's warnings again — kept beside its
+object, and with the build's record — so a second build is denied as the
+first was.
 
 `sable test` of a package builds its executables first, as `sable build`
 does and incrementally (`target/dev/`, or `target/release/` with
@@ -2484,6 +2497,8 @@ the declarations but cannot read, write or run anything.
 - `sable check` runs the lint set. Lints are in three tiers: `error` (always
   fatal), `warn` (default on), `allow` (opt in). Configured per-package in
   `[lints]`, with `@allow(...)` / `@warn(...)` attributes for local override.
+  `sable check --deny-warnings` fails on a warning too, a lint's or the
+  compiler's (§5.1): what a CI job runs to keep a package free of them.
 - Third-party lints are packages that implement a `Lint` protocol against the
   `SemanticModel` API, loaded as plugins by `sable check`. This only works
   because the semantic layer was designed as a product in Phase 1.

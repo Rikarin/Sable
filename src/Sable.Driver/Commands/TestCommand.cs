@@ -15,7 +15,7 @@ public sealed class TestCommand : HarnessCommand {
     public override string Summary => "run the @test functions (and, with --doc, the doc examples)";
 
     public override string Usage => """
-        usage: sable test [<file.sb>|<directory>...] [filter...] [--filter <expression>] [--doc] [--bless] [--list] [--exact] [--show-output] [--release] [-g] [-- <harness options>]
+        usage: sable test [<file.sb>|<directory>...] [filter...] [--filter <expression>] [--doc] [--bless] [--list] [--exact] [--show-output] [--release] [-g] [--deny-warnings] [-- <harness options>]
 
         Without a file, tests the package in this directory or the nearest above it: its
         library with the files under tests/, and its dependencies. Its executables are built
@@ -39,6 +39,8 @@ public sealed class TestCommand : HarnessCommand {
           --show-output      show what passing tests print, too
           --release          build optimised (tests build without the optimiser by default)
           -g                 build with debug information
+          --deny-warnings    run nothing, and fail, if building the tests reported any warning: the
+                             compiler's, a manifest's, a generator's (the lints are 'sable check''s)
           --exclusivity=...  keep or drop the dynamic exclusivity checks (kept by default)
           --explicit         run the tests marked explicit too (a test named with --exact is run anyway)
           -j, --jobs <n>     run n tests at once (default: one per processor); --max-parallel is the same
@@ -68,6 +70,8 @@ public sealed class TestCommand : HarnessCommand {
           --lcov <path>      write the LCOV file there instead
           --cobertura <path> write Cobertura's XML there too
         """;
+
+    public override bool TakesDenyWarnings => true;
 
     int _jobs;
     TimeSpan? _timeout;

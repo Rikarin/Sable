@@ -52,7 +52,32 @@ public sealed class IntegerTests {
             ).Stdout
         );
 
+    /// <summary>
+    ///     A shift's amount may be any integer type (the binder's
+    ///     ResultTypeOf): it is converted to the shifted value's.
+    /// </summary>
+    [Fact]
+    public void AShiftTakesItsAmountOfAnyIntegerType() =>
+        Assert.Equal(
+            "170141183460469231731687303715884105728\n1024\n8\n-4\n",
+            AssertAgree(
+                Program(
+                    "",
+                    """
+                        let width = 128
+                        let n: I32 = 10
+                        let amount: U8 = 3
+                        print(U128(1) << (width - 1))
+                        print(1 << n)
+                        print(I64(64) >> amount)
+                        print(I128(-16) >> Int(2))
+                    """
+                )
+            ).Stdout
+        );
+
     [Theory]
+    [InlineData("let n = 300\nlet x: U8 = 1\nprint(x << n)", "Int does not fit in U8")]
     [InlineData("var x: U8 = 255\nx = x + 1\nprint(x)", "integer overflow")]
     [InlineData("var x: U16 = 0\nx = x - 1\nprint(x)", "integer overflow")]
     [InlineData("var x: I8 = -128\nx = x / -1\nprint(x)", "integer overflow")]

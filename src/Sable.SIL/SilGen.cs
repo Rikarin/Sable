@@ -11467,6 +11467,16 @@ public sealed partial class SilGen {
                 _ => null,
             };
 
+            // A shift takes its amount as any integer (Binder.ResultTypeOf),
+            // and the instruction as the shifted value's type: converted,
+            // an amount that does not fit traps, as one out of range does.
+            if (op is "shl" or "shr" && left.Type != right.Type
+                && SilBuiltins.Find($"convert_{right.Type}_{left.Type}") is not null) {
+                var amount = Emit(new BuiltinInst($"convert_{right.Type}_{left.Type}", left.Type, right));
+                End(right);
+                right = amount;
+            }
+
             var name = op is null or "string_concat" ? op : $"{op}_{left.Type}";
             if (name is null || SilBuiltins.Find(name) is not { } signature || left.Type != right.Type) {
                 End(right);

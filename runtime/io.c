@@ -638,9 +638,10 @@ bool sable_os_version_at_least(int64_t major, int64_t minor, int64_t patch) {
 }
 
 // A number about the system: 0 its processors, 1 its page size, 2 its
-// physical memory in bytes.
+// physical memory in bytes, 3 the size of the vector registers its
+// '@vectorised' functions' builds run with (processor.c).
 int64_t sable_system_number(int64_t which) {
-    return which == 0 ? processor_count() : which == 1 ? page_size() : which == 2 ? physical_memory() : 0;
+    return which == 0 ? processor_count() : which == 1 ? page_size() : which == 2 ? physical_memory() : which == 3 ? processor_vector_bytes() : 0;
 }
 
 static SableArray *make_bytes(const char *text, size_t length, const SableMetadata *type) {

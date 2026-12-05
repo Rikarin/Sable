@@ -2292,6 +2292,8 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                     0 => Environment.ProcessorCount,
                     1 => Environment.SystemPageSize,
                     2 => GC.GetGCMemoryInfo().TotalAvailableMemoryBytes,
+                    // The baseline's registers: the interpreter's vector_bytes.
+                    3 => 16L,
                     _ => 0L,
                 };
 

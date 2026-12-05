@@ -94,28 +94,49 @@ jobs:
             --blame-hang-timeout 30m --blame-hang-dump-type none
 
       # The library's vectorised code at each width the processor can be held
-      # to (docs/06 §6.4, "SIMD"; #229): the baseline, its '@vectorised'
-      # functions' SSE2 builds and the runtime's portable kernels
-      # (SABLE_PORTABLE=1); AVX2 (SABLE_PORTABLE=avx2); and the widest the
-      # runner has, AVX-512 where it has it, which the log says. On Linux
-      # arm64, NEON. The modules are those with #229's vectorised code.
+      # to (docs/06 §6.4, "SIMD"; #229), each pass on purpose: 16 bytes, the
+      # baseline, its '@vectorised' functions' SSE2 builds and the runtime's
+      # portable kernels (SABLE_PORTABLE=1); 32, AVX2 (SABLE_PORTABLE=avx2);
+      # and 64, AVX-512, the processor not held back. SABLE_VECTOR_BYTES says
+      # which build each pass must run, and PlatformTests checks that it is
+      # the one chosen. A runner without AVX-512 runs only that test in the
+      # last pass, which is skipped and says so. On Linux arm64, NEON. The
+      # modules are those with #229's vectorised code. Without any vector
+      # unit, see the WASI job.
       - name: Vectorised library code at each width
         if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-24.04-arm'
         run: |
+          modules="Sable.Core Sable.Collections Sable.IO.Hashing Sable.Math Sable.Text Sable.Serialize"
           if [ "${{ matrix.os }}" = ubuntu-24.04 ]; then
-            grep -q -m1 avx512bw /proc/cpuinfo && echo "This runner has AVX-512." || echo "This runner has no AVX-512: its build is not run."
-            widths="1 avx2 widest"
+            widths="16 32 64"
           else
-            widths="widest"
+            widths="16"
           fi
+          avx512=no
+          for flag in avx512f avx512vl avx512bw avx512dq; do
+            grep -q -m1 -w "$flag" /proc/cpuinfo || { avx512=no; break; }
+            avx512=yes
+          done
           failed=()
           for width in $widths; do
-            for module in Sable.Core Sable.Collections Sable.IO.Hashing Sable.Math Sable.Text Sable.Serialize; do
-              echo "::group::$module ($width)"
-              if [ "$width" = widest ]; then
-                src/Sable.Driver/bin/Release/net11.0/sable test "tests/lib/$module" || failed+=("$module ($width)")
+            case "$width" in
+              16) portable=1 ;;
+              32) portable=avx2 ;;
+              *) portable= ;;
+            esac
+            paths=()
+            if [ "$width" = 64 ] && [ "$avx512" = no ]; then
+              echo "This runner has no AVX-512 (F, VL, BW and DQ): its builds are not run."
+              paths=(tests/lib/Sable.Core/PlatformTests.sb)
+            else
+              for module in $modules; do paths+=("tests/lib/$module"); done
+            fi
+            for path in "${paths[@]}"; do
+              echo "::group::$path ($width bytes)"
+              if [ -n "$portable" ]; then
+                SABLE_PORTABLE="$portable" SABLE_VECTOR_BYTES="$width" src/Sable.Driver/bin/Release/net11.0/sable test "$path" || failed+=("$path ($width)")
               else
-                SABLE_PORTABLE="$width" src/Sable.Driver/bin/Release/net11.0/sable test "tests/lib/$module" || failed+=("$module ($width)")
+                SABLE_VECTOR_BYTES="$width" src/Sable.Driver/bin/Release/net11.0/sable test "$path" || failed+=("$path ($width)")
               fi
               echo "::endgroup::"
             done
@@ -404,6 +425,23 @@ jobs:
         run: >-
           src/Sable.Driver/bin/Release/net11.0/sable test --target wasm32-wasi
           tests/lib/Sable.Math/Fixed32Tests.sb tests/lib/Sable.Math/Fixed64Tests.sb
+
+      # The library's vectorised code with no vector unit at all (#229): wasm32
+      # is compiled without simd128, so LLVM works on each vector a lane at a
+      # time, and the runtime's C kernels are its portable ones. The tests of
+      # the vectorised functions, against their loops, from 0 to 130 elements
+      # and several starts.
+      - name: Vectorised library code without SIMD, under wasmtime
+        run: |
+          sable=src/Sable.Driver/bin/Release/net11.0/sable
+          $sable test --target wasm32-wasi \
+            "tests/lib/Sable.Core/Array+VectorSearchTests.sb" "tests/lib/Sable.Core/Array+AggregatesTests.sb" \
+            "tests/lib/Sable.Core/Array+ReorderTests.sb" "tests/lib/Sable.Core/Array+AsciiTests.sb"
+          $sable test --target wasm32-wasi tests/lib/Sable.Text/Base64Tests.sb tests/lib/Sable.Text/HexTests.sb \
+            tests/lib/Sable.Text/AsciiTests.sb tests/lib/Sable.Text/Utf8Tests.sb tests/lib/Sable.Text/TextSupport.sb
+          $sable test --target wasm32-wasi tests/lib/Sable.IO.Hashing/Adler32Tests.sb tests/lib/Sable.IO.Hashing/Crc32Tests.sb \
+            tests/lib/Sable.IO.Hashing/Crc64Tests.sb tests/lib/Sable.IO.Hashing/HashingSupport.sb
+          $sable test --target wasm32-wasi tests/lib/Sable.Math/VectorKernelsTests.sb
 
       # The same in the browser's module, run by Node as by a page.
       - name: Sable.Math's fixed-point tests in the browser's module under Node

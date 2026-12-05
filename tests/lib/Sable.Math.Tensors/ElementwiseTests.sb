@@ -190,3 +190,516 @@ fn columnMajorMatricesGiveAColumnMajorProduct() {
     expect(Tensor.matmul(n, n).toArray() == [7, 10, 15, 22])
     expect(Tensor.matmul(a.transposed(), a).layout == .RowMajor)
 }
+
+// ---- Every length from unaligned starts (#229) ----
+//
+// The F64 kernels (and the F32 ones below, the same with F32s) against a loop
+// over the elements in the test: every length 0 to 130, so every vector width
+// and every remainder, from starts 0 to 3. The operands are small integers,
+// the right never zero, so that every sum is exact in any order and a
+// product exact; a quotient is one rounding either way, so equal too.
+
+/// A left operand's element at a place: -9 to 9.
+fn wideLeft(_ i: Int) -> F64 => F64(i * 37 % 19 - 9)
+
+/// A right operand's element at a place: 1 to 13, every third negated.
+fn wideRight(_ i: Int) -> F64 => F64((i * 11 % 13 + 1) * (i % 3 == 0 ? -1 : 1))
+
+/// So many elements, each the closure's of its place.
+fn listOf<T>(_ count: Int, _ element: (Int) -> T) -> T[>..] {
+    var made: T[>..] = []
+    for i in 0..<count {
+        made.append(element(i))
+    }
+
+    return made
+}
+
+/// The operation numbered 0 to 3 (add, subtract, multiply, divide) of two
+/// F64s, one at a time: the reference.
+fn wideOp(_ op: Int, _ x: F64, _ y: F64) -> F64 => op == 0 ? x + y : op == 1 ? x - y : op == 2 ? x * y : x / y
+
+/// The operation of two F64 views, by the tensors' operators.
+fn wideViews(_ op: Int, _ a: TensorView<F64>, _ b: TensorView<F64>) -> Tensor<F64> => op == 0 ? a + b : op == 1 ? a - b : op == 2 ? a * b : a / b
+
+/// The operation of an F64 view and a number.
+fn wideViewAndNumber(_ op: Int, _ a: TensorView<F64>, _ s: F64) -> Tensor<F64> => op == 0 ? a + s : op == 1 ? a - s : op == 2 ? a * s : a / s
+
+/// The operation of a number and an F64 view.
+fn wideNumberAndView(_ op: Int, _ s: F64, _ a: TensorView<F64>) -> Tensor<F64> => op == 0 ? s + a : op == 1 ? s - a : op == 2 ? s * a : s / a
+
+/// The operation of two F64 tensors: over the left's elements where nothing
+/// else holds them.
+fn wideTensors(_ op: Int, _ a: consuming Tensor<F64>, _ b: Tensor<F64>) -> Tensor<F64> {
+    if op == 0 {
+        return (move a) + b
+    } else if op == 1 {
+        return (move a) - b
+    } else if op == 2 {
+        return (move a) * b
+    }
+
+    return (move a) / b
+}
+
+/// The operation of an F64 tensor and a number.
+fn wideTensorAndNumber(_ op: Int, _ a: consuming Tensor<F64>, _ s: F64) -> Tensor<F64> {
+    if op == 0 {
+        return (move a) + s
+    } else if op == 1 {
+        return (move a) - s
+    } else if op == 2 {
+        return (move a) * s
+    }
+
+    return (move a) / s
+}
+
+/// The operation of a number and an F64 tensor.
+fn wideNumberAndTensor(_ op: Int, _ s: F64, _ a: consuming Tensor<F64>) -> Tensor<F64> {
+    if op == 0 {
+        return s + (move a)
+    } else if op == 1 {
+        return s - (move a)
+    } else if op == 2 {
+        return s * (move a)
+    }
+
+    return s / (move a)
+}
+
+@test
+fn wideArithmeticOfEveryLengthFromUnalignedStarts() {
+    // Views one apart, two apart and broadcast along rows, numbers on either
+    // side, tensors written over and held elsewhere, and negation: every
+    // length from starts 0 to 3, the right operand from another (#229).
+    let x = Tensor<F64>(shape: [268]) { wideLeft($0[0]) }
+    let y = Tensor<F64>(shape: [268]) { wideRight($0[0]) }
+    let grid = Tensor<F64>(shape: [4, 136]) { wideLeft($0[0] * 136 + $0[1]) }
+    let one = Tensor<F64>(shape: [1], elements: [4])
+    for start in 0..<4 {
+        let other = 3 - start
+        for count in 0...130 {
+            let a = x[.range(start..<start + count)]
+            let b = y[.range(other..<other + count)]
+            let every = x[.range(start..<start + 2 * count, step: 2)]
+            let rows = grid[.range(1..<4), .range(start..<start + count)]
+            let left = listOf(count) { wideLeft(start + $0) }
+            let at = "length \(count) from \(start), the right from \(other)"
+            for op in 0..<4 {
+                let pairs = listOf(count) { wideOp(op, wideLeft(start + $0), wideRight(other + $0)) }
+                let spaced = listOf(count) { wideOp(op, wideLeft(start + 2 * $0), wideRight(other + $0)) }
+                let byRows = listOf(3 * count) { wideOp(op, wideLeft((1 + $0 / count) * 136 + start + $0 % count), wideRight(other + $0 % count)) }
+                let byFour = listOf(3 * count) { wideOp(op, wideLeft((1 + $0 / count) * 136 + start + $0 % count), 4) }
+                let withNumber = listOf(count) { wideOp(op, wideLeft(start + $0), 4) }
+                let numberWith = listOf(count) { wideOp(op, 6, wideRight(other + $0)) }
+                expect(wideViews(op, a, b).toArray() == pairs, "op \(op) of views, \(at)")
+                expect(wideViews(op, every, b).toArray() == spaced, "op \(op) of a view two apart, \(at)")
+                expect(wideViews(op, rows, b).toArray() == byRows, "op \(op) of rows and a view, \(at)")
+                expect(wideViewAndNumber(op, a, 4).toArray() == withNumber, "op \(op) of a view and a number, \(at)")
+                expect(wideNumberAndView(op, 6, b).toArray() == numberWith, "op \(op) of a number and a view, \(at)")
+                expect(wideTensors(op, a.toTensor(), b.toTensor()).toArray() == pairs, "op \(op) of tensors, \(at)")
+                expect(wideTensors(op, rows.toTensor(), b.toTensor()).toArray() == byRows, "op \(op) of rows and a tensor, \(at)")
+                expect(wideTensors(op, rows.toTensor(), one).toArray() == byFour, "op \(op) of rows and one element, \(at)")
+                expect(wideTensorAndNumber(op, a.toTensor(), 4).toArray() == withNumber, "op \(op) of a tensor and a number, \(at)")
+                expect(wideNumberAndTensor(op, 6, b.toTensor()).toArray() == numberWith, "op \(op) of a number and a tensor, \(at)")
+                // Held elsewhere: into new room, the operand left as it was.
+                let held = a.toTensor()
+                let heldRight = b.toTensor()
+                expect(wideTensors(op, held, heldRight).toArray() == pairs, "op \(op) of tensors held, \(at)")
+                expect(wideTensorAndNumber(op, held, 4).toArray() == withNumber, "op \(op) of a tensor held and a number, \(at)")
+                expect(wideNumberAndTensor(op, 6, heldRight).toArray() == numberWith, "op \(op) of a number and a tensor held, \(at)")
+                expect(held.toArray() == left, "op \(op) left a tensor held as it was, \(at)")
+            }
+
+            let negated = listOf(count) { -wideLeft(start + $0) }
+            expect((-a).toArray() == negated, "a view negated, \(at)")
+            expect((-every).toArray() == listOf(count) { -wideLeft(start + 2 * $0) }, "a view two apart negated, \(at)")
+            expect((-a.toTensor()).toArray() == negated, "a tensor negated, \(at)")
+        }
+    }
+}
+
+@test
+fn wideReductionsOfEveryLengthFromUnalignedStarts() {
+    // Sums and means of every element and along either axis, of views one
+    // and two apart, every length from starts 0 to 3 (#229).
+    let x = Tensor<F64>(shape: [268]) { wideLeft($0[0]) }
+    let grid = Tensor<F64>(shape: [4, 272]) { wideLeft($0[0] * 272 + $0[1]) }
+    for start in 0..<4 {
+        for count in 0...130 {
+            let a = x[.range(start..<start + count)]
+            let every = x[.range(start..<start + 2 * count, step: 2)]
+            let rows = grid[.range(1..<4), .range(start..<start + count)]
+            let spacedRows = grid[.range(1..<4), .range(start..<start + 2 * count, step: 2)]
+            let at = "length \(count) from \(start)"
+            var total: F64 = 0
+            var spacedTotal: F64 = 0
+            for i in 0..<count {
+                total += wideLeft(start + i)
+                spacedTotal += wideLeft(start + 2 * i)
+            }
+
+            var rowSums: F64[>..] = []
+            var spacedRowSums: F64[>..] = []
+            for r in 1..<4 {
+                var sum: F64 = 0
+                var spacedSum: F64 = 0
+                for i in 0..<count {
+                    sum += wideLeft(r * 272 + start + i)
+                    spacedSum += wideLeft(r * 272 + start + 2 * i)
+                }
+
+                rowSums.append(sum)
+                spacedRowSums.append(spacedSum)
+            }
+
+            var columnSums: F64[>..] = []
+            var spacedColumnSums: F64[>..] = []
+            for i in 0..<count {
+                var sum: F64 = 0
+                var spacedSum: F64 = 0
+                for r in 1..<4 {
+                    sum += wideLeft(r * 272 + start + i)
+                    spacedSum += wideLeft(r * 272 + start + 2 * i)
+                }
+
+                columnSums.append(sum)
+                spacedColumnSums.append(spacedSum)
+            }
+
+            expect(a.sum() == total, "the sum of a view, \(at)")
+            expect(every.sum() == spacedTotal, "the sum of a view two apart, \(at)")
+            expect(a.toTensor().sum() == total, "the sum of a tensor, \(at)")
+            expect(rows.sum() == rowSums[0] + rowSums[1] + rowSums[2], "the sum of rows, \(at)")
+            expect(rows.sum(axis: 1).toArray() == rowSums, "the sums along rows, \(at)")
+            expect(rows.sum(axis: 0).toArray() == columnSums, "the sums down columns, \(at)")
+            expect(rows.toTensor().sum(axis: -1).toArray() == rowSums, "the sums along a tensor's rows, \(at)")
+            expect(rows.toTensor().sum(axis: 0).toArray() == columnSums, "the sums down a tensor's columns, \(at)")
+            expect(rows.sum(axis: 1, keepingDimension: true).shape == [3, 1] && rows.sum(axis: 0, keepingDimension: true).shape == [1, count], "the shapes kept, \(at)")
+            expect(spacedRows.sum(axis: 1).toArray() == spacedRowSums, "the sums along rows two apart, \(at)")
+            expect(spacedRows.sum(axis: 0).toArray() == spacedColumnSums, "the sums down columns two apart, \(at)")
+            expect(rows.mean(axis: 0).toArray() == listOf(count) { columnSums[$0] / 3 }, "the means down columns, \(at)")
+            expect(rows.toTensor().mean(axis: 0).toArray() == listOf(count) { columnSums[$0] / 3 }, "the means down a tensor's columns, \(at)")
+            if count > 0 {
+                expect(a.mean() == total / F64(count), "the mean of a view, \(at)")
+                expect(rows.mean(axis: 1).toArray() == listOf(3) { rowSums[$0] / F64(count) }, "the means along rows, \(at)")
+            }
+        }
+    }
+}
+
+/// The product of an m x k and a k x n F64 matrix by its definition's loop.
+fn wideProductByLoop(_ a: Tensor<F64>, _ b: Tensor<F64>) -> F64[>..] {
+    let m = a.shape[0]
+    let k = a.shape[1]
+    let n = b.shape[1]
+    var made: F64[>..] = []
+    for i in 0..<m {
+        for j in 0..<n {
+            var total: F64 = 0
+            for p in 0..<k {
+                total += a[i, p] * b[p, j]
+            }
+
+            made.append(total)
+        }
+    }
+
+    return made
+}
+
+/// An m x k and a k x n F64 matrix multiplied, row-major and column-major,
+/// against the loop: integers of at most 9 x 13 a product, so exact (#229).
+fn checkWideProduct(_ m: Int, _ k: Int, _ n: Int) {
+    let a = Tensor<F64>(shape: [m, k]) { wideLeft($0[0] * 7 + $0[1] * 3) }
+    let b = Tensor<F64>(shape: [k, n]) { wideRight($0[0] * 5 + $0[1] * 2) }
+    let want = wideProductByLoop(a, b)
+    let product = Tensor.matmul(a, b)
+    expect(product.shape == [m, n] && product.toArray() == want, "\(m) x \(k) times \(k) x \(n)")
+    let byColumns = Tensor.matmul(a.laidOut(.ColumnMajor), b.laidOut(.ColumnMajor))
+    expect(byColumns.shape == [m, n] && byColumns.toArray() == want, "\(m) x \(k) times \(k) x \(n), column-major")
+}
+
+@test
+fn wideProductsOfEveryInnerLengthAndTileEdge() {
+    // Every inner length 0 to 130, rows and columns about the kernel's tile
+    // (4 rows by a vector of columns), a stack whose second matrix starts
+    // past the first, and a few large shapes (#229).
+    for k in 0...130 {
+        for m in [1, 5] {
+            for n in [1, 9, 17] {
+                checkWideProduct(m, k, n)
+            }
+        }
+
+        let stack = Tensor<F64>(shape: [2, 5, k]) { wideLeft($0[0] * 11 + $0[1] * 7 + $0[2] * 3) }
+        let b = Tensor<F64>(shape: [k, 17]) { wideRight($0[0] * 5 + $0[1] * 2) }
+        var want = wideProductByLoop(stack[.At(0)].toTensor(), b)
+        want.append(contentsOf: wideProductByLoop(stack[.At(1)].toTensor(), b))
+        let product = Tensor.matmul(stack, b)
+        expect(product.shape == [2, 5, 17] && product.toArray() == want, "a stack of two 5 x \(k) times \(k) x 17")
+    }
+
+    for m in 0...17 {
+        for n in 0...33 {
+            for k in [0, 1, 3, 8] {
+                checkWideProduct(m, k, n)
+            }
+        }
+    }
+
+    checkWideProduct(130, 7, 3)
+    checkWideProduct(3, 7, 130)
+    checkWideProduct(67, 33, 65)
+    checkWideProduct(130, 130, 17)
+}
+
+// The same with F32s (#229): sums of at most 3 x 130 x 9 and products of
+// at most 130 x 9 x 13, well inside F32's exact integers.
+
+/// A left operand's element at a place: -9 to 9.
+fn narrowLeft(_ i: Int) -> F32 => F32(i * 37 % 19 - 9)
+
+/// A right operand's element at a place: 1 to 13, every third negated.
+fn narrowRight(_ i: Int) -> F32 => F32((i * 11 % 13 + 1) * (i % 3 == 0 ? -1 : 1))
+
+/// The operation numbered 0 to 3 (add, subtract, multiply, divide) of two
+/// F32s, one at a time: the reference.
+fn narrowOp(_ op: Int, _ x: F32, _ y: F32) -> F32 => op == 0 ? x + y : op == 1 ? x - y : op == 2 ? x * y : x / y
+
+/// The operation of two F32 views, by the tensors' operators.
+fn narrowViews(_ op: Int, _ a: TensorView<F32>, _ b: TensorView<F32>) -> Tensor<F32> => op == 0 ? a + b : op == 1 ? a - b : op == 2 ? a * b : a / b
+
+/// The operation of an F32 view and a number.
+fn narrowViewAndNumber(_ op: Int, _ a: TensorView<F32>, _ s: F32) -> Tensor<F32> => op == 0 ? a + s : op == 1 ? a - s : op == 2 ? a * s : a / s
+
+/// The operation of a number and an F32 view.
+fn narrowNumberAndView(_ op: Int, _ s: F32, _ a: TensorView<F32>) -> Tensor<F32> => op == 0 ? s + a : op == 1 ? s - a : op == 2 ? s * a : s / a
+
+/// The operation of two F32 tensors: over the left's elements where nothing
+/// else holds them.
+fn narrowTensors(_ op: Int, _ a: consuming Tensor<F32>, _ b: Tensor<F32>) -> Tensor<F32> {
+    if op == 0 {
+        return (move a) + b
+    } else if op == 1 {
+        return (move a) - b
+    } else if op == 2 {
+        return (move a) * b
+    }
+
+    return (move a) / b
+}
+
+/// The operation of an F32 tensor and a number.
+fn narrowTensorAndNumber(_ op: Int, _ a: consuming Tensor<F32>, _ s: F32) -> Tensor<F32> {
+    if op == 0 {
+        return (move a) + s
+    } else if op == 1 {
+        return (move a) - s
+    } else if op == 2 {
+        return (move a) * s
+    }
+
+    return (move a) / s
+}
+
+/// The operation of a number and an F32 tensor.
+fn narrowNumberAndTensor(_ op: Int, _ s: F32, _ a: consuming Tensor<F32>) -> Tensor<F32> {
+    if op == 0 {
+        return s + (move a)
+    } else if op == 1 {
+        return s - (move a)
+    } else if op == 2 {
+        return s * (move a)
+    }
+
+    return s / (move a)
+}
+
+@test
+fn narrowArithmeticOfEveryLengthFromUnalignedStarts() {
+    // Views one apart, two apart and broadcast along rows, numbers on either
+    // side, tensors written over and held elsewhere, and negation: every
+    // length from starts 0 to 3, the right operand from another (#229).
+    let x = Tensor<F32>(shape: [268]) { narrowLeft($0[0]) }
+    let y = Tensor<F32>(shape: [268]) { narrowRight($0[0]) }
+    let grid = Tensor<F32>(shape: [4, 136]) { narrowLeft($0[0] * 136 + $0[1]) }
+    let one = Tensor<F32>(shape: [1], elements: [4])
+    for start in 0..<4 {
+        let other = 3 - start
+        for count in 0...130 {
+            let a = x[.range(start..<start + count)]
+            let b = y[.range(other..<other + count)]
+            let every = x[.range(start..<start + 2 * count, step: 2)]
+            let rows = grid[.range(1..<4), .range(start..<start + count)]
+            let left = listOf(count) { narrowLeft(start + $0) }
+            let at = "length \(count) from \(start), the right from \(other)"
+            for op in 0..<4 {
+                let pairs = listOf(count) { narrowOp(op, narrowLeft(start + $0), narrowRight(other + $0)) }
+                let spaced = listOf(count) { narrowOp(op, narrowLeft(start + 2 * $0), narrowRight(other + $0)) }
+                let byRows = listOf(3 * count) { narrowOp(op, narrowLeft((1 + $0 / count) * 136 + start + $0 % count), narrowRight(other + $0 % count)) }
+                let byFour = listOf(3 * count) { narrowOp(op, narrowLeft((1 + $0 / count) * 136 + start + $0 % count), 4) }
+                let withNumber = listOf(count) { narrowOp(op, narrowLeft(start + $0), 4) }
+                let numberWith = listOf(count) { narrowOp(op, 6, narrowRight(other + $0)) }
+                expect(narrowViews(op, a, b).toArray() == pairs, "op \(op) of views, \(at)")
+                expect(narrowViews(op, every, b).toArray() == spaced, "op \(op) of a view two apart, \(at)")
+                expect(narrowViews(op, rows, b).toArray() == byRows, "op \(op) of rows and a view, \(at)")
+                expect(narrowViewAndNumber(op, a, 4).toArray() == withNumber, "op \(op) of a view and a number, \(at)")
+                expect(narrowNumberAndView(op, 6, b).toArray() == numberWith, "op \(op) of a number and a view, \(at)")
+                expect(narrowTensors(op, a.toTensor(), b.toTensor()).toArray() == pairs, "op \(op) of tensors, \(at)")
+                expect(narrowTensors(op, rows.toTensor(), b.toTensor()).toArray() == byRows, "op \(op) of rows and a tensor, \(at)")
+                expect(narrowTensors(op, rows.toTensor(), one).toArray() == byFour, "op \(op) of rows and one element, \(at)")
+                expect(narrowTensorAndNumber(op, a.toTensor(), 4).toArray() == withNumber, "op \(op) of a tensor and a number, \(at)")
+                expect(narrowNumberAndTensor(op, 6, b.toTensor()).toArray() == numberWith, "op \(op) of a number and a tensor, \(at)")
+                // Held elsewhere: into new room, the operand left as it was.
+                let held = a.toTensor()
+                let heldRight = b.toTensor()
+                expect(narrowTensors(op, held, heldRight).toArray() == pairs, "op \(op) of tensors held, \(at)")
+                expect(narrowTensorAndNumber(op, held, 4).toArray() == withNumber, "op \(op) of a tensor held and a number, \(at)")
+                expect(narrowNumberAndTensor(op, 6, heldRight).toArray() == numberWith, "op \(op) of a number and a tensor held, \(at)")
+                expect(held.toArray() == left, "op \(op) left a tensor held as it was, \(at)")
+            }
+
+            let negated = listOf(count) { -narrowLeft(start + $0) }
+            expect((-a).toArray() == negated, "a view negated, \(at)")
+            expect((-every).toArray() == listOf(count) { -narrowLeft(start + 2 * $0) }, "a view two apart negated, \(at)")
+            expect((-a.toTensor()).toArray() == negated, "a tensor negated, \(at)")
+        }
+    }
+}
+
+@test
+fn narrowReductionsOfEveryLengthFromUnalignedStarts() {
+    // Sums and means of every element and along either axis, of views one
+    // and two apart, every length from starts 0 to 3 (#229).
+    let x = Tensor<F32>(shape: [268]) { narrowLeft($0[0]) }
+    let grid = Tensor<F32>(shape: [4, 272]) { narrowLeft($0[0] * 272 + $0[1]) }
+    for start in 0..<4 {
+        for count in 0...130 {
+            let a = x[.range(start..<start + count)]
+            let every = x[.range(start..<start + 2 * count, step: 2)]
+            let rows = grid[.range(1..<4), .range(start..<start + count)]
+            let spacedRows = grid[.range(1..<4), .range(start..<start + 2 * count, step: 2)]
+            let at = "length \(count) from \(start)"
+            var total: F32 = 0
+            var spacedTotal: F32 = 0
+            for i in 0..<count {
+                total += narrowLeft(start + i)
+                spacedTotal += narrowLeft(start + 2 * i)
+            }
+
+            var rowSums: F32[>..] = []
+            var spacedRowSums: F32[>..] = []
+            for r in 1..<4 {
+                var sum: F32 = 0
+                var spacedSum: F32 = 0
+                for i in 0..<count {
+                    sum += narrowLeft(r * 272 + start + i)
+                    spacedSum += narrowLeft(r * 272 + start + 2 * i)
+                }
+
+                rowSums.append(sum)
+                spacedRowSums.append(spacedSum)
+            }
+
+            var columnSums: F32[>..] = []
+            var spacedColumnSums: F32[>..] = []
+            for i in 0..<count {
+                var sum: F32 = 0
+                var spacedSum: F32 = 0
+                for r in 1..<4 {
+                    sum += narrowLeft(r * 272 + start + i)
+                    spacedSum += narrowLeft(r * 272 + start + 2 * i)
+                }
+
+                columnSums.append(sum)
+                spacedColumnSums.append(spacedSum)
+            }
+
+            expect(a.sum() == total, "the sum of a view, \(at)")
+            expect(every.sum() == spacedTotal, "the sum of a view two apart, \(at)")
+            expect(a.toTensor().sum() == total, "the sum of a tensor, \(at)")
+            expect(rows.sum() == rowSums[0] + rowSums[1] + rowSums[2], "the sum of rows, \(at)")
+            expect(rows.sum(axis: 1).toArray() == rowSums, "the sums along rows, \(at)")
+            expect(rows.sum(axis: 0).toArray() == columnSums, "the sums down columns, \(at)")
+            expect(rows.toTensor().sum(axis: -1).toArray() == rowSums, "the sums along a tensor's rows, \(at)")
+            expect(rows.toTensor().sum(axis: 0).toArray() == columnSums, "the sums down a tensor's columns, \(at)")
+            expect(rows.sum(axis: 1, keepingDimension: true).shape == [3, 1] && rows.sum(axis: 0, keepingDimension: true).shape == [1, count], "the shapes kept, \(at)")
+            expect(spacedRows.sum(axis: 1).toArray() == spacedRowSums, "the sums along rows two apart, \(at)")
+            expect(spacedRows.sum(axis: 0).toArray() == spacedColumnSums, "the sums down columns two apart, \(at)")
+            expect(rows.mean(axis: 0).toArray() == listOf(count) { columnSums[$0] / 3 }, "the means down columns, \(at)")
+            expect(rows.toTensor().mean(axis: 0).toArray() == listOf(count) { columnSums[$0] / 3 }, "the means down a tensor's columns, \(at)")
+            if count > 0 {
+                expect(a.mean() == total / F32(count), "the mean of a view, \(at)")
+                expect(rows.mean(axis: 1).toArray() == listOf(3) { rowSums[$0] / F32(count) }, "the means along rows, \(at)")
+            }
+        }
+    }
+}
+
+/// The product of an m x k and a k x n F32 matrix by its definition's loop.
+fn narrowProductByLoop(_ a: Tensor<F32>, _ b: Tensor<F32>) -> F32[>..] {
+    let m = a.shape[0]
+    let k = a.shape[1]
+    let n = b.shape[1]
+    var made: F32[>..] = []
+    for i in 0..<m {
+        for j in 0..<n {
+            var total: F32 = 0
+            for p in 0..<k {
+                total += a[i, p] * b[p, j]
+            }
+
+            made.append(total)
+        }
+    }
+
+    return made
+}
+
+/// An m x k and a k x n F32 matrix multiplied, row-major and column-major,
+/// against the loop: integers of at most 9 x 13 a product, so exact (#229).
+fn checkNarrowProduct(_ m: Int, _ k: Int, _ n: Int) {
+    let a = Tensor<F32>(shape: [m, k]) { narrowLeft($0[0] * 7 + $0[1] * 3) }
+    let b = Tensor<F32>(shape: [k, n]) { narrowRight($0[0] * 5 + $0[1] * 2) }
+    let want = narrowProductByLoop(a, b)
+    let product = Tensor.matmul(a, b)
+    expect(product.shape == [m, n] && product.toArray() == want, "\(m) x \(k) times \(k) x \(n)")
+    let byColumns = Tensor.matmul(a.laidOut(.ColumnMajor), b.laidOut(.ColumnMajor))
+    expect(byColumns.shape == [m, n] && byColumns.toArray() == want, "\(m) x \(k) times \(k) x \(n), column-major")
+}
+
+@test
+fn narrowProductsOfEveryInnerLengthAndTileEdge() {
+    // Every inner length 0 to 130, rows and columns about the kernel's tile
+    // (4 rows by a vector of columns), a stack whose second matrix starts
+    // past the first, and a few large shapes (#229).
+    for k in 0...130 {
+        for m in [1, 5] {
+            for n in [1, 9, 17] {
+                checkNarrowProduct(m, k, n)
+            }
+        }
+
+        let stack = Tensor<F32>(shape: [2, 5, k]) { narrowLeft($0[0] * 11 + $0[1] * 7 + $0[2] * 3) }
+        let b = Tensor<F32>(shape: [k, 17]) { narrowRight($0[0] * 5 + $0[1] * 2) }
+        var want = narrowProductByLoop(stack[.At(0)].toTensor(), b)
+        want.append(contentsOf: narrowProductByLoop(stack[.At(1)].toTensor(), b))
+        let product = Tensor.matmul(stack, b)
+        expect(product.shape == [2, 5, 17] && product.toArray() == want, "a stack of two 5 x \(k) times \(k) x 17")
+    }
+
+    for m in 0...17 {
+        for n in 0...33 {
+            for k in [0, 1, 3, 8] {
+                checkNarrowProduct(m, k, n)
+            }
+        }
+    }
+
+    checkNarrowProduct(130, 7, 3)
+    checkNarrowProduct(3, 7, 130)
+    checkNarrowProduct(67, 33, 65)
+    checkNarrowProduct(130, 130, 17)
+}

@@ -4,8 +4,8 @@ module Compiler.Symbols
 // BindPattern to the end (11695-12409): 'let (a, b) = e', the patterns of
 // 'if case', 'for', 'match' and destructuring, and 'match' itself.
 //
-// TODO(#496): CheckExhaustive (Binder.cs:12340), once Exhaustiveness is
-// ported: a match that misses values, and an arm earlier ones cover.
+// TODO(#496): QuickFixes.MissingArms (Binder.cs:12370), the fix a
+// match that misses values carries; QuickFixes is not ported yet.
 
 import Compiler.Syntax
 import Sable.Syntax
@@ -569,7 +569,7 @@ extension Binder {
             }
         }
 
-        // TODO(#496): CheckExhaustive(bound).
+        checkExhaustive(bound)
         return bound
     }
 
@@ -627,5 +627,85 @@ extension Binder {
         }
 
         into.append(pattern)
+    }
+
+    /// Reports a match that does not cover its subject, with values it
+    /// misses, and an arm that earlier arms already cover.
+    ///
+    /// Both are Maranget's usefulness question, asked by Exhaustiveness: an
+    /// arm is redundant when none of its patterns is useful after the arms
+    /// before it, and the match is exhaustive when a wildcard is not useful
+    /// after all of them. A guard can fail, so a guarded arm is checked for
+    /// redundancy but covers nothing.
+    fn checkExhaustive(_ matched: BoundMatch) {
+        let subject = matched.subject.type
+        if subject.isError {
+            return
+        }
+
+        let checker = Exhaustiveness(core)
+        checker.home = scope.moduleSymbol
+        var rows: LoweredPattern[>..] = []
+
+        for arm in matched.arms {
+            var patterns: LoweredPattern[>..] = []
+            if arm.isDefault {
+                patterns.append(checker.lower(BoundWildcardPattern(arm.syntax, subject)))
+            } else {
+                for pattern in arm.patterns {
+                    patterns.append(checker.lower(pattern))
+                }
+            }
+
+            var useful = false
+            for pattern in patterns {
+                if checker.isUseful(rows, pattern, subject) {
+                    useful = true
+                    break
+                }
+            }
+
+            if !useful && !checker.gaveUp {
+                reportCovered(arm)
+            }
+
+            if arm.guardExpression == none {
+                rows.append(contentsOf: patterns)
+            }
+        }
+
+        let missing = checker.missing(rows, subject)
+        if missing.isEmpty || checker.gaveUp || checker.hasErrors {
+            return
+        }
+
+        // Every case named, of a union that may gain more: only 'default'
+        // covers those.
+        if missing.count == 1 && missing[0] == Exhaustiveness.laterCase {
+            error(.ERR_MatchNotExhaustive, matched.syntax.span, "match is not exhaustive: '\(subject.toDisplayString())' is another module's, and not '@frozen', so it may gain cases; add 'default => ...' for them")
+            return
+        }
+
+        var witness: String
+        if missing.count == 1 {
+            witness = "'\(missing[0])'"
+        } else {
+            var shown: String[>..] = []
+            for each in missing {
+                if shown.count == 3 {
+                    break
+                }
+
+                shown.append(each)
+            }
+
+            witness = "'\(shown.joined(separator: "', '"))'" + (missing.count > 3 ? " and more" : "")
+        }
+
+        error(.ERR_MatchNotExhaustive, matched.syntax.span, "match is not exhaustive: \(witness) not covered")
+    }
+
+    fn reportCovered(_ arm: BoundMatchArm) {
+        diagnosticBag.add(SableDiagnostic.warning(.WRN_PatternAlreadyCovered, arm.syntax.span, "earlier arms already cover this one, so it can never run"))
     }
 }

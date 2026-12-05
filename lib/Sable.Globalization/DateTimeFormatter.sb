@@ -5,58 +5,132 @@ import Sable.Time
 /// A locale's way of writing dates and times, made once to write many: what
 /// their `format(_:locale:)` makes for each. ECMA-402's Intl.DateTimeFormat.
 ///
-/// Dates are the Gregorian calendar's, in every locale. A full or long time
+/// Dates are written in the locale's calendar (`Locale.calendar`): its `u-ca`
+/// keyword's, else its region's, the Gregorian in most. A full or long time
 /// ends with the offset from UTC, where there is one to write, as the locale
 /// writes it ("GMT+1"): the tables have no names of time zones.
 ///
 /// A pattern is the CLDR's (UTS #35 part 4), not .NET's, which is
-/// `format(pattern:)`'s: `y` the year, `M` the month (`MMM`, `MMMM` its
-/// name; `L` as it stands alone), `d` the day, `E` the weekday's short name
-/// (`EEEE` its name, `c` as it stands alone), `G` the era, `h` and `a` the
+/// `format(pattern:)`'s: `y` the year of the era (`u` counted on through
+/// the eras, `r` the related Gregorian year, `U` the name of a year of the
+/// Chinese cycle), `M` the month (`MMM`, `MMMM` its name, `MMMMM` its
+/// initial; `L` as it stands alone), `d` the day, `D` the day of the year,
+/// `E` the weekday's short name (`EEEE` its name, `EEEEE` its initial,
+/// `EEEEEE` the short width, "Mo"; `c` as it stands alone, `e` and `c` once
+/// or twice its number in the locale's week), `G` the era, `h` and `a` the
 /// hour of twelve and its half of the day (`B` its part, where the locale
-/// speaks of those), `H` of twenty-four (`K` and `k`
-/// count them from 0 and 1), `m`, `s`, `S` the fraction, `z`, `O`, `x` and
-/// `X` the offset; a letter twice pads with a zero, and text in '…' is
-/// written as it is. Another letter traps.
+/// speaks of those), `H` of twenty-four (`K` and `k` count them from 0 and
+/// 1), `m`, `s`, `S` the fraction, `z`, `O`, `x` and `X` the offset; a
+/// letter twice pads with a zero, and text in '…' is written as it is.
+/// Another letter traps.
 ///
 /// ```sable
 /// let formatter = DateTimeFormatter(date: .Long, time: .Short, locale: Locale.of("pt")!)
 /// let moment = LocalDateTime.of(year: 2026, month: 11, day: 17, hour: 9, minute: 5)!
 /// assert(formatter.format(moment) == "17 de novembro de 2026 às 09:05")
 /// assert(DateTimeFormatter(pattern: "EEE d. MMM", locale: Locale.of("de")!).format(moment) == "Di. 17. Nov.")
+/// assert(DateTimeFormatter(skeleton: "yMMMM", locale: Locale.of("ja")!).format(moment.date) == "2026年11月")
+/// let japanese = DateTimeFormatter(date: .Long, locale: Locale.of("ja-u-ca-japanese")!)
+/// assert(japanese.format(moment.date) == "令和8年11月17日")
 /// ```
 public struct DateTimeFormatter {
     /// Whose way they are written in.
     public let locale: Locale
+
+    /// The calendar dates are written in: the locale's.
+    public let calendar: Calendar
 
     /// The CLDR pattern they are written by.
     public let pattern: String
     let tokens: DateToken[>..]
     let digits: Char[>..]
 
+    /// For each token, the names it writes (the leap month's pattern after a
+    /// Chinese calendar's months); empty for one that writes a number.
+    let names: String[>..][>..]
+
+    /// For each token, the numbering system the pattern has it written in
+    /// where that is not the locale's: "hanidec", "jpanyear", "hanidays",
+    /// "hebr".
+    let systems: String[>..]
+
     /// The locale's way of writing a date and a time, one or both, each in
-    /// its style.
+    /// its style, in its calendar.
     public init(date: DateTimeStyle? = none, time: DateTimeStyle? = none, locale: Locale) {
         let data = locale.data
+        let calendar = locale.calendar
         var pattern = ""
+        var numbering = ""
         if let d = date {
-            pattern = data.items("dates")[d.index]
+            let split = splitNumbering(calendarItems(data, calendar, "dates")[d.index])
+            pattern = split.0
+            numbering = split.1
             if let t = time {
-                pattern = filled(data.items("joins")[d.index], data.items("times")[t.index], pattern)
+                let (timePattern, _) = splitNumbering(calendarItems(data, calendar, "times")[t.index])
+                pattern = filled(calendarItems(data, calendar, "joins")[d.index], timePattern, pattern)
+                numbering = dateNumbering(numbering)
             }
         } else if let t = time {
-            pattern = data.items("times")[t.index]
+            let split = splitNumbering(calendarItems(data, calendar, "times")[t.index])
+            pattern = split.0
+            numbering = split.1
         }
 
-        self.init(pattern: pattern, locale: locale)
+        self.init(pattern: pattern, numbering: numbering, locale: locale)
     }
 
     /// The locale's words and digits, in the pattern.
     public init(pattern: String, locale: Locale) {
+        self.init(pattern: pattern, numbering: "", locale: locale)
+    }
+
+    /// The pattern the locale has for the skeleton: the fields wanted, in
+    /// any order, each of the length that says its form ("yMMMM" for the
+    /// month by name and the year, "jm" for the hour and minute as the locale
+    /// writes them). The pattern is the one of the locale's own
+    /// (availableFormats) nearest to it, its fields lengthened to the
+    /// skeleton's, the missing ones added as the locale adds them: UTS #35's
+    /// "Matching Skeletons", as ICU's DateTimePatternGenerator does it. `j`
+    /// is the locale's hour (`h` or `H`), `J` that without the half of the
+    /// day, and `C` the hour its region writes first. A skeleton with a
+    /// field that is not written (quarters, weeks) traps.
+    ///
+    /// ```sable
+    /// let day = Date.of(year: 2026, month: 12, day: 17)!
+    /// for (tag, written) in [("en", "December 2026"), ("ja", "2026年12月"), ("hu", "2026. december"), ("ko", "2026년 12월")] {
+    ///     assert(DateTimeFormatter(skeleton: "yMMMM", locale: Locale.of(tag)!).format(day) == written)
+    /// }
+    ///
+    /// let time = TimeOfDay.of(hour: 13, minute: 5)!
+    /// assert(DateTimeFormatter(skeleton: "jmm", locale: Locale.of("en")!).format(time) == "1:05\u{202F}PM")
+    /// assert(DateTimeFormatter(skeleton: "jmm", locale: Locale.of("de")!).format(time) == "13:05")
+    /// assert(DateTimeFormatter(skeleton: "MMMMd", locale: Locale.of("zh")!).pattern == "M月d日")
+    /// ```
+    public init(skeleton: String, locale: Locale) {
+        self.init(pattern: skeletonPattern(skeleton, locale), numbering: "", locale: locale)
+    }
+
+    init(pattern: String, numbering own: String, locale: Locale) {
+        let data = locale.data
+        let calendar = locale.calendar
+        // Japanese writes the first year of an era 元年 wherever a year is
+        // followed by 年, as ICU does.
+        let numbering = own.isEmpty && calendar == .Japanese && locale.language == "ja" && pattern.contains("年") ? "y=jpanyear" : own
         self.locale = locale
+        self.calendar = calendar
         self.pattern = pattern
-        self.tokens = dateTokens(pattern)
+        let tokens = dateTokens(pattern)
+        self.tokens = tokens
         self.digits = (listed(numberingSystems, locale.numberingSystem) ?? "0123456789").toArray()
+        var names: String[>..][>..] = []
+        var systems: String[>..] = []
+        for token in tokens {
+            names.append(tokenNames(token, data, calendar))
+            systems.append(numberingOf(numbering, token.letter))
+        }
+
+        self.names = names
+        self.systems = systems
     }
 
     /// The date as the locale writes it. A pattern with a time in it traps.
@@ -87,11 +161,12 @@ public struct DateTimeFormatter {
     fn write(_ date: Date?, _ time: TimeOfDay?, _ offset: UtcOffset?) -> String {
         let data = locale.data
         var text = ""
-        // Whether an offset was left out just before: the bracket and the
+        // Whether an offset was left built just before: the bracket and the
         // space it had go with it.
         var skipped = false
+        var counted: CalendarDate? = none
+        var i = 0
         for token in tokens {
-            let n = token.count
             var piece = ""
             match token.letter {
                 case ' ' => {
@@ -104,12 +179,16 @@ public struct DateTimeFormatter {
                         piece = piece.trimmedStart()
                     }
                 }
-                case 'G', 'y', 'u', 'M', 'L', 'E', 'e', 'c', 'd', 'D' => {
+                case 'G', 'y', 'u', 'U', 'r', 'M', 'L', 'E', 'e', 'c', 'd', 'D' => {
                     guard let d = date else {
                         preconditionFailure("the pattern '\(pattern)' writes a date, and a time has none")
                     }
 
-                    piece = dateField(token, d, data)
+                    if counted == none {
+                        counted = calendar.date(d)
+                    }
+
+                    piece = dateField(token, i, d, counted!)
                 }
                 case 'z', 'Z', 'O', 'x', 'X', 'v', 'V' => {
                     if let o = offset {
@@ -117,6 +196,7 @@ public struct DateTimeFormatter {
                     } else {
                         skipped = true
                         text = text.trimmedEnd().trimmingSuffix("(").trimmedEnd().trimmingSuffix(",")
+                        i += 1
                         continue
                     }
                 }
@@ -131,6 +211,7 @@ public struct DateTimeFormatter {
 
             skipped = false
             text += piece
+            i += 1
         }
 
         return text
@@ -140,21 +221,60 @@ public struct DateTimeFormatter {
         return localDigits("\(value)".paddedStart(toWidth: width, with: '0'), digits)
     }
 
-    fn dateField(_ token: DateToken, _ date: Date, _ data: LocaleData) -> String {
-        let n = token.count
-        // The year of its era: 1 BC is the year 0.
-        let year = date.year > 0 ? date.year : 1 - date.year
-        return match token.letter {
-            case 'G' => data.items("era")[date.year > 0 ? 1 : 0]
-            case 'y' => n == 2 ? number(year % 100, 2) : number(year, n)
-            case 'u' => (date.year < 0 ? "-" : "") + number(date.year < 0 ? 0 - date.year : date.year, n)
-            case 'M' => n < 3 ? number(date.month, n) : data.items(monthKey(n, alone: false))[date.month - 1]
-            case 'L' => n < 3 ? number(date.month, n) : data.items(monthKey(n, alone: true))[date.month - 1]
-            case 'd' => number(date.day, n)
-            case 'D' => number(date.dayOfYear, n)
-            case 'E' => data.items(dayKey(n, alone: false))[date.weekday.number - 1]
-            case _   => data.items(dayKey(n, alone: true))[date.weekday.number - 1]
+    /// The number in the token's numbering system.
+    fn numeral(_ value: Int, _ width: Int, _ at: Int) -> String {
+        return match systems[at] {
+            case ""         => number(value, width)
+            case "jpanyear" => value == 1 ? "元" : number(value, width)
+            case "hanidays" => haniDay(value)
+            case "hebr"     => hebrewNumeral(tokens[at].letter == 'y' && value > 5000 && value < 6000 ? value - 5000 : value)
+            case _          => localDigits("\(value)".paddedStart(toWidth: width, with: '0'), (listed(numberingSystems, systems[at]) ?? "0123456789").toArray())
         }
+    }
+
+    fn dateField(_ token: DateToken, _ at: Int, _ date: Date, _ day: CalendarDate) -> String {
+        let n = token.count
+        let names = self.names[at]
+        let letter = token.letter
+        if (letter == 'e' || letter == 'c') && n <= 2 {
+            // The weekday's number in the locale's week.
+            return numeral(locale.firstDayOfWeek.daysUntil(date.weekday) + 1, n, at)
+        }
+
+        return match letter {
+            case 'G'      => calendar.isChinese || names.isEmpty ? numeral(day.era, 1, at) : names[eraPlace(calendar, day.era)]
+            case 'y'      => n == 2 ? numeral(day.year % 100, 2, at) : numeral(day.year, n, at)
+            case 'u'      => (day.extendedYear < 0 ? "-" : "") + numeral(day.extendedYear < 0 ? 0 - day.extendedYear : day.extendedYear, n, at)
+            case 'U'      => names.isEmpty ? numeral(day.year, n, at) : names[day.year - 1]
+            case 'r'      => numeral(day.relatedYear, n, at)
+            case 'M', 'L' => monthField(token, at, day)
+            case 'd'      => numeral(day.day, n, at)
+            case 'D'      => numeral(day.dayOfYear, n, at)
+            case _        => names[date.weekday.number - 1]
+        }
+    }
+
+    fn monthField(_ token: DateToken, _ at: Int, _ day: CalendarDate) -> String {
+        let names = self.names[at]
+        if token.count < 3 {
+            var month = day.month
+            // The Hebrew months are counted in order of the year: in a
+            // common year Adar is the sixth.
+            if calendar == .Hebrew && month >= 7 && !hebrewIsLeap(day.year) {
+                month -= 1
+            }
+
+            let written = numeral(month, token.count, at)
+            return day.isLeapMonth && names.count > 0 ? names[0].replacing("{0}", with: written) : written
+        }
+
+        if calendar == .Hebrew && day.month == 7 && hebrewIsLeap(day.year) && names.count > 13 {
+            // Adar II.
+            return names[13]
+        }
+
+        let name = names[day.month - 1]
+        return day.isLeapMonth ? names[names.count - 1].replacing("{0}", with: name) : name
     }
 
     fn timeField(_ token: DateToken, _ time: TimeOfDay, _ data: LocaleData) -> String {
@@ -258,7 +378,7 @@ fn dateTokens(_ pattern: String) -> DateToken[>..] {
                 literal = ""
             }
 
-            precondition("GyuMLEecdDabBhHKkmsSzZOxXvV".contains(c), "the pattern '\(pattern)' has a field '\(c)' that is not written")
+            precondition(dateLetters.contains(c), "the pattern '\(pattern)' has a field '\(c)' that is not written")
             var count = 1
             while i + count < chars.count && chars[i + count] == c {
                 count += 1
@@ -279,12 +399,161 @@ fn dateTokens(_ pattern: String) -> DateToken[>..] {
     return tokens
 }
 
-/// The field of a record the month's names are in.
-fn monthKey(_ count: Int, alone: Bool) -> String {
-    return count == 5 ? "months.narrow" : (alone ? "months.alone" : "months") + (count == 3 ? ".short" : "")
+/// The letters a pattern may have.
+const dateLetters = "GyuUrMLEecdDabBhHKkmsSzZOxXvV"
+
+/// The names a token writes in the calendar: eras, months (and the leap
+/// month's pattern after them), weekdays, years of the cycle.
+fn tokenNames(_ token: DateToken, _ data: LocaleData, _ calendar: Calendar) -> String[>..] {
+    let n = token.count
+    let letter = token.letter
+    if letter == 'M' || letter == 'L' {
+        if n < 3 {
+            // A leap month's number, in its pattern: "{0}bis".
+            return calendar.isChinese ? [calendarItems(data, calendar, "leap")[6]] : []
+        }
+
+        let alone = letter == 'L'
+        var names = calendarItems(data, calendar, monthKey(n, alone: alone))
+        if calendar.isChinese {
+            names.append(calendarItems(data, calendar, "leap")[(alone ? 3 : 0) + (n == 4 ? 0 : (n == 3 ? 1 : 2))])
+        }
+
+        return names
+    }
+
+    return match letter {
+        case 'G'      => eraNames(data, calendar, n <= 3 ? "era" : (n == 4 ? "era.wide" : "era.narrow"))
+        case 'U'      => calendar.isChinese ? calendarItems(data, calendar, n <= 3 ? "years" : (n == 4 ? "years.wide" : "years.narrow")) : []
+        case 'E'      => weekdayNames(data, dayKey(n, alone: false))
+        case 'e', 'c' => n <= 2 ? [] : weekdayNames(data, dayKey(n, alone: letter == 'c'))
+        case _        => []
+    }
 }
 
-/// The field of a record the weekday's names are in.
+/// The era names of a calendar: the Japanese have the Gregorian's before
+/// their own.
+fn eraNames(_ data: LocaleData, _ calendar: Calendar, _ key: String) -> String[>..] {
+    if calendar != .Japanese {
+        return calendarItems(data, calendar, key)
+    }
+
+    var names = calendarItems(data, .Gregorian, key)
+    for name in calendarItems(data, .Japanese, key) {
+        names.append(name)
+    }
+
+    return names
+}
+
+/// The place of an era's name in `eraNames`.
+fn eraPlace(_ calendar: Calendar, _ era: Int) -> Int {
+    return calendar == .Japanese && era >= 232 ? era - 230 : era
+}
+
+/// The field of a calendar the month's names are in.
+fn monthKey(_ count: Int, alone: Bool) -> String {
+    return (alone ? "months.alone" : "months") + (count == 3 ? ".short" : (count == 5 ? ".narrow" : ""))
+}
+
+/// The field the weekday's names are in.
 fn dayKey(_ count: Int, alone: Bool) -> String {
-    return count == 5 ? "days.narrow" : (alone ? "days.alone" : "days") + (count == 4 ? "" : ".short")
+    let width = count == 4 ? "" : (count == 5 ? ".narrow" : (count == 6 ? ".shorter" : ".short"))
+    return (alone ? "days.alone" : "days") + width
+}
+
+/// A pattern of the tables and the numbering systems it says after U+001F:
+/// "hebr" for all its numbers, "y=jpanyear" for one field's.
+fn splitNumbering(_ text: String) -> (String, String) {
+    if let (pattern, numbering) = text.splitOnce('\u{1F}') {
+        return (pattern.toString(), numbering.toString())
+    }
+
+    return (text, "")
+}
+
+/// The numbering a date pattern says, for a date and time: its date fields'.
+fn dateNumbering(_ numbering: String) -> String {
+    if numbering.isEmpty || numbering.contains("=") {
+        return numbering
+    }
+
+    return "G=\(numbering);y=\(numbering);M=\(numbering);d=\(numbering);D=\(numbering);r=\(numbering)"
+}
+
+/// The numbering system the field of the letter is written in, by what the
+/// pattern says: "" for the locale's.
+fn numberingOf(_ numbering: String, _ letter: Char) -> String {
+    if numbering.isEmpty {
+        return ""
+    }
+
+    if !numbering.contains("=") {
+        return numbering
+    }
+
+    for item in numbering.split(';') {
+        if let (field, system) = item.splitOnce('=') {
+            if field.toString() == String.fromChar(letter) {
+                return system.toString()
+            }
+        }
+    }
+
+    return ""
+}
+
+/// A day of a Chinese month as the Chinese write it: 初一 to 初十, 十一 to
+/// 二十, 廿一 to 廿九, 三十.
+fn haniDay(_ day: Int) -> String {
+    let digits: String[>..] = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+    if day <= 10 {
+        return day == 10 ? "初十" : "初" + digits[day]
+    }
+
+    if day < 20 {
+        return "十" + digits[day - 10]
+    }
+
+    if day == 20 || day == 30 {
+        return day == 20 ? "二十" : "三十"
+    }
+
+    return "廿" + digits[day - 20]
+}
+
+/// A number in Hebrew letters, as the Hebrew calendar writes its days and
+/// years: ז׳ (7), ט״ו (15), תשפ״ז (787), the thousands left built.
+fn hebrewNumeral(_ value: Int) -> String {
+    let ones: String[>..] = ["", "א", "ב", "ג", "ד", "ה", "ו", "ז", "ח", "ט"]
+    let tens: String[>..] = ["", "י", "כ", "ל", "מ", "נ", "ס", "ע", "פ", "צ"]
+    let hundreds: String[>..] = ["", "ק", "ר", "ש", "ת"]
+    var n = value % 1000
+    var letters = ""
+    var h = n / 100
+    while h > 4 {
+        letters += "ת"
+        h -= 4
+    }
+
+    letters += hundreds[h]
+    n %= 100
+    if n == 15 || n == 16 {
+        // Not the letters of the Name.
+        letters += n == 15 ? "טו" : "טז"
+    } else {
+        letters += tens[n / 10] + ones[n % 10]
+    }
+
+    let chars = letters.toArray()
+    if chars.count == 1 {
+        return letters + "\u{5F3}"
+    }
+
+    var built = ""
+    for i in 0..<chars.count - 1 {
+        built += String.fromChar(chars[i])
+    }
+
+    return built + "\u{5F4}" + String.fromChar(chars[chars.count - 1])
 }

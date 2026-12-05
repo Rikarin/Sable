@@ -1,0 +1,649 @@
+module Sable.Globalization
+
+// A pattern for a skeleton: UTS #35 part 4's "Matching Skeletons", as ICU's
+// DateTimePatternGenerator does it. A skeleton or a pattern has up to sixteen
+// fields (era, year, quarter, month, week of the year and of the month,
+// weekday, day of the year, weekday in the month, day, half of the day, hour,
+// minute, second, fraction, zone); each field's letter and length give it a
+// type, numbers above 0 and names below, and the distance between two is how
+// far their types are, a field one has not costing much more. The nearest of
+// the locale's patterns is taken, its fields lengthened as the skeleton asks;
+// where none has every field, the date's and the time's are found apart and
+// joined, and a field still missing is added by the locale's appendItems.
+
+const skeletonFieldCount = 16
+const eraField = 0
+const yearField = 1
+const monthField = 3
+const weekdayField = 6
+const dayPeriodField = 10
+const hourField = 11
+const minuteField = 12
+const secondField = 13
+const fractionField = 14
+
+/// The fields of a date: era to day.
+const dateFieldMask = 0x3FF
+
+/// The fields of a time: the half of the day to the zone.
+const timeFieldMask = 0xFC00
+
+const numericType = 0x100
+const narrowType = -0x101
+const shorterType = -0x102
+const shortType = -0x103
+const longType = -0x104
+const typeDelta = 0x10
+const extraFieldCost = 0x10000
+const missingFieldCost = 0x1000
+
+/// What a letter repeated so many times is: its field, its type (to which a
+/// number's length is added), and the length its rows begin at; none for a
+/// letter no skeleton has. ICU's dtTypes.
+struct FieldRow {
+    let field: Int
+    let type: Int
+    let first: Int
+}
+
+/// The row of a name: its types from 1, 4 and 5 letters on, and from 6
+/// for a weekday's shorter width.
+fn namedRow(_ letter: Char, _ count: Int, _ field: Int, _ delta: Int) -> FieldRow {
+    if count >= 6 && (letter == 'E' || letter == 'c' || letter == 'e') {
+        return FieldRow { field: field, type: shorterType + delta, first: 6 }
+    }
+
+    if count >= 5 {
+        return FieldRow { field: field, type: narrowType + delta, first: 5 }
+    }
+
+    if count == 4 {
+        return FieldRow { field: field, type: longType + delta, first: 4 }
+    }
+
+    return FieldRow { field: field, type: shortType + delta, first: 1 }
+}
+
+fn numberRow(_ field: Int, _ type: Int) -> FieldRow {
+    return FieldRow { field: field, type: type, first: 1 }
+}
+
+fn fieldRow(_ letter: Char, _ count: Int) -> FieldRow? {
+    let n = numericType
+    let d = typeDelta
+    return match letter {
+        case 'G'      => namedRow(letter, count, eraField, 0)
+        case 'y'      => numberRow(yearField, n)
+        case 'Y'      => numberRow(yearField, n + d)
+        case 'u'      => numberRow(yearField, n + 2 * d)
+        case 'r'      => numberRow(yearField, n + 3 * d)
+        case 'U'      => namedRow(letter, count, yearField, 0)
+        case 'Q'      => count < 3 ? numberRow(2, n) : namedRow(letter, count, 2, 0)
+        case 'q'      => count < 3 ? numberRow(2, n + d) : namedRow(letter, count, 2, 0 - d)
+        case 'M'      => count < 3 ? numberRow(monthField, n) : namedRow(letter, count, monthField, 0)
+        case 'L'      => count < 3 ? numberRow(monthField, n + d) : namedRow(letter, count, monthField, 0 - d)
+        case 'l'      => numberRow(monthField, n + d)
+        case 'w'      => numberRow(4, n)
+        case 'W'      => numberRow(5, n)
+        case 'E'      => namedRow(letter, count, weekdayField, 0)
+        case 'c'      => count < 3 ? numberRow(weekdayField, n + 2 * d) : namedRow(letter, count, weekdayField, -2 * d)
+        case 'e'      => count < 3 ? numberRow(weekdayField, n + d) : namedRow(letter, count, weekdayField, 0 - d)
+        case 'd'      => numberRow(9, n)
+        case 'g'      => numberRow(9, n + d)
+        case 'D'      => numberRow(7, n)
+        case 'F'      => numberRow(8, n)
+        case 'a'      => namedRow(letter, count, dayPeriodField, 0)
+        case 'b'      => namedRow(letter, count, dayPeriodField, 0 - d)
+        case 'B'      => namedRow(letter, count, dayPeriodField, -3 * d)
+        case 'H'      => numberRow(hourField, n + 10 * d)
+        case 'k'      => numberRow(hourField, n + 11 * d)
+        case 'h'      => numberRow(hourField, n)
+        case 'K'      => numberRow(hourField, n + d)
+        case 'm'      => numberRow(minuteField, n)
+        case 's'      => numberRow(secondField, n)
+        case 'A'      => numberRow(secondField, n + d)
+        case 'S'      => numberRow(fractionField, n)
+        case 'v'      => count < 4 ? FieldRow { field: 15, type: shortType - 2 * d, first: 1 } : FieldRow { field: 15, type: longType - 2 * d, first: 4 }
+        case 'z'      => count < 4 ? FieldRow { field: 15, type: shortType, first: 1 } : FieldRow { field: 15, type: longType, first: 4 }
+        case 'Z'      => count < 4 ? FieldRow { field: 15, type: narrowType - d, first: 1 } : (count == 4 ? FieldRow { field: 15, type: longType - d, first: 4 } : FieldRow { field: 15, type: shortType - d, first: 5 })
+        case 'O'      => count < 4 ? FieldRow { field: 15, type: shortType - d, first: 1 } : FieldRow { field: 15, type: longType - d, first: 4 }
+        case 'V'      => FieldRow { field: 15, type: count == 1 ? shortType - d : longType - (count - 2) - d, first: count < 4 ? count : 4 }
+        case 'X', 'x' => count == 1 ? FieldRow { field: 15, type: narrowType - d, first: 1 } : (count < 4 ? FieldRow { field: 15, type: shortType - d, first: 2 } : FieldRow { field: 15, type: longType - d, first: 4 })
+        case _        => none
+    }
+}
+
+/// The fields of a skeleton or a pattern: for each, its letter and length
+/// as written, the letter and length its type begins at, and its type (0
+/// where it has none).
+struct SkeletonFields {
+    var letters: Char[>..] = []
+    var lengths: Int[>..] = []
+    var baseLengths: Int[>..] = []
+    var types: Int[>..] = []
+
+    init() {
+        for _ in 0..<skeletonFieldCount {
+            letters.append(' ')
+            lengths.append(0)
+            baseLengths.append(0)
+            types.append(0)
+        }
+    }
+
+    /// The fields it has, a bit each.
+    var mask: Int {
+        get {
+            var bits = 0
+            for i in 0..<skeletonFieldCount {
+                if types[i] != 0 {
+                    bits |= 1 << i
+                }
+            }
+
+            return bits
+        }
+    }
+
+    mutating fn put(_ letter: Char, _ count: Int, _ row: FieldRow) {
+        letters[row.field] = letter
+        lengths[row.field] = count
+        baseLengths[row.field] = row.first
+        types[row.field] = row.type > 0 ? row.type + count : row.type
+    }
+
+    /// The skeleton as written, its fields in order.
+    var original: String => spelled(lengths)
+
+    /// The skeleton of its types' first lengths: "yMMMd" for "yyyyMMMdd".
+    var base: String => spelled(baseLengths)
+
+    fn spelled(_ counts: Int[>..]) -> String {
+        var text = ""
+        for i in 0..<skeletonFieldCount {
+            for _ in 0..<counts[i] {
+                text += String.fromChar(letters[i])
+            }
+        }
+
+        return text
+    }
+}
+
+/// The fields of a skeleton or pattern (whose quoted text is passed over).
+/// An hour of twelve has the half of the day with it, and one of
+/// twenty-four none.
+fn skeletonFields(_ text: String) -> SkeletonFields {
+    var fields = SkeletonFields()
+    let chars = text.toArray()
+    var i = 0
+    var quoted = false
+    while i < chars.count {
+        let c = chars[i]
+        if c == '\'' {
+            quoted = !quoted
+            i += 1
+            continue
+        }
+
+        var count = 1
+        while i + count < chars.count && chars[i + count] == c {
+            count += 1
+        }
+
+        if !quoted {
+            if let row = fieldRow(c, count) {
+                fields.put(c, count, row)
+            }
+        }
+
+        i += count
+    }
+
+    // Minutes and a fraction want the seconds between them.
+    if fields.types[minuteField] != 0 && fields.types[fractionField] != 0 && fields.types[secondField] == 0 {
+        fields.put('s', 1, fieldRow('s', 1)!)
+    }
+
+    if fields.types[hourField] != 0 {
+        let hour = fields.letters[hourField]
+        if hour == 'h' || hour == 'K' {
+            if fields.types[dayPeriodField] == 0 {
+                fields.put('a', 1, fieldRow('a', 1)!)
+            }
+        } else if fields.types[dayPeriodField] != 0 {
+            fields.letters[dayPeriodField] = ' '
+            fields.lengths[dayPeriodField] = 0
+            fields.baseLengths[dayPeriodField] = 0
+            fields.types[dayPeriodField] = 0
+        }
+    }
+
+    return fields
+}
+
+/// How far a candidate is from what is asked, in the fields of the mask
+/// only; and the fields it has that are not asked, and those asked it has
+/// not.
+struct SkeletonDistance {
+    let distance: Int
+    let missing: Int
+    let extra: Int
+}
+
+fn skeletonDistance(_ wanted: SkeletonFields, _ mask: Int, _ candidate: SkeletonFields) -> SkeletonDistance {
+    var distance = 0
+    var missing = 0
+    var extra = 0
+    for i in 0..<skeletonFieldCount {
+        let mine = (mask & (1 << i)) == 0 ? 0 : wanted.types[i]
+        let other = candidate.types[i]
+        if mine == other {
+            continue
+        }
+
+        if mine == 0 {
+            distance += extraFieldCost
+            extra |= 1 << i
+        } else if other == 0 {
+            distance += missingFieldCost
+            missing |= 1 << i
+        } else {
+            distance += mine > other ? mine - other : other - mine
+        }
+    }
+
+    return SkeletonDistance { distance: distance, missing: missing, extra: extra }
+}
+
+/// A pattern a skeleton may be found in: its fields, and whether they are
+/// a skeleton of the locale's (availableFormats) or the pattern's own.
+struct SkeletonCandidate {
+    let fields: SkeletonFields
+    var pattern: String
+    var specified: Bool
+}
+
+/// A calendar's patterns in a locale, in the order ICU looks through them:
+/// by the first letter of their base skeleton (capitals first), then in the
+/// order they were added: a pattern of each field alone, the locale's dates
+/// and times, then its skeletons.
+final class SkeletonCandidates {
+    let candidates: SkeletonCandidate[>..]
+
+    init(_ data: LocaleData, _ calendar: Calendar) {
+        var found: SkeletonCandidate[>..] = []
+        var bases: String[>..] = []
+        var originals: String[>..] = []
+        for single in ["G", "y", "M", "E", "D", "d", "a", "H", "m", "s", "S", "v"] {
+            addOwnPattern(single, &found, &bases, &originals)
+        }
+
+        let dates = calendarItems(data, calendar, "dates")
+        let times = calendarItems(data, calendar, "times")
+        for i in 0..<4 {
+            addOwnPattern(dates[i], &found, &bases, &originals)
+            addOwnPattern(times[i], &found, &bases, &originals)
+        }
+
+        let skeletons = calendarSkeletons(data, calendar)
+        for i in 0..<skeletons.skeletons.count {
+            let fields = skeletonFields(skeletons.skeletons[i])
+            let original = fields.original
+            if let at = originals.firstIndex(of: original) {
+                if !found[at].specified {
+                    found[at].pattern = skeletons.patterns[i]
+                    found[at].specified = true
+                }
+
+                continue
+            }
+
+            found.append(SkeletonCandidate { fields: fields, pattern: skeletons.patterns[i], specified: true })
+            bases.append(fields.base)
+            originals.append(original)
+        }
+
+        // By their base's first letter, A to Z and a to z.
+        var ordered: SkeletonCandidate[>..] = []
+        for bucket in 0..<52 {
+            let letter = Char.fromCodePoint(value: bucket < 26 ? 65 + bucket : 97 + bucket - 26)!
+            for i in 0..<found.count {
+                if bases[i].hasPrefix(String.fromChar(letter)) {
+                    ordered.append(found[i])
+                }
+            }
+        }
+
+        self.candidates = ordered
+    }
+}
+
+/// A pattern of the locale's own (a date or a time, or a field alone) as a
+/// candidate: not where one of its base is.
+fn addOwnPattern(_ pattern: String, _ found: inout SkeletonCandidate[>..], _ bases: inout String[>..], _ originals: inout String[>..]) {
+    let own = splitNumbering(pattern).0
+    let fields = skeletonFields(own)
+    let base = fields.base
+    if !base.isEmpty && !bases.contains(base) {
+        found.append(SkeletonCandidate { fields: fields, pattern: own, specified: false })
+        bases.append(base)
+        originals.append(fields.original)
+    }
+}
+
+/// A letter so many times.
+fn repeated(_ letter: Char, _ count: Int) -> String {
+    var text = ""
+    for _ in 0..<count {
+        text += String.fromChar(letter)
+    }
+
+    return text
+}
+
+/// Each record's calendars' candidates, made the first time they are asked
+/// for.
+static let skeletonCandidateSlots: OnceSlots<SkeletonCandidates> = OnceSlots<SkeletonCandidates>(count: (localeRecordCount + 1) * 17)
+
+fn skeletonCandidates(_ data: LocaleData, _ calendar: Calendar) -> SkeletonCandidates {
+    let record = localeRecordIndex(data.tag) ?? localeRecordCount
+    return skeletonCandidateSlots.getOrInit(record * 17 + calendar.index) { SkeletonCandidates(data, calendar) }
+}
+
+/// The nearest candidate to the fields of the mask, and how near.
+fn bestCandidate(_ wanted: SkeletonFields, _ mask: Int, _ candidates: SkeletonCandidate[>..]) -> (Int, SkeletonDistance) {
+    var best = -1
+    var bestDistance = SkeletonDistance { distance: 0x7FFFFFFF, missing: 0, extra: 0 }
+    for i in 0..<candidates.count {
+        // A year of two digits ("yy": "’yy") is only for a year asked for
+        // in two: ICU's yearLengthIsCompatible.
+        let other = candidates[i].fields
+        if wanted.types[yearField] > 0 && other.types[yearField] > 0 && other.lengths[yearField] == 2 && wanted.lengths[yearField] != 2 {
+            continue
+        }
+
+        let trial = skeletonDistance(wanted, mask, other)
+        // ICU favours, of two as near, the one missing more.
+        if trial.distance < bestDistance.distance || trial.distance == bestDistance.distance && bestDistance.missing < trial.missing {
+            best = i
+            bestDistance = trial
+            if trial.distance == 0 {
+                break
+            }
+        }
+    }
+
+    return (best, bestDistance)
+}
+
+/// How a pattern found is made what was asked: what it is to write the
+/// hour with, and whether the skeleton said 'J'.
+struct SkeletonRequest {
+    let fields: SkeletonFields
+    let hour: Char
+    let capitalJ: Bool
+    let decimal: String
+}
+
+/// The pattern found, its fields lengthened (and their letters changed) as
+/// the request asks: ICU's adjustFieldTypes.
+fn adjustedPattern(_ pattern: String, _ specified: SkeletonFields?, _ request: SkeletonRequest, fraction: Bool) -> String {
+    let (text, numbering) = splitNumbering(pattern)
+    let wanted = request.fields
+    let chars = text.toArray()
+    var built = ""
+    var i = 0
+    var quoted = false
+    while i < chars.count {
+        let c = chars[i]
+        let isLetter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        if c == '\'' {
+            quoted = !quoted
+        }
+
+        if quoted || !isLetter {
+            built += String.fromChar(c)
+            i += 1
+            continue
+        }
+
+        var count = 1
+        while i + count < chars.count && chars[i + count] == c {
+            count += 1
+        }
+
+        i += count
+        guard let row = fieldRow(c, count) else {
+            built += repeated(c, count)
+            continue
+        }
+
+        let field = row.field
+        if fraction && field == secondField {
+            built += repeated(c, count) + request.decimal + repeated('S', wanted.lengths[fractionField])
+            continue
+        }
+
+        if wanted.types[field] == 0 {
+            built += repeated(c, count)
+            continue
+        }
+
+        let wantedLetter = wanted.letters[field]
+        var wantedLength = wanted.lengths[field]
+        if wantedLetter == 'E' && wantedLength < 3 {
+            wantedLength = 3
+        }
+
+        var length = wantedLength
+        if field == hourField || field == minuteField || field == secondField {
+            length = count
+        } else if let skeleton = specified {
+            if wantedLetter != 'c' && wantedLetter != 'e' {
+                let skeletonLength = skeleton.lengths[field]
+                let patternNumeric = row.type > 0
+                let skeletonNumeric = skeleton.types[field] > 0
+                if skeletonLength == wantedLength || patternNumeric != skeletonNumeric {
+                    length = count
+                }
+            }
+        }
+
+        var letter = field != hourField && field != monthField && field != weekdayField && (field != yearField || wantedLetter == 'Y') ? wantedLetter : c
+        if field == hourField {
+            // The hour as the locale's cycle counts it.
+            let hour = request.hour
+            if request.capitalJ || wantedLetter == hour {
+                letter = hour
+            } else if wantedLetter == 'h' && hour == 'K' {
+                letter = 'K'
+            } else if wantedLetter == 'H' && hour == 'k' {
+                letter = 'k'
+            } else if wantedLetter == 'k' && hour == 'H' {
+                letter = 'H'
+            } else if wantedLetter == 'K' && hour == 'h' {
+                letter = 'h'
+            }
+        }
+
+        built += repeated(letter, length)
+    }
+
+    return numbering.isEmpty ? built : built + "\u{1F}" + numbering
+}
+
+/// The highest field of a mask.
+fn topField(_ mask: Int) -> Int {
+    var i = skeletonFieldCount - 1
+    while i > 0 && (mask & (1 << i)) == 0 {
+        i -= 1
+    }
+
+    return i
+}
+
+/// The pattern for the fields of the mask: the nearest, and the fields it
+/// lacks added after it by the locale's appendItems. ICU's getBestAppending.
+fn appendedPattern(_ request: SkeletonRequest, _ mask: Int, _ candidates: SkeletonCandidate[>..], _ data: LocaleData, _ calendar: Calendar) -> String {
+    if mask == 0 {
+        return ""
+    }
+
+    let first = bestCandidate(request.fields, mask, candidates)
+    var best = first.0
+    var distance = first.1
+    var result = adjustedPattern(candidates[best].pattern, candidates[best].specified ? candidates[best].fields : none, request, fraction: false)
+    if distance.missing == 0 && distance.extra == 0 {
+        return result
+    }
+
+    var missing = distance.missing
+    let secondAndFraction = 1 << secondField | 1 << fractionField
+    var last = 0
+    while missing != 0 && missing != last {
+        last = missing
+        if (missing & secondAndFraction) == 1 << fractionField && (mask & secondAndFraction) == secondAndFraction {
+            result = adjustedPattern(result, none, request, fraction: true)
+            missing &= ~(1 << fractionField)
+            continue
+        }
+
+        let starting = missing
+        let next = bestCandidate(request.fields, missing, candidates)
+        best = next.0
+        distance = next.1
+        missing = distance.missing
+        let piece = adjustedPattern(candidates[best].pattern, candidates[best].specified ? candidates[best].fields : none, request, fraction: false)
+        let top = topField(starting & ~missing)
+        var item = calendarItems(data, calendar, "append")[top]
+        if item.isEmpty {
+            item = "{0} \u{251C}{2}: {1}\u{2524}"
+        }
+
+        let names = calendarFieldNames(data)
+        let name = "'" + (top < names.count ? names[top] : "") + "'"
+        result = item.replacing("{0}", with: splitNumbering(result).0).replacing("{1}", with: splitNumbering(piece).0).replacing("{2}", with: name)
+    }
+
+    return result
+}
+
+/// The hour letter the locale writes: its `hc` keyword's, else that of its
+/// short time.
+fn localeHour(_ locale: Locale, _ data: LocaleData, _ calendar: Calendar) -> Char {
+    if let cycle = locale.keyword("hc") {
+        match cycle {
+            case "h11" => { return 'K' }
+            case "h12" => { return 'h' }
+            case "h23" => { return 'H' }
+            case "h24" => { return 'k' }
+            case _     => { }
+        }
+    }
+
+    for c in splitNumbering(calendarItems(data, calendar, "times")[3]).0 {
+        if c == 'h' || c == 'H' || c == 'K' || c == 'k' {
+            return c
+        }
+    }
+
+    return 'H'
+}
+
+/// The skeleton with 'j', 'J' and 'C' the letters the locale writes: an
+/// hour of twelve with its half of the day (and the length that says
+/// that half's form).
+fn mappedSkeleton(_ skeleton: String, _ hour: Char, _ allowed: String) -> (String, Bool) {
+    var built = ""
+    var capitalJ = false
+    let chars = skeleton.toArray()
+    var i = 0
+    while i < chars.count {
+        let c = chars[i]
+        if c == 'j' || c == 'C' {
+            var extra = 0
+            while i + 1 < chars.count && chars[i + 1] == c {
+                extra += 1
+                i += 1
+            }
+
+            var hourLength = 1 + extra % 2
+            var periodLength = extra < 2 ? 1 : 3 + extra / 2
+            var hourLetter = hour
+            var periodLetter = 'a'
+            if c == 'C' {
+                let first = allowed.toArray()
+                hourLetter = first[0]
+                if first.count > 1 {
+                    periodLetter = first[1]
+                }
+            }
+
+            if hourLetter == 'H' || hourLetter == 'k' {
+                periodLength = 0
+            }
+
+            built += repeated(periodLetter, periodLength) + repeated(hourLetter, hourLength)
+            hourLength = 0
+        } else if c == 'J' {
+            built += "H"
+            capitalJ = true
+        } else {
+            built += String.fromChar(c)
+        }
+
+        i += 1
+    }
+
+    return (built, capitalJ)
+}
+
+/// The pattern the locale has for the skeleton. Its numbering is the
+/// locale's: a pattern of the locale's dates and times says other digits
+/// (the Hebrew calendar's letters) only where it is written whole, as ICU
+/// has it.
+fn skeletonPattern(_ skeleton: String, _ locale: Locale) -> String {
+    for c in skeleton {
+        precondition("GyuUrMLEecdDabBhHKkmsSzZOxXvVjJC".contains(c), "the skeleton '\(skeleton)' has a field '\(c)' that is not written")
+    }
+
+    let data = locale.data
+    let calendar = locale.calendar
+    let hour = localeHour(locale, data, calendar)
+    let (mapped, capitalJ) = mappedSkeleton(skeleton, hour, regionHourFormat(locale.region ?? likelyRegion(data)))
+    let request = SkeletonRequest {
+        fields: skeletonFields(mapped),
+        hour: hour,
+        capitalJ: capitalJ,
+        decimal: data.numbers(locale.numberingSystem).0[0],
+    }
+    let candidates = skeletonCandidates(data, calendar).candidates
+    let (best, distance) = bestCandidate(request.fields, -1, candidates)
+    if best < 0 {
+        return ""
+    }
+
+    if distance.missing == 0 && distance.extra == 0 {
+        return adjustedPattern(candidates[best].pattern, candidates[best].specified ? candidates[best].fields : none, request, fraction: false)
+    }
+
+    let wanted = request.fields.mask
+    let date = appendedPattern(request, wanted & dateFieldMask, candidates, data, calendar)
+    let time = appendedPattern(request, wanted & timeFieldMask, candidates, data, calendar)
+    if date.isEmpty || time.isEmpty {
+        return date + time
+    }
+
+    // The join of the date's length: of a month by name, and a weekday.
+    let month = request.fields.baseLengths[monthField]
+    let style = month == 4 ? (request.fields.types[weekdayField] != 0 ? 0 : 1) : (month == 3 ? 2 : 3)
+    return filled(splitNumbering(calendarItems(data, calendar, "joins")[style]).0, time, date)
+}
+
+/// The region of the locale's likely subtags: "IR" for Persian.
+fn likelyRegion(_ data: LocaleData) -> String? {
+    let parts = data.text("likely").split('-')
+    let last = parts[parts.count - 1]
+    return parts.count > 1 && (last.count == 2 || last.count == 3 && last.toInt() != none) ? last : none
+}

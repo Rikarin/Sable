@@ -247,6 +247,140 @@ public sealed class CliTests {
     }
 
     /// <summary>
+    ///     <c>sable toolchain default</c>: which toolchain <c>$SABLE_HOME/bin/sable</c>
+    ///     runs — a link on macOS and Linux, <c>bin\sable.cmd</c> reading
+    ///     <c>default-toolchain</c> on Windows — set, printed, marked in the
+    ///     list, and kept from being uninstalled.
+    /// </summary>
+    [Fact]
+    public void ToolchainsDefault() {
+        using var fixture = new PackageFixture();
+        var entry = Toolchains.DefaultEntry(fixture.Home);
+
+        // Stand-in toolchains: on Windows a copy of cmd.exe, which runs what it is given after /c.
+        foreach (var version in (string[])["9.9.7", "9.9.9"]) {
+            if (OperatingSystem.IsWindows()) {
+                Directory.CreateDirectory(Path.Combine(fixture.Root, $"build-{version}"));
+                File.Copy(Path.Combine(Environment.SystemDirectory, "cmd.exe"), Path.Combine(fixture.Root, $"build-{version}", "sable.exe"));
+            } else {
+                var fake = fixture.Write($"build-{version}/sable", $"#!/bin/sh\necho \"toolchain {version}: $*\"\n");
+                File.SetUnixFileMode(fake, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+        }
+
+        var none = SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "default");
+        Assert.Equal(1, none.ExitCode);
+        Assert.Contains("there is no default toolchain", none.Errors, StringComparison.Ordinal);
+        var absent = SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "default", "9.9.9");
+        Assert.Equal(1, absent.ExitCode);
+        Assert.Contains("toolchain 9.9.9 is not installed: 'sable toolchain install 9.9.9' installs it", absent.Errors, StringComparison.Ordinal);
+        Assert.False(File.Exists(entry));
+
+        foreach (var version in (string[])["9.9.7", "9.9.9"]) {
+            var installed = SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "install", version, "--from", Path.Combine(fixture.Root, $"build-{version}"));
+            Assert.True(installed.ExitCode == 0, installed.Errors);
+        }
+
+        var set = SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "default", "9.9.9");
+        Assert.True(set.ExitCode == 0, set.Errors);
+        Assert.Equal("9.9.9", SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "default").Output.TrimEnd());
+        Assert.Equal(OperatingSystem.IsWindows() ? "hello" : "toolchain 9.9.9: hello", RunDefault("hello").Stdout.Trim());
+        var list = SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "list").Output;
+        Assert.Contains("9.9.9 (default)", list, StringComparison.Ordinal);
+        Assert.DoesNotContain("9.9.7 (default)", list, StringComparison.Ordinal);
+
+        // The default is not uninstalled: bin/sable would run nothing.
+        var refused = SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "uninstall", "9.9.9");
+        Assert.Equal(1, refused.ExitCode);
+        Assert.Contains("toolchain 9.9.9 is the default", refused.Errors, StringComparison.Ordinal);
+        Assert.True(Directory.Exists(Path.Combine(fixture.Home, "toolchains", "9.9.9")));
+
+        // Switched, and replaced whole: nothing is left beside it.
+        Assert.Equal(0, SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "default", "9.9.7").ExitCode);
+        Assert.Equal("9.9.7", SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "default").Output.TrimEnd());
+        Assert.Equal(["sable" + (OperatingSystem.IsWindows() ? ".cmd" : "")], Directory.GetFileSystemEntries(Path.GetDirectoryName(entry)!).Select(Path.GetFileName));
+        if (OperatingSystem.IsWindows()) {
+            Assert.Equal("9.9.7\r\n", File.ReadAllText(Path.Combine(fixture.Home, Toolchains.DefaultFile)));
+            Assert.Equal(7, RunDefault("exit 7").ExitCode);
+        } else {
+            // The link install.sh writes.
+            Assert.Equal("../toolchains/9.9.7/sable", new FileInfo(entry).LinkTarget);
+            Assert.Equal("toolchain 9.9.7: hello", RunDefault("hello").Stdout.Trim());
+        }
+
+        Assert.Equal(0, SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "uninstall", "9.9.9").ExitCode);
+
+        // A sable that is not a toolchain's (a build published into bin) is left as it is.
+        var published = OperatingSystem.IsWindows() ? Path.Combine(fixture.Home, "bin", "sable.exe") : entry;
+        File.Delete(published);
+        File.WriteAllText(published, "a build");
+        var kept = SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "default", "9.9.7");
+        Assert.Equal(1, kept.ExitCode);
+        Assert.Contains("move it away", kept.Errors, StringComparison.Ordinal);
+        Assert.Equal("a build", File.ReadAllText(published));
+
+        // bin/sable run as the shell runs it: with "hello", the stand-in says it; on Windows cmd.exe is given /c.
+        ChildProcess.Result RunDefault(string command) {
+            var start = OperatingSystem.IsWindows()
+                ? new System.Diagnostics.ProcessStartInfo("cmd.exe") { ArgumentList = { "/c", entry, "/c" } }
+                : new System.Diagnostics.ProcessStartInfo(entry);
+            foreach (var word in (OperatingSystem.IsWindows() && command == "hello" ? "echo hello" : command).Split(' ')) {
+                start.ArgumentList.Add(word);
+            }
+
+            start.RedirectStandardOutput = start.RedirectStandardError = start.RedirectStandardInput = true;
+            return ChildProcess.Run(start, ChildProcess.ProgramLimit);
+        }
+    }
+
+    /// <summary>
+    ///     <c>tools/release/install.sh</c> and <c>sable toolchain default</c> keep
+    ///     the default in one place: each reads what the other wrote.
+    /// </summary>
+    [Fact]
+    public void InstallScriptAndToolchainDefaultAgree() {
+        if (OperatingSystem.IsWindows() || Toolchains.ReleasePlatform is not { } platform || !File.Exists("/bin/sh")) {
+            return;
+        }
+
+        using var fixture = new PackageFixture();
+        var name = $"sable-9.9.6-{platform}";
+        var fake = fixture.Write($"staging/{name}/sable", "#!/bin/sh\necho \"toolchain 9.9.6: $*\"\n");
+        File.SetUnixFileMode(fake, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var archive = Path.Combine(fixture.Root, name + ".tar.gz");
+        using (var file = File.Create(archive))
+        using (var gzip = new System.IO.Compression.GZipStream(file, System.IO.Compression.CompressionLevel.Fastest)) {
+            System.Formats.Tar.TarFile.CreateFromDirectory(Path.Combine(fixture.Root, "staging"), gzip, includeBaseDirectory: false);
+        }
+
+        ChildProcess.Result Install() {
+            var start = new System.Diagnostics.ProcessStartInfo("/bin/sh") {
+                ArgumentList = { Path.Combine(DocExampleTests.RepositoryRoot, "tools", "release", "install.sh"), "--archive", archive },
+                RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true,
+            };
+            start.Environment["SABLE_HOME"] = fixture.Home;
+            return ChildProcess.Run(start, ChildProcess.ProgramLimit);
+        }
+
+        var script = Install();
+        Assert.True(script.ExitCode == 0, script.Stderr);
+        Assert.Equal("9.9.6", SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "default").Output.TrimEnd());
+
+        var build = fixture.Write("build-9.9.5/sable", "#!/bin/sh\necho \"toolchain 9.9.5: $*\"\n");
+        File.SetUnixFileMode(build, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        Assert.Equal(0, SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "install", "9.9.5", "--from", Path.GetDirectoryName(build)!).ExitCode);
+        Assert.Equal(0, SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "default", "9.9.5").ExitCode);
+        var link = Toolchains.DefaultEntry(fixture.Home);
+        Assert.Equal("../toolchains/9.9.5/sable", new FileInfo(link).LinkTarget);
+
+        // Run again for a version already installed, the script makes it the default again.
+        script = Install();
+        Assert.True(script.ExitCode == 0, script.Stderr);
+        Assert.Contains("is now toolchain 9.9.6: --version", script.Stderr, StringComparison.Ordinal);
+        Assert.Equal("9.9.6", SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "default").Output.TrimEnd());
+    }
+
+    /// <summary>
     ///     <c>sable toolchain install &lt;version&gt;</c> from a release server —
     ///     here a directory laid out as GitHub's releases are, as
     ///     release.yml publishes them — checked against its SHA256SUMS.

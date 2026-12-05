@@ -38,7 +38,7 @@ sable repl                         interactive, backed by the const evaluator
 sable lsp                          language server (stdio)
 sable explain <S1234>              print the full documentation for a diagnostic
 sable diag <counters|trace|heap> <pid>  a running program's counters, events and heap (§6.4, "Runtime diagnostics")
-sable toolchain <install|list|pin>  manage toolchain versions
+sable toolchain <install|list|default|pin|uninstall>  manage toolchain versions
 sable target <add|list|remove>     provide another machine's C library (§5.2.14)
 sable completions <bash|zsh|fish>  print a shell completion script
 sable help <command>               a command's arguments, as <command> --help
@@ -406,10 +406,20 @@ toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded
 from the GitHub release of that version for this platform and checked
 against its `SHA256SUMS` (or from `$SABLE_RELEASES`, a URL or a directory
 laid out the same way), or from a build (`--from <directory or archive>`);
-`tools/release/install.sh` does the same from a shell, and `pin`
-writes `sable-toolchain` at the workspace root, after which the `sable` on
-the path hands every command there to the pinned toolchain — or stops,
-naming how to install it.
+`tools/release/install.sh` does the same from a shell. `default <version>`
+makes an installed toolchain the one `$SABLE_HOME/bin/sable` runs (with no
+version it prints it, and `list` marks it): on macOS and Linux that is a link
+to `../toolchains/<version>/sable`, written beside the old one and moved over
+it as `install.sh` writes it, so an interrupted switch leaves the old one. On
+Windows, where a link needs developer mode or an administrator, it is
+`bin\sable.cmd`, a script that never changes and runs the toolchain
+`$SABLE_HOME\default-toolchain` names, a file replaced the same way.
+`uninstall` refuses the default, which would leave `bin/sable` running
+nothing. `pin` writes `sable-toolchain` at the workspace root, after which
+the `sable` on the path hands every command there to the pinned toolchain —
+or stops, naming how to install it. A version that is not installed is an
+error naming `sable toolchain install <version>`, for `default` as for a
+pin.
 
 Design rules:
 - **No global state that changes the result of a build.** No environment

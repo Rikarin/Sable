@@ -1,0 +1,672 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs, BindIf to BindContinue (1794-2752): 'if',
+// 'if' as a value, 'guard', condition lists and what they narrow, 'while',
+// 'repeat', 'for … in' (directly or through an iterator), labels, 'break'
+// and 'continue'.
+//
+// TODO(#496):
+// - TrackRethrowSource (Binder.cs:894), for an 'if let' of a closure the
+//   body may rethrow from: rethrowing is not tracked yet.
+// - 'for try' (BindIteration, Binder.cs:2380): whether 'next()' threw is
+//   not tracked yet (_threwInTry, _thrownInBody, _tryDepth), so its call is
+//   never wrapped in a BoundTry, nothing is reported about the 'try', and
+//   'for await' counts no await depth.
+// - CaptureScope and CaptureScopeInGap (the semantic model's scopes).
+
+import Compiler.Syntax
+import Sable.Syntax
+
+/// How a loop goes through a sequence by its iterator: the loop's own
+/// variable holding it, the call that makes it, the call that gives each
+/// value as an optional, and what each value is.
+struct Iteration {
+    let iterator: LocalSymbol
+    let makeIterator: BoundExpression
+    let next: BoundExpression
+    let element: TypeSymbol
+}
+
+extension Binder {
+    // -----------------------------------------------------------------------
+    // 'if' and 'guard'
+    // -----------------------------------------------------------------------
+
+    fn bindIf(_ statement: IfStatementSyntax) -> BoundStatement {
+        pushScope()
+        let condition = bindConditionList(statement.conditions, statement.node)
+
+        pushNarrowing(Binder.narrowingsWhen(condition, true))
+        let consequence = bindStatement(StatementSyntax.cast(statement.body.node)!)
+        popNarrowing()
+
+        popScope()
+
+        var alternative: BoundStatement? = none
+        if let elseClause = statement.elseClause {
+            pushNarrowing(Binder.narrowingsWhen(condition, false))
+            alternative = bindStatement(elseClause.body)
+            popNarrowing()
+        }
+
+        // 'if v is Int { return … }': the only way on is with the test
+        // false, so what that establishes holds for the rest of the block,
+        // as after a 'guard'. Likewise the other way round, past an 'else'
+        // that leaves.
+        let consequenceExits = FlowAnalysis.alwaysExits(consequence)
+        var alternativeExits = false
+        if let taken = alternative {
+            alternativeExits = FlowAnalysis.alwaysExits(taken)
+        }
+
+        if consequenceExits != alternativeExits {
+            keepNarrowings(Binder.narrowingsWhen(condition, !consequenceExits))
+        }
+
+        let result = BoundIf(statement.node, condition, consequence, alternative)
+        record(statement.node, result)
+        return result
+    }
+
+    /// Narrowings that hold from here to the end of the enclosing block.
+    fn keepNarrowings(_ narrowings: Dictionary<Symbol, TypeSymbol>) {
+        for (symbol, type) in narrowings {
+            if narrowed.isEmpty {
+                pushNarrowing([:])
+            }
+
+            narrowed[narrowed.count - 1][symbol] = type
+        }
+    }
+
+    /// 'if c { a } else { b }' where a value is wanted: each branch's last
+    /// line is its value, and they all have one type — the one the context
+    /// asks for, or else the first branch's.
+    fn bindIfExpression(_ syntax: IfExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        var type = expectedType
+        let body = bindIfValue(syntax.statement, &type)
+        return BoundIfExpression(syntax.node, type ?? core.never, body)
+    }
+
+    fn bindIfValue(_ statement: IfStatementSyntax, _ type: inout TypeSymbol?) -> BoundIf {
+        pushScope()
+        let condition = bindConditionList(statement.conditions, statement.node)
+
+        pushNarrowing(Binder.narrowingsWhen(condition, true))
+        let consequence = bindValueBlock(statement.body, &type)
+        popNarrowing()
+
+        popScope()
+
+        var alternative: BoundStatement
+        pushNarrowing(Binder.narrowingsWhen(condition, false))
+        let elseBody = statement.elseClause.map { $0.body.node }
+        if let body = elseBody, let elseIf = IfStatementSyntax.cast(body) {
+            alternative = bindIfValue(elseIf, &type)
+        } else if let body = elseBody, let block = BlockSyntax.cast(body) {
+            alternative = bindValueBlock(block, &type)
+        } else {
+            // Without an 'else' there is no value when the condition fails.
+            error(.ERR_IfValueNeedsElse, statement.ifKeyword.span, "an 'if' that gives a value needs an 'else', for when its condition is false")
+            alternative = BoundBlock(statement.node, [], [])
+        }
+
+        popNarrowing()
+        let result = BoundIf(statement.node, condition, consequence, alternative)
+        record(statement.node, result)
+        return result
+    }
+
+    /// A branch of an 'if' that gives a value: its statements, the last of
+    /// which is the value, converted to 'type' — or, if no type is known
+    /// yet, setting it.
+    fn bindValueBlock(_ block: BlockSyntax, _ type: inout TypeSymbol?) -> BoundBlock {
+        pushScope()
+
+        var statements: BoundStatement[>..] = []
+        let all = block.statements.toArray()
+        for (i, statement) in all.enumerated() {
+            let last = ExpressionStatementSyntax.cast(statement.node)
+            if i < all.count - 1 || last == none {
+                statements.append(bindStatement(statement))
+                continue
+            }
+
+            let line = last
+
+            // A branch that never comes back, 'fatal("…")', gives no type.
+            var value = bindExpression(line.expression, expectedType: type)
+            if value.type.equals(core.never) {
+                let dropped = BoundExpressionStatement(line.node, value)
+                record(line.node, dropped)
+                statements.append(dropped)
+                continue
+            }
+
+            if let known = type {
+                if !value.type.equals(known) && !value.hasError && !known.isError {
+                    if conversions.hasImplicitConversion(value.type, known, sourceIsLiteral: Binder.isLiteral(value)) {
+                        value = convert(value, known, line.expression.node)
+                    } else {
+                        error(.ERR_BranchTypesDiffer, line.expression.node.span, "this branch gives '\(value.type.toDisplayString())' but the one before gave '\(known.toDisplayString())'")
+                        type = ErrorTypeSymbol.instance
+                    }
+                }
+            } else {
+                type = value.type
+            }
+
+            let given = BoundExpressionStatement(line.node, value)
+            record(line.node, given)
+            statements.append(given)
+        }
+
+        var declared: LocalSymbol[>..] = []
+        for symbol in locals[locals.count - 1].symbols {
+            if let local = symbol as? LocalSymbol {
+                declared.append(local)
+            }
+        }
+
+        popScope()
+
+        let result = BoundBlock(block.node, declared, statements)
+        record(block.node, result)
+        let endsWithValue = statements.last.map { $0 is BoundExpressionStatement } ?? false
+        if !endsWithValue && !FlowAnalysis.alwaysExits(result) {
+            let span = all.isEmpty ? block.node.span : all[all.count - 1].node.span
+            error(.ERR_BranchTypesDiffer, span, "this branch gives no value: an 'if' that gives one ends each branch with it")
+        }
+
+        return result
+    }
+
+    fn bindGuard(_ statement: GuardStatementSyntax) -> BoundStatement {
+        // 'guard c else { ... }' is an 'if' whose bindings outlive it; the
+        // else branch must not fall through, which the flow pass will check.
+        let condition = bindConditionList(statement.conditions, statement.node)
+
+        pushNarrowing(Binder.narrowingsWhen(condition, false))
+        let body = bindStatement(StatementSyntax.cast(statement.body.node)!)
+        popNarrowing()
+
+        // The point of 'guard' is that there is no way past it with the
+        // condition false.
+        if !FlowAnalysis.alwaysExits(body) {
+            error(.ERR_NotAllPathsReturn, statement.body.node.span, "the body of a 'guard' must not fall through: return, throw, break or continue")
+        }
+
+        // What the guard established holds for the rest of the enclosing
+        // block, because the only way past it is with the condition true.
+        keepNarrowings(Binder.narrowingsWhen(condition, true))
+
+        let result = BoundIf(statement.node, condition, body, none)
+        record(statement.node, result)
+        return result
+    }
+
+    // -----------------------------------------------------------------------
+    // Conditions
+    // -----------------------------------------------------------------------
+
+    fn bindConditionList(_ conditions: SeparatedSyntaxList<ConditionSyntax>, _ syntax: SyntaxNode) -> BoundExpression {
+        var result: BoundExpression? = none
+
+        // A condition is tested only once those before it held, so what they
+        // say about a binding holds in it: 'if x != none, x > 3'.
+        var pushed = 0
+        for condition in conditions {
+            if let before = result {
+                pushNarrowing(Binder.narrowingsWhen(before, true))
+                pushed += 1
+            }
+
+            let bound = bindCondition(condition)
+            if let before = result {
+                result = BoundBinaryOperator(syntax, core.bool, .LogicalAnd, before, bound)
+            } else {
+                result = bound
+            }
+        }
+
+        while pushed > 0 {
+            popNarrowing()
+            pushed -= 1
+        }
+
+        return result ?? BoundLiteral(syntax, core.bool, LiteralValue.Token(SyntaxValue.Boolean(true)))
+    }
+
+    fn bindCondition(_ condition: ConditionSyntax) -> BoundExpression {
+        let node = condition.node
+        if let expression = ExpressionConditionSyntax.cast(node) {
+            let bound = bindExpression(expression.expression, expectedType: core.bool)
+            return convert(bound, core.bool, expression.expression.node)
+        }
+
+        if let binding = OptionalBindingConditionSyntax.cast(node) {
+            let declarator = binding.declarator
+            let simple = BindingPatternSyntax.cast(declarator.pattern.node) != none || WildcardPatternSyntax.cast(declarator.pattern.node) != none
+            if !simple, let taken = declarator.initializer {
+                return bindDestructuringCondition(binding, taken.value)
+            }
+
+            // 'if let x = e' binds x to the unwrapped value.
+            var name = "_"
+            if let pattern = BindingPatternSyntax.cast(declarator.pattern.node) {
+                name = pattern.identifier.text
+            }
+
+            var given: BoundExpression
+            if let initial = declarator.initializer {
+                given = bindExpression(initial.value)
+            } else {
+                given = bindNameAsValue(name, node)
+            }
+
+            let source = asDeclaredOptional(given)
+            var unwrapped = source.type
+            if let optional = source.type as? OptionalTypeSymbol {
+                unwrapped = optional.underlyingType
+            } else if !source.type.isError {
+                error(.ERR_NotOptional, node.span, "'\(source.type.toDisplayString())' is not optional, so there is nothing to unwrap")
+            }
+
+            let local = LocalSymbol(name, containingSymbol, node, binding.letOrVarKeyword.kind == SableKind.VarKeyword.raw)
+            let resolved = unwrapped
+            local.typeResolver = { resolved }
+            declare(name, local)
+
+            // TODO(#496): TrackRethrowSource(local, source).
+            return BoundConditionBinding(node, core.bool, source, none, local)
+        }
+
+        if let casePattern = CasePatternConditionSyntax.cast(node) {
+            let subject = bindExpression(casePattern.expression)
+            let pattern = bindPattern(casePattern.pattern, subject.type)
+            return BoundConditionBinding(node, core.bool, subject, pattern, none)
+        }
+
+        return BoundLiteral(node, core.bool, LiteralValue.Token(SyntaxValue.Boolean(true)))
+    }
+
+    /// 'if let (a, _) = e': the unwrapped value taken apart, as
+    /// 'let (a, _) =' would, binding each name the pattern declares —
+    /// 'if case (let a, _)? = e', in effect.
+    fn bindDestructuringCondition(_ binding: OptionalBindingConditionSyntax, _ value: ExpressionSyntax) -> BoundExpression {
+        let source = asDeclaredOptional(bindExpression(value))
+        let isVar = binding.letOrVarKeyword.kind == SableKind.VarKeyword.raw
+        guard let optional = source.type as? OptionalTypeSymbol else {
+            if !source.type.isError {
+                error(.ERR_NotOptional, binding.node.span, "'\(source.type.toDisplayString())' is not optional, so there is nothing to unwrap")
+            }
+
+            // Taken apart as it is, so that what it names is still bound.
+            let saved = declaringMutable
+            declaringMutable = isVar
+            let plain = bindPattern(binding.declarator.pattern, source.type)
+            declaringMutable = saved
+            return BoundConditionBinding(binding.node, core.bool, source, plain, none)
+        }
+
+        let savedMutable = declaringMutable
+        declaringMutable = isVar
+        let pattern = bindPattern(binding.declarator.pattern, optional.underlyingType)
+        declaringMutable = savedMutable
+
+        return BoundConditionBinding(binding.node, core.bool, source, BoundSomePattern(binding.node, optional, pattern), none)
+    }
+
+    // -----------------------------------------------------------------------
+    // Loops
+    // -----------------------------------------------------------------------
+
+    fn bindWhile(_ statement: WhileStatementSyntax) -> BoundStatement {
+        pushScope()
+        let condition = bindConditionList(statement.conditions, statement.node)
+
+        loopDepth += 1
+        let body = bindStatement(StatementSyntax.cast(statement.body.node)!)
+        loopDepth -= 1
+
+        popScope()
+        let result = BoundWhile(statement.node, condition, body)
+        record(statement.node, result)
+        return result
+    }
+
+    fn bindRepeat(_ statement: RepeatStatementSyntax) -> BoundStatement {
+        loopDepth += 1
+        let body = bindStatement(StatementSyntax.cast(statement.body.node)!)
+        loopDepth -= 1
+
+        let condition = convert(bindExpression(statement.condition, expectedType: core.bool), core.bool, statement.condition.node)
+
+        let result = BoundRepeat(statement.node, body, condition)
+        record(statement.node, result)
+        return result
+    }
+
+    fn bindForEach(_ statement: ForStatementSyntax) -> BoundStatement {
+        let sequence = bindExpression(statement.sequence)
+        let isAwait = statement.awaitKeyword != none
+
+        pushScope()
+
+        // A sequence the compiler does not know by sight goes through its
+        // iterator: 'var $iterator = s.makeIterator()', then 'next()' until
+        // it gives none. 'for await' always does, awaiting each 'next()'.
+        let throughIterator = isAwait || !isKnownSequence(sequence.type)
+        let iteration = throughIterator ? bindIteration(statement, sequence, isAwait) : none
+
+        // An array or a range is gone through without an iterator, and
+        // throws nothing.
+        if !throughIterator, let tryKeyword = statement.tryKeyword, !sequence.type.isError {
+            diagnosticBag.add(SableDiagnostic.warning(.WRN_NothingThrowsHere, tryKeyword.span, "going through '\(sequence.type.toDisplayString())' cannot throw, so the loop needs no 'try'"))
+        }
+
+        let patternNode = statement.pattern.node
+        var element: LocalSymbol? = none
+        var deconstruction: BoundStatement? = none
+        if let binding = BindingPatternSyntax.cast(patternNode) {
+            let elementType = forElementType(iteration, throughIterator, sequence, statement)
+            let named = LocalSymbol(binding.identifier.text, containingSymbol, patternNode, false)
+            named.typeResolver = { elementType }
+            declare(named.name, named)
+            element = named
+        } else if WildcardPatternSyntax.cast(patternNode) == none {
+            // 'for (key, value) in d': each element in a variable of the
+            // loop's own, nameless, taken apart as 'let (key, value) =' would.
+            let elementType = forElementType(iteration, throughIterator, sequence, statement)
+            let nameless = LocalSymbol("$element", containingSymbol, patternNode, false)
+            nameless.typeResolver = { elementType }
+            element = nameless
+            let pattern = bindPattern(statement.pattern, elementType)
+            if !pattern.isIrrefutable && !Binder.containsErrorPattern(pattern) && !elementType.isError {
+                error(.ERR_RefutablePatternInDeclaration, patternNode.span, "this pattern might not match every element, so it cannot declare names here; bind the element and use 'if case' in the loop")
+            }
+
+            deconstruction = BoundPatternDeclaration(patternNode, pattern, BoundLocalAccess(patternNode, nameless))
+        }
+
+        var filter: BoundExpression? = none
+        if let clause = statement.whereClause {
+            filter = convert(bindExpression(clause.condition, expectedType: core.bool), core.bool, clause.condition.node)
+        }
+
+        loopDepth += 1
+        var body = bindStatement(StatementSyntax.cast(statement.body.node)!)
+        loopDepth -= 1
+
+        // The names come first, so the filter sees them too: '{ let (k, v) =
+        // element; if filter { body } }'.
+        if let taken = deconstruction {
+            if let test = filter {
+                body = BoundBlock(statement.body.node, [], [taken, BoundIf(statement.body.node, test, body, none)])
+            } else {
+                body = BoundBlock(statement.body.node, [], [taken, body])
+            }
+
+            filter = none
+        }
+
+        popScope()
+
+        if let through = iteration {
+            // 'for _ in s' still takes each value, in a variable no one names.
+            var each: LocalSymbol
+            if let named = element {
+                each = named
+            } else {
+                each = LocalSymbol("$element", containingSymbol, patternNode, false)
+                let elementType = through.element
+                each.typeResolver = { elementType }
+            }
+
+            var loopBody = body
+            if let test = filter {
+                loopBody = BoundIf(statement.body.node, test, body, none)
+            }
+
+            let next = BoundConditionBinding(statement.sequence.node, core.bool, through.next, none, each)
+            let result = BoundBlock(statement.node, [through.iterator], [BoundLocalDeclaration(statement.sequence.node, through.iterator, through.makeIterator), BoundWhile(statement.node, next, loopBody)])
+            record(statement.node, result)
+            return result
+        }
+
+        // 'for _ in xs' still takes each element, in a variable no one names,
+        // as a loop through an iterator does.
+        if element == none && !sequence.type.isError {
+            let elementType = forElementType(iteration, throughIterator, sequence, statement)
+            let nameless = LocalSymbol("$element", containingSymbol, patternNode, false)
+            nameless.typeResolver = { elementType }
+            element = nameless
+        }
+
+        let result = BoundForEach(statement.node, element, sequence, filter, body)
+        record(statement.node, result)
+        return result
+    }
+
+    /// What a loop's elements are. A sequence that cannot be gone through
+    /// has been reported; its elements are of no type.
+    fn forElementType(_ iteration: Iteration?, _ throughIterator: Bool, _ sequence: BoundExpression, _ statement: ForStatementSyntax) -> TypeSymbol {
+        if let known = iteration {
+            return known.element
+        }
+
+        if throughIterator {
+            return ErrorTypeSymbol.instance
+        }
+
+        return elementTypeOf(sequence.type, statement.sequence.node)
+    }
+
+    /// A type 'for' goes through directly, with no iterator: an array, a
+    /// range, a stride — and an error, already reported. A dictionary is a
+    /// Sequence of its entries, like any other.
+    fn isKnownSequence(_ type: TypeSymbol) -> Bool {
+        if type.isError || type is ArrayTypeSymbol || core.isStride(type) {
+            return true
+        }
+
+        guard let named = type as? NamedTypeSymbol else {
+            return false
+        }
+
+        return core.isAnyRange(named)
+    }
+
+    /// Binds the calls a loop over a 'Sequence' (or, for 'for await', an
+    /// 'AsyncSequence') makes, as if written: 'makeIterator()' on the
+    /// sequence and 'next()' on the iterator, which the loop's variable
+    /// holds and can change.
+    fn bindIteration(_ statement: ForStatementSyntax, _ sequence: BoundExpression, _ isAwait: Bool) -> Iteration? {
+        let protocolType = isAwait ? core.asyncSequence : core.sequence
+        let make = isAwait ? "makeAsyncIterator" : "makeIterator"
+        let type: TypeSymbol? = sequence.type is OptionalTypeSymbol ? none : sequence.type
+
+        guard let wanted = protocolType, let given = type, Conversions.satisfies(given, wanted, conversions.equivalence) else {
+            let description = sequence.type.toDisplayString()
+            var message: String
+            if isAwait {
+                var plainSequence = false
+                if let given = type, let plain = core.sequence {
+                    plainSequence = Conversions.satisfies(given, plain, conversions.equivalence)
+                }
+
+                if isKnownSequence(sequence.type) || plainSequence {
+                    message = "'\(description)' is not an async sequence, so there is nothing to await: write 'for' without 'await'"
+                } else {
+                    message = "'\(description)' cannot be iterated with 'for await': it does not conform to 'AsyncSequence'"
+                }
+            } else if sequence.type is OptionalTypeSymbol {
+                message = "'\(description)' may hold nothing, so unwrap it before iterating"
+            } else {
+                message = "'\(description)' cannot be iterated: it does not conform to 'Sequence'"
+            }
+
+            error(.ERR_NotIterable, statement.sequence.node.span, message)
+            return none
+        }
+
+        let makeIterator = bindIterationCall(statement.sequence.node, sequence, make)
+        if makeIterator.hasError {
+            return none
+        }
+
+        let iterator = LocalSymbol("$iterator", containingSymbol, statement.sequence.node, true)
+        let iteratorType = makeIterator.type
+        iterator.typeResolver = { iteratorType }
+
+        // TODO(#496): 'for await' awaits each value and 'for try' marks it
+        // as 'try iterator.next()' would (Binder.cs:2380-2430): the await
+        // depth, _threwInTry, _thrownInBody, _iterating and the BoundTry
+        // wrapping 'next()'.
+        let next = bindIterationCall(statement.sequence.node, BoundLocalAccess(statement.sequence.node, iterator, narrowed: makeIterator.type), "next")
+
+        if next.hasError {
+            return none
+        }
+
+        guard let optional = next.type as? OptionalTypeSymbol else {
+            error(.ERR_NotIterable, statement.sequence.node.span, "'\(makeIterator.type.toDisplayString()).next()' gives '\(next.type.toDisplayString())', and an iterator gives an optional, none when it is done")
+            return none
+        }
+
+        // Read through the requirements in force: over S, where S.Element ==
+        // (K, V), an element is the tuple 'for (k, v) in s' takes apart.
+        return Iteration(iterator: iterator, makeIterator: makeIterator, next: next, element: conversions.equivalence.canonical(optional.underlyingType))
+    }
+
+    /// A call, with no arguments, to the instance member named on the
+    /// receiver, as 'receiver.name()' binds.
+    fn bindIterationCall(_ syntax: SyntaxNode, _ receiver: BoundExpression, _ name: String) -> BoundExpression {
+        let found = lookupMember(receiver.type, name)
+        var functions: Symbol[>..] = []
+        if let lookup = found {
+            for member in lookup.members {
+                if let function = member as? FunctionSymbol, !function.isStatic, function.parameters.isEmpty {
+                    functions.append(function)
+                }
+            }
+        }
+
+        if functions.isEmpty {
+            error(.ERR_NotIterable, syntax.span, "'\(receiver.type.toDisplayString())' has no '\(name)()' for a loop to call")
+            return BoundError(syntax, [receiver])
+        }
+
+        guard let seen = accessible(functions, syntax) else {
+            return BoundError(syntax, [receiver])
+        }
+
+        var candidates: FunctionSymbol[>..] = []
+        for symbol in seen {
+            if let function = symbol as? FunctionSymbol {
+                candidates.append(function)
+            }
+        }
+
+        let group = BoundFunctionGroup(syntax, receiver, candidates)
+        group.substitution = found!.substitution
+        return bindCallToGroup(syntax, group, [], [], [], none)
+    }
+
+    /// What a 'for … in' yields, for the sequences understood so far.
+    fn elementTypeOf(_ sequence: TypeSymbol, _ syntax: SyntaxNode) -> TypeSymbol {
+        if sequence.isError {
+            return ErrorTypeSymbol.instance
+        }
+
+        if let array = sequence as? ArrayTypeSymbol {
+            return array.elementType
+        }
+
+        if core.isStride(sequence) {
+            return core.int
+        }
+
+        if let named = sequence as? NamedTypeSymbol, core.isAnyRange(named) {
+            // A range open at the start has no first value to count from.
+            if !core.isCountableRange(named) {
+                error(.ERR_NotIterable, syntax.span, "'\(named.toDisplayString())' cannot be iterated: it has no lower bound to start from")
+                return ErrorTypeSymbol.instance
+            }
+
+            // A range of integers or characters counts through them; a range
+            // of anything else is a test of membership, not a sequence.
+            let bound = named.typeArguments[0]
+            if core.isInteger(bound) || bound.equals(core.char) {
+                return bound
+            }
+
+            error(.ERR_NotIterable, syntax.span, "'\(named.toDisplayString())' cannot be iterated: only a range of integers or characters enumerates")
+            return ErrorTypeSymbol.instance
+        }
+
+        // Any other type goes through its iterator (bindIteration), so is not
+        // asked about here.
+        error(.ERR_NotIterable, syntax.span, "'\(sequence.toDisplayString())' cannot be iterated")
+        return ErrorTypeSymbol.instance
+    }
+
+    // -----------------------------------------------------------------------
+    // Labels and jumps
+    // -----------------------------------------------------------------------
+
+    fn bindLabeled(_ statement: LabeledStatementSyntax) -> BoundStatement {
+        let label = statement.label.text
+        let labelled = !label.isEmpty
+
+        if labelled {
+            loopLabels.append(label)
+        }
+
+        let bound = bindStatement(statement.statement)
+        if labelled {
+            _ = loopLabels.removeLast()
+        }
+
+        return bound
+    }
+
+    fn bindBreak(_ statement: BreakStatementSyntax) -> BoundStatement {
+        checkJump(statement.node.span, statement.label, "break")
+
+        let result = BoundBreak(statement.node, statement.label.map { $0.text })
+        record(statement.node, result)
+        return result
+    }
+
+    fn bindContinue(_ statement: ContinueStatementSyntax) -> BoundStatement {
+        checkJump(statement.node.span, statement.label, "continue")
+
+        let result = BoundContinue(statement.node, statement.label.map { $0.text })
+        record(statement.node, result)
+        return result
+    }
+
+    /// A jump needs a loop, and a labelled one needs that label. A plain
+    /// 'break' may leave a switch instead.
+    fn checkJump(_ span: TextSpan, _ label: SyntaxToken?, _ keyword: String) {
+        if keyword == "break" && label == none && !switchCases.isEmpty {
+            return
+        }
+
+        if loopDepth == 0 {
+            error(.ERR_NoEnclosingLoop, span, "'\(keyword)' is only allowed inside a loop")
+            return
+        }
+
+        guard let named = label, !named.text.isEmpty else {
+            return
+        }
+
+        if loopLabels.contains(named.text) {
+            return
+        }
+
+        error(.ERR_NameNotFound, named.span, "no enclosing loop is labelled '\(named.text)'")
+    }
+}

@@ -251,7 +251,7 @@ public enum SyntaxKind : ushort {
     ParenthesizedType = 1022,
     SuppressedType = 1023,
     LiteralType = 1024,
-    AttributedType = 1024,
+    AttributedType = 1025,
 
     // ---- Expression nodes (1100-1199) -------------------------------------
     LiteralExpression = 1100,

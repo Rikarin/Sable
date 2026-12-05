@@ -38,6 +38,16 @@ public sealed class GeneratedCodeTests {
         }
     }
 
+    /// <summary>A kind shared by two names is written as one of them, whichever the node is.</summary>
+    [Fact]
+    public void EachKindHasAValueOfItsOwn() {
+        var shared = Enum.GetNames<SyntaxKind>()
+            .GroupBy(static name => (int)Enum.Parse<SyntaxKind>(name))
+            .Where(static group => group.Count() > 1)
+            .Select(static group => string.Join(" = ", group));
+        Assert.Empty(shared);
+    }
+
     [Fact]
     public void SchemaKindsAllExistInSyntaxKind() {
         // Generate() throws if the schema names a kind the enum does not have.

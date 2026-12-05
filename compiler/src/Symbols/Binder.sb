@@ -103,6 +103,25 @@ public final class Binder {
     /// argument and type parameter (the C#'s _openedTypes).
     var openedTypes: OpenedTypeEntry[>..] = []
 
+    // Operators
+
+    /// Whether the body being bound may 'await'.
+    var inAsyncContext: Bool = false
+
+    /// Depth of 'await' operands being bound.
+    var awaitDepth: Int = 0
+
+    /// The expressions an assignment being bound writes through: its
+    /// target, and what that is a part of (the C#'s HashSet).
+    var assignedSpine: SyntaxNode[>..] = []
+
+    /// The expressions an '&' being bound passes inout: its operand, and
+    /// what that is a part of.
+    var inoutSpine: SyntaxNode[>..] = []
+
+    /// What the assignment being bound stores to, its parentheses taken off.
+    var storeTarget: SyntaxNode? = none
+
     public init(_ compilation: Compilation, _ scope: FileScope, _ containingSymbol: Symbol) {
         self.compilation = compilation
         self.scope = scope
@@ -142,8 +161,10 @@ public final class Binder {
     public fn bindFunctionBody(_ function: FunctionSymbol, _ body: BlockSyntax) -> BoundBlock {
         let savedSymbol = containingSymbol
         let savedReturn = returnType
+        let savedAsync = inAsyncContext
         enter(function)
         returnType = function.returnType
+        inAsyncContext = function.isAsync
 
         pushScope()
         for parameter in function.parameters {
@@ -151,6 +172,7 @@ public final class Binder {
         }
 
         let block = bindBlock(body)
+        inAsyncContext = savedAsync
 
         // TODO(#496): ControlFlowGraph, CheckFlow, DefiniteAssignment and
         // CheckEscapes, run here over the body.
@@ -164,8 +186,10 @@ public final class Binder {
     public fn bindExpressionBody(_ function: FunctionSymbol, _ expression: ExpressionSyntax) -> BoundBlock {
         let savedSymbol = containingSymbol
         let savedReturn = returnType
+        let savedAsync = inAsyncContext
         enter(function)
         returnType = function.returnType
+        inAsyncContext = function.isAsync
 
         pushScope()
         for parameter in function.parameters {
@@ -173,6 +197,7 @@ public final class Binder {
         }
 
         var value = bindExpression(expression, expectedType: returnType)
+        inAsyncContext = savedAsync
         if !returnType.equals(core.void) {
             value = convertResult(value, expression.node)
         }
@@ -507,6 +532,26 @@ public final class Binder {
 
         if let invocation = InvocationExpressionSyntax.cast(node) {
             return afterCall(bindInvocation(invocation, expectedType))
+        }
+
+        if let binary = BinaryExpressionSyntax.cast(node) {
+            return bindBinary(binary, expectedType)
+        }
+
+        if let prefixed = PrefixUnaryExpressionSyntax.cast(node) {
+            return bindPrefixUnary(prefixed, expectedType)
+        }
+
+        if let postfixed = PostfixUnaryExpressionSyntax.cast(node) {
+            return bindPostfixUnary(postfixed)
+        }
+
+        if let assignment = AssignmentExpressionSyntax.cast(node) {
+            return bindAssignment(assignment)
+        }
+
+        if let conditional = ConditionalExpressionSyntax.cast(node) {
+            return bindConditionalExpression(conditional, expectedType)
         }
 
         // TODO(#496): the other expressions of BindExpressionCore.

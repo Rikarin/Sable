@@ -1023,7 +1023,8 @@ device with `avdmanager create avd`, boots it (`emulator -avd <name>
 -no-window -no-audio -gpu swiftshader_indirect`, then `adb wait-for-device`
 and `sys.boot_completed`), and runs MobileTests with
 `SABLE_MOBILE_TESTS=android`, `sable test tests/lib/Sable.Core --target
-x86_64-linux-android` and `tools/android/apk.sh`'s app there, with the
+x86_64-linux-android`, Sable.Math.Geometry's exact predicate and Delaunay
+tests (#320) and `tools/android/apk.sh`'s app there, with the
 image's NDK. `aarch64-linux-android` is built there, not run.
 
 ### 5.2.14 Sysroots: another machine's C library

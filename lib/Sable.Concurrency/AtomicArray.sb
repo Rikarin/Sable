@@ -1,0 +1,273 @@
+module Sable.Concurrency
+
+/// A fixed number of values, each read and changed by many tasks at once
+/// without a lock: .NET's `Interlocked` and `Volatile` on an array's
+/// elements, Rust's `[AtomicI32]`, C++'s `std::atomic_ref` over an array.
+/// The values lie one after another in one buffer of raw memory, as plain
+/// values, so a million of them are one object, not a million `Atomic`s.
+/// Sendable, as what it holds changes only atomically. Each operation is as
+/// `Atomic`'s of the same name, on the value at an index.
+///
+/// ```sable
+/// // Each cell claimed by the lowest of the triangles over it, in no order.
+/// let owner = AtomicArray<I32>(count: 4, repeating: I32.max)
+/// parallelFor(0..<8) { triangle in
+///     owner.min(I32(triangle), at: triangle % 4)
+/// }
+/// assert(owner.toArray() == [0, 1, 2, 3])
+/// ```
+@immutable
+public final class AtomicArray<Value: AtomicRepresentable> {
+    // The first value's address, and how far apart they are.
+    let base: Int
+    let step: Int
+
+    /// How many values there are.
+    public let count: Int
+
+    /// As many values as `count`, each `value`.
+    ///
+    /// ```sable
+    /// let flags = AtomicArray<Bool>(count: 3, repeating: false)
+    /// assert(flags.count == 3 && flags.toArray() == [false, false, false])
+    /// ```
+    public init(count: Int, repeating value: Value) {
+        precondition(count >= 0, "\(count) values")
+        let type: Type = Value.self
+        self.count = count
+        step = type.stride
+        unsafe {
+            base = RawPtr<Value>.allocate(count: count > 0 ? count : 1).address
+        }
+
+        var i = 0
+        while i < count {
+            Value.atomicStore(base + i * step, value, 0)
+            i += 1
+        }
+    }
+
+    /// The array's values, in its order.
+    ///
+    /// ```sable
+    /// let counts = AtomicArray<Int>([4, 5, 6])
+    /// assert(counts.load(at: 2) == 6)
+    /// ```
+    public init(_ values: Value[:]) {
+        let type: Type = Value.self
+        count = values.count
+        step = type.stride
+        unsafe {
+            base = RawPtr<Value>.allocate(count: count > 0 ? count : 1).address
+        }
+
+        var i = 0
+        while i < count {
+            Value.atomicStore(base + i * step, values[i], 0)
+            i += 1
+        }
+    }
+
+    deinit {
+        unsafe {
+            RawPtr<Value>(address: base).deallocate()
+        }
+    }
+
+    // The value's address, which is checked to be one of them.
+    @inline(always)
+    fn address(_ index: Int) -> Int {
+        precondition(index: index, inBounds: count)
+        return base + index * step
+    }
+
+    /// The values, copied out: each as it is when it is read, which is what
+    /// they all are once no other task changes them (after the loop that
+    /// did).
+    ///
+    /// ```sable
+    /// let hits = AtomicArray<Int>(count: 2, repeating: 0)
+    /// parallelFor(0..<100) { hits.add(1, at: $0 % 2) }
+    /// assert(hits.toArray() == [50, 50])
+    /// ```
+    public fn toArray() -> Value[>..] {
+        var values: Value[>..] = []
+        values.reserveCapacity(count)
+        var i = 0
+        while i < count {
+            values.append(Value.atomicLoad(base + i * step, 1))
+            i += 1
+        }
+
+        return values
+    }
+
+    /// The value at the index. A load cannot release.
+    public fn load(at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent) -> Value {
+        precondition(ordering != .Release && ordering != .AcquireRelease, "a load cannot release")
+        return Value.atomicLoad(address(index), ordering.code)
+    }
+
+    /// The value at the index replaced. A store cannot acquire.
+    ///
+    /// ```sable
+    /// let rows = AtomicArray<Bool>(count: 2, repeating: false)
+    /// rows.store(true, at: 1, ordering: .Release)
+    /// assert(rows.load(at: 1, ordering: .Acquire) && !rows.load(at: 0))
+    /// ```
+    public fn store(_ value: Value, at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent) {
+        precondition(ordering != .Acquire && ordering != .AcquireRelease, "a store cannot acquire")
+        Value.atomicStore(address(index), value, ordering.code)
+    }
+
+    /// The value at the index replaced, and the one it was.
+    public fn exchange(_ value: Value, at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent) -> Value {
+        return Value.atomicExchange(address(index), value, ordering.code)
+    }
+
+    /// The value at the index replaced by `desired` if it is `expected`:
+    /// whether it was, and the value it found. Where it fails, it orders as
+    /// a load of the same strength would.
+    ///
+    /// ```sable
+    /// let slots = AtomicArray<Int>(count: 2, repeating: 0)
+    /// assert(slots.compareExchange(at: 1, expected: 0, desired: 7).exchanged)
+    /// let (exchanged, original) = slots.compareExchange(at: 1, expected: 0, desired: 9)
+    /// assert(!exchanged && original == 7)
+    /// ```
+    public fn compareExchange(at index: Int, expected: Value, desired: Value, ordering: MemoryOrdering = .SequentiallyConsistent) -> (exchanged: Bool, original: Value) {
+        let (found, exchanged) = Value.atomicCompareExchange(address(index), expected, desired, ordering.code)
+        return (exchanged: exchanged, original: found)
+    }
+
+    /// As `compareExchange`, but it may fail though the value is `expected`:
+    /// what a loop that tries again wants.
+    public fn compareExchangeWeak(at index: Int, expected: Value, desired: Value, ordering: MemoryOrdering = .SequentiallyConsistent) -> (exchanged: Bool, original: Value) {
+        let (found, exchanged) = Value.atomicCompareExchangeWeak(address(index), expected, desired, ordering.code)
+        return (exchanged: exchanged, original: found)
+    }
+
+    /// The value at the index replaced by what `change` makes of it, tried
+    /// again until no other task changed it in between: the value it was.
+    ///
+    /// ```sable
+    /// let xs = AtomicArray<Int>([3, 4])
+    /// assert(xs.update(at: 1) { $0 * 10 } == 4)
+    /// assert(xs.toArray() == [3, 40])
+    /// ```
+    public fn update(at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent, _ change: (Value) -> Value) -> Value {
+        let at = address(index)
+        var current = Value.atomicLoad(at, 0)
+        while true {
+            let (found, exchanged) = Value.atomicCompareExchangeWeak(at, current, change(current), ordering.code)
+            if exchanged {
+                return found
+            }
+
+            current = found
+        }
+    }
+}
+
+extension AtomicArray where Value: AtomicInteger {
+    /// Adds to the value at the index, wrapping: the value it was.
+    public fn add(_ amount: Value, at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent) -> Value {
+        return Value.atomicAdd(address(index), amount, ordering.code)
+    }
+
+    /// Subtracts from the value at the index, wrapping: the value it was.
+    public fn subtract(_ amount: Value, at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent) -> Value {
+        return Value.atomicSub(address(index), amount, ordering.code)
+    }
+
+    /// Masks the value at the index with 'and': the value it was.
+    public fn bitwiseAnd(_ mask: Value, at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent) -> Value {
+        return Value.atomicAnd(address(index), mask, ordering.code)
+    }
+
+    /// Sets bits of the value at the index with 'or': the value it was.
+    public fn bitwiseOr(_ mask: Value, at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent) -> Value {
+        return Value.atomicOr(address(index), mask, ordering.code)
+    }
+
+    /// Flips bits of the value at the index with 'xor': the value it was.
+    public fn bitwiseXor(_ mask: Value, at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent) -> Value {
+        return Value.atomicXor(address(index), mask, ordering.code)
+    }
+
+    /// Keeps the lesser of the value at the index and this one: the value it
+    /// was. The same whatever order tasks call it in. Where the value is no
+    /// greater already, nothing is written, and it orders as a load would
+    /// (.NET's compare-and-exchange loop): many tasks' claims of the same
+    /// values then share their cache lines rather than take them in turn.
+    ///
+    /// ```sable
+    /// let least = AtomicArray<Int>(count: 1, repeating: Int.max)
+    /// parallelFor(0..<100) { least.min(100 - $0, at: 0) }
+    /// assert(least.load(at: 0) == 1)
+    /// ```
+    public fn min(_ value: Value, at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent) -> Value {
+        let at = address(index)
+        var current = Value.atomicLoad(at, loadCode(ordering))
+        while value < current {
+            let (found, exchanged) = Value.atomicCompareExchangeWeak(at, current, value, ordering.code)
+            if exchanged {
+                return found
+            }
+
+            current = found
+        }
+
+        return current
+    }
+
+    /// Keeps the greater of the value at the index and this one: the value
+    /// it was. As `min`, nothing is written where it is no less already.
+    public fn max(_ value: Value, at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent) -> Value {
+        let at = address(index)
+        var current = Value.atomicLoad(at, loadCode(ordering))
+        while value > current {
+            let (found, exchanged) = Value.atomicCompareExchangeWeak(at, current, value, ordering.code)
+            if exchanged {
+                return found
+            }
+
+            current = found
+        }
+
+        return current
+    }
+}
+
+// The ordering's code for a load, which cannot release: a release orders
+// nothing a load does, and an acquire and release is an acquire.
+fn loadCode(_ ordering: MemoryOrdering) -> Int {
+    return match ordering {
+        case .Relaxed, .Release        => 0
+        case .Acquire, .AcquireRelease => 1
+        case .SequentiallyConsistent   => 4
+    }
+}
+
+extension AtomicArray where Value == Bool {
+    /// Ands the flag at the index: the value it was.
+    public fn logicalAnd(_ value: Bool, at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent) -> Bool {
+        return Bool.atomicAnd(address(index), value, ordering.code)
+    }
+
+    /// Ors the flag at the index: the value it was.
+    ///
+    /// ```sable
+    /// let seen = AtomicArray<Bool>(count: 1, repeating: false)
+    /// assert(!seen.logicalOr(true, at: 0))
+    /// assert(seen.logicalOr(true, at: 0))
+    /// ```
+    public fn logicalOr(_ value: Bool, at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent) -> Bool {
+        return Bool.atomicOr(address(index), value, ordering.code)
+    }
+
+    /// Xors the flag at the index: the value it was.
+    public fn logicalXor(_ value: Bool, at index: Int, ordering: MemoryOrdering = .SequentiallyConsistent) -> Bool {
+        return Bool.atomicXor(address(index), value, ordering.code)
+    }
+}

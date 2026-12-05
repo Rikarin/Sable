@@ -859,15 +859,26 @@ callee that only counts, reads or iterates its parameter (the summary of
 `StackHeaders.Summarise`, extended to arrays) is written in the frame with
 its header and elements together, the header's count, capacity and
 elements' address stored inline, with no call to the runtime and no
-destroy of the header. One appended to, sliced, changed while a loop goes
-over it, handed to the runtime or to a callee that may keep or grow it, of
-elements of a size known only at run time, or built with debug
-information keeps the runtime's header. Appended to, its count is no
-longer the literal's but state the inline append and every read find in
-the header (its count, capacity and elements' address), and the runtime's
-growth rewrites; so it is given room in the frame for each append to its
-slot when none is in a loop (`StackHeaders.Room`), its capacity theirs
-too, and appends there, inline, nothing moved to the heap. Sliced, it is
+destroy of the header. One appended to a counted number of times, none
+in a loop (at most 16), is its count and its elements with room for one
+more for each append: the count, the one part of the header that changes,
+is kept before the elements (in the header written for a callee, for one
+lent), and the append writes the element and the count where they are,
+with no call; it can never need more room than it was given, so nothing
+moves to the heap and no header is needed for the runtime to grow it. A
+literal of constants, a constant of the program that is copied to the
+heap the first time it is changed, is made in the frame when it is
+changed there (written, or appended to so), so that the change allocates
+nothing. One appended to in a loop, sliced, changed while a loop goes
+over it, handed to the runtime or to a callee that may keep or grow it,
+of elements of a size known only at run time, or built with debug
+information keeps the runtime's header. Appended to in a loop, it may
+outgrow any room, and the runtime's growth reads and rewrites the header
+(its count, capacity, elements' address and the flag that it is in the
+frame) and moves the elements to the heap; one appended to a counted
+number of times that also keeps its header (sliced, say) is still given
+room in the frame for the appends (`StackHeaders.Room`), its capacity
+theirs too, and appends there, inline. Sliced, it is
 made in the frame when no slice outlives the function (a slice followed
 as a copy is): a slice is a counted reference to the header, through
 which it reads the elements' address, so its destroys stay counted and a
@@ -881,8 +892,16 @@ frame, it is written there with no call (its header's type the runtime's
 `sable_frame_block_metadata`, its count one, flagged as in the frame), no
 leak bookkeeping, and its destroy a test of that type, with no call while
 it stays in the frame. The header's 16 bytes stay: the block's bytes are
-at a fixed offset from its address, and the runtime's growth of it reads
-the count and the flags. The JSON program loses
+at a fixed offset from its address, the same for a block in the frame
+and one on the heap, which its slot may come to hold; a callee it is lent
+to may copy it, counting it in the header (the copy on write that follows
+releases that count); and the runtime's growth of it reads the count and
+the flags. What the header holds for a slice, the runtime or a callee
+that keeps or grows the array is the array itself: an array value is the
+address of its header, and each of these is handed that address and may
+keep it, so a frame array without one would need a value of another
+shape, made into a heap array (an allocation) where one of them is
+reached. The JSON program loses
 187 allocations; the order record of §3.8 loses all of them. A loop of
 100,000 turns that calls a closure capturing its counter, makes an object,
 and reads an array literal made 500,001 allocations and makes 1. Orders' four
@@ -905,6 +924,19 @@ literal in its frame, so the arrays' change leaves these as they are.
 | shapes       | 480 (704)   | 320 (544)  | 320 (528)  |
 | sort         | 464 (1152)  | 304 (992)  | 320 (928)  |
 | words        | 544 (1040)  | 416 (912)  | 400 (640)  |
+
+n-body's instructions were 0.2% more after the headers went, and none of
+it is n-body's own code: built `-O2` for x86-64 by the compiler before the
+headers went (e6d34be1's parent) and after it with typed GEPs (dde6b6b1),
+the program's functions differ only in five `sable_stack_object` calls of
+`run`, after its loop, that are gone, 35 instructions fewer and none of
+them in the loop. The loop (`advance` and `sqrtApprox`, inlined) is the
+same bytes at the same offset. What moved is outside the program's code:
+the library and the harness that run it, or the iterations the harness
+chose by time, over which an operation's instructions are counted; which
+of these was not measured (it was looked at on Windows, whose counters
+give cycles alone). The Benchmarks run of 47447861576 has n-body at 1.01×
+Rust and 0.99× C.
 
 ### 3.8 Exit criteria
 

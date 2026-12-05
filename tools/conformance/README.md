@@ -155,7 +155,11 @@ unpacked (SHA-256 `0294b244…37bfdc8`): Willem van Schaik's images of every
 colour type, bit depth, interlacing, filter, chunk order and size, and 14
 corrupt ones; free to use. Each good image is decoded and compared with what a
 small PNG reader in `run.py`, on Python's zlib, makes of it, and encoded again
-as PNG, QOI and BMP; each corrupt one must be refused.
+as PNG, QOI and BMP; each corrupt one must be refused. Each good one's
+`ImageInfo` must give its colour type, interlacing and colour chunks (gAMA,
+cHRM, sRGB and iCCP, each the first well formed before PLTE and IDAT, as
+libpng keeps them, the profile decompressed), and `Png.imageData` its IDAT
+chunks' data joined (162 of them).
 
 `data/apng/` (the script's second argument), `000.png` to `060.png` of
 Philip Taylor's APNG tests, https://philip.html5.org/tests/apng/tests.html,
@@ -194,6 +198,17 @@ without restart markers, each of which must be byte for byte what
 `cjpeg -dct int -baseline` writes with the same options (96 of them). The
 small JPEGs of `tests/lib/Sable.Drawing/images/` are made the same way, by
 `drawing/jpeg-fixtures.py`, and the encoder's tests compare with them.
+Each JPEG of `data/libjpeg-turbo/` and of those small ones must have the
+`ImageInfo` its markers give (`JpegInfo`: components, colour as libjpeg's
+`jdapimin.c` guesses it, Adobe transform, process, arithmetic coding,
+whether it is decoded, and the precision), 25 of them. `testorig.ppm` is
+also written by `WebP.encode` (lossy) at QuestPDF's qualities, 100, 90, 75,
+50, 25 and 10: each must be smaller than the one before, decode by libwebp
+(`dwebp`, or else Pillow's libwebp; 1.6.0 when it was run) to exactly what
+`WebP.decode` makes of it, and be within 1 dB of the PSNR, and a quarter of
+the size, of libwebp's own encoding at the quality (`cwebp -q`, or Pillow's
+of method 4). When it was run, its sizes were within 6% of libwebp's and its
+PSNR from 0.1 to 0.8 dB above.
 Each invalid one's frames must be refused, and its default image still read.
 
 `data/gif/` (after `--gif`), the `test-suite/` directory of Robert Ancell's

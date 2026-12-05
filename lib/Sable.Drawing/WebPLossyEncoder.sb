@@ -1,0 +1,1194 @@
+module Sable.Drawing
+
+// A VP8 encoder (RFC 6386) of one key frame, as WebP's lossy bitstream
+// holds it. The pixels are made YUV 4:2:0 as libwebp makes them (BT.601 of
+// limited range, each chroma sample of four pixels); each macroblock is
+// predicted from the samples reconstructed before it, as the decoder
+// predicts them, the shared `vp8LoadBorders`, `predict16`, `predict4` and
+// `addTransform` making the two the same. Each macroblock's modes are those
+// of the least distortion and rate together (rate-distortion), of its
+// luma as one 16×16 block of four modes or as sixteen 4×4 blocks of ten
+// modes each, and of its chroma of four modes; the rate estimated from the
+// default probabilities. Its coefficients are quantised as libwebp
+// quantises them, rounded towards zero by its biases. One segment, one
+// partition of tokens; the probabilities of the tokens are updated where
+// the counts of the frame save more than the update costs, and
+// macroblocks with no coefficients skipped.
+//
+// The quality maps to the quantiser's index as libwebp maps it without
+// segments (`QualityToCompression`); the loop filter's level follows the
+// quantiser as libwebp's default strength of 60 does.
+
+/// VP8's boolean entropy encoder (RFC 6386 §7.3), as libwebp's
+/// `VP8BitWriter`: `range` is one less than the range, `value` the bits
+/// not yet written, `count` how many of them are past the byte to write,
+/// and `run` how many bytes of 0xFF wait for a carry.
+struct VP8BoolWriter {
+    var bytes: U8[>..] = []
+    var range: Int = 254
+    var value: Int = 0
+    var count: Int = -8
+    var run: Int = 0
+
+    /// A bit that is 0 with the probability `prob` of 256.
+    @inline(always)
+    mutating fn put(_ bit: Int, _ prob: Int) {
+        let split = (range &* prob) >> 8
+        if bit != 0 {
+            value &+= split &+ 1
+            range &-= split &+ 1
+        } else {
+            range = split
+        }
+
+        if range < 127 {
+            // The range, of 1 to 127, shifted until its top bit is the eighth.
+            let shift = (range &+ 1).leadingZeroCount &- 56
+            range = ((range &+ 1) << shift) &- 1
+            value <<= shift
+            count &+= shift
+            if count > 0 {
+                flush()
+            }
+        }
+    }
+
+    /// An unsigned value of `n` bits, the most significant first.
+    mutating fn literal(_ v: Int, _ n: Int) {
+        var k = n
+        while k > 0 {
+            k -= 1
+            put(v >> k & 1, 0x80)
+        }
+    }
+
+    /// A byte of the value written, or held while it is 0xFF, as a carry
+    /// may yet reach it.
+    mutating fn flush() {
+        let s = 8 &+ count
+        let bits = value >> s
+        value &-= bits << s
+        count &-= 8
+        if (bits & 0xFF) != 0xFF {
+            let carry = (bits & 0x100) != 0
+            if carry && bytes.count > 0 {
+                bytes[bytes.count - 1] &+= 1
+            }
+
+            while run > 0 {
+                bytes.append(carry ? 0 : 0xFF)
+                run -= 1
+            }
+
+            bytes.append(U8(bits & 0xFF))
+        } else {
+            run += 1
+        }
+    }
+
+    /// The bytes, the value's last bits written out.
+    mutating fn finish() -> U8[>..] {
+        literal(0, 9 - count)
+        count = 0
+        flush()
+        return bytes
+    }
+}
+
+/// The quantiser's index of each quality, 0 to 100, as libwebp's
+/// `QualityToCompression` gives it: c = q × 2/3 below 0.75, else 2q − 1,
+/// and the index 127 × (1 − c^(1/3)).
+let vp8QualityIndex: Int[>..] = [
+    127, 103, 96, 92, 89, 86, 83, 81, 79, 77, 75, 73, 72, 70, 69, 68, 66, 65, 64, 63, 62, 61, 60, 59, 58, 57,
+    56, 55, 54, 53, 52, 51, 51, 50, 49, 48, 48, 47, 46, 45, 45, 44, 43, 43, 42, 41, 41, 40, 40, 39, 38, 38,
+    37, 37, 36, 36, 35, 35, 34, 33, 33, 32, 32, 31, 31, 30, 30, 29, 29, 28, 28, 28, 27, 27, 26, 26, 24, 23,
+    22, 21, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0,
+]
+
+/// What a bit costs, in 256ths of a bit, of each probability of 256 that it
+/// is what it is: −log2(p / 256) × 256.
+let vp8BitCosts: Int[>..] = [
+    2304, 2048, 1792, 1642, 1536, 1454, 1386, 1329, 1280, 1236, 1198, 1162, 1130, 1101, 1073, 1048, 1024, 1002,
+    980, 961, 942, 924, 906, 890, 874, 859, 845, 831, 817, 804, 792, 780, 768, 757, 746, 735, 724, 714, 705, 695,
+    686, 676, 668, 659, 650, 642, 634, 626, 618, 611, 603, 596, 589, 582, 575, 568, 561, 555, 548, 542, 536, 530,
+    524, 518, 512, 506, 501, 495, 490, 484, 479, 474, 468, 463, 458, 453, 449, 444, 439, 434, 430, 425, 420, 416,
+    412, 407, 403, 399, 394, 390, 386, 382, 378, 374, 370, 366, 362, 358, 355, 351, 347, 343, 340, 336, 333, 329,
+    326, 322, 319, 315, 312, 309, 305, 302, 299, 296, 292, 289, 286, 283, 280, 277, 274, 271, 268, 265, 262, 259,
+    256, 253, 250, 247, 245, 242, 239, 236, 234, 231, 228, 226, 223, 220, 218, 215, 212, 210, 207, 205, 202, 200,
+    197, 195, 193, 190, 188, 185, 183, 181, 178, 176, 174, 171, 169, 167, 164, 162, 160, 158, 156, 153, 151, 149,
+    147, 145, 143, 140, 138, 136, 134, 132, 130, 128, 126, 124, 122, 120, 118, 116, 114, 112, 110, 108, 106, 104,
+    102, 101, 99, 97, 95, 93, 91, 89, 87, 86, 84, 82, 80, 78, 77, 75, 73, 71, 70, 68, 66, 64, 63, 61, 59, 58, 56,
+    54, 53, 51, 49, 48, 46, 44, 43, 41, 40, 38, 36, 35, 33, 32, 30, 28, 27, 25, 24, 22, 21, 19, 18, 16, 15, 13,
+    12, 10, 9, 7, 6, 4, 3, 1, 0,
+]
+
+/// What the bit costs where the probability of a 0 is `prob` of 256.
+@inline(always)
+fn vp8BitCost(_ bit: Int, _ prob: Int) -> Int => vp8BitCosts[bit == 0 ? prob : 256 - prob]
+
+/// The path of each 4×4 mode through `vp8ModeTree`: its nodes' indices
+/// (each the probability's), then the bits, 0 at the end.
+let vp8ModePaths: Int[>..] = [
+    // DC: node 0, bit 0.
+    1, 0, 0,
+    // TM.
+    2, 0, 1, 1, 0,
+    // VE.
+    3, 0, 1, 2, 1, 1, 0,
+    // HE.
+    5, 0, 1, 2, 3, 4, 1, 1, 1, 0, 0,
+    // RD.
+    6, 0, 1, 2, 3, 4, 5, 1, 1, 1, 0, 1, 0,
+    // VR.
+    6, 0, 1, 2, 3, 4, 5, 1, 1, 1, 0, 1, 1,
+    // LD.
+    5, 0, 1, 2, 3, 6, 1, 1, 1, 1, 0,
+    // VL.
+    6, 0, 1, 2, 3, 6, 7, 1, 1, 1, 1, 1, 0,
+    // HD.
+    7, 0, 1, 2, 3, 6, 7, 8, 1, 1, 1, 1, 1, 1, 0,
+    // HU.
+    7, 0, 1, 2, 3, 6, 7, 8, 1, 1, 1, 1, 1, 1, 1,
+]
+
+/// Where each mode's path starts in `vp8ModePaths`: its length, its nodes,
+/// its bits.
+let vp8ModePathStarts: Int[>..] = [0, 3, 8, 15, 26, 39, 52, 63, 76, 91]
+
+/// The quantisation of one kind of coefficient: its step, the step's
+/// reciprocal of 17 bits of fraction, and the bias added before the
+/// fraction is dropped, as libwebp's `QUANTDIV` has them.
+struct VP8Quant {
+    let step: Int
+    let reciprocal: Int
+    let bias: Int
+
+    init(step: Int, bias: Int) {
+        self.step = step
+        self.reciprocal = (1 << 17) / step
+        self.bias = bias << 9
+    }
+
+    /// The level of a coefficient, of at most 2047.
+    @inline(always)
+    fn level(_ c: Int) -> Int {
+        let a = c < 0 ? -c : c
+        var l = (a &* reciprocal &+ bias) >> 17
+        if l > 2047 {
+            l = 2047
+        }
+
+        return c < 0 ? -l : l
+    }
+}
+
+/// The forward DCT of the 4×4 residue of `src` less `pred`, both at `at`
+/// of rows of `vp8Bps`, as libwebp's `FTransform`.
+fn vp8ForwardDct(_ src: U8[:], _ pred: U8[:], _ at: Int, _ result: inout Int[>..], _ o: Int) {
+    var tmp: Int[16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..<4 {
+        let r = at + i * vp8Bps
+        let d0 = Int(src[r]) - Int(pred[r])
+        let d1 = Int(src[r + 1]) - Int(pred[r + 1])
+        let d2 = Int(src[r + 2]) - Int(pred[r + 2])
+        let d3 = Int(src[r + 3]) - Int(pred[r + 3])
+        let a0 = d0 + d3
+        let a1 = d1 + d2
+        let a2 = d1 - d2
+        let a3 = d0 - d3
+        tmp[4 * i] = (a0 + a1) * 8
+        tmp[4 * i + 1] = (a2 * 2217 + a3 * 5352 + 1812) >> 9
+        tmp[4 * i + 2] = (a0 - a1) * 8
+        tmp[4 * i + 3] = (a3 * 2217 - a2 * 5352 + 937) >> 9
+    }
+
+    for i in 0..<4 {
+        let a0 = tmp[i] + tmp[12 + i]
+        let a1 = tmp[4 + i] + tmp[8 + i]
+        let a2 = tmp[4 + i] - tmp[8 + i]
+        let a3 = tmp[i] - tmp[12 + i]
+        result[o + i] = (a0 + a1 + 7) >> 4
+        result[o + 4 + i] = ((a2 * 2217 + a3 * 5352 + 12000) >> 16) + (a3 != 0 ? 1 : 0)
+        result[o + 8 + i] = (a0 - a1 + 7) >> 4
+        result[o + 12 + i] = (a3 * 2217 - a2 * 5352 + 51000) >> 16
+    }
+}
+
+/// The forward Walsh-Hadamard transform of the 16 blocks' DCs, each the
+/// first of its 16 in `coeffs`, as libwebp's `FTransformWHT`.
+fn vp8ForwardWht(_ coeffs: Int[:], _ result: inout Int[>..]) {
+    var tmp: Int[16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..<4 {
+        let row = 64 * i
+        let a0 = coeffs[row] + coeffs[row + 32]
+        let a1 = coeffs[row + 16] + coeffs[row + 48]
+        let a2 = coeffs[row + 16] - coeffs[row + 48]
+        let a3 = coeffs[row] - coeffs[row + 32]
+        tmp[4 * i] = a0 + a1
+        tmp[4 * i + 1] = a3 + a2
+        tmp[4 * i + 2] = a3 - a2
+        tmp[4 * i + 3] = a0 - a1
+    }
+
+    for i in 0..<4 {
+        let a0 = tmp[i] + tmp[8 + i]
+        let a1 = tmp[4 + i] + tmp[12 + i]
+        let a2 = tmp[4 + i] - tmp[12 + i]
+        let a3 = tmp[i] - tmp[8 + i]
+        result[i] = (a0 + a1) >> 1
+        result[4 + i] = (a3 + a2) >> 1
+        result[8 + i] = (a3 - a2) >> 1
+        result[12 + i] = (a0 - a1) >> 1
+    }
+}
+
+/// The sum of the squared differences of a square of `size` at `at` in two
+/// buffers of rows of `vp8Bps`.
+fn vp8Distortion(_ a: U8[:], _ b: U8[:], _ at: Int, _ size: Int) -> Int {
+    var sum = 0
+    for j in 0..<size {
+        let r = at + j * vp8Bps
+        for i in 0..<size {
+            let d = Int(a[r + i]) - Int(b[r + i])
+            sum += d * d
+        }
+    }
+
+    return sum
+}
+
+/// Where a 4×4 block of the macroblock is in the buffer: of luma 0 to 15,
+/// of U 16 to 19 and of V 20 to 23, each in rows.
+@inline(always)
+fn vp8BlockAt(_ n: Int) -> Int {
+    if n < 16 {
+        return vp8YOff + (n >> 2) * 4 * vp8Bps + (n & 3) * 4
+    }
+
+    let k = n & 3
+    return (n < 20 ? vp8UOff : vp8VOff) + (k >> 1) * 4 * vp8Bps + (k & 1) * 4
+}
+
+/// The bits of tokens: counted for the probabilities, or written with them.
+struct VP8TokenWriter {
+    var counting: Bool
+    var writer: VP8BoolWriter = VP8BoolWriter()
+
+    /// Of each probability (`((type × 8 + band) × 3 + context) × 11 +
+    /// node`), the bits of 0 and of 1 it codes.
+    var counts: Int[>..] = Int[>..](repeating: 0, count: 2 * 1056)
+
+    /// The probabilities written with.
+    var probs: U8[>..] = U8[>..](repeating: 0, count: 1056)
+
+    init(counting: Bool) {
+        self.counting = counting
+        for i in 0..<1056 {
+            probs[i] = vp8DefaultCoeffProbs[i]
+        }
+    }
+
+    @inline(always)
+    mutating fn token(_ bit: Int, _ slot: Int) {
+        if counting {
+            counts[2 * slot + bit] += 1
+        } else {
+            writer.put(bit, Int(probs[slot]))
+        }
+    }
+
+    @inline(always)
+    mutating fn fixed(_ bit: Int, _ prob: Int) {
+        if !counting {
+            writer.put(bit, prob)
+        }
+    }
+
+    /// A block's levels from the `first`, in zigzag order at `base`, of
+    /// the type and context, as `vp8Coefficients` reads them.
+    mutating fn block(_ levels: I16[:], _ base: Int, _ first: Int, _ kind: Int, _ ctx: Int) {
+        var last = 15
+        while last >= first && levels[base + last] == 0 {
+            last -= 1
+        }
+
+        var n = first
+        var slot = ((kind * 8 + vp8Bands[n]) * 3 + ctx) * 11
+        if last < first {
+            token(0, slot)
+            return
+        }
+
+        while true {
+            token(1, slot)
+            var c = Int(levels[base + n])
+            while c == 0 {
+                token(0, slot + 1)
+                n += 1
+                slot = (kind * 8 + vp8Bands[n]) * 33
+                c = Int(levels[base + n])
+            }
+
+            token(1, slot + 1)
+            let v = c < 0 ? -c : c
+            if v == 1 {
+                token(0, slot + 2)
+            } else {
+                token(1, slot + 2)
+                large(v, slot)
+            }
+
+            fixed(c < 0 ? 1 : 0, 0x80)
+            n += 1
+            if n == 16 {
+                return
+            }
+
+            slot = ((kind * 8 + vp8Bands[n]) * 3 + (v == 1 ? 1 : 2)) * 11
+            if n > last {
+                token(0, slot)
+                return
+            }
+        }
+    }
+
+    /// A size of 2 or more, as `vp8LargeValue` reads it.
+    mutating fn large(_ v: Int, _ p: Int) {
+        if v <= 4 {
+            token(0, p + 3)
+            if v == 2 {
+                token(0, p + 4)
+            } else {
+                token(1, p + 4)
+                token(v - 3, p + 5)
+            }
+        } else if v <= 10 {
+            token(1, p + 3)
+            token(0, p + 6)
+            if v <= 6 {
+                token(0, p + 7)
+                fixed(v - 5, 159)
+            } else {
+                token(1, p + 7)
+                fixed((v - 7) >> 1, 165)
+                fixed((v - 7) & 1, 145)
+            }
+        } else {
+            token(1, p + 3)
+            token(1, p + 6)
+            let cat = v < 19 ? 0 : (v < 35 ? 1 : (v < 67 ? 2 : 3))
+            token(cat >> 1, p + 8)
+            token(cat & 1, p + 9 + (cat >> 1))
+            let extra = v - (3 + (8 << cat))
+            var k = vp8CatStarts[cat]
+            var bits = 0
+            while vp8CatProbs[k + bits] != 0 {
+                bits += 1
+            }
+
+            for i in 0..<bits {
+                fixed(extra >> (bits - 1 - i) & 1, vp8CatProbs[k])
+                k += 1
+            }
+        }
+    }
+}
+
+/// What a block's levels at `base` cost in 256ths of a bit, with the default
+/// probabilities, as `VP8TokenWriter.block` would write them.
+fn vp8BlockCost(_ levels: Int[:], _ base: Int, _ first: Int, _ kind: Int, _ ctx: Int) -> Int {
+    var last = 15
+    while last >= first && levels[base + last] == 0 {
+        last -= 1
+    }
+
+    let probs = vp8DefaultCoeffProbs
+    var n = first
+    var slot = ((kind * 8 + vp8Bands[n]) * 3 + ctx) * 11
+    if last < first {
+        return vp8BitCost(0, Int(probs[slot]))
+    }
+
+    var cost = 0
+    while true {
+        cost += vp8BitCost(1, Int(probs[slot]))
+        var c = levels[base + n]
+        while c == 0 {
+            cost += vp8BitCost(0, Int(probs[slot + 1]))
+            n += 1
+            slot = (kind * 8 + vp8Bands[n]) * 33
+            c = levels[base + n]
+        }
+
+        cost += vp8BitCost(1, Int(probs[slot + 1]))
+        let v = c < 0 ? -c : c
+        if v == 1 {
+            cost += vp8BitCost(0, Int(probs[slot + 2]))
+        } else {
+            cost += vp8BitCost(1, Int(probs[slot + 2]))
+            // Its tokens as of a size of 2 to 4 at best, and the extra bits
+            // of a larger one roughly: a bit more for each doubling.
+            cost += vp8BitCost(v > 4 ? 1 : 0, Int(probs[slot + 3]))
+            var rest = v >> 2
+            while rest > 0 {
+                cost += 384
+                rest >>= 1
+            }
+        }
+
+        // The sign.
+        cost += 256
+        n += 1
+        if n == 16 {
+            return cost
+        }
+
+        slot = ((kind * 8 + vp8Bands[n]) * 3 + (v == 1 ? 1 : 2)) * 11
+        if n > last {
+            return cost + vp8BitCost(0, Int(probs[slot]))
+        }
+    }
+}
+
+/// What a 4×4 mode costs where those above and left of it are as given.
+fn vp8ModeCost(_ mode: Int, _ above: Int, _ left: Int) -> Int {
+    let prob = (above * 10 + left) * 9
+    let start = vp8ModePathStarts[mode]
+    let length = vp8ModePaths[start]
+    var cost = 0
+    for i in 0..<length {
+        cost += vp8BitCost(vp8ModePaths[start + 1 + length + i], Int(vp8ModeProbs[prob + vp8ModePaths[start + 1 + i]]))
+    }
+
+    return cost
+}
+
+/// What a 16×16 mode (0 DC, 1 TM, 2 V, 3 H) costs, as the decoder's tree
+/// of probabilities 145, 156, 163 and 128 reads it.
+fn vp8Mode16Cost(_ mode: Int) -> Int {
+    let i16 = vp8BitCost(1, 145)
+    return match mode {
+        case 0 => i16 + vp8BitCost(0, 156) + vp8BitCost(0, 163)
+        case 2 => i16 + vp8BitCost(0, 156) + vp8BitCost(1, 163)
+        case 3 => i16 + vp8BitCost(1, 156) + vp8BitCost(0, 128)
+        case _ => i16 + vp8BitCost(1, 156) + vp8BitCost(1, 128)
+    }
+}
+
+/// What a chroma mode costs, as the decoder's tree of 142, 114 and 183
+/// reads it.
+fn vp8ModeUvCost(_ mode: Int) -> Int {
+    return match mode {
+        case 0 => vp8BitCost(0, 142)
+        case 2 => vp8BitCost(1, 142) + vp8BitCost(0, 114)
+        case 1 => vp8BitCost(1, 142) + vp8BitCost(1, 114) + vp8BitCost(1, 183)
+        case _ => vp8BitCost(1, 142) + vp8BitCost(1, 114) + vp8BitCost(0, 183)
+    }
+}
+
+/// A VP8 key frame being encoded: the planes, the quantisers, and each
+/// macroblock's modes and levels, chosen in a first pass and written in a
+/// second.
+struct VP8Encoder {
+    let width: Int
+    let height: Int
+    let mbw: Int
+    let mbh: Int
+
+    /// Y of `mbw` × 16 to a row, U and V of `mbw` × 8, the image's edges
+    /// repeated to whole macroblocks.
+    var yPlane: U8[>..] = []
+    var uPlane: U8[>..] = []
+    var vPlane: U8[>..] = []
+
+    let index: Int
+    let y1dc: VP8Quant
+    let y1ac: VP8Quant
+    let y2dc: VP8Quant
+    let y2ac: VP8Quant
+    let uvdc: VP8Quant
+    let uvac: VP8Quant
+
+    /// What a 256th of a bit is worth, against 128 × 256 of the squared
+    /// error, of luma and of chroma.
+    let lambda: Int
+    let lambdaUv: Int
+
+    /// Of each macroblock: whether it is of 4×4 blocks, and its chroma
+    /// mode; its 16 modes (of a 16×16 one, its mode 16 times); and its
+    /// levels, 16 to a block in zigzag order: luma 0 to 15, U 16 to 19, V
+    /// 20 to 23, Y2 24.
+    var is4x4: Bool[>..] = []
+    var uvModes: U8[>..] = []
+    var modes: U8[>..] = []
+    var levels: I16[>..] = []
+
+    init(argb: U32[:], width: Int, height: Int, quality: Int) {
+        self.width = width
+        self.height = height
+        mbw = (width + 15) >> 4
+        mbh = (height + 15) >> 4
+        let q = vp8QualityIndex[quality < 0 ? 0 : (quality > 100 ? 100 : quality)]
+        index = q
+        // As libwebp's biases (of 256): Y1 96 and 110, Y2 96 and 108, UV 110
+        // and 115; chroma's DC of an index 2 lower, as its default spatial
+        // noise shaping of 50 gives it.
+        y1dc = VP8Quant(step: vp8DcTable[q], bias: 96)
+        y1ac = VP8Quant(step: vp8AcTable[q], bias: 110)
+        y2dc = VP8Quant(step: vp8DcTable[q] * 2, bias: 96)
+        let y2 = (vp8AcTable[q] * 101581) >> 16
+        y2ac = VP8Quant(step: y2 < 8 ? 8 : y2, bias: 108)
+        uvdc = VP8Quant(step: vp8DcTable[clampIndex(q - 2, 117)], bias: 110)
+        uvac = VP8Quant(step: vp8AcTable[q], bias: 115)
+        // λ = 3q² / 128 a bit, of luma's AC step, as libwebp's for 4×4
+        // blocks; and of chroma's.
+        lambda = 3 * y1ac.step * y1ac.step
+        lambdaUv = 3 * uvac.step * uvac.step
+        let count = mbw * mbh
+        is4x4 = Bool[>..](repeating: false, count: count)
+        uvModes = U8[>..](repeating: 0, count: count)
+        modes = U8[>..](repeating: 0, count: 16 * count)
+        levels = I16[>..](repeating: 0, count: 400 * count)
+        importPlanes(argb)
+    }
+
+    /// The pixels as YUV 4:2:0, as libwebp's `VP8RGBToY`, `VP8RGBToU` and
+    /// `VP8RGBToV` make them, of each 2×2 pixels' sums for chroma.
+    mutating fn importPlanes(_ argb: U32[:]) {
+        let yStride = mbw * 16
+        let uvStride = mbw * 8
+        yPlane = U8[>..](repeating: 0, count: yStride * mbh * 16)
+        uPlane = U8[>..](repeating: 0, count: uvStride * mbh * 8)
+        vPlane = U8[>..](repeating: 0, count: uvStride * mbh * 8)
+        for y in 0..<mbh * 16 {
+            let row = (y < height ? y : height - 1) * width
+            for x in 0..<yStride {
+                let p = argb[row + (x < width ? x : width - 1)]
+                let r = Int(p >> 16 & 0xFF)
+                let g = Int(p >> 8 & 0xFF)
+                let b = Int(p & 0xFF)
+                yPlane[y * yStride + x] = U8((16839 * r + 33059 * g + 6420 * b + (16 << 16) + (1 << 15)) >> 16)
+            }
+        }
+
+        for cy in 0..<mbh * 8 {
+            let y0 = (2 * cy).min(height - 1) * width
+            let y1 = (2 * cy + 1).min(height - 1) * width
+            for cx in 0..<uvStride {
+                let x0 = (2 * cx).min(width - 1)
+                let x1 = (2 * cx + 1).min(width - 1)
+                let p0 = argb[y0 + x0]
+                let p1 = argb[y0 + x1]
+                let p2 = argb[y1 + x0]
+                let p3 = argb[y1 + x1]
+                let r = Int(p0 >> 16 & 0xFF) + Int(p1 >> 16 & 0xFF) + Int(p2 >> 16 & 0xFF) + Int(p3 >> 16 & 0xFF)
+                let g = Int(p0 >> 8 & 0xFF) + Int(p1 >> 8 & 0xFF) + Int(p2 >> 8 & 0xFF) + Int(p3 >> 8 & 0xFF)
+                let b = Int(p0 & 0xFF) + Int(p1 & 0xFF) + Int(p2 & 0xFF) + Int(p3 & 0xFF)
+
+                let u = (-9719 * r - 19081 * g + 28800 * b + (128 << 18) + (1 << 17)) >> 18
+                let v = (28800 * r - 24116 * g - 4684 * b + (128 << 18) + (1 << 17)) >> 18
+                uPlane[cy * uvStride + cx] = clip8(u)
+                vPlane[cy * uvStride + cx] = clip8(v)
+            }
+        }
+    }
+
+    /// Each macroblock's modes and levels, chosen against its samples as the
+    /// decoder reconstructs them; `only16` keeps to 16×16 luma, whose modes
+    /// take fewer bits of the first partition.
+    mutating fn analyse(only16: Bool) {
+        let yStride = mbw * 16
+        let uvStride = mbw * 8
+        var work = U8[>..](repeating: 0, count: vp8Bps * 26)
+        var src = U8[>..](repeating: 0, count: vp8Bps * 26)
+        var tops = U8[>..](repeating: 0, count: mbw * 32)
+        var tmp = Int[>..](repeating: 0, count: 16)
+        // The flags of which blocks have coefficients: above, of each column
+        // of 4×4 luma blocks, and of each of 2 chroma columns of U and of V,
+        // and of each macroblock's Y2; left, of the row's.
+        var topNz = Int[>..](repeating: 0, count: mbw * 8)
+        var topNzDc = Int[>..](repeating: 0, count: mbw)
+        var leftNz = Int[>..](repeating: 0, count: 8)
+        var leftNzDc = 0
+        var intraTop = Int[>..](repeating: 0, count: mbw * 4)
+        var intraLeft = Int[>..](repeating: 0, count: 4)
+        var coeffs = Int[>..](repeating: 0, count: 384)
+        var dcs = Int[>..](repeating: 0, count: 16)
+        var lv = Int[>..](repeating: 0, count: 16)
+        var deq = I16[>..](repeating: 0, count: 384)
+        var dcOut = I16[>..](repeating: 0, count: 256)
+        var best16 = U8[>..](repeating: 0, count: 256)
+        var best16Levels = Int[>..](repeating: 0, count: 272)
+        var trial = Int[>..](repeating: 0, count: 272)
+        var block4 = U8[>..](repeating: 0, count: 16)
+        var bestUv = U8[>..](repeating: 0, count: 128)
+        var bestUvLevels = Int[>..](repeating: 0, count: 128)
+        var trialUv = Int[>..](repeating: 0, count: 128)
+        var modes4 = Int[>..](repeating: 0, count: 16)
+        var levels4 = Int[>..](repeating: 0, count: 256)
+        for mbY in 0..<mbh {
+            vp8StartRow(&work, mbY)
+            for i in 0..<8 {
+                leftNz[i] = 0
+            }
+
+            leftNzDc = 0
+            for i in 0..<4 {
+                intraLeft[i] = 0
+            }
+
+            for mbX in 0..<mbw {
+                let mb = mbY * mbw + mbX
+                vp8LoadBorders(&work, tops, mbX, mbY)
+                vp8LoadTopRight(&work, tops, mbX, mbY, mbw)
+                // The source, where the work is.
+                for j in 0..<16 {
+                    let from = (mbY * 16 + j) * yStride + mbX * 16
+                    for i in 0..<16 {
+                        src[vp8YOff + j * vp8Bps + i] = yPlane[from + i]
+                    }
+                }
+
+                for j in 0..<8 {
+                    let from = (mbY * 8 + j) * uvStride + mbX * 8
+                    for i in 0..<8 {
+                        src[vp8UOff + j * vp8Bps + i] = uPlane[from + i]
+                        src[vp8VOff + j * vp8Bps + i] = vPlane[from + i]
+                    }
+                }
+
+                // Luma as one 16×16 block, each of its modes tried.
+                var bestScore = Int.max
+                var bestMode = 0
+                for mode in 0..<4 {
+                    predict16(&work, vp8YOff, checkMode(mbX, mbY, mode), 16)
+                    for n in 0..<16 {
+                        vp8ForwardDct(src, work, vp8BlockAt(n), &coeffs, 16 * n)
+                    }
+
+                    vp8ForwardWht(coeffs, &dcs)
+                    for i in 0..<16 {
+                        let k = vp8Zigzag[i]
+                        trial[256 + i] = (i == 0 ? y2dc : y2ac).level(dcs[k])
+                        deq[k] = (trial[256 + i] * (i == 0 ? y2dc : y2ac).step) unchecked as I16
+                    }
+
+                    var rate = vp8Mode16Cost(mode) + vp8BlockCost(trial, 256, 0, 1, topNzDc[mbX] + leftNzDc)
+                    // The DCs as the decoder has them, from Y2.
+                    inverseWht(deq[0..<16], &dcOut, &tmp)
+                    var tnz: Int[4] = [0, 0, 0, 0]
+                    var lnz: Int[4] = [0, 0, 0, 0]
+                    for i in 0..<4 {
+                        tnz[i] = topNz[8 * mbX + i]
+                        lnz[i] = leftNz[i]
+                    }
+
+                    for n in 0..<16 {
+                        let base = 16 * n
+                        var nz = 0
+                        trial[base] = 0
+                        deq[base] = dcOut[base]
+                        for i in 1..<16 {
+                            let k = vp8Zigzag[i]
+                            let l = y1ac.level(coeffs[base + k])
+                            trial[base + i] = l
+                            deq[base + k] = (l * y1ac.step) unchecked as I16
+                            nz |= l
+                        }
+
+                        rate += vp8BlockCost(trial, base, 1, 0, tnz[n & 3] + lnz[n >> 2])
+                        let flag = nz != 0 ? 1 : 0
+                        tnz[n & 3] = flag
+                        lnz[n >> 2] = flag
+                        addTransform(&work, &tmp, vp8BlockAt(n), deq, base, 2)
+                    }
+
+                    let score = 128 * 256 * vp8Distortion(src, work, vp8YOff, 16) + lambda * rate
+                    if score < bestScore {
+                        bestScore = score
+                        bestMode = mode
+                        for j in 0..<16 {
+                            for i in 0..<16 {
+                                best16[16 * j + i] = work[vp8YOff + j * vp8Bps + i]
+                            }
+                        }
+
+                        for i in 0..<272 {
+                            best16Levels[i] = trial[i]
+                        }
+                    }
+                }
+
+                // Luma as sixteen 4×4 blocks, each of the mode of the least
+                // cost, reconstructed before the next is predicted.
+                var use4 = false
+                if !only16 {
+                    var total = lambda * vp8BitCost(0, 145)
+                    var tnz: Int[4] = [0, 0, 0, 0]
+                    var lnz: Int[4] = [0, 0, 0, 0]
+                    for i in 0..<4 {
+                        tnz[i] = topNz[8 * mbX + i]
+                        lnz[i] = leftNz[i]
+                    }
+
+                    var n = 0
+                    while n < 16 && total < bestScore {
+                        let at = vp8BlockAt(n)
+                        let above = n < 4 ? intraTop[4 * mbX + n] : modes4[n - 4]
+                        let left = (n & 3) == 0 ? intraLeft[n >> 2] : modes4[n - 1]
+                        let ctx = tnz[n & 3] + lnz[n >> 2]
+                        var bestBlock = Int.max
+                        for mode in 0..<10 {
+                            predict4(&work, at, mode)
+                            vp8ForwardDct(src, work, at, &coeffs, 0)
+                            for i in 0..<16 {
+                                let k = vp8Zigzag[i]
+                                let l = (i == 0 ? y1dc : y1ac).level(coeffs[k])
+                                lv[i] = l
+                                deq[k] = (l * (i == 0 ? y1dc : y1ac).step) unchecked as I16
+                            }
+
+                            addTransform(&work, &tmp, at, deq, 0, 2)
+                            let score = 128 * 256 * vp8Distortion(src, work, at, 4) + lambda * (vp8BlockCost(lv, 0, 0, 3, ctx) + vp8ModeCost(mode, above, left))
+                            if score < bestBlock {
+                                bestBlock = score
+                                modes4[n] = mode
+                                for j in 0..<4 {
+                                    for i in 0..<4 {
+                                        block4[4 * j + i] = work[at + j * vp8Bps + i]
+                                    }
+                                }
+
+                                for i in 0..<16 {
+                                    levels4[16 * n + i] = lv[i]
+                                }
+                            }
+                        }
+
+                        for j in 0..<4 {
+                            for i in 0..<4 {
+                                work[at + j * vp8Bps + i] = block4[4 * j + i]
+                            }
+                        }
+
+                        var nz = 0
+                        for i in 0..<16 {
+                            nz |= levels4[16 * n + i]
+                        }
+
+                        tnz[n & 3] = nz != 0 ? 1 : 0
+                        lnz[n >> 2] = nz != 0 ? 1 : 0
+                        total += bestBlock
+                        n += 1
+                    }
+
+                    use4 = n == 16 && total < bestScore
+                }
+
+                let base = 400 * mb
+                is4x4[mb] = use4
+                if use4 {
+                    for n in 0..<16 {
+                        modes[16 * mb + n] = U8(modes4[n])
+                        var nz = 0
+                        for i in 0..<16 {
+                            levels[base + 16 * n + i] = I16(levels4[16 * n + i])
+                            nz |= levels4[16 * n + i]
+                        }
+
+                        let flag = nz != 0 ? 1 : 0
+                        topNz[8 * mbX + (n & 3)] = flag
+                        leftNz[n >> 2] = flag
+                    }
+
+                    for i in 384..<400 {
+                        levels[base + i] = 0
+                    }
+
+                    for i in 0..<4 {
+                        intraTop[4 * mbX + i] = modes4[12 + i]
+                        intraLeft[i] = modes4[4 * i + 3]
+                    }
+                } else {
+                    for j in 0..<16 {
+                        for i in 0..<16 {
+                            work[vp8YOff + j * vp8Bps + i] = best16[16 * j + i]
+                        }
+                    }
+
+                    for n in 0..<16 {
+                        modes[16 * mb + n] = U8(bestMode)
+                        levels[base + 16 * n] = 0
+                        var nz = 0
+                        for i in 1..<16 {
+                            levels[base + 16 * n + i] = I16(best16Levels[16 * n + i])
+                            nz |= best16Levels[16 * n + i]
+                        }
+
+                        let flag = nz != 0 ? 1 : 0
+                        topNz[8 * mbX + (n & 3)] = flag
+                        leftNz[n >> 2] = flag
+                    }
+
+                    var nzDc = 0
+                    for i in 0..<16 {
+                        levels[base + 384 + i] = I16(best16Levels[256 + i])
+                        nzDc |= best16Levels[256 + i]
+                    }
+
+                    topNzDc[mbX] = nzDc != 0 ? 1 : 0
+                    leftNzDc = nzDc != 0 ? 1 : 0
+                    for i in 0..<4 {
+                        intraTop[4 * mbX + i] = bestMode
+                        intraLeft[i] = bestMode
+                    }
+                }
+
+                // Chroma, each of its modes tried for U and V together.
+                var bestUvScore = Int.max
+                var bestUvMode = 0
+                for mode in 0..<4 {
+                    let pred = checkMode(mbX, mbY, mode)
+                    predict16(&work, vp8UOff, pred, 8)
+                    predict16(&work, vp8VOff, pred, 8)
+                    var rate = vp8ModeUvCost(mode)
+                    var tnz: Int[4] = [0, 0, 0, 0]
+                    var lnz: Int[4] = [0, 0, 0, 0]
+                    for i in 0..<4 {
+                        tnz[i] = topNz[8 * mbX + 4 + i]
+                        lnz[i] = leftNz[4 + i]
+                    }
+
+                    for b in 0..<8 {
+                        let at = vp8BlockAt(16 + b)
+                        vp8ForwardDct(src, work, at, &coeffs, 0)
+                        var nz = 0
+                        for i in 0..<16 {
+                            let k = vp8Zigzag[i]
+                            let l = (i == 0 ? uvdc : uvac).level(coeffs[k])
+                            trialUv[16 * b + i] = l
+                            deq[k] = (l * (i == 0 ? uvdc : uvac).step) unchecked as I16
+                            nz |= l
+                        }
+
+                        // U's columns and rows are flags 0 and 1, V's 2 and 3.
+                        let column = (b >> 2) * 2 + (b & 1)
+                        let row = (b >> 2) * 2 + (b >> 1 & 1)
+                        rate += vp8BlockCost(trialUv, 16 * b, 0, 2, tnz[column] + lnz[row])
+                        tnz[column] = nz != 0 ? 1 : 0
+                        lnz[row] = nz != 0 ? 1 : 0
+                        addTransform(&work, &tmp, at, deq, 0, 2)
+                    }
+
+                    let score = 128 * 256 * (vp8Distortion(src, work, vp8UOff, 8) + vp8Distortion(src, work, vp8VOff, 8)) + lambdaUv * rate
+                    if score < bestUvScore {
+                        bestUvScore = score
+                        bestUvMode = mode
+                        for j in 0..<8 {
+                            for i in 0..<8 {
+                                bestUv[8 * j + i] = work[vp8UOff + j * vp8Bps + i]
+                                bestUv[64 + 8 * j + i] = work[vp8VOff + j * vp8Bps + i]
+                            }
+                        }
+
+                        for i in 0..<128 {
+                            bestUvLevels[i] = trialUv[i]
+                        }
+                    }
+                }
+
+                for j in 0..<8 {
+                    for i in 0..<8 {
+                        work[vp8UOff + j * vp8Bps + i] = bestUv[8 * j + i]
+                        work[vp8VOff + j * vp8Bps + i] = bestUv[64 + 8 * j + i]
+                    }
+                }
+
+                uvModes[mb] = U8(bestUvMode)
+                for b in 0..<8 {
+                    var nz = 0
+                    for i in 0..<16 {
+                        levels[base + 256 + 16 * b + i] = I16(bestUvLevels[16 * b + i])
+                        nz |= bestUvLevels[16 * b + i]
+                    }
+
+                    let column = (b >> 2) * 2 + (b & 1)
+                    let row = (b >> 2) * 2 + (b >> 1 & 1)
+                    topNz[8 * mbX + 4 + column] = nz != 0 ? 1 : 0
+                    leftNz[4 + row] = nz != 0 ? 1 : 0
+                }
+
+                if mbY < mbh - 1 {
+                    vp8SaveTops(work, &tops, mbX)
+                }
+            }
+        }
+    }
+
+    /// Whether the macroblock has no level that is not 0.
+    fn isEmpty(_ mb: Int) -> Bool {
+        let base = 400 * mb
+        for i in 0..<400 {
+            if levels[base + i] != 0 {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The tokens of every macroblock not skipped, each block of the
+    /// context its neighbours give it, as `decodeFrame` reads them.
+    fn writeTokens(_ sink: inout VP8TokenWriter, _ skip: Bool) {
+        var topNz = Int[>..](repeating: 0, count: mbw * 8)
+        var topNzDc = Int[>..](repeating: 0, count: mbw)
+        var leftNz = Int[>..](repeating: 0, count: 8)
+        for mbY in 0..<mbh {
+            for i in 0..<8 {
+                leftNz[i] = 0
+            }
+
+            var leftNzDc = 0
+            for mbX in 0..<mbw {
+                let mb = mbY * mbw + mbX
+                let base = 400 * mb
+                if skip && isEmpty(mb) {
+                    for i in 0..<8 {
+                        topNz[8 * mbX + i] = 0
+                        leftNz[i] = 0
+                    }
+
+                    if !is4x4[mb] {
+                        topNzDc[mbX] = 0
+                        leftNzDc = 0
+                    }
+
+                    continue
+                }
+
+                var first = 0
+                var kind = 3
+                if !is4x4[mb] {
+                    sink.block(levels, base + 384, 0, 1, topNzDc[mbX] + leftNzDc)
+                    var nz = 0
+                    for i in 0..<16 {
+                        nz |= Int(levels[base + 384 + i])
+                    }
+
+                    topNzDc[mbX] = nz != 0 ? 1 : 0
+                    leftNzDc = nz != 0 ? 1 : 0
+                    first = 1
+                    kind = 0
+                }
+
+                for n in 0..<16 {
+                    sink.block(levels, base + 16 * n, first, kind, topNz[8 * mbX + (n & 3)] + leftNz[n >> 2])
+                    var nz = 0
+                    for i in first..<16 {
+                        nz |= Int(levels[base + 16 * n + i])
+                    }
+
+                    topNz[8 * mbX + (n & 3)] = nz != 0 ? 1 : 0
+                    leftNz[n >> 2] = nz != 0 ? 1 : 0
+                }
+
+                for b in 0..<8 {
+                    let column = 8 * mbX + 4 + (b >> 2) * 2 + (b & 1)
+                    let row = 4 + (b >> 2) * 2 + (b >> 1 & 1)
+                    sink.block(levels, base + 256 + 16 * b, 0, 2, topNz[column] + leftNz[row])
+                    var nz = 0
+                    for i in 0..<16 {
+                        nz |= Int(levels[base + 256 + 16 * b + i])
+                    }
+
+                    topNz[column] = nz != 0 ? 1 : 0
+                    leftNz[row] = nz != 0 ? 1 : 0
+                }
+            }
+        }
+    }
+
+    /// The loop filter's level: of the AC step a quarter, × 300 / 256, as
+    /// libwebp's default strength of 60 and sharpness of 0 make it, none
+    /// below 2.
+    var filterLevel: Int {
+        get {
+            let level = (vp8AcTable[index] >> 2) * 300 / 256
+            return level < 2 ? 0 : (level > 63 ? 63 : level)
+        }
+    }
+
+    /// The frame: its header, the first partition (the frame's settings,
+    /// the probabilities and every macroblock's modes) and the partition of
+    /// tokens; none where the first partition is larger than its 19 bits of
+    /// length allow.
+    fn frame() -> U8[>..]? {
+        var skipped = 0
+        let count = mbw * mbh
+        for mb in 0..<count {
+            if isEmpty(mb) {
+                skipped += 1
+            }
+        }
+
+        let skip = skipped > 0
+        var skipProb = (count - skipped) * 255 / count
+        skipProb = skipProb < 1 ? 1 : skipProb
+
+        // The counts of the tokens, and the probabilities that save bits.
+        var counter = VP8TokenWriter(counting: true)
+        writeTokens(&counter, skip)
+        var tokens = VP8TokenWriter(counting: false)
+        var updated = Bool[>..](repeating: false, count: 1056)
+        for i in 0..<1056 {
+            let zeros = counter.counts[2 * i]
+            let ones = counter.counts[2 * i + 1]
+            let total = zeros + ones
+            if total == 0 {
+                continue
+            }
+
+            var p = 255 - ones * 255 / total
+            p = p < 1 ? 1 : p
+            let old = Int(vp8DefaultCoeffProbs[i])
+            let update = Int(vp8CoeffUpdateProbs[i])
+            let oldCost = zeros * vp8BitCost(0, old) + ones * vp8BitCost(1, old) + vp8BitCost(0, update)
+            let newCost = zeros * vp8BitCost(0, p) + ones * vp8BitCost(1, p) + vp8BitCost(1, update) + 8 * 256
+            if newCost < oldCost {
+                updated[i] = true
+                tokens.probs[i] = U8(p)
+            }
+        }
+
+        writeTokens(&tokens, skip)
+
+        var first = VP8BoolWriter()
+        // The colour space and the clamping, both 0.
+        first.put(0, 0x80)
+        first.put(0, 0x80)
+        // No segments; the normal filter, its level and sharpness 0, no
+        // deltas of it.
+        first.put(0, 0x80)
+        first.put(0, 0x80)
+        first.literal(filterLevel, 6)
+        first.literal(0, 3)
+        first.put(0, 0x80)
+        // One partition of tokens.
+        first.literal(0, 2)
+        first.literal(index, 7)
+        // Y1's DC, Y2's DC and AC as the index; UV's DC 2 lower; its AC as
+        // the index.
+        first.put(0, 0x80)
+        first.put(0, 0x80)
+        first.put(0, 0x80)
+        first.put(1, 0x80)
+        first.literal(2, 4)
+        first.put(1, 0x80)
+        first.put(0, 0x80)
+        // The probabilities are not kept, as there is no next frame.
+        first.put(0, 0x80)
+        for i in 0..<1056 {
+            first.put(updated[i] ? 1 : 0, Int(vp8CoeffUpdateProbs[i]))
+            if updated[i] {
+                first.literal(Int(tokens.probs[i]), 8)
+            }
+        }
+
+        first.put(skip ? 1 : 0, 0x80)
+        if skip {
+            first.literal(skipProb, 8)
+        }
+
+        // The modes (RFC 6386 §11), each 4×4 one of the context of those
+        // above and left of it.
+        var intraTop = Int[>..](repeating: 0, count: mbw * 4)
+        var intraLeft = Int[>..](repeating: 0, count: 4)
+        for mbY in 0..<mbh {
+            for i in 0..<4 {
+                intraLeft[i] = 0
+            }
+
+            for mbX in 0..<mbw {
+                let mb = mbY * mbw + mbX
+                if skip {
+                    first.put(isEmpty(mb) ? 1 : 0, skipProb)
+                }
+
+                if is4x4[mb] {
+                    first.put(0, 145)
+                    for n in 0..<16 {
+                        let mode = Int(modes[16 * mb + n])
+                        let above = intraTop[4 * mbX + (n & 3)]
+                        let left = intraLeft[n >> 2]
+                        let prob = (above * 10 + left) * 9
+                        let start = vp8ModePathStarts[mode]
+                        let length = vp8ModePaths[start]
+                        for i in 0..<length {
+                            first.put(vp8ModePaths[start + 1 + length + i], Int(vp8ModeProbs[prob + vp8ModePaths[start + 1 + i]]))
+                        }
+
+                        intraTop[4 * mbX + (n & 3)] = mode
+                        intraLeft[n >> 2] = mode
+                    }
+                } else {
+                    let mode = Int(modes[16 * mb])
+                    first.put(1, 145)
+                    first.put(mode == 1 || mode == 3 ? 1 : 0, 156)
+                    if mode == 1 || mode == 3 {
+                        first.put(mode == 1 ? 1 : 0, 128)
+                    } else {
+                        first.put(mode == 2 ? 1 : 0, 163)
+                    }
+
+                    for i in 0..<4 {
+                        intraTop[4 * mbX + i] = mode
+                        intraLeft[i] = mode
+                    }
+                }
+
+                let uv = Int(uvModes[mb])
+                first.put(uv == 0 ? 0 : 1, 142)
+                if uv != 0 {
+                    first.put(uv == 2 ? 0 : 1, 114)
+                    if uv != 2 {
+                        first.put(uv == 1 ? 1 : 0, 183)
+                    }
+                }
+            }
+        }
+
+        let head = first.finish()
+        if head.count >= 1 << 19 {
+            return none
+        }
+
+        let body = tokens.writer.finish()
+        // A key frame, of version 0, shown; the first partition's length.
+        let tag = 1 << 4 | head.count << 5
+        var frame: U8[>..] = [U8(tag & 0xFF), U8(tag >> 8 & 0xFF), U8(tag >> 16 & 0xFF), 0x9D, 0x01, 0x2A]
+        frame.append(contentsOf: [U8(width & 0xFF), U8(width >> 8), U8(height & 0xFF), U8(height >> 8)])
+        frame.reserveCapacity(frame.count + head.count + body.count)
+        frame.append(contentsOf: head)
+        frame.append(contentsOf: body)
+        return frame
+    }
+}
+
+/// The VP8 bitstream of the pixels (their alpha passed over) of the
+/// quality, 0 to 100; none where the image is wider or higher than VP8's
+/// 14 bits of size allow (16383), or has too many macroblocks for its modes
+/// to fit the first partition, even of 16×16 luma alone.
+fn vp8Encode(_ argb: U32[:], _ width: Int, _ height: Int, _ quality: Int) -> U8[>..]? {
+    if width > 16383 || height > 16383 {
+        return none
+    }
+
+    var encoder = VP8Encoder(argb: argb, width: width, height: height, quality: quality)
+    encoder.analyse(only16: false)
+    if let frame = encoder.frame() {
+        return frame
+    }
+
+    encoder.analyse(only16: true)
+    return encoder.frame()
+}

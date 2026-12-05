@@ -1,0 +1,260 @@
+module Sable.Net.Http
+
+import Sable.IO
+import Sable.Time
+
+/// The events of a text/event-stream as they are read, parsed as HTML
+/// says an EventSource parses them: lines ended by CRLF, LF or CR; a
+/// leading BOM, comments and unknown fields passed over; an id that
+/// persists from event to event (one with a NUL is passed over); a retry
+/// of digits alone; a block of no data dispatching nothing; and an event
+/// the stream ends before its empty line dropped. An event past the
+/// limit throws `ContentTooLarge`.
+///
+/// ```sable
+/// let body = HttpBody(text: ": hello\nid: 1\ndata: a\ndata: b\n\nevent: ping\ndata\n\n")
+/// var events: ServerSentEvent[>..] = []
+/// do {
+///     for try await event in body.serverSentEvents() {
+///         events.append(event)
+///     }
+/// } catch {
+///     assert(false, "\(error)")
+/// }
+/// assert(events.count == 2 && events[0].data == "a\nb" && events[0].id == "1")
+/// assert(events[1].event == "ping" && events[1].data == "" && events[1].id == "1")
+/// ```
+public final class ServerSentEventReader: AsyncSequence {
+    public alias Element = ServerSentEvent
+    public alias Failure = HttpError
+    public alias Iter = ServerSentEventIterator
+
+    let source: any AsyncReader
+
+    /// What has been read: the bytes not yet taken from 'at' to 'end'.
+    var buffer: U8[>..] = []
+    var at: Int = 0
+    var end: Int = 0
+
+    /// The data of the event being read, its lines joined by LF.
+    var data: U8[>..] = []
+    var ended: Bool = false
+    var started: Bool = false
+
+    /// Whether the last line ended with CR, so that an LF next is its end
+    /// too.
+    var afterCr: Bool = false
+
+    /// The most bytes an event may take on the stream.
+    public let limit: Int
+
+    /// The last id the stream gave: what a client sends as
+    /// `Last-Event-ID` when it reconnects.
+    public internal(set) var lastEventId: String?
+
+    /// The last retry the stream gave.
+    public internal(set) var retry: Duration? = none
+
+    /// Events read off the reader: the id is the one the stream started
+    /// from, the `Last-Event-ID` a client reconnected with.
+    public init(_ source: any AsyncReader, lastEventId: String? = none, limit: Int = 1 << 20) {
+        self.source = source
+        self.lastEventId = lastEventId
+        self.limit = limit
+    }
+
+    public fn makeAsyncIterator() -> ServerSentEventIterator {
+        return ServerSentEventIterator(self)
+    }
+
+    /// Where the next line is in the buffer, without its end; none once
+    /// the stream has ended.
+    fn line(_ taken: inout Int) async throws(HttpError) -> Range<Int>? {
+        while true {
+            var i = at
+            while i < end {
+                let b = buffer[i]
+                if b == 10 && afterCr && i == at {
+                    afterCr = false
+                    at += 1
+                    taken += 1
+                    i = at
+                    continue
+                }
+
+                if b == 10 || b == 13 {
+                    afterCr = b == 13
+                    let line = at..<i
+                    taken += i + 1 - at
+                    at = i + 1
+                    return line
+                }
+
+                i += 1
+            }
+
+            if taken + end - at > limit {
+                throw HttpError.ContentTooLarge(limit)
+            }
+
+            if ended {
+                return none
+            }
+
+            // What is left of a line moved to the start, and the buffer
+            // grown when that line fills it.
+            let kept = end - at
+            for j in 0..<kept {
+                buffer[j] = buffer[at + j]
+            }
+
+            at = 0
+            end = kept
+            if end == buffer.count {
+                buffer.append(repeating: 0, count: buffer.isEmpty ? 16384 : buffer.count)
+            }
+
+            var got = 0
+            do {
+                got = try await source.read(into: &buffer[end..<buffer.count])
+            } catch {
+                throw HttpError.of(error)
+            }
+
+            if got == 0 {
+                ended = true
+                continue
+            }
+
+            end += got
+            if !started {
+                started = true
+                if end >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF {
+                    at = 3
+                }
+            }
+        }
+    }
+
+    /// Whether the bytes of the range are the name's.
+    fn named(_ range: Range<Int>, _ name: String) -> Bool {
+        if range.count != name.utf8Count {
+            return false
+        }
+
+        let letters = name.utf8
+        for i in 0..<range.count {
+            if buffer[range.lowerBound + i] != letters[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The next event dispatched; none once the stream has ended.
+    fn next() async throws(HttpError) -> ServerSentEvent? {
+        data.removeAll(keepingCapacity: true)
+        var hasData = false
+        var event = "message"
+        var retryHere: Duration? = none
+        var taken = 0
+        while let line = try await line(&taken) {
+            if line.isEmpty {
+                if !hasData {
+                    event = "message"
+                    retryHere = none
+                    taken = 0
+                    continue
+                }
+
+                var dispatched = ServerSentEvent(String.fromUtf8Lossy(data), event: event.isEmpty ? "message" : event, id: lastEventId)
+                dispatched.retry = retryHere
+                return dispatched
+            }
+
+            if buffer[line.lowerBound] == 58 {
+                continue
+            }
+
+            // The field's name up to its colon, and its value after it and
+            // a space; a line of no colon is a name alone.
+            var colon = line.lowerBound
+            while colon < line.upperBound && buffer[colon] != 58 {
+                colon += 1
+            }
+
+            var from = colon < line.upperBound ? colon + 1 : colon
+            if from < line.upperBound && buffer[from] == 32 {
+                from += 1
+            }
+
+            let name = line.lowerBound..<colon
+            let value = from..<line.upperBound
+            if named(name, "data") {
+                if hasData {
+                    data.append(10)
+                }
+
+                data.append(contentsOf: buffer[value])
+                hasData = true
+            } else if named(name, "event") {
+                event = String.fromUtf8Lossy(buffer[value])
+            } else if named(name, "id") {
+                if !buffer[value].contains(0) {
+                    lastEventId = value.isEmpty ? none : String.fromUtf8Lossy(buffer[value])
+                }
+            } else if named(name, "retry") {
+                if let ms = ServerSentEventReader.digits(buffer[value]) {
+                    retry = Duration.milliseconds(ms)
+                    retryHere = retry
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The value as a number of ASCII digits alone.
+    static fn digits(_ bytes: U8[:]) -> Int? {
+        if bytes.isEmpty || bytes.count > 15 {
+            return none
+        }
+
+        var n = 0
+        for b in bytes {
+            if b < 0x30 || b > 0x39 {
+                return none
+            }
+
+            n = n * 10 + Int(b - 0x30)
+        }
+
+        return n
+    }
+}
+
+/// Goes through a `ServerSentEventReader`'s events.
+public struct ServerSentEventIterator: AsyncIterator {
+    public alias Element = ServerSentEvent
+    public alias Failure = HttpError
+
+    let reader: ServerSentEventReader
+
+    init(_ reader: ServerSentEventReader) {
+        self.reader = reader
+    }
+
+    public mutating fn next() async throws(HttpError) -> ServerSentEvent? {
+        return try await reader.next()
+    }
+}
+
+extension HttpBody {
+    /// The body's events, as a text/event-stream: what a client reads a
+    /// server's events with. The id is the one the stream starts from,
+    /// sent as `Last-Event-ID` when the client reconnected.
+    public fn serverSentEvents(lastEventId: String? = none, limit: Int = 1 << 20) -> ServerSentEventReader {
+        return ServerSentEventReader(self, lastEventId: lastEventId, limit: limit)
+    }
+}

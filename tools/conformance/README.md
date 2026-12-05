@@ -16,15 +16,25 @@ python3 -I tools/conformance/protobuf/run.py data/protobuf
 python3 -I tools/conformance/yaml/run.py data/yaml-test-suite
 python3 -I tools/conformance/xml/run.py data/xmlconf
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
+python3 -I tools/conformance/jsonpath/run.py data/jsonpath-compliance-test-suite
+python3 -I -X utf8 tools/conformance/jsonschema/run.py data/JSON-Schema-Test-Suite [--optional]
 python3 -I tools/conformance/compression/run.py data/compression [corpus file ...]
+python3 -I tools/conformance/compression/throughput.py [--rounds N] [--codec lz4:1,9] corpus file ...
 python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif --jpeg data/libjpeg-turbo --webp data/libwebp-test-data --tiff data/libtiff/test/images
 python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check]
 python3 -I tools/conformance/drawing/font.py check data/fonts/*.ttf data/fonts/*.otf
 python3 -I tools/conformance/drawing/shape.py data/harfbuzz/test/shape/data
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
+python3 -I tools/conformance/http/run.py h2spec path/to/h2spec | redbot path/to/redbot
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
+python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
+python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
+python3 -I tools/conformance/websocket/report.py reports/server
+python3 -I tools/conformance/grpc/run.py self | server <interop_client> | client <interop_server> [--tls <grpc testdata>] [--compression]
+python3 -I tools/conformance/otel/run.py path/to/otelcol-contrib [--bless]
+python3 -I tools/conformance/clef/run.py clef path/to/clef | seq http://127.0.0.1:5341
 ```
 
 A script builds the Sable program beside it (`answer.sb`, `stream.sb`), which
@@ -98,15 +108,44 @@ profile it is of: `rfc5280`, `crl`, `pathlen` and `pathological` by
 `online`, whose certificates are made by neither's rules, by `.Compatible`;
 `--profile` runs all by one.
 
-## compression: brotli's and zstd's own, and zlib
+## compression: brotli's, zstd's, xz's, bzip2's and snappy's own, zlib, 7-Zip and snzip
 
 `data/compression/zstd/`, the archive of https://github.com/facebook/zstd v1.5.7
 unpacked (`v1.5.7.tar.gz`, SHA-256 `37d72845…012ee3`): its golden frames, files
 and dictionaries; BSD. `data/compression/brotli/tests/testdata/`, that directory
 of https://github.com/google/brotli v1.0.9, file by file, as its archives leave
-it out: MIT. Python's zlib is the third. Corpus files (Silesia's, say) are
-compressed at every level and read by the `gzip`, `zstd` and `brotli` commands
-that are there, and theirs here.
+it out: MIT. `data/compression/xz/tests/files/`, that directory of
+https://github.com/tukaani-project/xz/releases/download/v5.8.1/xz-5.8.1.tar.gz
+(SHA-256 `507825b5…795543`): its good, bad and unsupported xz, .lzma and lzip
+files; 0BSD. `data/compression/bzip2/`, `sample1.bz2` to `sample3.ref` of
+https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz (SHA-256
+`ab5a0317…4a2269`); bzip2's licence. `data/compression/snappy/`,
+`Isaac.Newton-Opticks.txt` and its `.rawsnappy` from
+https://github.com/golang/snappy/tree/master/testdata: BSD. Python's zlib is
+another. Corpus files (Silesia's, say) are compressed at every level and read by
+the `gzip`, `zstd`, `brotli`, `lz4`, `xz`, `bzip2` and `lzip` commands that are
+there, and theirs here; and 7-Zip's `7z` archives them by each method and
+filter, which are opened and extracted here.
+
+Snappy is checked against snzip (https://github.com/kubo/snzip, 1.0.5 built
+from source), in both of the formats Sable has, framing2 (the stream format,
+snzip's default) and raw: what Sable writes is read by `snzip -d`, and what
+snzip writes, in blocks of 1000, 4096 and 65536 bytes too, is read here. The
+data is made by the script: nothing, one byte, text and noise of sizes either
+side of 32 KiB, 64 KiB and 128 KiB, and 20 MB of both, and the corpus files.
+The command is `snzip` where it is on the path, or `$SNZIP` (its words, split
+at spaces); on Windows, where snzip builds only in WSL, `snzip` on WSL's path
+or in its `~/.local/bin`, run through `wsl.exe` on standard input and output.
+snzip's other formats (the first draft of framing, hadoop-snappy, snappy-java,
+snappy-in-java, comment-43, iwa and its own) are not Sable's, and are counted
+as skipped.
+
+`throughput.py` times the same codecs against those commands, which are the C
+libraries (liblz4, zlib, libzstd, brotli, liblzma, libbzip2): each corpus file
+compressed and decompressed on one thread, at the levels it is given, the
+fewest nanoseconds of some rounds of each, a command's less what it takes on an
+empty file; with the sizes each makes. Nothing is checked: it says how far the
+library is from the reference, on the machine it runs on.
 
 ## drawing: PngSuite, the APNG tests, the GIF test suite, libjpeg-turbo's, libwebp's and libtiff's images
 
@@ -349,6 +388,100 @@ through JSON. protobuf's own conformance suite is not run: its cases are in
 its C++ runner, which would have to be built and run, and downloaded code is
 not.
 
+## websocket: the Autobahn testsuite
+
+https://github.com/crossbario/autobahn-testsuite (Apache-2.0) is a program,
+not data: its fuzzingclient connects to a server and drives each case, so it
+is not run here. Whoever runs it starts the server, an echo of every message
+with permessage-deflate agreed when offered —
+
+```bash
+sable run tools/conformance/websocket/server.sb -- 9001
+```
+
+— runs the fuzzingclient of their own copy of the suite against it with
+`tools/conformance/websocket/fuzzingclient.json` (its Docker image:
+`docker run -it --rm --network host -v "$PWD/tools/conformance/websocket:/config"
+-v "$PWD/reports:/reports" crossbario/autobahn-testsuite wstest -m
+fuzzingclient -s /config/fuzzingclient.json`, which writes to `reports/server`),
+and gives `report.py` the directory of its report, which reads `index.json`
+alone and tallies each case by its section. Where Docker has no host
+network (Docker Desktop with it turned off), the configuration's url is
+`ws://host.docker.internal:9001` instead, and the run goes without
+`--network host`: Docker Desktop brings the connections to the host's
+loopback.
+
+At this writing (Windows x64, Docker Desktop 29.8, the image
+`crossbario/autobahn-testsuite:latest`, Autobahn Testsuite 25.10.1), all 517
+cases pass, sections 1 to 7, 9, 10, 12 and 13.
+
+## grpc: gRPC's interoperability tests
+
+https://github.com/grpc/grpc/blob/master/doc/interop-test-descriptions.md
+(Apache-2.0) describes them; its test service is `grpc.testing.TestService`,
+which `grpc/interop.sb` declares in its own `@protobuf` source and serves.
+There is no data to download. `run.py self` runs interop.sb's client against
+its own server, which needs nothing more. `run.py server <interop_client>`
+runs another implementation's interop client against interop.sb's server, a
+case at a time, and `run.py client <interop_server>` interop.sb's client
+against another's server: those programs are built by whoever runs this from
+their own copy of gRPC (C++'s `bins/opt/interop_client`, grpc-go's
+`interop/client`...), and are not run here. Loopback only.
+
+`--tls <dir>` runs every case over TLS, with the certificates of gRPC's own
+test data in the directory (`server1.pem`, `server1.key`, `ca.pem`, the
+server named `foo.test.google.fr`): grpc-go's are in its module,
+`google.golang.org/grpc@<version>/testdata`. The other end is given
+`--use_tls=true`, and a client `--use_test_ca` and the name.
+
+The cases: the fourteen every implementation's programs have, and with
+`self` or `--compression` the four of compression (`client_compressed_unary`,
+`server_compressed_unary`, `client_compressed_streaming`,
+`server_compressed_streaming`), which C++'s and Java's programs have and Go's
+do not (grpc-go's interop client has no such cases, and its server no gzip
+codec: it answers a compressed call `UNIMPLEMENTED`). Not run, as they do not
+apply: the cases of Google's credentials and ALTS (`compute_engine_creds`,
+`jwt_token_creds`, `oauth2_auth_token`, `per_rpc_creds`,
+`google_default_credentials`, `service_account_creds`, ALTS), which need
+Google Cloud; `cacheable_unary`, which needs a caching proxy;
+`pick_first_unary`, `orca_per_rpc`, `orca_oob`, `rpc_soak`, `channel_soak` and
+the xDS cases, which test a client's load balancing and metrics against
+servers of their own, not the protocol.
+
+At this writing (Windows x64; grpc-go v1.85.0's `interop/client` and
+`interop/server`, built with Go 1.27.4): `self` passes all 18 cases, with and
+without TLS; `server` (Go's client against interop.sb) and `client`
+(interop.sb against Go's server) each pass all 14, with and without TLS.
+`self` was run fifteen times each way in a row without a failure (before the
+HTTP/2 server dropped what came on a stream it had answered early, a run in
+two failed).
+
+## http: h2spec and REDbot
+
+Programs, not data: https://github.com/summerwind/h2spec (MIT; `go install
+github.com/summerwind/h2spec/cmd/h2spec@latest`) and https://redbot.org
+(https://github.com/mnot/redbot, MIT; `pip install redbot`, or an image of
+its own where it does not run, as on Windows). Whoever runs them installs
+them; they are not run here. `http/server.sb` serves HTTP/1.1 and HTTP/2 by
+prior knowledge, HTTP/2 alone, and both over TLS with a certificate it makes,
+on three ports; `run.py h2spec <h2spec>` runs h2spec's every case against
+each, and `run.py redbot <command>` REDbot against static files (validators,
+304, 412, 206, 416), compressed answers and a fingerprinted asset. A REDbot
+note of BAD fails, and one of WARN unless the script's `ALLOWED_WARNINGS` says
+why it is the server's choice.
+
+```bash
+python3 -I tools/conformance/http/run.py h2spec ~/go/bin/h2spec
+python3 -I tools/conformance/http/run.py redbot redbot
+python3 -I tools/conformance/http/run.py redbot --host host.docker.internal docker run --rm <redbot-image>
+```
+
+On a port of both HTTP/1.1 and HTTP/2, h2spec's http2/3.5 "Sends invalid
+connection preface" is an HTTP/1.1 request, answered with 400: the script
+counts it apart. With `--host`, the server listens on 0.0.0.0 for the
+container to reach it. TLS is h2spec's alone: REDbot would refuse the
+certificate the server makes.
+
 ## toml: toml-test
 
 https://github.com/toml-lang/toml-test v2.2.0
@@ -390,6 +523,24 @@ agree on it: the namespace axis by count or by name, not by order, and
 finds elements by `xml:id`). There is no official XPath 1.0 test suite
 apart from XSLT's.
 
+## xmlserializer: System.Xml.Serialization
+
+No data to download: `xmlserializer/reference.cs` writes 14 values with
+.NET's `XmlSerializer`, as one line and indented, as the table
+`tests/lib/Sable.Serialize.Xml/XmlSerializerReference.sb`, which
+`XmlSerializerConformanceTests.sb` compares `Xml.encode` and `Xml.decode`
+with: Sable reads both texts as the value and writes the value as the same
+document. Each C# class is the twin of a Sable type, with the attributes
+that ask for `Xml`'s mapping (`[XmlAttribute]` for `@name`, `[XmlText]`
+for `#text`, `item` and `entry` elements, a choice element for a union's
+case): every integer width at its limits, floats with `INF` and exponents,
+escaped and non-ASCII text, empty elements, nested sequences, a
+map, a date and a UUID; Sable writes a float as .NET's `XmlConvert` does
+(`3`, `1E-07`). Its head says how to make it again. Not compared, as the
+two map them differently: a union with a tag (`xsi:type` in .NET), and
+`byte[]`, base64 in .NET, where Sable's `U8[>..]` is a sequence of numbers
+(`List<byte>` stands in for it).
+
 ## json: JSONTestSuite
 
 https://github.com/nst/JSONTestSuite at
@@ -400,6 +551,25 @@ which must agree, and what is accepted is written, printed and read again.
 8259 leaves open: any number of its grammar is a token, though an F64 is not
 made of one past them all; a lone surrogate's escape, ill-formed UTF-8, UTF-16
 and a byte order mark are refused; arrays and objects nest 512 deep.
+
+## jsonpath: the JSONPath Compliance Test Suite
+
+https://github.com/jsonpath-standard/jsonpath-compliance-test-suite at
+`e066b042b4ac29fc2677179781b5c07d9aa13da9`, BSD-2-Clause; `cts.json` of it.
+Each selector must be refused where the suite says it is invalid, and
+otherwise select the suite's values (one of its orders, where RFC 9535 leaves
+an object's members unordered) with their normalized paths. All 738 pass.
+
+## jsonschema: the JSON Schema Test Suite
+
+https://github.com/json-schema-org/JSON-Schema-Test-Suite, the release
+`23.1.0` (`archive/refs/tags/23.1.0.zip`, SHA-256 `71b397a1…e3adf61ba`), MIT;
+`tests/draft2020-12` and `remotes` of it, the remotes given to the schema as
+the documents of `http://localhost:1234/`. All 1,189 of the required tests
+pass; the 21 that refer to the draft's own meta-schema, which the suite does
+not have, are skipped. With `--optional` the optional tests run too: 1,572 of
+1,800 pass, most of the rest asserting `format`s, which the draft leaves an
+annotation by default and `JsonSchema` does not check.
 
 ## net: IANA's registries
 
@@ -437,3 +607,76 @@ clang++ -O2 -std=c++14 -w -Iinclude -Itools src/*.cpp src/RNGs/*.cpp src/RNGs/ot
 On ARM it includes an x86 header for `__rdtsc`, which only names a seed here:
 give it an `x86intrin.h` with a function of that name in a directory of its own,
 first among the `-I`s.
+
+## audio: the IETF CELLAR FLAC decoder testbench
+
+`data/flac-test-files/`, https://github.com/ietf-wg-cellar/flac-test-files: the
+FLAC decoder testbench of the working group that wrote RFC 9639 (CC0). Its
+`subset/` directory has a file for each block size, predictor, residual
+coding, channel layout, sample size, rate and metadata block the format's
+subset allows. Each is decoded, every frame's CRCs and the samples' MD5
+checked against STREAMINFO's by the decoder; the answer gives the samples'
+MD5 again, worked out apart from it, the rate, channels, bits a sample and
+frames, and whether the samples come back the same through a WAV file, all
+held to the STREAMINFO the script reads itself. The files of the subset over
+5 MB were not tried when the suite was written, nor the `uncommon/` and
+`faulty/` directories.
+
+`data/opus_newvectors/`, https://opus-codec.org/docs/opus_testvectors-rfc8251.tar.gz:
+the twelve test vectors of RFC 6716 with RFC 8251's outputs (BSD). Each
+`.bit` is a packet stream, each packet with the encoder's final range; the
+`.dec` and `m.dec` files are what the reference decoder made of it in stereo
+at 48 kHz, before and after RFC 8251's changes. Each vector is decoded in
+stereo and in mono: every packet's final range must match, and the output
+must score 0 or more in `opus_compare`, ported into the answer, against one of
+the two outputs. They cover CELT, SILK at 8, 12 and 16 kHz, hybrid, the
+transitions between them, redundancy and every packet framing.
+
+`--mp3 <dir>`: MP3 streams with reference decoders' outputs beside them,
+such as ISO/IEC 11172-4's compliance streams. Every stream of Layer III in
+it is decoded and held to the reference output of its name beside it, none
+more than one 16-bit step apart; a stream with no output beside it is
+skipped, saying so. Never run: at the user's choice the decoder was not
+checked against ISO's compliance streams (#517), and no other streams with
+published reference output were used.
+
+`data/vorbis-ogg/` and `data/vorbis-ref/`: Xiph's Vorbis test files and
+oggdec's 16-bit WAV decodings of them, `<name>.wav`; a chained file's WAV
+is all its streams. Each file is decoded and held to its WAV within one
+16-bit step. Not yet run: at the user's choice the decoder was not yet
+checked against them (#528).
+
+`mp3_tables.py` writes `lib/Sable.Audio/Mp3Tables.sb` from ISO's reference
+software, dist10 (http://www.mp3-tech.org/programmer/sources/dist10.tgz,
+unpacked), and checks every table against minimp3's (CC0,
+https://github.com/lieff/minimp3), failing on any difference it does not
+list as dist10's error, each printed. Both are read as text; nothing in them
+is built or run.
+
+## otel: OpenTelemetry's Collector
+
+No data to download: the collector is the data. `otel/sample.sb` exports
+the spans, metrics and log records of
+`tests/lib/Sable.Diagnostics.OpenTelemetry/CollectorGoldenTests.sb` to an
+`otelcol-contrib` of
+https://github.com/open-telemetry/opentelemetry-collector-releases (Apache-2.0;
+the contrib distribution, for its file exporter) on loopback, over
+http/protobuf, http/json and gRPC. What its file exporter writes must be
+that test's snapshots; what its debug exporter writes must be
+`otel/debug/<signal>.txt`, which `--bless` writes from a run (the collector's
+own reading of what it was sent: look it over before it is committed).
+`.github/workflows/telemetry.yml` runs it nightly with the release it names;
+while `otel/debug/` is not committed, that run blesses it, warns that it
+did, and uploads it (the artifact `otel-debug-goldens`) to be committed.
+
+## clef: Seq and clef-tool
+
+No data to download. `clef/events.sb` writes CLEF (Sable.Logging's
+`ClefFormatter`) of every kind of template hole, destructured values, the
+levels, an error and a trace. Datalust's clef-tool
+(https://github.com/datalust/clef-tool, Apache-2.0; `dotnet tool install
+Datalust.ClefTool`) reads the file and writes each event's level and message
+as Serilog renders it from `@mt`; Seq (https://datalust.co/seq, its Docker
+image `datalust/seq`, whose terms are accepted to run it) is sent the events
+by `SeqSink` and asked for them back. Each must be of its level and message.
+`.github/workflows/telemetry.yml` runs both nightly.

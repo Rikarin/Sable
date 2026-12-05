@@ -161,6 +161,16 @@ void sable_epoch_retire(void *block) {
     epoch_collect();
 }
 
+// The global epoch, moved on first if every pinned thread has pinned in it:
+// for a collection that keeps what it unlinked itself, because what is in
+// it must be destroyed too. What it unlinked before this, tagged with what
+// this returns, no pinned thread can reach once the epoch is two more.
+int64_t sable_epoch_advance(void) {
+    // After what was unlinked, as for a block retired.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return epoch_try_advance();
+}
+
 static void report_epochs(void) {
     int64_t retired = __atomic_load_n(&blocks_retired, __ATOMIC_RELAXED);
     if (retired != 0) {

@@ -1,0 +1,111 @@
+module Sable.Resilience
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Time
+
+/// Something a strategy did: Polly's telemetry events, by the same names —
+/// `OnRetry`, `OnCircuitOpened`, `OnCircuitHalfOpened`, `OnCircuitClosed`,
+/// `OnTimeout`, `OnRateLimiterRejected`, `OnHedging`, `OnFallback`,
+/// `Chaos.OnFault`, `Chaos.OnLatency` and `Chaos.OnOutcome`.
+///
+/// Each is given to the builder's `onEvent` listener, added to the current
+/// span (`Tracing.currentSpan`) as an event of that name, and counted in the
+/// builder's meter, if it has one, as `resilience.strategy.events`, by
+/// `pipeline.name`, `strategy.name` and `event.name`; the meter also has
+/// `resilience.pipeline.duration`, in seconds, by `pipeline.name` and
+/// `outcome` (`success` or `failure`).
+///
+/// ```sable
+/// let clock = TestClock()
+/// let events = Mutex<ResilienceEvent[>..]>([])
+/// let pipeline = ResiliencePipelineBuilder<Int>(name: "orders", clock: clock)
+///     .addTimeout(Duration.seconds(1))
+///     .onEvent { event in events.withLock { $0.append(event) } }
+///     .build()
+/// let slow = Task.spawn {
+///     try? await pipeline.execute {
+///         try await clock.sleep(for: Duration.minutes(1))
+///         return 1
+///     }
+/// }
+/// await clock.advance(by: Duration.seconds(1))
+/// assert(await slow.value == none)
+/// assert(events.withLock { $0[0].name } == "OnTimeout")
+/// ```
+@derive(Equatable, Debug)
+public struct ResilienceEvent: Sendable {
+    /// The pipeline's name.
+    public let pipeline: String
+
+    /// The strategy's: `Retry`, `CircuitBreaker`, `Timeout`, `RateLimiter`,
+    /// `Hedging`, `Fallback` or `Chaos`.
+    public let strategy: String
+
+    /// What happened.
+    public let name: String
+
+    /// The attempt it is of, counted from 1 — the retry or hedged attempt
+    /// it starts — or 0 where that is not a question.
+    public let attempt: Int
+
+    /// The time it is of, if any: a retry's delay, a timeout's limit, a
+    /// circuit's break, an injected latency, how long until a rate limiter
+    /// might give a permit.
+    public let duration: Duration?
+
+    public init(pipeline: String, strategy: String, name: String, attempt: Int = 0, duration: Duration? = none) {
+        self.pipeline = pipeline
+        self.strategy = strategy
+        self.name = name
+        self.attempt = attempt
+        self.duration = duration
+    }
+}
+
+// The builder's listener, kept to be run on any task.
+@immutable
+final class EventListener: Sendable {
+    let hear: (ResilienceEvent) -> Void
+
+    init(_ hear: @escaping @Sendable (ResilienceEvent) -> Void) {
+        self.hear = hear
+    }
+}
+
+// Where a pipeline's events go.
+@immutable
+final class Telemetry: Sendable {
+    let pipeline: String
+    let listener: EventListener
+    let events: Counter<Int>?
+    let durations: Histogram<F64>?
+
+    init(_ pipeline: String, _ listener: EventListener, _ meter: Meter?) {
+        self.pipeline = pipeline
+        self.listener = listener
+        if let meter = meter {
+            events = meter.counter("resilience.strategy.events", unit: "{event}", description: "What the strategies of resilience pipelines did")
+            durations = meter.histogram("resilience.pipeline.duration", unit: "s", description: "How long resilience pipelines took to run")
+        } else {
+            events = none
+            durations = none
+        }
+    }
+
+    fn report(_ strategy: String, _ name: String, attempt: Int = 0, duration: Duration? = none) {
+        let event = ResilienceEvent(pipeline: pipeline, strategy: strategy, name: name, attempt: attempt, duration: duration)
+        if let events = events {
+            events.add(1, [KeyValue("pipeline.name", pipeline), KeyValue("strategy.name", strategy), KeyValue("event.name", name)])
+        }
+
+        Tracing.currentSpan.addEvent(name, [KeyValue("pipeline.name", pipeline), KeyValue("strategy.name", strategy), KeyValue("attempt", attempt)])
+        listener.hear(event)
+    }
+
+    fn finished(_ took: Duration, failed: Bool) {
+        if let durations = durations {
+            durations.record(took.inSeconds, [KeyValue("pipeline.name", pipeline), KeyValue("outcome", failed ? "failure" : "success")])
+        }
+    }
+}

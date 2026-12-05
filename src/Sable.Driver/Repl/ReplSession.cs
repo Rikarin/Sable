@@ -129,36 +129,31 @@ public sealed class ReplSession(IReadOnlyList<SyntaxTree>? package = null) {
         return [..names.Where(n => n.StartsWith(prefix, StringComparison.Ordinal)).Distinct(StringComparer.Ordinal)];
     }
 
-    /// <summary>True when an entry's brackets and strings are closed, so it can be submitted.</summary>
+    /// <summary>
+    ///     True when an entry can be submitted: lexed as the compiler lexes
+    ///     it, every bracket is closed, and no block comment, string or raw
+    ///     string runs on to its end. Anything else wrong with it is the
+    ///     compiler's to say.
+    /// </summary>
     public static bool IsComplete(string text) {
+        var tokens = Lexer.Tokenize(new SourceText(text, "repl"), out var diagnostics);
         var depth = 0;
-        var inString = false;
-        for (var i = 0; i < text.Length; i++) {
-            var c = text[i];
-            if (inString) {
-                if (c == '\\') {
-                    i++;
-                } else if (c == '"') {
-                    inString = false;
-                }
-
-                continue;
-            }
-
-            switch (c) {
-                case '"': inString = true; break;
-                case '(' or '[' or '{': depth++; break;
-                case ')' or ']' or '}': depth--; break;
-                case '/' when i + 1 < text.Length && text[i + 1] == '/':
-                    while (i < text.Length && text[i] != '\n') {
-                        i++;
-                    }
-
-                    break;
-            }
+        foreach (var token in tokens) {
+            depth += token.Kind switch {
+                SyntaxKind.OpenParenToken or SyntaxKind.OpenBracketToken or SyntaxKind.OpenBraceToken => 1,
+                SyntaxKind.CloseParenToken or SyntaxKind.CloseBracketToken or SyntaxKind.CloseBraceToken => -1,
+                _ => 0,
+            };
         }
 
-        return depth <= 0 && !inString;
+        return depth <= 0 && !diagnostics.Any(d => d.Code switch {
+            // An open block comment takes the rest of the text.
+            ErrorCode.ERR_UnterminatedBlockComment => true,
+            // A string stops at a line's end; only one open at the text's end waits.
+            ErrorCode.ERR_UnterminatedString or ErrorCode.ERR_UnterminatedRawString or ErrorCode.ERR_UnterminatedInterpolation =>
+                tokens.Any(t => t.Span.Contains(d.Span.Start) && t.Span.End == text.Length),
+            _ => false,
+        });
     }
 
     public ReplResult Submit(string input) {

@@ -1,0 +1,446 @@
+module Sable.Net.Quic
+
+import Sable.Concurrency
+
+/// What is written to a stream (or to a level's CRYPTO stream), kept until
+/// the peer acknowledges it: the ranges of offsets still to send, first
+/// sent or sent again for a loss, and those acknowledged, after which their
+/// bytes are let go.
+struct QuicSendBuffer: Sendable {
+    /// The bytes from offset 'base' on, as they were written: those before
+    /// it are acknowledged, and let go.
+    var bytes: QuicSlices = QuicSlices()
+    var base: Int = 0
+
+    /// How many bytes were written in all: the offset the next goes at.
+    var written: Int = 0
+
+    var pending: QuicRanges = QuicRanges()
+    var acked: QuicRanges = QuicRanges()
+
+    /// The final size, once the stream is finished.
+    var finalSize: Int? = none
+    var finPending: Bool = false
+    var finAcked: Bool = false
+
+    init() { }
+
+    /// The bytes added at the end.
+    mutating fn write(_ data: U8[:]) {
+        if data.isEmpty {
+            return
+        }
+
+        bytes.append(data)
+        pending.insert(from: written, to: written + data.count)
+        written += data.count
+    }
+
+    /// The stream finished: its final size is what was written.
+    mutating fn finish() {
+        if finalSize == none {
+            finalSize = written
+            finPending = true
+        }
+    }
+
+    /// How many bytes are written and not yet acknowledged.
+    var unacknowledged: Int => written - base
+
+    /// Whether there is anything to send.
+    var hasPending: Bool => !pending.isEmpty || finPending
+
+    /// Whether everything written, and the end, has been acknowledged.
+    var isAllAcked: Bool => finalSize != none && finAcked && base == finalSize!
+
+    /// The next bytes to send: from the first offset pending, as many as
+    /// 'most', none at or past 'limit' (flow control's): their offset and
+    /// count, and whether they end the stream, the bytes themselves left
+    /// in place for `append(at:count:to:)`. None if there is nothing to send,
+    /// or nothing flow control lets go.
+    mutating fn take(most: Int, limit: Int) -> (Int, Int, Bool)? {
+        if let start = pending.first {
+            let (_, rangeEnd) = pending.range(at: 0)
+            var end = rangeEnd
+            if end > start + most {
+                end = start + most
+            }
+
+            if end > limit {
+                end = limit
+            }
+
+            if end <= start {
+                return none
+            }
+
+            pending.remove(from: start, to: end)
+            var fin = false
+            if finPending && finalSize! == end && pending.isEmpty {
+                fin = true
+                finPending = false
+            }
+
+            return (start, end - start, fin)
+        }
+
+        if finPending && most >= 0 {
+            finPending = false
+            return (finalSize!, 0, true)
+        }
+
+        return none
+    }
+
+    /// The bytes written at the offset, which must not yet have been let
+    /// go, appended: as `take` gave them.
+    fn append(at offset: Int, count: Int, to target: inout U8[>..]) {
+        bytes.append(at: offset - base, count: count, to: &target)
+    }
+
+    /// Bytes sent and lost: to be sent again, but for any acknowledged
+    /// since.
+    mutating fn lost(offset: Int, count: Int, fin: Bool) {
+        var at = offset
+        let end = offset + count
+        if end > base {
+            if at < base {
+                at = base
+            }
+
+            pending.insert(from: at, to: end)
+            // What was acknowledged from another copy is not sent again.
+            var i = 0
+            while i < acked.count {
+                let (s, e) = acked.range(at: i)
+                if s < end && e > at {
+                    pending.remove(from: s, to: e)
+                }
+
+                i += 1
+            }
+        }
+
+        if fin && !finAcked {
+            finPending = true
+        }
+    }
+
+    /// Bytes sent and acknowledged: those at the front let go.
+    mutating fn acknowledged(offset: Int, count: Int, fin: Bool) {
+        if fin {
+            finAcked = true
+        }
+
+        if count == 0 {
+            return
+        }
+
+        acked.insert(from: offset, to: offset + count)
+        // Bytes queued again as lost that another copy brought are not
+        // sent again.
+        pending.remove(from: offset, to: offset + count)
+        let front = acked.contiguousEnd(from: base)
+        if front > base {
+            bytes.dropFirst(front - base)
+            acked.removeBelow(front)
+            base = front
+        }
+    }
+}
+
+/// Bytes kept as the slices they were written in, none copied: a writer's
+/// buffer is shared until they are let go from the front, and is copied
+/// only if the writer changes it before then.
+struct QuicSlices: Sendable {
+    var slices: U8[:][>..] = []
+
+    /// The index of the first slice not let go, and how many of its bytes
+    /// are.
+    var first: Int = 0
+    var skip: Int = 0
+
+    init() { }
+
+    /// The slice added at the end.
+    mutating fn append(_ data: U8[:]) {
+        slices.append(data)
+    }
+
+    /// So many bytes from the index, counted from the first not let go,
+    /// appended.
+    fn append(at index: Int, count length: Int, to target: inout U8[>..]) {
+        if length <= 0 {
+            return
+        }
+
+        var i = first
+        var at = index + skip
+        while at >= slices[i].count {
+            at -= slices[i].count
+            i += 1
+        }
+
+        var left = length
+        while left > 0 {
+            let slice = slices[i]
+            let taken = slice.count - at < left ? slice.count - at : left
+            target.append(contentsOf: slice[at..<at + taken])
+            left -= taken
+            at = 0
+            i += 1
+        }
+    }
+
+    /// The first so many bytes let go, and the slices they used up.
+    mutating fn dropFirst(_ length: Int) {
+        var left = length
+        while left > 0 && first < slices.count {
+            let rest = slices[first].count - skip
+            if left < rest {
+                skip += left
+                return
+            }
+
+            left -= rest
+            slices[first] = []
+            first += 1
+            skip = 0
+        }
+
+        if first == slices.count {
+            slices.removeAll(keepingCapacity: true)
+            first = 0
+        } else if first >= 64 && first * 2 >= slices.count {
+            let kept = slices.count - first
+            for i in 0..<kept {
+                slices[i] = slices[first + i]
+            }
+
+            slices.removeLast(first)
+            first = 0
+        }
+    }
+}
+
+/// What came of a stream (or a level's CRYPTO stream), put back in order:
+/// the bytes from the offset read up to on, those not yet come zeros, and
+/// the ranges that have come.
+struct QuicReceiveBuffer: Sendable {
+    /// The bytes from the offset read up to on, as far as the highest that
+    /// has come: those not yet come are whatever the ring had.
+    var bytes: QuicRing = QuicRing()
+    var readOffset: Int = 0
+    var received: QuicRanges = QuicRanges()
+
+    /// One more than the highest offset that has come.
+    var highest: Int = 0
+
+    /// The final size, once the end has come.
+    var finalSize: Int? = none
+
+    init() { }
+
+    /// The data that came at the offset, kept; FINAL_SIZE_ERROR if it
+    /// goes past the final size, or ends the stream elsewhere.
+    mutating fn insert(offset: Int, _ data: U8[:], fin: Bool) throws(QuicError) {
+        let end = offset + data.count
+        if let size = finalSize {
+            if end > size || (fin && end != size) {
+                throw QuicError.Transport(.finalSizeError, reason: "data past the stream's final size", byPeer: false)
+            }
+        }
+
+        if fin {
+            if end < highest {
+                throw QuicError.Transport(.finalSizeError, reason: "a final size under data that came", byPeer: false)
+            }
+
+            finalSize = end
+        }
+
+        if end > highest {
+            highest = end
+        }
+
+        if end <= readOffset {
+            return
+        }
+
+        var from = offset
+        if from < readOffset {
+            from = readOffset
+        }
+
+        bytes.write(data[from - offset..<end - offset], at: from - readOffset)
+
+        received.insert(from: from, to: end)
+    }
+
+    /// How many bytes can be read now, in order.
+    var readable: Int => received.contiguousEnd(from: readOffset) - readOffset
+
+    /// Whether every byte up to the final size has been read.
+    var isFinished: Bool => finalSize != none && readOffset == finalSize!
+
+    /// Up to so many bytes, in order, as many as have come.
+    mutating fn read(upTo count: Int) -> U8[>..] {
+        var data: U8[>..] = []
+        let taken = readable < count ? readable : count
+        if taken <= 0 {
+            return data
+        }
+
+        data.reserveCapacity(taken)
+        bytes.append(at: 0, count: taken, to: &data)
+        consume(taken)
+        return data
+    }
+
+    /// As many bytes as have come, in order, put in 'target' from its start,
+    /// as many as it holds: how many.
+    mutating fn read(into target: inout U8[:]) -> Int {
+        let taken = readable < target.count ? readable : target.count
+        if taken <= 0 {
+            return 0
+        }
+
+        bytes.copy(at: 0, into: &target[0..<taken])
+        consume(taken)
+        return taken
+    }
+
+    /// So many bytes read, and let go.
+    mutating fn consume(_ count: Int) {
+        bytes.dropFirst(count)
+        readOffset += count
+        received.removeBelow(readOffset)
+    }
+}
+
+/// Bytes kept in blocks of 16 KiB, never moved: written at an index from
+/// the first, which may be past the last, and let go from the front. The
+/// blocks come from a pool of the process's and go back to it as their
+/// bytes are let go, so that streams allocate nothing once the process has
+/// as many blocks as its streams hold at once.
+struct QuicRing: Sendable {
+    static let blockSize: Int = 16384
+
+    /// The blocks let go, for any stream of the process to take: 2 MiB of
+    /// them at most.
+    static let pool: Channel<U8[>..]> = Channel<U8[>..]>(capacity: 128)
+
+    var blocks: U8[>..][>..] = []
+
+    /// The first block in use, and where in it the first byte is.
+    var first: Int = 0
+    var head: Int = 0
+
+    /// How many bytes it holds from the first: as far as the furthest
+    /// written.
+    var count: Int = 0
+
+    init() { }
+
+    /// The bytes written from the index on, the count growing to their end
+    /// if they go past it: those between are as the blocks had them.
+    mutating fn write(_ data: U8[:], at index: Int) {
+        if data.isEmpty {
+            return
+        }
+
+        let end = index + data.count
+        let size = QuicRing.blockSize
+        while (blocks.count - first) * size < head + end {
+            blocks.append(QuicRing.pool.tryReceive() ?? U8[>..](repeating: 0, count: size))
+        }
+
+        var done = 0
+        var at = head + index
+        while done < data.count {
+            let block = first + at / size
+            let offset = at % size
+            let length = size - offset < data.count - done ? size - offset : data.count - done
+            blocks[block][offset..<offset + length].copy(from: data[done..<done + length])
+            done += length
+            at += length
+        }
+
+        if end > count {
+            count = end
+        }
+    }
+
+    /// So many bytes from the index appended.
+    fn append(at index: Int, count length: Int, to target: inout U8[>..]) {
+        let size = QuicRing.blockSize
+        var done = 0
+        var at = head + index
+        while done < length {
+            let offset = at % size
+            let part = size - offset < length - done ? size - offset : length - done
+            target.append(contentsOf: blocks[first + at / size][offset..<offset + part])
+            done += part
+            at += part
+        }
+    }
+
+    /// As many bytes as 'target' has, from the index, copied into it.
+    fn copy(at index: Int, into target: inout U8[:]) {
+        let size = QuicRing.blockSize
+        let length = target.count
+        var done = 0
+        var at = head + index
+        while done < length {
+            let offset = at % size
+            let part = size - offset < length - done ? size - offset : length - done
+            target[done..<done + part].copy(from: blocks[first + at / size][offset..<offset + part])
+            done += part
+            at += part
+        }
+    }
+
+    /// The first so many let go, and the blocks they leave empty given
+    /// back to the pool.
+    mutating fn dropFirst(_ length: Int) {
+        if length >= count {
+            for index in first..<blocks.count {
+                giveBack(index)
+            }
+
+            blocks.removeAll(keepingCapacity: true)
+            first = 0
+            head = 0
+            count = 0
+            return
+        }
+
+        head += length
+        count -= length
+        while head >= QuicRing.blockSize {
+            giveBack(first)
+            first += 1
+            head -= QuicRing.blockSize
+        }
+
+        if first >= 16 && first * 2 >= blocks.count {
+            let kept = blocks.count - first
+            for i in 0..<kept {
+                blocks[i] = blocks[first + i]
+            }
+
+            blocks.removeLast(first)
+            first = 0
+        }
+    }
+
+    /// The block of the index given back to the pool, an empty array in
+    /// its place.
+    mutating fn giveBack(_ index: Int) {
+        let block = blocks[index]
+        blocks[index] = []
+        if block.count == QuicRing.blockSize {
+            _ = QuicRing.pool.trySend(block)
+        }
+    }
+}

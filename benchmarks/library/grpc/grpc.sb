@@ -1,0 +1,96 @@
+module GrpcBench
+
+import Sable.Concurrency
+import Sable.Net.Grpc
+import Sable.Net.Http
+import Sable.Serialize.Protobuf
+import Sable.Testing
+import Sable.Time
+import Sable.Web
+import Sable.Web.Grpc
+import Sable.Web.Server
+
+// gRPC over loopback (HTTP/2 without TLS), a server of Sable.Web.Grpc and a
+// channel of Sable.Net.Grpc in one process. "unary" makes so many unary
+// calls, one after another, on one channel, each a small message echoed;
+// "stream" makes one server-streaming call of so many messages. What it
+// comes to is the sum of the ids read back. Its .NET port is Grpc.AspNetCore
+// on Kestrel and Grpc.Net.Client, from grpc.proto, which has these messages.
+
+@protobuf(server: true, source: """
+    syntax = "proto3";
+    package benchgrpc;
+
+    message Point {
+      int64 id = 1;
+      string name = 2;
+      double value = 3;
+    }
+
+    message Count {
+      int32 n = 1;
+    }
+
+    service Points {
+      rpc Echo(Point) returns (Point);
+      rpc Stream(Count) returns (stream Point);
+    }
+    """)
+enum Bench { }
+
+fn point(_ i: Int) -> Bench.Point {
+    var made = Bench.Point()
+    made.id = i
+    made.name = "point"
+    made.value = F64(i) + 0.5
+    return made
+}
+
+struct Served: PointsService {
+    fn echo(_ request: Bench.Point, _ context: GrpcContext) async throws -> Bench.Point {
+        return request
+    }
+
+    fn stream(_ request: Bench.Count, _ responses: GrpcResponseWriter<Bench.Point>, _ context: GrpcContext) async throws {
+        for i in 0..<Int(request.n) {
+            try await responses.send(point(i))
+        }
+    }
+}
+
+fn run(_ client: Bench.PointsClient, _ mode: String, _ count: Int) async -> String {
+    var sum = 0
+    if mode == "unary" {
+        for i in 0..<count {
+            sum += (try! await client.echo(point(i))).id
+        }
+    } else {
+        var asked = Bench.Count()
+        asked.n = I32(count)
+        let call = try! await client.stream(asked)
+        while let got = try! await call.receive() {
+            sum += got.id
+        }
+    }
+
+    return "\(sum)"
+}
+
+@bench(arguments: [("unary", 1000), ("stream", 10000)])
+fn measure(_ b: Bencher, _ mode: String, _ count: Int) async {
+    let app = WebApplication()
+    app.mapGrpcService(Served())
+    let server = HttpServer(options: HttpServerOptions(endpoints: [.loopback(port: 0)]), app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
+    try! await server.start(cancellation: CancellationToken.never)
+    let stop = CancellationTokenSource()
+    let token = stop.token
+    let serving = Task.spawn { try! await server.run(cancellation: token) }
+    var options = GrpcChannelOptions()
+    options.connection.useEnvironmentProxy = false
+    let channel = try! GrpcChannel("http://127.0.0.1:\(server.ports[0])", options: options)
+    let client = Bench.PointsClient(channel)
+    b.check(await b.iterateAsync { await run(client, mode, count) })
+    channel.close()
+    stop.cancel()
+    await serving.value
+}

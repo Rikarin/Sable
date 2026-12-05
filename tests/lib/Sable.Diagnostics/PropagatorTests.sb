@@ -1,0 +1,184 @@
+module PropagatorTests
+
+// The propagators and Baggage (Sable.Diagnostics), tested with '@test': run
+// with
+//     tools/stdlib-coverage.sh Sable.Diagnostics
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Testing
+
+let traceHex = "80f198ee56343ba864fe8b2a57d3eff7"
+let spanHex = "e457b5a2e4d86bd1"
+
+fn headers(_ pairs: [String: String]) -> (String) -> String? {
+    return { name in pairs[name] }
+}
+
+@test(arguments: [
+    ("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1", true), ("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-d", true),
+    ("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-0", false), ("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1", true),
+    ("80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1-05e3ac9a4f6e3b90", true),
+])
+fn aB3HeaderIsRead(_ value: String, _ sampled: Bool) {
+    let context = B3Propagator().extract(headers(["b3": value]))!
+    expect(context.traceId.hex == traceHex && context.spanId.hex == spanHex)
+    expect(context.isSampled == sampled && context.isRemote)
+}
+
+@test(arguments: ["0", "nothex-e457b5a2e4d86bd1-1", "80f198ee56343ba864fe8b2a57d3eff7-nothex-1", "00000000000000000000000000000000-e457b5a2e4d86bd1-1"])
+fn aB3HeaderThatIsNotOneIsNone(_ value: String) {
+    expect(B3Propagator().extract(headers(["b3": value])) == none)
+}
+
+@test
+fn b3HeadersAreReadOneByOne() {
+    let short = B3Propagator().extract(headers(["x-b3-traceid": "64fe8b2a57d3eff7", "x-b3-spanid": spanHex, "x-b3-sampled": "0"]))!
+    expect(short.traceId.hex == "000000000000000064fe8b2a57d3eff7" && !short.isSampled)
+    let debug = B3Propagator().extract(headers(["x-b3-traceid": traceHex, "x-b3-spanid": spanHex, "x-b3-sampled": "0", "x-b3-flags": "1"]))!
+    expect(debug.isSampled)
+    let unsaid = B3Propagator().extract(headers(["x-b3-traceid": traceHex, "x-b3-spanid": spanHex]))!
+    expect(unsaid.isSampled)
+    expect(B3Propagator().extract(headers(["x-b3-traceid": traceHex])) == none)
+    expect(B3Propagator().extract(headers([:])) == none)
+}
+
+@test
+fn b3IsWrittenAsTold() {
+    let context = SpanContext(traceId: TraceId.parse(hex: traceHex)!, spanId: SpanId.parse(hex: spanHex)!, flags: 0)
+    var single: [String: String] = [:]
+    B3Propagator().inject(context) { name, value in single[name] = value }
+    expect(single.count == 1 && single["b3"] == "\(traceHex)-\(spanHex)-0")
+    var nothing: [String: String] = [:]
+    B3Propagator(singleHeader: false).inject(SpanContext(traceId: TraceId(high: 0, low: 0), spanId: SpanId(value: 0))) { name, value in nothing[name] = value }
+    expect(nothing.isEmpty)
+    expect(B3Propagator(singleHeader: false).fields.count == 3 && B3Propagator().fields == ["b3"])
+}
+
+@test(arguments: [
+    ("4bf92f3577b34da6:a3ce929d0e0e4736:0:1", true), ("4bf92f3577b34da6%3Aa3ce929d0e0e4736%3A0%3A0", false),
+    ("4bf92f3577b34da6%3aa3ce929d0e0e4736%3a0%3a3", true), ("abc:def:0:1", true),
+])
+fn jaegersHeaderIsRead(_ value: String, _ sampled: Bool) {
+    let context = JaegerPropagator().extract(headers(["uber-trace-id": value]))!
+    expect(context.isSampled == sampled && context.isRemote)
+}
+
+@test(arguments: ["a:b:c", "x:1:0:1", "1:x:0:1", "1:1:0:z", "0:0:0:1", "\("1".repeated(33)):1:0:1"])
+fn aJaegerHeaderThatIsNotOneIsNone(_ value: String) {
+    expect(JaegerPropagator().extract(headers(["uber-trace-id": value])) == none)
+}
+
+@test
+fn jaegerWritesNothingOfNoSpan() {
+    var written: [String: String] = [:]
+    JaegerPropagator().inject(SpanContext(traceId: TraceId(high: 0, low: 0), spanId: SpanId(value: 0))) { name, value in written[name] = value }
+    expect(written.isEmpty && JaegerPropagator().extract(headers([:])) == none)
+    expect(JaegerPropagator().fields == ["uber-trace-id"])
+}
+
+@test
+fn aCompositeReadsTheFirstFound() {
+    let both = CompositePropagator([TraceContextPropagator(), B3Propagator()])
+    let found = both.extract(headers(["b3": "\(traceHex)-\(spanHex)-1"]))!
+    expect(found.spanId.hex == spanHex)
+    expect(both.extract(headers([:])) == none)
+    let tracer = Tracer("propagator-tests")
+    let listening = Tracing.addListener(SimpleSpanProcessor(InMemorySpanExporter()))
+    var written: [String: String] = [:]
+    tracer.withSpan("outgoing") { _ in
+        both.injectCurrent { name, value in written[name] = value }
+    }
+
+    listening.cancel()
+    expect(written["traceparent"] != none && written["b3"] != none)
+    var empty: [String: String] = [:]
+    both.injectCurrent { name, value in empty[name] = value }
+    expect(empty.isEmpty)
+    expect(TraceContextPropagator().fields == ["traceparent", "tracestate"])
+    expect(both.fields == ["traceparent", "tracestate", "b3"])
+}
+
+@test
+fn baggageIsSetAndRemoved() {
+    let baggage = Baggage().setting("a", "1").setting("b", "2").setting("a", "3")
+    expect(baggage.count == 2 && baggage["a"] == "3" && baggage["c"] == none)
+    let less = baggage.removing("a")
+    expect(less.names == ["b"] && less.values == ["2"])
+    expect(Baggage().isEmpty)
+}
+
+@test
+fn baggageIsCurrentForItsWork() async {
+    let baggage = Baggage().setting("tenant", "acme")
+    let seen = await baggage.withValue {
+        await Task.spawn { Baggage.current["tenant"] }.value
+    }
+    expect(seen == "acme")
+    expect(Baggage.current.isEmpty)
+    var written: [String: String] = [:]
+    Baggage.injectCurrent { name, value in written[name] = value }
+    expect(written.isEmpty)
+}
+
+@test(arguments: [
+    ("a=1,b=2", "a", "1"), (" a = 1 ;prop=x , b=2", "a", "1"), ("k=%E2%9C%93", "k", "\u{2713}"), ("k=%zz%4", "k", "%zz%4"),
+    ("k=%FF", "k", "\u{FFFD}"), ("k=%E0%80%80", "k", "\u{FFFD}\u{FFFD}\u{FFFD}"), ("k=%ED%A0%80", "k", "\u{FFFD}\u{FFFD}\u{FFFD}"),
+    ("k=%F0%80%80%80", "k", "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"), ("k=%F4%90%80%80", "k", "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"),
+    ("k=%F0%9F%98%80", "k", "\u{1F600}"), ("k=%C3", "k", "\u{FFFD}"), ("k=%C3A", "k", "\u{FFFD}A"), ("k=%c3%a9", "k", "\u{E9}"),
+])
+fn aBaggageHeaderIsRead(_ header: String, _ name: String, _ value: String) {
+    expect(Baggage.extract(headers(["baggage": header]))[name] == value)
+}
+
+@test
+fn membersThatAreNotOnesArePassedOver() {
+    let baggage = Baggage.extract(headers(["baggage": "noequals,=nameless,;,ok=1"]))
+    expect(baggage.names == ["ok"])
+    expect(Baggage.extract(headers([:])).isEmpty)
+}
+
+@test
+fn baggageIsWrittenEncoded() {
+    var written: [String: String] = [:]
+    Baggage().setting("user id", "a,b;c=\u{E9}").setting("plain", "A-z_0.9~!").inject { name, value in written[name] = value }
+    expect(written["baggage"] == "user%20id=a%2Cb%3Bc%3D%C3%A9,plain=A-z_0.9~!")
+}
+
+// ---- OT Trace -----------------------------------------------------------------
+
+@test(arguments: [
+    ("4bf92f3577b34da6a3ce929d0e0e4736", "4bf92f3577b34da6a3ce929d0e0e4736", "true", true),
+    ("a3ce929d0e0e4736", "0000000000000000a3ce929d0e0e4736", "TRUE", true),
+    ("a3ce929d0e0e4736", "0000000000000000a3ce929d0e0e4736", "false", false),
+])
+fn otTraceHeadersAreRead(_ sent: String, _ trace: String, _ sampled: String, _ isSampled: Bool) {
+    let context = OtTracePropagator().extract(headers(["ot-tracer-traceid": sent, "ot-tracer-spanid": "00f067aa0ba902b7", "ot-tracer-sampled": sampled]))!
+    expect(context.traceId.hex == trace && context.spanId.hex == "00f067aa0ba902b7")
+    expect(context.isSampled == isSampled && context.isRemote)
+}
+
+@test(arguments: [
+    ["ot-tracer-spanid": "00f067aa0ba902b7"], ["ot-tracer-traceid": "a3ce929d0e0e4736"],
+    ["ot-tracer-traceid": "a3ce929d0e0e47", "ot-tracer-spanid": "00f067aa0ba902b7"],
+    ["ot-tracer-traceid": "a3ce929d0e0e4736", "ot-tracer-spanid": "00f067aa0ba9"],
+    ["ot-tracer-traceid": "zzce929d0e0e4736", "ot-tracer-spanid": "00f067aa0ba902b7"],
+    ["ot-tracer-traceid": "a3ce929d0e0e4736", "ot-tracer-spanid": "zzf067aa0ba902b7"],
+    ["ot-tracer-traceid": "0000000000000000", "ot-tracer-spanid": "00f067aa0ba902b7"],
+])
+fn otTraceHeadersThatAreNotOnesAreNone(_ sent: [String: String]) {
+    expect(OtTracePropagator().extract(headers(sent)) == none)
+}
+
+@test
+fn otTraceSendsTheTracesLowHalf() {
+    let propagator = OtTracePropagator()
+    let context = SpanContext(traceId: TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")!, spanId: SpanId.parse(hex: "00f067aa0ba902b7")!)
+    var written: [String: String] = [:]
+    propagator.inject(context) { name, value in written[name] = value }
+    expect(written == ["ot-tracer-traceid": "a3ce929d0e0e4736", "ot-tracer-spanid": "00f067aa0ba902b7", "ot-tracer-sampled": "true"])
+    expect(propagator.fields == ["ot-tracer-traceid", "ot-tracer-spanid", "ot-tracer-sampled"])
+    var nothing: [String: String] = [:]
+    propagator.inject(Span.invalid.context) { name, value in nothing[name] = value }
+    expect(nothing.isEmpty)
+}

@@ -1,0 +1,490 @@
+module Sable.Logging
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Net
+import Sable.Text
+import Sable.Time
+
+/// A sink that keeps the events it is given, for a test to look at.
+///
+/// ```sable
+/// let sink = InMemoryEventSink()
+/// let log = LoggerConfiguration().writeTo(sink).create()
+/// log.warning("Low {Disk}", "sda")
+/// log.flushNow()
+/// assert(sink.messages == ["Low \"sda\""] && sink.events[0].level == .Warning)
+/// ```
+@immutable
+public final class InMemoryEventSink: LogEventSink {
+    let kept: Mutex<LogEvent[>..]> = Mutex([])
+
+    public init() { }
+
+    public fn emit(_ batch: LogEvent[>..]) async throws(LogSinkError) {
+        kept.withLock { $0.append(contentsOf: batch) }
+    }
+
+    public var events: LogEvent[>..] => kept.withLock { $0 }
+
+    public var messages: String[>..] => events.map { $0.message }
+
+    public fn clear() {
+        kept.withLock { $0.removeAll() }
+    }
+}
+
+/// A sink that writes each event as its formatter makes it — an output
+/// template by default, `JsonEventFormatter` or `ClefFormatter` for JSON —
+/// to standard output, or standard error, or a function of its own.
+@immutable
+public final class ConsoleEventSink: LogEventSink {
+    public let formatter: any LogEventFormatter
+    let output: (String) -> Void
+
+    /// To standard output, or to standard error if told.
+    public init(formatter: any LogEventFormatter = OutputTemplateFormatter(), standardError: Bool = false) {
+        self.formatter = formatter
+        output = standardError ? { text in Runtime.writeError(text) } : { text in Console.write(text) }
+    }
+
+    /// Giving each batch's text to the function.
+    public init(formatter: any LogEventFormatter = OutputTemplateFormatter(), _ write: @escaping @Sendable (String) -> Void) {
+        self.formatter = formatter
+        output = write
+    }
+
+    public fn emit(_ batch: LogEvent[>..]) async throws(LogSinkError) {
+        let text = TextBuilder()
+        for event in batch {
+            let line = formatter.format(event)
+            text.append(line)
+            // A formatter of JSON ends no line of its own.
+            if !line.hasSuffix("\n") {
+                text.append("\n")
+            }
+        }
+
+        output(text.build())
+    }
+}
+
+/// How often a rolling file starts another: never, or each year, month,
+/// day, hour or minute of the events' times (UTC).
+@derive(Equatable, Debug)
+public enum RollingInterval: Sendable {
+    Infinite
+    Year
+    Month
+    Day
+    Hour
+    Minute
+
+    // The part of a file's name for the time: "20261203" for a day.
+    fn key(_ time: UtcDateTime) -> String {
+        return match self {
+            case .Infinite => ""
+            case .Year     => time.format(pattern: "yyyy")
+            case .Month    => time.format(pattern: "yyyyMM")
+            case .Day      => time.format(pattern: "yyyyMMdd")
+            case .Hour     => time.format(pattern: "yyyyMMddHH")
+            case .Minute   => time.format(pattern: "yyyyMMddHHmm")
+        }
+    }
+}
+
+/// A sink that appends its events to a file, Serilog's rolling file: the
+/// path's name has the interval's time put before its extension
+/// ("logs/app-.log" is "logs/app-20261203.log" each day), and a file that
+/// would grow past the size limit is followed by another, "_001", "_002"…
+/// after the time. Of the files of the path, the newest `retain` are kept.
+///
+/// No file is renamed, and each batch is one append of whole lines: two
+/// processes, or two pipelines, may write the same path, each finding the
+/// file to write as it is when it writes.
+///
+/// ```sable
+/// let files = InMemoryFileSystem()
+/// let sink = FileEventSink("logs/app-.log", rolling: .Day, formatter: OutputTemplateFormatter("{Message}{NewLine}"), files: files)
+/// let log = LoggerConfiguration().writeTo(sink).create()
+/// log.info("Started")
+/// log.flushNow()
+/// let name = "logs/app-" + UtcDateTime.now().format(pattern: "yyyyMMdd") + ".log"
+/// assert(String.fromUtf8Lossy(try! files.readBytes(name)) == "Started\n")
+/// ```
+@immutable
+public final class FileEventSink: LogEventSink {
+    public let path: String
+    public let rolling: RollingInterval
+    public let sizeLimit: Int?
+    public let retain: Int?
+    public let formatter: any LogEventFormatter
+    let files: any FileSystem
+    let directory: String
+    let stem: String
+    let ext: String
+
+    // Whether the directory is known to be there.
+    let madeDirectory: Atomic<Bool> = Atomic<Bool>(false)
+
+    public init(
+        _ path: String, rolling: RollingInterval = .Infinite, sizeLimit: Int? = 1_073_741_824, retain: Int? = 31,
+        formatter: any LogEventFormatter = OutputTemplateFormatter("{Timestamp} [{Level:u3}] {Message:lj}{NewLine}{Exception}"),
+        files: any FileSystem = DiskFileSystem()
+    ) {
+        self.path = path
+        self.rolling = rolling
+        self.sizeLimit = sizeLimit
+        self.retain = retain
+        self.formatter = formatter
+        self.files = files
+        let full = FilePath(path)
+        directory = full.parent?.string ?? ""
+        let name = full.fileName ?? path
+        if let (before, after) = name.splitLastOnce(".") {
+            stem = before
+            ext = "." + after
+        } else {
+            stem = name
+            ext = ""
+        }
+    }
+
+    public fn emit(_ batch: LogEvent[>..]) async throws(LogSinkError) {
+        // The events of each period of the interval, to its file: the
+        // key worked out once a second of the events' times.
+        let text = TextBuilder(capacity: batch.count * 96)
+        var key: String? = none
+        var second = Int.min
+        var current = ""
+        for i in 0..<batch.count {
+            if rolling != .Infinite && batch[i].timestamp.secondsSinceEpoch != second {
+                second = batch[i].timestamp.secondsSinceEpoch
+                current = rolling.key(batch[i].timestamp)
+            }
+
+            if let last = key {
+                if last != current {
+                    try written(last, text.build())
+                    text.clear()
+                }
+            }
+
+            key = current
+            formatter.write(batch[i], into: text)
+        }
+
+        if let last = key {
+            try written(last, text.build())
+        }
+    }
+
+    fn written(_ key: String, _ text: String) throws(LogSinkError) {
+        do {
+            try write(key, text)
+        } catch {
+            throw LogSinkError("\(path): \(error.description())")
+        }
+    }
+
+    // The file's name for the period and its sequence number.
+    fn name(_ key: String, _ sequence: Int) -> String {
+        var name = stem + key
+        if sequence > 0 {
+            var digits = "\(sequence)"
+            while digits.count < 3 {
+                digits = "0" + digits
+            }
+
+            name = name + "_" + digits
+        }
+
+        name = name + ext
+        return directory.isEmpty ? name : FilePath(directory).appending(name).string ?? name
+    }
+
+    fn write(_ key: String, _ text: String) throws(IoError) {
+        if !directory.isEmpty && !madeDirectory.load() {
+            if !files.directoryExists(directory) {
+                try files.createDirectory(directory, recursive: true)
+            }
+
+            madeDirectory.store(true)
+        }
+
+        let bytes = text.utf8.toArray()
+        // The last file of the period, and the next where it is full.
+        var sequence = 0
+        while files.exists(name(key, sequence + 1)) {
+            sequence += 1
+        }
+
+        var target = name(key, sequence)
+        // What is there, if anything: one call for both.
+        let size = try? files.metadata(target).size
+        var isNew = size == none
+        if let limit = sizeLimit, let had = size {
+            if had > 0 && had + bytes.count > limit {
+                sequence += 1
+                target = name(key, sequence)
+                isNew = true
+            }
+        }
+
+        do {
+            try files.appendBytes(target, bytes)
+        } catch {
+            // The directory may have been taken away since.
+            madeDirectory.store(false)
+            throw error
+        }
+
+        if isNew {
+            prune()
+        }
+    }
+
+    // The oldest files of the path removed, past those it keeps.
+    fn prune() {
+        guard let keep = retain else {
+            return
+        }
+
+        guard let names = try? files.list(directory.isEmpty ? "." : directory) else {
+            return
+        }
+
+        var mine: String[>..] = []
+        for each in names {
+            if each.hasPrefix(stem) && each.hasSuffix(ext) {
+                mine.append(each)
+            }
+        }
+
+        // The time's digits, then "_001", sort as the files were made.
+        mine.sort()
+        var i = 0
+        while mine.count - i > keep {
+            let old = directory.isEmpty ? mine[i] : FilePath(directory).appending(mine[i]).string ?? mine[i]
+            do {
+                try files.removeFile(old)
+            } catch {
+                SelfLog.write("\(old) cannot be removed: \(error.description())")
+            }
+
+            i += 1
+        }
+    }
+}
+
+/// A Sable.Diagnostics `LogSink` as a pipeline's sink — the systemd
+/// journal's (Sable.Hosting's `JournalLogSink`), a `FileLogSink`, a
+/// `ConsoleSink` — each event a `LogRecord`: its message, its source as
+/// the record's name, its properties as fields of their text.
+@immutable
+public final class LogRecordSink: LogEventSink {
+    public let sink: any LogSink
+
+    public init(_ sink: any LogSink) {
+        self.sink = sink
+    }
+
+    public fn emit(_ batch: LogEvent[>..]) async throws(LogSinkError) {
+        for event in batch {
+            sink.write(LogRecordSink.record(event))
+        }
+
+        sink.flush()
+    }
+
+    /// The record of the event.
+    public static fn record(_ event: LogEvent) -> LogRecord {
+        var fields: Field[>..] = []
+        var name = ""
+        for property in event.properties {
+            if property.name == "SourceContext" {
+                name = property.value.render(format: "l")
+                continue
+            }
+
+            fields.append(field(property.name, property.value.render(format: "l")))
+        }
+
+        if let trace = event.traceId {
+            fields.append(field("trace_id", trace.hex))
+        }
+
+        if let span = event.spanId {
+            fields.append(field("span_id", span.hex))
+        }
+
+        if let error = event.error {
+            fields.append(field("exception", error.description()))
+        }
+
+        return LogRecord(level: event.level, name: name, message: event.template.render(event.properties, format: "l"), fields: fields, time: event.timestamp, template: event.template.text)
+    }
+}
+
+/// How a syslog sink reaches its server: a datagram an event (RFC 5426),
+/// or a TCP connection with each message framed by its length (RFC 6587's
+/// octet counting).
+@derive(Equatable, Debug)
+public enum SyslogTransport: Sendable {
+    Udp
+    Tcp
+}
+
+/// A sink that sends each event to a syslog server as an RFC 5424
+/// message: its priority of the facility and the level, the time, the
+/// host, the application, the process, the template's event id as the
+/// message id, the properties as structured data, and the message.
+///
+/// ```sable
+/// let event = LogEvent(level: .Warning, template: "Disk {Name} low", properties: [LogProperty("Name", .Text("sda"))],
+///     timestamp: UtcDateTime.fromUnix(0))
+/// let line = SyslogSink.message(event, facility: 16, host: "db1", application: "orders", process: 42)
+/// assert(line == "<132>1 1970-01-01T00:00:00Z db1 orders 42 45ef08c6 [meta@32473 Name=\"sda\"] Disk sda low")
+/// ```
+@immutable
+public final class SyslogSink: LogEventSink {
+    public let server: SocketAddress
+    public let transport: SyslogTransport
+    public let facility: Int
+    public let application: String
+    let connection: Mutex<TcpStream?> = Mutex(none)
+
+    /// To the server; facility 16 is local0, the default of most daemons.
+    public init(_ server: SocketAddress, transport: SyslogTransport = .Udp, facility: Int = 16, application: String = "sable") {
+        self.server = server
+        self.transport = transport
+        self.facility = facility
+        self.application = application
+    }
+
+    public fn emit(_ batch: LogEvent[>..]) async throws(LogSinkError) {
+        let host = Platform.hostName
+        let process = Runtime.processId()
+        do {
+            if transport == .Udp {
+                let socket = try UdpSocket.bind(SocketAddress(server.ip.family == .V4 ? IpAddress.v4Any : IpAddress.v6Any, port: 0))
+                defer {
+                    socket.close()
+                }
+
+                for event in batch {
+                    try await socket.send(SyslogSink.message(event, facility: facility, host: host, application: application, process: process).utf8.toArray(), to: server)
+                }
+
+                return
+            }
+
+            var framed: U8[>..] = []
+            for event in batch {
+                let bytes = SyslogSink.message(event, facility: facility, host: host, application: application, process: process).utf8.toArray()
+                framed.append(contentsOf: "\(bytes.count) ".utf8.toArray())
+                framed.append(contentsOf: bytes)
+            }
+
+            let stream = try await stream()
+            do {
+                try await stream.write(framed)
+            } catch {
+                // A connection the server closed is made again, once.
+                connection.withLock { $0 = none }
+                try await self.stream().write(framed)
+            }
+        } catch {
+            throw LogSinkError("syslog \(server): \(error.description())")
+        }
+    }
+
+    fn stream() async throws(IoError) -> TcpStream {
+        if let existing = connection.withLock({ $0 }) {
+            return existing
+        }
+
+        let made = try await TcpStream.connect(server)
+        connection.withLock { $0 = made }
+        return made
+    }
+
+    /// The RFC 5424 message of the event.
+    public static fn message(_ event: LogEvent, facility: Int, host: String, application: String, process: Int) -> String {
+        let severity = match event.level {
+            case .Trace    => 7
+            case .Debug    => 7
+            case .Info     => 6
+            case .Warning  => 4
+            case .Error    => 3
+            case .Critical => 2
+        }
+
+        let data = TextBuilder()
+        if !event.properties.isEmpty {
+            data.append("[meta@32473")
+            for property in event.properties {
+                data.append(" ")
+                data.append(SyslogSink.name(property.name))
+                data.append("=\"")
+                data.append(SyslogSink.escaped(property.value.render(format: "l")))
+                data.append("\"")
+            }
+
+            data.append("]")
+        } else {
+            data.append("-")
+        }
+
+        let text = TextBuilder("<\(facility * 8 + severity)>1 " + event.timestamp.toString() + " " + SyslogSink.field(host) + " " + SyslogSink.field(application))
+        text.append(" \(process) " + ClefFormatter.eventId(event.template.text) + " " + data.build() + " ")
+        text.append(event.template.render(event.properties, format: "l"))
+        if let error = event.error {
+            text.append("\n" + error.description())
+        }
+
+        return text.build()
+    }
+
+    // A header field: printable ASCII, '-' for none.
+    static fn field(_ text: String) -> String {
+        if text.isEmpty {
+            return "-"
+        }
+
+        let buffer = TextBuilder()
+        for c in text {
+            if c.codePoint > 32 && c.codePoint < 127 {
+                buffer.append(c)
+            }
+        }
+
+        return buffer.isEmpty ? "-" : buffer.build()
+    }
+
+    // A parameter's name: at most 32 characters, none of '=', ' ', ']', '"'.
+    static fn name(_ text: String) -> String {
+        let buffer = TextBuilder()
+        for c in text {
+            if c.codePoint > 32 && c.codePoint < 127 && c != '=' && c != ']' && c != '"' && buffer.count < 32 {
+                buffer.append(c)
+            }
+        }
+
+        return buffer.isEmpty ? "_" : buffer.build()
+    }
+
+    static fn escaped(_ text: String) -> String {
+        let buffer = TextBuilder()
+        for c in text {
+            if c == '"' || c == '\\' || c == ']' {
+                buffer.append('\\')
+            }
+
+            buffer.append(c)
+        }
+
+        return buffer.build()
+    }
+}

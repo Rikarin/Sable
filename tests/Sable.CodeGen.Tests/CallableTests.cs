@@ -392,6 +392,181 @@ public sealed class CallableTests {
         Assert.Equal(PropertiesExpected, AssertAgree(Properties).Stdout);
     }
 
+    /// <summary>
+    ///     The attributes written on a member are read as the type's are
+    ///     (#524): a stored field's in its <c>FieldInfo</c>, a member's in its
+    ///     <c>CallableMember</c>, a property's getter and setter each carrying
+    ///     the property's; a generic type's instances share them.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AMembersAttributesAreReadAsValues(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        Assert.Equal("""
+            ["reflectable(callable)"]
+            field intensity: F64 ["Range(0, 10)", "Category(\"Look\")"] 10.0 Look
+            field cached: Int [] -1.0 -
+            member intensity Getter ["Range(0, 10)", "Category(\"Look\")"] 10.0 Look
+            member intensity Setter ["Range(0, 10)", "Category(\"Look\")"] 10.0 Look
+            member toggle Method ["Category(\"Act\")"] -1.0 Act
+            member init Initializer [] -1.0 -
+            box item Getter ["Category(\"Held\")"]
+            box item Setter ["Category(\"Held\")"]
+            box item Getter ["Category(\"Held\")"]
+
+            """, AssertAgree("""
+            module MemberAttributes
+
+            struct Range: Attribute {
+                let low: F64
+                let high: F64
+
+                init(_ low: F64, _ high: F64) {
+                    self.low = low
+                    self.high = high
+                }
+            }
+
+            struct Category: Attribute {
+                let name: String
+                init(_ name: String) { self.name = name }
+            }
+
+            @reflectable(callable)
+            final class Light {
+                @Range(0, 10)
+                @Category("Look")
+                public var intensity: F64 = 1
+
+                var cached: Int = 0
+
+                @Category("Act")
+                public fn toggle() { }
+
+                public init() { }
+            }
+
+            @reflectable(callable)
+            struct Box<T> {
+                @Category("Held")
+                public var item: T
+
+                public init(_ item: T) { self.item = item }
+            }
+
+            fn main() {
+                print(TypeInfo.of(Light.self).attributeNames)
+                for field in TypeInfo.of(Light.self).fields {
+                    print("field \(field.name): \(field.typeName) \(field.attributeNames) \(field.attribute(of: Range.self)?.high ?? -1) \(field.attribute(of: Category.self)?.name ?? "-")")
+                }
+
+                for member in type(of: Light() as any Any).callableMembers {
+                    print("member \(member.name) \(member.kind) \(member.attributeNames) \(member.attribute(of: Range.self)?.high ?? -1) \(member.attribute(of: Category.self)?.name ?? "-")")
+                }
+
+                for member in Box<Int>.callableMembers() where member.kind != .Initializer {
+                    print("box \(member.name) \(member.kind) \(member.attributeNames)")
+                }
+
+                print("box \(Box<String>.callable("item")!.name) \(Box<String>.callable("item")!.kind) \(Box<String>.callable("item")!.attributeNames)")
+            }
+            """).Stdout);
+    }
+
+    /// <summary>
+    ///     An enum's case is made from its <c>Type</c> (#525): each case of a
+    ///     <c>@reflectable(callable)</c> enum is a member, called for it in a
+    ///     box; and <c>Reflect</c> and <c>Mirror</c> of an existential tell of
+    ///     what it holds where that is <c>Reflectable</c>, of the existential
+    ///     where it is not.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AnEnumsCaseIsMadeFromItsTypeAndReadInAnAnyAny(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        Assert.Equal("""
+            Enum 2 Fast Slow
+            2
+            [Fast] [enum] [Mode.Fast]
+            Fast Case case Fast Mode
+            Slow Case case Slow Mode
+            Slow true
+            Slow 1
+            Mode Mode.Slow
+            Circle union ["radius"] ["F64"] ["2.0"] 2.0
+            Point struct x=3
+            existential <any Any> any Any []
+            existential <any Equatable>
+
+            """, AssertAgree("""
+            module EnumCases
+
+            @derive(Equatable, Debug)
+            @reflectable(callable)
+            enum Mode {
+                Fast
+                Slow
+            }
+
+            @reflectable(callable)
+            final class Settings {
+                public var mode: Mode = .Fast
+                public init() { }
+            }
+
+            @reflectable
+            union Shape {
+                Circle(radius: F64)
+                Empty
+            }
+
+            @reflectable
+            @derive(Equatable)
+            struct Point {
+                var x: Int
+            }
+
+            fn main() {
+                let settings: any Any = Settings()
+                let getter = type(of: settings).callable("mode")!
+                let value = try! getter.call(on: settings)
+                let modeType = getter.returnType
+                print("\(modeType.kind) \(modeType.fieldCount) \(modeType.fieldName(at: 0)) \(modeType.fieldName(at: 1))")
+                print(modeType.callableMembers.count)
+                print("[\(Reflect.caseName(value))] [\(Reflect.kind(value))] [\(Mirror(of: value).description)]")
+
+                for member in modeType.callableMembers {
+                    print("\(member.name) \(member.kind) \(member.signature) \(member.returnType == Mode.self ? "Mode" : "?")")
+                }
+
+                // Made by name, handed to the setter, and read back by index.
+                let slow = try! modeType.callable("Slow")!.call()
+                _ = try! type(of: settings).callable("mode", kind: .Setter)!.call(on: settings, slow)
+                print("\(Reflect.caseName(try! getter.call(on: settings))) \((settings as! Settings).mode == .Slow)")
+                let made = try! modeType.callable(modeType.fieldName(at: 1))!.call()
+                var index = -1
+                for i in 0..<modeType.fieldCount where modeType.fieldName(at: i) == Reflect.caseName(made) {
+                    index = i
+                }
+                print("\(Reflect.caseName(made)) \(index)")
+                print("\(Reflect.typeName(made)) \(Reflect.describe(made))")
+
+                let circle: any Any = Shape.Circle(radius: 2.0)
+                print("\(Mirror(of: circle).caseName ?? "") \(Reflect.kind(circle)) \(Reflect.fieldNames(circle)) \(Reflect.fieldTypeNames(circle)) \(Reflect.fieldDescriptions(circle)) \(Reflect.fieldValues(circle)[0]! as! F64)")
+                let point: any Equatable = Point { x: 3 }
+                print("\(Reflect.typeName(point)) \(Reflect.kind(point)) \(Mirror(of: point).fields[0].name)=\(Mirror(of: point).fields[0].description)")
+
+                // What is not Reflectable is the existential, as it was.
+                let number: any Any = 3
+                print("\(Reflect.kind(number)) \(Reflect.describe(number)) \(Reflect.typeName(number)) \(Reflect.fieldNames(number))")
+                let text: any Equatable = "t"
+                print("\(Reflect.kind(text)) \(Mirror(of: text).description)")
+            }
+            """).Stdout);
+    }
+
     /// <summary>A program none of whose types asks holds none of it: nothing registered, no descriptor, no member kept for it.</summary>
     [Fact]
     public void AProgramThatDoesNotAskHoldsNoneOfIt() {

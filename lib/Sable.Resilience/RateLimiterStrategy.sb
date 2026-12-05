@@ -1,0 +1,66 @@
+module Sable.Resilience
+
+import Sable.Concurrency
+import Sable.RateLimiting
+import Sable.Time
+
+/// What a pipeline's rate limiter throws for a call it refused: Polly's
+/// `RateLimiterRejectedException`.
+///
+/// ```sable
+/// let pipeline = ResiliencePipelineBuilder<Int>(clock: TestClock())
+///     .addConcurrencyLimiter(permitLimit: 1)
+///     .build()
+/// let gate = Channel<Int>()
+/// let first = Task.spawn { try! await pipeline.execute { await gate.receive() ?? 0 } }
+/// await Task.settle()
+/// let refused = await pipeline.executeOutcome { 2 }
+/// assert(refused.error is RateLimiterRejectedError)
+/// await gate.send(1)
+/// assert(await first.value == 1)
+/// ```
+@derive(Equatable, Debug)
+public struct RateLimiterRejectedError: Error {
+    /// How long until a permit might be had, where the limiter can tell.
+    public let retryAfter: Duration?
+
+    public init(retryAfter: Duration?) {
+        self.retryAfter = retryAfter
+    }
+
+    public fn description() -> String {
+        if let after = retryAfter {
+            return "the rate limiter refused the call; again in \(after)"
+        }
+
+        return "the rate limiter refused the call"
+    }
+}
+
+// Polly's rate limiter strategy: a permit for the call, waited for in the
+// limiter's queue, and given back as the call ends.
+@immutable
+final class RateLimiterStrategy<T>: Sendable {
+    let limiter: any RateLimiter
+
+    init(_ limiter: any RateLimiter) {
+        self.limiter = limiter
+    }
+
+    fn execute(_ next: @escaping @Sendable async () throws -> T, _ context: PipelineContext<T>) async throws -> T {
+        let lease = try await limiter.acquire(permits: 1, cancellation: CancellationToken.never)
+        if !lease.isAcquired {
+            context.telemetry.report("RateLimiter", "OnRateLimiterRejected", duration: lease.retryAfter)
+            throw RateLimiterRejectedError(retryAfter: lease.retryAfter)
+        }
+
+        do {
+            let value = try await next()
+            lease.release()
+            return value
+        } catch {
+            lease.release()
+            throw error
+        }
+    }
+}

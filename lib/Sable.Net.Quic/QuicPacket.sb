@@ -1,0 +1,207 @@
+module Sable.Net.Quic
+
+import Sable.Crypto
+
+/// What the unprotected part of a packet's header says (RFC 9000 §17): the
+/// kind, version and connection ids, the token of an Initial, and where
+/// the packet number begins and the packet ends.
+struct QuicPacketHeader: Sendable {
+    /// 0 Initial, 1 0-RTT, 2 Handshake, 3 Retry, 4 a short header, 5
+    /// Version Negotiation.
+    var kind: Int = 4
+    var version: Int = 1
+
+    /// Its connection ids and token, of the datagram's bytes.
+    var destination: U8[:] = []
+    var source: U8[:] = []
+    var token: U8[:] = []
+
+    /// Where its packet number begins, and where the packet ends, in the
+    /// datagram.
+    var numberAt: Int = 0
+    var end: Int = 0
+
+    init() { }
+
+    var isLong: Bool => kind != 4
+
+    static var initial: Int => 0
+    static var zeroRtt: Int => 1
+    static var handshake: Int => 2
+    static var retry: Int => 3
+    static var short: Int => 4
+    static var versionNegotiation: Int => 5
+
+    /// The header of the packet at 'at' in the datagram; a short header's
+    /// Destination Connection ID is 'idLength' bytes. None for one that
+    /// cannot be read.
+    static fn parse(_ datagram: U8[:], at start: Int, idLength: Int) -> QuicPacketHeader? {
+        var header = QuicPacketHeader()
+        if start >= datagram.count {
+            return none
+        }
+
+        let first = Int(datagram[start])
+        var at = start + 1
+        if (first & 0x80) == 0 {
+            if datagram.count < at + idLength {
+                return none
+            }
+
+            header.destination = datagram[at..<at + idLength]
+            header.numberAt = at + idLength
+            header.end = datagram.count
+            return header
+        }
+
+        if datagram.count < at + 5 {
+            return none
+        }
+
+        header.version = Int(datagram[at]) << 24 | Int(datagram[at + 1]) << 16 | Int(datagram[at + 2]) << 8 | Int(datagram[at + 3])
+        at += 4
+        let destinationLength = Int(datagram[at])
+        at += 1
+        if destinationLength > 20 && header.version == 1 || datagram.count < at + destinationLength + 1 {
+            return none
+        }
+
+        header.destination = datagram[at..<at + destinationLength]
+        at += destinationLength
+        let sourceLength = Int(datagram[at])
+        at += 1
+        if sourceLength > 20 && header.version == 1 || datagram.count < at + sourceLength {
+            return none
+        }
+
+        header.source = datagram[at..<at + sourceLength]
+        at += sourceLength
+        if header.version == 0 {
+            header.kind = QuicPacketHeader.versionNegotiation
+            header.numberAt = at
+            header.end = datagram.count
+            return header
+        }
+
+        header.kind = first >> 4 & 0x03
+        if header.version != 1 {
+            // Of another version: nothing more is read of it.
+            header.numberAt = at
+            header.end = datagram.count
+            return header
+        }
+
+        if header.kind == QuicPacketHeader.retry {
+            header.numberAt = at
+            header.end = datagram.count
+            return header
+        }
+
+        var reader = QuicReader(sharing: datagram.toArray(), from: at, to: datagram.count)
+        if header.kind == QuicPacketHeader.initial {
+            guard let length = try? reader.varint(), reader.at + length <= datagram.count else {
+                return none
+            }
+
+            header.token = datagram[reader.at..<reader.at + length]
+            reader.at += length
+        }
+
+        guard let length = try? reader.varint() else {
+            return none
+        }
+
+        if reader.at + length > datagram.count || length < 1 {
+            return none
+        }
+
+        header.numberAt = reader.at
+        header.end = reader.at + length
+        return header
+    }
+
+    /// The packet number of a truncated one of so many bytes, nearest the
+    /// next expected after the largest received (RFC 9000 §A.3).
+    static fn decodeNumber(_ truncated: Int, length: Int, largest: Int) -> Int {
+        let expected = largest + 1
+        let window = 1 << (8 * length)
+        let half = window / 2
+        let mask = window - 1
+        let candidate = (expected & ~mask) | truncated
+        if candidate <= expected - half && candidate < (1 << 62) - window {
+            return candidate + window
+        }
+
+        if candidate > expected + half && candidate >= window {
+            return candidate - window
+        }
+
+        return candidate
+    }
+
+    /// How many bytes the packet number is sent in, given the largest
+    /// acknowledged (RFC 9000 §A.2): enough for twice the packets in
+    /// flight.
+    static fn numberLength(_ number: Int, largestAcked: Int) -> Int {
+        let unacked = largestAcked < 0 ? number + 1 : number - largestAcked
+        let range = 2 * unacked
+        if range < 1 << 7 {
+            return 1
+        }
+
+        if range < 1 << 15 {
+            return 2
+        }
+
+        if range < 1 << 23 {
+            return 3
+        }
+
+        return 4
+    }
+
+    /// A Version Negotiation packet (RFC 9000 §17.2.1) answering a packet of
+    /// those connection ids: version 1 is the one offered.
+    static fn versionNegotiation(destination: U8[:], source: U8[:]) -> U8[>..] {
+        var packet: U8[>..] = [U8(0x80 | Int(SecureRandom.bytes(1)[0]) & 0x7F), 0, 0, 0, 0]
+        packet.append(U8(destination.count))
+        packet.append(contentsOf: destination)
+        packet.append(U8(source.count))
+        packet.append(contentsOf: source)
+        packet.append(contentsOf: [0, 0, 0, 1])
+        return packet
+    }
+
+    /// A Retry packet (RFC 9000 §17.2.5) to a client of the Source
+    /// Connection ID, from the new id, with the token, its tag of the
+    /// client's original Destination Connection ID.
+    static fn retry(destination: U8[:], source: U8[:], token: U8[:], originalDestination: U8[:]) -> U8[>..] {
+        var packet: U8[>..] = [U8(0xF0 | Int(SecureRandom.bytes(1)[0]) & 0x0F), 0, 0, 0, 1]
+        packet.append(U8(destination.count))
+        packet.append(contentsOf: destination)
+        packet.append(U8(source.count))
+        packet.append(contentsOf: source)
+        packet.append(contentsOf: token)
+        packet.append(contentsOf: retryIntegrityTag(originalConnectionId: originalDestination, retry: packet))
+        return packet
+    }
+
+    /// A stateless reset (RFC 9000 §10.3): random bytes that look like a
+    /// short header packet, the token last; shorter than the packet it
+    /// answers, so that two endpoints cannot reset each other forever.
+    static fn statelessReset(token: U8[:], answering count: Int) -> U8[>..]? {
+        var length = count - 1
+        if length > 43 {
+            length = 43
+        }
+
+        if length < 21 {
+            return none
+        }
+
+        var packet = SecureRandom.bytes(length - 16)
+        packet[0] = (packet[0] & 0x3F) | 0x40
+        packet.append(contentsOf: token)
+        return packet
+    }
+}

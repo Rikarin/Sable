@@ -1,0 +1,333 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Net
+import Sable.Net.Grpc
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Time
+
+/// The sampler Jaeger tells: it asks the Jaeger agent or collector for the
+/// service's sampling strategy every so often — over HTTP (GET
+/// `<endpoint>?service=<name>`, Jaeger's HTTP sampling API), or over gRPC
+/// (the SamplingManager's GetSamplingStrategy, `init(serviceName:channel:)`)
+/// — and samples as it says: a share of traces (probabilistic), so many
+/// traces a second (rate limiting), or each operation (span name) its own
+/// share, the rest the default's with a lower bound of traces a second.
+/// Until it is first told, the initial sampler decides. OpenTelemetry's
+/// JaegerRemoteSampler (OTEL_TRACES_SAMPLER=jaeger_remote, whose endpoint
+/// is taken as the HTTP one).
+///
+/// ```sable
+/// let jaeger = FakeHttpHandler()
+/// jaeger.respond(.ok, text: "{\"strategyType\":\"PROBABILISTIC\",\"probabilisticSampling\":{\"samplingRate\":1.0}}")
+/// let sampler = JaegerRemoteSampler(serviceName: "orders", initialSampler: AlwaysOffSampler(), pipeline: jaeger)
+/// let id = TraceId.random()
+/// assert(sampler.shouldSample(traceId: id, parent: none, name: "GET /", kind: .Server) == .Drop)
+/// assert(await sampler.poll())
+/// assert(sampler.shouldSample(traceId: id, parent: none, name: "GET /", kind: .Server) == .RecordAndSample)
+/// assert(jaeger.requests[0].url.href == "http://localhost:5778/sampling?service=orders")
+/// ```
+@immutable
+public final class JaegerRemoteSampler: Sampler {
+    public let serviceName: String
+
+    /// Where the strategies are asked for: the agent's
+    /// http://localhost:5778/sampling unless given.
+    public let endpoint: String
+
+    /// How often they are asked for.
+    public let pollingInterval: Duration
+
+    let source: JaegerSource
+    let strategy: Mutex<JaegerStrategy>
+    let now: () -> Int
+
+    /// A sampler of the service, asking the endpoint every interval once
+    /// `start`ed, through the pipeline; the initial sampler deciding until
+    /// told. 'now' is the monotonic clock in nanoseconds, which a rate
+    /// limit is kept by: a test's own.
+    public init(
+        serviceName: String, endpoint: String = "http://localhost:5778/sampling", pollingInterval: Duration = Duration.seconds(60),
+        initialSampler: any Sampler = TraceIdRatioSampler(0.001), pipeline: any HttpHandler = Resource.directHandler(),
+        now: @escaping @Sendable () -> Int = Runtime.monotonicNanoseconds
+    ) {
+        self.serviceName = serviceName
+        self.endpoint = endpoint
+        self.pollingInterval = pollingInterval
+        self.now = now
+        source = .Http(HttpClient(pipeline, timeout: Duration.seconds(10)))
+        strategy = Mutex(JaegerStrategy.Initial(initialSampler))
+    }
+
+    /// A sampler of the service asking Jaeger's SamplingManager over the
+    /// gRPC channel (the collector's port 14250), every interval once
+    /// `start`ed; otherwise as `init(serviceName:endpoint:)`.
+    ///
+    /// ```sable
+    /// let channel = try! GrpcChannel("http://localhost:14250")
+    /// let sampler = JaegerRemoteSampler(serviceName: "orders", channel: channel, initialSampler: AlwaysOnSampler())
+    /// assert(sampler.endpoint == "http://localhost:14250/")
+    /// assert(sampler.description == "JaegerRemoteSampler{AlwaysOnSampler}")
+    /// ```
+    public init(
+        serviceName: String, channel: GrpcChannel, pollingInterval: Duration = Duration.seconds(60), initialSampler: any Sampler = TraceIdRatioSampler(0.001),
+        now: @escaping @Sendable () -> Int = { Runtime.monotonicNanoseconds() }
+    ) {
+        self.serviceName = serviceName
+        endpoint = channel.address.href
+        self.pollingInterval = pollingInterval
+        self.now = now
+        source = .Grpc(OtlpProto.SamplingManagerClient(channel, options: GrpcCallOptions(timeout: Duration.seconds(10))))
+        strategy = Mutex(JaegerStrategy.Initial(initialSampler))
+    }
+
+    public fn shouldSample(traceId: TraceId, parent: SpanContext?, name: String, kind: SpanKind) -> SamplingDecision {
+        let current = strategy.withLock { $0 }
+        match current {
+            case .Initial(let sampler) => {
+                return sampler.shouldSample(traceId: traceId, parent: parent, name: name, kind: kind)
+            }
+            case .Ratio(let sampler) => {
+                return sampler.shouldSample(traceId: traceId, parent: parent, name: name, kind: kind)
+            }
+            case .Limited(let limiter) => {
+                return limiter.take(now()) ? .RecordAndSample : .Drop
+            }
+            case .PerOperation(let operations, let fallback, let lowerBound) => {
+                let sampler = operations[name] ?? fallback
+                if sampler.shouldSample(traceId: traceId, parent: parent, name: name, kind: kind) == .RecordAndSample {
+                    return .RecordAndSample
+                }
+
+                return lowerBound.take(now()) ? .RecordAndSample : .Drop
+            }
+        }
+    }
+
+    public var description: String {
+        get {
+            let current = strategy.withLock { $0 }
+            let inner = match current {
+                case .Initial(let sampler)               => sampler.description
+                case .Ratio(let sampler)                 => sampler.description
+                case .Limited(let limiter)               => "RateLimitingSampler{\(limiter.perSecond)}"
+                case .PerOperation(let operations, _, _) => "PerOperationSampler{\(operations.count) operations}"
+            }
+
+            return "JaegerRemoteSampler{\(inner)}"
+        }
+    }
+
+    /// The strategy asked for once, and taken: whether one came that it
+    /// knows.
+    @discardable
+    public fn poll() async -> Bool {
+        match source {
+            case .Http(let client) => {
+                let text: String? = await Instrumentation.suppressed {
+                    do {
+                        let response = try await client.get(endpoint + "?service=" + PercentEncoding.encode(serviceName, .Component))
+                        let body = try await response.body.text(limit: 1 << 20)
+                        return response.isSuccess ? body : none
+                    } catch {
+                        return none
+                    }
+                }
+
+                guard let json = text else {
+                    return false
+                }
+
+                return apply(json)
+            }
+            case .Grpc(let manager) => {
+                var request = OtlpProto.SamplingStrategyParameters()
+                request.serviceName = serviceName
+                let answer: OtlpProto.SamplingStrategyResponse? = await Instrumentation.suppressed {
+                    return try? await manager.getSamplingStrategy(request)
+                }
+
+                guard let response = answer else {
+                    return false
+                }
+
+                guard let parsed = JaegerRemoteSampler.told(response, now()) else {
+                    return false
+                }
+
+                strategy.withLock { $0 = parsed }
+                return true
+            }
+        }
+    }
+
+    /// The strategy of the JSON Jaeger answers with taken: whether it was
+    /// one.
+    ///
+    /// ```sable
+    /// let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler())
+    /// assert(sampler.apply("{\"strategyType\":\"RATE_LIMITING\",\"rateLimitingSampling\":{\"maxTracesPerSecond\":5}}"))
+    /// assert(sampler.description == "JaegerRemoteSampler{RateLimitingSampler{5.0}}")
+    /// assert(!sampler.apply("{}") && !sampler.apply("not json"))
+    /// ```
+    @discardable
+    public fn apply(_ json: String) -> Bool {
+        guard let parsed = JaegerRemoteSampler.parse(json, now()) else {
+            return false
+        }
+
+        strategy.withLock { $0 = parsed }
+        return true
+    }
+
+    /// The task that polls every interval until cancelled.
+    public fn start() -> Task<Void> {
+        let interval = pollingInterval
+        return Task.detached {
+            while !Task.isCancelled {
+                _ = await self.poll()
+                do {
+                    try await Task.sleep(nanoseconds: interval.totalNanoseconds)
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    static fn parse(_ json: String, _ time: Int) -> JaegerStrategy? {
+        guard let root = try? Sable.Serialize.parse(bytes: json.utf8.toArray()) else {
+            return none
+        }
+
+        if let operations = Sable.Serialize.field(root, "operationSampling") {
+            let fallback = TraceIdRatioSampler(JaegerRemoteSampler.number(operations, "defaultSamplingProbability") ?? 0.001)
+            let lowerBound = JaegerRemoteSampler.number(operations, "defaultLowerBoundTracesPerSecond") ?? 0.0
+            var each: [String: TraceIdRatioSampler] = [:]
+            if let strategies = Sable.Serialize.field(operations, "perOperationStrategies") {
+                for item in itemsOf(strategies) {
+                    guard let name = Sable.Serialize.field(item, "operation") else {
+                        continue
+                    }
+
+                    guard let probabilistic = Sable.Serialize.field(item, "probabilisticSampling") else {
+                        continue
+                    }
+
+                    if let operation = asText(name) {
+                        each[operation] = TraceIdRatioSampler(JaegerRemoteSampler.number(probabilistic, "samplingRate") ?? 0.0)
+                    }
+                }
+            }
+
+            return .PerOperation(each, fallback, JaegerRateLimiter(lowerBound, time))
+        }
+
+        if let probabilistic = Sable.Serialize.field(root, "probabilisticSampling") {
+            if let rate = JaegerRemoteSampler.number(probabilistic, "samplingRate") {
+                return .Ratio(TraceIdRatioSampler(rate))
+            }
+        }
+
+        if let limiting = Sable.Serialize.field(root, "rateLimitingSampling") {
+            if let perSecond = JaegerRemoteSampler.number(limiting, "maxTracesPerSecond") {
+                return .Limited(JaegerRateLimiter(perSecond, time))
+            }
+        }
+
+        return none
+    }
+
+    static fn number(_ object: JsonValue, _ key: String) -> F64? {
+        guard let value = Sable.Serialize.field(object, key) else {
+            return none
+        }
+
+        return asNumber(value)
+    }
+}
+
+extension JaegerRemoteSampler {
+    // The strategy of the SamplingManager's answer: its operations' when it
+    // has them, else the kind it names. A field proto3 leaves out reads as
+    // zero, as Jaeger's own samplers take it.
+    static fn told(_ response: OtlpProto.SamplingStrategyResponse, _ time: Int) -> JaegerStrategy? {
+        if let operations = response.operationSampling {
+            var each: [String: TraceIdRatioSampler] = [:]
+            for item in operations.perOperationStrategies {
+                if let probabilistic = item.probabilisticSampling {
+                    each[item.operation] = TraceIdRatioSampler(probabilistic.samplingRate)
+                }
+            }
+
+            return .PerOperation(each, TraceIdRatioSampler(operations.defaultSamplingProbability), JaegerRateLimiter(operations.defaultLowerBoundTracesPerSecond, time))
+        }
+
+        if response.strategyType == OtlpProto.SamplingStrategyType.rateLimiting {
+            if let limiting = response.rateLimitingSampling {
+                return .Limited(JaegerRateLimiter(F64(limiting.maxTracesPerSecond), time))
+            }
+
+            return none
+        }
+
+        if let probabilistic = response.probabilisticSampling {
+            return .Ratio(TraceIdRatioSampler(probabilistic.samplingRate))
+        }
+
+        return none
+    }
+}
+
+// Where the strategies are asked for.
+union JaegerSource: Sendable {
+    Http(HttpClient)
+    Grpc(OtlpProto.SamplingManagerClient)
+}
+
+// What the sampler was last told.
+union JaegerStrategy: Sendable {
+    Initial(any Sampler)
+    Ratio(TraceIdRatioSampler)
+    Limited(JaegerRateLimiter)
+    PerOperation([String: TraceIdRatioSampler], TraceIdRatioSampler, JaegerRateLimiter)
+}
+
+// So many a second, as a bucket of that many credits filled as time
+// passes (Jaeger's rate limiter): a trace takes one, where one is left.
+@immutable
+final class JaegerRateLimiter: Sendable {
+    let perSecond: F64
+    let state: Mutex<(F64, Int)>
+
+    init(_ perSecond: F64, _ time: Int) {
+        self.perSecond = perSecond
+        let full = perSecond < 1.0 ? 1.0 : perSecond
+        state = Mutex((perSecond > 0.0 ? full : 0.0, time))
+    }
+
+    fn take(_ time: Int) -> Bool {
+        if perSecond <= 0.0 {
+            return false
+        }
+
+        return state.withLock { held in
+            let most = perSecond < 1.0 ? 1.0 : perSecond
+            let passed = F64(time - held.1) / 1e9
+            var credits = held.0 + passed * perSecond
+            if credits > most {
+                credits = most
+            }
+
+            if credits < 1.0 {
+                held = (credits, time)
+                return false
+            }
+
+            held = (credits - 1.0, time)
+            return true
+        }
+    }
+}

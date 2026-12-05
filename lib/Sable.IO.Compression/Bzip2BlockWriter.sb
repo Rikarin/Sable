@@ -1,0 +1,470 @@
+module Sable.IO.Compression
+
+/// What writes a bzip2 block: the rotations of its bytes sorted by doubling
+/// how much of each is compared, the last byte of each moved to the front of
+/// a list, and the symbols of that in groups of 50 by six tables at most,
+/// chosen and made again four times, as bzip2 does.
+final class Bzip2BlockWriter {
+    let capacity: Int
+
+    /// The rotations, by where they start, and the work of sorting them: 4
+    /// bytes a byte of the block each.
+    let order: Block
+    let other: Block
+    let rank: Block
+    let heads: Block
+
+    /// The symbols, two bytes each, and the selectors.
+    let symbols: Block
+    let selectors: Block
+
+    /// Each table's frequencies (a U32 a symbol), lengths and codes.
+    let frequencies: Block
+    let lengths: Block
+    let codes: Block
+    let work: Block
+
+    init(capacity: Int) {
+        self.capacity = capacity
+        order = Block(count: 4 * capacity + 64)
+        other = Block(count: 4 * capacity + 64)
+        rank = Block(count: 4 * capacity + 64)
+        heads = Block(count: 4 * capacity + 64)
+        symbols = Block(count: 2 * capacity + 64)
+        selectors = Block(count: capacity / 50 + 64)
+        frequencies = Block(count: 6 * 258 * 4)
+        lengths = Block(count: 6 * 258)
+        codes = Block(count: 6 * 258 * 4)
+        work = Block(count: 4 * 258 + 256)
+    }
+
+    /// The most bytes a block of so many is written as, and 8 more.
+    static fn bound(_ count: Int) -> Int {
+        return 3 * count + 40_000
+    }
+
+    /// The rotations of the 'count' bytes at 'block' in order, in 'order':
+    /// where the first is in it.
+    unsafe fn sort(_ block: Int, _ count: Int) -> Int {
+        let n = count
+        var sa = order.address
+        var tmp = other.address
+        let rank = self.rank.address
+        let heads = self.heads.address
+
+        // By their first byte.
+        let starts = Block(count: 257 * 8, zeroed: true)
+        var i = 0
+        while i < n {
+            let slot = starts.address &+ 8 &* (load8(block &+ i) &+ 1)
+            store64(load64(slot) &+ 1, slot)
+            i = i &+ 1
+        }
+
+        i = 1
+        while i <= 256 {
+            let slot = starts.address &+ 8 &* i
+            store64(load64(slot) &+ load64(slot &- 8), slot)
+            i = i &+ 1
+        }
+
+        i = 0
+        while i < n {
+            let byte = load8(block &+ i)
+            store32((load64(starts.address &+ 8 &* byte) unchecked as U32), rank &+ 4 &* i)
+            i = i &+ 1
+        }
+
+        i = 0
+        while i < n {
+            let slot = starts.address &+ 8 &* load8(block &+ i)
+            let at = load64(slot) unchecked as Int
+            store64((at &+ 1) unchecked as U64, slot)
+            store32(i unchecked as U32, sa &+ 4 &* at)
+            i = i &+ 1
+        }
+
+        // Then by twice as much, each time: those whose first k bytes are the
+        // same by the k after them, which are sorted already.
+        var k = 1
+        while k < n {
+            i = 0
+            while i < n {
+                store32(i unchecked as U32, heads &+ 4 &* i)
+                i = i &+ 1
+            }
+
+            var p = 0
+            while p < n {
+                var j = (load32(sa &+ 4 &* p) unchecked as Int) &- k
+                if j < 0 {
+                    j = j &+ n
+                }
+
+                let group = load32(rank &+ 4 &* j) unchecked as Int
+                let slot = heads &+ 4 &* group
+                let at = load32(slot) unchecked as Int
+                store32((at &+ 1) unchecked as U32, slot)
+                store32(j unchecked as U32, tmp &+ 4 &* at)
+                p = p &+ 1
+            }
+
+            // The new groups, in 'heads' and then as the ranks.
+            var groups = 0
+            var start = 0
+            var previous = -1
+            var previousNext = -1
+            p = 0
+            while p < n {
+                let a = load32(tmp &+ 4 &* p) unchecked as Int
+                var b = a &+ k
+                if b >= n {
+                    b = b &- n
+                }
+
+                let first = load32(rank &+ 4 &* a) unchecked as Int
+                let second = load32(rank &+ 4 &* b) unchecked as Int
+                if first != previous || second != previousNext {
+                    start = p
+                    groups = groups &+ 1
+                    previous = first
+                    previousNext = second
+                }
+
+                store32(start unchecked as U32, heads &+ 4 &* a)
+                p = p &+ 1
+            }
+
+            copyBytes(from: heads, to: rank, 4 &* n)
+            let swap = sa
+            sa = tmp
+            tmp = swap
+            if groups == n {
+                break
+            }
+
+            k = k &* 2
+        }
+
+        if sa != order.address {
+            copyBytes(from: sa, to: order.address, 4 &* n)
+        }
+
+        var first = 0
+        while load32(order.address &+ 4 &* first) != 0 {
+            first = first &+ 1
+        }
+
+        return first
+    }
+
+    /// A block of 'count' bytes at 'block', whose CRC is 'crc', written.
+    unsafe fn write(_ block: Int, _ count: Int, crc: U32, into writer: inout BzWriter) {
+        let origin = self.sort(block, count)
+
+        // Which bytes are used, and their places among those.
+        var used = 0
+        let places = Block(count: 256)
+        let inUse = Block(count: 256, zeroed: true)
+        var i = 0
+        while i < count {
+            store8(1, inUse.address &+ load8(block &+ i))
+            i = i &+ 1
+        }
+
+        i = 0
+        while i < 256 {
+            if load8(inUse.address &+ i) != 0 {
+                store8(used, places.address &+ i)
+                used = used &+ 1
+            }
+
+            i = i &+ 1
+        }
+
+        let alphabet = used &+ 2
+        let end = used &+ 1
+
+        // The last bytes of the rotations moved to the front, and runs of the
+        // first written in base 2.
+        let list = Block(count: 256 + 64)
+        i = 0
+        while i < used {
+            store8(i, list.address &+ i)
+            i = i &+ 1
+        }
+
+        let frequencies = self.frequencies.address
+        fillBytes(frequencies, with: 0, 258 * 4)
+        let symbols = self.symbols.address
+        var symbolCount = 0
+        var zeros = 0
+        i = 0
+        while i <= count {
+            var place = 0
+            if i < count {
+                var at = (load32(order.address &+ 4 &* i) unchecked as Int) &- 1
+                if at < 0 {
+                    at = at &+ count
+                }
+
+                let wanted = load8(places.address &+ load8(block &+ at))
+                while load8(list.address &+ place) != wanted {
+                    place = place &+ 1
+                }
+
+                if place == 0 {
+                    zeros = zeros &+ 1
+                    i = i &+ 1
+                    continue
+                }
+
+                copyBytes(from: list.address, to: list.address &+ 1, place)
+                store8(wanted, list.address)
+            }
+
+            if zeros > 0 {
+                var run = zeros &- 1
+                while true {
+                    let symbol = run & 1
+                    store16(symbol, symbols &+ 2 &* symbolCount)
+                    symbolCount = symbolCount &+ 1
+                    store32(load32(frequencies &+ 4 &* symbol) &+ 1, frequencies &+ 4 &* symbol)
+                    if run < 2 {
+                        break
+                    }
+
+                    run = (run &- 2) >> 1
+                }
+
+                zeros = 0
+            }
+
+            let symbol = i < count ? place &+ 1 : end
+            store16(symbol, symbols &+ 2 &* symbolCount)
+            symbolCount = symbolCount &+ 1
+            store32(load32(frequencies &+ 4 &* symbol) &+ 1, frequencies &+ 4 &* symbol)
+            i = i &+ 1
+        }
+
+        let groups = symbolCount < 200 ? 2 : (symbolCount < 600 ? 3 : (symbolCount < 1200 ? 4 : (symbolCount < 2400 ? 5 : 6)))
+        let selectorCount = self.chooseTables(groups, alphabet, symbolCount)
+
+        // The block.
+        writer.write(0x31_4159, 24)
+        writer.write(0x26_5359, 24)
+        writer.write((crc >> 16) unchecked as Int, 16)
+        writer.write((crc & 0xFFFF) unchecked as Int, 16)
+        writer.write(0, 1)
+        writer.write(origin, 24)
+        var ranges = 0
+        i = 0
+        while i < 16 {
+            var anyUsed = 0
+            var j = 0
+            while j < 16 {
+                anyUsed = anyUsed | load8(inUse.address &+ 16 &* i &+ j)
+                j = j &+ 1
+            }
+
+            ranges = ranges << 1 | anyUsed
+            i = i &+ 1
+        }
+
+        writer.write(ranges, 16)
+        i = 0
+        while i < 16 {
+            if (ranges >> (15 &- i) & 1) != 0 {
+                var bits = 0
+                var j = 0
+                while j < 16 {
+                    bits = bits << 1 | load8(inUse.address &+ 16 &* i &+ j)
+                    j = j &+ 1
+                }
+
+                writer.write(bits, 16)
+            }
+
+            i = i &+ 1
+        }
+
+        writer.write(groups, 3)
+        writer.write(selectorCount, 15)
+        var tableOrder: U64 = 0x0504_0302_0100
+        i = 0
+        while i < selectorCount {
+            let chosen = (load8(selectors.address &+ i)) unchecked as U64
+            var j = 0
+            while (tableOrder >> ((8 &* j) unchecked as U64) & 0xFF) != chosen {
+                writer.write(1, 1)
+                j = j &+ 1
+            }
+
+            writer.write(0, 1)
+            let shift = (8 &* j) unchecked as U64
+            let below = tableOrder & ((1 << shift) &- 1)
+            tableOrder = (tableOrder & ~((1 << (shift &+ 8)) &- 1)) | below << 8 | chosen
+            i = i &+ 1
+        }
+
+        var t = 0
+        while t < groups {
+            let lengths = self.lengths.address &+ 258 &* t
+            var current = load8(lengths)
+            writer.write(current, 5)
+            var s = 0
+            while s < alphabet {
+                let length = load8(lengths &+ s)
+                while current < length {
+                    writer.write(2, 2)
+                    current = current &+ 1
+                }
+
+                while current > length {
+                    writer.write(3, 2)
+                    current = current &- 1
+                }
+
+                writer.write(0, 1)
+                s = s &+ 1
+            }
+
+            self.makeCodes(t, alphabet)
+            t = t &+ 1
+        }
+
+        var group = 0
+        var p = 0
+        while p < symbolCount {
+            let table = load8(selectors.address &+ group)
+            let codes = self.codes.address &+ 4 &* 258 &* table
+            let stop = p &+ 50 < symbolCount ? p &+ 50 : symbolCount
+            while p < stop {
+                let code = load32(codes &+ 4 &* load16(symbols &+ 2 &* p)) unchecked as Int
+                writer.write(code & 0xFF_FFFF, code >> 24)
+                p = p &+ 1
+            }
+
+            group = group &+ 1
+        }
+    }
+
+    /// The tables, made and the symbols' groups given to them four times:
+    /// how many groups (selectors) there are.
+    unsafe fn chooseTables(_ groups: Int, _ alphabet: Int, _ symbolCount: Int) -> Int {
+        let lengths = self.lengths.address
+        let frequencies = self.frequencies.address
+        let symbols = self.symbols.address
+
+        // At first, each table for a range of symbols as frequent as the
+        // others'.
+        var parts = groups
+        var left = symbolCount
+        var start = 0
+        while parts > 0 {
+            let wanted = left / parts
+            var stop = start &- 1
+            var sum = 0
+            while sum < wanted && stop < alphabet &- 1 {
+                stop = stop &+ 1
+                sum = sum &+ (load32(frequencies &+ 4 &* stop) unchecked as Int)
+            }
+
+            if stop > start && parts != groups && parts != 1 && (groups &- parts) % 2 == 1 {
+                sum = sum &- (load32(frequencies &+ 4 &* stop) unchecked as Int)
+                stop = stop &- 1
+            }
+
+            var v = 0
+            while v < alphabet {
+                store8(v >= start && v <= stop ? 0 : 15, lengths &+ 258 &* (parts &- 1) &+ v)
+                v = v &+ 1
+            }
+
+            parts = parts &- 1
+            start = stop &+ 1
+            left = left &- sum
+        }
+
+        var selectorCount = 0
+        var round = 0
+        while round < 4 {
+            fillBytes(frequencies, with: 0, 6 * 258 * 4)
+            selectorCount = 0
+            var p = 0
+            while p < symbolCount {
+                let stop = p &+ 50 < symbolCount ? p &+ 50 : symbolCount
+                var best = 0
+                var bestCost = Int.max
+                var t = 0
+                while t < groups {
+                    var cost = 0
+                    var q = p
+                    let table = lengths &+ 258 &* t
+                    while q < stop {
+                        cost = cost &+ load8(table &+ load16(symbols &+ 2 &* q))
+                        q = q &+ 1
+                    }
+
+                    if cost < bestCost {
+                        bestCost = cost
+                        best = t
+                    }
+
+                    t = t &+ 1
+                }
+
+                store8(best, selectors.address &+ selectorCount)
+                selectorCount = selectorCount &+ 1
+                let counts = frequencies &+ 4 &* 258 &* best
+                while p < stop {
+                    let slot = counts &+ 4 &* load16(symbols &+ 2 &* p)
+                    store32(load32(slot) &+ 1, slot)
+                    p = p &+ 1
+                }
+            }
+
+            // Each table made again, every symbol given a code.
+            var t = 0
+            while t < groups {
+                let counts = frequencies &+ 4 &* 258 &* t
+                var v = 0
+                while v < alphabet {
+                    let slot = counts &+ 4 &* v
+                    store32((load32(slot) << 1) &+ 1, slot)
+                    v = v &+ 1
+                }
+
+                _ = huffmanLengths(counts, count: alphabet, limit: 17, lengths: lengths &+ 258 &* t, work: work.address)
+                t = t &+ 1
+            }
+
+            round = round &+ 1
+        }
+
+        return selectorCount
+    }
+
+    /// Table 't''s codes, canonical, the most significant bit first: the
+    /// length at bit 24.
+    unsafe fn makeCodes(_ t: Int, _ alphabet: Int) {
+        let lengths = self.lengths.address &+ 258 &* t
+        let codes = self.codes.address &+ 4 &* 258 &* t
+        var code = 0
+        var length = 1
+        while length <= bzip2MaxCode {
+            var s = 0
+            while s < alphabet {
+                if load8(lengths &+ s) == length {
+                    store32((length << 24 | code) unchecked as U32, codes &+ 4 &* s)
+                    code = code &+ 1
+                }
+
+                s = s &+ 1
+            }
+
+            code = code << 1
+            length = length &+ 1
+        }
+    }
+}

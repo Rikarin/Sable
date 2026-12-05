@@ -32,6 +32,16 @@ namespace Sable.CodeGen;
 ///         given this directory and the network, and with threads where
 ///         the target has them (<see cref="WasmtimeArguments" />).
 ///     </para>
+///     <para>
+///         A browser's module is run by Node (<see cref="Node" />), which
+///         stands in for the page: the loader a page imports
+///         (<c>runtime/browser/sable.mjs</c>) instantiates it, and
+///         <c>run.mjs</c> calls its <c>main</c> and exits with what that
+///         returns (<see cref="NodeArguments" />). It has the standard
+///         streams, the clocks and random bytes, as a page does, and no
+///         files; a JavaScript function it imports that no page is there
+///         to give stops it when called.
+///     </para>
 /// </remarks>
 public static class DeviceRun {
     /// <summary>What a run gave back: its status, and what it wrote when that was asked for.</summary>
@@ -89,6 +99,23 @@ public static class DeviceRun {
 
                 var (exitCode, output, said) = Exec(wasmtime, [..WasmtimeArguments(target, environment), executable, ..arguments], null, capture);
                 return new(exitCode, output, said);
+            }
+            case NativePlatform.Browser: {
+                if (Node() is not { } node) {
+                    error = "running a browser's module here needs Node, which stands in for the page: on the path, or named with NODE";
+                    return null;
+                }
+
+                var directory = Directory.CreateTempSubdirectory("sable-browser-");
+                try {
+                    var runner = Path.Combine(directory.FullName, "run.mjs");
+                    File.WriteAllText(runner, NativeBuild.BrowserRunner);
+                    File.WriteAllText(Path.Combine(directory.FullName, NativeBuild.BrowserLoaderName), NativeBuild.BrowserLoader);
+                    var (exitCode, output, said) = Exec(node, NodeArguments(runner, executable, arguments, environment), null, capture);
+                    return new(exitCode, output, said);
+                } finally {
+                    directory.Delete(true);
+                }
             }
             default:
                 error = $"{target.Triple} runs on this machine, not on a device";
@@ -349,6 +376,34 @@ public static class DeviceRun {
         "-S", "inherit-network=y,allow-ip-name-lookup=y",
         ..target.HasThreads ? new[] { "-W", "threads=y,shared-memory=y", "-S", "threads=y" } : [],
         ..(environment ?? new Dictionary<string, string>()).SelectMany(static p => new[] { "--env", $"{p.Key}={p.Value}" }),
+    ];
+
+    // =======================================================================
+    // The browser
+    // =======================================================================
+
+    /// <summary>Node, as <c>$NODE</c> names it or found on the path; null when there is none.</summary>
+    public static string? Node() {
+        if (Environment.GetEnvironmentVariable("NODE") is { Length: > 0 } named) {
+            return named;
+        }
+
+        var name = OperatingSystem.IsWindows() ? "node.exe" : "node";
+        return (Environment.GetEnvironmentVariable("PATH") ?? "")
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(directory => Path.Combine(directory, name))
+            .FirstOrDefault(File.Exists);
+    }
+
+    /// <summary>
+    ///     What Node is told: the runner, each variable the module is given
+    ///     (<c>--env NAME=value</c>, as wasmtime is), the module, and the
+    ///     program's arguments after it.
+    /// </summary>
+    public static IReadOnlyList<string> NodeArguments(string runner, string module, IReadOnlyList<string> arguments, IReadOnlyDictionary<string, string>? environment) => [
+        runner,
+        ..(environment ?? new Dictionary<string, string>()).SelectMany(static p => new[] { "--env", $"{p.Key}={p.Value}" }),
+        module, ..arguments,
     ];
 
     // =======================================================================

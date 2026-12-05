@@ -238,6 +238,28 @@ public sealed class InterpolationTests {
         }
     }
 
+    /// <summary>Tokens after a hole's expression are an error, and still tile the token (#540).</summary>
+    [Theory]
+    [InlineData("\"\\(a b)\"", "b", 5)]
+    [InlineData("\"x \\(a  b c)\"", "b", 8)]
+    [InlineData("\"\\(f(1) ])\"", "]", 8)]
+    public void TokensAfterAHolesExpressionAreAnError(string source, string what, int at) {
+        var tree = SyntaxTree.ParseExpression(source);
+        Assert.Equal(source, tree.ToFullString());
+        var diagnostic = Assert.Single(tree.Diagnostics);
+        Assert.Equal(ErrorCode.ERR_UnexpectedTrailingTokens, diagnostic.Code);
+        Assert.Equal(at, diagnostic.Span.Start);
+        Assert.Contains($"'{what}'", diagnostic.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("\"\\(a)\"")]
+    [InlineData("\"\\( a )\"")]
+    [InlineData("\"\\(x:08x)\"")]
+    [InlineData("\"\\(x :>8)\"")]
+    [InlineData("\"\\(a ? b : c)\"")]
+    public void AWholeHoleIsNoError(string source) => Parse(source);
+
     [Fact]
     public void AJoinedLineBetweenHolesHasNoValue() {
         var node = Parse("\"\"\"\n    \\(a)\\\n    \\(b)\n    \"\"\"");

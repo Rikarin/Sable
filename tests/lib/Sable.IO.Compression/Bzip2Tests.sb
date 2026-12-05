@@ -1,0 +1,180 @@
+module Bzip2Tests
+
+// bzip2: streams the bzip2 command wrote, ours of every kind of bytes at
+// every level, streams one after another, what is damaged, and what limits
+// stop.
+
+import CompressionData
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Testing
+
+/// What bzip2 1.0.8 wrote: a line at -9, nothing, and a run of 300 bytes
+/// then another byte at -1.
+let goldenLine = "425a6839314159265359c66e5ca10000099b804005100008003f6dcc902000486891faa3d23d4347e920d4343401a19211e0c392a7dc18bee84c8e83b60762cca590b694f90e2a9b3775244083c4223e2ee48a70a1218cdcb942"
+let goldenEmpty = "425a683917724538509000000000"
+let goldenRun = "425a6831314159265359b159a0b900000291008020300000082000219a68334d091754e2ee48a70a12162b341720"
+
+@test
+fn streamsOfTheBzip2CommandAreDecompressed() throws {
+    expect((try Bzip2.decompress(hex(goldenLine))) == "Sable and bzip2, bzip2 and Sable, and what a block of it has in it.".utf8Bytes())
+    expect((try Bzip2.decompress(hex(goldenEmpty))).isEmpty)
+    expect((try Bzip2.decompress(hex(goldenRun))) == join(U8[>..](repeating: 0x61, count: 300), [0x62]))
+    // Streams one after another, as pbzip2 writes.
+    expect((try Bzip2.decompress(join(hex(goldenRun), hex(goldenEmpty)))).count == 301)
+    // An empty one of ours is bzip2's.
+    expect(Bzip2.compress([]) == hex("425a683117724538509000000000"))
+}
+
+@test(arguments: [1, 2, 5, 9])
+fn everyLevelRoundTrips(_ level: Int) throws {
+    var kind = 0
+    while kind < 8 {
+        for length in sampleLengths {
+            let bytes = sample(kind, length, seed: U64(level + 10))
+            assert((try Bzip2.decompress(Bzip2.compress(bytes, level: level))) == bytes, "level \(level), kind \(kind), \(length) bytes")
+        }
+
+        kind += 1
+    }
+}
+
+@test(arguments: [0, 1, 2, 3, 4, 5, 6, 7], tags: ["slow"], timeout: .minutes(3))
+fn manyBlocksRoundTrip(_ kind: Int) throws {
+    let bytes = sample(kind, 350_000, seed: 3)
+    let packed = Bzip2.compress(bytes, level: 1)
+    expect((try Bzip2.decompress(packed)) == bytes, "kind \(kind)")
+    var decoder = Bzip2Decoder()
+    expect((try decompressInPieces(&decoder, packed, seed: U64(kind))) == bytes)
+}
+
+@test
+fn runsAndRepetitionAreSmall() throws {
+    expect(Bzip2.compress(U8[>..](repeating: 7, count: 1_000_000)).count < 100)
+    let words = sample(4, 200_000)
+    expect(Bzip2.compress(words).count < Gzip.compress(words).count)
+    // A sequence of every length of run, past 255.
+    var runs: U8[>..] = []
+    var length = 1
+    while length < 600 {
+        runs.append(repeating: U8(length % 251), count: length)
+        length += 7
+    }
+
+    expect((try Bzip2.decompress(Bzip2.compress(runs))) == runs)
+}
+
+@test(arguments: seeds, tags: ["slow"], timeout: .minutes(1))
+fn piecesOfAnySizeRoundTrip(_ seed: Int) throws {
+    let bytes = sample(seed % 8, 50_000 + seed * 3000, seed: U64(seed))
+    var encoder = Bzip2Encoder(level: 1)
+    let packed = compressInPieces(&encoder, bytes, seed: U64(seed), flushing: seed % 2 == 0)
+    var decoder = Bzip2Decoder()
+    expect(try decompressInPieces(&decoder, packed, seed: U64(seed)) == bytes)
+    expect(decoder.isFinished)
+}
+
+@test
+fn whatIsFlushedCanBeDecompressed() throws {
+    let encoder = Bzip2Encoder(level: 1)
+    let decoder = Bzip2Decoder()
+    var bytes = ByteBuffer()
+    var round = 0
+    while round < 5 {
+        let piece = sample(4, 100 + round * 37, seed: U64(round))
+        var packed = ByteBuffer()
+        encoder.compress(piece, into: &packed)
+        encoder.flush(into: &packed)
+        let step = try decoder.decompress(packed.bytes, into: &bytes)
+        expect(step == CompressionProgress(consumed: packed.count, produced: piece.count, status: .Finished), "round \(round)")
+        round += 1
+    }
+}
+
+@test
+fn whatIsWrongIsSaid() {
+    expectThrows(CompressionError.Corrupt("no bzip2 stream")) { _ = try Bzip2.decompress([0x42, 0x5A, 0x69]) }
+    expectThrows(CompressionError.Corrupt("a bzip2 stream of level 0")) { _ = try Bzip2.decompress(hex("425a6830")) }
+    expectThrows(CompressionError.Corrupt("no block where one should be")) { _ = try Bzip2.decompress(hex("425a68390000000000000000")) }
+    var crc = hex(goldenLine)
+    crc[12] = crc[12] ^ 1
+    expectThrows(CompressionError.Corrupt("a block's CRC is wrong")) { _ = try Bzip2.decompress(crc) }
+    var streamCrc = hex(goldenEmpty)
+    streamCrc[12] = streamCrc[12] ^ 1
+    expectThrows(CompressionError.Corrupt("the stream's CRC is wrong")) { _ = try Bzip2.decompress(streamCrc) }
+    // The randomised bit.
+    var randomised = hex(goldenLine)
+    randomised[14] = randomised[14] | 0x80
+    expectThrows(CompressionError.Corrupt("a randomised block, which bzip2 has not written since 0.9.5")) { _ = try Bzip2.decompress(randomised) }
+    // A stream, then what is no other.
+    let decoder = Bzip2Decoder()
+    var bytes = ByteBuffer()
+    let first = hex(goldenEmpty)
+    let step = try! decoder.decompress(join(first, [0x42, 0x5A, 9]), into: &bytes)
+    expect(step.status == .Finished && step.consumed == first.count)
+    expectThrows(CompressionError.Corrupt("bytes follow the end of the stream")) { _ = try Bzip2.decompress(join(first, [1])) }
+    expectThrows(CompressionError.Truncated) { _ = try Bzip2.decompress([]) }
+}
+
+@test
+fn aStreamCutShortIsTruncated() {
+    let packed = Bzip2.compress(sample(7, 5000))
+    var length = 0
+    while length < packed.count {
+        expectThrows(CompressionError.Truncated, "\(length) bytes") { _ = try Bzip2.decompress(packed[..<length]) }
+        length += 1 + length / 50
+    }
+}
+
+@test(tags: ["slow"], timeout: .minutes(3))
+fn damageIsNeverMoreThanAnError() {
+    var seed: U64 = 1
+    var failed = 0
+    while seed <= 600 {
+        let bytes = sample(Int(seed) % 8, 200 + Int(seed) % 3000, seed: seed)
+        let packed = Bzip2.compress(bytes, level: 1)
+        do {
+            _ = try Bzip2.decompress(damaged(packed, seed: seed), limits: DecompressionLimits(maximumLength: 1 << 22))
+        } catch {
+            failed += 1
+        }
+
+        seed += 1
+    }
+
+    expect(failed > 550)
+}
+
+@test
+fn limitsAreKept() throws {
+    let bomb = Bzip2.compress(U8[>..](repeating: 0, count: 5_000_000))
+    expect(bomb.count < 200)
+    expectThrows(CompressionError.LimitExceeded) { _ = try Bzip2.decompress(bomb, limits: DecompressionLimits(maximumLength: 4_999_999)) }
+    expectThrows(CompressionError.LimitExceeded) { _ = try Bzip2.decompress(bomb, limits: DecompressionLimits(maximumRatio: 1000)) }
+}
+
+@test(arguments: [1, 6, 9], tags: ["slow"], timeout: .minutes(5))
+fn bzip2ReadsAndWritesOurs(_ level: Int) async throws {
+    let there = await has("bzip2")
+    try skip(if: !there, "there is no bzip2 command")
+    for kind in [0, 3, 4, 7] {
+        let bytes = sample(kind, 300_000, seed: U64(level))
+        let read = await run("bzip2", ["-dc"], input: Bzip2.compress(bytes, level: level))
+        expect(read == bytes, "bzip2 reads level \(level), kind \(kind)")
+        if let packed = await run("bzip2", ["-c", "-\(level)"], input: bytes) {
+            expect((try Bzip2.decompress(packed)) == bytes, "bzip2's level \(level), kind \(kind)")
+            var decoder = Bzip2Decoder()
+            expect((try decompressInPieces(&decoder, packed, seed: 1)) == bytes)
+        }
+    }
+}
+
+@test
+fn theStreamsToo() throws {
+    let bytes = sample(4, 300_000)
+    let writer = Bzip2Writer(MemoryStream(), encoder: Bzip2Encoder(level: 2))
+    try writer.write(bytes)
+    try writer.finish()
+    var reader = Bzip2Reader(MemoryStream(writer.inner.bytes))
+    expect((try reader.readToEnd()) == bytes)
+}

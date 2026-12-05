@@ -65,6 +65,65 @@ fn aLargeWriteWaitsForItsReader() async throws {
     await server.value
 }
 
+/// One task writes as much as the far end has said it may, while another
+/// reads the far end's word that it may write more: each word is read as
+/// it comes, whatever the writer waits for meanwhile. Windows' edge-
+/// triggered notifications lost one in a round or two, and both ends then
+/// waited for good, as an HTTP/2 client waited for WINDOW_UPDATEs.
+@test(timeout: .seconds(60))
+fn aReadIsWokenWhileAnotherTaskWritesTheSameStream() async throws {
+    let window = 786_432
+    let step = 262_144
+    let total = 4 << 20
+    for _ in 0..<48 {
+        let (client, server) = try await pair()
+        let serving = Task.spawn { await thrown {
+            var read = 0
+            var unsaid = 0
+            while read < total {
+                let bytes = try await server.read(upTo: 65_536)
+                read += bytes.count
+                unsaid += bytes.count
+                while unsaid >= step {
+                    unsaid -= step
+                    try await server.write(U8[>..](repeating: 1, count: 13))
+                }
+            }
+        } }
+
+        let words = Channel<Int>()
+        let reading = Task.spawn {
+            var got = 0
+            while let bytes = try? await client.read(upTo: 65_536), !bytes.isEmpty {
+                got += bytes.count
+                while got >= 13 {
+                    got -= 13
+                    _ = await words.send(step)
+                }
+            }
+
+            words.close()
+        }
+
+        var sent = 0
+        var allowed = window
+        let block = U8[>..](repeating: 7, count: 16_384)
+        while sent < total {
+            while sent >= allowed {
+                allowed += require(await words.receive())
+            }
+
+            try await client.write(block)
+            sent += block.count
+        }
+
+        assertEqual(await serving.value, "")
+        client.close()
+        server.close()
+        await reading.value
+    }
+}
+
 @test
 fn connectingWhereNothingListensThrows() async throws {
     let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))

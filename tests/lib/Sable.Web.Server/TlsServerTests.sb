@@ -1,0 +1,222 @@
+module TlsServerTests
+
+// HttpServer (Sable.Web.Server) over TLS — ALPN, SNI's certificates,
+// certificates reloaded — and as a host's service, and its endpoints.
+// Tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web.Server
+
+import ServerSupport
+import Sable.Concurrency
+import Sable.Crypto.X509
+import Sable.Hosting
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Process
+import Sable.Testing
+import Sable.Time
+import Sable.Web.Server
+
+fn tlsOptions(_ pki: TestPki, protocols: HttpProtocols = .http1AndHttp2) -> HttpServerOptions {
+    var endpoint = ServerEndpoint(SocketAddress(.v4Loopback, port: 0), protocols: protocols)
+    endpoint = endpoint.tls(pki.serverOptions())
+    return HttpServerOptions(endpoints: [endpoint])
+}
+
+@test
+fn httpsSpeaksHttp2WhenAlpnChoosesIt() async throws {
+    let pki = TestPki()
+    let running = await start(tlsOptions(pki)) { request in
+        text("\(request.scheme) \(request.version) \(request.connection.isSecure) \(request.connection.applicationProtocol ?? "")")
+    }
+
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let response = try await client.get("https://localhost:\(running.port)/")
+    expect(response.version == .Http2)
+    expect(try await response.body.text() == "https HTTP/2 true h2")
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn anHttp1EndpointOverTlsSpeaksHttp1() async throws {
+    let pki = TestPki()
+    let running = await start(tlsOptions(pki, protocols: .http1Only)) { request in text("\(request.version)") }
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let response = try await client.get("https://localhost:\(running.port)/")
+    expect(response.version == .Http11)
+    expect(try await response.body.text() == "HTTP/1.1")
+    connections.closeConnections()
+    await running.stop()
+}
+
+/// The certificate a client that asks for the name is sent.
+fn certificateFor(_ name: String, _ port: Int, _ pki: TestPki) async -> Certificate? {
+    let tcp = try! await TcpStream.connect(SocketAddress(.v4Loopback, port: port))
+    guard let secured = try? await TlsStream.connect(tcp, host: name, options: pki.clientOptions(["http/1.1"])) else {
+        tcp.close()
+        return none
+    }
+
+    let sent = secured.peerCertificates[0]
+    tcp.close()
+    return sent
+}
+
+@test
+fn aClientIsSentTheCertificateOfTheNameItAsksFor() async {
+    let pki = TestPki()
+    let other = pki.certificate(for: "api.localhost")
+    var tls = pki.serverOptions()
+    tls.namedCertificates = [TlsNamedCertificate(names: ["*.localhost"], certificateChain: [other], privateKey: pki.key)]
+    let endpoint = ServerEndpoint.loopback(port: 0).tls(tls)
+    let running = await start(HttpServerOptions(endpoints: [endpoint])) { request in text(request.connection.serverName ?? "") }
+    expect(await certificateFor("api.localhost", running.port, pki) == other)
+    expect(await certificateFor("localhost", running.port, pki) == pki.leaf)
+    await running.stop()
+}
+
+@test
+fn reloadedCertificatesAreSentToNewConnections() async {
+    let pki = TestPki()
+    let certificates = ServerCertificates(pki.serverOptions())
+    let endpoint = ServerEndpoint.loopback(port: 0).tls(certificates)
+    let running = await start(HttpServerOptions(endpoints: [endpoint])) { request in text("ok") }
+    expect(await certificateFor("localhost", running.port, pki) == pki.leaf)
+    let renewed = pki.certificate(for: "localhost")
+    certificates.reload(TlsServerOptions(certificateChain: [renewed], privateKey: pki.key))
+    expect(await certificateFor("localhost", running.port, pki) == renewed)
+    await running.stop()
+}
+
+@test
+fn aHandshakeThatFailsClosesTheConnection() async {
+    let pki = TestPki()
+    let running = await start(tlsOptions(pki)) { request in text("ok") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await raw.isClosed())
+    raw.close()
+    await running.stop()
+}
+
+@immutable
+final class Greeter: HttpServerHandler {
+    async fn handle(_ request: HttpServerRequest) throws -> HttpResponse {
+        return text("hello")
+    }
+}
+
+@test
+fn theServerRunsAsAHostsService() async throws {
+    let server = HttpServer(options: HttpServerOptions(endpoints: [.loopback(port: 0)]), app: Greeter())
+    let builder = ApplicationBuilder()
+    builder.options.handleSignals = false
+    builder.services.add("web", server)
+    let host = try await builder.build()
+    let answered = Promise<String, Never>()
+    _ = host.lifetime.started.register {
+        _ = Task.detached {
+            let connections = directHandler()
+            let got = (try? await HttpClient(connections).getText("http://127.0.0.1:\(server.ports[0])/")) ?? "failed"
+            connections.closeConnections()
+            _ = answered.succeed(got)
+            host.lifetime.requestStop()
+        }
+    }
+
+    try await host.run()
+    expect(await answered.value() == "hello")
+    expect(server.connectionCount == 0)
+}
+
+@test
+fn anEndpointInUseIsReported() async {
+    let first = await start { request in text("ok") }
+    let server = HttpServer(options: HttpServerOptions(endpoints: [.loopback(port: first.port)]), app: Greeter())
+    expect((try? await server.start(cancellation: CancellationToken.never)) == none)
+    expect(server.addresses.isEmpty)
+    await first.stop()
+}
+
+@test
+fn http3WithoutCertificatesIsNotServed() async {
+    var endpoint = ServerEndpoint.loopback(port: 0)
+    endpoint.protocols = HttpProtocols(http1: false, http2: false, http3: true)
+    let server = HttpServer(options: HttpServerOptions(endpoints: [endpoint]), app: Greeter())
+    expect(endpoint.protocols.alpn.isEmpty)
+    expect((try? await server.start(cancellation: CancellationToken.never)) == none)
+}
+
+@test
+fn aUnixSocketEndpointIsServed() async throws {
+    let name = "sable-web-\(Int.random(in: 0..<1 << 32))"
+    #if os(windows)
+    let path = "\(Environment.temporaryDirectory.appending(name))"
+    #else
+    let path = "/tmp/\(name)"
+    #endif
+    let running = await start(HttpServerOptions(endpoints: [ServerEndpoint(unixPath: path)])) { request in text("over \(request.path)") }
+    expect("\(running.server.addresses[0])" == "unix:\(path)")
+    let stream = try await UnixStream.connect(path)
+    try await stream.write("GET /unix HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".utf8Bytes())
+    let reader = Http1Reader(stream)
+    let head = try await reader.readResponseHead()
+    expect(try await reader.body(try Http1.responseFraming(head, method: .get)).text() == "over /unix")
+    stream.close()
+    await running.stop()
+    _ = try? File.remove(path)
+}
+
+@test
+fn aRequestMadeByHandHasNoConnection() async {
+    let request = HttpServerRequest(.post, "/x?y=1", body: HttpBody(text: "z"))
+    expect(request.connection.id == 0 && request.connection.remoteAddress == none && !request.isUpgradeRequest)
+    expect(try! await Greeter().handle(request).status == .ok)
+}
+
+@test
+fn endpointsSayWhereTheyListenAndHowTheyAreSecured() {
+    let pki = TestPki()
+    let everywhere = ServerEndpoint.any(port: 8080)
+    expect(everywhere.dualStack && "\(everywhere.address)" == "[::]:8080" && !everywhere.isSecure)
+    let certificates = ServerCertificates(pki.serverOptions())
+    let secured = ServerEndpoint.loopback(port: 0).tls(certificates)
+    expect(secured.isSecure && secured.certificates!.current.certificateChain == [pki.leaf])
+    expect(ServerEndpoint(unixPath: "/x").address == EndpointAddress.Unix("/x"))
+}
+
+/// A handler's response of how many bytes of the body it read, by
+/// `read(into:)` a buffer at a time.
+fn countInto(_ request: HttpServerRequest) async throws -> HttpResponse {
+    var buffer = U8[>..](repeating: 0, count: 32768)
+    var total = 0
+    while true {
+        let got = try await request.body.read(into: &buffer[0..<buffer.count])
+        if got == 0 {
+            break
+        }
+
+        total += got
+    }
+
+    return text("\(total)")
+}
+
+@test
+fn aLargeBodyIsReadIntoABufferOverTlsAndOverCleartext() async throws {
+    let pki = TestPki()
+    let body = U8[>..](repeating: 9, count: 200000)
+    for secure in [false, true] {
+        let running = await start(secure ? tlsOptions(pki, protocols: .http1Only) : HttpServerOptions()) { request in try await countInto(request) }
+        let connections = secure ? pki.trustingHandler() : directHandler()
+        let url = (secure ? "https://localhost:" : "http://127.0.0.1:") + "\(running.port)/"
+        let response = try await HttpClient(connections).post(url, body: HttpBody(bytes: body))
+        expect(try await response.body.text() == "200000", "secure: \(secure)")
+        connections.closeConnections()
+        await running.stop()
+    }
+}

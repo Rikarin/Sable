@@ -25,6 +25,13 @@ namespace Sable.SIL;
 ///         where it can be.
 ///     </para>
 ///     <para>
+///         Compiled in units, the one that sets the globals up has the others
+///         from their interfaces, their ordinary bodies blanked; it reads what
+///         the order needs of them as written (<see cref="AsWritten" />), so
+///         that a call into another unit is followed as one into its own is,
+///         whichever module the program imports first (#522).
+///     </para>
+///     <para>
 ///         Two globals that need each other, through any number of others or
 ///         functions, have no order that works, and are an error (S3411); so
 ///         is one that needs itself.
@@ -239,13 +246,14 @@ public sealed partial class SilGen {
                 : (null, null);
 
         if ((_compilation.GetDerivedBody(function) ?? _compilation.GetWrittenBody(function) ?? _compilation.GetInheritedInitializerBody(function)
-                ?? (syntax is null ? null : BodyModel(model!, syntax).GetBoundNode(syntax))) is { } body) {
+                ?? (syntax is null ? null : AsWritten(syntax, model!) is var (written, writtenModel) ? writtenModel.GetBoundNode(written) : null)) is { } body) {
             bodies.Add(body);
         }
 
         if (function.FunctionKind == FunctionKind.Initializer && Owner(function) is { } owner) {
             foreach (var instanceField in owner.OriginalDefinition.Members.OfType<FieldSymbol>().Where(static f => !f.IsStatic && !f.IsComputed)) {
-                if (instanceField.DeclaringSyntax is [var fieldSyntax, ..] && ModelOf(fieldSyntax)?.GetFieldInitializer(instanceField) is { } initial) {
+                if (instanceField.DeclaringSyntax is [var fieldSyntax, ..] && ModelOf(fieldSyntax) is { } fieldModel
+                    && AsWritten(fieldSyntax, fieldModel).Model.GetFieldInitializer(instanceField) is { } initial) {
                     bodies.Add(initial);
                 }
             }
@@ -254,6 +262,66 @@ public sealed partial class SilGen {
         var references = ReferencesOf(bodies);
         _referencesForOrder[function] = references;
         return references;
+    }
+
+    /// <summary>Another unit's members as written, bound speculatively over the declarations of its interface, by the member.</summary>
+    readonly Dictionary<SyntaxNode, SemanticModel?> _writtenMembers = [];
+
+    /// <summary>
+    ///     A declaration, and the model to read its body with, as it is
+    ///     written. Separately compiled, the unit that sets up the globals has
+    ///     the units it does not compile from their interfaces, with every
+    ///     body that is not interface blanked (docs/05 §5.4): a function there
+    ///     seems to read nothing. Such a declaration is read from its file as
+    ///     written, bound as the declaration the compilation has (#522); and
+    ///     every other unit's file read is noted, as what the order holds only
+    ///     while it is unchanged.
+    /// </summary>
+    (SyntaxNode Syntax, SemanticModel Model) AsWritten(SyntaxNode syntax, SemanticModel model) {
+        var tree = model.SyntaxTree;
+        if (_unit is null || _unit.Owns(tree)) {
+            return (syntax, BodyModel(model, syntax));
+        }
+
+        _unit.ReadForOrder.Add(tree);
+        SyntaxNode? member = null;
+        for (var node = syntax; node is not null; node = node.Parent) {
+            if (SemanticModel.IsBindableMember(node)) {
+                member = node;
+            }
+        }
+
+        if (member is null || _unit.Source?.Invoke(tree) is not { } written) {
+            return (syntax, BodyModel(model, syntax));
+        }
+
+        if (!_writtenMembers.TryGetValue(member, out var speculative)) {
+            _writtenMembers[member] = speculative = Counterpart(written.Root, member) is { } replacement
+                ? _compilation.GetSemanticModel(tree).GetSpeculativeModel(member, replacement)
+                : null;
+        }
+
+        return speculative?.Member is { } bound && Counterpart(bound, syntax) is { } found ? (found, speculative) : (syntax, BodyModel(model, syntax));
+    }
+
+    /// <summary>
+    ///     The node of another parse of the same file that is <paramref name="node" />:
+    ///     of its kind, where it starts. A blanked body keeps its length and
+    ///     its line breaks, so every declaration starts where it does as written.
+    /// </summary>
+    static SyntaxNode? Counterpart(SyntaxNode root, SyntaxNode node) {
+        var at = node.Span.Start;
+        for (var current = root;;) {
+            if (current.Kind == node.Kind && current.Span.Start == at) {
+                return current;
+            }
+
+            if (current.ChildNodes().FirstOrDefault(c => c.FullSpan.Start <= at && at < c.FullSpan.End) is not { } next) {
+                return null;
+            }
+
+            current = next;
+        }
     }
 
     References ReferencesOf(IEnumerable<BoundNode> roots) {

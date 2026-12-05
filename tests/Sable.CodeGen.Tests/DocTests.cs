@@ -179,6 +179,57 @@ public sealed partial class DocTests {
         Assert.DoesNotContain("secret", pages["Shop.Item.html"], StringComparison.Ordinal);
     }
 
+    /// <summary>
+    ///     An operator's anchor spells its characters in hex, <c>/</c> as
+    ///     well, and an overload's adds its number; links land on them (#537).
+    /// </summary>
+    [Fact]
+    public void AnOperatorsAnchorsAreItsCharactersInHex() {
+        const string source = """
+            module Vectors
+
+            /// A vector.
+            public struct V {
+                public var x: Int
+
+                /// Divided by another.
+                public operator / (lhs: V, rhs: V) -> V { return V { x: lhs.x / rhs.x } }
+                /// Divided by a number.
+                public operator / (lhs: V, rhs: Int) -> V { return V { x: lhs.x / rhs } }
+                /// Multiplied.
+                public operator * (lhs: V, rhs: V) -> V { return V { x: lhs.x * rhs.x } }
+            }
+
+            /// Divides.
+            public operator / (lhs: V, rhs: Bool) -> V { return lhs }
+
+            extension Int {
+                /// Divides a vector.
+                public operator / (lhs: Int, rhs: V) -> V { return V { x: lhs / rhs.x } }
+            }
+            """;
+
+        var set = DocCommand.ForSources([SyntaxTree.Parse(new SourceText(source, "v.sb"))], out var errors);
+        Assert.Empty(errors);
+        var module = Assert.Single(set!.Modules);
+        var v = Assert.Single(module.Types);
+        Assert.Equal(["_2f", "_2f-2", "_2a"], v.Members.Where(static m => m.Kind == "operator").Select(static m => m.Anchor));
+
+        var pages = HtmlDocWriter.Render(set);
+        var page = pages["Vectors.V.html"];
+        Assert.Contains("id=\"_2f\"", page, StringComparison.Ordinal);
+        Assert.Contains("id=\"_2f-2\"", page, StringComparison.Ordinal);
+        Assert.Contains("id=\"_2a\"", page, StringComparison.Ordinal);
+        Assert.DoesNotContain("id=\"\"", page, StringComparison.Ordinal);
+        Assert.DoesNotContain("id=\"-2\"", page, StringComparison.Ordinal);
+        Assert.Equal(["Vectors.V.html#_2f", "Vectors.V.html#_2f-2"], v.Members.Where(static m => m.Name == "/").Select(HtmlDocWriter.Href));
+
+        // At the module's level, and in an extension, which carries its type.
+        var hrefs = module.Functions.Concat(module.Extensions.SelectMany(static e => e.Members)).Where(static f => f.Name == "/").Select(HtmlDocWriter.Href).ToList();
+        Assert.Equal(["Vectors.html#_2f", "Vectors.html#Int-_2f"], hrefs);
+        Assert.All(hrefs, href => Assert.Contains($"id=\"{href[(href.IndexOf('#') + 1)..]}\"", pages["Vectors.html"], StringComparison.Ordinal));
+    }
+
     [Fact]
     public void AProgramThatDoesNotCompileIsNotDocumented() {
         var set = DocCommand.ForSources([SyntaxTree.Parse(new SourceText("module M\npublic fn f() -> Int { return \"no\" }\n", "m.sb"))], out var errors);

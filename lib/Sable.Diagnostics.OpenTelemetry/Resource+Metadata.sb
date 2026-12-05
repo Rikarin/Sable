@@ -1,0 +1,168 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Diagnostics
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Time
+
+extension Resource {
+    /// What the cloud's metadata service says of the machine, asked over
+    /// HTTP on the link-local address, by OpenTelemetry's semantic
+    /// conventions: Amazon EC2's (IMDSv2, a session token first), an Azure
+    /// virtual machine's (the instance metadata service), or Google Compute
+    /// Engine's and Kubernetes Engine's (the metadata server). The first
+    /// that answers is the machine's; none answering, nothing, after each
+    /// was given the timeout. Opt in, as it asks the network: merge it into
+    /// the resource (`o.resource = o.resource.merging(await
+    /// Resource.cloudMetadata())`). The requests go through the pipeline
+    /// given (a test's `FakeHttpHandler`), never a proxy, and are not
+    /// traced. .NET's AWS, Azure and GCP resource detectors.
+    ///
+    /// ```sable
+    /// let azure = FakeHttpHandler()
+    /// azure.respond(.ok, text: "{\"location\":\"westeurope\",\"name\":\"web-1\",\"vmId\":\"02aab8a4\",\"vmSize\":\"Standard_D2s_v3\",\"osType\":\"Linux\"}",
+    ///     url: "http://169.254.169.254/metadata/instance/compute?api-version=2021-12-13&format=json")
+    /// let found = Resource(await Resource.cloudMetadata(pipeline: azure))
+    /// assert(found["cloud.provider"] == .Text("azure") && found["cloud.region"] == .Text("westeurope"))
+    /// assert(found["host.id"] == .Text("02aab8a4"))
+    /// ```
+    public static fn cloudMetadata(pipeline: any HttpHandler = Resource.directHandler(), timeout: Duration = Duration.seconds(1)) async -> KeyValue[>..] {
+        return await Instrumentation.suppressed {
+            let client = HttpClient(pipeline, timeout: timeout)
+            let aws = await Resource.ec2(client)
+            if !aws.isEmpty {
+                return aws
+            }
+
+            let azure = await Resource.azureVm(client)
+            if !azure.isEmpty {
+                return azure
+            }
+
+            return await Resource.gce(client)
+        }
+    }
+
+    /// A handler of connections that takes no proxy from the environment:
+    /// a metadata service is on the machine's own link.
+    public static fn directHandler() -> HttpClientHandler {
+        var options = HttpConnectionOptions()
+        options.useEnvironmentProxy = false
+        return HttpClientHandler(options: options)
+    }
+
+    // The body of a successful GET, as text; none for anything else.
+    static fn fetch(_ client: HttpClient, _ url: String, _ headers: HttpHeaders) async -> String? {
+        do {
+            let response = try await client.get(url, headers: headers)
+            let text = try await response.body.text(limit: 1 << 16)
+            return response.isSuccess ? text : none
+        } catch {
+            return none
+        }
+    }
+
+    // EC2: a token, then the instance identity document and the host name.
+    static fn ec2(_ client: HttpClient) async -> KeyValue[>..] {
+        let base = "http://169.254.169.254"
+        var ask = HttpHeaders()
+        ask.set("X-aws-ec2-metadata-token-ttl-seconds", "60")
+        var token = ""
+        do {
+            let response = try await client.put(base + "/latest/api/token", body: HttpBody(bytes: []), headers: ask)
+            token = try await response.body.text(limit: 1024)
+            if !response.isSuccess || token.isEmpty {
+                return []
+            }
+        } catch {
+            return []
+        }
+
+        var headers = HttpHeaders()
+        headers.set("X-aws-ec2-metadata-token", token)
+        guard let text = await Resource.fetch(client, base + "/latest/dynamic/instance-identity/document", headers) else {
+            return []
+        }
+
+        guard let document = try? Sable.Serialize.parse(bytes: text.utf8.toArray()) else {
+            return []
+        }
+
+        var all: KeyValue[>..] = [KeyValue("cloud.provider", "aws"), KeyValue("cloud.platform", "aws_ec2")]
+        Resource.add(&all, "cloud.account.id", Resource.text(document, "accountId"))
+        Resource.add(&all, "cloud.region", Resource.text(document, "region"))
+        Resource.add(&all, "cloud.availability_zone", Resource.text(document, "availabilityZone"))
+        Resource.add(&all, "host.id", Resource.text(document, "instanceId"))
+        Resource.add(&all, "host.type", Resource.text(document, "instanceType"))
+        Resource.add(&all, "host.image.id", Resource.text(document, "imageId"))
+        Resource.add(&all, "host.name", await Resource.fetch(client, base + "/latest/meta-data/hostname", headers))
+        return all
+    }
+
+    // An Azure virtual machine: the instance metadata service's compute.
+    static fn azureVm(_ client: HttpClient) async -> KeyValue[>..] {
+        var headers = HttpHeaders()
+        headers.set("Metadata", "true")
+        guard let text = await Resource.fetch(client, "http://169.254.169.254/metadata/instance/compute?api-version=2021-12-13&format=json", headers) else {
+            return []
+        }
+
+        guard let compute = try? Sable.Serialize.parse(bytes: text.utf8.toArray()) else {
+            return []
+        }
+
+        guard let id = Resource.text(compute, "vmId") else {
+            return []
+        }
+
+        var all: KeyValue[>..] = [KeyValue("cloud.provider", "azure"), KeyValue("cloud.platform", "azure.vm"), KeyValue("host.id", id)]
+        Resource.add(&all, "cloud.region", Resource.text(compute, "location"))
+        Resource.add(&all, "cloud.account.id", Resource.text(compute, "subscriptionId"))
+        Resource.add(&all, "cloud.resource_id", Resource.text(compute, "resourceId"))
+        Resource.add(&all, "host.name", Resource.text(compute, "name"))
+        Resource.add(&all, "host.type", Resource.text(compute, "vmSize"))
+        Resource.add(&all, "os.type", Resource.text(compute, "osType")?.lowercased())
+        Resource.add(&all, "os.version", Resource.text(compute, "version"))
+        Resource.add(&all, "azure.vm.scaleset.name", Resource.text(compute, "vmScaleSetName"))
+        Resource.add(&all, "azure.resourcegroup.name", Resource.text(compute, "resourceGroupName"))
+        return all
+    }
+
+    // Compute Engine, and Kubernetes Engine where the instance has a
+    // cluster's name.
+    static fn gce(_ client: HttpClient) async -> KeyValue[>..] {
+        let base = "http://metadata.google.internal/computeMetadata/v1/"
+        var headers = HttpHeaders()
+        headers.set("Metadata-Flavor", "Google")
+        guard let project = await Resource.fetch(client, base + "project/project-id", headers) else {
+            return []
+        }
+
+        let cluster = await Resource.fetch(client, base + "instance/attributes/cluster-name", headers)
+        var all: KeyValue[>..] = [KeyValue("cloud.provider", "gcp"), KeyValue("cloud.platform", cluster == none ? "gcp_compute_engine" : "gcp_kubernetes_engine")]
+        all.append(KeyValue("cloud.account.id", project))
+        if let zone = await Resource.fetch(client, base + "instance/zone", headers) {
+            let name = Resource.last(zone)
+            all.append(KeyValue("cloud.availability_zone", name))
+            let parts = name.split(separator: '-')
+            if parts.count > 1 {
+                all.append(KeyValue("cloud.region", parts[0..<parts.count - 1].joined(separator: "-")))
+            }
+        }
+
+        Resource.add(&all, "host.id", await Resource.fetch(client, base + "instance/id", headers))
+        Resource.add(&all, "host.name", await Resource.fetch(client, base + "instance/name", headers))
+        if let type = await Resource.fetch(client, base + "instance/machine-type", headers) {
+            all.append(KeyValue("host.type", Resource.last(type)))
+        }
+
+        Resource.add(&all, "k8s.cluster.name", cluster)
+        return all
+    }
+
+    // The last segment of "projects/123/zones/us-central1-a".
+    static fn last(_ path: String) -> String {
+        let parts = path.trimmed().split(separator: '/')
+        return parts.isEmpty ? "" : parts[parts.count - 1]
+    }
+}

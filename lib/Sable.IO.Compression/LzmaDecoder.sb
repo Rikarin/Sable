@@ -1,0 +1,403 @@
+module Sable.IO.Compression
+
+import Sable.IO.Hashing
+
+/// LZMA decompressed as it comes, in `.lzma` (one stream, of the length its
+/// header says or to its end marker) or lzip's `.lz` (every member, each one's
+/// CRC-32 and lengths checked). Bytes after the end that start no member are
+/// left unread; those that start as one does ("LZI") but are none, and
+/// members of version 0, are corrupt, as lzip since 1.20 has them.
+///
+/// ```sable
+/// let decoder = LzmaDecoder(format: .Lzip)
+/// var bytes = ByteBuffer()
+/// let step = try! decoder.decompress(Lzma.compress([1, 2, 3], format: .Lzip), into: &bytes)
+/// assert(step.status == .Finished && bytes.bytes == [1, 2, 3])
+/// ```
+public final class LzmaDecoder: Decompressor {
+    @derive(Equatable)
+    enum Stage {
+        /// Before a header.
+        Start
+
+        /// In the LZMA stream.
+        Data
+
+        /// In an lzip member's trailer.
+        Trailer
+
+        /// After the end, or bytes that start no member.
+        Finished
+    }
+
+    public let format: LzmaFormat
+    let limits: DecompressionLimits
+    let maximumWindow: Int
+    var input: InputBuffer
+    var window: OutputWindow
+    let lzma: LzmaState
+    let saved: LzmaState
+    var stage: Stage
+
+    /// How many bytes the stream is, where that is known, and how many of
+    /// it are written; the CRC of them and how many bytes the member is.
+    var expected: Int
+    var crc: Crc32
+    var memberRead: Int
+    var hadMember: Bool
+    var totalRead: Int
+    var totalWritten: Int
+
+    /// Where it is LZMA alone: its five bytes of properties, given beside
+    /// it, and how many bytes it is, if that is known.
+    let raw: U8[>..]?
+    let rawLength: Int
+
+    /// Of `.lzma`.
+    public convenience init() {
+        self.init(format: .Alone)
+    }
+
+    /// Of a format, decompressing no more than the limits, with no larger
+    /// dictionary than 'maximumWindow' bytes (or `.WindowTooLarge`).
+    public init(format: LzmaFormat, limits: DecompressionLimits = DecompressionLimits(), maximumWindow: Int = 1 << 27) {
+        precondition(maximumWindow >= 4096, "a window of \(maximumWindow) bytes")
+        self.format = format
+        self.limits = limits
+        self.maximumWindow = maximumWindow
+        input = InputBuffer(capacity: 65536)
+        window = OutputWindow(history: 0, room: 65536)
+        lzma = LzmaState()
+        saved = LzmaState()
+        stage = .Start
+        expected = -1
+        crc = Crc32()
+        memberRead = 0
+        hadMember = false
+        totalRead = 0
+        totalWritten = 0
+        raw = none
+        rawLength = -1
+    }
+
+    /// Of LZMA alone, with no header: its five bytes of properties (lc, lp
+    /// and pb, then the dictionary's size) and its length, where they are
+    /// given beside it, as 7-Zip's archives and zip's method 14 do. Without
+    /// a length, it ends with its end marker.
+    ///
+    /// ```sable
+    /// let packed = Lzma.compress([1, 2, 3])
+    /// let decoder = LzmaDecoder(properties: packed[..<5], length: 3)
+    /// var bytes = ByteBuffer()
+    /// _ = try! decoder.decompress(packed[13...], into: &bytes)
+    /// assert(bytes.bytes == [1, 2, 3])
+    /// ```
+    public init(properties: U8[:], length: Int?, limits: DecompressionLimits = DecompressionLimits(), maximumWindow: Int = 1 << 30) {
+        precondition(properties.count == 5, "\(properties.count) bytes of LZMA properties")
+        format = .Alone
+        self.limits = limits
+        self.maximumWindow = maximumWindow
+        input = InputBuffer(capacity: 65536)
+        window = OutputWindow(history: 0, room: 65536)
+        lzma = LzmaState()
+        saved = LzmaState()
+        stage = .Start
+        expected = -1
+        crc = Crc32()
+        memberRead = 0
+        hadMember = false
+        totalRead = 0
+        totalWritten = 0
+        raw = properties.toArray()
+        rawLength = length ?? -1
+    }
+
+    /// lzip's members, one after another, are one (`.lzma` has no more than
+    /// one stream).
+    public static var isConcatenable: Bool => true
+
+    public var isFinished: Bool => (stage == .Start && hadMember && input.count == 0 || stage == .Finished) && window.pending == 0
+
+    public fn decompress(_ source: U8[:], into output: inout ByteBuffer, limit: Int) throws(CompressionError) -> CompressionProgress {
+        precondition(limit >= 0, "a limit of \(limit) bytes")
+        var consumed = 0
+        var produced = 0
+        while true {
+            let before = window.drained
+            let n = window.drain(into: &output, limit: limit - produced)
+            if format == .Lzip {
+                unsafe {
+                    crc.update(at: before, count: n)
+                }
+            }
+
+            produced += n
+            if window.pending > 0 {
+                let back = input.giveBack()
+                totalRead -= back
+                memberRead -= back
+                return CompressionProgress(consumed: consumed - back, produced: produced, status: .NeedsOutput)
+            }
+
+            if stage == .Finished {
+                let back = input.giveBack()
+                totalRead -= back
+                return CompressionProgress(consumed: consumed - back, produced: produced, status: .Finished)
+            }
+
+            if try self.step() {
+                continue
+            }
+
+            let taken = consumed < source.count ? input.fill(source, from: consumed) : 0
+            if taken == 0 {
+                let status = isFinished ? CompressionStatus.Finished : CompressionStatus.NeedsInput
+                return CompressionProgress(consumed: consumed, produced: produced, status: status)
+            }
+
+            consumed += taken
+            totalRead += taken
+            memberRead += taken
+        }
+    }
+
+    /// One thing done, with nothing pending: false where it needs input.
+    fn step() throws(CompressionError) -> Bool {
+        match stage {
+            case .Start    => { return try (format == .Alone ? self.startAlone() : self.startMember()) }
+            case .Data     => { return try self.decodeData() }
+            case .Trailer  => { return try self.endMember() }
+            case .Finished => { return true }
+        }
+    }
+
+    fn startAlone() throws(CompressionError) -> Bool {
+        if hadMember {
+            stage = .Finished
+            return true
+        }
+
+        if let properties = raw {
+            if !lzma.setProperties(Int(properties[0])) {
+                throw .Corrupt("LZMA properties of no known kind")
+            }
+
+            let dictionary = Int(properties.readU32(at: 1, endian: .Little))
+            expected = rawLength
+            try self.begin(dictionary < 4096 ? 4096 : dictionary, at: input.position)
+            return true
+        }
+
+        if input.count < 13 {
+            return false
+        }
+
+        unsafe {
+            let p = input.position
+            if !lzma.setProperties(load8(p)) {
+                throw .Corrupt("LZMA properties of no known kind")
+            }
+
+            let dictionary = load32(p + 1) unchecked as Int
+            expected = load64(p + 5) == U64.max ? -1 : load64(p + 5) unchecked as Int
+            if expected < -1 || expected > (1 << 56) {
+                throw .Corrupt("a stream of more bytes than there can be")
+            }
+
+            try self.begin(dictionary < 4096 ? 4096 : dictionary, at: p + 13)
+        }
+
+        return true
+    }
+
+    fn startMember() throws(CompressionError) -> Bool {
+        if input.count == 0 {
+            return false
+        }
+
+        unsafe {
+            let p = input.position
+            let magic = [0x4C, 0x5A, 0x49, 0x50, 0x01]
+            var i = 0
+            while i < 5 && i < input.count {
+                if load8(p + i) != magic[i] {
+                    // After a member, other bytes are left, as lzip leaves
+                    // them; but not what begins as a member does, which
+                    // lzip since 1.20 takes for a damaged one.
+                    if hadMember && i < 3 {
+                        stage = .Finished
+                        return true
+                    }
+
+                    throw .Corrupt(i < 4 ? "no lzip member" : "an lzip member of version \(load8(p + 4))")
+                }
+
+                i += 1
+            }
+
+            if input.count < 6 {
+                return false
+            }
+
+            let byte = load8(p + 5)
+            let base = 1 << (byte & 0x1F)
+            let dictionary = base - (base / 16) * (byte >> 5)
+            if (byte & 0x1F) < 12 || (byte & 0x1F) > 29 || dictionary < 4096 {
+                throw .Corrupt("an lzip dictionary of no allowed size")
+            }
+
+            _ = lzma.setProperties(0x5D)
+            expected = -1
+            crc = Crc32()
+            memberRead = input.count
+            try self.begin(dictionary, at: p + 6)
+        }
+
+        return true
+    }
+
+    /// The stream begun, after its header, with a dictionary of so many
+    /// bytes.
+    fn begin(_ dictionary: Int, at start: Int) throws(CompressionError) {
+        if dictionary > maximumWindow {
+            throw .WindowTooLarge(bytes: dictionary)
+        }
+
+        input.position = start
+        window.setHistory(dictionary, total: expected >= 0 ? expected : Int.max)
+        window.forget()
+        lzma.resetState()
+        lzma.position = 0
+        lzma.range = 0
+        hadMember = true
+        stage = .Data
+    }
+
+    fn decodeData() throws(CompressionError) -> Bool {
+        unsafe {
+            if lzma.range == 0 {
+                if input.count < 5 {
+                    return false
+                }
+
+                if !lzma.startRange(input.position) {
+                    throw .Corrupt("an LZMA stream whose range coder does not begin")
+                }
+
+                input.position += 5
+            }
+
+            if expected >= 0 && lzma.position == expected && lzma.remaining == 0 {
+                return try self.endKnown()
+            }
+
+            window.makeRoom(for: 1 << 16)
+            var most = 1 << 16
+            if expected >= 0 && expected - lzma.position < most {
+                most = expected - lzma.position
+            }
+
+            let before = window.end
+            var at = input.position
+            lzma.isShort = false
+            var written = try lzma.decode(&at, input.end, isLast: false, window: &window, most: most, isExact: expected >= 0 && most == expected - lzma.position, allowsEnd: expected < 0 || format == .Alone)
+            if written == 0 && !lzma.sawEnd {
+                // Near the end of what is here: what can be decoded of it,
+                // or nothing where it ends within a symbol.
+                saved.copy(from: lzma)
+                written = try lzma.decode(&at, input.end, isLast: true, window: &window, most: most, isExact: expected >= 0 && most == expected - lzma.position, allowsEnd: expected < 0 || format == .Alone)
+                if lzma.isShort {
+                    lzma.copy(from: saved)
+                    window.end = before
+                    return false
+                }
+            }
+
+            input.position = at
+            totalWritten += written
+            if !limits.allows(written: totalWritten, read: totalRead - input.count) {
+                throw .LimitExceeded
+            }
+
+            if lzma.sawEnd {
+                if expected >= 0 && lzma.position != expected {
+                    throw .Corrupt("an LZMA stream of another length than it says")
+                }
+
+                if lzma.code != 0 {
+                    throw .Corrupt("an LZMA stream whose range coder does not end")
+                }
+
+                stage = format == .Lzip ? .Trailer : .Finished
+            } else if expected >= 0 && lzma.position == expected && lzma.remaining == 0 {
+                return try self.endKnown()
+            }
+        }
+
+        return true
+    }
+
+    /// The end of a stream of a known length: where its range coder has not
+    /// ended there, an end marker may follow in `.lzma`, as the LZMA SDK and
+    /// xz since 5.2.6 allow. False where it needs input to tell.
+    fn endKnown() throws(CompressionError) -> Bool {
+        if lzma.sawEnd || lzma.code == 0 || format != .Alone {
+            stage = .Finished
+            return true
+        }
+
+        unsafe {
+            saved.copy(from: lzma)
+            window.makeRoom(for: 1)
+            let before = window.end
+            var at = input.position
+            lzma.isShort = false
+            let written = try lzma.decode(&at, input.end, isLast: true, window: &window, most: 1, isExact: true, allowsEnd: true)
+            if lzma.isShort {
+                lzma.copy(from: saved)
+                window.end = before
+                return false
+            }
+
+            if written != 0 || !lzma.sawEnd {
+                throw .Corrupt("an LZMA stream of another length than it says")
+            }
+
+            if lzma.code != 0 {
+                throw .Corrupt("an LZMA stream whose range coder does not end")
+            }
+
+            input.position = at
+        }
+
+        stage = .Finished
+        return true
+    }
+
+    fn endMember() throws(CompressionError) -> Bool {
+        if input.count < 20 {
+            return false
+        }
+
+        unsafe {
+            let p = input.position
+            if load32(p) != crc.value {
+                throw .Corrupt("the member's CRC is wrong")
+            }
+
+            if load64(p + 4) unchecked as Int != lzma.position {
+                throw .Corrupt("the member's length is not what its trailer says")
+            }
+
+            if load64(p + 12) unchecked as Int != memberRead - (input.count - 20) {
+                throw .Corrupt("the member's size is not what its trailer says")
+            }
+
+            input.position = p + 20
+        }
+
+        memberRead = input.count
+        stage = .Start
+        return true
+    }
+}

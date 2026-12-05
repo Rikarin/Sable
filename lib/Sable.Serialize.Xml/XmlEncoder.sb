@@ -9,8 +9,8 @@ let xmlNamespaceXsi = "http://www.w3.org/2001/XMLSchema-instance"
 /// its fields, a field renamed `@name` as an attribute and one renamed
 /// `#text` as the element's text, a sequence as `item`s, a map as
 /// `entry`s with their `key`s, bytes as base64, a float as XML Schema has
-/// it (`INF`, `-INF`, `NaN`), an optional's none as nothing, and null
-/// elsewhere as `xsi:nil="true"`. What `Xml.encode` uses.
+/// it (`3`, `1E-07`, `INF`, `-INF`, `NaN`), an optional's none as nothing,
+/// and null elsewhere as `xsi:nil="true"`. What `Xml.encode` uses.
 ///
 /// ```sable
 /// let encoder = XmlEncoder(root: "point")
@@ -23,43 +23,61 @@ let xmlNamespaceXsi = "http://www.w3.org/2001/XMLSchema-instance"
 /// assert(try! encoder.text() == "<point x=\"1\"><label>a &lt; b</label></point>")
 /// ```
 public final class XmlEncoder: Encoder {
-    let options: XmlPrintOptions
     let rootName: String?
-    var root: XmlElement? = none
-    var stack: XmlElement[>..] = []
 
-    // For each element enter: whether it is a sequence's, and whether it is
-    // the one around it, flattened into it.
+    // What it writes with, an element at a time as the values come.
+    let writer: XmlWriter
+    var rooted: Bool = false
+
+    // For each struct, map or sequence entered: whether it is a sequence,
+    // and whether it is the one around it, flattened into it, with no
+    // element of its own.
     var sequences: Bool[>..] = []
     var flattened: Bool[>..] = []
     var flattening: Bool = false
     var pendingName: String? = none
     var pendingKey: String? = none
+
+    // The field's name, '@' and the attribute's.
     var pendingAttribute: String? = none
     var pendingText: Bool = false
 
     /// An encoder whose root element is named `root`, or after the struct
     /// it writes (`value` for anything else).
     public init(root: String? = none, _ options: XmlPrintOptions = XmlPrintOptions()) {
+        self.init(root: root, options, reusing: [])
+    }
+
+    // One that writes in the buffer, its room kept.
+    init(root: String?, _ options: XmlPrintOptions, reusing buffer: consuming U8[>..]) {
         self.rootName = root
-        self.options = options
+        self.writer = XmlWriter(options, reusing: move buffer)
+        if options.declaration {
+            try! writer.declaration()
+        }
     }
 
     /// The XML written.
     public fn text() throws(SerializeError) -> String {
-        guard let root = root else {
+        if !rooted {
             throw SerializeError.InvalidValue(path: "$", reason: "nothing was written")
         }
 
         do {
-            return try Xml.print(root, options)
+            return try writer.finish()
         } catch {
-            throw SerializeError.InvalidValue(path: "$", reason: error.description())
+            throw failed(error)
         }
     }
 
-    // A new element for the value written next.
-    fn element(_ fallback: String) throws(SerializeError) -> XmlElement {
+    // The writer's error, as the value's.
+    fn failed(_ error: XmlError) -> SerializeError {
+        return SerializeError.InvalidValue(path: "$", reason: error.description())
+    }
+
+    // A new element started for the value written next; the key, if it is
+    // a map's entry, is for the caller to write.
+    fn element(_ fallback: String) throws(SerializeError) {
         if flattening {
             throw SerializeError.InvalidValue(path: "$", reason: "only a struct or a map can be flattened")
         }
@@ -71,68 +89,98 @@ public final class XmlEncoder: Encoder {
         var name = fallback
         if let pending = pendingName {
             name = pending
-        } else if stack.isEmpty {
+        } else if sequences.isEmpty {
             name = rootName ?? fallback
         } else if sequences[sequences.count - 1] {
             name = "item"
         }
 
         pendingName = none
-        let made = XmlElement(name)
-        if let key = pendingKey {
-            made.setAttribute("key", key)
-            pendingKey = none
-        }
-
-        if stack.isEmpty {
-            if root != none {
+        if sequences.isEmpty {
+            if rooted {
                 throw SerializeError.InvalidValue(path: "$", reason: "a second root value")
             }
 
-            root = made
-        } else {
-            stack[stack.count - 1].append(made)
+            rooted = true
         }
 
-        return made
+        do {
+            try writer.startElement(name)
+        } catch {
+            throw failed(error)
+        }
+    }
+
+    // The entry's key, on the element just started.
+    fn key() throws(SerializeError) {
+        if let key = pendingKey {
+            pendingKey = none
+            do {
+                try writer.setAttribute("key", key)
+            } catch {
+                throw failed(error)
+            }
+        }
     }
 
     fn scalar(_ text: String) throws(SerializeError) {
         if let attribute = pendingAttribute {
-            stack[stack.count - 1].setAttribute(attribute, text)
             pendingAttribute = none
+            do {
+                try writer.setAttribute(attribute, text, from: 1)
+            } catch {
+                throw failed(error)
+            }
+
             return
         }
 
         if pendingText {
-            stack[stack.count - 1].append(text: text)
             pendingText = false
+            do {
+                try writer.text(text)
+            } catch {
+                throw failed(error)
+            }
+
             return
         }
 
-        let made = try element("value")
-        if !text.isEmpty {
-            made.append(text: text)
+        try element("value")
+        try key()
+        do {
+            if !text.isEmpty {
+                try writer.text(text)
+            }
+
+            try writer.endElement()
+        } catch {
+            throw failed(error)
         }
     }
 
     fn enter(_ fallback: String, sequence: Bool) throws(SerializeError) {
         if flattening && !sequence {
             flattening = false
-            stack.append(stack[stack.count - 1])
             flattened.append(true)
         } else {
-            stack.append(try element(fallback))
+            try element(fallback)
+            try key()
             flattened.append(false)
         }
 
         sequences.append(sequence)
     }
 
-    fn close() {
-        _ = stack.removeLast()
+    fn close() throws(SerializeError) {
         _ = sequences.removeLast()
-        _ = flattened.removeLast()
+        if !flattened.removeLast() {
+            do {
+                try writer.endElement()
+            } catch {
+                throw failed(error)
+            }
+        }
     }
 
     /// Nothing, for a field; an element of `xsi:nil="true"` elsewhere.
@@ -144,9 +192,20 @@ public final class XmlEncoder: Encoder {
             return
         }
 
-        let made = try element("value")
-        made.setAttribute("xmlns:xsi", xmlNamespaceXsi, namespace: xmlNamespaceXmlns)
-        made.setAttribute("xsi:nil", "true", namespace: xmlNamespaceXsi)
+        try element("value")
+        do {
+            try writer.declareNamespace("xsi", xmlNamespaceXsi)
+        } catch {
+            throw failed(error)
+        }
+
+        try key()
+        do {
+            try writer.attribute("xsi:nil", "true", namespace: xmlNamespaceXsi)
+            try writer.endElement()
+        } catch {
+            throw failed(error)
+        }
     }
 
     public fn encodeBool(_ value: Bool) throws(SerializeError) {
@@ -154,21 +213,56 @@ public final class XmlEncoder: Encoder {
     }
 
     public fn encodeInt(_ value: Int) throws(SerializeError) {
-        try scalar("\(value)")
+        if value < 0 {
+            try scalar("\(value)")
+        } else {
+            try number(U64(value))
+        }
     }
 
     public fn encodeUInt(_ value: U64) throws(SerializeError) {
-        try scalar("\(value)")
+        try number(value)
     }
 
-    /// A number, `INF`, `-INF` or `NaN`.
+    // An element of the number's digits, written where they go; the text
+    // of an attribute or of the element, made a string.
+    fn number(_ value: U64) throws(SerializeError) {
+        if pendingAttribute != none || pendingText {
+            try scalar("\(value)")
+            return
+        }
+
+        try element("value")
+        try key()
+        do {
+            try writer.beginRawText()
+            xmlAppendDigits(value, to: &writer.written)
+            try writer.endElement()
+        } catch {
+            throw failed(error)
+        }
+    }
+
+    /// A number as .NET's XmlConvert writes one (`3`, `-2.5`, `1E-07`),
+    /// `INF`, `-INF` or `NaN`.
     public fn encodeFloat(_ value: F64) throws(SerializeError) {
         if value.isNaN {
             try scalar("NaN")
         } else if !value.isFinite {
             try scalar(value < 0.0 ? "-INF" : "INF")
+        } else if pendingAttribute != none || pendingText {
+            let text = "\(value)"
+            try scalar(text.trimmingSuffix(".0").replacing("e", with: "E"))
         } else {
-            try scalar("\(value)")
+            try element("value")
+            try key()
+            do {
+                try writer.beginRawText()
+                xmlAppendFloat(value, to: &writer.written)
+                try writer.endElement()
+            } catch {
+                throw failed(error)
+            }
         }
     }
 
@@ -186,7 +280,7 @@ public final class XmlEncoder: Encoder {
     }
 
     public fn endSequence() throws(SerializeError) {
-        close()
+        try close()
     }
 
     public fn beginMap(count: Int?) throws(SerializeError) {
@@ -200,7 +294,7 @@ public final class XmlEncoder: Encoder {
     }
 
     public fn endMap() throws(SerializeError) {
-        close()
+        try close()
     }
 
     public fn beginStruct(_ name: String, count: Int?) throws(SerializeError) {
@@ -211,7 +305,7 @@ public final class XmlEncoder: Encoder {
     /// element's text for `#text`.
     public fn encodeField(_ key: String) throws(SerializeError) {
         if key.hasPrefix("@") {
-            pendingAttribute = xmlSlice(key, 1, key.utf8Count)
+            pendingAttribute = key
         } else if key == "#text" {
             pendingText = true
         } else {
@@ -220,7 +314,7 @@ public final class XmlEncoder: Encoder {
     }
 
     public fn endStruct() throws(SerializeError) {
-        close()
+        try close()
     }
 
     public fn flattenNext() throws(SerializeError) {
@@ -239,6 +333,39 @@ public final class XmlEncoder: Encoder {
     }
 
     public fn endCase() throws(SerializeError) {
-        close()
+        try close()
+    }
+}
+
+// The number's decimal digits.
+fn xmlAppendDigits(_ value: U64, to bytes: inout U8[>..]) {
+    let start = bytes.count
+    var rest = value
+    while true {
+        let next = rest / 10
+        bytes.append(U8.truncating(rest &- next &* 10) + 0x30)
+        rest = next
+        if rest == 0 {
+            break
+        }
+    }
+
+    xmlReverse(&bytes, start, bytes.count)
+}
+
+// The float as XmlConvert writes it: as it is described, with no '.0' on
+// a whole number and an 'E' for an exponent.
+fn xmlAppendFloat(_ value: F64, to bytes: inout U8[>..]) {
+    let start = bytes.count
+    bytes.append(utf8: "\(value)")
+    let end = bytes.count
+    if end - start >= 2 && bytes[end - 2] == 0x2E && bytes[end - 1] == 0x30 {
+        bytes.removeLast(2)
+    }
+
+    for i in start..<bytes.count {
+        if bytes[i] == 0x65 {
+            bytes[i] = 0x45
+        }
     }
 }

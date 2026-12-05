@@ -1,0 +1,61 @@
+module Sable.Resilience
+
+import Sable.Concurrency
+import Sable.Time
+
+// Polly's timeout strategy: the call cancelled, and TimeoutError thrown once
+// it has stopped, if it has not finished within the time. A TimeoutError
+// the call itself throws goes through as it is, not reported. The call's
+// outcome comes out of its child through a lock, as HttpClient's does: the
+// child is waited for, so the value is never seen by two tasks at once.
+@immutable
+final class TimeoutStrategy<T>: Sendable {
+    let timeout: Duration
+
+    init(_ timeout: Duration) {
+        precondition(timeout > Duration.zero, "a timeout of \(timeout)")
+        self.timeout = timeout
+    }
+
+    fn execute(_ next: @escaping @Sendable async () throws -> T, _ context: PipelineContext<T>) async throws -> T {
+        let limit = timeout
+        let clock = context.clock
+        let slot = Mutex<Outcome<T, any Error>?>(none)
+        var finished = false
+        unsafe {
+            finished = await withTaskGroup(of: Bool.self) { group in
+                group.spawn {
+                    let got = await capture(next)
+                    slot.withLock { $0 = got }
+                    return true
+                }
+
+                group.spawn {
+                    do {
+                        try await clock.sleep(for: limit)
+                    } catch {
+                        return false
+                    }
+
+                    return false
+                }
+
+                let first = await group.next()!
+                group.cancelAll()
+                return first
+            }
+        }
+
+        if !finished {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+
+            context.telemetry.report("Timeout", "OnTimeout", duration: timeout)
+            throw TimeoutError(timeout)
+        }
+
+        let outcome = slot.withLock { $0 }
+        return try outcome!.get()
+    }
+}

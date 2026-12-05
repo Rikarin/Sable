@@ -1,3 +1,4 @@
+using Sable.SIL;
 using static Sable.CodeGen.Tests.Programs;
 
 namespace Sable.CodeGen.Tests;
@@ -363,4 +364,57 @@ public sealed class DeriveTests {
                 }
                 """).Stdout
         );
+
+    /// <summary>
+    ///     A '@flags' enum's values are its integer, but generic code given
+    ///     one is not the code given the integer: a U32 is written out as a
+    ///     number, not as the enum's case, through a generic function, an
+    ///     array's Debug, an existential and a describer, and the enum as
+    ///     itself — in either order, whichever the program met first (#506).
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AFlagsEnumIsNotTheIntegerItIs(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        Assert.Equal(
+            "Stage.Vertex\n1\n[Stage.Vertex]\n[1]\nStage.Vertex\n1\nFragment\n2\nStage.Fragment\n2\n",
+            AssertAgree("""
+                module F
+
+                @flags
+                @derive(Equatable, Hashable, Debug)
+                public enum Stage: U32 {
+                    None = 0
+                    Vertex = 1
+                    Fragment = 2
+                }
+
+                fn show<T: Debug>(_ value: T) -> String {
+                    return value.debugDescription()
+                }
+
+                fn hole<T>(_ value: T) -> String {
+                    return "\(value)"
+                }
+
+                @main
+                fn main() {
+                    let one: U32 = 1
+                    print(show(Stage.Vertex))
+                    print(show(one))
+                    print(show([Stage.Vertex]))
+                    print(show([one]))
+                    let stage: any Debug = Stage.Vertex
+                    let number: any Debug = one
+                    print(stage.debugDescription())
+                    print(number.debugDescription())
+                    print(hole(Stage.Fragment))
+                    print(hole(2 as U32))
+                    print(show(Stage.Fragment))
+                    print(show(2 as U32))
+                }
+                """).Stdout
+        );
+    }
 }

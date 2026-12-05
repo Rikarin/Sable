@@ -1,0 +1,238 @@
+module Sable.Audio
+
+import Sable.Math
+
+/// A voice an AudioMixer plays: what `play` gave back, to stop it or
+/// change its gain by. One that has ended is no longer playing, and its
+/// slot's next voice is another.
+///
+/// ```sable
+/// let mixer = AudioMixer(channels: 1, sampleRate: 8000, voices: 1)
+/// let first = mixer.play(AudioBuffer(silence: 100, channels: 1, sampleRate: 8000))!
+/// mixer.stop(first)
+/// let second = mixer.play(AudioBuffer(silence: 100, channels: 1, sampleRate: 8000))!
+/// assert(first != second && !mixer.isPlaying(first) && mixer.isPlaying(second))
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct VoiceId {
+    let slot: Int
+    let generation: Int
+}
+
+// A sound being played, and how far.
+struct Voice {
+    var sound: AudioBuffer
+    var position: Int
+    var left: F32
+    var right: F32
+    var gain: F32
+    var looping: Bool
+    var generation: Int
+    var playing: Bool
+}
+
+/// Sounds played together into one stream of frames, as a game plays its
+/// effects over its music. Each `render` mixes the voices playing into the
+/// samples it is given, advancing each, and allocates nothing: what an
+/// audio callback, which must not wait on the allocator, may call. Its
+/// voices are made up front; `play` finds none free when all are playing.
+///
+/// A sound plays at the mixer's rate (AudioBuffer.resampled brings it to
+/// it) and has the mixer's channels or one; a mono sound into a stereo
+/// mixer is panned, by equal power, and into any other copied to every
+/// channel. A mixer is used from one thread at a time.
+///
+/// ```sable
+/// let mixer = AudioMixer(channels: 2, sampleRate: 8000)
+/// let beep = AudioBuffer(samples: [0.5, 0.5, 0.5], channels: 1, sampleRate: 8000)
+/// let voice = mixer.play(beep, gain: 0.5, pan: 1)!
+/// var target = F32[>..](repeating: 0, count: 8)
+/// mixer.render(into: &target[0..<target.count])
+/// assert(target[1] == 0.25 && target[0] < 0.000001 && target[6] == 0)
+/// assert(!mixer.isPlaying(voice))
+/// ```
+public final class AudioMixer {
+    /// How many channels each frame has.
+    public let channels: Int
+
+    /// Frames a second.
+    public let sampleRate: Int
+
+    /// What every sample is multiplied by, after the voices are added.
+    public var gain: F32 = 1
+
+    var voices: Voice[>..]
+    var played: Int = 0
+
+    /// A mixer of so many voices at most.
+    public init(channels: Int = 2, sampleRate: Int = 48000, voices: Int = 32) {
+        precondition(channels > 0 && sampleRate > 0 && voices > 0, "AudioMixer: \(channels) channels at \(sampleRate) with \(voices) voices")
+        self.channels = channels
+        self.sampleRate = sampleRate
+        let silent = AudioBuffer(silence: 0, channels: 1, sampleRate: sampleRate)
+        var made: Voice[>..] = []
+        for _ in 0..<voices {
+            made.append(Voice(sound: silent, position: 0, left: 1, right: 1, gain: 1, looping: false, generation: 0, playing: false))
+        }
+
+        self.voices = made
+    }
+
+    /// Starts a sound: at `gain`, `pan` from -1 (left) to 1 (right) where
+    /// the sound is mono and the mixer stereo, and over again at its end if
+    /// `looping`. The voice, or none if every voice is playing.
+    public fn play(_ sound: AudioBuffer, gain: F32 = 1, pan: F32 = 0, looping: Bool = false) -> VoiceId? {
+        precondition(sound.sampleRate == sampleRate, "AudioMixer.play: a sound at \(sound.sampleRate) for a mixer at \(sampleRate)")
+        precondition(sound.channels == 1 || sound.channels == channels, "AudioMixer.play: a sound of \(sound.channels) channels for a mixer of \(channels)")
+        for slot in 0..<voices.count {
+            if !voices[slot].playing {
+                let angle = F64((pan.clamped(to: -1...1) + 1)) * F64.pi / 4
+                let panned = sound.channels == 1 && channels == 2
+                voices[slot] = Voice(
+                    sound: sound,
+                    position: 0,
+                    left: panned ? F32(F64.cos(angle)) : 1,
+                    right: panned ? F32(F64.sin(angle)) : 1,
+                    gain: gain,
+                    looping: looping,
+                    generation: voices[slot].generation + 1,
+                    playing: sound.frameCount > 0,
+                )
+                return VoiceId(slot: slot, generation: voices[slot].generation)
+            }
+        }
+
+        return none
+    }
+
+    /// Whether the voice is still playing.
+    public fn isPlaying(_ voice: VoiceId) -> Bool {
+        return voices[voice.slot].playing && voices[voice.slot].generation == voice.generation
+    }
+
+    /// Stops the voice, if it is playing.
+    public fn stop(_ voice: VoiceId) {
+        if isPlaying(voice) {
+            voices[voice.slot].playing = false
+        }
+    }
+
+    /// Stops every voice.
+    public fn stopAll() {
+        for slot in 0..<voices.count {
+            voices[slot].playing = false
+        }
+    }
+
+    /// Changes the gain of a voice playing.
+    public fn setGain(_ gain: F32, of voice: VoiceId) {
+        if isPlaying(voice) {
+            voices[voice.slot].gain = gain
+        }
+    }
+
+    /// How many voices are playing.
+    public var playingCount: Int {
+        get {
+            var count = 0
+            for slot in 0..<voices.count {
+                if voices[slot].playing {
+                    count += 1
+                }
+            }
+
+            return count
+        }
+    }
+
+    /// How many frames have been rendered.
+    public var renderedFrames: Int => played
+
+    /// The voices mixed into the samples, which they replace: as many
+    /// frames as there are whole frames in them. Voices that end are
+    /// stopped; nothing is allocated.
+    public fn render(into target: inout F32[:]) {
+        let frames = target.count / channels
+        for i in 0..<frames * channels {
+            target[i] = 0
+        }
+
+        for slot in 0..<voices.count {
+            if voices[slot].playing {
+                mix(slot, &target, frames)
+            }
+        }
+
+        if gain != 1 {
+            for i in 0..<frames * channels {
+                target[i] = target[i] * gain
+            }
+        }
+
+        played += frames
+    }
+
+    // One voice added to the frames.
+    fn mix(_ slot: Int, _ target: inout F32[:], _ frames: Int) {
+        let voice = voices[slot]
+        let source = voice.sound.samples
+        let from = voice.sound.channels
+        let length = voice.sound.frameCount
+        var position = voice.position
+        var frame = 0
+        while frame < frames {
+            let run = (frames - frame).min(other: length - position)
+            if from == channels {
+                addScaled(&target, frame * channels, source, position * channels, run * channels, voice.gain)
+            } else if channels == 2 {
+                let l = voice.gain * voice.left
+                let r = voice.gain * voice.right
+                for i in 0..<run {
+                    let s = source[position + i]
+                    target[(frame + i) * 2] += s * l
+                    target[(frame + i) * 2 + 1] += s * r
+                }
+            } else {
+                let g = voice.gain
+                for i in 0..<run {
+                    let s = source[position + i] * g
+                    for c in 0..<channels {
+                        target[(frame + i) * channels + c] += s
+                    }
+                }
+            }
+
+            frame += run
+            position += run
+            if position == length {
+                if !voice.looping {
+                    voices[slot].playing = false
+                    voices[slot].position = position
+                    return
+                }
+
+                position = 0
+            }
+        }
+
+        voices[slot].position = position
+    }
+}
+
+// 'target[at + i] += source[from + i] * gain' for `count` elements, eight
+// at a time: the same products and sums as one at a time.
+@inline(always)
+fn addScaled(_ target: inout F32[:], _ at: Int, _ source: F32[:], _ from: Int, _ count: Int, _ gain: F32) {
+    let g = SIMD<F32, 8>(repeating: gain)
+    var i = 0
+    while i + 8 <= count {
+        let sum = SIMD<F32, 8>.load(from: target, at: at + i) + SIMD<F32, 8>.load(from: source, at: from + i) * g
+        target.store(sum, at: at + i)
+        i += 8
+    }
+
+    while i < count {
+        target[at + i] += source[from + i] * gain
+        i += 1
+    }
+}

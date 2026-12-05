@@ -1,0 +1,192 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.Net.Http
+
+/// What answers a request once it has its context: an endpoint's handler,
+/// or the rest of a pipeline.
+public alias RequestDelegate = async (RequestContext) throws -> HttpResponse
+
+/// What a middleware or a filter calls to go on: the rest of the pipeline,
+/// whose response it may change. Not calling it answers the request there
+/// (a short circuit).
+public struct Next {
+    let body: RequestDelegate
+
+    init(_ body: @escaping RequestDelegate) {
+        self.body = body
+    }
+
+    /// The rest of the pipeline's response to the context.
+    public fn run(_ context: RequestContext) async throws -> HttpResponse {
+        return try await body(context)
+    }
+}
+
+/// A step every request goes through, before its endpoint and after
+/// routing, so that `context.endpoint` is known: ASP.NET Core's
+/// middleware, tower's `Layer`. It answers by calling `next`, or by a
+/// response of its own.
+///
+/// ```sable
+/// @immutable
+/// final class Stamp: Middleware {
+///     async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+///         var response = try await next.run(context)
+///         response.headers.add("X-Stamp", "yes")
+///         return response
+///     }
+/// }
+/// ```
+public protocol Middleware: Sendable {
+    async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse
+}
+
+/// A middleware that is a closure.
+@immutable
+public final class ClosureMiddleware: Middleware {
+    let body: async (RequestContext, Next) throws -> HttpResponse
+
+    public init(_ body: @escaping @Sendable async (RequestContext, Next) throws -> HttpResponse) {
+        self.body = body
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        return try await body(context, next)
+    }
+}
+
+/// A step of one endpoint's requests, or of a group's, after the request
+/// was bound to it: ASP.NET Core's endpoint filters. It may answer in the
+/// endpoint's place, or change what the endpoint answers.
+public protocol EndpointFilter: Sendable {
+    async fn invoke(_ context: RequestContext, next: Next) throws -> HttpResponse
+}
+
+/// A filter that is a closure.
+@immutable
+public final class ClosureFilter: EndpointFilter {
+    let body: async (RequestContext, Next) throws -> HttpResponse
+
+    public init(_ body: @escaping @Sendable async (RequestContext, Next) throws -> HttpResponse) {
+        self.body = body
+    }
+
+    public async fn invoke(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        return try await body(context, next)
+    }
+}
+
+struct EndpointSettings {
+    var name: String? = none
+    var metadata: Dictionary<String, String> = Dictionary<String, String>()
+    var filters: (any EndpointFilter)[>..] = []
+}
+
+/// A route's template, the methods it answers, its handler, and what is
+/// said of it: its name (for URLs), metadata, and filters.
+///
+/// ```sable
+/// let endpoint = Endpoint(try! RouteTemplate.parse("/items/{id}"), methods: [.get]) { _ in HttpResponse(.ok) }
+/// endpoint.named("item").with("auth", "required")
+/// assert(endpoint.name == "item" && endpoint.metadata["auth"] == "required")
+/// assert(endpoint.answers(.get) && endpoint.answers(.head) && !endpoint.answers(.post))
+/// ```
+@immutable
+public final class Endpoint {
+    public let template: RouteTemplate
+
+    /// The methods it answers; none answers every one.
+    public let methods: HttpMethod[>..]
+    let body: RequestDelegate
+    let settings: Mutex<EndpointSettings> = Mutex(EndpointSettings())
+
+    /// The settings of the groups it is in, the outermost first: theirs,
+    /// not the groups, which hold what holds the endpoint.
+    let groups: Mutex<Mutex<GroupSettings>[>..]> = Mutex([])
+
+    public init(_ template: RouteTemplate, methods: HttpMethod[:], _ body: @escaping @Sendable RequestDelegate) {
+        self.template = template
+        self.methods = methods.toArray()
+        self.body = body
+    }
+
+    /// Its name, by which `url(name:)` makes its path.
+    public var name: String? => settings.withLock { $0.name }
+
+    /// What is said of it, for middleware to read (`context.endpoint`): its
+    /// groups' metadata, and its own over theirs.
+    public var metadata: Dictionary<String, String> {
+        get {
+            var all = Dictionary<String, String>()
+            for group in groups.withLock({ $0 }) {
+                for (key, value) in group.withLock({ $0.metadata }) {
+                    all[key] = value
+                }
+            }
+
+            for (key, value) in settings.withLock({ $0.metadata }) {
+                all[key] = value
+            }
+
+            return all
+        }
+    }
+
+    /// Named, for URLs.
+    @discardable
+    public fn named(_ name: String) -> Endpoint {
+        settings.withLock { $0.name = name }
+        return self
+    }
+
+    /// With the metadata.
+    @discardable
+    public fn with(_ key: String, _ value: String) -> Endpoint {
+        settings.withLock { $0.metadata[key] = value }
+        return self
+    }
+
+    /// With the filter, run after those added before it.
+    @discardable
+    public fn filter(_ filter: any EndpointFilter) -> Endpoint {
+        settings.withLock { $0.filters.append(filter) }
+        return self
+    }
+
+    /// With the closure as a filter.
+    @discardable
+    public fn filter(_ body: @escaping @Sendable async (RequestContext, Next) throws -> HttpResponse) -> Endpoint {
+        return filter(ClosureFilter(body))
+    }
+
+    /// Whether it answers the method: HEAD is answered as GET is.
+    public fn answers(_ method: HttpMethod) -> Bool {
+        if methods.isEmpty || methods.contains(method) {
+            return true
+        }
+
+        return method == .head && methods.contains(.get)
+    }
+
+    /// The request answered: its groups' filters, its own, then its
+    /// handler.
+    fn run(_ context: RequestContext) async throws -> HttpResponse {
+        var filters: (any EndpointFilter)[>..] = []
+        for group in groups.withLock({ $0 }) {
+            filters.append(contentsOf: group.withLock { $0.filters })
+        }
+
+        filters.append(contentsOf: settings.withLock { $0.filters })
+        var next: RequestDelegate = body
+        var i = filters.count - 1
+        while i >= 0 {
+            let filter = filters[i]
+            let inner = next
+            next = { context in try await filter.invoke(context, next: Next(inner)) }
+            i -= 1
+        }
+
+        return try await next(context)
+    }
+}

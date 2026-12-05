@@ -58,6 +58,11 @@ public static partial class TestHarness {
     /// <summary>The same, for files already parsed: a package's, each with its own package's features.</summary>
     /// <param name="coverage">Which of the program's own files to count coverage in (never its tests').</param>
     /// <param name="coverLibrary">Which of the standard library's files to count coverage in, by the names they are embedded with: <c>lib/Sable.Collections/Stack.sb</c>.</param>
+    /// <param name="documented">
+    ///     Whose doc examples are run, with <paramref name="docExamples" />:
+    ///     the package's own files, not its dependencies' — a dependency's are
+    ///     run by testing it, from its own directory. Every file's when null.
+    /// </param>
     public static CompileResult Compile(
         IReadOnlyList<SyntaxTree> trees,
         TestKind kind,
@@ -69,12 +74,13 @@ public static partial class TestHarness {
         Func<string, bool>? coverLibrary = null,
         string? optLevel = null,
         bool apart = false,
-        NativeTarget? target = null
+        NativeTarget? target = null,
+        Func<string, bool>? documented = null
     ) {
         var warnings = new List<string>();
         CoverageMap? map = null;
         var result = Compile(trees, kind, out tests, docExamples, debugDirectory, checkExclusivity, warnings,
-            coverage is null && coverLibrary is null ? null : (coverage ?? (static _ => false), coverLibrary, m => map = m), optLevel, apart, target);
+            coverage is null && coverLibrary is null ? null : (coverage ?? (static _ => false), coverLibrary, m => map = m), optLevel, apart, target, documented);
         return result with { Warnings = warnings, Coverage = map };
     }
 
@@ -92,12 +98,13 @@ public static partial class TestHarness {
         (Func<string, bool> Measured, Func<string, bool>? Library, Action<CoverageMap> Made)? coverage = null,
         string? optLevel = null,
         bool apart = false,
-        NativeTarget? target = null
+        NativeTarget? target = null,
+        Func<string, bool>? documented = null
     ) {
         tests = [];
         var program = trees.ToList();
         if (docExamples) {
-            program.AddRange(DocExamples.Extract(program.ToList()));
+            program.AddRange(DocExamples.Extract([..program.Where(t => documented?.Invoke(t.Text.FileName) ?? true)]));
         }
 
         var expanded = LibraryGenerators.Expand(program);

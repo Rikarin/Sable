@@ -1,0 +1,145 @@
+module Sable.IO.Archives
+
+import Sable.Crypto
+import Sable.IO
+
+/// WinZip's AES for an entry: AES in counter mode, the counter a 128-bit
+/// little-endian number from 1, and HMAC-SHA1 of the encrypted bytes, the
+/// first 10 bytes of it after them.
+final class ZipAesCipher {
+    let ecb: Hazmat.AesEcb
+    var mac: Hmac<Insecure.Sha1>
+    var counter: U64
+    var pad: U8[>..]
+    var used: Int
+
+    /// The salt, and the two bytes after it that say whether a password is
+    /// right.
+    let salt: U8[>..]
+    let verifier: U8[>..]
+
+    /// How many bytes the salt is, before an entry's bytes, of a strength.
+    static fn saltCount(_ strength: Int) -> Int {
+        return 4 + 4 * strength
+    }
+
+    /// The keys from a password and a salt, for AES of a strength.
+    init(password: String, salt: U8[:], strength: Int) {
+        let keyCount = 8 + 8 * strength
+        let derived = (try! Pbkdf2<Insecure.Sha1>.deriveKey(from: SymmetricKey(password.utf8Bytes()), salt: salt, iterations: 1000, byteCount: 2 * keyCount + 2)).bytes()
+        ecb = try! Hazmat.AesEcb(key: SymmetricKey(derived[0..<keyCount]))
+        mac = Hmac<Insecure.Sha1>(key: SymmetricKey(derived[keyCount..<(2 * keyCount)]))
+        verifier = derived[(2 * keyCount)...].toArray()
+        self.salt = salt.toArray()
+        counter = 0
+        pad = []
+        used = 0
+    }
+
+    /// Bytes enciphered or deciphered in place, by the next of the key stream.
+    fn apply(_ bytes: inout U8[>..]) {
+        var i = 0
+        while i < bytes.count {
+            if used == pad.count {
+                // The next 256 counters, enciphered.
+                var blocks = U8[>..](repeating: 0, count: 4096)
+                var b = 0
+                while b < 256 {
+                    counter += 1
+                    let low = counter.littleEndianBytes()
+                    var k = 0
+                    while k < 8 {
+                        blocks[16 * b + k] = low[k]
+                        k += 1
+                    }
+
+                    b += 1
+                }
+
+                try! ecb.encrypt(inPlace: &blocks)
+                pad = blocks
+                used = 0
+            }
+
+            bytes[i] = bytes[i] ^ pad[used]
+            used += 1
+            i += 1
+        }
+    }
+
+    /// Bytes encrypted, and authenticated as they are written.
+    fn encrypt(_ bytes: inout U8[>..]) {
+        self.apply(&bytes)
+        mac.update(bytes)
+    }
+
+    /// Bytes authenticated as they were written, and decrypted.
+    fn decrypt(_ bytes: inout U8[>..]) {
+        mac.update(bytes)
+        self.apply(&bytes)
+    }
+
+    /// The authentication code of every byte so far.
+    fn code() -> U8[>..] {
+        return mac.finalize().bytes[0..<10].toArray()
+    }
+}
+
+/// PKWARE's cipher: three keys, which each byte changes.
+final class ZipCryptoKeys {
+    var key0: U32
+    var key1: U32
+    var key2: U32
+
+    /// The keys a password makes.
+    init(password: String) {
+        key0 = 0x1234_5678
+        key1 = 0x2345_6789
+        key2 = 0x3456_7890
+        for byte in password.utf8Bytes() {
+            self.update(byte)
+        }
+    }
+
+    fn update(_ byte: U8) {
+        key0 = ZipCryptoKeys.crc(key0, byte)
+        key1 = (key1 &+ (key0 & 0xFF)) &* 134775813 &+ 1
+        key2 = ZipCryptoKeys.crc(key2, U8(key1 >> 24))
+    }
+
+    /// A CRC-32 of one byte more, without its complement.
+    static fn crc(_ value: U32, _ byte: U8) -> U32 {
+        return zipCryptoTable[Int((value ^ U32(byte)) & 0xFF)] ^ value >> 8
+    }
+
+    /// Bytes deciphered in place.
+    fn decrypt(_ bytes: inout U8[>..]) {
+        var i = 0
+        while i < bytes.count {
+            let t = key2 | 2
+            let plain = bytes[i] ^ U8((t &* (t ^ 1)) >> 8 & 0xFF)
+            self.update(plain)
+            bytes[i] = plain
+            i += 1
+        }
+    }
+}
+
+/// What each byte does to a CRC-32.
+static let zipCryptoTable: U32[>..] = { () -> U32[>..] in
+    var table = U32[>..](repeating: 0, count: 256)
+    var i = 0
+    while i < 256 {
+        var c = U32(i)
+        var bit = 0
+        while bit < 8 {
+            c = (c & 1) != 0 ? c >> 1 ^ 0xEDB8_8320 : c >> 1
+            bit += 1
+        }
+
+        table[i] = c
+        i += 1
+    }
+
+    return table
+}()

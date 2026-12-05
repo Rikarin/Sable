@@ -1,0 +1,137 @@
+module HostHttpClientsTests
+
+// ServiceCollection.addHttpClient and addTypedClient (Sable.Hosting), tested
+// with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Hosting
+
+import Sable.Concurrency
+import Sable.Configuration
+import Sable.DependencyInjection
+import Sable.Hosting
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+
+/// A typed client: what the program calls, over a named client.
+struct Repositories {
+    let client: HttpClient
+    let owner: String
+
+    fn names() async throws -> String {
+        return try await client.getText("users/\(owner)/repos")
+    }
+}
+
+fn configuration(_ values: Dictionary<String, String>) async throws -> Configuration {
+    var builder = ConfigurationBuilder()
+    builder.addValues(values)
+    return try await builder.build()
+}
+
+@test
+fn namedClientsAreBoundFromConfigurationAfterTheirCode() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, text: "[]", always: true)
+    var services = ServiceCollection()
+    services.addSingleton(Configuration.self, value: try await configuration([
+        "HttpClients:github:BaseAddress": "https://api.github.com/",
+        "HttpClients:github:Timeout": "30s",
+        "HttpClients:github:HandlerLifetime": "none",
+        "HttpClients:github:MaxResponseContentBufferSize": "1024",
+        "HttpClients:github:DefaultHeaders:User-Agent": "from-configuration",
+        "HttpClients:other:Timeout": "infinite",
+    ]))
+    services.addHttpClient("github") { options in
+        options.baseAddress = try! Url.parse("https://ignored.example.com/")
+        options.defaultHeaders["User-Agent"] = "from-code"
+        options.defaultHeaders["Accept"] = "application/json"
+        options.primaryHandler { fake }
+    }
+
+    services.addHttpClient("other")
+    services.addHttpClient("") { options in
+        options.primaryHandler { fake }
+    }
+
+    let provider = try await services.buildAsync()
+    let factory = try provider.resolve(HttpClientFactory.self)
+    let github = factory.options("github")
+    expect(github.baseAddress?.href == "https://api.github.com/" && github.timeout == Duration.seconds(30))
+    expect(github.handlerLifetime == none && github.maxResponseContentBufferSize == 1024)
+    expect(github.defaultHeaders["User-Agent"] == "from-configuration" && github.defaultHeaders["Accept"] == "application/json")
+    expect(factory.options("other").timeout == none)
+    _ = try await provider.resolve(HttpClient.self, key: "github").get("zen")
+    expect(fake.requests[0].url.href == "https://api.github.com/zen")
+    // The unnamed client is the container's HttpClient.
+    _ = try await provider.resolve(HttpClient.self).get("https://example.com/")
+    expect(fake.requests.count == 2)
+}
+
+@test(arguments: ["BaseAddress=not a url", "Timeout=soon", "HandlerLifetime=-", "MaxResponseContentBufferSize=lots"])
+fn aValueThatIsNotOneStopsTheBuild(_ setting: String) async throws {
+    let parts = setting.split('=')
+    var services = ServiceCollection()
+    services.addSingleton(Configuration.self, value: try await configuration(["HttpClients:api:\(parts[0])": parts[1].toString()]))
+    services.addHttpClient("api")
+    let provider = try await services.buildAsync()
+    let error = expectThrows { _ = try provider.resolve(HttpClientFactory.self) }
+    expect((error?.description() ?? "").contains("HttpClients:api:\(parts[0])"))
+}
+
+@test
+fn typedClientsAreMadeOfTheirNamedClientWithAndWithoutAContainer() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, text: "[\"sable\"]", always: true)
+    var services = ServiceCollection()
+    services.addSingleton(String.self, value: "rikarin")
+    services.addHttpClient("github") { options in
+        options.baseAddress = try! Url.parse("https://api.github.com/")
+        options.primaryHandler { fake }
+    }
+
+    services.addTypedClient(Repositories.self, named: "github") { client, scope in
+        Repositories(client: client, owner: try scope.resolve(String.self))
+    }
+
+    let provider = try await services.buildAsync()
+    expect(try await provider.resolve(Repositories.self).names() == "[\"sable\"]")
+    expect(fake.requests[0].url.href == "https://api.github.com/users/rikarin/repos")
+    // Without one: the factory's client, given to it.
+    let factory = HttpClientFactory()
+    factory.configure("github") { options in
+        options.baseAddress = try! Url.parse("https://api.github.com/")
+        options.primaryHandler { fake }
+    }
+
+    expect(try await Repositories(client: factory.client("github"), owner: "rikarin").names() == "[\"sable\"]")
+    // A typed client alone registers its named client.
+    var alone = ServiceCollection()
+    alone.addTypedClient(Repositories.self) { client, _ in Repositories(client: client, owner: "x") }
+    let made = try await alone.buildAsync()
+    expect(try made.resolve(Repositories.self).owner == "x")
+}
+
+@test
+fn theContainersFactoryRotatesHandlersOnItsClock() async throws {
+    let made = Atomic<Int>(0)
+    let clock = TestClock()
+    var services = ServiceCollection()
+    services.addHttpClient("api") { options in
+        options.primaryHandler {
+            _ = made.add(1)
+            let fake = FakeHttpHandler()
+            fake.respond(.ok, always: true)
+            return fake
+        }
+    }
+
+    services.addHttpClientFactory(clock: clock)
+    let provider = try await services.buildAsync()
+    _ = try await provider.resolve(HttpClient.self, key: "api").get("https://example.com/")
+    _ = try await provider.resolve(HttpClient.self, key: "api").get("https://example.com/")
+    expect(made.load() == 1)
+    await clock.advance(by: Duration.minutes(2))
+    _ = try await provider.resolve(HttpClient.self, key: "api").get("https://example.com/")
+    expect(made.load() == 2)
+}

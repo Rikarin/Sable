@@ -105,29 +105,31 @@ public sealed class AsyncTests {
         );
 
     /// <summary>
-    ///     A sleeping task is off the run queue: two tasks sleeping at once take
-    ///     as long as the longer, not the sum, and wake in the order of their
-    ///     deadlines (#185).
+    ///     A sleeping task is off the run queue: two tasks sleeping a second
+    ///     at once take about a second, not two, and wake in the order of
+    ///     their deadlines (#185, #276). Real time, so a timing test: what
+    ///     sleeps on a TestClock is tested without it (TestClockTests).
     /// </summary>
     [Fact]
+    [Trait("Category", "Timing")]
     public void SleepingTasksSleepTogether() =>
         Assert.Equal(
             "short\nlong\n3\ntrue\n",
             AssertAgree(AsyncProgram("import Sable.Time", """
                     let start = Instant.now()
                     let long = Task.spawn {
-                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
                         print("long")
                         return 1
                     }
                     let short = Task.spawn {
-                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        try? await Task.sleep(nanoseconds: 900_000_000)
                         print("short")
                         return 2
                     }
                     print(await long.value + await short.value)
                     let took = start.elapsed
-                    print(took >= Duration.milliseconds(400) && took < Duration.milliseconds(650))
+                    print(took >= Duration.seconds(1) && took < Duration.milliseconds(1500))
                 """)).Stdout
         );
 
@@ -310,6 +312,31 @@ public sealed class AsyncTests {
         // was inlined into main, and six fitted): one chunk past the
         // slab's first, made once and kept for every round after.
         Assert.Equal("1", many.Chunks);
+    }
+
+    /// <summary>
+    ///     The same chain in LLVM IR: its start makes its frame on the task's
+    ///     slab (sable_frame_alloc), and neither the start nor the resume
+    ///     function, the state machine each await returns to, calls the heap
+    ///     allocator (#276).
+    /// </summary>
+    [Fact]
+    public void AnAwaitsFrameIsOnTheSlabInTheIr() {
+        var ir = TypeMetadataTests.Ir(AwaitChain(10));
+        static string Definition(string ir, string name) {
+            var define = Regex.Match(ir, $"^define [^\\n]*@\"?(sable\\.)?{Regex.Escape(name)}\"?\\(", RegexOptions.Multiline);
+            Assert.True(define.Success, $"no definition of {name}");
+            return ir[define.Index..ir.IndexOf("\n}\n", define.Index, StringComparison.Ordinal)];
+        }
+
+        var start = Definition(ir, "Test.chain");
+        var resume = Definition(ir, AsyncLowering.ResumeName("Test.chain"));
+        Assert.Contains("@sable_frame_alloc(", start);
+        foreach (var function in new[] { start, resume }) {
+            Assert.DoesNotContain("@sable_alloc(", function);
+            Assert.DoesNotContain("@malloc(", function);
+            Assert.DoesNotContain("@calloc(", function);
+        }
     }
 
     /// <summary>

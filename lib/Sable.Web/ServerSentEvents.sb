@@ -1,0 +1,139 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net.Http
+import Sable.Time
+import Sable.Web.Server
+
+/// A response of server-sent events (text/event-stream): ASP.NET Core's
+/// `TypedResults.ServerSentEvents`. Each event of the sequence is written
+/// as it comes, and the response ends with the sequence; a sequence that
+/// throws ends it there. A client that reconnects sends the id of the last
+/// event it had as `Last-Event-ID` (`RequestContext.lastEventId`), for the
+/// handler to resume after.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.get("/ticks") { (context: RequestContext) in
+///     let start = (try? Int.parse(context.lastEventId ?? "0")) ?? 0
+///     let (events, feed) = AsyncStream<ServerSentEvent>.make()
+///     for n in start + 1...start + 2 {
+///         feed.yield(ServerSentEvent("tick \(n)", id: "\(n)"))
+///     }
+///     feed.finish()
+///     return TypedResults.serverSentEvents(events)
+/// }
+/// var headers = HttpHeaders()
+/// headers.add("Last-Event-ID", "5")
+/// let response = await app.handle(HttpServerRequest(.get, "/ticks", headers: headers))
+/// assert(response.headers["Content-Type"] == "text/event-stream")
+/// assert(try! await response.body.text() == "id: 6\ndata: tick 6\n\nid: 7\ndata: tick 7\n\n")
+/// ```
+public struct ServerSentEvents<S: AsyncSequence>: WebResult where S.Element == ServerSentEvent {
+    public let events: S
+
+    /// How long a client waits before it reconnects, sent before the
+    /// first event if it is set.
+    public var retry: Duration? = none
+
+    public init(_ events: S) {
+        self.events = events
+    }
+
+    public fn response(in context: RequestContext) throws -> HttpResponse {
+        var headers = HttpHeaders()
+        headers.add("Content-Type", "text/event-stream")
+        headers.add("Cache-Control", "no-cache")
+        // What nginx and other proxies would otherwise hold back.
+        headers.add("X-Accel-Buffering", "no")
+        var first: U8[>..] = []
+        if let wait = retry {
+            first = "retry: \(wait.totalMilliseconds)\n\n".utf8Bytes()
+        }
+
+        let reader = EventStreamReader<S>(events.makeAsyncIterator(), first)
+        return HttpResponse(.ok, headers: headers, body: HttpBody(stream: reader, contentType: "text/event-stream"))
+    }
+}
+
+/// The events of a sequence as the bytes of a text/event-stream, each read
+/// off the sequence as the one before has been taken.
+final class EventStreamReader<S: AsyncSequence>: AsyncReader where S.Element == ServerSentEvent {
+    var iterator: S.Iter
+    var pending: U8[>..]
+    var at: Int = 0
+    var done: Bool = false
+
+    init(_ iterator: S.Iter, _ first: U8[>..]) {
+        self.iterator = iterator
+        pending = first
+    }
+
+    /// Bytes at hand: false once the sequence has ended.
+    fn fill() async throws(IoError) -> Bool {
+        while at == pending.count {
+            if done {
+                return false
+            }
+
+            var event: ServerSentEvent? = none
+            do {
+                event = try await iterator.next()
+            } catch {
+                done = true
+                throw IoError.InvalidData(what: "the events ended with an error")
+            }
+
+            guard let next = event else {
+                done = true
+                return false
+            }
+
+            pending.removeAll(keepingCapacity: true)
+            next.appendEncoded(to: &pending)
+            at = 0
+        }
+
+        return true
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if count <= 0 || !(try await fill()) {
+            return []
+        }
+
+        let end = pending.count - at > count ? at + count : pending.count
+        let taken = pending[at..<end].toArray()
+        at = end
+        return taken
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty || !(try await fill()) {
+            return 0
+        }
+
+        let n = pending.count - at > bytes.count ? bytes.count : pending.count - at
+        bytes[0..<n] = pending[at..<at + n]
+        at += n
+        return n
+    }
+}
+
+extension TypedResults {
+    /// 200 with the events as a text/event-stream, each written as it
+    /// comes.
+    public static fn serverSentEvents<S: AsyncSequence>(_ events: S, retry: Duration? = none) -> ServerSentEvents<S> where S.Element == ServerSentEvent {
+        var result = ServerSentEvents(events)
+        result.retry = retry
+        return result
+    }
+}
+
+extension RequestContext {
+    /// The id of the last event a client of server-sent events had, which
+    /// it sends as `Last-Event-ID` when it reconnects: none on its first
+    /// request.
+    public var lastEventId: String? => request.headers["Last-Event-ID"]
+}

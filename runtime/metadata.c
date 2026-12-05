@@ -442,6 +442,7 @@ typedef struct SableStructuralUnion {
 static SableStructuralUnion *structural_unions;
 
 static const SableTypeMetadata *structural_union_made(const SableTypeMetadata *const *cases, int64_t count);
+static const SableTypeMetadata *optional_made(const SableTypeMetadata *wrapped, int64_t *some);
 
 // Never's metadata is '()'s.
 static bool is_never(const SableTypeMetadata *type) {
@@ -836,6 +837,21 @@ bool sable_existential_cast(void *box, const SableTypeMetadata *to, void *into) 
         }
 
         return existential_made(box, held, to, into);
+    }
+
+    // To an optional, 'as! T' with T an Int?, of a box holding no Int? but
+    // an Int (#509): that Int, as some, laid out as the compiler lays out
+    // the optional, which an optional made here from its wrapped type is.
+    if (to->kind == SABLE_KIND_OPTIONAL && to->argument_count == 1 && !sable_metadata_is_subtype(held, to)) {
+        int64_t some;
+        const SableTypeMetadata *optional = optional_made(type_argument(to, 0), &some);
+        memset(into, 0, (size_t)to->size);
+        if (!sable_existential_cast(box, type_argument(to, 0), sable_enum_payload(into, optional))) {
+            return false;
+        }
+
+        sable_enum_inject(into, some, optional);
+        return true;
     }
 
     if (!sable_metadata_is_subtype(held, to)) {
@@ -1481,6 +1497,42 @@ static const SableTypeMetadata *aggregate_instance(void **cache, const SableAggr
 // case without a payload), then its type arguments'.
 const SableTypeMetadata *sable_aggregate_type(void **cache, const SableAggregateShape *shape, const SableTypeMetadata *const *parts) {
     return aggregate_instance(cache, shape, shape->part_count + shape->argument_count, parts);
+}
+
+// An optional of a type, made here as unspecialised code makes one, so laid
+// out as the compiler lays out the same optional; and which case is Some.
+static const SableTypeMetadata *optional_made(const SableTypeMetadata *wrapped, int64_t *some) {
+    static SableAggregateShape *shape;
+    static void *cache;
+    SableAggregateShape *known = __atomic_load_n(&shape, __ATOMIC_ACQUIRE);
+    if (known == NULL) {
+        SableAggregateShape *made = calloc(1, sizeof *made);
+        const char **names = calloc(2, sizeof *names);
+        if (made == NULL || names == NULL) {
+            sable_trap("out of memory");
+        }
+
+        names[0] = "Some";
+        names[1] = "None";
+        made->kind = SABLE_KIND_OPTIONAL;
+        made->part_count = 2;
+        made->argument_count = 1;
+        sable_set_ref(&made->part_names, sable_ref_array((const void *const *)names, 2));
+        free(names);
+        sable_set_ref(&made->name, "Optional");
+
+        // Another thread may have made one meanwhile: either serves.
+        if (!__atomic_compare_exchange_n(&shape, &known, made, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            free(made);
+        } else {
+            known = made;
+        }
+    }
+
+    const SableTypeMetadata *parts[3] = {wrapped, NULL, wrapped};
+    const SableTypeMetadata *optional = aggregate_instance(&cache, known, 3, parts);
+    *some = aggregate_of(optional)->some;
+    return optional;
 }
 
 static const SableTypeMetadata *structural_union_made(const SableTypeMetadata *const *cases, int64_t count) {

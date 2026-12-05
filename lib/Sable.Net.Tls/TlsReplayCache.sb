@@ -1,0 +1,68 @@
+module Sable.Net.Tls
+
+import Sable.Concurrency
+import Sable.Time
+
+/// What keeps a server from taking a client's early data twice (RFC 8446
+/// §8): the ClientHellos whose early data it took within the window are
+/// remembered, by their binders, and the same one again is refused; one
+/// whose ticket's age, as the client says it, is more than the window from
+/// what the server knows it to be is refused too, as one recorded and sent
+/// later would be. One cache is shared by every connection a server
+/// accepts — and by every server that issues tickets under the same key,
+/// or replays go to the others.
+///
+/// ```sable
+/// let cache = TlsReplayCache()
+/// assert(cache.admit([1, 2, 3], at: 100))
+/// assert(!cache.admit([1, 2, 3], at: 105))
+/// assert(cache.admit([4, 5, 6], at: 105))
+/// assert(cache.count == 2)
+/// ```
+@immutable
+public final class TlsReplayCache: Sendable {
+    /// Each binder taken, and the second, since the Unix epoch, it is
+    /// forgotten at.
+    let seen: Mutex<[String: Int]>
+
+    /// How far a ticket's age may be from the server's reckoning of it,
+    /// and how long a binder is remembered.
+    public let window: Duration
+
+    public init(window: Duration = Duration.seconds(10)) {
+        self.window = window
+        seen = Mutex([String: Int]())
+    }
+
+    /// Whether a ClientHello of the binder, at the time in seconds since
+    /// the Unix epoch, has not been taken within the window: it is
+    /// remembered, if so, and those older are forgotten.
+    public fn admit(_ binder: U8[:], at now: Int) -> Bool {
+        var key = ""
+        for byte in binder {
+            key += "\(Char.fromDigit(Int(byte >> 4), radix: 16)!)\(Char.fromDigit(Int(byte & 15), radix: 16)!)"
+        }
+
+        let until = now + window.totalSeconds + 1
+        return seen.withLock { all in
+            var kept = [String: Int]()
+            for (name, end) in all {
+                if end > now {
+                    kept[name] = end
+                }
+            }
+
+            if kept[key] != none {
+                all = kept
+                return false
+            }
+
+            kept[key] = until
+            all = kept
+            return true
+        }
+    }
+
+    /// How many binders are remembered.
+    public var count: Int => seen.withLock { $0.count }
+}

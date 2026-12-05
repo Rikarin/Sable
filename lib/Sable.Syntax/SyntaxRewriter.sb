@@ -1,0 +1,244 @@
+module Sable.Syntax
+
+/// Makes a tree again with some of what is in it replaced: Roslyn's
+/// `CSharpSyntaxRewriter`. Each node, token and piece of trivia is given to
+/// its `rewrite`, in its place in the old tree, and gives the green node to
+/// put there: the same one to keep it, another to replace it, or none to
+/// take it out of a list (an item of a separated list goes with its
+/// separator) or leave an optional slot empty. A node made again keeps its
+/// diagnostics and annotations; only the nodes on a path to a change are
+/// made again, and the rest of the old tree is shared.
+///
+/// `@syntax` writes a `<Language>Rewriter` on it, with a `visit` for each
+/// kind of node; a rewriter of no language writes the three `rewrite`s.
+///
+/// ```sable
+/// // Every token of kind 1 made upper case.
+/// struct Shout: SyntaxRewriter {
+///     mutating fn rewrite(_ node: SyntaxNode) -> GreenNode? => rewriteChildren(node)
+///     mutating fn rewrite(token: SyntaxToken) -> GreenNode? {
+///         return token.kind == 1 ? GreenNode.token(1, token.text.uppercased(), trailing: token.green.trailingTrivia) : token.green
+///     }
+///     mutating fn rewrite(trivia: SyntaxTrivia) -> GreenNode? => trivia.green
+/// }
+/// let space = GreenNode.trivia(9, " ")
+/// let root = SyntaxNode(GreenNode.node(20, [GreenNode.token(1, "a", trailing: [space]), GreenNode.token(2, "+", trailing: [space]), GreenNode.token(1, "b")]))
+/// var shout = Shout()
+/// assert(shout.rewritten(root).fullText == "A + B")
+/// ```
+public protocol SyntaxRewriter {
+    /// What to put in a node's place.
+    mutating fn rewrite(_ node: SyntaxNode) -> GreenNode?
+
+    /// What to put in a token's place.
+    mutating fn rewrite(token: SyntaxToken) -> GreenNode?
+
+    /// What to put in a piece of trivia's place, which must be trivia.
+    mutating fn rewrite(trivia: SyntaxTrivia) -> GreenNode?
+}
+
+extension SyntaxRewriter {
+    /// The node, its children rewritten: the same green node when none of
+    /// them changed.
+    public mutating fn rewriteChildren(_ node: SyntaxNode) -> GreenNode {
+        let green = node.green
+        let count = green.slotCount
+        let separated = green.isList && SyntaxRewriting.isSeparated(green)
+        var slots: GreenNode?[>..] = []
+        var changed = false
+        var skipSeparator = false
+        var at = node.position
+        for i in 0..<count {
+            let child = green.slot(i)
+            var result: GreenNode? = none
+            if let child = child {
+                if skipSeparator {
+                    // The separator after an item taken out goes with it.
+                    skipSeparator = false
+                    at += child.width
+                    continue
+                }
+
+                if child.isToken {
+                    result = rewrite(token: SyntaxToken(child, position: at, parent: node, index: i))
+                } else {
+                    result = rewrite(SyntaxNode(child, position: at, parent: node, index: i))
+                }
+
+                if let made = result {
+                    precondition(!made.isTrivia, "a node or a token is rewritten as a node or a token")
+                }
+
+                at += child.width
+            }
+
+            if !changed {
+                if SyntaxRewriting.same(child, result) {
+                    continue
+                }
+
+                changed = true
+                slots.reserveCapacity(count)
+                for j in 0..<i {
+                    slots.append(green.slot(j))
+                }
+            }
+
+            if green.isList && SyntaxRewriting.same(none, result) {
+                if separated && i % 2 == 0 {
+                    if i + 1 < count {
+                        skipSeparator = true
+                    } else if !slots.isEmpty {
+                        // The last item: the separator before it goes.
+                        slots.removeLast()
+                    }
+                }
+
+                continue
+            }
+
+            slots.append(result)
+        }
+
+        if !changed {
+            return green
+        }
+
+        return green.withSlots(slots)
+    }
+
+    /// The token, its trivia rewritten: the same green token when none of
+    /// it changed.
+    public mutating fn rewriteTrivia(of token: SyntaxToken) -> GreenNode {
+        let green = token.green
+        if green.leadingTrivia.isEmpty && green.trailingTrivia.isEmpty {
+            return green
+        }
+
+        var leading: GreenNode[>..] = []
+        var trailing: GreenNode[>..] = []
+        var changed = false
+        var at = token.position
+        let lead = green.leadingTrivia.count
+        let total = lead + green.trailingTrivia.count
+        for i in 0..<total {
+            if i == lead {
+                at = token.span.end
+            }
+
+            let piece = i < lead ? green.leadingTrivia[i] : green.trailingTrivia[i - lead]
+            let result = rewrite(trivia: SyntaxTrivia(green: piece, position: at))
+            at += piece.width
+            if !changed {
+                if SyntaxRewriting.same(piece, result) {
+                    continue
+                }
+
+                changed = true
+                for j in 0..<i {
+                    if j < lead {
+                        leading.append(green.leadingTrivia[j])
+                    } else {
+                        trailing.append(green.trailingTrivia[j - lead])
+                    }
+                }
+            }
+
+            if let made = result {
+                precondition(made.isTrivia, "trivia is rewritten as trivia")
+                if i < lead {
+                    leading.append(made)
+                } else {
+                    trailing.append(made)
+                }
+            }
+        }
+
+        if !changed {
+            return green
+        }
+
+        return green.withTrivia(leading: leading, trailing: trailing)
+    }
+
+    /// A piece of structured trivia with its tree rewritten, which a
+    /// rewriter's `rewrite(trivia:)` calls to go into it: the same green
+    /// piece when the tree did not change, and other trivia as it is.
+    ///
+    /// ```sable
+    /// struct Upper: SyntaxRewriter {
+    ///     mutating fn rewrite(_ node: SyntaxNode) -> GreenNode? => rewriteChildren(node)
+    ///     mutating fn rewrite(token: SyntaxToken) -> GreenNode? => token.kind == 41 ? GreenNode.token(41, token.text.uppercased()) : rewriteTrivia(of: token)
+    ///     mutating fn rewrite(trivia: SyntaxTrivia) -> GreenNode? => rewriteStructure(of: trivia)
+    /// }
+    /// let directive = GreenNode.trivia(43, structure: GreenNode.node(40, [GreenNode.token(41, "#if")]))
+    /// var upper = Upper()
+    /// assert(upper.rewritten(SyntaxNode(GreenNode.node(20, [GreenNode.token(1, "x", leading: [directive])]))).fullText == "#IFx")
+    /// ```
+    public mutating fn rewriteStructure(of trivia: SyntaxTrivia) -> GreenNode {
+        guard let tree = trivia.structure else {
+            return trivia.green
+        }
+
+        guard let made = rewrite(tree) else {
+            fatalError("the tree of structured trivia is rewritten as a node")
+        }
+
+        return made === tree.green ? trivia.green : GreenNode.trivia(trivia.kind, structure: made)
+    }
+
+    /// The node rewritten, in its tree made again (`SyntaxNode.replacing`):
+    /// the new root for a root. A node rewritten as none or as a token
+    /// traps.
+    public mutating fn rewritten(_ node: SyntaxNode) -> SyntaxNode {
+        guard let made = rewrite(node) else {
+            fatalError("a node rewritten is a node, not none")
+        }
+
+        if made === node.green {
+            return node
+        }
+
+        return node.replacing(with: made)
+    }
+}
+
+// What rewriting asks of green nodes.
+enum SyntaxRewriting {
+    // Whether a rewrite kept what was there.
+    static fn same(_ a: GreenNode?, _ b: GreenNode?) -> Bool {
+        if let a = a {
+            if let b = b {
+                return a === b
+            }
+
+            return false
+        }
+
+        if let _ = b {
+            return false
+        }
+
+        return true
+    }
+
+    // Whether a list is a separated one: nodes at its even slots, tokens at
+    // its odd ones.
+    static fn isSeparated(_ list: GreenNode) -> Bool {
+        if list.slotCount < 2 {
+            return false
+        }
+
+        for i in 0..<list.slotCount {
+            guard let child = list.slot(i) else {
+                return false
+            }
+
+            if child.isToken != (i % 2 == 1) {
+                return false
+            }
+        }
+
+        return true
+    }
+}

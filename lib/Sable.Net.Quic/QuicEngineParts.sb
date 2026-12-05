@@ -1,0 +1,404 @@
+module Sable.Net.Quic
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Net.Tls
+import Sable.Time
+
+/// The TLS end of a connection, the client's or the server's.
+union QuicTls: Sendable {
+    Client(TlsClientConnection)
+    Server(TlsServerConnection)
+
+    mutating fn takeHandshakeData() -> TlsHandshakeData[>..] {
+        match self {
+            case .Client(var tls) => {
+                let taken = tls.takeHandshakeData()
+                self = .Client(tls)
+                return taken
+            }
+            case .Server(var tls) => {
+                let taken = tls.takeHandshakeData()
+                self = .Server(tls)
+                return taken
+            }
+        }
+    }
+
+    mutating fn takeSecrets() -> TlsLevelSecret[>..] {
+        match self {
+            case .Client(var tls) => {
+                let taken = tls.takeSecrets()
+                self = .Client(tls)
+                return taken
+            }
+            case .Server(var tls) => {
+                let taken = tls.takeSecrets()
+                self = .Server(tls)
+                return taken
+            }
+        }
+    }
+
+    mutating fn receive(_ bytes: U8[:], at level: TlsEncryptionLevel) throws(TlsError) {
+        match self {
+            case .Client(var tls) => {
+                defer {
+                    self = .Client(tls)
+                }
+
+                try tls.receive(bytes, at: level)
+            }
+            case .Server(var tls) => {
+                defer {
+                    self = .Server(tls)
+                }
+
+                try tls.receive(bytes, at: level)
+            }
+        }
+    }
+
+    var isHandshakeComplete: Bool => match self {
+        case .Client(let tls) => tls.isHandshakeComplete
+        case .Server(let tls) => tls.isHandshakeComplete
+    }
+
+    var peerTransportParameters: U8[>..]? => match self {
+        case .Client(let tls) => tls.peerTransportParameters
+        case .Server(let tls) => tls.peerTransportParameters
+    }
+
+    var cipherSuite: TlsCipherSuite? => match self {
+        case .Client(let tls) => tls.cipherSuite
+        case .Server(let tls) => tls.cipherSuite
+    }
+
+    var applicationProtocol: String? => match self {
+        case .Client(let tls) => tls.applicationProtocol
+        case .Server(let tls) => tls.applicationProtocol
+    }
+
+    var peerCertificates: Certificate[>..] => match self {
+        case .Client(let tls) => tls.peerCertificates
+        case .Server(let tls) => tls.peerCertificates
+    }
+
+    var isResumed: Bool => match self {
+        case .Client(let tls) => tls.isResumed
+        case .Server(let tls) => tls.isResumed
+    }
+
+    var serverName: String? => match self {
+        case .Client(let tls) => tls.host
+        case .Server(let tls) => tls.serverName
+    }
+
+    /// The suite of the early data's keys: the session's for a client, the
+    /// handshake's for a server.
+    var earlyDataCipherSuite: TlsCipherSuite? => match self {
+        case .Client(let tls) => tls.earlyDataCipherSuite
+        case .Server(let tls) => tls.cipherSuite
+    }
+
+    /// A client's: the server's transport parameters its early data is
+    /// held to, if it offers early data.
+    var earlyTransportParameters: U8[>..]? => match self {
+        case .Client(let tls) => tls.earlyTransportParameters
+        case .Server(_)       => none
+    }
+
+    var isEarlyDataAccepted: Bool => match self {
+        case .Client(let tls) => tls.isEarlyDataAccepted
+        case .Server(let tls) => tls.isEarlyDataAccepted
+    }
+}
+
+/// How far a connection is with early data (0-RTT, RFC 9001 §4.6).
+enum QuicEarlyState: Sendable {
+    /// None offered, or none taken.
+    None
+
+    /// A client's: sent, the server's answer not yet come.
+    Offered
+
+    /// Taken by the server.
+    Accepted
+
+    /// Refused by the server: what was sent goes again in 1-RTT packets.
+    Rejected
+}
+
+/// A packet number space (RFC 9000 §12.3): Initial, Handshake or
+/// application data, with its own keys, numbers, acknowledgements, CRYPTO
+/// stream and packets in flight.
+struct PacketSpace: Sendable {
+    var readKeys: QuicPacketKeys? = none
+    var writeKeys: QuicPacketKeys? = none
+    var nextPacketNumber: Int = 0
+    var largestAcked: Int = -1
+
+    /// How many of the peer's packets came with each ECN codepoint, and
+    /// how many of this end's the peer's ACKs said came so, as far as
+    /// they have said.
+    var ecnReceived: QuicEcnCounts = QuicEcnCounts()
+    var ecnAcked: QuicEcnCounts = QuicEcnCounts()
+
+    /// The packet numbers received, at and above 'floor': those below are
+    /// taken as come already.
+    var received: QuicRanges = QuicRanges()
+    var floor: Int = 0
+    var largestReceived: Int = -1
+    var largestReceivedAt: Instant = Instant.origin
+
+    /// Whether an ACK is owed, and by when.
+    var ackPending: Bool = false
+    var ackDeadline: Instant? = none
+    var elicitingSinceAck: Int = 0
+
+    var cryptoOut: QuicSendBuffer = QuicSendBuffer()
+    var cryptoIn: QuicReceiveBuffer = QuicReceiveBuffer()
+
+    /// The packets sent and not yet acknowledged or lost, in order, from
+    /// index 'sentHead' on: those before it are gone, and let go once they
+    /// are half of it, as a send buffer's bytes are.
+    var sent: SentPacket[>..] = []
+    var sentHead: Int = 0
+    var lossTime: Instant? = none
+    var lastAckElicitingSent: Instant? = none
+    var ackElicitingInFlight: Int = 0
+    var isDiscarded: Bool = false
+
+    /// How many probes are owed: packets sent whatever the window, each
+    /// ack-eliciting.
+    var probes: Int = 0
+
+    init() { }
+
+    /// The packets in flight, the oldest first.
+    var inFlight: SentPacket[:] {
+        get { return sent[sentHead..<sent.count] }
+    }
+
+    /// The first index from 'sentHead' on of a packet numbered over the
+    /// number: those before it are all an ACK of it, or a loss up to it,
+    /// can touch.
+    fn sentEnd(after number: Int) -> Int {
+        var low = sentHead
+        var high = sent.count
+        while low < high {
+            let middle = (low + high) / 2
+            if sent[middle].number <= number {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low
+    }
+
+    /// Those of the packets from 'sentHead' up to 'end' that 'which' says
+    /// (one for each), taken out into 'taken', the oldest first: the rest
+    /// are moved up to 'end', in order, so those after it stay as they are.
+    mutating fn takeSent(before end: Int, _ which: Bool[:], into taken: inout SentPacket[>..]) {
+        var write = end - 1
+        var read = end - 1
+        while read >= sentHead {
+            if which[read - sentHead] {
+                taken.append(sent[read])
+            } else {
+                if write != read {
+                    sent[write] = sent[read]
+                }
+
+                write -= 1
+            }
+
+            read -= 1
+        }
+
+        taken.reverse()
+        sentHead = write + 1
+        if sentHead == sent.count {
+            sent.removeAll(keepingCapacity: true)
+            sentHead = 0
+        } else if sentHead >= 64 && sentHead * 2 >= sent.count {
+            let kept = sent.count - sentHead
+            for i in 0..<kept {
+                sent[i] = sent[sentHead + i]
+            }
+
+            sent.removeLast(sentHead)
+            sentHead = 0
+        }
+    }
+
+    /// Every packet in flight forgotten.
+    mutating fn clearSent() {
+        sent = []
+        sentHead = 0
+    }
+}
+
+/// A packet sent and not yet acknowledged or lost.
+struct SentPacket: Sendable {
+    let number: Int
+    let time: Instant
+    let size: Int
+    let frames: SentFrames
+    let isAckEliciting: Bool
+    let isInFlight: Bool
+
+    /// Whether it went marked ECT(0).
+    let isEcnMarked: Bool
+
+    /// Whether it was a 0-RTT packet.
+    let isEarly: Bool
+}
+
+/// The frames a packet carried, the first kept in the value itself: most
+/// packets carry one (a STREAM frame, or an ACK), and need no array of
+/// their own, which a packet in flight would hold until it is acknowledged.
+/// `SmallVec` still allocates its inline room (#304).
+struct SentFrames: Sendable {
+    var first: SentFrame? = none
+
+    /// The second and those after it.
+    var rest: SentFrame[>..] = []
+
+    init() { }
+
+    init(_ frame: SentFrame) {
+        first = frame
+    }
+
+    /// How many there are.
+    var count: Int => first == none ? 0 : 1 + rest.count
+
+    mutating fn append(_ frame: SentFrame) {
+        if first == none {
+            first = frame
+        } else {
+            rest.append(frame)
+        }
+    }
+
+    subscript(index: Int) -> SentFrame {
+        get {
+            if index == 0 {
+                return first!
+            }
+
+            return rest[index - 1]
+        }
+    }
+
+    /// The frames as an array, for a trace.
+    fn toArray() -> SentFrame[>..] {
+        var all: SentFrame[>..] = []
+        for i in 0..<count {
+            all.append(self[i])
+        }
+
+        return all
+    }
+}
+
+/// What a packet carried that must be sent again if it is lost, or let go
+/// once it is acknowledged.
+union SentFrame: Sendable {
+    Crypto(Int, Int)
+
+    /// Its stream, offset, length (no more than a packet's, so 32 bits) and
+    /// FIN: a frame of 32 bytes rather than 40.
+    Stream(Int, Int, I32, Bool)
+    ResetStream(Int)
+    StopSending(Int)
+    MaxData
+    MaxStreamData(Int)
+    MaxStreams(Bool)
+    NewConnectionId(Int)
+    RetireConnectionId(Int)
+    HandshakeDone
+    NewToken
+    MtuProbe(Int)
+    Ack(Int)
+    DataBlocked
+}
+
+/// A stream as the engine keeps it: its sending part, if this end sends on
+/// it, and its receiving part, if it receives.
+struct QuicStreamRecord: Sendable {
+    var send: QuicSendBuffer? = none
+    var receive: QuicReceiveBuffer? = none
+
+    /// The peer's limit of offsets this end may send, and the highest sent.
+    var sendLimit: Int = 0
+    var sentHighest: Int = 0
+
+    /// The code it was reset with by this end, and whether the
+    /// RESET_STREAM is owed, and acknowledged.
+    var resetCode: Int? = none
+    var resetPending: Bool = false
+    var resetAcked: Bool = false
+
+    /// The code of the peer's STOP_SENDING.
+    var stoppedCode: Int? = none
+
+    /// This end's limit of what the peer may send on it, the window it is
+    /// kept ahead by, and whether a MAX_STREAM_DATA is owed.
+    var receiveLimit: Int = 0
+    var receiveWindow: Int = 0
+    var receiveLimitPending: Bool = false
+
+    /// The code of the peer's RESET_STREAM.
+    var peerResetCode: Int? = none
+
+    /// The code of this end's STOP_SENDING, and whether it is owed.
+    var stopSendingCode: Int? = none
+    var stopSendingPending: Bool = false
+
+    /// Whether the application has seen the end of what it reads.
+    var receiveObserved: Bool = false
+    var priority: Int = 0
+
+    init() { }
+
+    /// Whether nothing more of it is to be done or said.
+    var isDone: Bool {
+        get {
+            var sendDone = true
+            if let buffer = send {
+                sendDone = resetCode != none ? resetAcked : buffer.isAllAcked
+            }
+
+            let receiveDone = receive == none || receiveObserved
+            return sendDone && receiveDone
+        }
+    }
+}
+
+/// A connection id this end issued.
+struct LocalConnectionId: Sendable {
+    let sequence: Int
+    let id: U8[>..]
+    let token: U8[>..]
+}
+
+/// A connection id the peer issued.
+struct PeerConnectionId: Sendable {
+    let sequence: Int
+    var id: U8[>..]
+    var token: U8[>..]?
+}
+
+/// Where a connection is.
+@derive(Equatable, Debug)
+enum QuicPhase: Sendable {
+    Handshaking
+    Established
+    Closing
+    Draining
+    Closed
+}

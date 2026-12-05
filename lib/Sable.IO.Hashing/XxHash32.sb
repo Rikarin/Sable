@@ -60,22 +60,34 @@ public struct XxHash32: NonCryptographicHash {
             return
         }
 
-        length = length &+ (bytes.count unchecked as U64)
-        var at = 0
-        if heldCount > 0 || bytes.count < 16 {
+        bytes.withPointer { (start: RawPtr<U8>) in
+            unsafe {
+                self.update(at: start.address, count: bytes.count)
+            }
+        }
+    }
+
+    /// The bytes at an address, after those already given: for the library's
+    /// codecs, which work in memory of their own.
+    package unsafe mutating fn update(at address: Int, count: Int) {
+        length = length &+ (count unchecked as U64)
+        var at = address
+        let end = address &+ count
+        if heldCount > 0 || count < 16 {
             if held.count == 0 {
                 held = U8[>..](repeating: 0, count: 16)
             }
 
-            let taken = 16 - heldCount < bytes.count ? 16 - heldCount : bytes.count
-            var i = 0
-            while i < taken {
-                held[heldCount + i] = bytes[i]
-                i += 1
+            let taken = 16 &- heldCount < count ? 16 &- heldCount : count
+            let into = heldCount
+            held.withMutablePointer { (room: RawPtr<U8>) in
+                unsafe {
+                    copyBytes(from: at, to: room.address &+ into, taken)
+                }
             }
 
-            heldCount += taken
-            at = taken
+            heldCount = heldCount &+ taken
+            at = at &+ taken
             if heldCount < 16 {
                 return
             }
@@ -91,31 +103,35 @@ public struct XxHash32: NonCryptographicHash {
             heldCount = 0
         }
 
-        let whole = at + (bytes.count - at) / 16 * 16
+        let whole = at &+ ((end &- at) & ~15)
         if whole > at {
-            var lanes = self.lanes
-            bytes.withPointer { (start: RawPtr<U8>) in
-                unsafe {
-                    lanes.stripes(start.address &+ at, start.address &+ whole)
-                }
-            }
-
-            self.lanes = lanes
+            lanes.stripes(at, whole)
         }
 
-        if whole < bytes.count {
+        if whole < end {
             if held.count == 0 {
                 held = U8[>..](repeating: 0, count: 16)
             }
 
-            var i = whole
-            while i < bytes.count {
-                held[i - whole] = bytes[i]
-                i += 1
+            held.withMutablePointer { (room: RawPtr<U8>) in
+                unsafe {
+                    copyBytes(from: whole, to: room.address, end &- whole)
+                }
             }
 
-            heldCount = bytes.count - whole
+            heldCount = end &- whole
         }
+    }
+
+    /// The hash of the bytes at an address, at once.
+    package unsafe static fn hash(at address: Int, count: Int, seed: U32 = 0) -> U32 {
+        var lanes = Xxh32Lanes(seed: seed)
+        let whole = address &+ (count & ~15)
+        if count >= 16 {
+            lanes.stripes(address, whole)
+        }
+
+        return xxh32Finish(lanes, count >= 16, seed, count unchecked as U64, whole, address &+ count)
     }
 
     public mutating fn reset() {

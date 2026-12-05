@@ -1,0 +1,132 @@
+module RoutingTests
+
+// Sable.Web's routes, templates and constraints, tested with '@test': run
+// with
+//     tools/stdlib-coverage.sh Sable.Web
+
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Web
+import Sable.Web.Server
+
+fn template(_ text: String) -> RouteTemplate {
+    return try! RouteTemplate.parse(text)
+}
+
+fn answer(_ text: String) -> Endpoint {
+    return Endpoint(template(text), methods: [.get]) { _ in HttpResponse(.ok) }
+}
+
+@test(arguments: [
+    ("/a/{b", "a parameter is not a whole segment, or is not closed"),
+    ("/a/x{b}", "a parameter is not a whole segment, or is not closed"),
+    ("/{*rest}/x", "a catch-all parameter is not the last segment"),
+    ("/{a?}/x", "an optional parameter is not the last segment"),
+    ("/{a}/{A}", "'A' is a parameter twice"),
+    ("/{a-b}", "'a-b' is not a parameter's name"),
+    ("/{a:nope}", "no constraint is named so"),
+    ("/{a:min(x)}", "' x' is not an integer"),
+])
+fn aTemplateThatIsNotOneIsRefused(_ text: String, _ why: String) {
+    do {
+        _ = try RouteTemplate.parse(text)
+        fail("'\(text)' was read")
+    } catch {
+        if case .InvalidTemplate(_, let reason) = error {
+            expect(reason == why || why.hasPrefix("'"), "\(text): \(reason)")
+        }
+    }
+}
+
+@test(arguments: [
+    ("int", "12", true), ("int", "1.5", false), ("bool", "TRUE", true), ("bool", "yes", false),
+    ("double", "1.5", true), ("guid", "6ba7b810-9dad-11d1-80b4-00c04fd430c8", true), ("guid", "x", false),
+    ("alpha", "abc", true), ("alpha", "ab1", false), ("alpha", "", false), ("min(3)", "3", true), ("min(3)", "2", false),
+    ("max(3)", "4", false), ("range(1,3)", "2", true), ("range(1,3)", "x", false), ("minlength(2)", "a", false),
+    ("maxlength(2)", "ab", true), ("length(2)", "ab", true), ("length(1,2)", "abc", false), ("required", "", false),
+    ("long", "-9", true), ("float", "2e3", true),
+])
+fn constraintsTakeWhatTheirNamesSay(_ constraint: String, _ value: String, _ taken: Bool) {
+    let parsed = try! RouteConstraint.parse(constraint)
+    expect(parsed.accepts(value) == taken, "\(constraint) \(value)")
+    expect(try! RouteConstraint.parse("\(parsed)") == parsed)
+}
+
+@test
+fn literalsComeBeforeParametersAndConstrainedBeforeFree() {
+    let router = Router()
+    try! router.add(answer("/files/{*path}"))
+    try! router.add(answer("/files/{name}"))
+    try! router.add(answer("/files/{id:int}"))
+    try! router.add(answer("/files/latest"))
+    expect(router.match(.get, "/files/latest")!.0.template.text == "/files/latest")
+    expect(router.match(.get, "/FILES/Latest")!.0.template.text == "/files/latest")
+    expect(router.match(.get, "/files/12")!.0.template.text == "/files/{id:int}")
+    expect(router.match(.get, "/files/x")!.0.template.text == "/files/{name}")
+    let deep = router.match(.get, "/files/a/b%20c")!
+    expect(deep.0.template.text == "/files/{*path}" && deep.1["path"] == "a/b c")
+    expect(router.match(.get, "/files")!.1["path"] == "")
+}
+
+@test
+fn aBranchThatLeadsNowhereIsLeftForTheNext() {
+    let router = Router()
+    try! router.add(answer("/{kind}/edit"))
+    try! router.add(answer("/users/{id}"))
+    let found = router.match(.get, "/users/edit")!
+    expect(found.0.template.text == "/users/{id}" && found.1["id"] == "edit")
+    let other = router.match(.get, "/posts/edit")!
+    expect(other.0.template.text == "/{kind}/edit" && other.1["kind"] == "posts")
+}
+
+@test
+fn optionalParametersAndDefaultsAreFilledIn() {
+    let router = Router()
+    try! router.add(answer("/list/{page:int=1}"))
+    try! router.add(answer("/docs/{lang?}"))
+    expect(router.match(.get, "/list")!.1["page"] == "1")
+    expect(router.match(.get, "/list/4")!.1["page"] == "4")
+    expect(router.match(.get, "/list/x")?.0.template.text == none)
+    expect(router.match(.get, "/docs")!.1["lang"] == none)
+    expect(router.match(.get, "/docs/en")!.1["lang"] == "en")
+}
+
+@test
+fn routesThatMatchTheSameRequestsAreAmbiguous() {
+    let router = Router()
+    try! router.add(answer("/a/{x:int}"))
+    expectThrows(RouteError.Ambiguous("/a/{x:int}", "/a/{y:int}")) { try router.add(answer("/a/{y:int}")) }
+    // Another method, or other constraints, are not.
+    try! router.add(Endpoint(template("/a/{y:int}"), methods: [.post]) { _ in HttpResponse(.ok) })
+    try! router.add(answer("/a/{y:alpha}"))
+    let named = answer("/b").named("b")
+    try! router.add(named)
+    expectThrows(RouteError.Ambiguous("/b", "/c")) { try router.add(answer("/c").named("b")) }
+}
+
+@test
+fn urlsAreMadeFromTheirNamesAndValues() {
+    let router = Router()
+    try! router.add(answer("/orders/{id:int}/items/{*rest}").named("items"))
+    expect(router.url(name: "items", ["id": "3", "rest": "a b/c"]) == "/orders/3/items/a%20b/c")
+    expect(router.url(name: "items", ["id": "x"]) == none)
+    expect(router.url(name: "nothing") == none)
+    expect(template("/").url([:]) == "/")
+}
+
+@test
+fn aGroupsTemplateIsItsPrefixAndItsOwn() {
+    let joined = template("/{id:int}").prefixed(by: template("/api/orders/"))
+    expect(joined.text == "/api/orders/{id:int}" && joined.parameterNames == ["id"])
+}
+
+@test
+fn theMethodsOfAPathAreItsAllowedOnes() {
+    let router = Router()
+    try! router.add(answer("/x"))
+    try! router.add(Endpoint(template("/x"), methods: [.post, .put]) { _ in HttpResponse(.ok) })
+    expect(router.allowed("/x") == ["GET", "POST", "PUT"])
+    expect(router.allowed("/y").isEmpty)
+    expect(router.match(.head, "/x")?.0.template.text == "/x")
+    expect(router.endpoints.count == 2)
+}

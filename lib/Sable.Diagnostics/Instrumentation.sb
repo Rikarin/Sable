@@ -1,0 +1,85 @@
+module Sable.Diagnostics
+
+import Sable.Concurrency
+
+/// What the library's own instrumentation shares: the HTTP client's and
+/// server's spans and metrics, and the sockets'. It records only where
+/// something listens (`Tracing.isListening`, `Metrics.isCollecting`), and
+/// never inside `suppressed`: an exporter sends what it exports there, so
+/// that sending spans makes none. The propagator is how a request carries
+/// its span's context to the next service and from the one before; W3C's
+/// unless set (`OpenTelemetry.configure` sets the one OTEL_PROPAGATORS
+/// names). OpenTelemetry's instrumentation libraries and
+/// `SuppressInstrumentationScope`, .NET's `DistributedContextPropagator`.
+///
+/// ```sable
+/// assert(!Instrumentation.isSuppressed)
+/// Instrumentation.suppressed {
+///     assert(Instrumentation.isSuppressed)
+/// }
+/// var headers: [String: String] = [:]
+/// let context = SpanContext.parse(traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")!
+/// Instrumentation.propagator.inject(context) { name, value in headers[name] = value }
+/// assert(headers["traceparent"] == context.traceparent)
+/// ```
+public struct Instrumentation {
+    static let suppression: TaskLocal<Bool> = TaskLocal(false)
+    static let chosen: Mutex<(any TextMapPropagator)?> = Mutex(none)
+
+    // Whether one was chosen: one relaxed load as a request is read, and
+    // the lock only then.
+    static let custom: Atomic<Bool> = Atomic<Bool>(false)
+
+    // W3C's, boxed once: what is read unless another was chosen.
+    static let standard: any TextMapPropagator = TraceContextPropagator()
+
+    /// Whether instrumentation is off here, inside `suppressed`.
+    public static var isSuppressed: Bool => Instrumentation.suppression.value
+
+    /// The body run with instrumentation off, in it and in the tasks it
+    /// spawns.
+    public static fn suppressed<R, E: Error>(_ body: () throws(E) -> R) throws(E) -> R {
+        return try Instrumentation.suppression.withValue(true, body)
+    }
+
+    /// The async body run with instrumentation off.
+    public static fn suppressed<R, E: Error>(_ body: async () throws(E) -> R) async throws(E) -> R {
+        return try await Instrumentation.suppression.withValue(true, body)
+    }
+
+    /// The propagator requests carry span contexts by.
+    public static var propagator: any TextMapPropagator {
+        get {
+            if !Instrumentation.custom.load() {
+                return Instrumentation.standard
+            }
+
+            return Instrumentation.chosen.withLock { $0 } ?? Instrumentation.standard
+        }
+    }
+
+    /// The propagator requests carry span contexts by from now on; none
+    /// for W3C's.
+    public static fn setPropagator(_ propagator: (any TextMapPropagator)?) {
+        Instrumentation.chosen.withLock { held in
+            held = propagator
+            Instrumentation.custom.store(propagator != none)
+        }
+    }
+
+    /// The buckets of a duration in seconds that OpenTelemetry's HTTP
+    /// conventions advise: 5 ms to 10 s.
+    public static var durationBuckets: HistogramBuckets {
+        get {
+            return .Explicit(boundaries: [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0])
+        }
+    }
+
+    /// Whether anything would take what instrumentation records here.
+    public static var isRecording: Bool {
+        @inline(always)
+        get {
+            return (Tracing.isListening || Metrics.isCollecting) && !Instrumentation.isSuppressed
+        }
+    }
+}

@@ -451,11 +451,14 @@ def literal(text):
     return "".join(out)
 
 
-def matched(cases):
-    """A 'match' of tags, its arrows aligned as 'sable fmt' aligns them."""
-    width = max(len(tag) for tag, _ in cases) + 2
-    arms = [f'        case {chr(34) + tag + chr(34):<{width}} => {value}\n' for tag, value in cases]
-    return "    return match tag {\n" + "".join(arms) + f'        case {"_":<{width}} => none\n    }}\n}}\n\n'
+def matched(cases, subject="tag", otherwise="none"):
+    """A 'match' of tags, its arrows aligned as 'sable fmt' aligns them; of
+    indices where the cases' keys are numbers."""
+    keys = [str(key) if isinstance(key, int) else chr(34) + key + chr(34) for key, _ in cases]
+    width = max(len(key) for key in keys)
+    arms = [f'        case {key:<{width}} => {value}\n' for key, (_, value) in zip(keys, cases)]
+    return (f"    return match {subject} {{\n" + "".join(arms)
+            + f'        case {"_":<{width}} => {otherwise}\n    }}\n}}\n\n')
 
 
 def block(name, lines, prefix="const "):
@@ -544,7 +547,6 @@ def write_locales():
         check(ns)
         systems.append(ns + "=" + text_of(lambda b, m, e: unumsys_getDescription(n, b, m, e)))
     out.append(block("numberingSystems", systems) + "\n")
-    out.append("/// The record of a locale that has one.\nfn localeRecord(_ tag: String) -> String? {\n")
     records, cases = [], []
     for tag in tags:
         name = "record" + "".join(p.capitalize() for p in tag.split("-"))
@@ -556,7 +558,16 @@ def write_locales():
             lines.append(f"{key}=" + "|".join(items))
         records.append(block(name, lines))
         cases.append((tag, name))
-    out.append(matched(cases) + "\n".join(records))
+    out.append("/// The place of a locale's record among them, for a locale that has one.\n"
+               "fn localeRecordIndex(_ tag: String) -> Int? {\n")
+    out.append(matched([(tag, str(i)) for i, (tag, _) in enumerate(cases)]))
+    out.append("/// How many locales have a record: they are at the places before it, and\n"
+               "/// the invariant locale's is at it.\n"
+               f"const localeRecordCount = {len(cases)}\n\n")
+    out.append("/// The record at a place: the invariant locale's at `localeRecordCount`.\n"
+               "fn localeRecord(at index: Int) -> String {\n")
+    out.append(matched([(i, name) for i, (_, name) in enumerate(cases)], "index", "invariantRecord"))
+    out.append("\n".join(records))
     path = os.path.join(ROOT, "lib/Sable.Globalization/LocaleTables.sb")
     open(path, "w", encoding="utf-8").write("".join(out))
     print(path, os.path.getsize(path))

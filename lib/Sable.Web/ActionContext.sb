@@ -1,0 +1,320 @@
+module Sable.Web
+
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Serialize.Xml
+import Sable.Validation
+import Sable.Web.Server
+
+/// A format a controller's action may write its value in, or read its body
+/// in: ASP.NET Core MVC's output and input formatters. A problem is
+/// written as `application/problem+json` whatever the formats.
+@derive(Equatable, Debug)
+public enum ResponseFormat {
+    /// `application/json`.
+    Json
+
+    /// `application/xml`.
+    Xml
+
+    /// The media type it is written as.
+    public var mediaType: String => match self {
+        case .Json => "application/json"
+        case .Xml  => "application/xml"
+    }
+
+    /// Whether a body of the media type (no parameters, lowercase) is of
+    /// this format: `+json` and `+xml` ones are, and `text/xml`.
+    public fn reads(_ media: String) -> Bool {
+        return match self {
+            case .Json => media == "application/json" || media.hasSuffix("+json")
+            case .Xml  => media == "application/xml" || media == "text/xml" || media.hasSuffix("+xml")
+        }
+    }
+
+    /// The value written in the format.
+    public fn body<T: Serializable>(_ value: T) throws -> HttpBody {
+        return match self {
+            case .Json => try HttpBody.json(value)
+            case .Xml  => HttpBody(text: try Sable.Serialize.Xml.Xml.encode(value), contentType: "application/xml; charset=utf-8")
+        }
+    }
+
+    /// The bytes read in the format, as the type.
+    fn decode<T: Serializable>(_ type: T.Type, _ bytes: U8[>..]) throws -> T {
+        return match self {
+            case .Json => try Sable.Serialize.Json.decode(type, fromBytes: bytes)
+            case .Xml  => try Sable.Serialize.Xml.Xml.decode(type, from: String.fromUtf8Lossy(bytes))
+        }
+    }
+
+    /// Every format there is.
+    public static var all: ResponseFormat[>..] => [.Json, .Xml]
+
+    /// The value as a response of the status, in the first of the formats the
+    /// request's `Accept` takes: 406 if it takes none.
+    static fn write<T: Serializable>(_ value: T, _ status: HttpStatus, _ formats: ResponseFormat[>..], _ context: RequestContext) throws -> HttpResponse {
+        for format in formats {
+            if Negotiation.accepts(context.request.headers, format.mediaType) {
+                return typed(HttpResponse(status, body: try format.body(value)))
+            }
+        }
+
+        return try HttpStatus.notAcceptable.response(in: context)
+    }
+}
+
+/// The request as a controller's action sees it: its context, the action,
+/// what validating its arguments found, and the version asked for. The code
+/// `@controller` writes binds the action's parameters through it; filters
+/// are given it. A value: made for each request with nothing allocated.
+public struct ActionContext {
+    /// The request's context.
+    public let context: RequestContext
+
+    /// The action it is for, conventions applied.
+    public var action: ControllerAction => mapped.action
+
+    /// The version the request asked for; none for an action of no
+    /// versions.
+    public let version: ApiVersion?
+
+    /// What validating the action's arguments found.
+    public var validation: ValidationResult = ValidationResult()
+
+    /// The formats its value may be written in, in order.
+    public var formats: ResponseFormat[>..] => mapped.action.writing
+
+    /// The action as it was mapped, held once for every request: a copy of
+    /// the context copies no more than a reference of it.
+    let mapped: MappedAction
+
+    /// How many filters' `executing` ran without answering: those whose
+    /// `executed` runs.
+    var reached = 0
+
+    public init(_ context: RequestContext, _ action: ControllerAction, version: ApiVersion? = none, formats: ResponseFormat[:] = [.Json]) {
+        let all = formats.toArray()
+        var chosen = action
+        chosen.writing = ActionContext.writing(action, all)
+        chosen.reading = ActionContext.reading(action, all)
+        self.init(context, MappedAction(chosen), version)
+    }
+
+    init(_ context: RequestContext, _ mapped: MappedAction, _ version: ApiVersion?) {
+        self.context = context
+        self.mapped = mapped
+        self.version = version
+    }
+
+    /// The formats the action writes in, of the application's: those it
+    /// says it produces, if it says.
+    static fn writing(_ action: ControllerAction, _ formats: ResponseFormat[>..]) -> ResponseFormat[>..] {
+        if action.produces.isEmpty {
+            return formats
+        }
+
+        var writing: ResponseFormat[>..] = []
+        for format in ResponseFormat.all {
+            if action.produces.contains(format.mediaType) {
+                writing.append(format)
+            }
+        }
+
+        return writing
+    }
+
+    /// The formats the action reads its body in: the application's, and
+    /// those it says it consumes.
+    static fn reading(_ action: ControllerAction, _ formats: ResponseFormat[>..]) -> ResponseFormat[>..] {
+        var reading: ResponseFormat[>..] = []
+        for format in ResponseFormat.all {
+            if formats.contains(format) || action.consumes.contains(format.mediaType) {
+                reading.append(format)
+            }
+        }
+
+        return reading
+    }
+
+    /// The formats of the request's action; JSON outside an action.
+    static fn formats(of context: RequestContext) -> ResponseFormat[>..] {
+        if let formats = context.responseFormats {
+            return formats
+        }
+
+        return ActionContext.json
+    }
+
+    /// JSON alone, made once.
+    static let json: ResponseFormat[>..] = [.Json]
+
+    /// The route's value of the name, as the type: none if it has none.
+    public fn route<T: Parsable>(_ name: String, as type: T.Type) throws(BindingError) -> T? {
+        if context.route(name) == none {
+            return none
+        }
+
+        return try context.route(name, as: type)
+    }
+
+    /// The query's first item of the name, as the type.
+    public fn query<T: Parsable>(_ name: String, as type: T.Type) throws(BindingError) -> T? {
+        return try context.query(name, as: type)
+    }
+
+    /// Every item of the query of the name, as the type.
+    public fn queryValues<T: Parsable>(_ name: String, as type: T.Type) throws(BindingError) -> T[>..] {
+        var all: T[>..] = []
+        for item in context.queryItems {
+            if item.name == name {
+                guard let value = try? T.parse(item.value) else {
+                    throw BindingError.Invalid("query item '\(name)'", item.value)
+                }
+
+                all.append(value)
+            }
+        }
+
+        return all
+    }
+
+    /// The request's field of the name, as the type.
+    public fn header<T: Parsable>(_ name: String, as type: T.Type) throws(BindingError) -> T? {
+        guard let text = context.header(name) else {
+            return none
+        }
+
+        guard let value = try? T.parse(text) else {
+            throw BindingError.Invalid("header '\(name)'", text)
+        }
+
+        return value
+    }
+
+    /// The service of the type, from the request's scope.
+    public fn service<T>(_ type: T.Type) throws(BindingError) -> T {
+        return try context.service(type)
+    }
+
+    /// The body, read in the format its `Content-Type` says: 415 if it is
+    /// none the action reads, 400 if it is not of the type.
+    public fn body<T: Serializable>(_ type: T.Type) async throws(BindingError) -> T {
+        let contentType = (context.header("Content-Type") ?? "").asciiLowercased()
+        let media = contentType.split(';')
+        let base = media.isEmpty ? "" : media[0].trimmed().toString()
+        guard let format = mapped.action.reading.first(where: { $0.reads(base) }) else {
+            throw BindingError.UnsupportedMediaType(contentType)
+        }
+
+        var bytes: U8[>..] = []
+        do {
+            bytes = try await context.request.body.bytes()
+        } catch {
+            throw BindingError.Body(error.description())
+        }
+
+        do {
+            return try format.decode(type, bytes)
+        } catch {
+            throw BindingError.Invalid("body", error.description())
+        }
+    }
+
+    /// The value, or `Missing` of what it is if there is none.
+    public fn require<T>(_ value: T?, _ what: String) throws(BindingError) -> T {
+        guard let given = value else {
+            throw BindingError.Missing(what)
+        }
+
+        return given
+    }
+
+    /// What the value's rules say of it, added to `validation`.
+    public mutating fn validate<T: Validatable>(_ value: T) async {
+        validation.append(await value.validate())
+    }
+
+    /// The value written in the first format the request takes.
+    public fn value<T: Serializable>(_ value: T, status: HttpStatus = .ok) throws -> HttpResponse {
+        return try ResponseFormat.write(value, status, formats, context)
+    }
+
+    /// The result's response.
+    public fn result<R: WebResult>(_ result: R) throws -> HttpResponse {
+        return try result.response(in: context)
+    }
+
+    /// The response of an action that returns nothing: 204.
+    public fn noContent() throws -> HttpResponse {
+        return try HttpStatus.noContent.response(in: context)
+    }
+
+    /// Whether the action has no stages to run: no filters, and arguments
+    /// that are valid or that it takes what validating them found. The code
+    /// `@controller` writes then calls it alone.
+    public var runsAlone: Bool => mapped.action.filters.isEmpty && !(mapped.action.answersInvalid && validation.hasErrors)
+
+    /// The first of the action's stages: 400 with the problem's details if
+    /// its arguments are not valid and it does not take what validating
+    /// them found, else the filters' `executing` in order until one
+    /// answers. The answer, which `executed` is then given; none if the
+    /// action is to run.
+    public mutating fn executing() async throws -> HttpResponse? {
+        reached = 0
+        if mapped.action.answersInvalid && validation.hasErrors {
+            return try validation.problemDetails(instance: context.request.path).response(in: context)
+        }
+
+        while reached < mapped.action.filters.count {
+            if let early = try await mapped.action.filters[reached].executing(self) {
+                return early
+            }
+
+            reached += 1
+        }
+
+        return none
+    }
+
+    /// The response, through the `executed` of the filters whose
+    /// `executing` ran, the last first.
+    public fn executed(_ response: HttpResponse) async throws -> HttpResponse {
+        var answered = response
+        var i = reached - 1
+        while i >= 0 {
+            answered = try await mapped.action.filters[i].executed(self, answered)
+            i -= 1
+        }
+
+        return answered
+    }
+
+    /// What the first filter whose `failed` handles the error answers; the
+    /// error thrown again if none does.
+    public fn failed(_ error: any Error) async throws -> HttpResponse {
+        for filter in mapped.action.filters {
+            if let handled = try await filter.failed(self, error) {
+                return handled
+            }
+        }
+
+        throw error
+    }
+
+    /// The action run through its stages, `executing`, `executed` and, if
+    /// it throws, `failed`: what the code `@controller` writes does, for an
+    /// action written by hand.
+    public fn execute(_ run: async () throws -> HttpResponse) async throws -> HttpResponse {
+        var staged = self
+        do {
+            if let answered = try await staged.executing() {
+                return try await staged.executed(answered)
+            }
+
+            return try await staged.executed(try await run())
+        } catch {
+            return try await staged.failed(error)
+        }
+    }
+}

@@ -1,0 +1,158 @@
+module Sable.Net.Grpc
+
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Net.Http
+
+/// The messages of a gRPC stream, read from its body: each frame's bytes,
+/// decompressed if its flag says so, until the body ends, or until
+/// gRPC-Web's frame of trailers, which are then `trailers`.
+///
+/// ```sable
+/// var bytes = GrpcFrame.encode([1, 2])
+/// bytes.append(contentsOf: GrpcFrame.encode([3], compressed: true))
+/// var frames = GrpcFrameReader(HttpBody(bytes: bytes), encoding: "gzip")
+/// assert(try! await frames.next()! == [1, 2])
+/// assert(try! await frames.next()! == [3])
+/// assert(try! await frames.next() == none)
+/// ```
+public struct GrpcFrameReader {
+    let source: any AsyncReader
+    var buffer: U8[>..] = []
+    var at: Int = 0
+
+    /// The longest message taken; one longer fails with
+    /// `resourceExhausted`.
+    public let maxMessageSize: Int
+
+    /// What a compressed message is compressed with: "gzip", or none if
+    /// the stream said none (and a compressed message is an error).
+    public let encoding: String?
+
+    /// The trailer fields of a gRPC-Web stream, once its last frame has
+    /// been read.
+    public var trailers: HttpHeaders? = none
+
+    /// Whether the message read last came compressed.
+    public var lastMessageCompressed: Bool = false
+
+    public init(_ source: any AsyncReader, maxMessageSize: Int = 4 << 20, encoding: String? = none) {
+        self.source = source
+        self.maxMessageSize = maxMessageSize
+        self.encoding = encoding
+    }
+
+    /// The next message; none once the body has ended between messages.
+    public mutating fn next() async throws(GrpcStatus) -> U8[>..]? {
+        if !(try await fill(5)) {
+            if buffer.count == at {
+                return none
+            }
+
+            throw GrpcStatus(.internalError, "the stream ended inside a message's prefix")
+        }
+
+        let flag = buffer[at]
+        let length = Int(buffer[at + 1]) << 24 | Int(buffer[at + 2]) << 16 | Int(buffer[at + 3]) << 8 | Int(buffer[at + 4])
+        if length > maxMessageSize {
+            throw GrpcStatus(.resourceExhausted, "a message of \(length) bytes is longer than the \(maxMessageSize) taken")
+        }
+
+        if !(try await fill(5 + length)) {
+            throw GrpcStatus(.internalError, "the stream ended inside a message")
+        }
+
+        let message = buffer[at + 5..<at + 5 + length].toArray()
+        at += 5 + length
+        if flag == 0 {
+            lastMessageCompressed = false
+            return message
+        }
+
+        if (flag & 0x80) != 0 {
+            trailers = GrpcFrameReader.parseTrailers(message)
+            return none
+        }
+
+        if flag != 1 {
+            throw GrpcStatus(.internalError, "a message's flag is \(flag)")
+        }
+
+        guard let coding = encoding else {
+            throw GrpcStatus(.internalError, "a message is compressed, and the stream named no encoding")
+        }
+
+        if coding != "gzip" {
+            throw GrpcStatus(.unimplemented, "the encoding '\(coding)' is not supported")
+        }
+
+        lastMessageCompressed = true
+        do {
+            return try Gzip.decompress(message, limits: DecompressionLimits(maximumLength: maxMessageSize))
+        } catch {
+            throw GrpcStatus(.internalError, "a compressed message cannot be read: \(error.description())")
+        }
+    }
+
+    /// Header lines ("name: value", each ended by CR LF) as fields; a line
+    /// with no colon is passed over.
+    static fn parseTrailers(_ bytes: U8[>..]) -> HttpHeaders {
+        var fields = HttpHeaders()
+        var start = 0
+        for i in 0...bytes.count {
+            if i < bytes.count && bytes[i] != 0x0A {
+                continue
+            }
+
+            let line = bytes[start..<i]
+            start = i + 1
+            var colon = line.startIndex
+            while colon < line.endIndex && line[colon] != 0x3A {
+                colon += 1
+            }
+
+            if colon == line.endIndex {
+                continue
+            }
+
+            let name = String.fromUtf8Lossy(line[line.startIndex..<colon]).trimmed().lowercased()
+            let value = String.fromUtf8Lossy(line[colon + 1..<line.endIndex]).trimmed()
+            if !name.isEmpty {
+                fields.add(name, value)
+            }
+        }
+
+        return fields
+    }
+
+    /// At least so many bytes buffered past `at`; false if the body ended
+    /// first.
+    mutating fn fill(_ count: Int) async throws(GrpcStatus) -> Bool {
+        while buffer.count - at < count {
+            if at > 0 && at == buffer.count {
+                buffer = []
+                at = 0
+            }
+
+            var chunk: U8[>..] = []
+            do {
+                chunk = try await source.read(upTo: 65536)
+            } catch {
+                throw GrpcStatus.of(error)
+            }
+
+            if chunk.isEmpty {
+                return false
+            }
+
+            if at > 0 {
+                buffer = buffer[at...].toArray()
+                at = 0
+            }
+
+            buffer.append(contentsOf: chunk)
+        }
+
+        return true
+    }
+}

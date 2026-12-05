@@ -1,0 +1,166 @@
+module DependencyInjectionGenerators
+
+import Sable.Generators
+import Sable.Text
+
+// '@interceptable' on a protocol: 'Intercepted<Name>', a final class that
+// conforms to it by giving each call of the service it wraps to
+// interceptors, as an Invocation, and is 'Intercepting' it.
+@generator("interceptable")
+fn interceptable(_ declaration: Declaration, into output: inout Output) {
+    let name = declaration.qualifiedName
+    if declaration.keyword != "protocol" {
+        output.error("'@interceptable' makes a proxy of a protocol; '\(name)' is a \(declaration.keyword)", at: declaration.location)
+        return
+    }
+
+    if !declaration.typeParameters.isEmpty {
+        output.error("'@interceptable' makes a proxy of a protocol with no generic parameters; '\(name)' has them", at: declaration.location)
+        return
+    }
+
+    var wrong = false
+    for property in declaration.properties {
+        output.error("'\(name)' cannot be intercepted: it requires the \(property.keyword == "associatedtype" ? "associated type" : "property") '\(property.name)'", at: property.location)
+        wrong = true
+    }
+
+    for method in declaration.methods {
+        if let why = interceptionProblem(method) {
+            output.error("'\(name)' cannot be intercepted: \(why)", at: method.location)
+            wrong = true
+        }
+    }
+
+    if wrong {
+        return
+    }
+
+    var types = TypeWriter(in: declaration.moduleName)
+    types.add("Sable.DependencyInjection")
+    let proxy = "Intercepted" + declaration.name
+    let access = declaration.isPublic ? "public " : ""
+    let service = "(any \(name))"
+    let sendable = declaration.allConformances.contains("Sendable")
+    let body = TextBuilder()
+    body.appendLine("/// A proxy of '\(name)', which '@interceptable' wrote: each call of the one it")
+    body.appendLine("/// wraps goes through the interceptors, the first outermost.")
+    if sendable {
+        body.appendLine("@immutable")
+    }
+
+    body.appendLine("\(access)final class \(proxy): \(name), Intercepting<any \(name)> {")
+    body.appendLine("    let inner: any \(name)")
+    body.appendLine("    let interceptors: (any Interceptor)[>..]")
+    body.appendLine()
+    body.appendLine("    \(access)init(_ inner: any \(name), by interceptors: (any Interceptor)[>..]) {")
+    body.appendLine("        self.inner = inner")
+    body.appendLine("        self.interceptors = interceptors")
+    body.appendLine("    }")
+    body.appendLine()
+    body.appendLine("    \(access)static fn intercepting(_ inner: any \(name), by interceptors: (any Interceptor)[>..]) -> any \(name) {")
+    body.appendLine("        return \(proxy)(inner, by: interceptors)")
+    body.appendLine("    }")
+    for method in declaration.methods {
+        body.appendLine()
+        body.append(interceptedMethod(method, service, access, &types))
+    }
+
+    body.appendLine("}")
+    let file = declaration.moduleName.replacing(".", with: "_") + "_" + name.replacing(".", with: "_")
+    output.add(file: "\(file).interceptable.sb", types.importLines() + "\n" + body.build())
+}
+
+fn interceptionProblem(_ method: Member) -> String? {
+    if method.keyword != "fn" {
+        return "it requires \(method.keyword == "init" ? "an initialiser" : method.keyword == "operator" ? "the operator '\(method.name)'" : "a subscript")"
+    }
+
+    if method.isStatic {
+        return "'\(method.name)' is static"
+    }
+
+    if method.isMutating {
+        return "'\(method.name)' is mutating"
+    }
+
+    if !method.typeParameters.isEmpty {
+        return "'\(method.name)' is generic"
+    }
+
+    for parameter in method.parameters {
+        if !parameter.modifier.isEmpty && parameter.modifier != "borrowing" {
+            return "the parameter '\(parameter.name)' of '\(method.name)' is '\(parameter.modifier)'"
+        }
+
+        if parameter.isVariadic {
+            return "the parameter '\(parameter.name)' of '\(method.name)' is variadic"
+        }
+
+        if parameter.resolved.kind == "function" && !parameter.isEscaping && !parameter.isAutoclosure {
+            return "the parameter '\(parameter.name)' of '\(method.name)' is a closure that does not escape, which an invocation cannot keep"
+        }
+    }
+
+    return none
+}
+
+// A requirement, answered by an Invocation of the inner one's.
+fn interceptedMethod(_ method: Member, _ service: String, _ access: String, _ types: inout TypeWriter) -> String {
+    var declared: String[>..] = []
+    var passed: String[>..] = []
+    var values: String[>..] = []
+    var selector = ""
+    for (i, parameter) in method.parameters.enumerated() {
+        let label = parameter.label.isEmpty ? "_" : parameter.label
+        selector += label + ":"
+        if parameter.isAutoclosure && parameter.resolved.kind == "function" && !parameter.resolved.arguments.isEmpty {
+            let value = parameter.resolved.arguments[parameter.resolved.arguments.count - 1]
+            declared.append("\(label) p\(i): @autoclosure () -> \(types.source(value))")
+            values.append("p\(i)()")
+            passed.append((parameter.label.isEmpty ? "" : parameter.label + ": ") + "v\(i)")
+        } else {
+            declared.append("\(label) p\(i): \(parameter.isEscaping ? "@escaping " : "")\(types.source(parameter.resolved))")
+            values.append("p\(i)")
+            passed.append((parameter.label.isEmpty ? "" : parameter.label + ": ") + "v\(i)")
+        }
+    }
+
+    let result = method.returned.map { types.source($0) } ?? "Void"
+    let isVoid = result == "Void" || result == "()"
+    var thrown = "any Error"
+    if let error = method.thrown {
+        thrown = types.source(error)
+    }
+
+    let effects = (method.isAsync ? " async" : "") + (method.isThrowing ? (thrown == "any Error" ? " throws" : " throws(\(thrown))") : "")
+    let returns = isVoid ? "" : " -> \(result)"
+    let waits = method.isAsync ? "await " : ""
+    let text = TextBuilder()
+    text.appendLine("    \(access)fn \(method.name)(\(declared.joined(separator: ", ")))\(effects)\(returns) {")
+    text.appendLine("        let inner = self.inner")
+    for (i, value) in values.enumerated() {
+        text.appendLine("        let v\(i) = \(value)")
+    }
+
+    let arguments = "[" + (0..<values.count).map { "v\($0)" }.joined(separator: ", ") + "]"
+    let call = "\(method.isThrowing ? "try " : "")\(waits)inner.\(method.name)(\(passed.joined(separator: ", ")))"
+    let made = isVoid ? "{ \(call); return () }" : "{ \(call) }"
+    let start = "Invocation(\(service).self, \"\(method.name)(\(selector))\", \(arguments), through: interceptors, \(method.isAsync ? "waiting: " : "")\(made))"
+    let returning = method.isAsync ? "returningAsync(\(isVoid ? "Void" : result).self)" : "returning(\(isVoid ? "Void" : result).self)"
+    let given = "\(waits)\(start).\(returning)"
+    if !method.isThrowing {
+        text.appendLine("        \(isVoid ? "_ = " : "return ")try! \(given)")
+    } else if thrown == "any Error" {
+        text.appendLine("        \(isVoid ? "_ = " : "return ")try \(given)")
+    } else {
+        text.appendLine("        do {")
+        text.appendLine("            \(isVoid ? "_ = " : "return ")try \(given)")
+        text.appendLine("        } catch {")
+        text.appendLine("            throw error as! \(thrown)")
+        text.appendLine("        }")
+    }
+
+    text.appendLine("    }")
+    return text.build()
+}

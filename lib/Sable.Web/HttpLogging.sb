@@ -1,0 +1,208 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Net.Http
+import Sable.Time
+import Sable.Validation
+import Sable.Web.Server
+
+/// The middleware that logs a record of each request once it is answered:
+/// method, path, protocol, status and how long it took, and the fields
+/// the options show (`HttpLoggingOptions`, others redacted). ASP.NET Core's
+/// `HttpLoggingMiddleware` (`AddHttpLogging`). A request that throws is
+/// logged at `Error`, and goes on throwing.
+///
+/// ```sable
+/// let log = Logger("http", sinks: [])
+/// log.keepLines()
+/// let app = WebApplication()
+/// app.use(HttpLoggingMiddleware(log, clock: TestClock()))
+/// app.get("/") { () in "hello" }
+/// _ = await app.handle(HttpServerRequest(.get, "/?token=secret", headers: HttpHeaders([HttpField("Authorization", "Bearer x")])))
+/// let line = log.lines()[0]
+/// assert(line.contains("path=/ ") && line.contains("status=200") && line.contains("request.authorization=[Redacted]"))
+/// assert(!line.contains("secret") && !line.contains("Bearer"))
+/// ```
+@immutable
+public final class HttpLoggingMiddleware: Middleware {
+    public let options: HttpLoggingOptions
+    let logger: Mutex<Logger>
+    let clock: WebClock
+
+    public init<C: Clock>(_ logger: Logger, options: HttpLoggingOptions = HttpLoggingOptions(), clock: C) {
+        self.logger = Mutex(logger)
+        self.options = options
+        self.clock = WebClock(clock)
+    }
+
+    public convenience init(_ logger: Logger, options: HttpLoggingOptions = HttpLoggingOptions()) {
+        self.init(logger, options: options, clock: MonotonicClock())
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let start = clock.now()
+        let request = context.request
+        var fields: Field[>..] = [
+            field("method", request.method.name), field("path", options.logQuery && !request.query.isEmpty ? request.path + "?" + request.query : request.path),
+            field("protocol", "\(request.version)"),
+        ]
+
+        fields.append(contentsOf: options.fields(of: request.headers, named: "request", showing: options.requestHeaders))
+
+        var response = HttpResponse(.internalServerError)
+        do {
+            response = try await next.run(context)
+        } catch {
+            fields.append(field("duration", "\((clock.now() - start).inMilliseconds)ms"))
+            fields.append(field("error", error.description()))
+            write(.Error, fields)
+            throw error
+        }
+
+        fields.append(field("status", response.status.code))
+        fields.append(contentsOf: options.fields(of: response.headers, named: "response", showing: options.responseHeaders))
+
+        fields.append(field("duration", "\((clock.now() - start).inMilliseconds)ms"))
+        write(options.level, fields)
+        return response
+    }
+
+    fn write(_ level: Level, _ fields: Field[>..]) {
+        logger.withLock { $0.log(level, "HTTP request", fields) }
+    }
+}
+
+/// The middleware that answers a request that threw with a response of its
+/// own, and logs the error: ASP.NET Core's `ExceptionHandlerMiddleware`
+/// (`UseExceptionHandler`). Put it first, so that it sees what every
+/// other middleware throws.
+///
+/// Secure default: a problem of 500 that says nothing of the error (which
+/// may tell an attacker of the system); `handle` answers otherwise, given
+/// the context with the error left in its items as "Sable.Web.Error".
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.use(ExceptionHandlerMiddleware())
+/// app.get("/fail") { () throws -> String in throw BindingError.Missing("everything") }
+/// let response = await app.handle(HttpServerRequest(.get, "/fail"))
+/// assert(response.status == .internalServerError && response.contentType == "application/problem+json")
+/// assert(!(try! await response.body.text()).contains("everything"))
+/// ```
+@immutable
+public final class ExceptionHandlerMiddleware: Middleware {
+    let answer: async (RequestContext, any Error) throws -> HttpResponse
+    let logger: Mutex<Logger?>
+
+    public init(
+        _ logger: Logger? = none,
+        handle: @escaping @Sendable async (RequestContext, any Error) throws -> HttpResponse = { context, _ in
+            try ProblemDetails.of(.internalServerError).response(in: context)
+        }
+    ) {
+        self.logger = Mutex(logger)
+        answer = handle
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        do {
+            return try await next.run(context)
+        } catch {
+            logger.withLock { found in
+                if let log = found {
+                    log.error("a request failed", [field("method", context.request.method.name), field("path", context.request.path), field("error", error.description())])
+                }
+            }
+
+            context.setItem("Sable.Web.Error", error)
+            return try await answer(context, error)
+        }
+    }
+}
+
+/// The middleware that answers a request that threw with a page of what
+/// was thrown and of the request: ASP.NET Core's developer exception page.
+/// For development alone: it shows the error's description, the
+/// request's fields (but not their values of `Authorization` and
+/// `Cookie`) and the query, to whoever sent the request. HTML to a
+/// browser, plain text to anything else.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.use(DeveloperExceptionPageMiddleware())
+/// app.get("/fail") { () throws -> String in throw BindingError.Missing("a widget") }
+/// let response = await app.handle(HttpServerRequest(.get, "/fail"))
+/// assert(response.status == .internalServerError && (try! await response.body.text()).contains("a widget"))
+/// ```
+@immutable
+public final class DeveloperExceptionPageMiddleware: Middleware {
+    public init() { }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        do {
+            return try await next.run(context)
+        } catch {
+            return DeveloperExceptionPageMiddleware.page(context.request, error)
+        }
+    }
+
+    static fn page(_ request: HttpServerRequest, _ error: any Error) -> HttpResponse {
+        var lines: String[>..] = [
+            "An error was thrown while the request was answered.", "", "Error: \(error.description())", "", "Request: \(request.method.name) \(request.path)",
+        ]
+        if !request.query.isEmpty {
+            lines.append("Query: \(request.query)")
+        }
+
+        lines.append("")
+        lines.append("Headers:")
+        for header in request.headers {
+            let lowered = header.name.asciiLowercased()
+            let hidden = lowered == "authorization" || lowered == "cookie" || lowered == "proxy-authorization"
+            lines.append("  \(header.name): \(hidden ? "[Redacted]" : header.value)")
+        }
+
+        if Negotiation.accepts(request.headers, "text/html") && request.headers.contains("Accept") {
+            var page = "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Internal Server Error</title></head><body><h1>Internal Server Error</h1><pre>"
+            page += htmlEscaped(lines.joined(separator: "\n"))
+            page += "</pre></body></html>\n"
+            return typed(HttpResponse(.internalServerError, body: HttpBody(text: page, contentType: "text/html; charset=utf-8")))
+        }
+
+        return typed(HttpResponse(.internalServerError, body: HttpBody(text: lines.joined(separator: "\n") + "\n")))
+    }
+}
+
+/// The middleware that gives a response of an error status and no body a
+/// problem's details of the status: ASP.NET Core's
+/// `StatusCodePagesMiddleware`. A response with a body of its own goes as
+/// it is.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.use(StatusCodePagesMiddleware())
+/// app.get("/gone") { () in HttpStatus.gone }
+/// let response = await app.handle(HttpServerRequest(.get, "/gone"))
+/// assert(response.contentType == "application/problem+json" && (try! await response.body.text()).contains("\"status\":410"))
+/// ```
+@immutable
+public final class StatusCodePagesMiddleware: Middleware {
+    public init() { }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let response = try await next.run(context)
+        if response.status.code < 400 || response.status.code > 599 || (response.body.length ?? 1) != 0 || response.headers.contains("Content-Type") {
+            return response
+        }
+
+        var page = try ProblemDetails.of(response.status).response(in: context)
+        for header in response.headers {
+            if !HttpHeaders.sameName(header.name, "Content-Length") && !HttpHeaders.sameName(header.name, "Content-Type") {
+                page.headers.add(header.name, header.value)
+            }
+        }
+
+        return page
+    }
+}

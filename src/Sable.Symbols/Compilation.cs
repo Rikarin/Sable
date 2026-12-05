@@ -1252,7 +1252,7 @@ public sealed partial class Compilation {
             SetterAccessibility = SetterAccessibilityOf(declaration.Modifiers),
             IsLazy = declaration.Modifiers.Any(SyntaxKind.LazyKeyword),
             ReferenceKind = declaration.Modifiers.Any(SyntaxKind.WeakKeyword) ? ReferenceKind.Weak
-                : declaration.Modifiers.Any(SyntaxKind.UnownedKeyword) ? ReferenceKind.Unowned
+                : declaration.Modifiers.Any(SyntaxKind.UnownedKeyword) ? (IsUnsafeUnowned(declaration.Modifiers) ? ReferenceKind.UnownedUnsafe : ReferenceKind.Unowned)
                 : ReferenceKind.Strong,
             IsComputed = declaration.Accessors is not null,
             // 'var value: T { async get }': reading it is awaited.
@@ -1284,6 +1284,19 @@ public sealed partial class Compilation {
         }
 
         var keptInField = field.IsComputed && declaration.Accessors is { } accessorList && accessorList.Accessors.Any(SaysField);
+
+        // A union's value is one of its cases and that case's payload
+        // (SYNTAX.md §9): there is nowhere to keep a field beside them. A
+        // lazy one has had its S3113 (DeclareLazy).
+        if (container is NamedTypeSymbol { TypeKind: TypeKind.Union } && !field.IsStatic && !declaration.Modifiers.Any(SyntaxKind.LazyKeyword) && (!field.IsComputed || keptInField)) {
+            ReportDeclaration(
+                ErrorCode.ERR_UnionStoredProperty,
+                binding.Identifier.Span,
+                keptInField
+                    ? $"'{name}' keeps its value in 'field', which is storage, and a union has no stored properties: only its cases' payloads"
+                    : $"'{name}' is stored, and a union has no stored properties: only its cases' payloads; make it computed or static"
+            );
+        }
         if (keptInField && container is ExtensionSymbol) {
             ReportDeclaration(
                 ErrorCode.ERR_ExtensionStoredProperty,
@@ -1428,12 +1441,11 @@ public sealed partial class Compilation {
             return;
         }
 
-        ReportDeclaration(
-            ErrorCode.ERR_MissingBody,
-            at,
-            $"{what} needs a body: only a protocol's requirements, 'abstract' methods and '@builtin', '@extern' or '@logMessage' declarations go without"
-        );
+        ReportDeclaration(ErrorCode.ERR_MissingBody, at, MissingBodyMessage(what));
     }
+
+    internal static string MissingBodyMessage(string what) =>
+        $"{what} needs a body: only a protocol's requirements, 'abstract' methods and '@builtin', '@extern' or '@logMessage' declarations go without";
 
     /// <summary>
     ///     <c>lazy var report: Report = build()</c>: storage of <c>Report?</c>,
@@ -2364,4 +2376,16 @@ public sealed partial class Compilation {
             QualifiedNameSyntax qualified => $"{NameOf(qualified.Left)}.{qualified.Right.Identifier.Text}",
             _ => string.Empty,
         };
+
+    /// <summary>Whether the modifiers say <c>unowned(unsafe)</c>, not plain or <c>(safe)</c>.</summary>
+    static bool IsUnsafeUnowned(SyntaxTokenList modifiers) {
+        var tokens = modifiers.ToList();
+        for (var i = 0; i + 2 < tokens.Count; i++) {
+            if (tokens[i].Kind == SyntaxKind.UnownedKeyword && tokens[i + 1].Kind == SyntaxKind.OpenParenToken && tokens[i + 2].Kind == SyntaxKind.UnsafeKeyword) {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }

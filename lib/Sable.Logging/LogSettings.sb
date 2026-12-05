@@ -1,0 +1,464 @@
+module Sable.Logging
+
+import Sable.Configuration
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Net
+import Sable.Net.Http
+import Sable.Time
+
+/// The sinks and enrichers a configuration may name, each registered by
+/// the program under its name — no reflection — and the built-in ones:
+/// sinks "Console", "File", "Seq", "Elasticsearch", "Loki", "Splunk",
+/// "Syslog" and "OpenTelemetry"; enrichers "FromLogContext",
+/// "WithMachineName", "WithProcessId", "WithThreadId", "WithTraceContext"
+/// (Serilog.Settings.Configuration's names). A name is found whatever its
+/// case.
+///
+/// ```sable
+/// var settings = LogSettings()
+/// let kept = InMemoryEventSink()
+/// settings.sink("Memory") { _ in kept }
+/// settings.enricher("WithRegion", Enrichment.Property("Region", .Text("eu")))
+/// var builder = ConfigurationBuilder()
+/// builder.addValues(["Serilog:WriteTo:0:Name": "Memory", "Serilog:Enrich:0": "WithRegion"])
+/// let configuration = try! await builder.build()
+/// let log = try! LoggerConfiguration.from(configuration.section("Serilog"), settings: settings).create()
+/// log.info("Hi")
+/// log.flushNow()
+/// assert(kept.events[0].property("Region") == .Text("eu"))
+/// ```
+public struct LogSettings {
+    var sinks: [String: (LogSinkArguments) throws(ConfigurationError) -> any LogEventSink] = [:]
+    var enrichers: [String: any LogEnricher] = [:]
+
+    /// The built-in sinks and enrichers.
+    public init() {
+        sink("Console", LogSettings.console)
+        sink("File", LogSettings.file)
+        sink("Seq", LogSettings.seq)
+        sink("Elasticsearch", LogSettings.elasticsearch)
+        sink("Loki", LogSettings.loki)
+        sink("Splunk", LogSettings.splunk)
+        sink("Syslog", LogSettings.syslog)
+        sink("OpenTelemetry", LogSettings.openTelemetry)
+        enricher("FromLogContext", Enrichment.FromContext)
+        enricher("WithMachineName", Enrichment.MachineName)
+        enricher("WithProcessId", Enrichment.ProcessId)
+        enricher("WithThreadId", Enrichment.ThreadId)
+        enricher("WithTraceContext", Enrichment.TraceContext)
+    }
+
+    /// The sink a `WriteTo` entry of the name makes, from its `Args`; one
+    /// of the name before is replaced.
+    public mutating fn sink(_ name: String, _ make: @escaping (LogSinkArguments) throws(ConfigurationError) -> any LogEventSink) {
+        sinks[name.lowercased()] = make
+    }
+
+    /// The enricher an `Enrich` entry of the name is.
+    public mutating fn enricher(_ name: String, _ enricher: any LogEnricher) {
+        enrichers[name.lowercased()] = enricher
+    }
+
+    static fn console(_ args: LogSinkArguments) throws(ConfigurationError) -> any LogEventSink {
+        let theme: ConsoleTheme = (args.text("theme") ?? "").lowercased() == "ansi" ? .Ansi : .None
+        let formatter = try args.formatter(OutputTemplateFormatter(args.text("outputTemplate") ?? OutputTemplateFormatter.defaultTemplate, theme: theme))
+        return ConsoleEventSink(formatter: formatter, standardError: try args.flag("standardError") ?? false)
+    }
+
+    static fn file(_ args: LogSinkArguments) throws(ConfigurationError) -> any LogEventSink {
+        let path = try args.required("path")
+        var rolling = RollingInterval.Infinite
+        if let name = args.text("rollingInterval") {
+            rolling = match name.lowercased() {
+                case "infinite" => .Infinite
+                case "year"     => .Year
+                case "month"    => .Month
+                case "day"      => .Day
+                case "hour"     => .Hour
+                case "minute"   => .Minute
+                default         => throw args.wrong("rollingInterval", name, "Infinite, Year, Month, Day, Hour or Minute")
+            }
+        }
+
+        let limit = args.text("fileSizeLimitBytes")?.lowercased() == "null" ? none : try args.number("fileSizeLimitBytes") ?? 1_073_741_824
+        let retain = args.text("retainedFileCountLimit")?.lowercased() == "null" ? none : try args.number("retainedFileCountLimit") ?? 31
+        let formatter = try args.formatter(OutputTemplateFormatter(args.text("outputTemplate") ?? "{Timestamp} [{Level:u3}] {Message:lj}{NewLine}{Exception}"))
+        return FileEventSink(path, rolling: rolling, sizeLimit: limit, retain: retain, formatter: formatter)
+    }
+
+    static fn seq(_ args: LogSinkArguments) throws(ConfigurationError) -> any LogEventSink {
+        return SeqSink(try args.required("serverUrl"), apiKey: args.text("apiKey"))
+    }
+
+    static fn elasticsearch(_ args: LogSinkArguments) throws(ConfigurationError) -> any LogEventSink {
+        return ElasticsearchSink(try args.required("nodeUris"), index: args.text("indexFormat") ?? "logs-sable-default", headers: args.headers())
+    }
+
+    static fn loki(_ args: LogSinkArguments) throws(ConfigurationError) -> any LogEventSink {
+        var labels: [String: String] = [:]
+        for each in args.section.section("labels").children {
+            if let value = each.value {
+                labels[each.key] = value
+            }
+        }
+
+        return LokiSink(try args.required("uri"), labels: labels.isEmpty ? ["app": "sable"] : labels, headers: args.headers())
+    }
+
+    static fn splunk(_ args: LogSinkArguments) throws(ConfigurationError) -> any LogEventSink {
+        return SplunkSink(try args.required("splunkHost"), token: try args.required("eventCollectorToken"), sourceType: args.text("sourceType") ?? "_json")
+    }
+
+    static fn syslog(_ args: LogSinkArguments) throws(ConfigurationError) -> any LogEventSink {
+        let text = try args.required("server")
+        guard let server = try? SocketAddress.parse(text) else {
+            throw args.wrong("server", text, "an address and a port, as 127.0.0.1:514")
+        }
+
+        var transport = SyslogTransport.Udp
+        if let name = args.text("transport") {
+            transport = match name.lowercased() {
+                case "udp" => .Udp
+                case "tcp" => .Tcp
+                default    => throw args.wrong("transport", name, "Udp or Tcp")
+            }
+        }
+
+        return SyslogSink(server, transport: transport, facility: try args.number("facility") ?? 16, application: args.text("appName") ?? "sable")
+    }
+
+    static fn openTelemetry(_ args: LogSinkArguments) throws(ConfigurationError) -> any LogEventSink {
+        var chosen = OtlpProtocol.HttpProtobuf
+        if let name = args.text("protocol") {
+            guard let made = OtlpProtocol.parse(name) else {
+                throw args.wrong("protocol", name, "http/protobuf, http/json or grpc")
+            }
+
+            chosen = made
+        }
+
+        return OtlpEventSink(OtlpExporter(endpoint: args.text("endpoint"), headers: args.headers(), exportProtocol: chosen))
+    }
+}
+
+/// The `Args` of a `WriteTo` entry, as its sink's maker reads them, with
+/// the error to throw for one that is not what it should be.
+public struct LogSinkArguments {
+    /// The `Args` section.
+    public let section: ConfigurationSection
+    let source: String
+
+    init(_ section: ConfigurationSection, _ source: String) {
+        self.section = section
+        self.source = source
+    }
+
+    /// The argument's text; none if it is not given.
+    public fn text(_ name: String) -> String? {
+        return section.value(name)
+    }
+
+    /// The argument's text, or the error that it is not given.
+    public fn required(_ name: String) throws(ConfigurationError) -> String {
+        guard let value = text(name) else {
+            throw ConfigurationError.Malformed(source: source, reason: "\(section.path): '\(name)' is needed")
+        }
+
+        return value
+    }
+
+    /// The argument as a whole number; none if it is not given.
+    public fn number(_ name: String) throws(ConfigurationError) -> Int? {
+        guard let value = text(name) else {
+            return none
+        }
+
+        guard let n = try? Int.parse(value.trimmed()) else {
+            throw wrong(name, value, "a whole number")
+        }
+
+        return n
+    }
+
+    /// The argument as true or false; none if it is not given.
+    public fn flag(_ name: String) throws(ConfigurationError) -> Bool? {
+        guard let value = text(name) else {
+            return none
+        }
+
+        return match value.lowercased() {
+            case "true"  => true
+            case "false" => false
+            default      => throw wrong(name, value, "true or false")
+        }
+    }
+
+    /// The argument as a duration: Sable's ("2s", "1m 30s"), ISO 8601's
+    /// or .NET's `TimeSpan` ("00:00:02"); none if it is not given.
+    public fn duration(_ name: String) throws(ConfigurationError) -> Duration? {
+        guard let value = text(name) else {
+            return none
+        }
+
+        guard let made = LogSinkArguments.duration(value) else {
+            throw wrong(name, value, "a duration, as 2s or 00:00:02")
+        }
+
+        return made
+    }
+
+    /// The formatter `formatter` names — "Compact" (CLEF), "Json",
+    /// "Ecs", "OpenTelemetry" — or the one given where it names none.
+    public fn formatter(_ otherwise: any LogEventFormatter) throws(ConfigurationError) -> any LogEventFormatter {
+        guard let name = text("formatter") else {
+            return otherwise
+        }
+
+        return match name.lowercased() {
+            case "compact", "clef" => ClefFormatter()
+            case "json"            => JsonEventFormatter()
+            case "ecs"             => JsonEventFormatter(.ecs)
+            case "opentelemetry"   => JsonEventFormatter(.openTelemetry)
+            default                => throw wrong("formatter", name, "Compact, Json, Ecs or OpenTelemetry")
+        }
+    }
+
+    /// The headers of the `headers` section, a value each.
+    public fn headers() -> HttpHeaders {
+        var made = HttpHeaders()
+        for each in section.section("headers").children {
+            if let value = each.value {
+                made.set(each.key, value)
+            }
+        }
+
+        return made
+    }
+
+    /// The error that the argument's value is not what it should be.
+    public fn wrong(_ name: String, _ value: String, _ expected: String) -> ConfigurationError {
+        return ConfigurationError.Malformed(source: source, reason: "\(section.path):\(name) is '\(value)', and should be \(expected)")
+    }
+
+    static fn duration(_ text: String) -> Duration? {
+        if !text.contains(":") {
+            return try? Duration.parse(text)
+        }
+
+        // [d.]hh:mm:ss[.fffffff]
+        var days = 0
+        let parts = text.trimmed().split(separator: ':')
+        if parts.count != 3 {
+            return none
+        }
+
+        var hours = parts[0]
+        if let (d, h) = hours.splitOnce(".") {
+            guard let n = try? Int.parse(d) else {
+                return none
+            }
+
+            days = n
+            hours = h
+        }
+
+        guard let h = try? Int.parse(hours), let m = try? Int.parse(parts[1]), let s = try? F64.parse(parts[2]) else {
+            return none
+        }
+
+        return Duration.seconds((days * 24 + h) * 3600 + m * 60) + Duration.nanoseconds(Int(s * 1e9))
+    }
+}
+
+extension LoggerConfiguration {
+    /// A pipeline's configuration as a configuration section describes it,
+    /// in Serilog.Settings.Configuration's shape — from TOML, JSON, YAML,
+    /// the environment or the command line alike (Sable.Configuration):
+    ///
+    /// - `MinimumLevel`: a level's name, or `Default` and `Override`, a
+    ///   level for each source.
+    /// - `Enrich`: the names of enrichers (`LogSettings`); `Properties`: a
+    ///   property each, of its text.
+    /// - `Filter`: entries of `Name` "ByExcluding" or "ByIncludingOnly" and
+    ///   `Args:expression` (`FilterExpression`).
+    /// - `Destructure`: entries of `Name` "ToMaximumDepth",
+    ///   "ToMaximumStringLength", "ToMaximumCollectionCount" (and their
+    ///   `Args`' number) or "Masking" (`Args:names`, `Args:mask`).
+    /// - `WriteTo`: entries of a sink's `Name` and its `Args`, with, for any
+    ///   sink, `restrictedToMinimumLevel`, `batchSizeLimit`, `period`,
+    ///   `queueSizeLimit`, `retries` and `bufferPath` (`DurableLogBuffer`);
+    ///   of `Name` "Logger", `Args:configureLogger` is a pipeline of its own.
+    ///
+    /// What it does not know is an error, the path and what was expected
+    /// said.
+    ///
+    /// ```sable
+    /// // A file's text, as `addFile` would read it.
+    /// struct Settings: ConfigurationProvider {
+    ///     let text: String
+    ///     var name: String => "settings.toml"
+    ///     fn load() async throws(ConfigurationError) -> ConfigurationValues {
+    ///         return try ConfigurationFormat.Toml.parse(text, source: name)
+    ///     }
+    /// }
+    ///
+    /// let toml = """
+    ///     [Serilog]
+    ///     MinimumLevel = { Default = "Debug", Override = { Noisy = "Error" } }
+    ///     Enrich = ["FromLogContext", "WithProcessId"]
+    ///     Properties = { Application = "orders" }
+    ///     [[Serilog.Filter]]
+    ///     Name = "ByExcluding"
+    ///     Args = { expression = "RequestPath like '/health%'" }
+    ///     [[Serilog.WriteTo]]
+    ///     Name = "Console"
+    ///     Args = { outputTemplate = "[{Level:u3}] {Message:lj}{NewLine}", theme = "Ansi" }
+    ///     """
+    /// var builder = ConfigurationBuilder()
+    /// builder.add(Settings { text: toml })
+    /// let configuration = try! await builder.build()
+    /// let log = try! LoggerConfiguration.from(configuration.section("Serilog")).create()
+    /// assert(log.isEnabled(.Debug) && !log.forContext("Noisy").isEnabled(.Warning))
+    /// ```
+    public static fn from(_ section: ConfigurationSection, settings: LogSettings = LogSettings()) throws(ConfigurationError) -> LoggerConfiguration {
+        let made = LoggerConfiguration()
+        try made.read(section, settings)
+        return made
+    }
+
+    fn read(_ section: ConfigurationSection, _ settings: LogSettings) throws(ConfigurationError) {
+        let source = section.path.isEmpty ? "logging" : section.path
+        let minimum = section.section("MinimumLevel")
+        if let name = minimum.value {
+            minimumLevel(try LoggerConfiguration.level(name, minimum, source))
+        } else if minimum.exists {
+            let fallback = minimum.section("Default")
+            if let name = fallback.value {
+                minimumLevel(try LoggerConfiguration.level(name, fallback, source))
+            }
+
+            for each in minimum.section("Override").children {
+                if let name = each.value {
+                    self.override(each.key, try LoggerConfiguration.level(name, each, source))
+                }
+            }
+        }
+
+        for each in LoggerConfiguration.entries(section.section("Enrich")) {
+            let name = each.value ?? each.value("Name") ?? ""
+            guard let enricher = settings.enrichers[name.lowercased()] else {
+                throw ConfigurationError.Malformed(source: source, reason: "\(each.path): no enricher is named '\(name)'")
+            }
+
+            enrich(with: enricher)
+        }
+
+        for each in section.section("Properties").children {
+            if let value = each.value {
+                enrich([.Property(each.key, .Text(value))])
+            }
+        }
+
+        for each in LoggerConfiguration.entries(section.section("Filter")) {
+            let name = (each.value("Name") ?? "").lowercased()
+            let text = each.value("Args:expression") ?? ""
+            let expression = try LoggerConfiguration.filter(text, each, source)
+
+            match name {
+                case "byexcluding"     => filter(excluding: expression)
+                case "byincludingonly" => filter(including: expression)
+                default                => throw ConfigurationError.Malformed(source: source, reason: "\(each.path): a filter is ByExcluding or ByIncludingOnly, not '\(name)'")
+            }
+        }
+
+        var destructuring = policy
+        for each in LoggerConfiguration.entries(section.section("Destructure")) {
+            let args = LogSinkArguments(each.section("Args"), source)
+            match (each.value("Name") ?? "").lowercased() {
+                case "tomaximumdepth" => {
+                    destructuring.maxDepth = try args.number("maximumDestructuringDepth") ?? destructuring.maxDepth
+                }
+                case "tomaximumstringlength" => {
+                    destructuring.maxStringLength = try args.number("maximumStringLength")
+                }
+                case "tomaximumcollectioncount" => {
+                    destructuring.maxCollectionCount = try args.number("maximumCollectionCount")
+                }
+                case "masking" => {
+                    for name in args.section.section("names").children {
+                        if let text = name.value {
+                            destructuring.masked.append(text)
+                        }
+                    }
+
+                    destructuring.mask = args.text("mask") ?? destructuring.mask
+                }
+                case let other => {
+                    throw ConfigurationError.Malformed(source: source, reason: "\(each.path): no destructuring is named '\(other)'")
+                }
+            }
+        }
+
+        destructure(destructuring)
+        for each in LoggerConfiguration.entries(section.section("WriteTo")) {
+            let name = each.value ?? each.value("Name") ?? ""
+            let args = LogSinkArguments(each.section("Args"), source)
+            if name.lowercased() == "logger" {
+                let inner = LoggerConfiguration()
+                inner.minimumFixed = .Trace
+                inner.sleep = sleep
+                try inner.read(args.section.section("configureLogger"), settings)
+                destinations.append(.Sub(inner))
+                continue
+            }
+
+            guard let make = settings.sinks[name.lowercased()] else {
+                throw ConfigurationError.Malformed(source: source, reason: "\(each.path): no sink is named '\(name)'")
+            }
+
+            var batching = LogBatching()
+            batching.size = try args.number("batchSizeLimit") ?? batching.size
+            batching.period = try args.duration("period") ?? batching.period
+            batching.queueLimit = try args.number("queueSizeLimit") ?? batching.queueLimit
+            batching.retries = try args.number("retries") ?? batching.retries
+            var level: Level? = none
+            if let text = args.text("restrictedToMinimumLevel") {
+                level = try LoggerConfiguration.level(text, args.section.section("restrictedToMinimumLevel"), source)
+            }
+
+            let durable = args.text("bufferPath") == none ? none : DurableLogBuffer(args.text("bufferPath")!)
+            writeTo(try make(args), batching: batching, minimumLevel: level, durable: durable)
+        }
+    }
+
+    // A section's entries in order: an array's by their index.
+    static fn entries(_ section: ConfigurationSection) -> ConfigurationSection[>..] {
+        var all = section.children
+        all.sort { a, b in
+            if let x = try? Int.parse(a.key), let y = try? Int.parse(b.key) {
+                return x < y
+            }
+
+            return false
+        }
+
+        return all
+    }
+
+    static fn filter(_ text: String, _ section: ConfigurationSection, _ source: String) throws(ConfigurationError) -> FilterExpression {
+        do {
+            return try FilterExpression.parse(text)
+        } catch {
+            throw ConfigurationError.Malformed(source: source, reason: "\(section.path): \(error.description())")
+        }
+    }
+
+    static fn level(_ name: String, _ section: ConfigurationSection, _ source: String) throws(ConfigurationError) -> Level {
+        guard let level = LogEvent.level(named: name) else {
+            throw ConfigurationError.Malformed(source: source, reason: "\(section.path) is '\(name)', and should be a level: Verbose, Debug, Information, Warning, Error or Fatal")
+        }
+
+        return level
+    }
+}

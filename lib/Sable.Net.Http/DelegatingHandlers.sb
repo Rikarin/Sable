@@ -1,0 +1,499 @@
+module Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Net
+import Sable.Serialize
+import Sable.Text
+import Sable.Time
+
+/// What gives a bearer token to send: a fixed one, or one fetched and kept
+/// until it expires (`RefreshingTokenSource`). `BearerTokenHandler` asks
+/// it before each request and, when the server refuses (401) a token,
+/// once more with the token refused, for another.
+public protocol AccessTokenSource: Sendable {
+    /// The token to send; with the one the server refused, another if
+    /// there is one (the same where there is none).
+    fn token(after refused: String?) async throws(HttpError) -> String
+}
+
+/// A token that does not change.
+@immutable
+final class FixedToken: AccessTokenSource {
+    let value: String
+
+    init(_ value: String) {
+        self.value = value
+    }
+
+    fn token(after refused: String?) async throws(HttpError) -> String {
+        return value
+    }
+}
+
+/// A token as a token endpoint gives it: its value and how long it lasts.
+public struct AccessToken: Sendable {
+    public var value: String
+
+    /// How long it lasts from when it was given; none for as long as the
+    /// server takes it.
+    public var expiresIn: Duration?
+
+    public init(_ value: String, expiresIn: Duration? = none) {
+        self.value = value
+        self.expiresIn = expiresIn
+    }
+}
+
+struct CachedToken {
+    var value: String
+    var expires: Duration?
+}
+
+/// A token fetched when there is none, when the one there is expires (a
+/// little before: `refreshBefore`), and when the server refuses it: an
+/// OAuth client's, whose fetch asks the token endpoint
+/// (`clientCredentials`). Requests at once while a token is fetched may
+/// fetch it more than once.
+///
+/// ```sable
+/// let clock = TestClock()
+/// let fetched = Atomic<Int>(0)
+/// let tokens = RefreshingTokenSource(clock: clock) {
+///     let n = fetched.add(1) + 1
+///     return AccessToken("t\(n)", expiresIn: Duration.minutes(5))
+/// }
+/// assert(try! await tokens.token(after: none) == "t1")
+/// assert(try! await tokens.token(after: none) == "t1")
+/// assert(try! await tokens.token(after: "t1") == "t2")
+/// await clock.advance(by: Duration.minutes(5))
+/// assert(try! await tokens.token(after: none) == "t3")
+/// ```
+@immutable
+public final class RefreshingTokenSource: AccessTokenSource {
+    let fetch: async () throws -> AccessToken
+    let elapsed: () -> Duration
+    let cached: Mutex<CachedToken?> = Mutex(none)
+
+    /// How long before it expires a token is fetched again.
+    public let refreshBefore: Duration
+
+    public init<C: Clock>(clock: C, refreshBefore: Duration = Duration.seconds(30), _ fetch: @escaping @Sendable async () throws -> AccessToken) {
+        let start = clock.now()
+        self.elapsed = { clock.now().durationSince(start) }
+        self.refreshBefore = refreshBefore
+        self.fetch = fetch
+    }
+
+    /// Tokens whose lifetimes are on the monotonic clock.
+    public convenience init(refreshBefore: Duration = Duration.seconds(30), _ fetch: @escaping @Sendable async () throws -> AccessToken) {
+        self.init(clock: MonotonicClock(), refreshBefore: refreshBefore, fetch)
+    }
+
+    public fn token(after refused: String?) async throws(HttpError) -> String {
+        let now = elapsed()
+        if let kept = cached.withLock({ $0 }) {
+            var fresh = kept.value != refused
+            if let expires = kept.expires {
+                fresh = fresh && now < expires
+            }
+
+            if fresh {
+                return kept.value
+            }
+        }
+
+        var given = AccessToken("")
+        do {
+            given = try await fetch()
+        } catch let error as HttpError {
+            throw error
+        } catch {
+            throw HttpError.Rejected(error)
+        }
+
+        var expires: Duration? = none
+        if let lasts = given.expiresIn {
+            expires = now + (lasts > refreshBefore ? lasts - refreshBefore : Duration.zero)
+        }
+
+        let entry = CachedToken(value: given.value, expires: expires)
+        cached.withLock { $0 = entry }
+        return given.value
+    }
+
+    static fn fetchClientCredentials(_ client: HttpClient, _ tokenUrl: String, _ clientId: String, _ clientSecret: String, _ scope: String?) async throws -> AccessToken {
+        var items: QueryItem[>..] = [QueryItem("grant_type", "client_credentials")]
+        if let wanted = scope {
+            items.append(QueryItem("scope", wanted))
+        }
+
+        let url = try Url.parse(tokenUrl)
+        var request = HttpRequest(.post, url, body: HttpBody.form(items))
+        request.headers["Authorization"] = BasicAuthHandler.credentials(clientId, clientSecret)
+        request.headers["Accept"] = "application/json"
+        let response = try await client.send(request)
+        if !response.status.isSuccess {
+            try await response.body.discard()
+            throw HttpError.Status(response.status)
+        }
+
+        let root = try JsonDecoder.parse(try await response.body.text())
+        let value = try root.field("access_token").decodeString()
+        let lasts = root.hasField("expires_in") ? Duration.seconds(try root.field("expires_in").decodeInt()) : none
+        return AccessToken(value, expiresIn: lasts)
+    }
+
+    /// The tokens of OAuth 2.0's client credentials grant (RFC 6749 §4.4):
+    /// the client's identifier and secret posted to the token endpoint
+    /// (Basic authentication), its `access_token` and `expires_in` taken.
+    ///
+    /// ```sable
+    /// let server = FakeHttpHandler()
+    /// server.respond(.ok, text: "{\"access_token\":\"abc\",\"token_type\":\"Bearer\",\"expires_in\":3600}")
+    /// let tokens = RefreshingTokenSource.clientCredentials(
+    ///     HttpClient(server), tokenUrl: "https://auth.example.com/token", clientId: "app", clientSecret: "s3cret", scope: "read")
+    /// assert(try! await tokens.token(after: none) == "abc")
+    /// assert(server.requests[0].headers["Authorization"] == "Basic YXBwOnMzY3JldA==")
+    /// assert(try! await server.requests[0].body!.text() == "grant_type=client_credentials&scope=read")
+    /// ```
+    public static fn clientCredentials(
+        _ client: HttpClient, tokenUrl: String, clientId: String, clientSecret: String, scope: String? = none, clock: (any Clock)? = none
+    ) -> RefreshingTokenSource {
+        if let given = clock {
+            return RefreshingTokenSource(clock: given) {
+                try await RefreshingTokenSource.fetchClientCredentials(client, tokenUrl, clientId, clientSecret, scope)
+            }
+        }
+
+        return RefreshingTokenSource {
+            try await RefreshingTokenSource.fetchClientCredentials(client, tokenUrl, clientId, clientSecret, scope)
+        }
+    }
+}
+
+/// A handler that sends each request with a bearer token (`Authorization:
+/// Bearer …`) and, when the server refuses it (401), asks the source for
+/// another and sends the request once more: a refreshed OAuth token. A
+/// request that has its own `Authorization` is sent as it is, and one
+/// whose body cannot be sent again is not sent again.
+///
+/// ```sable
+/// let fake = FakeHttpHandler()
+/// fake.respond(.ok)
+/// _ = try! await HttpClient(BearerTokenHandler(fake, token: "t0k3n")).get("https://example.com/")
+/// assert(fake.requests[0].headers["Authorization"] == "Bearer t0k3n")
+/// ```
+@immutable
+public final class BearerTokenHandler: HttpHandler {
+    public let inner: any HttpHandler
+    public let tokens: any AccessTokenSource
+
+    public init(_ inner: any HttpHandler, tokens: any AccessTokenSource) {
+        self.inner = inner
+        self.tokens = tokens
+    }
+
+    /// A handler that always sends the same token.
+    public convenience init(_ inner: any HttpHandler, token: String) {
+        self.init(inner, tokens: FixedToken(token))
+    }
+
+    public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        if request.headers.contains("Authorization") {
+            return try await inner.send(request)
+        }
+
+        var replay: HttpBody? = none
+        var canResend = true
+        if let body = request.body {
+            replay = body.replayed()
+            canResend = replay != none
+        }
+
+        let token = try await tokens.token(after: none)
+        var first = request
+        first.headers["Authorization"] = "Bearer \(token)"
+        let response = try await inner.send(first)
+        if response.status != .unauthorized || !canResend {
+            return response
+        }
+
+        let other = try await tokens.token(after: token)
+        if other == token {
+            return response
+        }
+
+        response.body.close()
+        var second = request
+        second.body = replay
+        second.headers["Authorization"] = "Bearer \(other)"
+        return try await inner.send(second)
+    }
+}
+
+/// A handler that sends each request with Basic credentials (RFC 7617)
+/// unless it has an `Authorization` of its own. Send them over HTTPS only:
+/// they are not encrypted.
+///
+/// ```sable
+/// let fake = FakeHttpHandler()
+/// fake.respond(.ok)
+/// _ = try! await HttpClient(BasicAuthHandler(fake, user: "Aladdin", password: "open sesame")).get("https://example.com/")
+/// assert(fake.requests[0].headers["Authorization"] == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")
+/// ```
+@immutable
+public final class BasicAuthHandler: HttpHandler {
+    public let inner: any HttpHandler
+    let value: String
+
+    public init(_ inner: any HttpHandler, user: String, password: String) {
+        self.inner = inner
+        self.value = BasicAuthHandler.credentials(user, password)
+    }
+
+    /// The `Authorization` value of the user and password.
+    static fn credentials(_ user: String, _ password: String) -> String {
+        return "Basic " + Base64.encode((user + ":" + password).utf8Bytes())
+    }
+
+    public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        if request.headers.contains("Authorization") {
+            return try await inner.send(request)
+        }
+
+        var sent = request
+        sent.headers["Authorization"] = value
+        return try await inner.send(sent)
+    }
+}
+
+/// What of each request and response is logged, by the server's
+/// middleware (Sable.Web's `HttpLoggingMiddleware`) and a client's handler
+/// (`HttpLoggingHandler`): ASP.NET Core's `HttpLoggingOptions`, .NET's
+/// `RedactionOptions` of the client's logging.
+///
+/// Secure defaults: only the fields named in `requestHeaders` and
+/// `responseHeaders` are logged as they are; every other field is logged
+/// as "[Redacted]", and `Authorization`, `Cookie`, `Set-Cookie` and
+/// `Proxy-Authorization` always are, whatever the lists say. The query is
+/// not logged (it carries tokens as often as not), nor are bodies.
+///
+/// ```sable
+/// let options = HttpLoggingOptions()
+/// assert(options.shows("Content-Type", in: options.requestHeaders) && !options.shows("Authorization", in: ["Authorization"]))
+/// ```
+public struct HttpLoggingOptions: Sendable {
+    /// The request fields logged as they are.
+    public var requestHeaders: String[>..] = [
+        "Accept", "Accept-Encoding", "Accept-Language", "Cache-Control", "Connection", "Content-Length", "Content-Type", "Host", "User-Agent",
+    ]
+
+    /// The response fields logged as they are.
+    public var responseHeaders: String[>..] = ["Content-Length", "Content-Type", "Content-Encoding", "Cache-Control", "Location", "Vary"]
+
+    /// Whether fields are logged at all.
+    public var logHeaders: Bool = true
+
+    /// Whether the query is logged with the path.
+    public var logQuery: Bool = false
+
+    /// The level of the record.
+    public var level: Level = .Info
+
+    public init() { }
+
+    /// Whether the field is logged as it is, of the list.
+    public fn shows(_ name: String, in list: String[:]) -> Bool {
+        let lowered = name.asciiLowercased()
+        if lowered == "authorization" || lowered == "cookie" || lowered == "set-cookie" || lowered == "proxy-authorization" {
+            return false
+        }
+
+        for allowed in list {
+            if HttpHeaders.sameName(allowed, name) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The fields of the headers, each named by the prefix and its name,
+    /// its value or "[Redacted]".
+    public fn fields(of headers: HttpHeaders, named label: String, showing list: String[:]) -> Field[>..] {
+        var all: Field[>..] = []
+        if !logHeaders {
+            return all
+        }
+
+        for header in headers {
+            all.append(field("\(label).\(header.name.asciiLowercased())", shows(header.name, in: list) ? header.value : "[Redacted]"))
+        }
+
+        return all
+    }
+}
+
+/// A handler that logs a record of each request once it is answered:
+/// method, URL (its query only if the options say), status, how long it
+/// took, and the fields the options show, others redacted. .NET's
+/// `LoggingHttpMessageHandler` with header redaction. A request that
+/// throws is logged at `Error`, and goes on throwing.
+///
+/// ```sable
+/// let log = Logger("http.client", sinks: [])
+/// log.keepLines()
+/// let fake = FakeHttpHandler()
+/// fake.respond(.ok, headers: HttpHeaders([HttpField("Set-Cookie", "id=secret")]))
+/// let client = HttpClient(HttpLoggingHandler(fake, logger: log, clock: TestClock()))
+/// _ = try! await client.get("https://example.com/a?token=secret", headers: HttpHeaders([HttpField("Authorization", "Bearer secret")]))
+/// let line = log.lines()[0]
+/// assert(line.contains("url=https://example.com/a") && line.contains("status=200"))
+/// assert(line.contains("request.authorization=[Redacted]") && line.contains("response.set-cookie=[Redacted]") && !line.contains("secret"))
+/// ```
+@immutable
+public final class HttpLoggingHandler: HttpHandler {
+    public let inner: any HttpHandler
+    public let options: HttpLoggingOptions
+    let logger: Mutex<Logger>
+    let clock: FactoryClock
+
+    public init<C: Clock>(_ inner: any HttpHandler, logger: Logger, options: HttpLoggingOptions = HttpLoggingOptions(), clock: C) {
+        self.inner = inner
+        self.logger = Mutex(logger)
+        self.options = options
+        self.clock = FactoryClock(clock)
+    }
+
+    /// One of the handlers of a named client, all writing to one logger.
+    init(_ inner: any HttpHandler, shared: Mutex<Logger>, options: HttpLoggingOptions, clock: FactoryClock) {
+        self.inner = inner
+        self.logger = shared
+        self.options = options
+        self.clock = clock
+    }
+
+    public convenience init(_ inner: any HttpHandler, logger: Logger, options: HttpLoggingOptions = HttpLoggingOptions()) {
+        self.init(inner, logger: logger, options: options, clock: MonotonicClock())
+    }
+
+    public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        let start = clock.elapsed()
+        let url = request.url
+        let shown = url.protocolText + "//" + url.hostAndPort + url.path + (options.logQuery ? url.search : "")
+        var fields: Field[>..] = [field("method", request.method.name), field("url", shown)]
+        fields.append(contentsOf: options.fields(of: request.headers, named: "request", showing: options.requestHeaders))
+        var response = HttpResponse(.internalServerError)
+        do {
+            response = try await inner.send(request)
+        } catch {
+            fields.append(field("duration", "\((clock.elapsed() - start).inMilliseconds)ms"))
+            fields.append(field("error", error.description()))
+            write(.Error, fields)
+            throw error
+        }
+
+        fields.append(field("status", response.status.code))
+        fields.append(contentsOf: options.fields(of: response.headers, named: "response", showing: options.responseHeaders))
+        fields.append(field("duration", "\((clock.elapsed() - start).inMilliseconds)ms"))
+        write(options.level, fields)
+        return response
+    }
+
+    fn write(_ level: Level, _ fields: Field[>..]) {
+        logger.withLock { $0.log(level, "HTTP client request", fields) }
+    }
+}
+
+/// A handler that sends the trace context current where a request is sent
+/// (`Tracing.currentContext`) in its `traceparent` and `tracestate`
+/// (W3C Trace Context), unless it has its own: what lets a server's spans
+/// join the caller's trace.
+///
+/// ```sable
+/// let fake = FakeHttpHandler()
+/// fake.respond(.ok)
+/// let client = HttpClient(TracingHandler(fake))
+/// let remote = SpanContext.parse(traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")!
+/// _ = try! await Tracing.withContext(remote) { try await client.get("https://example.com/") }
+/// assert(fake.requests[0].headers["traceparent"] == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+/// ```
+@immutable
+public final class TracingHandler: HttpHandler {
+    public let inner: any HttpHandler
+
+    public init(_ inner: any HttpHandler) {
+        self.inner = inner
+    }
+
+    public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        guard let context = Tracing.currentContext else {
+            return try await inner.send(request)
+        }
+
+        if request.headers.contains("traceparent") {
+            return try await inner.send(request)
+        }
+
+        var sent = request
+        TraceContextPropagator().inject(context) { name, value in
+            sent.headers[name] = value
+        }
+
+        return try await inner.send(sent)
+    }
+}
+
+/// The fields of the request a server is answering, for a client's
+/// requests made while it does to carry on (`HeaderPropagationHandler`):
+/// a correlation identifier, a tenant. Sable.Web's
+/// `HeaderPropagationMiddleware` binds them; anything else may, with
+/// `withHeaders`. ASP.NET Core's header propagation.
+public struct HeaderPropagation {
+    static let local: TaskLocal<HttpHeaders> = TaskLocal(HttpHeaders())
+
+    /// The fields bound where this is asked; none bound is none.
+    public static var current: HttpHeaders => HeaderPropagation.local.value
+
+    /// The body run with the fields bound.
+    public static fn withHeaders<R, E: Error>(_ headers: HttpHeaders, _ body: async () throws(E) -> R) async throws(E) -> R {
+        return try await HeaderPropagation.local.withValue(headers, body)
+    }
+}
+
+/// A handler that adds to each request the named fields of those bound
+/// (`HeaderPropagation.current`) that it does not have.
+///
+/// ```sable
+/// let fake = FakeHttpHandler()
+/// fake.respond(.ok)
+/// let client = HttpClient(HeaderPropagationHandler(fake, names: ["X-Correlation-Id"]))
+/// let incoming = HttpHeaders([HttpField("X-Correlation-Id", "c-42"), HttpField("Cookie", "id=1")])
+/// _ = try! await HeaderPropagation.withHeaders(incoming) { try await client.get("https://example.com/") }
+/// assert(fake.requests[0].headers["X-Correlation-Id"] == "c-42" && fake.requests[0].headers["Cookie"] == none)
+/// ```
+@immutable
+public final class HeaderPropagationHandler: HttpHandler {
+    public let inner: any HttpHandler
+    public let names: String[>..]
+
+    public init(_ inner: any HttpHandler, names: String[>..]) {
+        self.inner = inner
+        self.names = names
+    }
+
+    public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        let bound = HeaderPropagation.current
+        var sent = request
+        for name in names {
+            if !sent.headers.contains(name) {
+                if let value = bound[name] {
+                    sent.headers[name] = value
+                }
+            }
+        }
+
+        return try await inner.send(sent)
+    }
+}

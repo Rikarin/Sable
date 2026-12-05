@@ -1,0 +1,149 @@
+module Sable.Logging
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Time
+import Sable.Web
+import Sable.Web.Server
+
+/// The middleware that logs one event of each request, once it is
+/// answered (Serilog's `UseSerilogRequestLogging`): by default
+/// "HTTP {RequestMethod} {RequestPath} responded {StatusCode} in
+/// {Elapsed:.4} ms", with "RequestRoute" where routing chose a route,
+/// "RequestQuery" if the options say so, and what the request's handlers
+/// added to its `RequestLogContext`. Information, or Error for a status of
+/// 500 and up and for a request that threw, its error the event's. What
+/// the handlers log meanwhile carries "RequestMethod" and "RequestPath"
+/// (`LogContext`), for a pipeline enriched `FromContext`. The query is not
+/// logged unless asked, as it may hold what is secret.
+///
+/// ```sable
+/// let sink = InMemoryEventSink()
+/// let log = LoggerConfiguration().writeTo(sink).create()
+/// let app = WebApplication()
+/// app.use(RequestLoggingMiddleware(log, clock: TestClock()))
+/// app.get("/orders/{id}") { (context: RequestContext) in
+///     RequestLogContext.of(context).set("Customer", "ann")
+///     return "shipped"
+/// }
+/// _ = await app.handle(HttpServerRequest(.get, "/orders/7?token=secret"))
+/// log.flushNow()
+/// assert(sink.messages == ["HTTP \"GET\" \"/orders/7\" responded 200 in 0.0000 ms"])
+/// assert(sink.events[0].property("RequestRoute") == .Text("/orders/{id}") && sink.events[0].property("Customer") == .Text("ann"))
+/// ```
+@immutable
+public final class RequestLoggingMiddleware: Middleware {
+    public let log: LogPipeline
+    public let template: String
+    public let logQuery: Bool
+    let elapsed: () -> Duration
+
+    /// Logging to the pipeline, the time taken by the clock.
+    public init<C: Clock>(_ log: LogPipeline, template: String = RequestLoggingMiddleware.defaultTemplate, logQuery: Bool = false, clock: C) {
+        self.log = log.forContext("Sable.Web.RequestLogging")
+        self.template = template
+        self.logQuery = logQuery
+        let start = clock.now()
+        elapsed = { clock.now().durationSince(start) }
+    }
+
+    /// Logging to the pipeline, the time taken by the monotonic clock.
+    public convenience init(_ log: LogPipeline, template: String = RequestLoggingMiddleware.defaultTemplate, logQuery: Bool = false) {
+        self.init(log, template: template, logQuery: logQuery, clock: MonotonicClock())
+    }
+
+    /// Serilog's.
+    public static let defaultTemplate: String = "HTTP {RequestMethod} {RequestPath} responded {StatusCode} in {Elapsed:.4} ms"
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let start = elapsed()
+        let request = context.request
+        let added = RequestLogContext.of(context)
+        let scope: LogProperty[>..] = [LogProperty("RequestMethod", .Text(request.method.name)), LogProperty("RequestPath", .Text(request.path))]
+        var response = HttpResponse(.internalServerError)
+        var failure: LogError? = none
+        do {
+            response = try await LogContext.push(scope) { try await next.run(context) }
+        } catch {
+            failure = LogError(error)
+            write(context, added, start, 500, failure)
+            throw error
+        }
+
+        write(context, added, start, response.status.code, none)
+        return response
+    }
+
+    fn write(_ context: RequestContext, _ added: RequestLogContext, _ start: Duration, _ status: Int, _ error: LogError?) {
+        let level: Level = error != none || status >= 500 ? .Error : .Info
+        if !log.isEnabled(level) {
+            return
+        }
+
+        let request = context.request
+        var properties: LogProperty[>..] = [
+            LogProperty("RequestMethod", .Text(request.method.name)), LogProperty("RequestPath", .Text(request.path)), LogProperty("StatusCode", .Int(status)),
+            LogProperty("Elapsed", .Float(F64((elapsed() - start).totalNanoseconds) / 1e6)),
+        ]
+        if let route = context.request.route {
+            properties.append(LogProperty("RequestRoute", .Text(route)))
+        }
+
+        if logQuery && !request.query.isEmpty {
+            properties.append(LogProperty("RequestQuery", .Text(request.query)))
+        }
+
+        properties.append(contentsOf: added.properties)
+        log.write(LogEvent(level: level, template: template, properties: properties, error: error))
+    }
+}
+
+/// What a request's handlers add to the event that `RequestLoggingMiddleware`
+/// logs of it (Serilog's `IDiagnosticContext`): the property of a name set
+/// last is the one kept.
+///
+/// ```sable
+/// let context = RequestContext(HttpServerRequest(.get, "/"))
+/// RequestLogContext.of(context).set("Tenant", "t1")
+/// RequestLogContext.of(context).set("Items", 3)
+/// assert(RequestLogContext.of(context).properties.count == 2)
+/// ```
+@immutable
+public final class RequestLogContext: Sendable {
+    let kept: Mutex<LogProperty[>..]> = Mutex([])
+    let policy: DestructuringPolicy = DestructuringPolicy()
+
+    init() { }
+
+    /// The request's.
+    public static fn of(_ context: RequestContext) -> RequestLogContext {
+        if let existing = context.item("Sable.Logging.RequestLogContext", as: RequestLogContext.self) {
+            return existing
+        }
+
+        let made = RequestLogContext()
+        context.setItem("Sable.Logging.RequestLogContext", made)
+        return made
+    }
+
+    /// The property, its value captured as a template's `{Name}`, or
+    /// `{@Name}` to destructure it.
+    public fn set<T: Serializable>(_ name: String, _ value: T, destructure: Bool = false) {
+        let property = LogProperty(name, policy.capture(value, as: destructure ? .Destructure : .Scalar))
+        kept.withLock { all in
+            for i in 0..<all.count {
+                if all[i].name == name {
+                    _ = all.remove(at: i)
+                    break
+                }
+            }
+
+            all.append(property)
+        }
+    }
+
+    /// What was set, in order.
+    public var properties: LogProperty[>..] => kept.withLock { $0 }
+}

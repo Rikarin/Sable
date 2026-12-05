@@ -1,0 +1,196 @@
+module CircuitBreakerTests
+
+// The circuit breaker strategy (Sable.Resilience), on a TestClock: run with
+//     tools/stdlib-coverage.sh Sable.Resilience
+
+import Sable.Concurrency
+import Sable.Resilience
+import Sable.Testing
+import Sable.Time
+
+import ResilienceSupport
+
+// A breaker that opens once half of at least 4 calls in 30 seconds failed,
+// for 10 seconds.
+fn breaker(_ clock: TestClock<Instant>, _ events: EventLog, _ control: CircuitBreakerControl) -> ResiliencePipeline<Int> {
+    return ResiliencePipelineBuilder<Int>(name: "cb", clock: clock)
+        .addCircuitBreaker(CircuitBreakerOptions<Int>(failureRatio: 0.5, minimumThroughput: 4, samplingDuration: Duration.seconds(30), breakDuration: Duration.seconds(10), control: control))
+        .onEvent(events.add)
+        .build()
+}
+
+async fn succeed(_ pipeline: ResiliencePipeline<Int>) -> Outcome<Int, any Error> {
+    return await pipeline.executeOutcome { 1 }
+}
+
+async fn fail(_ pipeline: ResiliencePipeline<Int>) -> Outcome<Int, any Error> {
+    return await pipeline.executeOutcome {
+        throw Broken.Down
+    }
+}
+
+// The breaker opened at the clock's now.
+async fn opened(_ clock: TestClock<Instant>, _ events: EventLog, _ control: CircuitBreakerControl) -> ResiliencePipeline<Int> {
+    let pipeline = breaker(clock, events, control)
+    _ = await succeed(pipeline)
+    _ = await succeed(pipeline)
+    _ = await fail(pipeline)
+    _ = await fail(pipeline)
+    return pipeline
+}
+
+@test
+fn itOpensOnceEnoughCallsFailed() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let control = CircuitBreakerControl()
+    let pipeline = breaker(clock, events, control)
+    _ = await fail(pipeline)
+    _ = await fail(pipeline)
+    _ = await fail(pipeline)
+    // Too few calls yet to open, however many failed.
+    assertEqual(control.state, CircuitState.Closed)
+    _ = await succeed(pipeline)
+    assertEqual(control.state, CircuitState.Closed)
+    _ = await fail(pipeline)
+    assertEqual(control.state, CircuitState.Open)
+    assertEqual(events.text, "CircuitBreaker.OnCircuitOpened 10s")
+    await clock.advance(by: Duration.seconds(4))
+    let refused = await succeed(pipeline)
+    let error = refused.error as? CircuitBreakerError
+    assertEqual(error, CircuitBreakerError.Open(Duration.seconds(6)))
+    assertEqual(error!.retryAfter, Duration.seconds(6))
+    assertEqual(error!.description(), "the circuit is open, for 6s more")
+}
+
+@test
+fn aSuccessfulTryClosesItAfterTheBreak() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let control = CircuitBreakerControl()
+    let pipeline = await opened(clock, events, control)
+    await clock.advance(by: Duration.seconds(10))
+    assertEqual(control.state, CircuitState.HalfOpen)
+    assertEqual(try! (await succeed(pipeline)).get(), 1)
+    assertEqual(control.state, CircuitState.Closed)
+    assertEqual(events.text, "CircuitBreaker.OnCircuitOpened 10s, CircuitBreaker.OnCircuitHalfOpened, CircuitBreaker.OnCircuitClosed")
+    // Its counts begun again.
+    _ = await fail(pipeline)
+    assertEqual(control.state, CircuitState.Closed)
+}
+
+@test
+fn aFailedTryOpensItAgain() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let control = CircuitBreakerControl()
+    let pipeline = await opened(clock, events, control)
+    await clock.advance(by: Duration.seconds(10))
+    expect(await fail(pipeline).error is Broken)
+    assertEqual(control.state, CircuitState.Open)
+    expect(await succeed(pipeline).error is CircuitBreakerError)
+}
+
+@test
+fn onlyOneCallTriesWhileHalfOpen() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let control = CircuitBreakerControl()
+    let pipeline = await opened(clock, events, control)
+    await clock.advance(by: Duration.seconds(10))
+    let gate = Channel<Int>()
+    let probe = Task.spawn {
+        await pipeline.executeOutcome { await gate.receive() ?? 0 }
+    }
+
+    await Task.settle()
+    assertEqual(control.state, CircuitState.HalfOpen)
+    assertEqual(await succeed(pipeline).error as? CircuitBreakerError, CircuitBreakerError.Open(Duration.zero))
+    await gate.send(3)
+    assertEqual(try! (await probe.value).get(), 3)
+    assertEqual(control.state, CircuitState.Closed)
+}
+
+@test
+fn aCancelledTryLeavesItForTheNextToTry() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let control = CircuitBreakerControl()
+    let pipeline = await opened(clock, events, control)
+    await clock.advance(by: Duration.seconds(10))
+    expect(await pipeline.executeOutcome {
+        throw CancellationError()
+    }.error is CancellationError)
+
+    assertEqual(control.state, CircuitState.HalfOpen)
+    expect(await succeed(pipeline).isSuccess)
+}
+
+@test
+fn failuresOutsideTheSamplingDurationAreNotCounted() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let control = CircuitBreakerControl()
+    let pipeline = breaker(clock, events, control)
+    _ = await fail(pipeline)
+    _ = await fail(pipeline)
+    await clock.advance(by: Duration.seconds(31))
+    _ = await succeed(pipeline)
+    _ = await succeed(pipeline)
+    _ = await succeed(pipeline)
+    _ = await fail(pipeline)
+    // One failure of four now; two of six had the old ones counted.
+    assertEqual(control.state, CircuitState.Closed)
+    // Calls apart within a stretch of the sampling duration are counted
+    // together.
+    await clock.advance(by: Duration.seconds(1))
+    _ = await fail(pipeline)
+    assertEqual(control.state, CircuitState.Closed)
+    _ = await fail(pipeline)
+    assertEqual(control.state, CircuitState.Open)
+}
+
+@test
+fn errorsItDoesNotHandleAreSuccesses() async {
+    let clock = TestClock()
+    let control = CircuitBreakerControl()
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addCircuitBreaker(CircuitBreakerOptions<Int>(failureRatio: 0.25, minimumThroughput: 2, shouldHandle: { $0.ok == -1 }, control: control))
+        .build()
+    for _ in 0..<5 {
+        _ = await fail(pipeline)
+    }
+
+    assertEqual(control.state, CircuitState.Closed)
+    _ = await pipeline.executeOutcome { -1 }
+    assertEqual(control.state, CircuitState.Closed)
+    _ = await pipeline.executeOutcome { -1 }
+    assertEqual(control.state, CircuitState.Open)
+}
+
+@test
+fn aControlIsolatesAndClosesItsBreakers() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let control = CircuitBreakerControl()
+    assertEqual(control.state, CircuitState.Closed)
+    control.isolate()
+    let pipeline = breaker(clock, events, control)
+    let second = breaker(clock, events, control)
+    assertEqual(control.state, CircuitState.Isolated)
+    let refused = await succeed(pipeline).error as? CircuitBreakerError
+    assertEqual(refused, CircuitBreakerError.Isolated)
+    expect(refused!.retryAfter == none)
+    assertEqual(refused!.description(), "the circuit is isolated")
+    expect(await succeed(second).isFailure)
+    control.close()
+    expect(await succeed(pipeline).isSuccess)
+    // An open one is closed by hand as well.
+    _ = await fail(second)
+    _ = await fail(second)
+    _ = await fail(second)
+    _ = await fail(second)
+    assertEqual(await succeed(second).error as? CircuitBreakerError, CircuitBreakerError.Open(Duration.seconds(10)))
+    control.close()
+    expect(await succeed(second).isSuccess)
+}

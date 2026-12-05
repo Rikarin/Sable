@@ -1,0 +1,162 @@
+module TlsQuicTests
+
+// TlsClientConnection and TlsServerConnection (Sable.Net.Tls) with the
+// handshake QUIC carries (RFC 9001): its messages taken and given at their
+// encryption levels, the secrets of each level, the transport parameters
+// both ways, and the faults QUIC adds. Run with
+//     tools/stdlib-coverage.sh Sable.Net.Tls
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Net.Tls
+import Sable.Testing
+import TlsSupport
+
+fn quicServer(_ pki: TestPki, protocols: String[>..] = ["h3"], parameters: U8[>..]? = [1, 2, 0x75, 0x30]) -> TlsServerConnection {
+    var options = pki.serverOptions()
+    options.applicationProtocols = protocols
+    if let given = parameters {
+        return TlsServerConnection(options: options, quicTransportParameters: given)
+    }
+
+    return TlsServerConnection(options: options)
+}
+
+fn quicClient(_ pki: TestPki, protocols: String[>..] = ["h3"]) -> TlsClientConnection {
+    var options = pki.clientOptions()
+    options.applicationProtocols = protocols
+    return TlsClientConnection(host: "localhost", options: options, quicTransportParameters: [4, 1, 9])
+}
+
+/// The handshake data of each passed to the other at its level until
+/// neither has more; the first fault thrown.
+fn shuttle(_ client: inout TlsClientConnection, _ server: inout TlsServerConnection) throws(TlsError) {
+    while true {
+        let toServer = client.takeHandshakeData()
+        for data in toServer {
+            try server.receive(data.bytes, at: data.level)
+        }
+
+        let toClient = server.takeHandshakeData()
+        for data in toClient {
+            try client.receive(data.bytes, at: data.level)
+        }
+
+        if toServer.isEmpty && toClient.isEmpty {
+            return
+        }
+    }
+}
+
+@test
+fn aHandshakeQuicCarriesGivesEachLevelsSecretsAndBothEndsParameters() throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    var client = quicClient(pki)
+    var server = quicServer(pki)
+    expect(client.readLevel == .Initial && server.readLevel == .Initial)
+    let hello = client.takeHandshakeData()
+    require(hello.count == 1 && hello[0].level == .Initial)
+    try server.receive(hello[0].bytes, at: .Initial)
+    expect(server.peerTransportParameters == [4, 1, 9])
+    let flight = server.takeHandshakeData()
+    // The ServerHello at Initial; the rest at Handshake.
+    expect(flight.count == 2 && flight[0].level == .Initial && flight[1].level == .Handshake)
+    expect(server.readLevel == .Handshake)
+    // The handshake's both ways and the server's application secret; the
+    // client's comes with its Finished.
+    var serverSecrets = server.takeSecrets()
+    expect(serverSecrets.count == 3)
+    for data in flight {
+        try client.receive(data.bytes, at: data.level)
+    }
+
+    require(client.isHandshakeComplete)
+    expect(client.peerTransportParameters == [1, 2, 0x75, 0x30])
+    expect(client.applicationProtocol == "h3")
+    let finished = client.takeHandshakeData()
+    expect(finished.count == 1 && finished[0].level == .Handshake)
+    try server.receive(finished[0].bytes, at: .Handshake)
+    expect(server.isHandshakeComplete && server.readLevel == .Application)
+    serverSecrets.append(contentsOf: server.takeSecrets())
+    expect(serverSecrets.count == 4)
+    let clientSecrets = client.takeSecrets()
+    expect(clientSecrets.count == 4)
+    // Each end's write secret of a level is the other's read secret.
+    for own in clientSecrets {
+        for peer in serverSecrets {
+            if own.level == peer.level && own.isOwn != peer.isOwn {
+                expect(own.secret == peer.secret)
+            }
+        }
+    }
+
+    expect(client.takeSecrets().isEmpty && client.takeHandshakeData().isEmpty)
+    // No record is sealed, and nothing may be written as records.
+    expect(client.takeOutgoing().isEmpty && server.takeOutgoing().isEmpty)
+    expectThrows(TlsError.self) { try client.write([1]) }
+}
+
+@test
+fn aServerAsksForAnApplicationProtocol() {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    var client = quicClient(pki, protocols: [])
+    var server = quicServer(pki)
+    let failure = expectThrows(TlsError.self) { try shuttle(&client, &server) }
+    expect(failure?.alert == .noApplicationProtocol)
+}
+
+@test
+fn aConnectionOfRecordsTakesNoBytesAtALevel() {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    var client = quicClient(pki)
+    var server = quicServer(pki, parameters: none)
+    let hello = client.takeHandshakeData()
+    let failure = expectThrows(TlsError.self) { try server.receive(hello[0].bytes, at: .Initial) }
+    expect(failure?.alert == .internalError)
+    expect(server.takeHandshakeData().isEmpty && server.takeSecrets().isEmpty && server.peerTransportParameters == none)
+}
+
+@test
+fn aQuicServerAsksTheClientForItsTransportParameters() {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    var options = pki.clientOptions()
+    options.applicationProtocols = ["h3"]
+    var client = TlsClientConnection(host: "localhost", options: options)
+    var server = quicServer(pki)
+    // The hello of a client of records, given to a server of QUIC.
+    let records = client.takeOutgoing()
+    let failure = expectThrows(TlsError.self) { try server.receive(records[5..<records.count], at: .Initial) }
+    expect(failure?.alert == .missingExtension)
+}
+
+@test
+fn bytesOfALevelOtherThanTheOneReadAreUnexpected() {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    var client = quicClient(pki)
+    var server = quicServer(pki)
+    let hello = client.takeHandshakeData()
+    let failure = expectThrows(TlsError.self) { try server.receive(hello[0].bytes, at: .Handshake) }
+    expect(failure?.alert == .unexpectedMessage)
+}
+
+@test
+fn aHandshakeOfQuicTakesItsBytesInPieces() throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    var client = quicClient(pki)
+    var server = quicServer(pki)
+    let hello = client.takeHandshakeData()[0].bytes
+    // The hello in three pieces, as CRYPTO frames may bring it.
+    try server.receive(hello[0..<10], at: .Initial)
+    expect(server.takeHandshakeData().isEmpty)
+    try server.receive(hello[10..<100], at: .Initial)
+    try server.receive(hello[100..<hello.count], at: .Initial)
+    expect(!server.takeHandshakeData().isEmpty)
+}
+
+@test
+fn theLevelsAreInTheOrderTheyCome() {
+    expect(TlsEncryptionLevel.Initial < .EarlyData && TlsEncryptionLevel.EarlyData < .Handshake && TlsEncryptionLevel.Handshake < .Application)
+    expect(TlsEncryptionLevel.Initial.index == 0 && TlsEncryptionLevel.EarlyData.index == 1 && TlsEncryptionLevel.Handshake.index == 2)
+    let data = TlsHandshakeData(level: .Handshake, bytes: [1, 2])
+    expect(data.level == .Handshake && data.bytes == [1, 2])
+}

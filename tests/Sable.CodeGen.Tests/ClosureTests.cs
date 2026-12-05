@@ -630,4 +630,41 @@ public sealed class ClosureTests {
                     try run({ try risky(); let _ = caught({ }) })
                 } catch { print("threw") }
             """);
+
+    /// <summary>
+    ///     A '@builtin' of another module (Sable.Core's 'Runtime') named as a
+    ///     value, alone, as a default argument and as an initialiser's: there
+    ///     is no function of its own to call, so one that applies the builtin
+    ///     is made. It failed SIL verification (found while finishing #249).
+    /// </summary>
+    [Fact]
+    public void ABuiltinNamedAsAValueIsAFunction() =>
+        Prints(
+            "true\ntrue\ntrue\ntrue\n",
+            """
+            final class Sampler {
+                let now: () -> Int
+
+                init(now: @escaping @Sendable () -> Int = Runtime.monotonicNanoseconds) {
+                    self.now = now
+                }
+            }
+
+            fn started(_ now: () -> Int = Runtime.monotonicNanoseconds) -> Bool {
+                return now() > 0
+            }
+
+            fn apply(_ f: (Int) -> Int, _ value: Int) -> Int {
+                return f(value)
+            }
+            """,
+            """
+                let number: (Int) -> Int = Runtime.systemNumber
+                print(apply(number, 0) == Runtime.systemNumber(0))
+                let now: () -> Int = Runtime.monotonicNanoseconds
+                print(now() > 0)
+                print(started())
+                print(Sampler().now() > 0)
+            """
+        );
 }

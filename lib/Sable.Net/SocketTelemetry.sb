@@ -1,0 +1,114 @@
+module Sable.Net
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO
+
+// What sockets record where something listens (Instrumentation.isRecording),
+// on the tracer and meter "Sable.Net": a span for each TCP connection made
+// ("socket connect") and each name looked up ("DNS lookup"), as .NET's
+// System.Net.Sockets and System.Net.NameResolution have them; the
+// conventions' dns.lookup.duration; and sable.net.connections.established,
+// the connections made and accepted, by transport (tcp, unix) and
+// direction (outgoing, incoming), as .NET's socket counters count them.
+// Made the first time it is needed.
+@immutable
+final class SocketTelemetry {
+    static let made: Mutex<SocketTelemetry?> = Mutex(none)
+
+    let tracer: Tracer
+    let lookups: Histogram<F64>
+    let established: Counter<Int>
+
+    init() {
+        tracer = Tracer("Sable.Net")
+        let meter = Meter("Sable.Net")
+        lookups = meter.histogram("dns.lookup.duration", unit: "s", description: "Measures the time taken to perform a DNS lookup.", buckets: Instrumentation.durationBuckets)
+        established = meter.counter("sable.net.connections.established", unit: "{connection}", description: "Connections made and accepted.")
+    }
+
+    static fn shared() -> SocketTelemetry {
+        return SocketTelemetry.made.withLock { made in
+            if let telemetry = made {
+                return telemetry
+            }
+
+            let telemetry = SocketTelemetry()
+            made = telemetry
+            return telemetry
+        }
+    }
+
+    // A connection made or accepted, counted.
+    static fn counted(_ transport: String, outgoing: Bool) {
+        if Metrics.isCollecting && !Instrumentation.isSuppressed {
+            SocketTelemetry.shared().established.add(1, [
+                KeyValue("network.transport", transport), KeyValue("sable.net.connection.direction", outgoing ? "outgoing" : "incoming"),
+            ])
+        }
+    }
+
+    // The TCP connection the body makes to the address, recorded.
+    @inline(never)
+    static fn connect<T>(_ address: SocketAddress, _ body: async () throws(IoError) -> T) async throws(IoError) -> T {
+        let telemetry = SocketTelemetry.shared()
+        let attributes: KeyValue[>..] = [
+            KeyValue("network.peer.address", "\(address.ip)"), KeyValue("network.peer.port", address.port),
+            KeyValue("network.transport", "tcp"), KeyValue("network.type", address.ip.family == .V4 ? "ipv4" : "ipv6"),
+        ]
+        let made = try await telemetry.tracer.withSpan("socket connect", attributes: attributes) { span in
+            do {
+                return try await body()
+            } catch {
+                span.setAttribute(KeyValue("error.type", SocketTelemetry.errorType(error)))
+                throw error
+            }
+        }
+
+        SocketTelemetry.counted("tcp", outgoing: true)
+        return made
+    }
+
+    // The addresses the body finds for the host, recorded.
+    @inline(never)
+    static fn lookup(_ host: String, _ body: async () throws(IoError) -> IpAddress[>..]) async throws(IoError) -> IpAddress[>..] {
+        let telemetry = SocketTelemetry.shared()
+        let started = Runtime.monotonicNanoseconds()
+        var failure: String? = none
+        defer {
+            if Metrics.isCollecting {
+                var measured: KeyValue[>..] = [KeyValue("dns.question.name", host)]
+                if let kind = failure {
+                    measured.append(KeyValue("error.type", kind))
+                }
+
+                telemetry.lookups.record(F64(Runtime.monotonicNanoseconds() - started) / 1e9, measured)
+            }
+        }
+
+        return try await telemetry.tracer.withSpan("DNS lookup", attributes: [KeyValue("dns.question.name", host)]) { span in
+            do {
+                return try await body()
+            } catch {
+                failure = SocketTelemetry.errorType(error)
+                span.setAttribute(KeyValue("error.type", failure!))
+                throw error
+            }
+        }
+    }
+
+    // What failed, as a word.
+    static fn errorType(_ error: IoError) -> String {
+        return match error {
+            case .HostNotFound(_)      => "host_not_found"
+            case .ConnectionRefused(_) => "connection_refused"
+            case .Unreachable(_)       => "unreachable"
+            case .TimedOut             => "timed_out"
+            case .Cancelled            => "cancelled"
+            case .Disconnected         => "disconnected"
+            case .AddressInUse(_)      => "address_in_use"
+            case .PermissionDenied(_)  => "permission_denied"
+            default                    => "_OTHER"
+        }
+    }
+}

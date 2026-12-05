@@ -21,6 +21,7 @@ public final class ApplicationLifetime {
     let stoppedSource: CancellationTokenSource
     let reloads: Mutex<ReloadHandlers>
     let reloading: AsyncMutex
+    let finishing: Mutex<ReloadHandlers>
 
     init() {
         startedSource = CancellationTokenSource()
@@ -28,6 +29,7 @@ public final class ApplicationLifetime {
         stoppedSource = CancellationTokenSource()
         reloads = Mutex(ReloadHandlers())
         reloading = AsyncMutex()
+        finishing = Mutex(ReloadHandlers())
     }
 
     /// Every service has started.
@@ -49,6 +51,38 @@ public final class ApplicationLifetime {
     public fn onReload(_ action: @escaping @Sendable async () -> Void) {
         reloads.withLock { (list: inout ReloadHandlers) -> Void in
             list.entries.append(ReloadHandler { run: action })
+        }
+    }
+
+    /// The handler run once every service has stopped and the host has said
+    /// so, before `stopped` and before `Host.run` returns, in the order
+    /// added: where what is held back is written out (a log pipeline's
+    /// sinks flushed), with the host's last lines.
+    ///
+    /// ```sable
+    /// let builder = ApplicationBuilder()
+    /// builder.options.handleSignals = false
+    /// let host = try! await builder.build()
+    /// let flushed = Atomic<Bool>(false)
+    /// host.lifetime.onStopped {
+    ///     await Task.yield()
+    ///     flushed.store(true)
+    /// }
+    /// _ = host.lifetime.started.register { host.lifetime.requestStop() }
+    /// try! await host.run()
+    /// assert(flushed.load())
+    /// ```
+    public fn onStopped(_ action: @escaping @Sendable async () -> Void) {
+        finishing.withLock { (list: inout ReloadHandlers) -> Void in
+            list.entries.append(ReloadHandler { run: action })
+        }
+    }
+
+    // The handlers of the end run, in order.
+    fn finish() async {
+        let handlers = finishing.withLock { (list: inout ReloadHandlers) -> ReloadHandler[>..] in list.entries }
+        for each in handlers {
+            await each.run()
         }
     }
 

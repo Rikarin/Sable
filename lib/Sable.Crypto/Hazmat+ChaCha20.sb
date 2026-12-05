@@ -1,0 +1,66 @@
+module Sable.Crypto
+
+extension Hazmat {
+    /// ChaCha20 (RFC 8439 §2.4) as a stream: the message and the stream of
+    /// a key, a nonce and a first block counter, exclusive or, both ways.
+    /// Nothing shows a change of a bit, and no nonce may be used twice
+    /// under a key. For what protocols make of it, such as QUIC's header
+    /// protection (RFC 9001 §5.4.4); a message is `ChaCha20Poly1305`'s.
+    ///
+    /// ```sable
+    /// let cipher = try! Hazmat.ChaCha20(key: SymmetricKey.random(byteCount: 32))
+    /// let nonce = SecureRandom.bytes(12)
+    /// let ciphertext = try! cipher.apply([1, 2, 3], nonce: nonce, counter: 1)
+    /// assert((try! cipher.apply(ciphertext, nonce: nonce, counter: 1)) == [1, 2, 3])
+    /// ```
+    public struct ChaCha20: Sendable {
+        let key: SymmetricKey
+
+        /// The cipher under a key of 32 bytes.
+        public init(key: SymmetricKey) throws(CryptoError) {
+            if key.byteCount != 32 {
+                throw CryptoError.InvalidParameter(reason: "a ChaCha20 key has 32 bytes, not \(key.byteCount)")
+            }
+
+            self.key = key
+        }
+
+        /// The text enciphered, or deciphered, by the stream of the nonce,
+        /// of 12 bytes, from the block of the counter on.
+        public fn apply(_ text: U8[:], nonce: U8[:], counter: U32 = 0) throws(CryptoError) -> U8[>..] {
+            var bytes = text.toArray()
+            try self.apply(inPlace: &bytes, nonce: nonce, counter: counter)
+            return bytes
+        }
+
+        /// The same in place.
+        public fn apply(inPlace text: inout U8[:], nonce: U8[:], counter: U32 = 0) throws(CryptoError) {
+            if nonce.count != 12 {
+                throw CryptoError.InvalidParameter(reason: "a ChaCha20 nonce has 12 bytes, not \(nonce.count)")
+            }
+
+            if (text.count + 63) / 64 > Int(U32.max - counter) + 1 {
+                throw CryptoError.InvalidParameter(reason: "a text of \(text.count) bytes runs past the stream's last block from block \(counter)")
+            }
+
+            unsafe {
+                let memory = SecretMemory(count: 144)
+                let state = memory.address
+                let block = state &+ 64
+                let number = block &+ 64
+                store(nonce, at: number &+ 4)
+                PortableChaCha.start(state, key: key.memory.address, nonce: number)
+                var next = counter
+                var at = 0
+                while at < text.count {
+                    store32(next, state &+ 48)
+                    PortableChaCha.rounds(state, to: block, added: true)
+                    let taken = text.count - at < 64 ? text.count - at : 64
+                    PortableModes.mix(block, into: &text, at, count: taken)
+                    next = next &+ 1
+                    at += taken
+                }
+            }
+        }
+    }
+}

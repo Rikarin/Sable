@@ -1,0 +1,122 @@
+module Sable.RateLimiting
+
+import Sable.Concurrency
+import Sable.Time
+
+/// Several limiters asked in turn, a permit had only where every one of them
+/// gives it: .NET's `RateLimiter.CreateChained`. A refusal by one gives back
+/// what those before it gave, and is the lease returned; the lease of a
+/// success gives back each one's permits as it is released.
+///
+/// ```sable
+/// let clock = TestClock()
+/// // 10 a second, and 100 a minute.
+/// let limiter = ChainedRateLimiter([
+///     FixedWindowRateLimiter(permitLimit: 10, window: Duration.seconds(1), clock: clock),
+///     FixedWindowRateLimiter(permitLimit: 100, window: Duration.minutes(1), clock: clock),
+/// ])
+/// assert(limiter.tryAcquire(permits: 10).isAcquired)
+/// assert(limiter.tryAcquire().retryAfter == Duration.seconds(1))
+/// ```
+@immutable
+public final class ChainedRateLimiter: RateLimiter {
+    /// The limiters, in the order they are asked.
+    public let limiters: (any RateLimiter)[>..]
+
+    let succeeded: Atomic<Int>
+    let failed: Atomic<Int>
+
+    /// The limiters asked in the order given; at least one.
+    public init(_ limiters: (any RateLimiter)[>..]) {
+        precondition(!limiters.isEmpty, "a chain of no limiters")
+        self.limiters = limiters
+        succeeded = Atomic(0)
+        failed = Atomic(0)
+    }
+
+    public fn tryAcquire(permits: Int) -> RateLimitLease {
+        var held: RateLimitLease[>..] = []
+        for limiter in limiters {
+            let lease = limiter.tryAcquire(permits: permits)
+            if !lease.isAcquired {
+                return refused(lease, held)
+            }
+
+            held.append(lease)
+        }
+
+        return accepted(held)
+    }
+
+    public fn acquire(permits: Int, cancellation: CancellationToken) async throws(CancellationError) -> RateLimitLease {
+        var held: RateLimitLease[>..] = []
+        for limiter in limiters {
+            do {
+                let lease = try await limiter.acquire(permits: permits, cancellation: cancellation)
+                if !lease.isAcquired {
+                    return refused(lease, held)
+                }
+
+                held.append(lease)
+            } catch {
+                for lease in held {
+                    lease.release()
+                }
+
+                throw error
+            }
+        }
+
+        return accepted(held)
+    }
+
+    fn refused(_ lease: RateLimitLease, _ held: RateLimitLease[>..]) -> RateLimitLease {
+        for given in held {
+            given.release()
+        }
+
+        _ = failed.add(1)
+        return lease
+    }
+
+    fn accepted(_ held: RateLimitLease[>..]) -> RateLimitLease {
+        _ = succeeded.add(1)
+        return RateLimitLease(onRelease: {
+            for lease in held {
+                lease.release()
+            }
+        })
+    }
+
+    /// The fewest permits any of them has free, the most any has queued,
+    /// and the chain's own leases.
+    public var statistics: RateLimiterStatistics {
+        get {
+            var available = Int.max
+            var queued = 0
+            for limiter in limiters {
+                let each = limiter.statistics
+                available = each.availablePermits < available ? each.availablePermits : available
+                queued = each.queuedPermits > queued ? each.queuedPermits : queued
+            }
+
+            return RateLimiterStatistics(availablePermits: available, queuedPermits: queued, successfulLeases: succeeded.load(), failedLeases: failed.load())
+        }
+    }
+
+    /// The shortest any of them has been idle; none while one is not.
+    public var idleDuration: Duration? {
+        get {
+            var shortest = Duration.max
+            for limiter in limiters {
+                guard let idle = limiter.idleDuration else {
+                    return none
+                }
+
+                shortest = idle < shortest ? idle : shortest
+            }
+
+            return shortest
+        }
+    }
+}

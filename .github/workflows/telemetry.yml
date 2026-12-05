@@ -1,0 +1,112 @@
+# What real telemetry tools make of what the library sends them: an
+# OpenTelemetry Collector of the project's own releases given traces,
+# metrics and logs by Sable.Diagnostics.OpenTelemetry's OTLP exporter over
+# http/protobuf, http/json and gRPC (#249), and Seq and Datalust's clef-tool
+# given Sable.Logging's CLEF (#285). tools/conformance/otel/run.py and
+# tools/conformance/clef/run.py say what each compares. Linux x64 only:
+# what is sent is the same everywhere. Runs every night at 04:00 UTC on the
+# default branch, and on request on any branch
+# (gh workflow run telemetry.yml --ref <branch>); not on pull requests, as
+# it downloads what it tests against.
+name: Telemetry conformance
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: telemetry-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  # The collector's release; its archive is checked against the release's
+  # own checksums.
+  OTELCOL_VERSION: "0.115.1"
+
+jobs:
+  telemetry:
+    name: OpenTelemetry Collector, Seq and clef-tool
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      # Seq's own image; its terms are accepted for this run, and it is
+      # left open (no authentication) on the runner's loopback.
+      seq:
+        image: datalust/seq:2024.3
+        env:
+          ACCEPT_EULA: "Y"
+          SEQ_FIRSTRUN_NOAUTHENTICATION: "true"
+        ports:
+          - 5341:80
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+
+      - name: Install clang
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+
+      - name: Build
+        run: dotnet build src/Sable.Driver -c Release
+
+      - name: The collector
+        run: |
+          cd "$RUNNER_TEMP"
+          base="https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v$OTELCOL_VERSION"
+          archive="otelcol-contrib_${OTELCOL_VERSION}_linux_amd64.tar.gz"
+          curl -sSfLO "$base/$archive"
+          curl -sSfL "$base/opentelemetry-collector-releases_otelcol-contrib_checksums.txt" | grep " $archive\$" | sha256sum -c -
+          tar -xzf "$archive" otelcol-contrib
+          ./otelcol-contrib --version
+
+      # The file exporter's OTLP/JSON against the library's snapshots, and
+      # the debug exporter's text against tools/conformance/otel/debug/.
+      # Until those goldens are committed, the run writes them (--bless)
+      # from http/protobuf, still compares the JSON and the other two
+      # protocols' text with them, uploads them to be committed, and says
+      # so: a warning and the job's summary, not a silent pass.
+      - name: The collector is sent what the snapshots say
+        id: collector
+        run: |
+          goldens=tools/conformance/otel/debug
+          if [ -f "$goldens/traces.txt" ] && [ -f "$goldens/metrics.txt" ] && [ -f "$goldens/logs.txt" ]; then
+            python3 -I tools/conformance/otel/run.py "$RUNNER_TEMP/otelcol-contrib"
+          else
+            echo "blessed=true" >> "$GITHUB_OUTPUT"
+            python3 -I tools/conformance/otel/run.py "$RUNNER_TEMP/otelcol-contrib" --bless
+            message="No debug-exporter goldens in $goldens: this run wrote them (artifact otel-debug-goldens) and compared the OTLP/JSON and the other protocols with them, but not with goldens of its own. Commit them to $goldens."
+            echo "::warning title=Collector goldens blessed, not compared::$message"
+            echo "### Collector goldens blessed, not compared" >> "$GITHUB_STEP_SUMMARY"
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: The goldens it wrote
+        if: always() && steps.collector.outputs.blessed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: otel-debug-goldens
+          path: tools/conformance/otel/debug/
+          if-no-files-found: error
+
+      - name: clef-tool
+        run: |
+          # Its latest release: the run's log says which, to pin it by.
+          dotnet tool install --tool-path "$RUNNER_TEMP/clef-tool" Datalust.ClefTool
+          python3 -I tools/conformance/clef/run.py clef "$RUNNER_TEMP/clef-tool/clef"
+
+      - name: Seq
+        run: python3 -I tools/conformance/clef/run.py seq http://127.0.0.1:5341

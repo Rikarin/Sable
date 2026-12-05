@@ -1,0 +1,980 @@
+module Sable.Caching
+
+import Sable.Concurrency
+import Sable.Time
+
+// What a MemoryCache's part holds. Its entries are read without a lock, as
+// .NET's are; they are written, and let go of, under the part's lock.
+//
+// An entry is a node, one block of raw memory: its words, then its key and
+// its value. Once a node is in the part's table, its key and value do not
+// change, so a reader can copy them out: a new value is a new node, put in
+// the old one's place. Readers find nodes through the table, an
+// open-addressed one of their addresses (0 for a slot never used, 1 for one
+// whose node was taken out), which a writer replaces with a bigger one as
+// it fills; a reader loads it from where the part's readers find it
+// (`head`), with its thread pinned (Runtime.epochPin), so that the old table
+// is retired, and freed only once no reader can still be reading it.
+//
+// A node taken out is not destroyed at once either: a reader may have found
+// it a moment before and be copying its value. The store keeps it, and once
+// the runtime's epoch has moved on twice since (Runtime.epochAdvance), no
+// thread pinned when it was taken out is pinned still: it is emptied, and
+// kept for an entry to come, so that a full cache, which lets one entry go
+// for each it takes, allocates nothing.
+//
+// Which entry goes for room is a CLOCK cache's choice: each list — the
+// window, of W-TinyLFU's new entries, and the main one, of the rest and of
+// all an LRU cache has — is a ring of its nodes, in the order they came,
+// and a hand goes round it. A read marks what it finds (`accessed`) and
+// moves nothing, which would be a write under the lock; the entry at the
+// hand goes, unless it was read since the hand last passed, when its mark
+// is cleared and it is passed over: a second chance. A new entry takes the
+// place of the one that went, behind the hand, the last the hand comes to.
+// So a write touches the entries it sets and lets go of, and its own words,
+// and not their neighbours, as a list's links would.
+//
+// The part's own words — the table, the counts, the rings, the nodes kept —
+// are on the writers' lines of its head (`words`); times are how long
+// after the cache was made, in nanoseconds.
+struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
+    // Where the part's readers find the table, and the writers' words.
+    let head: Int
+    let words: Int
+    var sketch: FrequencySketch? = none
+
+    // What is being made for a key by `getOrCreate`, which others wait for.
+    var flights: [Key: Promise<Value, any Error>] = [:]
+
+    // What left, to be told outside the lock, if anyone listens.
+    var gone: Evicted<Key, Value>[>..] = []
+    var records: Bool = false
+
+    // Whether it may hold what is not shared yet: what a lock shares as it
+    // lets go.
+    var changed: Bool = false
+
+    let capacity: Int?
+    let windowCapacity: Int
+    let eviction: CacheEviction
+
+    init(capacity: Int?, eviction: CacheEviction, head: Int) {
+        self.capacity = capacity
+        self.eviction = eviction
+        self.head = head
+        words = head + headWriters * 8
+        var window = 0
+        if let capacity = capacity {
+            if eviction == .WTinyLfu {
+                window = capacity / 100 < 1 ? 1 : capacity / 100
+                sketch = FrequencySketch(capacity: capacity)
+            }
+        }
+
+        windowCapacity = window
+        let table = CacheStore.newTable(16)
+        CacheStore.setWord(words, wordTable, table)
+        for list in 0..<2 {
+            CacheStore.setWord(words, CacheStore.ringWord(list) + ringAddress, CacheStore.newRing(16))
+            CacheStore.setWord(words, CacheStore.ringWord(list) + ringRoom, 16)
+            CacheStore.setWord(words, CacheStore.ringWord(list) + ringFreed, -1)
+        }
+
+        Int.atomicStore(head + headTable * 8, table, releasing)
+        CacheStore.setWord(head, headSketch, sketch?.words ?? 0)
+    }
+
+    // One of its words, and one changed.
+    fn at(_ i: Int) -> Int {
+        return CacheStore.word(words, i)
+    }
+
+    fn put(_ i: Int, _ value: Int) {
+        CacheStore.setWord(words, i, value)
+    }
+
+    fn add(_ i: Int, _ value: Int) {
+        CacheStore.setWord(words, i, CacheStore.word(words, i) + value)
+    }
+
+    var statistics: CacheStatistics {
+        get {
+            var statistics = CacheStatistics()
+            statistics.count = at(wordCount)
+            statistics.size = at(wordSize)
+            statistics.evictions = at(wordEvictions)
+            return statistics
+        }
+    }
+
+    // ---- A node, as readers and writers see it ------------------------------
+
+    static fn word(_ node: Int, _ i: Int) -> Int {
+        unsafe {
+            return RawPtr<Int>(address: node).load(at: i)
+        }
+    }
+
+    static fn setWord(_ node: Int, _ i: Int, _ value: Int) {
+        unsafe {
+            RawPtr<Int>(address: node).store(value, at: i)
+        }
+    }
+
+    static fn keyOffset() -> Int {
+        return aligned(nodeWords * 8, MemoryLayout<Key>.alignment)
+    }
+
+    static fn valueOffset() -> Int {
+        return aligned(CacheStore.keyOffset() + MemoryLayout<Key>.size, MemoryLayout<Value>.alignment)
+    }
+
+    static fn keyOf(_ node: Int) -> Key {
+        unsafe {
+            return RawPtr<Key>(address: node + CacheStore.keyOffset()).load()
+        }
+    }
+
+    // The node's value: a copy, which the node keeps too.
+    static fn valueOf(_ node: Int) -> Value {
+        unsafe {
+            return RawPtr<Value>(address: node + CacheStore.valueOffset()).load()
+        }
+    }
+
+    // A node of the entry: a kept one, if there is one.
+    fn makeNode(_ key: Key, _ value: Value, _ hash: Int, _ size: Int, _ deadline: Int, _ sliding: Int, _ now: Int) -> Int {
+        var node = at(wordSpare)
+        if node == 0 {
+            let alignment = MemoryLayout<Key>.alignment > MemoryLayout<Value>.alignment ? MemoryLayout<Key>.alignment : MemoryLayout<Value>.alignment
+            unsafe {
+                node = NativeMemory.allocate(byteCount: CacheStore.valueOffset() + MemoryLayout<Value>.size, alignment: alignment > 8 ? alignment : 8).address
+            }
+        } else {
+            put(wordSpare, CacheStore.word(node, nodeNext))
+            add(wordSpares, -1)
+        }
+
+        unsafe {
+            let all = RawPtr<Int>(address: node)
+            all.initialize(repeating: 0, count: nodeWords)
+            all.store(hash, at: nodeHash)
+            all.store(size, at: nodeSize)
+            all.store(deadline, at: nodeDeadline)
+            all.store(sliding, at: nodeSliding)
+            all.store(now, at: nodeTouched)
+            RawPtr<Key>(address: node + CacheStore.keyOffset()).initialize(to: key)
+            RawPtr<Value>(address: node + CacheStore.valueOffset()).initialize(to: value)
+            return node
+        }
+    }
+
+    // What is in a node no thread can reach anymore let go of.
+    static fn empty(_ node: Int) {
+        unsafe {
+            RawPtr<Key>(address: node + CacheStore.keyOffset()).deinitialize()
+            RawPtr<Value>(address: node + CacheStore.valueOffset()).deinitialize()
+        }
+    }
+
+    static fn free(_ block: Int) {
+        unsafe {
+            NativeMemory.deallocate(RawPtr<Int>(address: block))
+        }
+    }
+
+    // Whether the node's entry has expired: its deadline passed, or its
+    // sliding expiration since it was last read.
+    static fn isExpired(_ node: Int, _ now: Duration) -> Bool {
+        if CacheStore.word(node, nodeDeadline) <= now.totalNanoseconds {
+            return true
+        }
+
+        let sliding = CacheStore.word(node, nodeSliding)
+        return sliding != Int.max && Int.atomicLoad(node + nodeTouched * 8, relaxed) + sliding <= now.totalNanoseconds
+    }
+
+    // The node read: its sliding expiration put off, and marked as read,
+    // each written only where it changes, so that a read of an entry read
+    // a moment before writes nothing.
+    static fn touch(_ node: Int, _ now: Duration) {
+        if CacheStore.word(node, nodeSliding) != Int.max && Int.atomicLoad(node + nodeTouched * 8, relaxed) != now.totalNanoseconds {
+            Int.atomicStore(node + nodeTouched * 8, now.totalNanoseconds, relaxed)
+        }
+
+        if Int.atomicLoad(node + nodeAccessed * 8, relaxed) == 0 {
+            Int.atomicStore(node + nodeAccessed * 8, 1, relaxed)
+        }
+    }
+
+    // The key's node in a table, or 0: what a reader, pinned, looks for.
+    static fn lookup(_ table: Int, _ key: Key, _ hash: Int) -> Int {
+        let mask = CacheStore.word(table, 0)
+        var at = hash & mask
+        while true {
+            let node = Int.atomicLoad(table + (1 + at) * 8, acquiring)
+            if node == 0 {
+                return 0
+            }
+
+            if node != tombstone && CacheStore.word(node, nodeHash) == hash && CacheStore.keyOf(node) == key {
+                return node
+            }
+
+            at = (at + 1) & mask
+        }
+    }
+
+    // ---- The table, under the lock ------------------------------------------
+
+    static fn newTable(_ slots: Int) -> Int {
+        unsafe {
+            let table = NativeMemory.allocate(byteCount: (1 + slots) * 8, alignment: 8).address
+            let all = RawPtr<Int>(address: table)
+            all.initialize(repeating: 0, count: 1 + slots)
+            all.store(slots - 1, at: 0)
+            return table
+        }
+    }
+
+    fn slot(_ i: Int) -> Int {
+        return CacheStore.word(at(wordTable), 1 + i)
+    }
+
+    // A slot changed, for readers to see once they see the table.
+    fn publish(_ i: Int, _ node: Int) {
+        Int.atomicStore(at(wordTable) + (1 + i) * 8, node, releasing)
+    }
+
+    // Where the key's node is, the node or 0, and the first slot it could be
+    // put in.
+    fn probe(_ key: Key, _ hash: Int) -> (Int, Int, Int) {
+        let table = at(wordTable)
+        let mask = CacheStore.word(table, 0)
+        var i = hash & mask
+        var free = -1
+        while true {
+            let node = CacheStore.word(table, 1 + i)
+            if node == 0 {
+                return (i, 0, free < 0 ? i : free)
+            }
+
+            if node == tombstone {
+                free = free < 0 ? i : free
+            } else if CacheStore.word(node, nodeHash) == hash && CacheStore.keyOf(node) == key {
+                return (i, node, i)
+            }
+
+            i = (i + 1) & mask
+        }
+    }
+
+    fn slotOf(_ node: Int) -> Int {
+        let mask = CacheStore.word(at(wordTable), 0)
+        var i = CacheStore.word(node, nodeHash) & mask
+        while slot(i) != node {
+            i = (i + 1) & mask
+        }
+
+        return i
+    }
+
+    // The slot's node taken out. Where the slot after it was never used, no
+    // search goes past it, so it is left as never used, and so are the
+    // tombstones before it.
+    fn vacate(_ i: Int) {
+        let mask = CacheStore.word(at(wordTable), 0)
+        if slot((i + 1) & mask) != 0 {
+            publish(i, tombstone)
+            add(wordTombstones, 1)
+            return
+        }
+
+        publish(i, 0)
+        var before = (i - 1) & mask
+        while slot(before) == tombstone {
+            publish(before, 0)
+            add(wordTombstones, -1)
+            before = (before - 1) & mask
+        }
+    }
+
+    // A new table, of room for four times the entries, the old one retired.
+    fn rebuild() {
+        var slots = 16
+        while slots < (at(wordCount) + 1) * 4 {
+            slots *= 2
+        }
+
+        let old = at(wordTable)
+        let made = CacheStore.newTable(slots)
+        for i in 0...CacheStore.word(old, 0) {
+            let node = CacheStore.word(old, 1 + i)
+            if node != 0 && node != tombstone {
+                var to = CacheStore.word(node, nodeHash) & (slots - 1)
+                while CacheStore.word(made, 1 + to) != 0 {
+                    to = (to + 1) & (slots - 1)
+                }
+
+                CacheStore.setWord(made, 1 + to, node)
+            }
+        }
+
+        put(wordTable, made)
+        put(wordTombstones, 0)
+        Int.atomicStore(head + headTable * 8, made, releasing)
+        Runtime.epochPin()
+        Runtime.epochRetire(old)
+        Runtime.epochUnpin()
+    }
+
+    // ---- The rings, under the lock ------------------------------------------
+
+    static fn newRing(_ room: Int) -> Int {
+        unsafe {
+            return NativeMemory.allocate(byteCount: room * 8, alignment: 8).address
+        }
+    }
+
+    // Where a list's ring's words are: the main one's with what every
+    // write uses, the window's after.
+    static fn ringWord(_ list: Int) -> Int {
+        return list == 1 ? wordMainRing : wordWindowRing
+    }
+
+    // One of a list's ring's words, and one changed.
+    fn ring(_ list: Int, _ i: Int) -> Int {
+        return at(CacheStore.ringWord(list) + i)
+    }
+
+    fn setRing(_ list: Int, _ i: Int, _ value: Int) {
+        put(CacheStore.ringWord(list) + i, value)
+    }
+
+    fn used(_ list: Int) -> Int {
+        return ring(list, ringUsed)
+    }
+
+    // The node at a place in a list's ring, and one put there, which knows
+    // its place.
+    fn node(_ list: Int, _ i: Int) -> Int {
+        return CacheStore.word(ring(list, ringAddress), i)
+    }
+
+    fn setNode(_ list: Int, _ i: Int, _ node: Int) {
+        CacheStore.setWord(ring(list, ringAddress), i, node)
+        if node != 0 {
+            CacheStore.setWord(node, nodeList, list)
+            CacheStore.setWord(node, nodePlace, i)
+        }
+    }
+
+    // Into a list: where the hand let one go last, behind it, else at the
+    // end of the ring, which grows, or loses its holes first where they
+    // are most of it.
+    fn place(_ node: Int, _ list: Int) {
+        var i = ring(list, ringFreed)
+        if i >= 0 && self.node(list, i) == 0 {
+            setRing(list, ringFreed, -1)
+            setRing(list, ringHoles, ring(list, ringHoles) - 1)
+        } else {
+            if ring(list, ringLength) == ring(list, ringRoom) {
+                if ring(list, ringHoles) * 2 > ring(list, ringLength) {
+                    compact(list)
+                } else {
+                    grow(list)
+                }
+            }
+
+            i = ring(list, ringLength)
+            setRing(list, ringLength, i + 1)
+        }
+
+        setNode(list, i, node)
+        let size = CacheStore.word(node, nodeSize)
+        setRing(list, ringUsed, used(list) + size)
+        add(wordSize, size)
+    }
+
+    // Out of its list, leaving a hole.
+    fn unplace(_ node: Int) {
+        let list = CacheStore.word(node, nodeList)
+        let i = CacheStore.word(node, nodePlace)
+        setNode(list, i, 0)
+        setRing(list, ringHoles, ring(list, ringHoles) + 1)
+        setRing(list, ringFreed, i)
+        let size = CacheStore.word(node, nodeSize)
+        setRing(list, ringUsed, used(list) - size)
+        add(wordSize, -size)
+    }
+
+    fn grow(_ list: Int) {
+        let room = ring(list, ringRoom)
+        let old = ring(list, ringAddress)
+        let made = CacheStore.newRing(room * 2)
+        for i in 0..<room {
+            CacheStore.setWord(made, i, CacheStore.word(old, i))
+        }
+
+        CacheStore.free(old)
+        setRing(list, ringAddress, made)
+        setRing(list, ringRoom, room * 2)
+    }
+
+    // The ring without its holes, in the hand's order from the hand.
+    fn compact(_ list: Int) {
+        let old = ring(list, ringAddress)
+        let length = ring(list, ringLength)
+        let hand = ring(list, ringHand)
+        setRing(list, ringAddress, CacheStore.newRing(ring(list, ringRoom)))
+        var kept = 0
+        for k in 0..<length {
+            let node = CacheStore.word(old, (hand + k) % length)
+            if node != 0 {
+                setNode(list, kept, node)
+                kept += 1
+            }
+        }
+
+        CacheStore.free(old)
+        setRing(list, ringLength, kept)
+        setRing(list, ringHand, 0)
+        setRing(list, ringHoles, 0)
+        setRing(list, ringFreed, -1)
+    }
+
+    // The node at the hand, the hand moved to it past the holes; 0 for none.
+    fn atHand(_ list: Int) -> Int {
+        let length = ring(list, ringLength)
+        var hand = ring(list, ringHand)
+        for _ in 0..<length {
+            if hand >= length {
+                hand = 0
+            }
+
+            let node = self.node(list, hand)
+            if node != 0 {
+                setRing(list, ringHand, hand)
+                return node
+            }
+
+            hand += 1
+        }
+
+        return 0
+    }
+
+    // The hand moved on past what it is at.
+    fn passed(_ list: Int) {
+        setRing(list, ringHand, ring(list, ringHand) + 1)
+    }
+
+    // Whether the entry was read since the hand last passed it: if so, the
+    // hand passes it now, and the mark is cleared.
+    fn spared(_ node: Int, _ chances: inout Int) -> Bool {
+        if chances == 0 || Int.atomicLoad(node + nodeAccessed * 8, relaxed) == 0 {
+            return false
+        }
+
+        chances -= 1
+        Int.atomicStore(node + nodeAccessed * 8, 0, relaxed)
+        passed(CacheStore.word(node, nodeList))
+        return true
+    }
+
+    // ---- Entries, under the lock --------------------------------------------
+
+    // The key's node, unless it has expired, when it goes; 0 for none.
+    mutating fn find(_ key: Key, _ now: Duration) -> Int {
+        let node = probe(key, key.hashValue).1
+        if node == 0 {
+            return 0
+        }
+
+        if CacheStore.isExpired(node, now) {
+            drop(node, .Expired)
+            return 0
+        }
+
+        return node
+    }
+
+    // The key's value, as a read under the lock finds it.
+    mutating fn read(_ key: Key, _ now: Duration) -> Value? {
+        let node = find(key, now)
+        if node == 0 {
+            return none
+        }
+
+        CacheStore.touch(node, now)
+        return CacheStore.valueOf(node)
+    }
+
+    mutating fn set(_ key: Key, _ value: Value, _ options: CacheEntryOptions, _ now: Duration) {
+        let hash = key.hashValue
+        let size = options.size
+        // What would not fit were it alone crowds nothing out.
+        if let capacity = capacity {
+            if size > capacity {
+                let node = probe(key, hash).1
+                if node != 0 {
+                    drop(node, .Replaced)
+                }
+
+                note(key, value, .Capacity)
+                add(wordEvictions, 1)
+                return
+            }
+        }
+
+        // A key new to a full W-TinyLFU cache comes in only past the door:
+        // otherwise it goes at once, and costs no node.
+        if let sketch = sketch {
+            add(wordWrites, 1)
+            if (at(wordWrites) & sampled) == 0 {
+                sketch.increment(hash)
+            }
+
+            if refused(hash, size, sketch) && probe(key, hash).1 == 0 {
+                if records {
+                    note(key, value, .Capacity)
+                }
+
+                add(wordEvictions, 1)
+                return
+            }
+        }
+
+        let deadline = options.expiresAfter.map { now + $0 } ?? Duration.max
+        let sliding = options.sliding ?? Duration.max
+        let made = makeNode(key, value, hash, size, deadline.totalNanoseconds, sliding.totalNanoseconds, now.totalNanoseconds)
+        let (i, old, _) = probe(key, hash)
+        if old != 0 {
+            if records {
+                note(key, CacheStore.valueOf(old), CacheStore.isExpired(old, now) ? .Expired : .Replaced)
+            }
+
+            // In the old one's place, and as lately used as a read makes it.
+            let list = CacheStore.word(old, nodeList)
+            let difference = size - CacheStore.word(old, nodeSize)
+            CacheStore.setWord(made, nodeAccessed, 1)
+            setNode(list, CacheStore.word(old, nodePlace), made)
+            setRing(list, ringUsed, used(list) + difference)
+            add(wordSize, difference)
+            publish(i, made)
+            retire(old)
+        } else {
+            // Room made first, so that the hand lets go of others for it.
+            var chances = at(wordCount)
+            let list = sketch == none ? 1 : 0
+            if eviction == .Lru {
+                makeRoom(size, &chances)
+            } else {
+                while used(0) > 0 && used(0) + size > windowCapacity {
+                    let candidate = atHand(0)
+                    passed(0)
+                    unplace(candidate)
+                    admit(candidate, size, &chances)
+                }
+            }
+
+            var to = probe(key, hash).2
+            if (at(wordCount) + at(wordTombstones) + 1) * 2 > CacheStore.word(at(wordTable), 0) + 1 {
+                rebuild()
+                to = probe(key, hash).2
+            } else if slot(to) == tombstone {
+                add(wordTombstones, -1)
+            }
+
+            publish(to, made)
+            place(made, list)
+            add(wordCount, 1)
+        }
+
+        enforce()
+    }
+
+    // Whether a new entry is kept out (Ristretto's door): the cache is
+    // full, and what the main list's hand would let go of for it, passing
+    // what was read since, is asked for as often as it is, or more.
+    fn refused(_ hash: Int, _ size: Int, _ sketch: FrequencySketch) -> Bool {
+        if used(0) + used(1) + size <= capacity! {
+            return false
+        }
+
+        var chances = at(wordCount)
+        var victim = atHand(1)
+        while victim != 0 && spared(victim, &chances) {
+            victim = atHand(1)
+        }
+
+        return victim != 0 && !admits(sketch.frequency(hash), sketch.frequency(CacheStore.word(victim, nodeHash)))
+    }
+
+    // Whether a key asked for so often may crowd out one asked for so
+    // often: if it is asked for more. As in Caffeine, of two asked for
+    // often alike, one in 128 writes lets the new one in, so that a cache
+    // whose counts are all high still takes new keys.
+    fn admits(_ wanted: Int, _ held: Int) -> Bool {
+        return wanted > held || (wanted > 5 && (at(wordWrites) & 127) == 0)
+    }
+
+    // Under an LRU cache's capacity, with room for so much more.
+    mutating fn makeRoom(_ room: Int, _ chances: inout Int) {
+        guard let capacity = capacity else {
+            return
+        }
+
+        while used(1) > 0 && used(1) + room > capacity {
+            let victim = atHand(1)
+            if !spared(victim, &chances) {
+                passed(1)
+                drop(victim, .Capacity)
+            }
+        }
+    }
+
+    // Takes the entry out, and says why.
+    mutating fn drop(_ node: Int, _ reason: EvictionReason) {
+        unplace(node)
+        forget(node, reason)
+    }
+
+    // What is out of its list already, let go of.
+    mutating fn forget(_ node: Int, _ reason: EvictionReason) {
+        if records {
+            note(CacheStore.keyOf(node), CacheStore.valueOf(node), reason)
+        }
+
+        vacate(slotOf(node))
+        retire(node)
+        add(wordCount, -1)
+        if reason == .Expired || reason == .Capacity {
+            add(wordEvictions, 1)
+        }
+    }
+
+    // A node taken out, emptied once no reader can be reading it: each so
+    // many, the epoch is asked for, those taken out two epochs before are
+    // emptied, and the rest kept in a batch with the epoch.
+    fn retire(_ node: Int) {
+        CacheStore.setWord(node, nodeNext, at(wordFresh))
+        put(wordFresh, node)
+        add(wordFreshCount, 1)
+        if at(wordFreshCount) < reclaimEvery {
+            return
+        }
+
+        let epoch = Runtime.epochAdvance()
+        var newest = -1
+        var into = -1
+        for b in 0..<batches {
+            let chain = at(wordBatches + 2 * b)
+            if chain != 0 && at(wordBatches + 2 * b + 1) + 2 <= epoch {
+                spare(chain)
+                put(wordBatches + 2 * b, 0)
+            }
+
+            if at(wordBatches + 2 * b) == 0 {
+                into = into < 0 ? b : into
+            } else if newest < 0 || at(wordBatches + 2 * b + 1) > at(wordBatches + 2 * newest + 1) {
+                newest = b
+            }
+        }
+
+        // With no batch free, the newest takes these too, and their epoch,
+        // the later: what is in it waits a little longer.
+        let chain = at(wordFresh)
+        if into < 0 {
+            into = newest
+            var last = chain
+            while CacheStore.word(last, nodeNext) != 0 {
+                last = CacheStore.word(last, nodeNext)
+            }
+
+            CacheStore.setWord(last, nodeNext, at(wordBatches + 2 * into))
+        }
+
+        put(wordBatches + 2 * into, chain)
+        put(wordBatches + 2 * into + 1, epoch)
+        put(wordFresh, 0)
+        put(wordFreshCount, 0)
+    }
+
+    // A chain of nodes no reader can reach, emptied and kept for entries to
+    // come, as many as it holds and a few more; the rest freed.
+    fn spare(_ chain: Int) {
+        var node = chain
+        while node != 0 {
+            let next = CacheStore.word(node, nodeNext)
+            CacheStore.empty(node)
+            if at(wordSpares) < at(wordCount) + reclaimEvery {
+                CacheStore.setWord(node, nodeNext, at(wordSpare))
+                put(wordSpare, node)
+                add(wordSpares, 1)
+            } else {
+                CacheStore.free(node)
+            }
+
+            node = next
+        }
+    }
+
+    mutating fn remove(_ key: Key) -> Value? {
+        let node = probe(key, key.hashValue).1
+        if node == 0 {
+            return none
+        }
+
+        let value = CacheStore.valueOf(node)
+        drop(node, .Removed)
+        return value
+    }
+
+    // Lets go of what does not fit; of what was read, at most as many as
+    // it holds are given a second chance, however often readers mark them
+    // meanwhile.
+    mutating fn enforce() {
+        if capacity == none {
+            return
+        }
+
+        var chances = at(wordCount)
+        if eviction == .Lru {
+            makeRoom(0, &chances)
+            return
+        }
+
+        while used(0) > windowCapacity {
+            let candidate = atHand(0)
+            passed(0)
+            unplace(candidate)
+            admit(candidate, 0, &chances)
+        }
+
+        // An entry of the main list set again larger makes room in it.
+        while used(1) > 0 && used(0) + used(1) > capacity! {
+            let victim = atHand(1)
+            if !spared(victim, &chances) {
+                passed(1)
+                drop(victim, .Capacity)
+            }
+        }
+    }
+
+    // A window's entry into the main list, which has what room the window
+    // and what is coming into it do not use, as in Caffeine: if it is
+    // full, only if the entry is asked for more often than each it would
+    // crowd out.
+    mutating fn admit(_ candidate: Int, _ coming: Int, _ chances: inout Int) {
+        let room = capacity! - used(0) - coming
+        let size = CacheStore.word(candidate, nodeSize)
+        if size > room {
+            forget(candidate, .Capacity)
+            return
+        }
+
+        let wanted = sketch!.frequency(CacheStore.word(candidate, nodeHash))
+        while used(1) > 0 && used(1) + size > room {
+            let victim = atHand(1)
+            if spared(victim, &chances) {
+                continue
+            }
+
+            if !admits(wanted, sketch!.frequency(CacheStore.word(victim, nodeHash))) {
+                forget(candidate, .Capacity)
+                return
+            }
+
+            passed(1)
+            drop(victim, .Capacity)
+        }
+
+        place(candidate, 1)
+    }
+
+    // Every entry, each list's in its ring's order.
+    fn nodes() -> Int[>..] {
+        var all: Int[>..] = []
+        for list in 0..<2 {
+            for i in 0..<ring(list, ringLength) {
+                let node = self.node(list, i)
+                if node != 0 {
+                    all.append(node)
+                }
+            }
+        }
+
+        return all
+    }
+
+    mutating fn removeExpired(_ now: Duration) -> Int {
+        var removed = 0
+        for node in nodes() {
+            if CacheStore.isExpired(node, now) {
+                drop(node, .Expired)
+                removed += 1
+            }
+        }
+
+        return removed
+    }
+
+    mutating fn clear() {
+        for node in nodes() {
+            drop(node, .Removed)
+        }
+    }
+
+    // Everything it holds let go of, as its cache is: no reader is left.
+    fn release() {
+        for node in nodes() {
+            CacheStore.empty(node)
+            CacheStore.free(node)
+        }
+
+        var chains: Int[>..] = [at(wordFresh)]
+        for b in 0..<batches {
+            chains.append(at(wordBatches + 2 * b))
+        }
+
+        for chain in chains {
+            var node = chain
+            while node != 0 {
+                let next = CacheStore.word(node, nodeNext)
+                CacheStore.empty(node)
+                CacheStore.free(node)
+                node = next
+            }
+        }
+
+        var node = at(wordSpare)
+        while node != 0 {
+            let next = CacheStore.word(node, nodeNext)
+            CacheStore.free(node)
+            node = next
+        }
+
+        CacheStore.free(ring(0, ringAddress))
+        CacheStore.free(ring(1, ringAddress))
+        CacheStore.free(at(wordTable))
+        if let sketch = sketch {
+            sketch.free()
+        }
+    }
+}
+
+// The orderings the atomic builtins take by number (MemoryOrdering's codes).
+const relaxed = 0
+const acquiring = 1
+const releasing = 2
+
+// A node's words: its key's hash; which list it is in, and its place in
+// the list's ring; the next in a chain of nodes taken out; its size; when
+// it goes, whatever is read, and for how long unread, Int.max for never;
+// when it was last read; whether it was read since the hand last passed.
+const nodeHash = 0
+const nodeList = 1
+const nodePlace = 2
+const nodeNext = 3
+const nodeSize = 4
+const nodeDeadline = 5
+const nodeSliding = 6
+const nodeTouched = 7
+const nodeAccessed = 8
+const nodeWords = 9
+
+// A table's slot whose node was taken out, which a search goes past.
+const tombstone = 1
+
+// A part's head: where its readers find its table and its sketch, on a
+// cache line (128 bytes, as Apple's cores' are) that only a new table
+// writes; then the writers' words, on two lines of their own.
+const headTable = 0
+const headSketch = 1
+const headWriters = 16
+const headBytes = 384
+
+// How many cache lines a MemoryCache's hits and misses are counted on.
+const stripes = 16
+
+// The writers' words. On the first line, what a write uses: the table and
+// its tombstones; how many entries, their sizes, and how many were evicted;
+// the chain of nodes taken out since the epoch was last asked for, and how
+// many; the chain of nodes kept for entries to come, and how many; the main
+// list's ring. On the second, the batches waiting for the epoch, each a
+// chain and the epoch, and the window's ring.
+const wordTable = 0
+const wordTombstones = 1
+const wordCount = 2
+const wordSize = 3
+const wordEvictions = 4
+const wordFresh = 5
+const wordFreshCount = 6
+const wordSpare = 7
+const wordSpares = 8
+const wordMainRing = 9
+const wordBatches = 16
+const batches = 4
+const wordWindowRing = 24
+const wordWrites = 31
+
+// One in so many reads and writes of a key is counted in the sketch.
+const sampled = 15
+
+// A ring's words: its nodes' block and its room, how far it is used, the
+// hand, the sizes of the entries in it, where the hand let one go last
+// (-1 for nowhere), and how many holes it has.
+const ringAddress = 0
+const ringRoom = 1
+const ringLength = 2
+const ringHand = 3
+const ringUsed = 4
+const ringFreed = 5
+const ringHoles = 6
+const ringWords = 7
+
+// How many nodes taken out are kept before the epoch is asked for.
+const reclaimEvery = 32
+
+fn aligned(_ offset: Int, _ alignment: Int) -> Int {
+    let to = alignment < 1 ? 1 : alignment
+    return (offset + to - 1) / to * to
+}
+
+// An entry that left, and why.
+struct Evicted<Key, Value> {
+    let key: Key
+    let value: Value
+    let reason: EvictionReason
+}
+
+extension CacheStore {
+    mutating fn note(_ key: Key, _ value: Value, _ reason: EvictionReason) {
+        if records {
+            gone.append(Evicted { key: key, value: value, reason: reason })
+            changed = true
+        }
+    }
+
+    // What has left since it was last asked.
+    mutating fn taken() -> Evicted<Key, Value>[>..] {
+        if gone.isEmpty {
+            return []
+        }
+
+        let all = gone
+        gone = []
+        return all
+    }
+}
+
+// A MemoryCache's part: its store, in an object of its own, which the
+// lock's room holds, so that the store is changed where it is.
+final class CacheShard<Key: Hashable & Sendable, Value: Sendable> {
+    var store: CacheStore<Key, Value>
+
+    init(_ store: CacheStore<Key, Value>) {
+        self.store = store
+    }
+}

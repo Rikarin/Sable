@@ -18,9 +18,17 @@ internal sealed class JsonRpcChannel(Stream input, Stream output) {
     readonly SemaphoreSlim _writeLock = new(1, 1);
     readonly byte[] _one = new byte[1];
 
+    /// <summary>The longest body read, 256 MiB: past it a length is taken as wrong rather than allocated.</summary>
+    const int MaxLength = 1 << 28;
+
     /// <summary>The next message, or null at the end of the input.</summary>
+    /// <exception cref="JsonException">
+    ///     The message is not JSON, or its <c>Content-Length</c> is not a
+    ///     length; the reader goes on with the next message after either.
+    /// </exception>
     public async Task<JsonElement?> ReadAsync(CancellationToken cancellation) {
         var length = -1;
+        string? unreadable = null;
         while (true) {
             var line = await ReadLineAsync(cancellation);
             if (line is null) {
@@ -28,7 +36,7 @@ internal sealed class JsonRpcChannel(Stream input, Stream output) {
             }
 
             if (line.Length == 0) {
-                if (length >= 0) {
+                if (length >= 0 || unreadable is not null) {
                     break;
                 }
 
@@ -37,8 +45,24 @@ internal sealed class JsonRpcChannel(Stream input, Stream output) {
 
             var colon = line.IndexOf(':', StringComparison.Ordinal);
             if (colon > 0 && line[..colon].Trim().Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) {
-                length = int.Parse(line[(colon + 1)..].Trim(), CultureInfo.InvariantCulture);
+                var value = line[(colon + 1)..].Trim();
+                if (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n <= MaxLength) {
+                    length = n;
+                    unreadable = null;
+                } else {
+                    length = -1;
+                    unreadable = value;
+                }
             }
+        }
+
+        if (unreadable is not null) {
+            // The headers are read; the body, of a length not known, is left
+            // in the stream. Framing from here is best effort: lines that are
+            // not a Content-Length header are passed over, so the reader is
+            // in step again at the next header that starts a line, which it
+            // does when the lost body ended with a line break.
+            throw new JsonException($"'{unreadable}' is not a Content-Length (0 to {MaxLength})");
         }
 
         var body = new byte[length];

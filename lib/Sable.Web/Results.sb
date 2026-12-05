@@ -1,0 +1,263 @@
+module Sable.Web
+
+import Sable.Net.Http
+import Sable.Web.Server
+import Sable.Serialize
+import Sable.Validation
+
+/// What a handler may return: something that becomes a response, as the
+/// request's context asks for it. ASP.NET Core's `IResult`, axum's
+/// `IntoResponse`.
+///
+/// ```sable
+/// let context = RequestContext(HttpServerRequest(.get, "/"))
+/// assert(try! "hello".response(in: context).status == .ok)
+/// assert(try! HttpStatus.noContent.response(in: context).status == .noContent)
+/// ```
+public protocol WebResult {
+    fn response(in context: RequestContext) throws -> HttpResponse
+}
+
+/// The response with its body's media type as its `Content-Type`, as the
+/// server would write it.
+fn typed(_ response: HttpResponse) -> HttpResponse {
+    var typed = response
+    if !typed.headers.contains("Content-Type") {
+        if let media = typed.body.contentType {
+            typed.headers.add("Content-Type", media)
+        }
+    }
+
+    return typed
+}
+
+extension HttpResponse: WebResult {
+    public fn response(in context: RequestContext) throws -> HttpResponse {
+        return self
+    }
+}
+
+extension String: WebResult {
+    /// The text, as text/plain.
+    public fn response(in context: RequestContext) throws -> HttpResponse {
+        return typed(HttpResponse(.ok, body: HttpBody(text: self)))
+    }
+}
+
+extension HttpStatus: WebResult {
+    /// A response of the status and no body.
+    public fn response(in context: RequestContext) throws -> HttpResponse {
+        var headers = HttpHeaders()
+        headers.add("Content-Length", "0")
+        return HttpResponse(self, headers: headers)
+    }
+}
+
+/// A value as JSON: a body bound from a request's JSON, or a response's
+/// JSON. A response of JSON to a client whose `Accept` takes none is 406.
+///
+/// ```sable
+/// let numbers: Int[>..] = [1, 2]
+/// let response = try! JsonBody(numbers).response(in: RequestContext(HttpServerRequest(.get, "/")))
+/// assert(response.contentType == "application/json" && try! await response.body.text() == "[1,2]")
+/// ```
+public struct JsonBody<T: Serializable>: WebResult {
+    public var value: T
+    public var status: HttpStatus = .ok
+
+    public init(_ value: T, status: HttpStatus = .ok) {
+        self.value = value
+        self.status = status
+    }
+
+    public fn response(in context: RequestContext) throws -> HttpResponse {
+        if !Negotiation.accepts(context.request.headers, "application/json") {
+            return try HttpStatus.notAcceptable.response(in: context)
+        }
+
+        return typed(HttpResponse(status, body: try HttpBody.json(value)))
+    }
+}
+
+/// Which media types a request's `Accept` takes (RFC 9110 §12.5.1).
+///
+/// ```sable
+/// var headers = HttpHeaders()
+/// headers.add("Accept", "text/html, application/*;q=0.5")
+/// assert(Negotiation.accepts(headers, "application/json"))
+/// headers["Accept"] = "text/html, application/json;q=0"
+/// assert(!Negotiation.accepts(headers, "application/json"))
+/// assert(Negotiation.accepts(HttpHeaders(), "application/json"))
+/// ```
+public struct Negotiation {
+    /// Whether the headers' `Accept` takes the media type: any does if it
+    /// has none.
+    public static fn accepts(_ headers: HttpHeaders, _ media: String) -> Bool {
+        guard let accept = headers.combined(for: "Accept") else {
+            return true
+        }
+
+        let wanted = media.asciiLowercased()
+        let slash = wanted.split('/')
+        let family = slash.isEmpty ? wanted : slash[0].toString()
+        var best: F64 = -1
+        var bestSpecificity = -1
+        for range in accept.split(',') {
+            let parts = range.split(';')
+            if parts.isEmpty {
+                continue
+            }
+
+            let name = parts[0].trimmed().toString().asciiLowercased()
+            var quality: F64 = 1
+            var i = 1
+            while i < parts.count {
+                let parameter = parts[i].trimmed().toString()
+                if parameter.hasPrefix("q=") {
+                    quality = (try? F64.parse(String.fromUtf8Lossy(parameter.utf8Bytes()[2...]))) ?? 0
+                }
+
+                i += 1
+            }
+
+            var specificity = -1
+            if name == wanted {
+                specificity = 2
+            } else if name == family + "/*" {
+                specificity = 1
+            } else if name == "*/*" {
+                specificity = 0
+            }
+
+            if specificity > bestSpecificity {
+                bestSpecificity = specificity
+                best = quality
+            }
+        }
+
+        return bestSpecificity >= 0 && best > 0
+    }
+}
+
+extension ProblemDetails: WebResult {
+    /// The problem of the status, titled by its reason, and of the detail.
+    ///
+    /// ```sable
+    /// let problem = ProblemDetails.of(.notFound, detail: "no order 7")
+    /// let response = try! problem.response(in: RequestContext(HttpServerRequest(.get, "/orders/7")))
+    /// assert(response.status == .notFound && response.contentType == "application/problem+json")
+    /// assert(try! await response.body.text() == "{\"title\":\"Not Found\",\"status\":404,\"detail\":\"no order 7\"}")
+    /// ```
+    public static fn of(_ status: HttpStatus, detail: String? = none) -> ProblemDetails {
+        return ProblemDetails(title: status.reasonPhrase, status: status.code, detail: detail)
+    }
+
+    /// The problem as `application/problem+json`, of its status (500 if it
+    /// has none).
+    public fn response(in context: RequestContext) throws -> HttpResponse {
+        let bytes = (try? Json.encodeBytes(self)) ?? "{}".utf8Bytes()
+        return typed(HttpResponse(HttpStatus(code: status ?? 500), body: HttpBody(bytes: bytes, contentType: ProblemDetails.mediaType)))
+    }
+}
+
+/// One of two results, as a handler that answers one way or another
+/// returns: ASP.NET Core's `Results<T1, T2>`.
+///
+/// ```sable
+/// fn find(_ id: Int) -> Results<JsonBody<Int>, HttpStatus> {
+///     return id == 7 ? .First(JsonBody(7)) : .Second(.notFound)
+/// }
+///
+/// let context = RequestContext(HttpServerRequest(.get, "/"))
+/// assert(try! find(8).response(in: context).status == .notFound)
+/// ```
+public union Results<A: WebResult, B: WebResult>: WebResult {
+    First(A)
+    Second(B)
+
+    public fn response(in context: RequestContext) throws -> HttpResponse {
+        return match self {
+            case .First(let a)  => try a.response(in: context)
+            case .Second(let b) => try b.response(in: context)
+        }
+    }
+}
+
+/// One of three results.
+public union Results3<A: WebResult, B: WebResult, C: WebResult>: WebResult {
+    First(A)
+    Second(B)
+    Third(C)
+
+    public fn response(in context: RequestContext) throws -> HttpResponse {
+        return match self {
+            case .First(let a)  => try a.response(in: context)
+            case .Second(let b) => try b.response(in: context)
+            case .Third(let c)  => try c.response(in: context)
+        }
+    }
+}
+
+/// Results by the status they answer with: ASP.NET Core's
+/// `TypedResults`.
+///
+/// ```sable
+/// let context = RequestContext(HttpServerRequest(.post, "/orders"))
+/// let created = try! TypedResults.created("/orders/7", JsonBody(7)).response(in: context)
+/// assert(created.status == .created && created.headers["Location"] == "/orders/7")
+/// assert(try! TypedResults.redirect("/elsewhere").response(in: context).headers["Location"] == "/elsewhere")
+/// ```
+public struct TypedResults {
+    /// 200 with the value as JSON.
+    public static fn ok<T: Serializable>(_ value: T) -> JsonBody<T> {
+        return JsonBody(value)
+    }
+
+    /// 201 with the location of what was made, and it as JSON.
+    public static fn created<T: Serializable>(_ location: String, _ value: JsonBody<T>) -> HttpResponse {
+        var json = value
+        json.status = .created
+        var response = typed(HttpResponse(.created, body: (try? HttpBody.json(json.value)) ?? HttpBody.empty))
+        response.headers.add("Location", location)
+        return response
+    }
+
+    public static fn noContent() -> HttpStatus {
+        return .noContent
+    }
+
+    public static fn notFound(_ detail: String? = none) -> ProblemDetails {
+        return ProblemDetails.of(.notFound, detail: detail)
+    }
+
+    public static fn badRequest(_ detail: String? = none) -> ProblemDetails {
+        return ProblemDetails.of(.badRequest, detail: detail)
+    }
+
+    public static fn conflict(_ detail: String? = none) -> ProblemDetails {
+        return ProblemDetails.of(.conflict, detail: detail)
+    }
+
+    /// A problem of the status.
+    public static fn problem(_ status: HttpStatus, detail: String? = none) -> ProblemDetails {
+        return ProblemDetails.of(status, detail: detail)
+    }
+
+    /// 302, or 301 if it is for good, to the location.
+    public static fn redirect(_ location: String, permanent: Bool = false) -> HttpResponse {
+        var headers = HttpHeaders()
+        headers.add("Location", location)
+        headers.add("Content-Length", "0")
+        return HttpResponse(permanent ? .movedPermanently : .found, headers: headers)
+    }
+
+    /// The text, of the media type.
+    public static fn text(_ text: String, contentType: String = "text/plain; charset=utf-8", status: HttpStatus = .ok) -> HttpResponse {
+        return typed(HttpResponse(status, body: HttpBody(text: text, contentType: contentType)))
+    }
+
+    /// The bytes, of the media type.
+    public static fn bytes(_ bytes: U8[:], contentType: String = "application/octet-stream") -> HttpResponse {
+        return typed(HttpResponse(.ok, body: HttpBody(bytes: bytes, contentType: contentType)))
+    }
+}

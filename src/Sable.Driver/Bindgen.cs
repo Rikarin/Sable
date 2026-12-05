@@ -11,6 +11,25 @@ namespace Sable.Driver;
 /// <summary>A C header that could not be read: clang's errors, or no clang.</summary>
 public sealed class BindgenException(string message) : Exception(message);
 
+/// <summary>How <see cref="Bindgen" /> binds, beyond the headers: <c>sable bindgen</c>'s flags.</summary>
+public sealed record BindgenOptions {
+    /// <summary>
+    ///     Directories whose headers are bound too where the headers given
+    ///     include them (<c>--bind-from</c>): an umbrella's, SDL's <c>SDL.h</c>.
+    /// </summary>
+    public IReadOnlyList<string> BindFrom { get; init; } = [];
+
+    /// <summary>
+    ///     The name of a table of every function, looked up in a library opened
+    ///     as the program runs (<c>--dynamic</c>), in place of <c>@extern</c>
+    ///     functions linked with it.
+    /// </summary>
+    public string? Dynamic { get; init; }
+
+    /// <summary>The declarations are the module's own, not public (<c>--internal</c>).</summary>
+    public bool Internal { get; init; }
+}
+
 /// <summary>
 ///     <c>sable bindgen</c> (docs/05 §5.1): Sable declarations for what a C
 ///     header declares — <c>@extern("c")</c> functions, structs, unions,
@@ -22,7 +41,8 @@ public sealed class BindgenException(string message) : Exception(message);
 ///         The header is read by clang itself (<c>-ast-dump=json</c>), so what
 ///         is bound is what C sees after the preprocessor and every typedef,
 ///         not a guess from the text. Only the header's own declarations are
-///         bound, not those of the headers it includes.
+///         bound, not those of the headers it includes, but for those in a
+///         directory named to bind from.
 ///     </para>
 ///     <para>
 ///         What crosses to C is what the compiler can pass (SYNTAX.md §24):
@@ -55,7 +75,8 @@ public sealed class BindgenException(string message) : Exception(message);
 ///         the header never defines (Vulkan's <c>VK_DEFINE_HANDLE</c>) is a
 ///         handle: a struct of the pointer, a type of its own; a typedef of a
 ///         handle (JNI's <c>typedef jobject jclass</c>) an alias of it. A
-///         struct that starts with <c>sType</c> and <c>pNext</c> is
+///         struct that starts with <c>sType</c> and <c>pNext</c> (OpenXR's
+///         <c>type</c>, of an enum, and <c>next</c>) is
 ///         <c>Chainable</c>: its <c>sType</c> is the constant its name says,
 ///         and <c>chain</c> puts another chainable struct after it. So is
 ///         one that starts with a chain's header — a struct of a pointer to
@@ -67,7 +88,9 @@ public sealed class BindgenException(string message) : Exception(message);
 ///     <para>
 ///         A function <c>…Get&lt;Handle&gt;ProcAddr(handle, name)</c> loads
 ///         the functions of that handle: a struct <c>&lt;Handle&gt;Dispatch</c>
-///         holds them, loaded as it is made, with a method calling each. A
+///         holds them, loaded as it is made, with a method calling each; a
+///         loader may give the function through a pointer, returning a result
+///         (<c>xrGetInstanceProcAddr(instance, name, &amp;function)</c>). A
 ///         function is the table's of the handle it is given first, or of the
 ///         handle declared before it that has a loader (a queue's is the
 ///         device's); one given none of the header's handles is the first
@@ -80,6 +103,21 @@ public sealed class BindgenException(string message) : Exception(message);
 ///         <c>T *</c> a type <c>T</c> of its own, with a method of each
 ///         function: <c>env.FindClass(name)</c> is C's
 ///         <c>(*env)-&gt;FindClass(env, name)</c>.
+///     </para>
+///     <para>
+///         A <c>#define</c> is a constant: of an integer literal, of a string,
+///         of another constant's name, or of what clang works out of an
+///         expression, each macro put in a declaration of its own
+///         (<c>SDL_UINT64_C(0x20)</c>), a cast of the type cast to, a limit
+///         of a type Sable's own (<c>UINT32_MAX</c> is <c>U32.max</c>). A
+///         <c>static const</c> value that is no flag is a constant of its
+///         type, and a struct or union declared in a field a type of its own,
+///         named by the struct and the field.
+///         <see cref="BindgenOptions" /> binds
+///         too what the headers include from a directory (an umbrella's), a
+///         library opened as the program runs as a table of its functions
+///         made from a <c>DynamicLibrary</c> or a loader of a name alone, and
+///         the declarations as the module's own.
 ///     </para>
 ///     <para>
 ///         Several headers are bound as one module, their types shared: the
@@ -110,7 +148,8 @@ public static partial class Bindgen {
     ///     the NDK's <c>android/native_window_jni.h</c>, which uses them).
     /// </summary>
     /// <param name="objc">The headers are Objective-C's: their classes and protocols are bound too.</param>
-    public static string Generate(IReadOnlyList<string> headers, string module, IReadOnlyList<string> clangArguments, bool objc) {
+    public static string Generate(IReadOnlyList<string> headers, string module, IReadOnlyList<string> clangArguments, bool objc, BindgenOptions? options = null) {
+        options ??= new();
         foreach (var header in headers) {
             if (!File.Exists(header)) {
                 throw new BindgenException($"no such file '{header}'");
@@ -126,39 +165,95 @@ public static partial class Bindgen {
                 File.WriteAllText(unit, string.Concat(headers.Select(static h => $"#include \"{Path.GetFullPath(h).Replace('\\', '/')}\"\n")));
             }
 
-            List<string> arguments = ["-Xclang", "-ast-dump=json", "-fsyntax-only", "-x", objc ? "objective-c" : "c"];
+            List<string> language = ["-x", objc ? "objective-c" : "c"];
 
             // Objective-C is Apple's: clang reads it for Windows' target as for
             // none (clang 23 crashes dumping it), and the headers are Apple's.
             if (objc && !OperatingSystem.IsMacOS() && !clangArguments.Any(static a => a.StartsWith("--target", StringComparison.Ordinal) || a == "-target")) {
-                arguments.Add("--target=arm64-apple-macosx14");
+                language.Add("--target=arm64-apple-macosx14");
             }
 
-            var start = new ProcessStartInfo(NativeBuild.CompilerPath) { RedirectStandardOutput = true, RedirectStandardError = true };
-            foreach (var argument in (string[])[..arguments, ..clangArguments, unit]) {
-                start.ArgumentList.Add(argument);
-            }
-
-            NativeBuild.LogCommand(start.FileName, [..start.ArgumentList]);
-            string json;
-            try {
-                using var process = Process.Start(start) ?? throw new BindgenException($"could not run '{NativeBuild.CompilerPath}'");
-                var errors = process.StandardError.ReadToEndAsync();
-                json = process.StandardOutput.ReadToEnd();
-                process.WaitForExit();
-                if (process.ExitCode != 0) {
-                    throw new BindgenException($"clang could not read '{string.Join("', '", headers)}':\n{errors.Result.TrimEnd()}");
-                }
-            } catch (System.ComponentModel.Win32Exception) {
-                throw new BindgenException($"cannot run '{NativeBuild.CompilerPath}', which reads the header; set CC to a clang");
+            // Which headers it includes, in order, where some of theirs are bound too ('-H').
+            var (json, errors, exitCode) = Clang(["-Xclang", "-ast-dump=json", "-fsyntax-only", ..options.BindFrom.Count > 0 ? ["-H"] : (string[])[], ..language, ..clangArguments, unit]);
+            if (exitCode != 0) {
+                throw new BindgenException($"clang could not read '{string.Join("', '", headers)}':\n{string.Join("\n", errors.Split('\n').Where(static l => !l.StartsWith('.'))).TrimEnd()}");
             }
 
             var root = JsonNode.Parse(json, documentOptions: new() { MaxDepth = 4096 })!.AsObject();
             var sources = headers.Select(static h => new Source(Path.GetFullPath(h), File.ReadAllText(h))).ToList();
-            return FromAst(root, sources, umbrella is not null, string.Join(", ", headers.Select(Path.GetFileName)), module);
+            foreach (var included in Included(errors, options.BindFrom)) {
+                if (!sources.Exists(s => SamePath(s.Path, included))) {
+                    sources.Add(new Source(included, File.ReadAllText(included)));
+                }
+            }
+
+            // The macros of what the headers include before their own.
+            var macros = Macros([..sources.Skip(headers.Count), ..sources.Take(headers.Count)]);
+            List<string> probeArguments = [..language, ..clangArguments];
+            return FromAst(root, sources, umbrella is not null, string.Join(", ", headers.Select(Path.GetFileName)), module, macros, names => Probe(names, unit, probeArguments), options);
         } finally {
             umbrella?.Delete(true);
         }
+    }
+
+    /// <summary>What clang writes, and its errors, given <paramref name="arguments" />.</summary>
+    static (string Output, string Errors, int ExitCode) Clang(IEnumerable<string> arguments) {
+        var start = new ProcessStartInfo(NativeBuild.CompilerPath) { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var argument in arguments) {
+            start.ArgumentList.Add(argument);
+        }
+
+        NativeBuild.LogCommand(start.FileName, [..start.ArgumentList]);
+        try {
+            using var process = Process.Start(start) ?? throw new BindgenException($"could not run '{NativeBuild.CompilerPath}'");
+            var errors = process.StandardError.ReadToEndAsync();
+            var output = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            return (output, errors.Result, process.ExitCode);
+        } catch (System.ComponentModel.Win32Exception) {
+            throw new BindgenException($"cannot run '{NativeBuild.CompilerPath}', which reads the header; set CC to a clang");
+        }
+    }
+
+    static bool SamePath(string a, string b) =>
+        string.Equals(a, b, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    /// <summary>
+    ///     The headers clang's <c>-H</c> says were included that are in one of
+    ///     <paramref name="directories" />, each after those it includes, as
+    ///     clang finishes reading them: a macro naming another's is after it.
+    /// </summary>
+    static List<string> Included(string listing, IReadOnlyList<string> directories) {
+        var roots = directories.Select(static d => Path.TrimEndingDirectorySeparator(Path.GetFullPath(d)) + Path.DirectorySeparatorChar).ToList();
+        var found = new List<string>();
+        var open = new Stack<(int Depth, string Path)>();
+
+        void Finish(string path) {
+            if (roots.Exists(r => path.StartsWith(r, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                && !found.Exists(f => SamePath(f, path)) && File.Exists(path)) {
+                found.Add(path);
+            }
+        }
+
+        foreach (var line in listing.Split('\n')) {
+            var trimmed = line.TrimEnd('\r');
+            var dots = trimmed.TakeWhile(static c => c == '.').Count();
+            if (dots == 0 || dots >= trimmed.Length || trimmed[dots] != ' ') {
+                continue;
+            }
+
+            while (open.Count > 0 && open.Peek().Depth >= dots) {
+                Finish(open.Pop().Path);
+            }
+
+            open.Push((dots, FullPath(trimmed[(dots + 1)..].Replace(@"\\", @"\", StringComparison.Ordinal))));
+        }
+
+        while (open.Count > 0) {
+            Finish(open.Pop().Path);
+        }
+
+        return found;
     }
 
     /// <summary>A header bound: its full path and its text.</summary>
@@ -180,8 +275,11 @@ public static partial class Bindgen {
         return name.Length == 0 || !char.IsAsciiLetter(name[0]) ? "C" + name : name;
     }
 
-    [GeneratedRegex(@"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+\(?(-?(?:0[xX][0-9A-Fa-f]+|\d+))[uUlL]*\)?[ \t]*(?://.*|/\*.*\*/)?$", RegexOptions.Multiline)]
-    private static partial Regex IntegerMacro();
+    [GeneratedRegex(@"^\(?([A-Za-z_]\w*)\)?$")]
+    private static partial Regex OtherName();
+
+    [GeneratedRegex(@"^public ", RegexOptions.Multiline)]
+    private static partial Regex TopLevelPublic();
 
     /// <summary>A handle C passes to its functions to say which object: <c>VK_DEFINE_HANDLE(VkDevice)</c>.</summary>
     [GeneratedRegex(@"\b[A-Z][A-Z0-9]*_DEFINE_HANDLE\((\w+)\)")]
@@ -222,6 +320,30 @@ public static partial class Bindgen {
 
         /// <summary>Every record clang saw with a body, by id.</summary>
         public readonly Dictionary<string, JsonObject> Records = new(StringComparer.Ordinal);
+
+        /// <summary>
+        ///     The records declared in a field of another, by clang's spelling of
+        ///     the field's type: <c>union (unnamed at webgpu.h:5:5)</c>.
+        /// </summary>
+        public readonly Dictionary<string, JsonObject> RecordBySpelling = new(StringComparer.Ordinal);
+
+        /// <summary>Those records, by the id of the struct they are in, in order.</summary>
+        public readonly Dictionary<string, List<JsonObject>> Nested = new(StringComparer.Ordinal);
+
+        /// <summary>
+        ///     The header's records by id, as C spells their type for a probe:
+        ///     <c>struct point</c>, the typedef naming an anonymous one, or the
+        ///     type of the field one is declared in.
+        /// </summary>
+        public readonly Dictionary<string, string> CSpelling = new(StringComparer.Ordinal);
+
+        /// <summary>
+        ///     The records packed, or aligned, their own way that are bound, by id:
+        ///     the size and alignment clang lays each out with, and the attribute
+        ///     that lays it out so in Sable (<c>@packed</c>, <c>@align(16)</c>), or
+        ///     none where it is laid out as any struct is.
+        /// </summary>
+        public readonly Dictionary<string, (int Size, int Align, string? Attribute)> OwnLayouts = new(StringComparer.Ordinal);
 
         /// <summary>The header's named enums, by clang's id and by their C spelling, with their Sable names.</summary>
         public readonly Dictionary<string, string> Enums = new(StringComparer.Ordinal);
@@ -265,7 +387,8 @@ public static partial class Bindgen {
     /// <summary>A function bound: for the dispatch tables.</summary>
     sealed record BoundFunction(string Name, string SableName, List<(string Name, string Type)> Parameters, string? Result, string? FirstType);
 
-    static string FromAst(JsonObject root, List<Source> sources, bool several, string headerName, string module) {
+    static string FromAst(JsonObject root, List<Source> sources, bool several, string headerName, string module, List<Macro> macros,
+                          Func<IReadOnlyList<string>, Dictionary<string, Probed>> probe, BindgenOptions options) {
         var context = new Context();
         var headerText = string.Join("\n", sources.Select(static s => s.Text));
         var all = root["inner"]?.AsArray().OfType<JsonObject>().ToList() ?? [];
@@ -293,6 +416,16 @@ public static partial class Bindgen {
 
         var own = all.Where(n => n["isImplicit"] is null && sourceOf.ContainsKey(n)).ToList();
 
+        // What clang works out: the macros that may be expressions, and the 'static const' values,
+        // whose initialisers may be ('(1 << 0) | (1 << 2)').
+        var statics = own.Where(static n => Kind(n) == "VarDecl" && n["storageClass"]?.GetValue<string>() == "static" && n["inner"] is not null
+                                            && Strip(n["type"]!["qualType"]!.GetValue<string>()) != n["type"]!["qualType"]!.GetValue<string>().Trim())
+            .ToList();
+        var probed = probe([
+            ..macros.Where(static m => !IntegerLiteral().IsMatch(m.Body) && !StringLiterals().IsMatch(m.Body) && MayBeExpression(m.Body)).Select(static m => m.Name),
+            ..statics.Select(static n => n["name"]!.GetValue<string>()),
+        ]);
+
         var output = new StringBuilder();
         output.Append(CultureInfo.InvariantCulture, $"// Generated by `sable bindgen` from {headerName}: what C declares there that Sable can call.\n");
         output.Append("// Regenerate rather than edit.\n");
@@ -312,8 +445,10 @@ public static partial class Bindgen {
             }
 
             context.Structs[id] = Identifier(name);
+            context.CSpelling[id] = node["name"]?.GetValue<string>() is { Length: > 0 } ? node["tagUsed"]!.GetValue<string>() + " " + name : name;
             context.StructByName[node["tagUsed"]!.GetValue<string>() + " " + name] = Identifier(name);
             context.Kinds[Identifier(name)] = node["tagUsed"]!.GetValue<string>() == "union" ? Declared.Union : Declared.Struct;
+            NestedRecords(node, Identifier(name), context);
         }
 
         for (var i = 0; i < own.Count; i++) {
@@ -398,7 +533,12 @@ public static partial class Bindgen {
         var wideFlags = new Dictionary<string, List<(string Name, string Value)>>(StringComparer.Ordinal);
         foreach (var node in own.Where(static n => Kind(n) == "VarDecl" && n["storageClass"]?.GetValue<string>() == "static")) {
             var type = Strip(node["type"]!["qualType"]!.GetValue<string>());
-            if (context.Typedefs.TryGetValue(type, out var flagType) && FirstValue(node) is { } value
+            // The value clang works out of the initialiser, '(1 << 0) | (1 << 2)' too, as the flags' unsigned bits.
+            var name = node["name"]!.GetValue<string>();
+            var value = probed.GetValueOrDefault(name)?.Bits is { } bits
+                ? (Layout(type, context, 0).Size switch { 1 => bits & 0xFF, 2 => bits & 0xFFFF, 4 => bits & 0xFFFFFFFF, _ => bits }).ToString(CultureInfo.InvariantCulture)
+                : FirstValue(node);
+            if (context.Typedefs.TryGetValue(type, out var flagType) && value is not null
                 && (type.Contains("FlagBits", StringComparison.Ordinal)
                     || (ownTypedefs.Contains(type) && FlagsInteger().IsMatch(Strip(flagType["type"]!["qualType"]!.GetValue<string>()))))) {
                 if (!wideFlags.TryGetValue(type, out var list)) {
@@ -407,7 +547,7 @@ public static partial class Bindgen {
                     context.Named[type] = Mapped.Of(Identifier(type));
                 }
 
-                list.Add((node["name"]!.GetValue<string>(), value));
+                list.Add((name, value));
             }
         }
 
@@ -430,8 +570,17 @@ public static partial class Bindgen {
 
         // A struct is bound when each field is something C passes as Sable
         // does; one that is not is left out, and so is everything using it.
-        var structs = own.Where(n => Kind(n) == "RecordDecl" && n["id"] is { } id && context.Structs.ContainsKey(id.GetValue<string>())).ToList();
+        // Those declared in a field of one ('union { ... } data') come before it.
+        List<JsonObject> WithNested(JsonObject record) =>
+            [..context.Nested.GetValueOrDefault(record["id"]!.GetValue<string>(), []).SelectMany(WithNested), record];
+
+        var structs = own.Where(n => Kind(n) == "RecordDecl" && n["id"] is { } id && context.Structs.ContainsKey(id.GetValue<string>())).SelectMany(WithNested).ToList();
         var unbindable = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        // Packed, or aligned, its own way: '#pragma pack(8)' marks every record declared under it, though
+        // it changes none whose fields are aligned to 8 at most. What clang lays each out as says.
+        OwnLayouts(structs.Where(OwnLayout).ToList(), context, probe, unbindable);
+
         bool changed;
         do {
             changed = false;
@@ -442,14 +591,11 @@ public static partial class Bindgen {
                 }
 
                 var parts = node["inner"]?.AsArray().OfType<JsonObject>().ToList() ?? [];
-                if (parts.Exists(static p => Kind(p) is "PackedAttr" or "MaxFieldAlignmentAttr" or "AlignedAttr")) {
-                    unbindable[id] = "it is packed, or aligned, its own way";
-                    changed = true;
-                    continue;
-                }
 
-                if (parts.Exists(static p => Kind(p) == "RecordDecl")) {
-                    unbindable[id] = "it has a struct or union of its own inside it";
+                // A field's 'struct wl_display *' that first names the struct declares it, incomplete, at
+                // file scope (C11 6.7.2.3): clang puts it here, with no body, and it is no struct of this one's.
+                if (parts.Exists(p => Kind(p) == "RecordDecl" && p["completeDefinition"] is not null && !context.Structs.ContainsKey(p["id"]!.GetValue<string>()))) {
+                    unbindable[id] = "it has a struct or union of its own inside it that is no field's: its members are the struct's";
                     changed = true;
                     continue;
                 }
@@ -475,8 +621,13 @@ public static partial class Bindgen {
             }
         } while (changed);
 
+        // Which types pointers name is known once which structs are bound is: what is mapped from
+        // here on, interfaces' and function pointers' typedefs too, names them.
+        context.Opaque.Clear();
+
         // The enums, whose constants chained structs' 'sType' defaults are.
         var constants = new StringBuilder();
+        var constantTypes = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < own.Count; i++) {
             var node = own[i];
             if (Kind(node) != "EnumDecl") {
@@ -487,16 +638,21 @@ public static partial class Bindgen {
             var values = new List<(string Name, long Value)>();
             long next = 0;
             foreach (var constant in node["inner"]?.AsArray().OfType<JsonObject>().Where(static c => Kind(c) == "EnumConstantDecl") ?? []) {
-                var value = constant["inner"]?.AsArray().OfType<JsonObject>().Select(static v => v["value"]?.GetValue<string>()).FirstOrDefault(static v => v is not null) is { } text
+                // The initialiser's value, under the cast to the enum's integer where it is written
+                // of another type ('0x16762004u' is an unsigned int's).
+                var value = FirstValue(constant) is { } text
                     ? long.Parse(text, CultureInfo.InvariantCulture)
                     : next;
                 next = value + 1;
-                values.Add((constant["name"]!.GetValue<string>(), value));
+
+                // An unsigned int's value past CInt's is its bits as a CInt, as C keeps it.
+                values.Add((constant["name"]!.GetValue<string>(), value is > int.MaxValue and <= uint.MaxValue ? unchecked((int)value) : value));
             }
 
             if (!context.Enums.TryGetValue(id, out var name)) {
                 foreach (var (constant, value) in values.Where(v => bound.Add(v.Name))) {
                     constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(constant)}: CInt = {value}\n");
+                    constantTypes[constant] = "CInt";
                 }
 
                 continue;
@@ -589,8 +745,6 @@ public static partial class Bindgen {
             }
         }
 
-        // Which types pointers name is known once which structs are bound is.
-        context.Opaque.Clear();
         var chained = false;
 
         // WebGPU's chains: a header of two fields, the next header and an enum saying what follows it
@@ -626,11 +780,14 @@ public static partial class Bindgen {
             }
 
             var fields = node["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl").ToList() ?? [];
-            var sType = fields is [{ } first, { } second, ..] && first["name"]?.GetValue<string>() == "sType" && second["name"]?.GetValue<string>() == "pNext"
-                ? StructureType(name, MapField(first, context, unbindable).Sable!, context)
+            // Vulkan's chain starts with 'sType' and 'pNext'; OpenXR's with 'type', of an enum, and 'next'.
+            var (typeField, nextField) = fields is [{ } first, { } second, ..] ? (first["name"]?.GetValue<string>(), second["name"]?.GetValue<string>()) : (null, null);
+            var openXr = typeField == "type" && nextField == "next" && fields[0]["isBitfield"] is null
+                         && context.Kinds.GetValueOrDefault(MapField(fields[0], context, unbindable).Sable!) == Declared.Enum && MapField(fields[1], context, unbindable).Sable == "RawPtr<Opaque>";
+            var sType = (typeField == "sType" && nextField == "pNext") || openXr
+                ? StructureType(name, MapField(fields[0], context, unbindable).Sable!, context)
                 : null;
-            var pNext = fields is [{ } f0, { } f1, ..] && f0["name"]?.GetValue<string>() == "sType" && f1["name"]?.GetValue<string>() == "pNext"
-                        && MapField(f1, context, unbindable).Sable == "RawPtr<Opaque>";
+            var pNext = ((typeField == "sType" && nextField == "pNext") || openXr) && MapField(fields[1], context, unbindable).Sable == "RawPtr<Opaque>";
             var chainable = pNext;
 
             // WebGPU's: held by a chain when it starts with a header, starting one when it points at one.
@@ -647,7 +804,8 @@ public static partial class Bindgen {
                     .Select(f => ((string Field, string Header)?)(Identifier(f["name"]!.GetValue<string>()), MapField(f, context, unbindable).Sable!))
                     .FirstOrDefault(f => f!.Value.Header.StartsWith("RawPtr<", StringComparison.Ordinal) && headers.ContainsKey(f.Value.Header[7..^1]));
             chained |= chainable || starts is not null;
-            body.Append(CultureInfo.InvariantCulture, $"\npublic struct {name}{(chainable ? ": Chainable" : "")} {{\n");
+            var attribute = context.OwnLayouts.TryGetValue(id, out var laidOut) && laidOut.Attribute is { } layout ? layout + "\n" : "";
+            body.Append(CultureInfo.InvariantCulture, $"\n{attribute}public struct {name}{(chainable ? ": Chainable" : "")} {{\n");
             var accessors = new StringBuilder();
             var units = 0;
             for (var f = 0; f < fields.Count; f++) {
@@ -675,11 +833,11 @@ public static partial class Bindgen {
 
             body.Append(accessors);
             if (pNext) {
-                body.Append("""
+                body.Append(CultureInfo.InvariantCulture, $$"""
 
-                        /// Puts 'next' after this struct in its chain, in place of what 'pNext' pointed at.
+                        /// Puts 'next' after this struct in its chain, in place of what '{{nextField}}' pointed at.
                         public mutating fn chain<T: Chainable>(_ next: RawPtr<T>) {
-                            pNext = next.cast(to: Opaque.self)
+                            self.{{nextField}} = next.cast(to: Opaque.self)
                         }
 
                     """);
@@ -700,7 +858,7 @@ public static partial class Bindgen {
         }
 
         if (chained) {
-            body.Append("\n/// A struct that starts with 'sType' and 'pNext', or with a chained struct's header: one a chain of them can hold.\npublic protocol Chainable { }\n");
+            body.Append("\n/// A struct that starts with 'sType' and 'pNext' (or 'type' and 'next'), or with a chained struct's header: one a chain of them can hold.\npublic protocol Chainable { }\n");
         }
 
         // A struct's other name: 'typedef struct point Point'.
@@ -713,17 +871,60 @@ public static partial class Bindgen {
             }
         }
 
-        // The constants: those of anonymous enums, then the header's integer #defines.
-        foreach (Match macro in IntegerMacro().Matches(headerText)) {
-            var name = macro.Groups[1].Value;
-            var text = macro.Groups[2].Value;
-            var negative = text.StartsWith('-');
-            var digits = negative ? text[1..] : text;
-            var parsed = digits.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
-                ? long.TryParse(digits[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var hex) ? hex : (long?)null
-                : long.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var decimalValue) ? decimalValue : null;
-            if (parsed is { } value && bound.Add(name)) {
-                constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(name)}: Int = {(negative ? -value : value)}\n");
+        // The 'static const' values that are no flags: of their type, as clang works them out.
+        foreach (var node in statics) {
+            var name = node["name"]!.GetValue<string>();
+            if (!bound.Add(name)) {
+                continue;
+            }
+
+            if (StaticConstant(node, probed.GetValueOrDefault(name), context, unbindable, out var reason) is var (type, value)) {
+                constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(name)}: {type} = {value}\n");
+                constantTypes[name] = type;
+            } else {
+                skipped.Add($"let {name}: {reason}");
+            }
+        }
+
+        // The constants: those of anonymous enums, then the header's #defines: a literal integer, a
+        // string, a limit of a type, and what clang works out of the others ('SDL_UINT64_C(0x20)').
+        foreach (var macro in macros) {
+            if (bound.Contains(macro.Name)) {
+                continue;
+            }
+
+            if (IntegerLiteral().Match(macro.Body) is { Success: true } literal) {
+                var text = literal.Groups[1].Value;
+                var negative = text.StartsWith('-');
+                var digits = negative ? text[1..] : text;
+                var parsed = digits.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                    ? long.TryParse(digits[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var hex) ? hex : (long?)null
+                    : long.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var decimalValue) ? decimalValue : null;
+                if (parsed is { } value && bound.Add(macro.Name)) {
+                    constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(macro.Name)}: Int = {(negative ? -value : value)}\n");
+                    constantTypes[macro.Name] = "Int";
+                }
+            } else if (SableString(macro.Body) is { } text) {
+                bound.Add(macro.Name);
+                constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(macro.Name)}: String = {text}\n");
+                constantTypes[macro.Name] = "String";
+            } else if (Limit(macro.Body) is var (limitType, limit)) {
+                bound.Add(macro.Name);
+                constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(macro.Name)}: {limitType} = {limit}\n");
+                constantTypes[macro.Name] = limitType;
+            } else if (OtherName().Match(macro.Body) is { Success: true } other && constantTypes.TryGetValue(other.Groups[1].Value, out var otherType)) {
+                // Another name of a constant bound before it.
+                bound.Add(macro.Name);
+                constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(macro.Name)}: {otherType} = {Identifier(other.Groups[1].Value)}\n");
+                constantTypes[macro.Name] = otherType;
+            } else if (probed.TryGetValue(macro.Name, out var value)) {
+                bound.Add(macro.Name);
+                if (MacroConstant(value, macro.Body, context, unbindable, out var reason) is var (type, expression)) {
+                    constants.Append(CultureInfo.InvariantCulture, $"public let {Identifier(macro.Name)}: {type} = {expression}\n");
+                    constantTypes[macro.Name] = type;
+                } else if (reason is not null) {
+                    skipped.Add($"macro {macro.Name}: {reason}");
+                }
             }
         }
 
@@ -791,16 +992,29 @@ public static partial class Bindgen {
                 continue;
             }
 
+            // A library opened as the program runs has no function to link with: each is its table's.
             var sableName = Identifier(name);
-            body.Append('\n');
-            body.Append(sableName == name ? "@extern(\"c\")\n" : $"@extern(\"c\", \"{name}\")\n");
-            body.Append(CultureInfo.InvariantCulture, $"public {(pointers ? "unsafe " : "")}fn {sableName}({declaration}){(result is null ? "" : $" -> {result}")}\n");
+            if (options.Dynamic is not null && variadic) {
+                skipped.Add($"fn {name}: it takes variable arguments (...), which a function looked up as the program runs cannot");
+                continue;
+            }
+
+            if (options.Dynamic is null) {
+                body.Append('\n');
+                body.Append(sableName == name ? "@extern(\"c\")\n" : $"@extern(\"c\", \"{name}\")\n");
+                body.Append(CultureInfo.InvariantCulture, $"public {(pointers ? "unsafe " : "")}fn {sableName}({declaration}){(result is null ? "" : $" -> {result}")}\n");
+            }
+
             if (!variadic) {
                 functions.Add(new(name, sableName, list, result, list.Count > 0 ? list[0].Type : null));
             }
         }
 
-        Dispatch(body, functions, handles.Where(dispatchable.Contains).Select(Identifier).ToList());
+        if (options.Dynamic is { } libraryTable) {
+            Library(body, Identifier(libraryTable), functions);
+        }
+
+        Dispatch(body, functions, handles.Where(dispatchable.Contains).Select(Identifier).ToList(), context);
 
         // What is only pointed at: nothing is known of it here.
         var boundStructs = structs.Where(n => !unbindable.ContainsKey(n["id"]!.GetValue<string>())).Select(n => context.Structs[n["id"]!.GetValue<string>()]);
@@ -816,7 +1030,8 @@ public static partial class Bindgen {
             }
         }
 
-        return output.ToString();
+        // The module's own: each declaration, which alone starts a line, without 'public'.
+        return options.Internal ? TopLevelPublic().Replace(output.ToString(), "") : output.ToString();
     }
 
     /// <summary>
@@ -877,6 +1092,54 @@ public static partial class Bindgen {
             return Path.GetFullPath(file);
         } catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) {
             return file;
+        }
+    }
+
+    /// <summary>
+    ///     The structs and unions declared in the fields of <paramref name="record" />,
+    ///     and in theirs: each a type of its own, named by its own name or, with
+    ///     none, by the struct's and the field's (<c>WGPUNativeDisplayHandle_data</c>).
+    ///     One that is a member with no name of its own (C11's anonymous union),
+    ///     whose members are the struct's, is not one, and leaves the struct out.
+    /// </summary>
+    static void NestedRecords(JsonObject record, string outer, Context context) {
+        var parts = record["inner"]?.AsArray().OfType<JsonObject>().ToList() ?? [];
+        for (var p = 0; p < parts.Count; p++) {
+            var tag = parts[p]["tagUsed"]?.GetValue<string>();
+            if (Kind(parts[p]) != "RecordDecl" || parts[p]["completeDefinition"] is null || tag is not ("struct" or "union")) {
+                continue;
+            }
+
+            // The field it is the type of is the one after it; an array of it too.
+            var field = parts.Skip(p + 1).FirstOrDefault(static f => Kind(f) == "FieldDecl");
+            if (field is null || field["isImplicit"] is not null || field["name"]?.GetValue<string>() is not { Length: > 0 } fieldName) {
+                continue;
+            }
+
+            var spelled = Strip(field["type"]!["qualType"]!.GetValue<string>());
+            spelled = ArrayType().Match(spelled) is { Success: true } array ? Strip(array.Groups[1].Value) : spelled;
+            var name = Identifier(parts[p]["name"]?.GetValue<string>() is { Length: > 0 } own ? own : $"{outer}_{fieldName}");
+            var id = parts[p]["id"]!.GetValue<string>();
+            context.Structs[id] = name;
+            context.StructByName[spelled] = name;
+            context.Kinds[name] = tag == "union" ? Declared.Union : Declared.Struct;
+            context.Records[id] = parts[p];
+            context.RecordBySpelling[spelled] = parts[p];
+            var outerId = record["id"]!.GetValue<string>();
+            if (parts[p]["name"]?.GetValue<string>() is { Length: > 0 } tagged) {
+                context.CSpelling[id] = tag + " " + tagged;
+            } else if (context.CSpelling.TryGetValue(outerId, out var outerSpelling)) {
+                // An element of the field's type, through each of its array's dimensions.
+                var dimensions = Regex.Matches(field["type"]!["qualType"]!.GetValue<string>(), @"\[\d*\]").Count;
+                context.CSpelling[id] = $"__typeof__((({outerSpelling} *)0)->{fieldName}{string.Concat(Enumerable.Repeat("[0]", dimensions))})";
+            }
+
+            if (!context.Nested.TryGetValue(outerId, out var list)) {
+                context.Nested[outerId] = list = [];
+            }
+
+            list.Add(parts[p]);
+            NestedRecords(parts[p], name, context);
         }
     }
 
@@ -955,7 +1218,27 @@ public static partial class Bindgen {
             }
         }
 
-        return null;
+        // The prefix most of the cases share, and the struct's name after the enum's prefix:
+        // OpenXR's 'XR_TYPE_INSTANCE_CREATE_INFO' for 'XrInstanceCreateInfo' of 'XrStructureType'.
+        var common = CommonPrefix(cases);
+        var after = structure[shared..].ToLowerInvariant();
+        return common.Length == 0 || after.Length == 0
+            ? null
+            : cases.FirstOrDefault(c => c.StartsWith(common, StringComparison.Ordinal) && c[common.Length..].Replace("_", "", StringComparison.Ordinal).ToLowerInvariant() == after);
+    }
+
+    /// <summary>The longest prefix, to an underscore, that most of an enum's cases start with: <c>XR_TYPE_</c>.</summary>
+    static string CommonPrefix(List<string> cases) {
+        var prefix = "";
+        for (var length = 1;; length++) {
+            var most = cases.Select(c => c.Split('_') is var words && words.Length > length ? string.Concat(words.Take(length).Select(static w => w + "_")) : null)
+                .Where(static p => p is not null).GroupBy(static p => p, StringComparer.Ordinal).MaxBy(static g => g.Count());
+            if (most is null || most.Count() * 2 <= cases.Count) {
+                return prefix;
+            }
+
+            prefix = most.Key!;
+        }
     }
 
     /// <summary>The value a field of the type starts as: zero, null, none.</summary>
@@ -999,7 +1282,8 @@ public static partial class Bindgen {
         };
         var count = Math.Max(1, layout.Size / size);
         var zero = "[" + string.Join(", ", Enumerable.Repeat(element is "F32" or "F64" ? "0.0" : "0", count)) + "]";
-        body.Append(CultureInfo.InvariantCulture, $"\n/// C's union '{name}': its storage, and each member's view of it.\npublic struct {name} {{\n");
+        var attribute = context.OwnLayouts.TryGetValue(node["id"]!.GetValue<string>(), out var own) && own.Attribute is { } given ? given + "\n" : "";
+        body.Append(CultureInfo.InvariantCulture, $"\n/// C's union '{name}': its storage, and each member's view of it.\n{attribute}public struct {name} {{\n");
         body.Append(CultureInfo.InvariantCulture, $"    public var storage: {element}[{count}]\n\n    public init() {{\n        storage = {zero}\n    }}\n");
         foreach (var field in node["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl") ?? []) {
             var member = Identifier(field["name"]!.GetValue<string>());
@@ -1088,11 +1372,73 @@ public static partial class Bindgen {
     }
 
     /// <summary>
+    ///     A library's table (<c>--dynamic</c>): each of its functions, looked up
+    ///     by name in a <c>DynamicLibrary</c>, which it keeps open, as the table
+    ///     is made; a method of each calls it.
+    /// </summary>
+    static void Library(StringBuilder body, string table, List<BoundFunction> functions) {
+        body.Append(CultureInfo.InvariantCulture, $"\n/// The library's functions, as a library opened as the program runs has them, each made a\n/// function value once: none where it has none. A method of each calls it.\npublic struct {table} {{\n");
+        foreach (var function in functions) {
+            body.Append(CultureInfo.InvariantCulture, $"    public var PFN_{function.Name}: ({FunctionType(function)})?\n");
+        }
+
+        body.Append("\n    /// Each function 'library' has, which keeps it open while the table is.\n    public unsafe init(_ library: DynamicLibrary) {\n");
+        foreach (var function in functions) {
+            body.Append(CultureInfo.InvariantCulture, $"        PFN_{function.Name} = library.symbol(\"{function.Name}\")\n");
+        }
+
+        body.Append("    }\n\n");
+
+        // GL's are found by a context's loader, of a name alone: eglGetProcAddress, SDL_GL_GetProcAddress.
+        body.Append("    /// Each function 'loader' gives the address of, by its name alone: a context's\n    /// getProcAddress (eglGetProcAddress, SDL_GL_GetProcAddress).\n");
+        body.Append("    public unsafe init(loader: (String) -> RawPtr<Opaque>) {\n");
+        foreach (var function in functions) {
+            body.Append(CultureInfo.InvariantCulture, $"        PFN_{function.Name} = {table}.find(loader, \"{function.Name}\")\n");
+        }
+
+        body.Append(CultureInfo.InvariantCulture, $$"""
+                }
+
+                unsafe static fn find<F: CSignature>(_ loader: (String) -> RawPtr<Opaque>, _ name: String) -> F? {
+                    let found = loader(name)
+                    if found.isNull {
+                        return none
+                    }
+                    unsafe {
+                        return CFunction<F>(pointer: found).function()
+                    }
+                }
+
+            """);
+        Methods(body, functions);
+        body.Append("}\n");
+    }
+
+    /// <summary>A table's method of each function: it calls the function the table found, which must be there.</summary>
+    static void Methods(StringBuilder body, List<BoundFunction> functions) {
+        foreach (var function in functions) {
+            var parameters = string.Join(", ", function.Parameters.Select(static p => $"_ {p.Name}: {p.Type}"));
+            var arguments = string.Join(", ", function.Parameters.Select(static p => p.Name));
+            body.Append(CultureInfo.InvariantCulture, $"\n    public unsafe fn {function.SableName}({parameters}){(function.Result is null ? "" : $" -> {function.Result}")} {{\n");
+            body.Append(CultureInfo.InvariantCulture, $"        {(function.Result is null ? "" : "return ")}PFN_{function.Name}!({arguments})\n    }}\n");
+        }
+    }
+
+    /// <summary>
     ///     The dispatch tables: for each loader <c>…Get&lt;H&gt;ProcAddr(H, name)</c>,
     ///     a struct <c>&lt;H&gt;Dispatch</c> of the functions of H, loaded as it is made.
+    ///     A loader may give the function through a pointer, returning a result
+    ///     (OpenXR's <c>xrGetInstanceProcAddr(instance, name, &amp;function)</c>).
     /// </summary>
-    static void Dispatch(StringBuilder body, List<BoundFunction> functions, List<string> handles) {
-        var loaders = functions.Where(f => Loader().IsMatch(f.Name) && f.Parameters.Count == 2 && f.Parameters[1].Type == "RawPtr<CChar>"
+    static void Dispatch(StringBuilder body, List<BoundFunction> functions, List<string> handles, Context context) {
+        // The function's pointer type a loader writes, where it gives it through its third parameter.
+        string? Written(BoundFunction f) =>
+            f.Parameters is [_, _, (_, { } third)] && third.StartsWith("RawPtr<", StringComparison.Ordinal) && third[7..^1] is var written
+            && (written.StartsWith("CFunction<", StringComparison.Ordinal) || (context.Named.GetValueOrDefault(written).Pointer && context.Kinds.GetValueOrDefault(written) != Declared.Handle))
+                ? written
+                : null;
+
+        var loaders = functions.Where(f => Loader().IsMatch(f.Name) && (f.Parameters.Count == 2 || Written(f) is not null) && f.Parameters[1].Type == "RawPtr<CChar>"
                                            && handles.Contains(f.Parameters[0].Type) && f.Result is not null)
             .OrderBy(f => handles.IndexOf(f.Parameters[0].Type)).ToList();
         if (loaders.Count == 0) {
@@ -1114,7 +1460,8 @@ public static partial class Bindgen {
             var handle = loader.Parameters[0].Type;
             var table = $"{handle}Dispatch";
             var members = functions.Where(f => !ReferenceEquals(f, loader) && LoaderOf(f) == loader).ToList();
-            var load = $"({handle}, RawPtr<CChar>) -> {loader.Result}";
+            var written = Written(loader);
+            var load = written is null ? $"({handle}, RawPtr<CChar>) -> {loader.Result}" : $"({handle}, RawPtr<CChar>, RawPtr<{written}>) -> {loader.Result}";
             body.Append(CultureInfo.InvariantCulture, $"\n/// The functions of '{handle}'{(ReferenceEquals(loader, loaders[0]) ? ", and of no handle," : "")} as '{loader.Name}' finds them, each made a\n/// function value once: none where it found none. A method of each calls it.\n");
             body.Append(CultureInfo.InvariantCulture, $"public struct {table} {{\n");
             foreach (var function in members) {
@@ -1135,7 +1482,7 @@ public static partial class Bindgen {
                     }
 
                     unsafe static fn find<F: CSignature>(_ loader: {{load}}, _ handle: {{handle}}, _ name: String) -> F? {
-                        let found = name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return loader(handle, text.pointer).pointer } }
+                        let found = {{(written is null ? "name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return loader(handle, text.pointer).pointer } }" : FoundThrough(written))}}
                         if found.isNull {
                             return none
                         }
@@ -1145,16 +1492,23 @@ public static partial class Bindgen {
                     }
 
                 """);
-            foreach (var function in members) {
-                var parameters = string.Join(", ", function.Parameters.Select(static p => $"_ {p.Name}: {p.Type}"));
-                var arguments = string.Join(", ", function.Parameters.Select(static p => p.Name));
-                body.Append(CultureInfo.InvariantCulture, $"\n    public unsafe fn {function.SableName}({parameters}){(function.Result is null ? "" : $" -> {function.Result}")} {{\n");
-                body.Append(CultureInfo.InvariantCulture, $"        {(function.Result is null ? "" : "return ")}PFN_{function.Name}!({arguments})\n    }}\n");
-            }
-
+            Methods(body, members);
             body.Append("}\n");
         }
     }
+
+    /// <summary>What a loader that gives the function through a pointer of the type <paramref name="written" /> found: the result is not needed, a null function says it.</summary>
+    static string FoundThrough(string written) => $$"""
+        name.withCString { (text: CStr) -> RawPtr<Opaque> in
+                    var function = {{written}}.null
+                    return Memory.withPointer(to: &function) { (place: RawPtr<{{written}}>) -> RawPtr<Opaque> in
+                        unsafe {
+                            _ = loader(handle, text.pointer, place)
+                            return place.load().pointer
+                        }
+                    }
+                }
+        """;
 
     /// <summary>
     ///     An interface, JNI's <c>JNIEnv *</c>: a struct of the pointer to the
@@ -1602,6 +1956,12 @@ public static partial class Bindgen {
             return named;
         }
 
+        // A struct or union declared in a field: 'union (unnamed at webgpu.h:5:5)'.
+        if (context.RecordBySpelling.TryGetValue(spelled, out var nestedRecord)) {
+            var nestedId = nestedRecord["id"]!.GetValue<string>();
+            return unbindable.ContainsKey(nestedId) ? Mapped.No($"{context.Structs[nestedId]}, which is not bound") : Struct(context.Structs[nestedId], context);
+        }
+
         // A pointer to an interface's table pointer, JNI's 'JNIEnv *': the interface.
         if (spelled.EndsWith('*') && Strip(spelled[..^1]) is var table && context.Interfaces.ContainsKey(table)) {
             return Mapped.Of(Identifier(table)) with { Pointer = true };
@@ -1704,9 +2064,10 @@ public static partial class Bindgen {
             return To("Opaque");
         }
 
-        // A pointer to a function, by the name of the function's type.
-        if (context.Typedefs.TryGetValue(pointee, out var typedef)
-            && FunctionType().Match(Strip(typedef["type"]!["qualType"]!.GetValue<string>())) is { Success: true } function) {
+        // A pointer to a function, by the name of the function's type: not one of a function's
+        // pointer's ('PFN_xrVoidFunction *'), which is a pointer to that pointer.
+        if (context.Typedefs.TryGetValue(pointee, out var typedef) && Strip(typedef["type"]!["qualType"]!.GetValue<string>()) is var functionType
+            && !functionType.Contains("(*", StringComparison.Ordinal) && FunctionType().Match(functionType) is { Success: true } function) {
             return Function(function.Groups[1].Value, function.Groups[2].Value, context, unbindable, depth);
         }
 
@@ -1812,6 +2173,10 @@ public static partial class Bindgen {
             return new(4, 4, "int");
         }
 
+        if (context.RecordBySpelling.TryGetValue(spelled, out var nested)) {
+            return RecordLayout(nested, context, depth + 1);
+        }
+
         if (context.Records.Values.FirstOrDefault(r => $"{r["tagUsed"]?.GetValue<string>()} {r["name"]?.GetValue<string>()}" == spelled) is { } named) {
             return RecordLayout(named, context, depth + 1);
         }
@@ -1838,6 +2203,10 @@ public static partial class Bindgen {
     /// <summary>A struct's or union's layout as C makes it: fields in order, each at its alignment; a union's members over each other.</summary>
     static CLayout RecordLayout(JsonObject record, Context context, int depth) {
         var union = record["tagUsed"]?.GetValue<string>() == "union";
+        if (context.OwnLayouts.TryGetValue(record["id"]!.GetValue<string>(), out var laidOut) && laidOut.Attribute is not null) {
+            return new(laidOut.Size, laidOut.Align, "mixed");
+        }
+
         var fields = record["inner"]?.AsArray().OfType<JsonObject>().Where(static f => Kind(f) == "FieldDecl").ToList() ?? [];
         var (size, align) = (0, 1);
         string? scalars = null;

@@ -1,0 +1,153 @@
+module SyntaxTreeBench
+
+import Sable.Syntax
+import Sable.Testing
+
+// A syntax tree navigated, queried and rewritten: a long list (a call of
+// 20000 arguments, 'x = f(1, 1, ...);') and a deep nest (a sum of 1000
+// terms, 'y = 1 + 1 + ...;', each the left of the next), against Roslyn's
+// C# trees of the same text. Each turn indexes every argument, goes down
+// the nest and back up, counts the tokens, finds the token at every
+// seventh offset and the literals, and rewrites every literal '1' as '2'.
+
+@syntax
+union Mini {
+    Name
+    Number
+    Plus
+    Equals
+    OpenParen
+    CloseParen
+    Comma
+    Semicolon
+
+    @trivia
+    Space
+
+    @category("Expression")
+    Literal(value: SyntaxToken)
+
+    @category("Expression")
+    Binary(left: ExpressionSyntax, op: SyntaxToken, right: ExpressionSyntax)
+
+    @category("Expression")
+    Call(callee: SyntaxToken, open: SyntaxToken, arguments: SeparatedSyntaxList<ExpressionSyntax>, close: SyntaxToken)
+
+    Assignment(name: SyntaxToken, equals: SyntaxToken, value: ExpressionSyntax, semicolon: SyntaxToken)
+}
+
+fn token(_ kind: MiniKind, _ text: String, _ space: Bool = false) -> GreenNode {
+    let trailing: GreenNode[>..] = space ? [GreenNode.trivia(MiniKind.Space.raw, " ")] : []
+    return GreenNode.token(kind.raw, text, trailing: trailing)
+}
+
+fn one(_ space: Bool) -> GreenNode {
+    return LiteralSyntax.make(value: token(.Number, "1", space))
+}
+
+fn list(_ count: Int) -> SyntaxNode {
+    var arguments: GreenNode[>..] = []
+    for i in 0..<count {
+        if i > 0 {
+            arguments.append(token(.Comma, ",", true))
+        }
+
+        arguments.append(one(false))
+    }
+
+    let call = CallSyntax.make(callee: token(.Name, "f"), `open`: token(.OpenParen, "("), arguments: GreenNode.list(arguments), close: token(.CloseParen, ")"))
+    return SyntaxNode(AssignmentSyntax.make(name: token(.Name, "x", true), equals: token(.Equals, "=", true), value: call, semicolon: token(.Semicolon, ";")))
+}
+
+fn nest(_ depth: Int) -> SyntaxNode {
+    var sum = one(true)
+    for i in 0..<depth {
+        sum = BinarySyntax.make(left: sum, op: token(.Plus, "+", true), right: one(i < depth - 1))
+    }
+
+    return SyntaxNode(AssignmentSyntax.make(name: token(.Name, "y", true), equals: token(.Equals, "=", true), value: sum, semicolon: token(.Semicolon, ";")))
+}
+
+struct Twos: MiniRewriter {
+    var count = 0
+
+    mutating fn visit(_ node: LiteralSyntax) -> GreenNode? {
+        if node.value.text != "1" {
+            return node.node.green
+        }
+
+        count += 1
+        let old = node.value.green
+        return LiteralSyntax.make(value: GreenNode.token(MiniKind.Number.raw, "2", leading: old.leadingTrivia, trailing: old.trailingTrivia))
+    }
+}
+
+fn navigate(_ long: SyntaxNode, _ deep: SyntaxNode) -> Int {
+    var sum = 0
+    let arguments = AssignmentSyntax.cast(long)!.value.asCall!.arguments
+    for i in 0..<arguments.count {
+        sum += arguments[i].node.span.start
+    }
+
+    var at = AssignmentSyntax.cast(deep)!.value
+    while let binary = at.asBinary {
+        at = binary.left
+        sum += at.node.span.end
+    }
+
+    var up = at.node
+    while let parent = up.parent {
+        if parent.kind != MiniKind.Binary.raw {
+            break
+        }
+
+        sum += parent.span.end
+        up = parent
+    }
+
+    return sum
+}
+
+fn query(_ root: SyntaxNode) -> Int {
+    var tokens = 0
+    for _ in root.descendantTokens() {
+        tokens += 1
+    }
+
+    var found = 0
+    var offset = 0
+    let width = root.fullSpan.length
+    while offset < width {
+        found += root.token(at: offset)!.span.start
+        offset += 7
+    }
+
+    var literals = 0
+    for node in root.descendantNodes() {
+        if node.kind == MiniKind.Literal.raw {
+            literals += 1
+        }
+    }
+
+    return tokens + found + literals
+}
+
+fn rewrite(_ root: SyntaxNode) -> Int {
+    var twos = Twos()
+    let made = twos.rewritten(root)
+    return twos.count + made.green.width
+}
+
+fn run(_ long: SyntaxNode, _ deep: SyntaxNode) -> String {
+    let navigated = navigate(long, deep)
+    let queried = query(long) + query(deep)
+    let rewritten = rewrite(long) + rewrite(deep)
+    return "\(navigated) \(queried) \(rewritten)"
+}
+
+@bench
+fn measure(_ b: Bencher) {
+    let long = list(20000)
+    let deep = nest(1000)
+    b.check(b.iterate { run(long, deep) })
+}

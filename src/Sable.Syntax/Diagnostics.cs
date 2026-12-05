@@ -186,6 +186,7 @@ public enum ErrorCode {
     ERR_ConvenienceMustDelegate = 3141,
     ERR_EnumCaseValue = 3142,
     ERR_MissingSuperInit = 3143,
+    ERR_UnionStoredProperty = 3144,
     ERR_OpenExistentialInUnion = 3150,
     ERR_ConstGenericPredicate = 3160,
     ERR_CircularConstraint = 3170,
@@ -292,6 +293,8 @@ public enum ErrorCode {
     ERR_InvalidAutoclosure = 3515,
     ERR_AutoclosureForwarded = 3516,
     ERR_InvalidExpressionCapture = 3517,
+    // A closure made by a statement and dropped, never run (#518).
+    ERR_ClosureDropped = 3518,
 
     // ---- Format specs in interpolation (S3660-S3669) -------------------------
     ERR_FormatSpecMalformed = 3660,

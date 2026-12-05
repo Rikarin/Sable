@@ -1,0 +1,81 @@
+module Sable.IO.Compression
+
+/// LZ4's block format, alone: a block holds no length of its own, of what it
+/// is or what it decompresses to, nor a checksum. What it can match before it
+/// is a dictionary: the 64 KiB before it in the same data, or ones given.
+///
+/// ```sable
+/// let text = "a block, a block, a block of LZ4".utf8Bytes()
+/// let packed = Lz4Block.compress(text)
+/// assert(try! Lz4Block.decompress(packed, maximumLength: text.count) == text)
+/// ```
+public struct Lz4Block {
+    /// The bytes compressed, at a level from 1 to 12, the smallest; at levels
+    /// 1 and 2, faster and larger the higher the acceleration; matching the
+    /// last 64 KiB of the dictionary too.
+    public static fn compress(_ source: U8[:], level: Int = 1, acceleration: Int = 1, dictionary: U8[:] = []) -> U8[>..] {
+        var output = ByteBuffer()
+        compress(source, into: &output, level: level, acceleration: acceleration, dictionary: dictionary)
+        return output.takeBytes()
+    }
+
+    /// The bytes compressed at the buffer's end: to how many.
+    @discardable
+    public static fn compress(_ source: U8[:], into output: inout ByteBuffer, level: Int = 1, acceleration: Int = 1, dictionary: U8[:] = []) -> Int {
+        let matcher = Lz4Matcher(level: level, acceleration: acceleration)
+        let known = dictionary.count < 65536 ? dictionary.count : 65536
+        let input = Block(count: known + source.count + 64)
+        let room = Block(count: lz4Bound(source.count) + 64)
+        var written = 0
+        unsafe {
+            let start = input.address &+ known
+            NativeMemory.copy(from: dictionary[dictionary.count - known...], to: RawPtr<U8>(address: input.address))
+            NativeMemory.copy(from: source, to: RawPtr<U8>(address: start))
+            clearAfter(start &+ source.count)
+            matcher.prime(from: input.address, to: start, base: input.address)
+
+            written = matcher.compress(from: start, to: start &+ source.count, low: input.address, base: input.address, into: room.address)
+            output.append(from: RawPtr<U8>(address: room.address), byteCount: written)
+        }
+
+        return written
+    }
+
+    /// A block decompressed, to no more than so many bytes, matching the last
+    /// 64 KiB of the dictionary too.
+    public static fn decompress(_ source: U8[:], maximumLength: Int, dictionary: U8[:] = []) throws(CompressionError) -> U8[>..] {
+        var output = ByteBuffer()
+        try decompress(source, into: &output, maximumLength: maximumLength, dictionary: dictionary)
+        return output.takeBytes()
+    }
+
+    /// A block decompressed at the buffer's end: to how many.
+    @discardable
+    public static fn decompress(_ source: U8[:], into output: inout ByteBuffer, maximumLength: Int, dictionary: U8[:] = []) throws(CompressionError) -> Int {
+        precondition(maximumLength >= 0, "a block of at most \(maximumLength) bytes")
+        let known = dictionary.count < 65536 ? dictionary.count : 65536
+        let input = Block(count: source.count + 64)
+        let room = Block(count: known + maximumLength + 64)
+        var end = 0
+        unsafe {
+            NativeMemory.copy(from: source, to: RawPtr<U8>(address: input.address))
+            clearAfter(input.address &+ source.count)
+            NativeMemory.copy(from: dictionary[dictionary.count - known...], to: RawPtr<U8>(address: room.address))
+            let start = room.address &+ known
+            end = lz4DecodeBlock(input.address, source.count, into: start, low: room.address, limit: start &+ maximumLength)
+            if end < 0 {
+                throw lz4Problem(end)
+            }
+
+            output.append(from: RawPtr<U8>(address: start), byteCount: end &- start)
+            end = end &- start
+        }
+
+        return end
+    }
+
+    /// The most bytes so many can be compressed to.
+    public static fn maxCompressedLength(_ count: Int) -> Int {
+        return lz4Bound(count)
+    }
+}

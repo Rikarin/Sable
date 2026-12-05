@@ -1,0 +1,680 @@
+module Sable.IO.Archives
+
+import Sable.IO
+import Sable.IO.Hashing
+import Sable.Text
+import Sable.Time
+
+/// A coder of a 7z folder: its method's ID, how many streams it takes and
+/// makes, and its properties.
+struct SevenZipCoder {
+    let method: U8[>..]
+    let inputs: Int
+    let outputs: Int
+    let properties: U8[>..]
+}
+
+/// A 7z folder: coders whose streams are bound one to another, the first
+/// taking the archive's packed streams, the last making the folder's bytes.
+/// Its streams are numbered across its coders, in their order: a coder's
+/// inputs (the packed side) and its outputs.
+struct SevenZipFolder {
+    var coders: SevenZipCoder[>..]
+
+    /// Each bind pair: an input, and the output it is fed from.
+    var boundInputs: Int[>..]
+    var boundOutputs: Int[>..]
+
+    /// The inputs fed from packed streams, in their order, and the first of
+    /// those streams, of the archive's.
+    var packedInputs: Int[>..]
+    var firstPacked: Int
+
+    /// Each output's size, and the CRC of the folder's bytes, if it is given.
+    var outputSizes: Int[>..]
+    var crc: U32?
+
+    /// The output that is the folder's bytes: none feeds an input.
+    var mainOutput: Int => self.unbound()
+
+    fn unbound() -> Int {
+        var i = 0
+        while i < outputSizes.count {
+            if !boundOutputs.contains(i) {
+                return i
+            }
+
+            i += 1
+        }
+
+        return 0
+    }
+
+    /// How many bytes the folder is.
+    var size: Int => outputSizes.isEmpty ? 0 : outputSizes[self.mainOutput]
+
+    /// The first input of a coder, and the coder an output is of.
+    fn firstInput(of coder: Int) -> Int {
+        var first = 0
+        var k = 0
+        while k < coder {
+            first += coders[k].inputs
+            k += 1
+        }
+
+        return first
+    }
+
+    fn coder(ofOutput output: Int) -> Int {
+        var first = 0
+        var k = 0
+        while k < coders.count {
+            if output < first + coders[k].outputs {
+                return k
+            }
+
+            first += coders[k].outputs
+            k += 1
+        }
+
+        return 0
+    }
+}
+
+/// What a 7z archive's streams are: where its packed streams are and how
+/// long, its folders, and the files' streams in each folder.
+struct SevenZipStreams {
+    var packPosition: Int = 0
+    var packSizes: Int[>..] = []
+    var folders: SevenZipFolder[>..] = []
+
+    /// How many files' streams each folder has, and each one's size and CRC.
+    var streamCounts: Int[>..] = []
+    var streamSizes: Int[>..] = []
+    var streamCrcs: U32?[>..] = []
+}
+
+/// A file as the header lists it.
+struct SevenZipItem {
+    var name: String = ""
+    var hasStream: Bool = true
+    var isEmptyFile: Bool = false
+    var isAnti: Bool = false
+    var created: UtcDateTime? = none
+    var accessed: UtcDateTime? = none
+    var modified: UtcDateTime? = none
+    var attributes: U32? = none
+}
+
+/// A 7z header read, a byte at a time. What is wrong in it is
+/// `IoError.InvalidData`, and what is not read here `.Unsupported`.
+struct SevenZipParser {
+    let bytes: U8[>..]
+    var at: Int
+
+    init(_ bytes: U8[>..]) {
+        self.bytes = bytes
+        at = 0
+    }
+
+    static fn corrupt(_ what: String) -> IoError {
+        return .InvalidData(what: "the 7z archive is damaged: \(what)")
+    }
+
+    var left: Int => bytes.count - at
+
+    mutating fn byte() throws(IoError) -> Int {
+        if at >= bytes.count {
+            throw SevenZipParser.corrupt("its header ends early")
+        }
+
+        at += 1
+        return Int(bytes[at - 1])
+    }
+
+    /// A number as 7z writes one: as many bytes after the first as it has
+    /// high bits set, the low first, and its other bits the highest.
+    mutating fn number() throws(IoError) -> Int {
+        let first = try self.byte()
+        var mask = 0x80
+        var value: U64 = 0
+        var i = 0
+        while i < 8 {
+            if (first & mask) == 0 {
+                value = value | (U64(first & (mask - 1)) << U64(8 * i))
+                break
+            }
+
+            value = value | (U64(try self.byte()) << U64(8 * i))
+            mask = mask >> 1
+            i += 1
+        }
+
+        if value > U64(1) << 62 {
+            throw SevenZipParser.corrupt("a number larger than there can be")
+        }
+
+        return Int(value)
+    }
+
+    /// A number of things, each of which takes at least 'size' bytes of
+    /// what is left (or bits, where 'bits').
+    mutating fn count(each size: Int, bits: Bool = false) throws(IoError) -> Int {
+        let n = try self.number()
+        let room = bits ? self.left * 8 : self.left / size
+        if n > room {
+            throw SevenZipParser.corrupt("more things than it has room for")
+        }
+
+        return n
+    }
+
+    mutating fn u32() throws(IoError) -> U32 {
+        if self.left < 4 {
+            throw SevenZipParser.corrupt("its header ends early")
+        }
+
+        at += 4
+        return bytes.readU32(at: at - 4, endian: .Little)
+    }
+
+    mutating fn u64() throws(IoError) -> U64 {
+        if self.left < 8 {
+            throw SevenZipParser.corrupt("its header ends early")
+        }
+
+        at += 8
+        return bytes.readU64(at: at - 8, endian: .Little)
+    }
+
+    mutating fn skip(_ count: Int) throws(IoError) {
+        if count < 0 || count > self.left {
+            throw SevenZipParser.corrupt("its header ends early")
+        }
+
+        at += count
+    }
+
+    mutating fn expect(_ id: Int, _ what: String) throws(IoError) {
+        if try self.byte() != id {
+            throw SevenZipParser.corrupt("\(what) is not where it should be")
+        }
+    }
+
+    /// So many bits, the highest of each byte first.
+    mutating fn bits(_ count: Int) throws(IoError) -> Bool[>..] {
+        if (count + 7) / 8 > self.left {
+            throw SevenZipParser.corrupt("its header ends early")
+        }
+
+        var all = Bool[>..](repeating: false, count: count)
+        var i = 0
+        while i < count {
+            all[i] = ((Int(bytes[at + i / 8]) >> (7 - i % 8)) & 1) == 1
+            i += 1
+        }
+
+        at += (count + 7) / 8
+        return all
+    }
+
+    /// So many bits, or all of them set where the first byte says so.
+    mutating fn defined(_ count: Int) throws(IoError) -> Bool[>..] {
+        if try self.byte() != 0 {
+            return Bool[>..](repeating: true, count: count)
+        }
+
+        return try self.bits(count)
+    }
+
+    /// CRCs of so many things, of those that have one.
+    mutating fn digests(_ count: Int) throws(IoError) -> U32?[>..] {
+        let defined = try self.defined(count)
+        var all = U32?[>..](repeating: none, count: count)
+        var i = 0
+        while i < count {
+            if defined[i] {
+                all[i] = try self.u32()
+            }
+
+            i += 1
+        }
+
+        return all
+    }
+
+    /// Streams' information: where they are, how they are coded, and the
+    /// files' streams in them.
+    mutating fn streams() throws(IoError) -> SevenZipStreams {
+        var streams = SevenZipStreams()
+        var id = try self.byte()
+        if id == 0x06 {
+            try self.packInfo(&streams)
+            id = try self.byte()
+        }
+
+        if id == 0x07 {
+            try self.unpackInfo(&streams)
+            id = try self.byte()
+        }
+
+        // One stream of each folder, unless it says otherwise.
+        streams.streamCounts = Int[>..](repeating: 1, count: streams.folders.count)
+        if id == 0x08 {
+            try self.subStreamsInfo(&streams)
+            id = try self.byte()
+        } else {
+            for folder in streams.folders {
+                streams.streamSizes.append(folder.size)
+                streams.streamCrcs.append(folder.crc)
+            }
+        }
+
+        if id != 0 {
+            throw SevenZipParser.corrupt("its streams' information does not end")
+        }
+
+        // The folders' packed streams, one after another.
+        var first = 0
+        var k = 0
+        while k < streams.folders.count {
+            streams.folders[k].firstPacked = first
+            first += streams.folders[k].packedInputs.count
+            k += 1
+        }
+
+        if first > streams.packSizes.count {
+            throw SevenZipParser.corrupt("its folders have more packed streams than it")
+        }
+
+        return streams
+    }
+
+    mutating fn packInfo(_ streams: inout SevenZipStreams) throws(IoError) {
+        streams.packPosition = try self.number()
+        let count = try self.count(each: 1)
+        var id = try self.byte()
+        while id != 0 {
+            if id == 0x09 {
+                var i = 0
+                while i < count {
+                    streams.packSizes.append(try self.number())
+                    i += 1
+                }
+            } else if id == 0x0A {
+                _ = try self.digests(count)
+            } else {
+                try self.skip(try self.number())
+            }
+
+            id = try self.byte()
+        }
+
+        if streams.packSizes.count != count {
+            throw SevenZipParser.corrupt("its packed streams have no sizes")
+        }
+    }
+
+    mutating fn unpackInfo(_ streams: inout SevenZipStreams) throws(IoError) {
+        try self.expect(0x0B, "a list of folders")
+        let count = try self.count(each: 2)
+        if try self.byte() != 0 {
+            throw IoError.Unsupported(what: "a 7z archive whose folders are elsewhere")
+        }
+
+        var i = 0
+        while i < count {
+            streams.folders.append(try self.folder())
+            i += 1
+        }
+
+        try self.expect(0x0C, "the folders' sizes")
+        var k = 0
+        while k < streams.folders.count {
+            var o = 0
+            while o < streams.folders[k].outputSizes.count {
+                streams.folders[k].outputSizes[o] = try self.number()
+                o += 1
+            }
+
+            k += 1
+        }
+
+        var id = try self.byte()
+        while id != 0 {
+            if id == 0x0A {
+                let crcs = try self.digests(streams.folders.count)
+                var f = 0
+                while f < crcs.count {
+                    streams.folders[f].crc = crcs[f]
+                    f += 1
+                }
+            } else {
+                try self.skip(try self.number())
+            }
+
+            id = try self.byte()
+        }
+    }
+
+    mutating fn folder() throws(IoError) -> SevenZipFolder {
+        let count = try self.number()
+        if count < 1 || count > 64 {
+            throw SevenZipParser.corrupt("a folder of \(count) coders")
+        }
+
+        var coders: SevenZipCoder[>..] = []
+        var inputs = 0
+        var outputs = 0
+        var i = 0
+        while i < count {
+            let flags = try self.byte()
+            if (flags & 0x80) != 0 {
+                throw IoError.Unsupported(what: "a 7z coder with other methods after it")
+            }
+
+            let size = flags & 0x0F
+            if size > self.left {
+                throw SevenZipParser.corrupt("its header ends early")
+            }
+
+            let method = bytes[at..<at + size].toArray()
+            at += size
+            var ins = 1
+            var outs = 1
+            if (flags & 0x10) != 0 {
+                ins = try self.number()
+                outs = try self.number()
+                if ins < 1 || ins > 64 || outs < 1 || outs > 64 {
+                    throw SevenZipParser.corrupt("a coder of \(ins) streams in and \(outs) out")
+                }
+            }
+
+            var properties: U8[>..] = []
+            if (flags & 0x20) != 0 {
+                let length = try self.number()
+                if length > self.left {
+                    throw SevenZipParser.corrupt("its header ends early")
+                }
+
+                properties = bytes[at..<at + length].toArray()
+                at += length
+            }
+
+            coders.append(SevenZipCoder(method: method, inputs: ins, outputs: outs, properties: properties))
+            inputs += ins
+            outputs += outs
+            i += 1
+        }
+
+        var folder = SevenZipFolder(coders: coders, boundInputs: [], boundOutputs: [], packedInputs: [], firstPacked: 0, outputSizes: Int[>..](repeating: 0, count: outputs), crc: none)
+        var b = 0
+        while b < outputs - 1 {
+            let input = try self.number()
+            let output = try self.number()
+            if input >= inputs || output >= outputs || folder.boundInputs.contains(input) || folder.boundOutputs.contains(output) {
+                throw SevenZipParser.corrupt("a folder's streams bound wrongly")
+            }
+
+            folder.boundInputs.append(input)
+            folder.boundOutputs.append(output)
+            b += 1
+        }
+
+        let packed = inputs - (outputs - 1)
+        if packed < 1 {
+            throw SevenZipParser.corrupt("a folder of no packed streams")
+        }
+
+        if packed == 1 {
+            var k = 0
+            while k < inputs {
+                if !folder.boundInputs.contains(k) {
+                    folder.packedInputs.append(k)
+                    break
+                }
+
+                k += 1
+            }
+        } else {
+            var k = 0
+            while k < packed {
+                let input = try self.number()
+                if input >= inputs || folder.boundInputs.contains(input) || folder.packedInputs.contains(input) {
+                    throw SevenZipParser.corrupt("a folder's streams bound wrongly")
+                }
+
+                folder.packedInputs.append(input)
+                k += 1
+            }
+        }
+
+        if folder.packedInputs.count != packed {
+            throw SevenZipParser.corrupt("a folder's streams bound wrongly")
+        }
+
+        return folder
+    }
+
+    mutating fn subStreamsInfo(_ streams: inout SevenZipStreams) throws(IoError) {
+        var id = try self.byte()
+        if id == 0x0D {
+            var total = 0
+            var k = 0
+            while k < streams.folders.count {
+                let n = try self.number()
+                total += n
+                if total > bytes.count * 8 + streams.folders.count {
+                    throw SevenZipParser.corrupt("more streams than files")
+                }
+
+                streams.streamCounts[k] = n
+                k += 1
+            }
+
+            id = try self.byte()
+        }
+
+        var hasSizes = id == 0x09
+        var k = 0
+        while k < streams.folders.count {
+            let n = streams.streamCounts[k]
+            if n == 0 {
+                k += 1
+                continue
+            }
+
+            var sum = 0
+            var i = 0
+            while i < n - 1 {
+                if !hasSizes {
+                    throw SevenZipParser.corrupt("a folder's streams have no sizes")
+                }
+
+                let size = try self.number()
+                sum += size
+                streams.streamSizes.append(size)
+                i += 1
+            }
+
+            if sum > streams.folders[k].size {
+                throw SevenZipParser.corrupt("a folder's streams are larger than it")
+            }
+
+            streams.streamSizes.append(streams.folders[k].size - sum)
+            k += 1
+        }
+
+        if hasSizes {
+            id = try self.byte()
+        }
+
+        // The CRCs of the streams that have none from their folder.
+        var unknown = 0
+        k = 0
+        while k < streams.folders.count {
+            let n = streams.streamCounts[k]
+            if n != 1 || streams.folders[k].crc == none {
+                unknown += n
+            }
+
+            k += 1
+        }
+
+        var given = U32?[>..](repeating: none, count: unknown)
+        while id != 0 {
+            if id == 0x0A {
+                given = try self.digests(unknown)
+            } else {
+                try self.skip(try self.number())
+            }
+
+            id = try self.byte()
+        }
+
+        var g = 0
+        k = 0
+        while k < streams.folders.count {
+            let n = streams.streamCounts[k]
+            if n == 1 && streams.folders[k].crc != none {
+                streams.streamCrcs.append(streams.folders[k].crc)
+            } else {
+                var i = 0
+                while i < n {
+                    streams.streamCrcs.append(given[g])
+                    g += 1
+                    i += 1
+                }
+            }
+
+            k += 1
+        }
+
+        hasSizes = false
+    }
+
+    /// The files' list.
+    mutating fn files() throws(IoError) -> SevenZipItem[>..] {
+        let count = try self.count(each: 1, bits: true)
+        var items = SevenZipItem[>..](repeating: SevenZipItem(), count: count)
+        var empty: Bool[>..] = []
+        var emptyCount = 0
+        while true {
+            let id = try self.byte()
+            if id == 0 {
+                break
+            }
+
+            let size = try self.number()
+            if size > self.left {
+                throw SevenZipParser.corrupt("its header ends early")
+            }
+
+            let end = at + size
+            match id {
+                case 0x0E => {
+                    empty = try self.bits(count)
+                    emptyCount = 0
+                    var i = 0
+                    while i < count {
+                        items[i].hasStream = !empty[i]
+                        emptyCount += empty[i] ? 1 : 0
+                        i += 1
+                    }
+                }
+                case 0x0F | 0x10 => {
+                    let flags = try self.bits(emptyCount)
+                    var e = 0
+                    var i = 0
+                    while i < count {
+                        if !items[i].hasStream {
+                            if id == 0x0F {
+                                items[i].isEmptyFile = flags[e]
+                            } else {
+                                items[i].isAnti = flags[e]
+                            }
+
+                            e += 1
+                        }
+
+                        i += 1
+                    }
+                }
+                case 0x11 => {
+                    if try self.byte() != 0 {
+                        throw IoError.Unsupported(what: "a 7z archive whose names are elsewhere")
+                    }
+
+                    var units: U16[>..] = []
+                    var i = 0
+                    while at + 1 < end && i < count {
+                        let unit = bytes.readU16(at: at, endian: .Little)
+                        at += 2
+                        if unit == 0 {
+                            items[i].name = String.fromUtf16Lossy(units)
+                            units = []
+                            i += 1
+                        } else {
+                            units.append(unit)
+                        }
+                    }
+
+                    if i != count {
+                        throw SevenZipParser.corrupt("its files' names are fewer than its files")
+                    }
+                }
+                case 0x12 | 0x13 | 0x14 => {
+                    let defined = try self.defined(count)
+                    if try self.byte() != 0 {
+                        throw IoError.Unsupported(what: "a 7z archive whose times are elsewhere")
+                    }
+
+                    var i = 0
+                    while i < count {
+                        if defined[i] {
+                            let time = SevenZipParser.time(try self.u64())
+                            if id == 0x12 {
+                                items[i].created = time
+                            } else if id == 0x13 {
+                                items[i].accessed = time
+                            } else {
+                                items[i].modified = time
+                            }
+                        }
+
+                        i += 1
+                    }
+                }
+                case 0x15 => {
+                    let defined = try self.defined(count)
+                    if try self.byte() != 0 {
+                        throw IoError.Unsupported(what: "a 7z archive whose attributes are elsewhere")
+                    }
+
+                    var i = 0
+                    while i < count {
+                        if defined[i] {
+                            items[i].attributes = try self.u32()
+                        }
+
+                        i += 1
+                    }
+                }
+                case _ => { }
+            }
+
+            if at > end {
+                throw SevenZipParser.corrupt("a property of its files is longer than it says")
+            }
+
+            at = end
+        }
+
+        return items
+    }
+
+    /// A Windows FILETIME: hundreds of nanoseconds since 1601.
+    static fn time(_ ticks: U64) -> UtcDateTime {
+        return UtcDateTime.fromUnix(Int(ticks / 10_000_000) - 11_644_473_600)
+    }
+}

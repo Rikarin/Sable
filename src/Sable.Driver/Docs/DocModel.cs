@@ -42,8 +42,15 @@ public sealed class DocEntry {
 
     public bool IsType => Symbol is NamedTypeSymbol;
 
+    /// <summary>
+    ///     The last part of its <see cref="Id" />: its name, with <c>-2</c>,
+    ///     <c>-3</c>… for an overload. Not what follows the Id's last
+    ///     <c>/</c>, which an operator's name may hold.
+    /// </summary>
+    public string Leaf => Id.EndsWith($"/{Name}", StringComparison.Ordinal) ? Name : Name + Id[Id.LastIndexOf('-')..];
+
     /// <summary>The anchor within its type's page: its name, and a number for an overload.</summary>
-    public string Anchor => Sanitise(Id[(Id.LastIndexOf('/') + 1)..]);
+    public string Anchor => Sanitise(Leaf);
 
     /// <summary>A name as an HTML id that needs no escaping: an operator's characters spelled in hex.</summary>
     public static string Sanitise(string name) {

@@ -19,11 +19,16 @@ namespace Sable.SIL;
 ///     summaries are; a callee not known here reads them.
 /// </remarks>
 public static class StackHeaders {
-    /// <summary>For every function, which of its parameters' headers it may read.</summary>
+    /// <summary>
+    ///     For every function, which of its parameters' headers it may read:
+    ///     of an object, any of it; of an array of elements held in registers,
+    ///     more than its count and the address of its elements, which is all
+    ///     a function that only counts and reads it reads (<see cref="FollowArray" />).
+    /// </summary>
     public static IReadOnlyDictionary<string, bool[]> Summarise(SilModule module) {
         var summaries = new Dictionary<string, bool[]>();
         foreach (var function in module.Functions) {
-            summaries[function.Name] = function.Type.Parameters.Select(static p => !IsReference(p) && p is not ThickFunctionType).ToArray();
+            summaries[function.Name] = function.Type.Parameters.Select(static p => !IsReference(p) && p is not ThickFunctionType && !InRegisters(p)).ToArray();
             if (function.Blocks.Count == 0) {
                 Array.Fill(summaries[function.Name], true);
             }
@@ -47,7 +52,8 @@ public static class StackHeaders {
                         uses[function] = functionUses = new Uses(function);
                     }
 
-                    if (Follow(function.Entry.Arguments[i], functionUses, summaries).Reads) {
+                    var argument = function.Entry.Arguments[i];
+                    if (argument.Type is ArrayType ? FollowArray(argument, functionUses, summaries).Reads : Follow(argument, functionUses, summaries).Reads) {
                         summary[i] = true;
                         changed = true;
                     }
@@ -109,6 +115,59 @@ public static class StackHeaders {
     }
 
     /// <summary>
+    ///     How many elements past its own an array literal in the frame,
+    ///     which keeps its header, is given room for: one for each append to
+    ///     a slot it is stored in, when none of them is in a loop and so they
+    ///     are counted, within <paramref name="bytes" /> in all. Grown so, it
+    ///     appends where it is, with no call and nothing moved to the heap;
+    ///     grown past them, the runtime moves its elements as before.
+    /// </summary>
+    public static int Room(BuiltinInst literal, int elementSize, int bytes = 256) {
+        if (literal.Block?.Function is not { } function || elementSize <= 0) {
+            return 0;
+        }
+
+        var uses = new Uses(function);
+        var appends = 0;
+        foreach (var user in uses.Of(literal)) {
+            if (user is not StoreInst { Address: AllocStackInst slot } store || !ReferenceEquals(store.Value, literal)) {
+                continue;
+            }
+
+            foreach (var use in uses.Of(slot)) {
+                if (use is BuiltinInst { Name: "array_append" } append && ReferenceEquals(append.Operands[0], slot)) {
+                    if (Cycles(append.Block)) {
+                        return 0;
+                    }
+
+                    appends++;
+                }
+            }
+        }
+
+        return appends * elementSize <= bytes ? appends : 0;
+    }
+
+    /// <summary>Whether a block can be reached again from itself.</summary>
+    static bool Cycles(SilBlock block) {
+        var seen = new HashSet<SilBlock>();
+        var pending = new Stack<SilBlock>(block.Successors);
+        while (pending.TryPop(out var next)) {
+            if (next == block) {
+                return true;
+            }
+
+            if (seen.Add(next)) {
+                foreach (var successor in next.Successors) {
+                    pending.Push(successor);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     ///     The array literals a function makes in its frame with no header:
     ///     its elements alone, the count a constant. An array's header — its
     ///     metadata, count, capacity, the address of its elements, and the
@@ -125,18 +184,18 @@ public static class StackHeaders {
     ///     taken out of one are used for only these. A loop over it borrows
     ///     it (<see cref="BorrowLets" />), into a slot that only reads it.
     /// </summary>
-    public static HeaderlessArrays FindArrays(SilFunction function) {
+    public static HeaderlessArrays FindArrays(SilFunction function, Func<IReadOnlyDictionary<string, bool[]>> summarise) {
         var literals = function.Blocks.SelectMany(static b => b.Instructions)
             .OfType<BuiltinInst>()
-            .Where(static b => b is { Name: "array_literal_stack", Type: ArrayType { Element: var element } }
-                && !SilType.IsIndirect(element) && !SilType.IsInMemory(element))
+            .Where(static b => b is { Name: "array_literal_stack" } && InRegisters(b.Type))
             .ToList();
-        if (literals.Count == 0) {
+        if (literals.Count == 0 || function.Module is null) {
             return HeaderlessArrays.None;
         }
 
+        var summaries = summarise();
         var uses = new Uses(function);
-        var flows = literals.ToDictionary(l => l, l => FollowArray(l, uses));
+        var flows = literals.ToDictionary(l => l, l => FollowArray(l, uses, summaries));
 
         // A value or slot two arrays may reach is left to the header.
         var owner = new Dictionary<SilValue, BuiltinInst>();
@@ -159,6 +218,10 @@ public static class StackHeaders {
             }
 
             result.Arrays.Add(literal);
+            if (flow.Lent) {
+                result.Lent.Add(literal);
+            }
+
             foreach (var holder in flow.Values.Concat(flow.Slots)) {
                 result.Holders[holder] = literal;
             }
@@ -171,8 +234,18 @@ public static class StackHeaders {
         return result;
     }
 
-    /// <summary>Where an array literal goes, and whether anything there may read its header (<see cref="FindArrays" />).</summary>
-    static Flow FollowArray(BuiltinInst literal, Uses uses) {
+    /// <summary>An array whose elements are held in registers: one that may be its elements alone.</summary>
+    static bool InRegisters(SilType type) => type is ArrayType { Element: var element } && !SilType.IsIndirect(element) && !SilType.IsInMemory(element);
+
+    /// <summary>
+    ///     Where an array goes — a literal, or a parameter, borrowed — and
+    ///     whether anything there may read its header (<see cref="FindArrays" />).
+    ///     A callee may be lent it where it only counts and reads it: it reads
+    ///     the count and the elements' address of a header, and nothing else.
+    ///     A parameter is only read: nothing written, stored over or let go of.
+    /// </summary>
+    static Flow FollowArray(SilValue root, Uses uses, IReadOnlyDictionary<string, bool[]> summaries) {
+        var parameter = root is SilArgument;
         var flow = new Flow();
         var pending = new Stack<SilValue>();
         var arguments = new List<SilArgument>();
@@ -188,7 +261,7 @@ public static class StackHeaders {
         static bool First(BuiltinInst builtin, SilValue value) =>
             builtin.Operands.Count > 0 && ReferenceEquals(builtin.Operands[0], value) && !builtin.Operands.Skip(1).Any(o => ReferenceEquals(o, value));
 
-        Push(literal);
+        Push(root);
         while (pending.TryPop(out var current) && !flow.Reads) {
             if (current is AllocStackInst slot) {
                 // An unmanaged slot holds a borrow of it (a loop's, BorrowLets): read, never released.
@@ -227,6 +300,12 @@ public static class StackHeaders {
         bool Slot(AllocStackInst slot) {
             foreach (var user in uses.Of(slot)) {
                 switch (user) {
+                    // A loop's array let go as the loop ends: its elements
+                    // released there, the slot left empty for its destroy.
+                    case StoreInst emptying when !parameter && ReferenceEquals(emptying.Address, slot) && PromoteToStack.Emptying(emptying):
+                        flow.Destroys.Add(emptying);
+                        break;
+
                     case StoreInst store when ReferenceEquals(store.Address, slot) && !ReferenceEquals(store.Value, slot):
                         stores.Add(store);
                         break;
@@ -236,7 +315,7 @@ public static class StackHeaders {
                         Push(user);
                         break;
 
-                    case DestroyAddrInst { Uncounted: true }:
+                    case DestroyAddrInst { Uncounted: true } when !parameter:
                         flow.Destroys.Add(user);
                         break;
 
@@ -245,7 +324,7 @@ public static class StackHeaders {
 
                     // Written or addressed in place: the only reference, its elements where they were made.
                     case BuiltinInst { Name: "array_set" or "array_set_unique" or "array_element_addr" or "array_element_addr_unique" or "array_make_unique" } change
-                        when First(change, slot):
+                        when !parameter && First(change, slot):
                         break;
 
                     default:
@@ -262,13 +341,20 @@ public static class StackHeaders {
                 case EndBorrowInst:
                     return true;
 
-                case DestroyValueInst { Uncounted: true }:
+                case DestroyValueInst { Uncounted: true } when !parameter:
                     flow.Destroys.Add(user);
                     return true;
 
                 case StoreInst store when ReferenceEquals(store.Value, value) && store.Address is AllocStackInst slot:
                     Push(slot);
                     return true;
+
+                // Lent to a function that only counts and reads it.
+                case ApplyInst apply:
+                    return Lend(apply.Callee, apply.Arguments, value);
+
+                case TryApplyInst apply:
+                    return Lend(apply.Callee, apply.Arguments, value);
 
                 case BranchInst branch:
                     for (var i = 0; i < branch.Operands.Count; i++) {
@@ -300,6 +386,28 @@ public static class StackHeaders {
                 default:
                     return false;
             }
+        }
+
+        // Each argument it is must be a parameter its function only counts and reads.
+        bool Lend(SilValue callee, IEnumerable<SilValue> arguments, SilValue value) {
+            if (ReferenceEquals(callee, value) || callee is not FunctionRefInst reference || !summaries.TryGetValue(reference.Function, out var summary)) {
+                return false;
+            }
+
+            var i = 0;
+            foreach (var argument in arguments) {
+                if (ReferenceEquals(argument, value)) {
+                    if (i >= summary.Length || summary[i]) {
+                        return false;
+                    }
+
+                    flow.Lent = true;
+                }
+
+                i++;
+            }
+
+            return true;
         }
     }
 
@@ -601,6 +709,13 @@ public sealed class HeaderlessArrays {
 
     /// <summary>Each such literal: its count is its operands'.</summary>
     public HashSet<BuiltinInst> Arrays { get; } = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>
+    ///     Those lent to a function that only counts and reads them: laid out
+    ///     as a header and the elements after it, of the header only the
+    ///     count, the capacity and the elements' address written.
+    /// </summary>
+    public HashSet<BuiltinInst> Lent { get; } = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>The values that are such an array, and the slots that hold one.</summary>
     public Dictionary<SilValue, BuiltinInst> Holders { get; } = new(ReferenceEqualityComparer.Instance);

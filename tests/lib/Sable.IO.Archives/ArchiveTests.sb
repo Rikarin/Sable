@@ -1,0 +1,158 @@
+module ArchiveTests
+
+// Archives of any format, opened by what they are: tar, compressed by each
+// format or not, zip and 7z.
+
+import ArchiveData
+import Sable.IO
+import Sable.IO.Archives
+import Sable.IO.Compression
+import Sable.Testing
+import Sable.Text
+
+/// What 7-Zip 24 wrote, by LZMA2, of a.txt, c.bin and dir/empty.txt.
+let sevenZip: String = [
+    "377abcaf271c000436fe0f96b30000000000000021000000000000004defe381e0030b00455d002a1a08a2032566f14b",
+    "78c5a205ff2ee6d9d2201aad34f8e21de84136fadc0669bb3ce410342709ebb366e3ed3798ed925f65d2a8420cdb296c",
+    "ed8f0a426d79410713029400000000813307ae0fd29aba3d40c090d2ff7d694d8f73d83d41e6c558ceab9ea006d54f79",
+    "6c915a08d756c99e67defc5151a486c52ee922a8435c663cc71aac46607551171a13a1cb84ad5d52679fba02dcde7cf8",
+    "652a41ff2d0a8a7935e1a9f892b9b070b6fa5117064d01096600070b01000123030101055d001000000c80920a010327",
+    "e0550000"
+].joined(separator: "")
+
+let compressions: String[>..] = ["tar", "tar.gz", "tgz", "tar.zz", "tar.zst", "tar.br", "tar.lz4", "tar.sz", "tar.bz2", "tar.xz", "tar.lzma", "tar.lz"]
+
+@test(arguments: compressions)
+fn tarIsOpenedHoweverItIsCompressed(_ name: String, temp: TemporaryFiles) throws {
+    try makeTree(temp.path.appending("in"))
+    let path = temp.path.appending("a.\(name)")
+    try Tar.create(path, from: temp.path.appending("in"))
+    let archive = try Archive.open(path)
+    let ending = name.split(separator: '.').last!
+    expect(archive.format == .Tar, name)
+    expect(archive.compression == (ending == "tar" ? none : CompressionFormat.of(fileExtension: ending)), name)
+    let large = require(archive.entries.first { $0.name == "sub/large.bin" }, name)
+    expect(large.size == 700_000 && !large.isDirectory && !large.isSymlink && large.modified != none, name)
+    expect((try archive.read(large)) == bytes(700_000), name)
+    expect(archive.entries.first { $0.name == "sub/deeper" }!.isDirectory, name)
+    expect(problem { try archive.read(large, limit: 10) }.contains("'sub/large.bin' has more than 10 bytes"), name)
+    try archive.extract(to: temp.path.appending("out-\(name)"))
+    expect(try isTree(temp.path.appending("out-\(name)")), name)
+    // By how it begins, whatever its name.
+    if ending != "br" && ending != "zz" {
+        try File.copy(from: path, to: temp.path.appending("unnamed-\(name)"))
+        expect((try Archive.open(temp.path.appending("unnamed-\(name)"))).compression == archive.compression, name)
+    }
+}
+
+@test
+fn linksOfTarAreRead(temp: TemporaryFiles) throws {
+    let writer = TarWriter(MemoryStream())
+    try writer.add(TarEntry("a.txt", size: 5), "hello".utf8Bytes())
+    var link = TarEntry("soft", kind: .Symlink)
+    link.linkTarget = "a.txt"
+    try writer.add(link)
+    var hard = TarEntry("hard", kind: .HardLink)
+    hard.linkTarget = "a.txt"
+    try writer.add(hard)
+    hard.name = "nowhere"
+    hard.linkTarget = "missing"
+    try writer.add(hard)
+    try writer.finish()
+    let path = temp.path.appending("links.tar")
+    try File.writeBytes(path, writer.inner.bytes)
+    let archive = try Archive.open(path)
+    expect(archive.entries.map { $0.name } == ["a.txt", "soft", "hard", "nowhere"])
+    expect(archive.entries[1].isSymlink && archive.entries[1].size == 0)
+    expect((try archive.read(archive.entries[1])) == "a.txt".utf8Bytes())
+    expect(archive.entries[2].size == 5 && !archive.entries[2].isSymlink)
+    expect((try archive.read(archive.entries[2])) == "hello".utf8Bytes())
+    expect(archive.entries[3].size == 0)
+    expect(problem { try archive.read(archive.entries[3]) }.contains("'nowhere' is a link to no file before it"))
+}
+
+@test
+fn zipIsOpened(temp: TemporaryFiles) throws {
+    try makeTree(temp.path.appending("in"))
+    try Zip.create(temp.path.appending("a.zip"), from: temp.path.appending("in"))
+    // Its name does not matter.
+    try File.copy(from: temp.path.appending("a.zip"), to: temp.path.appending("a.bin"))
+    let archive = try Archive.open(temp.path.appending("a.bin"))
+    expect(archive.format == .Zip && archive.compression == none)
+    let text = require(archive.entries.first { $0.name == "a.txt" })
+    expect(text.size == 5 && text.mode != none)
+    expect((try archive.read(text)) == "hello".utf8Bytes())
+    expect(archive.entries.first { $0.name == "sub/deeper" }!.isDirectory)
+    try archive.extract(to: temp.path.appending("out"))
+    expect(try isTree(temp.path.appending("out")))
+}
+
+@test
+fn sevenZipIsOpened(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("a.7z")
+    try File.writeBytes(path, try Hex.decode(sevenZip))
+    let archive = try Archive.open(path)
+    expect(archive.format == .SevenZip && archive.compression == none)
+    expect(archive.entries.map { $0.name }.sorted() == ["a.txt", "c.bin", "dir", "dir/empty.txt"])
+    let text = require(archive.entries.first { $0.name == "a.txt" })
+    expect((try archive.read(text)).count == 360 && text.size == 360 && text.modified == none)
+    expect(archive.entries.first { $0.name == "dir" }!.isDirectory)
+    try archive.extract(to: temp.path.appending("out"))
+    expect((try File.readBytes(temp.path.appending("out/c.bin"))).count == 420)
+}
+
+@test(arguments: [("empty", ""), ("text", "this is no archive, and much shorter than a tar header"), ("zeros", "\0")])
+fn whatIsNoArchiveIsSaid(_ name: String, _ text: String, temp: TemporaryFiles) throws {
+    let path = temp.path.appending(name)
+    var bytes = text.utf8Bytes()
+    if name == "zeros" {
+        bytes = U8[>..](repeating: 0, count: 100)
+    }
+
+    try File.writeBytes(path, bytes)
+    expect(problem { try Archive.open(path) }.contains("an archive in no format known: not tar, zip or 7z"), name)
+}
+
+@test
+fn anEmptyTarIsOpened(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("empty.tar")
+    try File.writeBytes(path, U8[>..](repeating: 0, count: 1024))
+    let archive = try Archive.open(path)
+    expect(archive.format == .Tar && archive.entries.isEmpty)
+}
+
+@test
+fn aZipNamedSoIsTriedAsOne(temp: TemporaryFiles) throws {
+    // What is called a zip and is no tar is opened as a zip, and says why
+    // it is not one.
+    let path = temp.path.appending("a.zip")
+    try File.writeBytes(path, U8[>..](repeating: 7, count: 600))
+    expect(problem { try Archive.open(path) } != "nothing")
+    expect(!problem { try Archive.open(path) }.contains("no format known"))
+}
+
+#if os(windows)
+/// A junction, the link to a directory that Windows lets anyone make, is
+/// archived as a link, its target with '/' between names, as archives have.
+@test
+fn aJunctionIsArchivedAsALink(temp: TemporaryFiles) async throws {
+    let tree = temp.path.appending("in")
+    let outside = temp.path.appending("outside")
+    try Directory.create(tree)
+    try Directory.create(outside)
+    try File.write(tree.appending("a.txt"), "hello")
+    let made = await run("cmd", ["/c", "mklink", "/J", "\(tree.appending("link"))", "\(outside)"], in: temp.path)
+    require(made != none, "mklink /J")
+    let target = "\(outside)".replacing("\\", with: "/")
+    expect(!target.contains("\\") && target.contains("/"))
+    try Zip.create(temp.path.appending("a.zip"), from: tree)
+    try Tar.create(temp.path.appending("a.tar"), from: tree)
+    for name in ["a.zip", "a.tar"] {
+        let archive = try Archive.open(temp.path.appending(name))
+        expect(archive.entries.map { $0.name }.sorted() == ["a.txt", "link"], name)
+        let link = require(archive.entries.first { $0.name == "link" }, name)
+        expect(link.isSymlink && !link.isDirectory, name)
+        expect((try archive.read(link)) == target.utf8Bytes(), name)
+    }
+}
+#endif

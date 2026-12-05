@@ -1,0 +1,713 @@
+module PipelineTests
+
+// The pipeline (Sable.Logging): minimum levels, overrides and switches,
+// filters, enrichers, sub-loggers, batching, retries and the durable
+// buffer, and the bridge from Sable.Diagnostics' loggers.
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Logging
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+fn kept(_ configure: (LoggerConfiguration) -> LoggerConfiguration, _ body: (LogPipeline) -> Void) -> InMemoryEventSink {
+    let sink = InMemoryEventSink()
+    let log = configure(LoggerConfiguration()).writeTo(sink).create()
+    body(log)
+    log.flushNow()
+    return sink
+}
+
+@test
+fn theMinimumLevelIsInformationUnlessSet() {
+    let sink = kept({ $0 }) { log in
+        log.verbose("v")
+        log.debug("d")
+        log.info("i")
+        log.warning("w")
+        log.error("e")
+        log.fatal("f")
+    }
+
+    expect(sink.messages == ["i", "w", "e", "f"])
+    let all = kept({ $0.minimumLevel(.Trace) }) { log in
+        log.verbose("v {A}", 1)
+        log.debug("d {A} {B}", 1, 2)
+        log.info("i {A} {B} {C}", 1, 2, 3)
+        log.warning("w {A} {B} {C} {D}", 1, 2, 3, 4)
+    }
+
+    expect(all.messages == ["v 1", "d 1 2", "i 1 2 3", "w 1 2 3 4"])
+}
+
+@test
+fn everyLevelHasEveryArity() {
+    let sink = kept({ $0.minimumLevel(.Trace) }) { log in
+        log.verbose("{A} {B}", 1, 2)
+        log.verbose("{A} {B} {C}", 1, 2, 3)
+        log.verbose("{A} {B} {C} {D}", 1, 2, 3, 4)
+        log.debug("x")
+        log.debug("{A}", 1)
+        log.debug("{A} {B} {C}", 1, 2, 3)
+        log.debug("{A} {B} {C} {D}", 1, 2, 3, 4)
+        log.info("{A}", 1)
+        log.info("{A} {B}", 1, 2)
+        log.info("{A} {B} {C} {D}", 1, 2, 3, 4)
+        log.warning("{A}", 1)
+        log.warning("{A} {B}", 1, 2)
+        log.warning("{A} {B} {C}", 1, 2, 3)
+        log.error("{A}", 1)
+        log.error("{A} {B}", 1, 2)
+        log.error("{A} {B} {C}", 1, 2, 3)
+        log.error("{A} {B} {C} {D}", 1, 2, 3, 4)
+        log.fatal("{A}", 1)
+        log.fatal("{A} {B}", 1, 2)
+        log.fatal("{A} {B} {C}", 1, 2, 3)
+        log.fatal("{A} {B} {C} {D}", 1, 2, 3, 4)
+    }
+
+    expect(sink.events.count == 21)
+    expect(sink.messages[0] == "1 2" && sink.messages[20] == "1 2 3 4")
+}
+
+struct Failure: Error {
+    fn description() -> String {
+        return "it broke"
+    }
+}
+
+@test
+fn anErrorFirstCallCarriesTheError() {
+    let sink = kept({ $0 }) { log in
+        log.warning(Failure(), "w")
+        log.warning(Failure(), "w {A}", 1)
+        log.warning(Failure(), "w {A} {B}", 1, 2)
+        log.error(Failure(), "e")
+        log.error(Failure(), "e {A}", 1)
+        log.error(Failure(), "e {A} {B}", 1, 2)
+        log.fatal(Failure(), "f")
+        log.fatal(Failure(), "f {A}", 1)
+        log.fatal(Failure(), "f {A} {B}", 1, 2)
+    }
+
+    expect(sink.events.count == 9)
+    for event in sink.events {
+        expect(event.error?.message == "it broke")
+    }
+
+    expect(sink.messages == ["w", "w 1", "w 1 2", "e", "e 1", "e 1 2", "f", "f 1", "f 1 2"])
+}
+
+@test
+fn moreValuesThanHolesAreDroppedAndFewerLeaveTheHole() {
+    let sink = kept({ $0 }) { log in
+        log.info("{A}", 1, 2)
+        log.info("{A} {B}", 1)
+        log.log(.Info, "{X} {Y}", [.Int(1), .Int(2), .Int(3)])
+    }
+
+    expect(sink.messages == ["1", "1 {B}", "1 2"])
+    expect(sink.events[0].properties.count == 1)
+}
+
+@test
+fn aDisabledLevelIsNotEnabled() {
+    let log = LoggerConfiguration().minimumLevel(.Warning).create()
+    expect(!log.isEnabled(.Info) && log.isEnabled(.Error))
+}
+
+@test
+fn aSwitchChangesTheLevelWhileTheProgramRuns() {
+    let level = LevelSwitch(.Warning)
+    let sink = kept({ $0.levelSwitch(level) }) { log in
+        log.info("before")
+        level.minimumLevel = .Debug
+        log.debug("after")
+    }
+
+    expect(sink.messages == ["after"])
+    expect(level.minimumLevel == .Debug)
+}
+
+@test
+fn anOverrideIsTheMostParticularSources() {
+    let noisy = LevelSwitch(.Error)
+    let sink = kept({ $0.minimumLevel(.Debug).override("Http", .Warning).override("Http.Client", noisy) }) { log in
+        log.forContext("Http").info("http info")
+        log.forContext("Http.Server").warning("server warning")
+        log.forContext("Http.Client").warning("client warning")
+        log.forContext("Http.Client.Pool").error("pool error")
+        log.forContext("Https").debug("other source")
+        log.debug("root debug")
+    }
+
+    expect(sink.messages == ["server warning", "pool error", "other source", "root debug"])
+    expect(sink.events[0].property("SourceContext") == .Text("Http.Server"))
+}
+
+@test
+fn anEventWrittenFindsTheOverrideOfItsSource() {
+    let sink = kept({ $0.override("Quiet", .Error) }) { log in
+        log.write(LogEvent(level: .Info, template: "dropped", properties: [LogProperty("SourceContext", .Text("Quiet.Part"))]))
+        log.write(LogEvent(level: .Info, template: "kept", properties: [LogProperty("SourceContext", .Text("Loud"))]))
+        log.write(LogEvent(level: .Debug, template: "below"))
+    }
+
+    expect(sink.messages == ["kept"])
+}
+
+@test
+fn aContextPropertyIsOnEveryEventOfItsPipeline() {
+    let sink = kept({ $0 }) { log in
+        let order: Int[>..] = [1, 2]
+        let scoped = log.forContext("RequestId", "r-1").forContext("Order", order, destructure: true)
+        scoped.info("Handled {Status}", 200)
+        log.info("Unscoped")
+    }
+
+    expect(sink.events[0].property("RequestId") == .Text("r-1"))
+    expect(sink.events[0].property("Order") == .Sequence([.Int(1), .Int(2)]))
+    expect(sink.events[1].property("RequestId") == none)
+}
+
+@test
+fn filtersKeepAndDrop() {
+    let sink = kept({ configuration in
+        configuration.filter(including: try! FilterExpression.parse("Level >= Warning or Important = true"))
+            .filter(excluding: try! FilterExpression.parse("@m like '%secret%'"))
+    }) { log in
+        log.info("plain")
+        log.info("{Important}", true)
+        log.warning("a warning")
+        log.error("a secret error")
+    }
+
+    expect(sink.messages == ["True", "a warning"] || sink.messages == ["true", "a warning"], "\(sink.messages)")
+}
+
+@test
+fn enrichersAddButDoNotReplace() {
+    let sink = kept({ configuration in
+        configuration.enrich([
+            .Property("App", .Text("shop")), .EnvironmentName("test"), .ApplicationVersion("1.2"), .MachineName, .ProcessId, .ThreadId, .TraceContext,
+        ])
+    }) { log in
+        log.info("{App}", "mine")
+    }
+
+    let event = sink.events[0]
+    expect(event.property("App") == .Text("mine"))
+    expect(event.property("EnvironmentName") == .Text("test") && event.property("ApplicationVersion") == .Text("1.2"))
+    expect(event.property("MachineName") == .Text(Platform.hostName))
+    expect(event.property("ProcessId") == .Int(Runtime.processId()))
+    expect(event.property("ThreadId") != none)
+    expect(event.property("TraceId") == none)
+}
+
+struct Stamp: LogEnricher {
+    fn enrich(_ event: inout LogEvent) {
+        event.add(LogProperty("Stamp", .Int(1)), replacing: true)
+    }
+}
+
+@test
+fn aCustomEnricherMayReplace() {
+    let sink = kept({ $0.enrich(with: Stamp()).enrich([.Custom(Stamp())]) }) { log in
+        log.info("{Stamp}", 9)
+    }
+
+    expect(sink.events[0].property("Stamp") == .Int(1))
+    expect(sink.events[0].properties.count == 1)
+}
+
+@test
+fn theTraceContextIsTheSpans() {
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().enrich([.TraceContext]).writeTo(sink).create()
+    let context = SpanContext(traceId: TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")!, spanId: SpanId.parse(hex: "00f067aa0ba902b7")!)
+    Tracing.withContext(context) {
+        log.info("inside")
+    }
+    log.info("outside")
+    log.flushNow()
+    expect(sink.events[0].traceId == context.traceId && sink.events[0].spanId == context.spanId)
+    expect(sink.events[0].property("TraceId") == .Text("4bf92f3577b34da6a3ce929d0e0e4736"))
+    expect(sink.events[1].traceId == none)
+}
+
+@test
+fn theLogContextIsPushedAndPopped() {
+    let sink = kept({ $0.enrich([.FromContext]) }) { log in
+        LogContext.push("User", "ann") {
+            LogContext.push("User", "bob") {
+                log.info("inner")
+            }
+            LogContext.push([LogProperty("Step", .Int(2))]) {
+                log.info("second")
+            }
+            log.info("outer")
+        }
+
+        log.info("none")
+    }
+
+    expect(sink.events[0].property("User") == .Text("bob"))
+    expect(sink.events[1].property("Step") == .Int(2) && sink.events[1].property("User") == .Text("ann"))
+    expect(sink.events[2].property("User") == .Text("ann"))
+    expect(sink.events[3].property("User") == none)
+}
+
+@test
+fn theLogContextFollowsAnAwait() async {
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().enrich([.FromContext]).writeTo(sink).create()
+    await LogContext.push("Job", 7) {
+        await Task.yield()
+        log.info("after a wait")
+    }
+
+    await LogContext.push([LogProperty("Batch", .Int(1))]) {
+        await Task.yield()
+        log.info("of a batch")
+    }
+
+    _ = await log.flush()
+    expect(sink.events[0].property("Job") == .Int(7))
+    expect(sink.events[1].property("Batch") == .Int(1))
+}
+
+@test
+fn aLoggersScopeIsContextToo() {
+    let sink = kept({ $0.enrich([.FromContext]) }) { log in
+        Logger.withScope([field("tenant", "t1")]) {
+            log.info("scoped")
+        }
+    }
+
+    expect(sink.events[0].property("tenant") == .Text("t1"))
+}
+
+@test
+fn aSubLoggerHasItsOwnLevelFiltersAndSinks() {
+    let errors = InMemoryEventSink()
+    let all = InMemoryEventSink()
+    let log = LoggerConfiguration()
+        .minimumLevel(.Debug)
+        .enrich([.Property("App", .Text("shop"))])
+        .writeTo(all)
+        .writeTo(subLogger: { $0.minimumLevel(.Error).enrich([.Property("Sub", .Bool(true))]).writeTo(errors) })
+        .create()
+    log.debug("d")
+    log.error("e")
+    log.flushNow()
+    expect(all.messages == ["d", "e"])
+    expect(errors.messages == ["e"])
+    expect(errors.events[0].property("App") == .Text("shop") && errors.events[0].property("Sub") == .Bool(true))
+    expect(log.deliveries.count == 2)
+}
+
+@test
+fn aSinksOwnMinimumLevel() {
+    let quiet = InMemoryEventSink()
+    let log = LoggerConfiguration().writeTo(quiet, minimumLevel: .Error).create()
+    log.info("i")
+    log.error("e")
+    log.flushNow()
+    expect(quiet.messages == ["e"])
+}
+
+@test
+fn destructuringIsThePipelines() {
+    var policy = DestructuringPolicy()
+    policy.maxStringLength = 2
+    let sink = kept({ $0.destructure(policy) }) { log in
+        log.info("{@Name}", "abcdef")
+    }
+
+    expect(sink.events[0].property("Name") == .Text("a…"))
+}
+
+// A sink that fails its first calls, then takes what it is given.
+@immutable
+final class Flaky: LogEventSink {
+    let failures: Atomic<Int>
+    let calls: Atomic<Int> = Atomic<Int>(0)
+    let kept: Mutex<LogEvent[>..]> = Mutex([])
+
+    init(failing: Int) {
+        failures = Atomic<Int>(failing)
+    }
+
+    fn emit(_ batch: LogEvent[>..]) async throws(LogSinkError) {
+        _ = calls.add(1)
+        if failures.add(-1) > 0 {
+            throw LogSinkError("down")
+        }
+
+        kept.withLock { $0.append(contentsOf: batch) }
+    }
+
+    var events: LogEvent[>..] => kept.withLock { $0 }
+}
+
+@test
+fn aFailedBatchIsTriedAgainAfterABackoff() async {
+    let clock = TestClock()
+    let sink = Flaky(failing: 2)
+    var batching = LogBatching()
+    batching.backoff = Duration.seconds(1)
+    let log = LoggerConfiguration().sleeping(on: clock).writeTo(sink, batching: batching).create()
+    var lines: String[>..] = []
+    let said = Mutex<String[>..]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    log.info("one")
+    let flushed = Task.spawn { await log.flush() }
+    try! await clock.waitForSleepers()
+    await clock.advance(by: Duration.seconds(1))
+    try! await clock.waitForSleepers()
+    // The second wait is twice the first.
+    await clock.advance(by: Duration.seconds(1))
+    expect(sink.events.isEmpty)
+    await clock.advance(by: Duration.seconds(1))
+    expect(await flushed.value)
+    SelfLog.disable()
+    lines = said.withLock { $0 }
+    expect(sink.events.count == 1 && sink.calls.load() == 3)
+    expect(lines.count == 2 && lines[0].contains("down"), "\(lines)")
+    expect(log.deliveries[0].emitted == 1 && log.deliveries[0].failed == 0)
+}
+
+@test
+fn aBatchThatFailsEveryTryIsCountedAsFailed() async {
+    let clock = TestClock()
+    let sink = Flaky(failing: 100)
+    var batching = LogBatching()
+    batching.retries = 1
+    let log = LoggerConfiguration().sleeping(on: clock).writeTo(sink, batching: batching).create()
+    log.info("lost")
+    let flushed = Task.spawn { await log.flush() }
+    try! await clock.waitForSleepers()
+    await clock.advance(by: batching.backoff)
+    _ = await flushed.value
+    expect(log.deliveries[0].failed == 1 && log.deliveries[0].emitted == 0)
+    await log.close()
+}
+
+// A sink whose first batch waits at a gate, its task held there.
+@immutable
+final class Gated: LogEventSink {
+    let entered: Oneshot<Bool> = Oneshot()
+    let gate: Oneshot<Bool> = Oneshot()
+    let calls: Atomic<Int> = Atomic<Int>(0)
+    let kept: Mutex<LogEvent[>..]> = Mutex([])
+
+    fn emit(_ batch: LogEvent[>..]) async throws(LogSinkError) {
+        if calls.add(1) == 0 {
+            _ = entered.send(true)
+            _ = await gate.receive()
+        }
+
+        kept.withLock { $0.append(contentsOf: batch) }
+    }
+
+    var events: LogEvent[>..] => kept.withLock { $0 }
+}
+
+@test
+fn eventsBeyondTheQueueAreDroppedAndCounted() async {
+    var batching = LogBatching()
+    batching.size = 1
+    batching.queueLimit = 3
+    let sink = Gated()
+    let said = Mutex<String[>..]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let log = LoggerConfiguration().writeTo(sink, batching: batching).create()
+    log.info("first")
+    // The sink's task is at the gate: three fit in the queue, seven do not.
+    _ = await sink.entered.receive()
+    for i in 0..<10 {
+        log.info("{N}", i)
+    }
+
+    expect(log.deliveries[0].dropped == 7)
+    _ = sink.gate.send(true)
+    _ = await log.flush()
+    SelfLog.disable()
+    expect(sink.events.map { $0.message } == ["first", "0", "1", "2"])
+    // Said once, not for each.
+    expect(said.withLock { $0.count } == 1)
+    await log.close()
+}
+
+// Memory is bounded by the queue, not by how many events are logged: with
+// the sink's task held, ten times as many events leave no more alive.
+@test
+fn whatIsKeptIsBoundedByTheQueue() async {
+    var batching = LogBatching()
+    batching.size = 1
+    batching.queueLimit = 1000
+    let sink = Gated()
+    let log = LoggerConfiguration().writeTo(sink, batching: batching).create()
+    log.info("first")
+    _ = await sink.entered.receive()
+    let filling = Heap.watch {
+        for i in 0..<10_000 {
+            log.info("Order {OrderId} shipped in {Elapsed}ms", i, i & 7)
+        }
+    }
+
+    let beyond = Heap.watch {
+        for i in 0..<100_000 {
+            log.info("Order {OrderId} shipped in {Elapsed}ms", i, i & 7)
+        }
+    }
+
+    expect(log.deliveries[0].dropped == 9000 + 100_000)
+    expect(filling.objectCount <= 2 * batching.queueLimit + 64, "\(filling.objectCount) alive of a queue of \(batching.queueLimit)")
+    expect(beyond.objectCount <= 64, "\(beyond.objectCount) alive once the queue is full")
+    _ = sink.gate.send(true)
+    _ = await log.flush()
+    expect(sink.events.count == 1 + batching.queueLimit)
+    await log.close()
+}
+
+@test
+fn aPeriodShipsWhatWaits() async {
+    let clock = TestClock()
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().sleeping(on: clock).writeTo(sink, batching: LogBatching.size(100, every: Duration.seconds(2))).create()
+    try! await clock.waitForSleepers()
+    log.info("a")
+    log.info("b")
+    await Task.settle()
+    expect(sink.events.isEmpty)
+    await clock.advance(by: Duration.seconds(2))
+    await Task.settle()
+    expect(sink.messages == ["a", "b"], "\(sink.messages)")
+    await log.close()
+}
+
+@test
+fn aFullBatchShipsAtOnce() {
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().writeTo(sink, batching: LogBatching.size(2, every: Duration.hours(1))).create()
+    log.info("a")
+    log.info("b")
+    log.flushNow()
+    expect(sink.messages == ["a", "b"])
+}
+
+@test
+fn closingShipsWhatIsLeftAndDropsWhatFollows() async {
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().writeTo(sink).create()
+    log.info("before")
+    await log.close()
+    log.info("after")
+    expect(sink.messages == ["before"])
+    expect(!(await log.flush()))
+}
+
+@test
+fn theDurableBufferKeepsWhatTheSinkMissedAcrossARestart() async {
+    let files = InMemoryFileSystem()
+    let clock = TestClock()
+    var batching = LogBatching()
+    batching.retries = 0
+    // The first program: its sink is down.
+    let down = Flaky(failing: 1000)
+    let first = LoggerConfiguration().sleeping(on: clock).writeTo(down, batching: batching, durable: DurableLogBuffer("buffer", files: files)).create()
+    first.info("one {N}", 1)
+    first.info("two {N}", 2)
+    _ = await first.flush()
+    await first.close()
+    expect(down.events.isEmpty)
+    expect(!DurableLogBuffer("buffer", files: files).pending().isEmpty)
+    expect(first.deliveries[0].failed == 0)
+    // The next: its sink is up, and is sent what was left first.
+    let up = Flaky(failing: 0)
+    let second = LoggerConfiguration().sleeping(on: clock).writeTo(up, batching: batching, durable: DurableLogBuffer("buffer", files: files)).create()
+    second.info("three")
+    _ = await second.flush()
+    await second.close()
+    expect(up.events.map { $0.message } == ["one 1", "two 2", "three"], "\(up.events.map { $0.message })")
+    expect(DurableLogBuffer("buffer", files: files).pending().isEmpty)
+}
+
+// The same across a real restart: a process (the test run again up to its
+// death test, which knows itself by its "--role") logs while its sink is
+// down and ends without closing; this one, on the same directory on disk,
+// sends what it left.
+@test(tags: ["process"])
+fn theDurableBufferOnDiskOutlivesItsProcess() async throws {
+    let isOther = Environment.arguments().contains("--role")
+    let directory = "target/sable-logging-tests/durable"
+    var batching = LogBatching()
+    batching.retries = 0
+    if !isOther {
+        _ = try? Directory.remove(directory, recursive: true)
+        try! Directory.create(directory, recursive: true)
+    }
+
+    let ended = expectExit(0) {
+        let log = LoggerConfiguration().writeTo(Flaky(failing: 1000), batching: batching, durable: DurableLogBuffer(directory)).create()
+        log.info("one {N}", 1)
+        log.info("two {N}", 2)
+        log.flushNow()
+        Runtime.exit(0)
+    }
+
+    try skip(if: ended == none, "the other process did not run")
+    expect(!DurableLogBuffer(directory).pending().isEmpty)
+    let up = Flaky(failing: 0)
+    let log = LoggerConfiguration().writeTo(up, batching: batching, durable: DurableLogBuffer(directory)).create()
+    log.info("three")
+    _ = await log.flush()
+    await log.close()
+    expect(up.events.map { $0.message } == ["one 1", "two 2", "three"], "\(up.events.map { $0.message })")
+    expect(DurableLogBuffer(directory).pending().isEmpty)
+}
+
+@test
+fn aBufferFileThatIsNotCLEFIsSetAside() {
+    let files = InMemoryFileSystem()
+    let buffer = DurableLogBuffer("b", files: files)
+    expect(buffer.store([LogEvent(level: .Info, template: "x")]))
+    let name = buffer.pending()[0]
+    try! files.writeBytes(name, "not clef".utf8.toArray())
+    expect(buffer.read(name) == none)
+    buffer.remove(name)
+    expect(buffer.pending().isEmpty)
+}
+
+@test
+fn theDiagnosticsLoggerWritesThroughThePipeline() {
+    let sink = InMemoryEventSink()
+    let pipeline = LoggerConfiguration().minimumLevel(.Debug).override("Noisy", .Error).writeTo(sink).create()
+    let factory = LoggerFactory(sinks: [pipeline.sink])
+    let log = factory.logger("Orders")
+    log.info("Placed", [field("order", "7")])
+    LogMessage(.Warning, "Stock of {Sku} is {Count}").log(log, "a-1", 3)
+    factory.logger("Noisy").warning("hidden")
+    log.warning("Braces {kept}")
+    pipeline.sink.flush()
+    expect(sink.messages == ["Placed", "Stock of \"a-1\" is \"3\"", "Braces {kept}"] || sink.messages == ["Placed", "Stock of a-1 is 3", "Braces {kept}"], "\(sink.messages)")
+    expect(sink.events[0].property("SourceContext") == .Text("Orders") && sink.events[0].property("order") == .Text("7"))
+    expect(sink.events[1].template.text == "Stock of {Sku} is {Count}")
+    expect(sink.events[1].level == .Warning)
+}
+
+@test
+fn thePipelineWritesToADiagnosticsSink() {
+    let records = InMemoryLogSink()
+    let log = LoggerConfiguration().writeTo(LogRecordSink(records)).create()
+    log.error(Failure(), "Lost {Order}", 7)
+    log.flushNow()
+    let record = records.records[0]
+    expect(record.message == "Lost 7" && record.level == .Error)
+    expect(record.template == "Lost {Order}")
+    expect(record.fields.contains { $0.key == "Order" && $0.value == "7" })
+    expect(record.fields.contains { $0.key == "exception" && $0.value == "it broke" })
+}
+
+@test
+fn theStaticLogIsSilentUntilSet() async {
+    Log.reset()
+    Log.logger.info("nowhere")
+    expect(!Log.logger.isEnabled(.Error))
+    let sink = InMemoryEventSink()
+    Log.set(LoggerConfiguration().writeTo(sink).create())
+    Log.logger.info("somewhere")
+    await Log.closeAndFlush()
+    await Log.closeAndFlush()
+    expect(sink.messages == ["somewhere"])
+}
+
+// Every arity of every level, called below the level and above it.
+fn everyCall(_ log: LogPipeline) {
+    let failure = LogSinkError("e")
+    log.verbose("v")
+    log.verbose("{A}", 1)
+    log.verbose("{A}{B}", 1, 2)
+    log.verbose("{A}{B}{C}", 1, 2, 3)
+    log.verbose("{A}{B}{C}{D}", 1, 2, 3, 4)
+    log.debug("d")
+    log.debug("{A}", 1)
+    log.debug("{A}{B}", 1, 2)
+    log.debug("{A}{B}{C}", 1, 2, 3)
+    log.debug("{A}{B}{C}{D}", 1, 2, 3, 4)
+    log.info("i")
+    log.info("{A}", 1)
+    log.info("{A}{B}", 1, 2)
+    log.info("{A}{B}{C}", 1, 2, 3)
+    log.info("{A}{B}{C}{D}", 1, 2, 3, 4)
+    log.warning("w")
+    log.warning("{A}", 1)
+    log.warning("{A}{B}", 1, 2)
+    log.warning("{A}{B}{C}", 1, 2, 3)
+    log.warning("{A}{B}{C}{D}", 1, 2, 3, 4)
+    log.warning(failure, "w")
+    log.warning(failure, "{A}", 1)
+    log.warning(failure, "{A}{B}", 1, 2)
+    log.error("e")
+    log.error("{A}", 1)
+    log.error("{A}{B}", 1, 2)
+    log.error("{A}{B}{C}", 1, 2, 3)
+    log.error("{A}{B}{C}{D}", 1, 2, 3, 4)
+    log.error(failure, "e")
+    log.error(failure, "{A}", 1)
+    log.error(failure, "{A}{B}", 1, 2)
+    log.fatal("f")
+    log.fatal("{A}", 1)
+    log.fatal("{A}{B}", 1, 2)
+    log.fatal("{A}{B}{C}", 1, 2, 3)
+    log.fatal("{A}{B}{C}{D}", 1, 2, 3, 4)
+    log.fatal(failure, "f")
+    log.fatal(failure, "{A}", 1)
+    log.fatal(failure, "{A}{B}", 1, 2)
+    log.log(.Info, "{A}", [.Int(1)])
+}
+
+@test
+fn everyCallIsKeptAboveTheLevelAndNoneBelowIt() {
+    let all = kept({ $0.minimumLevel(.Trace) }) { everyCall($0) }
+    expect(all.events.count == 40, "\(all.events.count)")
+    expect(all.events[39].property("A") == .Int(1))
+    let levels = LevelSwitch(.Trace)
+    let few = kept({ $0.levelSwitch(levels) }) { log in
+        levels.minimumLevel = .Critical
+        // Fatal is Critical: only its eight pass.
+        everyCall(log)
+    }
+
+    expect(few.events.count == 8, "\(few.events.count)")
+}
+
+@test
+fn aSubLoggersOverridesAreItsOwn() {
+    let inner = InMemoryEventSink()
+    let log = LoggerConfiguration()
+        .minimumLevel(.Trace)
+        .writeTo(subLogger: { $0.minimumLevel(.Info).override("Noisy", .Error).writeTo(inner) })
+        .create()
+    log.forContext("Noisy").warning("hidden")
+    log.forContext("Quiet").warning("shown")
+    log.forContext("Noisy").error("loud")
+    log.flushNow()
+    expect(inner.messages == ["shown", "loud"], "\(inner.messages)")
+}
+
+@test
+fn aSubLoggerThatIsClosedDoesNotFlush() async {
+    let log = LoggerConfiguration().writeTo(subLogger: { $0.writeTo(InMemoryEventSink()) }).create()
+    await log.close()
+    expect(!(await log.flush()))
+}

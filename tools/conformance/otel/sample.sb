@@ -1,0 +1,103 @@
+module Conformance.Otel
+
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Net.Http
+import Sable.Time
+
+// A sample service for OpenTelemetry's Collector (run.py): it exports the
+// spans, metrics and log records of
+// tests/lib/Sable.Diagnostics.OpenTelemetry/CollectorGoldenTests.sb, the
+// same values, to the collector at the endpoint, over the protocol, and
+// ends. run.py compares what the collector wrote with that test's
+// snapshots. Keep the values those of the test.
+//
+//     sable run tools/conformance/otel/sample.sb -- http://127.0.0.1:4318 http/protobuf
+//     sable run tools/conformance/otel/sample.sb -- http://127.0.0.1:4317 grpc
+
+let resource = Resource([KeyValue("service.name", "orders"), KeyValue("service.version", "1.4.0")])
+let traceId: TraceId = TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")!
+let context = SpanContext(traceId: traceId, spanId: SpanId.parse(hex: "00f067aa0ba902b7")!, flags: 1, traceState: "vendor=1")
+
+fn spans() -> SpanRecord[>..] {
+    let server = SpanRecord {
+        name: "GET /orders/{id}", context: context, parentSpanId: SpanId.parse(hex: "53995c3f42cd8ad8")!, kind: .Server, tracer: "Sable.Web.Server",
+        tracerVersion: "", startTime: 1_700_000_000_000_000_000, endTime: 1_700_000_000_250_000_000,
+        attributes: [KeyValue("http.request.method", "GET"), KeyValue("http.route", "/orders/{id}"), KeyValue("http.response.status_code", 500)],
+        events: [SpanEvent(name: "exception", time: 1_700_000_000_200_000_000, attributes: [KeyValue("exception.message", "no stock")])],
+        status: .Error("no stock"), duration: 250_000_000,
+    }
+    let query = SpanRecord {
+        name: "SELECT orders", context: SpanContext(traceId: traceId, spanId: SpanId.parse(hex: "b7ad6b7169203331")!), parentSpanId: context.spanId,
+        kind: .Client, tracer: "db", tracerVersion: "2.0", startTime: 1_700_000_000_010_000_000, endTime: 1_700_000_000_020_000_000,
+        attributes: [KeyValue("db.system", "postgresql"), KeyValue("db.rows", 0.5)], events: [], status: .Ok, duration: 10_000_000,
+    }
+    return [server, query]
+}
+
+fn metrics() -> MetricData[>..] {
+    let time = 1_700_000_060_000_000_000
+    let exemplar = Exemplar(value: 0.25, time: 1_700_000_000_250_000_000, context: context, filteredAttributes: [KeyValue("user", "7")])
+    return [
+        MetricData {
+            meter: "Sable.Web.Server", meterVersion: "", name: "http.server.request.duration", unit: "s",
+            description: "Duration of HTTP server requests.", kind: .Histogram, isInteger: false,
+            points: [
+                MetricPoint {
+                    attributes: [KeyValue("http.request.method", "GET"), KeyValue("http.response.status_code", 500)],
+                    value: .Histogram(HistogramData { count: 2, sum: 0.3, min: 0.05, max: 0.25, boundaries: [0.1, 1.0], counts: [1, 1, 0] }),
+                    exemplars: [exemplar],
+                },
+            ],
+            time: time,
+        },
+        MetricData {
+            meter: "orders", meterVersion: "1.4.0", name: "orders.placed", unit: "{order}", description: "", kind: .Counter, isInteger: true,
+            points: [MetricPoint { attributes: [KeyValue("payment", "card")], value: .Sum(3.0) }], time: time,
+        },
+        MetricData {
+            meter: "orders", meterVersion: "1.4.0", name: "orders.queue", unit: "", description: "", kind: .ObservableGauge, isInteger: false,
+            points: [MetricPoint { attributes: [], value: .Gauge(F64.nan) }], time: time,
+        },
+        MetricData {
+            meter: "orders", meterVersion: "1.4.0", name: "orders.size", unit: "By", description: "", kind: .Histogram, isInteger: false,
+            points: [
+                MetricPoint {
+                    attributes: [],
+                    value: .ExponentialHistogram(ExponentialHistogramData { count: 3, sum: 7.0, min: 0.0, max: 4.0, scale: 1, zeroCount: 1, offset: 2, counts: [1, 0, 1] }),
+                },
+            ],
+            time: time,
+        },
+    ]
+}
+
+fn logs() -> LogRecord[>..] {
+    let at = UtcDateTime.of(year: 2023, month: 11, day: 14, hour: 22, minute: 13, second: 20, nanosecond: 5)!
+    return [
+        LogRecord(level: .Error, name: "orders", message: "no stock for 42", fields: [
+            field("order", 42), field("trace_id", traceId.hex), field("span_id", context.spanId.hex),
+        ], time: at),
+        LogRecord(level: .Debug, name: "db", message: "connected", fields: [], time: at),
+    ]
+}
+
+fn main() async {
+    let arguments = Environment.arguments()
+    guard arguments.count == 2, let chosen = OtlpProtocol.parse(arguments[1]) else {
+        print("usage: sample <endpoint> http/protobuf|http/json|grpc")
+        Runtime.exit(2)
+    }
+
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    let exporter = OtlpExporter(endpoint: arguments[0], exportProtocol: chosen, resource: resource, pipeline: HttpClientHandler(options: options))
+    exporter.export(spans())
+    exporter.export(metrics())
+    for record in logs() {
+        exporter.write(record)
+    }
+
+    await exporter.shutdown()
+}

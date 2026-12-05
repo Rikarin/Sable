@@ -128,8 +128,10 @@ internal sealed class Workspace {
         var key = KeyOf(uri);
         return Update(current => {
             // Under the lock: a document parsed again for new packages
-            // meanwhile is the one the edit applies to.
-            if (!current.Documents.TryGetValue(key, out var document)) {
+            // meanwhile is the one the edit applies to. A file read from disk
+            // and never opened is refused too, as LSP has it: kept closed, its
+            // edit would be lost on the next reload from disk.
+            if (!current.Documents.TryGetValue(key, out var document) || !document.IsOpen) {
                 throw new LspException(LspException.InvalidParams, $"'{uri}' is not open");
             }
 

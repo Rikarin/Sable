@@ -508,6 +508,13 @@ public enum ReferenceKind {
 
     /// <summary><c>unowned</c>: it does not, and reading it once the object is gone traps.</summary>
     Unowned,
+
+    /// <summary>
+    ///     <c>unowned(unsafe)</c>: it does not, and nothing is counted or
+    ///     checked: the object's address, which the program vouches is alive
+    ///     when read. It may be optional.
+    /// </summary>
+    UnownedUnsafe,
 }
 
 public sealed class FieldSymbol(

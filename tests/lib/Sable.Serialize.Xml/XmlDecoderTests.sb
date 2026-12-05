@@ -87,7 +87,7 @@ fn floatsAndUnsignedIntegersAreRead() {
     expect(try! root("<u>18446744073709551615</u>").decodeUInt() == 18446744073709551615)
     expect(try! root("<b>AP8=</b>").decodeBytes() == [0, 255])
     let decoder = XmlDecoder(try! Xml.parse("<a>1</a>").root)
-    expect(try! decoder.decodeInt() == 1 && decoder.element!.name == "a")
+    expect(try! decoder.decodeInt() == 1 && decoder.path == "$")
 }
 
 @test
@@ -116,4 +116,85 @@ fn encodingWhatXmlCannotHoldIsAnError() {
     try! text.encodeNull()
     try! text.endStruct()
     expect(try! text.text() == "<S>5<b>true</b></S>")
+}
+
+@test
+fn textIsReadAsTheReaderReadsIt() {
+    let r = root("<r a='x&amp;y&#10;z\r\n w' n=' 7 '><t>1 &lt; 2&#x41;&gt;&apos;&quot;</t><c><![CDATA[a<b\r\nc]]></c><m> <!-- c --> m <?p x?></m><d>a<e>b<f/></e>c</d><l>x\r\ny</l></r>")
+    expect(try! r.field("@a").decodeString() == "x&y\nz  w")
+    expect(try! r.field("@n").decodeInt() == 7)
+    expect(try! r.field("t").decodeString() == "1 < 2A>'\"")
+    expect(try! r.field("c").decodeString() == "a<b\nc")
+    expect(try! r.field("m").decodeString() == " m ")
+    expect(try! r.field("l").decodeString() == "x\ny")
+    expect(try! r.field("d").field("#text").decodeString() == "abc")
+    expect(failure({ _ = try r.field("d").decodeString() }) == "$.d: expected text, found elements")
+}
+
+@test
+fn aDocumentTypeIsReadAsItsReaderReadsIt() {
+    let r = root("<!DOCTYPE r [<!ENTITY e 'ent'><!ATTLIST r k CDATA 'dflt'>]><r><v>&e;</v></r>")
+    expect(try! r.field("v").decodeString() == "ent")
+    expect(try! r.field("@k").decodeString() == "dflt")
+    expect(failure({ _ = try XmlDecoder.parse("<r><a></r>") }).hasPrefix("not XML: "))
+}
+
+@test
+fn numbersAreReadWhereTheyAre() {
+    let r = root("<r><i> -12 </i><p>+5</p><f>-2.5</f><g>1E3</g><h>.5</h><b> true </b><o>1</o><z>0</z><x>maybe</x><u>18446744073709551615</u></r>")
+    expect(try! r.field("i").decodeInt() == -12 && try! r.field("p").decodeInt() == 5)
+    expect(try! r.field("f").decodeFloat() == -2.5 && try! r.field("g").decodeFloat() == 1000.0)
+    expect(try! r.field("h").decodeFloat() == 0.5 && try! r.field("i").decodeFloat() == -12.0)
+    expect(try! r.field("b").decodeBool() && try! r.field("o").decodeBool() && !(try! r.field("z").decodeBool()))
+    expect(failure({ _ = try r.field("x").decodeBool() }) == "$.x: 'maybe' is not a Bool")
+    expect(failure({ _ = try r.field("x").decodeInt() }) == "$.x: 'maybe' is not an Int")
+    expect(try! r.field("u").decodeUInt() == 18446744073709551615 && try! r.field("o").decodeUInt() == 1)
+}
+
+@test
+fn pathsNameWhatWasRead() {
+    let r = root("<r><a><q/></a><b><x/></b><s><item><v>1</v></item></s><m><entry key='k k'><v/></entry></m></r>")
+    let a = r.field("a")
+    let missing = a.field("zz")
+    _ = r.field("b").field("x")
+    expect(missing.path == "$.a.zz")
+    let all = try! r.field("s").decodeSequence()
+    expect(all[0].field("v").path == "$.s[0].v" && all[0].field("w").element(2).path == "$.s[0].w[2]")
+    let entries = try! r.field("m").decodeMap()
+    expect(entries[0].key == "k k" && entries[0].value.field("v").path == "$.m['k k'].v")
+    expect(r.field("a").field("@x").path == "$.a['@x']" && r.field("a").field("#text").path == "$.a['#text']")
+}
+
+@test
+fn attributesAndTextMayFollowElements() {
+    let late = XmlEncoder(root: "s", XmlPrintOptions(indent: " "))
+    try! late.beginStruct("S", count: 5)
+    try! late.encodeField("c")
+    try! late.beginStruct("C", count: 1)
+    try! late.encodeField("d")
+    try! late.encodeInt(2)
+    try! late.endStruct()
+    try! late.encodeField("@a")
+    try! late.encodeString("x")
+    try! late.encodeField("@b")
+    try! late.encodeFloat(1e-7)
+    try! late.encodeField("@a")
+    try! late.encodeString("y > z")
+    try! late.encodeField("#text")
+    try! late.encodeString("t")
+    try! late.encodeField("e")
+    try! late.encodeFloat(1e20)
+    try! late.endStruct()
+    expect(try! late.text() == "<s a=\"y > z\" b=\"1E-07\"><c>\n  <d>2</d>\n </c>t<e>1E+20</e></s>")
+    let writer = XmlWriter(XmlPrintOptions(indent: " "))
+    try! writer.startElement("a")
+    try! writer.comment("c")
+    try! writer.startElement("b")
+    try! writer.attribute("q", "1>2")
+    try! writer.cdata("x")
+    try! writer.endElement()
+    try! writer.processingInstruction("p")
+    try! writer.text("t")
+    try! writer.endElement()
+    expect(try! writer.finish() == "<a><!--c--><b q=\"1>2\"><![CDATA[x]]></b><?p?>t</a>")
 }

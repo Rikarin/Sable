@@ -44,7 +44,7 @@ public sealed partial class LlvmEmitter {
     /// </summary>
     static readonly string[] PluginVariables = [
         "sable_retains", "sable_releases", "sable_counting", "sable_threaded", "sable_hash_seed", "sable_processor_known",
-        "sable_lent_array_metadata", "sable_string_metadata", "sable_bits_witnesses", "sable_reference_witnesses",
+        "sable_lent_array_metadata", "sable_frame_block_metadata", "sable_string_metadata", "sable_bits_witnesses", "sable_reference_witnesses",
     ];
 
     /// <summary>Those a constant record may point at, with their sizes: a copy of each, made at the start.</summary>

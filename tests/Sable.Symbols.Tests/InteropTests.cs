@@ -70,6 +70,53 @@ public sealed class InteropTests {
     public void AMalformedExternIsReported(string source, string message) =>
         Assert.Contains(message, AssertReports(ErrorCode.ERR_MalformedForeign, source).Message, StringComparison.Ordinal);
 
+    /// <summary>
+    ///     A WebAssembly module's host, a page's JavaScript, gives it functions
+    ///     and calls its exports: <c>@extern("js")</c> is an import, by its
+    ///     module and name (<c>env</c> when only the name is written), and
+    ///     <c>@export("js")</c> an export, on wasm32 alone.
+    /// </summary>
+    [Fact]
+    public void JavaScriptIsImportedAndExportedOnWebAssembly() {
+        const string source = """
+            module M
+            @extern("js", "env.requestFrame")
+            fn requestFrame()
+            @extern("js")
+            fn now() -> F64
+            @extern("js", "gl.clear")
+            fn clear(_ mask: I32)
+            @export("js", "frame")
+            fn frame(_ milliseconds: F64) {
+                requestFrame()
+            }
+            """;
+        Compilation Compile(ParseOptions options) => Compilation.Create([SyntaxTree.Parse(new SourceText(source, "file.sb"), options)]);
+        var browser = Compile(ParseOptions.Default.ForTarget("browser", "wasm32"));
+        Assert.DoesNotContain(browser.GetAllDiagnostics(), static d => d.Severity == DiagnosticSeverity.Error);
+        Assert.Equal("env.requestFrame", Function(browser, "requestFrame").ForeignName);
+        Assert.Equal("env.now", Function(browser, "now").ForeignName);
+        Assert.Equal("gl.clear", Function(browser, "clear").ForeignName);
+        Assert.Equal("frame", Function(browser, "frame").ExportName);
+
+        // WASI's wasm32 has a host too; another target has none.
+        Assert.DoesNotContain(Compile(ParseOptions.Default.ForTarget("wasi", "wasm32")).GetAllDiagnostics(), static d => d.Severity == DiagnosticSeverity.Error);
+        var native = Compile(ParseOptions.Default.ForTarget("linux", "x86_64")).GetAllDiagnostics().Where(static d => d.Severity == DiagnosticSeverity.Error).ToList();
+        Assert.Equal(4, native.Count);
+        Assert.All(native, static d => Assert.Contains("wasm32-browser", d.Message, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("@extern(\"js\", \"env.\")\nfn a()", "not an import")]
+    [InlineData("@extern(\"js\", \"a.b.c\")\nfn a()", "not an import")]
+    [InlineData("@export(\"js\", \"no way\")\nfn a() {}", "not a name a module can export")]
+    [InlineData("@extern(\"python\")\nfn a()", "not a language")]
+    public void AMalformedJavaScriptNameIsReported(string source, string message) {
+        var errors = Compilation.Create([SyntaxTree.Parse(new SourceText("module M\n" + source, "m.sb"), ParseOptions.Default.ForTarget("browser", "wasm32"))])
+            .GetAllDiagnostics().Where(static d => d.Severity == DiagnosticSeverity.Error).ToList();
+        Assert.Contains(errors, d => d.Code == ErrorCode.ERR_MalformedForeign && d.Message.Contains(message, StringComparison.Ordinal));
+    }
+
     [Fact]
     public void AnExportWithoutABodyIsReported() =>
         Assert.Contains("has a body", ErrorsIn("@export(\"c\", \"e\")\nfn e() -> I32").First(static e => e.Code == ErrorCode.ERR_MalformedForeign).Message,

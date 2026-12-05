@@ -1,0 +1,96 @@
+module QuicMtuTests
+
+// Path MTU discovery (RFC 8899, RFC 9000 §14.3): datagrams begin at 1200
+// bytes and grow as probes of larger ones are acknowledged, up to what the
+// path carries.
+
+import QuicSupport
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Testing
+import Sable.Time
+
+/// A pair handshaken over a path of the MTU, and left until both ends'
+/// searches are over.
+fn searched(_ mtu: Int, _ configure: (inout QuicConnectionOptions) -> () = { _ in }) -> QuicPair {
+    let identity = QuicTestIdentity()
+    var clientOptions = identity.clientOptions()
+    var serverOptions = identity.serverOptions()
+    configure(&clientOptions.connection)
+    configure(&serverOptions.connection)
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions)
+    pair.pathMtu = mtu
+    pair.advance(.seconds(10))
+    return pair
+}
+
+@test(arguments: [1452, 1400, 1300, 1250])
+fn datagramsGrowToWhatThePathCarries(_ mtu: Int) throws {
+    var pair = searched(mtu)
+    for engine in [pair.client, pair.server] {
+        expect(engine.maxDatagramSize <= mtu)
+        expect(engine.maxDatagramSize > mtu - 16 || mtu - 1200 < 16, "\(engine.maxDatagramSize) of \(mtu)")
+    }
+
+    // Lost probes are not congestion: a stream goes on at full speed.
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(100_000))
+    try pair.client.finish(id)
+    expect(pair.run { pair in
+        guard let accepted = pair.server.acceptStream() else {
+            return false
+        }
+
+        return (try? pair.server.read(accepted, upTo: 200_000))?.count == 100_000
+    })
+
+    expect(!pair.client.isClosing && !pair.server.isClosing)
+}
+
+@test
+fn aPathOfJust1200BytesKeepsThem() {
+    let pair = searched(1200)
+    expect(pair.client.maxDatagramSize == 1200)
+    expect(pair.server.maxDatagramSize == 1200)
+    expect(!pair.client.isClosing)
+}
+
+@test
+fn theSearchCanBeTurnedOffOrBounded() {
+    let off = searched(Int.max) { options in options.maxUdpPayloadSize = 1200 }
+    expect(off.client.maxDatagramSize == 1200)
+    let bounded = searched(Int.max) { options in options.maxUdpPayloadSize = 1300 }
+    expect(bounded.client.maxDatagramSize <= 1300 && bounded.client.maxDatagramSize > 1284)
+}
+
+@test
+fn largerDatagramsCarryMoreOfAStream() throws {
+    var pair = searched(Int.max)
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(50_000))
+    let datagram = require(pair.client.poll(now: pair.now))
+    expect(datagram.count > 1400 && datagram.count <= 1452)
+}
+
+@test
+fn aPathThatComesToCarryLessIsSearchedAgain() throws {
+    var pair = searched(Int.max)
+    expect(pair.client.maxDatagramSize > 1400)
+
+    // The path narrows: what the client sends at full size is lost until
+    // it falls back, and finds the new size.
+    pair.pathMtu = 1300
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(40_000))
+    try pair.client.finish(id)
+    expect(pair.run { pair in
+        guard let accepted = pair.server.acceptStream() else {
+            return false
+        }
+
+        return (try? pair.server.read(accepted, upTo: 50_000))?.count == 40_000
+    })
+
+    pair.advance(.seconds(10))
+    expect(pair.client.maxDatagramSize <= 1300 && pair.client.maxDatagramSize > 1284, "\(pair.client.maxDatagramSize)")
+}

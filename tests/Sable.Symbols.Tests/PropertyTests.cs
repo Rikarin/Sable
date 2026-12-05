@@ -90,6 +90,21 @@ public sealed class PropertyTests {
     public void AMemberWithNoBodyIsReported(string source) =>
         Assert.Contains(ErrorsIn(source), static e => e.Code == ErrorCode.ERR_MissingBody);
 
+    // #551: a local function is no requirement. (A newline straight after
+    // 'throws', 'async' or 'rethrows' does not end the statement yet: that is
+    // the parser's half of the issue, so these end the body.)
+    [Theory]
+    [InlineData("fn main() {\n    fn f() -> Int\n    print(\"after\")\n}")]
+    [InlineData("fn main() {\n    fn f() -> Int\n    print(f())\n}")]
+    [InlineData("fn main() {\n    fn f() throws\n}")]
+    [InlineData("fn main() {\n    fn f() async\n}")]
+    [InlineData("fn main() {\n    fn f() rethrows\n}")]
+    public void ALocalFunctionWithNoBodyIsReported(string source) {
+        var error = Assert.Single(ErrorsIn(source));
+        Assert.Equal(ErrorCode.ERR_MissingBody, error.Code);
+        Assert.StartsWith("'f' needs a body", error.Message);
+    }
+
     [Theory]
     [InlineData("protocol P { var n: Int { get }\n    fn f() -> Int\n    subscript(i: Int) -> Int { get } }")]
     [InlineData("abstract class Shape { abstract fn area() -> Int }")]

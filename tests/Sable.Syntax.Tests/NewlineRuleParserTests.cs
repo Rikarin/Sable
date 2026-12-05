@@ -40,6 +40,22 @@ public sealed class NewlineRuleParserTests {
     [Fact]
     public void AMinusOnTheNextLineContinues() => AssertStatements(1, "let x = a\n    - b");
 
+    [Theory]
+    [InlineData(">")]
+    [InlineData("<")]
+    [InlineData(">=")]
+    [InlineData("<=")]
+    [InlineData(">>")]
+    [InlineData("==")]
+    public void AComparisonOnTheNextLineContinues(string op) {
+        // '>' was missing from the operators that continue a line (#548).
+        var block = Block($"let c = a\n    {op} b", out var tree);
+        Assert.Empty(tree.Diagnostics);
+        Assert.Single(block.Statements);
+        var binary = Assert.Single(block.DescendantNodes().OfType<BinaryExpressionSyntax>());
+        Assert.Equal(op, binary.OperatorToken.Text);
+    }
+
     [Fact]
     public void ADotOnTheNextLineContinues() => AssertStatements(1, "let x = items\n    .filter(f)\n    .count");
 
@@ -61,6 +77,26 @@ public sealed class NewlineRuleParserTests {
 
     [Fact]
     public void AnOptionalTypeEndsAStatement() => AssertStatements(2, "var x: Int?\nlet y = 1");
+
+    // #539: a statement starting with '[' or '!' is not the suffix of
+    // the type that ended the line before it.
+    [Theory]
+    [InlineData("var xs: Int\n[1, 2].forEach { }", "[1, 2].forEach { }")]
+    [InlineData("var b: Bool\n!flag", "!flag")]
+    [InlineData("var b: Bool\n!flag ? f() : g()", "!flag ? f() : g()")]
+    public void ATypeAtALineEndTakesNoSuffixFromTheNextLine(string body, string next) {
+        var block = Block(body, out var tree);
+        Assert.Empty(tree.Diagnostics);
+        Assert.Equal(2, block.Statements.Count);
+        var declaration = Assert.IsType<LocalDeclarationStatementSyntax>(block.Statements[0]);
+        Assert.IsType<SimpleNameTypeSyntax>(declaration.Declarator.TypeAnnotation!.Type);
+        Assert.IsType<ExpressionStatementSyntax>(block.Statements[1]);
+        Assert.Equal(next, block.Statements[1].ToString());
+    }
+
+    [Fact]
+    public void ATypeInsideBracketsTakesItsSuffixFromTheNextLine() =>
+        AssertStatements(1, "let f: (\n    Int\n    [4]\n) = g()");
 
     [Fact]
     public void AWhileLoopAfterAStatementIsALoop() => AssertStatements(2, "var i = 0\nwhile i < 10 { i += 1 }");

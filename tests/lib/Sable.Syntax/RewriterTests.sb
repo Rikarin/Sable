@@ -1,0 +1,209 @@
+module RewriterTests
+
+// SyntaxRewriter and Calc's generated CalcRewriter, the views' 'with's, and
+// 'make' filling in the tokens a slot can only hold.
+
+import CalcSupport
+import CalcSyntax
+import Sable.Syntax
+import Sable.Testing
+
+// Sums and products of two numbers made the number they come to.
+struct Folder: CalcRewriter {
+    var folded = 0
+
+    mutating fn visit(_ node: BinarySyntax) -> GreenNode? {
+        // The operands first, so that '1 + 2 * 3' folds from the inside.
+        let made = SyntaxNode(rewriteChildren(node.node))
+        let binary = BinarySyntax.cast(made)!
+        guard let left = binary.left.asLiteral, let right = binary.right.asLiteral else {
+            return made.green
+        }
+
+        guard let a = try? Int.parse(left.value.text), let b = try? Int.parse(right.value.text) else {
+            return made.green
+        }
+
+        folded += 1
+        let value = binary.op.kind == CalcKind.Plus.raw ? a + b : a * b
+        let first = left.value.green
+        let last = right.value.green
+        return LiteralSyntax.make(value: GreenNode.token(CalcKind.Number.raw, "\(value)", leading: first.leadingTrivia, trailing: last.trailingTrivia))
+    }
+}
+
+@test
+fn aRewriterFoldsConstants() {
+    let tree = CalcParser.parse("x = 1 + 2 * 3; print (y + 4) * 2;")
+    var folder = Folder()
+    let root = folder.rewritten(tree.root)
+    assertEqual(root.fullText, "x = 7; print (y + 4) * 2;")
+    assertEqual(folder.folded, 2)
+    // The print, which did not change, is the old tree's.
+    let before = require(ProgramSyntax.cast(tree.root)).statements[1].node.green
+    let after = require(ProgramSyntax.cast(root)).statements[1].node.green
+    expect(before === after, "a statement no rewrite changed is shared")
+}
+
+// Every statement that prints taken out, and every comment.
+struct Silencer: CalcRewriter {
+    mutating fn visit(_ node: PrintSyntax) -> GreenNode? {
+        return none
+    }
+
+    mutating fn rewrite(trivia: SyntaxTrivia) -> GreenNode? {
+        return trivia.kind == CalcKind.Comment.raw ? none : trivia.green
+    }
+}
+
+@test
+fn aRewriterTakesOutStatementsAndTrivia() {
+    let tree = CalcParser.parse("x = 1; # one\nprint x;\ny = 2; print y;")
+    var silencer = Silencer()
+    // The comment went with the print whose leading trivia it was.
+    assertEqual(silencer.rewritten(tree.root).fullText, "x = 1;\ny = 2;")
+    // A comment that no statement taken out carries is taken out alone.
+    var alone = Silencer()
+    assertEqual(alone.rewritten(CalcParser.parse("x = 1; # one\ny = 2;").root).fullText, "x = 1; \ny = 2;")
+}
+
+@test
+fn nothingRewrittenIsTheSameTree() {
+    forAll(CalcText.pieces()) { (pieces: String[>..]) in
+        let tree = CalcParser.parse(pieces.joined(separator: ""))
+        var keeper = Silencer()
+        var folder = Folder()
+        let kept = folder.rewritten(tree.root)
+        if folder.folded == 0 {
+            expect(kept.green === tree.root.green, "nothing folded keeps the root")
+        }
+
+        let silenced = keeper.rewritten(kept)
+        expect(silenced.fullText.utf8Count <= kept.fullText.utf8Count)
+    }
+}
+
+// The arguments of every call that are the number given taken out.
+struct ArgumentDropper: CalcRewriter {
+    let dropped: String
+
+    mutating fn visit(_ node: LiteralSyntax) -> GreenNode? {
+        guard let up = node.node.parent else {
+            return node.node.green
+        }
+
+        return up.isList && node.value.text == dropped ? none : node.node.green
+    }
+}
+
+@test(arguments: [
+    ("1", "x = f( 2, 3);"),
+    ("2", "x = f(1, 3);"),
+    ("3", "x = f(1, 2);"),
+    ("4", "x = f(1, 2, 3);"),
+])
+fn anItemOfASeparatedListGoesWithItsSeparator(_ dropped: String, _ expected: String) {
+    var dropper = ArgumentDropper(dropped: dropped)
+    let root = dropper.rewritten(CalcParser.parse("x = f(1, 2, 3);").root)
+    assertEqual(root.fullText, expected)
+    let call = require(require(require(ProgramSyntax.cast(root)).statements[0].asAssignment).value.asCall)
+    assertEqual(call.arguments.count, dropped == "4" ? 3 : 2)
+}
+
+@test
+fn aLonelyItemTakenOutLeavesAnEmptyList() {
+    var dropper = ArgumentDropper(dropped: "1")
+    assertEqual(dropper.rewritten(CalcParser.parse("x = f(1);").root).fullText, "x = f();")
+    var trailing = ArgumentDropper(dropped: "2")
+    assertEqual(trailing.rewritten(CalcParser.parse("x = g(2,);").root).fullText, "x = g();")
+}
+
+// A rewriter of no language: every token of kind 1 doubled.
+struct Doubler: SyntaxRewriter {
+    mutating fn rewrite(_ node: SyntaxNode) -> GreenNode? {
+        return rewriteChildren(node)
+    }
+
+    mutating fn rewrite(token: SyntaxToken) -> GreenNode? {
+        if token.kind != 1 {
+            return rewriteTrivia(of: token)
+        }
+
+        return GreenNode.token(1, token.text + token.text, leading: token.green.leadingTrivia, trailing: token.green.trailingTrivia)
+    }
+
+    mutating fn rewrite(trivia: SyntaxTrivia) -> GreenNode? {
+        return trivia.text == " " ? GreenNode.trivia(trivia.kind, "  ") : trivia.green
+    }
+}
+
+@test
+fn aRewriterOfNoLanguage() {
+    let space = GreenNode.trivia(9, " ")
+    let root = SyntaxNode(GreenNode.node(20, [GreenNode.token(1, "a", trailing: [space]), GreenNode.token(2, "+", trailing: [space, GreenNode.trivia(8, "#")]), GreenNode.token(1, "b")]))
+    var doubler = Doubler()
+    let made = doubler.rewritten(root)
+    assertEqual(made.fullText, "aa +  #bb")
+    // A node not the root is rewritten in its tree made again.
+    let inner = SyntaxNode(GreenNode.node(30, [GreenNode.token(3, "("), root.green, GreenNode.token(3, ")")])).childNode(1)!
+    let again = doubler.rewritten(inner)
+    assertEqual(again.root.fullText, "(aa +  #bb)")
+    assertEqual(again.position, 1)
+}
+
+@test
+fn aDiagnosticIsKeptByTheNodeMadeAgain() {
+    let tree = CalcParser.parse("x = 1 + 2 $;")
+    var folder = Folder()
+    let root = folder.rewritten(tree.root)
+    assertEqual(root.fullText, "x = 3 $;")
+    assertEqual(root.diagnostics.map({ $0.code }), tree.root.diagnostics.map({ $0.code }))
+}
+
+@test
+fn eachSlotHasAWith() {
+    let tree = CalcParser.parse("x = 1;\nprint x;")
+    let program = require(ProgramSyntax.cast(tree.root))
+    let assignment = require(program.statements[0].asAssignment)
+    let changed = assignment.withValue(ReferenceSyntax.make(name: GreenNode.token(CalcKind.Name.raw, "y", leading: [GreenNode.trivia(CalcKind.Space.raw, " ")])))
+    assertEqual(changed.node.text, "x = y;")
+    assertEqual(changed.node.root.fullText, "x = y;\nprint x;")
+    let renamed = changed.withName(GreenNode.token(CalcKind.Name.raw, "z"))
+    assertEqual(renamed.node.root.fullText, "z = y;\nprint x;")
+    let after = require(ProgramSyntax.cast(renamed.node.root))
+    expect(after.statements[1].node.green === program.statements[1].node.green, "the rest is shared")
+    let program2 = after.withEnd(GreenNode.token(CalcKind.EndOfFile.raw, "", leading: [GreenNode.trivia(CalcKind.Comment.raw, "# end")]))
+    assertEqual(program2.node.fullText, "z = y;\nprint x;# end")
+    expectPanic("of its slot's shape") {
+        _ = assignment.withValue(GreenNode.token(CalcKind.Number.raw, "1"))
+    }
+}
+
+@test
+fn makeGivesTheTokensASlotCanOnlyHold() {
+    let one = LiteralSyntax.make(value: GreenNode.token(CalcKind.Number.raw, "1"))
+    assertEqual(GroupSyntax.make(inner: one).fullText, "(1)")
+    let x = GreenNode.token(CalcKind.Name.raw, "x")
+    let assignment = AssignmentSyntax.make(name: x, value: one)
+    assertEqual(assignment.fullText, "x=1;")
+    assertEqual(PrintSyntax.make(value: one).fullText, "print1;")
+    let call = CallSyntax.make(callee: GreenNode.token(CalcKind.Name.raw, "f"), arguments: GreenNode.list([one, GreenNode.token(CalcKind.Comma.raw, ","), one]))
+    assertEqual(call.fullText, "f(1,1)")
+    assertEqual(ProgramSyntax.make(statements: GreenNode.list([assignment])).fullText, "x=1;")
+    expectPanic("is a token of 'Plus' or 'Star'") {
+        _ = BinarySyntax.make(left: one, op: GreenNode.token(CalcKind.Comma.raw, ","), right: one)
+    }
+
+    expectPanic("is a token of 'Name'") {
+        _ = AssignmentSyntax.make(name: GreenNode.token(CalcKind.Number.raw, "1"), value: one)
+    }
+}
+
+@test
+fn aKindOfTokenKnowsItsText() {
+    assertEqual(CalcKind.Plus.text, "+")
+    assertEqual(CalcKind.PrintKeyword.text, "print")
+    assertEqual(CalcKind.EndOfFile.text, "")
+    expect(CalcKind.Name.text == none && CalcKind.Program.text == none)
+    expect(!CalcKind.isBody(CalcKind.Group.raw, slot: 1), "Calc has no bodies")
+}

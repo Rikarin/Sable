@@ -1,0 +1,313 @@
+module Sable.Caching
+
+import Sable.Concurrency
+import Sable.Serialize
+import Sable.Time
+
+/// A cache of two levels: values in this process's memory, and their CBOR
+/// in a DistributedCache that others may share; .NET 9's `HybridCache`. A
+/// value is read from memory, else from the distributed cache, else made;
+/// however many ask for a key at a time, it is read or made once.
+///
+/// An entry may have tags; `removeByTag` makes every entry that had the tag
+/// as it was set gone, in memory at once, and in the distributed cache for
+/// whoever reads it next, here or elsewhere. What another process removes
+/// is gone from this one's memory when the entry's memory expiration comes.
+///
+/// ```sable
+/// let cache = HybridCache(distributed: MemoryDistributedCache())
+/// let made = Atomic(0)
+/// let price = try! await cache.getOrCreate("price:42", tags: ["prices"]) {
+///     _ = made.add(1)
+///     return 1999
+/// }
+/// assert(price == 1999 && (try! await cache.getOrCreate("price:42") { 0 }) == 1999)
+/// try! await cache.removeByTag("prices")
+/// assert((try! await cache.getOrCreate("price:42") { 2099 }) == 2099 && made.load() == 1)
+/// ```
+@immutable
+public final class HybridCache {
+    /// What is kept in memory.
+    public let local: MemoryCache<String, HybridEntry>
+
+    /// What is kept where others may read it, if anything is.
+    public let distributed: (any DistributedCache)?
+
+    /// How long an entry stays in the distributed cache, unless it says.
+    public let entryOptions: CacheEntryOptions
+
+    /// How long an entry stays in memory, unless it says.
+    public let localOptions: CacheEntryOptions
+    let state: Mutex<HybridState>
+
+    /// An empty one, on the clock: `TestClock` in a test. In memory, an
+    /// entry stays for `localOptions`, or as long as in the distributed
+    /// cache where they say nothing.
+    public init<C: Clock>(
+        distributed: (any DistributedCache)? = none,
+        entryOptions: CacheEntryOptions = CacheEntryOptions(expiresAfter: Duration.minutes(5)),
+        localOptions: CacheEntryOptions? = none,
+        capacity: Int? = none,
+        clock: C
+    ) {
+        self.distributed = distributed
+        self.entryOptions = entryOptions
+        self.localOptions = localOptions ?? entryOptions
+        local = MemoryCache<String, HybridEntry>(capacity: capacity, entryOptions: localOptions ?? entryOptions, clock: clock)
+        state = Mutex(HybridState())
+    }
+
+    /// An empty one, on the monotonic clock.
+    public convenience init(
+        distributed: (any DistributedCache)? = none,
+        entryOptions: CacheEntryOptions = CacheEntryOptions(expiresAfter: Duration.minutes(5)),
+        localOptions: CacheEntryOptions? = none,
+        capacity: Int? = none
+    ) {
+        self.init(distributed: distributed, entryOptions: entryOptions, localOptions: localOptions, capacity: capacity, clock: MonotonicClock())
+    }
+
+    /// The key's value: from memory, else from the distributed cache, else
+    /// made by the closure and set in both with the tags, for as long as
+    /// the options say. Made or read once, however many ask at a time: what
+    /// it throws, they all do. What the distributed cache holds that is not
+    /// a `T`, or not a value at all, is made again.
+    public async fn getOrCreate<T: Serializable & Sendable>(
+        _ key: String,
+        tags: String[>..] = [],
+        options: CacheEntryOptions? = none,
+        _ make: async () throws -> T
+    ) throws -> T {
+        if let found = fresh(local.get(key), T.self) {
+            return found
+        }
+
+        let (flight, isOwn) = state.withLock { (held: inout HybridState) -> (Promise<HybridEntry, any Error>, Bool) in
+            if let flight = held.flights[key] {
+                return (flight, false)
+            }
+
+            let flight = Promise<HybridEntry, any Error>()
+            held.flights[key] = flight
+            return (flight, true)
+        }
+
+        if !isOwn {
+            if let found = fresh(try await flight.value(), T.self) {
+                return found
+            }
+
+            return try await make()
+        }
+
+        do {
+            let entry = try await read(key, tags, options, make)
+            landed(key)
+            _ = flight.succeed(entry)
+            return entry.value as! T
+        } catch {
+            landed(key)
+            _ = flight.fail(error)
+            throw error
+        }
+    }
+
+    // The distributed cache's, or made and set: the flight's own work.
+    async fn read<T: Serializable & Sendable>(_ key: String, _ tags: String[>..], _ options: CacheEntryOptions?, _ make: async () throws -> T) throws -> HybridEntry {
+        if let distributed = distributed {
+            if let bytes = try await distributed.get(key) {
+                if let entry = try await decoded(bytes, T.self) {
+                    local.set(key, entry, options: localOptions)
+                    return entry
+                }
+            }
+        }
+
+        let value = try await make()
+        let entry = HybridEntry(value: value, tags: tags, generations: tags.map { generation($0) }.toArray())
+        try await set(key, entry, value, options)
+        return entry
+    }
+
+    /// Sets the key's value in both, with the tags.
+    public async fn set<T: Serializable & Sendable>(_ key: String, _ value: T, tags: String[>..] = [], options: CacheEntryOptions? = none) throws {
+        let entry = HybridEntry(value: value, tags: tags, generations: tags.map { generation($0) }.toArray())
+        try await set(key, entry, value, options)
+    }
+
+    async fn set<T: Serializable>(_ key: String, _ entry: HybridEntry, _ value: T, _ options: CacheEntryOptions?) throws {
+        local.set(key, entry, options: options.map { HybridCache.shorter($0, localOptions) } ?? localOptions)
+        if let distributed = distributed {
+            try await distributed.set(key, try HybridCache.payload(entry, value), options: options ?? entryOptions)
+        }
+    }
+
+    /// Takes the key's entry out of both.
+    public async fn remove(_ key: String) throws {
+        local.remove(key)
+        if let distributed = distributed {
+            try await distributed.remove(key)
+        }
+    }
+
+    /// Makes every entry that had the tag, as it was set, gone.
+    public async fn removeByTag(_ tag: String) throws {
+        var newer = generation(tag) + 1
+        if let distributed = distributed {
+            if let shared = try await distributed.get(HybridCache.tagKey(tag)) {
+                let theirs = HybridCache.number(shared, at: 0) + 1
+                newer = newer > theirs ? newer : theirs
+            }
+
+            try await distributed.set(HybridCache.tagKey(tag), HybridCache.bytes(of: newer), options: CacheEntryOptions())
+        }
+
+        noteGeneration(tag, newer)
+    }
+
+    // The value of what memory has, if it is a T and none of its tags has
+    // been removed since it was set.
+    fn fresh<T>(_ entry: HybridEntry?, _ type: T.Type) -> T? {
+        guard let entry = entry else {
+            return none
+        }
+
+        for (i, tag) in entry.tags.enumerated() {
+            if generation(tag) > entry.generations[i] {
+                return none
+            }
+        }
+
+        return entry.value as? T
+    }
+
+    fn generation(_ tag: String) -> Int {
+        return state.withLock { (held: inout HybridState) -> Int in held.generations[tag] ?? 0 }
+    }
+
+    fn noteGeneration(_ tag: String, _ generation: Int) {
+        state.withLock { (held: inout HybridState) -> Void in
+            if (held.generations[tag] ?? 0) < generation {
+                held.generations[tag] = generation
+            }
+        }
+    }
+
+    fn landed(_ key: String) {
+        state.withLock { (held: inout HybridState) -> Void in
+            _ = held.flights.remove(key)
+        }
+    }
+
+    // What the distributed cache holds, if it is a T whose tags are as new
+    // as the distributed cache says they are.
+    async fn decoded<T: Serializable & Sendable>(_ bytes: U8[>..], _ type: T.Type) throws -> HybridEntry? {
+        guard let (tags, generations, value) = HybridCache.parts(bytes, type) else {
+            return none
+        }
+
+        if let distributed = distributed {
+            for (i, tag) in tags.enumerated() {
+                if let shared = try await distributed.get(HybridCache.tagKey(tag)) {
+                    noteGeneration(tag, HybridCache.number(shared, at: 0))
+                }
+
+                if generation(tag) > generations[i] {
+                    return none
+                }
+            }
+        }
+
+        return HybridEntry(value: value, tags: tags, generations: generations)
+    }
+
+    // ---- The distributed cache's bytes ----------------------------------
+
+    // The entry as the distributed cache holds it: the tags' CBOR, their
+    // generations', and the value's, each but the last after its length.
+    static fn payload<T: Serializable>(_ entry: HybridEntry, _ value: T) throws -> U8[>..] {
+        var all: U8[>..] = []
+        for part in [try Cbor.encode(entry.tags), try Cbor.encode(entry.generations)] {
+            all.append(contentsOf: bytes(of: part.count))
+            all.append(contentsOf: part)
+        }
+
+        all.append(contentsOf: try Cbor.encode(value))
+        return all
+    }
+
+    static fn parts<T: Serializable>(_ bytes: U8[>..], _ type: T.Type) -> (String[>..], Int[>..], T)? {
+        do {
+            var at = 0
+            var pieces: U8[>..][>..] = []
+            for _ in 0..<2 {
+                if at + 8 > bytes.count {
+                    return none
+                }
+
+                let length = number(bytes, at: at)
+                if length < 0 || at + 8 + length > bytes.count {
+                    return none
+                }
+
+                pieces.append(bytes[at + 8..<at + 8 + length].toArray())
+                at += 8 + length
+            }
+
+            let tags = try Cbor.decode(String[>..].self, from: pieces[0])
+            let generations = try Cbor.decode(Int[>..].self, from: pieces[1])
+            if tags.count != generations.count {
+                return none
+            }
+
+            return (tags, generations, try Cbor.decode(type, from: bytes[at..<bytes.count].toArray()))
+        } catch {
+            return none
+        }
+    }
+
+    static fn tagKey(_ tag: String) -> String {
+        return "\u{1}tag:" + tag
+    }
+
+    static fn bytes(of number: Int) -> U8[>..] {
+        var all: U8[>..] = []
+        for i in 0..<8 {
+            all.append(U8.truncating(number >> (56 - i * 8)))
+        }
+
+        return all
+    }
+
+    static fn number(_ bytes: U8[>..], at start: Int) -> Int {
+        if start + 8 > bytes.count {
+            return 0
+        }
+
+        var value = 0
+        for i in 0..<8 {
+            value = (value << 8) | Int(bytes[start + i])
+        }
+
+        return value
+    }
+
+    // The options with the shorter of each expiration.
+    static fn shorter(_ given: CacheEntryOptions, _ most: CacheEntryOptions) -> CacheEntryOptions {
+        var options = given
+        if let limit = most.expiresAfter {
+            options.expiresAfter = options.expiresAfter.map { $0 < limit ? $0 : limit } ?? limit
+        }
+
+        if let limit = most.sliding {
+            options.sliding = options.sliding.map { $0 < limit ? $0 : limit } ?? limit
+        }
+
+        return options
+    }
+}
+
+struct HybridState {
+    var flights: [String: Promise<HybridEntry, any Error>] = [:]
+    var generations: [String: Int] = [:]
+}

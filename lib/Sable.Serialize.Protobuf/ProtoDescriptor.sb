@@ -290,3 +290,102 @@ public final class ProtoRegistry {
 fn protoBareName(_ name: String) -> String {
     return name.hasPrefix(".") ? name.slice(from: 1, to: name.count) : name
 }
+
+/// A `.proto` file as protoc describes it, a FileDescriptorProto's bytes,
+/// and what they name: what server reflection answers with, and finds by.
+/// '@protobuf' makes one of each file it reads (`protoFiles()`).
+///
+/// ```sable
+/// // name "a.proto", package "demo", a message "M" and a service "S"
+/// // with a method "Get".
+/// let file = ProtoFileDescriptor([
+///     0x0A, 0x07, 0x61, 0x2E, 0x70, 0x72, 0x6F, 0x74, 0x6F, 0x12, 0x04, 0x64, 0x65, 0x6D, 0x6F,
+///     0x22, 0x03, 0x0A, 0x01, 0x4D, 0x32, 0x0A, 0x0A, 0x01, 0x53, 0x12, 0x05, 0x0A, 0x03, 0x47, 0x65, 0x74,
+/// ])
+/// assert(file.name == "a.proto" && file.packageName == "demo")
+/// assert(file.symbols == ["demo.M", "demo.S", "demo.S.Get"])
+/// ```
+public struct ProtoFileDescriptor: Sendable {
+    /// The FileDescriptorProto.
+    public let bytes: U8[>..]
+
+    /// Its name, as an import names it.
+    public var name: String = ""
+    public var packageName: String = ""
+
+    /// The names of the files it imports.
+    public var dependencies: String[>..] = []
+
+    /// The full names of its messages, enums, services, methods and
+    /// extensions, nested ones too.
+    public var symbols: String[>..] = []
+
+    /// Its extensions: the full name of the message each extends, and its
+    /// number.
+    public var extensions: (String, Int)[>..] = []
+
+    /// What the bytes describe; what follows a malformed field is not
+    /// read.
+    public init(_ bytes: U8[>..]) {
+        self.bytes = bytes
+        var reader = ProtoReader(bytes)
+        do {
+            while let tag = try reader.next() {
+                if tag.field == 1 && tag.wire == .LengthDelimited {
+                    name = try reader.readString()
+                } else if tag.field == 2 && tag.wire == .LengthDelimited {
+                    packageName = try reader.readString()
+                } else if tag.field == 3 && tag.wire == .LengthDelimited {
+                    dependencies.append(try reader.readString())
+                } else if tag.wire == .LengthDelimited && tag.field >= 4 && tag.field <= 7 {
+                    var inner = try reader.readMessage()
+                    try readDeclaration(tag.field, &inner, packageName)
+                } else {
+                    try reader.skip()
+                }
+            }
+        } catch {
+            // What was read before.
+        }
+    }
+
+    // A message (4), an enum (5), a service (6) or an extension (7) of the
+    // scope, its name and those it holds.
+    mutating fn readDeclaration(_ kind: Int, _ reader: inout ProtoReader, _ scope: String) throws(ProtoError) {
+        var name = ""
+        var extendee = ""
+        var number = 0
+        var inner: (Int, ProtoReader)[>..] = []
+        while let tag = try reader.next() {
+            if tag.field == 1 && tag.wire == .LengthDelimited {
+                name = try reader.readString()
+            } else if kind == 7 && tag.field == 2 && tag.wire == .LengthDelimited {
+                extendee = try reader.readString()
+            } else if kind == 7 && tag.field == 3 && tag.wire == .Varint {
+                number = Int(try reader.readInt32())
+            } else if tag.wire == .LengthDelimited {
+                inner.append((tag.field, try reader.readMessage()))
+            } else {
+                try reader.skip()
+            }
+        }
+
+        let full = scope.isEmpty ? name : scope + "." + name
+        symbols.append(full)
+        if kind == 7 {
+            extensions.append((extendee.hasPrefix(".") ? extendee.slice(from: 1, to: extendee.count) : extendee, number))
+            return
+        }
+
+        for (field, held) in inner {
+            var body = held
+            if kind == 4 && (field == 3 || field == 4 || field == 6) {
+                // Nested messages, enums and extensions.
+                try readDeclaration(field == 3 ? 4 : field == 4 ? 5 : 7, &body, full)
+            } else if kind == 6 && field == 2 {
+                // A method.
+                try readDeclaration(8, &body, full)
+            }
+        }
+    }
+}

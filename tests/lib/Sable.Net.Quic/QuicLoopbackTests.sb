@@ -1,0 +1,366 @@
+module QuicLoopbackTests
+
+// QuicListener, QuicConnection and QuicStream (Sable.Net.Quic) over UDP on
+// loopback: streams side by side, both ends opening them, aborts, closes,
+// datagrams, the Retry a listener that validates addresses sends, and
+// what a listener answers to packets of no connection.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Net.Quic
+
+import QuicSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Testing
+import Sable.Time
+
+/// A listener of the identity's on a port of loopback the system chose.
+fn listen(_ identity: QuicTestIdentity, _ options: QuicListenerOptions? = none) -> QuicListener {
+    return try! QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options ?? identity.serverOptions())
+}
+
+/// A client's connection to the listener.
+fn dial(_ identity: QuicTestIdentity, _ listener: QuicListener, _ options: QuicClientOptions? = none) async throws(QuicError) -> QuicConnection {
+    return try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: options ?? identity.clientOptions())
+}
+
+@test
+fn streamsSideBySideEachCarryTheirOwnBytes() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    let server = Task.spawn { () -> Int in
+        let connection = try! await listener.accept()
+        var served = 0
+        var echoes: Task<Void>[>..] = []
+        for _ in 0..<8 {
+            let stream = try! await connection.acceptStream()
+            echoes.append(Task.spawn {
+                let bytes = try! await stream.readAll()
+                try! await stream.write(bytes)
+                stream.finishWriting()
+                try! await stream.flush()
+            })
+
+            served += 1
+        }
+
+        for echo in echoes {
+            await echo.value
+        }
+
+        return served
+    }
+
+    let connection = try await dial(identity, listener)
+    expect(connection.isClient && connection.applicationProtocol == "test")
+    expect(connection.remoteAddress == listener.localAddress)
+    var requests: Task<Bool>[>..] = []
+    for index in 0..<8 {
+        let stream = try await connection.openStream(bidirectional: true)
+        requests.append(Task.spawn {
+            let bytes = pattern(20_000 + index * 7919)
+            try! await stream.write(bytes)
+            stream.finishWriting()
+            return try! await stream.readAll() == bytes
+        })
+    }
+
+    for request in requests {
+        expect(await request.value)
+    }
+
+    expect(await server.value == 8)
+    await connection.close(errorCode: 0)
+    listener.close()
+}
+
+@test
+fn theServerOpensAStreamToTheClient() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    let server = Task.spawn {
+        let connection = try! await listener.accept()
+        expect(!connection.isClient && connection.serverName == "localhost")
+        let stream = try! await connection.openStream(bidirectional: false)
+        expect(stream.isLocal && !stream.isBidirectional && stream.canWrite && !stream.canRead)
+        stream.setPriority(3)
+        try! await stream.write([7, 7])
+        stream.finishWriting()
+        try! await stream.flush()
+        return connection
+    }
+
+    let connection = try await dial(identity, listener)
+    let stream = try await connection.acceptStream()
+    expect(stream.id == 3 && !stream.isLocal && stream.canRead && !stream.canWrite)
+    expect(try await stream.read(upTo: 0) == [])
+    expect(try await stream.readAll() == [7, 7])
+    let serverConnection = await server.value
+    await serverConnection.close(errorCode: 0)
+    listener.close()
+}
+
+@test
+fn aStreamTheWriterAbortsThrowsDisconnectedWithThePeersCode() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    // The writer aborts only once the bytes are read: a RESET_STREAM may
+    // overtake them, and the reader may then drop them (RFC 9000 §3.2).
+    let read = Channel<Bool>()
+    let server = Task.spawn { () -> (Bool, Int?) in
+        let connection = try! await listener.accept()
+        let stream = try! await connection.acceptStream()
+        var buffer: U8[>..] = [0, 0, 0]
+        var slice = buffer[0..<3]
+        _ = try! await stream.read(into: &slice)
+        var empty = buffer[0..<0]
+        let nothing = try! await stream.read(into: &empty)
+        _ = await read.send(true)
+        guard nothing == 0 else {
+            return (false, none)
+        }
+
+        do {
+            while true {
+                if try await stream.read(into: &slice) == 0 {
+                    return (false, none)
+                }
+            }
+        } catch {
+            if case .StreamAborted(let code) = stream.error! {
+                if case .Disconnected = error {
+                    return (true, code)
+                }
+            }
+
+            return (false, none)
+        }
+    }
+
+    let connection = try await dial(identity, listener)
+    let stream = try await connection.openStream(bidirectional: true)
+    try await stream.write([1, 2, 3])
+    try await stream.flush()
+    _ = await read.receive()
+    stream.abortWrite(errorCode: 0x42)
+    let (disconnected, code) = await server.value
+    expect(disconnected && code == 0x42)
+    await connection.close(errorCode: 0)
+    listener.close()
+}
+
+@test
+fn aReaderThatAbortsStopsTheWriter() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    let server = Task.spawn {
+        let connection = try! await listener.accept()
+        let stream = try! await connection.acceptStream()
+        _ = try! await stream.read(upTo: 10)
+        stream.abortRead(errorCode: 9)
+        return connection
+    }
+
+    let connection = try await dial(identity, listener)
+    let stream = try await connection.openStream(bidirectional: true)
+    try await stream.write([1])
+    let serverConnection = await server.value
+    var stopped: QuicError? = none
+    for _ in 0..<1000 {
+        do {
+            try await stream.write(pattern(10_000))
+        } catch {
+            stopped = stream.error
+            break
+        }
+    }
+
+    expect(same(stopped, .StreamAborted(9)))
+    await serverConnection.close(errorCode: 0)
+    listener.close()
+}
+
+@test
+fn aConnectionClosedByThePeerEndsItsWaitingCalls() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    let server = Task.spawn { () -> QuicError? in
+        let connection = try! await listener.accept()
+        do {
+            _ = try await connection.acceptStream()
+            return none
+        } catch {
+            return error
+        }
+    }
+
+    let connection = try await dial(identity, listener)
+    await connection.close(errorCode: 5, reason: "done")
+    expect(connection.isClosed && same(connection.error, .Application(5, reason: "done", byPeer: false)))
+    expect(same(await server.value, .Application(5, reason: "done", byPeer: true)))
+    do {
+        _ = try await connection.openStream(bidirectional: true)
+        expect(false, "a closed connection opened a stream")
+    } catch { }
+
+    listener.close()
+}
+
+@test
+fn datagramsGoBothWays() async throws {
+    let identity = QuicTestIdentity()
+    var serverOptions = identity.serverOptions()
+    serverOptions.connection.maxDatagramFrameSize = 1500
+    var clientOptions = identity.clientOptions()
+    clientOptions.connection.maxDatagramFrameSize = 1500
+    let listener = listen(identity, serverOptions)
+    let server = Task.spawn {
+        let connection = try! await listener.accept()
+        let datagram = try! await connection.receiveDatagram()
+        var answer = datagram
+        answer.append(0)
+        try! connection.sendDatagram(answer)
+        return connection
+    }
+
+    let connection = try await dial(identity, listener, clientOptions)
+    expect((connection.maxDatagramPayload ?? 0) > 1000)
+    // Datagrams may be lost, even on loopback: one is sent until one comes
+    // back, a bounded number of times.
+    var echoed: U8[>..]? = none
+    for _ in 0..<20 {
+        try connection.sendDatagram([1, 2])
+        echoed = await Task.limited(nanoseconds: Duration.seconds(1).totalNanoseconds) { try! await connection.receiveDatagram() }
+        if echoed != none {
+            break
+        }
+    }
+
+    expect(echoed == [1, 2, 0])
+    let serverConnection = await server.value
+    await serverConnection.close(errorCode: 0)
+    await connection.close(errorCode: 0)
+    listener.close()
+}
+
+@test
+fn aListenerThatValidatesAddressesSendsARetryFirst() async throws {
+    let identity = QuicTestIdentity()
+    var serverOptions = identity.serverOptions()
+    serverOptions.validatesAddress = true
+    let listener = listen(identity, serverOptions)
+    let server = Task.spawn {
+        let connection = try! await listener.accept()
+        let stream = try! await connection.acceptStream()
+        return try! await stream.readAll()
+    }
+
+    let connection = try await dial(identity, listener)
+    let stream = try await connection.openStream(bidirectional: false)
+    try await stream.write([3])
+    stream.finishWriting()
+    expect(await server.value == [3])
+    await connection.close(errorCode: 0)
+    listener.close()
+}
+
+@test
+fn aListenerAnswersAnUnknownVersionWithTheVersionsItSpeaks() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    var packet: U8[>..] = [0xC0, 0x1A, 0x2A, 0x3A, 0x4A, 4, 1, 2, 3, 4, 2, 5, 6]
+    packet.append(repeating: 0, count: 1200 - packet.count)
+    let answer = try require(try await ask(listener, packet))
+    expect((answer[0] & 0x80) == 0x80 && answer[1..<5].toArray() == [0, 0, 0, 0])
+    // The ids swapped, then version 1.
+    expect(answer[5..<13].toArray() == [2, 5, 6, 4, 1, 2, 3, 4])
+    expect(answer[13..<17].toArray() == [0, 0, 0, 1])
+    listener.close()
+}
+
+@test
+fn aListenerAnswersAPacketOfNoConnectionWithAStatelessReset() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    var packet: U8[>..] = [0x40]
+    packet.append(contentsOf: pattern(60))
+    let answer = try require(try await ask(listener, packet))
+    expect(answer.count < packet.count && answer.count >= 21)
+    expect((answer[0] & 0xC0) == 0x40)
+    listener.close()
+}
+
+@test
+fn aClosedListenerAcceptsNoMore() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    listener.close()
+    do {
+        _ = try await listener.accept()
+        expect(false, "a closed listener accepted")
+    } catch {
+        expect(same(error, .Closed))
+    }
+}
+
+@test
+fn aClientThatDoesNotTrustTheServerFailsToConnect() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    do {
+        _ = try await dial(QuicTestIdentity(), listener)
+        expect(false, "the handshake passed")
+    } catch {
+        if case .HandshakeFailed(_) = error { } else {
+            expect(false, "the client has \(error)")
+        }
+    }
+
+    listener.close()
+}
+
+@test
+fn aHostByNameIsReachedAtWhicheverAddressAnswers() async throws {
+    // "localhost" may be ::1 first, where nothing listens: the IPv4
+    // address is tried beside it.
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    let server = Task.spawn { () -> Bool in
+        let connection = try! await listener.accept()
+        let stream = try! await connection.acceptStream()
+        let bytes = try! await stream.readAll()
+        try! await stream.write(bytes)
+        stream.finishWriting()
+        try! await stream.flush()
+        return true
+    }
+
+    let connection = try await QuicConnection.connect(host: "localhost", port: listener.localAddress.port, options: identity.clientOptions())
+    expect(connection.remoteAddress == listener.localAddress)
+    let stream = try await connection.openStream(bidirectional: true)
+    try await stream.write([1, 2, 3])
+    stream.finishWriting()
+    expect(try await stream.readAll() == [1, 2, 3])
+    expect(await server.value)
+    await connection.close(errorCode: 0)
+    listener.close()
+}
+
+@test
+fn aHostWhoseServerRefusesTheHandshakeThrowsAtOnce() async {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    var failed = false
+    do {
+        // The client trusts another certificate.
+        _ = try await QuicConnection.connect(host: "localhost", port: listener.localAddress.port, options: QuicTestIdentity().clientOptions())
+    } catch {
+        if case .HandshakeFailed(_) = error {
+            failed = true
+        }
+    }
+
+    expect(failed)
+    listener.close()
+}

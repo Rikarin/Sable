@@ -21,9 +21,14 @@ public final class UdpSocket {
     /// chose when asked for 0.
     public let localAddress: SocketAddress
 
+    /// Whether the system refused to send datagrams of a size as one
+    /// buffer: they go one by one from then on.
+    let segmentsRefused: Atomic<Bool>
+
     init(handle: Int, localAddress: SocketAddress) {
         self.handle = handle
         self.localAddress = localAddress
+        segmentsRefused = Atomic<Bool>(false)
     }
 
     deinit {
@@ -64,30 +69,118 @@ public final class UdpSocket {
     /// more than one holds (65,507 bytes at most over IPv4, and fewer where
     /// a network's links are asked not to break them up).
     public fn send(_ bytes: U8[:], to address: SocketAddress) async throws(IoError) {
-        try await send(bytes, "\(address)", address.familyNumber, address)
+        _ = try await send(bytes, address.familyNumber, address, 0)
     }
 
     /// The bytes sent to the address it is connected to, as one datagram.
     public fn send(_ bytes: U8[:]) async throws(IoError) {
-        try await send(bytes, "the socket", 0, localAddress)
+        _ = try await send(bytes, 0, localAddress, 0)
     }
 
-    // Of family 0, the address is no matter.
-    fn send(_ bytes: U8[:], _ name: String, _ family: Int, _ address: SocketAddress) async throws(IoError) {
-        var times = 0
-        while true {
-            _ = Runtime.sendDatagram(handle, bytes, family, address.highBits, address.lowBits, address.scopeNumber, address.port, "")
-            if Runtime.socketStatus() == 0 {
+    /// The bytes sent to the address as datagrams of 'segmentSize' bytes
+    /// each, the last the rest, as QUIC sends a run of packets: in one call
+    /// where the system can (Linux's segmentation offload, UDP_SEGMENT;
+    /// Windows' USO), and one call each elsewhere. The system takes 64
+    /// datagrams at most so, and 65,507 bytes in all over IPv4.
+    ///
+    /// ```sable
+    /// fn sendThree() async throws(IoError) {
+    ///     let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    ///     try await socket.send(U8[>..](repeating: 7, count: 2500), to: socket.localAddress, segmentSize: 1000)
+    ///     for size in [1000, 1000, 500] {
+    ///         assert(try await socket.receive().bytes.count == size)
+    ///     }
+    /// }
+    /// ```
+    public fn send(_ bytes: U8[:], to address: SocketAddress, segmentSize: Int) async throws(IoError) {
+        if segmentSize <= 0 || segmentSize >= bytes.count {
+            try await send(bytes, to: address)
+            return
+        }
+
+        if !segmentsRefused.load() {
+            if try await send(bytes, address.familyNumber, address, segmentSize) {
                 return
             }
 
-            if isOutOfRoom() && times < 100 {
-                try await waitForRoom(times < 4 ? times : 4)
-                times += 1
-            } else if Runtime.socketStatus() == 2 {
-                throw socketError(name)
-            } else {
-                try await waitForSocket(handle, writable: true)
+            segmentsRefused.store(true)
+        }
+
+        var at = 0
+        while at < bytes.count {
+            let end = at + segmentSize < bytes.count ? at + segmentSize : bytes.count
+            try await send(bytes[at..<end], to: address)
+            at = end
+        }
+    }
+
+    /// Datagrams sent to the address, of the sizes, back to back in the
+    /// bytes, as QUIC sends packets of sizes of their own: in as few calls
+    /// as the system can (Linux's sendmmsg, 64 a call), and one call each
+    /// elsewhere. InvalidInput for sizes that are more than the bytes.
+    ///
+    /// ```sable
+    /// fn sendThree() async throws(IoError) {
+    ///     let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    ///     try await socket.send(U8[>..](repeating: 7, count: 600), sizes: [100, 300, 200], to: socket.localAddress)
+    ///     for size in [100, 300, 200] {
+    ///         assert(try await socket.receive().bytes.count == size)
+    ///     }
+    /// }
+    /// ```
+    public fn send(_ bytes: U8[:], sizes: Int[:], to address: SocketAddress) async throws(IoError) {
+        var next = 0
+        var at = 0
+        var times = 0
+        while next < sizes.count {
+            let sent = Runtime.sendDatagrams(handle, bytes[at...], sizes[next...], address.familyNumber, address.highBits, address.lowBits, address.scopeNumber, address.port, "")
+            if Runtime.socketStatus() == 0 {
+                for index in next..<next + sent {
+                    at += sizes[index]
+                }
+
+                next += sent
+                times = 0
+            } else if !(try await waitToSend(&times)) {
+                throw socketError("\(address)")
+            }
+        }
+    }
+
+    // After a send that did not go, a wait until it may be tried again:
+    // for room, a while longer each time, or for the socket. False if it
+    // failed for good, the error the last call's.
+    fn waitToSend(_ times: inout Int) async throws(IoError) -> Bool {
+        if isOutOfRoom() && times < 100 {
+            try await waitForRoom(times < 4 ? times : 4)
+            times += 1
+            return true
+        }
+
+        if Runtime.socketStatus() == 2 {
+            return false
+        }
+
+        try await waitForSocket(handle, writable: true)
+        return true
+    }
+
+    // Of family 0, the address is no matter. False if the system cannot
+    // send datagrams of a segment size as one buffer.
+    fn send(_ bytes: U8[:], _ family: Int, _ address: SocketAddress, _ segment: Int) async throws(IoError) -> Bool {
+        var times = 0
+        while true {
+            _ = Runtime.sendDatagram(handle, bytes, family, address.highBits, address.lowBits, address.scopeNumber, address.port, "", segment)
+            if Runtime.socketStatus() == 0 {
+                return true
+            }
+
+            if !(try await waitToSend(&times)) {
+                if segment > 0 && Runtime.socketError() == 10 {
+                    return false
+                }
+
+                throw socketError(family == 0 ? "the socket" : "\(address)")
             }
         }
     }
@@ -101,11 +194,91 @@ public final class UdpSocket {
             let bytes = Runtime.receiveDatagram(handle, count)
             if Runtime.socketStatus() == 0 {
                 let truncated = Runtime.socketAddress(5) != 0
-                return Datagram { bytes: bytes, source: SocketAddress.ofLastCall() ?? localAddress, isTruncated: truncated }
+                let ecn = EcnCodepoint(bits: Runtime.socketAddress(6))
+                let segment = Runtime.socketAddress(7)
+                return Datagram { bytes: bytes, source: SocketAddress.ofLastCall() ?? localAddress, isTruncated: truncated, ecn: ecn, segmentSize: segment > 0 && segment < bytes.count ? segment : none }
             }
 
             try await waitForSocket(handle, writable: false)
         }
+    }
+
+    /// The next datagram, waiting until one comes, put in the bytes from
+    /// their start, as much of it as they hold: what it is, but its bytes.
+    /// Nothing is allocated for it, so one buffer serves every receive.
+    /// Bytes with no room throw InvalidInput, a datagram being lost to them.
+    ///
+    /// ```sable
+    /// fn total(_ socket: UdpSocket, datagrams: Int) async throws(IoError) -> Int {
+    ///     var buffer = U8[>..](repeating: 0, count: 65535)
+    ///     var sum = 0
+    ///     for _ in 0..<datagrams {
+    ///         let got = try await socket.receive(into: &buffer)
+    ///         for byte in buffer[0..<got.count] {
+    ///             sum += Int(byte)
+    ///         }
+    ///     }
+    ///
+    ///     return sum
+    /// }
+    /// ```
+    public fn receive(into bytes: inout U8[:]) async throws(IoError) -> ReceivedDatagram {
+        if bytes.isEmpty {
+            throw IoError.InvalidInput(path: "an empty buffer")
+        }
+
+        while true {
+            let count = Runtime.receiveDatagram(handle, into: &bytes)
+            if Runtime.socketStatus() == 0 {
+                return lastReceived(count)
+            }
+
+            try await waitForSocket(handle, writable: false)
+        }
+    }
+
+    /// The datagrams waiting, waiting until one comes, each put in a slot of
+    /// 'slot' bytes of the bytes, from their start, as much of it as the
+    /// slot holds: as many as fit, in one call where the system can (Linux's
+    /// recvmmsg, 64 a call), and one call each elsewhere. What each is, but
+    /// its bytes, is put in 'datagrams', cleared first: the bytes of the
+    /// one of index 'i' start at 'i * slot'. A slot of no bytes, or more than
+    /// the bytes have, throws InvalidInput.
+    ///
+    /// ```sable
+    /// fn sizes(_ socket: UdpSocket) async throws(IoError) -> Int[>..] {
+    ///     var buffer = U8[>..](repeating: 0, count: 16 * 2048)
+    ///     var datagrams: ReceivedDatagram[>..] = []
+    ///     try await socket.receive(into: &buffer, slot: 2048, datagrams: &datagrams)
+    ///     return datagrams.map { datagram in datagram.count }
+    /// }
+    /// ```
+    public fn receive(into bytes: inout U8[:], slot: Int, datagrams: inout ReceivedDatagram[>..]) async throws(IoError) {
+        datagrams.removeAll(keepingCapacity: true)
+        if slot <= 0 || slot > bytes.count {
+            throw IoError.InvalidInput(path: "a slot of \(slot) bytes")
+        }
+
+        while true {
+            let got = Runtime.receiveDatagrams(handle, into: &bytes, slot: slot)
+            if Runtime.socketStatus() == 0 {
+                for index in 0..<got {
+                    datagrams.append(lastReceived(Runtime.receivedDatagram(index)))
+                }
+
+                return
+            }
+
+            try await waitForSocket(handle, writable: false)
+        }
+    }
+
+    // What the last call received, of so many bytes, but its bytes.
+    fn lastReceived(_ count: Int) -> ReceivedDatagram {
+        let truncated = Runtime.socketAddress(5) != 0
+        let ecn = EcnCodepoint(bits: Runtime.socketAddress(6))
+        let segment = Runtime.socketAddress(7)
+        return ReceivedDatagram { count: count, source: SocketAddress.ofLastCall() ?? localAddress, isTruncated: truncated, ecn: ecn, segmentSize: segment > 0 && segment < count ? segment : none }
     }
 
     /// Closed: tasks waiting on it wake and throw Disconnected. Dropping the
@@ -206,5 +379,33 @@ public final class UdpSocket {
     /// Has datagrams dropped after so many routers: IPv4's time to live.
     public fn setHopLimit(_ hops: Int) throws(IoError) {
         try setOption(handle, 9, hops)
+    }
+
+    /// Has what it sends never broken up on the way: a datagram too long
+    /// for a link is dropped rather than sent in fragments, as path MTU
+    /// discovery needs (QUIC's, RFC 9000 §14). Throws Unsupported where
+    /// the system cannot: on WebAssembly.
+    public fn setDontFragment(_ on: Bool) throws(IoError) {
+        try setOption(handle, 15, on ? 1 : 0)
+    }
+
+    /// Has what it sends marked with the ECN codepoint (RFC 3168), and what
+    /// it receives tell theirs (`Datagram.ecn`), as QUIC's congestion
+    /// control would (RFC 9000 §13.4). Set again for another codepoint;
+    /// `.NotEct` marks nothing, but still has codepoints told. Throws where
+    /// the system cannot: on WebAssembly. CE is a router's to mark, and
+    /// Windows refuses to send it.
+    public fn setEcn(_ codepoint: EcnCodepoint) throws(IoError) {
+        try setOption(handle, 19, codepoint.bits)
+    }
+
+    /// Has datagrams of a peer that come one after another received
+    /// several as one, where the system can (Linux's UDP_GRO, Windows'
+    /// URO): a `Datagram` is then those of its `segmentSize` one after
+    /// another, and `receive(upTo:)` should be asked for 65,535 bytes.
+    /// Throws Unsupported where the system cannot: macOS, WebAssembly, the
+    /// interpreter.
+    public fn setCoalescing(_ on: Bool) throws(IoError) {
+        try setOption(handle, 20, on ? 1 : 0)
     }
 }

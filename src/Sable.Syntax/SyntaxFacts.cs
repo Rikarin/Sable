@@ -277,6 +277,7 @@ public static class SyntaxFacts {
                 or SyntaxKind.BangEqualsEqualsToken => true,
             SyntaxKind.LessToken
                 or SyntaxKind.LessEqualsToken
+                or SyntaxKind.GreaterToken
                 or SyntaxKind.GreaterEqualsToken => true,
             SyntaxKind.DotDotToken
                 or SyntaxKind.DotDotLessToken

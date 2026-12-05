@@ -1,0 +1,157 @@
+module ProtoWellKnownTypesTests
+
+// The well-known types as the library has them: each reads back what it
+// writes, writes nothing for what is not set, keeps what it does not know,
+// and agrees with the dynamic message of its descriptor.
+
+import Sable.Serialize.Protobuf
+import Sable.Testing
+
+fn roundTrips<M: ProtoCodable & Equatable>(_ message: M) throws -> Bool {
+    let bytes = message.serializedBytes()
+    let dynamic = try ProtoMessage.parse(bytes, as: M.protoDescriptor, registry: M.protoRegistry)
+    return try M.parse(bytes) == message && try M.parse(dynamic.serialize()) == message && dynamic.unknownFields.isEmpty
+}
+
+/// Whether a message of the type keeps, as they were, an unknown field and
+/// the fields given (its own numbers, of wire types they are not).
+fn keepsWhatItDoesNotKnow<M: ProtoCodable & Equatable>(_ type: M.Type, _ wrong: U8[>..]) throws -> Bool {
+    var unknown: U8[>..] = [0x78, 0x01]
+    unknown.append(contentsOf: wrong)
+    let message = try M.parse(unknown)
+    let empty = try M.parse([])
+    return message.unknownFields == unknown && message.serializedBytes() == unknown && empty == M()
+}
+
+// Field 1, and field 2, as a varint (0) and as a fixed32 (0).
+let varintOne: U8[>..] = [0x08, 0x00]
+let fixedOne: U8[>..] = [0x0D, 0x00, 0x00, 0x00, 0x00]
+let varintTwo: U8[>..] = [0x10, 0x00]
+let fixedTwo: U8[>..] = [0x15, 0x00, 0x00, 0x00, 0x00]
+
+@test
+fn theWrappersReadBackWhatTheyWrite() throws {
+    expect(try roundTrips(ProtoDoubleValue(-1.5)))
+    expect(try roundTrips(ProtoFloatValue(2.5)))
+    expect(try roundTrips(ProtoInt64Value(-7)))
+    expect(try roundTrips(ProtoUInt64Value(7)))
+    expect(try roundTrips(ProtoInt32Value(-3)))
+    expect(try roundTrips(ProtoUInt32Value(3)))
+    expect(try roundTrips(ProtoBoolValue(true)))
+    expect(try roundTrips(ProtoStringValue("text")))
+    expect(try roundTrips(ProtoBytesValue([1, 2])))
+}
+
+@test
+fn aWrapperOfZeroWritesNothing() {
+    expect(ProtoDoubleValue(0.0).serializedBytes().isEmpty)
+    expect(ProtoFloatValue(0.0).serializedBytes().isEmpty)
+    expect(ProtoInt64Value(0).serializedBytes().isEmpty)
+    expect(ProtoUInt64Value(0).serializedBytes().isEmpty)
+    expect(ProtoInt32Value(0).serializedBytes().isEmpty)
+    expect(ProtoUInt32Value(0).serializedBytes().isEmpty)
+    expect(ProtoBoolValue(false).serializedBytes().isEmpty)
+    expect(ProtoStringValue("").serializedBytes().isEmpty)
+    expect(ProtoBytesValue([]).serializedBytes().isEmpty)
+}
+
+@test
+fn theWrappersKeepWhatTheyDoNotKnow() throws {
+    expect(try keepsWhatItDoesNotKnow(ProtoDoubleValue.self, varintOne))
+    expect(try keepsWhatItDoesNotKnow(ProtoFloatValue.self, varintOne))
+    expect(try keepsWhatItDoesNotKnow(ProtoInt64Value.self, fixedOne))
+    expect(try keepsWhatItDoesNotKnow(ProtoUInt64Value.self, fixedOne))
+    expect(try keepsWhatItDoesNotKnow(ProtoInt32Value.self, fixedOne))
+    expect(try keepsWhatItDoesNotKnow(ProtoUInt32Value.self, fixedOne))
+    expect(try keepsWhatItDoesNotKnow(ProtoBoolValue.self, fixedOne))
+    expect(try keepsWhatItDoesNotKnow(ProtoStringValue.self, varintOne))
+    expect(try keepsWhatItDoesNotKnow(ProtoBytesValue.self, varintOne))
+}
+
+@test
+fn timesReadBackWhatTheyWrite() throws {
+    expect(try roundTrips(ProtoTimestamp(seconds: 1_700_000_000, nanos: 5)))
+    expect(try roundTrips(ProtoDuration(seconds: -2, nanos: -5)))
+    expect(ProtoTimestamp(seconds: 0).serializedBytes().isEmpty)
+    expect(ProtoDuration(seconds: 0).serializedBytes().isEmpty)
+    var both = fixedOne
+    both.append(contentsOf: fixedTwo)
+    expect(try keepsWhatItDoesNotKnow(ProtoTimestamp.self, both))
+    expect(try keepsWhatItDoesNotKnow(ProtoDuration.self, both))
+    expect(try ProtoTimestamp.parse(json: "\"2023-11-14T22:13:20.5Z\"") == ProtoTimestamp(seconds: 1_700_000_000, nanos: 500_000_000))
+}
+
+@test
+fn anAnyAMaskAndEmptyReadBackWhatTheyWrite() throws {
+    expect(try roundTrips(ProtoAny(packing: ProtoBoolValue(true))))
+    expect(ProtoAny().serializedBytes().isEmpty)
+    var both = varintOne
+    both.append(contentsOf: varintTwo)
+    expect(try keepsWhatItDoesNotKnow(ProtoAny.self, both))
+    var mask = ProtoFieldMask()
+    mask.paths = ["a", "b.c"]
+    expect(try roundTrips(mask))
+    expect(try keepsWhatItDoesNotKnow(ProtoFieldMask.self, varintOne))
+    expect(try roundTrips(ProtoEmpty()))
+    expect(try keepsWhatItDoesNotKnow(ProtoEmpty.self, varintOne))
+}
+
+fn value(_ kind: ProtoStructValue.Kind) -> ProtoStructValue {
+    var made = ProtoStructValue()
+    made.kind = kind
+    return made
+}
+
+@test
+fn everyKindOfValueReadsBack() throws {
+    var object = ProtoStruct()
+    object.fields["n"] = value(.NumberValue(1.0))
+    var list = ProtoListValue()
+    list.values = [value(.BoolValue(true)), value(.NullValue(ProtoNullValue.nullValue))]
+    let kinds: ProtoStructValue.Kind[>..] = [
+        .NullValue(ProtoNullValue()), .NumberValue(2.5), .StringValue("s"), .BoolValue(false), .StructValue(object), .ListValue(list),
+    ]
+    for kind in kinds {
+        expect(try roundTrips(value(kind)))
+    }
+
+    expect(try roundTrips(object))
+    expect(try roundTrips(list))
+    expect(ProtoStructValue().serializedBytes().isEmpty)
+    expect(try keepsWhatItDoesNotKnow(ProtoStructValue.self, fixedOne))
+    expect(try keepsWhatItDoesNotKnow(ProtoStruct.self, varintOne))
+    expect(try keepsWhatItDoesNotKnow(ProtoListValue.self, varintOne))
+    expect(ProtoNullValue.nullValue.name == "NULL_VALUE" && ProtoNullValue(rawValue: 3).name == none)
+}
+
+@test
+fn aStructOrAListReadTwiceIsMerged() throws {
+    var first = ProtoStruct()
+    first.fields["a"] = value(.StringValue("x"))
+    var second = ProtoStruct()
+    second.fields["b"] = value(.StringValue("y"))
+    var bytes = value(.StructValue(first)).serializedBytes()
+    bytes.append(contentsOf: value(.StructValue(second)).serializedBytes())
+    let merged = try ProtoStructValue.parse(bytes)
+    if case .StructValue(let object) = merged.kind! {
+        expect(object.fields.count == 2)
+    } else {
+        fail("not a struct")
+    }
+
+    var one = ProtoListValue()
+    one.values = [value(.NumberValue(1.0))]
+    bytes = value(.ListValue(one)).serializedBytes()
+    bytes.append(contentsOf: value(.ListValue(one)).serializedBytes())
+    if case .ListValue(let both) = try ProtoStructValue.parse(bytes).kind! {
+        expect(both.values.count == 2)
+    } else {
+        fail("not a list")
+    }
+
+    // A struct after a list is a struct of its own.
+    bytes = value(.ListValue(one)).serializedBytes()
+    bytes.append(contentsOf: value(.StructValue(first)).serializedBytes())
+    bytes.append(contentsOf: value(.ListValue(one)).serializedBytes())
+    expect(try ProtoStructValue.parse(bytes) == value(.ListValue(one)))
+}

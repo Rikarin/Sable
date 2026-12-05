@@ -1,0 +1,141 @@
+module DecoratorTests
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Testing
+
+import InjectionSupport
+
+protocol Store {
+    fn get(_ key: String) -> String
+}
+
+final class Plain: Store, Disposable {
+    let record: Record
+    init(_ record: Record) { self.record = record }
+    fn get(_ key: String) -> String { return key }
+    fn dispose() { record.add("plain") }
+}
+
+final class Caching: Store, Disposable {
+    let inner: any Store
+    let record: Record
+
+    init(_ inner: any Store, _ record: Record) {
+        self.inner = inner
+        self.record = record
+    }
+
+    fn get(_ key: String) -> String { return "cached(\(inner.get(key)))" }
+    fn dispose() { record.add("caching") }
+}
+
+struct Logged: Store {
+    let inner: any Store
+    fn get(_ key: String) -> String { return "logged(\(inner.get(key)))" }
+}
+
+@test
+fn decoratorsWrapInTheOrderSaidWhereverTheRegistrationIs() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.decorate((any Store).self) { inner, _scope in Caching(inner, record) }
+    services.addScoped((any Store).self) { _scope in Plain(record) }
+    services.decorate((any Store).self) { inner, _scope in Logged { inner: inner } }
+    (try! services.build()).withScope { scope in
+        assertEqual((try! scope.resolve((any Store).self)).get("k"), "logged(cached(k))")
+    }
+
+    // Each is disposed apart, the decorator first.
+    assertEqual(record.all, "caching plain")
+}
+
+@test
+fn everyRegistrationOfTheServiceIsDecoratedAndNoOther() {
+    var services = ServiceCollection()
+    services.addTransient((any Store).self) { _scope in Logged { inner: Logged { inner: Plain(Record()) } } }
+    services.addTransient((any Store).self) { _scope in Plain(Record()) }
+    services.addTransient((any Store).self, key: "raw") { _scope in Plain(Record()) }
+    services.decorate((any Store).self) { inner, _scope in Logged { inner: inner } }
+    let provider = try! services.build()
+    let all = (try! provider.resolveAll((any Store).self)).map { $0.get("k") }.toArray()
+    assertEqual(all, ["logged(logged(logged(k)))", "logged(k)"])
+    assertEqual((try! provider.resolve((any Store).self, key: "raw")).get("k"), "k")
+}
+
+@test
+fn aDecoratorMayAskForServices() {
+    var services = ServiceCollection()
+    services.addSingleton(String.self, value: "!")
+    services.addSingleton(Int.self, value: 1)
+    services.decorate(Int.self) { inner, scope in inner + (try scope.resolve(String.self)).count }
+    services.decorate(Int.self) { inner, _scope in inner * 10 }
+    assertEqual(try! (try! services.build()).resolve(Int.self), 20)
+}
+
+@test
+fn whatADecoratorThrowsIsSaid() {
+    var services = ServiceCollection()
+    services.addTransient(Int.self) { _scope in 1 }
+    services.decorate(Int.self) { (_inner: Int, _scope: ServiceScope) throws -> Int in
+        throw TestError("no")
+    }
+
+    expectThrows(saying: "Int could not be made: no") { _ = try (try services.build()).resolve(Int.self) }
+}
+
+@test
+fn aDecoratorOfTheWrongTypeIsSaid() {
+    var services = ServiceCollection()
+    services.add(ServiceDescriptor.of(String.self, Connection.self, .Transient))
+    services.decorate(String.self) { inner, _scope in inner + "!" }
+    let error = expectThrows(ServiceError.self) { _ = try (try services.build()).resolve(String.self) }
+    expect((error?.description() ?? "").contains("is not one"))
+}
+
+@test
+async fn whatIsMadeByWaitingIsDecoratedToo() {
+    var services = ServiceCollection()
+    services.addSingleton(Int.self) { _scope in
+        await Task.yield()
+        return 4
+    }
+
+    services.decorate(Int.self) { inner, _scope in inner + 1 }
+    let provider = try! await services.buildAsync()
+    assertEqual(try! provider.resolve(Int.self), 5)
+}
+
+final class Page {
+    var title: String = ""
+    var visits: Int = 0
+}
+
+@test
+fn activationHooksSeeWhatIsMadeBeforeAnyoneElse() {
+    var services = ServiceCollection()
+    services.addSingleton(String.self, value: "Home")
+    services.addTransient(Page.self) { _scope in Page() }
+    services.onActivated(Page.self) { page, scope in page.title = try scope.resolve(String.self) }
+    services.onActivated(Page.self) { page, _scope in page.visits += 1 }
+    let page = try! (try! services.build()).resolve(Page.self)
+    assertEqual(page.title, "Home")
+    assertEqual(page.visits, 1)
+}
+
+@test
+fn releaseHooksAreCalledAsTheScopeOrTheProviderLetsGo() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped((any Store).self) { _scope in Plain(record) }
+    services.onRelease((any Store).self) { store in record.add("released \(store.get("s"))") }
+    services.addSingleton(Int.self, value: 3)
+    services.addSingleton(String.self) { _scope in "one" }
+    services.onRelease(String.self) { text in record.add("released \(text)") }
+    let provider = try! services.build()
+    provider.withScope { scope in _ = try! scope.resolve((any Store).self) }
+    assertEqual(record.all, "plain released s")
+    _ = try! provider.resolve(String.self)
+    provider.dispose()
+    assertEqual(record.all, "plain released s released one")
+}

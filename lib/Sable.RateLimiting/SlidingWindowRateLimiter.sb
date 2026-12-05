@@ -1,0 +1,131 @@
+module Sable.RateLimiting
+
+import Sable.Concurrency
+import Sable.Time
+
+/// So many permits in any window of time: .NET's `SlidingWindowRateLimiter`.
+/// The window is cut into segments, and the permits taken in a segment are
+/// free again a whole window after it began; so no window, wherever it
+/// starts on a segment's boundary, lets more than the limit through.
+///
+/// ```sable
+/// let clock = TestClock()
+/// // 4 a minute, counted in quarters of a minute.
+/// let limiter = SlidingWindowRateLimiter(permitLimit: 4, window: Duration.minutes(1), segmentsPerWindow: 4, clock: clock)
+/// assert(limiter.tryAcquire(permits: 3).isAcquired)
+/// await clock.advance(by: Duration.seconds(45))
+/// assert(limiter.tryAcquire().isAcquired)
+/// assert(limiter.tryAcquire().retryAfter == Duration.seconds(15))
+/// await clock.advance(by: Duration.seconds(15))   // the first quarter's 3 are back
+/// assert(limiter.statistics.availablePermits == 3)
+/// ```
+@immutable
+public final class SlidingWindowRateLimiter: RateLimiter {
+    let core: LimiterCore<SlidingWindow>
+
+    /// So many permits in any window on the clock, counted in so many
+    /// segments of it, and a queue for so many more, granted in the order
+    /// given.
+    public init<C: Clock>(permitLimit: Int, window: Duration, segmentsPerWindow: Int, queueLimit: Int = 0, queueOrder: QueueProcessingOrder = QueueProcessingOrder.OldestFirst, clock: C) {
+        precondition(permitLimit > 0, "a limiter of \(permitLimit) permits")
+        precondition(segmentsPerWindow > 0 && window / segmentsPerWindow > Duration.zero, "a window of \(window) in \(segmentsPerWindow) segments")
+        core = LimiterCore<SlidingWindow>(SlidingWindow(permitLimit, window / segmentsPerWindow, segmentsPerWindow), queueLimit: queueLimit, order: queueOrder, timeline: Timeline(clock))
+    }
+
+    /// So many permits in any window on the monotonic clock.
+    public convenience init(permitLimit: Int, window: Duration, segmentsPerWindow: Int, queueLimit: Int = 0, queueOrder: QueueProcessingOrder = QueueProcessingOrder.OldestFirst) {
+        self.init(permitLimit: permitLimit, window: window, segmentsPerWindow: segmentsPerWindow, queueLimit: queueLimit, queueOrder: queueOrder, clock: MonotonicClock())
+    }
+
+    public fn tryAcquire(permits: Int) -> RateLimitLease {
+        return core.tryAcquire(permits)
+    }
+
+    public fn acquire(permits: Int, cancellation: CancellationToken) async throws(CancellationError) -> RateLimitLease {
+        return try await core.acquire(permits, cancellation)
+    }
+
+    public var statistics: RateLimiterStatistics => core.statistics
+
+    public var idleDuration: Duration? => core.idleDuration
+}
+
+struct SlidingWindow: PermitBank {
+    let limit: Int
+    let segment: Duration
+    let segments: Int
+
+    // The permits taken in each of the last so many segments, by the
+    // segment's number modulo their count.
+    var counts: Int[>..] = []
+    var used: Int = 0
+
+    // The segment it is in, counted from 0; the last anything was taken
+    // in, or -1.
+    var index: Int = 0
+    var lastBusy: Int = -1
+
+    init(_ limit: Int, _ segment: Duration, _ segments: Int) {
+        self.limit = limit
+        self.segment = segment
+        self.segments = segments
+        for _ in 0..<segments {
+            counts.append(0)
+        }
+    }
+
+    var available: Int => limit - used
+
+    var givesBackOnRelease: Bool => false
+
+    mutating fn refresh(at now: Duration) {
+        let current = now.count(of: segment)
+        if current <= index {
+            return
+        }
+
+        // Entering a segment frees those taken a window before it.
+        let steps = current - index < segments ? current - index : segments
+        for k in 1...steps {
+            let slot = (index + k) % segments
+            used -= counts[slot]
+            counts[slot] = 0
+        }
+
+        index = current
+    }
+
+    mutating fn take(_ count: Int, at now: Duration) {
+        counts[index % segments] += count
+        used += count
+        if count > 0 {
+            lastBusy = index
+        }
+    }
+
+    fn nextRefill(at now: Duration) -> Duration? {
+        return segment * (index + 1)
+    }
+
+    fn retryAfter(_ count: Int, queued: Int, at now: Duration) -> Duration? {
+        // Where a window frees too few, the queue's take more than one.
+        let short = count + queued - available
+        var freed = 0
+        for k in 1...segments {
+            freed += counts[(index + k) % segments]
+            if freed >= short {
+                return segment * (index + k) - now
+            }
+        }
+
+        return segment * (index + segments) - now
+    }
+
+    fn idleSince(at now: Duration) -> Duration? {
+        if used > 0 {
+            return none
+        }
+
+        return lastBusy < 0 ? Duration.zero : segment * (lastBusy + segments)
+    }
+}

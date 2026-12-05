@@ -1,0 +1,349 @@
+module Sable.Audio
+
+import Sable.Crypto
+
+// Decodes a FLAC stream's frames one by one (RFC 9639 §9-§11), with the
+// room for a block's channels kept from frame to frame.
+struct FlacDecoder {
+    let info: FlacStreamInfo
+    let crc8: U8[>..]
+    let crc16: U16[>..]
+
+    // A block's samples, channel after channel, as wide as a side channel
+    // of 32-bit samples needs.
+    var work: I64[>..]
+
+    // A block's samples as the MD5 is taken of them.
+    var hashed: U8[>..]
+
+    // An LPC subframe's coefficients, the first for the latest sample.
+    var coefficients: I64[>..]
+
+    init(_ info: FlacStreamInfo) {
+        self.info = info
+        var eight = U8[>..](repeating: 0, count: 256)
+        var sixteen = U16[>..](repeating: 0, count: 256)
+        for i in 0..<256 {
+            var c8 = U8(i)
+            var c16 = U16(i) << 8
+            for _ in 0..<8 {
+                c8 = (c8 & 0x80) != 0 ? (c8 << 1) ^ 0x07 : c8 << 1
+                c16 = (c16 & 0x8000) != 0 ? (c16 << 1) ^ 0x8005 : c16 << 1
+            }
+
+            eight[i] = c8
+            sixteen[i] = c16
+        }
+
+        crc8 = eight
+        crc16 = sixteen
+        work = []
+        hashed = []
+        coefficients = I64[>..](repeating: 0, count: 32)
+    }
+
+    fn checkCrc8(_ bytes: U8[:], _ from: Int, _ to: Int) -> U8 {
+        var crc: U8 = 0
+        for i in from..<to {
+            crc = crc8[Int(crc ^ bytes[i])]
+        }
+
+        return crc
+    }
+
+    fn checkCrc16(_ bytes: U8[:], _ from: Int, _ to: Int) -> U16 {
+        var crc: U16 = 0
+        for i in from..<to {
+            crc = (crc << 8) ^ crc16[Int(U8.truncating(crc >> 8) ^ bytes[i])]
+        }
+
+        return crc
+    }
+
+    // The frame at a byte, decoded and its samples added, interleaved:
+    // where the next frame begins.
+    mutating fn frame(_ bytes: U8[:], at start: Int, into target: inout I32[>..]) throws(AudioError) -> Int {
+        var bits = FlacBits(bytes, at: start)
+        if try bits.read(15) != 0x7FFC {
+            throw AudioError.Corrupt("no frame sync at byte \(start)")
+        }
+
+        _ = try bits.read(1)
+        let sizeCode = Int(try bits.read(4))
+        let rateCode = Int(try bits.read(4))
+        let assignment = Int(try bits.read(4))
+        let depthCode = Int(try bits.read(3))
+        if try bits.read(1) != 0 {
+            throw AudioError.Corrupt("a frame header's reserved bit set at byte \(start)")
+        }
+
+        // The frame's or first sample's number, coded as UTF-8 codes
+        // characters, up to 36 bits; only checked to be well formed.
+        let lead = try bits.read(8)
+        let more = lead < 0x80 ? 0 : (lead < 0xC0 ? -1 : (lead < 0xE0 ? 1 : (lead < 0xF0 ? 2 : (lead < 0xF8 ? 3 : (lead < 0xFC ? 4 : (lead < 0xFE ? 5 : (lead == 0xFE ? 6 : -1)))))))
+        if more < 0 {
+            throw AudioError.Corrupt("a frame number that is not coded right at byte \(start)")
+        }
+
+        for _ in 0..<more {
+            if (try bits.read(8) & 0xC0) != 0x80 {
+                throw AudioError.Corrupt("a frame number that is not coded right at byte \(start)")
+            }
+        }
+
+        var blockSize = 0
+        if sizeCode == 0 {
+            throw AudioError.Corrupt("the reserved block size code at byte \(start)")
+        } else if sizeCode == 1 {
+            blockSize = 192
+        } else if sizeCode <= 5 {
+            blockSize = 576 << (sizeCode - 2)
+        } else if sizeCode == 6 {
+            blockSize = Int(try bits.read(8)) + 1
+        } else if sizeCode == 7 {
+            blockSize = Int(try bits.read(16)) + 1
+        } else {
+            blockSize = 256 << (sizeCode - 8)
+        }
+
+        var rate = info.sampleRate
+        if rateCode == 12 {
+            rate = Int(try bits.read(8)) * 1000
+        } else if rateCode == 13 {
+            rate = Int(try bits.read(16))
+        } else if rateCode == 14 {
+            rate = Int(try bits.read(16)) * 10
+        } else if rateCode == 15 {
+            throw AudioError.Corrupt("the forbidden sample rate code at byte \(start)")
+        } else if rateCode != 0 {
+            rate = [0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000][rateCode]
+        }
+
+        if try bits.read(8) != U64(checkCrc8(bytes, start, bits.byte - 1)) {
+            throw AudioError.Corrupt("a frame header's CRC is wrong at byte \(start)")
+        }
+
+        let depth = depthCode == 0 ? info.bitsPerSample : [0, 8, 12, -1, 16, 20, 24, 32][depthCode]
+        let channels = assignment < 8 ? assignment + 1 : (assignment <= 10 ? 2 : -1)
+        if channels < 0 || depth < 0 {
+            throw AudioError.Corrupt("a reserved channel or sample size code at byte \(start)")
+        }
+
+        if channels != info.channels || depth != info.bitsPerSample || rate != info.sampleRate {
+            throw AudioError.Corrupt("a frame of \(channels) channels of \(depth) bits at \(rate) frames a second in a stream of \(info.channels) of \(info.bitsPerSample) at \(info.sampleRate)")
+        }
+
+        if blockSize > info.maximumBlockSize {
+            throw AudioError.Corrupt("a block of \(blockSize) samples in a stream of at most \(info.maximumBlockSize)")
+        }
+
+        if work.count < blockSize * channels {
+            work = I64[>..](repeating: 0, count: blockSize * channels)
+        }
+
+        for channel in 0..<channels {
+            // A side channel has a bit more than the others.
+            let side = (assignment == 8 && channel == 1) || (assignment == 9 && channel == 0) || (assignment == 10 && channel == 1)
+            try subframe(&bits, channel * blockSize, blockSize, depth + (side ? 1 : 0))
+        }
+
+        bits.align()
+        let end = bits.byte
+        if try bits.read(16) != U64(checkCrc16(bytes, start, end)) {
+            throw AudioError.Corrupt("a frame's CRC is wrong at byte \(start)")
+        }
+
+        decorrelate(assignment, blockSize)
+        let most = (I64(1) << I64(depth - 1)) - 1
+        let least = -most - 1
+        for i in 0..<blockSize {
+            for channel in 0..<channels {
+                let value = work[channel * blockSize + i]
+                if value > most || value < least {
+                    throw AudioError.Corrupt("a sample past \(depth) bits at byte \(start)")
+                }
+
+                target.append(I32(value))
+            }
+        }
+
+        return end + 2
+    }
+
+    // Left and right from the two channels coded together, in place.
+    mutating fn decorrelate(_ assignment: Int, _ n: Int) {
+        if assignment == 8 {
+            for i in 0..<n {
+                work[n + i] = work[i] &- work[n + i]
+            }
+        } else if assignment == 9 {
+            for i in 0..<n {
+                work[i] = work[i] &+ work[n + i]
+            }
+        } else if assignment == 10 {
+            for i in 0..<n {
+                let side = work[n + i]
+                let mid = work[i] << 1 | (side & 1)
+                work[i] = (mid &+ side) >> 1
+                work[n + i] = (mid &- side) >> 1
+            }
+        }
+    }
+
+    // One channel's subframe, into the block's room from `base` on.
+    mutating fn subframe(_ bits: inout FlacBits, _ base: Int, _ n: Int, _ size: Int) throws(AudioError) {
+        if try bits.read(1) != 0 {
+            throw AudioError.Corrupt("a subframe's padding bit set")
+        }
+
+        let kind = Int(try bits.read(6))
+        var wasted = 0
+        if try bits.read(1) == 1 {
+            wasted = try bits.unary() + 1
+        }
+
+        let width = size - wasted
+        if width <= 0 {
+            throw AudioError.Corrupt("\(wasted) wasted bits of samples of \(size)")
+        }
+
+        if kind == 0 {
+            let value = try bits.readSigned(width)
+            for i in 0..<n {
+                work[base + i] = value
+            }
+        } else if kind == 1 {
+            for i in 0..<n {
+                work[base + i] = try bits.readSigned(width)
+            }
+        } else if kind >= 8 && kind <= 12 {
+            let order = kind - 8
+            try warmUp(&bits, base, n, order, width)
+            try residual(&bits, base, n, order)
+            predictFixed(base, n, order)
+        } else if kind >= 32 {
+            let order = kind - 31
+            try warmUp(&bits, base, n, order, width)
+            let precision = Int(try bits.read(4)) + 1
+            if precision == 16 {
+                throw AudioError.Corrupt("the forbidden coefficient precision")
+            }
+
+            let shift = try bits.readSigned(5)
+            if shift < 0 {
+                throw AudioError.Corrupt("a negative prediction shift")
+            }
+
+            for j in 0..<order {
+                coefficients[j] = try bits.readSigned(precision)
+            }
+
+            try residual(&bits, base, n, order)
+            predictLinear(base, n, order, shift)
+        } else {
+            throw AudioError.Corrupt("the reserved subframe type \(kind)")
+        }
+
+        if wasted > 0 {
+            for i in 0..<n {
+                work[base + i] = work[base + i] << I64(wasted)
+            }
+        }
+    }
+
+    mutating fn warmUp(_ bits: inout FlacBits, _ base: Int, _ n: Int, _ order: Int, _ width: Int) throws(AudioError) {
+        if order > n {
+            throw AudioError.Corrupt("a predictor of order \(order) for a block of \(n)")
+        }
+
+        for i in 0..<order {
+            work[base + i] = try bits.readSigned(width)
+        }
+    }
+
+    // The residual after the warm-up samples, Rice-coded in partitions.
+    mutating fn residual(_ bits: inout FlacBits, _ base: Int, _ n: Int, _ order: Int) throws(AudioError) {
+        let method = try bits.read(2)
+        if method > 1 {
+            throw AudioError.Corrupt("the reserved residual coding method \(method)")
+        }
+
+        let parameterBits = method == 0 ? 4 : 5
+        let escape = method == 0 ? 15 : 31
+        let partitionOrder = Int(try bits.read(4))
+        let each = n >> partitionOrder
+        if each << partitionOrder != n || each < order {
+            throw AudioError.Corrupt("\(1 << partitionOrder) partitions of a block of \(n) after \(order) samples")
+        }
+
+        var at = base + order
+        for partition in 0..<(1 << partitionOrder) {
+            let count = partition == 0 ? each - order : each
+            let parameter = Int(try bits.read(parameterBits))
+            if parameter == escape {
+                let width = Int(try bits.read(5))
+                for _ in 0..<count {
+                    work[at] = try bits.readSigned(width)
+                    at += 1
+                }
+            } else {
+                for _ in 0..<count {
+                    work[at] = try bits.rice(parameter)
+                    at += 1
+                }
+            }
+        }
+    }
+
+    mutating fn predictFixed(_ base: Int, _ n: Int, _ order: Int) {
+        if order == 1 {
+            for i in base + 1..<base + n {
+                work[i] = work[i] &+ work[i - 1]
+            }
+        } else if order == 2 {
+            for i in base + 2..<base + n {
+                work[i] = work[i] &+ 2 &* work[i - 1] &- work[i - 2]
+            }
+        } else if order == 3 {
+            for i in base + 3..<base + n {
+                work[i] = work[i] &+ 3 &* (work[i - 1] &- work[i - 2]) &+ work[i - 3]
+            }
+        } else if order == 4 {
+            for i in base + 4..<base + n {
+                work[i] = work[i] &+ 4 &* (work[i - 1] &+ work[i - 3]) &- 6 &* work[i - 2] &- work[i - 4]
+            }
+        }
+    }
+
+    mutating fn predictLinear(_ base: Int, _ n: Int, _ order: Int, _ shift: I64) {
+        for i in base + order..<base + n {
+            var sum: I64 = 0
+            for j in 0..<order {
+                sum = sum &+ coefficients[j] &* work[i - 1 - j]
+            }
+
+            work[i] = work[i] &+ (sum >> shift)
+        }
+    }
+
+    // The block's samples, as the MD5 of a stream is taken: little-endian,
+    // in as many whole bytes as a sample has bits.
+    mutating fn hash(_ samples: I32[:], into md5: inout Insecure.Md5) {
+        let width = (info.bitsPerSample + 7) / 8
+        if hashed.count < samples.count * width {
+            hashed = U8[>..](repeating: 0, count: samples.count * width)
+        }
+
+        var at = 0
+        for sample in samples {
+            let raw = (sample unchecked as U32)
+            for b in 0..<width {
+                hashed[at + b] = U8.truncating(raw >> U32(8 * b))
+            }
+
+            at += width
+        }
+
+        md5.update(hashed[0..<at])
+    }
+}

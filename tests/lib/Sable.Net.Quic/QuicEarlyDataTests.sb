@@ -1,0 +1,246 @@
+module QuicEarlyDataTests
+
+// 0-RTT (RFC 9001 §4.6): a client that resumes a session whose server takes
+// early data sends its first streams' data before the handshake is over;
+// the server takes it once, and a client it refused sends it again.
+
+import QuicSupport
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Time
+
+/// Both ends' options for resuming, at a time of their own: a session
+/// cache, a ticket key, and a replay cache for a server that takes early
+/// data.
+struct Resuming {
+    let identity: QuicTestIdentity
+    let sessions: TlsSessionCache
+    let replays: TlsReplayCache
+    let ticketKey: SymmetricKey
+    let time: UtcDateTime
+
+    init() {
+        identity = QuicTestIdentity()
+        sessions = TlsSessionCache()
+        replays = TlsReplayCache()
+        ticketKey = SymmetricKey(pattern(32))
+        time = UtcDateTime.fromUnix(1_800_000_000)
+    }
+
+    fn client(early: Bool = true, later: Duration = Duration.seconds(0)) -> QuicClientOptions {
+        var options = identity.clientOptions()
+        options.tls.sessionCache = sessions
+        options.tls.earlyData = early
+        options.tls.time = time.adding(later)
+        return options
+    }
+
+    fn server(takesEarlyData: Bool = true) -> QuicListenerOptions {
+        var options = identity.serverOptions()
+        options.tls.ticketKey = ticketKey
+        options.tls.time = time
+        if takesEarlyData {
+            options.tls.earlyDataReplayCache = replays
+        }
+
+        return options
+    }
+
+    /// A first connection, for a ticket that takes early data.
+    fn ticket() -> Bool {
+        var first = QuicPair(clientOptions: client(), serverOptions: server())
+        return first.run { pair in pair.client.isEstablished && sessions.count(host: "localhost") >= 1 }
+    }
+}
+
+/// A stream of the client's, written whole, if it can open one.
+fn sendEarly(_ engine: inout QuicEngine, _ bytes: U8[:]) {
+    if let id = try? engine.openStream(bidirectional: false) {
+        _ = try? engine.write(id ?? 0, bytes)
+        _ = try? engine.finish(id ?? 0)
+    }
+}
+
+/// The server's first stream read whole, if one has come.
+fn readFirst(_ server: inout QuicEngine) -> U8[>..]? {
+    guard let id = server.acceptStream() else {
+        return none
+    }
+
+    return try? server.read(id, upTo: 100_000)
+}
+
+@test
+fn earlyDataIsReadBeforeTheHandshakeIsOver() throws {
+    let resuming = Resuming()
+    require(resuming.ticket())
+
+    var offered = false
+    var pair = QuicPair(clientOptions: resuming.client(), serverOptions: resuming.server(), prepare: { client in
+        offered = client.canSendEarlyData
+        sendEarly(&client, pattern(500))
+    })
+
+    expect(offered)
+    // The client's first datagram, its Initial and its 0-RTT packet, has
+    // the data: the server reads it with nothing else come.
+    expect(pair.server.isEarlyDataAccepted && !pair.server.isEstablished)
+    expect(readFirst(&pair.server) == pattern(500))
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    expect(pair.client.isEarlyDataAccepted && pair.client.isResumed)
+    expect(!pair.client.canSendEarlyData)
+}
+
+@test
+fn earlyDataReplayedIsRefused() throws {
+    let resuming = Resuming()
+    require(resuming.ticket())
+
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: resuming.client(), now: Instant.origin)
+    sendEarly(&client, [1, 2, 3])
+    let first = require(client.poll(now: Instant.origin))
+    var taken = require(QuicEngine.accepting(first, from: clientAddress, options: resuming.server(), now: Instant.origin))
+    expect(taken.isEarlyDataAccepted && readFirst(&taken) == [1, 2, 3])
+
+    // The same datagram again, as an attacker would send it: the
+    // handshake may go on, but its early data is not taken twice.
+    var replayed = require(QuicEngine.accepting(first, from: clientAddress, options: resuming.server(), now: Instant.origin))
+    expect(!replayed.isEarlyDataAccepted && readFirst(&replayed) == none)
+    expect(resuming.replays.count == 1)
+}
+
+@test
+fn earlyDataRefusedIsSentAgainAfterTheHandshake() throws {
+    let resuming = Resuming()
+    require(resuming.ticket())
+
+    // A server that takes no early data, and a client whose ticket is too
+    // old to be believed fresh: each refuses, and the data still comes.
+    var refusing = QuicPair(clientOptions: resuming.client(), serverOptions: resuming.server(takesEarlyData: false), prepare: { client in
+        sendEarly(&client, pattern(3000))
+    })
+
+    expect(!refusing.server.isEarlyDataAccepted && readFirst(&refusing.server) == none)
+    var read: U8[>..]? = none
+    expect(refusing.run { pair in
+        read = read ?? readFirst(&pair.server)
+        return read != none
+    })
+
+    expect(read == pattern(3000))
+    expect(!refusing.client.isEarlyDataAccepted && refusing.client.isResumed)
+
+    require(resuming.ticket())
+    var stale = QuicPair(clientOptions: resuming.client(later: Duration.seconds(60)), serverOptions: resuming.server(), prepare: { client in
+        sendEarly(&client, pattern(100))
+    })
+
+    expect(!stale.server.isEarlyDataAccepted)
+    read = none
+    expect(stale.run { pair in
+        read = read ?? readFirst(&pair.server)
+        return read != none
+    })
+
+    expect(read == pattern(100))
+}
+
+/// A server whose limits are not those of the session refuses early data
+/// (RFC 9001 §4.6.2: they are part of what it takes it under); the client
+/// sends again, under the new limits, what 0-RTT packets carried.
+@test(arguments: [0, 1, 2, 3])
+fn aServerWhoseLimitsChangedRefusesEarlyData(_ which: Int) throws {
+    let resuming = Resuming()
+    require(resuming.ticket())
+
+    var changed = resuming.server()
+    match which {
+        case 0 => { changed.connection.connectionReceiveWindow = 100_000 }
+        case 1 => { changed.connection.streamReceiveWindow = 100_000 }
+        case 2 => { changed.connection.maxInboundBidirectionalStreams = 5 }
+        case _ => { changed.connection.maxInboundUnidirectionalStreams = 5 }
+    }
+
+    var pair = QuicPair(clientOptions: resuming.client(), serverOptions: changed, prepare: { client in
+        sendEarly(&client, pattern(1000))
+    })
+
+    expect(!pair.server.isEarlyDataAccepted)
+    var read: U8[>..]? = none
+    expect(pair.run { pair in
+        read = read ?? readFirst(&pair.server)
+        return read != none
+    })
+
+    expect(read == pattern(1000))
+    expect(pair.client.isResumed && !pair.client.isEarlyDataAccepted)
+}
+
+@test
+fn noEarlyDataUnlessBothEndsAskForIt() throws {
+    let resuming = Resuming()
+    require(resuming.ticket())
+
+    var asked = true
+    var pair = QuicPair(clientOptions: resuming.client(early: false), serverOptions: resuming.server(), prepare: { client in
+        asked = client.canSendEarlyData
+    })
+
+    expect(!asked)
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    expect(pair.client.isResumed && !pair.client.isEarlyDataAccepted)
+
+    // A ticket of a server that takes none says so: none is offered.
+    let other = Resuming()
+    var first = QuicPair(clientOptions: other.client(), serverOptions: other.server(takesEarlyData: false))
+    expect(first.run { pair in pair.client.isEstablished && other.sessions.count(host: "localhost") >= 1 })
+    var next = QuicEngine(host: "localhost", address: serverAddress, options: other.client(), now: Instant.origin)
+    expect(!next.canSendEarlyData)
+    _ = next.poll(now: Instant.origin)
+}
+
+@test
+fn overLoopbackAResumedConnectionSendsEarlyData() async throws {
+    let resuming = Resuming()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: resuming.server())
+    let server = Task.spawn { () -> Bool[>..] in
+        var early: Bool[>..] = []
+        for _ in 0..<2 {
+            let connection = try! await listener.accept()
+            let stream = try! await connection.acceptStream()
+            let bytes = try! await stream.readAll()
+            try! await stream.write(bytes)
+            stream.finishWriting()
+            // The client may close once it has read everything, before
+            // its acknowledgement comes: a flush may then fail.
+            _ = try? await stream.flush()
+            early.append(connection.isEarlyDataAccepted)
+        }
+
+        return early
+    }
+
+    for _ in 0..<2 {
+        let connection = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: resuming.client())
+        let stream = try await connection.openStream(bidirectional: true)
+        try await stream.write(pattern(2000))
+        stream.finishWriting()
+        expect(try await stream.readAll() == pattern(2000))
+        // The ticket comes after the handshake: wait for it before the
+        // next connection.
+        var turns = 0
+        while resuming.sessions.count(host: "localhost") == 0 && turns < 10_000 {
+            await Task.yield()
+            turns += 1
+        }
+
+        await connection.close(errorCode: 0)
+    }
+
+    expect(await server.value == [false, true])
+    listener.close()
+}

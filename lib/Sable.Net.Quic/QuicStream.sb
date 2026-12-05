@@ -1,0 +1,175 @@
+module Sable.Net.Quic
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net
+import Sable.Net.Tls
+
+/// A stream of a `QuicConnection`: bytes in order, one way or both, beside
+/// the connection's other streams. As a reader and a writer it throws
+/// IoError; `error` says, in QUIC's terms, why the last call threw —
+/// StreamAborted with the peer's code when the peer reset the stream or
+/// asked it to stop. Let go before it ended, it is aborted with the
+/// connection's `defaultStreamErrorCode`. System.Net.Quic's QuicStream.
+///
+/// ```sable
+/// let identity = EcdsaPrivateKey<P256>.generate().anyKey
+/// let certificate = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: identity)
+/// var serverOptions = QuicListenerOptions(tls: TlsServerOptions(certificateChain: [certificate], privateKey: identity))
+/// serverOptions.tls.applicationProtocols = ["log"]
+/// let listener = try! QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: serverOptions)
+/// let server = Task.spawn {
+///     let connection = try! await listener.accept()
+///     let stream = try! await connection.acceptStream()
+///     assert(!stream.isBidirectional && !stream.isLocal)
+///     return try! await stream.readAll()
+/// }
+///
+/// var options = QuicClientOptions(tls: TlsClientOptions(trust: .Pinned([certificate])))
+/// options.tls.applicationProtocols = ["log"]
+/// let connection = try! await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: options)
+/// let stream = try! await connection.openStream(bidirectional: false)
+/// assert(stream.id == 2)
+/// try! await stream.write([1, 2, 3])
+/// stream.finishWriting()
+/// assert(await server.value == [1, 2, 3])
+/// await connection.close(errorCode: 0)
+/// listener.close()
+/// ```
+@immutable
+public final class QuicStream: AsyncReader, AsyncWriter {
+    let connection: QuicConnection
+    let failure: Mutex<QuicError?> = Mutex(none)
+
+    /// The stream's number (RFC 9000 §2.1): its low bits say which end
+    /// opened it, and whether it is both ends'.
+    public let id: Int
+
+    init(_ connection: QuicConnection, _ id: Int) {
+        self.connection = connection
+        self.id = id
+    }
+
+    deinit {
+        let code = connection.options.defaultStreamErrorCode
+        let id = self.id
+        try? connection.change { engine in engine.release(id, errorCode: code) }
+    }
+
+    /// Whether both ends send on it.
+    public var isBidirectional: Bool => (id & 2) == 0
+
+    /// Whether this end opened it.
+    public var isLocal: Bool => (id & 1) == (connection.isClient ? 0 : 1)
+
+    /// Whether this end reads it: a stream this end opened to send on alone
+    /// is not read.
+    public var canRead: Bool => isBidirectional || !isLocal
+
+    /// Whether this end writes it.
+    public var canWrite: Bool => isBidirectional || isLocal
+
+    /// Why the last call threw, in QUIC's terms.
+    public var error: QuicError? => failure.withLock { $0 }
+
+    /// Up to so many bytes, as soon as any have come; none once the peer
+    /// has finished. Disconnected if the peer reset the stream.
+    public fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if count <= 0 {
+            return []
+        }
+
+        do {
+            return try await connection.read(id, upTo: count)
+        } catch {
+            throw fail(error)
+        }
+    }
+
+    /// Up to as many bytes as the slice has, read into its start: how many.
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+
+        do {
+            return try await connection.read(id, into: &bytes)
+        } catch {
+            throw fail(error)
+        }
+    }
+
+    /// Every byte to the stream's end.
+    public fn readAll() async throws(IoError) -> U8[>..] {
+        var all: U8[>..] = []
+        while true {
+            let bytes = try await read(upTo: 65536)
+            if bytes.isEmpty {
+                return all
+            }
+
+            all.append(contentsOf: bytes)
+        }
+    }
+
+    /// The bytes written, waiting while the stream's buffer is full: they
+    /// are the connection's to send once this returns. Disconnected if the
+    /// peer asked the stream to stop.
+    public fn write(_ bytes: U8[:]) async throws(IoError) {
+        do {
+            try await connection.write(id, bytes)
+        } catch {
+            throw fail(error)
+        }
+    }
+
+    /// Nothing more is written: the peer reads to the end once what was
+    /// written has come.
+    public fn finishWriting() {
+        let id = self.id
+        do {
+            try connection.change { engine in try engine.finish(id) }
+        } catch {
+            _ = fail(error)
+        }
+    }
+
+    /// Waits until the peer has acknowledged everything written, and the
+    /// end if it was written.
+    public fn flush() async throws(IoError) {
+        let id = self.id
+        do {
+            _ = try await connection.waitUntil { engine in engine.isFlushed(id) ? true : none }
+        } catch {
+            throw fail(error)
+        }
+    }
+
+    /// What is still to be written is abandoned: the peer is told, with the
+    /// application's code (RESET_STREAM).
+    public fn abortWrite(errorCode: Int) {
+        let id = self.id
+        try? connection.change { engine in engine.abortWrite(id, errorCode: errorCode) }
+    }
+
+    /// What is still to come is not wanted: the peer is asked to stop, with
+    /// the application's code (STOP_SENDING).
+    public fn abortRead(errorCode: Int) {
+        let id = self.id
+        try? connection.change { engine in engine.abortRead(id, errorCode: errorCode) }
+    }
+
+    /// The stream's priority: those of a higher one send first. 0 at
+    /// first.
+    public fn setPriority(_ priority: Int) {
+        let id = self.id
+        try? connection.change { engine in engine.setPriority(id, priority) }
+    }
+
+    fn fail(_ error: QuicError) -> IoError {
+        failure.withLock { $0 = error }
+        return error.asIoError
+    }
+}

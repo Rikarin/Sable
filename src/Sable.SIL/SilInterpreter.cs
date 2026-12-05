@@ -326,6 +326,9 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
         /// <summary>Made in a frame (docs/04 §3.7), as native code would.</summary>
         public bool OnStack;
         public bool Freed;
+
+        /// <summary>Its count reached zero past <see cref="ReleaseNesting" /> nested releases: it waits to be destroyed.</summary>
+        public bool Deferred;
     }
 
     sealed class HeapString(string value) : Counted {
@@ -402,8 +405,12 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
         public ArrayType Type { get; } = type;
         public List<object?> Elements { get; } = elements;
 
-        /// <summary>Lent with a range of it for a call ('array_lend_range'): its last release keeps it for the array.</summary>
-        public bool Lent;
+        /// <summary>
+        ///     How many lend a range of it for a call ('array_lend_range',
+        ///     'slice_lend_range'): while any does, its last release keeps it
+        ///     for the lender.
+        /// </summary>
+        public int Lenders;
 
         /// <summary>Let go of by everything while lent: kept, its elements and all, for the array to take back.</summary>
         public bool Orphaned;
@@ -441,6 +448,20 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
         value.Freed ? throw new SilTrap("use of a freed object") : value;
 
     HeapString Text(object? value) => Alive((HeapString)value!);
+
+    /// <summary>
+    ///     What an unsafe unowned reference reads as: the object (or the
+    ///     optional of it), retained. One that is gone traps here, where
+    ///     natively reading it is undefined.
+    /// </summary>
+    object? UnsafeUnowned(SilType type, object? held) {
+        if ((held is EnumValue optional ? optional.Payload : held) is HeapObject target && (target.Deinited || target.Freed || target.Deferred)) {
+            throw new SilTrap("read an unowned(unsafe) reference to an object that is gone");
+        }
+
+        Retain(type, held);
+        return held;
+    }
 
     /// <summary>A copy of a value: every reference it holds retained.</summary>
     void Retain(SilType type, object? value) {
@@ -589,7 +610,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                     return;
                 }
 
-                if (counted is HeapArray { Lent: true } kept) {
+                if (counted is HeapArray { Lenders: > 0 } kept) {
                     kept.Orphaned = true;
                     return;
                 }
@@ -637,9 +658,55 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
         }
     }
 
+    /// <summary>
+    ///     How deep last releases nest before an object whose count reaches
+    ///     zero waits on <see cref="_releaseDeferred" /> for the outermost to
+    ///     destroy it, as natively (runtime/memory.c's release_defer, #510): a
+    ///     chain a million objects long is let go of without a million frames.
+    /// </summary>
+    const int ReleaseNesting = 64;
+
+    int _releaseNesting;
+    readonly Stack<Counted> _releaseDeferred = new();
+
     void Free(Counted counted, int depth) {
+        // Weak references to one that waits read as none, and unowned ones trap.
+        if (_releaseNesting >= ReleaseNesting && !counted.OnStack) {
+            if (counted is HeapObject { Side: { } side } waiting) {
+                side.Target = null;
+                waiting.Side = null;
+            }
+
+            counted.Deferred = true;
+            _releaseDeferred.Push(counted);
+            return;
+        }
+
+        _releaseNesting++;
+        try {
+            Destroy(counted, depth);
+            if (_releaseNesting == 1) {
+                while (_releaseDeferred.TryPop(out var waiting)) {
+                    waiting.Deferred = false;
+                    Destroy(waiting, depth);
+                }
+            }
+        } finally {
+            _releaseNesting--;
+        }
+    }
+
+    void Destroy(Counted counted, int depth) {
         switch (counted) {
             case HeapObject instance:
+                // Weak references read as none from the last release on, as
+                // natively (sable_weak_object_died): in its deinit, and in
+                // those of what it held.
+                if (instance.Side is { } side) {
+                    side.Target = null;
+                    instance.Side = null;
+                }
+
                 // The deinits, the class's own and then its superclasses',
                 // see the object alive; they may not keep it.
                 for (var type = instance.Unmade ? null : instance.Type; type is not null; type = type.Superclass) {
@@ -660,13 +727,8 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                     Release(instance.Type.Fields[i].Type, instance.Fields[i], depth);
                 }
 
-                // Weak references now read as none; unowned ones hold the
-                // memory, but not the object, until they go.
+                // Unowned references hold the memory, but not the object, until they go.
                 instance.Deinited = true;
-                if (instance.Side is { } side) {
-                    side.Target = null;
-                    instance.Side = null;
-                }
 
                 if (instance.Unowned > 0) {
                     return;
@@ -1185,6 +1247,25 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                         break;
                     }
 
+                    // An unsafe one is the value itself, counted by nothing; read, it is
+                    // retained, and reading an object that is gone traps here, as
+                    // natively it would be undefined.
+                    case UnownedCopyValueInst { Storage.IsUnsafe: true } unsafeCopy:
+                        values[unsafeCopy] = Get(unsafeCopy.Value);
+                        break;
+
+                    case StrongCopyUnownedValueInst { Value.Type: UnownedStorageType { IsUnsafe: true } } unsafeRead:
+                        values[unsafeRead] = UnsafeUnowned(unsafeRead.Type, Get(unsafeRead.Value));
+                        break;
+
+                    case LoadUnownedInst { Address.Type: AddressType { Pointee: UnownedStorageType { IsUnsafe: true } } } unsafeLoad:
+                        values[unsafeLoad] = UnsafeUnowned(unsafeLoad.Type, ((IReference)Get(unsafeLoad.Address)!).Get());
+                        break;
+
+                    case StoreUnownedInst { Address.Type: AddressType { Pointee: UnownedStorageType { IsUnsafe: true } } } unsafeStore:
+                        ((IReference)Get(unsafeStore.Address)!).Set(Get(unsafeStore.Value));
+                        break;
+
                     case UnownedCopyValueInst unowned: {
                         var held = (HeapObject)Get(unowned.Value)!;
                         held.Unowned++;
@@ -1206,7 +1287,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
                     case StrongCopyUnownedValueInst unowned: {
                         var held = (HeapObject)Get(unowned.Value)!;
-                        if (held.Deinited) {
+                        if (held.Deinited || held.Deferred) {
                             throw new SilTrap("read an unowned reference to an object that is gone");
                         }
 
@@ -1217,7 +1298,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
                     case LoadUnownedInst unowned: {
                         var held = (HeapObject)((IReference)Get(unowned.Address)!).Get()!;
-                        if (held.Deinited) {
+                        if (held.Deinited || held.Deferred) {
                             throw new SilTrap("read an unowned reference to an object that is gone");
                         }
 
@@ -1667,6 +1748,9 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
             case "crc_available":
                 return false;
 
+            case "vector_bytes":
+                return 16L;
+
             // The library reads the system's files, as where the runtime has nothing.
             case "trust_load":
                 return 0L;
@@ -1946,6 +2030,10 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                 return false;
 
             case "debugger_break":
+                return null;
+
+            // An interpreted program's trap is the interpreter's to say, never a crash.
+            case "trap_expected":
                 return null;
 
             // An interpreted program is not stopped at a time limit: its caller may be.
@@ -2343,6 +2431,17 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                 Unique(builtin.Operands[0], (IReference)operands[0]!).Elements.Add(operands[1]);
                 return null;
 
+            case "array_init_once": {
+                var (once, onceStart, onceCount) = ElementsOf(operands[0]);
+                var place = (long)operands[1]!;
+                if (once is null || place < 0 || place >= onceCount) {
+                    throw new SilTrap("array index out of range");
+                }
+
+                once.Elements[onceStart + (int)place] = operands[2];
+                return null;
+            }
+
             case "array_make_unique":
                 if (((IReference)operands[0]!).Peek() is HeapArray) {
                     Unique(builtin.Operands[0], (IReference)operands[0]!);
@@ -2501,7 +2600,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                 }
 
                 var lent = Unique(builtin.Operands[0], address);
-                lent.Lent = true;
+                lent.Lenders++;
                 return new SliceValue(lent, (int)from, (int)(to - from));
             }
 
@@ -2512,7 +2611,7 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                 var (from, to) = ((long)operands[1]!, (long)operands[2]!);
                 var back = (SliceValue)operands[3]!;
                 if (address.Peek() is HeapArray lent) {
-                    lent.Lent = false;
+                    lent.Lenders--;
                     if (ReferenceEquals(back.Buffer, lent) && back.Start == from && back.Count == to - from) {
                         return null;
                     }
@@ -2527,6 +2626,52 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
 
                 StoreSlice(builtin.Operands[0], address, from, to, back, depth);
                 Release(builtin.Operands[3].Type, back, depth);
+                return null;
+            }
+
+            // 'f(&slice[1..<3])': the same, of a slice in a place, made the
+            // only reference to its buffer first; the lenders before it are
+            // kept for the return, as the runtime keeps them.
+            case "slice_lend_range": {
+                var address = (IReference)operands[0]!;
+                var marks = (IReference)operands[3]!;
+                var (from, to) = ((long)operands[1]!, (long)operands[2]!);
+                var whole = (SliceValue)address.Peek()!;
+                if (from < 0 || to > whole.Count || from > to) {
+                    throw new SilTrap("array slice out of range");
+                }
+
+                marks.Set(0L);
+                if (whole.Buffer is null) {
+                    return SliceValue.Empty;
+                }
+
+                var unique = UniqueSlice(builtin.Operands[0], address);
+                marks.Set((long)unique.Buffer!.Lenders);
+                unique.Buffer.Lenders++;
+                return new SliceValue(unique.Buffer, unique.Start + (int)from, (int)(to - from));
+            }
+
+            case "slice_return_range": {
+                var address = (IReference)operands[0]!;
+                var (from, to) = ((long)operands[1]!, (long)operands[2]!);
+                var back = (SliceValue)operands[4]!;
+                if (address.Peek() is SliceValue { Buffer: { } lent } whole) {
+                    lent.Lenders--;
+                    if (ReferenceEquals(back.Buffer, lent) && back.Start == whole.Start + from && back.Count == to - from) {
+                        return null;
+                    }
+
+                    if (lent.Orphaned) {
+                        lent.Orphaned = false;
+                        lent.Strong = 1;
+                    } else {
+                        lent.Strong++;
+                    }
+                }
+
+                StoreSlice(builtin.Operands[0], address, from, to, back, depth);
+                Release(builtin.Operands[4].Type, back, depth);
                 return null;
             }
 
@@ -2675,13 +2820,39 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
             return Task(builtin.Name, operands, depth);
         }
 
-        if (builtin.Name == "bytes_net_read") {
+        // Datagrams into slots of a slice: one, as the interpreter has no
+        // batching, and receives as a system without it.
+        if (builtin.Name is "bytes_net_receive_many") {
+            var (_, _, room) = ElementsOf(((IReference)operands[0]!).Peek());
+            var slot = (long)operands[2]!;
+            _netReceived = null;
+            if (slot <= 0 || slot > room) {
+                FailedAs(8);
+                return 0L;
+            }
+
+            if (NetReceive((long)operands[1]!, slot) is not { } bytes) {
+                return 0L;
+            }
+
+            _netReceived = (bytes.Length, _netAddress, _netTruncated);
+            if (bytes.Length > 0) {
+                var (array, first) = Writable(builtin.Operands[0], (IReference)operands[0]!, 0);
+                for (var i = 0; i < bytes.Length; i++) {
+                    array.Elements[first + i] = (long)bytes[i];
+                }
+            }
+
+            return 1L;
+        }
+
+        if (builtin.Name is "bytes_net_read" or "bytes_net_receive") {
             var (_, _, most) = ElementsOf(((IReference)operands[0]!).Peek());
             if (most == 0) {
                 return 0L;
             }
 
-            var read = NetRead((long)operands[1]!, most);
+            var read = builtin.Name == "bytes_net_read" ? NetRead((long)operands[1]!, most) : NetReceive((long)operands[1]!, most);
             if (read is not { Length: > 0 } bytes) {
                 return 0L;
             }
@@ -3430,6 +3601,17 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
         }
 
         return bytes;
+    }
+
+    /// <summary>A slice of Ints, or an array of them, as the numbers.</summary>
+    static long[] IntsOf(object? value) {
+        var (buffer, start, count) = ElementsOf(value);
+        var numbers = new long[count];
+        for (var i = 0; i < count; i++) {
+            numbers[i] = (long)buffer!.Elements[start + i]!;
+        }
+
+        return numbers;
     }
 
     /// <summary>

@@ -296,6 +296,29 @@ public sealed partial class SilGen {
 
     const string HandlerRunName = "$task.handler.run";
 
+    /// <summary>
+    ///     What a binding that keeps its value in an object runs as it ends:
+    ///     nothing. The interpreter knows a binding by it, to give the
+    ///     object's field an address for as long as the binding lasts.
+    /// </summary>
+    internal const string KeepName = "$task.local.keep";
+
+    /// <summary>
+    ///     What a task-local's binding runs as it ends when the object it holds
+    ///     is all there is to it: nothing, the object let go of after.
+    /// </summary>
+    void TaskLocalKeep() {
+        if (_module.Find(KeepName) is not null) {
+            return;
+        }
+
+        var keep = new SilFunction(KeepName, HandlerRunType);
+        var block = keep.AddBlock();
+        block.AddArgument(SilType.Object);
+        block.Append(new ReturnInst(null));
+        _module.Add(keep);
+    }
+
     static readonly FunctionType HandlerRunType = new([SilType.Object], SilType.Unit);
 
     sealed partial class FunctionLowering {
@@ -336,6 +359,28 @@ public sealed partial class SilGen {
         }
 
         /// <summary>
+        ///     'Runtime.pushTaskLocal(key, keeping: holder)': a binding whose
+        ///     value is the object's one field, found where the field is; the
+        ///     runtime holds the object until the binding has ended and no
+        ///     task has it, and then lets go of it, with no closure run and
+        ///     none made.
+        /// </summary>
+        SilValue? KeepTaskLocal(BoundCall call) {
+            if (Expression(call.Arguments[0]) is not { } key) {
+                return null;
+            }
+
+            if (Expression(call.Arguments[1]) is not { Type: ClassType { Fields.Count: 1, Superclass: null } } holder) {
+                return Missing(call, "a holder that is not an object of one field");
+            }
+
+            generator.TaskLocalKeep();
+            var cell = Emit(new BuiltinInst("address_to_int", SilType.Int, Emit(new RefElementAddrInst(holder, 0))));
+            Emit(new BuiltinInst("task_local_push", SilType.Unit, [Emit(new FunctionRefInst(KeepName, HandlerRunType)), Owned(holder), key, cell]));
+            return UnitValue.Instance;
+        }
+
+        /// <summary>
         ///     A closure given to the runtime, with the numbers before it, to
         ///     run somewhere else or later: kept in an object, which the
         ///     runtime holds from then on, and runs it through the function a
@@ -353,6 +398,19 @@ public sealed partial class SilGen {
 
             if (Expression(call.Arguments[^1]) is not { Type: ThickFunctionType } work) {
                 return null;
+            }
+
+            // A closure just made, whose code takes its context alone (and
+            // borrows it) and gives nothing, is already what the runtime
+            // runs: its code and its context, given as they are, with no
+            // object made to hold them.
+            if (work is PartialApplyInst { Function: FunctionRefInst code, Context: { Type: ClassType } context } apply
+                && _current is { Instructions: [.., var last] } block && ReferenceEquals(last, apply)
+                && code.Type is FunctionType { Parameters: [var parameter], Thrown: null, IsAsync: false, Owned.IsEmpty: true } signature
+                && parameter == SilType.Object && signature.Result == SilType.Unit) {
+                block.Instructions.RemoveAt(block.Instructions.Count - 1);
+                Emit(new BuiltinInst(builtin, SilType.Unit, [code, context, ..numbers]));
+                return UnitValue.Instance;
             }
 
             var made = Emit(new AllocRefInst(generator.CancellationHandler()));

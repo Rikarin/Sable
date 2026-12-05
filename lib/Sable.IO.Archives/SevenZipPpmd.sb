@@ -1,0 +1,1081 @@
+module Sable.IO.Archives
+
+import Sable.IO
+
+// PPMd, variant H, as 7-Zip's archives have it: Dmitry Shkarin's model of
+// contexts of up to 'order' bytes, in memory of 'memory' bytes laid out as
+// his allocator lays it out (whose every step, as where the model is
+// restarted, the encoder took too), and 7-Zip's range coder. Contexts are 12
+// bytes: their number of symbols, the sum of their frequencies, where their
+// symbols are (or, of one, the symbol itself) and their suffix; a symbol's
+// state is 6 bytes: it, its frequency and its successor. Places in memory
+// are offsets in it; 0 is none.
+
+let ppmdExpEscape: Int[>..] = [25, 14, 9, 7, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2]
+let ppmdInitBinEsc: Int[>..] = [0x3CDD, 0x1F3F, 0x59BF, 0x48F3, 0x64A1, 0x5ABC, 0x6632, 0x6051]
+
+final class SevenZipPpmd: Reader {
+    let input: ArchiveInput
+    let size: Int
+    var written: Int
+
+    var memory: U8[>..]
+    let memorySize: Int
+    let alignOffset: Int
+    let maxOrder: Int
+
+    var minContext: Int
+    var maxContext: Int
+    var foundState: Int
+    var orderFall: Int
+    var initEsc: Int
+    var prevSuccess: Int
+    var hiBitsFlag: Int
+    var runLength: Int
+    var initRL: Int
+    var glueCount: Int
+    var text: Int
+    var loUnit: Int
+    var hiUnit: Int
+    var unitsStart: Int
+
+    var indexToUnits: Int[>..]
+    var unitsToIndex: Int[>..]
+    var freeList: Int[>..]
+    var ns2Index: Int[>..]
+    var ns2BsIndex: Int[>..]
+    var hb2Flag: Int[>..]
+
+    /// The SEE contexts, 25 by 16 and one more, each its sum, its shift and
+    /// its count; and the binary contexts' probabilities, 128 by 64.
+    var seeSumm: Int[>..]
+    var seeShift: Int[>..]
+    var seeCount: Int[>..]
+    var binSumm: Int[>..]
+
+    var range: U32
+    var code: U32
+    var hasBegun: Bool
+
+    /// The symbols masked as a symbol is decoded: those whose stamp is the
+    /// symbol's; and the states looked at after an escape.
+    var maskStamps: Int[>..]
+    var stamp: Int
+    var escapeStates: Int[>..]
+
+    init(_ input: ArchiveInput, order: Int, memory: Int, size: Int) throws(IoError) {
+        if order < 2 || order > 64 || memory < (1 << 11) || memory > 0xFFFF_FFFF - 36 {
+            throw SevenZipParser.corrupt("PPMd's properties are wrong")
+        }
+
+        if memory > (1 << 30) {
+            throw IoError.Unsupported(what: "PPMd with more than 1 GiB of memory")
+        }
+
+        self.input = input
+        self.size = size
+        written = 0
+        memorySize = memory
+        alignOffset = 4 - (memory & 3)
+        maxOrder = order
+        self.memory = U8[>..](repeating: 0, count: alignOffset + memory + 12)
+        minContext = 0
+        maxContext = 0
+        foundState = 0
+        orderFall = 0
+        initEsc = 0
+        prevSuccess = 0
+        hiBitsFlag = 0
+        runLength = 0
+        initRL = 0
+        glueCount = 0
+        text = 0
+        loUnit = 0
+        hiUnit = 0
+        unitsStart = 0
+        indexToUnits = Int[>..](repeating: 0, count: 38)
+        unitsToIndex = Int[>..](repeating: 0, count: 128)
+        freeList = Int[>..](repeating: 0, count: 38)
+        ns2Index = Int[>..](repeating: 0, count: 256)
+        ns2BsIndex = Int[>..](repeating: 0, count: 256)
+        hb2Flag = Int[>..](repeating: 0, count: 256)
+        seeSumm = Int[>..](repeating: 0, count: 25 * 16 + 1)
+        seeShift = Int[>..](repeating: 0, count: 25 * 16 + 1)
+        seeCount = Int[>..](repeating: 0, count: 25 * 16 + 1)
+        binSumm = Int[>..](repeating: 0, count: 128 * 64)
+        range = 0xFFFF_FFFF
+        code = 0
+        hasBegun = false
+        maskStamps = Int[>..](repeating: 0, count: 256)
+        stamp = 0
+        escapeStates = Int[>..](repeating: 0, count: 256)
+
+        var k = 0
+        var i = 0
+        while i < 38 {
+            var step = i >= 12 ? 4 : (i >> 2) + 1
+            while step > 0 {
+                unitsToIndex[k] = i
+                k += 1
+                step -= 1
+            }
+
+            indexToUnits[i] = k
+            i += 1
+        }
+
+        ns2BsIndex[0] = 0
+        ns2BsIndex[1] = 2
+        i = 2
+        while i < 256 {
+            ns2BsIndex[i] = i < 11 ? 4 : 6
+            i += 1
+        }
+
+        i = 0
+        while i < 3 {
+            ns2Index[i] = i
+            i += 1
+        }
+
+        var m = 3
+        k = 1
+        while i < 256 {
+            ns2Index[i] = m
+            k -= 1
+            if k == 0 {
+                m += 1
+                k = m - 2
+            }
+
+            i += 1
+        }
+
+        i = 0x40
+        while i < 256 {
+            hb2Flag[i] = 8
+            i += 1
+        }
+
+        self.restartModel()
+        // The dummy SEE context, after the others.
+        seeShift[400] = 7
+        seeSumm[400] = 0
+        seeCount[400] = 64
+    }
+
+    // Memory, little-endian.
+
+    fn m8(_ at: Int) -> Int {
+        return Int(memory[at])
+    }
+
+    fn s8(_ at: Int, _ value: Int) {
+        memory[at] = U8(value & 0xFF)
+    }
+
+    fn m16(_ at: Int) -> Int {
+        return Int(memory[at]) | Int(memory[at + 1]) << 8
+    }
+
+    fn s16(_ at: Int, _ value: Int) {
+        memory[at] = U8(value & 0xFF)
+        memory[at + 1] = U8((value >> 8) & 0xFF)
+    }
+
+    fn m32(_ at: Int) -> Int {
+        return Int(memory[at]) | Int(memory[at + 1]) << 8 | Int(memory[at + 2]) << 16 | Int(memory[at + 3]) << 24
+    }
+
+    fn s32(_ at: Int, _ value: Int) {
+        memory[at] = U8(value & 0xFF)
+        memory[at + 1] = U8((value >> 8) & 0xFF)
+        memory[at + 2] = U8((value >> 16) & 0xFF)
+        memory[at + 3] = U8((value >> 24) & 0xFF)
+    }
+
+    // A context's fields, and a state's.
+
+    fn numStats(_ c: Int) -> Int { return self.m16(c) }
+    fn setNumStats(_ c: Int, _ v: Int) { self.s16(c, v) }
+    fn summFreq(_ c: Int) -> Int { return self.m16(c + 2) }
+    fn setSummFreq(_ c: Int, _ v: Int) { self.s16(c + 2, v) }
+    fn stats(_ c: Int) -> Int { return self.m32(c + 4) }
+    fn setStats(_ c: Int, _ v: Int) { self.s32(c + 4, v) }
+    fn suffix(_ c: Int) -> Int { return self.m32(c + 8) }
+    fn setSuffix(_ c: Int, _ v: Int) { self.s32(c + 8, v) }
+    fn oneState(_ c: Int) -> Int { return c + 2 }
+
+    fn symbol(_ s: Int) -> Int { return self.m8(s) }
+    fn freq(_ s: Int) -> Int { return self.m8(s + 1) }
+    fn setFreq(_ s: Int, _ v: Int) { self.s8(s + 1, v) }
+    fn successor(_ s: Int) -> Int { return self.m16(s + 2) | self.m16(s + 4) << 16 }
+
+    fn setSuccessor(_ s: Int, _ v: Int) {
+        self.s16(s + 2, v & 0xFFFF)
+        self.s16(s + 4, (v >> 16) & 0xFFFF)
+    }
+
+    fn copyState(from source: Int, to target: Int) {
+        var i = 0
+        while i < 6 {
+            memory[target + i] = memory[source + i]
+            i += 1
+        }
+    }
+
+    fn swapStates(_ a: Int, _ b: Int) {
+        var i = 0
+        while i < 6 {
+            let t = memory[a + i]
+            memory[a + i] = memory[b + i]
+            memory[b + i] = t
+            i += 1
+        }
+    }
+
+    fn copyUnits(from source: Int, to target: Int, _ count: Int) {
+        var i = 0
+        while i < count * 12 {
+            memory[target + i] = memory[source + i]
+            i += 1
+        }
+    }
+
+    // The allocator.
+
+    fn i2u(_ index: Int) -> Int { return indexToUnits[index] }
+    fn u2i(_ units: Int) -> Int { return unitsToIndex[units - 1] }
+
+    fn insertNode(_ node: Int, _ index: Int) {
+        self.s32(node, freeList[index])
+        freeList[index] = node
+    }
+
+    fn removeNode(_ index: Int) -> Int {
+        let node = freeList[index]
+        freeList[index] = self.m32(node)
+        return node
+    }
+
+    fn splitBlock(_ pointer: Int, _ oldIndex: Int, _ newIndex: Int) {
+        let nu = self.i2u(oldIndex) - self.i2u(newIndex)
+        let at = pointer + self.i2u(newIndex) * 12
+        var i = self.u2i(nu)
+        if self.i2u(i) != nu {
+            i -= 1
+            let k = self.i2u(i)
+            self.insertNode(at + k * 12, nu - k - 1)
+        }
+
+        self.insertNode(at, i)
+    }
+
+    /// Free blocks next to one another made one, and the lists made again.
+    /// A node is its stamp (0 where free), its units, the next and the one
+    /// before; the head is after the memory's end.
+    fn glueFreeBlocks() {
+        let head = alignOffset + memorySize
+        var n = head
+        glueCount = 255
+        var i = 0
+        while i < 38 {
+            let nu = self.i2u(i)
+            var next = freeList[i]
+            freeList[i] = 0
+            while next != 0 {
+                let node = next
+                self.s32(node + 4, n)
+                self.s32(n + 8, next)
+                n = next
+                next = self.m32(node)
+                self.s16(node, 0)
+                self.s16(node + 2, nu)
+            }
+
+            i += 1
+        }
+
+        self.s16(head, 1)
+        self.s32(head + 4, n)
+        self.s32(n + 8, head)
+        if loUnit != hiUnit {
+            self.s16(loUnit, 1)
+        }
+
+        while n != head {
+            let node = n
+            var nu = self.m16(node + 2)
+            while true {
+                let node2 = node + nu * 12
+                nu += self.m16(node2 + 2)
+                if self.m16(node2) != 0 || nu >= 0x10000 {
+                    break
+                }
+
+                self.s32(self.m32(node2 + 8) + 4, self.m32(node2 + 4))
+                self.s32(self.m32(node2 + 4) + 8, self.m32(node2 + 8))
+                self.s16(node + 2, nu)
+            }
+
+            n = self.m32(node + 4)
+        }
+
+        n = self.m32(head + 4)
+        while n != head {
+            var node = n
+            let next = self.m32(node + 4)
+            var nu = self.m16(node + 2)
+            while nu > 128 {
+                self.insertNode(node, 37)
+                nu -= 128
+                node += 128 * 12
+            }
+
+            var index = self.u2i(nu)
+            if self.i2u(index) != nu {
+                index -= 1
+                let k = self.i2u(index)
+                self.insertNode(node + k * 12, nu - k - 1)
+            }
+
+            self.insertNode(node, index)
+            n = next
+        }
+    }
+
+    /// Units where there are none of the size free: 0 where there are none.
+    fn allocUnitsRare(_ index: Int) -> Int {
+        if glueCount == 0 {
+            self.glueFreeBlocks()
+            if freeList[index] != 0 {
+                return self.removeNode(index)
+            }
+        }
+
+        var i = index
+        while true {
+            i += 1
+            if i == 38 {
+                let bytes = self.i2u(index) * 12
+                glueCount -= 1
+                if unitsStart - text > bytes {
+                    unitsStart -= bytes
+                    return unitsStart
+                }
+
+                return 0
+            }
+
+            if freeList[i] != 0 {
+                break
+            }
+        }
+
+        let block = self.removeNode(i)
+        self.splitBlock(block, i, index)
+        return block
+    }
+
+    fn allocUnits(_ index: Int) -> Int {
+        if freeList[index] != 0 {
+            return self.removeNode(index)
+        }
+
+        let bytes = self.i2u(index) * 12
+        if bytes <= hiUnit - loUnit {
+            let block = loUnit
+            loUnit += bytes
+            return block
+        }
+
+        return self.allocUnitsRare(index)
+    }
+
+    fn shrinkUnits(_ old: Int, _ oldNU: Int, _ newNU: Int) -> Int {
+        let i0 = self.u2i(oldNU)
+        let i1 = self.u2i(newNU)
+        if i0 == i1 {
+            return old
+        }
+
+        if freeList[i1] != 0 {
+            let block = self.removeNode(i1)
+            self.copyUnits(from: old, to: block, newNU)
+            self.insertNode(old, i0)
+            return block
+        }
+
+        self.splitBlock(old, i0, i1)
+        return old
+    }
+
+    // The model.
+
+    fn restartModel() {
+        var i = 0
+        while i < 38 {
+            freeList[i] = 0
+            i += 1
+        }
+
+        text = alignOffset
+        hiUnit = text + memorySize
+        unitsStart = hiUnit - memorySize / 8 / 12 * 7 * 12
+        loUnit = unitsStart
+        glueCount = 0
+        orderFall = maxOrder
+        initRL = -(maxOrder < 12 ? maxOrder : 12) - 1
+        runLength = initRL
+        prevSuccess = 0
+
+        hiUnit -= 12
+        minContext = hiUnit
+        maxContext = hiUnit
+        self.setSuffix(minContext, 0)
+        self.setNumStats(minContext, 256)
+        self.setSummFreq(minContext, 257)
+        foundState = loUnit
+        self.setStats(minContext, loUnit)
+        i = 0
+        while i < 256 {
+            let s = loUnit + i * 6
+            self.s8(s, i)
+            self.setFreq(s, 1)
+            self.setSuccessor(s, 0)
+            i += 1
+        }
+
+        loUnit += 128 * 12
+
+        i = 0
+        while i < 128 {
+            var k = 0
+            while k < 8 {
+                let value = (1 << 14) - ppmdInitBinEsc[k] / (i + 2)
+                var m = 0
+                while m < 64 {
+                    binSumm[i * 64 + k + m] = value
+                    m += 8
+                }
+
+                k += 1
+            }
+
+            i += 1
+        }
+
+        i = 0
+        while i < 25 {
+            var k = 0
+            while k < 16 {
+                seeShift[i * 16 + k] = 3
+                seeSumm[i * 16 + k] = (5 * i + 10) << 3
+                seeCount[i * 16 + k] = 4
+                k += 1
+            }
+
+            i += 1
+        }
+    }
+
+    /// The contexts after the found state's, made: 0 where memory runs out.
+    fn createSuccessors(skip: Bool) -> Int {
+        var c = minContext
+        let upBranch = self.successor(foundState)
+        var states: Int[>..] = []
+        if !skip {
+            states.append(foundState)
+        }
+
+        let found = self.symbol(foundState)
+        while self.suffix(c) != 0 {
+            c = self.suffix(c)
+            var s = 0
+            if self.numStats(c) != 1 {
+                s = self.stats(c)
+                while self.symbol(s) != found {
+                    s += 6
+                }
+            } else {
+                s = self.oneState(c)
+            }
+
+            let successor = self.successor(s)
+            if successor != upBranch {
+                c = successor
+                if states.isEmpty {
+                    return c
+                }
+
+                break
+            }
+
+            states.append(s)
+        }
+
+        let upSymbol = self.m8(upBranch)
+        var upFreq = 0
+        if self.numStats(c) == 1 {
+            upFreq = self.freq(self.oneState(c))
+        } else {
+            var s = self.stats(c)
+            while self.symbol(s) != upSymbol {
+                s += 6
+            }
+
+            let cf = self.freq(s) - 1
+            let s0 = self.summFreq(c) - self.numStats(c) - cf
+            upFreq = 1 + (2 * cf <= s0 ? (5 * cf > s0 ? 1 : 0) : (2 * cf + 3 * s0 - 1) / (2 * s0))
+        }
+
+        while !states.isEmpty {
+            var c1 = 0
+            if hiUnit != loUnit {
+                hiUnit -= 12
+                c1 = hiUnit
+            } else if freeList[0] != 0 {
+                c1 = self.removeNode(0)
+            } else {
+                c1 = self.allocUnitsRare(0)
+                if c1 == 0 {
+                    return 0
+                }
+            }
+
+            self.setNumStats(c1, 1)
+            let one = self.oneState(c1)
+            self.s8(one, upSymbol)
+            self.setFreq(one, upFreq)
+            self.setSuccessor(one, upBranch + 1)
+            self.setSuffix(c1, c)
+            self.setSuccessor(states[states.count - 1], c1)
+            states.removeLast()
+            c = c1
+        }
+
+        return c
+    }
+
+    fn updateModel() {
+        var fSuccessor = self.successor(foundState)
+        let fSymbol = self.symbol(foundState)
+        if self.freq(foundState) < 124 / 4 && self.suffix(minContext) != 0 {
+            let c = self.suffix(minContext)
+            if self.numStats(c) == 1 {
+                let s = self.oneState(c)
+                if self.freq(s) < 32 {
+                    self.setFreq(s, self.freq(s) + 1)
+                }
+            } else {
+                var s = self.stats(c)
+                if self.symbol(s) != fSymbol {
+                    s += 6
+                    while self.symbol(s) != fSymbol {
+                        s += 6
+                    }
+
+                    if self.freq(s) >= self.freq(s - 6) {
+                        self.swapStates(s, s - 6)
+                        s -= 6
+                    }
+                }
+
+                if self.freq(s) < 124 - 9 {
+                    self.setFreq(s, self.freq(s) + 2)
+                    self.setSummFreq(c, self.summFreq(c) + 2)
+                }
+            }
+        }
+
+        if orderFall == 0 {
+            minContext = self.createSuccessors(skip: true)
+            maxContext = minContext
+            if minContext == 0 {
+                self.restartModel()
+                return
+            }
+
+            self.setSuccessor(foundState, minContext)
+            return
+        }
+
+        self.s8(text, fSymbol)
+        text += 1
+        var successor = text
+        if text >= unitsStart {
+            self.restartModel()
+            return
+        }
+
+        if fSuccessor != 0 {
+            if fSuccessor <= successor {
+                let cs = self.createSuccessors(skip: false)
+                if cs == 0 {
+                    self.restartModel()
+                    return
+                }
+
+                fSuccessor = cs
+            }
+
+            orderFall -= 1
+            if orderFall == 0 {
+                successor = fSuccessor
+                if maxContext != minContext {
+                    text -= 1
+                }
+            }
+        } else {
+            self.setSuccessor(foundState, successor)
+            fSuccessor = minContext
+        }
+
+        let ns = self.numStats(minContext)
+        let s0 = self.summFreq(minContext) - ns - (self.freq(foundState) - 1)
+        let foundFreq = self.freq(foundState)
+        var c = maxContext
+        while c != minContext {
+            let ns1 = self.numStats(c)
+            if ns1 != 1 {
+                if (ns1 & 1) == 0 {
+                    // Room for one more state.
+                    let oldNU = ns1 >> 1
+                    let i = self.u2i(oldNU)
+                    if i != self.u2i(oldNU + 1) {
+                        let block = self.allocUnits(i + 1)
+                        if block == 0 {
+                            self.restartModel()
+                            return
+                        }
+
+                        let old = self.stats(c)
+                        self.copyUnits(from: old, to: block, oldNU)
+                        self.insertNode(old, i)
+                        self.setStats(c, block)
+                    }
+                }
+
+                let summ = self.summFreq(c)
+                let more = (2 * ns1 < ns ? 1 : 0) + 2 * ((4 * ns1 <= ns ? 1 : 0) & (summ <= 8 * ns1 ? 1 : 0))
+                self.setSummFreq(c, summ + more)
+            } else {
+                let s = self.allocUnits(0)
+                if s == 0 {
+                    self.restartModel()
+                    return
+                }
+
+                self.copyState(from: self.oneState(c), to: s)
+                self.setStats(c, s)
+                let f = self.freq(s)
+                self.setFreq(s, f < 124 / 4 - 1 ? f << 1 : 124 - 4)
+                self.setSummFreq(c, self.freq(s) + initEsc + (ns > 3 ? 1 : 0))
+            }
+
+            var cf = 2 * foundFreq * (self.summFreq(c) + 6)
+            let sf = s0 + self.summFreq(c)
+            if cf < 6 * sf {
+                cf = 1 + (cf > sf ? 1 : 0) + (cf >= 4 * sf ? 1 : 0)
+                self.setSummFreq(c, self.summFreq(c) + 3)
+            } else {
+                cf = 4 + (cf >= 9 * sf ? 1 : 0) + (cf >= 12 * sf ? 1 : 0) + (cf >= 15 * sf ? 1 : 0)
+                self.setSummFreq(c, self.summFreq(c) + cf)
+            }
+
+            let s = self.stats(c) + ns1 * 6
+            self.setSuccessor(s, successor)
+            self.s8(s, fSymbol)
+            self.setFreq(s, cf)
+            self.setNumStats(c, ns1 + 1)
+            c = self.suffix(c)
+        }
+
+        maxContext = fSuccessor
+        minContext = fSuccessor
+    }
+
+    fn rescale() {
+        let stats = self.stats(minContext)
+        var s = foundState
+        // The found state first.
+        while s != stats {
+            self.swapStates(s, s - 6)
+            s -= 6
+        }
+
+        var escFreq = self.summFreq(minContext) - self.freq(s)
+        let adder = orderFall != 0 ? 1 : 0
+        self.setFreq(s, (self.freq(s) + 4 + adder) >> 1)
+        var sumFreq = self.freq(s)
+        var i = self.numStats(minContext) - 1
+        while i > 0 {
+            s += 6
+            escFreq -= self.freq(s)
+            self.setFreq(s, (self.freq(s) + adder) >> 1)
+            sumFreq += self.freq(s)
+            if self.freq(s) > self.freq(s - 6) {
+                // Moved before those of lower frequency.
+                var s1 = s
+                var saved: U8[>..] = memory[s..<s + 6].toArray()
+                let f = Int(saved[1])
+                while true {
+                    self.copyState(from: s1 - 6, to: s1)
+                    s1 -= 6
+                    if s1 == stats || f <= self.freq(s1 - 6) {
+                        break
+                    }
+                }
+
+                var j = 0
+                while j < 6 {
+                    memory[s1 + j] = saved[j]
+                    j += 1
+                }
+
+                saved = []
+            }
+
+            i -= 1
+        }
+
+        if self.freq(s) == 0 {
+            let numStats = self.numStats(minContext)
+            i = 0
+            while true {
+                i += 1
+                s -= 6
+                if self.freq(s) != 0 {
+                    break
+                }
+            }
+
+            escFreq += i
+            self.setNumStats(minContext, numStats - i)
+            if self.numStats(minContext) == 1 {
+                var f = self.freq(stats)
+                let symbol = self.symbol(stats)
+                let successor = self.successor(stats)
+                while true {
+                    f = f - (f >> 1)
+                    escFreq = escFreq >> 1
+                    if escFreq <= 1 {
+                        break
+                    }
+                }
+
+                self.insertNode(stats, self.u2i((numStats + 1) >> 1))
+                foundState = self.oneState(minContext)
+                self.s8(foundState, symbol)
+                self.setFreq(foundState, f)
+                self.setSuccessor(foundState, successor)
+                return
+            }
+
+            let n0 = (numStats + 1) >> 1
+            let n1 = (self.numStats(minContext) + 1) >> 1
+            if n0 != n1 {
+                self.setStats(minContext, self.shrinkUnits(stats, n0, n1))
+            }
+        }
+
+        self.setSummFreq(minContext, sumFreq + escFreq - (escFreq >> 1))
+        foundState = self.stats(minContext)
+    }
+
+    /// The SEE context of an escape, and the escape's frequency.
+    fn makeEscFreq(_ numMasked: Int) -> (Int, Int) {
+        let ns = self.numStats(minContext)
+        let nonMasked = ns - numMasked
+        if ns == 256 {
+            return (400, 1)
+        }
+
+        let suffixStats = self.numStats(self.suffix(minContext))
+        // As C's unsigned numbers compare: a difference below zero is large.
+        let isFewer = suffixStats - ns < 0 || nonMasked < suffixStats - ns
+        let see = ns2Index[nonMasked - 1] * 16 + (isFewer ? 1 : 0) + 2 * (self.summFreq(minContext) < 11 * ns ? 1 : 0) + 4 * (numMasked > nonMasked ? 1 : 0) + hiBitsFlag
+        let r = seeSumm[see] >> seeShift[see]
+        seeSumm[see] = (seeSumm[see] - r) & 0xFFFF
+        return (see, r + (r == 0 ? 1 : 0))
+    }
+
+    fn nextContext() {
+        let c = self.successor(foundState)
+        if orderFall == 0 && c > text {
+            minContext = c
+            maxContext = c
+        } else {
+            self.updateModel()
+        }
+    }
+
+    fn update1() {
+        var s = foundState
+        self.setFreq(s, self.freq(s) + 4)
+        self.setSummFreq(minContext, self.summFreq(minContext) + 4)
+        if self.freq(s) > self.freq(s - 6) {
+            self.swapStates(s, s - 6)
+            s -= 6
+            foundState = s
+            if self.freq(s) > 124 {
+                self.rescale()
+            }
+        }
+
+        self.nextContext()
+    }
+
+    fn update1First() {
+        prevSuccess = 2 * self.freq(foundState) > self.summFreq(minContext) ? 1 : 0
+        runLength += prevSuccess
+        self.setSummFreq(minContext, self.summFreq(minContext) + 4)
+        self.setFreq(foundState, self.freq(foundState) + 4)
+        if self.freq(foundState) > 124 {
+            self.rescale()
+        }
+
+        self.nextContext()
+    }
+
+    fn updateBin() {
+        let f = self.freq(foundState)
+        self.setFreq(foundState, f + (f < 128 ? 1 : 0))
+        prevSuccess = 1
+        runLength += 1
+        self.nextContext()
+    }
+
+    fn update2() {
+        self.setFreq(foundState, self.freq(foundState) + 4)
+        self.setSummFreq(minContext, self.summFreq(minContext) + 4)
+        if self.freq(foundState) > 124 {
+            self.rescale()
+        }
+
+        runLength = initRL
+        self.updateModel()
+    }
+
+    // 7-Zip's range decoder.
+
+    fn next() throws(IoError) -> U32 {
+        let byte = try input.byte()
+        if byte < 0 {
+            throw SevenZipParser.corrupt("its PPMd stream ends early")
+        }
+
+        return U32(byte)
+    }
+
+    fn normalize() throws(IoError) {
+        if range < (1 << 24) {
+            code = code << 8 | (try self.next())
+            range = range << 8
+            if range < (1 << 24) {
+                code = code << 8 | (try self.next())
+                range = range << 8
+            }
+        }
+    }
+
+    fn threshold(_ total: Int) throws(IoError) -> Int {
+        range = range / U32(total)
+        if range == 0 {
+            throw SevenZipParser.corrupt("its PPMd stream is wrong")
+        }
+
+        return Int(code / range)
+    }
+
+    fn decode(_ start: Int, _ size: Int) throws(IoError) {
+        code = code &- U32(start) &* range
+        range = range &* U32(size)
+        try self.normalize()
+    }
+
+    fn decodeBit(_ size0: Int, _ total: Int) throws(IoError) -> Int {
+        let bound = (range / U32(total)) &* U32(size0)
+        var bit = 0
+        if code < bound {
+            range = bound
+        } else {
+            code = code &- bound
+            range = range &- bound
+            bit = 1
+        }
+
+        try self.normalize()
+        return bit
+    }
+
+    /// The next symbol: -1 at the end mark.
+    fn decodeSymbol() throws(IoError) -> Int {
+        stamp += 1
+        if self.numStats(minContext) != 1 {
+            var s = self.stats(minContext)
+            let count = try self.threshold(self.summFreq(minContext))
+            var hiCnt = self.freq(s)
+            if count < hiCnt {
+                try self.decode(0, self.freq(s))
+                foundState = s
+                let symbol = self.symbol(s)
+                self.update1First()
+                return symbol
+            }
+
+            prevSuccess = 0
+            var i = self.numStats(minContext) - 1
+            while i > 0 {
+                s += 6
+                hiCnt += self.freq(s)
+                if hiCnt > count {
+                    try self.decode(hiCnt - self.freq(s), self.freq(s))
+                    foundState = s
+                    let symbol = self.symbol(s)
+                    self.update1()
+                    return symbol
+                }
+
+                i -= 1
+            }
+
+            if count >= self.summFreq(minContext) {
+                throw SevenZipParser.corrupt("its PPMd stream is wrong")
+            }
+
+            hiBitsFlag = hb2Flag[self.symbol(foundState)]
+            try self.decode(hiCnt, self.summFreq(minContext) - hiCnt)
+            maskStamps[self.symbol(s)] = stamp
+            i = self.numStats(minContext) - 1
+            while i > 0 {
+                s -= 6
+                maskStamps[self.symbol(s)] = stamp
+                i -= 1
+            }
+        } else {
+            let one = self.oneState(minContext)
+            hiBitsFlag = hb2Flag[self.symbol(foundState)]
+            let row = self.freq(one) - 1
+            let column = prevSuccess + ns2BsIndex[self.numStats(self.suffix(minContext)) - 1] + hiBitsFlag + 2 * hb2Flag[self.symbol(one)] + ((runLength >> 26) & 0x20)
+            let at = row * 64 + column
+            let probability = binSumm[at]
+            if try self.decodeBit(probability, 1 << 14) == 0 {
+                binSumm[at] = probability + 128 - ((probability + 32) >> 7)
+                foundState = one
+                let symbol = self.symbol(one)
+                self.updateBin()
+                return symbol
+            }
+
+            binSumm[at] = probability - ((probability + 32) >> 7)
+            initEsc = ppmdExpEscape[binSumm[at] >> 10]
+            maskStamps[self.symbol(one)] = stamp
+            prevSuccess = 0
+        }
+
+        while true {
+            let numMasked = self.numStats(minContext)
+            while true {
+                orderFall += 1
+                if self.suffix(minContext) == 0 {
+                    return -1
+                }
+
+                minContext = self.suffix(minContext)
+                if self.numStats(minContext) != numMasked {
+                    break
+                }
+            }
+
+            var hiCnt = 0
+            var s = self.stats(minContext)
+            var i = 0
+            let num = self.numStats(minContext) - numMasked
+            while i != num {
+                if maskStamps[self.symbol(s)] != stamp {
+                    hiCnt += self.freq(s)
+                    escapeStates[i] = s
+                    i += 1
+                }
+
+                s += 6
+            }
+
+            let (see, escape) = self.makeEscFreq(numMasked)
+            let freqSum = escape + hiCnt
+            let count = try self.threshold(freqSum)
+            if count < hiCnt {
+                var k = 0
+                var sum = 0
+                while true {
+                    sum += self.freq(escapeStates[k])
+                    if sum > count {
+                        break
+                    }
+
+                    k += 1
+                }
+
+                s = escapeStates[k]
+                try self.decode(sum - self.freq(s), self.freq(s))
+                if seeShift[see] < 7 {
+                    seeCount[see] -= 1
+                    if seeCount[see] == 0 {
+                        seeSumm[see] = (seeSumm[see] << 1) & 0xFFFF
+                        seeCount[see] = 3 << seeShift[see]
+                        seeShift[see] += 1
+                    }
+                }
+
+                foundState = s
+                let symbol = self.symbol(s)
+                self.update2()
+                return symbol
+            }
+
+            if count >= freqSum {
+                throw SevenZipParser.corrupt("its PPMd stream is wrong")
+            }
+
+            try self.decode(hiCnt, freqSum - hiCnt)
+            seeSumm[see] = (seeSumm[see] + freqSum) & 0xFFFF
+            while i > 0 {
+                i -= 1
+                maskStamps[self.symbol(escapeStates[i])] = stamp
+            }
+        }
+    }
+
+    fn read(upTo count: Int) throws(IoError) -> U8[>..] {
+        if !hasBegun {
+            hasBegun = true
+            if try self.next() != 0 {
+                throw SevenZipParser.corrupt("its PPMd stream does not begin as it should")
+            }
+
+            var i = 0
+            while i < 4 {
+                code = code << 8 | (try self.next())
+                i += 1
+            }
+
+            if code == 0xFFFF_FFFF {
+                throw SevenZipParser.corrupt("its PPMd stream does not begin as it should")
+            }
+        }
+
+        var output: U8[>..] = []
+        while output.count < count && written < size {
+            let symbol = try self.decodeSymbol()
+            if symbol < 0 {
+                throw SevenZipParser.corrupt("its PPMd stream ends before its folder does")
+            }
+
+            output.append(U8(symbol))
+            written += 1
+        }
+
+        return output
+    }
+}

@@ -194,7 +194,9 @@ public sealed class NativeLibraryTests {
         var pool = Path.Combine(fixture.Root, "pool", "src", "lib.sb");
         File.WriteAllText(pool, File.ReadAllText(pool).Replace("self.name = name", "self.name = name + \"!\"", StringComparison.Ordinal));
         Assert.Empty(PackageBuilder.Build(fixture.Load("counter"), fixture.Environment, request)!);
-        Assert.Contains($"Built {name}: incremental, 1 unit(s) compiled, 2 reused", fixture.Errors.ToString(), StringComparison.Ordinal);
+        // Pool's unit, and the one that sets up the globals: ordering them
+        // read Resource's init, whose body changed (#522).
+        Assert.Contains($"Built {name}: incremental, 2 unit(s) compiled, 1 reused", fixture.Errors.ToString(), StringComparison.Ordinal);
         Assert.Equal("9\n42\n45\nreleased the pool!\n", LinkAndRun(library, kind));
 
         fixture.Errors.GetStringBuilder().Clear();

@@ -1,0 +1,98 @@
+module FileAndDescriptorTests
+
+// HttpServer (Sable.Web.Server): files sent as bodies — by the system over
+// plain TCP, read and written over TLS and HTTP/2 — and endpoints of
+// sockets the process was given (systemd's socket activation). Tested with
+// '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web.Server
+
+import ServerSupport
+import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Web.Server
+
+fn makeFile(_ count: Int) -> String {
+    let path = "\(Environment.temporaryDirectory.appending("sable-web-file-\(Int.random(in: 0..<1 << 32))"))"
+    var bytes: U8[>..] = []
+    for i in 0..<count {
+        bytes.append(U8.truncating(i * 7))
+    }
+
+    try! File.writeBytes(path, bytes)
+    return path
+}
+
+@test
+fn aFileIsSentAsABodyInEveryVersion() async throws {
+    let path = makeFile(200000)
+    let pki = TestPki()
+    let endpoint = ServerEndpoint(SocketAddress(.v4Loopback, port: 0)).tls(pki.serverOptions())
+    let plain = await start { request in HttpResponse(.ok, body: try HttpBody.file(path, contentType: "application/octet-stream")) }
+    let secure = await start(HttpServerOptions(endpoints: [endpoint])) { request in HttpResponse(.ok, body: try HttpBody.file(path)) }
+    let expected = try File.readBytes(path)
+    // HTTP/1.1 over TCP: by the system where it can.
+    let raw = await RawClient.connect(plain.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\nHEAD / HTTP/1.1\r\nHost: a\r\n\r\n")
+    let head = try await raw.reader.readResponseHead()
+    expect(head.headers["Content-Length"] == "200000" && head.headers["Content-Type"] == "application/octet-stream")
+    expect(try await raw.reader.body(try Http1.responseFraming(head, method: .get)).bytes() == expected)
+    expect(await raw.response(method: .head)?.0.headers?["Content-Length"] == "200000")
+    raw.close()
+    // HTTP/2 with prior knowledge, and HTTP/1.1 and HTTP/2 over TLS: read.
+    let connections = directHandler()
+    let overH2 = try await HttpClient(connections).send(priorKnowledge(.get, plain.base + "/"))
+    expect(try await overH2.body.bytes() == expected)
+    connections.closeConnections()
+    let trusting = pki.trustingHandler()
+    let overTls = try await HttpClient(trusting).get("https://localhost:\(secure.port)/")
+    expect(try await overTls.body.bytes() == expected)
+    trusting.closeConnections()
+    await plain.stop()
+    await secure.stop()
+    try File.remove(path)
+}
+
+@test
+fn aFileThatIsNotThereIsA500() async {
+    let running = await start { request in HttpResponse(.ok, body: try HttpBody.file("surely/no/such/file")) }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await raw.response()?.0.status.code == 500)
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn anEndpointOfAGivenSocketIsServed() async throws {
+    try skip(if: Platform.os == "windows" || Platform.os == "wasi", "the system hands no socket down by descriptor")
+    var descriptor: Int = -1
+    unsafe {
+        let socket: (CInt, CInt, CInt) -> CInt = try! DynamicLibrary.program.function("socket")
+        let listen: (CInt, CInt) -> CInt = try! DynamicLibrary.program.function("listen")
+        let fd = socket(2, 1, 0)
+        require(fd >= 0 && listen(fd, 16) == 0)
+        descriptor = Int(fd)
+    }
+
+    let running = await start(HttpServerOptions(endpoints: [ServerEndpoint(descriptor: descriptor)])) { request in text("given") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await raw.response()?.1 == "given")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn systemdsSocketsAreNoneUnlessItGaveSome() async {
+    // A test is not started by systemd: LISTEN_PID is not this process's.
+    expect(ServerEndpoint.systemdSockets().isEmpty)
+    expect("\(ServerEndpoint(descriptor: 3).address)" == "fd:3")
+    var endpoint = ServerEndpoint(descriptor: 3)
+    endpoint.protocols = .http3Only
+    let server = HttpServer(options: HttpServerOptions(endpoints: [endpoint])) { _ in text("") }
+    expect((try? await server.start(cancellation: CancellationToken.never)) == none)
+}

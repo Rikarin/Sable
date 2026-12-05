@@ -1,0 +1,126 @@
+module Sable.Net.Quic
+
+import Sable.Time
+
+// Path MTU discovery as RFC 8899's DPLPMTUD does it over QUIC (RFC 9000
+// §14.3): once the handshake is confirmed, a packet of a PING and PADDING
+// as large as the size tried is sent alone; acknowledged, datagrams may be
+// that large, and a larger size is tried; lost three times, the size is
+// too large, and a smaller one is tried. The sizes are searched halving
+// the gap between what is known to pass and what is known not to, from
+// 1200 bytes to the smaller of this end's maxUdpPayloadSize and the
+// peer's max_udp_payload_size, until it is less than 16 bytes. A probe
+// lost is not taken as congestion.
+
+extension QuicEngine {
+    /// The size the search tries next, if it goes on.
+    var nextMtuProbe: Int? {
+        get {
+            if mtuSearchDone || mtuProbe != none || !handshakeConfirmed || phase != .Established {
+                return none
+            }
+
+            if mtuHigh - maxDatagramSize < 16 {
+                return none
+            }
+
+            return (maxDatagramSize + mtuHigh + 1) / 2
+        }
+    }
+
+    /// The search's upper bound once the peer's parameters are known.
+    mutating fn startMtuSearch() {
+        var high = options.maxUdpPayloadSize
+        if let parameters = peerParameters, parameters.maxUdpPayloadSize < high {
+            high = parameters.maxUdpPayloadSize
+        }
+
+        mtuHigh = high
+        mtuSearchDone = high - maxDatagramSize < 16
+    }
+
+    /// A probe's datagram appended, if one is due and the congestion window
+    /// lets it go: one packet, alone, of the size tried. Whether it was.
+    mutating fn mtuProbeDatagram(_ now: Instant, _ datagram: inout U8[>..]) -> Bool {
+        guard let size = nextMtuProbe else {
+            return false
+        }
+
+        if spaces[2].writeKeys == none || !congestion.canSend(size) {
+            return false
+        }
+
+        let number = spaces[2].nextPacketNumber
+        let numberLength = QuicPacketHeader.numberLength(number, largestAcked: spaces[2].largestAcked)
+        let start = datagram.count
+        let lengthAt = appendHeader(2, number, numberLength, &datagram)
+        let headerCount = datagram.count - start
+        datagram.append(0x01)
+        datagram.append(repeating: 0, count: size - headerCount - 16 - 1 + 16)
+        let packet = PlainPacket(space: 2, start: start, headerCount: headerCount, lengthAt: lengthAt, numberLength: numberLength, number: number, payloadCount: size - headerCount - 16, frames: SentFrames(SentFrame.MtuProbe(size)), isAckEliciting: true, isEarly: false)
+        protect(packet, in: &datagram)
+        record(packet, padded: false, now)
+        bytesSent += packet.size
+        mtuProbe = size
+        setLossTimer(now)
+        return true
+    }
+
+    /// A probe acknowledged: datagrams may be as large, and a larger size
+    /// is tried.
+    mutating fn mtuProbeAcknowledged(_ size: Int) {
+        mtuProbe = none
+        mtuLosses = 0
+        if size > maxDatagramSize {
+            maxDatagramSize = size
+        }
+
+        if mtuHigh - maxDatagramSize < 16 {
+            mtuSearchDone = true
+        }
+    }
+
+    /// A probe lost: three of a size, and the size is too large.
+    mutating fn mtuProbeLost(_ size: Int) {
+        mtuProbe = none
+        mtuLosses += 1
+        if mtuLosses >= 3 {
+            mtuLosses = 0
+            if size - 1 < mtuHigh {
+                mtuHigh = size - 1
+            }
+
+            if mtuHigh - maxDatagramSize < 16 {
+                mtuSearchDone = true
+            }
+        }
+    }
+
+    /// Three probe timeouts in a row, with datagrams larger than 1200 bytes:
+    /// the path may have come to carry less (a black hole, RFC 8899 §4.3).
+    /// Datagrams go back to 1200 bytes, and the search begins again below
+    /// the size that was lost.
+    mutating fn mtuBlackHole() {
+        if maxDatagramSize <= QuicEngine.datagramSize {
+            return
+        }
+
+        mtuHigh = maxDatagramSize - 1
+        maxDatagramSize = QuicEngine.datagramSize
+        mtuProbe = none
+        mtuLosses = 0
+        mtuSearchDone = mtuHigh - maxDatagramSize < 16
+    }
+
+    /// Whether a packet sent was a probe of the path's MTU.
+    static fn isMtuProbe(_ packet: SentPacket) -> Bool {
+        for i in 0..<packet.frames.count {
+            let frame = packet.frames[i]
+            if case .MtuProbe(_) = frame {
+                return true
+            }
+        }
+
+        return false
+    }
+}

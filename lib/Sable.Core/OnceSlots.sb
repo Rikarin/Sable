@@ -1,0 +1,86 @@
+module Sable.Core
+
+/// A fixed number of places, each given its value once, the first time any
+/// task asks for it, and the same one for every task after: OnceCell, many
+/// in one object. Lock-free: one task makes a place's value, and any other
+/// that asks for that place meanwhile waits, a microsecond's sleep at a time,
+/// until it is there. What a deeply immutable class (`@immutable`) caches
+/// lazily goes here: a syntax tree's node keeps the nodes it made of its
+/// children so, each holding the node back `unowned(unsafe)`.
+///
+/// The values are counted as a field's are: shared between tasks only once
+/// the slots are, which then share them all.
+///
+/// ```sable
+/// let squares = OnceSlots<String>(count: 3)
+/// assert(squares.get(1) == none)
+/// assert(squares.getOrInit(1) { "one" } == "one")
+/// assert(squares.getOrInit(1) { "again" } == "one")
+/// assert(squares.get(1) == "one" && squares.get(2) == none && squares.count == 3)
+/// ```
+@immutable
+public final class OnceSlots<Value> {
+    // Each place's value, none until it is made: an array, which the share
+    // walk and the leak report follow, written in place once.
+    let values: Value?[>..]
+
+    // Each place's state, an Int at 'states' on: 0 nothing yet, 1 being
+    // made, 2 made.
+    let states: Int
+
+    /// Places for that many values, none made.
+    public init(count: Int) {
+        precondition(count >= 0, "a count of 0 or more")
+        self.values = Value?[>..](repeating: none, count: count)
+        unsafe {
+            let states = RawMemory.allocate((count * 8).max(other: 8), 8)
+            RawMemory.fill(states, 0, count * 8)
+            self.states = states
+        }
+    }
+
+    deinit {
+        unsafe {
+            RawMemory.free(states)
+        }
+    }
+
+    /// How many places it has.
+    public var count: Int => values.count
+
+    /// The value of a place, once it has been made; none before.
+    public fn get(_ index: Int) -> Value? {
+        precondition(index >= 0 && index < values.count, "a place of the slots")
+        if Int.atomicLoad(states + index * 8, 1) != 2 {
+            return none
+        }
+
+        return values[index]
+    }
+
+    /// The value of a place: made by 'make' if no task has made it yet,
+    /// which this one then does, and every other waits for.
+    public fn getOrInit(_ index: Int, _ make: () -> Value) -> Value {
+        precondition(index >= 0 && index < values.count, "a place of the slots")
+        let state = states + index * 8
+        if Int.atomicLoad(state, 1) != 2 {
+            let (_, claimed) = Int.atomicCompareExchange(state, 0, 1, 1)
+            if claimed {
+                let value = make()
+                unsafe {
+                    // The place holds none, which nothing need destroy.
+                    RawMemory.initializeElement(values, index, value)
+                }
+
+                Int.atomicStore(state, 2, 2)
+                return value
+            }
+
+            while Int.atomicLoad(state, 1) != 2 {
+                Runtime.sleep(nanoseconds: 1000)
+            }
+        }
+
+        return values[index]!
+    }
+}

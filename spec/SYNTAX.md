@@ -797,7 +797,9 @@ public union Tree<T> {
 ```
 
 Unions may have methods, computed properties, static members, and protocol
-conformances, exactly like structs.
+conformances, exactly like structs, but no stored properties (S3144): a
+union's value is a case and its payload, and there is nowhere beside them to
+keep a field.
 
 ---
 
@@ -2512,6 +2514,27 @@ closure written there, that captures nothing (S3226).
 
 `sable bindgen` writes these declarations from a C header (docs/05 §5.1), and
 is the recommended path for anything larger than a few functions.
+
+### JavaScript
+
+```sable
+@extern("js", "env.requestFrame")
+fn requestFrame()
+
+@export("js", "frame")
+public fn frame(_ milliseconds: F64) {
+    requestFrame()
+}
+```
+
+On WebAssembly the module's host is the other side: a page's JavaScript
+(docs/05 §5.2.16). `@extern("js", "module.name")` declares a function the
+host gives, imported from `module` by `name`; `@extern("js", "name")` and
+`@extern("js")` alone import from `env`. `@export("js", "name")` is a
+function the host calls by `name`; on WebAssembly every `@export` is an
+export of the module. Both are what `"c"` is in every other way — what
+crosses, `unsafe fn` for a pointer, no generics, `async` or `throws` — and
+are for wasm32 alone (S3223 elsewhere).
 
 ### C++ and Objective-C
 

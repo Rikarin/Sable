@@ -1,0 +1,219 @@
+module DestructuringTests
+
+// Destructuring (Sable.Logging): a value becomes a LogValue through its
+// Serializable conformance, within the policy's limits.
+
+import Sable.Logging
+import Sable.Serialize
+import Sable.Testing
+
+@derive(Serializable)
+struct Line {
+    var sku: String
+    var quantity: Int
+}
+
+@derive(Serializable)
+struct Order {
+    var id: Int
+    var lines: Line[>..]
+    var note: String?
+    var paid: Bool
+}
+
+@derive(Serializable)
+struct Node {
+    var name: String
+    var next: Node[>..]
+}
+
+@derive(Serializable)
+union Shape {
+    Circle(radius: F64)
+    Square(side: Int)
+    Empty
+}
+
+@derive(Serializable)
+struct Account {
+    var user: String
+    var password: String
+    var extra: [String: String]
+}
+
+fn order() -> Order {
+    return Order { id: 7, lines: [Line { sku: "a-1", quantity: 2 }], note: none, paid: true }
+}
+
+@test
+fn aStructureIsItsFields() {
+    let value = DestructuringPolicy().destructure(order())
+    let line = LogValue.Structure(type: "Line", properties: [LogProperty("sku", .Text("a-1")), LogProperty("quantity", .Int(2))])
+    expect(value.property("id") == .Int(7))
+    expect(value.property("lines") == .Sequence([line]))
+    expect(value.property("paid") == .Bool(true))
+    expect(value.property("note") == .Null || value.property("note") == none)
+    if case .Structure(let type, _) = value {
+        expect(type == "Order")
+    } else {
+        expect(false, "a structure")
+    }
+}
+
+@test
+fn aCaseIsAStructureOfItsName() {
+    let policy = DestructuringPolicy()
+    let circle = policy.destructure(Shape.Circle(radius: 1.5))
+    if case .Structure(let type, _) = circle {
+        expect(type == "Circle", circle.render())
+    } else {
+        expect(false, circle.render())
+    }
+
+    expect(policy.destructure(Shape.Square(side: 2)).render().contains("2"))
+    expect(!policy.destructure(Shape.Empty).render().isEmpty)
+}
+
+@test
+fn scalarsAndCollections() {
+    let policy = DestructuringPolicy()
+    expect(policy.destructure(42) == .Int(42))
+    expect(policy.destructure(0.5) == .Float(0.5))
+    expect(policy.destructure("x") == .Text("x"))
+    expect(policy.destructure(true) == .Bool(true))
+    let pair: Int[>..] = [1, 2]
+    expect(policy.destructure(pair) == LogValue.Sequence([.Int(1), .Int(2)]))
+    let nothing: Int? = none
+    expect(policy.destructure(nothing) == .Null)
+    let map: [String: Int] = ["a": 1]
+    let made = policy.destructure(map)
+    expect(made == .Dictionary([LogEntry(.Text("a"), .Int(1))]) || made == .Structure(type: none, properties: [LogProperty("a", .Int(1))]), made.render())
+}
+
+@test
+fn depthIsLimited() {
+    var policy = DestructuringPolicy()
+    // A sequence is a level too, as in Serilog.
+    policy.maxDepth = 3
+    let deep = Node { name: "a", next: [Node { name: "b", next: [Node { name: "c", next: [] }] }] }
+    let value = policy.destructure(deep)
+    let text = value.render()
+    expect(text.contains("\"a\"") && text.contains("\"b\""), text)
+    expect(!text.contains("\"c\""), text)
+}
+
+@test
+fn stringsAndCollectionsAreLimited() {
+    var policy = DestructuringPolicy()
+    policy.maxStringLength = 3
+    policy.maxCollectionCount = 2
+    expect(policy.destructure("abcdef") == .Text("ab…"))
+    expect(policy.destructure("abc") == .Text("abc"))
+    let four: Int[>..] = [1, 2, 3, 4]
+    expect(policy.destructure(four) == LogValue.Sequence([.Int(1), .Int(2)]))
+}
+
+@test
+fn maskedNamesAreMaskedAtAnyDepth() {
+    var policy = DestructuringPolicy()
+    policy.masked = ["password", "token"]
+    policy.mask = "<hidden>"
+    let value = policy.destructure(Account { user: "ann", password: "hunter2", extra: ["token": "t0k"] })
+    let text = value.render()
+    expect(!text.contains("hunter2") && !text.contains("t0k"), text)
+    expect(value.property("password") == .Text("<hidden>"))
+    expect(value.property("user") == .Text("ann"))
+}
+
+@test
+fn aCaptureIsScalarDestructuredOrText() {
+    let policy = DestructuringPolicy()
+    let line = Line { sku: "a-1", quantity: 2 }
+    expect(policy.capture(line, as: .Destructure).property("sku") == .Text("a-1"))
+    expect(policy.capture(line, as: .Scalar) == .Text("Line { sku: \"a-1\", quantity: 2 }"))
+    expect(policy.capture(line, as: .Stringify) == .Text("Line { sku: \"a-1\", quantity: 2 }"))
+    expect(policy.capture(3, as: .Stringify) == .Text("3"))
+    expect(policy.capture("q", as: .Stringify) == .Text("q"))
+}
+
+@derive(Serializable)
+struct Tagged {
+    var name: String
+
+    @serialize(flatten)
+    var line: Line
+
+    @serialize(flatten)
+    var extra: [String: Int]
+}
+
+@derive(Serializable)
+union Wrapped {
+    Boxed(Line)
+    Count(Int)
+}
+
+@derive(Serializable)
+struct Holder {
+    var map: [String: Int]
+    var shape: Shape
+    var wrapped: Wrapped
+}
+
+@test
+fn unsignedNumbersAndBytes() {
+    let policy = DestructuringPolicy()
+    expect(policy.destructure(U64(5)) == .Int(5))
+    expect(policy.destructure(U64.max) == .Float(F64(U64.max)))
+    expect(policy.destructure(CborValue.Bytes([0xAB, 0x01])) == .Text("AB01"))
+}
+
+@test
+fn aFlattenedFieldsFieldsAreItsOwners() {
+    var policy = DestructuringPolicy()
+    policy.masked = ["quantity"]
+    let value = policy.destructure(Tagged { name: "t", line: Line { sku: "a-1", quantity: 2 }, extra: ["more": 3] })
+    expect(value.property("name") == .Text("t"), value.render())
+    expect(value.property("sku") == .Text("a-1"), value.render())
+    expect(value.property("quantity") == .Text("***"), value.render())
+    expect(value.property("more") == .Int(3), value.render())
+}
+
+@test
+fn aCaseOfAStructureIsThatStructureNamedForTheCase() {
+    let policy = DestructuringPolicy()
+    let boxed = policy.destructure(Wrapped.Boxed(Line { sku: "b", quantity: 1 }))
+    if case .Structure(let type, _) = boxed {
+        expect(type == "Boxed", boxed.render())
+    } else {
+        expect(false, boxed.render())
+    }
+
+    expect(boxed.render().contains("\"b\""), boxed.render())
+    expect(policy.destructure(Wrapped.Count(4)).render().contains("4"))
+}
+
+@test
+fn whatIsBelowTheDepthIsLetGoWhateverItIs() {
+    var policy = DestructuringPolicy()
+    policy.maxDepth = 1
+    let value = policy.destructure(Holder { map: ["a": 1], shape: Shape.Square(side: 2), wrapped: Wrapped.Boxed(Line { sku: "x", quantity: 1 }) })
+    expect(value.property("map") == .Null, value.render())
+    expect(value.property("shape") == .Null, value.render())
+    expect(value.property("wrapped") == .Null, value.render())
+}
+
+@test
+fn aMapsEntriesAreCountedAndMasked() {
+    var policy = DestructuringPolicy()
+    policy.maxCollectionCount = 1
+    policy.masked = ["secret"]
+    let one: [String: String] = ["secret": "s"]
+    expect(policy.destructure(one).render().contains("***"), policy.destructure(one).render())
+    let many: [String: Int] = ["a": 1, "b": 2, "c": 3]
+    if case .Dictionary(let entries) = policy.destructure(many) {
+        expect(entries.count == 1)
+    } else {
+        expect(false, "a dictionary")
+    }
+}

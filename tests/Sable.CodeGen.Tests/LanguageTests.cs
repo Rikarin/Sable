@@ -655,6 +655,33 @@ public sealed class LanguageTests {
                 """).Stdout
         );
 
+    /// <summary>
+    /// An empty '[]' or '[:]' in the first branch of '?:' takes the other
+    /// branch's type, as it does in the second, with or without a type the
+    /// context wants.
+    /// </summary>
+    [Fact]
+    public void AnEmptyCollectionInAConditionalTakesTheOtherBranchesType() =>
+        Assert.Equal(
+            "0 2 1 0\n2\n",
+            AssertAgree("""
+                module P
+                fn items() -> Int[>..] { return [1, 2] }
+                fn names() -> [String: Int] { return ["a": 1] }
+                fn count(_ a: Int[>..], _ b: Int[>..]) -> Int { return a.count + b.count }
+                @main
+                fn main() {
+                    let c = true
+                    let a = c ? [] : items()
+                    let b = !c ? ([]) : items()
+                    let d = !c ? [:] : names()
+                    let e: Int[>..] = c ? [] : items()
+                    print("\(a.count) \(b.count) \(d.count) \(e.count)")
+                    print(count(c ? [] : items(), c ? items() : []))
+                }
+                """).Stdout
+        );
+
     // ---- Structural unions, error conversion, static properties --------------
 
     [Fact]

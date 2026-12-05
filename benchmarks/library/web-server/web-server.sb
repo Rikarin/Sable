@@ -1,0 +1,138 @@
+module WebServerBench
+
+import Sable.Concurrency
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Web.Server
+
+// TechEmpower's plaintext and JSON tests against HttpServer over loopback,
+// a server and a client in one process: the client opens a connection and
+// sends so many GETs, sixteen at a time without waiting (pipelined, as
+// TechEmpower's plaintext does), and reads every response. "plaintext" is
+// answered "Hello, World!" as text/plain, "json" {"message":"Hello, World!"}
+// as JSON, made for each request. What it comes to is the bytes of the
+// bodies the client read; the client reads them as the .NET port does,
+// scanning the bytes, so that what is measured is the server.
+
+fn answer(_ request: HttpServerRequest) -> HttpResponse {
+    if request.path == "/json" {
+        return HttpResponse(.ok, body: HttpBody(text: "{\"message\":\"Hello, World!\"}", contentType: "application/json"))
+    }
+
+    return HttpResponse(.ok, body: HttpBody(text: "Hello, World!"))
+}
+
+/// Where an empty line ends in the bytes from 'from' to 'to'; -1 if it is not there.
+fn headEnd(_ bytes: U8[:], _ from: Int, _ to: Int) -> Int {
+    var i = from
+    while i + 3 < to {
+        if bytes[i] == 13 && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+            return i + 4
+        }
+
+        i += 1
+    }
+
+    return -1
+}
+
+/// The value of the head's Content-Length, read from its bytes.
+fn contentLength(_ bytes: U8[:], _ from: Int, _ to: Int) -> Int {
+    let name = "content-length:".utf8Bytes()
+    var i = from
+    while i + name.count < to {
+        var matches = true
+        var k = 0
+        while k < name.count {
+            let b = bytes[i + k]
+            if (b >= 0x41 && b <= 0x5A ? b + 32 : b) != name[k] {
+                matches = false
+                break
+            }
+
+            k += 1
+        }
+
+        if matches {
+            var at = i + name.count
+            var value = 0
+            while at < to && (bytes[at] == 0x20 || (bytes[at] >= 0x30 && bytes[at] <= 0x39)) {
+                if bytes[at] != 0x20 {
+                    value = value * 10 + Int(bytes[at] - 0x30)
+                }
+
+                at += 1
+            }
+
+            return value
+        }
+
+        i += 1
+    }
+
+    return 0
+}
+
+// The client reads as the .NET port's does: each response's head to its
+// empty line, then its body of the Content-Length's bytes.
+fn run(_ port: Int, _ path: String, _ requests: Int) async -> String {
+    let stream = try! await TcpStream.connect(SocketAddress(.v4Loopback, port: port))
+    let one = "GET \(path) HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\n\r\n".utf8Bytes()
+    var batch: U8[>..] = []
+    for _ in 0..<16 {
+        batch.append(contentsOf: one)
+    }
+
+    var buffer = U8[>..](repeating: 0, count: 65536)
+    var held = 0
+    var total = 0
+    var sent = 0
+    while sent < requests {
+        let count = requests - sent < 16 ? requests - sent : 16
+        try! await stream.write(batch[0..<one.count * count])
+        for _ in 0..<count {
+            var end = headEnd(buffer, 0, held)
+            while end < 0 {
+                held += try! await stream.read(into: &buffer[held..<buffer.count])
+                end = headEnd(buffer, 0, held)
+            }
+
+            let length = contentLength(buffer, 0, end)
+            while held < end + length {
+                held += try! await stream.read(into: &buffer[held..<buffer.count])
+            }
+
+            total += length
+            let rest = held - end - length
+            var k = 0
+            while k < rest {
+                buffer[k] = buffer[end + length + k]
+                k += 1
+            }
+
+            held = rest
+        }
+
+        sent += count
+    }
+
+    stream.close()
+    return "\(total)"
+}
+
+@bench(arguments: [("plaintext", 4096), ("json", 4096)])
+fn measure(_ b: Bencher, _ mode: String, _ requests: Int) async {
+    var options = HttpServerOptions(endpoints: [.loopback(port: 0)])
+    options.addDateHeader = true
+    let server = HttpServer(options: options) { request in answer(request) }
+    try! await server.start(cancellation: CancellationToken.never)
+    let stop = CancellationTokenSource()
+    let token = stop.token
+    let serving = Task.spawn { try! await server.run(cancellation: token) }
+    let port = server.ports[0]
+    let path = "/" + mode
+    b.check(await b.iterateAsync { await run(port, path, requests) })
+    stop.cancel()
+    await serving.value
+}

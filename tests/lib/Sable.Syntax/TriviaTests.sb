@@ -1,0 +1,213 @@
+module TriviaTests
+
+// Structured trivia (a tree of its own, gone into by the queries, the
+// visitor and the rewriter when asked), elastic trivia, and laying out a
+// tree's white space, over Calc.
+
+import CalcSupport
+import CalcSyntax
+import Sable.Syntax
+import Sable.Testing
+
+fn space(_ text: String = " ") -> GreenNode {
+    return GreenNode.trivia(CalcKind.Space.raw, text)
+}
+
+fn word(_ text: String) -> GreenNode {
+    return GreenNode.token(CalcKind.Name.raw, text)
+}
+
+// 'x = y;' after a comment whose tree is the reference 'doc': structured
+// trivia on the 'x'.
+fn documented() -> SyntaxNode {
+    let doc = GreenNode.trivia(CalcKind.Comment.raw, structure: ReferenceSyntax.make(name: GreenNode.token(CalcKind.Name.raw, "#doc")))
+    let x = GreenNode.token(CalcKind.Name.raw, "x", leading: [doc, space("\n")], trailing: [space()])
+    let assignment = AssignmentSyntax.make(name: x, equals: GreenNode.token(CalcKind.Equals.raw, "=", trailing: [space()]), value: ReferenceSyntax.make(name: word("y")))
+    return SyntaxNode(ProgramSyntax.make(statements: GreenNode.list([assignment])))
+}
+
+@test
+fn structuredTriviaHasATreeOfItsOwn() {
+    let root = documented()
+    assertEqual(root.fullText, "#doc\nx = y;")
+    expect(root.green.containsStructuredTrivia)
+    let trivia = require(root.trivia(at: 1))
+    let tree = require(trivia.structure)
+    assertEqual(tree.position, 0)
+    assertEqual(tree.kind, CalcKind.Reference.raw)
+    expect(tree.parent == none, "a structure is a root")
+    expect(root.trivia(at: 4)?.structure == none, "the line break has none")
+    assertEqual(require(root.token(at: 1)).text, "x")
+    assertEqual(require(root.token(at: 1, insideTrivia: true)).text, "#doc")
+    assertEqual(require(root.token(at: 6, insideTrivia: true)).text, "x")
+    assertEqual(require(root.token(at: 7, insideTrivia: true)).text, "=")
+}
+
+@test
+fn theQueriesGoIntoStructuredTriviaWhenAsked() {
+    let root = documented()
+    let kinds = root.descendantNodes().map({ $0.kind })
+    let inside = root.descendantNodes(intoTrivia: true).map({ $0.kind })
+    expect(!kinds.contains(CalcKind.Reference.raw) || kinds.filter({ $0 == CalcKind.Reference.raw }).count == 1)
+    assertEqual(inside.filter({ $0 == CalcKind.Reference.raw }).count, 2)
+    assertEqual(root.descendantTokens(intoTrivia: true).map({ $0.text }), ["#doc", "x", "=", "y", ";", ""])
+    assertEqual(root.descendantTokens().map({ $0.text }), ["x", "=", "y", ";", ""])
+    // In order of the text, as without.
+    var last = -1
+    for token in root.descendantTokens(intoTrivia: true) {
+        expect(token.span.start >= last)
+        last = token.span.start
+    }
+
+    assertEqual(root.descendantTokens(within: TextSpan(start: 0, length: 2), intoTrivia: true).map({ $0.text }), ["#doc", "x"])
+    assertEqual(root.descendantNodes(descendInto: { _ in true }, intoTrivia: true).toArray().count, root.descendantNodes(intoTrivia: true).toArray().count)
+    assertEqual(root.descendants(intoTrivia: true).filter({ $0.token != none }).count, 6)
+    assertEqual(root.descendantTrivia(intoTrivia: true).filter({ $0.structure != none }).count, 1)
+}
+
+struct ReferenceCounter: CalcVisitor {
+    var names: String[>..] = []
+
+    mutating fn visit(_ node: ReferenceSyntax) -> Bool {
+        names.append(node.name.text)
+        return true
+    }
+}
+
+// Every name in the trees of structured trivia made upper case.
+struct DocRenamer: CalcRewriter {
+    mutating fn visit(_ node: ReferenceSyntax) -> GreenNode? {
+        let old = node.name.green
+        return ReferenceSyntax.make(name: GreenNode.token(CalcKind.Name.raw, old.text.uppercased(), leading: old.leadingTrivia, trailing: old.trailingTrivia))
+    }
+
+    mutating fn rewrite(trivia: SyntaxTrivia) -> GreenNode? {
+        return rewriteStructure(of: trivia)
+    }
+}
+
+@test
+fn theVisitorAndTheRewriterGoIntoStructuredTrivia() {
+    let root = documented()
+    var outside = ReferenceCounter()
+    outside.walk(root)
+    assertEqual(outside.names, ["y"])
+    var inside = ReferenceCounter()
+    inside.walk(root, intoTrivia: true)
+    assertEqual(inside.names, ["#doc", "y"])
+    var renamer = DocRenamer()
+    assertEqual(renamer.rewritten(root).fullText, "#DOC\nx = Y;")
+    // Trivia with no structure is kept as it is.
+    let plain = CalcParser.parse("x = y; # c\n").root
+    var again = DocRenamer()
+    assertEqual(again.rewritten(plain).fullText, "x = Y; # c\n")
+}
+
+struct CalcLayout: SyntaxLayout {
+    var spaceKind: U16 => CalcKind.Space.raw
+    var lineBreakKind: U16 => CalcKind.Space.raw
+
+    fn isWhitespace(_ kind: U16) -> Bool {
+        return kind == CalcKind.Space.raw
+    }
+
+    fn endsLine(_ kind: U16) -> Bool {
+        return kind == CalcKind.Comment.raw
+    }
+
+    fn spacing(between previous: SyntaxToken, and next: SyntaxToken) -> SyntaxSpacing {
+        let before = previous.kind as CalcKind
+        let after = next.kind as CalcKind
+        if after == .EndOfFile {
+            return .Tight
+        }
+
+        if before == .Semicolon {
+            return .Line
+        }
+
+        if after == .Semicolon || after == .CloseParen || after == .Comma || before == .OpenParen {
+            return .Tight
+        }
+
+        if after == .OpenParen && before == .Name {
+            return .Tight
+        }
+
+        return .Space
+    }
+
+    // The tokens of a print are indented a level.
+    fn depth(of token: SyntaxToken) -> Int {
+        return token.firstAncestor(PrintSyntax.self) == none ? 0 : 1
+    }
+}
+
+@test
+fn aTreeMadeWithMakeIsLaidOut() {
+    let one = LiteralSyntax.make(value: GreenNode.token(CalcKind.Number.raw, "1"))
+    let sum = BinarySyntax.make(left: one, op: GreenNode.token(CalcKind.Plus.raw, "+"), right: ReferenceSyntax.make(name: word("y")))
+    let call = CallSyntax.make(callee: word("f"), arguments: GreenNode.list([sum, GreenNode.token(CalcKind.Comma.raw, ","), one]))
+    let program = ProgramSyntax.make(statements: GreenNode.list([AssignmentSyntax.make(name: word("x"), value: call), PrintSyntax.make(value: GroupSyntax.make(inner: one))]))
+    let root = SyntaxNode(program)
+    assertEqual(root.fullText, "x=f(1+y,1);print(1);")
+    assertEqual(root.normalizingWhitespace(CalcLayout()).fullText, "x = f(1 + y, 1);\n    print (1);")
+}
+
+@test
+fn whiteSpaceIsLaidOutAndCommentsKept() {
+    let root = CalcParser.parse("x=1+  2 ;# c\nprint   f( x,y );   ").root
+    assertEqual(root.normalizingWhitespace(CalcLayout()).fullText, "x = 1 + 2;\n    # c\n    print f(x, y);")
+}
+
+@test
+fn layingOutIsSteadyAndKeepsTheTokens() {
+    forAll(CalcText.statements()) { (statements: String[>..]) in
+        let root = CalcParser.parse(statements.joined(separator: "")).root
+        let once = root.normalizingWhitespace(CalcLayout())
+        expect(once.green.isEquivalent(to: root.green, ignoringTrivia: true))
+        assertEqual(once.normalizingWhitespace(CalcLayout()).fullText, once.fullText)
+    }
+}
+
+@test
+fn onlyElasticTriviaIsLaidOutWhenAsked() {
+    let elastic = GreenNode.trivia(CalcKind.Space.raw, "", elastic: true)
+    expect(elastic.isElastic && !space().isElastic)
+    let x = GreenNode.token(CalcKind.Name.raw, "x", trailing: [elastic])
+    let assignment = AssignmentSyntax.make(name: x, equals: GreenNode.token(CalcKind.Equals.raw, "=", trailing: [space("   ")]), value: ReferenceSyntax.make(name: word("y")))
+    let root = SyntaxNode(ProgramSyntax.make(statements: GreenNode.list([assignment])))
+    assertEqual(root.normalizingWhitespace(CalcLayout(), elasticOnly: true).fullText, "x =   y;")
+    assertEqual(root.normalizingWhitespace(CalcLayout()).fullText, "x = y;")
+    expect(root.descendantTrivia().first(where: { $0.isElastic }) != none)
+    // Elastic trivia is trivia like any other to equivalence.
+    let plain = GreenNode.token(CalcKind.Name.raw, "x", trailing: [GreenNode.trivia(CalcKind.Space.raw, "")])
+    expect(x.isEquivalent(to: plain))
+}
+
+// A layout of the defaults: a space between every two tokens, comments
+// that do not end their line, and no indentation.
+struct Plain: SyntaxLayout {
+    var spaceKind: U16 => CalcKind.Space.raw
+    var lineBreakKind: U16 => CalcKind.Space.raw
+
+    fn isWhitespace(_ kind: U16) -> Bool {
+        return kind == CalcKind.Space.raw
+    }
+
+    fn spacing(between previous: SyntaxToken, and next: SyntaxToken) -> SyntaxSpacing {
+        return previous.kind == CalcKind.Semicolon.raw && next.kind != CalcKind.EndOfFile.raw ? .Line : .Space
+    }
+}
+
+@test
+fn aLayoutOfTheDefaults() {
+    let layout = Plain()
+    assertEqual(layout.lineBreak, "\n")
+    assertEqual(layout.indentation, "    ")
+    let root = CalcParser.parse("x=1;#c\nprint x;").root
+    assertEqual(root.normalizingWhitespace(layout).fullText, "x = 1 ;\n#c print x ; ")
+    expect(!layout.endsLine(CalcKind.Comment.raw) && layout.depth(of: root.firstToken!) == 0)
+    assertEqual(layout.spacing(between: root.firstToken!, and: root.lastToken!), SyntaxSpacing.Space)
+    expect(SyntaxSpacing.Tight != SyntaxSpacing.Line)
+}

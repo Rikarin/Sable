@@ -1,0 +1,52 @@
+module Sable.Diagnostics
+
+/// Jaeger's own header, 'uber-trace-id':
+/// "{trace}:{span}:{parent}:{flags}", the ids in hex, as short as they
+/// come, ':' sent as "%3A" where a carrier must. The parent is read past and
+/// written as 0. OpenTelemetry's JaegerPropagator.
+///
+/// ```sable
+/// let propagator = JaegerPropagator()
+/// let context = propagator.extract { name in name == "uber-trace-id" ? "4bf92f3577b34da6:a3ce929d0e0e4736:0:1" : none }!
+/// assert(context.traceId.hex == "00000000000000004bf92f3577b34da6" && context.isSampled)
+/// var headers: [String: String] = [:]
+/// propagator.inject(context) { name, value in headers[name] = value }
+/// assert(headers["uber-trace-id"] == "00000000000000004bf92f3577b34da6:a3ce929d0e0e4736:0:1")
+/// ```
+public struct JaegerPropagator: TextMapPropagator {
+    public init() { }
+
+    public fn inject(_ context: SpanContext, _ put: (String, String) -> Void) {
+        if context.isValid {
+            put("uber-trace-id", "\(context.traceId.hex):\(context.spanId.hex):0:\(context.isSampled ? 1 : 0)")
+        }
+    }
+
+    public fn extract(_ header: (String) -> String?) -> SpanContext? {
+        guard let value = header("uber-trace-id") else {
+            return none
+        }
+
+        let parts = value.trimmed().replacing("%3A", with: ":").replacing("%3a", with: ":").split(separator: ':')
+        if parts.count != 4 || parts[0].count > 32 || parts[1].count > 16 {
+            return none
+        }
+
+        guard let traceId = TraceId.parse(hex: "0".repeated(32 - parts[0].count) + parts[0]) else {
+            return none
+        }
+
+        guard let spanId = SpanId.parse(hex: "0".repeated(16 - parts[1].count) + parts[1]) else {
+            return none
+        }
+
+        guard let flags = TraceId.number(parts[3].utf8.toArray(), 0, parts[3].count) else {
+            return none
+        }
+
+        let context = SpanContext(traceId: traceId, spanId: spanId, flags: Int(flags & 1), isRemote: true)
+        return context.isValid ? context : none
+    }
+
+    public var fields: String[>..] => ["uber-trace-id"]
+}

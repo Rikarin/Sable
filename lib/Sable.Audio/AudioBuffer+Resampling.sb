@@ -1,0 +1,91 @@
+module Sable.Audio
+
+import Sable.Math
+
+extension AudioBuffer {
+    /// The audio at another rate, by a windowed sinc filter: each output
+    /// sample is the input's band-limited to the lower of the two rates'
+    /// Nyquist frequencies, evaluated where it falls between input samples.
+    /// `quality` is how many zero crossings of the sinc each side reaches
+    /// (from 2 to 64): more keeps the passband flatter and the stopband
+    /// deeper, at a cost proportional. Before the first and past the last
+    /// sample the input is silent.
+    ///
+    /// ```sable
+    /// let a = AudioBuffer.tone(frequency: 440, seconds: 0.1, sampleRate: 48000)
+    /// let b = a.resampled(to: 44100)
+    /// assert(b.sampleRate == 44100 && b.frameCount == 4410)
+    /// ```
+    public fn resampled(to rate: Int, quality: Int = 16) -> AudioBuffer {
+        precondition(rate > 0, "AudioBuffer.resampled: a rate of \(rate)")
+        precondition(quality >= 2 && quality <= 64, "AudioBuffer.resampled: a quality of \(quality)")
+        if rate == sampleRate {
+            return self
+        }
+
+        let ratio = F64(rate) / F64(sampleRate)
+        // The cutoff, as a fraction of the input's Nyquist frequency, and
+        // how far the filter reaches each side, in input samples.
+        let cutoff = ratio < 1 ? ratio : 1.0
+        let reach = F64(quality) / cutoff
+        let table = AudioBuffer.kernel(quality, cutoff)
+        let steps = F64(AudioBuffer.kernelSteps) * cutoff
+        let inFrames = frameCount
+        let outFrames = Int((F64(inFrames) * ratio).rounded())
+        var target = F32[>..](repeating: 0, count: outFrames * channels)
+        var sums = F64[>..](repeating: 0, count: channels)
+        for j in 0..<outFrames {
+            let t = F64(j) / ratio
+            let first = Int((t - reach).ceiling()).max(other: 0)
+            let last = Int((t + reach).floor()).min(other: inFrames - 1)
+            for c in 0..<channels {
+                sums[c] = 0
+            }
+
+            if first <= last {
+                for k in first...last {
+                    // The kernel's value at the distance, from the table by
+                    // linear interpolation.
+                    let position = (t - F64(k)).abs() * steps
+                    let index = Int(position)
+                    if index + 1 < table.count {
+                        let fraction = position - F64(index)
+                        let weight = table[index] + (table[index + 1] - table[index]) * fraction
+                        for c in 0..<channels {
+                            sums[c] += weight * F64(samples[k * channels + c])
+                        }
+                    }
+                }
+            }
+
+            for c in 0..<channels {
+                target[j * channels + c] = F32(sums[c])
+            }
+        }
+
+        return AudioBuffer(samples: target, channels: channels, sampleRate: rate)
+    }
+
+    // Points of the kernel a zero crossing of the sinc.
+    static var kernelSteps: Int => 512
+
+    // The kernel from distance 0 out, `kernelSteps` points to a zero
+    // crossing of the cut-off sinc, Blackman-windowed, scaled by the cutoff
+    // so that a constant passes unchanged.
+    static fn kernel(_ crossings: Int, _ cutoff: F64) -> F64[>..] {
+        let count = crossings * AudioBuffer.kernelSteps + 2
+        var table = F64[>..](repeating: 0, count: count)
+        for i in 0..<count {
+            let x = F64(i) / F64(AudioBuffer.kernelSteps)
+            if x >= F64(crossings) {
+                continue
+            }
+
+            let sinc = i == 0 ? 1.0 : F64.sin(F64.pi * x) / (F64.pi * x)
+            let w = 0.42 + 0.5 * F64.cos(F64.pi * x / F64(crossings)) + 0.08 * F64.cos(2 * F64.pi * x / F64(crossings))
+            table[i] = cutoff * sinc * w
+        }
+
+        return table
+    }
+}

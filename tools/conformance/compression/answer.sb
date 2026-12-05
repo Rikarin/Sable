@@ -1,19 +1,36 @@
 module CompressionConformance
 
-// Answers what run.py asks of Sable.IO.Compression: a request a line, tabs
-// between what is wanted, the codec, and the paths of what is read and written.
-// What cannot be decompressed is answered "error" and why.
+// Answers what run.py and throughput.py ask of Sable.IO.Compression and
+// Sable.IO.Archives: a request a line, tabs between what is wanted, the codec,
+// and the paths of what is read and written. What cannot be decompressed is
+// answered "error" and why. The codecs are CompressionFormat's names, and
+// "deflate" and "snappy-raw".
 
 import Sable.IO
+import Sable.IO.Archives
 import Sable.IO.Compression
+import Sable.Time
+
+fn format(_ codec: String) -> CompressionFormat {
+    return match codec {
+        case "gzip"   => .Gzip
+        case "zlib"   => .Zlib
+        case "zstd"   => .Zstd
+        case "brotli" => .Brotli
+        case "lz4"    => .Lz4
+        case "snappy" => .Snappy
+        case "bzip2"  => .Bzip2
+        case "xz"     => .Xz
+        case "lzma"   => .Lzma
+        case _        => .Lzip
+    }
+}
 
 fn decompress(_ codec: String, _ bytes: U8[>..]) throws(CompressionError) -> U8[>..] {
     return match codec {
-        case "deflate" => try Deflate.decompress(bytes)
-        case "zlib"    => try Zlib.decompress(bytes)
-        case "gzip"    => try Gzip.decompress(bytes)
-        case "zstd"    => try Zstd.decompress(bytes)
-        case _         => try Brotli.decompress(bytes)
+        case "deflate"    => try Deflate.decompress(bytes)
+        case "snappy-raw" => try Snappy.decompress(bytes)
+        case _            => try Compression.decompress(bytes, format: format(codec))
     }
 }
 
@@ -26,9 +43,11 @@ fn pieces<D: Decompressor>(_ decoder: inout D, _ bytes: U8[>..]) throws(Compress
         let step = try decoder.decompress(bytes[at..<end], into: &buffer, limit: 977)
         at += step.consumed
         size = size * 3 % 1009 + 1
-        if step.status == .Finished && at == bytes.count {
+        // Finished, and what follows is not read (lzip's trailing bytes).
+        if step.status == .Finished && (at == bytes.count || step.consumed == 0 && step.produced == 0) {
             return buffer.takeBytes()
         }
+
         if step.consumed == 0 && step.produced == 0 && at == bytes.count {
             throw .Truncated
         }
@@ -36,37 +55,115 @@ fn pieces<D: Decompressor>(_ decoder: inout D, _ bytes: U8[>..]) throws(Compress
 }
 
 fn inPieces(_ codec: String, _ bytes: U8[>..]) throws(CompressionError) -> U8[>..] {
-    if codec == "zstd" {
-        var decoder = ZstdDecoder()
-        return try pieces(&decoder, bytes)
+    match codec {
+        case "deflate" => {
+            var decoder = DeflateDecoder()
+            return try pieces(&decoder, bytes)
+        }
+        case "snappy-raw" => { return try Snappy.decompress(bytes) }
+        case "gzip" => {
+            var decoder = GzipDecoder()
+            return try pieces(&decoder, bytes)
+        }
+        case "zlib" => {
+            var decoder = ZlibDecoder()
+            return try pieces(&decoder, bytes)
+        }
+        case "zstd" => {
+            var decoder = ZstdDecoder()
+            return try pieces(&decoder, bytes)
+        }
+        case "brotli" => {
+            var decoder = BrotliDecoder()
+            return try pieces(&decoder, bytes)
+        }
+        case "lz4" => {
+            var decoder = Lz4Decoder()
+            return try pieces(&decoder, bytes)
+        }
+        case "snappy" => {
+            var decoder = SnappyDecoder()
+            return try pieces(&decoder, bytes)
+        }
+        case "bzip2" => {
+            var decoder = Bzip2Decoder()
+            return try pieces(&decoder, bytes)
+        }
+        case "xz" => {
+            var decoder = XzDecoder()
+            return try pieces(&decoder, bytes)
+        }
+        case "lzma" => {
+            var decoder = LzmaDecoder(format: .Alone)
+            return try pieces(&decoder, bytes)
+        }
+        case _ => {
+            var decoder = LzmaDecoder(format: .Lzip)
+            return try pieces(&decoder, bytes)
+        }
     }
-    if codec == "brotli" {
-        var decoder = BrotliDecoder()
-        return try pieces(&decoder, bytes)
-    }
-    if codec == "gzip" {
-        var decoder = GzipDecoder()
-        return try pieces(&decoder, bytes)
-    }
-    if codec == "zlib" {
-        var decoder = ZlibDecoder()
-        return try pieces(&decoder, bytes)
-    }
-    var decoder = DeflateDecoder()
-    return try pieces(&decoder, bytes)
 }
 
 fn compress(_ codec: String, _ level: Int, _ bytes: U8[>..]) -> U8[>..] {
     return match codec {
-        case "deflate" => Deflate.compress(bytes, level: level)
-        case "zlib"    => Zlib.compress(bytes, level: level)
-        case "gzip"    => Gzip.compress(bytes, level: level)
-        case "zstd"    => Zstd.compress(bytes, level: level)
-        case _         => Brotli.compress(bytes, quality: level)
+        case "deflate"    => Deflate.compress(bytes, level: level)
+        case "zlib"       => Zlib.compress(bytes, level: level)
+        case "gzip"       => Gzip.compress(bytes, level: level)
+        case "zstd"       => Zstd.compress(bytes, level: level)
+        case "brotli"     => Brotli.compress(bytes, quality: level)
+        case "lz4"        => Lz4.compress(bytes, level: level)
+        case "snappy"     => Snappy.compress(bytes, framed: true)
+        case "snappy-raw" => Snappy.compress(bytes)
+        case "bzip2"      => Bzip2.compress(bytes, level: level)
+        case "xz"         => Xz.compress(bytes, level: level, threads: level % 3 + 1)
+        case "lzma"       => Lzma.compress(bytes, level: level)
+        case _            => Lzma.compress(bytes, format: .Lzip, level: level)
     }
 }
 
+/// The size a file is compressed to at a level, on one thread, and the
+/// fewest nanoseconds of so many rounds that compressing it took, and that
+/// decompressing it took.
+fn time(_ codec: String, _ level: Int, _ bytes: U8[>..], rounds: Int) throws(CompressionError) -> String {
+    var made: U8[>..] = []
+    var compressing = Int.max
+    var decompressing = Int.max
+    var round = 0
+    while round < rounds {
+        let start = Instant.now()
+        made = codec == "xz" ? Xz.compress(bytes, level: level) : compress(codec, level, bytes)
+        let middle = Instant.now()
+        let back = try decompress(codec, made)
+        let end = Instant.now()
+        if back != bytes {
+            throw .Corrupt("other when decompressed")
+        }
+
+        compressing = least(compressing, (middle - start).totalNanoseconds)
+        decompressing = least(decompressing, (end - middle).totalNanoseconds)
+        round += 1
+    }
+
+    return "\(made.count) \(compressing) \(decompressing)"
+}
+
+fn least(_ a: Int, _ b: Int) -> Int {
+    return a < b ? a : b
+}
+
+/// An archive of any format, its entries extracted to a directory: how many
+/// there are.
+fn extract(_ path: String, _ directory: String) throws -> String {
+    let archive = try Archive.open(path)
+    try archive.extract(to: directory)
+    return "\(archive.entries.count)"
+}
+
 fn answer(_ request: String[>..]) throws -> String {
+    if request[0] == "archive" {
+        return try extract(request[1], request[2])
+    }
+
     let bytes = try File.readBytes(request[2])
     match request[0] {
         case "decompress" => {
@@ -75,14 +172,19 @@ fn answer(_ request: String[>..]) throws -> String {
             if made != again {
                 return "other in pieces"
             }
+
             try File.writeBytes(request[3], made)
             return "\(made.count)"
+        }
+        case "time" => {
+            return try time(request[1], try Int.parse(request[3]), bytes, rounds: try Int.parse(request[4]))
         }
         case "compress" => {
             let made = compress(request[1], try Int.parse(request[4]), bytes)
             if (try decompress(request[1], made)) != bytes {
                 return "other when decompressed"
             }
+
             try File.writeBytes(request[3], made)
             return "\(made.count)"
         }

@@ -1,0 +1,108 @@
+module QuicMigrationTests
+
+// A client that moves to another address of its own (RFC 9000 §9): it
+// takes a connection id of the server's not used before, challenges the
+// new path, and the server follows.
+
+import QuicSupport
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Testing
+import Sable.Time
+
+@test
+fn aClientThatMovesIsFollowedByItsServer() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.milliseconds(100))
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, [1, 2])
+    pair.exchange()
+    let accepted = require(pair.server.acceptStream())
+    expect(try pair.server.read(accepted, upTo: 4) == [1, 2])
+
+    expect(pair.client.migrate(now: pair.now))
+    expect(pair.client.isPathValidated == none)
+    let moved = SocketAddress(.v4Loopback, port: 50001)
+    pair.clientFrom = moved
+    expect(pair.run { pair in pair.client.isPathValidated == true && pair.server.remoteAddress == moved })
+
+    // Streams go on as before, over the new path.
+    try pair.server.write(accepted, [3, 4])
+    try pair.server.finish(accepted)
+    expect(pair.run { pair in (try? pair.client.read(id, upTo: 8)) == [3, 4] })
+
+    // It moves again, with the ids the server gave in the place of those
+    // retired.
+    expect(pair.run { pair in pair.client.migrate(now: pair.now) })
+    let again = SocketAddress(.v4Loopback, port: 50002)
+    pair.clientFrom = again
+    expect(pair.run { pair in pair.client.isPathValidated == true && pair.server.remoteAddress == again })
+    expect(!pair.client.isClosing && !pair.server.isClosing)
+}
+
+@test
+fn aConnectionThatCannotMoveSaysSo() {
+    let identity = QuicTestIdentity()
+    // Before the handshake is confirmed.
+    var early = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions())
+    expect(!early.client.migrate(now: early.now))
+
+    // A server's end.
+    var pair = QuicPair(identity)
+    pair.advance(.milliseconds(100))
+    expect(!pair.server.migrate(now: pair.now))
+    expect(pair.server.isPathValidated == none)
+
+    // A server that disabled it.
+    var serverOptions = identity.serverOptions()
+    serverOptions.connection.disableActiveMigration = true
+    var disabled = QuicPair(clientOptions: identity.clientOptions(), serverOptions: serverOptions)
+    disabled.advance(.milliseconds(100))
+    expect(disabled.client.isEstablished)
+    expect(!disabled.client.migrate(now: disabled.now))
+}
+
+@test
+fn aNewPathOfTheClientsThatDoesNotAnswerFails() {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.milliseconds(100))
+    expect(pair.client.migrate(now: pair.now))
+    pair.lose = { _, _ in true }
+    pair.advance(.seconds(3))
+    expect(pair.client.isPathValidated == false)
+}
+
+@test
+fn aClientMovesToANewSocketAndGoesOn() async throws {
+    let identity = QuicTestIdentity()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: identity.serverOptions())
+    let server = Task.spawn { () -> SocketAddress in
+        let connection = try! await listener.accept()
+        for _ in 0..<2 {
+            let stream = try! await connection.acceptStream()
+            let bytes = try! await stream.readAll()
+            try! await stream.write(bytes)
+            stream.finishWriting()
+            try! await stream.flush()
+        }
+
+        return connection.remoteAddress
+    }
+
+    let connection = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions())
+    let first = try await connection.openStream(bidirectional: true)
+    try await first.write([1])
+    first.finishWriting()
+    expect(try await first.readAll() == [1])
+
+    let before = connection.localAddress
+    expect(try await connection.migrate())
+    expect(connection.localAddress.port != before.port)
+    let second = try await connection.openStream(bidirectional: true)
+    try await second.write(pattern(30_000))
+    second.finishWriting()
+    expect(try await second.readAll() == pattern(30_000))
+    expect((await server.value).port == connection.localAddress.port)
+    await connection.close(errorCode: 0)
+    listener.close()
+}

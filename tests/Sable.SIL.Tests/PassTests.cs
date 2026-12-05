@@ -2139,6 +2139,251 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     <c>results[i].ring[k]</c>: an entry of an inline array in an
+    ///     element is read where the array holds it, its borrow carried past
+    ///     the read, not the whole inline array copied out first (#486).
+    /// </summary>
+    [Fact]
+    public void AnEntryOfAnInlineArrayInAnElementIsReadWhereItIs() {
+        var module = SilParser.Parse(
+            """
+            sil_struct Entry { width: $F32, a: $Int, b: $Int, c: $Int }
+            sil_struct Result { count: $Int, ring: $@fixed_array(Entry, 8) }
+            sil_class Tree { results: $[Result] }
+            sil @note : $(Tree) -> () {
+            bb0(%0 : $Tree):
+              %1 = tuple $() ()
+              return %1
+            }
+            sil @f : $(Tree, Int, Int) -> F32 {
+            bb0(%0 : $Tree, %1 : $Int, %2 : $Int):
+              %3 = ref_element_addr %0, #results
+              %4 = load_borrow %3
+              %5 = builtin "array_get_borrowed"(%4, %1) : $Result
+              %6 = struct_extract %5, #ring
+              %7 = copy_value %6
+              end_borrow %4
+              %8 = builtin "array_get"(%7, %2) : $Entry
+              destroy_value %7
+              %9 = struct_extract %8, #width
+              %10 = function_ref @note : $(Tree) -> ()
+              apply %10(%0) : $()
+              return %9
+            }
+            """
+        );
+
+        SilPassManager.Run(module, [new ForwardCopies()]);
+        var body = Instructions(module.Find("f")!);
+        Assert.DoesNotContain(body, static i => i is CopyValueInst or DestroyValueInst);
+        var read = body.OfType<BuiltinInst>().Single(static b => b.Name == "array_get");
+        Assert.IsType<StructExtractInst>(read.Operands[0]);
+        Assert.True(body.IndexOf(read) < body.FindIndex(static i => i is EndBorrowInst), SilPrinter.Print(module));
+    }
+
+    /// <summary>
+    ///     An element that holds an inline array, read out of an object's
+    ///     array to be passed to a call that could change the array, holds
+    ///     the array for the call (one retain) and is passed where it is, not
+    ///     copied whole (#486). A small one of plain data is still copied:
+    ///     that is cheaper than the retain and release.
+    /// </summary>
+    [Theory]
+    [InlineData("$@fixed_array(F32, 9), b: $@fixed_array(F32, 9), w: $Int", true)]
+    [InlineData("$@fixed_array(F32, 9), tag: $Tree", true)]
+    [InlineData("$@fixed_array(F32, 2), w: $Int", false)]
+    public void AnElementPassedToACallIsPassedWhereItIsWhileItsArrayIsHeld(string fields, bool inPlace) {
+        var module = SilParser.Parse(
+            $$"""
+            sil_struct Style { a: {{fields}} }
+            sil_class Tree { styles: $[Style] }
+            sil @size : $(Style, Tree) -> F32 {
+            bb0(%0 : $Style, %1 : $Tree):
+              %2 = float_literal $F32, 1
+              return %2
+            }
+            sil @f : $(Tree, Int) -> F32 {
+            bb0(%0 : $Tree, %1 : $Int):
+              %2 = ref_element_addr %0, #styles
+              %3 = load_borrow %2
+              %4 = builtin "array_get"(%3, %1) : $Style
+              end_borrow %3
+              %5 = function_ref @size : $(Style, Tree) -> F32
+              %6 = apply %5(%4, %0) : $F32
+              destroy_value %4
+              return %6
+            }
+            """
+        );
+
+        SilPassManager.Run(module, [new ForwardCopies()]);
+        var body = Instructions(module.Find("f")!);
+        var read = body.OfType<BuiltinInst>().Single(static b => b.Name.StartsWith("array_get", StringComparison.Ordinal));
+        if (!inPlace) {
+            Assert.Equal("array_get", read.Name);
+            return;
+        }
+
+        Assert.Equal("array_get_borrowed", read.Name);
+        var held = Assert.IsType<LoadInst>(read.Operands[0]);
+        Assert.Equal(LoadKind.Copy, held.Kind);
+        Assert.DoesNotContain(body, static i => i is LoadBorrowInst or EndBorrowInst);
+        var destroy = Assert.Single(body.OfType<DestroyValueInst>());
+        Assert.Same(held, destroy.Value);
+        Assert.True(body.IndexOf(destroy) > body.FindIndex(static i => i is ApplyInst), SilPrinter.Print(module));
+    }
+
+    /// <summary>
+    ///     <c>let h = tree.items[i]</c> with calls before its last use (#526):
+    ///     held where the array holds it, as with no call, while what is
+    ///     called writes no object, only reads the array, or writes another
+    ///     field. Copied, and destroyed, where a callee may write the field —
+    ///     itself, or through the class that declares it — and the copy is
+    ///     what is read after. An element of plain data is read as it was,
+    ///     with nothing to copy or destroy.
+    /// </summary>
+    [Fact]
+    public void AnElementBoundByLetStaysBorrowedAcrossACallThatCannotWriteItsArray() {
+        var module = Lowered(
+            """
+            struct Heavy {
+                var a: F32 = 0
+                var b: F32 = 0
+                var list: Int[>..] = []
+            }
+
+            struct Plain {
+                var a: F32 = 0
+                var b: F32 = 0
+            }
+
+            final class Tree {
+                var items: Heavy[>..] = []
+                var plains: Plain[>..] = []
+            }
+
+            open class Base {
+                var items: Heavy[>..] = []
+                init() {}
+            }
+
+            final class Derived: Base {}
+
+            @inline(never)
+            fn opaque(_ x: F32) -> F32 { return x + 1 }
+
+            @inline(never)
+            fn localArray(_ items: Heavy[>..], _ i: Int) -> F32 {
+                let h = items[i]
+                let x = opaque(h.a)
+                return x + opaque(h.b)
+            }
+
+            @inline(never)
+            fn objectArray(_ tree: Tree, _ i: Int) -> F32 {
+                let h = tree.items[i]
+                let x = opaque(h.a)
+                return x + opaque(h.b)
+            }
+
+            @inline(never)
+            fn objectArrayNoCall(_ tree: Tree, _ i: Int) -> F32 {
+                let h = tree.items[i]
+                return h.a + h.b
+            }
+
+            @inline(never)
+            fn objectPlain(_ tree: Tree, _ i: Int) -> F32 {
+                let h = tree.plains[i]
+                let x = opaque(h.a)
+                return x + opaque(h.b)
+            }
+
+            @inline(never)
+            fn counted(_ tree: Tree) -> F32 { return F32(tree.items.count) }
+
+            @inline(never)
+            fn grow(_ tree: Tree) -> F32 {
+                tree.plains.append(Plain(a: 5, b: 6))
+                return 0
+            }
+
+            @inline(never)
+            fn replace(_ tree: Tree, _ i: Int) -> F32 {
+                tree.items[i] = Heavy(a: 100, b: 200, list: [])
+                return 0
+            }
+
+            @inline(never)
+            fn clear(_ base: Base) -> F32 {
+                base.items = []
+                return 0
+            }
+
+            @inline(never)
+            fn readsItems(_ tree: Tree, _ i: Int) -> F32 {
+                let h = tree.items[i]
+                let x = counted(tree)
+                return x + h.a + F32(h.list.count)
+            }
+
+            @inline(never)
+            fn writesOther(_ tree: Tree, _ i: Int) -> F32 {
+                let h = tree.items[i]
+                let x = grow(tree)
+                return x + h.a + F32(h.list.count)
+            }
+
+            @inline(never)
+            fn writesItems(_ tree: Tree, _ i: Int) -> F32 {
+                let h = tree.items[i]
+                let x = replace(tree, i)
+                return x + h.a + F32(h.list.count)
+            }
+
+            @inline(never)
+            fn writesInherited(_ derived: Derived, _ i: Int) -> F32 {
+                let h = derived.items[i]
+                let x = clear(derived)
+                return x + h.a + F32(h.list.count)
+            }
+
+            fn probe() -> F32 {
+                let t = Tree()
+                t.items.append(Heavy(a: 1, b: 2, list: [7, 8]))
+                t.plains.append(Plain(a: 3, b: 4))
+                let d = Derived()
+                d.items.append(Heavy(a: 10, b: 20, list: [9]))
+                let issue = localArray(t.items, 0) + objectArray(t, 0) + objectArrayNoCall(t, 0) + objectPlain(t, 0)
+                let calls = readsItems(t, 0) + writesOther(t, 0) + writesItems(t, 0) + writesInherited(d, 0)
+                return issue * 1000 + calls
+            }
+            """
+        );
+        SilPassManager.Run(module, SilPassManager.Optimising);
+        // Issue: 5 + 5 + 3 + 9; calls: 4 + 3 + 3 + 11.
+        Assert.Equal(22021f, new SilInterpreter(module).Run("M.probe"));
+
+        foreach (var name in new[] { "localArray", "objectArray", "objectArrayNoCall", "readsItems", "writesOther" }) {
+            var body = Instructions(module.Find($"M.{name}")!);
+            var slot = Assert.Single(body.OfType<AllocStackInst>(), static s => s.VariableName == "h");
+            Assert.True(slot.Unmanaged, $"{name}: {SilPrinter.Print(module.Find($"M.{name}")!)}");
+            Assert.Contains(body, static i => i is BuiltinInst { Name: "array_get_borrowed" });
+            Assert.DoesNotContain(body, static i => i is BuiltinInst { Name: "array_get" } or DestroyAddrInst or CopyValueInst);
+        }
+
+        // Plain data: read as a value, with nothing to copy or destroy.
+        var plain = Instructions(module.Find("M.objectPlain")!);
+        Assert.DoesNotContain(plain, static i => i is AllocStackInst or CopyValueInst or DestroyValueInst or DestroyAddrInst);
+
+        foreach (var name in new[] { "writesItems", "writesInherited" }) {
+            var body = Instructions(module.Find($"M.{name}")!);
+            Assert.Contains(body, static i => i is BuiltinInst { Name: "array_get" });
+            Assert.Contains(body, static i => i is DestroyAddrInst or DestroyValueInst);
+        }
+    }
+
+    /// <summary>
     ///     A <c>let</c> in a loop that borrows what stays put is held in an
     ///     unmanaged slot, stored each turn and never destroyed: the slot owns
     ///     nothing, so the store of the next turn, <c>[init]</c> as the slot

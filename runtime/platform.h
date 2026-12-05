@@ -99,6 +99,11 @@ static bool line_sections(LineSections *sections);
 // a shell, on every platform.
 _Noreturn static void stop_trapped(void);
 
+// Has a trap from now on, and whatever else ends the process, not be told
+// to the system as a crash — no crash report, core or error-reporting
+// dialog — as a test that expects one asks (Runtime.expectTrap).
+static void expect_trap(void);
+
 // Whether a debugger is attached to the process now (Debugger.isAttached):
 // what Debugger.break() asks before it stops for one.
 bool sable_debugger_attached(void);
@@ -304,6 +309,12 @@ static void reactor_remove(PlatformSocket socket);
 static int reactor_wait(ReactorEvent *events, int capacity, int64_t until);
 // The thread in reactor_wait, or the next to call it, returns at once.
 static void reactor_wake(void);
+// Tasks wait for the socket, added with 'key', to be ready these ways
+// (REACTOR_*), not 0: called, under the lock of what the socket is to the
+// scheduler, as one begins to wait, and after a report while some still
+// do. A reactor whose reports go on (epoll, kqueue) has nothing to do; one
+// that reports once (Windows') is to report them, at once if it is ready.
+static void reactor_arm(PlatformSocket socket, void *key, int events);
 
 // ---- Sockets -----------------------------------------------------------------
 
@@ -377,10 +388,39 @@ static int64_t socket_read(PlatformSocket socket, void *bytes, int64_t size);
 static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t size);
 // A datagram sent, to the one it is connected to for a family of NET_NONE;
 // or received, no more of it than 'size'.
-static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address);
-static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated);
+// 'ecn' is what NET_OPTION_ECN set: 4 and the codepoint sent, 0 if it was
+// never set. Where the system marks datagrams itself, from the option, it is
+// no matter in sending; in receiving it says whether to ask for the
+// datagram's codepoint, and is it then, or 0.
+// A 'segment' over 0 and under 'size' sends the bytes as datagrams of so many
+// each, the last the rest, in one call where the system can (Linux's
+// UDP_SEGMENT, Windows' UDP_SEND_MSG_SIZE); NET_ERROR_UNSUPPORTED where not.
+// In receiving, 'segment' says whether NET_OPTION_COALESCE was set, and is
+// then the size of each of the datagrams the bytes are, if several came as
+// one, or 0.
+static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn, int64_t segment);
+static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn, int64_t *segment);
 // Its own address, or its peer's.
 static bool socket_name(PlatformSocket socket, bool peer, PlatformAddress *address);
+// Several datagrams in one call where the system can (Linux's sendmmsg and
+// recvmmsg), one by one elsewhere (socket_send_each, socket_receive_each),
+// NET_MANY_MOST at most. Sent: datagrams of 'sizes' bytes each, back to back
+// in 'bytes', how many went; received: into slots of 'slot' bytes each, how
+// many came, each one's count, source, truncation, codepoint and segment
+// size as socket_receive gives them ('ecn' and 'segment' of the first say,
+// as there, whether to ask). IO_WOULD_BLOCK or IO_FAILED if none.
+enum { NET_MANY_MOST = 64 };
+typedef struct {
+    int64_t count;
+    PlatformAddress from;
+    bool truncated;
+    uint8_t ecn;
+    int64_t segment;
+} NetReceived;
+static int64_t socket_send_many(PlatformSocket socket, const char *bytes, const int64_t *sizes, int64_t count, const PlatformAddress *address, uint8_t ecn);
+static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received);
+static int64_t socket_send_each(PlatformSocket socket, const char *bytes, const int64_t *sizes, int64_t count, const PlatformAddress *address, uint8_t ecn);
+static int64_t socket_receive_each(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received);
 
 enum {
     NET_OPTION_NO_DELAY = 1,
@@ -401,6 +441,8 @@ enum {
     NET_OPTION_HEADER_INCLUDED = 16, // a raw IPv4 socket's sends have their own header
     NET_OPTION_PEER_PROCESS = 17,  // a Unix domain socket's peer's process, read only; -1 unknown
     NET_OPTION_PEER_USER = 18,     // and its user
+    NET_OPTION_ECN = 19,           // the ECN codepoint sent (0-3), and those received told (RFC 3168)
+    NET_OPTION_COALESCE = 20,      // datagrams of a peer received several as one, of a segment size told (GRO, URO)
 };
 
 static bool socket_set_option(PlatformSocket socket, int option, int64_t value);
@@ -582,6 +624,16 @@ static bool file_sync(PlatformFile file, FileError *error);
 static bool file_set_length(PlatformFile file, int64_t length, FileError *error);
 static bool file_metadata(PlatformFile file, FileMetadata *metadata, FileError *error);
 static bool file_close(PlatformFile file, FileError *error);
+// The file's bytes from the offset, up to 'count', sent on the connection
+// without passing through the program (sendfile): how many; or
+// IO_WOULD_BLOCK, IO_FAILED — NET_ERROR_UNSUPPORTED where the system has
+// no such call, or takes no such file or socket, and the caller copies.
+static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_t offset, int64_t count);
+// A listening stream socket the process was given open (systemd's socket
+// activation, from descriptor 3), nonblocking and closed on exec from now
+// on; IO_FAILED with NET_ERROR_INVALID if it is not one,
+// NET_ERROR_UNSUPPORTED where sockets are not handed down so.
+static PlatformSocket socket_adopt(int64_t descriptor);
 // A descriptor of the C library's closed, or made another of; -1 for failure.
 static bool descriptor_close(int descriptor, FileError *error);
 static int descriptor_duplicate(int descriptor, FileError *error);

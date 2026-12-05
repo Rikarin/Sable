@@ -1,0 +1,125 @@
+module MetricViewTests
+
+// MetricView (Sable.Diagnostics.OpenTelemetry): run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Testing
+
+fn data(_ name: String, _ kind: InstrumentKind, _ points: MetricPoint[>..]) -> MetricData {
+    return MetricData {
+        meter: "m", meterVersion: "", name: name, unit: "", description: "own", kind: kind, isInteger: false, points: points, time: 0,
+    }
+}
+
+fn point(_ user: String, _ value: MetricValue) -> MetricPoint {
+    return MetricPoint { attributes: [KeyValue("route", "/"), KeyValue("user", user)], value: value }
+}
+
+fn exponential(_ scale: Int, _ offset: Int, _ counts: Int[>..], min: F64 = 1.0, max: F64 = 2.0) -> MetricValue {
+    var count = 0
+    for c in counts {
+        count += c
+    }
+
+    return .ExponentialHistogram(ExponentialHistogramData { count: count, sum: 1.0, min: min, max: max, scale: scale, zeroCount: 1, offset: offset, counts: counts })
+}
+
+@test(arguments: [("http.*", "http.server.duration", true), ("http.*", "db.duration", false), ("*", "anything", true), ("a", "a", true), ("a", "ab", false)])
+fn aViewNamesAnInstrumentOrAPrefix(_ instrument: String, _ name: String, _ matches: Bool) {
+    expect(MetricView(instrument).matches(name) == matches)
+}
+
+@test
+fn withNoViewsTheMetricsAreAsTheyAre() {
+    let metrics = [data("a", .Counter, [point("1", .Sum(1.0))])]
+    expect(MetricView.apply([], to: metrics)[0].points.count == 1)
+    expect(MetricView.apply([MetricView("other", name: "x")], to: metrics)[0].name == "a")
+}
+
+@test
+fn theFirstViewOfAnInstrumentIsTheOne() {
+    let views = [MetricView("a", name: "first", description: "mine"), MetricView("*", drop: true)]
+    let seen = MetricView.apply(views, to: [data("a", .Counter, []), data("b", .Counter, [])])
+    expect(seen.count == 1 && seen[0].name == "first" && seen[0].description == "mine")
+}
+
+@test
+fn pointsMadeOneByTheirKeysAreMerged() {
+    let only = [MetricView("*", attributeKeys: ["route"])]
+    let sums = MetricView.apply(only, to: [data("s", .Counter, [point("1", .Sum(1.0)), point("2", .Sum(2.0))])])
+    expect(sums[0].points.count == 1 && sums[0].point([KeyValue("route", "/")])!.number == 3.0)
+    let gauges = MetricView.apply(only, to: [data("g", .Gauge, [point("1", .Gauge(5.0)), point("2", .Gauge(7.0))])])
+    expect(gauges[0].points[0].number == 5.0)
+    let first = HistogramData { count: 2, sum: 3.0, min: 1.0, max: 2.0, boundaries: [1.5], counts: [1, 1] }
+    let second = HistogramData { count: 1, sum: 9.0, min: 9.0, max: 9.0, boundaries: [1.5], counts: [0, 1] }
+    let histograms = MetricView.apply(only, to: [data("h", .Histogram, [point("1", .Histogram(first)), point("2", .Histogram(second))])])
+    if case .Histogram(let h) = histograms[0].points[0].value {
+        expect(h.count == 3 && h.sum == 12.0 && h.min == 1.0 && h.max == 9.0 && h.counts == [1, 2])
+    } else {
+        expect(false, "not a histogram")
+    }
+}
+
+@test
+fn pointsThatCannotBeMergedStayApart() {
+    let only = [MetricView("*", attributeKeys: [])]
+    let first = HistogramData { count: 1, sum: 1.0, min: 1.0, max: 1.0, boundaries: [1.5], counts: [1, 0] }
+    let other = HistogramData { count: 1, sum: 1.0, min: 1.0, max: 1.0, boundaries: [3.0], counts: [1, 0] }
+    let seen = MetricView.apply(only, to: [data("h", .Histogram, [point("1", .Histogram(first)), point("2", .Histogram(other)), point("3", .Sum(1.0))])])
+    expect(seen[0].points.count == 3)
+    expect(seen[0].points.allSatisfy { $0.attributes.isEmpty })
+}
+
+@test
+fn exponentialHistogramsAreMergedAtTheCoarserScale() {
+    let only = [MetricView("*", attributeKeys: ["route"])]
+    let seen = MetricView.apply(only, to: [data("x", .Histogram, [point("1", exponential(2, 4, [1, 1, 1, 1], min: 0.5)), point("2", exponential(1, -1, [3], max: 9.0))])])
+    guard case .ExponentialHistogram(let h) = seen[0].points[0].value else {
+        expect(false, "not exponential")
+        return
+    }
+
+    expect(h.scale == 1 && h.count == 7 && h.zeroCount == 2)
+    expect(h.offset == -1 && h.counts == [3, 0, 0, 2, 2])
+    expect(h.min == 0.5 && h.max == 9.0)
+    let empty = MetricView.apply(only, to: [data("x", .Histogram, [point("1", exponential(3, 0, [])), point("2", exponential(1, 2, [4]))])])
+    if case .ExponentialHistogram(let e) = empty[0].points[0].value {
+        expect(e.scale == 1 && e.offset == 2 && e.counts == [4])
+    }
+}
+
+@test
+fn pointsOfOtherKindsAreNotMerged() {
+    let only = [MetricView("*", attributeKeys: [])]
+    let h = HistogramData { count: 1, sum: 1.0, min: 1.0, max: 1.0, boundaries: [], counts: [1] }
+    let pairs: (MetricValue, MetricValue)[>..] = [
+        (.Sum(1.0), .Gauge(1.0)), (.Gauge(1.0), .Sum(1.0)), (.Histogram(h), .Sum(1.0)), (exponential(0, 0, [1]), .Sum(1.0)),
+    ]
+    for (a, b) in pairs {
+        let seen = MetricView.apply(only, to: [data("k", .Counter, [point("1", a), point("2", b)])])
+        expect(seen[0].points.count == 2)
+    }
+}
+
+@test(arguments: [(0, 2), (2, 0), (2, 2)])
+fn theMinAndMaxAreOfThePointsThatHaveValues(_ firstCount: Int, _ secondCount: Int) {
+    let only = [MetricView("*", attributeKeys: [])]
+    let first = HistogramData { count: firstCount, sum: 1.0, min: 5.0, max: 6.0, boundaries: [], counts: [firstCount] }
+    let second = HistogramData { count: secondCount, sum: 1.0, min: 1.0, max: 9.0, boundaries: [], counts: [secondCount] }
+    let seen = MetricView.apply(only, to: [data("h", .Histogram, [point("1", .Histogram(first)), point("2", .Histogram(second))])])
+    if case .Histogram(let h) = seen[0].points[0].value {
+        expect(h.min == (secondCount == 0 ? 5.0 : (firstCount == 0 ? 1.0 : 1.0)))
+        expect(h.max == (secondCount == 0 ? 6.0 : 9.0))
+    }
+
+    let nothing: Int[>..] = []
+    let x = exponential(0, 0, firstCount == 0 ? nothing : [firstCount], min: 5.0, max: 6.0)
+    let y = exponential(0, 0, secondCount == 0 ? nothing : [secondCount], min: 1.0, max: 9.0)
+    let merged = MetricView.apply(only, to: [data("x", .Histogram, [point("1", x), point("2", y)])])
+    if case .ExponentialHistogram(let e) = merged[0].points[0].value {
+        expect(e.max == (secondCount == 0 ? 6.0 : 9.0))
+        expect(e.min == (secondCount == 0 ? 5.0 : 1.0))
+    }
+}

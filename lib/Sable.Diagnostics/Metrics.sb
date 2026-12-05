@@ -19,6 +19,91 @@ public struct Metrics {
         }
     }
 
+    // Which measurements are kept as exemplars: 0 none, 1 all, 2 those in a
+    // sampled span; asked by one atomic load as each is recorded.
+    static let exemplarCell: Int = flagCell()
+
+    /// Which measurements are kept as exemplars: none unless set
+    /// (`OpenTelemetry.configure` sets what OTEL_METRICS_EXEMPLAR_FILTER
+    /// says, those in a sampled span unless it says otherwise).
+    public static var exemplarFilter: ExemplarFilter {
+        get {
+            return match Int.atomicLoad(Metrics.exemplarCell, 0) {
+                case 1  => .AlwaysOn
+                case 2  => .TraceBased
+                default => .AlwaysOff
+            }
+        }
+    }
+
+    /// Which measurements are kept as exemplars from now on.
+    public static fn setExemplarFilter(_ filter: ExemplarFilter) {
+        let value = match filter {
+            case .AlwaysOff  => 0
+            case .AlwaysOn   => 1
+            case .TraceBased => 2
+        }
+
+        Int.atomicStore(Metrics.exemplarCell, value, 2)
+    }
+
+    static let reservoir: Atomic<Int> = Atomic<Int>(1)
+
+    /// How many exemplars a point of an instrument made from now on keeps,
+    /// a histogram of explicit bounds' aside (one a bucket): the first so
+    /// many measurements after each collection, then each later one in the
+    /// place of a random one, so that every measurement is as likely to be
+    /// kept (OpenTelemetry's SimpleFixedSizeExemplarReservoir). One unless
+    /// set, the last measurement.
+    ///
+    /// ```sable
+    /// Metrics.setExemplarFilter(.AlwaysOn)
+    /// Metrics.setExemplarReservoirSize(4)
+    /// let reader = MetricReader()
+    /// let sold = Meter("reservoir").counter("items.sold")
+    /// for n in 1...10 {
+    ///     sold.add(n)
+    /// }
+    /// let point = reader.collect().filter { $0.name == "items.sold" }[0].points[0]
+    /// assert(point.exemplars.count == 4)
+    /// reader.shutdown()
+    /// Metrics.setExemplarReservoirSize(1)
+    /// Metrics.setExemplarFilter(.AlwaysOff)
+    /// ```
+    public static fn setExemplarReservoirSize(_ size: Int) {
+        Metrics.reservoir.store(size < 1 ? 1 : size)
+    }
+
+    /// How many exemplars an instrument made now keeps a point.
+    public static var exemplarReservoirSize: Int => Metrics.reservoir.load()
+
+    static let views: Mutex<[String: HistogramBuckets]> = Mutex([:])
+
+    /// Histograms of the name made from now on count in these buckets, in
+    /// place of those they are made with; none to leave them be. A view's
+    /// buckets (OpenTelemetry's), as `OpenTelemetry.configure` sets them.
+    ///
+    /// ```sable
+    /// Metrics.setBuckets(.Explicit(boundaries: [0.1, 1.0]), for: "jobs.duration")
+    /// let reader = MetricReader()
+    /// Meter("jobs").histogram("jobs.duration").record(0.5)
+    /// let data = reader.collect().filter { $0.name == "jobs.duration" }
+    /// if case .Histogram(let h) = data[0].points[0].value {
+    ///     assert(h.boundaries == [0.1, 1.0] && h.counts == [0, 1, 0])
+    /// }
+    /// reader.shutdown()
+    /// Metrics.setBuckets(none, for: "jobs.duration")
+    /// ```
+    public static fn setBuckets(_ buckets: HistogramBuckets?, for instrument: String) {
+        Metrics.views.withLock { views in
+            views[instrument] = buckets
+        }
+    }
+
+    static fn buckets(for instrument: String, _ given: HistogramBuckets) -> HistogramBuckets {
+        return Metrics.views.withLock { views in views[instrument] } ?? given
+    }
+
     static fn add(_ meter: Meter) {
         Metrics.meters.withLock { $0.append(meter) }
     }

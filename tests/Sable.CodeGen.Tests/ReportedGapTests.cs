@@ -729,6 +729,85 @@ public sealed class ReportedGapTests {
     }
 
     /// <summary>
+    ///     A throwing closure an async function gives Mutex.withLock is on the stack too: called by a
+    ///     try_apply, it is let go in the blocks the call goes on to, where it returns and where it
+    ///     throws, with no suspension between. One kept across an await is still made on the heap,
+    ///     and works.
+    /// </summary>
+    [Fact]
+    public void AThrowingClosureGoneInTheBlocksAfterItsCallIsOnTheStack() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        using var _ = SilGen.UseGenerics(GenericsMode.Specialised);
+        Assert.Equal("allocations: 0, failed: 1, kept: 5 5\n", Programs.BuildAndRun("""
+            module ThrowingLockCapture
+
+            import Sable.Concurrency
+
+            union Refused: Error {
+                Full
+            }
+
+            @immutable
+            final class Holder {
+                let state: Mutex<Int[>..]> = Mutex([])
+
+                fn hold(_ bytes: Int[:]) throws(Refused) -> Bool {
+                    return try state.withLock { (all: inout Int[>..]) throws(Refused) -> Bool in
+                        if bytes.count > 100 {
+                            throw .Full
+                        }
+
+                        all.append(contentsOf: bytes)
+                        if all.count > 1000 {
+                            all.removeAll(keepingCapacity: true)
+                        }
+
+                        return all.isEmpty
+                    }
+                }
+
+                fn send(_ bytes: Int[:]) async throws(Refused) {
+                    if try hold(bytes) {
+                        await Task.yield()
+                    }
+                }
+
+                fn later(_ bytes: Int[:]) async -> Int {
+                    let count = { () -> Int in bytes.count }
+                    await Task.yield()
+                    return count()
+                }
+            }
+
+            @main
+            fn main() async {
+                let holder = Holder()
+                let bytes: Int[>..] = [1, 2, 3, 4, 5]
+                holder.state.withLock { $0.reserveCapacity(2000) }
+                try! await holder.send(bytes[0..<5])
+                let before = MemoryStatistics.current().allocations
+                for _ in 0..<10_000 {
+                    try! await holder.send(bytes[0..<5])
+                }
+
+                let allocations = MemoryStatistics.current().allocations - before
+                let many = Int[>..](repeating: 0, count: 200)
+                var failed = 0
+                do {
+                    try await holder.send(many[0..<200])
+                } catch {
+                    failed += 1
+                }
+
+                print("allocations: \(allocations), failed: \(failed), kept: \(await holder.later(bytes[0..<5])) \(await holder.later(bytes[1..<5]) + 1)")
+            }
+            """).Stdout);
+    }
+
+    /// <summary>
     ///     An array of move-only values (#345): appended to, walked by borrowing, its elements read and
     ///     changed in place, taken out, emptied, moved whole; each element destroyed as the array goes.
     /// </summary>
@@ -1201,6 +1280,135 @@ public sealed class ReportedGapTests {
                 alone()
                 let root = Box("root")
                 _ = Holder<Orders>(root)
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     A module's global made from a class one of whose methods reaches a
+    ///     constant, as a test module's global reached JsonScan's
+    ///     powersOfTen through a decoder: computing the constant lowers every
+    ///     method of the class (its vtable may call any), and the constant
+    ///     read there was taken for one defined in terms of itself (#512).
+    /// </summary>
+    [Fact]
+    public void AGlobalOfAClassWhoseMethodReadsAConstant() =>
+        Assert.Equal(
+            "0.03 300.0\n",
+            Programs.AssertAgree("""
+            module Wind
+
+            const powersOfTen: F64[4] = [1.0, 1e1, 1e2, 1e3]
+
+            fn scaled(_ digits: Int, _ exponent: Int) -> F64 => F64(digits) / powersOfTen[exponent]
+
+            class Chart {
+                let columns: Int[>..]
+
+                init(columns: Int[>..]) {
+                    self.columns = columns
+                }
+
+                fn value(at exponent: Int) -> F64 => scaled(columns.count, exponent)
+
+                fn magnitude(at exponent: Int) -> F64 => F64(columns.count) * powersOfTen[exponent]
+            }
+
+            let wind = Chart(columns: [1, 2, 3])
+
+            @main
+            fn main() {
+                print("\(wind.value(at: 2)) \(wind.magnitude(at: 2))")
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     An arrow closure passed bare, or a brace closure with 'in', runs
+    ///     where a closure of parameters is wanted; braces around an arrow
+    ///     closure, which made a closure that made it and dropped it, are
+    ///     S3518 (tests/negative/22-closures.sb), and a brace closure with no
+    ///     header still ignores what it is given (#518).
+    /// </summary>
+    [Fact]
+    public void AnArrowClosurePassedAsAnArgumentRuns() =>
+        Assert.Equal(
+            "7\n8\nignored\n14\ndone\n",
+            Programs.AssertAgree("""
+            module Gaps.Closure
+
+            fn observe(_ f: (Int) -> Void) {
+                f(7)
+            }
+
+            fn twice(_ f: (Int) -> Int) -> Int => f(7)
+
+            @main
+            fn main() {
+                observe((x: Int) -> Void => print(x))
+                observe({ (x: Int) -> Void in print(x + 1) })
+                observe({ print("ignored") })
+                print(twice({ $0 * 2 }))
+                print("done")
+            }
+            """).Stdout);
+
+    /// <summary>
+    ///     A local a closure captures, declared without a value and assigned
+    ///     on each branch after: its box is made where it is declared, its
+    ///     field zero until the assignment. The verifier took the box kept in
+    ///     the local's slot for an object used before its field was stored
+    ///     (#113's gRPC client, a request body). A path that leaves before the
+    ///     assignment destroys the zero field, as an unassigned slot is.
+    /// </summary>
+    [Fact]
+    public void ACapturedLocalAssignedAfterItsDeclarationIsBoxedUnassigned() =>
+        Assert.Equal(
+            "1\n2\nrex\n0\n3\n",
+            Programs.AssertAgree("""
+            module Gaps.UnassignedBox
+
+            final class Thing {
+                var n: Int = 0
+            }
+
+            protocol Named {
+                fn name() -> String
+            }
+
+            struct Dog: Named {
+                fn name() -> String => "rex"
+            }
+
+            fn make(_ flag: Bool) -> () -> Int {
+                var thing: Thing
+                if flag {
+                    thing = Thing()
+                    thing.n = 1
+                } else {
+                    thing = Thing()
+                    thing.n = 2
+                }
+
+                return { thing.n }
+            }
+
+            fn named(_ flag: Bool) -> String {
+                var it: any Named
+                if !flag {
+                    return "0"
+                }
+
+                it = Dog()
+                let read = { it.name() }
+                return read()
+            }
+
+            @main
+            fn main() {
+                print(make(true)())
+                print(make(false)())
+                print(named(true))
+                print(named(false))
+                print(named(true).utf8Count)
             }
             """).Stdout);
 }

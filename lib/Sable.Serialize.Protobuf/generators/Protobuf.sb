@@ -1,0 +1,2092 @@
+module ProtobufGenerators
+
+import Sable.Generators
+import Sable.Text
+
+// '@protobuf(file: "protos/greeter.proto")' on an empty enum, or
+// '@protobuf(source: """...""")': the `.proto` file's messages and enums as
+// Sable types in the enum (each message a struct that is `ProtoCodable`, each
+// enum a struct of its number), its registry of descriptors, for JSON, and
+// for each service a client (`client: false` leaves it out) and, with
+// `server: true`, a protocol to implement, served by Sable.Web.Grpc. A
+// file's imports are read from the package's inputs, as the importing file's
+// directory or the inputs' root names them ('[generators] inputs =
+// ["protos"]' in the manifest); their types are generated with the file's.
+// A file's name, in the descriptors reflection serves, is its path from
+// `root:` ("protos", as protoc's --proto_path), or from the package.
+//
+// Messages are structs; a message field through which a message holds
+// itself is kept in an array behind its optional property. proto2's groups
+// and editions' delimited fields are written as groups. An `extend`'s
+// fields are properties of the extended message kept in its unknown fields
+// (custom options, extensions of google/protobuf/descriptor.proto's
+// messages, are passed over). The well-known types' files are the
+// library's: `google.protobuf.Timestamp` is `ProtoTimestamp`, `Value` is
+// `ProtoStructValue`; type.proto's, api.proto's and source_context.proto's
+// types are generated with the file's.
+@generator("protobuf")
+fn protobuf(_ pkg: Package, into output: inout Output) {
+    for declaration in pkg.declarations {
+        if declaration.packageName.isEmpty {
+            writeProtobuf(declaration, pkg, &output)
+        }
+    }
+}
+
+fn writeProtobuf(_ declaration: Declaration, _ pkg: Package, _ output: inout Output) {
+    if declaration.keyword != "enum" || !declaration.typeParameters.isEmpty {
+        output.error("'@protobuf' is put on an enum that is not generic, which holds the generated types; '\(declaration.name)' is not one", at: declaration.location)
+        return
+    }
+
+    var files: ProtoFileSyntax[>..] = []
+    if let source = declaration.trigger.string(named: "source") {
+        if !read(source, "source", "\(declaration.name).proto", pkg, declaration, &files, &output) {
+            return
+        }
+    } else if let path = declaration.trigger.string(named: "file") {
+        guard let input = pkg.input(path) else {
+            output.error("there is no input '\(path)': list its directory in the manifest's '[generators] inputs'", at: declaration.location)
+            return
+        }
+
+        var name = path
+        if let root = declaration.trigger.string(named: "root") {
+            let under = root.hasSuffix("/") ? root : root + "/"
+            if !path.hasPrefix(under) {
+                output.error("the file '\(path)' is not under its root, '\(root)'", at: declaration.location)
+                return
+            }
+
+            name = String.fromUtf8Lossy(path.utf8Bytes()[under.utf8Count...])
+        }
+
+        if !read(input.text, input.path, name, pkg, declaration, &files, &output) {
+            return
+        }
+    } else {
+        output.error("'@protobuf' is given a file, '@protobuf(file: \"protos/x.proto\")', or the text of one, '@protobuf(source: \"...\")'", at: declaration.location)
+        return
+    }
+
+    let client = declaration.trigger.argument(named: "client") != "false"
+    let server = declaration.trigger.argument(named: "server") == "true"
+    var types = ProtoTypes(namespace: declaration.qualifiedName)
+    for file in files {
+        types.collect(file)
+    }
+
+    var problems: String[>..] = []
+    for i in 0..<files.count {
+        types.resolve(&files[i], &problems)
+    }
+
+    types.checkCycles(&problems)
+    for i in 0..<files.count {
+        types.markBoxed(&files[i])
+    }
+
+    for problem in problems {
+        output.error(problem, at: declaration.location)
+    }
+
+    if !problems.isEmpty {
+        return
+    }
+
+    let name = declaration.qualifiedName
+    let access = declaration.isPublic ? "public " : ""
+    output.add(file: "\(name).protobuf.sb", messagesFile(files, types, access), inModule: declaration.moduleName)
+    var hasServices = false
+    for file in files {
+        hasServices = hasServices || (!file.services.isEmpty && !file.isLibrary)
+    }
+
+    if hasServices && client {
+        output.add(file: "\(name).grpc.sb", clientFile(files, types, access), inModule: declaration.moduleName)
+    }
+
+    if hasServices && server {
+        output.add(file: "\(name).grpc-server.sb", serverFile(files, types, access), inModule: declaration.moduleName)
+    }
+}
+
+/// The file and those it imports, each once, read into `files`.
+fn read(_ text: String, _ path: String, _ name: String, _ pkg: Package, _ declaration: Declaration, _ files: inout ProtoFileSyntax[>..], _ output: inout Output) -> Bool {
+    for file in files {
+        if file.path == path {
+            return true
+        }
+    }
+
+    let (tokens, problem) = tokenize(text)
+    if let problem = problem {
+        output.error("\(path):\(problem)", at: declaration.location)
+        return false
+    }
+
+    var parser = ProtoParser(tokens, path: path)
+    parser.parse()
+    if let problem = parser.problem {
+        output.error("\(path):\(problem)", at: declaration.location)
+        return false
+    }
+
+    var file = parser.file
+    file.name = name
+    file.isLibrary = protoLibraryFiles.contains(path)
+    files.append(file)
+    for imported in parser.file.imports {
+        if let text = protoWellKnownFile(imported) {
+            if !read(text, imported, imported, pkg, declaration, &files, &output) {
+                return false
+            }
+
+            continue
+        }
+
+        if imported.hasPrefix("google/protobuf/") {
+            output.error("\(path): '\(imported)' is not one of the well-known types' files", at: declaration.location)
+            return false
+        }
+
+        guard let input = findImport(imported, path, pkg) else {
+            output.error("\(path): the import '\(imported)' is not among the package's inputs", at: declaration.location)
+            return false
+        }
+
+        if !read(input.text, input.path, imported, pkg, declaration, &files, &output) {
+            return false
+        }
+    }
+
+    return true
+}
+
+fn findImport(_ imported: String, _ from: String, _ pkg: Package) -> InputFile? {
+    var directory = ""
+    let bytes = from.utf8Bytes()
+    var i = bytes.count - 1
+    while i >= 0 {
+        if bytes[i] == 0x2F {
+            directory = String.fromUtf8Lossy(bytes[0..<i + 1])
+            break
+        }
+
+        i -= 1
+    }
+
+    if let input = pkg.input(directory + imported) {
+        return input
+    }
+
+    for input in pkg.inputs {
+        if input.path == imported || input.path.hasSuffix("/" + imported) {
+            return input
+        }
+    }
+
+    return none
+}
+
+// ---- Names ---------------------------------------------------------------------
+
+let sableKeywords: String[>..] = [
+    "abstract", "actor", "alias", "any", "as", "async", "await", "borrowing", "break", "case", "catch", "class", "const", "consuming",
+    "continue", "default", "defer", "deinit", "do", "else", "enum", "extension", "fallthrough", "false", "final", "fn", "for", "guard",
+    "if", "import", "in", "init", "inout", "internal", "is", "lazy", "let", "match", "module", "move", "mutating", "none", "nonisolated",
+    "nonmutating", "open", "operator", "out", "override", "package", "postfix", "prefix", "private", "protocol", "ref", "public", "region",
+    "repeat", "required", "rethrows", "return", "sealed", "self", "Self", "some", "static", "struct", "subscript", "super", "switch",
+    "throw", "throws", "true", "try", "typealias", "union", "unowned", "unsafe", "using", "var", "weak", "where", "while", "yield",
+    "associatedtype", "comptime", "convenience", "didSet", "get", "set", "unchecked", "willSet", "handler",
+]
+
+/// The name, a keyword's in backticks.
+fn escaped(_ name: String) -> String {
+    return sableKeywords.contains(name) ? "`\(name)`" : name
+}
+
+/// A field's name as a property's: lowerCamelCase, as protoc's JSON name.
+fn lowerCamel(_ name: String) -> String {
+    var built: U8[>..] = []
+    var upper = false
+    for b in name.utf8Bytes() {
+        if b == 0x5F {
+            upper = !built.isEmpty
+            continue
+        }
+
+        if upper && b >= 0x61 && b <= 0x7A {
+            built.append(b - 32)
+        } else if built.isEmpty && b >= 0x41 && b <= 0x5A {
+            built.append(b + 32)
+        } else {
+            built.append(b)
+        }
+
+        upper = false
+    }
+
+    return String.fromUtf8Lossy(built)
+}
+
+/// A name in UpperCamelCase: a oneof's case, a map's entry.
+fn upperCamel(_ name: String) -> String {
+    let lower = lowerCamel(name)
+    var bytes = lower.utf8Bytes()
+    if !bytes.isEmpty && bytes[0] >= 0x61 && bytes[0] <= 0x7A {
+        bytes[0] -= 32
+    }
+
+    return String.fromUtf8Lossy(bytes)
+}
+
+/// An enum's value as a static property: its enum's prefix let go
+/// (`CORPUS_WEB` of `Corpus` is `web`), and lowerCamelCase.
+fn enumValueName(_ value: String, _ enumName: String) -> String {
+    var head: U8[>..] = []
+    let name = enumName.utf8Bytes()
+    for i in 0..<name.count {
+        let b = name[i]
+        if b >= 0x41 && b <= 0x5A && i > 0 {
+            head.append(0x5F)
+        }
+
+        head.append(b >= 0x61 && b <= 0x7A ? b - 32 : b)
+    }
+
+    head.append(0x5F)
+    var text = value
+    let upperPrefix = String.fromUtf8Lossy(head)
+    if text.hasPrefix(upperPrefix) && text.utf8Count > upperPrefix.utf8Count {
+        let rest = text.utf8Bytes()[upperPrefix.utf8Count...]
+        if rest[rest.startIndex] < 0x30 || rest[rest.startIndex] > 0x39 {
+            text = String.fromUtf8Lossy(rest)
+        }
+    }
+
+    var lowered: U8[>..] = []
+    for b in text.utf8Bytes() {
+        lowered.append(b >= 0x41 && b <= 0x5A ? b + 32 : b)
+    }
+
+    return lowerCamel(String.fromUtf8Lossy(lowered))
+}
+
+/// A string literal of the text.
+fn literal(_ text: String) -> String {
+    var built = "\""
+    for c in text {
+        if c == '"' {
+            built += "\\\""
+        } else if c == '\\' {
+            built += "\\\\"
+        } else if c == '\n' {
+            built += "\\n"
+        } else {
+            built += "\(c)"
+        }
+    }
+
+    return built + "\""
+}
+
+// ---- Types found ----------------------------------------------------------------
+
+/// What a scalar type is in Sable and on the wire.
+struct Scalar {
+    var proto: String
+    var sable: String
+    var method: String
+    var wire: String
+    var zero: String
+    var fieldType: String
+
+    /// The statement that writes `v` without its tag, packed.
+    var raw: String
+}
+
+let scalars: Scalar[>..] = [
+    Scalar(proto: "double", sable: "F64", method: "Double", wire: "Fixed64", zero: "0.0", fieldType: "Double", raw: "writeRawFixed64(v.bits)"),
+    Scalar(proto: "float", sable: "F32", method: "Float", wire: "Fixed32", zero: "0.0", fieldType: "Float", raw: "writeRawFixed32(v.bits)"),
+    Scalar(proto: "int64", sable: "Int", method: "Int64", wire: "Varint", zero: "0", fieldType: "Int64", raw: "writeRawVarint(U64.truncating(v))"),
+    Scalar(proto: "uint64", sable: "U64", method: "UInt64", wire: "Varint", zero: "0", fieldType: "UInt64", raw: "writeRawVarint(v)"),
+    Scalar(proto: "int32", sable: "I32", method: "Int32", wire: "Varint", zero: "0", fieldType: "Int32", raw: "writeRawVarint(U64.truncating(Int(v)))"),
+    Scalar(proto: "fixed64", sable: "U64", method: "Fixed64", wire: "Fixed64", zero: "0", fieldType: "Fixed64", raw: "writeRawFixed64(v)"),
+    Scalar(proto: "fixed32", sable: "U32", method: "Fixed32", wire: "Fixed32", zero: "0", fieldType: "Fixed32", raw: "writeRawFixed32(v)"),
+    Scalar(proto: "bool", sable: "Bool", method: "Bool", wire: "Varint", zero: "false", fieldType: "Bool", raw: "writeRawVarint(v ? 1 : 0)"),
+    Scalar(proto: "string", sable: "String", method: "String", wire: "LengthDelimited", zero: "\"\"", fieldType: "String", raw: ""),
+    Scalar(proto: "bytes", sable: "U8[>..]", method: "Bytes", wire: "LengthDelimited", zero: "[]", fieldType: "Bytes", raw: ""),
+    Scalar(proto: "uint32", sable: "U32", method: "UInt32", wire: "Varint", zero: "0", fieldType: "UInt32", raw: "writeRawVarint(U64(v))"),
+    Scalar(proto: "sfixed32", sable: "I32", method: "SFixed32", wire: "Fixed32", zero: "0", fieldType: "SFixed32", raw: "writeRawFixed32(v unchecked as U32)"),
+    Scalar(proto: "sfixed64", sable: "Int", method: "SFixed64", wire: "Fixed64", zero: "0", fieldType: "SFixed64", raw: "writeRawFixed64(v unchecked as U64)"),
+    Scalar(proto: "sint32", sable: "I32", method: "SInt32", wire: "Varint", zero: "0", fieldType: "SInt32", raw: "writeRawVarint(protoZigZag(Int(v)))"),
+    Scalar(proto: "sint64", sable: "Int", method: "SInt64", wire: "Varint", zero: "0", fieldType: "SInt64", raw: "writeRawVarint(protoZigZag(v))"),
+]
+
+fn scalar(_ name: String) -> Scalar? {
+    return scalars.first(where: { $0.proto == name })
+}
+
+/// A message or an enum of the files, by its full name.
+struct ProtoType {
+    var fullName: String
+
+    /// Its Sable type; empty for a message of google/protobuf/descriptor.proto,
+    /// which is not generated.
+    var sable: String
+    var isEnum: Bool
+    var firstValue: Int = 0
+
+    /// The numbers its extensions may have.
+    var extensionRanges: (Int, Int)[>..] = []
+}
+
+struct ProtoTypes {
+    let namespace: String
+    var all: ProtoType[>..] = []
+
+    /// Each message's message fields that are neither repeated nor maps:
+    /// (message, the message it holds, the field's number, whether it is
+    /// of a oneof).
+    var holds: (String, String, Int, Bool)[>..] = []
+
+    /// The fields through which a message holds itself: (message, number).
+    var cyclic: (String, Int)[>..] = []
+
+    /// The members of oneofs that hold the message they are in: (message,
+    /// number), each an indirect case of its union.
+    var cyclicOneofs: (String, Int)[>..] = []
+
+    init(namespace: String) {
+        self.namespace = namespace
+    }
+
+    mutating fn collect(_ file: ProtoFileSyntax) {
+        for message in file.messages {
+            collect(message, file.isLibrary)
+        }
+
+        for enumeration in file.enums {
+            let sable = file.isLibrary ? protoLibraryType(enumeration.fullName) : namespace + "." + enumeration.sablePath
+            all.append(ProtoType(fullName: enumeration.fullName, sable: sable, isEnum: true, firstValue: enumeration.values[0].1))
+        }
+    }
+
+    mutating fn collect(_ message: ProtoMessageSyntax, _ isLibrary: Bool) {
+        let sable = isLibrary ? protoLibraryType(message.fullName) : namespace + "." + message.sablePath
+        all.append(ProtoType(fullName: message.fullName, sable: sable, isEnum: false, extensionRanges: message.extensionRanges))
+        for inner in message.messages {
+            collect(inner, isLibrary)
+        }
+
+        for enumeration in message.enums {
+            let inner = isLibrary ? protoLibraryType(enumeration.fullName) : namespace + "." + enumeration.sablePath
+            all.append(ProtoType(fullName: enumeration.fullName, sable: inner, isEnum: true, firstValue: enumeration.values[0].1))
+        }
+    }
+
+    /// The type a name written in the scope means, as protobuf finds it:
+    /// in the scope, then in each one around it.
+    fn find(_ name: String, in scope: String) -> ProtoType? {
+        if name.hasPrefix(".") {
+            let bare = String.fromUtf8Lossy(name.utf8Bytes()[1...])
+            return all.first(where: { $0.fullName == bare })
+        }
+
+        var outer = scope
+        while true {
+            let candidate = outer.isEmpty ? name : outer + "." + name
+            if let found = all.first(where: { $0.fullName == candidate }) {
+                return found
+            }
+
+            if outer.isEmpty {
+                return none
+            }
+
+            let bytes = outer.utf8Bytes()
+            var cut = bytes.count - 1
+            while cut >= 0 && bytes[cut] != 0x2E {
+                cut -= 1
+            }
+
+            outer = cut < 0 ? "" : String.fromUtf8Lossy(bytes[0..<cut])
+        }
+    }
+
+    mutating fn resolve(_ file: inout ProtoFileSyntax, _ problems: inout String[>..]) {
+        for i in 0..<file.messages.count {
+            resolve(&file.messages[i], file, &problems)
+        }
+
+        for i in 0..<file.extensions.count {
+            let ext = file.extensions[i]
+            let line = ext.field.line
+            guard let extendee = find(ext.extendee, in: ext.scope) else {
+                problems.append("\(file.path):\(line): there is no message '\(ext.extendee)' to extend")
+                continue
+            }
+
+            if extendee.isEnum {
+                problems.append("\(file.path):\(line): '\(ext.extendee)' is an enum, not a message to extend")
+                continue
+            }
+
+            if !resolveField(&file.extensions[i].field, ext.scope, file, &problems) {
+                continue
+            }
+
+            file.extensions[i].extendeeFull = extendee.fullName
+            if extendee.sable.isEmpty {
+                // A custom option: what it says is not generated.
+                continue
+            }
+
+            var inRange = false
+            for (first, last) in extendee.extensionRanges {
+                inRange = inRange || (ext.field.number >= first && ext.field.number <= last)
+            }
+
+            if !inRange {
+                problems.append("\(file.path):\(line): \(ext.field.number) is not among the numbers of the extensions of '\(extendee.fullName)'")
+                continue
+            }
+
+            file.extensions[i].extendeeSable = extendee.sable
+        }
+
+        for s in 0..<file.services.count {
+            for m in 0..<file.services[s].methods.count {
+                let method = file.services[s].methods[m]
+                guard let input = find(method.input, in: file.protoPackage) else {
+                    problems.append("\(file.path):\(method.line): there is no message '\(method.input)'")
+                    continue
+                }
+
+                guard let output = find(method.output, in: file.protoPackage) else {
+                    problems.append("\(file.path):\(method.line): there is no message '\(method.output)'")
+                    continue
+                }
+
+                if input.isEnum || output.isEnum {
+                    problems.append("\(file.path):\(method.line): a method takes and gives messages, not enums")
+                }
+
+                file.services[s].methods[m].inputSable = input.sable
+                file.services[s].methods[m].outputSable = output.sable
+                file.services[s].methods[m].inputFull = input.fullName
+                file.services[s].methods[m].outputFull = output.fullName
+            }
+        }
+    }
+
+    mutating fn resolve(_ message: inout ProtoMessageSyntax, _ file: ProtoFileSyntax, _ problems: inout String[>..]) {
+        var numbers: Int[>..] = []
+        for i in 0..<message.fields.count {
+            let field = message.fields[i]
+            if numbers.contains(field.number) {
+                problems.append("\(file.path):\(field.line): the number \(field.number) is given to two fields of '\(message.name)'")
+            }
+
+            numbers.append(field.number)
+            if field.number < 1 || field.number > 536870911 || (field.number >= 19000 && field.number <= 19999) {
+                problems.append("\(file.path):\(field.line): \(field.number) is not a field's number")
+            }
+
+            if !resolveField(&message.fields[i], message.fullName, file, &problems) {
+                continue
+            }
+
+            let resolved = message.fields[i]
+            if resolved.kind == "message" && field.type != "map" && field.label != "repeated" {
+                holds.append((message.fullName, resolved.fullType, field.number, !field.oneof.isEmpty))
+            }
+        }
+
+        for i in 0..<message.messages.count {
+            resolve(&message.messages[i], file, &problems)
+        }
+    }
+
+    /// A field's type found: a scalar's, or a message's or an enum's in
+    /// the scope; whether it was.
+    fn resolveField(_ field: inout ProtoFieldSyntax, _ scope: String, _ file: ProtoFileSyntax, _ problems: inout String[>..]) -> Bool {
+        let isMap = field.type == "map"
+        if isMap {
+            if scalar(field.keyType) == none || field.keyType == "double" || field.keyType == "float" || field.keyType == "bytes" {
+                problems.append("\(file.path):\(field.line): a map's key is an integer, a bool or a string, not '\(field.keyType)'")
+            }
+        }
+
+        let type = isMap ? field.valueType : field.type
+        if scalar(type) != none {
+            field.delimited = false
+            return true
+        }
+
+        guard let found = find(type, in: scope) else {
+            problems.append("\(file.path):\(field.line): there is no message or enum '\(type)'")
+            return false
+        }
+
+        if found.sable.isEmpty {
+            problems.append("\(file.path):\(field.line): the messages of google/protobuf/descriptor.proto are not generated; it is imported for custom options alone")
+            return false
+        }
+
+        field.kind = found.isEnum ? "enum" : "message"
+        field.fullType = found.fullName
+        field.sableType = found.sable
+        if found.isEnum || isMap {
+            field.delimited = false
+        }
+
+        return true
+    }
+
+    /// Whether the message holds the other through fields that are
+    /// neither repeated nor maps.
+    fn reaches(_ from: String, _ target: String) -> Bool {
+        var seen: String[>..] = [from]
+        var frontier: String[>..] = [from]
+        while !frontier.isEmpty {
+            let at = frontier.removeLast()
+            for (holder, held, _, _) in holds {
+                if holder == at {
+                    if held == target {
+                        return true
+                    }
+
+                    if !seen.contains(held) {
+                        seen.append(held)
+                        frontier.append(held)
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// The fields through which a message holds itself, each kept in an
+    /// array (a oneof's in an indirect union), so that no struct holds
+    /// itself.
+    mutating fn checkCycles(_ problems: inout String[>..]) {
+        for (holder, held, number, inOneof) in holds {
+            if held == holder || reaches(held, holder) {
+                if !inOneof {
+                    cyclic.append((holder, number))
+                }
+            }
+        }
+    }
+
+    mutating fn markBoxed(_ file: inout ProtoFileSyntax) {
+        for i in 0..<file.messages.count {
+            markBoxed(&file.messages[i])
+        }
+    }
+
+    mutating fn markBoxed(_ message: inout ProtoMessageSyntax) {
+        for i in 0..<message.fields.count {
+            let field = message.fields[i]
+            for (holder, number) in cyclic {
+                if holder == message.fullName && number == field.number {
+                    message.fields[i].boxed = true
+                }
+            }
+
+            if !field.oneof.isEmpty && field.kind == "message" && (field.fullType == message.fullName || reaches(field.fullType, message.fullName)) {
+                cyclicOneofs.append((message.fullName, field.number))
+            }
+        }
+
+        for i in 0..<message.messages.count {
+            markBoxed(&message.messages[i])
+        }
+    }
+}
+
+// ---- The messages' file ---------------------------------------------------------
+
+fn messagesFile(_ files: ProtoFileSyntax[>..], _ types: ProtoTypes, _ access: String) -> String {
+    let t = TextBuilder()
+    t.appendLine("import Sable.Serialize.Protobuf")
+    t.appendLine()
+    t.appendLine("extension \(types.namespace) {")
+    var first = true
+    for file in files {
+        if file.isLibrary {
+            continue
+        }
+
+        for message in file.messages {
+            if !first {
+                t.appendLine()
+            }
+
+            first = false
+            writeMessage(t, message, "    ", access, types)
+        }
+
+        for enumeration in file.enums {
+            if !first {
+                t.appendLine()
+            }
+
+            first = false
+            writeEnum(t, enumeration, "    ", access, types.namespace)
+        }
+    }
+
+    t.appendLine()
+    t.appendLine("    /// The descriptors of the messages and enums of the `.proto` files, for JSON.")
+    t.appendLine("    \(access)static fn protoRegistry() -> ProtoRegistry {")
+    t.appendLine("        let registry = ProtoRegistry()")
+    for file in files {
+        if file.isLibrary {
+            continue
+        }
+
+        for message in file.messages {
+            writeRegistrations(t, message, types.namespace)
+        }
+
+        for enumeration in file.enums {
+            t.appendLine("        registry.add(\(types.namespace).\(enumeration.sablePath).protoDescriptor)")
+        }
+    }
+
+    t.appendLine("        return registry")
+    t.appendLine("    }")
+    t.appendLine()
+    t.appendLine("    /// The `.proto` files read, as protoc describes them: what server reflection")
+    t.appendLine("    /// answers.")
+    t.appendLine("    \(access)static fn protoFiles() -> ProtoFileDescriptor[>..] {")
+    // A statement a file: the binder's budget is a statement's (S3038), and
+    // one literal of every file's bytes can outgrow it.
+    t.appendLine("        var files: ProtoFileDescriptor[>..] = []")
+    for file in files {
+        if file.name != "google/protobuf/descriptor.proto" {
+            writeBytes(t, fileDescriptor(file), "        ")
+        }
+    }
+
+    t.appendLine("        return files")
+    t.appendLine("    }")
+    t.appendLine("}")
+    for file in files {
+        for ext in file.extensions {
+            if !ext.extendeeSable.isEmpty {
+                t.appendLine()
+                writeExtension(t, ext, access)
+            }
+        }
+    }
+
+    return t.build()
+}
+
+fn writeRegistrations(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ namespace: String) {
+    t.appendLine("        registry.add(\(namespace).\(message.sablePath).protoDescriptor)")
+    for field in message.fields {
+        if field.type == "map" {
+            t.appendLine("        registry.add(\(mapEntryDescriptor(message, field)))")
+        }
+    }
+
+    for inner in message.messages {
+        writeRegistrations(t, inner, namespace)
+    }
+
+    for enumeration in message.enums {
+        t.appendLine("        registry.add(\(namespace).\(enumeration.sablePath).protoDescriptor)")
+    }
+}
+
+/// The name protoc gives a map's entry message: `FooEntry` of `foo`.
+fn mapEntryName(_ message: ProtoMessageSyntax, _ field: ProtoFieldSyntax) -> String {
+    return message.fullName + "." + upperCamel(field.name) + "Entry"
+}
+
+fn mapEntryDescriptor(_ message: ProtoMessageSyntax, _ field: ProtoFieldSyntax) -> String {
+    let key = scalar(field.keyType)!
+    var value = "ProtoField(number: 2, name: \"value\", type: "
+    if let s = scalar(field.valueType) {
+        value += ".\(s.fieldType))"
+    } else {
+        value += (field.kind == "enum" ? ".Enum" : ".Message") + ", typeName: \(literal(field.fullType)))"
+    }
+
+    return "ProtoMessageDescriptor(\(literal(mapEntryName(message, field))), fields: [ProtoField(number: 1, name: \"key\", type: .\(key.fieldType)), \(value)], isMapEntry: true)"
+}
+
+/// The property's name of a field.
+fn propertyName(_ field: ProtoFieldSyntax) -> String {
+    let name = lowerCamel(field.name)
+    return name == "unknownFields" ? "unknownFields_" : escaped(name)
+}
+
+/// The Sable type of a single value of the field (a map's value's).
+fn valueType(_ field: ProtoFieldSyntax) -> String {
+    let type = field.type == "map" ? field.valueType : field.type
+    if let s = scalar(type) {
+        return s.sable
+    }
+
+    return field.sableType
+}
+
+/// Whether a field not repeated has presence: an optional property.
+fn hasPresence(_ field: ProtoFieldSyntax) -> Bool {
+    return field.kind == "message" || field.presence != "implicit"
+}
+
+fn isPacked(_ field: ProtoFieldSyntax) -> Bool {
+    if field.label != "repeated" || field.type == "map" || field.kind == "message" {
+        return false
+    }
+
+    if let s = scalar(field.type) {
+        if s.wire == "LengthDelimited" {
+            return false
+        }
+    }
+
+    return field.packedWanted
+}
+
+fn writeMessage(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ indent: String, _ access: String, _ types: ProtoTypes) {
+    let i = indent
+    let namespace = types.namespace
+    let sable = escaped(message.name)
+    t.appendLine("\(i)/// The message `\(message.fullName)`.")
+    t.appendLine("\(i)@derive(Equatable, Debug)")
+    t.appendLine("\(i)\(access)struct \(sable): ProtoCodable, Sendable {")
+    for field in message.fields {
+        if field.oneof.isEmpty && field.boxed {
+            // Held in an array: the message holds, through it, itself.
+            let name = propertyName(field)
+            t.appendLine("\(i)    var \(boxName(field)): \(valueType(field))[>..] = []")
+            t.appendLine()
+            t.appendLine("\(i)    \(access)var \(name): \(valueType(field))? {")
+            t.appendLine("\(i)        get => \(boxName(field)).isEmpty ? none : \(boxName(field))[0]")
+            t.appendLine("\(i)        set {")
+            t.appendLine("\(i)            if let value = newValue {")
+            t.appendLine("\(i)                \(boxName(field)) = [value]")
+            t.appendLine("\(i)            } else {")
+            t.appendLine("\(i)                \(boxName(field)) = []")
+            t.appendLine("\(i)            }")
+            t.appendLine("\(i)        }")
+            t.appendLine("\(i)    }")
+            t.appendLine()
+        } else if field.oneof.isEmpty {
+            t.appendLine("\(i)    \(access)var \(propertyName(field)): \(propertyType(field)) = \(propertyZero(field))")
+        }
+    }
+
+    for oneof in message.oneofs {
+        t.appendLine("\(i)    \(access)var \(escaped(lowerCamel(oneof))): \(namespace).\(message.sablePath).\(upperCamel(oneof))? = none")
+    }
+
+    t.appendLine("\(i)    \(access)var unknownFields: U8[>..] = []")
+    t.appendLine()
+    t.appendLine("\(i)    \(access)init() { }")
+    t.appendLine()
+    t.appendLine("\(i)    \(access)static var protoDescriptor: ProtoMessageDescriptor => ProtoMessageDescriptor(\(literal(message.fullName)), fields: [")
+    for field in message.fields {
+        t.appendLine("\(i)        \(fieldDescriptor(message, field)),")
+    }
+
+    t.appendLine("\(i)    ])")
+    t.appendLine()
+    t.appendLine("\(i)    \(access)static var protoRegistry: ProtoRegistry => \(namespace).protoRegistry()")
+    t.appendLine()
+    writeSerialize(t, message, i + "    ", access)
+    t.appendLine()
+    writeSize(t, message, i + "    ", access)
+    t.appendLine()
+    writeMerge(t, message, i + "    ", access)
+    // A message with extensions, or one of protobuf's own (whose JSON may
+    // be its own form), is written and read through its descriptor.
+    if message.extensionRanges.isEmpty && !message.fullName.hasPrefix("google.protobuf.") {
+        t.appendLine()
+        writeJsonWriting(t, message, i + "    ", access)
+        t.appendLine()
+        writeJsonReading(t, message, i + "    ", access)
+    }
+
+    for oneof in message.oneofs {
+        t.appendLine()
+        t.appendLine("\(i)    /// The oneof `\(oneof)`: which of its fields is set.")
+        t.appendLine("\(i)    @derive(Equatable, Debug)")
+
+        t.appendLine("\(i)    \(access)union \(upperCamel(oneof)): Sendable {")
+        for field in message.fields {
+            if field.oneof == oneof {
+                var indirect = ""
+                for (holder, number) in types.cyclicOneofs {
+                    if holder == message.fullName && number == field.number {
+                        indirect = "@indirect "
+                    }
+                }
+
+                t.appendLine("\(i)        \(indirect)\(upperCamel(field.name))(\(valueType(field)))")
+            }
+        }
+
+        t.appendLine("\(i)    }")
+    }
+
+    for inner in message.messages {
+        t.appendLine()
+        writeMessage(t, inner, i + "    ", access, types)
+    }
+
+    for enumeration in message.enums {
+        t.appendLine()
+        writeEnum(t, enumeration, i + "    ", access, namespace)
+    }
+
+    t.appendLine("\(i)}")
+}
+
+/// The array a field through which a message holds itself is kept in.
+fn boxName(_ field: ProtoFieldSyntax) -> String {
+    return lowerCamel(field.name) + "Box"
+}
+
+fn propertyType(_ field: ProtoFieldSyntax) -> String {
+    if field.type == "map" {
+        return "[\(scalar(field.keyType)!.sable): \(valueType(field))]"
+    }
+
+    if field.label == "repeated" {
+        return "\(valueType(field))[>..]"
+    }
+
+    return hasPresence(field) ? "\(valueType(field))?" : valueType(field)
+}
+
+fn propertyZero(_ field: ProtoFieldSyntax) -> String {
+    if field.type == "map" {
+        return "[:]"
+    }
+
+    if field.label == "repeated" {
+        return "[]"
+    }
+
+    if hasPresence(field) {
+        return "none"
+    }
+
+    if let s = scalar(field.type) {
+        return s.zero
+    }
+
+    return "\(field.sableType)()"
+}
+
+fn fieldDescriptor(_ message: ProtoMessageSyntax, _ field: ProtoFieldSyntax) -> String {
+    var text = "ProtoField(number: \(field.number), name: \(literal(field.name)), type: "
+    if field.type == "map" {
+        text += ".Message, typeName: \(literal(mapEntryName(message, field))), isRepeated: true"
+    } else if let s = scalar(field.type) {
+        text += ".\(s.fieldType)"
+    } else {
+        text += (field.kind == "enum" ? ".Enum" : field.delimited ? ".Group" : ".Message") + ", typeName: \(literal(field.fullType))"
+    }
+
+    if field.label == "repeated" && field.type != "map" {
+        text += ", isRepeated: true"
+    }
+
+    if field.label == "repeated" && !isPacked(field) {
+        text += ", isPacked: false"
+    }
+
+    if field.oneof.isEmpty && field.kind != "message" && field.label != "repeated" && hasPresence(field) {
+        text += ", isOptional: true"
+    }
+
+    if !field.oneof.isEmpty {
+        text += ", oneof: \(literal(field.oneof))"
+    }
+
+    if !field.json.isEmpty {
+        text += ", json: \(literal(field.json))"
+    }
+
+    return text + ")"
+}
+
+/// The statement that writes the value `v` of the field with its tag.
+fn writeValue(_ field: ProtoFieldSyntax, _ number: Int, _ v: String) -> String {
+    let type = field.type == "map" ? field.valueType : field.type
+    if let s = scalar(type) {
+        return "writer.write\(s.method)(\(number), \(v))"
+    }
+
+    if field.kind == "enum" {
+        return "writer.writeEnum(\(number), \(v).rawValue)"
+    }
+
+    if field.delimited {
+        return "\(v).serialize(group: \(number), into: &writer)"
+    }
+
+    return "\(v).serialize(field: \(number), into: &writer)"
+}
+
+/// How many bytes a tag of the field's number takes.
+fn tagSize(_ number: Int) -> Int {
+    var size = 1
+    var rest = (number << 3) >> 7
+    while rest != 0 {
+        size += 1
+        rest >>= 7
+    }
+
+    return size
+}
+
+/// The expression for how many bytes one value `v` of the type (a map's
+/// value's for a map) takes, its tag not.
+fn valueSize(_ field: ProtoFieldSyntax, _ v: String) -> String {
+    let type = field.type == "map" ? field.valueType : field.type
+    if let s = scalar(type) {
+        if s.method == "String" {
+            return "ProtoWriter.lengthDelimitedSize(\(v).utf8Count)"
+        }
+
+        if s.method == "Bytes" {
+            return "ProtoWriter.lengthDelimitedSize(\(v).count)"
+        }
+
+        if s.wire == "Fixed32" {
+            return "4"
+        }
+
+        if s.wire == "Fixed64" {
+            return "8"
+        }
+
+        return match s.proto {
+            case "bool"   => "1"
+            case "uint64" => "ProtoWriter.varintSize(\(v))"
+            case "uint32" => "ProtoWriter.varintSize(U64(\(v)))"
+            case "sint32" => "ProtoWriter.varintSize(protoZigZag(Int(\(v))))"
+            case "sint64" => "ProtoWriter.varintSize(protoZigZag(\(v)))"
+            case "int32"  => "ProtoWriter.varintSize(U64.truncating(Int(\(v))))"
+            case _        => "ProtoWriter.varintSize(U64.truncating(\(v)))"
+        }
+    }
+
+    if field.kind == "enum" {
+        return "ProtoWriter.varintSize(U64.truncating(Int(\(v).rawValue)))"
+    }
+
+    if field.delimited {
+        return "\(v).serializedSize()"
+    }
+
+    return "ProtoWriter.lengthDelimitedSize(\(v).serializedSize())"
+}
+
+fn writeSize(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+    t.appendLine("\(i)\(access)fn serializedSize() -> Int {")
+    t.appendLine("\(i)    var size = unknownFields.count")
+    var doneOneofs: String[>..] = []
+    for field in message.fields {
+        let name = "self." + propertyName(field)
+        // A group's end tag is its start's size.
+        let tag = field.delimited && field.type != "map" ? 2 * tagSize(field.number) : tagSize(field.number)
+        if !field.oneof.isEmpty {
+            if doneOneofs.contains(field.oneof) {
+                continue
+            }
+
+            doneOneofs.append(field.oneof)
+            t.appendLine("\(i)    if let set = self.\(escaped(lowerCamel(field.oneof))) {")
+            t.appendLine("\(i)        match set {")
+            for member in message.fields {
+                if member.oneof == field.oneof {
+                    let memberTag = member.delimited ? 2 * tagSize(member.number) : tagSize(member.number)
+                    t.appendLine("\(i)            case .\(upperCamel(member.name))(let v) => { size += \(memberTag) + \(valueSize(member, "v")) }")
+                }
+            }
+
+            t.appendLine("\(i)        }")
+            t.appendLine("\(i)    }")
+        } else if field.type == "map" {
+            var keyField = field
+            keyField.type = field.keyType
+            keyField.kind = "scalar"
+            t.appendLine("\(i)    for (k, v) in \(name) {")
+            t.appendLine("\(i)        size += \(tag) + ProtoWriter.lengthDelimitedSize(1 + \(valueSize(keyField, "k")) + 1 + \(valueSize(field, "v")))")
+            t.appendLine("\(i)    }")
+        } else if isPacked(field) {
+            t.appendLine("\(i)    if !\(name).isEmpty {")
+            t.appendLine("\(i)        var length = 0")
+            t.appendLine("\(i)        for v in \(name) {")
+            t.appendLine("\(i)            length += \(valueSize(field, "v"))")
+            t.appendLine("\(i)        }")
+            t.appendLine()
+            t.appendLine("\(i)        size += \(tag) + ProtoWriter.lengthDelimitedSize(length)")
+            t.appendLine("\(i)    }")
+        } else if field.label == "repeated" {
+            t.appendLine("\(i)    for v in \(name) {")
+            t.appendLine("\(i)        size += \(tag) + \(valueSize(field, "v"))")
+            t.appendLine("\(i)    }")
+        } else if hasPresence(field) {
+            t.appendLine("\(i)    if let v = \(name) {")
+            t.appendLine("\(i)        size += \(tag) + \(valueSize(field, "v"))")
+            t.appendLine("\(i)    }")
+        } else {
+            t.appendLine("\(i)    if \(isSet(field, name)) {")
+            t.appendLine("\(i)        size += \(tag) + \(valueSize(field, name))")
+            t.appendLine("\(i)    }")
+        }
+    }
+
+    t.appendLine()
+    t.appendLine("\(i)    return size")
+    t.appendLine("\(i)}")
+}
+
+/// The condition under which a proto3 field without presence is written.
+fn isSet(_ field: ProtoFieldSyntax, _ name: String) -> String {
+    if let s = scalar(field.type) {
+        if s.sable == "Bool" {
+            return name
+        }
+
+        if s.sable == "String" || s.sable == "U8[>..]" {
+            return "!\(name).isEmpty"
+        }
+
+        if s.sable == "F64" || s.sable == "F32" {
+            return "\(name).bits != 0"
+        }
+
+        return "\(name) != 0"
+    }
+
+    return "\(name).rawValue != 0"
+}
+
+fn writeSerialize(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+    t.appendLine("\(i)\(access)fn serialize(into writer: inout ProtoWriter) {")
+    var fields = message.fields
+    fields.sort(by: { $0.number < $1.number })
+    var doneOneofs: String[>..] = []
+    for field in fields {
+        let name = "self." + propertyName(field)
+        if !field.oneof.isEmpty {
+            if doneOneofs.contains(field.oneof) {
+                continue
+            }
+
+            doneOneofs.append(field.oneof)
+            t.appendLine("\(i)    if let set = self.\(escaped(lowerCamel(field.oneof))) {")
+            t.appendLine("\(i)        match set {")
+            for member in fields {
+                if member.oneof == field.oneof {
+                    t.appendLine("\(i)            case .\(upperCamel(member.name))(let v) => { \(writeValue(member, member.number, "v")) }")
+                }
+            }
+
+            t.appendLine("\(i)        }")
+            t.appendLine("\(i)    }")
+            t.appendLine()
+            continue
+        }
+
+        if field.type == "map" {
+            let key = scalar(field.keyType)!
+            t.appendLine("\(i)    for (k, v) in \(name) {")
+            t.appendLine("\(i)        writer.beginLengthDelimited(\(field.number))")
+            t.appendLine("\(i)        writer.write\(key.method)(1, k)")
+            t.appendLine("\(i)        \(writeValue(field, 2, "v"))")
+            t.appendLine("\(i)        writer.endLengthDelimited()")
+            t.appendLine("\(i)    }")
+        } else if isPacked(field) {
+            var raw = "writeRawVarint(U64.truncating(Int(v.rawValue)))"
+            if let s = scalar(field.type) {
+                raw = s.raw
+            }
+
+            t.appendLine("\(i)    if !\(name).isEmpty {")
+            t.appendLine("\(i)        writer.beginLengthDelimited(\(field.number))")
+            t.appendLine("\(i)        for v in \(name) {")
+            t.appendLine("\(i)            writer.\(raw)")
+            t.appendLine("\(i)        }")
+            t.appendLine()
+            t.appendLine("\(i)        writer.endLengthDelimited()")
+            t.appendLine("\(i)    }")
+        } else if field.label == "repeated" {
+            t.appendLine("\(i)    for v in \(name) {")
+            t.appendLine("\(i)        \(writeValue(field, field.number, "v"))")
+            t.appendLine("\(i)    }")
+        } else if hasPresence(field) {
+            t.appendLine("\(i)    if let v = \(name) {")
+            t.appendLine("\(i)        \(writeValue(field, field.number, "v"))")
+            t.appendLine("\(i)    }")
+        } else {
+            t.appendLine("\(i)    if \(isSet(field, name)) {")
+            t.appendLine("\(i)        \(writeValue(field, field.number, name))")
+            t.appendLine("\(i)    }")
+        }
+
+        t.appendLine()
+    }
+
+    t.appendLine("\(i)    writer.writeRaw(unknownFields)")
+    t.appendLine("\(i)}")
+}
+
+/// The expression that reads a single value of the type from the reader.
+fn readValue(_ field: ProtoFieldSyntax, _ type: String, _ reader: String) -> String {
+    if let s = scalar(type) {
+        return "try \(reader).read\(s.method)()"
+    }
+
+    return "\(field.sableType)(rawValue: try \(reader).readEnum())"
+}
+
+fn wireOf(_ field: ProtoFieldSyntax, _ type: String) -> String {
+    if let s = scalar(type) {
+        return s.wire
+    }
+
+    if field.kind == "enum" {
+        return "Varint"
+    }
+
+    return field.delimited ? "StartGroup" : "LengthDelimited"
+}
+
+/// The statement that merges the message field just read into `value`.
+fn mergeValue(_ field: ProtoFieldSyntax, _ reader: String) -> String {
+    return field.delimited ? "try value.merge(group: &\(reader))" : "try value.merge(field: &\(reader))"
+}
+
+fn writeMerge(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+    t.appendLine("\(i)\(access)mutating fn merge(from reader: inout ProtoReader) throws(ProtoError) {")
+    t.appendLine("\(i)    while true {")
+    t.appendLine("\(i)        let start = reader.offset")
+    t.appendLine("\(i)        guard let tag = try reader.next() else {")
+    t.appendLine("\(i)            return")
+    t.appendLine("\(i)        }")
+    t.appendLine()
+    let j = i + "        "
+    var keyword = "if"
+    for field in message.fields {
+        let name = "self." + propertyName(field)
+        let n = field.number
+        if field.type == "map" {
+            let key = scalar(field.keyType)!
+            t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .LengthDelimited {")
+            t.appendLine("\(j)    var entry = try reader.readMessage()")
+            t.appendLine("\(j)    var k: \(key.sable) = \(key.zero)")
+            if let s = scalar(field.valueType) {
+                t.appendLine("\(j)    var v: \(s.sable) = \(s.zero)")
+            } else {
+                t.appendLine("\(j)    var v = \(field.sableType)()")
+            }
+
+            t.appendLine("\(j)    while let entryTag = try entry.next() {")
+            t.appendLine("\(j)        if entryTag.field == 1 && entryTag.wire == .\(key.wire) {")
+            t.appendLine("\(j)            k = try entry.read\(key.method)()")
+            t.appendLine("\(j)        } else if entryTag.field == 2 && entryTag.wire == .\(wireOf(field, field.valueType)) {")
+            if field.kind == "message" {
+                t.appendLine("\(j)            try v.merge(field: &entry)")
+            } else {
+                t.appendLine("\(j)            v = \(readValue(field, field.valueType, "entry"))")
+            }
+
+            t.appendLine("\(j)        } else {")
+            t.appendLine("\(j)            try entry.skip()")
+            t.appendLine("\(j)        }")
+            t.appendLine("\(j)    }")
+            t.appendLine()
+            t.appendLine("\(j)    \(name)[k] = v")
+        } else if field.kind == "message" {
+            t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .\(wireOf(field, field.type)) {")
+            if field.label == "repeated" {
+                t.appendLine("\(j)    var value = \(field.sableType)()")
+                t.appendLine("\(j)    \(mergeValue(field, "reader"))")
+                t.appendLine("\(j)    \(name).append(value)")
+            } else if !field.oneof.isEmpty {
+                let oneof = "self." + escaped(lowerCamel(field.oneof))
+                let member = upperCamel(field.name)
+                t.appendLine("\(j)    var value = \(field.sableType)()")
+                t.appendLine("\(j)    if let set = \(oneof) {")
+                t.appendLine("\(j)        if case .\(member)(let old) = set {")
+                t.appendLine("\(j)            value = old")
+                t.appendLine("\(j)        }")
+                t.appendLine("\(j)    }")
+                t.appendLine()
+                t.appendLine("\(j)    \(mergeValue(field, "reader"))")
+                t.appendLine("\(j)    \(oneof) = .\(member)(value)")
+            } else {
+                t.appendLine("\(j)    var value = \(name) ?? \(field.sableType)()")
+                t.appendLine("\(j)    \(mergeValue(field, "reader"))")
+                t.appendLine("\(j)    \(name) = value")
+            }
+        } else if field.label == "repeated" {
+            let wire = wireOf(field, field.type)
+            if wire != "LengthDelimited" {
+                // Packed or not, as protobuf reads either.
+                t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .LengthDelimited {")
+                t.appendLine("\(j)    var packed = try reader.readMessage()")
+                t.appendLine("\(j)    while !packed.isAtEnd {")
+                t.appendLine("\(j)        \(name).append(\(readValue(field, field.type, "packed")))")
+                t.appendLine("\(j)    }")
+                t.appendLine("\(j)} else if tag.field == \(n) && tag.wire == .\(wire) {")
+            } else {
+                t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .\(wire) {")
+            }
+
+            t.appendLine("\(j)    \(name).append(\(readValue(field, field.type, "reader")))")
+        } else if !field.oneof.isEmpty {
+            t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .\(wireOf(field, field.type)) {")
+            t.appendLine("\(j)    self.\(escaped(lowerCamel(field.oneof))) = .\(upperCamel(field.name))(\(readValue(field, field.type, "reader")))")
+        } else {
+            t.appendLine("\(j)\(keyword) tag.field == \(n) && tag.wire == .\(wireOf(field, field.type)) {")
+            t.appendLine("\(j)    \(name) = \(readValue(field, field.type, "reader"))")
+        }
+
+        keyword = "} else if"
+    }
+
+    if message.fields.isEmpty {
+        t.appendLine("\(j)try reader.skip()")
+        t.appendLine("\(j)unknownFields.append(contentsOf: reader.raw(from: start))")
+    } else {
+        t.appendLine("\(j)} else {")
+        t.appendLine("\(j)    try reader.skip()")
+        t.appendLine("\(j)    unknownFields.append(contentsOf: reader.raw(from: start))")
+        t.appendLine("\(j)}")
+    }
+
+    t.appendLine("\(i)    }")
+    t.appendLine("\(i)}")
+}
+
+// ---- JSON ----------------------------------------------------------------------
+
+/// A field's name in JSON: its `json_name`, or protoc's lowerCamelCase.
+fn jsonName(_ field: ProtoFieldSyntax) -> String {
+    return field.json.isEmpty ? lowerCamel(field.name) : field.json
+}
+
+/// The statement that writes one value `v` of the type (a map's value's
+/// for a map) to `json`.
+fn jsonWrite(_ field: ProtoFieldSyntax, _ v: String) -> String {
+    let type = field.type == "map" ? field.valueType : field.type
+    if let s = scalar(type) {
+        return match s.proto {
+            case "double"                      => "json.double(\(v))"
+            case "float"                       => "json.float(\(v))"
+            case "int64", "sint64", "sfixed64" => "json.wide(\(v))"
+            case "uint64", "fixed64"           => "json.wide(unsigned: \(v))"
+            case "bool"                        => "json.bool(\(v))"
+            case "string"                      => "json.string(\(v))"
+            case "bytes"                       => "json.bytes(\(v))"
+            case _                             => "json.int(Int(\(v)))"
+        }
+    }
+
+    if field.kind == "enum" {
+        return field.fullType == "google.protobuf.NullValue" ? "json.null()" : "json.enumeration(\(v).name, \(v).rawValue)"
+    }
+
+    return "try json.message(\(v))"
+}
+
+fn writeJsonWriting(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+    t.appendLine("\(i)\(access)fn writeJson(into json: inout ProtoJsonOut) throws(ProtoError) {")
+    t.appendLine("\(i)    json.beginObject()")
+    var doneOneofs: String[>..] = []
+    for field in message.fields {
+        let name = "self." + propertyName(field)
+        let key = "json.key(\(literal(jsonName(field))), \(literal(field.name)))"
+        if !field.oneof.isEmpty {
+            if doneOneofs.contains(field.oneof) {
+                continue
+            }
+
+            doneOneofs.append(field.oneof)
+            t.appendLine("\(i)    if let set = self.\(escaped(lowerCamel(field.oneof))) {")
+            t.appendLine("\(i)        match set {")
+            for member in message.fields {
+                if member.oneof == field.oneof {
+                    let memberKey = "json.key(\(literal(jsonName(member))), \(literal(member.name)))"
+                    t.appendLine("\(i)            case .\(upperCamel(member.name))(let v) => {")
+                    t.appendLine("\(i)                \(memberKey)")
+                    t.appendLine("\(i)                \(jsonWrite(member, "v"))")
+                    t.appendLine("\(i)            }")
+                }
+            }
+
+            t.appendLine("\(i)        }")
+            t.appendLine("\(i)    }")
+        } else if field.type == "map" {
+            t.appendLine("\(i)    if json.emitDefaults || !\(name).isEmpty {")
+            t.appendLine("\(i)        \(key)")
+            t.appendLine("\(i)        json.beginObject()")
+            t.appendLine("\(i)        for (k, v) in \(name) {")
+            t.appendLine("\(i)            json.mapKey(\"\\(k)\")")
+            t.appendLine("\(i)            \(jsonWrite(field, "v"))")
+            t.appendLine("\(i)        }")
+            t.appendLine()
+            t.appendLine("\(i)        json.endObject()")
+            t.appendLine("\(i)    }")
+        } else if field.label == "repeated" {
+            t.appendLine("\(i)    if json.emitDefaults || !\(name).isEmpty {")
+            t.appendLine("\(i)        \(key)")
+            t.appendLine("\(i)        json.beginArray()")
+            t.appendLine("\(i)        for v in \(name) {")
+            t.appendLine("\(i)            \(jsonWrite(field, "v"))")
+            t.appendLine("\(i)        }")
+            t.appendLine()
+            t.appendLine("\(i)        json.endArray()")
+            t.appendLine("\(i)    }")
+        } else if hasPresence(field) {
+            t.appendLine("\(i)    if let v = \(name) {")
+            t.appendLine("\(i)        \(key)")
+            t.appendLine("\(i)        \(jsonWrite(field, "v"))")
+            t.appendLine("\(i)    }")
+        } else {
+            t.appendLine("\(i)    if json.emitDefaults || \(isSet(field, name)) {")
+            t.appendLine("\(i)        \(key)")
+            t.appendLine("\(i)        \(jsonWrite(field, name))")
+            t.appendLine("\(i)    }")
+        }
+
+        t.appendLine()
+    }
+
+    t.appendLine("\(i)    json.endObject()")
+    t.appendLine("\(i)}")
+}
+
+/// The expression that reads one value of the type (a map's value's for a
+/// map) from `input`; a message's is read by `jsonReadMessage`.
+fn jsonRead(_ field: ProtoFieldSyntax) -> String {
+    let type = field.type == "map" ? field.valueType : field.type
+    if let s = scalar(type) {
+        return match s.proto {
+            case "double"                      => "try input.double()"
+            case "float"                       => "try input.float()"
+            case "int64", "sint64", "sfixed64" => "try input.int64()"
+            case "uint64", "fixed64"           => "try input.uint64()"
+            case "uint32", "fixed32"           => "try input.uint32()"
+            case "bool"                        => "try input.bool()"
+            case "string"                      => "try input.string()"
+            case "bytes"                       => "try input.bytes()"
+            case _                             => "try input.int32()"
+        }
+    }
+
+    return "try input.enumeration(\(field.sableType).protoDescriptor)"
+}
+
+/// A map's key, of the type its text `k` is.
+fn jsonMapKey(_ field: ProtoFieldSyntax) -> String {
+    return match field.keyType {
+        case "string"                      => "k"
+        case "bool"                        => "try input.key(k, as: .Bool).bool"
+        case "int64", "sint64", "sfixed64" => "try input.key(k, as: .Int64).int"
+        case "uint64", "fixed64"           => "try input.key(k, as: .UInt64).uint"
+        case "uint32", "fixed32"           => "U32.truncating(try input.key(k, as: .UInt32).uint)"
+        case _                             => "I32.truncating(try input.key(k, as: .Int32).int)"
+    }
+}
+
+/// The statements that read the field's one value into `value`, declared
+/// by them.
+fn jsonReadInto(_ t: TextBuilder, _ field: ProtoFieldSyntax, _ j: String, _ start: String, _ use: String) {
+    if field.kind == "message" {
+        t.appendLine("\(j)var value = \(start)")
+        t.appendLine("\(j)try input.message(into: &value)")
+        t.appendLine("\(j)\(use)")
+    } else if field.kind == "enum" {
+        // None for a name it has not, where unknown names are ignored.
+        t.appendLine("\(j)if let number = \(jsonRead(field)) {")
+        t.appendLine("\(j)    let value = \(field.sableType)(rawValue: number)")
+        t.appendLine("\(j)    \(use)")
+        t.appendLine("\(j)}")
+    } else {
+        t.appendLine("\(j)let value = \(jsonRead(field))")
+        t.appendLine("\(j)\(use)")
+    }
+}
+
+fn writeJsonReading(_ t: TextBuilder, _ message: ProtoMessageSyntax, _ i: String, _ access: String) {
+    t.appendLine("\(i)\(access)mutating fn mergeJson(from input: inout ProtoJsonIn) throws(ProtoError) {")
+    t.appendLine("\(i)    try input.beginObject()")
+    // A bit for each field given, and for each oneof one of whose fields
+    // is: a field given twice, or two of a oneof, is an error.
+    t.appendLine("\(i)    var seen: U64 = 0")
+    if !message.oneofs.isEmpty {
+        t.appendLine("\(i)    var oneofs: U64 = 0")
+    }
+
+    t.appendLine("\(i)    while let key = try input.nextKey() {")
+    t.appendLine("\(i)        input.enter(key)")
+    let j = i + "        "
+    var keyword = "if"
+    var index = 0
+    for field in message.fields {
+        let bit = index
+        index += 1
+        let name = "self." + propertyName(field)
+        let json = jsonName(field)
+        var test = "key == \(literal(json))"
+        if json != field.name {
+            test += " || key == \(literal(field.name))"
+        }
+
+        t.appendLine("\(j)\(keyword) \(test) {")
+        if bit < 64 {
+            t.appendLine("\(j)    if (seen & \(1 << bit)) != 0 {")
+            t.appendLine("\(j)        throw input.fault(\"the field is given twice\")")
+            t.appendLine("\(j)    }")
+            t.appendLine()
+            t.appendLine("\(j)    seen |= \(1 << bit)")
+        }
+
+        let keepsNull = field.fullType == "google.protobuf.Value" && field.label != "repeated"
+        let nullEnum = field.fullType == "google.protobuf.NullValue" && field.label != "repeated"
+        let k = j + "    "
+        if nullEnum {
+            t.appendLine("\(k)if try input.isNull() {")
+            if field.oneof.isEmpty {
+                t.appendLine("\(k)    \(name) = \(field.sableType)(rawValue: 0)")
+            } else {
+                t.appendLine("\(k)    self.\(escaped(lowerCamel(field.oneof))) = .\(upperCamel(field.name))(\(field.sableType)(rawValue: 0))")
+            }
+
+            t.appendLine("\(k)} else {")
+        } else if !keepsNull {
+            t.appendLine("\(k)if !(try input.isNull()) {")
+        } else {
+            t.appendLine("\(k)do {")
+        }
+
+        let m = k + "    "
+        if !field.oneof.isEmpty {
+            let o = message.oneofs.firstIndex(of: field.oneof)!
+            if o < 64 {
+                t.appendLine("\(m)if (oneofs & \(1 << o)) != 0 {")
+                t.appendLine("\(m)    throw input.fault(\"another field of the oneof '\(field.oneof)' is given\")")
+                t.appendLine("\(m)}")
+                t.appendLine()
+                t.appendLine("\(m)oneofs |= \(1 << o)")
+            }
+        }
+
+        if field.type == "map" {
+            t.appendLine("\(m)var map = \(name)")
+            t.appendLine("\(m)try input.beginObject()")
+            t.appendLine("\(m)while let k = try input.nextKey() {")
+            t.appendLine("\(m)    input.enter(k)")
+            t.appendLine("\(m)    let entryKey = \(jsonMapKey(field))")
+            t.appendLine("\(m)    try input.mapValue()")
+            jsonReadInto(t, field, m + "    ", "\(field.sableType)()", "map[entryKey] = value")
+            t.appendLine("\(m)    input.leave()")
+            t.appendLine("\(m)}")
+            t.appendLine()
+            t.appendLine("\(m)\(name) = map")
+        } else if field.label == "repeated" {
+            t.appendLine("\(m)var items: \(valueType(field))[>..] = []")
+            t.appendLine("\(m)try input.beginArray()")
+            t.appendLine("\(m)while try input.nextElement() {")
+            jsonReadInto(t, field, m + "    ", "\(field.sableType)()", "items.append(value)")
+            t.appendLine("\(m)}")
+            t.appendLine()
+            t.appendLine("\(m)\(name) = items")
+        } else if !field.oneof.isEmpty {
+            let oneof = "self." + escaped(lowerCamel(field.oneof))
+            let member = upperCamel(field.name)
+            if field.kind == "message" {
+                t.appendLine("\(m)var start = \(field.sableType)()")
+                t.appendLine("\(m)if let set = \(oneof) {")
+                t.appendLine("\(m)    if case .\(member)(let old) = set {")
+                t.appendLine("\(m)        start = old")
+                t.appendLine("\(m)    }")
+                t.appendLine("\(m)}")
+                t.appendLine()
+            }
+
+            jsonReadInto(t, field, m, "start", "\(oneof) = .\(member)(value)")
+        } else if field.kind == "message" {
+            jsonReadInto(t, field, m, "\(name) ?? \(field.sableType)()", "\(name) = value")
+        } else {
+            jsonReadInto(t, field, m, "", "\(name) = value")
+        }
+
+        t.appendLine("\(k)}")
+        keyword = "} else if"
+    }
+
+    if message.fields.isEmpty {
+        t.appendLine("\(j)try input.unknown(key, of: \(literal(message.fullName)))")
+    } else {
+        t.appendLine("\(j)} else {")
+        t.appendLine("\(j)    try input.unknown(key, of: \(literal(message.fullName)))")
+        t.appendLine("\(j)}")
+    }
+
+    t.appendLine()
+    t.appendLine("\(j)input.leave()")
+    t.appendLine("\(i)    }")
+    t.appendLine("\(i)}")
+}
+
+fn writeEnum(_ t: TextBuilder, _ enumeration: ProtoEnumSyntax, _ i: String, _ access: String, _ namespace: String) {
+    let short = escaped(enumeration.name)
+    let sable = namespace + "." + enumeration.sablePath
+    let first = enumeration.values[0].1
+    t.appendLine("\(i)/// The enum `\(enumeration.fullName)`: a value's number, which may be one")
+    t.appendLine("\(i)/// the `.proto` file does not name.")
+    t.appendLine("\(i)@derive(Equatable, Hashable, Debug)")
+    t.appendLine("\(i)\(access)struct \(short): Sendable {")
+    t.appendLine("\(i)    \(access)var rawValue: I32")
+    t.appendLine()
+    t.appendLine("\(i)    \(access)init(rawValue: I32) {")
+    t.appendLine("\(i)        self.rawValue = rawValue")
+    t.appendLine("\(i)    }")
+    t.appendLine()
+    t.appendLine("\(i)    /// Its first value: what a field of it is when it is not set.")
+    t.appendLine("\(i)    \(access)init() {")
+    t.appendLine("\(i)        rawValue = \(first)")
+    t.appendLine("\(i)    }")
+    var names: String[>..] = []
+    for (value, number) in enumeration.values {
+        let name = enumValueName(value, enumeration.name)
+        if names.contains(name) {
+            continue
+        }
+
+        names.append(name)
+        t.appendLine()
+        t.appendLine("\(i)    \(access)static var \(escaped(name)): \(sable) => \(sable)(rawValue: \(number))")
+    }
+
+    t.appendLine()
+    t.appendLine("\(i)    /// The name the `.proto` file gives the value, if it gives one.")
+    t.appendLine("\(i)    \(access)var name: String? => \(sable).protoDescriptor.name(of: Int(rawValue))")
+    t.appendLine()
+    t.appendLine("\(i)    \(access)static var protoDescriptor: ProtoEnumDescriptor => ProtoEnumDescriptor(\(literal(enumeration.fullName)), values: [")
+    for (value, number) in enumeration.values {
+        t.appendLine("\(i)        ProtoEnumValue(name: \(literal(value)), number: \(number)),")
+    }
+
+    t.appendLine("\(i)    ])")
+    t.appendLine("\(i)}")
+}
+
+// ---- Extensions ------------------------------------------------------------------
+
+/// The property of an extension's field: what the extended message's
+/// unknown fields hold of its number, read and written there.
+fn writeExtension(_ t: TextBuilder, _ ext: ProtoExtensionSyntax, _ access: String) {
+    let field = ext.field
+    let n = field.number
+    var name = lowerCamel(field.name)
+    if !ext.scopeName.isEmpty {
+        name = lowerCamel(ext.scopeName) + upperCamel(field.name)
+    }
+
+    let repeated = field.label == "repeated"
+    let value = valueType(field)
+    let type = repeated ? "\(value)[>..]" : "\(value)?"
+    let full = ext.scope.isEmpty ? field.name : ext.scope + "." + field.name
+    t.appendLine("extension \(ext.extendeeSable) {")
+    t.appendLine("    /// The extension `\(full)` (\(n)), kept in the unknown fields.")
+    t.appendLine("    \(access)var \(escaped(name)): \(type) {")
+    t.appendLine("        get {")
+    t.appendLine("            var found: \(type) = \(repeated ? "[]" : "none")")
+    t.appendLine("            var reader = ProtoReader(unknownFields)")
+    t.appendLine("            do {")
+    t.appendLine("                while let tag = try reader.next() {")
+    let wire = wireOf(field, field.type)
+    if field.kind == "message" {
+        t.appendLine("                    if tag.field == \(n) && tag.wire == .\(wire) {")
+        if repeated {
+            t.appendLine("                        var value = \(field.sableType)()")
+        } else {
+            t.appendLine("                        var value = found ?? \(field.sableType)()")
+        }
+
+        t.appendLine("                        \(mergeValue(field, "reader"))")
+        t.appendLine(repeated ? "                        found.append(value)" : "                        found = value")
+    } else if repeated && wire != "LengthDelimited" {
+        t.appendLine("                    if tag.field == \(n) && tag.wire == .LengthDelimited {")
+        t.appendLine("                        var packed = try reader.readMessage()")
+        t.appendLine("                        while !packed.isAtEnd {")
+        t.appendLine("                            found.append(\(readValue(field, field.type, "packed")))")
+        t.appendLine("                        }")
+        t.appendLine("                    } else if tag.field == \(n) && tag.wire == .\(wire) {")
+        t.appendLine("                        found.append(\(readValue(field, field.type, "reader")))")
+    } else {
+        t.appendLine("                    if tag.field == \(n) && tag.wire == .\(wire) {")
+        t.appendLine(repeated ? "                        found.append(\(readValue(field, field.type, "reader")))" : "                        found = \(readValue(field, field.type, "reader"))")
+    }
+
+    t.appendLine("                    } else {")
+    t.appendLine("                        try reader.skip()")
+    t.appendLine("                    }")
+    t.appendLine("                }")
+    t.appendLine("            } catch {")
+    t.appendLine("                // What was read before a malformed field.")
+    t.appendLine("            }")
+    t.appendLine()
+    t.appendLine("            return found")
+    t.appendLine("        }")
+    t.appendLine("        set {")
+    t.appendLine("            unknownFields = protoRemovingField(\(n), from: unknownFields)")
+    t.appendLine("            var writer = ProtoWriter()")
+    if repeated && isPacked(field) {
+        var raw = "writeRawVarint(U64.truncating(Int(v.rawValue)))"
+        if let s = scalar(field.type) {
+            raw = s.raw
+        }
+
+        t.appendLine("            if !newValue.isEmpty {")
+        t.appendLine("                writer.beginLengthDelimited(\(n))")
+        t.appendLine("                for v in newValue {")
+        t.appendLine("                    writer.\(raw)")
+        t.appendLine("                }")
+        t.appendLine()
+        t.appendLine("                writer.endLengthDelimited()")
+        t.appendLine("            }")
+    } else if repeated {
+        t.appendLine("            for v in newValue {")
+        t.appendLine("                \(writeValue(field, n, "v"))")
+        t.appendLine("            }")
+    } else {
+        t.appendLine("            if let v = newValue {")
+        t.appendLine("                \(writeValue(field, n, "v"))")
+        t.appendLine("            }")
+    }
+
+    t.appendLine()
+    t.appendLine("            unknownFields.append(contentsOf: writer.bytes)")
+    t.appendLine("        }")
+    t.appendLine("    }")
+    t.appendLine("}")
+}
+
+// ---- Services --------------------------------------------------------------------
+
+fn clientFile(_ files: ProtoFileSyntax[>..], _ types: ProtoTypes, _ access: String) -> String {
+    let t = TextBuilder()
+    t.appendLine("import Sable.Net.Grpc")
+    t.appendLine("import Sable.Serialize.Protobuf")
+    for file in files {
+        for service in file.services {
+            t.appendLine()
+            t.appendLine("extension \(types.namespace) {")
+            t.appendLine("    /// A client of the service `\(service.fullName)`, over a channel.")
+            t.appendLine("    \(access)struct \(escaped(service.name))Client: Sendable {")
+            t.appendLine("        \(access)let channel: GrpcChannel")
+            t.appendLine()
+            t.appendLine("        /// What each call is given unless it is given its own.")
+            t.appendLine("        \(access)var options: GrpcCallOptions")
+            t.appendLine()
+            t.appendLine("        \(access)init(_ channel: GrpcChannel, options: GrpcCallOptions = GrpcCallOptions()) {")
+            t.appendLine("            self.channel = channel")
+            t.appendLine("            self.options = options")
+            t.appendLine("        }")
+            for method in service.methods {
+                let path = literal("/\(service.fullName)/\(method.name)")
+                let q = method.inputSable
+                let r = method.outputSable
+                let name = escaped(lowerCamel(method.name))
+                t.appendLine()
+                t.appendLine("        /// `\(method.name)`.")
+                if !method.clientStreaming && !method.serverStreaming {
+                    t.appendLine("        \(access)fn \(name)(_ request: \(q), options: GrpcCallOptions? = none) async throws(GrpcStatus) -> \(r) {")
+                    t.appendLine("            return try await GrpcCall<\(q), \(r)>.unary(channel, \(path), request, options: options ?? self.options)")
+                } else if !method.clientStreaming {
+                    t.appendLine("        \(access)fn \(name)(_ request: \(q), options: GrpcCallOptions? = none) async throws(GrpcStatus) -> GrpcCall<\(q), \(r)> {")
+                    t.appendLine("            return try await GrpcCall<\(q), \(r)>.serverStreaming(channel, \(path), request, options: options ?? self.options)")
+                } else {
+                    t.appendLine("        \(access)fn \(name)(options: GrpcCallOptions? = none) async throws(GrpcStatus) -> GrpcCall<\(q), \(r)> {")
+                    t.appendLine("            return try await GrpcCall<\(q), \(r)>.start(channel, \(path), options: options ?? self.options)")
+                }
+
+                t.appendLine("        }")
+            }
+
+            t.appendLine("    }")
+            t.appendLine("}")
+        }
+    }
+
+    return t.build()
+}
+
+fn serverFile(_ files: ProtoFileSyntax[>..], _ types: ProtoTypes, _ access: String) -> String {
+    let t = TextBuilder()
+    t.appendLine("import Sable.Serialize.Protobuf")
+    t.appendLine("import Sable.Web.Grpc")
+    for file in files {
+        for service in file.services {
+            let protocolName = "\(escaped(service.name))Service"
+            t.appendLine()
+            t.appendLine("/// The service `\(service.fullName)`, as a server implements it: what")
+            t.appendLine("/// `mapGrpcService` serves.")
+            t.appendLine("\(access)protocol \(protocolName): GrpcService {")
+            for method in service.methods {
+                let q = method.inputSable
+                let r = method.outputSable
+                let name = escaped(lowerCamel(method.name))
+                if !method.clientStreaming && !method.serverStreaming {
+                    t.appendLine("    fn \(name)(_ request: \(q), _ context: GrpcContext) async throws -> \(r)")
+                } else if !method.clientStreaming {
+                    t.appendLine("    fn \(name)(_ request: \(q), _ responses: GrpcResponseWriter<\(r)>, _ context: GrpcContext) async throws")
+                } else if !method.serverStreaming {
+                    t.appendLine("    fn \(name)(_ requests: GrpcRequests<\(q)>, _ context: GrpcContext) async throws -> \(r)")
+                } else {
+                    t.appendLine("    fn \(name)(_ requests: GrpcRequests<\(q)>, _ responses: GrpcResponseWriter<\(r)>, _ context: GrpcContext) async throws")
+                }
+            }
+
+            t.appendLine("}")
+            t.appendLine()
+            t.appendLine("extension \(protocolName) {")
+            t.appendLine("    \(access)static var grpcServiceName: String => \(literal(service.fullName))")
+            t.appendLine()
+            t.appendLine("    \(access)fn grpcFiles() -> ProtoFileDescriptor[>..] {")
+            t.appendLine("        return \(types.namespace).protoFiles()")
+            t.appendLine("    }")
+            t.appendLine()
+            t.appendLine("    \(access)fn grpcMethods() -> GrpcMethod[>..] {")
+            t.appendLine("        let service = self")
+            t.appendLine("        unsafe {")
+            t.appendLine("            return [")
+            for method in service.methods {
+                let path = literal("/\(service.fullName)/\(method.name)")
+                let q = method.inputSable
+                let r = method.outputSable
+                let name = escaped(lowerCamel(method.name))
+                if !method.clientStreaming && !method.serverStreaming {
+                    t.appendLine("                GrpcMethod.unary(\(path), { (request: \(q), context: GrpcContext) throws -> \(r) in try await service.\(name)(request, context) }),")
+                } else if !method.clientStreaming {
+                    t.appendLine("                GrpcMethod.serverStreaming(\(path), { (request: \(q), responses: GrpcResponseWriter<\(r)>, context: GrpcContext) throws -> () in try await service.\(name)(request, responses, context) }),")
+                } else if !method.serverStreaming {
+                    t.appendLine("                GrpcMethod.clientStreaming(\(path), { (requests: GrpcRequests<\(q)>, context: GrpcContext) throws -> \(r) in try await service.\(name)(requests, context) }),")
+                } else {
+                    t.appendLine("                GrpcMethod.duplex(\(path), { (requests: GrpcRequests<\(q)>, responses: GrpcResponseWriter<\(r)>, context: GrpcContext) throws -> () in try await service.\(name)(requests, responses, context) }),")
+                }
+            }
+
+            t.appendLine("            ]")
+            t.appendLine("        }")
+            t.appendLine("    }")
+            t.appendLine("}")
+        }
+    }
+
+    return t.build()
+}
+
+// ---- Descriptors -----------------------------------------------------------------
+
+/// Bytes of protobuf's wire format, as a descriptor (descriptor.proto's
+/// FileDescriptorProto and what it holds) is written.
+struct DescriptorBytes {
+    var bytes: U8[>..] = []
+
+    mutating fn varint(_ value: Int) {
+        var rest = U64.truncating(value)
+        while rest >= 0x80 {
+            bytes.append(U8.truncating(rest) | 0x80)
+            rest >>= 7
+        }
+
+        bytes.append(U8.truncating(rest))
+    }
+
+    mutating fn int(_ field: Int, _ value: Int) {
+        varint(field << 3)
+        varint(value)
+    }
+
+    mutating fn string(_ field: Int, _ value: String) {
+        message(field, value.utf8Bytes())
+    }
+
+    mutating fn message(_ field: Int, _ value: U8[>..]) {
+        varint(field << 3 | 2)
+        varint(value.count)
+        bytes.append(contentsOf: value)
+    }
+}
+
+/// descriptor.proto's FieldDescriptorProto.Type of a scalar.
+fn descriptorType(_ name: String) -> Int {
+    return match name {
+        case "double"   => 1
+        case "float"    => 2
+        case "int64"    => 3
+        case "uint64"   => 4
+        case "int32"    => 5
+        case "fixed64"  => 6
+        case "fixed32"  => 7
+        case "bool"     => 8
+        case "string"   => 9
+        case "bytes"    => 12
+        case "uint32"   => 13
+        case "sfixed32" => 15
+        case "sfixed64" => 16
+        case "sint32"   => 17
+        case _          => 18
+    }
+}
+
+/// The file as protoc describes it: a FileDescriptorProto.
+fn fileDescriptor(_ file: ProtoFileSyntax) -> U8[>..] {
+    var d = DescriptorBytes()
+    d.string(1, file.name)
+    if !file.protoPackage.isEmpty {
+        d.string(2, file.protoPackage)
+    }
+
+    for imported in file.imports {
+        d.string(3, imported)
+    }
+
+    for message in file.messages {
+        d.message(4, messageDescriptor(message, file))
+    }
+
+    for enumeration in file.enums {
+        d.message(5, enumDescriptor(enumeration))
+    }
+
+    for service in file.services {
+        var s = DescriptorBytes()
+        s.string(1, service.name)
+        for method in service.methods {
+            var m = DescriptorBytes()
+            m.string(1, method.name)
+            m.string(2, "." + method.inputFull)
+            m.string(3, "." + method.outputFull)
+            if method.clientStreaming {
+                m.int(5, 1)
+            }
+
+            if method.serverStreaming {
+                m.int(6, 1)
+            }
+
+            s.message(2, m.bytes)
+        }
+
+        d.message(6, s.bytes)
+    }
+
+    for ext in file.extensions {
+        if ext.scopeName.isEmpty {
+            d.message(7, fieldDescriptorProto(ext.field, none, file, ext.extendeeFull, -1))
+        }
+    }
+
+    if file.syntax == "proto3" {
+        d.string(12, "proto3")
+    } else if file.syntax == "editions" {
+        d.string(12, "editions")
+        d.int(14, file.edition == "2023" ? 1000 : 1001)
+    }
+
+    return d.bytes
+}
+
+fn messageDescriptor(_ message: ProtoMessageSyntax, _ file: ProtoFileSyntax) -> U8[>..] {
+    var d = DescriptorBytes()
+    d.string(1, message.name)
+    var synthetic = message.oneofs.count
+    var syntheticNames: String[>..] = []
+    for field in message.fields {
+        var index = -1
+        if !field.oneof.isEmpty {
+            for k in 0..<message.oneofs.count {
+                if message.oneofs[k] == field.oneof {
+                    index = k
+                }
+            }
+        } else if file.syntax == "proto3" && field.label == "optional" {
+            index = synthetic
+            synthetic += 1
+            syntheticNames.append("_" + field.name)
+        }
+
+        d.message(2, fieldDescriptorProto(field, message, file, "", index))
+    }
+
+    for inner in message.messages {
+        d.message(3, messageDescriptor(inner, file))
+    }
+
+    for field in message.fields {
+        if field.type == "map" {
+            var entry = DescriptorBytes()
+            entry.string(1, upperCamel(field.name) + "Entry")
+            var key = ProtoFieldSyntax(name: "key", number: 1, label: "", type: field.keyType)
+            key.presence = "explicit"
+            var value = ProtoFieldSyntax(name: "value", number: 2, label: "", type: field.valueType)
+            value.presence = "explicit"
+            value.kind = field.kind
+            value.fullType = field.fullType
+            entry.message(2, fieldDescriptorProto(key, none, file, "", -1))
+            entry.message(2, fieldDescriptorProto(value, none, file, "", -1))
+            var options = DescriptorBytes()
+            options.int(7, 1)
+            entry.message(7, options.bytes)
+            d.message(3, entry.bytes)
+        }
+    }
+
+    for enumeration in message.enums {
+        d.message(4, enumDescriptor(enumeration))
+    }
+
+    for (first, last) in message.extensionRanges {
+        var range = DescriptorBytes()
+        range.int(1, first)
+        range.int(2, last + 1)
+        d.message(5, range.bytes)
+    }
+
+    for ext in file.extensions {
+        if ext.scope == message.fullName && !ext.scopeName.isEmpty {
+            d.message(6, fieldDescriptorProto(ext.field, none, file, ext.extendeeFull, -1))
+        }
+    }
+
+    for oneof in message.oneofs {
+        var o = DescriptorBytes()
+        o.string(1, oneof)
+        d.message(8, o.bytes)
+    }
+
+    for name in syntheticNames {
+        var o = DescriptorBytes()
+        o.string(1, name)
+        d.message(8, o.bytes)
+    }
+
+    return d.bytes
+}
+
+/// A field as protoc describes it: a FieldDescriptorProto, of an extension
+/// if it extends a message, in a oneof if its index is not -1.
+fn fieldDescriptorProto(_ field: ProtoFieldSyntax, _ message: ProtoMessageSyntax?, _ file: ProtoFileSyntax, _ extendee: String, _ oneof: Int) -> U8[>..] {
+    var d = DescriptorBytes()
+    d.string(1, field.name)
+    if !extendee.isEmpty {
+        d.string(2, "." + extendee)
+    }
+
+    d.int(3, field.number)
+    let label = field.label == "repeated" ? 3 : (field.presence == "required" && file.syntax == "proto2" ? 2 : 1)
+    d.int(4, label)
+    let isMap = field.type == "map"
+    if isMap {
+        d.int(5, 11)
+        d.string(6, "." + mapEntryName(message!, field))
+    } else if field.kind == "enum" {
+        d.int(5, 14)
+        d.string(6, "." + field.fullType)
+    } else if field.kind == "message" {
+        d.int(5, field.delimited && file.syntax == "proto2" ? 10 : 11)
+        d.string(6, "." + field.fullType)
+    } else {
+        d.int(5, descriptorType(field.type))
+    }
+
+    if oneof >= 0 {
+        d.int(9, oneof)
+    }
+
+    d.string(10, field.json.isEmpty ? lowerCamel(field.name) : field.json)
+    var options = DescriptorBytes()
+    let packable = field.label == "repeated" && !isMap && field.kind != "message" && (field.kind == "enum" || descriptorType(field.type) != 9 && descriptorType(field.type) != 12)
+    if file.syntax == "editions" {
+        var features = DescriptorBytes()
+        if field.label != "repeated" && field.oneof.isEmpty && field.kind != "message" && field.presence != "explicit" {
+            features.int(1, field.presence == "implicit" ? 2 : 3)
+        }
+
+        if packable && !field.packedWanted {
+            features.int(3, 2)
+        }
+
+        if field.kind == "message" && field.delimited && !isMap {
+            features.int(5, 2)
+        }
+
+        if !features.bytes.isEmpty {
+            options.message(21, features.bytes)
+        }
+    } else if packable && file.syntax == "proto2" && field.packedWanted {
+        options.int(2, 1)
+    } else if packable && file.syntax == "proto3" && !field.packedWanted {
+        options.int(2, 0)
+    }
+
+    if !options.bytes.isEmpty {
+        d.message(8, options.bytes)
+    }
+
+    if file.syntax == "proto3" && field.label == "optional" {
+        d.int(17, 1)
+    }
+
+    return d.bytes
+}
+
+fn enumDescriptor(_ enumeration: ProtoEnumSyntax) -> U8[>..] {
+    var d = DescriptorBytes()
+    d.string(1, enumeration.name)
+    for (name, number) in enumeration.values {
+        var v = DescriptorBytes()
+        v.string(1, name)
+        v.int(2, number)
+        d.message(2, v.bytes)
+    }
+
+    return d.bytes
+}
+
+/// The bytes as a `ProtoFileDescriptor`'s appended to `files`, sixteen to
+/// a line.
+fn writeBytes(_ t: TextBuilder, _ bytes: U8[>..], _ indent: String) {
+    let digits = "0123456789abcdef".utf8Bytes()
+    t.appendLine("\(indent)files.append(ProtoFileDescriptor([")
+    var at = 0
+    while at < bytes.count {
+        var line: U8[>..] = []
+        let end = at + 16 < bytes.count ? at + 16 : bytes.count
+        for k in at..<end {
+            if k > at {
+                line.append(0x20)
+            }
+
+            line.append(contentsOf: [0x30, 0x78, digits[Int(bytes[k] >> 4)], digits[Int(bytes[k] & 15)], 0x2C])
+        }
+
+        t.appendLine("\(indent)    " + String.fromUtf8Lossy(line))
+        at = end
+    }
+
+    t.appendLine("\(indent)]))")
+}

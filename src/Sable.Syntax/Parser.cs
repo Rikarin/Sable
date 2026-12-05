@@ -352,10 +352,7 @@ internal sealed class Parser {
         CompoundType,
 
         /// <summary>Whether a <c>where</c> item is a constraint, <see cref="ParseWhereItem" />; errors do not matter.</summary>
-        WhereConstraint,
-
-        /// <summary>Whether a <c>move(</c> is a call, <see cref="IsMoveCall" />; errors do not matter.</summary>
-        MoveCall
+        WhereConstraint
     }
 
     /// <summary>What an answer depends on besides the tokens and the nesting limit.</summary>
@@ -618,9 +615,19 @@ internal sealed class Parser {
             return left;
         }
 
+        // Right-associative: each operand to the right is a level deeper in
+        // the tree, so the nesting limit counts it as it counts brackets.
         var op = EatToken();
-        var right = ParseAssignment(); // right-associative
-        return new AssignmentExpressionGreen(left, op, right);
+        if (TooDeep()) {
+            return new AssignmentExpressionGreen(left, op, MissingExpression());
+        }
+
+        _nesting++;
+        try {
+            return new AssignmentExpressionGreen(left, op, ParseAssignment());
+        } finally {
+            _nesting--;
+        }
     }
 
     GreenNode ParseTernary() {
@@ -629,11 +636,28 @@ internal sealed class Parser {
             return condition;
         }
 
+        // Both branches nest, 'c ? c ? x : y : z' and 'c ? x : c ? y : z',
+        // and the limit counts them as it counts brackets.
         var question = EatToken();
-        var whenTrue = ParseExpression();
-        var colon = EatToken(SyntaxKind.ColonToken);
-        var whenFalse = ParseTernary();
-        return new ConditionalExpressionGreen(condition, question, whenTrue, colon, whenFalse);
+        if (TooDeep()) {
+            return new ConditionalExpressionGreen(
+                condition,
+                question,
+                MissingExpression(),
+                CreateMissing(SyntaxKind.ColonToken),
+                MissingExpression()
+            );
+        }
+
+        _nesting++;
+        try {
+            var whenTrue = ParseExpression();
+            var colon = EatToken(SyntaxKind.ColonToken);
+            var whenFalse = ParseTernary();
+            return new ConditionalExpressionGreen(condition, question, whenTrue, colon, whenFalse);
+        } finally {
+            _nesting--;
+        }
     }
 
     GreenNode ParseCoalesce() {
@@ -642,9 +666,19 @@ internal sealed class Parser {
             return left;
         }
 
+        // Right-associative, and counted against the nesting limit as
+        // ParseAssignment's operands are.
         var op = EatToken();
-        var right = ParseCoalesce(); // right-associative
-        return new BinaryExpressionGreen(left, op, right);
+        if (TooDeep()) {
+            return new BinaryExpressionGreen(left, op, MissingExpression());
+        }
+
+        _nesting++;
+        try {
+            return new BinaryExpressionGreen(left, op, ParseCoalesce());
+        } finally {
+            _nesting--;
+        }
     }
 
     /// <summary>
@@ -783,9 +817,11 @@ internal sealed class Parser {
             return new TryExpressionGreen(tryKeyword, marker, operand, catchKeyword, catchBody);
         }
 
-        // 'move(child, to: i)' calls a function named 'move': a labelled
-        // tuple, or one of several elements, moved and dropped is never what
-        // is meant. 'move(x)' and 'move (a, b)' are still the operator.
+        // 'move(child, to: i)' and 'move(x)' call a function named 'move':
+        // a tuple moved and dropped is never what is meant, and a method
+        // named 'move' is called bare as any other is. Where none is in
+        // scope, the binder makes 'move(x)' the operator; 'move (a, b)' and
+        // 'move x' are always the operator.
         if (IsMoveCall()) {
             return ParsePostfix(new IdentifierNameGreen(EatToken()));
         }
@@ -799,22 +835,16 @@ internal sealed class Parser {
     }
 
     /// <summary>
-    ///     True at a <c>move</c> written against a <c>(</c> whose group is a
-    ///     tuple rather than a parenthesised expression: <c>move()</c>,
-    ///     <c>move(a, b)</c>, <c>move(x, to: i)</c>. That is a call.
+    ///     True at a <c>move</c> written against a <c>(</c>: <c>move()</c>,
+    ///     <c>move(x)</c>, <c>move(x, to: i)</c>. That is a call, which the
+    ///     binder takes as the operator on its one argument only where no
+    ///     function named <c>move</c> is in scope (#511).
     /// </summary>
     bool IsMoveCall() =>
         At(SyntaxKind.MoveKeyword)
         && Peek(1).Kind == SyntaxKind.OpenParenToken
         && Current.TrailingTriviaWidth == 0
-        && Peek(1).LeadingTriviaWidth == 0
-        && Lookahead(
-            LookaheadKind.MoveCall,
-            static parser => {
-                parser.EatToken();
-                return parser.ParseParenthesizedOrTuple().Kind == SyntaxKind.TupleExpression;
-            }
-        );
+        && Peek(1).LeadingTriviaWidth == 0;
 
     static bool IsPrefixOperator(SyntaxKind kind) =>
         kind switch {
@@ -1751,7 +1781,10 @@ internal sealed class Parser {
                     );
                     continue;
 
-                case SyntaxKind.BangToken:
+                // A '!' or '[' that starts a statement begins that
+                // statement ('!flag', '[1, 2].forEach'), as for an
+                // expression's postfix operators: none is this type's suffix.
+                case SyntaxKind.BangToken when !AtStatementStart:
                     type = new ImplicitlyUnwrappedTypeGreen(type, EatToken());
                     continue;
 
@@ -1765,7 +1798,7 @@ internal sealed class Parser {
                     continue;
                 }
 
-                case SyntaxKind.OpenBracketToken:
+                case SyntaxKind.OpenBracketToken when !AtStatementStart:
                     type = ParseArraySuffix(type);
                     continue;
 
@@ -2189,15 +2222,47 @@ internal sealed class Parser {
                         break;
 
                     case SyntaxKind.CloseParenToken:
-                        if (parens.Count == 0 || !parens.Pop().IsType && Peek(1).Kind is not SyntaxKind.ArrowToken) {
+                        if (parens.Count == 0
+                            || !parens.Pop().IsType
+                            && Peek(1).Kind is not (SyntaxKind.ArrowToken or SyntaxKind.ThrowsKeyword or SyntaxKind.RethrowsKeyword)) {
                             return false;
                         }
 
                         break;
 
                     // What is in parentheses with an arrow in it is a type: '((Int) -> Bool)?'.
-                    case SyntaxKind.ArrowToken when Peek(-1).Kind is SyntaxKind.CloseParenToken:
+                    case SyntaxKind.ArrowToken
+                        when Peek(-1).Kind is SyntaxKind.CloseParenToken or SyntaxKind.ThrowsKeyword or SyntaxKind.RethrowsKeyword:
                         Holds();
+                        break;
+
+                    // A throwing function type, '(Int) throws -> Int', or one
+                    // that names its error, 'throws(E) -> Int'.
+                    case SyntaxKind.ThrowsKeyword or SyntaxKind.RethrowsKeyword
+                        when Peek(-1).Kind is SyntaxKind.CloseParenToken
+                             && Peek(1).Kind is SyntaxKind.ArrowToken or SyntaxKind.OpenParenToken:
+                        Holds();
+                        break;
+
+                    // An async function type, 'async (Int) -> Int': no
+                    // expression has 'async' before a parenthesis.
+                    case SyntaxKind.AsyncKeyword when Peek(1).Kind is SyntaxKind.OpenParenToken:
+                        Holds();
+                        break;
+
+                    // 'Int??', an optional of an optional, written against
+                    // its type and followed by what may follow a type: with a
+                    // space before it, or an operand after it, it is '??'
+                    // between two values, as in 'a < b ?? c > (d)'.
+                    case SyntaxKind.QuestionQuestionToken
+                        when !HasSpaceBeforeCurrent
+                             && Peek(1).Kind is SyntaxKind.GreaterToken
+                                 or SyntaxKind.GreaterGreaterToken
+                                 or SyntaxKind.CommaToken
+                                 or SyntaxKind.CloseParenToken
+                                 or SyntaxKind.CloseBracketToken
+                                 or SyntaxKind.QuestionToken
+                                 or SyntaxKind.AmpersandToken:
                         break;
 
                     // 'Buf<Int, 4>': a value given to a value generic parameter.
@@ -2285,50 +2350,65 @@ internal sealed class Parser {
     bool CanTakeTrailingClosure() =>
         !_noBrace && At(SyntaxKind.OpenBraceToken) && !AtStatementStart && !IsAccessorBlockAhead();
 
+    /// <summary>A subscript's <c>modify</c>: the identifier, in its accessor list.</summary>
+    internal static bool IsModifyAccessor(GreenToken token) =>
+        token.Kind == SyntaxKind.IdentifierToken && token.Text == SyntaxFacts.ModifyAccessorName;
+
     /// <summary>
     ///     True when the brace at the current token opens a property's accessors.
     /// </summary>
     /// <remarks>
     ///     `var tracked: Int = 0 { willSet { ... } }` has an initialiser and then
     ///     an accessor block, so the brace must not be read as a trailing closure
-    ///     on the initialiser. Swift decides the same way: by the first token
-    ///     inside the brace. None of these keywords is a valid expression, so the
-    ///     test is safe to apply everywhere.
+    ///     on the initialiser. Swift decides the same way: by the first tokens
+    ///     inside the brace. An accessor word is a name too, so it opens
+    ///     accessors only where an accessor follows it: a body
+    ///     (<c>set {</c>, <c>set =&gt;</c>, <c>set(v) {</c>) or another accessor
+    ///     (<c>get set</c>). <c>run { set }</c> is a closure that reads
+    ///     <c>set</c>, and <c>{ set(0) }</c> one that calls it.
     /// </remarks>
-    /// <summary>A subscript's <c>modify</c>: the identifier, in its accessor list.</summary>
-    internal static bool IsModifyAccessor(GreenToken token) =>
-        token.Kind == SyntaxKind.IdentifierToken && token.Text == SyntaxFacts.ModifyAccessorName;
+    bool IsAccessorBlockAhead() {
+        if (!IsAccessorKeyword(Peek(1).Kind)) {
+            return false;
+        }
 
-    bool IsAccessorBlockAhead() =>
-        Peek(1).Kind is SyntaxKind.GetKeyword
+        var next = 2;
+        if (Peek(next).Kind == SyntaxKind.OpenParenToken
+            && Peek(next + 1).Kind == SyntaxKind.IdentifierToken
+            && Peek(next + 2).Kind == SyntaxKind.CloseParenToken) {
+            next += 3;
+        }
+
+        var after = Peek(next).Kind;
+        return after is SyntaxKind.OpenBraceToken or SyntaxKind.FatArrowToken || IsAccessorKeyword(after);
+    }
+
+    static bool IsAccessorKeyword(SyntaxKind kind) =>
+        kind is SyntaxKind.GetKeyword
             or SyntaxKind.SetKeyword
             or SyntaxKind.WillSetKeyword
-            or SyntaxKind.DidSetKeyword
-        && !IsCallOfAccessorKeyword(1);
-
-    /// <summary>
-    ///     True when the accessor keyword at <paramref name="offset" /> is a
-    ///     call, <c>{ set(0) }</c>, rather than an accessor that names its
-    ///     parameter, <c>{ set(value) { ... } }</c>.
-    /// </summary>
-    bool IsCallOfAccessorKeyword(int offset) =>
-        Peek(offset + 1).Kind == SyntaxKind.OpenParenToken
-        && !(Peek(offset + 2).Kind == SyntaxKind.IdentifierToken
-            && Peek(offset + 3).Kind == SyntaxKind.CloseParenToken
-            && Peek(offset + 4).Kind is SyntaxKind.OpenBraceToken or SyntaxKind.FatArrowToken);
+            or SyntaxKind.DidSetKeyword;
 
     /// <summary>
     ///     Keywords that never begin an expression, so that where one is
     ///     wanted the word is a name: an accessor's (<c>set(0)</c> calls a
     ///     method), <c>open</c> and <c>any</c>.
     /// </summary>
+    /// <summary>
+    ///     A contextual keyword that begins no expression, so is a name where
+    ///     an expression is wanted: <c>set(0)</c>, <c>convenience + 1</c>.
+    ///     <c>unchecked</c> is a keyword only after an operand
+    ///     (<c>x unchecked as T</c>), and <c>comptime</c> only before the
+    ///     brace of a statement or declaration.
+    /// </summary>
     static bool IsSoftKeyword(SyntaxKind kind) =>
-        kind is SyntaxKind.GetKeyword
-            or SyntaxKind.SetKeyword
-            or SyntaxKind.WillSetKeyword
-            or SyntaxKind.DidSetKeyword
-            or SyntaxKind.OpenKeyword
-            or SyntaxKind.AnyKeyword;
+        IsAccessorKeyword(kind)
+        || kind is SyntaxKind.OpenKeyword
+            or SyntaxKind.AnyKeyword
+            or SyntaxKind.ConvenienceKeyword
+            or SyntaxKind.AssociatedtypeKeyword
+            or SyntaxKind.UncheckedKeyword
+            or SyntaxKind.ComptimeKeyword;
 
     /// <summary>
     ///     True for a closure capture list: <c>[weak self] { ... }</c>.
@@ -2522,12 +2602,18 @@ internal sealed class Parser {
                 case SyntaxKind.GreaterToken:
                 case SyntaxKind.GreaterGreaterToken:
                 case SyntaxKind.QuestionToken:
+                // 'Int??', an optional of an optional.
+                case SyntaxKind.QuestionQuestionToken:
                 case SyntaxKind.BangToken:
                 case SyntaxKind.AmpersandToken:
                 case SyntaxKind.PipeToken:
                 case SyntaxKind.OpenBracketToken:
                 case SyntaxKind.CloseBracketToken:
                 case SyntaxKind.DotDotToken:
+                // 'Int[>..<]'.
+                case SyntaxKind.DotDotLessToken:
+                // 'async (Int) -> Int'.
+                case SyntaxKind.AsyncKeyword:
                 case SyntaxKind.SomeKeyword:
                 case SyntaxKind.AnyKeyword:
                 case SyntaxKind.RefKeyword:
@@ -2800,7 +2886,7 @@ internal sealed class Parser {
     GreenNode ParseNamedPattern() {
         var segments = CountNameSegments();
 
-        if (Peek(segments * 2 - 1).Kind == SyntaxKind.OpenBraceToken) {
+        if (IsRecordPatternBrace(segments * 2 - 1)) {
             return ParseRecordPattern(ParseTypeNameSegments(segments));
         }
 
@@ -2814,6 +2900,56 @@ internal sealed class Parser {
         var name = EatMemberName();
         var arguments = At(SyntaxKind.OpenParenToken) ? ParsePatternArgumentList() : null;
         return new UnionCasePatternGreen(qualifier, dot, name, arguments);
+    }
+
+    /// <summary>
+    ///     Whether the brace <paramref name="offset" /> tokens ahead, after a
+    ///     name, opens a record pattern.
+    /// </summary>
+    /// <remarks>
+    ///     Where a brace opens the statement's body, as after <c>catch e</c>,
+    ///     it is a record pattern only if what follows its closing brace can
+    ///     follow a pattern there: the body after <c>catch P { x }</c>, the
+    ///     <c>=</c> of <c>if case</c>, the <c>in</c> of <c>for</c>, the
+    ///     <c>=&gt;</c> of a match arm, and so on. Otherwise it is the body.
+    /// </remarks>
+    bool IsRecordPatternBrace(int offset) {
+        if (Peek(offset).Kind != SyntaxKind.OpenBraceToken) {
+            return false;
+        }
+
+        if (!_noBrace) {
+            return true;
+        }
+
+        var depth = 0;
+        for (var at = offset;; at++) {
+            var token = Peek(at);
+            switch (token.Kind) {
+                case SyntaxKind.EndOfFile:
+                    return false;
+
+                case SyntaxKind.OpenBraceToken:
+                    depth++;
+                    continue;
+
+                case SyntaxKind.CloseBraceToken:
+                    depth--;
+                    if (depth > 0) {
+                        continue;
+                    }
+
+                    return !token.TerminatesStatement
+                           && Peek(at + 1).Kind is SyntaxKind.OpenBraceToken
+                               or SyntaxKind.WhereKeyword
+                               or SyntaxKind.EqualsToken
+                               or SyntaxKind.InKeyword
+                               or SyntaxKind.CommaToken
+                               or SyntaxKind.FatArrowToken
+                               or SyntaxKind.ColonToken
+                               or SyntaxKind.QuestionToken;
+            }
+        }
     }
 
     /// <summary>Counts the identifiers in an <c>ident ('.' ident)*</c> run.</summary>
@@ -3110,7 +3246,8 @@ internal sealed class Parser {
             case SyntaxKind.UnsafeKeyword:
                 return new UnsafeStatementGreen(EatToken(), ParseBlock());
 
-            case SyntaxKind.ComptimeKeyword:
+            // Otherwise 'comptime' is a name: 'comptime + 1'.
+            case SyntaxKind.ComptimeKeyword when Peek(1).Kind == SyntaxKind.OpenBraceToken:
                 return new ComptimeStatementGreen(EatToken(), ParseBlock());
 
             case SyntaxKind.ReturnKeyword: {
@@ -4630,11 +4767,7 @@ internal sealed class Parser {
 
         // 'modify' is a word only here, where it names an accessor: elsewhere
         // it is an identifier, as Dictionary's 'modify(_:default:_:)' is.
-        var keyword = Current.Kind is SyntaxKind.GetKeyword
-            or SyntaxKind.SetKeyword
-            or SyntaxKind.WillSetKeyword
-            or SyntaxKind.DidSetKeyword
-            || IsModifyAccessor(Current)
+        var keyword = IsAccessorKeyword(Current.Kind) || IsModifyAccessor(Current)
             ? EatToken()
             : EatToken(SyntaxKind.GetKeyword);
 
@@ -4759,6 +4892,15 @@ internal sealed class Parser {
             var spec = inner[covered..];
             format = new GreenToken(SyntaxKind.InterpolationFormatToken, spec, [], [], spec[1..]);
             covered = inner.Length;
+        }
+
+        // Anything else after the expression, '\(a b)', is an error, as two
+        // expressions with nothing between them are anywhere else.
+        if (covered < inner.Length && inner_parser.Current.Kind != SyntaxKind.EndOfFile) {
+            inner_parser.ReportUnexpected(
+                ErrorCode.ERR_UnexpectedTrailingTokens,
+                $"unexpected '{inner_parser.DescribeCurrent()}' after the end of the interpolated expression"
+            );
         }
 
         // An unterminated hole is already reported, and what it swallowed up

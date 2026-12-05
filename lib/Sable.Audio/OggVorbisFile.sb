@@ -1,0 +1,136 @@
+module Sable.Audio
+
+/// An Ogg Vorbis file (the Vorbis I specification's Appendix A): each
+/// logical stream's three headers read, and its audio decoded with the
+/// granule positions cutting its ends, as libvorbis has it: where the first
+/// page with a position gives more than it, the excess is taken from the
+/// front of that page's last packet, and the last packet's position ends
+/// the stream. Streams chained one
+/// after another are decoded one after another, if all are of one rate and
+/// channel count. Every page's CRC is checked.
+///
+/// ```sable
+/// fn decodeFile(_ bytes: U8[:]) throws(AudioError) -> AudioBuffer {
+///     let file = try OggVorbisFile(parsing: bytes)
+///     _ = file.vendor
+///     return try file.decode()
+/// }
+/// ```
+public struct OggVorbisFile {
+    /// Frames a second, of the first stream.
+    public let sampleRate: Int
+
+    /// How many channels each frame has, of the first stream.
+    public let channels: Int
+
+    /// The first stream's encoder, and comments.
+    public let vendor: String
+    public let comments: String[>..]
+
+    /// How many streams are chained in the file.
+    public let streamCount: Int
+
+    // The file, read again to decode.
+    let bytes: U8[>..]
+
+    /// Reads the file's pages, checking each, and the first stream's headers.
+    public init(parsing bytes: U8[:]) throws(AudioError) {
+        self.bytes = U8[>..](bytes)
+        var reader = OggReader(bytes, chained: true)
+        let decoder = try OggVorbisFile.headers(&reader)
+        sampleRate = decoder.sampleRate
+        channels = decoder.channels
+        vendor = decoder.vendor
+        comments = decoder.comments
+        var streams = 1
+        while let _ = try reader.next() {
+            if reader.startsStream {
+                streams += 1
+            }
+        }
+
+        streamCount = streams
+    }
+
+    static fn headers(_ reader: inout OggReader) throws(AudioError) -> VorbisDecoder {
+        guard let identification = try reader.next() else {
+            throw AudioError.Truncated
+        }
+
+        guard let comments = try reader.next() else {
+            throw AudioError.Truncated
+        }
+
+        guard let setup = try reader.next() else {
+            throw AudioError.Truncated
+        }
+
+        return try VorbisDecoder(identification: identification, comments: comments, setup: setup)
+    }
+
+    /// Every stream decoded, one after another.
+    public fn decode() throws(AudioError) -> AudioBuffer {
+        var reader = OggReader(bytes, chained: true)
+        var output: F32[>..] = []
+        var more = true
+        var first = true
+        while more {
+            var decoder = try OggVorbisFile.headers(&reader)
+            if !first && (decoder.sampleRate != sampleRate || decoder.channels != channels) {
+                throw AudioError.Unsupported("a chain of Vorbis streams of more than one rate or channel count")
+            }
+
+            first = false
+            // As libvorbis: the position known so far (-1 before a page has
+            // given one), and the frames decoded.
+            var position = -1
+            var produced = 0
+            more = false
+            while let packet = try reader.next() {
+                if reader.startsStream {
+                    // The next stream's first header: read again from it.
+                    more = true
+                    reader.pushBack(packet)
+                    break
+                }
+
+                let at = output.count
+                let frames = try decoder.decode(packet, into: &output)
+                produced += frames
+                let granule = reader.endsPage ? reader.pageGranule : -1
+                let last = reader.endsPage && reader.endsStream
+                if position < 0 {
+                    if granule >= 0 {
+                        position = granule
+                        if produced > granule {
+                            // A short first page: the end cut where it is
+                            // also the last, else the beginning; of this
+                            // packet's frames only.
+                            let extra = (produced - granule).min(other: frames)
+                            if last {
+                                output.removeLast(extra * channels)
+                            } else {
+                                for i in 0..<((frames - extra) * channels) {
+                                    output[at + i] = output[at + extra * channels + i]
+                                }
+
+                                output.removeLast(extra * channels)
+                            }
+                        }
+                    }
+                } else {
+                    position += frames
+                    if granule >= 0 && position != granule {
+                        if position > granule && last {
+                            output.removeLast((position - granule).min(other: frames) * channels)
+                        }
+
+                        position = granule
+                    }
+                }
+            }
+        }
+
+        return AudioBuffer(samples: output, channels: channels, sampleRate: sampleRate)
+    }
+}

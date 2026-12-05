@@ -1,0 +1,278 @@
+module OggOpusFileTests
+
+// OggOpusFile (Sable.Audio): files written here, by a small Ogg writer, of
+// packets of RFC 6716's test vectors (opus/), read back to what the decoder
+// makes of the packets, less the pre-skip and past the last granule
+// position, at the output gain; and files damaged one way after another,
+// each refused for what is wrong.
+
+import Sable.Audio
+import Sable.IO
+import Sable.Testing
+
+fn excerptPackets(_ name: String) -> U8[>..][>..] {
+    var up = ""
+    for _ in 0..<8 {
+        if File.exists("\(up)tests/lib/Sable.Audio/opus/celt.bit") {
+            break
+        }
+
+        up = up + "../"
+    }
+
+    let bytes = try! File.readBytes("\(up)tests/lib/Sable.Audio/opus/\(name).bit")
+    var all: U8[>..][>..] = []
+    var at = 0
+    while at + 8 <= bytes.count {
+        let length = Int(bytes[at]) << 24 | Int(bytes[at + 1]) << 16 | Int(bytes[at + 2]) << 8 | Int(bytes[at + 3])
+        all.append(U8[>..](bytes[at + 8..<at + 8 + length]))
+        at += 8 + length
+    }
+
+    return all
+}
+
+// ---- An Ogg writer -----------------------------------------------------------
+
+fn oggCrc(_ page: U8[>..]) -> Int {
+    var crc = 0
+    for byte in page {
+        crc ^= Int(byte) << 24
+        for _ in 0..<8 {
+            crc = (crc & 0x8000_0000) != 0 ? ((crc << 1) ^ 0x04C1_1DB7) & 0xFFFF_FFFF : (crc << 1) & 0xFFFF_FFFF
+        }
+    }
+
+    return crc
+}
+
+fn appendLittle(_ bytes: inout U8[>..], _ v: Int, _ count: Int) {
+    for i in 0..<count {
+        bytes.append(U8((v >> (8 * i)) & 0xFF))
+    }
+}
+
+// A page of `segments`' sizes over `body`.
+fn page(_ body: U8[>..], segments: Int[>..], type: Int, granule: Int, serial: Int, sequence: Int) -> U8[>..] {
+    var bytes: U8[>..] = [0x4F, 0x67, 0x67, 0x53, 0, U8(type)]
+    appendLittle(&bytes, granule, 8)
+    appendLittle(&bytes, serial, 4)
+    appendLittle(&bytes, sequence, 4)
+    appendLittle(&bytes, 0, 4)
+    bytes.append(U8(segments.count))
+    for s in segments {
+        bytes.append(U8(s))
+    }
+
+    bytes.append(contentsOf: body)
+    let crc = oggCrc(bytes)
+    for i in 0..<4 {
+        bytes[22 + i] = U8((crc >> (8 * i)) & 0xFF)
+    }
+
+    return bytes
+}
+
+struct OggWriter {
+    var bytes: U8[>..] = []
+    var serial = 0x1234
+    var sequence = 0
+
+    // Packets on a page of their own, or split across pages where the
+    // segments come to more than `perPage`.
+    mutating fn write(_ packets: U8[>..][>..], granule: Int, first: Bool = false, last: Bool = false, perPage: Int = 255) {
+        var body: U8[>..] = []
+        var segments: Int[>..] = []
+        var continued = false
+        var type = first ? 2 : 0
+        for (n, packet) in packets.enumerated() {
+            var left = packet.count
+            var at = 0
+            while true {
+                let size = left.min(other: 255)
+                segments.append(size)
+                body.append(contentsOf: packet[at..<at + size])
+                at += size
+                left -= size
+                if segments.count == perPage {
+                    let ends = size < 255
+                    let isLast = ends && n == packets.count - 1
+                    bytes.append(contentsOf: page(body, segments: segments, type: type | (continued ? 1 : 0) | (isLast && last ? 4 : 0), granule: isLast ? granule : -1, serial: serial, sequence: sequence))
+                    sequence += 1
+                    body = []
+                    segments = []
+                    continued = !ends
+                    type = 0
+                }
+
+                if size < 255 {
+                    break
+                }
+            }
+        }
+
+        if segments.count > 0 {
+            bytes.append(contentsOf: page(body, segments: segments, type: type | (continued ? 1 : 0) | (last ? 4 : 0), granule: granule, serial: serial, sequence: sequence))
+            sequence += 1
+        }
+    }
+}
+
+fn head(channels: Int = 2, preSkip: Int = 312, gain: Int = 0, family: Int = 0) -> U8[>..] {
+    var bytes = "OpusHead".utf8Bytes()
+    bytes.append(1)
+    bytes.append(U8(channels))
+    appendLittle(&bytes, preSkip, 2)
+    appendLittle(&bytes, 48000, 4)
+    appendLittle(&bytes, gain & 0xFFFF, 2)
+    bytes.append(U8(family))
+    if family == 1 {
+        bytes.append(contentsOf: [1, U8(channels - 1), 0, 1] as U8[>..])
+    }
+
+    return bytes
+}
+
+fn tags() -> U8[>..] {
+    var bytes = "OpusTags".utf8Bytes()
+    appendLittle(&bytes, 4, 4)
+    bytes.append(contentsOf: "test".utf8Bytes())
+    appendLittle(&bytes, 0, 4)
+    return bytes
+}
+
+// A file of the packets, its last granule position `end`.
+fn file(_ packets: U8[>..][>..], head header: U8[>..] = head(), end: Int, perPage: Int = 255) -> U8[>..] {
+    var writer = OggWriter()
+    writer.write([header], granule: 0, first: true)
+    writer.write([tags()], granule: 0)
+    writer.write(packets, granule: end, last: true, perPage: perPage)
+    return writer.bytes
+}
+
+fn decodedDirectly(_ packets: U8[>..][>..], channels: Int = 2) -> F32[>..] {
+    var decoder = try! OpusDecoder(sampleRate: 48000, channels: channels)
+    var samples: F32[>..] = []
+    for packet in packets {
+        _ = try! decoder.decode(packet, into: &samples)
+    }
+
+    return samples
+}
+
+// ---- Reading -------------------------------------------------------------------
+
+@test(arguments: [255, 3, 1])
+fn aFileIsItsPacketsDecodedLessThePreSkipAndPastTheEnd(_ perPage: Int) throws(AudioError) {
+    // CELT packets of up to 1275 bytes, laced across segments and pages.
+    let packets = excerptPackets("celt")
+    let all = decodedDirectly(packets)
+    let end = all.count / 2 - 500
+    let read = try OggOpusFile(parsing: file(packets, end: end, perPage: perPage))
+    expect(read.channels == 2 && read.preSkip == 312 && read.inputSampleRate == 48000 && read.outputGain == 0)
+    let buffer = try read.decode()
+    expect(buffer.sampleRate == 48000 && buffer.channels == 2)
+    assertEqual(buffer.frameCount, end - 312)
+    expect(buffer.samples == all[2 * 312..<2 * end])
+}
+
+@test
+fn theOutputGainIsApplied() throws(AudioError) {
+    let packets = excerptPackets("silk-nb")
+    let plain = try OggOpusFile(parsing: file(packets, head: head(channels: 1, preSkip: 0), end: 40 * 2880)).decode()
+    // 6.0206 dB, in 1/256 dB: twice as loud.
+    let louder = try OggOpusFile(parsing: file(packets, head: head(channels: 1, preSkip: 0, gain: 1541), end: 40 * 2880)).decode()
+    assertEqual(plain.frameCount, 40 * 2880)
+    assertEqual(louder.frameCount, plain.frameCount)
+    for i in 0..<plain.samples.count {
+        expect((louder.samples[i] - 2 * plain.samples[i]).abs() < 0.0001)
+    }
+
+    let quieter = try OggOpusFile(parsing: file(packets, head: head(channels: 1, preSkip: 0, gain: -1541), end: 40 * 2880))
+    expect(quieter.outputGain == -1541)
+}
+
+@test
+fn mappingFamilyOneOfStereoIsRead() throws(AudioError) {
+    let packets = excerptPackets("hybrid")
+    let read = try OggOpusFile(parsing: file(packets, head: head(family: 1), end: 1000))
+    expect(try read.decode().frameCount == 1000 - 312)
+}
+
+@test
+fn anotherStreamsPagesArePassedOver() throws(AudioError) {
+    let packets = excerptPackets("silk-to-hybrid")
+    var writer = OggWriter()
+    writer.write([head()], granule: 0, first: true)
+    var other = OggWriter()
+    other.serial = 99
+    other.write([[1, 2, 3]], granule: 0, first: true)
+    writer.bytes.append(contentsOf: other.bytes)
+    writer.write([tags()], granule: 0)
+    writer.write(packets, granule: 5000, last: true)
+    let all = decodedDirectly(packets)
+    expect(try OggOpusFile(parsing: writer.bytes).decode().samples == all[2 * 312..<2 * 5000])
+}
+
+@test
+fn aDamagedFileIsRefusedForWhatIsWrong() {
+    let packets = excerptPackets("silk-nb")[0..<3]
+    let good = file(U8[>..][>..](packets), end: 8000)
+    expectThrows(AudioError.Corrupt("no OpusHead first")) { _ = try OggOpusFile(parsing: []) }
+    var flipped = good
+    flipped[good.count - 1] ^= 1
+    expectThrows(AudioError.Corrupt("an Ogg page whose CRC is not its own")) { _ = try OggOpusFile(parsing: flipped) }
+    expectThrows(AudioError.Truncated) { _ = try OggOpusFile(parsing: good[0..<good.count - 1]) }
+    expectThrows(AudioError.Truncated) { _ = try OggOpusFile(parsing: good[0..<20]) }
+    var notOgg = good
+    notOgg[0] = 0x58
+    expectThrows(AudioError.Corrupt("no Ogg page where one should start")) { _ = try OggOpusFile(parsing: notOgg) }
+    expectThrows(AudioError.Unsupported("Ogg Opus of 3 channels in mapping family 0")) {
+        _ = try OggOpusFile(parsing: file(U8[>..][>..](packets), head: head(channels: 3), end: 8000))
+    }
+    expectThrows(AudioError.Unsupported("Ogg Opus of more than one stream")) {
+        var two = head(family: 1)
+        two[19] = 2
+        _ = try OggOpusFile(parsing: file(U8[>..][>..](packets), head: two, end: 8000))
+    }
+
+    var tagsFirst = OggWriter()
+    tagsFirst.write([tags()], granule: 0, first: true)
+    expectThrows(AudioError.Corrupt("no OpusHead first")) { _ = try OggOpusFile(parsing: tagsFirst.bytes) }
+    var noTags = OggWriter()
+    noTags.write([head()], granule: 0, first: true)
+    noTags.write([head()], granule: 0)
+    expectThrows(AudioError.Corrupt("no OpusTags second")) { _ = try OggOpusFile(parsing: noTags.bytes) }
+    var notBegun = OggWriter()
+    notBegun.write([head()], granule: 0)
+    expectThrows(AudioError.Corrupt("an Ogg stream that does not begin")) { _ = try OggOpusFile(parsing: notBegun.bytes) }
+}
+
+@test
+fn aPacketMustBeCarriedOnAsItsPagesSay() {
+    // A packet of 300 bytes split over two pages, the second not marked as
+    // carrying it on; and a page marked so with nothing to carry on.
+    var bytes = page(head(), segments: [19], type: 2, granule: 0, serial: 1, sequence: 0)
+    bytes.append(contentsOf: page(tags(), segments: [tags().count], type: 0, granule: 0, serial: 1, sequence: 1))
+    let long = U8[>..](repeating: 0xFC, count: 300)
+    var broken = bytes
+    broken.append(contentsOf: page(U8[>..](long[0..<255]), segments: [255], type: 0, granule: -1, serial: 1, sequence: 2))
+    broken.append(contentsOf: page(U8[>..](long[255..<300]), segments: [45], type: 0, granule: 960, serial: 1, sequence: 3))
+    expectThrows(AudioError.Corrupt("an Ogg packet not carried on")) { _ = try OggOpusFile(parsing: broken) }
+    var stray = bytes
+    stray.append(contentsOf: page([0xFC, 0xFF], segments: [2], type: 1, granule: 960, serial: 1, sequence: 2))
+    expectThrows(AudioError.Corrupt("an Ogg page carrying on a packet not begun")) { _ = try OggOpusFile(parsing: stray) }
+    var cut = bytes
+    cut.append(contentsOf: page(U8[>..](long[0..<255]), segments: [255], type: 0, granule: -1, serial: 1, sequence: 2))
+    expectThrows(AudioError.Truncated) { _ = try OggOpusFile(parsing: cut) }
+}
+
+@test
+fn aNewerVersionIsRefused() {
+    var bytes = page(head(), segments: [19], type: 2, granule: 0, serial: 1, sequence: 0)
+    bytes[4] = 1
+    expectThrows(AudioError.Unsupported("Ogg of version 1")) { _ = try OggOpusFile(parsing: bytes) }
+    var header = head()
+    header[8] = 0x10
+    expectThrows(AudioError.Unsupported("Ogg Opus of version 16")) { _ = try OggOpusFile(parsing: file([], head: header, end: 0)) }
+}

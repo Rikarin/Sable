@@ -1,0 +1,244 @@
+module OtelSupport
+
+// What the tests of Sable.Diagnostics.OpenTelemetry share: a collector of
+// OTLP over HTTP/1.1 on loopback, which keeps each request and answers it
+// as a test says, and a way to read protobuf messages by their field
+// numbers, to look at what was sent.
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Net
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Serialize.Protobuf
+import Sable.Text
+
+/// A request as the collector read it: the path, the header fields, and the
+/// body, gunzipped where it came gzipped.
+public struct Collected: Sendable {
+    public let path: String
+    public let headers: HttpHeaders
+    public let body: U8[>..]
+}
+
+/// A collector on loopback, at a port of the system's choosing: it answers
+/// each request with the next status it is given, 200 once they run kept.
+@immutable
+public final class TestCollector {
+    let listener: TcpListener
+    let kept: Mutex<Collected[>..]> = Mutex([])
+    let statuses: Mutex<Int[>..]>
+
+    public init(statuses: Int[>..] = []) {
+        listener = try! TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+        self.statuses = Mutex(statuses)
+    }
+
+    /// Where an exporter sends to it.
+    public var endpoint: String => "http://127.0.0.1:\(listener.port)"
+
+    public var requests: Collected[>..] => kept.withLock { $0 }
+
+    /// The connections answered, each as it comes, until there have been
+    /// so many: a task, to be awaited once the client is done.
+    public fn serve(connections: Int = 1) -> Task<Void> {
+        return Task.spawn {
+            // Each answered as it comes: an exporter of each signal may
+            // hold a connection open while another's waits.
+            var answering: Task<Void>[>..] = []
+            for _ in 0..<connections {
+                guard let tcp = try? await self.listener.accept() else {
+                    break
+                }
+
+                answering.append(Task.spawn { await self.answer(tcp) })
+            }
+
+            for task in answering {
+                await task.value
+            }
+        }
+    }
+
+    fn answer(_ tcp: TcpStream) async {
+        let reader = Http1Reader(tcp)
+        while true {
+            do {
+                guard let head = try await reader.readRequestHead() else {
+                    break
+                }
+
+                var body = try await reader.body(try Http1.requestFraming(head)).bytes()
+                if head.headers["Content-Encoding"] == "gzip" {
+                    body = try Gzip.decompress(body)
+                }
+
+                kept.withLock { $0.append(Collected(path: head.target, headers: head.headers, body: body)) }
+                let status = statuses.withLock { all in all.isEmpty ? 200 : all.remove(at: 0) }
+                var headers = HttpHeaders()
+                headers.set("Content-Length", "0")
+                try await tcp.write(Http1.responseHead(Http1ResponseHead(HttpStatus(code: status), headers: headers)))
+            } catch {
+                break
+            }
+        }
+
+        tcp.close()
+    }
+}
+
+/// A client handler that takes no proxy from the environment.
+public fn directHandler() -> HttpClientHandler {
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    return HttpClientHandler(options: options)
+}
+
+/// A protobuf message read by field number: each field's values, as the
+/// bytes of a length-delimited one, or the number of a varint or a fixed one.
+public struct Message: Sendable {
+    public let bytes: U8[>..]
+
+    public init(_ bytes: U8[>..]) {
+        self.bytes = bytes
+    }
+
+    /// The embedded messages, or strings' bytes, of the field.
+    public fn all(_ field: Int) -> Message[>..] {
+        var found: Message[>..] = []
+        var reader = ProtoReader(bytes)
+        while let tag = try! reader.next() {
+            if tag.field == field && tag.wire == .LengthDelimited {
+                found.append(Message(try! reader.readBytes()))
+            } else {
+                try! reader.skip()
+            }
+        }
+
+        return found
+    }
+
+    /// The first embedded message of the field.
+    public fn one(_ field: Int) -> Message {
+        return all(field)[0]
+    }
+
+    /// Whether the field is there.
+    public fn has(_ field: Int) -> Bool {
+        var reader = ProtoReader(bytes)
+        while let tag = try! reader.next() {
+            if tag.field == field {
+                return true
+            }
+
+            try! reader.skip()
+        }
+
+        return false
+    }
+
+    /// The field's value as a string.
+    public fn text(_ field: Int) -> String {
+        return String.fromUtf8Lossy(one(field).bytes)
+    }
+
+    /// The field's value as a number: a varint's, a fixed one's bits.
+    public fn number(_ field: Int) -> U64 {
+        var reader = ProtoReader(bytes)
+        while let tag = try! reader.next() {
+            if tag.field == field {
+                return match tag.wire {
+                    case .Varint  => try! reader.readVarint()
+                    case .Fixed64 => try! reader.readRawFixed64()
+                    case .Fixed32 => U64(try! reader.readRawFixed32())
+                    default       => 0
+                }
+            }
+
+            try! reader.skip()
+        }
+
+        return 0
+    }
+
+    /// A double field's value.
+    public fn double(_ field: Int) -> F64 {
+        return F64.fromBits(number(field))
+    }
+
+    /// The attributes of the field, as "key=value" with the value's kind:
+    /// "k=s:text", "k=b:true", "k=i:3", "k=d:0.5".
+    public fn attributes(_ field: Int) -> String[>..] {
+        var all: String[>..] = []
+        for kv in self.all(field) {
+            let value = kv.one(2)
+            var text = "?"
+            if value.has(1) {
+                text = "s:" + value.text(1)
+            } else if value.has(2) {
+                text = "b:\(value.number(2) != 0)"
+            } else if value.has(3) {
+                text = "i:\(Int(value.number(3)))"
+            } else if value.has(4) {
+                text = "d:\(value.double(4))"
+            }
+
+            all.append(kv.text(1) + "=" + text)
+        }
+
+        return all
+    }
+}
+
+/// The JSON indented, a member a line, for a snapshot whose diff shows
+/// which field changed.
+public fn indented(_ json: String) -> String {
+    guard let value = try? Sable.Serialize.parse(bytes: json.utf8.toArray()) else {
+        return json
+    }
+
+    return renderWith(value, pretty(2))
+}
+
+/// The JSON with the string values of the keys, wherever they are, made
+/// "0": the times a test cannot choose.
+public fn zeroed(_ json: String, _ keys: String[:]) -> String {
+    var bytes = json.utf8.toArray()
+    for key in keys {
+        let marker = ("\"" + key + "\":\"").utf8.toArray()
+        var kept: U8[>..] = []
+        var i = 0
+        while i < bytes.count {
+            if startsAt(bytes, i, marker) {
+                kept.append(contentsOf: marker)
+                kept.append(0x30)
+                i += marker.count
+                while i < bytes.count && bytes[i] != 0x22 {
+                    i += 1
+                }
+            } else {
+                kept.append(bytes[i])
+                i += 1
+            }
+        }
+
+        bytes = kept
+    }
+
+    return String.fromUtf8Lossy(bytes)
+}
+
+fn startsAt(_ bytes: U8[>..], _ at: Int, _ marker: U8[>..]) -> Bool {
+    if at + marker.count > bytes.count {
+        return false
+    }
+
+    for j in 0..<marker.count {
+        if bytes[at + j] != marker[j] {
+            return false
+        }
+    }
+
+    return true
+}

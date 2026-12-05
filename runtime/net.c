@@ -20,6 +20,8 @@ static _Thread_local int64_t net_last_status;
 // datagram with it was cut short: taken before the task suspends.
 static _Thread_local PlatformAddress net_last_address;
 static _Thread_local bool net_last_truncated;
+static _Thread_local uint8_t net_last_ecn;
+static _Thread_local int64_t net_last_segment;
 
 int64_t sable_net_status(void) {
     return net_last_status;
@@ -34,7 +36,8 @@ int64_t sable_net_error_code(void) {
 }
 
 // A part of the address: 0 its family, 1 and 2 its high and low halves, 3
-// its scope, 4 its port; 5, whether the datagram was cut short.
+// its scope, 4 its port; 5, whether the datagram was cut short; 6, its
+// ECN codepoint; 7, the size of each datagram it is, if several came as one.
 int64_t sable_net_address(int64_t part) {
     switch (part) {
         case 0: return net_last_address.family;
@@ -42,7 +45,9 @@ int64_t sable_net_address(int64_t part) {
         case 2: return (int64_t)net_last_address.low;
         case 3: return net_last_address.scope;
         case 4: return net_last_address.port;
-        default: return net_last_truncated;
+        case 5: return net_last_truncated;
+        case 6: return net_last_ecn;
+        default: return net_last_segment;
     }
 }
 
@@ -296,7 +301,7 @@ int64_t sable_net_write(int64_t handle, const SableArray *buffer, int64_t start,
 }
 
 // A datagram sent: how many bytes; or 0, with net_status saying how it went.
-int64_t sable_net_send(int64_t handle, const SableArray *buffer, int64_t start, int64_t count, int64_t family, int64_t high, int64_t low, int64_t scope, int64_t port, const SableString *path) {
+int64_t sable_net_send(int64_t handle, const SableArray *buffer, int64_t start, int64_t count, int64_t family, int64_t high, int64_t low, int64_t scope, int64_t port, const SableString *path, int64_t segment) {
     PlatformAddress address;
     if (!net_make_address(&address, family, high, low, scope, port, path)) {
         return 0;
@@ -310,7 +315,7 @@ int64_t sable_net_send(int64_t handle, const SableArray *buffer, int64_t start, 
         return 0;
     }
 
-    int64_t sent = socket_send_to(at, count == 0 ? (const void *)"" : slice_bytes(buffer, start), count, &address);
+    int64_t sent = socket_send_to(at, count == 0 ? (const void *)"" : slice_bytes(buffer, start), count, &address, source->ecn, segment > 0 && segment < count ? segment : 0);
     if (sent == IO_WOULD_BLOCK) {
         io_would_block(source, 1, ticks);
     }
@@ -332,13 +337,186 @@ SableArray *sable_net_receive(int64_t handle, int64_t most, const SableMetadata 
 
     char buffer[65536];
     most = most < 0 ? 0 : most > (int64_t)sizeof buffer ? (int64_t)sizeof buffer : most;
-    int64_t got = socket_receive(at, buffer, most, &net_last_address, &net_last_truncated);
+    net_last_ecn = source->ecn;
+    net_last_segment = source->coalesce;
+    int64_t got = socket_receive(at, buffer, most, &net_last_address, &net_last_truncated, &net_last_ecn, &net_last_segment);
     if (got == IO_WOULD_BLOCK) {
         io_would_block(source, 0, ticks);
     }
 
     io_end(source);
     return net_bytes(buffer, net_result(got), type);
+}
+
+// A datagram received to 'into', no more of it than 'most' bytes, how
+// many, and whom it is from, as sable_net_receive has it; or 0, with
+// net_status saying how it went. The caller has made the bytes its own to
+// write.
+int64_t sable_net_receive_into(int64_t handle, char *into, int64_t most) {
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 0, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    net_last_ecn = source->ecn;
+    net_last_segment = source->coalesce;
+    int64_t got = socket_receive(at, into, most < 0 ? 0 : most, &net_last_address, &net_last_truncated, &net_last_ecn, &net_last_segment);
+    if (got == IO_WOULD_BLOCK) {
+        io_would_block(source, 0, ticks);
+    }
+
+    io_end(source);
+    int64_t result = net_result(got);
+    return result > 0 ? result : 0;
+}
+
+// The datagrams sent one by one, as a system with no sendmmsg sends them:
+// how many went before one would block or failed; IO_WOULD_BLOCK or the
+// failure if none did.
+static int64_t socket_send_each(PlatformSocket socket, const char *bytes, const int64_t *sizes, int64_t count, const PlatformAddress *address, uint8_t ecn) {
+    int64_t at = 0;
+    for (int64_t i = 0; i < count; i++) {
+        int64_t sent = socket_send_to(socket, bytes + at, sizes[i], address, ecn, 0);
+        if (sent < 0) {
+            return i > 0 ? i : sent;
+        }
+
+        at += sizes[i];
+    }
+
+    return count;
+}
+
+// The datagrams waiting received one by one, as a system with no recvmmsg
+// receives them: how many came before one would block.
+static int64_t socket_receive_each(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received) {
+    bool askEcn = received[0].ecn != 0;
+    int64_t askSegment = received[0].segment;
+    for (int64_t i = 0; i < most; i++) {
+        received[i].ecn = askEcn ? 1 : 0;
+        received[i].segment = askSegment;
+        int64_t got = socket_receive(socket, bytes + i * slot, slot, &received[i].from, &received[i].truncated, &received[i].ecn, &received[i].segment);
+        if (got < 0) {
+            return i > 0 ? i : got;
+        }
+
+        received[i].count = got;
+    }
+
+    return most;
+}
+
+#if !defined(__linux__) || defined(__wasi__)
+static int64_t socket_send_many(PlatformSocket socket, const char *bytes, const int64_t *sizes, int64_t count, const PlatformAddress *address, uint8_t ecn) {
+    return socket_send_each(socket, bytes, sizes, count > NET_MANY_MOST ? NET_MANY_MOST : count, address, ecn);
+}
+
+static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received) {
+    return socket_receive_each(socket, bytes, slot, most > NET_MANY_MOST ? NET_MANY_MOST : most, received);
+}
+#endif
+
+// Datagrams sent to the address, of 'sizes' bytes each, back to back in the
+// bytes: how many went, in one call where the system can; or 0, with
+// net_status saying how it went.
+int64_t sable_net_send_many(int64_t handle, const SableArray *buffer, int64_t start, int64_t count, const SableArray *sizesBuffer, int64_t sizesStart, int64_t sizesCount, int64_t family, int64_t high, int64_t low, int64_t scope, int64_t port, const SableString *path) {
+    const int64_t *sizes = sizesCount == 0 ? NULL : (const int64_t *)(void *)sizesBuffer->elements + sizesStart;
+    int64_t total = 0;
+    for (int64_t i = 0; i < sizesCount; i++) {
+        if (sizes[i] < 0 || sizes[i] > count - total) {
+            net_last_status = NET_FAILED;
+            net_last_failure.kind = NET_ERROR_INVALID;
+            net_last_failure.code = 0;
+            return 0;
+        }
+
+        total += sizes[i];
+    }
+
+    if (sizesCount == 0) {
+        net_last_status = NET_DONE;
+        return 0;
+    }
+
+    PlatformAddress address;
+    if (!net_make_address(&address, family, high, low, scope, port, path)) {
+        return 0;
+    }
+
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 1, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    int64_t sent = socket_send_many(at, count == 0 ? "" : (const char *)slice_bytes(buffer, start), sizes, sizesCount, &address, source->ecn);
+    if (sent == IO_WOULD_BLOCK) {
+        io_would_block(source, 1, ticks);
+    }
+
+    io_end(source);
+    return net_result(sent) < 0 ? 0 : sent;
+}
+
+// What sable_net_receive_many received, for sable_net_received to give out.
+static _Thread_local NetReceived net_received[NET_MANY_MOST];
+static _Thread_local int64_t net_received_count;
+
+// Datagrams received into 'into', each into a slot of 'slot' bytes of the
+// 'length' it has, as many as are waiting and fit, in one call where the
+// system can: how many; or 0, with net_status saying how it went. Each one's
+// count and source is sable_net_received's. The caller has made the bytes
+// its own to write.
+int64_t sable_net_receive_many(int64_t handle, char *into, int64_t length, int64_t slot) {
+    net_received_count = 0;
+    int64_t most = slot <= 0 ? 0 : length / slot;
+    if (most <= 0) {
+        net_last_status = NET_FAILED;
+        net_last_failure.kind = NET_ERROR_INVALID;
+        net_last_failure.code = 0;
+        return 0;
+    }
+
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 0, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    net_received[0].ecn = source->ecn;
+    net_received[0].segment = source->coalesce;
+    int64_t got = socket_receive_many(at, into, slot, most, net_received);
+    if (got == IO_WOULD_BLOCK) {
+        io_would_block(source, 0, ticks);
+    }
+
+    io_end(source);
+    int64_t result = net_result(got);
+    net_received_count = result > 0 ? result : 0;
+    return net_received_count;
+}
+
+// Of what sable_net_receive_many received, the one of the index made the
+// last call's — its source net_address's, its truncation, codepoint and
+// segment size net_address(5...7)'s — and its count; -1 for none.
+int64_t sable_net_received(int64_t index) {
+    if (index < 0 || index >= net_received_count) {
+        return -1;
+    }
+
+    NetReceived *one = &net_received[index];
+    net_last_address = one->from;
+    net_last_truncated = one->truncated;
+    net_last_ecn = one->ecn;
+    net_last_segment = one->segment;
+    return one->count;
 }
 
 // Its own address, or its peer's, kept for net_address.
@@ -365,6 +543,14 @@ bool sable_net_set_option(int64_t handle, int64_t option, int64_t value) {
     }
 
     bool done = socket_set_option(at, (int)option, value);
+    if (done && option == NET_OPTION_ECN) {
+        source->ecn = (uint8_t)(4 | value);
+    }
+
+    if (done && option == NET_OPTION_COALESCE) {
+        source->coalesce = value != 0;
+    }
+
     io_end(source);
     net_last_status = done ? NET_DONE : NET_FAILED;
     return done;
@@ -403,6 +589,49 @@ bool sable_net_membership(int64_t handle, bool join, int64_t family, int64_t hig
     io_end(source);
     net_last_status = done ? NET_DONE : NET_FAILED;
     return done;
+}
+
+// The file's bytes from the offset, up to 'count', sent on the connection
+// by the system (sendfile): how many; or 0, with net_status saying whether
+// it would block or failed — NET_ERROR_UNSUPPORTED where the system cannot,
+// and the library copies the bytes itself.
+int64_t sable_net_send_file(int64_t handle, int64_t file, int64_t offset, int64_t count) {
+    uint64_t ticks;
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 1, &ticks);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    if (count <= 0) {
+        io_end(source);
+        net_last_status = NET_DONE;
+        return 0;
+    }
+
+    if (source->kind != SOURCE_SOCKET) {
+        io_end(source);
+        net_last_status = NET_FAILED;
+        net_last_failure.kind = NET_ERROR_UNSUPPORTED;
+        net_last_failure.code = 0;
+        return 0;
+    }
+
+    int64_t sent = socket_send_file(at, (PlatformFile)file, offset, count);
+    if (sent == IO_WOULD_BLOCK) {
+        io_would_block(source, 1, ticks);
+    }
+
+    io_end(source);
+    return net_result(sent) < 0 ? 0 : sent;
+}
+
+// A listening socket the process was given open, as systemd's socket
+// activation gives one, watched from now on: its handle; or 0, with
+// net_error saying why (NET_ERROR_INVALID: not a listening stream socket).
+int64_t sable_net_adopt(int64_t descriptor) {
+    return net_open(socket_adopt(descriptor), REACTOR_READABLE | REACTOR_WRITABLE);
 }
 
 // No more written: the other end reads to its end. Or no more read.

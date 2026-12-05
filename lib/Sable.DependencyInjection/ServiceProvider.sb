@@ -22,12 +22,22 @@ public final class ServiceProvider {
     let state: Mutex<ProviderState>
     let disposed: Atomic<Bool>
 
-    init(entries: [ServiceKey: ServiceEntry[>..]], links: ServiceLink[>..], generics: OpenService[>..], slots: Int, places: Int) {
+    // Of a scope's own registrations, the provider they were added to; what
+    // it has not, it asks of that one.
+    let parent: ServiceProvider?
+
+    // Where the next entry is, of all the family's: shared, so that no two
+    // entries of a provider and the providers of its scopes have one place.
+    let numbering: Numbering
+
+    init(entries: [ServiceKey: ServiceEntry[>..]], links: ServiceLink[>..], generics: OpenService[>..], places: Int, parent: ServiceProvider?, numbering: Numbering) {
         self.entries = entries
         self.links = links
         self.generics = generics
         self.places = places
-        state = Mutex(ProviderState { slots: slots, places: places })
+        self.parent = parent
+        self.numbering = numbering
+        state = Mutex(ProviderState())
         disposed = Atomic(false)
     }
 
@@ -83,22 +93,74 @@ public final class ServiceProvider {
     ///     assert(connection === (try! scope.resolve(Connection.self)))
     /// }
     /// ```
-    public fn withScope<R, E: Error>(_ body: (ServiceScope) throws(E) -> R) throws(E) -> R {
-        let scope = ServiceScope(self, isRoot: false)
-        do {
-            let result = try body(scope)
-            scope.dispose()
-            return result
-        } catch {
-            scope.dispose()
-            throw error
+    ///
+    /// With a tag, what is registered `tagged` with it is shared in this scope
+    /// and every scope begun in it (`ServiceScope.withScope`).
+    public fn withScope<R, E: Error>(tag: String? = none, _ body: (ServiceScope) throws(E) -> R) throws(E) -> R {
+        return try ServiceScope(self, isRoot: false, tag: tag).run(body)
+    }
+
+    /// What the closure makes of a new scope that has registrations of its
+    /// own besides the provider's: Autofac's `BeginLifetimeScope(builder => …)`.
+    /// Its own are checked with the provider's, and its own singletons are
+    /// the scope's, disposed as it ends.
+    ///
+    /// ```sable
+    /// var services = ServiceCollection()
+    /// services.addSingleton(String.self, value: "app")
+    /// let provider = try! services.build()
+    /// try! provider.withScope(adding: { $0.addScoped(Int.self) { _scope in 7 } }) { scope in
+    ///     assert(try! scope.resolve(Int.self) == 7 && (try! scope.resolve(String.self)) == "app")
+    /// }
+    /// assert(!provider.contains(Int.self))
+    /// ```
+    public fn withScope<R>(tag: String? = none, adding: (inout ServiceCollection) -> Void, _ body: (ServiceScope) throws -> R) throws -> R {
+        let own = try child(adding)
+        let scope = ServiceScope(own, isRoot: false, tag: tag)
+        defer {
+            own.dispose()
+        }
+
+        return try scope.run(body)
+    }
+
+    // A provider of what the closure registers, and of this one's besides.
+    fn child(_ adding: (inout ServiceCollection) -> Void) throws(ServiceError) -> ServiceProvider {
+        var services = ServiceCollection()
+        adding(&services)
+        return try services.build(under: self)
+    }
+
+    // The provider whose the entry is: this one, or one it was added to.
+    fn owner(of entry: ServiceEntry) -> ServiceProvider {
+        var at = self
+        while let up = at.parent {
+            if at.owns(entry) {
+                return at
+            }
+
+            at = up
+        }
+
+        return at
+    }
+
+    fn owns(_ entry: ServiceEntry) -> Bool {
+        if let found = entries[entry.key] {
+            if found.contains(where: { $0 === entry }) {
+                return true
+            }
+        }
+
+        return state.withLock { (held: inout ProviderState) -> Bool in
+            return held.closed[entry.key]?.contains(where: { $0 === entry }) ?? false
         }
     }
 
     /// What the closure makes of a new scope, which ends as it does, waiting
     /// for each AsyncDisposable it made.
-    public async fn withAsyncScope<R, E: Error>(_ body: async (ServiceScope) throws(E) -> R) throws(E) -> R {
-        let scope = ServiceScope(self, isRoot: false)
+    public async fn withAsyncScope<R, E: Error>(tag: String? = none, _ body: async (ServiceScope) throws(E) -> R) throws(E) -> R {
+        let scope = ServiceScope(self, isRoot: false, tag: tag)
         do {
             let result = try await body(scope)
             await scope.disposeAsync()
@@ -172,20 +234,53 @@ public final class ServiceProvider {
             return found[found.count - 1]
         }
 
-        if generics.isEmpty {
-            return none
+        if !generics.isEmpty {
+            let closed = try closed(key)
+            if !closed.isEmpty {
+                return closed[closed.count - 1]
+            }
         }
 
-        let closed = try closed(key)
-        return closed.isEmpty ? none : closed[closed.count - 1]
+        return try parent?.entry(key)
     }
 
+    // A scope's own after the provider's they were added to.
     fn entries(_ key: ServiceKey) throws(ServiceError) -> ServiceEntry[>..] {
+        var own: ServiceEntry[>..] = []
         if let found = entries[key] {
-            return found
+            own = found
+        } else if !generics.isEmpty {
+            own = try closed(key)
         }
 
-        return generics.isEmpty ? [] : try closed(key)
+        guard let parent = parent else {
+            return own
+        }
+
+        var all = try parent.entries(key)
+        if all.isEmpty {
+            return own
+        }
+
+        all.append(contentsOf: own)
+        return all
+    }
+
+    // The keys of the type's keyed registrations, this one's and those of
+    // the provider it was added to.
+    fn keys(of type: Type) -> String[>..] {
+        var all = parent?.keys(of: type) ?? []
+        for (key, _) in entries {
+            if key.type == type {
+                if let name = key.key {
+                    if !all.contains(name) {
+                        all.append(name)
+                    }
+                }
+            }
+        }
+
+        return all
     }
 
     // The open generics' entries for a service, made the first time.
@@ -196,12 +291,8 @@ public final class ServiceProvider {
 
         var made: ServiceEntry[>..] = []
         for each in generics {
-            let (slot, place) = state.withLock { (held: inout ProviderState) -> (Int, Int) in
-                held.slots += 1
-                held.places += 1
-                return (held.slots - 1, held.places - 1)
-            }
-
+            let slot = numbering.slots.add(1)
+            let place = numbering.places.add(1)
             if let entry = try each.entry(key, slot: slot, place: place) {
                 made.append(entry)
             }
@@ -224,6 +315,16 @@ struct ProviderState {
 
     // The open generics' entries asked for so far.
     var closed: [ServiceKey: ServiceEntry[>..]] = [:]
-    var slots: Int = 0
-    var places: Int = 0
+}
+
+// The next slot and place of a provider and the providers of its scopes.
+@immutable
+final class Numbering {
+    let slots: Atomic<Int>
+    let places: Atomic<Int>
+
+    init(slots: Int, places: Int) {
+        self.slots = Atomic(slots)
+        self.places = Atomic(places)
+    }
 }

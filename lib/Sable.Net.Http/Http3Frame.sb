@@ -1,0 +1,338 @@
+module Sable.Net.Http
+
+import Sable.IO
+import Sable.Net.Quic
+
+/// An HTTP/3 frame (RFC 9114 §7): its type and its payload, each sent
+/// after a variable-length integer of QUIC's. A request's stream carries
+/// HEADERS and DATA; the control stream SETTINGS first, then GOAWAY and
+/// the others. Types of none of these are reserved for extensions, and
+/// passed over.
+///
+/// ```sable
+/// let frame = Http3Frame(Http3Frame.data, payload: [1, 2, 3])
+/// assert(frame.encoded() == [0x00, 0x03, 1, 2, 3])
+/// assert(Http3Frame.goaway(id: 4).encoded() == [0x07, 0x01, 0x04])
+/// ```
+public struct Http3Frame: Sendable {
+    public var type: Int
+    public var payload: U8[>..]
+
+    public static var data: Int => 0x00
+    public static var headers: Int => 0x01
+    public static var cancelPush: Int => 0x03
+    public static var settings: Int => 0x04
+    public static var pushPromise: Int => 0x05
+    public static var goaway: Int => 0x07
+    public static var maxPushId: Int => 0x0D
+
+    public init(_ type: Int, payload: U8[>..] = []) {
+        self.type = type
+        self.payload = payload
+    }
+
+    /// The frame as it is sent.
+    public fn encoded() -> U8[>..] {
+        var bytes: U8[>..] = []
+        Http3Frame.appendHead(&bytes, type, payload.count)
+        bytes.append(contentsOf: payload)
+        return bytes
+    }
+
+    /// A frame's type and length appended, its payload to follow.
+    public static fn appendHead(_ bytes: inout U8[>..], _ type: Int, _ length: Int) {
+        QuicVarint.append(type, to: &bytes)
+        QuicVarint.append(length, to: &bytes)
+    }
+
+    /// GOAWAY: no request on a stream of the id or after is answered, or,
+    /// from a client, no push of the id or after is wanted.
+    public static fn goaway(id: Int) -> Http3Frame {
+        var payload: U8[>..] = []
+        QuicVarint.append(id, to: &payload)
+        return Http3Frame(Http3Frame.goaway, payload: payload)
+    }
+
+    /// A frame of a push ID alone: MAX_PUSH_ID, CANCEL_PUSH.
+    public static fn pushIdFrame(_ type: Int, _ id: Int) -> Http3Frame {
+        var payload: U8[>..] = []
+        QuicVarint.append(id, to: &payload)
+        return Http3Frame(type, payload: payload)
+    }
+
+    /// Whether a frame of the type may come on a request's stream (RFC
+    /// 9114 §7.2): HEADERS, DATA, and the types of extensions.
+    public static fn isAllowedOnRequest(_ type: Int) -> Bool {
+        return !(type == Http3Frame.cancelPush || type == Http3Frame.settings || type == Http3Frame.goaway || type == Http3Frame.maxPushId || type == 0x02 || type == 0x06 || type == 0x08 || type == 0x09)
+    }
+
+    /// The types of a unidirectional stream (RFC 9114 §6.2, RFC 9204
+    /// §4.2), its first integer.
+    public static var controlStream: Int => 0x00
+    public static var pushStream: Int => 0x01
+    public static var qpackEncoderStream: Int => 0x02
+    public static var qpackDecoderStream: Int => 0x03
+}
+
+/// What an end says of itself in its SETTINGS frame (RFC 9114 §7.2.4,
+/// RFC 9204 §5): settings of no known identifier are let be.
+///
+/// ```sable
+/// var settings = Http3Settings()
+/// settings.maxFieldSectionSize = 65536
+/// let again = try! Http3Settings.parse(settings.frame().payload)
+/// assert(again.maxFieldSectionSize == 65536 && again.qpackMaxTableCapacity == 0)
+/// ```
+public struct Http3Settings: Sendable {
+    /// The largest dynamic table the peer's QPACK encoder may use: 0 for
+    /// none, as this end's decoder keeps.
+    public var qpackMaxTableCapacity: Int = 0
+
+    /// How many streams may wait on the dynamic table at once.
+    public var qpackBlockedStreams: Int = 0
+
+    /// The most bytes of header fields this end takes in a section; none
+    /// for no limit.
+    public var maxFieldSectionSize: Int? = none
+
+    /// Whether this end takes extended CONNECT, a request that opens a
+    /// tunnel of the protocol its `:protocol` names (RFC 9220,
+    /// SETTINGS_ENABLE_CONNECT_PROTOCOL): a server's setting.
+    public var enableConnectProtocol: Bool = false
+
+    public init() { }
+
+    /// The SETTINGS frame of them.
+    public fn frame() -> Http3Frame {
+        var payload: U8[>..] = []
+        if qpackMaxTableCapacity != 0 {
+            QuicVarint.append(0x01, to: &payload)
+            QuicVarint.append(qpackMaxTableCapacity, to: &payload)
+        }
+
+        if let most = maxFieldSectionSize {
+            QuicVarint.append(0x06, to: &payload)
+            QuicVarint.append(most, to: &payload)
+        }
+
+        if qpackBlockedStreams != 0 {
+            QuicVarint.append(0x07, to: &payload)
+            QuicVarint.append(qpackBlockedStreams, to: &payload)
+        }
+
+        if enableConnectProtocol {
+            QuicVarint.append(0x08, to: &payload)
+            QuicVarint.append(1, to: &payload)
+        }
+
+        return Http3Frame(Http3Frame.settings, payload: payload)
+    }
+
+    /// The settings of a SETTINGS frame's payload: H3_SETTINGS_ERROR for
+    /// one that comes twice, or one of HTTP/2's (RFC 9114 §7.2.4.1).
+    public static fn parse(_ payload: U8[:]) throws(HttpError) -> Http3Settings {
+        var settings = Http3Settings()
+        var seen: Int[>..] = []
+        var at = 0
+        while at < payload.count {
+            guard let id = QuicVarint.read(payload, at: &at), let value = QuicVarint.read(payload, at: &at) else {
+                throw HttpError.Http3(.frameError, "a SETTINGS frame is cut short")
+            }
+
+            if seen.contains(id) {
+                throw HttpError.Http3(.settingsError, "setting \(id) comes twice")
+            }
+
+            seen.append(id)
+            match id {
+                case 0x01 => {
+                    settings.qpackMaxTableCapacity = value
+                }
+                case 0x06 => {
+                    settings.maxFieldSectionSize = value
+                }
+                case 0x07 => {
+                    settings.qpackBlockedStreams = value
+                }
+                case 0x08 => {
+                    if value > 1 {
+                        throw HttpError.Http3(.settingsError, "SETTINGS_ENABLE_CONNECT_PROTOCOL of \(value)")
+                    }
+
+                    settings.enableConnectProtocol = value == 1
+                }
+                case 0x02, 0x03, 0x04, 0x05 => throw HttpError.Http3(.settingsError, "HTTP/2's setting \(id) in HTTP/3")
+                default                     => { }
+            }
+        }
+
+        return settings
+    }
+}
+
+/// HTTP/3's frames read from a stream: a frame's head, then its payload,
+/// whole or a part at a time, as a DATA frame's is read as a body.
+///
+/// ```sable
+/// let bytes: U8[>..] = [0x01, 0x02, 0x00, 0x00, 0x00, 0x03, 0x61, 0x62, 0x63]
+/// let reader = Http3FrameReader(HttpBody(bytes: bytes))
+/// let head = try! await reader.next()!
+/// assert(head.type == Http3Frame.headers && head.payload == [0, 0])
+/// let (type, length) = try! await reader.nextHead()!
+/// assert(type == Http3Frame.data && length == 3)
+/// assert(try! await reader.readPayload(upTo: 2) == [0x61, 0x62])
+/// assert(try! await reader.readPayload(upTo: 9) == [0x63])
+/// assert(try! await reader.nextHead() == none)
+/// ```
+public final class Http3FrameReader {
+    let source: any AsyncReader
+    var buffer: U8[>..] = []
+    var at: Int = 0
+
+    /// What is left of the payload of the frame whose head was read.
+    public private(set) var remaining: Int = 0
+
+    /// How many bytes have been read off the stream and not yet taken: none
+    /// once what came has all been read, and the next frame must wait.
+    public var bufferedCount: Int => buffer.count - at
+
+    /// The most a frame other than DATA may be: a longer one is
+    /// H3_EXCESSIVE_LOAD.
+    public var maxFrameSize: Int = 1 << 20
+
+    public init(_ source: any AsyncReader) {
+        self.source = source
+    }
+
+    /// The next frame's type and payload length, what is left of the
+    /// frame before passed over; none at the stream's end between frames.
+    public fn nextHead() async throws(HttpError) -> (Int, Int)? {
+        while remaining > 0 {
+            let skipped = try await readPayload(upTo: remaining)
+            if skipped.isEmpty {
+                throw HttpError.Http3(.frameError, "a frame is cut short")
+            }
+        }
+
+        guard let type = try await varint(atStart: true) else {
+            return none
+        }
+
+        guard let length = try await varint(atStart: false) else {
+            throw HttpError.Http3(.frameError, "a frame's head is cut short")
+        }
+
+        remaining = length
+        return (type, length)
+    }
+
+    /// The next frame whole; none at the stream's end between frames.
+    public fn next() async throws(HttpError) -> Http3Frame? {
+        guard let (type, length) = try await nextHead() else {
+            return none
+        }
+
+        if length > maxFrameSize {
+            throw HttpError.Http3(.excessiveLoad, "a frame of \(length) bytes")
+        }
+
+        var payload: U8[>..] = []
+        while payload.count < length {
+            let part = try await readPayload(upTo: length - payload.count)
+            if part.isEmpty {
+                throw HttpError.Http3(.frameError, "a frame is cut short")
+            }
+
+            payload.append(contentsOf: part)
+        }
+
+        return Http3Frame(type, payload: payload)
+    }
+
+    /// Up to so many bytes of the current frame's payload; none once it is
+    /// all read, or the stream ends.
+    public fn readPayload(upTo count: Int) async throws(HttpError) -> U8[>..] {
+        let wanted = count < remaining ? count : remaining
+        if wanted <= 0 {
+            return []
+        }
+
+        if at == buffer.count {
+            if !(try await fill()) {
+                return []
+            }
+        }
+
+        let available = buffer.count - at
+        let taken = wanted < available ? wanted : available
+        let part = buffer[at..<at + taken].toArray()
+        at += taken
+        remaining -= taken
+        return part
+    }
+
+    /// The stream's next bytes as they come, of no frame: what is left of
+    /// those read, else as many as come next; none at its end. A QPACK
+    /// stream's instructions are read so, after its type.
+    fn readRaw() async throws(HttpError) -> U8[>..] {
+        if at == buffer.count {
+            if !(try await fill()) {
+                return []
+            }
+        }
+
+        let part = at == 0 ? buffer : buffer[at..<buffer.count].toArray()
+        buffer = []
+        at = 0
+        return part
+    }
+
+    /// More bytes read: whether any came.
+    fn fill() async throws(HttpError) -> Bool {
+        var more: U8[>..] = []
+        do {
+            more = try await source.read(upTo: 65536)
+        } catch {
+            throw HttpError.of(error)
+        }
+
+        if more.isEmpty {
+            return false
+        }
+
+        if at == buffer.count {
+            buffer = more
+            at = 0
+        } else {
+            var kept = buffer[at..<buffer.count].toArray()
+            kept.append(contentsOf: more)
+            buffer = kept
+            at = 0
+        }
+
+        return true
+    }
+
+    /// A variable-length integer (RFC 9000 §16), as a unidirectional
+    /// stream's type is written; none at the stream's end before its first
+    /// byte, if that is where it may end.
+    public fn varint(atStart: Bool) async throws(HttpError) -> Int? {
+        while true {
+            if at < buffer.count {
+                var index = at
+                if let value = QuicVarint.read(buffer, at: &index) {
+                    at = index
+                    return value
+                }
+            }
+
+            if !(try await fill()) {
+                if at == buffer.count && atStart {
+                    return none
+                }
+
+                throw HttpError.Http3(.frameError, "a frame's head is cut short")
+            }
+        }
+    }
+}

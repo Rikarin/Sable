@@ -1,0 +1,177 @@
+module Examples.Orders
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Validation
+import Sable.Web
+import Sable.Web.Server
+
+// ---------------------------------------------------------------------------
+// An orders API of controllers: classes whose methods are actions, found as
+// the program is compiled ('@controller'), their parameters bound from the
+// request and their models validated, an authorization policy, a filter,
+// and two versions of one route. With an address it serves there until it
+// is ended:
+//
+//     sable run examples/10-orders-controllers.sb -- 127.0.0.1:8080
+//
+// With none it serves a free port of loopback, is its own client for a
+// while, and stops.
+// ---------------------------------------------------------------------------
+
+@derive(Serializable)
+struct Order: Sendable {
+    var id: Int
+    var item: String
+    var quantity: Int
+}
+
+@derive(Serializable, Validatable)
+struct NewOrder {
+    @notEmpty
+    var item: String
+
+    @range(1...100)
+    var quantity: Int
+}
+
+/// The orders, kept for as long as the application runs.
+@immutable
+final class OrderStore {
+    let orders: Mutex<Order[>..]> = Mutex([])
+
+    init() { }
+
+    fn add(_ order: NewOrder) -> Order {
+        return orders.withLock { all in
+            let made = Order(id: all.count + 1, item: order.item, quantity: order.quantity)
+            all.append(made)
+            return made
+        }
+    }
+
+    fn find(_ id: Int) -> Order? {
+        return orders.withLock { all in
+            all.first(where: { $0.id == id })
+        }
+    }
+
+    fn all() -> Order[>..] {
+        return orders.withLock { $0 }
+    }
+}
+
+/// Says which action answered.
+struct Stamp: ActionFilter {
+    async fn executed(_ action: ActionContext, _ response: HttpResponse) throws -> HttpResponse {
+        var stamped = response
+        stamped.headers.add("X-Action", "\(action.action.controller).\(action.action.name)")
+        return stamped
+    }
+}
+
+@controller("api/orders", versions: ["1.0"], filters: [Stamp()])
+final class OrdersController {
+    let store: OrderStore
+
+    init(store: OrderStore) {
+        self.store = store
+    }
+
+    @get
+    fn list() -> Order[>..] {
+        return store.all()
+    }
+
+    @get("{id:int}", name: "order")
+    fn get(id: Int) -> ActionResult<Order> {
+        guard let order = store.find(id) else {
+            return .Result(TypedResults.notFound("there is no order \(id)"))
+        }
+
+        return .Value(order)
+    }
+
+    @post
+    @authorize("orders:write")
+    fn create(order: NewOrder, context: RequestContext) -> ActionResult<Order> {
+        let made = store.add(order)
+        return .Created(context.url(name: "order", ["id": "\(made.id)"]) ?? "/api/orders", made)
+    }
+}
+
+/// Version 2.0 of the list: the orders with their total quantity.
+@controller("api/orders", versions: ["2.0"])
+final class OrdersV2Controller {
+    let store: OrderStore
+
+    init(store: OrderStore) {
+        self.store = store
+    }
+
+    @get
+    fn list() -> String {
+        var total = 0
+        for order in store.all() {
+            total += order.quantity
+        }
+
+        return "\(store.all().count) orders of \(total) items"
+    }
+}
+
+/// The client's side: a request and what came back.
+fn ask(_ client: HttpClient, _ method: HttpMethod, _ url: String, _ json: String? = none, role: String = "") async throws -> String {
+    var request = HttpRequest(method, try Url.parse(url))
+    if let text = json {
+        request.body = HttpBody(text: text, contentType: "application/json")
+    }
+
+    if !role.isEmpty {
+        request.headers.add("X-Role", role)
+    }
+
+    let response = try await client.send(request)
+    let action = response.headers["X-Action"] ?? "-"
+    return "\(response.status.code) \(action) \(try await response.body.text())"
+}
+
+fn main() async throws {
+    let builder = WebApplication.builder()
+    builder.host.options.handleSignals = false
+    builder.services.addSingleton(OrderStore.self, value: OrderStore())
+    let wanted = Environment.arguments().first
+    builder.server.endpoints = [ServerEndpoint(wanted == none ? SocketAddress(.v4Loopback, port: 0) : try SocketAddress.parse(wanted!))]
+    let app = try await builder.build()
+    var options = ControllerOptions()
+    options.policies.add("orders:write") { context in context.header("X-Role") == "clerk" }
+    options.versioning.defaultVersion = ApiVersion(1)
+    try app.mapControllers(options)
+    if wanted != none {
+        try await app.run()
+        return
+    }
+
+    let running = Task.spawn { try! await app.run() }
+    _ = await app.host!.lifetime.started.cancellationRequested()
+    let base = "http://127.0.0.1:\(app.ports[0])/api/orders"
+    var connectionOptions = HttpConnectionOptions()
+    connectionOptions.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: connectionOptions)
+    let client = HttpClient(connections)
+    print(try await ask(client, .post, base, "{\"item\":\"tea\",\"quantity\":3}", role: "clerk"))
+    print(try await ask(client, .post, base, "{\"item\":\"jam\",\"quantity\":2}", role: "clerk"))
+    print(try await ask(client, .post, base, "{\"item\":\"\",\"quantity\":0}", role: "clerk"))
+    print(try await ask(client, .post, base, "{\"item\":\"cake\",\"quantity\":1}"))
+    print(try await ask(client, .get, base + "/1"))
+    print(try await ask(client, .get, base + "/7"))
+    print(try await ask(client, .get, base))
+    print(try await ask(client, .get, base + "?api-version=2.0"))
+    print(try await ask(client, .get, base + "?api-version=3.0"))
+    connections.closeConnections()
+    app.stop()
+    await running.value
+}

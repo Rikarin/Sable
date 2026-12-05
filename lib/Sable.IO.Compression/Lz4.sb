@@ -1,0 +1,170 @@
+module Sable.IO.Compression
+
+import Sable.IO.Hashing
+
+/// LZ4's frame format, all at once: what the `lz4` command writes, and
+/// reads.
+///
+/// ```sable
+/// let text = "so so so so so so so so so so".utf8Bytes()
+/// let packed = Lz4.compress(text, level: 9)
+/// assert(try! Lz4.decompress(packed) == text)
+/// ```
+public struct Lz4 {
+    /// The bytes compressed to a frame: at a level from 1 to 12, the smallest,
+    /// in blocks of at most 64 KiB, 256 KiB, 1 MiB or 4 MiB, each matching
+    /// those before it or not; with each block's checksum and the content's,
+    /// or not.
+    public static fn compress(_ source: U8[:], level: Int = 1, blockSize: Int = 65536, independentBlocks: Bool = false, blockChecksum: Bool = false, contentChecksum: Bool = true) -> U8[>..] {
+        var output = ByteBuffer()
+        let encoder = Lz4Encoder(level: level, acceleration: 1, blockSize: blockSize, independentBlocks: independentBlocks,
+            blockChecksum: blockChecksum, contentChecksum: contentChecksum, dictionary: none, dictionaryId: none, contentSize: source.count)
+        encoder.compress(source, into: &output)
+        encoder.finish(into: &output)
+        return output.takeBytes()
+    }
+
+    /// The bytes decompressed, every frame of them, legacy ones too:
+    /// `.Truncated` where the last does not end.
+    public static fn decompress(_ source: U8[:], limits: DecompressionLimits = DecompressionLimits(), dictionary: U8[:]? = none) throws(CompressionError) -> U8[>..] {
+        if dictionary == none, let bytes = Lz4.direct(source, limits) {
+            return bytes
+        }
+
+        var output = ByteBuffer()
+        // As much room as a first frame says it holds, where that is allowed.
+        if source.count >= 14 && source[0] == 0x04 && source[1] == 0x22 && source[2] == 0x4D && source[3] == 0x18 && (source[4] & 8) != 0
+            && source[11] == 0 && source[12] == 0 && source[13] == 0 {
+            var said = 0
+            var i = 10
+            while i >= 6 {
+                said = said << 8 | Int(source[i])
+                i -= 1
+            }
+
+            if said > 0 && said <= limits.maximumLength && said <= 1 << 30 {
+                output.reserveCapacity(said)
+            }
+        }
+
+        var decoder = Lz4Decoder(limits: limits, dictionary: dictionary)
+        _ = try decompressWhole(&decoder, source, into: &output)
+        return output.takeBytes()
+    }
+
+    /// One frame, the whole of the bytes, that says how long it is, decoded
+    /// from them straight into what is returned, block by block; none where
+    /// it is anything else, or anything is wrong, for the decoder to say
+    /// what.
+    static fn direct(_ source: U8[:], _ limits: DecompressionLimits) -> U8[>..]? {
+        if source.count < 19 || source[0] != 0x04 || source[1] != 0x22 || source[2] != 0x4D || source[3] != 0x18 {
+            return none
+        }
+
+        let flags = Int(source[4])
+        let code = Int(source[5]) >> 4 & 7
+        if (flags >> 6) != 1 || (flags & 2) != 0 || (flags & 8) == 0 || (flags & 1) != 0 || (Int(source[5]) & 0x8F) != 0 || code < 4 {
+            return none
+        }
+
+        let size = Int(source.readU64(at: 6, endian: .Little) & 0x7FFF_FFFF_FFFF_FFFF)
+        if size > 1 << 30 || !limits.allows(written: size, read: source.count) {
+            return none
+        }
+
+        var output = ByteBuffer()
+        var isRight = false
+        output.write(reserving: size + 32) { (bytes: inout U8[>..], start: Int) -> Int in
+            bytes.withMutablePointer { (target: RawPtr<U8>) in
+                source.withPointer { (from: RawPtr<U8>) in
+                    unsafe {
+                        isRight = Lz4.decodeFrame(from.address, source.count, into: target.address &+ start, size, code)
+                    }
+                }
+            }
+
+            return isRight ? size : 0
+        }
+
+        return isRight ? output.takeBytes() : none
+    }
+
+    /// The frame at an address, of so many bytes, decoded to 'size' bytes at
+    /// 'target', where 32 more may be written: whether it is right.
+    unsafe static fn decodeFrame(_ base: Int, _ count: Int, into target: Int, _ size: Int, _ code: Int) -> Bool {
+        let flags = load8(base &+ 4)
+        if (XxHash32.hash(at: base &+ 4, count: 10) >> 8 & 0xFF) unchecked as Int != load8(base &+ 14) {
+            return false
+        }
+
+        let largest = 1 << (8 &+ 2 &* code)
+        let isIndependent = (flags & 0x20) != 0
+        let checked = (flags & 0x10) != 0 ? 4 : 0
+        let end = base &+ count
+        let limit = target &+ size
+        var ip = base &+ 15
+        var op = target
+        while true {
+            if end &- ip < 4 {
+                return false
+            }
+
+            let word = load32(ip) unchecked as Int
+            ip = ip &+ 4
+            if word == 0 {
+                break
+            }
+
+            let blockSize = word & 0x7FFF_FFFF
+            if blockSize > largest || blockSize > end &- ip &- checked {
+                return false
+            }
+
+            if checked != 0 && XxHash32.hash(at: ip, count: blockSize) != load32(ip &+ blockSize) {
+                return false
+            }
+
+            if (word & 0x8000_0000) != 0 {
+                if blockSize > limit &- op {
+                    return false
+                }
+
+                copyBytes(from: ip, to: op, blockSize)
+                op = op &+ blockSize
+            } else {
+                let most = largest < limit &- op ? op &+ largest : limit
+                var to = 0
+                if end &- (ip &+ blockSize) >= 32 {
+                    to = lz4DecodeBlock(ip, blockSize, into: op, low: isIndependent ? op : target, limit: most)
+                } else {
+                    // The last block, which may be read 32 bytes past.
+                    let copy = Block(count: blockSize &+ 32, zeroed: true)
+                    copyBytes(from: ip, to: copy.address, blockSize)
+                    to = lz4DecodeBlock(copy.address, blockSize, into: op, low: isIndependent ? op : target, limit: most)
+                }
+
+                if to < 0 {
+                    return false
+                }
+
+                op = to
+            }
+
+            ip = ip &+ blockSize &+ checked
+        }
+
+        if op != limit {
+            return false
+        }
+
+        if (flags & 4) != 0 {
+            if end &- ip < 4 || XxHash32.hash(at: target, count: size) != load32(ip) {
+                return false
+            }
+
+            ip = ip &+ 4
+        }
+
+        return ip == end
+    }
+}

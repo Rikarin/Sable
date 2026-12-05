@@ -1,0 +1,56 @@
+module Sable.Resilience
+
+import Sable.Time
+
+// What a chaos strategy injects.
+@derive(Equatable, Debug)
+enum ChaosKind {
+    Fault
+    Latency
+    Outcome
+}
+
+// Simmy's chaos strategies, in Polly since 8.3: at the injection rate, a
+// fault thrown, a latency waited or an outcome given, in place of (or, for a
+// latency, before) the call.
+@immutable
+final class ChaosStrategy<T>: Sendable {
+    let kind: ChaosKind
+    let rate: F64
+    let enabled: () -> Bool
+    let fault: () -> any Error
+    let latency: Duration
+    let outcome: () -> T
+
+    init(_ kind: ChaosKind, _ rate: F64, _ enabled: @escaping @Sendable () -> Bool, fault: @escaping @Sendable () -> any Error, latency: Duration, outcome: @escaping @Sendable () -> T) {
+        precondition(rate >= 0.0 && rate <= 1.0, "an injection rate of \(rate)")
+        self.kind = kind
+        self.rate = rate
+        self.enabled = enabled
+        self.fault = fault
+        self.latency = latency
+        self.outcome = outcome
+    }
+
+    fn execute(_ next: @escaping @Sendable async () throws -> T, _ context: PipelineContext<T>) async throws -> T {
+        if !enabled() || !context.rolls(rate) {
+            return try await next()
+        }
+
+        match kind {
+            case .Fault => {
+                context.telemetry.report("Chaos", "Chaos.OnFault")
+                throw fault()
+            }
+            case .Latency => {
+                context.telemetry.report("Chaos", "Chaos.OnLatency", duration: latency)
+                try await context.clock.sleep(for: latency)
+                return try await next()
+            }
+            case .Outcome => {
+                context.telemetry.report("Chaos", "Chaos.OnOutcome")
+                return outcome()
+            }
+        }
+    }
+}

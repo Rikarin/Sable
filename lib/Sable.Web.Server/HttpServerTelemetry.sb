@@ -1,0 +1,281 @@
+module Sable.Web.Server
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Net.Http
+
+// What an HttpServer records of the requests it answers where something
+// listens (Instrumentation.isRecording), by OpenTelemetry's HTTP server
+// conventions: a server span, the child of the context the request carries
+// (the instrumentation's propagator, and its baggage made current), named
+// for the method and the route that answered it ("GET /orders/{id}"); and
+// the meter "Sable.Web.Server"'s http.server.request.duration and
+// http.server.active_requests. A request is measured until its handler has
+// given its response, whose body is written after. Made the first time it
+// is needed.
+@immutable
+final class HttpServerTelemetry {
+    static let made: OnceCell<HttpServerTelemetry> = OnceCell()
+
+    let tracer: Tracer
+    let duration: Histogram<F64>
+    let active: UpDownCounter<Int>
+
+    // Each thread's series of the requests it has measured, so that a
+    // request like one before is measured with no attributes made or
+    // looked up.
+    let seen: ThreadLocal<ServerSeries>
+
+    init() {
+        tracer = Tracer("Sable.Web.Server")
+        let meter = Meter("Sable.Web.Server")
+        duration = meter.histogram("http.server.request.duration", unit: "s", description: "Duration of HTTP server requests.", buckets: Instrumentation.durationBuckets)
+        active = meter.upDownCounter("http.server.active_requests", unit: "{request}", description: "Number of active HTTP server requests.")
+        seen = ThreadLocal { ServerSeries() }
+    }
+
+    static fn shared() -> HttpServerTelemetry {
+        return HttpServerTelemetry.made.getOrInit { HttpServerTelemetry() }
+    }
+
+    // The response the body gives the request, recorded.
+    @inline(never)
+    static fn respond(_ request: HttpServerRequest, _ body: async () -> HttpResponse) async -> HttpResponse {
+        let telemetry = HttpServerTelemetry.shared()
+        let method = HttpServerTelemetry.method(request.method)
+        var active: UpDownCounterSeries<Int>? = none
+        var started = 0
+        if Metrics.isCollecting {
+            started = Runtime.monotonicNanoseconds()
+            let series = telemetry.activeSeries(method, request.scheme)
+            series.add(1)
+            active = series
+        }
+
+        // The context and baggage, read only where a header of either is
+        // there: most requests carry neither. W3C's propagator reads only
+        // the headers it sets; another may read more (B3's of one header
+        // reads the several), so is always asked.
+        let headers = request.headers
+        let propagator = Instrumentation.propagator
+        var parent: SpanContext? = none
+        if !(propagator is TraceContextPropagator) || HttpServerTelemetry.carries(headers, propagator.fields) {
+            parent = propagator.extract { name in headers[name] }
+        }
+
+        var baggage = Baggage()
+        if headers.contains("baggage") {
+            baggage = Baggage.extract { name in headers[name] }
+        }
+
+        // A request of no baggage, where there is none, is answered with
+        // no scope made for it.
+        var response: HttpResponse
+        if baggage.isEmpty && Baggage.current.isEmpty {
+            response = await HttpServerTelemetry.within(parent, telemetry, request, method, body)
+        } else {
+            response = await baggage.withValue { await HttpServerTelemetry.within(parent, telemetry, request, method, body) }
+        }
+
+        if let series = active {
+            series.add(-1)
+            telemetry.durationSeries(method, request, response.status.code).record(F64(Runtime.monotonicNanoseconds() - started) / 1e9)
+        }
+
+        return response
+    }
+
+    // Whether the headers have a field of any of the names.
+    static fn carries(_ headers: HttpHeaders, _ names: String[>..]) -> Bool {
+        for name in names {
+            if headers.contains(name) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // The active requests' series of the method and scheme: this thread's
+    // of them, or found and kept.
+    fn activeSeries(_ method: String, _ scheme: String) -> UpDownCounterSeries<Int> {
+        let held = seen.value
+        for entry in held.active {
+            if entry.method == method && entry.scheme == scheme {
+                return entry.series
+            }
+        }
+
+        let series = active.series([KeyValue("http.request.method", method), KeyValue("url.scheme", scheme)])
+        if held.active.count < ServerSeries.most {
+            var kept = held
+            kept.active.append(ActiveSeries(method: method, scheme: scheme, series: series))
+            seen.value = kept
+        }
+
+        return series
+    }
+
+    // The durations' series of the request and its response's status, by
+    // the conventions: this thread's of them, or found and kept.
+    fn durationSeries(_ method: String, _ request: HttpServerRequest, _ code: Int) -> HistogramSeries<F64> {
+        let scheme = request.scheme
+        let version = request.version
+        let route = request.route
+        let held = seen.value
+        for entry in held.durations {
+            if entry.code == code && entry.method == method && entry.route == route && entry.version == version && entry.scheme == scheme {
+                return entry.series
+            }
+        }
+
+        var attributes: KeyValue[>..] = [
+            KeyValue("http.request.method", method), KeyValue("url.scheme", scheme), KeyValue("http.response.status_code", code),
+            KeyValue("network.protocol.version", HttpServerTelemetry.version(version)),
+        ]
+        if let name = route {
+            attributes.append(KeyValue("http.route", name))
+        }
+
+        if code >= 500 {
+            attributes.append(KeyValue("error.type", "\(code)"))
+        }
+
+        let series = duration.series(attributes)
+        if held.durations.count < ServerSeries.most {
+            var kept = held
+            kept.durations.append(DurationSeries(method: method, scheme: scheme, version: version, code: code, route: route, series: series))
+            seen.value = kept
+        }
+
+        return series
+    }
+
+    // The request answered in its span, the child of the remote context
+    // it carried, if any.
+    static fn within(
+        _ parent: SpanContext?, _ telemetry: HttpServerTelemetry, _ request: HttpServerRequest, _ method: String, _ body: async () -> HttpResponse
+    ) async -> HttpResponse {
+        guard let remote = parent else {
+            return await HttpServerTelemetry.traced(telemetry, request, method, body)
+        }
+
+        return await Tracing.withContext(remote) { await HttpServerTelemetry.traced(telemetry, request, method, body) }
+    }
+
+    static fn traced(_ telemetry: HttpServerTelemetry, _ request: HttpServerRequest, _ method: String, _ body: async () -> HttpResponse) async -> HttpResponse {
+        return await telemetry.tracer.withSpan(method == "_OTHER" ? "HTTP" : method, kind: .Server, attributes: HttpServerTelemetry.attributes(request, method)) { span in
+            let response = await body()
+            if !span.isRecording {
+                return response
+            }
+
+            let code = response.status.code
+            span.setAttribute(KeyValue("http.response.status_code", code))
+            if let route = request.route {
+                span.updateName((method == "_OTHER" ? "HTTP" : method) + " " + route)
+                span.setAttribute(KeyValue("http.route", route))
+            }
+
+            if code >= 500 {
+                span.setAttribute(KeyValue("error.type", "\(code)"))
+                span.setStatus(.Error(""))
+            }
+
+            return response
+        }
+    }
+
+    // What the span starts with, as the conventions say.
+    static fn attributes(_ request: HttpServerRequest, _ method: String) -> KeyValue[>..] {
+        var all: KeyValue[>..] = [
+            KeyValue("http.request.method", method), KeyValue("url.scheme", request.scheme), KeyValue("url.path", request.path),
+            KeyValue("network.protocol.version", HttpServerTelemetry.version(request.version)),
+        ]
+        if !request.query.isEmpty {
+            all.append(KeyValue("url.query", request.query))
+        }
+
+        let authority = HttpServerTelemetry.hostAndPort(request.authority)
+        if !authority.0.isEmpty {
+            all.append(KeyValue("server.address", authority.0))
+        }
+
+        if let port = authority.1 {
+            all.append(KeyValue("server.port", port))
+        }
+
+        if let client = request.connection.remoteAddress {
+            all.append(KeyValue("client.address", "\(client.ip)"))
+            all.append(KeyValue("client.port", client.port))
+        }
+
+        if let agent = request.headers["User-Agent"] {
+            all.append(KeyValue("user_agent.original", agent))
+        }
+
+        return all
+    }
+
+    // An authority's host and port: "[::1]:8080", "example.com".
+    static fn hostAndPort(_ authority: String) -> (String, Int?) {
+        if authority.hasPrefix("[") {
+            let parts = authority.split(separator: ']')
+            let host = parts[0].slice(from: 1, to: parts[0].count)
+            if parts.count > 1 && parts[1].hasPrefix(":") {
+                return (host, try? Int.parse(parts[1].slice(from: 1, to: parts[1].count)))
+            }
+
+            return (host, none)
+        }
+
+        let parts = authority.split(separator: ':')
+        if parts.count == 2 {
+            return (parts[0], try? Int.parse(parts[1]))
+        }
+
+        return (authority, none)
+    }
+
+    static fn method(_ method: HttpMethod) -> String {
+        let name = method.name
+        return match name {
+            case "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH", "QUERY" => name
+            default                                                                                      => "_OTHER"
+        }
+    }
+
+    static fn version(_ version: HttpVersion) -> String {
+        return match version {
+            case .Http10 => "1.0"
+            case .Http11 => "1.1"
+            case .Http2  => "2"
+            case .Http3  => "3"
+            default      => "1.1"
+        }
+    }
+}
+
+// A thread's series of the requests it measured: a few of each, looked
+// through in order; past the most, a request's are looked up each time.
+struct ServerSeries {
+    static let most: Int = 64
+
+    var active: ActiveSeries[>..] = []
+    var durations: DurationSeries[>..] = []
+}
+
+struct ActiveSeries {
+    let method: String
+    let scheme: String
+    let series: UpDownCounterSeries<Int>
+}
+
+struct DurationSeries {
+    let method: String
+    let scheme: String
+    let version: HttpVersion
+    let code: Int
+    let route: String?
+    let series: HistogramSeries<F64>
+}

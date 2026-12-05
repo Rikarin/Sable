@@ -67,6 +67,14 @@ static void print_trap(const char *message, int message_length, const char *site
 // io.c, where strings and arrays are made.
 static bool run_trap_hook(const char *message, int message_length, const char *site, int own);
 
+// The program expects to trap (Runtime.expectTrap): what ends it is no crash
+// to report — unless a debugger is attached, which is to stop at it as ever.
+void sable_trap_expected(void) {
+    if (!sable_debugger_attached()) {
+        expect_trap();
+    }
+}
+
 // How a trap ends the program: with 0 as a trap does (stop_trapped, status
 // 134); with another status as main's error does (1), standard output and
 // error written out first.

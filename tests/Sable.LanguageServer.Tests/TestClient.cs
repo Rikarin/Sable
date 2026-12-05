@@ -284,6 +284,19 @@ internal sealed class TestClient : IAsyncDisposable {
         throw new TimeoutException($"no {method} as expected; the server logged:\n{Logged}\nthread pool: {ThreadPool.ThreadCount} threads, {ThreadPool.PendingWorkItemCount} items queued");
     }
 
+    /// <summary>Writes bytes to the server as they are, framing or not: for what a broken client sends.</summary>
+    public async Task WriteRawAsync(string text) {
+        await _toServer.WriteAsync(System.Text.Encoding.UTF8.GetBytes(text));
+        await _toServer.FlushAsync();
+    }
+
+    /// <summary>Every error the server has sent that answers no request it could name (an id of null).</summary>
+    public IReadOnlyList<JsonElement> Unanswerable() {
+        lock (_notifications) {
+            return [.._notifications.Where(static n => n.GetString("method") is null && n.Get("error") is not null)];
+        }
+    }
+
     /// <summary>Every message of a method the server has sent so far.</summary>
     public IReadOnlyList<JsonElement> Sent(string method) {
         lock (_notifications) {

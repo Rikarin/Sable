@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
 using static Sable.CodeGen.Tests.Programs;
 
 namespace Sable.CodeGen.Tests;
@@ -12,6 +14,73 @@ namespace Sable.CodeGen.Tests;
 public sealed class ExistentialTests {
     static void Prints(string expected, string declarations, string body) =>
         Assert.Equal(expected, AssertAgree(Program(declarations, body)).Stdout);
+
+    /// <summary>
+    ///     An existential a test narrowed to a concrete type, a struct's or a
+    ///     class's, is read as the value its box holds: in an 'if', after
+    ///     '&amp;&amp;', and after '||' where the left side said it is not.
+    /// </summary>
+    [Fact]
+    public void AnExistentialNarrowedByIsIsReadAsTheTypeItHolds() =>
+        Prints(
+            "1\ntrue\ntrue\n1 2 30\n",
+            """
+            protocol Named { var names: String[>..] { get } }
+            struct A: Named { var names: String[>..] => ["a"] }
+            struct B: Named { var names: String[>..] => ["b", "c"] }
+            final class C: Named { var names: String[>..] => ["x", "y", "z"] }
+
+            fn pick(_ i: Int) -> any Named {
+                return i == 0 ? A() : i == 1 ? B() : C()
+            }
+
+            fn count(_ p: any Named) -> Int {
+                if p is C {
+                    return p.names.count * 10
+                }
+                return !(p is A) || p.names.count == 1 ? p.names.count : -1
+            }
+            """,
+            """
+            let p = pick(0)
+            if p is A {
+                print(p.names.count)
+            }
+            print(p is A && p.names.count == 1)
+            let q = pick(1)
+            print(!(q is A) || q.names.count == 1)
+            print("\(count(pick(0))) \(count(pick(1))) \(count(pick(2)))")
+            """
+        );
+
+    [Fact]
+    public void AConditionalOfTwoTypesIsTheProtocolWanted() =>
+        Prints(
+            "a b\nb a\nab\nbase sub\n",
+            """
+            protocol Named { fn name() -> String }
+            struct A: Named { fn name() -> String { return "a" } }
+            final class B: Named { fn name() -> String { return "b" } }
+            class Base { fn name() -> String { return "base" } }
+            final class Sub: Base { override fn name() -> String { return "sub" } }
+
+            fn both(_ first: Bool) -> String {
+                let one: any Named = first ? A() : B()
+                let other: any Named = !first ? A() : B()
+                return one.name() + " " + other.name()
+            }
+
+            fn show(_ n: any Named) -> String { return n.name() }
+            """,
+            """
+            print(both(true))
+            print(both(false))
+            print(show(true ? A() : B()) + show(false ? A() : B()))
+            let x: Base = true ? Base() : Sub()
+            let y: Base = false ? Base() : Sub()
+            print(x.name() + " " + y.name())
+            """
+        );
 
     [Fact]
     public void ExistentialsOfStructsAndClasses() =>
@@ -420,6 +489,55 @@ public sealed class ExistentialTests {
         );
 
     /// <summary>
+    ///     A by-value existential parameter changed through its slots
+    ///     (#485): the parameter is copied into a slot of its own, as a
+    ///     'let' local of that type is, so a class's object is changed
+    ///     where the caller sees it and a struct's copy only in the callee.
+    /// </summary>
+    [Fact]
+    public void AnExistentialParameterIsChangedThroughItsSlots() =>
+        Prints(
+            "x!\nx!\n1\nx?\nv\n",
+            """
+            protocol Named {
+                var name: String { get set }
+                mutating fn bump()
+            }
+
+            class Ref: Named {
+                var name: String = "a"
+                init() {}
+                fn bump() { name = name + "!" }
+            }
+
+            struct Val: Named {
+                var name: String = "v"
+                mutating fn bump() { name = name + "?" }
+            }
+
+            fn rename(_ value: any Named) {
+                value.name = "x"
+                value.bump()
+                print(value.name)
+            }
+
+            fn append(_ value: any Named, _ suffix: String) {
+                value.name += suffix
+            }
+            """,
+            """
+                let r = Ref()
+                rename(r)
+                print(r.name)
+                append(r, "1")
+                print(r.name == "x!1" ? 1 : 0)
+                let v = Val()
+                rename(v)
+                print(v.name)
+            """
+        );
+
+    /// <summary>
     ///     'as?', 'as!', 'is' and a type pattern on an existential: to a
     ///     concrete type, a class through its superclass's box, and another
     ///     protocol, which the box's type may or may not conform to.
@@ -487,6 +605,44 @@ public sealed class ExistentialTests {
                     case let d as Dog => print("matched \(d.name())")
                     case _ => print("no")
                 }
+            """
+        );
+
+    [Fact]
+    public void ARefiningProtocolsDefaultIsTheWitnessOverItsBasesDefault() =>
+        // Through 'any Base' as on the type itself: the default of the
+        // protocol nearest the type, which a generated service's protocol
+        // gives for GrpcService's 'grpcFiles()'.
+        Prints(
+            "2 2 10 2 2\n",
+            """
+            protocol Base {
+                var v: Int { get }
+                fn a() -> Int
+                fn b() -> Int
+            }
+
+            extension Base {
+                var v: Int => 1
+                fn b() -> Int { return 1 }
+            }
+
+            protocol Refined: Base {
+            }
+
+            extension Refined {
+                var v: Int => 2
+                fn a() -> Int { return 10 }
+                fn b() -> Int { return 2 }
+            }
+
+            struct S: Refined {
+            }
+            """,
+            """
+            let s = S()
+            let e: any Base = S()
+            print("\(s.b()) \(e.b()) \(e.a()) \(s.v) \(e.v)")
             """
         );
 }
@@ -755,4 +911,63 @@ public sealed class ComputedPropertyTests {
                 """
             ).Stdout
         );
+
+    /// <summary>
+    ///     What the generic code an opened existential runs calls with types
+    ///     it knows — <c>sortUnstable()</c> of an <c>Int[>..]</c> — is
+    ///     specialised as anywhere else, not compiled once; and where generic
+    ///     code is compiled once, its default comparator, a closure of the
+    ///     element's metadata given to a 'rethrows' parameter, is made in the
+    ///     frame with the box that converts it: no allocation per call (#519).
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AnOpenedFunctionSortsItsIntegersWithoutAllocating(GenericsMode mode) {
+        var source = Program(
+            """
+            protocol Named {
+                fn name() -> String
+            }
+
+            struct Label: Named {
+                var text: String
+                fn name() -> String => text
+            }
+
+            fn fill<T: Named>(_ value: T, _ into: inout Int[>..], _ round: Int) {
+                into.removeAll(keepingCapacity: true)
+                into.append(round % 7)
+                into.append(value.name().count)
+                into.append(round % 3)
+                into.sortUnstable()
+                into.sort()
+            }
+            """,
+            """
+                let held: any Named = Label(text: "four")
+                var into: Int[>..] = []
+                var total = 0
+                for round in 0..<1000 {
+                    fill(held, &into, round)
+                    total = total + into[0] * 100 + into[1] * 10 + into[2]
+                }
+                print(total)
+            """
+        );
+        using var _ = SilGen.UseGenerics(mode);
+        Assert.Equal("112927\n", AssertAgree(source).Stdout);
+
+        if (mode == GenericsMode.Specialised) {
+            var compiled = Pipeline.Compile(new SourceText(source, "test.sb"));
+            Assert.True(compiled.Succeeded, string.Join("\n", compiled.Errors));
+            Assert.Contains(compiled.Sil!.Functions, static f => f.Name == "Test.fill$generic");
+            Assert.DoesNotContain(compiled.Sil!.Functions, static f => f.Name.Contains("sort", StringComparison.Ordinal) && f.Name.EndsWith("$generic", StringComparison.Ordinal));
+        }
+
+        if (CanBuild) {
+            var stats = BuildAndRun(source, optimise: false, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" }).Stderr;
+            Assert.True(int.Parse(Regex.Match(stats, @"allocations (\d+),").Groups[1].Value, CultureInfo.InvariantCulture) < 50, stats);
+        }
+    }
 }

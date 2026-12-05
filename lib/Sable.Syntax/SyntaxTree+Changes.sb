@@ -1,0 +1,160 @@
+module Sable.Syntax
+
+extension SyntaxTree {
+    /// The tree of a new text, parsed again by the language's parser with
+    /// what it may keep of this tree (SyntaxReuse, over the changes the new
+    /// text has since this one's): Roslyn's `WithChangedText`. Its file is
+    /// this tree's.
+    ///
+    /// ```sable
+    /// // A language of one token (1) in a node (20): reparsed whole.
+    /// fn parse(_ text: SourceText, _ reuse: SyntaxReuse) -> GreenNode {
+    ///     return GreenNode.node(20, [GreenNode.token(1, text.text)])
+    /// }
+    /// let source = SourceText("a b")
+    /// let tree = SyntaxTree(source, parse(source, SyntaxReuse.nothing), path: "x.txt")
+    /// let changed = tree.withChangedText(source.withChanges([TextChange(TextSpan(start: 2, length: 1), "cd")]), parse: parse)
+    /// assert(changed.root.fullText == "a cd" && changed.path == "x.txt")
+    /// ```
+    public fn withChangedText(_ newText: SourceText, parse: (SourceText, SyntaxReuse) -> GreenNode) -> SyntaxTree {
+        let reuse = SyntaxReuse(self, newText.changes(since: text))
+        return SyntaxTree(newText, parse(newText, reuse), path: path)
+    }
+
+    /// What changed from an older tree to this one, in the older one's
+    /// positions, found by comparing the trees: what they share (a reparse
+    /// keeps the green nodes no change reached) is passed over whole, and
+    /// made the same text by the changes: Roslyn's `GetChanges`.
+    ///
+    /// ```sable
+    /// let space = GreenNode.trivia(9, " ")
+    /// let a = GreenNode.node(5, [GreenNode.token(1, "a", trailing: [space])])
+    /// let old = SyntaxTree("a b", GreenNode.node(20, [a, GreenNode.node(5, [GreenNode.token(1, "b")])]))
+    /// let new = SyntaxTree("a cd", GreenNode.node(20, [a, GreenNode.node(5, [GreenNode.token(1, "cd")])]))
+    /// assert(new.changes(since: old) == [TextChange(TextSpan(start: 2, length: 1), "cd")])
+    /// assert(new.changedSpans(since: old) == [TextSpan(start: 2, length: 2)])
+    /// ```
+    public fn changes(since old: SyntaxTree) -> TextChange[>..] {
+        var all: TextChange[>..] = []
+        SyntaxTreeDiff.compare(old.root.green, 0, root.green, into: &all)
+        // Changes that meet are one.
+        var merged: TextChange[>..] = []
+        for change in all {
+            if let last = merged.last {
+                if last.span.end == change.span.start {
+                    merged[merged.count - 1] = TextChange(TextSpan(from: last.span.start, to: change.span.end), last.newText + change.newText)
+                    continue
+                }
+            }
+
+            merged.append(change)
+        }
+
+        return merged
+    }
+
+    /// Where this tree differs from an older one, in this one's positions:
+    /// the text each change put there. Roslyn's `GetChangedSpans`.
+    public fn changedSpans(since old: SyntaxTree) -> TextSpan[>..] {
+        var spans: TextSpan[>..] = []
+        var delta = 0
+        for change in changes(since: old) {
+            spans.append(TextSpan(start: change.span.start + delta, length: change.newText.utf8Count))
+            delta += change.delta
+        }
+
+        return spans
+    }
+}
+
+// Two green trees compared, what they share passed over.
+enum SyntaxTreeDiff {
+    static fn compare(_ a: GreenNode, _ at: Int, _ b: GreenNode, into all: inout TextChange[>..]) {
+        if a === b {
+            return
+        }
+
+        if a.isNode && b.isNode && a.kind == b.kind {
+            SyntaxTreeDiff.compareSlots(a, at, b, into: &all)
+            return
+        }
+
+        if a.isToken && b.isToken && a.kind == b.kind && a.width == b.width && a.fullText == b.fullText {
+            return
+        }
+
+        all.append(TextChange(TextSpan(start: at, length: a.width), b.fullText))
+    }
+
+    // The slots the two share at each end passed over, those of the same
+    // count between compared one by one, and otherwise what is between
+    // replaced.
+    static fn compareSlots(_ a: GreenNode, _ at: Int, _ b: GreenNode, into all: inout TextChange[>..]) {
+        let countA = a.slotCount
+        let countB = b.slotCount
+        var head = 0
+        var start = at
+        while head < countA && head < countB && SyntaxTreeDiff.same(a.slot(head), b.slot(head)) {
+            start += a.slot(head)?.width ?? 0
+            head += 1
+        }
+
+        var tail = 0
+        while tail < countA - head && tail < countB - head && SyntaxTreeDiff.same(a.slot(countA - 1 - tail), b.slot(countB - 1 - tail)) {
+            tail += 1
+        }
+
+        if countA == countB {
+            var position = start
+            for i in head..<(countA - tail) {
+                let x = a.slot(i)
+                let y = b.slot(i)
+                if let x = x {
+                    if let y = y {
+                        SyntaxTreeDiff.compare(x, position, y, into: &all)
+                    } else {
+                        all.append(TextChange(TextSpan(start: position, length: x.width), ""))
+                    }
+
+                    position += x.width
+                } else if let y = y {
+                    all.append(TextChange(TextSpan(start: position, length: 0), y.fullText))
+                }
+            }
+
+            return
+        }
+
+        var width = 0
+        for i in head..<(countA - tail) {
+            width += a.slot(i)?.width ?? 0
+        }
+
+        var inserted = ""
+        for i in head..<(countB - tail) {
+            if let y = b.slot(i) {
+                inserted += y.fullText
+            }
+        }
+
+        if width > 0 || !inserted.isEmpty {
+            all.append(TextChange(TextSpan(start: start, length: width), inserted))
+        }
+    }
+
+    static fn same(_ a: GreenNode?, _ b: GreenNode?) -> Bool {
+        if let a = a {
+            if let b = b {
+                return a === b
+            }
+
+            return false
+        }
+
+        if let _ = b {
+            return false
+        }
+
+        return true
+    }
+}

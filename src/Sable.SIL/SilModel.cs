@@ -277,6 +277,34 @@ public sealed class ScalarType(string name, bool trivial = true) : SilType {
 }
 
 /// <summary>
+///     <c>@flags("ShaderStage", U32)</c>: a <c>@flags</c> enum, as its
+///     metadata and its witness tables know it (#506). Its values are the
+///     integer it is (<see cref="Stored" />), but its metadata, its tables and
+///     its describer are its own, so that code given one writes it out as the
+///     enum does, and code given the integer as a number. The type of a
+///     metadata and a table's conformer, never of a value.
+/// </summary>
+public sealed class FlagsType(string name, SilType raw) : SilType {
+    /// <summary>The enum's name, as a value's type names it.</summary>
+    public string Name { get; } = name;
+
+    /// <summary>The integer its values are.</summary>
+    public SilType Raw { get; } = raw;
+
+    public override bool IsTrivial => true;
+    public override string ToString() => $"@flags(\"{Name}\", {Raw})";
+
+    /// <summary>What a value of the type is held as: a <c>@flags</c> enum's integer, an array of them an array of it; any other type itself.</summary>
+    public static SilType Stored(SilType type) =>
+        type switch {
+            FlagsType flags => flags.Raw,
+            ArrayType { Element: FlagsType flags } => new ArrayType(flags.Raw),
+            SliceType { Element: FlagsType flags } => new SliceType(flags.Raw),
+            _ => type,
+        };
+}
+
+/// <summary>
 ///     <c>[T]</c>: a growable array with value semantics — a reference to a
 ///     counted buffer, copied on write when shared. The empty array is no
 ///     buffer at all.
@@ -433,11 +461,24 @@ public sealed class WeakStorageType(EnumType optional) : SilType {
 ///     <c>@sil_unowned Node</c>: what an <c>unowned</c> field holds — a
 ///     reference that does not keep its object alive; reading it with
 ///     <c>load_unowned</c> once the object is gone traps.
+///     <c>@sil_unowned(unsafe) Node</c>, or of <c>Node?</c>: what an
+///     <c>unowned(unsafe)</c> field holds — the object's address alone, never
+///     counted or checked, so trivial; read, the object is retained.
 /// </summary>
-public sealed class UnownedStorageType(ClassType referent) : SilType {
+public sealed class UnownedStorageType(ClassType referent, bool isUnsafe = false, EnumType? optional = null) : SilType {
     public ClassType Referent { get; } = referent;
-    public override bool IsTrivial => false;
-    public override string ToString() => $"@sil_unowned {Referent}";
+
+    /// <summary>Whether it is <c>unowned(unsafe)</c>: an address, counted by nothing.</summary>
+    public bool IsUnsafe { get; } = isUnsafe;
+
+    /// <summary>For an unsafe one, the optional it reads as, or null for the class.</summary>
+    public EnumType? Optional { get; } = optional;
+
+    /// <summary>What it reads as: the class, or the optional.</summary>
+    public SilType Value => Optional is null ? Referent : Optional;
+
+    public override bool IsTrivial => IsUnsafe;
+    public override string ToString() => IsUnsafe ? $"@sil_unowned(unsafe) {Value}" : $"@sil_unowned {Referent}";
 }
 
 /// <summary><c>(Int, Bool)</c>: a tuple, laid out inline. The empty tuple is <see cref="SilType.Unit" />.</summary>
@@ -1334,7 +1375,7 @@ public sealed class StoreWeakInst(SilValue value, SilValue address) : SilInstruc
 /// <summary><c>load_unowned %0</c>: the object an unowned reference holds, retained; a trap if it is gone.</summary>
 public sealed class LoadUnownedInst(SilValue address) : SilInstruction(address) {
     public SilValue Address => Operands[0];
-    public override SilType Type => ((Address.Type as AddressType)?.Pointee as UnownedStorageType)?.Referent ?? SilType.Unit; // the verifier rejects the rest
+    public override SilType Type => ((Address.Type as AddressType)?.Pointee as UnownedStorageType)?.Value ?? SilType.Unit; // the verifier rejects the rest
     public override string Opcode => "load_unowned";
 }
 
@@ -1358,9 +1399,13 @@ public sealed class WeakCopyValueInst(SilValue value) : SilInstruction(value) {
 }
 
 /// <summary><c>unowned_copy_value %0</c>: an object held unowned, as a value — what a struct's <c>unowned</c> field holds — borrowing it.</summary>
-public sealed class UnownedCopyValueInst(SilValue value) : SilInstruction(value) {
+public sealed class UnownedCopyValueInst(SilValue value, UnownedStorageType? storage = null) : SilInstruction(value) {
     public SilValue Value => Operands[0];
-    public override SilType Type => Value.Type is ClassType referent ? new UnownedStorageType(referent) : Value.Type;
+
+    /// <summary>The storage it makes, when it is not the class's counted one: an unsafe one's.</summary>
+    public UnownedStorageType? Storage { get; } = storage;
+
+    public override SilType Type => Storage ?? (Value.Type is ClassType referent ? new UnownedStorageType(referent) : Value.Type);
     public override string Opcode => "unowned_copy_value";
 }
 
@@ -1374,7 +1419,7 @@ public sealed class StrongCopyWeakValueInst(SilValue value) : SilInstruction(val
 /// <summary><c>strong_copy_unowned_value %0</c>: the object an unowned value holds, retained; a trap if it is gone.</summary>
 public sealed class StrongCopyUnownedValueInst(SilValue value) : SilInstruction(value) {
     public SilValue Value => Operands[0];
-    public override SilType Type => (Value.Type as UnownedStorageType)?.Referent ?? Value.Type;
+    public override SilType Type => (Value.Type as UnownedStorageType)?.Value ?? Value.Type;
     public override string Opcode => "strong_copy_unowned_value";
 }
 
@@ -1419,6 +1464,16 @@ public sealed class AllocRefInst(ClassType type) : SilInstruction {
 
     /// <summary><c>alloc_ref [stack]</c>: made in the frame, which it does not outlive (docs/04 §3.7).</summary>
     public bool OnStack { get; set; }
+
+    /// <summary>
+    ///     <c>alloc_ref [unassigned]</c>: the box of a local declared without
+    ///     a value, made where it is declared and kept in its slot before its
+    ///     first assignment. Its field stays zero until then, as an unassigned
+    ///     local's slot does, and is destroyed as one is: definite assignment
+    ///     keeps it from being read.
+    /// </summary>
+    public bool Unassigned { get; set; }
+
     public override SilType Type => ClassType;
     public override string Opcode => "alloc_ref";
 }
@@ -1533,7 +1588,7 @@ public static class SharedStorage {
             LoadUnownedInst unowned => (unowned.Address, false),
             StoreUnownedInst unowned => (unowned.Address, true),
             // An array changed where it is: its count, its buffer, an element.
-            BuiltinInst { Name: "array_append" or "array_set" or "array_set_unique" or "array_make_unique" or "array_remove_last" or "array_clear" or "array_truncate" or "array_reserve" or "array_rotate" or "array_store_slice" or "array_lend_range" or "array_return_range" or "fixed_lend_mut" or "fixed_lend_mut_copy" or "fixed_restore" or "array_append_utf8" or "array_append_repeating" or "array_append_holes" or "array_take" or "array_append_all" or "array_element_addr" or "array_element_addr_unique" } array
+            BuiltinInst { Name: "array_append" or "array_set" or "array_set_unique" or "array_make_unique" or "array_remove_last" or "array_clear" or "array_truncate" or "array_reserve" or "array_rotate" or "array_store_slice" or "array_lend_range" or "array_return_range" or "slice_lend_range" or "slice_return_range" or "fixed_lend_mut" or "fixed_lend_mut_copy" or "fixed_restore" or "array_append_utf8" or "array_append_repeating" or "array_append_holes" or "array_take" or "array_append_all" or "array_element_addr" or "array_element_addr_unique" } array
                 => (array.Operands[0], true),
             BuiltinInst { Name: var name } stored when name.StartsWith("bytes_store_array_", StringComparison.Ordinal) => (stored.Operands[0], true),
             _ => null,
@@ -1843,6 +1898,13 @@ public sealed class SilFunction(string name, FunctionType type) {
     public int Line { get; set; }
 
     /// <summary>
+    ///     Whether the compiler made it rather than its file's author: a
+    ///     member <c>@derive</c> made, whose code is at the attribute. Its
+    ///     lines are not the file's to count for coverage.
+    /// </summary>
+    public bool Derived { get; set; }
+
+    /// <summary>
     ///     For a thunk that only forwards to another function — an
     ///     existential's witness — that function's name: a debugger steps
     ///     through the thunk into it, rather than over the call.
@@ -2149,7 +2211,12 @@ public sealed class SilModule {
     ///     declarations alone, so every unit of a program writes the same.
     /// </summary>
     public List<(string Protocol, SilWitnessTable? Witnesses)> ConformancesOf(SilType type) {
-        var declared = type is NominalType nominal ? nominal.Conformances : PrimitiveConformances.GetValueOrDefault(type.ToString()) ?? [];
+        // A '@flags' enum's: the tables made for it, which are its own, not its integer's.
+        var declared = type switch {
+            NominalType nominal => nominal.Conformances,
+            FlagsType => [.._witnessTableList.Where(t => t.Conformer == type && !t.IsTemplate).Select(static t => t.Protocol)],
+            _ => PrimitiveConformances.GetValueOrDefault(type.ToString()) ?? [],
+        };
         return [..declared.Distinct(StringComparer.Ordinal).Select(p => (p, FindWitnessTable(type, p)))];
     }
 
@@ -2425,6 +2492,20 @@ public static class SilBuiltins {
         ["ipc_serial_discard"] = "i:ibb",
         ["ipc_serial_queued"] = "i:ib",
         ["ipc_serial_names"] = "i:pi",
+        // Sable.Audio: the system's default output.
+        ["audio_output_open"] = "i:iii",
+        ["audio_last_status"] = "i:",
+        ["audio_output_write"] = "v:ipi",
+        ["audio_output_queued"] = "i:i",
+        ["audio_output_played"] = "i:i",
+        ["audio_output_drain"] = "v:i",
+        ["audio_output_close"] = "v:i",
+        ["audio_input_open"] = "i:iii",
+        ["audio_input_read"] = "i:ipi",
+        ["audio_input_available"] = "i:i",
+        ["audio_input_dropped"] = "i:i",
+        ["audio_input_wait"] = "b:ii",
+        ["audio_running"] = "b:i",
         // Sable.Net: raw sockets and ICMP, the system's ping, changes to its
         // interfaces, its connections and its protocols' counters.
         ["net_raw"] = "i:iib",
@@ -2472,7 +2553,7 @@ public static class SilBuiltins {
     ///     count work on an array alone.
     /// </summary>
     public static readonly ImmutableArray<string> ArrayOperations =
-        ["array_empty", "array_count", "array_get", "array_get_borrowed", "array_get_in_bounds", "array_append", "array_set_unique", "array_element_addr", "array_element_addr_unique", "array_make_unique", "array_set", "array_remove_last", "array_clear", "array_truncate", "array_slice", "array_slice_borrowed", "slice_of", "slice_of_borrowed", "array_of_slice", "slice_of_take", "array_of_slice_take", "array_capacity", "array_reserve", "array_rotate", "array_store_slice", "array_lend_range", "array_return_range", "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_append_all", "array_mismatch", "array_shares", "region_alloc", "fixed_repeating", "fixed_lend", "fixed_lend_slice", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore"];
+        ["array_empty", "array_count", "array_get", "array_get_borrowed", "array_get_in_bounds", "array_append", "array_set_unique", "array_element_addr", "array_element_addr_unique", "array_make_unique", "array_set", "array_remove_last", "array_clear", "array_truncate", "array_slice", "array_slice_borrowed", "slice_of", "slice_of_borrowed", "array_of_slice", "slice_of_take", "array_of_slice_take", "array_capacity", "array_reserve", "array_rotate", "array_store_slice", "array_lend_range", "array_return_range", "slice_lend_range", "slice_return_range", "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_append_all", "array_mismatch", "array_shares", "array_init_once", "region_alloc", "fixed_repeating", "fixed_lend", "fixed_lend_slice", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore"];
 
     /// <summary>
     ///     The prefix of the wrapping forms of integer arithmetic
@@ -2824,6 +2905,12 @@ public static class SilBuiltins {
             case "array_set" or "array_set_unique" when Element(0, true) is { } element:
                 return new([operands[0], SilType.Int, element], SilType.Unit) { Consumed = [2] };
 
+            // An element that holds none set once, in place, in a buffer its
+            // holder alone writes (OnceSlots): the buffer neither copied nor
+            // made unique, the value shared as the buffer is.
+            case "array_init_once" when Element(0, false) is { } element:
+                return new([operands[0], SilType.Int, element], SilType.Unit) { Consumed = [2] };
+
             case "array_make_unique" when Element(0, true) is not null:
                 return new([operands[0]], SilType.Unit);
 
@@ -2916,6 +3003,16 @@ public static class SilBuiltins {
 
             case "array_return_range" when Element(0, true, arrayOnly: true) is { } element:
                 return new([operands[0], SilType.Int, SilType.Int, new SliceType(element)], SilType.Unit) { Consumed = [3] };
+
+            // 'f(&slice[1..<3])': the same, of a slice in a place — the
+            // slice made the only reference to its buffer, and lent — the
+            // lenders the buffer had before kept in the Int slot of the last
+            // operand, which the return is given.
+            case "slice_lend_range" when operands.Count > 0 && operands[0] is AddressType { Pointee: SliceType lentSlice }:
+                return new([operands[0], SilType.Int, SilType.Int, SilType.Address(SilType.Int)], lentSlice);
+
+            case "slice_return_range" when operands.Count > 0 && operands[0] is AddressType { Pointee: SliceType returnedSlice }:
+                return new([operands[0], SilType.Int, SilType.Int, SilType.Int, returnedSlice], SilType.Unit) { Consumed = [4] };
 
             // Elements [from, to) of an array or a slice, as a slice: a view
             // that shares the buffer, the range checked against the count.
@@ -3464,6 +3561,10 @@ public static class SilBuiltins {
         // instructions, where the processor has them: whether it has, and of a
         // kind, from a state, the state after the bytes at an address.
         Add("crc_available", SilType.Bool);
+        // The size of the vector registers the function is compiled for: 16,
+        // and in a '@vectorised' function's builds for AVX2 and AVX-512, 32
+        // and 64 (LlvmEmitter.Vectorised.cs).
+        Add("vector_bytes", SilType.Int);
         Add("crc_update", SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int);
         // Sable.Math's kernels over arrays of floats, where the processor has
         // more than the target's baseline: whether it has, a reduction of one
@@ -3512,6 +3613,8 @@ public static class SilBuiltins {
         var trapHook = new ThickFunctionType(new FunctionType([SilType.String, SilType.String, new ArrayType(SilType.String)], SilType.Unit));
         Add("trap_hook_set", SilType.Unit, trapHook);
         Add("trap_hook_take", trapHook, trapHook);
+        // That a trap is expected from now on: no crash for the system to report.
+        Add("trap_expected", SilType.Unit);
         // Whether a debugger is attached; and stopping for it, if one is.
         Add("debugger_attached", SilType.Bool);
         Add("debugger_break", SilType.Unit);
@@ -3604,11 +3707,18 @@ public static class SilBuiltins {
         // Bytes read from a socket into a slice, made the only reference to its run first.
         Add("bytes_net_read", SilType.Int, SilType.Address(new SliceType(SilType.U8)), SilType.Int);
         Add("net_receive", new ArrayType(SilType.U8), SilType.Int, SilType.Int);
+        // A datagram received into a slice, made the only reference to its run first.
+        Add("bytes_net_receive", SilType.Int, SilType.Address(new SliceType(SilType.U8)), SilType.Int);
+        // Datagrams received into a slice, each into a slot of so many bytes, made the only reference to its run first: how many.
+        Add("bytes_net_receive_many", SilType.Int, SilType.Address(new SliceType(SilType.U8)), SilType.Int, SilType.Int);
         Add("net_name", SilType.Bool, SilType.Int, SilType.Bool);
         Add("net_set_option", SilType.Bool, SilType.Int, SilType.Int, SilType.Int);
         Add("net_option", SilType.Int, SilType.Int, SilType.Int);
         Add("net_membership", SilType.Bool, SilType.Int, SilType.Bool, SilType.Int, SilType.Int, SilType.Int, SilType.Int);
         Add("net_shutdown", SilType.Unit, SilType.Int, SilType.Bool);
+        // A file's bytes sent by the system (sendfile), and a listening socket the process was given.
+        Add("net_send_file", SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int);
+        Add("net_adopt", SilType.Int, SilType.Int);
         Add("net_close", SilType.Unit, SilType.Int);
 
         // An address is its family (4, 6; 1, a Unix domain socket's), its
@@ -3617,7 +3727,11 @@ public static class SilBuiltins {
         Add("net_connect", SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.String);
         Add("net_datagram", SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.String, SilType.Int);
         Add("net_connect_datagram", SilType.Bool, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.String);
-        Add("net_send", SilType.Int, SilType.Int, new SliceType(SilType.U8), SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.String);
+        Add("net_send", SilType.Int, SilType.Int, new SliceType(SilType.U8), SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.String, SilType.Int);
+        // Datagrams of the sizes, back to back in the bytes, sent in one call where the system can: how many went.
+        Add("net_send_many", SilType.Int, SilType.Int, new SliceType(SilType.U8), new SliceType(SilType.Int), SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.Int, SilType.String);
+        // Of the datagrams 'bytes_net_receive_many' received, the one of the index made the last call's: its count, or -1.
+        Add("net_received", SilType.Int, SilType.Int);
 
         // Names looked up, and the machine's interfaces.
         Add("net_resolve", SilType.Int, SilType.String, SilType.Int);
@@ -3791,6 +3905,8 @@ public static class SilBuiltins {
         Add("epoch_pin", SilType.Unit);
         Add("epoch_unpin", SilType.Unit);
         Add("epoch_retire", SilType.Unit, SilType.Int);
+        // The global epoch, moved on first if every pinned thread has pinned in it.
+        Add("epoch_advance", SilType.Int);
 
         // Threads (runtime/parallel.c), by handle — made with a name, a stack's
         // size and a priority, named, joined, parked — blocking on a task;
@@ -3800,6 +3916,7 @@ public static class SilBuiltins {
         Add("thread_release", SilType.Unit, SilType.Int);
         Add("thread_current", SilType.Int);
         Add("thread_id", SilType.Int, SilType.Int);
+        Add("thread_index", SilType.Int);
         Add("thread_name", SilType.String, SilType.Int);
         Add("thread_join", SilType.Bool, SilType.Int, SilType.Int);
         Add("thread_ended", SilType.Bool, SilType.Int);

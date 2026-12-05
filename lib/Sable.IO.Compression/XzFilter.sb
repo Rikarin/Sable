@@ -1,0 +1,338 @@
+module Sable.IO.Compression
+
+/// A filter xz may put before LZMA2, which makes what it is given easier to
+/// compress: the addresses of branches in machine code made absolute (BCJ),
+/// so that calls to the same place are the same bytes, or each byte less one
+/// some bytes before it (delta), for samples.
+///
+/// ```sable
+/// let code = U8[>..](repeating: 0x90, count: 1000)
+/// let packed = Xz.compress(code, filters: [.X86])
+/// assert(try! Xz.decompress(packed) == code)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public union XzFilter: Sendable {
+    /// x86's and x86-64's relative calls and jumps (E8, E9).
+    X86,
+
+    /// 32-bit ARM's BL.
+    Arm,
+
+    /// AArch64's BL and ADRP.
+    Arm64,
+
+    /// ARM Thumb's BL, of two halves.
+    ArmThumb,
+
+    /// PowerPC's B with its link bit, big-endian.
+    PowerPc,
+
+    /// SPARC's CALL.
+    Sparc,
+
+    /// Each byte less the one 'distance' bytes before it, 1 to 256.
+    Delta(distance: Int),
+
+    /// Its ID in the block header.
+    var id: Int => match self {
+        case .X86      => 0x04
+        case .Arm      => 0x07
+        case .Arm64    => 0x0A
+        case .ArmThumb => 0x08
+        case .PowerPc  => 0x05
+        case .Sparc    => 0x09
+        case .Delta(_) => 0x03
+    }
+}
+
+/// A filter as it runs: where it is in the data, and what it remembers.
+package final class XzFilterState {
+    let filter: XzFilter
+    let isEncoding: Bool
+
+    /// The position of the next byte, from the start offset.
+    var position: U32
+
+    /// x86's: which of the last bytes were E8 or E9, and where the last was.
+    var previousMask: U32
+    var previousPosition: U32
+
+    /// Delta's: the last 256 bytes, and where the next goes.
+    let history: Block
+    var at: Int
+
+    package init(_ filter: XzFilter, encoding: Bool, start: U32 = 0) {
+        self.filter = filter
+        isEncoding = encoding
+        position = start
+        previousMask = 0
+        previousPosition = start &- 5
+        history = Block(count: 256, zeroed: true)
+        at = 0
+    }
+
+    /// The bytes filtered, as many as can be with none after them, and how
+    /// many those are: the rest are as they were, to be given again with
+    /// what follows them, or at the end, where they stay as they are.
+    package fn run(_ bytes: U8[:]) -> (U8[>..], Int) {
+        if bytes.count == 0 {
+            return ([], 0)
+        }
+
+        let block = Block(count: bytes.count)
+        var output = ByteBuffer()
+        var done = 0
+        unsafe {
+            NativeMemory.copy(from: bytes, to: RawPtr<U8>(address: block.address))
+            done = self.run(block.address, bytes.count)
+            output.append(from: RawPtr<U8>(address: block.address), byteCount: bytes.count)
+        }
+
+        return (output.takeBytes(), done)
+    }
+
+    /// The bytes at an address filtered in place, as many as can be with
+    /// none after them: how many. The rest wait for more, or the end.
+    package unsafe fn run(_ address: Int, _ count: Int) -> Int {
+        let done = match filter {
+            case .X86          => self.x86(address, count)
+            case .Arm          => self.arm(address, count)
+            case .Arm64        => self.arm64(address, count)
+            case .ArmThumb     => self.armThumb(address, count)
+            case .PowerPc      => self.powerPc(address, count)
+            case .Sparc        => self.sparc(address, count)
+            case .Delta(let d) => self.delta(address, count, d)
+        }
+
+        position = position &+ (done unchecked as U32)
+        return done
+    }
+
+    unsafe fn x86(_ address: Int, _ count: Int) -> Int {
+        if count < 5 {
+            return 0
+        }
+
+        var mask = previousMask
+        var last = previousPosition
+        if position &- last > 5 {
+            last = position &- 5
+        }
+
+        let limit = count &- 5
+        var i = 0
+        while i <= limit {
+            let b = load8(address &+ i)
+            if b != 0xE8 && b != 0xE9 {
+                i = i &+ 1
+                continue
+            }
+
+            let here = position &+ (i unchecked as U32)
+            let offset = here &- last
+            last = here
+            if offset > 5 {
+                mask = 0
+            } else {
+                var k: U32 = 0
+                while k < offset {
+                    mask = (mask & 0x77) << 1
+                    k = k &+ 1
+                }
+            }
+
+            var top = load8(address &+ i &+ 4)
+            if (top == 0 || top == 0xFF) && x86Allowed(mask >> 1 & 7) && (mask >> 1) < 0x10 {
+                var source = load32(address &+ i &+ 1)
+                var target: U32 = 0
+                while true {
+                    if isEncoding {
+                        target = source &+ (here &+ 5)
+                    } else {
+                        target = source &- (here &+ 5)
+                    }
+
+                    if mask == 0 {
+                        break
+                    }
+
+                    let bit = x86BitNumber(mask >> 1)
+                    top = ((target >> (24 &- bit &* 8)) & 0xFF) unchecked as Int
+                    if top != 0 && top != 0xFF {
+                        break
+                    }
+
+                    source = target ^ ((1 << (32 &- bit &* 8)) &- 1)
+                }
+
+                store32((target & 0x00FF_FFFF) | (((target >> 24) & 1) != 0 ? 0xFF00_0000 : 0), address &+ i &+ 1)
+                i = i &+ 5
+                mask = 0
+            } else {
+                i = i &+ 1
+                mask = mask | 1
+                if top == 0 || top == 0xFF {
+                    mask = mask | 0x10
+                }
+            }
+        }
+
+        previousMask = mask
+        previousPosition = last
+        return i
+    }
+
+    unsafe fn arm(_ address: Int, _ count: Int) -> Int {
+        var i = 0
+        while i &+ 4 <= count {
+            if load8(address &+ i &+ 3) == 0xEB {
+                let source = (load32(address &+ i) & 0x00FF_FFFF) << 2
+                let here = position &+ (i unchecked as U32) &+ 8
+                let target = (isEncoding ? here &+ source : source &- here) >> 2
+                store32((target & 0x00FF_FFFF) | 0xEB00_0000, address &+ i)
+            }
+
+            i = i &+ 4
+        }
+
+        return i
+    }
+
+    unsafe fn arm64(_ address: Int, _ count: Int) -> Int {
+        var i = 0
+        while i &+ 4 <= count {
+            let here = position &+ (i unchecked as U32)
+            var instruction = load32(address &+ i)
+            if (instruction >> 26) == 0x25 {
+                // BL: a distance in words.
+                let pc = isEncoding ? here >> 2 : 0 &- (here >> 2)
+                instruction = 0x9400_0000 | ((instruction &+ pc) & 0x03FF_FFFF)
+                store32(instruction, address &+ i)
+            } else if (instruction & 0x9F00_0000) == 0x9000_0000 {
+                // ADRP: in pages, of which only the nearest ±512 MiB change.
+                let source = (instruction >> 29 & 3) | (instruction >> 3 & 0x001F_FFFC)
+                if ((source &+ 0x0002_0000) & 0x001C_0000) == 0 {
+                    let pc = isEncoding ? here >> 12 : 0 &- (here >> 12)
+                    let target = source &+ pc
+                    instruction = instruction & 0x9000_001F
+                    instruction = instruction | (target & 3) << 29
+                    instruction = instruction | (target & 0x0003_FFFC) << 3
+                    instruction = instruction | ((0 &- (target & 0x0002_0000)) & 0x00E0_0000)
+                    store32(instruction, address &+ i)
+                }
+            }
+
+            i = i &+ 4
+        }
+
+        return i
+    }
+
+    unsafe fn armThumb(_ address: Int, _ count: Int) -> Int {
+        var i = 0
+        while i &+ 4 <= count {
+            let b1 = load8(address &+ i &+ 1)
+            let b3 = load8(address &+ i &+ 3)
+            if (b1 & 0xF8) != 0xF0 || (b3 & 0xF8) != 0xF8 {
+                i = i &+ 2
+                continue
+            }
+
+            let low = ((b1 & 7) << 19) | (load8(address &+ i) << 11) | ((b3 & 7) << 8) | load8(address &+ i &+ 2)
+            let source = (low unchecked as U32) << 1
+            let here = position &+ (i unchecked as U32) &+ 4
+            let target = (isEncoding ? here &+ source : source &- here) >> 1
+            store8((0xF0 | ((target >> 19) & 7)) unchecked as Int, address &+ i &+ 1)
+            store8(((target >> 11) & 0xFF) unchecked as Int, address &+ i)
+            store8((0xF8 | ((target >> 8) & 7)) unchecked as Int, address &+ i &+ 3)
+            store8((target & 0xFF) unchecked as Int, address &+ i &+ 2)
+            i = i &+ 4
+        }
+
+        return i
+    }
+
+    unsafe fn powerPc(_ address: Int, _ count: Int) -> Int {
+        var i = 0
+        while i &+ 4 <= count {
+            let instruction = loadBig32(address &+ i)
+            if (instruction & 0xFC00_0003) == 0x4800_0001 {
+                let source = instruction & 0x03FF_FFFC
+                let here = position &+ (i unchecked as U32)
+                let target = isEncoding ? here &+ source : source &- here
+                storeBig32(0x4800_0000 | (target & 0x03FF_FFFF) | (instruction & 3), address &+ i)
+            }
+
+            i = i &+ 4
+        }
+
+        return i
+    }
+
+    unsafe fn sparc(_ address: Int, _ count: Int) -> Int {
+        var i = 0
+        while i &+ 4 <= count {
+            let instruction = loadBig32(address &+ i)
+            let top = instruction >> 22
+            if top == 0x100 || top == 0x1FF {
+                let source = instruction << 2
+                let here = position &+ (i unchecked as U32)
+                var target = (isEncoding ? here &+ source : source &- here) >> 2
+                target = (((0 &- ((target >> 22) & 1)) << 22) & 0x3FFF_FFFF) | (target & 0x003F_FFFF) | 0x4000_0000
+                storeBig32(target, address &+ i)
+            }
+
+            i = i &+ 4
+        }
+
+        return i
+    }
+
+    unsafe fn delta(_ address: Int, _ count: Int, _ distance: Int) -> Int {
+        let h = history.address
+        var i = 0
+        while i < count {
+            let before = load8(h &+ ((distance &+ at) & 0xFF))
+            let byte = load8(address &+ i)
+            if isEncoding {
+                store8(byte, h &+ (at & 0xFF))
+                store8((byte &- before) & 0xFF, address &+ i)
+            } else {
+                let value = (byte &+ before) & 0xFF
+                store8(value, h &+ (at & 0xFF))
+                store8(value, address &+ i)
+            }
+
+            at = at &- 1
+            i = i &+ 1
+        }
+
+        return count
+    }
+}
+
+/// Whether an x86 instruction may be converted after these of the last
+/// bytes were E8 or E9.
+@inline(always)
+fn x86Allowed(_ mask: U32) -> Bool {
+    return mask == 0 || mask == 1 || mask == 2 || mask == 4
+}
+
+/// Which byte of the address to look at, after these.
+@inline(always)
+fn x86BitNumber(_ mask: U32) -> U32 {
+    return mask == 0 ? 0 : (mask == 1 ? 1 : (mask < 4 ? 2 : 3))
+}
+
+/// Four bytes at an address, the first the most significant.
+unsafe fn loadBig32(_ address: Int) -> U32 {
+    let value = (load8(address) << 24) | (load8(address &+ 1) << 16) | (load8(address &+ 2) << 8) | load8(address &+ 3)
+    return value unchecked as U32
+}
+
+unsafe fn storeBig32(_ value: U32, _ address: Int) {
+    store8((value >> 24) unchecked as Int, address)
+    store8(((value >> 16) & 0xFF) unchecked as Int, address &+ 1)
+    store8(((value >> 8) & 0xFF) unchecked as Int, address &+ 2)
+    store8((value & 0xFF) unchecked as Int, address &+ 3)
+}

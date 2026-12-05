@@ -142,40 +142,80 @@ public static class AsyncLowering {
         /// <summary>
         ///     Whether an object promoted to the stack is gone before the
         ///     function can suspend: it, and whatever is made of it (a field's
-        ///     address, a closure of it as its context, a copy, a cast), used
-        ///     only in its own block, after it and before any suspension
-        ///     there, and stored nowhere — not in a slot, which is the frame's.
+        ///     address, a closure of it as its context, a copy, a cast), stored
+        ///     nowhere — not in a slot, which is the frame's — passed on by no
+        ///     branch, and with no suspension on any way from it to a use. Its
+        ///     uses may be in other blocks: a closure called by a try_apply is
+        ///     let go where the call goes on, and where it throws.
         ///     PromoteToStack has shown nothing keeps it past the call.
         /// </summary>
         static bool GoneBeforeItSuspends(AllocRefInst alloc) {
             var block = alloc.Block;
-            var held = new HashSet<SilValue>(ReferenceEqualityComparer.Instance) { alloc };
+            var function = block.Function;
             var start = block.Instructions.IndexOf(alloc);
-            var last = start;
-            for (var i = start + 1; i < block.Instructions.Count; i++) {
-                var instruction = block.Instructions[i];
-                if (!instruction.Operands.Any(held.Contains)) {
-                    continue;
-                }
-
-                if (instruction.IsTerminator || IsSuspension(instruction) || instruction is StoreInst store && held.Contains(store.Value)) {
-                    return false;
-                }
-
-                if (instruction is RefElementAddrInst or StructElementAddrInst or TupleElementAddrInst or EnumPayloadAddrInst or PartialApplyInst or CopyValueInst or UncheckedRefCastInst or UpcastInst or OwnedUpcastInst or LoadBorrowInst) {
-                    held.Add(instruction);
-                }
-
-                last = i;
-            }
-
-            for (var i = start + 1; i < last; i++) {
-                if (IsSuspension(block.Instructions[i])) {
-                    return false;
+            var held = new HashSet<SilValue>(ReferenceEqualityComparer.Instance) { alloc };
+            for (var grew = true; grew;) {
+                grew = false;
+                foreach (var instruction in function.Blocks.SelectMany(static b => b.Instructions)) {
+                    if (instruction is RefElementAddrInst or StructElementAddrInst or TupleElementAddrInst or EnumPayloadAddrInst or PartialApplyInst or CopyValueInst or UncheckedRefCastInst or UpcastInst or OwnedUpcastInst or LoadBorrowInst
+                        && instruction.Operands.Any(held.Contains) && held.Add(instruction)) {
+                        grew = true;
+                    }
                 }
             }
 
-            return !block.Function.Blocks.Where(b => b != block).SelectMany(static b => b.Instructions).Any(i => i.Operands.Any(held.Contains));
+            // Where it is used, and in its own block how far.
+            var lastUse = new Dictionary<SilBlock, int>();
+            foreach (var used in function.Blocks) {
+                for (var i = 0; i < used.Instructions.Count; i++) {
+                    var instruction = used.Instructions[i];
+                    if (instruction == alloc || !instruction.Operands.Any(held.Contains)) {
+                        continue;
+                    }
+
+                    if (IsSuspension(instruction) || instruction is StoreInst store && held.Contains(store.Value) || instruction.IsTerminator && instruction is not TryApplyInst) {
+                        return false;
+                    }
+
+                    if (used == block && i < start) {
+                        return false;
+                    }
+
+                    lastUse[used] = i;
+                }
+            }
+
+            // The blocks after it, and the blocks from which a use can be reached.
+            var after = Reach([.. block.Successors], static b => b.Successors);
+            var predecessors = function.Blocks.SelectMany(static b => b.Successors.Select(s => (s, b))).ToLookup(static e => e.s, static e => e.b);
+            var beforeUse = Reach([.. lastUse.Keys], b => predecessors[b]);
+            foreach (var at in function.Blocks) {
+                for (var i = 0; i < at.Instructions.Count; i++) {
+                    if (!IsSuspension(at.Instructions[i]) || !(at == block && i > start || after.Contains(at))) {
+                        continue;
+                    }
+
+                    if (lastUse.TryGetValue(at, out var last) && last > i || at.Successors.Any(beforeUse.Contains)) {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        static HashSet<SilBlock> Reach(List<SilBlock> from, Func<SilBlock, IEnumerable<SilBlock>> next) {
+            var reached = new HashSet<SilBlock>(from, ReferenceEqualityComparer.Instance);
+            var pending = new Stack<SilBlock>(from);
+            while (pending.Count > 0) {
+                foreach (var following in next(pending.Pop())) {
+                    if (reached.Add(following)) {
+                        pending.Push(following);
+                    }
+                }
+            }
+
+            return reached;
         }
 
         public void Run() {

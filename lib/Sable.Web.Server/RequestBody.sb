@@ -1,0 +1,100 @@
+module Sable.Web.Server
+
+import Sable.IO
+import Sable.Net.Http
+
+/// How much of a request's body may be read, and how much has been.
+final class BodyState {
+    var limit: Int?
+    var read: Int = 0
+    var started: Bool = false
+    var tooLarge: Bool = false
+
+    /// The length the request declared, if it did.
+    var declared: Int? = none
+
+    /// The fewest bytes a second the body must come at, once begun.
+    var rate: Int? = none
+
+    init(limit: Int?, rate: Int? = none) {
+        self.limit = limit
+        self.rate = rate
+    }
+}
+
+/// A request's body as a handler reads it: its limit kept, `100 Continue`
+/// sent before its first read when the client waits for one, and each read
+/// told to the connection, for its data rate.
+final class RequestBodyReader: AsyncReader {
+    let inner: HttpBody
+    let state: BodyState
+
+    /// What is called before the first read: `100 Continue` written.
+    var beforeFirst: (async () throws(IoError) -> ())? = none
+
+    /// What is told of each read: how many bytes, and whether it ended.
+    let progress: (Int, Bool) -> ()
+
+    /// Where the trailer fields go once the inner body ends: the body that
+    /// reads through this, so not held.
+    weak var outer: HttpBody? = none
+
+    init(_ inner: HttpBody, _ state: BodyState, progress: @escaping (Int, Bool) -> ()) {
+        self.inner = inner
+        self.state = state
+        self.progress = progress
+    }
+
+    fn begin() async throws(IoError) {
+        if state.started {
+            return
+        }
+
+        state.started = true
+        if let most = state.limit, let length = state.declared {
+            if length > most {
+                state.tooLarge = true
+                throw IoError.InvalidData(what: "the request's body of \(length) bytes is longer than \(most)")
+            }
+        }
+
+        if let send = beforeFirst {
+            beforeFirst = none
+            try await send()
+        }
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        try await begin()
+        let got = try await inner.read(upTo: count)
+        try took(got.count)
+        return got
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        try await begin()
+        let got = try await inner.read(into: &bytes)
+        try took(got)
+        return got
+    }
+
+    fn took(_ count: Int) throws(IoError) {
+        state.read += count
+        if let most = state.limit {
+            if state.read > most {
+                state.tooLarge = true
+                progress(count, true)
+                throw IoError.InvalidData(what: "the request's body is longer than \(most) bytes")
+            }
+        }
+
+        progress(count, count == 0)
+        if count == 0 {
+            if let body = outer {
+                if !inner.trailers.isEmpty {
+                    body.trailers = inner.trailers
+                }
+            }
+        }
+    }
+}

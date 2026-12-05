@@ -1,0 +1,74 @@
+module ResourceTests
+
+// Resource (Sable.Diagnostics.OpenTelemetry), tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Testing
+
+@test
+fn aResourceKeepsOneOfEachKey() {
+    let resource = Resource([KeyValue("a", 1), KeyValue("a", 2), KeyValue("b", "x")])
+    expect(resource.attributes == [KeyValue("a", 2), KeyValue("b", "x")])
+    expect(resource["missing"] == none)
+    expect(Resource().serviceName == "unknown_service")
+}
+
+@test
+fn theOtherWinsAMerge() {
+    let merged = Resource([KeyValue("service.name", "a"), KeyValue("k", 1)]).merging(Resource([KeyValue("service.name", "b")]))
+    expect(merged.serviceName == "b")
+    expect(merged["k"] == .Integer(1))
+}
+
+@test
+fn aDetectedResourceDescribesTheProcess() {
+    let resource = Resource.detect(environment: [:])
+    expect(resource.serviceName.hasPrefix("unknown_service:"))
+    expect(resource["process.pid"] != none)
+    expect(resource["host.name"] != none)
+    expect(resource["telemetry.sdk.language"] == .Text("sable"))
+    expect(resource["telemetry.sdk.version"] == .Text(OpenTelemetry.version))
+    let os = resource["os.type"]!.description()
+    expect(os == "windows" || os == "linux" || os == "darwin" || os == "wasi" || os == "android", os)
+    expect(resource["host.arch"]!.description() != "x86_64")
+}
+
+@test
+fn theServiceNameVariableWinsTheAttributesOne() {
+    let resource = Resource.detect(environment: ["OTEL_RESOURCE_ATTRIBUTES": "service.name=from-attributes,team=a", "OTEL_SERVICE_NAME": "orders"])
+    expect(resource.serviceName == "orders")
+    expect(resource["team"] == .Text("a"))
+    let blank = Resource.detect(environment: ["OTEL_SERVICE_NAME": "  ", "OTEL_RESOURCE_ATTRIBUTES": "service.name=kept"])
+    expect(blank.serviceName == "kept")
+}
+
+@test
+fn kubernetesIsDescribedOnlyWhereItRuns() {
+    let outside = Resource.detect(environment: ["POD_NAME": "p", "POD_NAMESPACE": "n"])
+    expect(outside["k8s.pod.name"] == none)
+    let inside = Resource.detect(environment: ["KUBERNETES_SERVICE_HOST": "10.0.0.1", "HOSTNAME": "orders-7d9", "POD_NAMESPACE": "shop", "NODE_NAME": "node-3"])
+    expect(inside["k8s.pod.name"] == .Text("orders-7d9"))
+    expect(inside["k8s.namespace.name"] == .Text("shop"))
+    expect(inside["k8s.node.name"] == .Text("node-3"))
+    let named = Resource.detect(environment: ["KUBERNETES_SERVICE_HOST": "10.0.0.1", "POD_NAME": "p-1", "HOSTNAME": "h"])
+    expect(named["k8s.pod.name"] == .Text("p-1"))
+    expect(named["k8s.namespace.name"] == none)
+}
+
+@test(arguments: [
+    ("", 0), ("a=b", 1), ("a=b,c=d%2Ce", 2), (" , =x, a=1 ;prop", 1),
+])
+fn theAttributesVariableIsParsed(_ text: String, _ count: Int) {
+    expect(Resource.parse(text).count == count)
+}
+
+@test
+fn aContainersIdIsFoundInItsCgroup() {
+    let id = "a".repeated(64)
+    expect(Resource.containerId(cgroup: "12:pids:/docker/\(id)\n") == id)
+    expect(Resource.containerId(cgroup: "0::/kubepods/pod1/cri-containerd-\(id).scope") == id)
+    expect(Resource.containerId(cgroup: "0::/x/\("g".repeated(64))") == none)
+    expect(Resource.containerId(cgroup: "") == none)
+}

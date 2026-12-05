@@ -1,0 +1,249 @@
+module ColumnBlockTests
+
+// ColumnBlock (Sable.Collections.Archetypes): rows added zeroed and taken
+// out by the last, typed columns read and changed where they are, the
+// versions they are marked with, and rows moved between layouts.
+
+import Sable.Collections.Archetypes
+import Sable.Testing
+
+struct Position {
+    var x: F32
+    var y: F32
+    var z: F32
+}
+
+struct Velocity {
+    var x: F32
+    var y: F32
+    var z: F32
+}
+
+struct Health {
+    var value: I32
+}
+
+fn moving(budget: Int = ColumnLayout.blockBudget) -> ColumnBlock {
+    return ColumnBlock(ColumnLayout([Position.self, Velocity.self, Health.self], budget: budget))
+}
+
+@test
+fn rowsAreAddedZeroedUntilTheBlockIsFull() {
+    let block = moving(budget: 256)
+    expect(block.isEmpty && !block.isFull)
+    assertEqual(block.capacity, block.layout.capacity)
+    var row = 0
+    while !block.isFull {
+        row = block.appendRow()
+        block.write(Health(value: 9), at: row, version: 0)
+    }
+
+    assertEqual(block.count, block.capacity)
+    assertEqual(row, block.capacity - 1)
+    // A row taken out and added again is zeroed, whatever it held.
+    _ = block.removeRow(at: row)
+    let again = block.appendRow()
+    assertEqual(again, row)
+    assertEqual(block.read(Health.self, at: again).value, 0)
+    assertEqual(block.read(Health.self, at: 0).value, 9)
+    block.removeAll()
+    expect(block.isEmpty)
+}
+
+@test
+fn aRowTakenOutIsFilledByTheLast() {
+    let block = ColumnBlock(ColumnLayout([I32.self, F64.self]))
+    for i in 0..<5 {
+        let row = block.appendRow()
+        block.write(I32(i), at: row, version: 0)
+        block.write(F64(i) * 1.5, at: row, version: 0)
+    }
+
+    assertEqual(block.removeRow(at: 1) ?? -1, 4)
+    expect(block.column(I32.self) == [0, 4, 2, 3])
+    expect(block.column(F64.self) == [0, 6, 3, 4.5])
+    expect(block.removeRow(at: 3) == none)
+    expect(block.column(I32.self) == [0, 4, 2])
+}
+
+@test
+fn theThreeIterationsChangeOneColumnAndReadTheRest() {
+    let block = moving()
+    for i in 0..<100 {
+        let row = block.appendRow()
+        block.write(Velocity(x: F32(i), y: 2, z: 0), at: row, version: 1)
+        block.write(Health(value: I32(i % 3)), at: row, version: 1)
+    }
+
+    block.forEach(Position.self, version: 2) { (p: inout Position) in
+        p.z = 1
+    }
+
+    block.forEach(Position.self, Velocity.self, version: 3) { (p: inout Position, v: Velocity) in
+        p.x += v.x
+        p.y += v.y
+    }
+
+    block.forEach(Position.self, Velocity.self, Health.self, version: 4) { (p: inout Position, v: Velocity, h: Health) in
+        p.z += F32(h.value) * v.y
+    }
+
+    let p = block.read(Position.self, at: 41)
+    expect(p.x == 41 && p.y == 2 && p.z == 1 + 2 * 2)
+    assertEqual(block.version(of: Position.self), 4)
+    assertEqual(block.version(of: Velocity.self), 1)
+    expect(block.hasChanged(Position.self, since: 3))
+    expect(!block.hasChanged(Velocity.self, since: 1))
+    assertEqual(block.version(ofColumn: 2), 1)
+}
+
+@test
+fn aColumnIsLentAsASliceOfTheBlocksOwnBytes() {
+    let block = ColumnBlock(ColumnLayout([U8.self, F32.self]))
+    for _ in 0..<8 {
+        _ = block.appendRow()
+    }
+
+    let total = block.withColumn(F32.self, version: 5) { (xs: inout F32[:]) -> F32 in
+        for i in 0..<xs.count {
+            xs[i] = F32(i)
+        }
+
+        return xs.reduce(0) { $0 + $1 }
+    }
+
+    assertEqual(total, 28)
+    assertEqual(block.version(of: F32.self), 5)
+    expect(block.column(F32.self) == [0, 1, 2, 3, 4, 5, 6, 7])
+    // What was read before keeps what it had.
+    let before = block.column(F32.self)
+    block.write(F32(-1), at: 0, version: 6)
+    expect(before[0] == 0 && block.column(F32.self)[0] == -1)
+    expect(block.column(U8.self) == [0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+@test
+fn iteratingAllocatesNothing() {
+    let block = moving()
+    for _ in 0..<50 {
+        block.write(Velocity(x: 1, y: 1, z: 1), at: block.appendRow(), version: 0)
+    }
+
+    let made = allocations(during: () => {
+        block.forEach(Position.self, Velocity.self, version: 1) { (p: inout Position, v: Velocity) in
+            p.x += v.x
+        }
+
+        block.forEach(Position.self, version: 2) { (p: inout Position) in
+            p.y += 1
+        }
+
+        block.forEach(Position.self, Velocity.self, Health.self, version: 3) { (p: inout Position, v: Velocity, h: Health) in
+            p.z += v.z + F32(h.value)
+        }
+    })
+
+    expect(made == 0, "\(made) allocations")
+    assertEqual(block.read(Position.self, at: 49).z, 1)
+}
+
+@test
+fn aRowMovesToAnotherLayoutWithWhatTheyShare() {
+    let from = moving()
+    let to = ColumnBlock(ColumnLayout([Health.self, U64.self, Position.self]))
+    for i in 0..<3 {
+        let row = from.appendRow()
+        from.write(Position(x: F32(i), y: 0, z: 0), at: row, version: 0)
+        from.write(Health(value: I32(10 + i)), at: row, version: 0)
+    }
+
+    let (row, moved) = from.moveRow(at: 0, to: to, version: 8)
+    assertEqual(row, 0)
+    assertEqual(moved ?? -1, 2)
+    assertEqual(to.read(Health.self, at: row).value, 10)
+    assertEqual(to.read(U64.self, at: row), 0)
+    assertEqual(to.version(of: Health.self), 8)
+    assertEqual(to.version(of: U64.self), 0)
+    assertEqual(from.count, 2)
+    assertEqual(from.read(Position.self, at: 0).x, 2)
+    // The last row moves and nothing fills its place.
+    let (_, gap) = from.moveRow(at: 1, to: to, version: 9)
+    expect(gap == none)
+    assertEqual(to.count, 2)
+}
+
+@test
+fn aRowIsCopiedWithinItsOwnBlock() {
+    let block = ColumnBlock(ColumnLayout([I16.self, U32.self]))
+    for i in 0..<3 {
+        let row = block.appendRow()
+        block.write(I16(i), at: row, version: 0)
+        block.write(U32(100 + i), at: row, version: 0)
+    }
+
+    block.copyRow(at: 2, to: block, at: 0, version: 4)
+    block.copyRow(at: 1, to: block, at: 1, version: 5)
+    expect(block.column(I16.self) == [2, 1, 2])
+    expect(block.column(U32.self) == [102, 101, 102])
+    assertEqual(block.version(of: U32.self), 5)
+}
+
+@test
+fn bytesCarryAColumnWhoseTypeIsKnownOnlyAtRunTime() {
+    let block = ColumnBlock(ColumnLayout([U8.self, U32.self]))
+    let row = block.appendRow()
+    block.setBytes([0x78, 0x56, 0x34, 0x12], ofColumn: 1, at: row, version: 3)
+    assertEqual(block.read(U32.self, at: row), 0x1234_5678)
+    expect(block.bytes(ofColumn: 1, at: row) == [0x78, 0x56, 0x34, 0x12])
+    assertEqual(block.version(ofColumn: 1), 3)
+    block.markChanged(U8.self, version: 11)
+    assertEqual(block.version(ofColumn: 0), 11)
+}
+
+@test(traps: "ColumnBlock.appendRow: full")
+fn appendingToAFullBlockTraps() {
+    let block = ColumnBlock(ColumnLayout([U64.self], budget: 16))
+    _ = block.appendRow()
+    _ = block.appendRow()
+    _ = block.appendRow()
+}
+
+@test(traps: "ColumnBlock.read: row 0 is out of range for a block of 0")
+fn readingPastTheRowsTraps() {
+    _ = ColumnBlock(ColumnLayout([U64.self])).read(U64.self, at: 0)
+}
+
+@test(traps: "ColumnBlock.write: the layout has no column of")
+fn writingAColumnTheLayoutHasNotTraps() {
+    let block = ColumnBlock(ColumnLayout([U64.self]))
+    block.write(F32(1), at: block.appendRow(), version: 0)
+}
+
+@test(traps: "one column both changed and read")
+fn changingAndReadingOneColumnTraps() {
+    let block = ColumnBlock(ColumnLayout([U64.self]))
+    block.forEach(U64.self, U64.self, version: 0) { (a: inout U64, b: U64) in
+        a = b
+    }
+}
+
+@test(traps: "one column both changed and read")
+fn changingAndReadingOneColumnOfThreeTraps() {
+    let block = ColumnBlock(ColumnLayout([U64.self, U8.self]))
+    block.forEach(U64.self, U8.self, U64.self, version: 0) { (a: inout U64, b: U8, c: U64) in
+        a = c + U64(b)
+    }
+}
+
+@test(traps: "a row moved into its own block")
+fn movingARowIntoItsOwnBlockTraps() {
+    let block = ColumnBlock(ColumnLayout([U64.self]))
+    _ = block.appendRow()
+    _ = block.moveRow(at: 0, to: block, version: 0)
+}
+
+@test(traps: "ColumnBlock.setBytes: 3 bytes for a column of 4")
+fn bytesOfAnotherCountTrap() {
+    let block = ColumnBlock(ColumnLayout([U32.self]))
+    block.setBytes([1, 2, 3], ofColumn: 0, at: block.appendRow(), version: 0)
+}

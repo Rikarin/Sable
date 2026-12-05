@@ -1,0 +1,89 @@
+module TemplateTests
+
+// Message templates and values (Sable.Logging): parsing, capturing and
+// rendering, against Serilog's own rendering of the same templates.
+
+import Sable.Diagnostics
+import Sable.Logging
+import Sable.Serialize
+import Sable.Testing
+
+@test
+fn aTemplateHasItsHoles() {
+    let template = MessageTemplate.parse("User {UserId} placed {@Order,-8:j} {$Kind} {{x}} {bad name} {")
+    expect(template.names == ["UserId", "Order", "Kind"])
+    let holes = template.holes
+    expect(holes[1].capture == .Destructure && holes[1].alignment == -8 && holes[1].format == "j")
+    expect(holes[2].capture == .Stringify)
+    expect(template.render([]) == "User {UserId} placed {@Order,-8:j} {$Kind} {x} {bad name} {")
+}
+
+@test
+fn aTemplateIsParsedOnceAndKept() {
+    let first = MessageTemplate.parse("Kept {A}")
+    let again = MessageTemplate.parse("Kept {A}")
+    expect(first.text == again.text && again.names == ["A"])
+    expect(MessageTemplate("No holes").holes.isEmpty)
+}
+
+@test(arguments: [
+    ("{0}", "0"), ("{Name}", "Name"), ("{Name_1}", "Name_1"), ("{a.b}", "a.b"),
+])
+fn aHoleIsNamedOrPositional(_ text: String, _ name: String) {
+    expect(MessageTemplate.parse(text).names == [name])
+}
+
+@test(arguments: ["{}", "{ }", "{a-b}", "{a,x}", "{@}", "{a,}"])
+fn aHoleThatIsNotOneIsText(_ text: String) {
+    let template = MessageTemplate.parse(text)
+    expect(template.holes.isEmpty)
+    expect(template.render([]) == text)
+}
+
+// Serilog's renderings: text quoted, unless :l; numbers by their format;
+// alignment padding either side.
+@test(arguments: [
+    ("Hello {Name}", "Hello \"Ann\""),
+    ("Hello {Name:l}", "Hello Ann"),
+    ("[{Name,6}]", "[ \"Ann\"]"),
+    ("[{Name,-6:l}]", "[Ann   ]"),
+    ("{Count} items", "3 items"),
+    ("{Total:.2}", "9.50"),
+    ("{Ok}", "true"),
+    ("{Missing}", "{Missing}"),
+    ("{Tags}", "[\"a\", \"b\"]"),
+    ("{Nothing}", "null"),
+])
+fn aTemplateRendersItsValues(_ text: String, _ rendered: String) {
+    let properties: LogProperty[>..] = [
+        LogProperty("Name", .Text("Ann")), LogProperty("Count", .Int(3)), LogProperty("Total", .Float(9.5)),
+        LogProperty("Ok", .Bool(true)), LogProperty("Tags", .Sequence([.Text("a"), .Text("b")])), LogProperty("Nothing", .Null),
+    ]
+    expect(MessageTemplate.parse(text).render(properties) == rendered, text)
+}
+
+@test
+fn aStructureRendersAsSerilogsDoes() {
+    let order = LogValue.Structure(type: "Order", properties: [LogProperty("Id", .Int(7)), LogProperty("Sku", .Text("a-1"))])
+    expect(order.render() == "Order { Id: 7, Sku: \"a-1\" }")
+    expect(order.render(format: "j") == "{\"Id\":7,\"Sku\":\"a-1\",\"$type\":\"Order\"}" || order.render(format: "j") == "{\"$type\":\"Order\",\"Id\":7,\"Sku\":\"a-1\"}")
+    let map = LogValue.Dictionary([LogEntry(.Text("k"), .Int(1))])
+    expect(map.render() == "[(\"k\": 1)]")
+    expect(order.property("Sku") == .Text("a-1") && order.property("Nope") == none && LogValue.Int(1).property("x") == none)
+}
+
+@test
+fn aValueRoundTripsThroughJson() {
+    let value = LogValue.Structure(type: "Order", properties: [
+        LogProperty("Id", .Int(7)), LogProperty("Rate", .Float(0.25)), LogProperty("Tags", .Sequence([.Text("x"), .Null, .Bool(false)])),
+    ])
+    let parsed = LogValue.from(json: try! Sable.Serialize.parse(value.json()))
+    expect(parsed == value, parsed.json())
+    expect(LogValue.from(json: try! Sable.Serialize.parse("{\"a\":1}")) == .Structure(type: none, properties: [LogProperty("a", .Int(1))]))
+}
+
+@test
+fn scalarsAreScalars() {
+    expect(LogValue.Int(1).isScalar && LogValue.Text("").isScalar && LogValue.Null.isScalar)
+    expect(!LogValue.Sequence([]).isScalar && !LogValue.Dictionary([]).isScalar)
+}

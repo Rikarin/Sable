@@ -1,0 +1,57 @@
+module Sable.Diagnostics
+
+/// OpenTracing's headers, as Lightstep's and the OT tracers send them:
+/// 'ot-tracer-traceid' (16 or 32 hex digits; 16 sent, the trace id's low
+/// half), 'ot-tracer-spanid' and 'ot-tracer-sampled' ("true" or "false").
+/// OpenTelemetry's OtTracePropagator ("ottrace" in OTEL_PROPAGATORS); the
+/// 'ot-baggage-' headers are not read.
+///
+/// ```sable
+/// let propagator = OtTracePropagator()
+/// let headers = ["ot-tracer-traceid": "a3ce929d0e0e4736", "ot-tracer-spanid": "00f067aa0ba902b7", "ot-tracer-sampled": "true"]
+/// let context = propagator.extract { headers[$0] }!
+/// assert(context.traceId.hex == "0000000000000000a3ce929d0e0e4736" && context.isSampled && context.isRemote)
+/// var sent: [String: String] = [:]
+/// propagator.inject(context) { name, value in sent[name] = value }
+/// assert(sent == headers)
+/// ```
+public struct OtTracePropagator: TextMapPropagator {
+    public init() { }
+
+    public fn inject(_ context: SpanContext, _ put: (String, String) -> Void) {
+        if context.isValid {
+            let trace = context.traceId.hex
+            put("ot-tracer-traceid", trace.slice(from: 16, to: 32))
+            put("ot-tracer-spanid", context.spanId.hex)
+            put("ot-tracer-sampled", context.isSampled ? "true" : "false")
+        }
+    }
+
+    public fn extract(_ header: (String) -> String?) -> SpanContext? {
+        guard let trace = header("ot-tracer-traceid")?.trimmed() else {
+            return none
+        }
+
+        guard let span = header("ot-tracer-spanid")?.trimmed() else {
+            return none
+        }
+
+        if (trace.count != 16 && trace.count != 32) || span.count != 16 {
+            return none
+        }
+
+        guard let traceId = TraceId.parse(hex: "0".repeated(32 - trace.count) + trace) else {
+            return none
+        }
+
+        guard let spanId = SpanId.parse(hex: span) else {
+            return none
+        }
+
+        let sampled = header("ot-tracer-sampled")?.trimmed().lowercased() == "true"
+        let context = SpanContext(traceId: traceId, spanId: spanId, flags: sampled ? 1 : 0, isRemote: true)
+        return context.isValid ? context : none
+    }
+
+    public var fields: String[>..] => ["ot-tracer-traceid", "ot-tracer-spanid", "ot-tracer-sampled"]
+}

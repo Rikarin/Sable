@@ -1,0 +1,215 @@
+module TelemetryTests
+
+// What the HTTP client, the server and sockets record of themselves
+// (Instrumentation): a request on loopback from an HttpClient to an
+// HttpServer, its spans and its metrics. Spans of other tests' requests may
+// be listened to as well, so each test finds its own by what only it sent.
+
+import ServerSupport
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Web.Server
+
+fn attribute(_ span: SpanRecord, _ key: String) -> AttributeValue? {
+    for each in span.attributes {
+        if each.key == key {
+            return each.value
+        }
+    }
+
+    return none
+}
+
+fn routed() async -> Running {
+    return await start { request in
+        if request.path.hasPrefix("/orders/") {
+            request.route = "/orders/{id}"
+        }
+
+        let tenant = Baggage.current["tenant"] ?? "-"
+        let parent = request.headers["traceparent"] ?? "-"
+        return text("\(tenant) \(parent)", request.path == "/fail" ? .internalServerError : .ok)
+    }
+}
+
+@test
+fn theClientsSpanIsTheServersParent() async throws {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let running = await routed()
+    let connections = directHandler()
+    var headers = HttpHeaders()
+    headers.set("User-Agent", "telemetry-tests/1")
+    let response = try await HttpClient(connections).get(running.base + "/orders/7?mark=parent", headers: headers)
+    let body = try await response.body.text()
+    connections.closeConnections()
+    await running.stop()
+    listening.cancel()
+    let spans = exporter.spans
+    let server = spans.filter { $0.tracer == "Sable.Web.Server" && attribute($0, "url.query") == .Text("mark=parent") }
+    require(server.count == 1)
+    let client = spans.filter { $0.tracer == "Sable.Net.Http" && $0.context.spanId == server[0].parentSpanId }
+    require(client.count == 1)
+    expect(server[0].name == "GET /orders/{id}" && server[0].kind == .Server)
+    expect(server[0].context.traceId == client[0].context.traceId)
+    expect(body.hasSuffix(client[0].context.traceparent))
+    expect(attribute(server[0], "http.route") == .Text("/orders/{id}") && attribute(server[0], "url.path") == .Text("/orders/7"))
+    expect(attribute(server[0], "http.response.status_code") == .Integer(200) && attribute(server[0], "server.port") == .Integer(running.port))
+    expect(attribute(server[0], "client.address") == .Text("127.0.0.1") && attribute(server[0], "user_agent.original") == .Text("telemetry-tests/1"))
+    expect(attribute(server[0], "network.protocol.version") == .Text("1.1") && attribute(server[0], "server.address") == .Text("127.0.0.1"))
+    expect(client[0].name == "GET" && client[0].kind == .Client && client[0].status == .Unset)
+    expect(attribute(client[0], "url.full") == .Text(running.base + "/orders/7?mark=parent"))
+    expect(attribute(client[0], "http.response.status_code") == .Integer(200) && attribute(client[0], "server.port") == .Integer(running.port))
+    let connects = spans.filter { $0.tracer == "Sable.Net" && attribute($0, "network.peer.port") == .Integer(running.port) }
+    expect(!connects.isEmpty && connects[0].name == "socket connect" && attribute(connects[0], "network.transport") == .Text("tcp"))
+}
+
+@test
+fn aServerErrorIsAnErrorOfBothSpans() async throws {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let running = await routed()
+    let connections = directHandler()
+    let response = try await HttpClient(connections).get(running.base + "/fail")
+    expect(response.status == .internalServerError)
+    connections.closeConnections()
+    await running.stop()
+    listening.cancel()
+    let server = exporter.spans.filter { $0.tracer == "Sable.Web.Server" && attribute($0, "url.path") == .Text("/fail") }
+    require(server.count == 1)
+    expect(server[0].name == "GET" && attribute(server[0], "error.type") == .Text("500") && attribute(server[0], "http.route") == none)
+    let client = exporter.spans.filter { $0.context.spanId == server[0].parentSpanId }
+    require(client.count == 1)
+    expect(attribute(client[0], "error.type") == .Text("500") && client[0].status != .Unset)
+}
+
+@test
+fn aRequestThatFailsHasItsErrorType() async {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let client = HttpClient(directHandler())
+    // A port nothing listens on: one a server had, and gave back.
+    let running = await routed()
+    let base = running.base
+    await running.stop()
+    var refused = false
+    do {
+        _ = try await client.get(base + "/refused")
+    } catch {
+        refused = true
+    }
+
+    listening.cancel()
+    expect(refused)
+    let spans = exporter.spans.filter { $0.tracer == "Sable.Net.Http" && attribute($0, "url.full") == .Text(base + "/refused") }
+    require(spans.count == 1)
+    expect(attribute(spans[0], "error.type") == .Text("connection_error"))
+}
+
+@test
+fn baggageGoesWithTheRequest() async throws {
+    let reader = MetricReader()
+    let running = await routed()
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let body = try await Baggage().setting("tenant", "acme").withValue { () throws -> String in
+        try await client.getText(running.base + "/orders/1")
+    }
+
+    connections.closeConnections()
+    await running.stop()
+    reader.shutdown()
+    expect(body.hasPrefix("acme "), body)
+}
+
+@test
+fn nothingIsRecordedOrSentOnWhereInstrumentationIsSuppressed() async throws {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let running = await routed()
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let body = try await Instrumentation.suppressed { () throws -> String in
+        try await Tracer("telemetry-tests").withSpan("outer") { _ in try await client.getText(running.base + "/orders/2?mark=quiet") }
+    }
+
+    connections.closeConnections()
+    await running.stop()
+    listening.cancel()
+    expect(body.hasSuffix(" -"))
+    let server = exporter.spans.filter { $0.tracer == "Sable.Web.Server" && attribute($0, "url.query") == .Text("mark=quiet") }
+    require(server.count == 1)
+    expect(server[0].parentSpanId == none)
+}
+
+@test
+fn theRequestsAreMeasured() async throws {
+    let reader = MetricReader()
+    let running = await routed()
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    _ = try await client.getText(running.base + "/orders/3")
+    _ = try await client.get(running.base + "/fail")
+    connections.closeConnections()
+    await running.stop()
+    let data = reader.collect()
+    reader.shutdown()
+    let server = data.filter { $0.name == "http.server.request.duration" }
+    require(server.count == 1)
+    expect(server[0].unit == "s" && server[0].meter == "Sable.Web.Server")
+    let routedPoint = server[0].point([
+        KeyValue("http.request.method", "GET"), KeyValue("url.scheme", "http"), KeyValue("http.response.status_code", 200),
+        KeyValue("network.protocol.version", "1.1"), KeyValue("http.route", "/orders/{id}"),
+    ])
+    expect(routedPoint != none)
+    let failed = server[0].point([
+        KeyValue("http.request.method", "GET"), KeyValue("url.scheme", "http"), KeyValue("http.response.status_code", 500),
+        KeyValue("network.protocol.version", "1.1"), KeyValue("error.type", "500"),
+    ])
+    expect(failed != none)
+    let outbound = data.filter { $0.name == "http.client.request.duration" }
+    require(outbound.count == 1)
+    let measured = outbound[0].point([
+        KeyValue("http.request.method", "GET"), KeyValue("server.address", "127.0.0.1"), KeyValue("server.port", running.port),
+        KeyValue("url.scheme", "http"), KeyValue("http.response.status_code", 200), KeyValue("network.protocol.version", "1.1"),
+    ])
+    if case .Some(.Histogram(let h)) = measured?.value {
+        expect(h.count >= 1 && h.boundaries.count == 14)
+    } else {
+        expect(false)
+    }
+
+    let active = data.filter { $0.name == "http.server.active_requests" }
+    require(active.count == 1)
+    expect(active[0].point([KeyValue("http.request.method", "GET"), KeyValue("url.scheme", "http")])?.number == 0.0)
+    let established = data.filter { $0.name == "sable.net.connections.established" }
+    require(established.count == 1)
+    let incoming = established[0].point([KeyValue("network.transport", "tcp"), KeyValue("sable.net.connection.direction", "incoming")])
+    let outgoing = established[0].point([KeyValue("network.transport", "tcp"), KeyValue("sable.net.connection.direction", "outgoing")])
+    expect((incoming?.number ?? 0.0) >= 1.0 && (outgoing?.number ?? 0.0) >= 1.0)
+}
+
+@test(arguments: [
+    ("PURGE /orders/9?mark=raw10 HTTP/1.0\r\nHost: [::1]:8080\r\n\r\n", "mark=raw10", "HTTP /orders/{id}", "_OTHER", "1.0", "::1", 8080),
+    ("GET /plain?mark=rawhost HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n", "mark=rawhost", "GET", "GET", "1.1", "example.com", -1),
+    ("GET /plain?mark=rawv6 HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n", "mark=rawv6", "GET", "GET", "1.1", "::1", -1),
+])
+fn theServersSpanSaysWhatTheRequestSaid(_ sent: String, _ mark: String, _ name: String, _ method: String, _ version: String, _ host: String, _ port: Int) async {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let running = await routed()
+    let raw = await RawClient.connect(running.port)
+    await raw.send(sent)
+    _ = await raw.response()
+    raw.close()
+    await running.stop()
+    listening.cancel()
+    let server = exporter.spans.filter { $0.tracer == "Sable.Web.Server" && attribute($0, "url.query") == .Text(mark) }
+    require(server.count == 1)
+    expect(server[0].name == name && attribute(server[0], "http.request.method") == .Text(method))
+    expect(attribute(server[0], "network.protocol.version") == .Text(version) && attribute(server[0], "server.address") == .Text(host))
+    expect(attribute(server[0], "server.port") == (port < 0 ? none : .Integer(port)))
+    expect(attribute(server[0], "user_agent.original") == none)
+}

@@ -19,12 +19,17 @@ Sable.Runtime/
 ├── actor.c         serial executors, actor mailboxes
 ├── reflect.c       the reflection API's native half
 ├── backtrace.c     symbolication
-└── platform/       darwin.c linux.c windows.c wasm.c
+├── platform/       darwin.c linux.c windows.c wasi.c
+└── browser/        sable.mjs: the page's side of a module built for the browser
 ```
 
 That tree is the shape aimed at; the runtime as built is `runtime/`, one
 translation unit (`sable_runtime.c` includes its parts in a fixed order), and
-its profiles are made of the parts it has:
+its profiles are made of the parts it has. WebAssembly's platform layer is
+WASI's (`platform_wasi.c`), for wasmtime and for the browser alike: a page
+answers WASI's imports with `runtime/browser/sable.mjs`, the one part of the
+runtime that is not C, written beside every module built for it (docs/05
+§5.2.16, and "Calling JavaScript" below).
 
 | Profile | Contents |
 |---|---|
@@ -933,6 +938,8 @@ for field in m.fields {
     print("\(field.name): \(field.typeName) = \(field.description)")
 }
 let x = m.field(named: "x")?.value as? Int   // each part also as itself, in an 'any Any'
+let held: any Any = value
+Mirror(of: held).caseName                    // of what it holds, if that is Reflectable
 
 
 // Requires @reflectable
@@ -946,6 +953,7 @@ let doc = try Document.callable("init")!.call("Untitled")
 let result = try type(of: doc).callable("render")!.call(on: doc)
 var boxed: any Any = doc
 _ = try Document.callable("title", kind: .Setter)!.call(mutating: &boxed, "Draft")  // a public property
+let slow = try Mode.callable("Slow")!.call()      // an enum's case, made in a box
 
 // The types that ask for it and conform to a protocol — the plugin story
 let plugins: Type = (any Plugin).self
@@ -956,7 +964,18 @@ for type in plugins.callableSubtypes() {
 // Attribute reading
 for route in t.attributes(of: Route.self) { }  // Route: a struct conforming to Attribute
 let route = t.attribute(of: Route.self)?.path   // the first, its arguments as its fields
+let range = t.field(named: "volume")?.attribute(of: Range.self)                 // a field's
+let shown = Document.callable("title")!.attribute(of: Category.self)?.name      // a member's
 ```
+
+What carries attributes is `Attributed`: a type's `TypeInfo`, a stored
+field's `FieldInfo` and a member's `CallableMember` each have their
+`attributeNames` as written and the program's own `attributeValues`, and
+`attributes(of:)`, `attribute(of:)` and `hasAttribute(_:)` over them. A
+property's getter and setter both carry the property's. The values are made
+again, by each attribute's initialiser, whenever they are asked for: a
+`TypeInfo`'s once for the type and once for each field, a type's members'
+each time they are described.
 
 ### Calling by reflection
 
@@ -979,6 +998,23 @@ given `newValue`), mutating for a value, not for an object;
 setter. An actor's `var` is read on the actor, so its getter waits, and is
 not written from outside (refused); a property isolated to the main actor
 is refused both ways. Static properties are not among them.
+
+Each case of a `@reflectable(callable)` enum is a member too
+(`CallableKind.Case`, `case Slow`), with no parameters and the enum as its
+result: `call()` makes the case, in a box, which a reflected setter can be
+given. A case is found by name, or by index as the one
+`Type.fieldName(at:)` names (a case's index is its field's). A union's
+cases are not members.
+
+What a getter gives is an `any Any`, and `Reflect` and `Mirror` of an
+existential tell of what it holds, where that is a value of a `Reflectable`
+type: `Reflectable.mirror()`, a requirement every such type has from its
+extension, is the value's own `Mirror` (as `Mirror<any Any>`), which the
+compiler asks for when a `Reflect` member is given an existential
+(`Reflect.heldCaseName` and the others). Any other value is the existential
+as before: `existential`, `<any Any>`. Only an existential given directly is
+looked into; one that is a part of a value is still written `<any Any>`, so
+that a cycle through existentials ends.
 
 *What it costs* (#75; Windows x64, `sable build`, a struct of two public
 `var`s, an initialiser and a method): 25,600 bytes as a plain type, as
@@ -1161,6 +1197,18 @@ Sable.Collections   List Dictionary Set Deque OrderedDictionary
                     FrozenDictionary FrozenSet, ImmutableList
                     ImmutableDictionary ImmutableSet
                     ImmutableSortedDictionary ImmutableSortedSet (below)
+Sable.Collections.Archetypes
+                    an entity component system's storage (below):
+                    ColumnLayout (columns of run-time types in 16 KB
+                    blocks), ColumnBlock (typed columns, versions, rows
+                    moved between layouts), ColumnStore, CommandBuffer
+Sable.Audio         audio (below): WavFile, FlacFile (RFC 9639, checked
+                    by its CRCs and MD5), OpusDecoder (RFC 6716 and
+                    8251), OggOpusFile (RFC 7845), VorbisDecoder and
+                    OggVorbisFile (Vorbis I), Mp3Decoder, Mp3File and
+                    Mp3FrameHeader (MPEG audio Layer III), SampleBuffer
+                    AudioBuffer, resampling, AudioMixer, AudioOutput and
+                    AudioInput (WASAPI, Audio Queue Services, ALSA)
 Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     (UTF-8 sixteen bytes a step) and transcoded a chunk at
                     a time (OperationStatus, Utf8Decoder, Utf16Decoder);
@@ -1283,7 +1331,8 @@ Sable.Net           Url (WHATWG URL parsing, as browsers do: WPT's
                     tools/idna-tables.py) and Punycode (RFC 3492);
                     IpAddress (strict parsing, RFC 5952, scopes, IANA's
                     special-purpose registries), SocketAddress, IpNetwork;
-                    TcpListener TcpStream, UdpSocket (multicast),
+                    TcpListener TcpStream, UdpSocket (multicast, ECN:
+                    EcnCodepoint),
                     UnixListener UnixStream UnixDatagramSocket
                     (PeerCredentials); Dns, HappyEyeballs (RFC 8305),
                     NetworkInterface (below); Ping (PingOptions PingReply
@@ -1297,21 +1346,73 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     on a Clock; getBytes/getText/getJson, postJson) over
                     an HttpHandler: HttpClientHandler, which keeps each
                     origin's connections (keep-alive, a kept one found
-                    closed replaced), speaks HTTP/1.1 and HTTP/2 (ALPN over
+                    closed replaced), speaks HTTP/1.1, HTTP/2 (ALPN over
                     TLS, prior knowledge over cleartext; streams side by
-                    side, flow control), follows redirects, decompresses
+                    side, flow control) and HTTP/3 over Sable.Net.Quic (to
+                    https origins, asked for or offered by Alt-Svc; QPACK
+                    with the static table alone), follows redirects, decompresses
                     gzip, deflate, Brotli and zstd, keeps cookies
                     (CookieJar) and goes through proxies (HttpProxy, the
                     environment's https_proxy and no_proxy, CONNECT
-                    tunnels); RetryHandler; FakeHttpHandler for tests
+                    tunnels); RetryHandler; HttpClientFactory (named
+                    clients, their handler steps, handlers made again
+                    after a lifetime; "HTTP client factory", below) and
+                    its handlers: BearerTokenHandler (a token refreshed
+                    on 401), BasicAuthHandler, HttpLoggingHandler
+                    (redacted fields), TracingHandler (traceparent),
+                    HeaderPropagationHandler; FakeHttpHandler for tests
                     (below). HttpMethod HttpStatus HttpHeaders HttpBody
                     HttpRequest HttpResponse HttpError; the codecs, for a
                     server too: Http1 and Http1Reader (heads, chunked
                     bodies with trailers), Http2Frame Http2FrameReader
-                    Http2Settings, HpackEncoder HpackDecoder (RFC 7541).
+                    Http2Settings, HpackEncoder HpackDecoder (RFC 7541),
+                    Http3Frame Http3FrameReader Http3Settings
+                    Http3ErrorCode, QpackEncoder QpackDecoder (RFC 9204).
                     WebSocket (RFC 6455), client and server, with
-                    permessage-deflate (RFC 7692). Not yet: HTTP/3, which
-                    waits for QUIC (#225, #478)
+                    permessage-deflate (RFC 7692), fragments, a keep-alive
+                    of pings on a Clock, its messages an AsyncSequence and
+                    a server's end over an HTTP/2 stream (RFC 8441);
+                    ServerSentEvent and ServerSentEventReader (HTML's
+                    text/event-stream, as an EventSource reads it). Not
+                    yet: QPACK's dynamic table, HTTP/3 server push,
+                    WebSocket over HTTP/3, a client's WebSocket over HTTP/2
+Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
+                    and its connections, or any HttpHandler, as a
+                    FakeHttpHandler in tests), GrpcCall (unary, a server's
+                    stream, a client's stream and both ways; its headers,
+                    trailers and status; cancelled, or ended at its
+                    deadline, which `grpc-timeout` tells the server),
+                    GrpcCallOptions (metadata, `-bin` keys as base64, gzip),
+                    GrpcClientInterceptor, GrpcStatus and GrpcStatusCode
+                    (`grpc-message` percent-encoded, rich details), the
+                    framing (GrpcFrame, GrpcFrameReader) and the health
+                    check's messages; the clients `@protobuf` generates
+                    call it. gRPC-Web, binary and text (GrpcWebMode, over
+                    HTTP/1.1 too); GrpcServiceConfig (each method's
+                    timeout and GrpcRetryPolicy, GrpcRetryThrottling, the
+                    load balancing), retries before the server answers
+                    (`grpc-previous-rpc-attempts`, pushback); targets
+                    "dns:///host:port", "ipv4:a,b" and "ipv6:", a
+                    GrpcResolver (GrpcDnsResolver, GrpcStaticResolver) and
+                    GrpcLoadBalancing (PickFirst, RoundRobin); the
+                    reflection service's messages (GrpcReflection) and the
+                    descriptors of gRPC's own files. Not yet: hedging,
+                    xDS, a client of reflection
+Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
+                    QuicConnection with QuicStream (an AsyncReader and an
+                    AsyncWriter; streams both ways or one, side by side,
+                    aborted with a code, by priority) and unreliable
+                    datagrams (RFC 9221); the handshake is Sable.Net.Tls's,
+                    carried in CRYPTO frames; flow control, loss recovery,
+                    NewReno or CUBIC; Retry, stateless reset, Version
+                    Negotiation, key update, NEW_TOKEN (QuicTokenCache), a
+                    client that moves to another address of its own and a
+                    peer that moves followed once its path answers, path
+                    MTU discovery (RFC 8899's DPLPMTUD, black holes found),
+                    ECN where the system marks datagrams, 0-RTT (early data
+                    of a resumed session; the server's TlsReplayCache takes
+                    none twice). QuicEngine is the same with no I/O, driven
+                    by hand with a clock of its own. Not yet: GSO
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
                     dictionaries, Duration, UtcDateTime and JsonValue;
@@ -1389,8 +1490,25 @@ Sable.Serialize.Protobuf Protocol Buffers: ProtoWriter and ProtoReader,
                     merged, packed or not, unknown fields kept) and written
                     canonically; ProtoJson, the JSON mapping with the
                     well-known types (Any, Timestamp, Duration, FieldMask,
-                    Struct, Value, ListValue, the wrappers, Empty). Not yet:
-                    code from `.proto` (#113)
+                    Struct, Value, ListValue, the wrappers, Empty);
+                    ProtoCodable, a message type's own code, which
+                    `@protobuf(file:)` (or `source:`) generates from a
+                    `.proto` file, proto2, proto3 or editions 2023 and
+                    2024: messages as Equatable structs (oneofs as unions,
+                    maps as dictionaries, presence and packing as the
+                    syntax, the label and the features say, groups and
+                    delimited fields, a field through which a message holds
+                    itself kept in an array, unknown fields kept), each
+                    writing and reading its own fields, its size counted
+                    first, and its JSON through ProtoJsonOut and ProtoJsonIn
+                    (one with extensions through its descriptor), enums,
+                    nested types, extensions as properties kept in the
+                    unknown fields, and a gRPC client of each service (a
+                    service protocol too with `server: true`). The
+                    well-known types are the library's (ProtoTimestamp,
+                    ProtoDuration, ProtoAny, ProtoStruct and
+                    ProtoStructValue, the wrappers…), which an import of
+                    their file names; custom options are passed over
 Sable.Serialize.Asn1 ASN.1 (X.690): AsnReader and AsnWriter by BER, CER
                     and DER, as .NET's, for every universal type (REAL, the
                     ISO 8601 times, RELATIVE-OID and the IRIs too), tagged
@@ -1411,9 +1529,15 @@ Sable.Syntax        Lossless syntax trees for languages parsed by hand
                     incremental reparses (reach and a lexing check);
                     diagnostics: DiagnosticDescriptor, Diagnostic,
                     SourceLocation, DiagnosticBag, DiagnosticFormatter;
-                    '@syntax' on a
+                    lazy descendant queries and finding by position;
+                    SyntaxRewriter, batch edits (replace, insert,
+                    remove), SyntaxAnnotation and tracking; structured
+                    and elastic trivia, normalizingWhitespace over a
+                    SyntaxLayout; withChangedText and the changes between
+                    trees; SyntaxReference; '@syntax' on a
                     union writes a language's kinds, typed views, green
-                    factories and a visitor
+                    factories with fixed tokens, 'with's, a visitor and a
+                    rewriter
 Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     a full mode: wait — the sender's backpressure — or
                     drop oldest, newest or the write; close(error:);
@@ -1488,7 +1612,14 @@ Sable.DependencyInjection
                     @injectable and @container (a graph checked and made as
                     it is compiled); ServiceCollection (singleton, scoped,
                     transient; keyed, open generics; checked as it is built),
-                    ServiceProvider, ServiceScope
+                    ServiceProvider, ServiceScope; Autofac's decorators,
+                    @interceptable proxies, Owned, Factory, KeyedServices,
+                    Meta, tagged scopes and scopes of their own registrations,
+                    addAll(conformingTo:) over a module's InjectableTypes
+Sable.Caching       MemoryCache (capacity, LRU or W-TinyLFU, expirations,
+                    getOrCreate made once, statistics, metrics),
+                    DistributedCache, MemoryDistributedCache, HybridCache
+                    (two levels, CBOR, tags)
 Sable.Validation    Validator and Rules over key paths, FieldRules' built-in
                     and custom rules, rule sets, MessageCatalog,
                     @derive(Validatable), ValidationResult, ProblemDetails
@@ -1497,8 +1628,67 @@ Sable.Localization  Fluent resources (FluentResource), ResourceBundle (one
                     locale's, plural and select by Sable.Globalization),
                     Localizer (fallback chains; embedded or loaded from a
                     directory), LocalizedString, RequestLocalization
-                    (query, cookie, Accept-Language); @localizable, typed
-                    accessors checked as the program is compiled
+                    (query, cookie, Accept-Language) and its middleware for
+                    Sable.Web, RequestLocalizationMiddleware; @localizable,
+                    typed accessors checked as the program is compiled
+Sable.RateLimiting  RateLimiter: ConcurrencyLimiter, TokenBucketRateLimiter,
+                    FixedWindowRateLimiter, SlidingWindowRateLimiter
+                    (queues oldest or newest first, cancellation, a
+                    lease's retryAfter), ChainedRateLimiter,
+                    PartitionedRateLimiter (idle partitions let go)
+Sable.Resilience    ResiliencePipeline and its builder: retry (backoff,
+                    decorrelated jitter), circuit breaker, timeout, rate
+                    limiter, hedging, fallback, chaos; ResilienceEvent
+                    (a listener, span events, metrics); ResilienceHandler
+                    and the standard HTTP pipeline
+Sable.Web.Server    HttpServer (Kestrel): endpoints of TCP or Unix sockets,
+                    or of sockets systemd gave (ServerEndpoint), HTTP/1.1
+                    (pipelining, chunked bodies and trailers, Expect:
+                    100-continue, upgrades), HTTP/2 (prior knowledge or
+                    ALPN; flow control, stream limits, rapid-reset and
+                    flood limits), HTTP/3 over Sable.Net.Quic (offered by
+                    Alt-Svc) and TLS (ALPN, SNI's certificates,
+                    ServerCertificates reloaded); bodies streamed both
+                    ways, a file's sent by the system (sendfile);
+                    HttpServerLimits; a HostedService that drains its
+                    connections as the host stops; the client's codecs
+                    (Sable.Net.Http)
+Sable.Web           WebApplication and its builder (a host and a server),
+                    Router (a trie of RouteTemplates: constraints, optional
+                    and catch-all parameters, names and URLs, ambiguity
+                    found at start), Middleware, EndpointFilter, RouteGroup,
+                    WebSocket endpoints (`webSocket`, `acceptWebSocket`:
+                    HTTP/1.1's upgrade and HTTP/2's extended CONNECT,
+                    origins, keep-alive), server-sent events
+                    (`TypedResults.serverSentEvents`, `lastEventId`),
+                    RequestContext (route values, query, cookies, services
+                    of a scope per request, items), handlers bound by their
+                    parameters' types (FromRequest: RouteValue, Query,
+                    JsonBody, FormData, Body, Service, …), WebResult and
+                    TypedResults, Results, ProblemDetails (Sable.Validation's)
+                    and content negotiation, MultipartReader (streamed parts,
+                    limits); the standard middleware (below, "Middleware");
+                    controllers (@controller, found at compile
+                    time): ControllerAction, ActionContext, ActionFilter,
+                    ActionResult, AuthorizationPolicies, ResponseFormat
+                    (JSON, XML), ApiVersion and ApiVersioning, conventions;
+                    TestServer and TestApplication (an application tested
+                    in memory through HttpClient, its services and
+                    configuration changed, cookies, WebSockets, or on a
+                    port)
+Sable.Web.Grpc      gRPC services on Sable.Web (below): GrpcService (the
+                    protocol `@protobuf(server: true)` generates a service's
+                    protocol from), `mapGrpcService`, GrpcMethod of each
+                    kind, GrpcContext (metadata, the response's headers
+                    and trailers, deadline, cancellation),
+                    GrpcRequests and GrpcResponseWriter,
+                    GrpcServerInterceptor, GrpcServiceOptions,
+                    GrpcHealthService (grpc.health.v1's Check and Watch),
+                    GrpcReflectionService (grpc.reflection.v1 and v1alpha:
+                    services, files by name, symbol or extension, with
+                    what they import, from `grpcFiles()`), and gRPC-Web
+                    calls answered in their mode. Not yet: descriptor.proto
+                    served by reflection
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Insecure.Md5 and Sha1; SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
@@ -1519,7 +1709,9 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     LogSampler), LogSink (ConsoleSink with Simple- or
                     SystemdLogFormatter, InMemoryLogSink, BufferingSink;
                     Sable.IO's FileLogSink, rolled by size; Sable.Serialize's
-                    JsonLogFormatter), LoggerFactory and LogFilters (by
+                    JsonLogFormatter; Sable.Hosting's JournalLogSink, systemd's
+                    journal by its native protocol; OtlpExporter, below),
+                    LoggerFactory and LogFilters (by
                     category; Sable.Configuration's from `Logging:LogLevel`),
                     LogMessage (a template read once, nothing made below
                     its level; a literal one checked as the program is
@@ -1528,14 +1720,47 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     redacted),
                     Backtrace, Panic, Debugger; tracing: Tracer (withSpan,
                     startSpan), Span, SpanContext (W3C traceparent),
-                    TraceContextPropagator, Tracing (listeners, the current
-                    span as a task-local), SpanListener SimpleSpanProcessor
-                    SpanExporter InMemorySpanExporter; metrics: Meter,
+                    TextMapPropagator (TraceContextPropagator, B3Propagator,
+                    JaegerPropagator, CompositePropagator), Baggage (W3C,
+                    a task-local), Tracing (listeners, the current span as
+                    a task-local), SpanListener, SimpleSpanProcessor and
+                    BatchSpanProcessor (a bounded queue that drops and
+                    counts), Sampler (AlwaysOn, AlwaysOff, TraceIdRatio,
+                    ParentBased), SpanLimits, SpanExporter
+                    InMemorySpanExporter; metrics: Meter,
                     Counter UpDownCounter Histogram (explicit or exponential
-                    buckets) Gauge and observable ones, MetricReader
-                    MetricExporter MetricData; ConsoleExporter (below);
+                    buckets, a view's by `Metrics.setBuckets`) Gauge and
+                    observable ones, MetricReader MetricExporter MetricData,
+                    Exemplar and ExemplarFilter; Instrumentation (what the
+                    library records of itself, its propagator,
+                    suppression); ConsoleExporter (below);
                     Severity (a validation's failure, a compiler's
                     diagnostic)
+Sable.Diagnostics.OpenTelemetry
+                    OpenTelemetry's SDK over Sable.Diagnostics (below):
+                    OpenTelemetry.configure and OpenTelemetryOptions (the
+                    OTEL_* variables), Resource (detected: service,
+                    process, host, OS, container, Kubernetes, the clouds
+                    from their environments), OtlpExporter (OTLP/HTTP
+                    protobuf or JSON of spans, metrics and logs, gzip,
+                    headers, retries; a span and metric exporter and a log
+                    sink), Otlp and OtlpJson (the messages), OtlpProtocol,
+                    MetricView, MetricTemporality (cumulative or delta),
+                    OtlpCompression, PrometheusText (the text format and
+                    OpenMetrics'; Sable.Web's scraping endpoint)
+Sable.Logging       A structured pipeline, Serilog's shape (below):
+                    LoggerConfiguration (levels and overrides, a
+                    LevelSwitch, enrichers, filter expressions,
+                    destructuring, sub-loggers, sinks each batched on a
+                    task of its own, a DurableLogBuffer) and its
+                    LogPipeline; MessageTemplate, LogEvent, LogValue,
+                    LogContext; formatters (output templates, CLEF, JSON,
+                    ECS, OpenTelemetry's); sinks: console, rolling file,
+                    Seq, Elasticsearch, Loki, Splunk, syslog (RFC 5424,
+                    UDP and TCP), OTLP, a Sable.Diagnostics LogSink;
+                    LogSettings (from a configuration's section, JSON or
+                    TOML); Sable.Hosting's useLogPipeline; Sable.Web's
+                    RequestLoggingMiddleware and RequestLogContext
 Sable.Testing       @test @bench; assert, assertEqual and the like; expect and
                     require, which show their expression's parts; requireAll;
                     expectEquivalent (deep, by path), expectAll,
@@ -1556,9 +1781,11 @@ Sable.Reflect       the reflection surface described above
 Each module is **core** or an **extension**, as `lib/package.sb` lists them
 (`modules: [.core("Sable.IO"), .extension("Sable.Hosting"), ...]`), the one
 list the compiler reads. The extensions are Sable.DependencyInjection,
-Hosting, Configuration, Validation, CommandLine, Serialize.Yaml, IO.Ports and
-Math.Tensors. A core module never imports an extension, directly or through
-another (S3239), so a conformance joining the two lives in the extension:
+Caching, Hosting, Configuration, Validation, CommandLine, Serialize.Yaml,
+IO.Ports, Math.Tensors, Drawing, Localization, RateLimiting, Resilience,
+Web.Server, Web, Collections.Archetypes, Audio and Web.Grpc. A core module never imports an extension, directly or
+through another (S3239), so a conformance joining the two lives in the
+extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
 
 ### Benchmarks
@@ -1870,6 +2097,154 @@ the few nodes on the way to it.
   in order of the keys, searched by the last element of each node: a range of
   keys is cut out of it, sharing the nodes.
 
+### Archetype storage
+
+`Sable.Collections.Archetypes` keeps an entity component system's
+components (issue #313): the rows of one archetype, a set of component
+types, in blocks of typed columns, as Vixen, Unity's DOTS and Arch do. What
+an entity, a query, a system or a schedule is stays the engine's; the
+module has the bytes.
+
+- **Layouts from metadata.** `ColumnLayout` is made of `Type`s, the run-time
+  metadata of #297, so an engine adds a component to an archetype without a
+  generic of every combination: a column a type, `capacity` rows in a block
+  of 16 KB (`budget`). A type with references, of no bytes (a tag, which is
+  the engine's signature's) or aligned to more than 16 has no column.
+- **Typed columns.** A `ColumnBlock` keeps a `U8` array a column, so that a
+  loop can change one column while it reads others. `withColumn` lends a
+  column as `T[:]` of the block's own bytes (`reinterpreted(as:)`), for a
+  loop of the program's own; `column` reads one; `forEach(A, B) { (inout A,
+  B) in }` (and of one and three columns) goes through a block over slices
+  of its columns, allocating nothing, the body inlined into a loop the
+  optimiser vectorises where the columns are plain numbers. Each value is
+  copied out to the body and back: an element of a slice lent to a closure
+  where it is keeps the loop from vectorising, as raw pointers' loads do
+  (`RawPtr` is an address, which LLVM's alias analysis cannot follow).
+  `ColumnStore.parallelForEach` gives blocks to the pool's threads (#57).
+- **Versions.** Each column of a block carries the version of the last
+  access that could change it (`ColumnStore.version`, which the engine moves
+  on), and `hasChanged(_:since:)` is a system's change filter.
+- **Rows move by the last.** A row taken out is filled by the last, of the
+  block or of the store's last block, so blocks stay packed; `remove` and
+  `move(at:to:)` say which row moved, for the engine to note where its
+  entity is. `move` copies the columns two layouts share — how an entity's
+  components follow it as one is added or removed.
+- **Commands.** `CommandBuffer` records creating and destroying entities
+  and adding, setting and removing components while blocks are gone
+  through, values as their bytes, and plays them back in order once nothing
+  is; entities a buffer creates are named before they exist, and threads'
+  buffers are joined in order.
+- **As fast as Vixen's.** `benchmarks/library/archetype-iterate` moves a
+  million entities' positions by their velocities, `(inout Position,
+  Velocity)`, in the time of Vixen's span loop over its chunks in .NET,
+  and in C and Rust ports of the same layout. `tools/bench/vixen-ecs/run.py`
+  holds a small ECS over this module to Vixen's own `World`, built from a
+  checkout of it, on the same machine: a pass over a million entities is to
+  take at most 1.2 of Vixen's time (#313).
+
+### Audio
+
+`Sable.Audio` (issue #323) decodes lossless audio, Opus, Vorbis and MP3, mixes and
+resamples it, plays it to the system's default device and records from its
+default input. It is an extension module, not a package: everything in it is
+the standard library's own, Sable and the runtime's C, with no codec library
+bound.
+
+- **Decided: the codecs are written in Sable.** The issue's owner meant
+  audio for a package binding libvorbis and libopus from C; the library
+  binds no third-party code, but nothing keeps it from having codecs of its
+  own: Opus is ported from RFC 6716's reference decoder, Vorbis written
+  from the Vorbis I specification and MP3 from ISO/IEC 11172-3 and 13818-3.
+- **WAV.** `WavFile(parsing:)` reads RIFF WAVE: integer PCM of 8, 16, 24 and
+  32 bits and IEEE floats of 32 and 64, plain or WAVE_FORMAT_EXTENSIBLE,
+  other chunks passed over, a `data` chunk longer than the file (as a
+  recorder leaves it) cut to what is there. `samples()` gives the integers
+  exactly, `floats()` any of them as floats; `WavFile.encode` writes either.
+- **FLAC.** `FlacFile(parsing:)` reads STREAMINFO and `decode()` every frame:
+  constant, verbatim, fixed and LPC subframes, Rice and Rice2 partitions with
+  escapes, the three stereo decorrelations, wasted bits, fixed and variable
+  block sizes, up to 8 channels and 32 bits a sample. Every frame's CRC-8
+  and CRC-16 are checked, and the samples' MD5 against STREAMINFO's, so a
+  stream that decodes is bit-exact. The IETF CELLAR testbench's subset (54
+  files, tools/conformance/audio) all decode with their MD5s matching.
+  Ogg FLAC is not read; nothing is encoded but WAV.
+- **Opus.** `OpusDecoder` decodes packets (RFC 6716 with RFC 8251's
+  corrections) into floats at 8, 12, 16, 24 or 48 kHz, in one channel or
+  two whatever the packets were coded in: every framing code, SILK (in the
+  reference's fixed point: indices, pulses, LSFs to LPC, long-term and
+  short-term prediction, stereo, its resampler), CELT (in float: energies,
+  allocation, PVQ, the inverse MDCT by a mixed-radix FFT, the post-filter),
+  hybrid, the moves between them with redundant frames, and packets lost,
+  concealed by pitch or noise. `OggOpusFile(parsing:)` reads Ogg pages
+  (RFC 3533, each CRC checked) and OpusHead (RFC 7845), and decodes at
+  48 kHz less the pre-skip, cut at the last granule position, at the output
+  gain; one or two channels, the first logical stream. RFC 6716's twelve
+  test vectors (tools/conformance/audio) decode with every packet's final
+  range the encoder's, in stereo and in mono, and pass `opus_compare`
+  against RFC 8251's outputs; SILK alone matches them exactly. Nothing is
+  encoded.
+- **Vorbis.** `VorbisDecoder` reads the three headers (codebooks ordered,
+  sparse or not, of lookup types 1 and 2; floors 0 and 1; residues 0, 1 and
+  2; mappings with coupling and submaps) and decodes packets into floats,
+  the inverse MDCT by a complex FFT of a quarter of the block, short and
+  long blocks overlapped by their windows. `OggVorbisFile(parsing:)` reads
+  the pages, cuts the ends by the granule positions as libvorbis does (a
+  first page short of what was decoded loses the front of its last packet,
+  unless it is also the last; the last page cuts the end, by a packet's
+  frames at most), and decodes a chain of streams one after another, if
+  they are of one rate and channel count. Its tests hold it to the
+  specification's own formulas for streams written by a small encoder in
+  the tests; Xiph's test files are held to oggdec's decodings by
+  tools/conformance/audio when given them, and have not yet been, at the
+  user's choice (#528).
+- **MP3.** `Mp3Decoder` decodes MPEG audio Layer III frames: MPEG-1, MPEG-2
+  at half its rates and MPEG-2.5 at a quarter; one channel, stereo, dual
+  channel and joint stereo (middle and side, intensity, MPEG-2's intensity
+  scales); long, short, mixed, start and stop blocks; the bit reservoir;
+  each frame's CRC where it has one. It follows ISO's reference decoder
+  (dist10) in double precision, but takes the standard, not dist10, where
+  dist10 is known to be wrong for MPEG-2 (mixed blocks' long bands,
+  intensity stereo's illegal positions). Its tables are generated by
+  tools/conformance/audio/mp3_tables.py from dist10 and checked there
+  against minimp3's, every Huffman codeword decoded both ways; dist10 has
+  one band edge for MPEG-2 at 24 kHz that minimp3 has not (330 for 332),
+  taken as dist10's error. `Mp3File(parsing:)` passes over ID3v2 and ID3v1
+  tags, finds free format's frames by the next header, and refuses Layer I
+  and II. Its tests hold it to the filter bank's behaviour for frames
+  written by a small encoder in the tests (a line is a tone at its
+  frequency, gains and scale factors exact powers of two, joint stereo
+  its sums, the reservoir the same as data in place). It has not been
+  checked against ISO/IEC 11172-4's compliance streams, at the user's
+  choice (#517); tools/conformance/audio's `--mp3` holds any streams with
+  reference outputs beside them to those outputs.
+- **Buffers.** `SampleBuffer` is integer PCM as a lossless file holds it,
+  `AudioBuffer` floats from -1 to 1, both interleaved; `toFloats()` and
+  `toSamples(bitsPerSample:)` convert, rounding to even and holding to the
+  range. `AudioBuffer.tone` makes a sine.
+- **Resampling.** `resampled(to:quality:)` filters by a Blackman-windowed
+  sinc cut off at the lower rate's Nyquist frequency, `quality` zero
+  crossings each side (16 by default), from a table interpolated linearly.
+- **Mixing.** `AudioMixer` adds voices — a sound at a gain, panned by equal
+  power from mono into stereo, looped or not — into a block of frames. Its
+  voices are made up front and `render` allocates nothing, so an audio
+  callback may call it; a voice's id is its slot and generation, so a
+  stopped voice's id never names the next. Same-channel voices are added
+  eight samples a step, `benchmarks/library/audio-mix` in under half .NET's
+  time for the same loop.
+- **Output.** `AudioOutput` opens the default device for float frames and
+  `write` queues them in a ring that the device's side reads without
+  allocating or locking, playing silence when it runs dry: runtime/audio.c,
+  on WASAPI (Windows, ole32 loaded as the program runs, rate and channels
+  converted by the system), Audio Queue Services (macOS and iOS,
+  AudioToolbox loaded) and ALSA (Linux, libasound.so.2 loaded). WASI,
+  Android and the interpreter have none: `AudioError.Unsupported`. A device
+  test skips where the runner has no device.
+- **Input.** `AudioInput` opens the default input the same three ways, the
+  device's thread filling a ring without allocating or locking and counting
+  what found it full; `read` takes what there is, `record(frames:)` waits for
+  a stretch. A system that asks the user first (macOS) may give silence
+  until allowed.
+
 ### SIMD
 
 `SIMD<Scalar, N>` (`lib/Sable.Core/SIMD.sb`) is N lanes of an integer of
@@ -1901,6 +2276,12 @@ give a mask as bits (`mask.bits`, x86's movemask, with `firstTrue`,
 `lastTrue` and `trueCount` over them),
 look bytes up in a table of them (`table.lookup(indices)`, NEON's tbl;
 where `Platform.hasByteLookup` is false, a lane at a time),
+add neighbouring lanes' products into lanes twice as wide
+(`multiplyAddAdjacent`: I16 by I16 to I32, wrapping, x86's pmaddwd; U8 by
+I8 to I16, saturating, pmaddubsw, which the baseline has not and the builds
+for AVX2 and AVX-512 have) and sum each eight bytes' absolute differences
+(`sumsOfAbsoluteDifferences`, psadbw) — on x86-64 the instruction a
+register at a time, elsewhere the lanes multiplied, widened and added,
 see their bits as other lanes (`reinterpreting`),
 convert them as `unchecked as` does (never trapping: wrapped, saturated,
 rounded), and reduce them: an integer's sum wraps, and a float's is added
@@ -1944,17 +2325,28 @@ several starts, at every position:
   string's scalars, and a byte's search and count.
 
 Sable code is compiled for the processor's baseline (SSE2, NEON), and a
-function marked `@vectorised` for AVX2 as well
-(`src/Sable.CodeGen/LlvmEmitter.Vectorised.cs`): its name is then a function
-that calls the one this processor can run, which the runtime has asked it
-once (`sable_processor_known`). Array searches, sums and extremes are, a bit
-set's count and `softmax`. SSE2 has no byte shuffle, and the runtime's C is
+function marked `@vectorised` for AVX2 and for AVX-512 (F, VL, BW and DQ) as
+well (`src/Sable.CodeGen/LlvmEmitter.Vectorised.cs`): its name is then a
+function that calls the widest one this processor can run, which the runtime
+has asked it once (`sable_processor_known`). Array searches, sums and
+extremes are, a bit set's count, `softmax`, Adler-32, and XXH3's and XXH128's
+inputs of over 240 bytes. The builds differ in one thing, the builtin
+`vector_bytes` (16, 32 or 64), by which the array searches take 64 bytes a
+step in the builds for AVX2 (two registers) and AVX-512 (one), and 32 in the
+baseline's, and the sums a 64-byte register a step in the build for AVX-512;
+what LLVM makes of a vector of 64 bytes there is one register too, Adler-32's
+and XXH3's. Choosing costs a call: an array search of fewer than 256 bytes
+(of elements narrower than 64 bits, which SSE2 cannot compare at once) and
+Adler-32 of fewer than 256 are done where they are called, at the baseline. SSE2 has no byte shuffle, and the runtime's C is
 dispatched too where that is what the work is: Base64 and Hex in blocks (`runtime/codecs.c`: SSSE3
 or AVX2, or NEON's table lookups) and the check that UTF-8 is well-formed
 (SSSE3), each asked for as the program runs. So are the kernels of
 `TensorPrimitives` (`runtime/vectors.c`), SHA-512 and a byte's count, which
 have forms for AVX2 that give the same bits; `SABLE_PORTABLE=1` says the
-processor has no more than the baseline. UTF-8 and UTF-16 are put in each
+processor has no more than the baseline, and `SABLE_PORTABLE=avx2` no more
+than AVX2, so that each build can be tested on a processor with more (CI runs
+the tests of the libraries with vectorised code at the baseline, at AVX2 and
+at the widest the runner has on Linux x64, and on Linux arm64; #229). UTF-8 and UTF-16 are put in each
 other there too. What those leave, and the interpreter, WebAssembly and an
 older processor, is the Sable code's, which comes to the same.
 
@@ -1998,16 +2390,22 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
 - **CRCs.** Where the processor multiplies without carries (x86-64's
   PCLMULQDQ with SSE4.2, AArch64's PMULL with CRC32) `runtime/checksums.c`
   does them: sixty-four bytes a step folded into four lanes, by constants
-  for each polynomial, reflected or not (one kernel); the sixteen bytes that
-  stand for the folded ones, and what is short of sixty-four, by the CRC
-  instructions where the polynomial has them (AArch64's CRC-32 and CRC-32C,
-  SSE4.2's CRC-32C) and by tables eight bytes a step where not.
+  for each polynomial, reflected or not (one kernel), and sixteen a step in
+  one lane under sixty-four; the bytes after the last sixteen shifted in,
+  and the sixteen that stand for the whole reduced to the register by a
+  Barrett reduction (two products more). Where the polynomial has CRC
+  instructions (AArch64's CRC-32 and CRC-32C, SSE4.2's CRC-32C), they do the
+  sixteen and what is short of sixty-four instead; tables eight bytes a step
+  do what is short of sixteen of the others.
   Elsewhere, under `SABLE_PORTABLE=1` and in the interpreter, the same tables
   in Sable. `tools/conformance/hashing/` holds every CRC, and Adler-32, to one
   computed a bit at a time from the catalogue's parameters at each length to
   4160, and the xxHashes to xxHash's sanity vectors (`README`).
-- **Adler-32** keeps 32 lanes of sums a vector at a time, and reduces them
-  modulo 65521 every 5536 bytes.
+- **Adler-32** takes 32 bytes a step: their sum by `sumsOfAbsoluteDifferences`
+  against zero, and their weights by `multiplyAddAdjacent` (bytes by bytes
+  then pairs, or the bytes widened at the baseline), reduced modulo 65521
+  every 5536 bytes; fewer than 32 bytes are summed a byte at a time, a
+  shorter chain than a vector's widening and horizontal sums.
 - **XXH3** accumulates eight 64-bit lanes as one `SIMD<U64, 8>`, 64 bytes a
   stripe: on NEON, four `umlal`s and an `ext` a stripe. A seed other than zero
   makes a secret of 192 bytes for an input past 240 (allocated, where .NET
@@ -2122,7 +2520,8 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   made of, with no position and no parent, so that trees can share it. Every
   byte of the text is in one token or piece of trivia, and the root's
   `fullText` is the text. A `SyntaxNode` is a green node in its place, made
-  as the tree is walked and not kept; two for one place are `==`.
+  the first time the tree is walked there and kept; two for one place are
+  `==`.
 - **Errors are in the tree.** A parser puts a missing token (no text, no
   width) where it expected one, and a `SyntaxDiagnostic` on the token or node
   it is about, relative to it. A node knows whether anything in it has
@@ -2156,14 +2555,45 @@ Roslyn's are and as the compiler's own is: Vixen's Raven, VXML and VCSS
   and the new ones, so that a node is kept only if its text and the tokens up
   to the next one the parser sees lex as they did.
   `GreenNode.isEquivalent(to:ignoringTrivia:)` compares two trees, with or
-  without their trivia.
+  without their trivia, and `isEquivalent(to:topLevel:)` without looking into
+  what the language marks as bodies. `SyntaxTree.withChangedText` reparses a
+  new text with what it may keep, and `changes(since:)`/`changedSpans(since:)`
+  are what changed between two trees, found by passing over what they share.
+- **Queries.** `descendantNodes`, `descendantTokens`, `descendantTrivia` and
+  `descendants` are lazy (only the path down is kept), with a span to stay in,
+  a predicate for which nodes to go into, and `intoTrivia` for the trees of
+  structured trivia; `token(at:insideTrivia:)`, `trivia(at:)`,
+  `node(covering:innermost:)` (by width) and `firstAncestor` find by place. A
+  node of `GreenNode.indexedSlots` slots or more keeps its slots' offsets, so
+  a long list is indexed in constant time. Red nodes are made once and kept,
+  as Roslyn's are: a parent keeps its children in `OnceSlots`, each holds its
+  parent `unowned(unsafe)`, and a `SyntaxNode` is a handle that keeps the
+  root, so there is no cycle.
+- **Changing trees.** A `SyntaxRewriter` makes a tree again, the nodes on a
+  path to a change only; `@syntax` writes `<Language>Rewriter`, a `visit` per
+  kind giving the green node to put in its place (none takes it out of a
+  list, a separated list's separator with it). Each view has a `with<Slot>`.
+  `replacing(nodes:)`, `replacing(tokens:)`, `replacing(trivia:)`,
+  `inserting(_:before:)`/`after:` and `removing(_:keeping:)` make many changes
+  in one rebuild. A `SyntaxAnnotation` on a green node survives rewrites,
+  edits and reuse; `tracking` marks nodes and `currentNode(of:)` finds one
+  again in a later tree. `SyntaxReference` is a tree and a path of slots that
+  finds its node on demand.
+- **Trivia.** `GreenNode.trivia(_:structure:)` is trivia with a tree of its
+  own (a doc comment, a directive), and `trivia(_:_:elastic:)` white space a
+  formatter may replace: `normalizingWhitespace` lays a tree out as a
+  `SyntaxLayout` says, or only its elastic gaps.
 - **`@syntax`** on a union describes a language: a case with no payload is a
   kind of token (`@trivia`: of trivia), one with a payload a kind of node,
   each labelled value a slot, `@category("...")` the categories it is in. For
   a union `L` it writes `LKind`, a `<Case>Syntax` view for each kind of node
   and a `<Category>Syntax` for each category, with an accessor per slot and a
   `make` that builds the green node, and `LVisitor`, whose `walk` calls each
-  kind's `visit`. `tests/lib/Sable.Syntax/Calc.sb` is a language described
+  kind's `visit`, and `LRewriter`. `@text("(")` on a kind of token is its one
+  text (`LKind.text`); `@tokens(open: "OpenParen", op: "Plus|Star")` on a
+  node names the kinds a token slot holds, which `make` checks and, for one
+  kind with a text, fills in by default; `@body("block")` names the slots
+  top-level equivalence passes over (`LKind.isBody`). `tests/lib/Sable.Syntax/Calc.sb` is a language described
   this way, with a parser that reparses incrementally.
 - **Shared views and shared slots.** `@kinds("UnaryPlus", "UnaryMinus")` on a
   node case gives several kinds one view, whose `make` takes the kind. `@base`
@@ -2557,8 +2987,9 @@ console's and the kitty protocol's.
 
 `Sable.Diagnostics` has OpenTelemetry's API, in the library: what libraries and
 programs say of their work, and an exporter protocol for where it goes (the
-console exporter here; OTLP, Prometheus and the SDK are #249's; the runtime's
-own counters are `RuntimeMetrics`, below).
+console exporter here; the SDK, OTLP and Prometheus' format are
+`Sable.Diagnostics.OpenTelemetry`'s, below; the runtime's own counters are
+`RuntimeMetrics`, further below).
 
 - **Nothing listening costs one load.** `Tracing.isListening` and
   `Metrics.isCollecting` read a cell of their own, by its address, with a
@@ -2582,6 +3013,231 @@ own counters are `RuntimeMetrics`, below).
   they are collected, to `maxSize` buckets and `maxScale`.
 - **Collection** is cumulative, from the first reader on; a reader exports
   when asked or every so often.
+
+### The OpenTelemetry SDK
+
+`Sable.Diagnostics.OpenTelemetry` (#249) sends what `Sable.Diagnostics`
+records to an OpenTelemetry collector, with no code of anyone else's:
+
+- **One call.** `OpenTelemetry.configure { o in ... }` reads the standard
+  `OTEL_*` variables (`OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`,
+  `_HEADERS`, `_COMPRESSION`, `_TIMEOUT`, `OTEL_TRACES_SAMPLER` and its
+  argument, `OTEL_PROPAGATORS`, the `OTEL_BSP_*` and span limits,
+  `OTEL_SDK_DISABLED`, ...), then the closure, and sets up a
+  `BatchSpanProcessor` listening for spans, a `MetricReader` exporting every
+  so often, and an `OtlpExporter` that is also the loggers' sink
+  (`otel.logSink`). `shutdown()` sends what is left.
+- **Nothing waits on the collector.** A processor and the exporter hold
+  bounded queues; what finds one full is dropped and counted (`dropped`). The
+  exporter encodes on the caller and sends on a task of its own, retrying
+  429, 502, 503, 504 and failed connections with backoff.
+- **OTLP over HTTP, as protobuf or JSON, or over gRPC.** The export
+  requests are written field by field from what the SDK holds (`Otlp`); the
+  JSON (`OtlpJson`, `OTEL_EXPORTER_OTLP_PROTOCOL=http/json`) is the protobuf
+  read by a table of the messages' fields, so there is one encoder. Over
+  gRPC (`grpc`, port 4317) each signal's export service is called with
+  Sable.Net.Grpc, by the clients `@protobuf` generated from
+  opentelemetry-proto's own `.proto` files (`OtlpProto`, written by
+  `tools/otlp-protos.py`: the library cannot run a generator itself); the
+  request's bytes ride as the message's unknown fields, not decoded and
+  written again. Its retries are OTLP/gRPC's (unavailable, aborted, ...,
+  and resourceExhausted where a `google.rpc.RetryInfo` says when), the
+  headers its metadata, gzip its messages'. Each signal may have its own
+  endpoint (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, ...), and the connections
+  their own authority and client certificate
+  (`OTEL_EXPORTER_OTLP_CERTIFICATE`, `_CLIENT_CERTIFICATE`, `_CLIENT_KEY`).
+  Log records carry their span's `trace_id` and `span_id` as the record's
+  trace context, an `event.name` field as the event's name, and as many
+  attributes as `LogRecordLimits` keep.
+- **Metrics** go cumulative, or as deltas of counters and histograms
+  (`MetricTemporality.Delta`; up-down counters stay cumulative). A
+  `MetricView` renames, drops, or keeps only some attributes (merging the
+  points that become one); its buckets apply to histograms made after it.
+  **Exemplars** (`Metrics.setExemplarFilter`, `OTEL_METRICS_EXEMPLAR_FILTER`,
+  trace-based by default under the SDK) keep the last measurement of each
+  bucket of an explicit histogram, and the last of any other point, with the
+  span it was made in; a view's dropped attributes stay on them.
+  `PrometheusText` writes metrics in Prometheus' text format or
+  OpenMetrics', and `mapPrometheusScrapingEndpoint()` (Sable.Web) answers a
+  scrape with it.
+- **The library instruments itself** (`Instrumentation`), recording only
+  where a listener or a reader is, and never inside
+  `Instrumentation.suppressed`, which the exporter's own requests are: an
+  `HttpClient` request is a client span whose context (and the current
+  baggage) goes in the request's headers by the configured propagator, and
+  `http.client.request.duration` and `.active_requests`; an `HttpServer`
+  request is a server span, the child of the context it carries, named for
+  its route once a router has set `request.route` ("GET /orders/{id}"), and
+  `http.server.request.duration` and `.active_requests`, by OpenTelemetry's
+  HTTP conventions; a TCP connection is a "socket connect" span, a name
+  looked up a "DNS lookup" span and `dns.lookup.duration`, and connections
+  made and accepted are counted; the runtime's memory and tasks are the
+  meter "Sable.Runtime" (`RuntimeMetrics`). Each meter is made the first
+  time it is needed.
+- **Resource detectors** read the process, the host, the container's id
+  (cgroup), Kubernetes' downward API and its service account's namespace,
+  and, from their environment variables and files, AWS Lambda, ECS and
+  Elastic Beanstalk, Azure App Service, Functions and Container Apps, Google
+  Cloud Run (services and jobs), Cloud Functions and App Engine, and Heroku
+  (`Resource.cloud`). What only a metadata service knows — EC2 (IMDSv2),
+  Azure VMs, Compute Engine and GKE's cluster — is asked for only where the
+  program merges in `await Resource.cloudMetadata()`.
+- **Tested against a collector**: the tests' own, on loopback, is sent
+  spans, metrics and records of fixed ids and times, as protobuf, as JSON,
+  and over gRPC to a Sable.Web.Grpc server that reads them into the
+  generated messages, and all three must be the snapshots in
+  `tests/lib/Sable.Diagnostics.OpenTelemetry/__snapshots__/`.
+  `tools/conformance/otel/run.py` sends the same to an OpenTelemetry
+  Collector (`otelcol-contrib`) over each protocol and compares its file
+  exporter's OTLP/JSON with those snapshots and its debug exporter's text
+  with `tools/conformance/otel/debug/`; `.github/workflows/telemetry.yml`
+  runs it nightly.
+- **What it costs** (`benchmarks/library/web-server-telemetry`, 4096
+  pipelined plaintext requests on loopback, the cheapest request there is;
+  "traced" samples every server span, batched as the SDK does, with both
+  its metrics; "unsampled" is the same SDK sampling none, as
+  OTEL_TRACES_SAMPLER_ARG=0): on Windows, wall-clock medians of three
+  launches, 36.6 ms off, 40.3 ms unsampled and 45.3 ms traced; 4 and 15
+  more allocations a request. Of unsampled's 10 %, the metrics are about
+  4 % (two series of the thread's, found without hashing, and two
+  atomics; a series handle, `Counter.series`, `UpDownCounter.series`,
+  `Histogram.series`, records with no attributes looked up), the span about
+  4 % and the rest the handler called through the telemetry. An unsampled
+  span is deciding and being current: its sampling reads the listeners
+  published for readers with one acquiring load, no lock and no count
+  (about 110 cycles, nothing allocated, through a parent-based sampler's
+  `any Sampler` with no retain), and the task-local that makes it current
+  is one object, the span in its one field, which the binding holds and
+  reads where the field is (`Runtime.pushTaskLocal(_:keeping:)`: no
+  closure, nothing native and nothing run as it ends). A request of no
+  `traceparent`, `tracestate` or `baggage` header, under W3C's propagator,
+  has nothing extracted. .NET's port (Kestrel, an `ActivityListener` and a
+  `MeterListener`) takes 344 ms of processor time off and 406 ms unsampled
+  (18 %). A span no listener samples is given no attributes (none is
+  worked out: no sampler is shown them), its ids are drawn from a
+  generator of the thread seeded from the system, and the server adds
+  nothing to it once it is known not to record; the request's clock is
+  read only where metrics are collected. Off, a request pays one load of
+  each of two flags.
+- **Not yet:** #249's target of an unsampled server within 3 % of an
+  uninstrumented one: it was about 10 % on this benchmark before the
+  sampling and the binding were made cheap, and has not been measured
+  since on a quiet machine. An unsampled span is a value with no state
+  (its context alone, its trace id its parent's): what it still costs a
+  request is the binding's one object, its ids and its sampling.
+
+#### Compliance
+
+Against OpenTelemetry's specification compliance matrix, for the SDK's
+parts; "No" is not done, and "—" does not apply.
+
+| Area | Feature | Sable |
+|---|---|---|
+| Traces | Tracers by name and version; spans' attributes, events, status, kind | Yes |
+| Traces | Span links (`SpanLink`, at the start and `addLink`), link limits | Yes |
+| Traces | Samplers: AlwaysOn, AlwaysOff, TraceIdRatioBased, ParentBased (each parent kind its own) | Yes |
+| Traces | Jaeger's remote sampler (its HTTP sampling API, and gRPC SamplingManager; per-operation, rate-limiting) | Yes |
+| Traces | Span limits: attribute count, value length, event count, event attributes | Yes |
+| Traces | Simple and batching processors; force flush, shutdown | Yes |
+| Traces | Custom id generator (`IdGenerator`) | Yes |
+| Propagation | W3C Trace Context and Baggage | Yes |
+| Propagation | B3 (one header, several), Jaeger, composite; `OTEL_PROPAGATORS` | Yes |
+| Propagation | OT Trace (its `ot-baggage-` headers not read) | Yes |
+| Metrics | Counter, UpDownCounter, Histogram, Gauge, and the observable three | Yes |
+| Metrics | Explicit-bucket and exponential histograms | Yes |
+| Metrics | Views: rename, description, attribute keys, buckets, drop, wildcards | Yes |
+| Metrics | Cumulative and delta temporality | Yes |
+| Metrics | Cardinality limit (2000, then `otel.metric.overflow`) | Yes |
+| Metrics | Exemplars: AlwaysOn, AlwaysOff, TraceBased filters; bucket-aligned reservoir | Yes |
+| Metrics | Exemplars: a simple fixed-size reservoir of more than one (`setExemplarReservoirSize`) | Yes |
+| Metrics | Manual, periodic and pull (Prometheus) readers | Yes |
+| Metrics | Prometheus: text format, OpenMetrics, scraping endpoint | Yes |
+| Metrics | Prometheus: exemplars in OpenMetrics, `target_info` | Yes |
+| Logs | Records with trace context, severity, batching | Yes |
+| Logs | Log record limits, event names | Yes |
+| Resource | SDK, service, process, host, OS, container, Kubernetes, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SERVICE_NAME` | Yes |
+| Resource | Cloud detectors from environment and files | Yes |
+| Resource | Cloud detectors that ask a metadata service (EC2, Azure VMs, Compute Engine, GKE) | Yes |
+| OTLP | HTTP/protobuf, HTTP/JSON | Yes |
+| OTLP | gRPC | Yes |
+| OTLP | Headers, gzip, timeout, retry with backoff, partial success | Yes |
+| OTLP | Per-signal endpoints (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, ...) | Yes |
+$row
+| OTLP | TLS: the collector's authority and a client certificate (`OTEL_EXPORTER_OTLP_CERTIFICATE`, ...) | Yes |
+| SDK | `OTEL_SDK_DISABLED`; `OTEL_*_EXPORTER` otlp or none | Yes |
+| SDK | Console exporter | Yes (`ConsoleExporter`) |
+| Instrumentation | HTTP client and server, by the semantic conventions | Yes |
+| Instrumentation | Sockets and DNS; the runtime's memory and tasks | Yes |
+| Instrumentation | Databases | — (the library has no database client) |
+| Instrumentation | Suppression of the SDK's own requests | Yes |
+
+### The structured logging pipeline
+
+`Sable.Logging` (#285, an extension) is Serilog's pipeline, over
+`Sable.Diagnostics`' levels and trace context:
+
+- **Message templates.** `log.info("Order {OrderId} shipped in {Elapsed}ms",
+  id, ms)` keeps the template and its values as properties; `{@Order}`
+  destructures a `Serializable` value into a structure, `{$X}` stringifies,
+  `{X:03}` (Sable's format specs, not .NET's) and `{X,8}` format and align; `{1} {0}`, holes all numbers, take values by position. A template is parsed once and
+  cached by its text. Below the pipeline's level a call costs a load and a
+  compare (`benchmarks/library/log-pipeline-disabled`: 2M calls in 1.3 ms
+  on Windows, nothing allocated).
+- **Destructuring** is bounded (`maxDepth`, `maxStringLength`,
+  `maxCollectionCount`) and masks properties by name.
+- **Enrichers and filters.** `FromContext` (`LogContext.push`, a
+  task-local), machine, process, thread and the current span's trace
+  context; `FilterExpression` is Serilog.Expressions' language
+  (`@l = 'Error' and StatusCode >= 500`, `like`, `in`, `ci`, functions).
+- **Sinks never block the caller.** Each has a bounded queue and a task that
+  sends it batches (a size and a period), retries with backoff, and counts
+  what it emitted, dropped and failed (`deliveries`). A `DurableLogBuffer`
+  keeps batches in files until the sink takes them, so a restart while the
+  sink is down loses nothing (a test ends a process with its sink down
+  and sends what it left from another). `flush()` and `close()` wait for the sinks.
+- **Rolling files** by interval and size, keeping the newest `retain`;
+  processes sharing one file append whole batches.
+- **Configured from a file**: `LoggerConfiguration.from(section)` reads
+  Serilog's settings shape (`MinimumLevel`, `Enrich`, `Properties`,
+  `Filter`, `Destructure`, `WriteTo` with a sink's `Name` and `Args`) from any
+  configuration source, JSON or TOML; `LogSettings` names the sinks and
+  enrichers it knows. A host's `useLogPipeline()` makes the pipeline from
+  its configuration, follows `MinimumLevel` on reload, and closes it once
+  stopped; `RequestLoggingMiddleware` logs one event a request.
+- **What it costs** (`benchmarks/library/log-pipeline-file`, a million
+  events of two values through a file sink batching 1,000 at a time):
+  638 ms on a loaded 24-core Windows machine, about 1.6 million events a
+  second against #285's target of one million, one allocation an event (the
+  event itself; the batch's text and arrays besides), and the objects alive
+  never more than the queue holds however many events go through (the
+  benchmark's result says so). A call below the pipeline's level
+  (`benchmarks/library/log-pipeline-disabled`) costs 0.64 ns and allocates
+  nothing, within #83's target of about a nanosecond. A sink's task is
+  woken by a batch's worth of events, not by each, and takes them from a
+  stage under a lock; a template's parts are one shared object, and a
+  message is written into the batch's text by index, so that the logging
+  thread and the sink's task touch few counts in common. Memory is bounded
+  by the queue limit: with a sink's task held, ten times as many events
+  as its queue holds leave no more objects alive (`PipelineTests`, by
+  `Heap.watch`).
+- **Golden tests** (`GoldenTests`, snapshots) write templates (holes,
+  formats, alignment, escapes, too few and too many values), destructuring
+  (structures, unions, maps, sequences, the policy's limits and masks) and
+  enrichers (context, properties, sources, one of a program's own) as CLEF
+  and through output templates.
+- **CLEF** is held to the format's rules by a test (`ClefSpecTests`: one
+  object a line, `@t`, the levels, `@r`'s renderings, escaped names), and
+  read by Seq (2026.2) and `clef-tool` (2.0.64) as Sable renders it
+  (`tools/conformance/clef/run.py`, nightly in `telemetry.yml`). A hole's
+  number format goes in `@mt` as .NET's where .NET's says the same of the
+  value (`{N:03}` of 7 as `{N:D3}`, `{F:.2}` as `{F:F2}`): Serilog's
+  readers, clef-tool's, format by `@mt` and do not read `@r`; `parse` reads
+  them back as Sable's. clef-tool writes a destructured value in a message
+  as JSON, Seq as Serilog's text.
+- **Not yet:** `@sensitive` fields masked in destructuring (masking is by
+  name), syslog over TLS, templates checked as the program is compiled
+  (#77), and level overrides followed on reload.
+
 ### Runtime diagnostics
 
 What .NET's `EventSource`, `dotnet-counters`, `dotnet-trace` and
@@ -2818,9 +3474,80 @@ provider.withScope { scope in
   transient is its scope's to dispose; asked of the provider, the provider's,
   as in .NET. A singleton's `Lazy` and factories do not keep their provider.
 
+What Autofac has beyond Microsoft.Extensions.DependencyInjection (#82) is
+the collection's, as it runs. From Autofac's idioms:
+
+| Autofac | Sable.DependencyInjection |
+|---|---|
+| `Module.Load(builder)` | a `ServiceModule`'s `register(in:)`, added by `services.add(module)` |
+| `RegisterDecorator<CachingRepo, IRepo>()` | `services.decorate((any Repo).self) { inner, scope in CachingRepo(inner) }`: every registration of the service, added before or after; the one said last is outermost, and what it wraps is disposed apart, after it |
+| `OnActivated(e => …)`, property injection | `services.onActivated(T.self) { value, scope in value.log = try scope.resolve(Log.self) }` |
+| `OnRelease(x => …)` | `services.onRelease(T.self) { value in … }`, called after it is disposed |
+| `EnableInterfaceInterceptors()`, `InterceptedBy(…)` | `@interceptable` on the protocol writes `Intercepted<Name>`; `services.intercept((any Repo).self, by: InterceptedRepo.self, with: [Timing()])`. An `Interceptor` is given an `Invocation` (`method`, `arguments`, `proceed()`), the first outermost; a call that waits goes through `interceptAsync`. Nothing is made as the program runs |
+| `Owned<T>` | `scope.owned(T.self)`: an `Owned<T>`, made in a scope of its own that `dispose()` ends |
+| `Func<X, T>` | `services.addFactory(T.self, taking: X.self) { scope, x in … }`; `scope.factory(T.self, taking: X.self)`, or a parameter of type `Factory<X, T>`, gives it, and `make(x)` calls it |
+| `IIndex<K, T>` | `scope.keyed(T.self)`: `keys`, `resolve(key)`, `find(key)` |
+| `Meta<Lazy<T>, M>`, `WithMetadata` | `ServiceDescriptor.of(…).with(metadata: m)`; `scope.withMetadata(T.self, M.self)` has each registration's `metadata`, and its `value`, made when it is read |
+| `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `Lazy<T>`, `() -> T`, `T[>..]`, as above |
+| `Named`, `Keyed` | `key:` |
+| `BeginLifetimeScope()` in a scope | `scope.withScope { inner in … }`; `inner.parent` is the scope |
+| `BeginLifetimeScope(b => b.Register…)` | `withScope(adding: { $0.addScoped(…) }) { scope in … }`: its own are checked with the provider's and given after them where all are asked for, the last otherwise; its singletons are its own, disposed as it ends. What the provider registered is made of the provider's registrations |
+| `BeginLifetimeScope("request")`, `InstancePerMatchingLifetimeScope("request")` | `withScope(tag: "request")` and `addScoped(T.self, tag: "request")` (a descriptor's `tagged`): one for the scope of the tag, shared by those begun in it; made where there is none, `ServiceError.NoTaggedScope` |
+| `RegisterAssemblyTypes(…).AssignableTo<P>().As<P>()` | `services.addAll(conformingTo: (any P).self, in: InjectableTypes.self, lifetime: .Scoped)`: each `@injectable` type of the module that is a `P`, its own lifetime aside. `InjectableTypes` is written in each module that has them, as it is compiled, with what each is (itself, its classes, `any P` of its protocols but Sable.Core's); `Payments.InjectableTypes.self` is another package's. Generic and waiting ones are not in it |
+
 Over the fifty-service graph of `benchmarks/library/dependency-container`, the
 container takes 0.5 to 0.7 of .NET's time, and `dependency-injection`'s
 collection 2.3 times it: .NET compiles a graph's code as it runs.
+
+### Caching
+
+`Sable.Caching` (#84) is Microsoft.Extensions.Caching's three caches.
+
+- **`MemoryCache<Key, Value>`** keeps values by key, for a time
+  (`CacheEntryOptions`: `expiresAfter`, `sliding`, `size`), and as many as
+  its `capacity` holds, their sizes together. By `.WTinyLfu`, the default
+  as in Caffeine, a full cache lets a new key in only if a count-min sketch
+  says it is asked for more often than the one it would crowd out
+  (Ristretto's door; .NET's keeps out whatever does not fit), and then past
+  a small window by the same test, so that a scan does not empty it; the
+  sketch counts one read or write in sixteen. By `.Lru`, it lets go of the
+  entry used least lately.
+  `onEvicted` is told of each entry that leaves and why (`EvictionReason`),
+  outside the lock. `getOrCreate(key) { … }` makes what is missing once,
+  however many tasks ask at a time: they wait for one `Promise`, and what it
+  throws they all throw. Time is a `Clock`'s, so a `TestClock` expires
+  entries in a test. `statistics` are .NET's `MemoryCacheStatistics`; with a
+  `Meter`, `cache.requests` (hit, miss) and `cache.evictions` are counted.
+  A read takes no lock, as .NET's does: an entry is a node of raw memory
+  whose key and value do not change once it is in its part's table, an
+  open-addressed one of the nodes' addresses. A reader pins its thread
+  (`Runtime.epochPin`), finds the node, copies the value out and marks the
+  node as read; LRU is CLOCK's, the entry set least lately going unless it
+  was read since. Writers set, remove and evict under the part's lock (a
+  large cache is in parts, each of a share of the keys and the capacity),
+  put a new node in the old one's place, and keep what they took out until
+  the runtime's epoch has moved on twice (`Runtime.epochAdvance`), when no
+  reader can still be copying from it, and then reuse it for a new entry.
+  A write touches the entries it sets and evicts, a slot of the table and
+  of the ring, and its part's words on one cache line; reads count their
+  hits and misses on their thread's line (`Runtime.threadIndex`).
+- **`DistributedCache`** is bytes by string keys, with the same options:
+  `MemoryDistributedCache` in the process, a network backend a package of
+  its own.
+- **`HybridCache`** reads memory, then the distributed cache, then makes,
+  once for all who ask; values are `Serializable` and go to the distributed
+  cache as CBOR (`Cbor`, Sable.Serialize), after their tags and the tags'
+  generations. `removeByTag` makes a tag's entries gone at once in memory
+  and for whoever reads the distributed cache next.
+- **`ServiceCollection`**: `addDistributedMemoryCache`, `addHybridCache`.
+
+Over `benchmarks/library/memory-cache` (four tasks, a million reads of
+8192 keys from a cache of 4096), W-TinyLFU finds half its reads, as .NET's
+cache does, and keeps out the rest at the door without a lock's worth of
+writes. That benchmark's keys come round in a cycle twice the cache's
+size, which an LRU cache keeps none of: under `.Lru` each read misses and
+each set evicts, and it takes 1.3 times .NET's processor time. Reads alone
+scale: four tasks read a million entries in 11 ms.
 
 ### Validation
 
@@ -2892,9 +3619,124 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
   what its locale lacks, a function other than `NUMBER` and a file that is
   not Fluent are the generator's errors. The generator reads Fluent with a
   scanner of its own, as a generator imports no other module (docs/08 §8.5).
-- **What is not here**: the HTTP middleware (there is no HTTP server yet;
-  `RequestLocalization` decides from the values a request has), Fluent's
-  isolation marks around placeables, and `DATETIME`.
+- **Requests.** `RequestLocalizationMiddleware` is ASP.NET Core's
+  middleware for a Sable.Web application: it reads the query's `culture`,
+  the `.AspNetCore.Culture` cookie and `Accept-Language` (each may be
+  renamed or turned off in its options), asks `RequestLocalization`, and
+  leaves the locale and the localizer in the request's context
+  (`context.locale`, `context.localize(key)`); the response says the locale
+  in `Content-Language` unless it says one of its own.
+- **What is not here**: Fluent's isolation marks around placeables, and
+  `DATETIME`.
+
+### Rate limiting
+
+`Sable.RateLimiting` is .NET's `System.Threading.RateLimiting` (issue #85),
+for servers that answer 429 and clients that keep to an API's quota.
+
+- **One protocol.** `RateLimiter` has `tryAcquire(permits:)`, which says at
+  once, and `acquire(permits:cancellation:)`, which waits in the limiter's
+  queue (`queueLimit` permits, `QueueProcessingOrder`); both give a
+  `RateLimitLease`, whose `retryAfter` says when to come again. A
+  `ConcurrencyLimiter`'s permits come back as the lease is released or let
+  go; a bucket's or a window's are spent.
+- **Time is a `Clock`'s,** read lazily: a limiter brings its bucket or window
+  up to now as it is asked, and only while acquires wait in its queue does a
+  task sleep on the clock to grant them. On a `TestClock` everything is
+  deterministic, and the tests wait for nothing real.
+- **As .NET has it**: a fixed window's windows and a sliding window's
+  segments follow one another from the limiter's making, a bucket starts
+  full, a grant that a cancellation races with is spent, and a full queue
+  that is newest-first puts its oldest out. `PartitionedRateLimiter` makes a
+  limiter for each key (of any kind, and differing between keys) and lets
+  one go once it has been idle `idleTimeout` (`RateLimiter.idleDuration`).
+- **What is not here**: .NET's open-ended lease metadata (a lease has
+  `retryAfter` and `reason`), replenishment by hand (`TryReplenish`), and
+  chains of partitioned limiters. The HTTP client's limiting is
+  `Sable.Resilience`'s rate limiter strategy.
+
+### Resilience
+
+`Sable.Resilience` is Polly 8's `ResiliencePipeline<T>` with
+Microsoft.Extensions.Http.Resilience's handler (issue #86).
+
+- **A pipeline of strategies**, added to a `ResiliencePipelineBuilder<T>`
+  outermost first and run around an `async throws` closure: retry,
+  circuit breaker, timeout, rate limiter (any `RateLimiter` of
+  `Sable.RateLimiting`), hedging, fallback, and Simmy's chaos (fault,
+  latency, outcome). Each decides by the outcome, a value or the error
+  thrown, through a `shouldHandle` predicate; by default any error but
+  CancellationError. A cancellation is never retried or hedged, and
+  cancelling the task cancels every wait.
+- **Polly's defaults and names**: 3 retries 2 seconds apart; a breaker that
+  opens once a tenth of at least 100 calls in 30 seconds failed, for 5
+  seconds, then lets one call try; exponential backoff with jitter is
+  Polly's decorrelated jitter. Events have Polly's names (`OnRetry`,
+  `OnCircuitOpened`…) and go to the builder's listener, to the current
+  span as span events, and to its meter as `resilience.strategy.events`
+  and `resilience.pipeline.duration`.
+- **The strategies' errors** are the library's where it has one:
+  `TimeoutError` (Sable.Concurrency) for a timeout; `CircuitBreakerError`
+  and `RateLimiterRejectedError` are this module's.
+- **Time and chance are given**: waits are on the builder's `Clock` and
+  jitter and chaos draw from `withRandom`, so tests run on a `TestClock`
+  with fixed numbers.
+- **HTTP.** `ResilienceHandler` is an `HttpHandler` in front of another,
+  each attempt sending the request's body from its start (a stream's is
+  sent once), responses let go closed; what the pipeline throws becomes an
+  `HttpError` (`Timeout`, `Cancelled`, or `Rejected` with the strategy's
+  error). `ResiliencePipeline<HttpResponse>.standardHttp` is
+  `AddStandardResilienceHandler`'s pipeline, retrying 408, 429, 5xx and
+  errors and waiting as `Retry-After` says, in seconds. `RetryHandler`
+  (Sable.Net.Http) stays for the core library's own use, which cannot
+  import an extension.
+- **What is not here**: strategies of the program's own, an action of its
+  own for each hedged attempt, `Retry-After` as an HTTP date, and
+  registering pipelines by key in a container (a named HTTP client has its
+  own: `addResilience`, `addStandardResilience`).
+
+### HTTP client factory
+
+`HttpClientFactory` (Sable.Net.Http) is .NET's `IHttpClientFactory`:
+clients by name, each configured once (`configure(name) { options in … }`:
+base address, default fields, timeout, the steps of its handlers, its
+primary handler and `handlerLifetime`), and made cheaply where needed
+(`client(name)`).
+
+- **Steps.** `HttpHandlerLayer`s, outermost first, each made of the handler
+  after it, as a `DelegatingHandler` is given its inner one:
+  `BearerTokenHandler` (an `AccessTokenSource`; asked again with the token
+  a 401 refused, and the request sent once more where its body can be;
+  `RefreshingTokenSource` keeps a token until a little before it expires,
+  and `clientCredentials` fetches one by OAuth's client credentials
+  grant), `BasicAuthHandler`, `HttpLoggingHandler` (`addLogging`: the
+  server's `HttpLoggingOptions`, so fields not listed and credentials are
+  "[Redacted]", no query), `TracingHandler` (`traceparent` of
+  `Tracing.currentContext`), `HeaderPropagationHandler` (the fields
+  Sable.Web's `HeaderPropagationMiddleware` bound), and Sable.Resilience's
+  `addResilience`/`addStandardResilience`, whose pipeline (and circuit
+  breaker) is made once and outlives the handlers. Decompression and the
+  redirect policy are `HttpClientHandler`'s own options
+  (`primaryHandler { HttpClientHandler(options: …) }`).
+- **Rotation.** A name's handlers are shared by its clients for
+  `handlerLifetime` (two minutes), then made again, so a name resolved
+  anew reaches a changed address; those let go are kept while a request is
+  under way through them and then dropped, an `HttpClientHandler`'s
+  connections closed. The lifetime is on the factory's clock.
+- **Containers.** It needs none. Sable.Hosting's `addHttpClient(name) { … }`
+  registers the container's factory and a keyed `HttpClient`, the body
+  applied first and then the configuration's `HttpClients:<name>`
+  (`BaseAddress`, `Timeout`, `HandlerLifetime` — "100s", "none" —,
+  `MaxResponseContentBufferSize`, `DefaultHeaders:<field>`; a value that
+  is not one stops the factory being made); `addTypedClient(T.self,
+  named:) { client, scope in … }` a typed client; `addHttpClientFactory(clock:)`
+  its clock.
+- **Tests.** `FakeHttpHandler` as the primary handler, matching requests
+  by method and URL or by any test (`respond(when:)`).
+- **Not here**: a hook into `HttpClientHandler`'s name resolution (a
+  handler made again resolves names again, which is what rotation is
+  for), a span of its own for each request (only the context is sent on),
+  and pipelines registered by key.
 
 ### Hosting
 
@@ -2963,6 +3805,211 @@ swift-service-lifecycle's ordering: `ApplicationBuilder` (`services`,
   elsewhere, WASI with it, the call says so and the host does nothing. Only
   the path of a program the manager did not start is tested; a service's
   own needs an installed service, which CI does not have.
+
+### The web server
+
+`Sable.Web.Server` is Kestrel over what the library has: `Sable.Net`'s
+sockets, `Sable.Net.Tls`'s server, and the HTTP client's codecs (`Http1`,
+`Http1Reader`, `Http2Frame`, `Http2FrameReader`, HPACK), which it shares
+rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
+
+- **Connections.** Each listener is accepted from by a task, and each
+  connection served by one: TLS's handshake first if its endpoint has
+  certificates, then HTTP/2 if ALPN chose `h2`, or, over cleartext, if
+  the client opens with HTTP/2's preface (read and given back), else
+  HTTP/1.1. A connection past `maxConcurrentConnections` is closed as it
+  is accepted. TLS's certificates are read as each connection is made, so
+  `ServerCertificates.reload` reaches new ones; a client that names a
+  server (SNI) is sent the first of `TlsServerOptions.namedCertificates`
+  that has the name.
+- **HTTP/1.1.** A request at a time, read by `Http1Reader`, so that
+  pipelined requests wait in its buffer and are answered in order. The
+  body comes as the handler reads it, within `maxRequestBodySize` (413),
+  with `100 Continue` written before its first read when the client waits
+  for one; what the handler leaves unread is read past before the next
+  request. A response of no known length is chunked (with its body's
+  trailers), or ends the connection for HTTP/1.0. Heads past their limits
+  are 431; `Host` missing or doubled, a `Transfer-Encoding` beside a
+  `Content-Length`, a target of no form RFC 9112 has, a folded field or a
+  byte of no field are 400; a coding other than chunked 501; another
+  `Expect` 417. An upgrade (`request.upgrade`) hands the connection to
+  what the handler gives, which writes its own 101 (`WebSocket.accept`).
+  A body of no known length is written a read at a time, as it comes, so
+  that server-sent events are sent as they happen.
+- **HTTP/2.** A task reads every frame and keeps the streams' states; each
+  request is answered by a task of its own, its frames written under a
+  lock with HPACK's table. Flow control both ways: what is sent waits for
+  the client's windows, what is received is credited back as the handler
+  reads it. Faults are answered as RFC 9113 §5.4 says — a stream's by
+  RST_STREAM, the connection's by GOAWAY — for what h2spec sends: frames
+  of the wrong size or stream, idle and closed streams, header blocks
+  broken off, malformed requests (§8.3), windows past 2^31-1. Streams past
+  `maxConcurrentStreams` are refused; a client that resets more than
+  `maxRapidResets` streams before their responses (CVE-2023-44487), or
+  sends `maxControlFrameFlood` frames that carry nothing in a row, is told
+  ENHANCE_YOUR_CALM. SETTINGS_ENABLE_CONNECT_PROTOCOL is sent, and an
+  extended CONNECT (RFC 8441: `:protocol`, with a scheme and a path) is a
+  request whose `connectProtocol` says what it asks for; its stream's bytes
+  are no body of a size, so neither the body's limit nor its rate applies.
+  A body of no known length is sent a DATA frame as each read comes, and
+  END_STREAM after it; one of a length, its last chunk with END_STREAM.
+- **Time.** All the server knows of time is the clock it is given (a test's
+  `TestClock`). A heartbeat each second of it closes connections past their
+  deadline — a keep-alive's wait, a head's coming, a TLS handshake — or
+  whose body comes slower than `minRequestBodyDataRate` once its grace has
+  passed, and keeps the `Date` field.
+- **Shutdown.** As its host stops, the server stops listening, closes idle
+  connections, lets those answering a request finish it (HTTP/1.1 with
+  `Connection: close`, HTTP/2 after GOAWAY), and closes what is left once
+  `shutdownTimeout` has passed.
+- **HTTP/3.** A protocol is a way of reading requests off a connection and
+  writing their responses; each hands its requests to
+  `HttpServer.respond(to:)`. HTTP/3 reads them off QUIC's streams
+  (Sable.Net.Quic), a request a bidirectional stream, with the client's
+  codecs (Http3Frame, QPACK of the static table: no dynamic table is
+  offered). An endpoint of HTTP/3 needs certificates, and listens on the UDP
+  port of its TCP one, which its TCP connections offer by `Alt-Svc`. As the
+  server stops, GOAWAY refuses later requests; QUIC's listener is closed
+  last, as its connections share its socket.
+- **Files and descriptors.** A body of a file (`HttpBody(file:)`,
+  `HttpBody.file(path)`) goes by `TcpStream.sendFile` over plain TCP:
+  sendfile on Linux and macOS, the bytes read and written where the system
+  has none (Windows, WASI) and over TLS, HTTP/2 and HTTP/3. An endpoint of a
+  descriptor (`ServerEndpoint(descriptor:)`, `systemdSockets()` from
+  `LISTEN_FDS`) adopts a listening socket systemd opened
+  (`TcpListener.adopting`); Windows and WASI hand none down so.
+- **Conformance.** h2spec and HTTP/1.1 suites are programs of their own that
+  are not run here; the tests send their cases frame by frame and byte by
+  byte. `benchmarks/library/web-server` is TechEmpower's plaintext and JSON
+  against Kestrel.
+- **Applications.** A request is routed first, so that middleware sees its
+  endpoint (`context.endpoint`), then goes through the middleware in the
+  order they were added, each calling `next`; the last runs the endpoint —
+  its groups' filters, its own, its handler — or answers 404, or 405 with
+  `Allow`. Routes are a trie: a literal before a constrained parameter,
+  that before a free one, a catch-all last, going back when a branch leads
+  nowhere; two routes that match the same requests are an error when the
+  application starts. A handler's parameters are bound by their types:
+  each overload of `get`, `post`, … reads its parameters with their
+  `FromRequest` before calling it, which is decided as the program is
+  compiled, as axum's extractors are, and its result is a `WebResult`. A
+  binding that fails is a 400 (415 for a body of another type) of
+  `ProblemDetails`; a handler that throws, a 500 that says nothing of why.
+  Each request has a scope of the application's services.
+- **Tests.** A `TestServer` is an `HttpHandler`: `HttpClient` sends through
+  it, and each request goes to the application's pipeline as the server's
+  would, with no socket, its fields (Host, the body's length and type) as
+  a client would send them. `TestApplication.build` makes the application
+  as the program's own `configure` and `routes` do, with the test's
+  configuration over the program's and its changes to the services made
+  last (ASP.NET Core's `WebApplicationFactory`); its client keeps cookies,
+  its WebSockets run over pipes, and `listen()` serves it on a port of
+  loopback too. No fake user is given: authentication is Sable.Web's to
+  come.
+- **Controllers.** ASP.NET Core MVC's, found as the program is compiled
+  rather than by reflection: `@controller("api/[controller]")` on a class
+  makes it a `Controller` whose `actions()` are its methods with a verb's
+  attribute (`@get("{id:int}", name: "order")`, `@post`, `@put`, `@patch`,
+  `@delete`), and gives each module of controllers a `mapControllers()`;
+  `mapActions` maps any list of them, a group's or another package's. Each
+  action is an `Endpoint` as a handler is, so middleware, groups, endpoint
+  filters (MVC's resource filters) and URLs see no difference. Its
+  parameters are bound by their attributes (`@route`, `@query`, `@header`,
+  `@body`, `@service`) or else their types — a `FromRequest` extracts
+  itself, a `Parsable` is the route's value of its name or the query's, any
+  other the body (JSON, or XML where the action reads it) — and the
+  controller is made for each request, its initialiser given the request's
+  services. What is `Validatable` is validated (Sable.Validation), and an
+  action of invalid arguments is answered 400 with the fields' messages
+  unless it takes the `ValidationResult`. `ActionFilter`s — the
+  application's (`ControllerOptions.filters`), the controller's, the
+  action's (`@filter`) — have the stages of MVC's authorization, action,
+  result and exception filters; `@authorize("policy")` names
+  `AuthorizationPolicies` (403), `@allowAnonymous` skips them.
+  `ActionResult<T>` is a value or another result; a value is written in
+  the first of the formats (`ResponseFormat`: JSON, XML) the request's
+  `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415.
+  Asp.Versioning's API versions: a controller's `versions:` and an
+  action's `@apiVersion`; the actions of one route and methods are one
+  endpoint, which answers by the version the request asks for in its query,
+  a header or its route (`ApiVersioning`), and says `api-supported-versions`.
+  `ControllerConvention`s change actions before they are mapped. The
+  `web-controllers` benchmark holds a controller's action to the minimal
+  handler of the same route.
+- **WebSockets.** `app.webSocket("/chat") { (socket: WebSocket, context:
+  RequestContext) in … }` takes GET's upgrade (HTTP/1.1) and the extended
+  CONNECT (HTTP/2) at the pattern, and gives the handler the client's own
+  type, `WebSocket`, which is Sendable: one task reads its `messages` while
+  others send. `WebSocketOptions` is the client's and the server's: the
+  subprotocols (the first the client offers that the server has), whether
+  permessage-deflate is agreed, the largest message (1009 past it), the
+  fragment size, the keep-alive's interval and timeout (pings on the
+  application's clock; 1001 once nothing comes), and the origins taken
+  (403 otherwise). Any other request is 426 (400 over HTTP/2). Once the
+  handler returns the WebSocket is closed, 1011 if it threw.
+  `context.acceptWebSocket` is the same from any handler or middleware.
+  `tools/conformance/websocket` is the server the Autobahn testsuite's
+  fuzzingclient is pointed at, and the reader of its report; the suite is a
+  program, not run here.
+- **Server-sent events.** `TypedResults.serverSentEvents(events)` answers
+  with a text/event-stream of an AsyncSequence of `ServerSentEvent`s, each
+  written as it comes (`Cache-Control: no-cache`), a retry first if one is
+  given; a client that reconnects sends `Last-Event-ID`
+  (`context.lastEventId`) for the handler to go on after.
+  `HttpBody.serverSentEvents()` is a client's reading of them.
+- **gRPC.** `app.mapGrpcService(Greeter())` serves a type of the protocol
+  `@protobuf(file: "greeter.proto", server: true)` generates, each method at
+  "/package.Service/Method", over HTTP/2: a unary method returns its
+  response, a stream's reads `GrpcRequests` and writes to a
+  `GrpcResponseWriter`. A `GrpcStatus` thrown is the call's status (any
+  other error is `unknown`); the deadline the client sends, or the client
+  going away, cancels the method's task. The response's head is sent with
+  the first message, or with the status alone if there is none
+  (trailers-only). A request body of a stream has no minimum data rate
+  (`HttpServerRequest.minBodyDataRate`). The client is Sable.Net.Grpc's,
+  and the generated `<Service>Client` calls it. A call whose content type
+  is `application/grpc-web` or `-web-text` is answered as gRPC-Web, its
+  trailers the last frame of its body. `GrpcReflectionService([services])`
+  describes the services it is given, and itself, to grpcurl and its
+  like: '@protobuf' gives each generated service the descriptors of its
+  `.proto` files (named from `root:`, as protoc's `--proto_path`).
+
+### Middleware
+
+`Sable.Web` has ASP.NET Core's standard middleware, each a `Middleware` to
+`app.use`, each with its secure defaults written in its options' comment.
+An endpoint (or a group) says what it wants of them by metadata:
+`requireCors`, `requireRateLimiting`, `disableRateLimiting`,
+`withRequestTimeout`, `cacheOutput`, `requireAntiforgery`,
+`disableAntiforgery`. A middleware that reads the request otherwise hands
+on another (`HttpServerRequest.replacing`, `context.request`).
+
+| Middleware | ASP.NET Core | Secure defaults |
+|---|---|---|
+| `HostFilteringMiddleware` | `UseHostFiltering` | no host until named; no empty `Host`; the refusal says nothing |
+| `ForwardedHeadersMiddleware` | `UseForwardedHeaders` | `X-Forwarded-For`/`-Proto` believed from loopback alone, one proxy deep; `X-Forwarded-Host` off until hosts are named |
+| `HttpsRedirectionMiddleware`, `HstsMiddleware` | `UseHttpsRedirection`, `UseHsts` | 307 (keeps method and body, not remembered); HSTS 30 days, over HTTPS only, not subdomains, not preloaded, never for loopback |
+| `CorsMiddleware` (`CorsPolicy`) | `UseCors` | no origin, simple methods and fields only, no credentials; any origin with credentials refused (`CorsError`); `Vary: Origin` |
+| `StaticFileMiddleware` | `UseStaticFiles`, `UseDefaultFiles`, `UseDirectoryBrowser` | unknown media types, hidden names (".env", ".git") and paths out of the root are not served; no directory listing; `ETag`, `Last-Modified`, 304/412, one byte range (206/416), `.br`/`.gz` beside a file |
+| `StaticAssets` | `MapStaticAssets` | content fingerprints (SHA-256, ten base-36 digits); fingerprinted URLs `immutable` for a year, plain ones `no-cache`; Brotli and gzip made once |
+| `ResponseCompressionMiddleware` | `UseResponseCompression` | br, zstd, gzip; not over HTTPS (BREACH) until enabled; text types only; only bodies of known length, 256 B to 8 MB; a strong `ETag` made weak |
+| `RequestDecompressionMiddleware` | `UseRequestDecompression` | held to the request's limit (else 30 MB) and to 100 times its coded length (413); unknown codings 415 |
+| `RateLimitingMiddleware` (`RateLimiterOptions`, `RateLimitPartition`) | `UseRateLimiter` | 429 with `Retry-After`; a policy named but not there refuses (503) rather than runs unlimited; a lease held while the request is answered |
+| `RequestTimeoutMiddleware` | `UseRequestTimeouts` | none by default; 504, the handler's task and `context.cancellation` cancelled |
+| `OutputCacheMiddleware` | `UseOutputCache` | only what asks; GET/HEAD and 200 only; never with `Authorization` or a cookie, nor a response that sets one, nor `private`/`no-store`; tags evicted together |
+| `HttpLoggingMiddleware` | `UseHttpLogging` | fields not listed logged as "[Redacted]", `Authorization`, `Cookie`, `Set-Cookie` always; no query, no bodies |
+| `HeaderPropagationMiddleware` | `UseHeaderPropagation` | only the fields named go on to the clients a request calls (`HeaderPropagationHandler`) |
+| `ExceptionHandlerMiddleware`, `DeveloperExceptionPageMiddleware`, `StatusCodePagesMiddleware` | `UseExceptionHandler`, `UseDeveloperExceptionPage`, `UseStatusCodePages` | a 500 that says nothing of the error; the developer page (development only) hides `Authorization` and `Cookie`; empty errors get a problem's details |
+| `AntiforgeryMiddleware` (`Antiforgery`) | `UseAntiforgery` | form posts (and `text/plain`, which a cross-site form can send) need the page's token: an HMAC of an `HttpOnly`, `SameSite=Strict` cookie's random token, compared in constant time |
+| `SessionMiddleware` (`Session`) | `UseSession` | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS; 20 idle minutes; an unknown identifier never taken up; `renew()` on sign-in; no cookie until something is set; any `DistributedCache` as the store |
+| `mapHealthChecks` (`HealthChecks`, `DistributedCacheHealthCheck`, `ClosureHealthCheck`) | `MapHealthChecks` | text of the status by default (the JSON report, `detailed`, says more than a stranger should know); 503 when unhealthy; `no-store`; each check within its timeout |
+
+Time is a clock each is given (a test's `TestClock`). Not here: a
+database's own health check (there is no database module: a
+`ClosureHealthCheck` runs its query), `Forwarded` (RFC 7239, only the
+`X-Forwarded-*` fields are read), multipart byte ranges, streaming a large
+file (a file is read whole as it is served), and output-cache stores
+other than memory.
 
 ### Command line
 
@@ -3399,6 +4446,105 @@ and `Command` passes them on as they are.
 Not here: C functions with `va_list`; unions, bit-fields and arrays inside
 structs passed by value; blocks; `long double`. The interpreter calls no C
 (S7000 at compile time, a trap when run).
+
+### Calling JavaScript
+
+A program built for the browser (`wasm32-browser`, docs/05 §5.2.16) is a
+WebAssembly module whose host is the page: it calls the page's functions and
+is called back, through the same C calling convention, with nothing of
+`Sable.Interop` needed. `examples/browser-canvas`, whole but for its
+comments:
+
+```sable
+module Examples.BrowserCanvas
+
+@extern("js", "env.requestFrame")
+fn requestFrame()
+
+@extern("js", "env.present")
+unsafe fn present(_ pixels: RawPtr<U8>, _ count: I32, _ width: I32)
+
+let width = 64
+let height = 48
+var pixels: U8[>..] = U8[>..](repeating: 0, count: width * height * 4)
+var frames = 0
+
+fn paint() {
+    for y in 0..<height {
+        for x in 0..<width {
+            let at = (y * width + x) * 4
+            pixels[at] = U8.truncating((x + frames) * 4)
+            pixels[at + 1] = U8.truncating(y * 5)
+            pixels[at + 2] = U8.truncating((x + y) * 2 + frames)
+            pixels[at + 3] = 255
+        }
+    }
+
+    pixels.withPointer { start in
+        unsafe {
+            present(start, I32(pixels.count), I32(width))
+        }
+    }
+
+    frames += 1
+}
+
+@export("js", "frame")
+public fn frame(_ milliseconds: F64) {
+    paint()
+    requestFrame()
+}
+
+fn main() {
+    paint()
+    requestFrame()
+}
+```
+
+and its page, `index.html`, imports the loader the build wrote beside the
+module, gives the two functions, and starts it:
+
+```js
+import { load } from "./sable.mjs";
+
+const context = document.getElementById("canvas").getContext("2d");
+const program = await load("canvas.wasm", {
+    imports: program => ({
+        env: {
+            requestFrame: () => requestAnimationFrame(time => program.exports.frame(time)),
+            present: (pixels, count, width) => {
+                const bytes = program.bytes(pixels, count);
+                const clamped = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.length);
+                context.putImageData(new ImageData(clamped, width), 0, 0);
+            },
+        },
+    }),
+});
+program.main();
+```
+
+What holds it together:
+
+- **An address is the page's to read.** A `RawPtr` crosses as the i32 it is
+  on wasm32, an offset into the module's exported memory; `program.bytes`,
+  `floats`, `ints` and `string` read there without a copy, for as long as
+  the call lasts — the array may move once the program changes it, and the
+  memory's buffer is replaced when it grows, so a view is made afresh each
+  call, not kept. `withPointer` lends the address, as to C.
+- **The program outlives `main`.** Its globals are made by `main` and never
+  destroyed; each export the page calls enters as a C caller does
+  (`sable_foreign_enter`), on the one thread there is.
+- **What crosses is C's.** Integers, floats, `Bool` and pointers; an `Int`
+  or an `I64` is a BigInt in JavaScript, an `I32` a number. A string or an
+  object goes as bytes and an address, or as a handle the page keeps a
+  table of.
+- **Every `@export` is the module's.** On wasm32, `@export("c")` is exported
+  too: the module's host is what calls it.
+
+`BrowserTests` builds the example and runs it under Node with a stand-in for
+`requestAnimationFrame`; `InteropTests` (Sable.Symbols) checks the names.
+A binding of the DOM, WebGPU or Web Audio is a library of `@extern("js")`
+functions and the imports its loader gives (SableLang/Platform#13, #14, #16).
 
 ### Calling C++
 

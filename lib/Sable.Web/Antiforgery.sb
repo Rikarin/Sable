@@ -1,0 +1,236 @@
+module Sable.Web
+
+import Sable.Crypto
+import Sable.Net.Http
+import Sable.Text
+import Sable.Time
+import Sable.Validation
+import Sable.Web.Server
+
+/// What a cookie the application sets says of itself: ASP.NET Core's
+/// `CookieBuilder`.
+///
+/// ```sable
+/// let cookie = CookieOptions(name: "id")
+/// assert(cookie.setCookie("abc", secure: true) == "id=abc; Path=/; Secure; HttpOnly; SameSite=Lax")
+/// ```
+@derive(Equatable, Debug)
+public struct CookieOptions: Sendable {
+    public var name: String
+    public var path: String = "/"
+
+    /// Its `Domain`; none for the host alone (safer: no sibling host sees
+    /// it).
+    public var domain: String? = none
+
+    /// Whether scripts cannot read it.
+    public var httpOnly: Bool = true
+
+    /// Its `SameSite`: "Strict", "Lax" or "None" (which needs `Secure`).
+    public var sameSite: String = "Lax"
+
+    /// Whether it is sent over HTTPS alone: always, never, or as the
+    /// request came (none).
+    public var secure: Bool? = none
+
+    /// How long it lasts; none for the browser's session.
+    public var maxAge: Duration? = none
+
+    public init(name: String) {
+        self.name = name
+    }
+
+    /// The `Set-Cookie` value of the cookie of the value, for a request
+    /// that came over HTTPS or not.
+    public fn setCookie(_ value: String, secure requestIsSecure: Bool) -> String {
+        var text = "\(name)=\(value); Path=\(path)"
+        if let found = domain {
+            text += "; Domain=\(found)"
+        }
+
+        if let age = maxAge {
+            text += "; Max-Age=\(age.totalSeconds)"
+        }
+
+        if secure ?? requestIsSecure || sameSite == "None" {
+            text += "; Secure"
+        }
+
+        if httpOnly {
+            text += "; HttpOnly"
+        }
+
+        text += "; SameSite=\(sameSite)"
+        return text
+    }
+
+    /// The `Set-Cookie` value that removes the cookie.
+    public fn expired(secure requestIsSecure: Bool) -> String {
+        var gone = self
+        gone.maxAge = Duration.zero
+        return gone.setCookie("", secure: requestIsSecure)
+    }
+}
+
+/// The tokens a page carries so that its forms' posts are its own: the
+/// request token, to send back in `formFieldName` or `headerName`.
+public struct AntiforgeryTokenSet: Sendable {
+    public var requestToken: String
+    public var formFieldName: String
+    public var headerName: String
+}
+
+/// Tokens against cross-site request forgery, by the double-submit
+/// pattern signed: ASP.NET Core's `IAntiforgery`. A cookie holds a random
+/// token; a page holds the HMAC of it under the application's key, and
+/// sends it back with each unsafe request, which a page of another site
+/// cannot read to send.
+///
+/// Secure defaults: the cookie is `HttpOnly`, `SameSite=Strict`, and
+/// `Secure` over HTTPS; the key is the application's own (random per
+/// process unless given, so give one where several processes answer);
+/// tokens are compared in constant time.
+///
+/// ```sable
+/// let antiforgery = Antiforgery()
+/// let page = RequestContext(HttpServerRequest(.get, "/form"))
+/// let tokens = antiforgery.tokens(for: page)
+/// let cookie = page.responseHeaders["Set-Cookie"]!.split(';')[0].toString()
+/// let post = RequestContext(HttpServerRequest(.post, "/form", headers: HttpHeaders([HttpField("Cookie", cookie), HttpField(tokens.headerName, tokens.requestToken)])))
+/// assert(try! await antiforgery.isValid(post))
+/// let forged = RequestContext(HttpServerRequest(.post, "/form", headers: HttpHeaders([HttpField("Cookie", cookie), HttpField(tokens.headerName, "forged")])))
+/// assert(!(try! await antiforgery.isValid(forged)))
+/// ```
+@immutable
+public final class Antiforgery: Sendable {
+    let key: SymmetricKey
+    public let cookie: CookieOptions
+    public let formFieldName: String
+    public let headerName: String
+
+    public init(
+        key: SymmetricKey = SymmetricKey.random(byteCount: 32), cookie: CookieOptions = Antiforgery.defaultCookie, formFieldName: String = "__RequestVerificationToken",
+        headerName: String = "RequestVerificationToken"
+    ) {
+        self.key = key
+        self.cookie = cookie
+        self.formFieldName = formFieldName
+        self.headerName = headerName
+    }
+
+    /// The cookie's options by default.
+    public static var defaultCookie: CookieOptions {
+        get {
+            var options = CookieOptions(name: ".Sable.Antiforgery")
+            options.sameSite = "Strict"
+            return options
+        }
+    }
+
+    /// The tokens of the request's page: the cookie's token is the
+    /// request's own, or a new one set on the response.
+    public fn tokens(for context: RequestContext) -> AntiforgeryTokenSet {
+        // A page that asks twice gets the same cookie.
+        var cookieToken = context.item("Sable.Web.AntiforgeryCookie", as: String.self) ?? context.cookie(cookie.name) ?? ""
+        if !Antiforgery.isWellFormed(cookieToken) {
+            cookieToken = Base64.encode(SecureRandom.bytes(32), alphabet: .UrlSafe, padding: false)
+            context.responseHeaders.add("Set-Cookie", cookie.setCookie(cookieToken, secure: context.request.scheme == "https"))
+            context.setItem("Sable.Web.AntiforgeryCookie", cookieToken)
+        }
+
+        return AntiforgeryTokenSet(requestToken: requestToken(cookieToken), formFieldName: formFieldName, headerName: headerName)
+    }
+
+    /// The request token of a cookie's.
+    fn requestToken(_ cookieToken: String) -> String {
+        let code = Hmac<Sha256>.authenticationCode(for: ("Sable.Antiforgery\n" + cookieToken).utf8Bytes(), using: key)
+        return Base64.encode(code.bytes, alphabet: .UrlSafe, padding: false)
+    }
+
+    static fn isWellFormed(_ token: String) -> Bool {
+        guard let bytes = try? Base64.decode(token, alphabet: .UrlSafe, padding: .Either) else {
+            return false
+        }
+
+        return bytes.count == 32
+    }
+
+    /// Whether the request carries a request token of its cookie's: in the
+    /// header, or in its form's field.
+    public fn isValid(_ context: RequestContext) async throws -> Bool {
+        guard let cookieToken = context.cookie(cookie.name) else {
+            return false
+        }
+
+        if !Antiforgery.isWellFormed(cookieToken) {
+            return false
+        }
+
+        var sent = context.request.headers[headerName]
+        if sent == none {
+            let type = (context.request.headers["Content-Type"] ?? "").asciiLowercased()
+            if type.hasPrefix("application/x-www-form-urlencoded") || type.hasPrefix("multipart/form-data") {
+                sent = (try await context.form())[formFieldName]
+            }
+        }
+
+        guard let token = sent else {
+            return false
+        }
+
+        return constantTimeEquals(token.utf8Bytes(), requestToken(cookieToken).utf8Bytes())
+    }
+}
+
+/// The middleware that refuses (400) an unsafe request (POST, PUT, PATCH,
+/// DELETE) of a form, or of an endpoint that requires it
+/// (`requireAntiforgery`), that does not carry a valid antiforgery token:
+/// ASP.NET Core's `UseAntiforgery`. An endpoint whose clients send no
+/// cookies says so (`disableAntiforgery`).
+///
+/// ```sable
+/// let antiforgery = Antiforgery()
+/// let app = WebApplication()
+/// app.use(AntiforgeryMiddleware(antiforgery))
+/// app.post("/comment") { (form: FormData) in form["text"] ?? "" }
+/// let post = HttpServerRequest(.post, "/comment", headers: HttpHeaders([HttpField("Content-Type", "application/x-www-form-urlencoded")]), body: HttpBody(text: "text=hi"))
+/// assert((await app.handle(post)).status == .badRequest)
+/// ```
+@immutable
+public final class AntiforgeryMiddleware: Middleware {
+    public let antiforgery: Antiforgery
+
+    public init(_ antiforgery: Antiforgery) {
+        self.antiforgery = antiforgery
+    }
+
+    /// The metadata key of what an endpoint asks: "required" or "disabled".
+    public static var metadataKey: String => "antiforgery"
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let request = context.request
+        let asked = context.endpointMetadata(AntiforgeryMiddleware.metadataKey)
+        if request.method.isSafe || asked == "disabled" {
+            return try await next.run(context)
+        }
+
+        let type = (request.headers["Content-Type"] ?? "").asciiLowercased()
+        let isForm = type.hasPrefix("application/x-www-form-urlencoded") || type.hasPrefix("multipart/form-data") || type.hasPrefix("text/plain")
+        if asked != "required" && !isForm {
+            return try await next.run(context)
+        }
+
+        var valid = false
+        do {
+            valid = try await antiforgery.isValid(context)
+        } catch {
+            valid = false
+        }
+
+        if !valid {
+            return try ProblemDetails.of(.badRequest, detail: "the antiforgery token is missing or not valid").response(in: context)
+        }
+
+        return try await next.run(context)
+    }
+}

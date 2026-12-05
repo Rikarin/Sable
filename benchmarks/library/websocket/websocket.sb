@@ -1,0 +1,59 @@
+module WebSocketBench
+
+import Sable.Concurrency
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+import Sable.Web
+import Sable.Web.Server
+
+// A WebSocket echo over loopback (HTTP/1.1's upgrade, no compression), a
+// server of Sable.Web and Sable.Net.Http's client in one process, on one
+// connection made once: so many binary messages of the size, each sent and
+// its echo read before the next, into the one buffer on each side. What it
+// comes to is the bytes read back.
+// Its .NET port is ASP.NET Core's WebSockets on Kestrel and ClientWebSocket.
+
+fn run(_ socket: WebSocket, _ message: U8[>..], _ count: Int) async -> String {
+    var echoed: U8[>..] = []
+    var total = 0
+    for _ in 0..<count {
+        try! await socket.send(binary: message)
+        guard try! await socket.receive(into: &echoed) == .binary else {
+            return "not binary"
+        }
+
+        total += echoed.count
+    }
+
+    return "\(total)"
+}
+
+@bench(arguments: [("small", 64, 10000), ("large", 16384, 1000)])
+fn measure(_ b: Bencher, _ _mode: String, _ size: Int, _ count: Int) async {
+    let app = WebApplication()
+    app.webSocket("/echo") { (socket: WebSocket, context: RequestContext) in
+        var buffer: U8[>..] = []
+        while let type = try await socket.receive(into: &buffer) {
+            try await socket.send(buffer, type: type)
+        }
+    }
+
+    let server = HttpServer(options: HttpServerOptions(endpoints: [.loopback(port: 0)]), app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
+    try! await server.start(cancellation: CancellationToken.never)
+    let stop = CancellationTokenSource()
+    let token = stop.token
+    let serving = Task.spawn { try! await server.run(cancellation: token) }
+    var options = WebSocketOptions()
+    options.connection.useEnvironmentProxy = false
+    let socket = try! await WebSocket.connect("ws://127.0.0.1:\(server.ports[0])/echo", options: options)
+    var message = U8[>..](repeating: 0, count: size)
+    for i in 0..<size {
+        message[i] = U8.truncating(i)
+    }
+
+    b.check(await b.iterateAsync { await run(socket, message, count) })
+    try! await socket.close()
+    stop.cancel()
+    await serving.value
+}

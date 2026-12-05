@@ -48,6 +48,13 @@ typedef struct SableBlock {
 
 static const SableMetadata sable_block_metadata = { NULL, "inline block", 0, NULL, NULL, 0, _Alignof(SableObject), NULL, NULL };
 
+// A block in the frame that one slot holds all its life, no copy of it
+// kept (the compiler's SoleBlockSlots), is made by compiled code with this
+// type and no runtime call: the leak check never counts it, so nothing
+// marks it born or gone. Grown past its room, it is copied to the heap and
+// left where it was; its slot's uncounted destroy passes over it.
+const SableMetadata sable_frame_block_metadata = { NULL, "inline block", 0, NULL, NULL, 0, _Alignof(SableObject), NULL, NULL };
+
 static uint32_t read_unsigned(const uint8_t *p, int width) {
     uint32_t value = 0;
     for (int i = 0; i < width; i++) {
@@ -256,7 +263,11 @@ __attribute__((noinline)) static SableBlock *unique_copy(SableBlock **slot, int6
     SableBlock *copy = new_block(block->length, capacity);
     memcpy(copy->bytes, block->bytes, (size_t)block->length);
     copy->header.flags |= block->header.flags & SABLE_LINKED;
-    sable_release(block);
+    // A callee's copy of a frame block lets go of its count; its slot's is never counted.
+    if (block->header.type != &sable_frame_block_metadata || strong_count(&block->header) > 1) {
+        sable_release(block);
+    }
+
     *slot = copy;
     return copy;
 }

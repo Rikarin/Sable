@@ -1,0 +1,774 @@
+module Sable.IO.Compression
+
+import Sable.Crypto
+import Sable.IO.Hashing
+
+/// xz decompressed as it comes: every stream of it, with the padding xz
+/// allows between them; LZMA2, after the BCJ filters of x86, ARM and ARM64
+/// and delta; each block's check (CRC-32, CRC-64 or SHA-256) and the index
+/// checked. Bytes after the last stream that start no other are left unread.
+/// liblzma's `lzma_stream_decoder`.
+///
+/// ```sable
+/// let decoder = XzDecoder()
+/// var bytes = ByteBuffer()
+/// let step = try! decoder.decompress(Xz.compress([1, 2, 3]), into: &bytes)
+/// assert(step.status == .Finished && bytes.bytes == [1, 2, 3])
+/// ```
+public final class XzDecoder: Decompressor {
+    @derive(Equatable)
+    enum Stage {
+        /// Before a stream's header.
+        Start
+
+        /// Before a block's header, or the index.
+        Block
+
+        /// In a block's chunks.
+        Data
+
+        /// After them: the block's padding and check.
+        Check
+
+        /// In the index: its records, then its padding and CRC.
+        Index
+        IndexEnd
+
+        /// The stream's footer, and the padding after it.
+        Footer
+        Padding
+
+        /// After bytes that start no stream.
+        Finished
+    }
+
+    let limits: DecompressionLimits
+    let maximumWindow: Int
+    var input: InputBuffer
+    var window: OutputWindow
+    let chunks: Lzma2Chunks
+    var stage: Stage
+
+    /// The stream's flags and how many bytes its check is.
+    var flags: Int
+    var checkSize: Int
+    var hadStream: Bool
+
+    /// This block's: the filters before LZMA2, in the order they are undone;
+    /// what its header says it is, and what it is so far.
+    var filters: XzFilterState[>..]
+    var headerSize: Int
+    var expectedPacked: Int
+    var expectedLength: Int
+    var packed: Int
+    var length: Int
+    var crc32: Crc32
+    var crc64: Crc64
+    var sha256: Sha256
+
+    /// The bytes the filters run over: those given out up to 'staged', those
+    /// each filter has done up to its 'done', and the end.
+    let staging: Block
+    var staged: Int
+    var done: Int[>..]
+    var stagingEnd: Int
+    var isFlushed: Bool
+
+    /// The blocks so far, as the index should say: how many, their sizes'
+    /// sums, and a hash of them all; then what the index says.
+    var blocks: Int
+    var blocksPacked: Int
+    var blocksLength: Int
+    var blocksHash: U64
+    var records: Int
+    var recordsPacked: Int
+    var recordsLength: Int
+    var recordsHash: U64
+    var indexSize: Int
+    var indexCrc: Crc32
+    var totalRead: Int
+    var totalWritten: Int
+
+    /// Of streams of any length, with a window of no more than 128 MiB:
+    /// enough for `xz -9`.
+    public convenience init() {
+        self.init(limits: DecompressionLimits())
+    }
+
+    /// Decompressing no more than the limits, and with no larger window than
+    /// 'maximumWindow' bytes, past which it throws `.WindowTooLarge`.
+    public init(limits: DecompressionLimits, maximumWindow: Int = 1 << 27) {
+        precondition(maximumWindow >= 4096, "a window of \(maximumWindow) bytes")
+        self.limits = limits
+        self.maximumWindow = maximumWindow
+        input = InputBuffer(capacity: Lzma2Chunks.largestChunk + 64)
+        window = OutputWindow(history: 0, room: 65536)
+        chunks = Lzma2Chunks()
+        stage = .Start
+        flags = 0
+        checkSize = 0
+        hadStream = false
+        filters = []
+        headerSize = 0
+        expectedPacked = -1
+        expectedLength = -1
+        packed = 0
+        length = 0
+        crc32 = Crc32()
+        crc64 = Crc64(.Xz)
+        sha256 = Sha256()
+        staging = Block(count: 65536 + 64)
+        staged = 0
+        done = []
+        stagingEnd = 0
+        isFlushed = false
+        blocks = 0
+        blocksPacked = 0
+        blocksLength = 0
+        blocksHash = 0
+        records = 0
+        recordsPacked = 0
+        recordsLength = 0
+        recordsHash = 0
+        indexSize = 0
+        indexCrc = Crc32()
+        totalRead = 0
+        totalWritten = 0
+    }
+
+    public static var isConcatenable: Bool => true
+
+    public var isFinished: Bool => (stage == .Padding && input.count == 0 || stage == .Finished) && !self.hasPending
+
+    /// Whether there are bytes that may be given out now.
+    var hasPending: Bool => window.pending > 0 || (filters.count > 0 && staged < done[filters.count - 1])
+
+    public fn decompress(_ source: U8[:], into output: inout ByteBuffer, limit: Int) throws(CompressionError) -> CompressionProgress {
+        precondition(limit >= 0, "a limit of \(limit) bytes")
+        var consumed = 0
+        var produced = 0
+        while true {
+            produced += try self.pump(into: &output, limit: limit - produced)
+            if self.hasPending {
+                let back = input.giveBack()
+                totalRead -= back
+                return CompressionProgress(consumed: consumed - back, produced: produced, status: .NeedsOutput)
+            }
+
+            if try self.step() {
+                if stage == .Finished {
+                    let back = input.giveBack()
+                    totalRead -= back
+                    return CompressionProgress(consumed: consumed - back, produced: produced, status: .Finished)
+                }
+
+                continue
+            }
+
+            let taken = consumed < source.count ? input.fill(source, from: consumed) : 0
+            if taken == 0 {
+                let status = isFinished ? CompressionStatus.Finished : CompressionStatus.NeedsInput
+                return CompressionProgress(consumed: consumed, produced: produced, status: status)
+            }
+
+            consumed += taken
+            totalRead += taken
+        }
+    }
+
+    /// What is written given out, through the filters where there are any:
+    /// how many bytes.
+    fn pump(into output: inout ByteBuffer, limit: Int) throws(CompressionError) -> Int {
+        if filters.count == 0 {
+            let before = window.drained
+            let n = window.drain(into: &output, limit: limit)
+            try self.checked(before, n, &output)
+            return n
+        }
+
+        var produced = 0
+        unsafe {
+            let base = staging.address
+            while true {
+                let ready = done[filters.count - 1]
+                if staged < ready {
+                    let n = ready - staged < limit - produced ? ready - staged : limit - produced
+                    output.append(from: RawPtr<U8>(address: base + staged), byteCount: n)
+                    try self.checked(base + staged, n, &output)
+                    staged += n
+                    produced += n
+                    if staged < ready {
+                        return produced
+                    }
+                }
+
+                if window.pending == 0 {
+                    if !isFlushed || stagingEnd == done[filters.count - 1] {
+                        return produced
+                    }
+
+                    // The end of the block: what each filter held is as it
+                    // is, to those after it.
+                    var boundary = stagingEnd
+                    var k = 0
+                    while k < filters.count {
+                        done[k] += filters[k].run(base + done[k], boundary - done[k])
+                        done[k] = boundary
+                        k += 1
+                    }
+
+                    continue
+                }
+
+                // What was given out let go of, and more taken from the window.
+                if staged > 0 {
+                    copyBytes(from: base + staged, to: base, stagingEnd - staged)
+                    var k = 0
+                    while k < filters.count {
+                        done[k] -= staged
+                        k += 1
+                    }
+
+                    stagingEnd -= staged
+                    staged = 0
+                }
+
+                let room = 65536 - stagingEnd
+                let n = window.pending < room ? window.pending : room
+                copyBytes(from: window.drained, to: base + stagingEnd, n)
+                window.drained += n
+                stagingEnd += n
+                var boundary = stagingEnd
+                var k = 0
+                while k < filters.count {
+                    done[k] += filters[k].run(base + done[k], boundary - done[k])
+                    boundary = done[k]
+                    k += 1
+                }
+            }
+        }
+    }
+
+    /// The block's check and length kept up with bytes given out.
+    fn checked(_ address: Int, _ count: Int, _ output: inout ByteBuffer) throws(CompressionError) {
+        if count == 0 {
+            return
+        }
+
+        length += count
+        if expectedLength >= 0 && length > expectedLength {
+            throw .Corrupt("a block longer than its header says")
+        }
+
+        let id = flags & 0xF
+        unsafe {
+            if id == 1 {
+                crc32.update(at: address, count: count)
+            } else if id == 4 {
+                crc64.update(at: address, count: count)
+            } else if id == 10 {
+                sha256.update(output.bytes[output.count - count...])
+            }
+        }
+    }
+
+    /// One thing done, with nothing pending: false where it needs input.
+    fn step() throws(CompressionError) -> Bool {
+        match stage {
+            case .Start    => { return try self.startStream() }
+            case .Block    => { return try self.startBlock() }
+            case .Data     => { return try self.decodeChunk() }
+            case .Check    => { return try self.endBlock() }
+            case .Index    => { return try self.readIndex() }
+            case .IndexEnd => { return try self.endIndex() }
+            case .Footer   => { return try self.readFooter() }
+            case .Padding  => { return try self.readPadding() }
+            case .Finished => { return true }
+        }
+    }
+
+    fn startStream() throws(CompressionError) -> Bool {
+        if input.count < 12 {
+            if input.count > 0 && !self.startsMagic() {
+                throw .Corrupt("no xz stream")
+            }
+
+            return false
+        }
+
+        unsafe {
+            let p = input.position
+            if !self.startsMagic() {
+                throw .Corrupt("no xz stream")
+            }
+
+            if xzCrc32(p + 6, 2) != load32(p + 8) {
+                throw .Corrupt("the stream header's CRC is wrong")
+            }
+
+            flags = load8(p + 6) << 8 | load8(p + 7)
+            if (flags & 0xFFF0) != 0 {
+                throw .Corrupt("stream flags of no known kind")
+            }
+
+            input.position = p + 12
+        }
+
+        checkSize = XzCheck.size(flags & 0xF)
+        hadStream = true
+        blocks = 0
+        blocksPacked = 0
+        blocksLength = 0
+        blocksHash = 0
+        stage = .Block
+        return true
+    }
+
+    /// Whether the input begins as a stream does, as far as it goes.
+    fn startsMagic() -> Bool {
+        let magic = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]
+        var i = 0
+        unsafe {
+            while i < 6 && i < input.count {
+                if load8(input.position + i) != magic[i] {
+                    return false
+                }
+
+                i += 1
+            }
+        }
+
+        return true
+    }
+
+    fn startBlock() throws(CompressionError) -> Bool {
+        if input.count < 1 {
+            return false
+        }
+
+        unsafe {
+            let p = input.position
+            let first = load8(p)
+            if first == 0 {
+                indexCrc = Crc32()
+                indexCrc.update(at: p, count: 1)
+                input.position = p + 1
+                indexSize = 1
+                records = -1
+                recordsPacked = 0
+                recordsLength = 0
+                recordsHash = 0
+                stage = .Index
+                return true
+            }
+
+            let size = (first + 1) * 4
+            if input.count < size {
+                return false
+            }
+
+            if xzCrc32(p, size - 4) != load32(p + size - 4) {
+                throw .Corrupt("a block header's CRC is wrong")
+            }
+
+            let blockFlags = load8(p + 1)
+            if (blockFlags & 0x3C) != 0 {
+                throw .Corrupt("block flags of no known kind")
+            }
+
+            let end = p + size - 4
+            var at = p + 2
+            expectedPacked = -1
+            expectedLength = -1
+            if (blockFlags & 0x40) != 0 {
+                expectedPacked = try xzNumber(&at, end)
+                if expectedPacked == 0 {
+                    throw .Corrupt("a block of no bytes")
+                }
+            }
+
+            if (blockFlags & 0x80) != 0 {
+                expectedLength = try xzNumber(&at, end)
+            }
+
+            var states: XzFilterState[>..] = []
+            var dictionary = -1
+            let count = (blockFlags & 3) + 1
+            var i = 0
+            while i < count {
+                let id = try xzNumber(&at, end)
+                let propertiesSize = try xzNumber(&at, end)
+                if propertiesSize > end - at {
+                    throw .Corrupt("a block header shorter than its filters")
+                }
+
+                if i == count - 1 {
+                    if id != 0x21 || propertiesSize != 1 || load8(at) > 40 {
+                        throw .Corrupt("a block that does not end with LZMA2")
+                    }
+
+                    dictionary = Lzma2Chunks.dictionarySize(load8(at))
+                } else {
+                    states.insert(try xzFilterState(id, at, propertiesSize, encoding: false), at: 0)
+                }
+
+                at += propertiesSize
+                i += 1
+            }
+
+            while at < end {
+                if load8(at) != 0 {
+                    throw .Corrupt("a block header's padding is not zeros")
+                }
+
+                at += 1
+            }
+
+            if dictionary > maximumWindow {
+                throw .WindowTooLarge(bytes: dictionary)
+            }
+
+            headerSize = size
+            input.position = p + size
+            filters = states
+            done = Int[>..](repeating: 0, count: states.count)
+            window.setHistory(dictionary, total: expectedLength >= 0 ? expectedLength : Int.max)
+        }
+
+        staged = 0
+        stagingEnd = 0
+        isFlushed = false
+        packed = 0
+        length = 0
+        crc32 = Crc32()
+        crc64 = Crc64(.Xz)
+        sha256 = Sha256()
+        chunks.reset()
+        stage = .Data
+        return true
+    }
+
+    fn decodeChunk() throws(CompressionError) -> Bool {
+        let at = input.position
+        let stepped = try chunks.step(&input, &window)
+        packed += input.position - at
+        if !stepped {
+            if input.count >= Lzma2Chunks.largestChunk {
+                throw .Corrupt("an LZMA2 chunk larger than there can be")
+            }
+
+            return false
+        }
+
+        // Nothing is pending before a chunk, and what it wrote is after it,
+        // wherever the window moved it to.
+        totalWritten += window.pending
+        if !limits.allows(written: totalWritten, read: totalRead - input.count) {
+            throw .LimitExceeded
+        }
+
+        if expectedPacked >= 0 && packed > expectedPacked {
+            throw .Corrupt("a block longer than its header says")
+        }
+
+        if chunks.isDone {
+            isFlushed = true
+            stage = .Check
+        }
+
+        return true
+    }
+
+    fn endBlock() throws(CompressionError) -> Bool {
+        let padding = (4 - packed % 4) % 4
+        if input.count < padding + checkSize {
+            return false
+        }
+
+        if expectedPacked >= 0 && packed != expectedPacked || expectedLength >= 0 && length != expectedLength {
+            throw .Corrupt("a block of another length than its header says")
+        }
+
+        unsafe {
+            let p = input.position
+            var i = 0
+            while i < padding {
+                if load8(p + i) != 0 {
+                    throw .Corrupt("a block's padding is not zeros")
+                }
+
+                i += 1
+            }
+
+            let c = p + padding
+            let id = flags & 0xF
+            var isRight = true
+            if id == 1 {
+                isRight = load32(c) == crc32.value
+            } else if id == 4 {
+                isRight = load64(c) == crc64.value
+            } else if id == 10 {
+                let digest = sha256.finalize()
+                var k = 0
+                while k < 32 {
+                    if load8(c + k) != Int(digest.bytes[k]) {
+                        isRight = false
+                    }
+
+                    k += 1
+                }
+            }
+
+            if !isRight {
+                throw .Corrupt("a block's check is wrong")
+            }
+
+            input.position = c + checkSize
+        }
+
+        let unpadded = headerSize + packed + checkSize
+        blocks += 1
+        blocksPacked += unpadded
+        blocksLength += length
+        blocksHash = xzRecordHash(blocksHash, unpadded, length)
+        stage = .Block
+        return true
+    }
+
+    /// The index's records, as many as are there to be read whole.
+    fn readIndex() throws(CompressionError) -> Bool {
+        unsafe {
+            while true {
+                let p = input.position
+                var at = p
+                let end = input.end
+                if records < 0 {
+                    records = try xzNumberIfThere(&at, end)
+                    if records < 0 {
+                        return false
+                    }
+
+                    if records != blocks {
+                        throw .Corrupt("an index of another number of blocks than there are")
+                    }
+                } else if records > 0 {
+                    let unpadded = try xzNumberIfThere(&at, end)
+                    let length = unpadded < 0 ? -1 : try xzNumberIfThere(&at, end)
+                    if length < 0 {
+                        return false
+                    }
+
+                    if unpadded < 5 {
+                        throw .Corrupt("an index of a block smaller than there can be")
+                    }
+
+                    // Totals past the blocks' own are wrong, and need not be
+                    // added (where they would overflow).
+                    if unpadded > blocksPacked - recordsPacked || length > blocksLength - recordsLength {
+                        throw .Corrupt("an index of other blocks than there are")
+                    }
+
+                    recordsPacked += unpadded
+                    recordsLength += length
+                    recordsHash = xzRecordHash(recordsHash, unpadded, length)
+                    records -= 1
+                } else {
+                    stage = .IndexEnd
+                    return true
+                }
+
+                indexCrc.update(at: p, count: at - p)
+                indexSize += at - p
+                input.position = at
+            }
+        }
+    }
+
+    fn endIndex() throws(CompressionError) -> Bool {
+        let padding = (4 - indexSize % 4) % 4
+        if input.count < padding + 4 {
+            return false
+        }
+
+        if recordsPacked != blocksPacked || recordsLength != blocksLength || recordsHash != blocksHash {
+            throw .Corrupt("an index of other blocks than there are")
+        }
+
+        unsafe {
+            let p = input.position
+            var i = 0
+            while i < padding {
+                if load8(p + i) != 0 {
+                    throw .Corrupt("the index's padding is not zeros")
+                }
+
+                i += 1
+            }
+
+            indexCrc.update(at: p, count: padding)
+            if load32(p + padding) != indexCrc.value {
+                throw .Corrupt("the index's CRC is wrong")
+            }
+
+            input.position = p + padding + 4
+        }
+
+        indexSize += padding + 4
+        stage = .Footer
+        return true
+    }
+
+    fn readFooter() throws(CompressionError) -> Bool {
+        if input.count < 12 {
+            return false
+        }
+
+        unsafe {
+            let p = input.position
+            if load8(p + 10) != 0x59 || load8(p + 11) != 0x5A {
+                throw .Corrupt("no xz footer where it should be")
+            }
+
+            if xzCrc32(p + 4, 6) != load32(p) {
+                throw .Corrupt("the stream footer's CRC is wrong")
+            }
+
+            if (load8(p + 8) << 8 | load8(p + 9)) != flags {
+                throw .Corrupt("the stream footer's flags are not its header's")
+            }
+
+            if ((load32(p + 4) unchecked as Int) + 1) * 4 != indexSize {
+                throw .Corrupt("the stream footer's index size is wrong")
+            }
+
+            input.position = p + 12
+        }
+
+        stage = .Padding
+        return true
+    }
+
+    /// Zeros four at a time, then another stream, or what is none.
+    fn readPadding() throws(CompressionError) -> Bool {
+        unsafe {
+            while input.count >= 4 && load32(input.position) == 0 {
+                input.position += 4
+            }
+        }
+
+        if input.count == 0 {
+            return false
+        }
+
+        if input.count < 4 {
+            var zeros = true
+            var i = 0
+            unsafe {
+                while i < input.count {
+                    zeros = zeros && load8(input.position + i) == 0
+                    i += 1
+                }
+            }
+
+            if zeros || self.startsMagic() {
+                return false
+            }
+        }
+
+        if self.startsMagic() {
+            if input.count < 12 {
+                return false
+            }
+
+            stage = .Start
+            return true
+        }
+
+        stage = .Finished
+        return true
+    }
+}
+
+/// The CRC-32 of bytes at an address.
+unsafe fn xzCrc32(_ address: Int, _ count: Int) -> U32 {
+    var crc = Crc32()
+    crc.update(at: address, count: count)
+    return crc.value
+}
+
+/// A number of xz's, 7 bits a byte, the low first, in no more than 9 bytes
+/// and none of them a last zero: 'at' moved past it.
+unsafe fn xzNumber(_ at: inout Int, _ end: Int) throws(CompressionError) -> Int {
+    var value = 0
+    var shift = 0
+    while true {
+        if at >= end || shift > 56 {
+            throw .Corrupt("a number of xz's that does not end")
+        }
+
+        let byte = load8(at)
+        at += 1
+        value = value | (byte & 0x7F) << shift
+        if byte < 0x80 {
+            if byte == 0 && shift > 0 {
+                throw .Corrupt("a number of xz's with a needless zero")
+            }
+
+            return value
+        }
+
+        shift += 7
+    }
+}
+
+/// The same, or -1 where the bytes end first.
+unsafe fn xzNumberIfThere(_ at: inout Int, _ end: Int) throws(CompressionError) -> Int {
+    var last = at
+    while last < end && last - at < 9 && load8(last) >= 0x80 {
+        last += 1
+    }
+
+    if last >= end {
+        return -1
+    }
+
+    return try xzNumber(&at, end)
+}
+
+/// A hash of a block's sizes added to those before it.
+fn xzRecordHash(_ hash: U64, _ unpadded: Int, _ length: Int) -> U64 {
+    let a = (hash ^ (unpadded unchecked as U64)) &* 0x9E37_79B9_7F4A_7C15
+    return (a ^ (a >> 29) ^ (length unchecked as U64)) &* 0xBF58_476D_1CE4_E5B9
+}
+
+/// The state of a filter of an ID, with its properties at an address.
+unsafe fn xzFilterState(_ id: Int, _ at: Int, _ size: Int, encoding: Bool) throws(CompressionError) -> XzFilterState {
+    if id == 0x03 {
+        if size != 1 {
+            throw .Corrupt("delta's properties are not a byte")
+        }
+
+        return XzFilterState(.Delta(distance: load8(at) + 1), encoding: encoding)
+    }
+
+    var filter = XzFilter.X86
+    if id == 0x07 {
+        filter = .Arm
+    } else if id == 0x0A {
+        filter = .Arm64
+    } else if id == 0x08 {
+        filter = .ArmThumb
+    } else if id == 0x05 {
+        filter = .PowerPc
+    } else if id == 0x09 {
+        filter = .Sparc
+    } else if id != 0x04 {
+        throw .Corrupt("a filter Sable does not have, of ID \(id)")
+    }
+
+    if size != 0 && size != 4 {
+        throw .Corrupt("a branch filter's properties are not its start")
+    }
+
+    return XzFilterState(filter, encoding: encoding, start: size == 4 ? load32(at) : 0)
+}

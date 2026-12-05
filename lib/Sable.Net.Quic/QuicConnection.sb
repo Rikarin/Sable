@@ -1,0 +1,776 @@
+module Sable.Net.Quic
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Time
+
+// A connection's engine driven over a UDP socket. One task of the
+// connection's own sends what the engine has to send, takes in the
+// datagrams that come (from its socket, or from its listener), and lets
+// the engine's timers go off; the application's calls change the engine
+// under a lock and wake that task. A call that must wait — for a stream's
+// bytes, for room to write, for the peer to allow a stream — waits for the
+// task's next turn and looks again.
+
+/// What comes to a connection's task.
+union QuicInbound: Sendable {
+    /// Bytes that came, the first so many of a buffer: a datagram, or
+    /// several of one size but for the last, as the system gave them
+    /// together (`ReceivedDatagram.segmentSize`).
+    Datagram(U8[>..], Int, SocketAddress, EcnCodepoint, segmentSize: Int?)
+    Wake
+}
+
+/// What a connection's tasks share: the engine, and the calls waiting for
+/// it to change.
+struct QuicShared {
+    var engine: QuicEngine
+    var waiters: Oneshot<Bool>[>..] = []
+
+    /// Whether a listener has handed the connection to `accept`.
+    var isAnnounced: Bool = false
+
+    /// The ids a listener routes the connection's datagrams by.
+    var routed: U8[>..][>..] = []
+
+    init(_ engine: QuicEngine) {
+        self.engine = engine
+    }
+
+    /// Wakes every waiting call.
+    mutating fn wake() {
+        for waiter in waiters {
+            _ = waiter.send(true)
+        }
+
+        waiters = []
+    }
+}
+
+/// A QUIC connection (RFC 9000): streams of bytes, each ordered and
+/// reliable, opened by either end and carried side by side over UDP
+/// without holding each other up, and unreliable datagrams (RFC 9221);
+/// the handshake is TLS 1.3's. A client makes one with `connect`; a
+/// server's come from `QuicListener.accept()`. System.Net.Quic's
+/// QuicConnection.
+///
+/// ```sable
+/// let identity = EcdsaPrivateKey<P256>.generate().anyKey
+/// let certificate = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: identity)
+/// var serverOptions = QuicListenerOptions(tls: TlsServerOptions(certificateChain: [certificate], privateKey: identity))
+/// serverOptions.tls.applicationProtocols = ["echo"]
+/// let listener = try! QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: serverOptions)
+/// let server = Task.spawn {
+///     let connection = try! await listener.accept()
+///     let stream = try! await connection.acceptStream()
+///     let request = try! await stream.readAll()
+///     try! await stream.write(request)
+///     stream.finishWriting()
+///     try! await stream.flush()
+/// }
+///
+/// var options = QuicClientOptions(tls: TlsClientOptions(trust: .Pinned([certificate])))
+/// options.tls.applicationProtocols = ["echo"]
+/// let connection = try! await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: options)
+/// let stream = try! await connection.openStream(bidirectional: true)
+/// try! await stream.write("ping".utf8Bytes())
+/// stream.finishWriting()
+/// assert(try! await stream.readAll() == "ping".utf8Bytes())
+/// await server.value
+/// await connection.close(errorCode: 0)
+/// listener.close()
+/// ```
+@immutable
+public final class QuicConnection {
+    /// The socket datagrams go from: a client's own, which `migrate`
+    /// changes, or its listener's.
+    let sockets: Mutex<UdpSocket>
+    let ownsSocket: Bool
+    let shared: Mutex<QuicShared>
+    let inbox: Channel<QuicInbound> = Channel<QuicInbound>()
+
+    let listener: QuicListener?
+    let options: QuicConnectionOptions
+
+    /// The ECN codepoint its socket marks what it sends with, -2 if the
+    /// system cannot. The listener's, shared by its connections, for
+    /// theirs.
+    let ecnMark: Mutex<Int>
+
+    /// This end's address.
+    public var localAddress: SocketAddress => socket.localAddress
+
+    var socket: UdpSocket => sockets.withLock { $0 }
+
+    init(_ engine: QuicEngine, socket: UdpSocket, ownsSocket: Bool, listener: QuicListener?, options: QuicConnectionOptions, ecnMark: Mutex<Int>) {
+        shared = Mutex(QuicShared(engine))
+        sockets = Mutex(socket)
+        self.ownsSocket = ownsSocket
+        self.listener = listener
+        self.options = options
+        self.ecnMark = ecnMark
+    }
+
+    /// How many bytes a datagram is received into: the most one can have,
+    /// or several coalesced.
+    static let receiveSize = 65535
+
+    /// How many bytes the buffers a datagram is handed over in have: more
+    /// than one sent under `QuicConnectionOptions.maxUdpPayloadSize`
+    /// commonly has. Bytes that need more have a buffer of their own.
+    static let handedSize = 2048
+
+    /// The buffers datagrams are handed to a connection's task in, each
+    /// handed back once the task has taken its bytes: as many kept as tasks
+    /// may be behind their sockets, for every connection of the process.
+    static let handedBuffers: Channel<U8[>..]> = Channel<U8[>..]>(capacity: 256)
+
+    /// The buffers sockets are read into, each its reading task's while it
+    /// reads, for every connection and listener of the process.
+    static let receiveBuffers: Channel<U8[>..]> = Channel<U8[>..]>(capacity: 16)
+
+    /// A buffer to read a socket into: one handed back, or a new one.
+    static fn receiveBuffer() -> U8[>..] {
+        return QuicConnection.receiveBuffers.tryReceive() ?? U8[>..](repeating: 0, count: QuicConnection.receiveSize)
+    }
+
+    /// The bytes received, copied into a buffer to be handed over: one
+    /// handed back, or a new one.
+    static fn handed(_ bytes: U8[:]) -> U8[>..] {
+        if bytes.count > QuicConnection.handedSize {
+            return bytes.toArray()
+        }
+
+        var buffer = QuicConnection.handedBuffers.tryReceive() ?? U8[>..](repeating: 0, count: QuicConnection.handedSize)
+        buffer[0..<bytes.count].copy(from: bytes)
+        return buffer
+    }
+
+    /// A connection to the host — a name or a numeric address — and port,
+    /// its handshake done, to whichever of its addresses answers first:
+    /// IPv6 ones tried first and IPv4 ones soon after, beside them, as RFC
+    /// 8305 says (`HappyEyeballs`). The host is also the name the server's
+    /// certificate must have. QuicError.HandshakeFailed if the handshake
+    /// fails, IdleTimeout if no address answers within the idle timeout,
+    /// and Io if the host has no address.
+    public static async fn connect(host: String, port: Int, options: QuicClientOptions = QuicClientOptions()) throws(QuicError) -> QuicConnection {
+        // A server that answered and refused ends the race, as a
+        // connection would: its error is the outcome. Silence, or a socket
+        // that fails, lets the other addresses be tried; what the last of
+        // those threw is kept whole, as HappyEyeballs speaks IoError.
+        let failure: Mutex<QuicError?> = Mutex(none)
+        var outcome: Outcome<QuicConnection, QuicError>? = none
+        do {
+            outcome = try await HappyEyeballs().connect(
+                host: host,
+                port: port,
+                resolve: { (name: String, family: IpFamily) throws(IoError) -> IpAddress[>..] in try await Dns.resolve(name, family: family) },
+                connect: { (address: SocketAddress) throws(IoError) -> Outcome<QuicConnection, QuicError> in
+                    do {
+                        return .Ok(try await QuicConnection.connect(to: address, host: host, options: options))
+                    } catch {
+                        match error {
+                            case .IdleTimeout, .Io(_) => {
+                                failure.withLock { $0 = error }
+                                throw error.asIoError
+                            }
+                            default => return .Err(error)
+                        }
+                    }
+                }
+            )
+        } catch {
+            if let kept = failure.withLock({ $0 }) {
+                throw kept
+            }
+
+            throw QuicError.Io(error)
+        }
+
+        return try outcome!.get()
+    }
+
+    /// A connection to the address, its handshake done; the server's
+    /// certificate must be of the host. With early data asked for
+    /// (`TlsClientOptions.earlyData`) and a session to resume that takes
+    /// it, it returns at once: streams opened and written before the
+    /// handshake is over go in 0-RTT packets, and a handshake that fails
+    /// is their error.
+    public static async fn connect(to address: SocketAddress, host: String, options: QuicClientOptions = QuicClientOptions()) throws(QuicError) -> QuicConnection {
+        var socket: UdpSocket? = none
+        do {
+            socket = try UdpSocket.bind(SocketAddress(address.ip.isV4 ? IpAddress.v4Any : IpAddress.v6Any, port: 0))
+        } catch {
+            throw QuicError.Io(error)
+        }
+
+        let engine = QuicEngine(host: host, address: address, options: options, now: Instant.now())
+        // Datagrams are not broken up on the way, so that a probe of the
+        // path's MTU too large is lost, as it must be.
+        _ = try? socket!.setDontFragment(true)
+        let connection = QuicConnection(engine, socket: socket!, ownsSocket: true, listener: none, options: options.connection, ecnMark: Mutex(QuicConnection.socketReady(socket!)))
+        connection.start(receiving: true)
+        do {
+            _ = try await connection.waitUntil { engine in engine.isEstablished || engine.canSendEarlyData ? true : none }
+        } catch {
+            connection.abandon()
+            throw error
+        }
+
+        return connection
+    }
+
+    /// The connection's task started, and, for a client's, the task that
+    /// reads its socket.
+    fn start(receiving: Bool) {
+        unsafe {
+            _ = Task.detached { await self.drive() }
+            if receiving {
+                let socket = self.socket
+                _ = Task.detached { await self.receive(from: socket) }
+            }
+        }
+    }
+
+    // ---- What it is ---------------------------------------------------------------
+
+    /// Whether this is the client's end.
+    public var isClient: Bool => listener == none
+
+    /// Where the peer is.
+    public var remoteAddress: SocketAddress => shared.withLock { $0.engine.remoteAddress }
+
+    /// Whether what it sends goes marked for ECN, and the peer's ACKs have
+    /// shown the marks arrive (RFC 9000 §13.4): not where the system cannot
+    /// mark datagrams, nor where `QuicConnectionOptions.ecn` is off.
+    public var isEcnValidated: Bool => shared.withLock { $0.engine.isEcnValidated }
+
+    /// The application protocol the handshake chose (ALPN).
+    public var applicationProtocol: String? => shared.withLock { $0.engine.applicationProtocol }
+
+    /// The peer's certificates, its own first: a server's, on a client.
+    public var peerCertificates: Certificate[>..] => shared.withLock { $0.engine.peerCertificates }
+
+    /// The name the client asked for (SNI); on a client, the host.
+    public var serverName: String? => shared.withLock { $0.engine.serverName }
+
+    /// The TLS suite the packets are protected with.
+    public var cipherSuite: TlsCipherSuite? => shared.withLock { $0.engine.cipherSuite }
+
+    /// Whether the handshake resumed a session of a ticket.
+    public var isResumed: Bool => shared.withLock { $0.engine.isResumed }
+
+    /// Whether the server took the client's early data (0-RTT): a client
+    /// knows once the server's handshake messages have come.
+    public var isEarlyDataAccepted: Bool => shared.withLock { $0.engine.isEarlyDataAccepted }
+
+    /// Why the connection ended, once it has.
+    public var error: QuicError? => shared.withLock { $0.engine.error }
+
+    /// Whether the connection is closing or has ended.
+    public var isClosed: Bool => shared.withLock { $0.engine.isClosing }
+
+    /// The round trip as measured so far.
+    public var smoothedRtt: Duration => shared.withLock { $0.engine.smoothedRtt }
+
+    /// The largest datagram `sendDatagram` takes now; none if the peer
+    /// takes none.
+    public var maxDatagramPayload: Int? => shared.withLock { $0.engine.maxDatagramPayload }
+
+    // ---- Streams and datagrams ----------------------------------------------------
+
+    /// A new stream, both ends' or this end's to send on alone, once the
+    /// peer allows another. QuicError if the connection ends first.
+    public fn openStream(bidirectional: Bool) async throws(QuicError) -> QuicStream {
+        let id = try await waitUntil { engine in try engine.openStream(bidirectional: bidirectional) }
+        return QuicStream(self, id)
+    }
+
+    /// The next stream the peer opened, once it has. QuicError if the
+    /// connection ends first.
+    public fn acceptStream() async throws(QuicError) -> QuicStream {
+        let id = try await waitUntil { engine in engine.acceptStream() }
+        return QuicStream(self, id)
+    }
+
+    /// A datagram sent, unreliably: it may be lost, and is not sent again.
+    /// QuicError.Closed if the peer takes none, or it is larger than
+    /// `maxDatagramPayload`.
+    public fn sendDatagram(_ bytes: U8[:]) throws(QuicError) {
+        try shared.withLock { (state: inout QuicShared) throws(QuicError) in try state.engine.sendDatagram(bytes) }
+        kick()
+    }
+
+    /// The next datagram the peer sent, once one comes.
+    public fn receiveDatagram() async throws(QuicError) -> U8[>..] {
+        return try await waitUntil { engine in engine.receiveDatagram() }
+    }
+
+    /// The client moved to a new UDP socket of its own, as when its network
+    /// changes (RFC 9000 §9): its datagrams go from the new socket with a
+    /// connection id of the server's not used before, and the new path is
+    /// challenged. True once the server has answered on it, the old socket
+    /// closed; false, and the old socket kept, where the connection cannot
+    /// move — a server's end, a server that disabled migration or gave no
+    /// id to spare, a handshake not yet confirmed — or the server did not
+    /// answer within three probe timeouts.
+    ///
+    /// ```sable
+    /// fn moved(_ connection: QuicConnection) async throws(QuicError) -> Bool {
+    ///     let before = connection.localAddress
+    ///     guard try await connection.migrate() else {
+    ///         return false
+    ///     }
+    ///
+    ///     return connection.localAddress != before
+    /// }
+    /// ```
+    public fn migrate() async throws(QuicError) -> Bool {
+        if !isClient {
+            return false
+        }
+
+        let old = socket
+        var fresh: UdpSocket? = none
+        do {
+            fresh = try UdpSocket.bind(SocketAddress(old.localAddress.ip.isV4 ? IpAddress.v4Any : IpAddress.v6Any, port: 0))
+        } catch {
+            throw QuicError.Io(error)
+        }
+
+        let moved = fresh!
+        _ = try? moved.setDontFragment(true)
+        use(moved)
+        let started = shared.withLock { state in state.engine.migrate(now: Instant.now()) }
+        if !started {
+            use(old)
+            moved.close()
+            return false
+        }
+
+        unsafe {
+            _ = Task.detached { await self.receive(from: moved) }
+        }
+
+        kick()
+        var validated = false
+        do {
+            validated = try await waitUntil { engine in engine.isPathValidated }
+        } catch {
+            moved.close()
+            throw error
+        }
+
+        if validated {
+            old.close()
+        } else {
+            use(old)
+            moved.close()
+        }
+
+        return validated
+    }
+
+    /// The socket sent from, its ECN mark set again.
+    fn use(_ socket: UdpSocket) {
+        sockets.withLock { $0 = socket }
+        ecnMark.withLock { $0 = QuicConnection.socketReady(socket) }
+    }
+
+    /// A socket made ready before it receives anything: asked to tell the
+    /// ECN codepoints of what it receives, marking nothing yet, and to have
+    /// datagrams that come one after another coalesced where the system
+    /// can. What `ecnMark` begins with: -2 where the system cannot tell
+    /// codepoints.
+    static fn socketReady(_ socket: UdpSocket) -> Int {
+        _ = try? socket.setCoalescing(true)
+        return (try? socket.setEcn(.NotEct)) != none ? 0 : -2
+    }
+
+    /// The connection closed with the application's code and a reason for
+    /// the peer's logs: its streams end, and the peer is told. Returns once
+    /// the close is sent.
+    public fn close(errorCode: Int, reason: String = "") async {
+        let wasOpen = shared.withLock { state in
+            if state.engine.isClosing {
+                return false
+            }
+
+            state.engine.close(errorCode: errorCode, reason: reason, now: Instant.now())
+            return true
+        }
+
+        if wasOpen {
+            let waiter = Oneshot<Bool>()
+            shared.withLock { $0.waiters.append(waiter) }
+            kick()
+            _ = await waiter.receive()
+        }
+    }
+
+    /// The connection given up without a word to the peer: its task ends.
+    fn abandon() {
+        shared.withLock { $0.engine.drain(QuicError.Closed, Instant.now()) }
+        kick()
+    }
+
+    // ---- What its calls share ------------------------------------------------------
+
+    /// The connection's task woken: something changed that it may have to
+    /// send.
+    fn kick() {
+        _ = inbox.trySend(.Wake)
+    }
+
+    /// The value the check gives, once it gives one: it is asked again at
+    /// each turn of the connection's task, and throws to stop waiting. It
+    /// throws the connection's error once it is closing.
+    fn waitUntil<T>(_ check: (inout QuicEngine) throws(QuicError) -> T?) async throws(QuicError) -> T {
+        while true {
+            // The waiter is made only when there is something to wait for.
+            let (outcome, waiting) = shared.withLock { (state: inout QuicShared) -> (Outcome<T?, QuicError>, Oneshot<Bool>?) in
+                do {
+                    if let value = try check(&state.engine) {
+                        return (.Ok(value), none)
+                    }
+                } catch {
+                    return (.Err(error), none)
+                }
+
+                if state.engine.isClosing {
+                    return (.Err(state.engine.error ?? QuicError.Closed), none)
+                }
+
+                let waiter = Oneshot<Bool>()
+                state.waiters.append(waiter)
+                return (.Ok(none), waiter)
+            }
+
+            match outcome {
+                case .Ok(let value) => {
+                    if let found = value {
+                        kick()
+                        return found
+                    }
+                }
+                case .Err(let error) => throw error
+                default              => { }
+            }
+
+            if Task.isCancelled {
+                throw QuicError.Io(IoError.Cancelled)
+            }
+
+            if let waiter = waiting {
+                _ = await waiter.receive()
+            }
+        }
+    }
+
+    /// A datagram of the peer's, or several of the segment size that came
+    /// together, the first so many bytes of the buffer, handed to the
+    /// connection's task: false once it has ended.
+    fn deliver(_ buffer: U8[>..], count: Int, from address: SocketAddress, ecn: EcnCodepoint, segmentSize: Int? = none) -> Bool {
+        return inbox.trySend(.Datagram(buffer, count, address, ecn, segmentSize: segmentSize)) == .Sent
+    }
+
+    // ---- The connection's tasks ----------------------------------------------------
+
+    /// A socket of the client's read into one buffer, each datagram handed
+    /// to the engine, until it closes or the connection ends.
+    fn receive(from socket: UdpSocket) async {
+        var buffer = QuicConnection.receiveBuffer()
+        defer {
+            _ = QuicConnection.receiveBuffers.trySend(buffer)
+        }
+
+        while true {
+            var got: ReceivedDatagram? = none
+            do {
+                got = try await socket.receive(into: &buffer)
+            } catch {
+                return
+            }
+
+            let count = got!.count
+            if !deliver(QuicConnection.handed(buffer[0..<count]), count: count, from: got!.source, ecn: got!.ecn, segmentSize: got!.segmentSize) {
+                return
+            }
+        }
+    }
+
+    /// The connection's task: what the engine has to send sent, then what
+    /// comes, or its next timer, waited for, until the connection is
+    /// closed.
+    fn drive() async {
+        // The datagrams the engine has to send, one after another, and the
+        // size of each: the task's own, kept from one turn to the next, so
+        // that sending allocates nothing. (Handed out of the lock, a field's
+        // would be shared when it is next emptied, and copied.) They are
+        // sent as many at a time as one call of the system's sends takes,
+        // and the turn goes on sending while the engine has more: a
+        // window's worth at once would grow the buffer to the window, for
+        // each connection anew.
+        var outgoing: U8[>..] = []
+        var sizes: Int[>..] = []
+        // The buffers whose datagrams were taken, to be handed back.
+        var spent: U8[>..][>..] = []
+        while true {
+            let now = Instant.now()
+            var deadline: Instant? = none
+            var closed = false
+            var more = true
+            while more {
+                outgoing.removeAll(keepingCapacity: true)
+                sizes.removeAll(keepingCapacity: true)
+                let (address, next, ended, ecn) = shared.withLock { (state: inout QuicShared) -> (SocketAddress, Instant?, Bool, EcnCodepoint) in
+                    while sizes.count < QuicConnection.sendBatch {
+                        guard let size = state.engine.poll(now: now, appendingTo: &outgoing) else {
+                            break
+                        }
+
+                        sizes.append(size)
+                    }
+
+                    state.wake()
+
+                    return (state.engine.remoteAddress, state.engine.nextTimeout, state.engine.isClosed, state.engine.ecnCodepoint)
+                }
+
+                deadline = next
+                closed = ended
+                more = sizes.count == QuicConnection.sendBatch
+                if sizes.isEmpty {
+                    break
+                }
+
+                if !mark(ecn) {
+                    shared.withLock { $0.engine.ecnUnavailable() }
+                }
+
+                await send(outgoing[0..<outgoing.count], sizes[0..<sizes.count], to: address)
+            }
+
+            if let listener = listener {
+                listener.update(self)
+            }
+
+            if closed {
+                finish()
+                return
+            }
+
+            // What has come already is taken without a wait, which with a
+            // timer is a task of its own.
+            var item = inbox.tryReceive()
+            if item != none { } else if let at = deadline {
+                let wait = (at - Instant.now()).totalNanoseconds
+                if wait > 0 {
+                    if let got = await Task.limited(nanoseconds: wait, { await self.inbox.receive() }) {
+                        item = got
+                    }
+                }
+            } else {
+                item = await inbox.receive()
+            }
+
+            let later = Instant.now()
+            shared.withLock { state in
+                if let first = item {
+                    QuicConnection.take(first, &state.engine, later, &spent)
+                }
+
+                while let more = inbox.tryReceive() {
+                    QuicConnection.take(more, &state.engine, later, &spent)
+                }
+
+                if let at = state.engine.nextTimeout, !(later < at) {
+                    state.engine.handleTimeout(now: later)
+                }
+            }
+
+            item = none
+            while !spent.isEmpty {
+                _ = QuicConnection.handedBuffers.trySend(spent.removeLast())
+            }
+        }
+    }
+
+    /// The most datagrams polled and sent at a time: two of sendmmsg's
+    /// calls, or of GSO's buffers (64 each). Fewer leave more of a window
+    /// to go out in more sends, each with its own waits; more let more go
+    /// out before the peer's ACKs are taken, and hold more memory while
+    /// they do (bulk's 4 MiB: 64 a time, 0.9 MB allocated and 7.6k objects;
+    /// 128, 1.2 MB and 6.7k; 256, 1.9 MB and 6.3k; all of it, 1.9-3.1 MB
+    /// and 6.9k).
+    static let sendBatch: Int = 128
+
+    /// A datagram taken by the engine, its buffer kept to be handed back if
+    /// it is one of those kept.
+    static fn take(_ item: QuicInbound, _ engine: inout QuicEngine, _ now: Instant, _ spent: inout U8[>..][>..]) {
+        if case .Datagram(let buffer, let count, let source, let ecn, let segmentSize) = item {
+            let size = segmentSize ?? count
+            var at = 0
+            while at < count {
+                let end = count - at < size ? count : at + size
+                engine.receive(buffer[at..<end], from: source, now: now, ecn: ecn)
+                at = end
+            }
+
+            if buffer.count == QuicConnection.handedSize {
+                spent.append(buffer)
+            }
+        }
+    }
+
+    /// The datagrams sent, one after another in the bytes, each of its
+    /// size: each run of those of one size (the last of a run may be
+    /// shorter) as one buffer the system breaks up, where it can, and those
+    /// between such runs together, in one call where the system can
+    /// (Linux's sendmmsg). A datagram that cannot go is as one lost.
+    fn send(_ bytes: U8[:], _ sizes: Int[:], to address: SocketAddress) async {
+        var i = 0
+        var at = 0
+        // The datagrams since the last run, not yet sent.
+        var single = 0
+        var singleAt = 0
+        while i < sizes.count {
+            let size = sizes[i]
+            var end = i + 1
+            var total = size
+            while end < sizes.count && end - i < 64 && total + sizes[end] <= 65000 && sizes[end - 1] == size && sizes[end] <= size {
+                total += sizes[end]
+                end += 1
+            }
+
+            if end > i + 1 {
+                await sendEach(bytes[singleAt..<at], sizes[single..<i], to: address)
+                do {
+                    try await socket.send(bytes[at..<at + total], to: address, segmentSize: size)
+                } catch { }
+
+                single = end
+                singleAt = at + total
+            }
+
+            i = end
+            at += total
+        }
+
+        await sendEach(bytes[singleAt..<at], sizes[single..<i], to: address)
+    }
+
+    /// Datagrams of their sizes, one after another in the bytes, sent
+    /// together where the system can.
+    fn sendEach(_ bytes: U8[:], _ sizes: Int[:], to address: SocketAddress) async {
+        do {
+            if sizes.count == 1 {
+                try await socket.send(bytes, to: address)
+            } else if sizes.count > 1 {
+                try await socket.send(bytes, sizes: sizes, to: address)
+            }
+        } catch { }
+    }
+
+    /// The socket set to mark what it sends with the codepoint, if it is
+    /// not already: false if the system cannot.
+    fn mark(_ codepoint: EcnCodepoint) -> Bool {
+        let socket = self.socket
+        return ecnMark.withLock { current in
+            if current == -2 {
+                return codepoint == .NotEct
+            }
+
+            if current == codepoint.bits {
+                return true
+            }
+
+            do {
+                try socket.setEcn(codepoint)
+                current = codepoint.bits
+                return true
+            } catch {
+                current = -2
+                return false
+            }
+        }
+    }
+
+    /// The connection ended: its calls wake to its error, its socket closes
+    /// if it is its own, and its listener forgets it.
+    fn finish() {
+        shared.withLock { $0.wake() }
+        inbox.close()
+        if ownsSocket {
+            socket.close()
+        }
+
+        if let listener = listener {
+            listener.forget(self)
+        }
+    }
+
+    // ---- What its streams ask ------------------------------------------------------
+
+    fn read(_ id: Int, upTo count: Int) async throws(QuicError) -> U8[>..] {
+        return try await waitUntil { (engine: inout QuicEngine) throws(QuicError) -> U8[>..]? in
+            if !engine.isReadable(id) {
+                return none
+            }
+
+            return try engine.read(id, upTo: count)
+        }
+    }
+
+    /// As many bytes as have come as the slice holds, put in it from its
+    /// start, waiting till some have, or the stream has ended: how many.
+    fn read(_ id: Int, into bytes: inout U8[:]) async throws(QuicError) -> Int {
+        while true {
+            let outcome = shared.withLock { (state: inout QuicShared) -> Outcome<Int, QuicError>? in
+                if !state.engine.isReadable(id) {
+                    return none
+                }
+
+                do {
+                    return .Ok(try state.engine.read(id, into: &bytes))
+                } catch {
+                    return .Err(error)
+                }
+            }
+
+            if let read = outcome {
+                kick()
+                return try read.get()
+            }
+
+            _ = try await waitUntil { (engine: inout QuicEngine) throws(QuicError) -> Bool? in engine.isReadable(id) ? true : none }
+        }
+    }
+
+    fn write(_ id: Int, _ bytes: U8[:]) async throws(QuicError) {
+        var written = 0
+        while written < bytes.count {
+            written = try await waitUntil { (engine: inout QuicEngine) throws(QuicError) -> Int? in
+                let room = engine.writableByteCount(id)
+                if room == 0 {
+                    // A stream the peer stopped says so even when full.
+                    try engine.write(id, [])
+                    return none
+                }
+
+                let end = bytes.count - written > room ? written + room : bytes.count
+                try engine.write(id, bytes[written..<end])
+                return end
+            }
+        }
+    }
+
+    fn change(_ body: (inout QuicEngine) throws(QuicError) -> Void) throws(QuicError) {
+        try shared.withLock { (state: inout QuicShared) throws(QuicError) in try body(&state.engine) }
+        kick()
+    }
+}

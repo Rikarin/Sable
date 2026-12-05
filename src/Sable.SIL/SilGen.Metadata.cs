@@ -52,12 +52,15 @@ public sealed partial class SilGen {
     /// </summary>
     internal SilWitnessTable? WitnessTable(TypeSymbol concrete, SilType value, NamedTypeSymbol protocol, SyntaxNode at) {
         var name = TableName(concrete, protocol);
-        if (_module.FindWitnessTable(value, name) is { } existing) {
+
+        // A '@flags' enum's tables are its own, not those of the integer its values are (#506).
+        var conformer = MetadataType(concrete, value);
+        if (_module.FindWitnessTable(conformer, name) is { } existing) {
             return existing;
         }
 
         var conformance = ConformanceTo(concrete, protocol) ?? protocol.OriginalDefinition;
-        var table = new SilWitnessTable(value, name);
+        var table = new SilWitnessTable(conformer, name);
         AssociatedTypes(table, concrete, conformance);
         var through = TypeSubstitution.For(conformance);
         foreach (var refined in Bases(conformance.OriginalDefinition)) {
@@ -274,7 +277,7 @@ public sealed partial class SilGen {
                 ? given
                 : _genericMetadata.Count > 0 && Mentions(Sub(metatype.InstanceType), [.._genericMetadata.Keys]) && MetadataOf(Sub(metatype.InstanceType)) is { } made
                     ? made
-                    : Emit(new MetadataInst(LowerType(Sub(metatype.InstanceType)) ?? SilType.Unit));
+                    : Emit(new MetadataInst(LowerType(Sub(metatype.InstanceType)) is { } lowered ? generator.MetadataType(Sub(metatype.InstanceType), lowered) : SilType.Unit));
 
         /// <summary>
         ///     <c>type(of: x)</c>: the metadata of the value's dynamic type — an
@@ -307,7 +310,7 @@ public sealed partial class SilGen {
             var dynamic = lowered is ClassType || generator.IsExistentialLayout(lowered);
             if (!dynamic) {
                 Discard(argument);
-                return Emit(new MetadataInst(lowered));
+                return Emit(new MetadataInst(generator.MetadataType(type, lowered)));
             }
 
             if (Borrow(argument) is not { } value) {
@@ -346,7 +349,7 @@ public sealed partial class SilGen {
                 return null;
             }
 
-            CheckDescribes(metadata, value.Type);
+            CheckDescribes(metadata, generator.MetadataType(Sub(operand.Type), value.Type));
             var copy = Emit(new BuiltinInst("value_witness_copy", value.Type, metadata, value));
             End(value);
             SilValue result = copy;
@@ -387,7 +390,7 @@ public sealed partial class SilGen {
                 return null;
             }
 
-            CheckDescribes(metadata, value.Type);
+            CheckDescribes(metadata, generator.MetadataType(Sub(operand.Type), value.Type));
             Emit(new BuiltinInst("value_witness_assign", SilType.Unit, metadata, address, value));
             EndAll(borrows);
             End(value);

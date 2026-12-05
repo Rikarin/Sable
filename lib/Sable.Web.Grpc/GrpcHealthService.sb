@@ -1,0 +1,107 @@
+module Sable.Web.Grpc
+
+import Sable.Concurrency
+import Sable.Net.Grpc
+import Sable.Serialize.Protobuf
+
+/// What the health service knows: each service's status, and who
+/// watches.
+struct GrpcHealthState {
+    var statuses: Dictionary<String, GrpcServingStatus> = Dictionary<String, GrpcServingStatus>()
+    var watchers: (String, StreamContinuation<GrpcServingStatus, Never>)[>..] = []
+}
+
+/// gRPC's health service (grpc.health.v1.Health): `Check` answers a
+/// service's status, `Watch` sends it and each change of it. The server as
+/// a whole is the service "", serving from the start.
+///
+/// ```sable
+/// let health = GrpcHealthService()
+/// health.setStatus("helloworld.Greeter", .Serving)
+/// assert(health.status("helloworld.Greeter") == .Serving)
+/// assert(health.status("") == .Serving)
+/// assert(health.status("nothing") == none)
+/// assert(health.grpcMethods().count == 2)
+/// ```
+@immutable
+public final class GrpcHealthService: GrpcService {
+    let state: Mutex<GrpcHealthState> = Mutex(GrpcHealthState())
+
+    public init() {
+        setStatus("", .Serving)
+    }
+
+    /// The service's status set, and told to those who watch it.
+    public fn setStatus(_ service: String, _ status: GrpcServingStatus) {
+        let watchers = state.withLock { (all: inout GrpcHealthState) -> StreamContinuation<GrpcServingStatus, Never>[>..] in
+            all.statuses[service] = status
+            var told: StreamContinuation<GrpcServingStatus, Never>[>..] = []
+            for (name, watcher) in all.watchers {
+                if name == service {
+                    told.append(watcher)
+                }
+            }
+
+            return told
+        }
+
+        for watcher in watchers {
+            watcher.yield(status)
+        }
+    }
+
+    /// The service's status, if it has one.
+    public fn status(_ service: String) -> GrpcServingStatus? {
+        return state.withLock { $0.statuses[service] }
+    }
+
+    public fn grpcFiles() -> ProtoFileDescriptor[>..] {
+        return GrpcHealthCheckRequest.protoFiles()
+    }
+
+    public fn grpcMethods() -> GrpcMethod[>..] {
+        let health = self
+        return [
+            GrpcMethod.unary("/grpc.health.v1.Health/Check", { (request: GrpcHealthCheckRequest, context: GrpcContext) throws -> GrpcHealthCheckResponse in
+                guard let status = health.status(request.service) else {
+                    throw GrpcStatus(.notFound, "no service '\(request.service)'")
+                }
+
+                return GrpcHealthCheckResponse(status: status)
+            }),
+            GrpcMethod.serverStreaming("/grpc.health.v1.Health/Watch", { (request: GrpcHealthCheckRequest, responses: GrpcResponseWriter<GrpcHealthCheckResponse>, context: GrpcContext) throws -> () in
+                try await health.watch(request.service, responses)
+            }),
+        ]
+    }
+
+    fn watch(_ service: String, _ responses: GrpcResponseWriter<GrpcHealthCheckResponse>) async throws {
+        let (changes, feed) = AsyncStream<GrpcServingStatus>.make()
+        let now = state.withLock { (all: inout GrpcHealthState) -> GrpcServingStatus in
+            all.watchers.append((service, feed))
+            return all.statuses[service] ?? .ServiceUnknown
+        }
+
+        defer {
+            state.withLock { (all: inout GrpcHealthState) in
+                var kept: (String, StreamContinuation<GrpcServingStatus, Never>)[>..] = []
+                for (name, watcher) in all.watchers {
+                    if !(watcher === feed) {
+                        kept.append((name, watcher))
+                    }
+                }
+
+                all.watchers = kept
+            }
+        }
+
+        var last = now
+        try await responses.send(GrpcHealthCheckResponse(status: now))
+        for await status in changes {
+            if status != last {
+                last = status
+                try await responses.send(GrpcHealthCheckResponse(status: status))
+            }
+        }
+    }
+}

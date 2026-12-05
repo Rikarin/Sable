@@ -189,6 +189,40 @@ public sealed class ProcessTests {
         Assert.Equal("same\n", run.Stdout);
     }
 
+    /// <summary>
+    ///     A trap the program expects (<c>Runtime.expectTrap</c>, as a death test's or a
+    ///     <c>@test(traps:)</c> test's process asks) ends it with status 134 and its
+    ///     message, by an exit rather than SIGABRT: no crash for the system to report
+    ///     (#495). An unexpected one still ends it by the signal on POSIX, so that it
+    ///     is reported as ever; that one is not started on macOS, where it would leave
+    ///     a crash report at each run. Windows ends both with status 134.
+    /// </summary>
+    [Fact]
+    public void AnExpectedTrapIsNoCrash() {
+        if (!Harnesses.CanBuild) {
+            return;
+        }
+
+        var kinds = OperatingSystem.IsMacOS() ? "[\"expected\"]" : "[\"expected\", \"unexpected\"]";
+        var run = BuildAndRun(Async($$"""
+            let given = Environment.arguments()
+            if given.count == 1 {
+                if given[0] == "expected" {
+                    Runtime.expectTrap()
+                }
+                fatalError(given[0])
+            }
+            let kinds: String[>..] = {{kinds}}
+            for kind in kinds {
+                let done = try await Command("\(Environment.executablePath!)").argument(kind).output()
+                print("\(kind): \(done.status.code ?? -1) \(done.status.signal != none) \(done.errors.contains("fatal error: \(kind)"))")
+            }
+            """).Replace("import Sable.Process", "import Sable.IO\nimport Sable.Process", StringComparison.Ordinal));
+        Assert.Equal("", run.Stderr);
+        var unexpected = OperatingSystem.IsMacOS() ? "" : Windows ? "unexpected: 134 false true\n" : "unexpected: -1 true true\n";
+        Assert.Equal("expected: 134 false true\n" + unexpected, run.Stdout);
+    }
+
     [Fact]
     public void ASignalRaisedComes() =>
         Assert.Equal(

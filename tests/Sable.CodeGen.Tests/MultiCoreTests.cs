@@ -411,6 +411,57 @@ public sealed class MultiCoreTests {
         );
 
     /// <summary>
+    ///     What OnceSlots keeps is counted as a field's values are: made by one
+    ///     task, it is shared only once the slots cross to others, which then
+    ///     share all of it (the walk goes through the array that holds it),
+    ///     and what is made after is shared as it is stored. A tree that
+    ///     caches its children so is read by many tasks at once, the counts
+    ///     right and nothing leaked; a store shares only into a shared buffer.
+    /// </summary>
+    [Fact]
+    public void WhatOnceSlotsKeepIsSharedOnlyWithThem() {
+        var source = AsyncProgram("""
+                                  @immutable
+                                  final class Tree {
+                                      let depth: Int
+                                      let kids: OnceSlots<Tree>
+
+                                      init(_ depth: Int) {
+                                          self.depth = depth
+                                          self.kids = OnceSlots<Tree>(count: depth > 0 ? 2 : 0)
+                                      }
+
+                                      fn kid(_ i: Int) -> Tree {
+                                          return kids.getOrInit(i) { Tree(depth - 1) }
+                                      }
+
+                                      fn size() -> Int {
+                                          var total = 1
+                                          for i in 0..<kids.count {
+                                              total += kid(i).size()
+                                          }
+                                          return total
+                                      }
+                                  }
+                                  """, """
+                                  let tree = Tree(6)
+                                  let before = tree.kid(0).size()
+                                  var tasks: Task<Int>[>..] = []
+                                  for _ in 0..<16 {
+                                      tasks.append(Task.spawn { tree.size() })
+                                  }
+                                  var total = 0
+                                  for task in tasks {
+                                      total += await task.value
+                                  }
+                                  print("\(before) \(total)")
+                                  """);
+        Assert.Equal("63 2032\n", AssertAgree(source).Stdout);
+        var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb")).Sil!);
+        Assert.Contains("builtin \"array_init_once\"", sil, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     ///     The run queue is ordered by priority: queued together, the high
     ///     task runs first and the background one last. With no pool, so
     ///     that the order the tasks run in is the order they are taken; the

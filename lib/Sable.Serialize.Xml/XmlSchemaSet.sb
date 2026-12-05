@@ -1,0 +1,640 @@
+module Sable.Serialize.Xml
+
+/// XML Schema 1.0 (XSD): schema documents, and documents checked against
+/// them — .NET's `XmlSchemaSet` and a validating reader's errors. Each
+/// schema document is added as it is; `schemaLocation` is never fetched,
+/// so a schema that includes or imports another has it added too.
+///
+/// What is checked: the root element is declared; each element is as its
+/// type says — its attributes (required, fixed, wildcards), its content
+/// (empty, simple, elements by sequence, choice and all with their
+/// occurrences, substitution groups and wildcards, or mixed), its text as
+/// a simple type (the built-in types, restrictions by every facet, lists
+/// and unions); `xsi:type` and `xsi:nil`; IDs and IDREFs; and the unique,
+/// key and keyref constraints. `xs:redefine` is not supported.
+///
+/// ```sable
+/// let schemas = XmlSchemaSet()
+/// try! schemas.add("""
+///     <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+///       <xs:element name="order">
+///         <xs:complexType>
+///           <xs:sequence>
+///             <xs:element name="line" type="xs:string" maxOccurs="unbounded"/>
+///           </xs:sequence>
+///           <xs:attribute name="id" type="xs:positiveInteger" use="required"/>
+///         </xs:complexType>
+///       </xs:element>
+///     </xs:schema>
+///     """)
+/// assert(try! schemas.validate("<order id='7'><line>a</line><line>b</line></order>").isEmpty)
+/// let errors = try! schemas.validate("<order id='0'><item/></order>")
+/// assert(errors.map({ $0.description() }) == ["/order/@id: '0' is less than 1", "/order: <item> where <line> is expected"])
+/// ```
+public final class XmlSchemaSet {
+    let loader = XsdLoader()
+
+    /// No schemas yet.
+    public init() { }
+
+    /// Adds the schema document the text is.
+    public fn add(_ text: String) throws(XmlSchemaError) {
+        var document: XmlDocument? = none
+        do {
+            document = try Xml.parse(text)
+        } catch {
+            throw XmlSchemaError("not XML: " + error.description())
+        }
+
+        try add(document!)
+    }
+
+    /// Adds the schema document.
+    public fn add(_ schema: XmlDocument) throws(XmlSchemaError) {
+        try loader.add(schema.root)
+    }
+
+    /// Makes what the schemas declare, each reference found: an error if
+    /// one is not. `validate` does it first.
+    public fn compile() throws(XmlSchemaError) {
+        try loader.compile()
+    }
+
+    /// Where the document is not as the schemas say: none if it is valid.
+    /// An error of the schemas themselves is thrown.
+    public fn validate(_ document: XmlDocument) throws(XmlSchemaError) -> XmlSchemaError[>..] {
+        try loader.compile()
+        let run = XsdRun(loader)
+        try run.document(document.root)
+        return run.errors
+    }
+
+    /// Where the document the text is is not as the schemas say; an error
+    /// if it is not well-formed.
+    public fn validate(_ text: String, _ options: XmlOptions = XmlOptions()) throws(XmlSchemaError) -> XmlSchemaError[>..] {
+        var document: XmlDocument? = none
+        do {
+            document = try Xml.parse(text, options)
+        } catch {
+            throw XmlSchemaError("not XML: " + error.description())
+        }
+
+        return try validate(document!)
+    }
+}
+
+let xsdXsi = "http://www.w3.org/2001/XMLSchema-instance"
+
+// One document checked: the errors found, its IDs, and its keys' values.
+final class XsdRun {
+    let loader: XsdLoader
+    var errors: XmlSchemaError[>..] = []
+    var ids: [String: Bool] = [:]
+    var references: String[>..] = []
+    var referencePaths: String[>..] = []
+    var keys: [String: [String: Bool]] = [:]
+
+    init(_ loader: XsdLoader) {
+        self.loader = loader
+    }
+
+    fn error(_ element: XmlElement, _ reason: String) {
+        errors.append(XmlSchemaError(path: xsdElementPath(element), reason))
+    }
+
+    fn document(_ root: XmlElement) throws(XmlSchemaError) {
+        let key = "{\(root.namespace)}\(root.localName)"
+        guard let declared = loader.elements[key] else {
+            error(root, "no element <\(root.name)> is declared")
+            return
+        }
+
+        try element(root, declared)
+        for i in 0..<references.count {
+            if ids[references[i]] == none {
+                errors.append(XmlSchemaError(path: referencePaths[i], "no element has the ID '\(references[i])'"))
+            }
+        }
+    }
+
+    fn element(_ element: XmlElement, _ declared: XsdElement) throws(XmlSchemaError) {
+        if declared.isAbstract {
+            error(element, "<\(element.name)> is abstract")
+            return
+        }
+
+        var simple = declared.simple
+        var complex = declared.complex
+        if let named = element.attribute("type", namespace: xsdXsi) {
+            guard let key = try? loader.qname(named, element) else {
+                error(element, "the type \(named) is not declared")
+                return
+            }
+
+            guard let pair = try? loader.type(key) else {
+                error(element, "the type \(named) is not declared")
+                return
+            }
+
+            let (otherSimple, otherComplex) = pair
+
+            if let other = otherComplex {
+                if complex == none || !other.derives(from: complex) {
+                    error(element, "the type \(named) is not derived from the element's")
+                    return
+                }
+
+                complex = other
+                simple = none
+            } else if let other = otherSimple {
+                let derived = complex == none ? simple != none && other.derives(from: simple) : complex!.name == "anyType" && complex!.namespace == xsdNamespace
+                if !derived {
+                    error(element, "the type \(named) is not derived from the element's")
+                    return
+                }
+
+                simple = other
+                complex = none
+            }
+        }
+
+        if let type = complex {
+            if type.isAbstract {
+                error(element, "the type of <\(element.name)> is abstract")
+                return
+            }
+        }
+
+        let nilled = element.attribute("nil", namespace: xsdXsi)
+        if nilled == "true" || nilled == "1" {
+            if !declared.nillable {
+                error(element, "<\(element.name)> is not nillable")
+                return
+            }
+
+            if declared.fixed != none {
+                error(element, "<\(element.name)> has a fixed value and cannot be nil")
+            }
+
+            for child in element.children {
+                if !xsdIsMarkupAside(child) {
+                    error(element, "<\(element.name)> is nil but not empty")
+                    return
+                }
+            }
+
+            if let type = complex {
+                attributes(element, type)
+            }
+
+            return
+        }
+
+        if let type = complex {
+            try self.complex(element, type, declared)
+        } else {
+            self.simple(element, simple ?? loader.builtins["anySimpleType"]!, declared)
+        }
+
+        try constraints(element, declared)
+    }
+
+    // An element of a simple type: no attributes but the instance's, no
+    // elements, and its text a value of the type.
+    fn simple(_ element: XmlElement, _ type: XsdSimple, _ declared: XsdElement?) {
+        for attribute in element.attributes {
+            if !xsdIsInstanceAttribute(attribute) {
+                errors.append(XmlSchemaError(path: xsdElementPath(element) + "/@" + attribute.name, "the attribute \(attribute.name) is not allowed"))
+            }
+        }
+
+        if !element.elements.isEmpty {
+            error(element, "<\(element.name)> may hold only text")
+            return
+        }
+
+        text(element, type, declared)
+    }
+
+    fn text(_ element: XmlElement, _ type: XsdSimple, _ declared: XsdElement?) {
+        var value = element.text
+        if value.isEmpty && !element.children.contains(where: { $0.element == none && !xsdIsMarkupAside($0) }) {
+            value = declared?.defaultValue ?? declared?.fixed ?? value
+        }
+
+        if let why = type.check(value, element) {
+            error(element, why)
+            return
+        }
+
+        if let fixed = declared?.fixed {
+            if !xsdSame(xsdWhiteSpace(value, type.whiteSpace), xsdWhiteSpace(fixed, type.whiteSpace), type.variety == 0 ? type.primitive : xsdString) {
+                error(element, "'\(value)' is not the fixed value '\(fixed)'")
+            }
+        }
+
+        identify(type, value, xsdElementPath(element))
+    }
+
+    // The IDs a value of the type is, or refers to.
+    fn identify(_ type: XsdSimple, _ value: String, _ path: String) {
+        let kind = type.variety == 1 ? type.item!.identity : type.identity
+        if kind == xsdIdNone {
+            return
+        }
+
+        let normalized = xsdWhiteSpace(value, 2)
+        let all = type.variety == 1 ? xsdItems(normalized) : [normalized]
+        for each in all {
+            if kind == xsdIdId {
+                if ids[each] != none {
+                    errors.append(XmlSchemaError(path: path, "the ID '\(each)' is used twice"))
+                }
+
+                ids[each] = true
+            } else {
+                references.append(each)
+                referencePaths.append(path)
+            }
+        }
+    }
+
+    fn attributes(_ element: XmlElement, _ type: XsdComplex) {
+        for attribute in element.attributes {
+            if xsdIsInstanceAttribute(attribute) {
+                continue
+            }
+
+            let path = xsdElementPath(element) + "/@" + attribute.name
+            var use: XsdAttributeUse? = none
+            for each in type.attributes {
+                if each.attribute.name == attribute.localName && each.attribute.namespace == attribute.namespace && !each.prohibited {
+                    use = each
+                }
+            }
+
+            var declared: XsdAttribute? = none
+            var fixed: String? = none
+            if let use = use {
+                declared = use.attribute
+                fixed = use.fixed
+            } else if let wildcard = type.anyAttribute {
+                if !wildcard.allows(attribute.namespace) {
+                    errors.append(XmlSchemaError(path: path, "the attribute \(attribute.name) is not allowed"))
+                    continue
+                }
+
+                declared = loader.attributes["{\(attribute.namespace)}\(attribute.localName)"]
+                if declared == none && wildcard.process == 0 {
+                    errors.append(XmlSchemaError(path: path, "no attribute \(attribute.name) is declared"))
+                    continue
+                }
+
+                if wildcard.process == 2 {
+                    declared = none
+                }
+            } else {
+                errors.append(XmlSchemaError(path: path, "the attribute \(attribute.name) is not allowed"))
+                continue
+            }
+
+            if let declared = declared {
+                if let why = declared.type.check(attribute.value, element) {
+                    errors.append(XmlSchemaError(path: path, why))
+                    continue
+                }
+
+                if let fixed = fixed {
+                    let type = declared.type
+                    if !xsdSame(xsdWhiteSpace(attribute.value, type.whiteSpace), xsdWhiteSpace(fixed, type.whiteSpace), type.variety == 0 ? type.primitive : xsdString) {
+                        errors.append(XmlSchemaError(path: path, "'\(attribute.value)' is not the fixed value '\(fixed)'"))
+                    }
+                }
+
+                identify(declared.type, attribute.value, path)
+            }
+        }
+
+        for use in type.attributes {
+            if use.isRequired && element.attribute(use.attribute.name, namespace: use.attribute.namespace) == none {
+                error(element, "the attribute \(use.attribute.name) is missing")
+            }
+        }
+    }
+
+    fn complex(_ element: XmlElement, _ type: XsdComplex, _ declared: XsdElement?) throws(XmlSchemaError) {
+        attributes(element, type)
+        if type.content == 1 {
+            if !element.elements.isEmpty {
+                error(element, "<\(element.name)> may hold only text")
+                return
+            }
+
+            text(element, type.simple ?? loader.builtins["anySimpleType"]!, declared)
+            return
+        }
+
+        if type.content == 0 {
+            for child in element.children {
+                if !xsdIsMarkupAside(child) {
+                    error(element, "<\(element.name)> must be empty")
+                    return
+                }
+            }
+
+            return
+        }
+
+        if type.content == 2 {
+            for child in element.children {
+                let text = match child {
+                    case .Text(let value)  => value
+                    case .CData(let value) => value
+                    default                => ""
+                }
+
+                if !xsdWhiteSpace(text, 2).isEmpty {
+                    error(element, "<\(element.name)> may hold no text")
+                    return
+                }
+            }
+        }
+
+        try content(element, type)
+    }
+
+    // The child elements, matched against the type's content model, and
+    // each checked as what it matched.
+    fn content(_ element: XmlElement, _ type: XsdComplex) throws(XmlSchemaError) {
+        if type.automaton == none {
+            type.automaton = try XsdAutomaton.of(type.particle)
+        }
+
+        let automaton = type.automaton!
+        let children = element.elements
+        var matched: XsdParticle?[>..] = []
+        var used: XsdElement?[>..] = []
+        if let all = automaton.all {
+            var seen: Int[>..] = Int[>..](repeating: 0, count: all.particles.count)
+            for child in children {
+                var found = -1
+                for i in 0..<all.particles.count {
+                    if found < 0 {
+                        if let made = all.particles[i].element!.matching(child.localName, child.namespace) {
+                            found = i
+                            used.append(made)
+                        }
+                    }
+                }
+
+                if found < 0 || seen[found] >= all.particles[found].max.max(other: 1) {
+                    error(element, found < 0 ? "<\(child.name)> is not expected here" : "<\(child.name)> is here more than once")
+                    return
+                }
+
+                seen[found] += 1
+                matched.append(all.particles[found])
+            }
+
+            if children.count > 0 || all.min > 0 {
+                for i in 0..<all.particles.count {
+                    if seen[i] < all.particles[i].min {
+                        error(element, "<\(all.particles[i].element!.name)> is missing")
+                        return
+                    }
+                }
+            }
+        } else {
+            var states: Int[>..] = [0]
+            var seen = Bool[>..](repeating: false, count: automaton.targets.count)
+            seen[0] = true
+            automaton.close(&states, &seen)
+            for child in children {
+                var next: Int[>..] = []
+                var nextSeen = Bool[>..](repeating: false, count: automaton.targets.count)
+                var term: XsdParticle? = none
+                var made: XsdElement? = none
+                for from in states {
+                    for j in 0..<automaton.targets[from].count {
+                        let label = automaton.labels[from][j]
+                        if label < 0 {
+                            continue
+                        }
+
+                        let particle = automaton.terms[label]
+                        var fits = false
+                        if let declared = particle.element {
+                            if let found = declared.matching(child.localName, child.namespace) {
+                                fits = true
+                                if term == none {
+                                    made = found
+                                }
+                            }
+                        } else if particle.wildcard!.allows(child.namespace) {
+                            fits = true
+                        }
+
+                        if fits {
+                            if term == none {
+                                term = particle
+                            }
+
+                            let to = automaton.targets[from][j]
+                            if !nextSeen[to] {
+                                nextSeen[to] = true
+                                next.append(to)
+                            }
+                        }
+                    }
+                }
+
+                if term == none {
+                    error(element, "<\(child.name)> where " + expected(automaton, states))
+                    return
+                }
+
+                automaton.close(&next, &nextSeen)
+                states = next
+                matched.append(term)
+                used.append(made)
+            }
+
+            if !states.contains(automaton.accept) {
+                error(element, "the content ends where " + expected(automaton, states))
+                return
+            }
+        }
+
+        for i in 0..<children.count {
+            let child = children[i]
+            if let made = used[i] {
+                try self.element(child, made)
+            } else if let wildcard = matched[i]!.wildcard {
+                if wildcard.process == 2 {
+                    continue
+                }
+
+                if let global = loader.elements["{\(child.namespace)}\(child.localName)"] {
+                    try self.element(child, global)
+                } else if wildcard.process == 0 {
+                    error(child, "no element <\(child.name)> is declared")
+                } else {
+                    try self.complex(child, loader.anyType, none)
+                }
+            }
+        }
+    }
+
+    // What the states could go on with, for a message.
+    fn expected(_ automaton: XsdAutomaton, _ states: Int[>..]) -> String {
+        var names: String[>..] = []
+        for from in states {
+            for j in 0..<automaton.targets[from].count {
+                let label = automaton.labels[from][j]
+                if label >= 0 {
+                    let particle = automaton.terms[label]
+                    var name = "any element"
+                    if let declared = particle.element {
+                        name = declared.namespace.isEmpty ? "<\(declared.name)>" : "<{\(declared.namespace)}\(declared.name)>"
+                    }
+
+                    if !names.contains(name) {
+                        names.append(name)
+                    }
+                }
+            }
+        }
+
+        if names.isEmpty {
+            return "nothing more is expected"
+        }
+
+        return names.joined(separator: " or ") + " is expected"
+    }
+
+    // The element's unique, key and keyref constraints: keys and uniques
+    // first, then the references to keys, which those of the elements in it
+    // may hold.
+    fn constraints(_ element: XmlElement, _ declared: XsdElement) throws(XmlSchemaError) {
+        for pass in 0..<2 {
+            for constraint in declared.constraints {
+                if (constraint.kind == 2) != (pass == 1) {
+                    continue
+                }
+
+                var seen: [String: Bool] = [:]
+                var selected: XPathNode[>..] = []
+                do {
+                    selected = try constraint.selector.select(on: XPathNode(element))
+                } catch {
+                    throw XmlSchemaError("the selector of \(constraint.name): \(error.description())")
+                }
+
+                for node in selected {
+                    var values: String[>..] = []
+                    var complete = true
+                    for field in constraint.fields {
+                        var value: XPathValue? = none
+                        do {
+                            value = try field.evaluate(on: node)
+                        } catch {
+                            throw XmlSchemaError("a field of \(constraint.name): \(error.description())")
+                        }
+
+                        let nodes = value!.nodes ?? []
+                        if nodes.count > 1 {
+                            error(node.element ?? element, "a field of \(constraint.name) is more than one node")
+                            complete = false
+                        } else if nodes.isEmpty {
+                            complete = false
+                        } else {
+                            values.append(xsdWhiteSpace(value!.string, 2))
+                        }
+                    }
+
+                    let place = node.element ?? element
+                    if !complete {
+                        if constraint.kind == 1 {
+                            error(place, "a field of the key \(constraint.name) is missing")
+                        }
+
+                        continue
+                    }
+
+                    let tuple = values.joined(separator: "', '")
+                    if constraint.kind == 2 {
+                        let table = keys[constraint.refer] ?? [:]
+                        if table[tuple] == none {
+                            error(place, "no \(constraint.refer) is '\(tuple)', as \(constraint.name) refers to")
+                        }
+
+                        continue
+                    }
+
+                    if seen[tuple] != none {
+                        error(place, "'\(tuple)' is not unique in \(constraint.name)")
+                    }
+
+                    seen[tuple] = true
+                    var table = keys[constraint.name] ?? [:]
+                    table[tuple] = true
+                    keys[constraint.name] = table
+                }
+            }
+        }
+    }
+}
+
+// Whether the attribute is one every element may have: a namespace
+// declaration, or the instance's own (xsi:type and the rest).
+fn xsdIsInstanceAttribute(_ attribute: XmlAttribute) -> Bool {
+    return attribute.isNamespaceDeclaration || attribute.namespace == xsdXsi
+}
+
+// Whether the node is a comment or processing instruction, which content
+// models leave aside.
+fn xsdIsMarkupAside(_ node: XmlNode) -> Bool {
+    return match node {
+        case .Comment(_)                  => true
+        case .ProcessingInstruction(_, _) => true
+        default                           => false
+    }
+}
+
+// The element's path from the root: each name, with its place among those
+// of the name where there are more than one.
+fn xsdElementPath(_ element: XmlElement) -> String {
+    var steps: String[>..] = []
+    var at: XmlElement? = element
+    while let each = at {
+        var step = each.name
+        if let parent = each.parent {
+            var count = 0
+            var index = 0
+            for sibling in parent.elements {
+                if sibling.name == each.name {
+                    count += 1
+                    if sibling === each {
+                        index = count
+                    }
+                }
+            }
+
+            if count > 1 {
+                step = step + "[\(index)]"
+            }
+        }
+
+        steps.append(step)
+        at = each.parent
+    }
+
+    var path = ""
+    var i = steps.count - 1
+    while i >= 0 {
+        path = path + "/" + steps[i]
+        i -= 1
+    }
+
+    return path
+}

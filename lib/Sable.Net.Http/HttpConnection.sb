@@ -27,6 +27,14 @@ final class Transport: AsyncReader, AsyncWriter {
         return try await tcp.read(upTo: count)
     }
 
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if let secure = tls {
+            return try await secure.read(into: &bytes)
+        }
+
+        return try await tcp.read(into: &bytes)
+    }
+
     fn write(_ bytes: U8[:]) async throws(IoError) {
         if let secure = tls {
             try await secure.write(bytes)
@@ -71,6 +79,10 @@ final class Http1ClientConnection {
 struct OriginConnections {
     var idle: Http1ClientConnection[>..] = []
     var http2: Http2ClientConnection? = none
+    var http3: Http3ClientConnection? = none
+
+    /// The port the origin's Alt-Svc offered HTTP/3 on, at its own host.
+    var http3Port: Int? = none
 
     /// Whether the origin answered in HTTP/1.1 when HTTP/2 was offered, so
     /// that the next connection is not raced for HTTP/2.
@@ -78,7 +90,7 @@ struct OriginConnections {
 }
 
 /// The connections a handler keeps, by origin: HTTP/1.1 ones idle between
-/// requests, and an HTTP/2 one shared by them all.
+/// requests, and an HTTP/2 one and an HTTP/3 one shared by them all.
 @immutable
 final class ConnectionPool {
     let origins: Mutex<Dictionary<String, OriginConnections>> = Mutex(Dictionary<String, OriginConnections>())
@@ -194,6 +206,55 @@ final class ConnectionPool {
         return kept
     }
 
+    /// The HTTP/3 connection to the origin, if one is open and takes more
+    /// requests.
+    fn http3(_ key: String) -> Http3ClientConnection? {
+        return origins.withLock { all in
+            guard let entry = all[key] else {
+                return none
+            }
+
+            if let connection = entry.http3 {
+                if connection.isUsable {
+                    return connection
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// The origin's HTTP/3 connection from now on; one opened while the
+    /// opening lock was held, so no other came first.
+    fn adoptHttp3(_ key: String, _ connection: Http3ClientConnection) {
+        let replaced = origins.withLock { all in
+            var entry = all[key] ?? OriginConnections()
+            let old = entry.http3
+            entry.http3 = connection
+            all[key] = entry
+            return old
+        }
+
+        if let old = replaced {
+            Http3ClientConnection.closeLater(old)
+        }
+    }
+
+    /// What the origin's Alt-Svc said of HTTP/3: the port it is offered
+    /// on, or none where that was cleared.
+    fn noteHttp3(_ key: String, port: Int?) {
+        origins.withLock { all in
+            var entry = all[key] ?? OriginConnections()
+            entry.http3Port = port
+            all[key] = entry
+        }
+    }
+
+    /// The port the origin offered HTTP/3 on, if it did.
+    fn http3Port(_ key: String) -> Int? {
+        return origins.withLock { all in all[key]?.http3Port }
+    }
+
     fn markNoHttp2(_ key: String) {
         origins.withLock { all in
             var entry = all[key] ?? OriginConnections()
@@ -216,6 +277,10 @@ final class ConnectionPool {
 
                 if let shared = entry.http2 {
                     shared.close()
+                }
+
+                if let shared = entry.http3 {
+                    Http3ClientConnection.closeLater(shared)
                 }
             }
 

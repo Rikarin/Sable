@@ -1,0 +1,122 @@
+module SocketTelemetryTests
+
+// What sockets record of themselves where something listens
+// (Instrumentation): a span and a duration for each name looked up, and a
+// span for each TCP connection made. Loopback only.
+
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Net
+import Sable.Testing
+
+fn attribute(_ span: SpanRecord, _ key: String) -> AttributeValue? {
+    for each in span.attributes {
+        if each.key == key {
+            return each.value
+        }
+    }
+
+    return none
+}
+
+@test
+fn aLookupIsASpanAndADuration() async throws {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let reader = MetricReader()
+    let addresses = try await Dns.resolve("localhost")
+    let literal = try await Dns.resolve("127.0.0.1")
+    let data = reader.collect()
+    reader.shutdown()
+    listening.cancel()
+    expect(!addresses.isEmpty && literal.count == 1)
+    let lookups = exporter.spans.filter { $0.name == "DNS lookup" && attribute($0, "dns.question.name") == .Text("localhost") }
+    expect(!lookups.isEmpty && lookups[0].tracer == "Sable.Net")
+    let durations = data.filter { $0.name == "dns.lookup.duration" }
+    require(durations.count == 1)
+    expect(durations[0].point([KeyValue("dns.question.name", "localhost")]) != none)
+    // A literal address is not looked up.
+    expect(exporter.spans.filter { attribute($0, "dns.question.name") == .Text("127.0.0.1") }.isEmpty)
+}
+
+@test
+fn aConnectionRefusedIsAFailedConnectSpan() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let port = listener.port
+    listener.close()
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    var refused = false
+    do {
+        _ = try await TcpStream.connect(SocketAddress(.v4Loopback, port: port))
+    } catch {
+        refused = true
+    }
+
+    listening.cancel()
+    expect(refused)
+    let connects = exporter.spans.filter { $0.name == "socket connect" && attribute($0, "network.peer.port") == .Integer(port) }
+    require(connects.count == 1)
+    expect(attribute(connects[0], "error.type") == .Text("connection_refused") && connects[0].status != .Unset)
+    expect(attribute(connects[0], "network.peer.address") == .Text("127.0.0.1") && attribute(connects[0], "network.type") == .Text("ipv4"))
+}
+
+@test
+fn aNameThatCannotBeAskedIsAFailedLookup() async {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let reader = MetricReader()
+    var failed = false
+    do {
+        _ = try await Dns.resolve("127.1")
+    } catch {
+        failed = true
+    }
+
+    let data = reader.collect()
+    reader.shutdown()
+    listening.cancel()
+    expect(failed)
+    let lookups = exporter.spans.filter { $0.name == "DNS lookup" && attribute($0, "dns.question.name") == .Text("127.1") }
+    require(lookups.count == 1)
+    expect(attribute(lookups[0], "error.type") == .Text("_OTHER") && lookups[0].status != .Unset)
+    let durations = data.filter { $0.name == "dns.lookup.duration" }
+    require(durations.count == 1)
+    expect(durations[0].point([KeyValue("dns.question.name", "127.1"), KeyValue("error.type", "_OTHER")]) != none)
+}
+
+@test
+fn aConnectionToIpv6IsSaidToBe() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v6Loopback, port: 0))
+    let port = listener.port
+    listener.close()
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    do {
+        _ = try await TcpStream.connect(SocketAddress(.v6Loopback, port: port))
+    } catch { }
+
+    listening.cancel()
+    let connects = exporter.spans.filter { $0.name == "socket connect" && attribute($0, "network.peer.port") == .Integer(port) }
+    require(connects.count == 1)
+    expect(attribute(connects[0], "network.type") == .Text("ipv6") && attribute(connects[0], "network.peer.address") == .Text("::1"))
+}
+
+@test
+fn theConnectionsMadeAndAcceptedAreCounted() async throws {
+    let reader = MetricReader()
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let accepting = Task.spawn { try! await listener.accept() }
+    let made = try await TcpStream.connect(SocketAddress(.v4Loopback, port: listener.port))
+    let accepted = await accepting.value
+    made.close()
+    accepted.close()
+    listener.close()
+    let data = reader.collect()
+    reader.shutdown()
+    let established = data.filter { $0.name == "sable.net.connections.established" }
+    require(established.count == 1)
+    let incoming = established[0].point([KeyValue("network.transport", "tcp"), KeyValue("sable.net.connection.direction", "incoming")])
+    let outgoing = established[0].point([KeyValue("network.transport", "tcp"), KeyValue("sable.net.connection.direction", "outgoing")])
+    expect((incoming?.number ?? 0.0) >= 1.0 && (outgoing?.number ?? 0.0) >= 1.0)
+}

@@ -1,0 +1,90 @@
+module Sable.Net.Quic
+
+import Sable.Net
+import Sable.Time
+
+// ECN (RFC 9000 §13.4, RFC 9002 §7.1): this end marks what it sends ECT(0)
+// and counts the codepoints of what it receives, which its ACKs carry. The
+// peer's counts must show the marks arrived — a path that clears them, or
+// drops what is marked, turns marking off — and a count of CE grown is
+// congestion, as a loss would be, with nothing lost.
+
+/// How far an engine is in using ECN on its path.
+enum QuicEcnState: Sendable {
+    /// Not asked for, or the system cannot mark datagrams.
+    Off
+
+    /// Marking, till an ACK shows the marks arrive.
+    Testing
+
+    /// Marking, the path known to carry the marks.
+    Capable
+
+    /// Not marking: the path, or the peer, failed the test.
+    Failed
+}
+
+extension QuicEngine {
+    /// The ECN codepoint the datagrams `poll` gives now are to be sent with:
+    /// ECT(0) while ECN is tested or known to work, none otherwise.
+    public var ecnCodepoint: EcnCodepoint => ecnState == .Testing || ecnState == .Capable ? .Ect0 : .NotEct
+
+    /// Whether the peer's ACKs have shown that the path carries ECN's
+    /// marks.
+    public var isEcnValidated: Bool => ecnState == .Capable
+
+    /// Its datagrams cannot be marked, nor their marks told: no ECN.
+    public mutating fn ecnUnavailable() {
+        ecnState = .Off
+    }
+
+    /// The packets an ACK of the space acknowledged, and the counts it
+    /// carried, checked against what was marked (RFC 9000 §13.4.2.1).
+    mutating fn ecnAcknowledged(_ index: Int, _ acknowledged: SentPacket[:], _ ecn: QuicEcnCounts?, _ now: Instant) {
+        if ecnState != .Testing && ecnState != .Capable {
+            return
+        }
+
+        var marked = 0
+        var newest: Instant? = none
+        for packet in acknowledged {
+            if packet.isEcnMarked {
+                marked += 1
+                newest = packet.time
+            }
+        }
+
+        let before = spaces[index].ecnAcked
+        guard let counts = ecn else {
+            // Marked packets acknowledged with no counts: the marks were
+            // cleared on the way, or the peer does not count them.
+            if marked > 0 {
+                ecnState = .Failed
+            }
+
+            return
+        }
+
+        if counts.ect0 < before.ect0 || counts.ect1 < before.ect1 || counts.ce < before.ce {
+            // An ACK older than one already taken: no matter.
+            return
+        }
+
+        spaces[index].ecnAcked = counts
+        // Fewer marks counted than packets marked newly acknowledged, or
+        // ECT(1), which this end never sends, counted: the path or the
+        // peer cannot be trusted with ECN.
+        if counts.ect0 - before.ect0 + counts.ce - before.ce < marked || counts.ect1 > 0 {
+            ecnState = .Failed
+            return
+        }
+
+        if marked > 0 {
+            ecnState = .Capable
+        }
+
+        if counts.ce > before.ce, let sent = newest {
+            congestion.congestionEvent(sent: sent, now: now)
+        }
+    }
+}

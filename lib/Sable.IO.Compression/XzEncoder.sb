@@ -1,0 +1,425 @@
+module Sable.IO.Compression
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.IO.Hashing
+
+/// Bytes compressed to xz as they come: one stream of one block of LZMA2,
+/// after the filters given, with the check given (CRC-64 by default, as `xz`
+/// has). A flush ends the LZMA2 chunk there, so that what was given can be
+/// decompressed, but for the last few bytes a branch filter holds until it
+/// sees what follows them.
+///
+/// With 'threads' (`xz -T`), or a 'blockSize', the stream is of blocks of
+/// that many bytes, each compressed on its own, so several at a time: a
+/// little larger, as no block sees what is before it, and held until a
+/// block for each thread is full, or a flush or the end. Each is the same
+/// whatever the threads, so the stream is too.
+///
+/// ```sable
+/// let encoder = XzEncoder(level: 1)
+/// var packed = ByteBuffer()
+/// encoder.compress([1, 2, 3], into: &packed)
+/// encoder.finish(into: &packed)
+/// assert(try! Xz.decompress(packed.bytes) == [1, 2, 3])
+/// ```
+public final class XzEncoder: Compressor {
+    let level: LzmaLevel
+    let check: XzCheck
+    let filterList: XzFilter[>..]
+    let dictionary: Int
+    let expected: Int
+    var core: LzmaEncoderCore?
+    var writer: Lzma2Writer?
+
+    /// The filters as they run, in the order they are applied, and how far
+    /// each has run, as places in the core's bytes.
+    var filters: XzFilterState[>..]
+    var done: Int[>..]
+
+    var crc32: Crc32
+    var crc64: Crc64
+    var sha256: Sha256
+    var length: Int
+
+    /// How many bytes have been written, and where the block began in them;
+    /// what an output's count is less, in this call.
+    var written: Int
+    var shift: Int
+    var blockStart: Int
+    var headerSize: Int
+    var hasBegun: Bool
+    var isFinished: Bool
+
+    /// Where the stream is of blocks: how many are compressed at once, and
+    /// how large; what waits for its block, and each block's sizes, for the
+    /// index.
+    let threads: Int
+    let blockSize: Int
+    let levelNumber: Int
+    var pending: U8[>..]
+    var records: (Int, Int)[>..]
+
+    /// At level 6, as `xz` is by default.
+    public convenience init() {
+        self.init(level: 6)
+    }
+
+    /// At a level from 0 to 9: dictionaries of 256 KiB to 64 MiB, and from 9
+    /// on, searches four to 512 places for each match; with a check, and
+    /// filters before LZMA2, the first applied first, as `xz --x86 --lzma2`
+    /// lists them.
+    ///
+    /// With 'threads' above 1, or a 'blockSize', in blocks of that many bytes
+    /// (three dictionaries, as `xz -T` has, and 1 MiB at least, by default),
+    /// so many compressed at a time.
+    ///
+    /// ```sable
+    /// let text = "so so so so so so so so so so ".repeated(10_000).utf8Bytes()
+    /// let encoder = XzEncoder(level: 1, threads: 4, blockSize: 65536)
+    /// var packed = ByteBuffer()
+    /// encoder.compress(text, into: &packed)
+    /// encoder.finish(into: &packed)
+    /// assert(try! Xz.decompress(packed.bytes) == text)
+    /// ```
+    public convenience init(level: Int, check: XzCheck = .Crc64, filters: XzFilter[:] = [], threads: Int = 1, blockSize: Int? = none) {
+        self.init(level: level, check: check, filters: filters, expected: -1, threads: threads, blockSize: blockSize)
+    }
+
+    /// The same, for about 'expected' bytes where that is known: a
+    /// dictionary no larger than they need.
+    init(level: Int, check: XzCheck, filters: XzFilter[:], expected: Int, threads: Int = 1, blockSize: Int? = none) {
+        precondition(threads >= 1, "\(threads) threads")
+        precondition((blockSize ?? 1) >= 1, "blocks of \(blockSize ?? 0) bytes")
+        precondition(filters.count <= 3, "\(filters.count) filters, of the three xz allows")
+        for filter in filters {
+            if case .Delta(let distance) = filter {
+                precondition(distance >= 1 && distance <= 256, "a delta of \(distance)")
+            }
+        }
+
+        self.level = LzmaLevel(level)
+        self.check = check
+        filterList = filters.toArray()
+        var size = self.level.dictionary
+        if expected >= 0 {
+            // The least size xz can say that holds them all.
+            var byte = 0
+            while byte < 40 && Lzma2Chunks.dictionarySize(byte) < expected {
+                byte += 1
+            }
+
+            let fits = Lzma2Chunks.dictionarySize(byte)
+            size = fits < size ? fits : size
+        }
+
+        dictionary = size
+        self.expected = expected
+        core = none
+        writer = none
+        self.filters = []
+        done = []
+        crc32 = Crc32()
+        crc64 = Crc64(.Xz)
+        sha256 = Sha256()
+        length = 0
+        written = 0
+        shift = 0
+        blockStart = 0
+        headerSize = 0
+        hasBegun = false
+        isFinished = false
+        self.threads = threads
+        levelNumber = level
+        if let size = blockSize {
+            self.blockSize = size
+        } else if threads > 1 {
+            self.blockSize = 3 * self.level.dictionary < 1 << 20 ? 1 << 20 : 3 * self.level.dictionary
+        } else {
+            self.blockSize = 0
+        }
+
+        pending = []
+        records = []
+    }
+
+    /// Whether the stream is of blocks of 'blockSize'.
+    var isBlocked: Bool => blockSize > 0
+
+    public fn compress(_ source: U8[:], into output: inout ByteBuffer) {
+        precondition(!isFinished, "compressing after the end of the stream")
+        if source.count == 0 {
+            return
+        }
+
+        shift = written - output.count
+        if !hasBegun {
+            self.begin(into: &output)
+        }
+
+        if isBlocked {
+            pending.append(contentsOf: source)
+            if pending.count >= blockSize * threads {
+                self.compressBlocks(all: false, into: &output)
+            }
+
+            written = output.count + shift
+            return
+        }
+
+        if core == none {
+            self.beginBlock(into: &output)
+        }
+
+        match check {
+            case .None   => { }
+            case .Crc32  => { crc32.update(source) }
+            case .Crc64  => { crc64.update(source) }
+            case .Sha256 => { sha256.update(source) }
+        }
+
+        length += source.count
+        let core = self.core!
+        let writer = self.writer!
+        var index = 0
+        while index < source.count {
+            var room = core.makeRoom()
+            if room == 0 {
+                writer.write(until: core.filled - lzmaMaxMatch, into: &output)
+                room = core.makeRoom()
+            }
+
+            let n = source.count - index < room ? source.count - index : room
+            unsafe {
+                NativeMemory.copy(from: source[index..<index + n], to: RawPtr<U8>(address: core.givenAddress))
+            }
+
+            core.given += n
+            index += n
+            self.runFilters(isEnding: false)
+        }
+
+        if core.filled - core.position >= (1 << 21) + lzmaMaxMatch {
+            writer.write(until: core.filled - lzmaMaxMatch, into: &output)
+        }
+
+        written = output.count + shift
+    }
+
+    /// The filters run over what is given, each on what the one before it
+    /// has done; where 'isEnding', what each holds back as it is.
+    fn runFilters(isEnding: Bool) {
+        let core = self.core!
+        if filters.count == 0 {
+            core.filled = core.given
+            return
+        }
+
+        unsafe {
+            let base = core.buffer.address - core.origin
+            var boundary = core.given
+            var k = 0
+            while k < filters.count {
+                done[k] += filters[k].run(base + done[k], boundary - done[k])
+                if isEnding {
+                    done[k] = boundary
+                }
+
+                boundary = done[k]
+                k += 1
+            }
+
+            core.filled = boundary
+        }
+    }
+
+    /// The stream's header: its magic, its flags and their CRC.
+    fn begin(into output: inout ByteBuffer) {
+        hasBegun = true
+        output.write(bytes: [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00, U8(check.id)])
+        output.write(bytes: Crc32.hash([0x00, U8(check.id)]).littleEndianBytes())
+    }
+
+    /// The block's header, and what encodes it.
+    fn beginBlock(into output: inout ByteBuffer) {
+        let core = LzmaEncoderCore(level: level, dictionary: dictionary, expected: expected)
+        self.core = core
+        writer = Lzma2Writer(core)
+        filters = filterList.map { XzFilterState($0, encoding: true) }
+        done = Int[>..](repeating: 0, count: filterList.count)
+        var header = ByteBuffer()
+        header.writeU8(0)
+        header.writeU8(U8(filterList.count))
+        for filter in filterList {
+            header.writeU8(U8(filter.id))
+            if case .Delta(let distance) = filter {
+                header.writeU8(1)
+                header.writeU8(U8(distance - 1))
+            } else {
+                header.writeU8(0)
+            }
+        }
+
+        header.writeU8(0x21)
+        header.writeU8(1)
+        var byte = 0
+        while Lzma2Chunks.dictionarySize(byte) < dictionary {
+            byte += 1
+        }
+
+        header.writeU8(U8(byte))
+        while header.count % 4 != 0 {
+            header.writeU8(0)
+        }
+
+        var bytes = header.takeBytes()
+        bytes[0] = U8(bytes.count / 4)
+        let crc = Crc32.hash(bytes)
+        bytes.append(contentsOf: crc.littleEndianBytes())
+        headerSize = bytes.count
+        blockStart = output.count + shift
+        output.write(bytes: bytes)
+    }
+
+    /// The blocks of what is pending compressed, a thread each, and written
+    /// in their order: all of them, or those that are full.
+    fn compressBlocks(all: Bool, into output: inout ByteBuffer) {
+        var parts: U8[>..][>..] = []
+        var at = 0
+        while pending.count - at >= blockSize || all && at < pending.count {
+            let end = pending.count - at < blockSize ? pending.count : at + blockSize
+            parts.append(pending[at..<end].toArray())
+            at = end
+        }
+
+        pending = pending[at...].toArray()
+        let level = levelNumber
+        let check = self.check
+        let filters = filterList
+        let degree = threads
+        var done: (U8[>..], Int, Int)[>..] = []
+        var i = 0
+        while i < parts.count {
+            let batch = parts[i..<(parts.count - i < degree ? parts.count : i + degree)].toArray()
+            if batch.count == 1 {
+                done.append(XzEncoder.block(batch[0], level, check, filters))
+            } else {
+                done.append(contentsOf: batch.parallel.withDegree(degree).map { XzEncoder.block($0, level, check, filters) })
+            }
+
+            i += batch.count
+        }
+
+        for (bytes, unpadded, length) in done {
+            output.write(bytes: bytes)
+            records.append((unpadded, length))
+        }
+    }
+
+    /// A block of its own of the bytes, as xz has it, and its sizes for the
+    /// index: unpadded, and of what it holds.
+    static fn block(_ bytes: U8[>..], _ level: Int, _ check: XzCheck, _ filters: XzFilter[>..]) -> (U8[>..], Int, Int) {
+        let encoder = XzEncoder(level: level, check: check, filters: filters, expected: bytes.count)
+        var output = ByteBuffer()
+        encoder.hasBegun = true
+        encoder.compress(bytes, into: &output)
+        let record = encoder.endBlock(into: &output)!
+        return (output.takeBytes(), record.0, record.1)
+    }
+
+    public fn flush(into output: inout ByteBuffer) {
+        precondition(!isFinished, "flushing after the end of the stream")
+        if isBlocked {
+            shift = written - output.count
+            self.compressBlocks(all: true, into: &output)
+            written = output.count + shift
+            return
+        }
+
+        if let core = self.core {
+            shift = written - output.count
+            writer!.write(until: core.filled, into: &output)
+            written = output.count + shift
+        }
+    }
+
+    public fn finish(into output: inout ByteBuffer) {
+        precondition(!isFinished, "the stream is finished already")
+        shift = written - output.count
+        if !hasBegun {
+            self.begin(into: &output)
+        }
+
+        if isBlocked {
+            self.compressBlocks(all: true, into: &output)
+        } else if let record = self.endBlock(into: &output) {
+            records.append(record)
+        }
+
+        // The index: how many blocks, and each one's sizes.
+        var index = ByteBuffer()
+        index.writeU8(0)
+        xzWriteNumber(records.count, into: &index)
+        for (unpadded, total) in records {
+            xzWriteNumber(unpadded, into: &index)
+            xzWriteNumber(total, into: &index)
+        }
+
+        while index.count % 4 != 0 {
+            index.writeU8(0)
+        }
+
+        let indexBytes = index.takeBytes()
+        output.write(bytes: indexBytes)
+        output.write(bytes: Crc32.hash(indexBytes).littleEndianBytes())
+
+        // The footer: its CRC, the index's size, the flags and the magic.
+        var footer = ByteBuffer()
+        footer.write(bytes: U32((indexBytes.count + 4) / 4 - 1).littleEndianBytes())
+        footer.write(bytes: [0x00, U8(check.id)])
+        let footerBytes = footer.takeBytes()
+        output.write(bytes: Crc32.hash(footerBytes).littleEndianBytes())
+        output.write(bytes: footerBytes)
+        output.write(bytes: [0x59, 0x5A])
+        isFinished = true
+    }
+
+    /// The block ended, its padding and check after it: its sizes for the
+    /// index, unpadded and of what it holds; none where there is no block.
+    fn endBlock(into output: inout ByteBuffer) -> (Int, Int)? {
+        var records: (Int, Int)? = none
+        if let core = self.core {
+            self.runFilters(isEnding: true)
+            writer!.write(until: core.filled, into: &output)
+            output.writeU8(0)
+            let packed = output.count + shift - blockStart - headerSize
+            while (output.count + shift - blockStart) % 4 != 0 {
+                output.writeU8(0)
+            }
+
+            match check {
+                case .None   => { }
+                case .Crc32  => { output.write(bytes: crc32.value.littleEndianBytes()) }
+                case .Crc64  => { output.write(bytes: crc64.value.littleEndianBytes()) }
+                case .Sha256 => { output.write(bytes: sha256.finalize().bytes) }
+            }
+
+            records = (headerSize + packed + XzCheck.size(check.id), length)
+            self.core = none
+            writer = none
+        }
+
+        return records
+    }
+}
+
+/// A number as xz writes it, 7 bits a byte, the low first.
+fn xzWriteNumber(_ value: Int, into output: inout ByteBuffer) {
+    var v = value
+    while v >= 0x80 {
+        output.writeU8(U8(v & 0x7F | 0x80))
+        v = v >> 7
+    }
+
+    output.writeU8(U8(v))
+}

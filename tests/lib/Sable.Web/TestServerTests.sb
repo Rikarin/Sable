@@ -1,0 +1,164 @@
+module TestServerTests
+
+// Sable.Web's TestServer and TestApplication: an application tested in
+// memory through HttpClient, with its services and configuration changed,
+// its cookies kept, its WebSockets, and on a real port. Tested with
+// '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web
+
+import Sable.Concurrency
+import Sable.Configuration
+import Sable.DependencyInjection
+import Sable.Net
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Testing
+import Sable.Web
+import Sable.Web.Server
+
+@derive(Serializable, Equatable, Debug)
+struct Note: Sendable {
+    var id: Int
+    var text: String
+}
+
+/// What the program's notes are kept by: a test replaces it.
+protocol NoteStore: Sendable {
+    fn all() -> Note[>..]
+}
+
+@immutable
+final class RealNotes: NoteStore {
+    init() { }
+
+    fn all() -> Note[>..] {
+        return [Note(id: 1, text: "from the database")]
+    }
+}
+
+@immutable
+final class FakeNotes: NoteStore {
+    init() { }
+
+    fn all() -> Note[>..] {
+        return [Note(id: 7, text: "from the test")]
+    }
+}
+
+/// The program's own setup and routes, as its main makes them.
+fn configure(_ builder: WebApplicationBuilder) {
+    builder.services.addSingleton((any NoteStore).self, value: RealNotes())
+}
+
+fn routes(_ app: WebApplication) {
+    app.get("/notes") { (store: Service<any NoteStore>) in JsonBody(store.value.all()) }
+    app.get("/greeting") { (context: RequestContext) in
+        let configuration = try context.service(Configuration.self)
+        return configuration.value("Greeting") ?? "none"
+    }
+
+    app.post("/echo") { (body: Body, headers: HttpHeaders) in "\(headers["Content-Type"] ?? "") \(headers["Content-Length"] ?? "") \(body.text)" }
+    app.get("/login") { () -> HttpResponse in
+        var response = HttpResponse(.ok, body: HttpBody(text: "in"))
+        response.headers.add("Set-Cookie", "session=abc; Path=/")
+        return response
+    }
+
+    app.get("/me") { (context: RequestContext) in context.cookie("session") ?? "nobody" }
+    app.get("/chat") { (request: HttpServerRequest) -> HttpResponse in
+        return request.upgrade { connection in
+            guard let socket = try? await WebSocket.accept(connection.head, reader: connection.reader, writer: connection.writer) else {
+                return
+            }
+
+            while true {
+                guard let got = try? await socket.receive(), let message = got else {
+                    return
+                }
+
+                if case .Text(let words) = message {
+                    try? await socket.send(text: "echo: \(words)")
+                }
+            }
+        }
+    }
+}
+
+@test
+fn theProgramsServicesAreReplacedForATest() async throws {
+    let real = try await TestApplication.build(configure, routes: routes)
+    expect(try await real.client().get("/notes").body.json(Note[>..].self) == [Note(id: 1, text: "from the database")])
+    let test = try await TestApplication.build(configure, overriding: { services in
+        services.replaceSingleton((any NoteStore).self, value: FakeNotes())
+    }, routes: routes)
+
+    expect(try await test.client().get("/notes").body.json(Note[>..].self) == [Note(id: 7, text: "from the test")])
+}
+
+@test
+fn configurationIsGivenForATest() async throws {
+    let test = try await TestApplication.build(configuration: ["Greeting": "hello from the test"], configure, routes: routes)
+    expect(try await test.client().getText("/greeting") == "hello from the test")
+}
+
+@test
+fn aRequestsBodyAndFieldsReachTheApplication() async throws {
+    let test = try await TestApplication.build(configure, routes: routes)
+    let response = try await test.client().post("/echo", body: HttpBody(text: "hi", contentType: "text/x"))
+    expect(try await response.body.text() == "text/x 2 hi")
+    expect(response.url?.path == "/echo")
+    let missing = try await test.client().get("/nothing")
+    expect(missing.status == .notFound)
+}
+
+@test
+fn cookiesAreKeptAsABrowserKeepsThem() async throws {
+    let test = try await TestApplication.build(configure, routes: routes)
+    let client = test.client()
+    expect(try await client.getText("/me") == "nobody")
+    _ = try await client.getText("/login")
+    expect(try await client.getText("/me") == "abc")
+    expect(try await test.client(cookies: false).getText("/me") == "nobody")
+    var headers = HttpHeaders()
+    headers.add("Cookie", "session=given")
+    expect(try await test.client(defaultHeaders: headers).getText("/me") == "given")
+}
+
+@test
+fn aWebSocketIsTalkedToInMemory() async throws {
+    let test = try await TestApplication.build(configure, routes: routes)
+    let socket = try await test.webSocket("/chat")
+    try await socket.send(text: "hi")
+    let reply = try await socket.receive()
+    if case .Text(let words) = reply! {
+        expect(words == "echo: hi")
+    } else {
+        fail("no text came back")
+    }
+
+    try await socket.close()
+    await expectThrows { _ = try await test.webSocket("/notes") }
+}
+
+@test
+fn theApplicationIsServedOnAPortToo() async throws {
+    let test = try await TestApplication.build(configure, routes: routes)
+    let base = try await test.listen()
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: options)
+    let text = try await HttpClient(connections).getText(base + "/greeting")
+    expect(text == "none")
+    connections.closeConnections()
+    test.stop()
+}
+
+@test
+fn anApplicationOfNoHostIsTestedInMemoryAlone() async throws {
+    let app = WebApplication()
+    app.get("/") { () in "bare" }
+    let test = TestApplication(app)
+    expect(try await test.client().getText("/") == "bare")
+    expect((try? await test.listen()) == none)
+    test.stop()
+}

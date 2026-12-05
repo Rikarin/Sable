@@ -595,11 +595,13 @@ public sealed partial class Compilation {
     ///     which the driver has (and a test holds to this).
     /// </summary>
     public static readonly IReadOnlyList<(string Module, IReadOnlyList<string> Types, IReadOnlyList<string> Members)> LibraryGeneratorAttributes = [
-        ("Sable.DependencyInjection", ["injectable", "container"], ["keyed", "inject", "include", "singleton", "scoped", "transient"]),
+        ("Sable.DependencyInjection", ["injectable", "container", "interceptable"], ["keyed", "inject", "include", "singleton", "scoped", "transient"]),
         ("Sable.Diagnostics", ["events"], ["event"]),
         ("Sable.Localization", ["localizable"], []),
-        ("Sable.Syntax", ["syntax"], ["base", "category", "kinds", "trivia"]),
+        ("Sable.Serialize.Protobuf", ["protobuf"], []),
+        ("Sable.Syntax", ["syntax"], ["base", "body", "category", "kinds", "text", "tokens", "trivia"]),
         ("Sable.Testing", ["mockable"], []),
+        ("Sable.Web", ["controller"], ["allowAnonymous", "apiVersion", "authorize", "body", "consumes", "delete", "filter", "get", "header", "patch", "post", "produces", "put", "query", "route", "service"]),
     ];
 
     /// <summary>

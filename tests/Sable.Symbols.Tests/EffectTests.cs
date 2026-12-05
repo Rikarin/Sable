@@ -42,6 +42,24 @@ public sealed class EffectTests {
         );
 
     [Fact]
+    public void WhatACatchGetsOfATypedAndAnUntypedThrowIsAnyError() =>
+        AssertClean(
+            """
+            fn loose() throws -> String { return "x" }
+            fn probe() -> String {
+                do {
+                    _ = try read("a")
+                    return try loose()
+                } catch {
+                    let caught: any Error = error
+                    _ = caught
+                    return ""
+                }
+            }
+            """
+        );
+
+    [Fact]
     public void TryMarksIt() =>
         AssertClean(
             """

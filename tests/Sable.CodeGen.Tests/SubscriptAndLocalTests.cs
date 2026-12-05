@@ -361,6 +361,27 @@ public sealed class SubscriptAndLocalTests {
         );
 
     [Fact]
+    public void AnIndexOfASubscriptWrittenBackIsDestroyedEachTurn() =>
+        // 'd[key]!.append(x)' reads the value out, changes it and sets it
+        // back, the key kept in a slot of its own between: emptied once the
+        // setter has it, or a loop's next turn finds it full (and a String
+        // key leaked).
+        Prints(
+            "3 2\n",
+            "",
+            """
+            var groups: Dictionary<String, Int[>..]> = Dictionary<String, Int[>..]>()
+            groups["a"] = []
+            groups["b"] = []
+            for i in 0..<5 {
+                let key = i % 2 == 0 ? "a" : "b"
+                groups[key]!.append(i)
+            }
+
+            print("\(groups["a"]!.count) \(groups["b"]!.count)")
+            """);
+
+    [Fact]
     public void AClosureCapturesAnInoutParameterByCopyInCopyOut() =>
         // The closures share a box holding the parameter's value; it is
         // written back to the caller's storage when the call ends, by a

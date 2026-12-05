@@ -1,0 +1,100 @@
+module Sable.IO.Compression
+
+/// LZMA2 alone, without xz's container: its chunks to the end chunk, as
+/// 7-Zip's archives hold it, with the dictionary size they give beside it.
+///
+/// ```sable
+/// let decoder = Lzma2Decoder(dictionarySize: 1 << 16)
+/// var bytes = ByteBuffer()
+/// // A chunk of three bytes stored as they are, then the end.
+/// let step = try! decoder.decompress([0x01, 0x00, 0x02, 1, 2, 3, 0x00], into: &bytes)
+/// assert(step.status == .Finished && bytes.bytes == [1, 2, 3])
+/// ```
+public final class Lzma2Decoder: Decompressor {
+    let limits: DecompressionLimits
+    let dictionarySize: Int
+    let maximumWindow: Int
+    var input: InputBuffer
+    var window: OutputWindow
+    let chunks: Lzma2Chunks
+    var hasBegun: Bool
+    var totalRead: Int
+    var totalWritten: Int
+
+    /// With a dictionary of 8 MiB.
+    public convenience init() {
+        self.init(dictionarySize: 1 << 23)
+    }
+
+    /// With a dictionary of so many bytes, decompressing no more than the
+    /// limits, and refusing a dictionary larger than 'maximumWindow' bytes
+    /// (`.WindowTooLarge`).
+    public init(dictionarySize: Int, limits: DecompressionLimits = DecompressionLimits(), maximumWindow: Int = 1 << 30) {
+        precondition(dictionarySize >= 0, "a dictionary of \(dictionarySize) bytes")
+        self.limits = limits
+        self.dictionarySize = dictionarySize < 4096 ? 4096 : dictionarySize
+        self.maximumWindow = maximumWindow
+        input = InputBuffer(capacity: 65536)
+        window = OutputWindow(history: 0, room: 65536)
+        chunks = Lzma2Chunks()
+        hasBegun = false
+        totalRead = 0
+        totalWritten = 0
+    }
+
+    public static var isConcatenable: Bool => false
+
+    public var isFinished: Bool => chunks.isDone && window.pending == 0
+
+    public fn decompress(_ source: U8[:], into output: inout ByteBuffer, limit: Int) throws(CompressionError) -> CompressionProgress {
+        precondition(limit >= 0, "a limit of \(limit) bytes")
+        if !hasBegun {
+            if dictionarySize > maximumWindow {
+                throw .WindowTooLarge(bytes: dictionarySize)
+            }
+
+            window.setHistory(dictionarySize, total: Int.max)
+            hasBegun = true
+        }
+
+        var consumed = 0
+        var produced = 0
+        while true {
+            produced += window.drain(into: &output, limit: limit - produced)
+            if window.pending > 0 {
+                let back = input.giveBack()
+                totalRead -= back
+                return CompressionProgress(consumed: consumed - back, produced: produced, status: .NeedsOutput)
+            }
+
+            if chunks.isDone {
+                let back = input.giveBack()
+                totalRead -= back
+                return CompressionProgress(consumed: consumed - back, produced: produced, status: .Finished)
+            }
+
+            // Nothing is pending before a chunk, and what it wrote is after
+            // it, wherever the window moved it to.
+            if try chunks.step(&input, &window) {
+                totalWritten += window.pending
+                if !limits.allows(written: totalWritten, read: totalRead - input.count) {
+                    throw .LimitExceeded
+                }
+
+                continue
+            }
+
+            if input.count >= Lzma2Chunks.largestChunk {
+                throw .Corrupt("an LZMA2 chunk larger than there can be")
+            }
+
+            let taken = consumed < source.count ? input.fill(source, from: consumed) : 0
+            if taken == 0 {
+                return CompressionProgress(consumed: consumed, produced: produced, status: .NeedsInput)
+            }
+
+            consumed += taken
+            totalRead += taken
+        }
+    }
+}

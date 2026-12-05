@@ -492,6 +492,142 @@ public sealed class HeapTests {
         Assert.InRange(long.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture), 1, 32 * 1024);
     }
 
+    /// <summary>
+    ///     A chain a million objects long, through an array of children and
+    ///     through an optional field, is let go of from its head without a
+    ///     million releases nested in one another (#510): past a depth the
+    ///     rest wait on a list the outermost release destroys. Leak-checked
+    ///     both ways, and natively with SABLE_CHECK_SHARED too.
+    /// </summary>
+    [Fact]
+    public void AChainAMillionObjectsDeepIsLetGoOfWithoutOverflowingTheStack() {
+        var source = Program(
+            """
+            final class Node {
+                var children: Node[>..] = []
+                var next: Node? = none
+                init() {}
+            }
+            """,
+            """
+                let depth = 1000000
+                var top: Node? = Node()
+                var deepest = top!
+                var at = 1
+                while at < depth {
+                    let child = Node()
+                    deepest.children.append(child)
+                    deepest = child
+                    at += 1
+                }
+                deepest = Node()
+                top = none
+                print("children released")
+                var head: Node? = Node()
+                var last = head!
+                at = 1
+                while at < depth {
+                    let next = Node()
+                    last.next = next
+                    last = next
+                    at += 1
+                }
+                last = Node()
+                head = none
+                print("next released")
+            """
+        );
+        const string expected = "children released\nnext released\n";
+        Assert.Equal(expected, AssertAgree(source, stepLimit: 200_000_000).Stdout);
+        if (CanBuild && NativeMode.Wanted) {
+            Assert.Equal(expected, BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_CHECK_SHARED"] = "1" }).Stdout);
+        }
+    }
+
+    /// <summary>
+    ///     A chain deeper than releases nest still has its deinits run head
+    ///     first, each seeing what it holds unowned and a weak reference to
+    ///     the head as none; and the leaves of a deep tree, some of which wait
+    ///     to be destroyed, go in the same order natively and interpreted.
+    /// </summary>
+    [Fact]
+    public void ADeepChainsDeinitsRunInOrderWithWeakAndUnownedReferences() =>
+        Prints(
+            "bye 0 root none\nbye 1 root none\nbye 298 root none\nbye 299 root none\nleaf 0\nleaf 50\nleaf 100\nleaf 150\nroot gone\n",
+            """
+            final class Root {
+                let name: String
+                init(_ name: String) {
+                    self.name = name
+                }
+                deinit {
+                    print(name + " gone")
+                }
+            }
+
+            final class Link {
+                let id: Int
+                unowned var root: Root
+                weak var head: Link? = none
+                var next: Link? = none
+                init(_ id: Int, _ root: Root) {
+                    self.id = id
+                    self.root = root
+                }
+                deinit {
+                    if id >= 0 && (id < 2 || id > 297) {
+                        print("bye \(id) \(root.name) \(head == none ? "none" : "some")")
+                    }
+                }
+            }
+
+            final class Leaf {
+                let id: Int
+                init(_ id: Int) {
+                    self.id = id
+                }
+                deinit {
+                    if id % 50 == 0 {
+                        print("leaf \(id)")
+                    }
+                }
+            }
+
+            final class Branch {
+                var children: Branch[>..] = []
+                var leaves: Leaf[>..] = []
+                init() {}
+            }
+            """,
+            """
+                let root = Root("root")
+                var head: Link? = Link(0, root)
+                var last = head!
+                var at = 1
+                while at < 300 {
+                    let next = Link(at, root)
+                    next.head = head
+                    last.next = next
+                    last = next
+                    at += 1
+                }
+                last = Link(-1, root)
+                head = none
+                var tree: Branch? = Branch()
+                var deepest = tree!
+                at = 0
+                while at < 200 {
+                    let child = Branch()
+                    deepest.leaves.append(Leaf(at))
+                    deepest.children.append(child)
+                    deepest = child
+                    at += 1
+                }
+                deepest = Branch()
+                tree = none
+            """
+        );
+
     static string Before(string text, string marker) => text.IndexOf(marker, StringComparison.Ordinal) is var at and >= 0 ? text[..at] : text;
 
     static string Root {

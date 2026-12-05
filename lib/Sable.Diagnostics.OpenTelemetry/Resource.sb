@@ -1,0 +1,371 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Process
+import Sable.Serialize
+
+/// What makes the telemetry: the service, its version, the process, the
+/// host, the container, as attributes by OpenTelemetry's semantic
+/// conventions. Every span, metric and log record exported carries it.
+/// OpenTelemetry's Resource, .NET's `ResourceBuilder`; `detect` is its
+/// detectors.
+///
+/// ```sable
+/// let resource = Resource([KeyValue("service.name", "orders")]).merging([KeyValue("service.version", "1.4.2")])
+/// assert(resource.serviceName == "orders")
+/// assert(resource["service.version"] == .Text("1.4.2"))
+/// ```
+@derive(Equatable, Debug)
+public struct Resource: Sendable {
+    /// The attributes, one of each key.
+    public let attributes: KeyValue[>..]
+
+    public init(_ attributes: KeyValue[>..] = []) {
+        var all: KeyValue[>..] = []
+        for attribute in attributes {
+            Resource.set(&all, attribute)
+        }
+
+        self.attributes = all
+    }
+
+    /// The value of the key, if it has one.
+    public subscript(_ key: String) -> AttributeValue? {
+        get {
+            for attribute in attributes {
+                if attribute.key == key {
+                    return attribute.value
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// The service's name: 'service.name', or "unknown_service".
+    public var serviceName: String {
+        get {
+            if let name = self["service.name"] {
+                return name.description()
+            }
+
+            return "unknown_service"
+        }
+    }
+
+    /// This resource with the other's attributes, which win where both
+    /// have a key.
+    public fn merging(_ other: Resource) -> Resource {
+        return merging(other.attributes)
+    }
+
+    /// This resource with the attributes, which win where both have a key.
+    public fn merging(_ attributes: KeyValue[>..]) -> Resource {
+        var all = self.attributes
+        for attribute in attributes {
+            Resource.set(&all, attribute)
+        }
+
+        return Resource(all)
+    }
+
+    /// The SDK's own attributes: 'telemetry.sdk.name' "sable",
+    /// 'telemetry.sdk.language' "sable", and its version.
+    public static var sdk: Resource {
+        get {
+            return Resource([
+                KeyValue("telemetry.sdk.name", "sable"), KeyValue("telemetry.sdk.language", "sable"),
+                KeyValue("telemetry.sdk.version", OpenTelemetry.version),
+            ])
+        }
+    }
+
+    /// What can be told of this process without asking anything beyond it:
+    /// the SDK's attributes; the process ('process.pid',
+    /// 'process.executable.name'); the host ('host.name', 'host.arch') and
+    /// its system ('os.type'); the container's id, from /proc/self/cgroup
+    /// on Linux; Kubernetes' pod, namespace and node, as the downward API
+    /// sets KUBERNETES_SERVICE_HOST, POD_NAME, POD_NAMESPACE and NODE_NAME;
+    /// then OTEL_RESOURCE_ATTRIBUTES, and OTEL_SERVICE_NAME, which wins.
+    /// 'service.name' is "unknown_service:" and the executable's name
+    /// unless one of those names it. The environment is the process's
+    /// unless given.
+    ///
+    /// ```sable
+    /// let resource = Resource.detect(environment: ["OTEL_SERVICE_NAME": "orders", "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment.name=prod"])
+    /// assert(resource.serviceName == "orders")
+    /// assert(resource["deployment.environment.name"] == .Text("prod"))
+    /// assert(resource["telemetry.sdk.name"] == .Text("sable"))
+    /// ```
+    public static fn detect(environment: [String: String] = Environment.variables()) -> Resource {
+        let executable = Environment.executablePath?.fileName ?? "sable"
+        var resource = Resource.sdk.merging([
+            KeyValue("service.name", "unknown_service:" + executable), KeyValue("process.pid", Process.id()),
+            KeyValue("process.executable.name", executable), KeyValue("host.name", Platform.hostName),
+            KeyValue("host.arch", Resource.hostArch(Platform.arch)), KeyValue("os.type", Resource.osType(Platform.os)),
+        ])
+        #if os(linux)
+        if let cgroup = try? File.read("/proc/self/cgroup") {
+            if let id = Resource.containerId(cgroup: cgroup) {
+                resource = resource.merging([KeyValue("container.id", id)])
+            }
+        }
+        #endif
+        resource = resource.merging(Resource.kubernetes(environment))
+        resource = resource.merging(Resource.cloud(environment: environment) { path in try? File.read(path) })
+        if let text = environment["OTEL_RESOURCE_ATTRIBUTES"] {
+            resource = resource.merging(Resource.parse(text))
+        }
+
+        if let name = environment["OTEL_SERVICE_NAME"] {
+            if !name.trimmed().isEmpty {
+                resource = resource.merging([KeyValue("service.name", name.trimmed())])
+            }
+        }
+
+        return resource
+    }
+
+    /// The attributes OTEL_RESOURCE_ATTRIBUTES writes: "key=value,…", each
+    /// percent-decoded; a member that is not one is passed over.
+    ///
+    /// ```sable
+    /// let attributes = Resource.parse("service.namespace=shop, team=a%20b,broken")
+    /// assert(attributes == [KeyValue("service.namespace", "shop"), KeyValue("team", "a b")])
+    /// ```
+    public static fn parse(_ text: String) -> KeyValue[>..] {
+        var all: KeyValue[>..] = []
+        if text.trimmed().isEmpty {
+            return all
+        }
+
+        let baggage = Baggage.extract { name in name == "baggage" ? text : none }
+        for i in 0..<baggage.count {
+            all.append(KeyValue(baggage.names[i], baggage.values[i]))
+        }
+
+        return all
+    }
+
+    /// The container's id a /proc/self/cgroup names: the 64 hex digits at
+    /// the end of a line's path, Docker's, containerd's or CRI-O's
+    /// ("docker-<id>.scope", "cri-containerd-<id>.scope"); none where there
+    /// is none.
+    ///
+    /// ```sable
+    /// let cgroup = "0::/system.slice/docker-1d2f6f0c2a9e4b6c8e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d.scope\n"
+    /// assert(Resource.containerId(cgroup: cgroup) == "1d2f6f0c2a9e4b6c8e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d")
+    /// assert(Resource.containerId(cgroup: "0::/user.slice\n") == none)
+    /// ```
+    public static fn containerId(cgroup: String) -> String? {
+        for line in cgroup.split(separator: '\n') {
+            let parts = line.split(separator: '/')
+            var last = parts.isEmpty ? line : parts[parts.count - 1]
+
+            if last.hasSuffix(".scope") {
+                last = last.slice(from: 0, to: last.count - 6)
+            }
+
+            if last.count >= 64 {
+                let id = last.slice(from: last.count - 64, to: last.count)
+                if Resource.isHex(id) {
+                    return id
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// What the cloud the process runs in says of it, in its environment
+    /// variables and files, the network not asked: AWS Lambda, ECS and
+    /// Elastic Beanstalk, Azure App Service, Functions and Container Apps,
+    /// Google Cloud Run, Cloud Functions and App Engine, Heroku, and a
+    /// Kubernetes pod's namespace from its service account. Nothing where
+    /// none of them is. A machine's own metadata (EC2, Azure VMs, Compute
+    /// Engine) is only to be had from its metadata service, which is not
+    /// asked. 'read' gives a file's text, or none. OpenTelemetry's
+    /// resource detectors for each, by the semantic conventions.
+    ///
+    /// ```sable
+    /// let lambda = Resource(Resource.cloud(environment: [
+    ///     "AWS_LAMBDA_FUNCTION_NAME": "checkout", "AWS_REGION": "eu-west-1", "AWS_LAMBDA_FUNCTION_VERSION": "$LATEST",
+    /// ]) { _ in none })
+    /// assert(lambda["cloud.platform"] == .Text("aws_lambda") && lambda["faas.name"] == .Text("checkout"))
+    /// let run = Resource(Resource.cloud(environment: ["K_SERVICE": "orders", "K_REVISION": "orders-00007"]) { _ in none })
+    /// assert(run["cloud.provider"] == .Text("gcp") && run["faas.version"] == .Text("orders-00007"))
+    /// assert(Resource.cloud(environment: [:]) { _ in none }.isEmpty)
+    /// ```
+    public static fn cloud(environment env: [String: String], read: (String) -> String?) -> KeyValue[>..] {
+        var all: KeyValue[>..] = []
+        if let name = env["AWS_LAMBDA_FUNCTION_NAME"] {
+            all.append(KeyValue("cloud.provider", "aws"))
+            all.append(KeyValue("cloud.platform", "aws_lambda"))
+            Resource.add(&all, "cloud.region", env["AWS_REGION"])
+            all.append(KeyValue("faas.name", name))
+            Resource.add(&all, "faas.version", env["AWS_LAMBDA_FUNCTION_VERSION"])
+            Resource.add(&all, "faas.instance", env["AWS_LAMBDA_LOG_STREAM_NAME"])
+            if let megabytes = try? Int.parse(env["AWS_LAMBDA_FUNCTION_MEMORY_SIZE"] ?? "-") {
+                all.append(KeyValue("faas.max_memory", megabytes * 1_048_576))
+            }
+
+            Resource.add(&all, "aws.log.group.names", env["AWS_LAMBDA_LOG_GROUP_NAME"])
+        } else if env["ECS_CONTAINER_METADATA_URI_V4"] != none || env["ECS_CONTAINER_METADATA_URI"] != none {
+            all.append(KeyValue("cloud.provider", "aws"))
+            all.append(KeyValue("cloud.platform", "aws_ecs"))
+            Resource.add(&all, "cloud.region", env["AWS_REGION"])
+        } else if let config = read("/var/elasticbeanstalk/xray/environment.conf") {
+            all.append(KeyValue("cloud.provider", "aws"))
+            all.append(KeyValue("cloud.platform", "aws_elastic_beanstalk"))
+            if let conf = try? Sable.Serialize.parse(bytes: config.utf8.toArray()) {
+                Resource.add(&all, "service.instance.id", Resource.text(conf, "deployment_id"))
+                Resource.add(&all, "service.version", Resource.text(conf, "version_label"))
+                Resource.add(&all, "deployment.environment.name", Resource.text(conf, "environment_name"))
+            }
+        } else if let app = env["CONTAINER_APP_NAME"] {
+            all.append(KeyValue("cloud.provider", "azure"))
+            all.append(KeyValue("cloud.platform", "azure.container_apps"))
+            all.append(KeyValue("service.name", app))
+            Resource.add(&all, "service.version", env["CONTAINER_APP_REVISION"])
+            Resource.add(&all, "service.instance.id", env["CONTAINER_APP_REPLICA_NAME"])
+        } else if let site = env["WEBSITE_SITE_NAME"] {
+            all.append(KeyValue("cloud.provider", "azure"))
+            Resource.add(&all, "cloud.region", env["REGION_NAME"])
+            if env["FUNCTIONS_WORKER_RUNTIME"] != none {
+                all.append(KeyValue("cloud.platform", "azure.functions"))
+                all.append(KeyValue("faas.name", site))
+                Resource.add(&all, "faas.instance", env["WEBSITE_INSTANCE_ID"])
+                if let megabytes = try? Int.parse(env["WEBSITE_MEMORY_LIMIT_MB"] ?? "-") {
+                    all.append(KeyValue("faas.max_memory", megabytes * 1_048_576))
+                }
+            } else {
+                all.append(KeyValue("cloud.platform", "azure.app_service"))
+                all.append(KeyValue("service.name", site))
+                Resource.add(&all, "service.instance.id", env["WEBSITE_INSTANCE_ID"])
+                Resource.add(&all, "host.id", env["WEBSITE_HOSTNAME"])
+                Resource.add(&all, "deployment.environment.name", env["WEBSITE_SLOT_NAME"])
+                Resource.add(&all, "azure.app.service.stamp", env["WEBSITE_HOME_STAMPNAME"])
+            }
+
+            if let owner = env["WEBSITE_OWNER_NAME"] {
+                if let group = env["WEBSITE_RESOURCE_GROUP"] {
+                    let subscription = owner.split(separator: '+')[0]
+                    all.append(KeyValue("cloud.resource_id", "/subscriptions/\(subscription)/resourceGroups/\(group)/providers/Microsoft.Web/sites/\(site)"))
+                }
+            }
+        } else if env["FUNCTION_TARGET"] != none {
+            all.append(KeyValue("cloud.provider", "gcp"))
+            all.append(KeyValue("cloud.platform", "gcp_cloud_functions"))
+            Resource.add(&all, "faas.name", env["K_SERVICE"] ?? env["FUNCTION_NAME"])
+            Resource.add(&all, "faas.version", env["K_REVISION"])
+        } else if let service = env["K_SERVICE"] {
+            all.append(KeyValue("cloud.provider", "gcp"))
+            all.append(KeyValue("cloud.platform", "gcp_cloud_run"))
+            all.append(KeyValue("faas.name", service))
+            Resource.add(&all, "faas.version", env["K_REVISION"])
+        } else if let job = env["CLOUD_RUN_JOB"] {
+            all.append(KeyValue("cloud.provider", "gcp"))
+            all.append(KeyValue("cloud.platform", "gcp_cloud_run"))
+            all.append(KeyValue("faas.name", job))
+            Resource.add(&all, "gcp.cloud_run.job.execution", env["CLOUD_RUN_EXECUTION"])
+            if let index = try? Int.parse(env["CLOUD_RUN_TASK_INDEX"] ?? "-") {
+                all.append(KeyValue("gcp.cloud_run.job.task_index", index))
+            }
+        } else if let service = env["GAE_SERVICE"] {
+            all.append(KeyValue("cloud.provider", "gcp"))
+            all.append(KeyValue("cloud.platform", "gcp_app_engine"))
+            all.append(KeyValue("faas.name", service))
+            Resource.add(&all, "faas.version", env["GAE_VERSION"])
+            Resource.add(&all, "faas.instance", env["GAE_INSTANCE"])
+        } else if let app = env["HEROKU_APP_ID"] {
+            all.append(KeyValue("cloud.provider", "heroku"))
+            all.append(KeyValue("heroku.app.id", app))
+            Resource.add(&all, "service.name", env["HEROKU_APP_NAME"])
+            Resource.add(&all, "service.version", env["HEROKU_RELEASE_VERSION"])
+            Resource.add(&all, "service.instance.id", env["HEROKU_DYNO_ID"])
+            Resource.add(&all, "heroku.release.commit", env["HEROKU_SLUG_COMMIT"])
+            Resource.add(&all, "heroku.release.creation_timestamp", env["HEROKU_RELEASE_CREATED_AT"])
+        }
+
+        if env["KUBERNETES_SERVICE_HOST"] != none && env["POD_NAMESPACE"] == none {
+            if let namespace = read("/var/run/secrets/kubernetes.io/serviceaccount/namespace") {
+                if !namespace.trimmed().isEmpty {
+                    all.append(KeyValue("k8s.namespace.name", namespace.trimmed()))
+                }
+            }
+        }
+
+        return all
+    }
+
+    // The attribute, where there is a value.
+    static fn add(_ all: inout KeyValue[>..], _ key: String, _ value: String?) {
+        if let text = value {
+            if !text.isEmpty {
+                all.append(KeyValue(key, text))
+            }
+        }
+    }
+
+    // A JSON object's text member.
+    static fn text(_ object: JsonValue, _ key: String) -> String? {
+        guard let value = Sable.Serialize.field(object, key) else {
+            return none
+        }
+
+        return asText(value)
+    }
+
+    // Kubernetes' attributes, from what its downward API is told to set.
+    static fn kubernetes(_ environment: [String: String]) -> KeyValue[>..] {
+        var all: KeyValue[>..] = []
+        if environment["KUBERNETES_SERVICE_HOST"] == none {
+            return all
+        }
+
+        if let pod = environment["POD_NAME"] ?? environment["HOSTNAME"] {
+            all.append(KeyValue("k8s.pod.name", pod))
+        }
+
+        if let namespace = environment["POD_NAMESPACE"] {
+            all.append(KeyValue("k8s.namespace.name", namespace))
+        }
+
+        if let node = environment["NODE_NAME"] {
+            all.append(KeyValue("k8s.node.name", node))
+        }
+
+        return all
+    }
+
+    // OpenTelemetry's names for the system and the processor.
+    static fn osType(_ os: String) -> String {
+        return os == "macos" || os == "ios" ? "darwin" : os
+    }
+
+    static fn hostArch(_ arch: String) -> String {
+        return arch == "x86_64" ? "amd64" : arch
+    }
+
+    static fn isHex(_ text: String) -> Bool {
+        for b in text.utf8.toArray() {
+            if !((b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn set(_ all: inout KeyValue[>..], _ attribute: KeyValue) {
+        for i in 0..<all.count {
+            if all[i].key == attribute.key {
+                all[i] = attribute
+                return
+            }
+        }
+
+        all.append(attribute)
+    }
+}

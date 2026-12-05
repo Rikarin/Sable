@@ -1,0 +1,180 @@
+module Sable.Web.Grpc
+
+import Sable.Net.Grpc
+import Sable.Serialize.Protobuf
+
+/// gRPC's server reflection (grpc.reflection.v1's ServerReflection, and
+/// v1alpha's): what grpcurl, Postman and grpcui ask a server for, the
+/// services it has and the `.proto` files that describe them, each with
+/// those it imports. It describes the services it is given, by their
+/// methods' paths and their `grpcFiles()`, and itself.
+///
+/// ```sable
+/// let health = GrpcHealthService()
+/// let reflection = GrpcReflectionService([health])
+/// assert(reflection.services == ["grpc.health.v1.Health", "grpc.reflection.v1.ServerReflection", "grpc.reflection.v1alpha.ServerReflection"])
+/// assert(reflection.grpcMethods().count == 2)
+/// ```
+@immutable
+public final class GrpcReflectionService: GrpcService {
+    /// The names of the services it describes, in order.
+    public let services: String[>..]
+
+    /// The files it has, each once.
+    public let files: ProtoFileDescriptor[>..]
+
+    public init(_ described: (any GrpcService)[>..]) {
+        var names: String[>..] = []
+        var found: ProtoFileDescriptor[>..] = []
+        var all = described.map({ $0.grpcMethods().map({ $0.path }) })
+        all.append(["/grpc.reflection.v1.ServerReflection/ServerReflectionInfo", "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo"])
+        for paths in all {
+            for path in paths {
+                let name = grpcServiceOf(path)
+                if !name.isEmpty && !names.contains(name) {
+                    names.append(name)
+                }
+            }
+        }
+
+        var given = described.map({ $0.grpcFiles() })
+        given.append(GrpcReflection.protoFiles())
+        for files in given {
+            for file in files {
+                if !found.contains(where: { $0.name == file.name }) {
+                    found.append(file)
+                }
+            }
+        }
+
+        services = names
+        files = found
+    }
+
+    public fn grpcMethods() -> GrpcMethod[>..] {
+        let reflection = self
+        return [
+            GrpcMethod.duplex("/grpc.reflection.v1.ServerReflection/ServerReflectionInfo", { (requests: GrpcRequests<GrpcReflection.ServerReflectionRequest>, responses: GrpcResponseWriter<GrpcReflection.ServerReflectionResponse>, context: GrpcContext) throws -> () in
+                try await reflection.serve(requests, responses)
+            }),
+            GrpcMethod.duplex("/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo", { (requests: GrpcRequests<GrpcReflection.ServerReflectionRequest>, responses: GrpcResponseWriter<GrpcReflection.ServerReflectionResponse>, context: GrpcContext) throws -> () in
+                try await reflection.serve(requests, responses)
+            }),
+        ]
+    }
+
+    /// Each request answered, in turn.
+    fn serve(_ requests: GrpcRequests<GrpcReflection.ServerReflectionRequest>, _ responses: GrpcResponseWriter<GrpcReflection.ServerReflectionResponse>) async throws {
+        for try await request in requests {
+            try await responses.send(answer(request))
+        }
+    }
+
+    public fn grpcFiles() -> ProtoFileDescriptor[>..] {
+        return GrpcReflection.protoFiles()
+    }
+
+    /// The answer to a request.
+    public fn answer(_ request: GrpcReflection.ServerReflectionRequest) -> GrpcReflection.ServerReflectionResponse {
+        var response = GrpcReflection.ServerReflectionResponse()
+        response.validHost = request.host
+        response.originalRequest = request
+        guard let asked = request.messageRequest else {
+            response.messageResponse = error(.invalidArgument, "the request asks for nothing")
+            return response
+        }
+
+        match asked {
+            case .FileByFilename(let name) => {
+                response.messageResponse = withDependencies(files.first(where: { $0.name == name }), "no file '\(name)'")
+            }
+            case .FileContainingSymbol(let symbol) => {
+                let bare = symbol.hasPrefix(".") ? symbol.slice(from: 1, to: symbol.count) : symbol
+                response.messageResponse = withDependencies(files.first(where: { $0.symbols.contains(bare) }), "no symbol '\(symbol)'")
+            }
+            case .FileContainingExtension(let ext) => {
+                let holder = files.first(where: { file in
+                    file.extensions.contains(where: { $0.0 == ext.containingType && $0.1 == Int(ext.extensionNumber) })
+                })
+
+                response.messageResponse = withDependencies(holder, "no extension \(ext.extensionNumber) of '\(ext.containingType)'")
+            }
+            case .AllExtensionNumbersOfType(let type) => {
+                if !files.contains(where: { $0.symbols.contains(type) }) {
+                    response.messageResponse = error(.notFound, "no type '\(type)'")
+                } else {
+                    var numbers = GrpcReflection.ExtensionNumberResponse()
+                    numbers.baseTypeName = type
+                    for file in files {
+                        for (extendee, number) in file.extensions {
+                            if extendee == type {
+                                numbers.extensionNumber.append(I32(number))
+                            }
+                        }
+                    }
+
+                    response.messageResponse = .AllExtensionNumbersResponse(numbers)
+                }
+            }
+            case .ListServices(_) => {
+                var list = GrpcReflection.ListServiceResponse()
+                for name in services {
+                    var service = GrpcReflection.ServiceResponse()
+                    service.name = name
+                    list.service.append(service)
+                }
+
+                response.messageResponse = .ListServicesResponse(list)
+            }
+            default => {
+                response.messageResponse = error(.unimplemented, "the request asks for what this server does not know")
+            }
+        }
+
+        return response
+    }
+
+    // The file and those it imports, near and far, each once; or an error
+    // if there is no file.
+    fn withDependencies(_ file: ProtoFileDescriptor?, _ missing: String) -> GrpcReflection.ServerReflectionResponse.MessageResponse {
+        guard let first = file else {
+            return error(.notFound, missing)
+        }
+
+        var sent: ProtoFileDescriptor[>..] = [first]
+        var at = 0
+        while at < sent.count {
+            for dependency in sent[at].dependencies {
+                if let found = files.first(where: { $0.name == dependency }) {
+                    if !sent.contains(where: { $0.name == dependency }) {
+                        sent.append(found)
+                    }
+                }
+            }
+
+            at += 1
+        }
+
+        var answer = GrpcReflection.FileDescriptorResponse()
+        answer.fileDescriptorProto = sent.map({ $0.bytes })
+        return .FileDescriptorResponse(answer)
+    }
+
+    fn error(_ code: GrpcStatusCode, _ message: String) -> GrpcReflection.ServerReflectionResponse.MessageResponse {
+        var made = GrpcReflection.ErrorResponse()
+        made.errorCode = I32(code.rawValue)
+        made.errorMessage = message
+        return .ErrorResponse(made)
+    }
+}
+
+/// The service a method's path ("/package.Service/Method") is of.
+fn grpcServiceOf(_ path: String) -> String {
+    let bytes = path.utf8Bytes()
+    var slash = bytes.count - 1
+    while slash > 0 && bytes[slash] != 0x2F {
+        slash -= 1
+    }
+
+    return slash <= 1 ? "" : String.fromUtf8Lossy(bytes[1..<slash])
+}

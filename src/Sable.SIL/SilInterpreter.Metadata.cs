@@ -11,7 +11,10 @@ public sealed partial class SilInterpreter {
     /// <summary>A type's metadata, as the interpreter holds it: one per type of the program, so that two are equal when they describe one type.</summary>
     internal sealed class MetadataModel(TypeMetadata described, SilModule module) {
         public TypeMetadata Described { get; } = described;
-        public SilType Type => Described.Type;
+
+        /// <summary>What a value of the type is held as: for a <c>@flags</c> enum, its integer (<see cref="FlagsType.Stored" />).</summary>
+        public SilType Type { get; } = FlagsType.Stored(described.Type);
+
         public IReadOnlyList<MetadataField> Fields { get; } = described.FieldsIn(module);
         public int Flags { get; } = (int)described.FlagsIn(module);
     }
@@ -73,7 +76,7 @@ public sealed partial class SilInterpreter {
                     ?? throw new SilTrap($"no table of {table.Conformer}'s conformance to {table.Bases[step]}");
             }
         } else {
-            table = WitnessTableOf(baseModel.Type, associated.Protocol) ?? throw new SilTrap($"no table of {baseModel.Type}'s conformance to {associated.Protocol}");
+            table = WitnessTableOf(baseModel.Described.Type, associated.Protocol) ?? throw new SilTrap($"no table of {baseModel.Type}'s conformance to {associated.Protocol}");
         }
 
         model = MetadataOf(table.AssociatedTypes[associated.Index].Type);
@@ -313,7 +316,7 @@ public sealed partial class SilInterpreter {
         made.AssociatedConformances.AddRange(template.AssociatedConformances);
         for (var i = 0; i < template.Accessors.Count && i < template.AssociatedTypes.Count; i++) {
             var accessor = module.Find(template.Accessors[i]) ?? throw new SilTrap($"no accessor '{template.Accessors[i]}'");
-            made.AssociatedTypes.Add((template.AssociatedTypes[i].Name, ((MetadataModel)Call(accessor, [MetadataOf(type)], 0)!).Type));
+            made.AssociatedTypes.Add((template.AssociatedTypes[i].Name, ((MetadataModel)Call(accessor, [MetadataOf(type)], 0)!).Described.Type));
         }
 
         return made;
@@ -556,7 +559,7 @@ public sealed partial class SilInterpreter {
             case "generic_describe" or "generic_debug_describe": {
                 var type = (MetadataModel)operands[1]!;
                 var describers = builtin.Name == "generic_describe" ? module.Describers : module.DebugDescribers;
-                if (!describers.TryGetValue(type.Type.ToString(), out var describer) || module.Find(describer.Function) is not { } describe) {
+                if (!describers.TryGetValue(type.Described.Type.ToString(), out var describer) || module.Find(describer.Function) is not { } describe) {
                     throw new SilTrap($"a '{type.Described.Name}' with no description");
                 }
 
@@ -612,7 +615,7 @@ public sealed partial class SilInterpreter {
                     return true;
                 }
 
-                if (!module.Boxers.TryGetValue(type.Type.ToString(), out var boxer) || module.Find(boxer.Function) is not { } box) {
+                if (!module.Boxers.TryGetValue(type.Described.Type.ToString(), out var boxer) || module.Find(boxer.Function) is not { } box) {
                     // An instance of a generic type made at run time: its box's class made here, the value moved in.
                     if (!_madeBoxes.TryGetValue(type.Type.ToString(), out var boxType)) {
                         boxType = new ClassType($"any$box$of${SilGen.Sanitise(type.Type.ToString())}") {
@@ -683,6 +686,13 @@ public sealed partial class SilInterpreter {
                     Retain(held, value);
                     place.Set(value);
                     result = true;
+                } else if (to.Described.Kind == MetadataKind.Optional && to.Type is EnumType optional
+                           && optional.CaseIndex("Some") is var some and >= 0 && optional.Cases[some].Payload is { } payload
+                           && IsSubtype(MetadataOf(dynamic), MetadataOf(payload))) {
+                    // To an optional, 'as! T' with T an Int?, of a box holding no Int? but an Int: that Int, as some (#509).
+                    Retain(held, value);
+                    place.Set(new EnumValue(some, value));
+                    result = true;
                 }
 
                 return true;
@@ -726,7 +736,7 @@ public sealed partial class SilInterpreter {
         }
 
         if (builtin.Name.StartsWith("witness_table:", StringComparison.Ordinal)) {
-            result = WitnessTableOf(((MetadataModel)operands[0]!).Type, builtin.Name["witness_table:".Length..]);
+            result = WitnessTableOf(((MetadataModel)operands[0]!).Described.Type, builtin.Name["witness_table:".Length..]);
             return true;
         }
 
@@ -734,7 +744,7 @@ public sealed partial class SilInterpreter {
         if (builtin.Name.StartsWith("witness_table_required:", StringComparison.Ordinal)) {
             var type = (MetadataModel)operands[0]!;
             var protocol = builtin.Name["witness_table_required:".Length..];
-            result = WitnessTableOf(type.Type, protocol)
+            result = WitnessTableOf(type.Described.Type, protocol)
                 ?? (type.Type == SilType.Unit && protocol is "Sable.Core.Error" or "Sable.Core.Debug" ? new SilWitnessTable(SilType.Unit, protocol) : null)
                 ?? throw new SilTrap($"'{type.Described.Name}' does not conform to '{protocol}'");
             return true;
@@ -742,7 +752,7 @@ public sealed partial class SilInterpreter {
 
         // A table code that knows the type refers to: the one made for it, else the registry's.
         if (builtin.Name.StartsWith("witness_table_known:", StringComparison.Ordinal)) {
-            var type = ((MetadataModel)operands[0]!).Type;
+            var type = ((MetadataModel)operands[0]!).Described.Type;
             var protocol = builtin.Name["witness_table_known:".Length..];
             result = module.FindWitnessTable(type, protocol) ?? WitnessTableOf(type, protocol);
             return true;

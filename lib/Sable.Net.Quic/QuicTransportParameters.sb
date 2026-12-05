@@ -1,0 +1,278 @@
+module Sable.Net.Quic
+
+/// The transport parameters an end of a QUIC connection declares in its
+/// handshake (RFC 9000 §18): the limits it sets the other end, and the
+/// connection ids that tie the handshake to its packets. What is not
+/// said takes the RFC's default.
+///
+/// ```sable
+/// var parameters = QuicTransportParameters()
+/// parameters.initialMaxData = 1 << 20
+/// parameters.initialSourceConnectionId = [1, 2, 3, 4]
+/// let read = try! QuicTransportParameters.parse(parameters.encoded(), fromServer: false)
+/// assert(read.initialMaxData == 1 << 20 && read.initialSourceConnectionId! == [1, 2, 3, 4])
+/// assert(read.maxAckDelay == 25 && read.activeConnectionIdLimit == 2)
+/// ```
+public struct QuicTransportParameters: Sendable {
+    /// The Destination Connection ID of the client's first Initial packet:
+    /// the server's alone.
+    public var originalDestinationConnectionId: U8[>..]? = none
+
+    /// How long, in milliseconds, the connection may be idle; 0 is no
+    /// limit.
+    public var maxIdleTimeout: Int = 0
+
+    /// The token of a stateless reset of the connection id of the handshake:
+    /// the server's alone.
+    public var statelessResetToken: U8[>..]? = none
+
+    /// The largest UDP payload this end takes.
+    public var maxUdpPayloadSize: Int = 65527
+
+    /// How many bytes the other end may send, in all streams together.
+    public var initialMaxData: Int = 0
+
+    /// How many bytes it may send on a bidirectional stream this end opens.
+    public var initialMaxStreamDataBidiLocal: Int = 0
+
+    /// How many on a bidirectional stream it opens itself.
+    public var initialMaxStreamDataBidiRemote: Int = 0
+
+    /// How many on a unidirectional stream it opens.
+    public var initialMaxStreamDataUni: Int = 0
+
+    /// How many bidirectional streams it may open.
+    public var initialMaxStreamsBidi: Int = 0
+
+    /// How many unidirectional streams it may open.
+    public var initialMaxStreamsUni: Int = 0
+
+    /// The exponent the ACK Delay of this end's ACK frames is scaled by.
+    public var ackDelayExponent: Int = 3
+
+    /// The longest, in milliseconds, this end delays an acknowledgement.
+    public var maxAckDelay: Int = 25
+
+    /// Whether this end takes no migration to another address.
+    public var disableActiveMigration: Bool = false
+
+    /// How many connection ids of this end's the other may keep.
+    public var activeConnectionIdLimit: Int = 2
+
+    /// The Source Connection ID of this end's first packet.
+    public var initialSourceConnectionId: U8[>..]? = none
+
+    /// The Source Connection ID of the server's Retry, if it sent one: the
+    /// server's alone.
+    public var retrySourceConnectionId: U8[>..]? = none
+
+    /// The largest DATAGRAM frame this end takes (RFC 9221); none for none.
+    public var maxDatagramFrameSize: Int? = none
+
+    public init() { }
+
+    /// The parameters as quic_transport_parameters carries them.
+    public fn encoded() -> U8[>..] {
+        var bytes: U8[>..] = []
+        if let id = originalDestinationConnectionId {
+            QuicTransportParameters.append(&bytes, 0x00, id)
+        }
+
+        if maxIdleTimeout != 0 {
+            QuicTransportParameters.append(&bytes, 0x01, number: maxIdleTimeout)
+        }
+
+        if let token = statelessResetToken {
+            QuicTransportParameters.append(&bytes, 0x02, token)
+        }
+
+        if maxUdpPayloadSize != 65527 {
+            QuicTransportParameters.append(&bytes, 0x03, number: maxUdpPayloadSize)
+        }
+
+        QuicTransportParameters.append(&bytes, 0x04, number: initialMaxData)
+        QuicTransportParameters.append(&bytes, 0x05, number: initialMaxStreamDataBidiLocal)
+        QuicTransportParameters.append(&bytes, 0x06, number: initialMaxStreamDataBidiRemote)
+        QuicTransportParameters.append(&bytes, 0x07, number: initialMaxStreamDataUni)
+        QuicTransportParameters.append(&bytes, 0x08, number: initialMaxStreamsBidi)
+        QuicTransportParameters.append(&bytes, 0x09, number: initialMaxStreamsUni)
+        if ackDelayExponent != 3 {
+            QuicTransportParameters.append(&bytes, 0x0A, number: ackDelayExponent)
+        }
+
+        if maxAckDelay != 25 {
+            QuicTransportParameters.append(&bytes, 0x0B, number: maxAckDelay)
+        }
+
+        if disableActiveMigration {
+            QuicTransportParameters.append(&bytes, 0x0C, [])
+        }
+
+        if activeConnectionIdLimit != 2 {
+            QuicTransportParameters.append(&bytes, 0x0E, number: activeConnectionIdLimit)
+        }
+
+        if let id = initialSourceConnectionId {
+            QuicTransportParameters.append(&bytes, 0x0F, id)
+        }
+
+        if let id = retrySourceConnectionId {
+            QuicTransportParameters.append(&bytes, 0x10, id)
+        }
+
+        if let size = maxDatagramFrameSize {
+            QuicTransportParameters.append(&bytes, 0x20, number: size)
+        }
+
+        return bytes
+    }
+
+    static fn append(_ bytes: inout U8[>..], _ id: Int, _ value: U8[:]) {
+        appendVarint(&bytes, id)
+        appendVarint(&bytes, value.count)
+        bytes.append(contentsOf: value)
+    }
+
+    static fn append(_ bytes: inout U8[>..], _ id: Int, number: Int) {
+        appendVarint(&bytes, id)
+        appendVarint(&bytes, varintLength(number))
+        appendVarint(&bytes, number)
+    }
+
+    /// The parameters read from quic_transport_parameters, of the server's
+    /// or the client's: TRANSPORT_PARAMETER_ERROR for any that cannot be
+    /// read, that is out of its range, that comes twice, or that is the
+    /// server's alone and came from a client. Those not known are passed
+    /// over.
+    public static fn parse(_ bytes: U8[:], fromServer: Bool) throws(QuicError) -> QuicTransportParameters {
+        var parameters = QuicTransportParameters()
+        var reader = QuicReader(bytes)
+        var seen: Int[>..] = []
+        do {
+            while !reader.isAtEnd {
+                let id = try reader.varint()
+                let length = try reader.varint()
+                let value = try reader.take(length)
+                if seen.contains(id) {
+                    throw QuicTransportParameters.error("parameter \(id) comes twice")
+                }
+
+                seen.append(id)
+                if !fromServer && (id == 0x00 || id == 0x02 || id == 0x0D || id == 0x10) {
+                    throw QuicTransportParameters.error("a client sent the server's parameter \(id)")
+                }
+
+                match id {
+                    case 0x00 => {
+                        parameters.originalDestinationConnectionId = try QuicTransportParameters.connectionId(value)
+                    }
+                    case 0x01 => {
+                        parameters.maxIdleTimeout = try QuicTransportParameters.number(value)
+                    }
+                    case 0x02 => {
+                        if value.count != 16 {
+                            throw QuicTransportParameters.error("a stateless reset token of \(value.count) bytes")
+                        }
+
+                        parameters.statelessResetToken = value
+                    }
+                    case 0x03 => {
+                        parameters.maxUdpPayloadSize = try QuicTransportParameters.number(value)
+                        if parameters.maxUdpPayloadSize < 1200 {
+                            throw QuicTransportParameters.error("a max_udp_payload_size under 1200")
+                        }
+                    }
+                    case 0x04 => {
+                        parameters.initialMaxData = try QuicTransportParameters.number(value)
+                    }
+                    case 0x05 => {
+                        parameters.initialMaxStreamDataBidiLocal = try QuicTransportParameters.number(value)
+                    }
+                    case 0x06 => {
+                        parameters.initialMaxStreamDataBidiRemote = try QuicTransportParameters.number(value)
+                    }
+                    case 0x07 => {
+                        parameters.initialMaxStreamDataUni = try QuicTransportParameters.number(value)
+                    }
+                    case 0x08 => {
+                        parameters.initialMaxStreamsBidi = try QuicTransportParameters.number(value)
+                        if parameters.initialMaxStreamsBidi > 1 << 60 {
+                            throw QuicTransportParameters.error("more than 2^60 streams")
+                        }
+                    }
+                    case 0x09 => {
+                        parameters.initialMaxStreamsUni = try QuicTransportParameters.number(value)
+                        if parameters.initialMaxStreamsUni > 1 << 60 {
+                            throw QuicTransportParameters.error("more than 2^60 streams")
+                        }
+                    }
+                    case 0x0A => {
+                        parameters.ackDelayExponent = try QuicTransportParameters.number(value)
+                        if parameters.ackDelayExponent > 20 {
+                            throw QuicTransportParameters.error("an ack_delay_exponent over 20")
+                        }
+                    }
+                    case 0x0B => {
+                        parameters.maxAckDelay = try QuicTransportParameters.number(value)
+                        if parameters.maxAckDelay >= 1 << 14 {
+                            throw QuicTransportParameters.error("a max_ack_delay of 2^14 or more")
+                        }
+                    }
+                    case 0x0C => {
+                        if !value.isEmpty {
+                            throw QuicTransportParameters.error("a disable_active_migration with a value")
+                        }
+
+                        parameters.disableActiveMigration = true
+                    }
+                    case 0x0E => {
+                        parameters.activeConnectionIdLimit = try QuicTransportParameters.number(value)
+                        if parameters.activeConnectionIdLimit < 2 {
+                            throw QuicTransportParameters.error("an active_connection_id_limit under 2")
+                        }
+                    }
+                    case 0x0F => {
+                        parameters.initialSourceConnectionId = try QuicTransportParameters.connectionId(value)
+                    }
+                    case 0x10 => {
+                        parameters.retrySourceConnectionId = try QuicTransportParameters.connectionId(value)
+                    }
+                    case 0x20 => {
+                        parameters.maxDatagramFrameSize = try QuicTransportParameters.number(value)
+                    }
+                    default => { }
+                }
+            }
+        } catch {
+            if case .Transport(let code, let reason, _) = error, code == QuicTransportError.frameEncodingError {
+                throw QuicTransportParameters.error(reason)
+            }
+
+            throw error
+        }
+
+        return parameters
+    }
+
+    static fn error(_ reason: String) -> QuicError {
+        return QuicError.Transport(.transportParameterError, reason: reason, byPeer: false)
+    }
+
+    static fn number(_ value: U8[:]) throws(QuicError) -> Int {
+        var reader = QuicReader(value)
+        let number = try reader.varint()
+        if !reader.isAtEnd {
+            throw QuicTransportParameters.error("a parameter has bytes after its number")
+        }
+
+        return number
+    }
+
+    static fn connectionId(_ value: U8[>..]) throws(QuicError) -> U8[>..] {
+        if value.count > 20 {
+            throw QuicTransportParameters.error("a connection id of \(value.count) bytes")
+        }
+
+        return value
+    }
+}

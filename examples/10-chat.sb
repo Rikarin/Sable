@@ -1,0 +1,195 @@
+module Examples.Chat
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Web
+import Sable.Web.Server
+
+// ---------------------------------------------------------------------------
+// A chat room: each member a WebSocket at /chat/{name}, what one says sent
+// to all; and a feed of all that is said at /feed, as server-sent events,
+// whose client may come back with the id of the last it had and be given
+// what it missed. With an address it serves there until it is ended:
+//
+//     sable run examples/10-chat.sb -- 127.0.0.1:8080
+//
+// With none it serves a free port of loopback, has two members talk and a
+// feed listen, and stops.
+// ---------------------------------------------------------------------------
+
+/// Who is in the room, what was said, and who follows the feed.
+struct RoomState {
+    var members: (Int, WebSocket)[>..] = []
+    var joined: Int = 0
+    var said: String[>..] = []
+    var feeds: StreamContinuation<ServerSentEvent, Never>[>..] = []
+}
+
+/// The room, for as long as the application runs.
+@immutable
+final class ChatRoom {
+    let state: Mutex<RoomState> = Mutex(RoomState())
+
+    init() { }
+
+    /// A member in: its number.
+    fn join(_ socket: WebSocket) -> Int {
+        return state.withLock { all in
+            all.joined += 1
+            all.members.append((all.joined, socket))
+            return all.joined
+        }
+    }
+
+    fn leave(_ member: Int) {
+        state.withLock { all in
+            var kept: (Int, WebSocket)[>..] = []
+            for (number, socket) in all.members {
+                if number != member {
+                    kept.append((number, socket))
+                }
+            }
+
+            all.members = kept
+        }
+    }
+
+    /// The line kept, sent to every member and to every feed: its id is
+    /// its place in what was said.
+    fn say(_ line: String) async {
+        let members = state.withLock { all in
+            all.said.append(line)
+            let event = ServerSentEvent(line, id: "\(all.said.count)")
+            for feed in all.feeds {
+                feed.yield(event)
+            }
+
+            return all.members
+        }
+
+        for (_, socket) in members {
+            try? await socket.send(text: line)
+        }
+    }
+
+    /// What was said after the id, and all said from now on.
+    fn feed(after id: Int) -> AsyncStream<ServerSentEvent> {
+        let (events, feed) = AsyncStream<ServerSentEvent>.make()
+        state.withLock { all in
+            var at = id
+            while at < all.said.count {
+                feed.yield(ServerSentEvent(all.said[at], id: "\(at + 1)"))
+                at += 1
+            }
+
+            all.feeds.append(feed)
+        }
+
+        return events
+    }
+
+    /// Every feed ended: what the application does as it stops.
+    fn close() {
+        let feeds = state.withLock { $0.feeds }
+
+        for feed in feeds {
+            feed.finish()
+        }
+    }
+}
+
+/// The application's routes.
+fn routes(_ app: WebApplication, _ room: ChatRoom) {
+    app.webSocket("/chat/{name}") { (socket: WebSocket, context: RequestContext) in
+        let name = context.route("name") ?? "someone"
+        let member = room.join(socket)
+        await room.say("\(name) joined")
+        do {
+            for try await message in socket.messages {
+                if case .Text(let text) = message {
+                    await room.say("\(name): \(text)")
+                }
+            }
+        } catch { }
+
+        room.leave(member)
+        await room.say("\(name) left")
+    }
+
+    app.get("/feed") { (context: RequestContext) in
+        let after = (try? Int.parse(context.lastEventId ?? "0")) ?? 0
+        return TypedResults.serverSentEvents(room.feed(after: after))
+    }
+}
+
+/// The next text a member is sent.
+fn heard(_ socket: WebSocket) async throws -> String {
+    guard let message = try await socket.receive() else {
+        return "<closed>"
+    }
+
+    if case .Text(let text) = message {
+        return text
+    }
+
+    return "<bytes>"
+}
+
+fn main() async throws {
+    let builder = WebApplication.builder()
+    builder.host.options.handleSignals = false
+    let wanted = Environment.arguments().first
+    builder.server.endpoints = [ServerEndpoint(wanted == none ? SocketAddress(.v4Loopback, port: 0) : try SocketAddress.parse(wanted!))]
+    let app = try await builder.build()
+    let room = ChatRoom()
+    routes(app, room)
+    if wanted != none {
+        try await app.run()
+        return
+    }
+
+    let running = Task.spawn { try! await app.run() }
+    _ = await app.host!.lifetime.started.cancellationRequested()
+    let port = app.ports[0]
+    var options = WebSocketOptions()
+    options.connection.useEnvironmentProxy = false
+    let ada = try await WebSocket.connect("ws://127.0.0.1:\(port)/chat/ada", options: options)
+    print("ada hears: \(try await heard(ada))")
+    let bob = try await WebSocket.connect("ws://127.0.0.1:\(port)/chat/bob", options: options)
+    print("ada hears: \(try await heard(ada))")
+    print("bob hears: \(try await heard(bob))")
+    try await ada.send(text: "hello, bob")
+    print("bob hears: \(try await heard(bob))")
+    print("ada hears: \(try await heard(ada))")
+    try await bob.send(text: "hi, ada")
+    print("ada hears: \(try await heard(ada))")
+    print("bob hears: \(try await heard(bob))")
+    try await bob.close()
+    print("ada hears: \(try await heard(ada))")
+
+    // A feed that last had event 2: what came after, then what comes.
+    var connection = HttpConnectionOptions()
+    connection.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: connection)
+    var headers = HttpHeaders()
+    headers.add("Last-Event-ID", "2")
+    let response = try await HttpClient(connections).get("http://127.0.0.1:\(port)/feed", headers: headers)
+    var events = response.body.serverSentEvents(lastEventId: "2").makeAsyncIterator()
+    for _ in 0..<3 {
+        let event = (try await events.next())!
+        print("feed \(event.id ?? ""): \(event.data)")
+    }
+
+    try await ada.send(text: "bye")
+    let live = (try await events.next())!
+    print("feed \(live.id ?? ""): \(live.data)")
+    try await ada.close()
+    let last = (try await events.next())!
+    print("feed \(last.id ?? ""): \(last.data)")
+    room.close()
+    connections.closeConnections()
+    app.stop()
+    await running.value
+}

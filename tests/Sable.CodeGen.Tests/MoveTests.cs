@@ -68,6 +68,49 @@ public sealed class MoveTests {
             ).Stdout
         );
 
+    // #511: 'move(...)' against its '(' calls a method named 'move' however
+    // many arguments it has, 'move(to: 1, 2)' and 'move(3)' alike; it was the
+    // operator on what was in the parentheses, and did nothing. Where no
+    // function named 'move' is in scope, 'move(h)' is still the operator.
+    [Fact]
+    public void ACallToAMethodNamedMoveOfOneArgumentCallsIt() =>
+        Assert.Equal(
+            "moved 1 by 3\nopened 4\nhandle 4\nclosing handle 4\nclosed 4\n",
+            AssertAgree(
+                Program(
+                    Handle + """
+
+                    final class Editor {
+                        var moved = 0
+                        var by = 0
+
+                        fn move(to x: Int, _ y: Int) {
+                            moved += 1
+                        }
+
+                        fn move(_ x: Int) {
+                            by += x
+                        }
+
+                        fn pointed() {
+                            move(to: 1, 2)
+                            move(3)
+                        }
+                    }
+                    """,
+                    """
+                        let editor = Editor()
+                        editor.pointed()
+                        print("moved \(editor.moved) by \(editor.by)")
+                        let h = acquire(4)
+                        let kept = move(h)
+                        print(kept.describe())
+                        close(move(kept))
+                    """
+                )
+            ).Stdout
+        );
+
     [Fact]
     public void AResourceIsMovedAndClosedExactlyOnce() =>
         Assert.Equal(

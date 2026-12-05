@@ -1,0 +1,119 @@
+module Sable.RateLimiting
+
+import Sable.Concurrency
+import Sable.Time
+
+/// What lets so many permits through and keeps the rest out: .NET's
+/// `System.Threading.RateLimiting.RateLimiter`. `ConcurrencyLimiter` holds
+/// so many at once; `TokenBucketRateLimiter`, `FixedWindowRateLimiter` and
+/// `SlidingWindowRateLimiter` so many in a time; `ChainedRateLimiter` asks
+/// several; `PartitionedRateLimiter` keeps one for each user, address or
+/// key.
+///
+/// A permit is asked for with `tryAcquire`, which says at once, or
+/// `acquire`, which waits in the limiter's queue, if it has one, until the
+/// permits come. Either gives a `RateLimitLease`: whether they were had, and
+/// if not how long until they might be. A lease of a limiter whose permits
+/// come back — a ConcurrencyLimiter's — gives them back as it is released
+/// or let go.
+///
+/// The time limiters go by a `Clock`: a `TestClock` in a test, whose time
+/// passes when the test says.
+///
+/// ```sable
+/// // At most so many permits a second: a request is let through or not.
+/// fn handle<L: RateLimiter>(_ limiter: L) -> String {
+///     let lease = limiter.tryAcquire()
+///     if !lease.isAcquired {
+///         return "429, again in \(lease.retryAfter!)"
+///     }
+///     return "200"
+/// }
+///
+/// let limiter = FixedWindowRateLimiter(permitLimit: 1, window: Duration.seconds(1), clock: TestClock())
+/// assert(handle(limiter) == "200")
+/// assert(handle(limiter) == "429, again in 1s")
+/// ```
+public protocol RateLimiter: Sendable {
+    /// So many permits if they are free now, as a lease that has them;
+    /// else a lease that does not, saying when to come again where the
+    /// limiter can tell. Zero permits asks whether any is free, and takes
+    /// none. Traps for more permits than the limiter ever lets through at
+    /// once, or fewer than none.
+    fn tryAcquire(permits: Int) -> RateLimitLease
+
+    /// So many permits, waiting in the queue for them where they are not
+    /// free now: a lease that has them, or one that does not where the
+    /// queue is full (or the request was put out of it to make room for a
+    /// newer one). Throws CancellationError if the task, or the token, is
+    /// cancelled while it waits; it is then out of the queue. Traps as
+    /// `tryAcquire` does.
+    fn acquire(permits: Int, cancellation: CancellationToken) async throws(CancellationError) -> RateLimitLease
+
+    /// How many permits are free and queued for now, and how many leases
+    /// have been given and refused.
+    var statistics: RateLimiterStatistics { get }
+
+    /// How long the limiter has had nothing out and nothing queued — every
+    /// permit back — or none while it has: what a PartitionedRateLimiter
+    /// asks before it lets one go.
+    var idleDuration: Duration? { get }
+}
+
+extension RateLimiter {
+    /// One permit, if it is free now.
+    public fn tryAcquire() -> RateLimitLease {
+        return tryAcquire(permits: 1)
+    }
+
+    /// So many permits, waiting for them in the queue; cancelled with the
+    /// task.
+    ///
+    /// ```sable
+    /// let clock = TestClock()
+    /// let limiter = TokenBucketRateLimiter(tokenLimit: 1, tokensPerPeriod: 1, replenishmentPeriod: Duration.seconds(1), queueLimit: 1, clock: clock)
+    /// assert(limiter.tryAcquire().isAcquired)
+    /// let waiting = Task.spawn { try! await limiter.acquire().isAcquired }
+    /// await clock.advance(by: Duration.seconds(1))
+    /// assert(await waiting.value)
+    /// ```
+    public fn acquire(permits: Int = 1) async throws(CancellationError) -> RateLimitLease {
+        return try await acquire(permits: permits, cancellation: CancellationToken.never)
+    }
+}
+
+/// What a limiter has given and has free: .NET's `RateLimiterStatistics`.
+@derive(Equatable, Debug)
+public struct RateLimiterStatistics: Sendable {
+    /// The permits free now.
+    public var availablePermits: Int
+
+    /// The permits asked for by the acquires waiting in the queue.
+    public var queuedPermits: Int
+
+    /// How many leases have had their permits.
+    public var successfulLeases: Int
+
+    /// How many leases have not.
+    public var failedLeases: Int
+
+    public init(availablePermits: Int, queuedPermits: Int, successfulLeases: Int, failedLeases: Int) {
+        self.availablePermits = availablePermits
+        self.queuedPermits = queuedPermits
+        self.successfulLeases = successfulLeases
+        self.failedLeases = failedLeases
+    }
+}
+
+/// Which acquire waiting in a queue has the permits first as they come:
+/// .NET's `QueueProcessingOrder`.
+@derive(Equatable, Hashable, Debug)
+public enum QueueProcessingOrder {
+    /// The one that has waited longest; a request that does not fit in a
+    /// full queue is refused.
+    OldestFirst
+
+    /// The one that came last; one that does not fit in a full queue puts
+    /// the oldest out of it, which is refused.
+    NewestFirst
+}

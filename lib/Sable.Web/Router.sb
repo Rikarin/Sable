@@ -1,0 +1,260 @@
+module Sable.Web
+
+import Sable.Net
+import Sable.Net.Http
+
+// The router: a trie of the templates' segments. A path is matched segment
+// by segment, a literal before a constrained parameter, a constrained one
+// before one of no constraint, and a catch-all last, going back to try the
+// next when a branch matches no endpoint. Literals are matched whatever
+// their case, parameters' values after percent-decoding.
+
+/// A node of the trie: what follows a path's segments so far.
+final class RouteNode {
+    var literals: Dictionary<String, RouteNode> = Dictionary<String, RouteNode>()
+    var parameters: (RouteParameter, RouteNode)[>..] = []
+    var catchAlls: (String, Endpoint)[>..] = []
+
+    /// The endpoints whose templates end here.
+    var endpoints: Endpoint[>..] = []
+
+    init() { }
+
+    /// The node of the literal, made if it is not there.
+    fn literal(_ text: String) -> RouteNode {
+        let key = text.asciiLowercased()
+        if let found = literals[key] {
+            return found
+        }
+
+        let made = RouteNode()
+        literals[key] = made
+        return made
+    }
+
+    /// The node of the parameter, one of the same constraints shared.
+    fn parameter(_ parameter: RouteParameter) -> RouteNode {
+        for (each, node) in parameters {
+            if each.constraints == parameter.constraints {
+                return node
+            }
+        }
+
+        let made = RouteNode()
+        parameters.append((parameter, made))
+        // Constrained parameters are tried first.
+        parameters.sort { a, b in a.0.constraints.count > b.0.constraints.count }
+        return made
+    }
+}
+
+/// Where a path led: the endpoints there and the values of their
+/// parameters.
+struct RouteMatch {
+    let endpoints: Endpoint[>..]
+    let values: Dictionary<String, String>
+}
+
+/// The routes of an application, matched against requests' paths.
+///
+/// ```sable
+/// let router = Router()
+/// try! router.add(Endpoint(try! RouteTemplate.parse("/orders/{id:int}"), methods: [.get]) { _ in HttpResponse(.ok) })
+/// try! router.add(Endpoint(try! RouteTemplate.parse("/orders/latest"), methods: [.get]) { _ in HttpResponse(.ok) })
+/// let found = router.match(.get, "/orders/42")!
+/// assert(found.0.template.text == "/orders/{id:int}" && found.1["id"] == "42")
+/// assert(router.match(.get, "/orders/latest")!.0.template.text == "/orders/latest")
+/// assert(router.match(.get, "/orders/x")?.0.template.text == none)
+/// assert(router.allowed("/orders/42") == ["GET"])
+/// ```
+public final class Router {
+    let root: RouteNode = RouteNode()
+    var all: Endpoint[>..] = []
+
+    public init() { }
+
+    /// The endpoints, in the order they were added.
+    public var endpoints: Endpoint[>..] => all
+
+    /// The endpoint added: `Ambiguous` if another answers the same
+    /// requests, or has its name.
+    public fn add(_ endpoint: Endpoint) throws(RouteError) {
+        let shape = endpoint.template.shape
+        for other in all {
+            if other.template.shape == shape && Router.overlap(other.methods, endpoint.methods) {
+                throw RouteError.Ambiguous(other.template.text, endpoint.template.text)
+            }
+
+            if let name = endpoint.name {
+                if other.name == name {
+                    throw RouteError.Ambiguous(other.template.text, endpoint.template.text)
+                }
+            }
+        }
+
+        all.append(endpoint)
+        var node = root
+        for segment in endpoint.template.segments {
+            match segment {
+                case .Literal(let text) => {
+                    node = node.literal(text)
+                }
+                case .Parameter(let parameter) => {
+                    // An optional parameter's endpoint ends before it too.
+                    if parameter.isOptional {
+                        node.endpoints.append(endpoint)
+                    }
+
+                    node = node.parameter(parameter)
+                }
+                case .CatchAll(let name) => {
+                    node.catchAlls.append((name, endpoint))
+                    return
+                }
+            }
+        }
+
+        node.endpoints.append(endpoint)
+    }
+
+    static fn overlap(_ a: HttpMethod[:], _ b: HttpMethod[:]) -> Bool {
+        if a.isEmpty || b.isEmpty {
+            return true
+        }
+
+        for method in a {
+            if b.contains(method) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The path's segments, '/' between them, none empty but a last.
+    static fn segments(_ path: String) -> String[>..] {
+        var parts: String[>..] = []
+        for part in path.split('/') {
+            if !part.isEmpty {
+                parts.append(part.toString())
+            }
+        }
+
+        return parts
+    }
+
+    /// The endpoint that answers the method at the path, and the values of
+    /// its parameters; none if no endpoint has the path and the method.
+    public fn match(_ method: HttpMethod, _ path: String) -> (Endpoint, Dictionary<String, String>)? {
+        var found: (Endpoint, Dictionary<String, String>)? = none
+        visit(Router.segments(path)) { endpoint, values in
+            if endpoint.answers(method) {
+                found = (endpoint, values)
+                return true
+            }
+
+            return false
+        }
+
+        return found
+    }
+
+    /// The methods of the endpoints that have the path, for a 405's `Allow`;
+    /// none if no endpoint has it.
+    public fn allowed(_ path: String) -> String[>..] {
+        var methods: String[>..] = []
+        visit(Router.segments(path)) { endpoint, _ in
+            for method in endpoint.methods {
+                if !methods.contains(method.name) {
+                    methods.append(method.name)
+                }
+            }
+
+            return false
+        }
+
+        return methods
+    }
+
+    /// Each endpoint the segments lead to, in the order of precedence,
+    /// with its values, until the visitor says it is done.
+    fn visit(_ segments: String[:], _ visitor: (Endpoint, Dictionary<String, String>) -> Bool) {
+        var values = Dictionary<String, String>()
+        _ = walk(root, segments, 0, &values, visitor)
+    }
+
+    fn walk(_ node: RouteNode, _ segments: String[:], _ at: Int, _ values: inout Dictionary<String, String>, _ visitor: (Endpoint, Dictionary<String, String>) -> Bool) -> Bool {
+        if at == segments.count {
+            for endpoint in node.endpoints {
+                var given = values
+                Router.addDefaults(endpoint, &given)
+                if visitor(endpoint, given) {
+                    return true
+                }
+            }
+        } else {
+            let segment = segments[at]
+            if let next = node.literals[PercentEncoding.decodeText(segment).asciiLowercased()] {
+                if walk(next, segments, at + 1, &values, visitor) {
+                    return true
+                }
+            }
+
+            let decoded = PercentEncoding.decodeText(segment)
+            for (parameter, next) in node.parameters {
+                if parameter.accepts(decoded) {
+                    values[parameter.name] = decoded
+                    if walk(next, segments, at + 1, &values, visitor) {
+                        return true
+                    }
+
+                    values[parameter.name] = none
+                }
+            }
+        }
+
+        // A catch-all takes the rest, none of it too.
+        for (name, endpoint) in node.catchAlls {
+            var given = values
+            var rest: String[>..] = []
+            var i = at
+            while i < segments.count {
+                rest.append(PercentEncoding.decodeText(segments[i]))
+                i += 1
+            }
+
+            given[name] = rest.joined(separator: "/")
+            Router.addDefaults(endpoint, &given)
+            if visitor(endpoint, given) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The defaults of the endpoint's parameters that have none.
+    static fn addDefaults(_ endpoint: Endpoint, _ values: inout Dictionary<String, String>) {
+        for segment in endpoint.template.segments {
+            if case .Parameter(let parameter) = segment {
+                if let value = parameter.defaultValue {
+                    if values[parameter.name] == none {
+                        values[parameter.name] = value
+                    }
+                }
+            }
+        }
+    }
+
+    /// The path of the endpoint of the name, of the values: none if there
+    /// is no endpoint of the name, or the values do not make its path.
+    public fn url(name: String, _ values: Dictionary<String, String> = Dictionary<String, String>()) -> String? {
+        for endpoint in all {
+            if endpoint.name == name {
+                return endpoint.template.url(values)
+            }
+        }
+
+        return none
+    }
+}

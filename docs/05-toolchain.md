@@ -309,12 +309,15 @@ the struct — a function pointer a `CFunction`, `...` is `CVarArg...`, and a
 function given a pointer is `unsafe` (docs/06, "Calling C", has an example). An
 array in a struct is an inline array (`CFloat[4]`), a union its storage with a
 property for each member, and bit-fields the units C packs them in, each by
-value. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
+value. A struct under `#pragma pack`, or aligned its own way, is laid out as
+clang lays it out, which a probe asks: as any struct (SDL 3's `pack(8)` on
+Windows), `@packed` or `@align(n)`, or left out where it is none of those. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
 `static const` values of a `…Flags` typedef), a typedef of a pointer to a
 struct C never defines a handle type of its own (and a typedef of one an
-alias), structs chained by `sType`/`pNext` or by WebGPU's `nextInChain`
-`Chainable`, and each `…Get<Handle>ProcAddr` loads a table of that handle's
-functions. An interface table, JNI's — a typedef `T` of a pointer to a struct
+alias), structs chained by `sType`/`pNext`, OpenXR's `type`/`next` or
+WebGPU's `nextInChain` `Chainable`, and each `…Get<Handle>ProcAddr` loads a
+table of that handle's functions, whether it returns the function or gives
+it through a pointer (OpenXR's `xrGetInstanceProcAddr`). An interface table, JNI's — a typedef `T` of a pointer to a struct
 of functions each given `T *` first — makes `T *` a type `T` with a method of
 each function (`env.FindClass(name)`). Several headers are bound together as
 one module, their types shared (`jni.h` with the NDK's
@@ -323,8 +326,80 @@ UIKit): each class and protocol is a struct of an object's pointer with a
 method of each message it takes, its superclasses', protocols' and
 categories' too, labelled by the selector (`add:to:` is `add(_:to:)`) and sent
 through `objc_msgSend` declared of the message's C type (`objc_msgSend_stret`
-on x86-64 for a struct returned in memory). What cannot cross (`va_list`, a
-block) is listed in a comment. `sable bindgen --cpp` binds C++ headers
+on x86-64 for a struct returned in memory). A `#define` is a constant: of an
+integer literal, of a string, of another constant's name, or of what clang
+works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`); a cast is of
+the type cast to (`EGL_CAST(EGLDisplay, 0)` a null `RawPtr<Opaque>`), a
+limit of a type Sable's own (`UINT32_MAX` is `U32.max`, `SIZE_MAX`
+`CSize.max`, `NAN` `CFloat.nan`), and a `static const` value that is no flag
+a constant of its type. A struct or union declared in a field
+(`union { ... } data`) is a type of its own, `<Struct>_<field>`.
+`--bind-from <dir>` binds too what the headers include from a directory, so
+that an umbrella of nothing but includes (SDL's `SDL.h`) binds its library;
+`--dynamic <Table>`, for a library opened as the program runs, writes no
+`@extern` function but a struct `Table` of every function, looked up in a
+`DynamicLibrary` as it is made, or by a context's loader of a name alone
+(`Table(loader:)`, for GL's `eglGetProcAddress`); `--internal` makes the declarations the
+module's own. A header two modules both include (`khrplatform.h`) is
+bound by the one that binds from its directory, the other mapping its
+typedefs to what they name. What cannot cross (`va_list`, a block, a macro of a type Sable
+has no constant of) is listed in a comment.
+
+A class AppKit or Foundation calls back — an `NSView` that is an
+`NSTextInputClient`, an accessibility element — is defined at run time,
+from Sable, through `Sable.Interop`'s `ObjCRuntime`: libobjc loaded as the
+program runs (so a program that never asks links nothing more, and the code
+compiles everywhere), `defineClass` (`objc_allocateClassPair`), then
+`addMethod` (`class_addMethod`), `addClassMethod`, `addProtocol`, `addIvar`
+and `register`. A method's implementation is `cFunction` of a Sable function
+given the receiver and the selector first, of C's types, structs by value as
+the ABI has them (`NSRect` in four float registers on arm64, in memory on
+x86-64); its `types` are `ObjCType.method`'s encoding. Each object of a class
+Sable defines has a place for a Sable value (`attach`, `attached`), which is
+how a method reaches the Sable object it stands for, and which the class's own
+`dealloc` releases before the superclass's runs. Elsewhere than on Apple's
+systems `ObjCRuntime.load()` throws, saying so, and the library's tests of it
+are skipped with the reason:
+
+```sable
+import Sable.Interop
+
+final class Field {
+    var text: String = ""
+}
+
+// - (void)insertText:(id)string replacementRange:(NSRange)range, as
+// NSTextInputClient's: the Field the view stands for is attached to it.
+fn insertText(_ me: ObjCObject, _ command: ObjCSelector, _ string: ObjCObject, _ range: Range) {
+    unsafe {
+        let objc = try! ObjCRuntime.load()
+        let field = objc.attached(to: me, as: Field.self)!
+        let utf8: (ObjCObject, ObjCSelector) -> RawPtr<CChar> = objc.messageSender()
+        field.text += CStr.viewing(utf8(string, objc.selector("UTF8String"))).string
+    }
+}
+
+struct Range {
+    var location: U64
+    var length: U64
+}
+
+fn makeTextView() throws -> ObjCClass {
+    unsafe {
+        let objc = try ObjCRuntime.load()
+        _ = try DynamicLibrary.open("/System/Library/Frameworks/AppKit.framework/AppKit")
+        let definition = try objc.defineClass("SableTextView", superclass: objc.classNamed("NSView")!)
+        let range = ObjCType.Structure(name: "_NSRange", fields: [.U64, .U64])
+        try definition.addMethod(objc.selector("insertText:replacementRange:"), cFunction(insertText),
+            types: ObjCType.method(returning: .Void, .Object, range))
+        try definition.addProtocol(objc.protocolNamed("NSTextInputClient")!)
+        return definition.register()
+    }
+}
+```
+
+Its objects are made by `alloc` and `init…` sent as any other's, a `Field`
+attached to each. `sable bindgen --cpp` binds C++ headers
 the same way, through a C++ shim it writes beside the module (docs/06,
 "Calling C++"). `sable toolchain` installs
 toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded
@@ -553,6 +628,25 @@ workspace. A member that inherits cannot be published until it writes its
 settings out, since a consumer has no workspace to take them from.)
 
 A package that is also its workspace's root has both files in one directory.
+
+A command run in a member's directory works on that member. At the root
+(when the root is not itself a package), and with `-p <member>` to name one
+instead:
+
+- `sable build` and `sable check` take every member; `sable fmt` and
+  `sable lint` every member's files.
+- `sable run` runs the one binary there is among the members, or the one
+  `--bin` names.
+- `sable test` tests every member in turn, each with its own harness, and
+  ends with a line per member: what passed and failed, or that it has
+  nothing to test (no library and no `tests/`). It exits 1 if any member's
+  tests failed. `--doc` runs each member's own doc examples, not its
+  dependencies'; `--coverage` counts each member's own files, says each member's share as it goes, and
+  writes one LCOV (and Cobertura) file of the whole, as `--junit`, `--trx`
+  and `--json <path>` write one file of every member's tests.
+- `sable bench` and `sable fuzz` are of one package: at the root of several
+  they say which there are. `sable bench -p <member>` names one; `sable fuzz`
+  is run in the member's directory.
 
 `sable new` and `init` inside a workspace add the new package to its
 `members`, unless a glob already covers it or `exclude` names it; where
@@ -875,6 +969,8 @@ directories named) run the program where it runs (`DeviceRun`):
   and name lookups (`-S inherit-network=y,allow-ip-name-lookup=y`), and
   threads on a shared memory for `wasm32-wasip1-threads`; a module starts no
   other program, so a harness runs its tests in its one process.
+- The browser: the module is run by Node, which stands in for the page
+  (§5.2.16), and its tests in its one process too.
 
 The app's entry is `main`, which runs and returns: enough for a program
 and its tests. Not done yet: `UIApplication`'s lifecycle on iOS
@@ -1033,6 +1129,95 @@ only when the cache key changes; it cross-builds examples 01 and 02, and
 clang's link command against a sysroot of empty directories, which needs
 no download.
 
+### 5.2.16 The browser: a module the page calls back into
+
+`sable build --target wasm32-browser` (or `wasm32-unknown-browser`) builds
+for a web page (#515). A WASI program is a command: wasmtime runs `_start`,
+which runs `main` and exits. A page cannot wait in `main` — it would never
+get its thread back — so a browser's program starts, returns, and is called
+again by the page: on each `requestAnimationFrame`, input event or timer.
+
+*The module* is WASI's, preview 1, built as a reactor: the same runtime and
+wasi-libc as `wasm32-wasi`, compiled with clang's `--target=wasm32-wasip1`,
+and linked with `-mexec-model=reactor`, whose `_initialize` runs the
+constructors (the runtime's start among them) and returns. Its exports are
+its memory, `_initialize`, `main` — which reads the arguments the page
+gives, runs the program's `main`, and returns its status — and each
+`@export` function. After `main` the instance stays, with its globals:
+`main` gives them their values and, unlike a command's, does not destroy
+them, since the page's calls after it use them. The tasks `main` started
+run to their end before it returns, as everywhere. One thread: no
+`Thread`, and the executor runs everything on it.
+
+*The language* (SYNTAX.md §24, "JavaScript"): `@extern("js",
+"env.requestFrame") fn requestFrame()` declares a function the page gives,
+which the program calls as it calls C's — an import from the module's
+import `env` by the name `requestFrame` (`env` when only the name is
+written), lowered to LLVM's `wasm-import-module` and `wasm-import-name`,
+for which wasm-ld needs no definition. `@export("js", "frame") public fn
+frame(_ milliseconds: F64)` is a function the page calls: on WebAssembly
+every `@export` is an export of the module by its name (`wasm-export-name`,
+and `llvm.compiler.used`, without which link-time optimisation drops it
+before wasm-ld sees it is exported). What crosses is what crosses to C —
+integers, floats, `Bool`, a `RawPtr` (an address in the module's memory,
+which the page reads there) — and an `Int` or an `I64` is a BigInt in
+JavaScript. Both are for wasm32 alone: elsewhere they are S3223.
+`#if os(browser)` and `Platform.operatingSystem == .Browser` tell the
+browser's program apart; `#if arch(wasm32)` holds for WASI's too.
+
+*The page's side* is `runtime/browser/sable.mjs`, an ES module the build
+writes beside the module and the compiler carries: no package, and nothing
+of npm's. `load(source, options)` fetches and instantiates the module with
+the page's imports (`options.imports`, or a function given the program, for
+imports that read its memory), answers its WASI imports as a page can, and
+calls `_initialize`; `program.main()` runs `main` and gives its status;
+`program.exports` are the module's exports, and `program.bytes(address,
+count)`, `floats`, `ints` and `string` read what the program gives by
+address, a view made afresh each time, as the memory's buffer is replaced
+when it grows. What WASI asks it answers so: the standard output and error
+to the console a line at a time (or to `options.stdout` and `stderr`), the
+clocks from `Date` and `performance`, random bytes from `crypto`, the
+arguments and variables the page gives, a sleep spun through (a page has
+nothing to block on), and no files, directories, sockets or processes,
+which the program sees as unsupported, as WASI reports what it has not.
+
+```js
+import { load } from "./sable.mjs";
+
+const program = await load("canvas.wasm", {
+    imports: program => ({
+        env: {
+            requestFrame: () => requestAnimationFrame(t => program.exports.frame(t)),
+            present: (pixels, count, width) => draw(program.bytes(pixels, count), width),
+        },
+    }),
+});
+program.main();
+```
+
+`examples/browser-canvas` is that program: it paints a canvas's pixels in
+its memory, gives the page where they are, and asks for the next frame.
+
+*Running it here.* `sable run` and `sable test --target wasm32-browser`
+run the module under Node (`NODE`, or on the path), which stands in for
+the page: `run.mjs`, carried beside the loader, loads it with the loader,
+gives it the arguments and `--env` variables, and exits with what `main`
+returns; the harness runs its tests in the one process, as for WASI. A
+JavaScript function no page is there to give stops the program when it is
+called, naming it. In CI the WASI job installs Node, runs `BrowserTests` —
+the example built, and called back a frame at a time from a stand-in for
+`requestAnimationFrame`, the pixels read where the program says they are —
+and Sable.Math's fixed-point tests under Node.
+
+*Not done yet.* A module with threads (wasm32-wasip1-threads' shared memory
+and a page's workers, which need cross-origin isolation); WASI's files over
+a page's storage; a binding of the DOM, WebGPU or Web Audio, which are
+libraries of `@extern("js")` functions and a loader's imports, not the
+compiler's (SableLang/Platform#13, #14, #16); a `wasm32-unknown-unknown`
+module without wasi-libc, whose runtime would need a C library of its own;
+and a JavaScript string or object crossing, which would need the
+component model or a loader that copies.
+
 ### Deliberate departures from Cargo
 
 - **No `reflect:`.** What a program reflects on is said in its code:
@@ -1162,7 +1347,13 @@ and binds a unit whose object it keeps from that source rather than from
 the unit's own: the compiled units are type-checked and lowered against the
 others' interfaces. A unit found to need compiling is parsed from its
 source; so is the whole program, when a build falls back to compiling it
-whole. What the `.sbi` does not hold yet, of what is planned above: escape
+whole. The unit holding the entry point, which sets up every global, orders
+them by what their initial values read through the functions they call
+(S3411): it reads those functions' bodies in other units from their files as
+written, bound as the declarations the interfaces gave, and notes the files
+it read beside its object (`<key>.reads`, each with its hash); it is compiled
+again when one of them changes, though no interface has (#522). What the
+`.sbi` does not hold yet, of what is planned above: escape
 summaries (a unit assumes the worst of another's functions, docs/02 §2.2),
 and declarations as symbols rather than source — binding them is still the
 front end's work on each build, over the interfaces' shorter text.

@@ -1,0 +1,167 @@
+module Sable.Collections.Archetypes
+
+// The storage of an entity component system's archetypes (issue #313): the
+// rows of one set of component types kept in blocks of typed columns. What
+// is a component, an entity, a query or a system stays the engine's; this
+// module keeps the bytes, hands them out as typed columns, counts their
+// changes and moves rows between layouts.
+
+/// The columns of a block: the component types of one archetype, described
+/// at run time from their metadata (`Type`), a column a type, as many rows
+/// to a block as fit in `budget` bytes (16 KB, what fits in a core's first
+/// cache with room to spare). A column is a run of `capacity` values of its
+/// type, bytes of its own that can be seen as a slice of the type with
+/// nothing copied.
+///
+/// A column's type is plain bits: copied by copying its bytes, destroyed by
+/// doing nothing (`Type.isTrivial`), at most 16-byte aligned, of at least one
+/// byte. A type with no bytes — a tag — has no column: an engine keeps its
+/// tags in its own signature of the archetype. Shared by every block of the
+/// layout, and never changed.
+///
+/// ```sable
+/// struct Position { var x: F32; var y: F32; var z: F32 }
+/// struct Health { var value: I32 }
+///
+/// let layout = ColumnLayout([Position.self, Health.self])
+/// assert(layout.columnCount == 2 && layout.column(of: Health.self) == 1)
+/// assert(layout.capacity == 1024 && layout.byteCount == ColumnLayout.blockBudget)
+/// assert(layout.column(of: Int.self) == none)
+/// ```
+public final class ColumnLayout {
+    /// The bytes a block is given, unless a layout says otherwise: 16 KB.
+    public static let blockBudget: Int = 16 * 1024
+
+    let columnTypes: Type[>..]
+    let strides: Int[>..]
+
+    /// The bytes a block was to be given, which its columns are fitted to.
+    public let budget: Int
+
+    /// How many rows a block of the layout holds.
+    public let capacity: Int
+
+    /// How many bytes a block of the layout is: within the budget, unless a
+    /// single row is wider than it, when a block is that one row.
+    public let byteCount: Int
+
+    /// The layout of the types' columns, in the order given, for blocks of
+    /// `budget` bytes. Traps for a type twice, a type that holds a reference,
+    /// a type of no bytes, or one aligned to more than 16 bytes.
+    public init(_ types: Type[:], budget: Int = ColumnLayout.blockBudget) {
+        precondition(budget > 0, "ColumnLayout: a budget of \(budget) bytes")
+        var kept: Type[>..] = []
+        var steps: Int[>..] = []
+        var rowBytes = 0
+        for type in types {
+            precondition(type.isTrivial, "ColumnLayout: \(type.name) holds references, which a column of bytes cannot")
+            precondition(type.size > 0, "ColumnLayout: \(type.name) has no bytes, and so no column (a tag is the engine's)")
+            precondition(type.alignment <= 16, "ColumnLayout: \(type.name) is aligned to \(type.alignment) bytes, more than a block's 16")
+            for other in kept {
+                precondition(other != type, "ColumnLayout: \(type.name) twice")
+            }
+
+            kept.append(type)
+            steps.append(type.stride)
+            rowBytes += type.stride
+        }
+
+        let rows = rowBytes == 0 ? budget : budget / rowBytes
+        let fitting = rows < 1 ? 1 : rows
+        self.budget = budget
+        columnTypes = kept
+        strides = steps
+        capacity = fitting
+        byteCount = fitting * rowBytes
+    }
+
+    /// How many columns a block of the layout has.
+    public var columnCount: Int => columnTypes.count
+
+    /// The columns' types, in their order.
+    public var types: Type[:] => columnTypes
+
+    /// The type of a column.
+    public fn type(ofColumn column: Int) -> Type => columnTypes[column]
+
+    /// The bytes from one row's value of a column to the next: its type's
+    /// stride.
+    public fn stride(ofColumn column: Int) -> Int => strides[column]
+
+    /// The column of a type, or none if the layout has no column of it.
+    @inline(always)
+    public fn column(of type: Type) -> Int? {
+        var i = 0
+        let n = columnTypes.count
+        while i < n {
+            if columnTypes[i] == type {
+                return i
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    /// Whether the layout has a column of the type.
+    public fn contains(_ type: Type) -> Bool => column(of: type) != none
+
+    /// Whether the two lay out the same types, in whatever order.
+    public fn hasSameTypes(as other: ColumnLayout) -> Bool {
+        if other.columnCount != columnCount {
+            return false
+        }
+
+        for type in columnTypes {
+            if !other.contains(type) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The layout of these types and one more, for a block of the same
+    /// budget: what an archetype becomes as a component is added.
+    ///
+    /// ```sable
+    /// let moving = ColumnLayout([F32.self]).adding(I64.self)
+    /// assert(moving.columnCount == 2 && moving.removing(F32.self).types == [I64.self])
+    /// ```
+    public fn adding(_ type: Type) -> ColumnLayout {
+        var more: Type[>..] = []
+        more.append(contentsOf: columnTypes)
+        more.append(type)
+        return ColumnLayout(more, budget: budget)
+    }
+
+    /// The layout of these types but one, for a block of the same budget.
+    /// Traps if the layout has no column of it.
+    public fn removing(_ type: Type) -> ColumnLayout {
+        precondition(contains(type), "ColumnLayout.removing: no column of \(type.name)")
+        var fewer: Type[>..] = []
+        for kept in columnTypes {
+            if kept != type {
+                fewer.append(kept)
+            }
+        }
+
+        return ColumnLayout(fewer, budget: budget)
+    }
+
+    // The column of a type, for an access that must have one.
+    @inline(always)
+    fn required(_ type: Type, _ what: String) -> Int {
+        if let found = column(of: type) {
+            return found
+        }
+
+        missing(type, what)
+    }
+
+    @inline(never)
+    fn missing(_ type: Type, _ what: String) -> Never {
+        Runtime.trap("\(what): the layout has no column of \(type.name)", "")
+    }
+}

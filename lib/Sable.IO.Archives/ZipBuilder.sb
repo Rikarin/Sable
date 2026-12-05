@@ -1,5 +1,6 @@
 module Sable.IO.Archives
 
+import Sable.Crypto
 import Sable.IO
 import Sable.IO.Compression
 import Sable.IO.Hashing
@@ -18,6 +19,9 @@ final class ZipBuilder {
     var deflating: DeflateEncoder?
     var packing: ZstdEncoder?
     var crc: Crc32
+
+    /// What encrypts the entry begun, where it is encrypted.
+    var sealing: ZipAesCipher?
     var isFinished: Bool
 
     init() {
@@ -27,6 +31,7 @@ final class ZipBuilder {
         deflating = none
         packing = none
         crc = Crc32()
+        sealing = none
         isFinished = false
     }
 
@@ -46,6 +51,10 @@ final class ZipBuilder {
 
         if case .Other(_) = options.method {
             throw .Unsupported(what: "a zip entry compressed by another method")
+        }
+
+        if options.password != none && options.encryption == .ZipCrypto {
+            throw .Unsupported(what: "a zip entry encrypted by ZipCrypto, which is broken and not written")
         }
 
         let modified = options.modified ?? UtcDateTime.now()
@@ -89,16 +98,43 @@ final class ZipBuilder {
         made.compressedSize = isStored ? bytes.count : packed.count
         made.isLarge = made.size >= ZipRecord.wide
         var output = ByteBuffer()
-        made.writeLocal(&output)
-        if isStored {
-            output.write(bytes: bytes)
+        if let password = options.password {
+            // Salt, the password's check, the bytes encrypted, and their code.
+            let cipher = self.seal(&made, password, options.encryption)
+            var body = isStored ? bytes.toArray() : packed
+            cipher.encrypt(&body)
+            made.compressedSize = made.compressedSize + ZipAesCipher.saltCount(made.aesStrength) + 12
+            made.isLarge = made.isLarge || made.compressedSize >= ZipRecord.wide
+            made.writeLocal(&output)
+            output.write(bytes: cipher.salt)
+            output.write(bytes: cipher.verifier)
+            output.write(bytes: body)
+            output.write(bytes: cipher.code())
         } else {
-            output.write(bytes: packed)
+            made.writeLocal(&output)
+            if isStored {
+                output.write(bytes: bytes)
+            } else {
+                output.write(bytes: packed)
+            }
         }
 
         records.append(made)
         position += output.count
         return output.takeBytes()
+    }
+
+    /// The record made one of WinZip's AES, AE-2, which has no CRC: what
+    /// encrypts its bytes, with a salt of its own.
+    fn seal(_ made: inout ZipRecord, _ password: String, _ encryption: ZipEncryption) -> ZipAesCipher {
+        made.aesVersion = 2
+        made.aesStrength = encryption.strength
+        made.aesMethod = made.method
+        made.method = 99
+        made.flags = made.flags | 1
+        made.crc = 0
+        let salt = SecureRandom.bytes(ZipAesCipher.saltCount(made.aesStrength))
+        return ZipAesCipher(password: password, salt: salt, strength: made.aesStrength)
     }
 
     /// The start of an entry whose bytes are yet to come.
@@ -109,8 +145,19 @@ final class ZipBuilder {
         crc = Crc32()
         deflating = options.method == .Deflate ? DeflateEncoder(level: options.level ?? 6) : none
         packing = options.method == .Zstd ? ZstdEncoder(level: options.level ?? 3) : none
+        sealing = none
         var output = ByteBuffer()
-        made.writeLocal(&output)
+        if let password = options.password {
+            let cipher = self.seal(&made, password, options.encryption)
+            sealing = cipher
+            made.writeLocal(&output)
+            output.write(bytes: cipher.salt)
+            output.write(bytes: cipher.verifier)
+            made.compressedSize = cipher.salt.count + 2
+        } else {
+            made.writeLocal(&output)
+        }
+
         position += output.count
         current = made
         return output.takeBytes()
@@ -131,6 +178,7 @@ final class ZipBuilder {
             output.write(bytes: bytes)
         }
 
+        self.encrypt(&output)
         return try self.added(&made, &output)
     }
 
@@ -145,8 +193,13 @@ final class ZipBuilder {
             encoder.finish(into: &output)
         }
 
+        self.encrypt(&output)
+        if let cipher = sealing {
+            output.write(bytes: cipher.code())
+        }
+
         var all = try self.added(&made, &output)
-        made.crc = crc.value
+        made.crc = sealing == none ? crc.value : 0
         var after = ByteBuffer()
         made.writeDescriptor(&after)
         position += after.count
@@ -155,7 +208,17 @@ final class ZipBuilder {
         current = none
         deflating = none
         packing = none
+        sealing = none
         return all
+    }
+
+    /// What is in the output encrypted, where the entry is.
+    fn encrypt(_ output: inout ByteBuffer) {
+        if let cipher = sealing {
+            var bytes = output.takeBytes()
+            cipher.encrypt(&bytes)
+            output.write(bytes: bytes)
+        }
     }
 
     fn added(_ made: inout ZipRecord, _ output: inout ByteBuffer) throws(IoError) -> U8[>..] {
@@ -178,7 +241,7 @@ final class ZipBuilder {
             comment: entry.rawComment,
             // Its sizes are before it, whatever they were.
             flags: entry.flags & ~8,
-            method: entry.method.number,
+            method: entry.rawMethod,
             time: entry.time,
             seconds: seconds >= -2_147_483_648 && seconds <= 2_147_483_647 ? I32(seconds) : none,
             crc: entry.crc32,
@@ -188,6 +251,9 @@ final class ZipBuilder {
             external: entry.externalAttributes,
             offset: position,
             isLarge: entry.size >= ZipRecord.wide || entry.compressedSize >= ZipRecord.wide,
+            aesVersion: entry.aesVersion,
+            aesStrength: entry.encryption?.strength ?? 0,
+            aesMethod: entry.method.number,
         )
         var output = ByteBuffer()
         made.writeLocal(&output)

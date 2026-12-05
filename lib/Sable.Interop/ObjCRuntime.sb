@@ -1,0 +1,468 @@
+module Sable.Interop
+
+/// An Objective-C object, `id`: a pointer to it. Crossing to C it is the
+/// pointer, so a method's implementation takes one first (`self`), and
+/// `objc_msgSend` declared with one is sent to it. It is not counted: what
+/// holds it retains and releases it, through `ObjCRuntime.retain` and
+/// `release`, or `[obj retain]` sent.
+@derive(Equatable, Debug)
+public struct ObjCObject: Sendable {
+    /// Where the object is.
+    public let raw: RawPtr<Opaque>
+
+    /// The object at the address.
+    public init(raw: RawPtr<Opaque>) {
+        self.raw = raw
+    }
+
+    /// `nil`.
+    public static var null: ObjCObject => ObjCObject(raw: RawPtr<Opaque>.null)
+
+    /// Whether this is `nil`.
+    public var isNull: Bool => raw.isNull
+}
+
+/// An Objective-C class, `Class`: a pointer to it, which is an object too.
+@derive(Equatable, Debug)
+public struct ObjCClass: Sendable {
+    /// Where the class is.
+    public let raw: RawPtr<Opaque>
+
+    /// The class at the address.
+    public init(raw: RawPtr<Opaque>) {
+        self.raw = raw
+    }
+
+    /// The class as an object: what a class method is sent to.
+    public var object: ObjCObject => ObjCObject(raw: raw)
+}
+
+/// An Objective-C selector, `SEL`: a method's name, registered. A method's
+/// implementation takes one second (`_cmd`).
+@derive(Equatable, Debug)
+public struct ObjCSelector: Sendable {
+    /// Where the runtime keeps the name.
+    public let raw: RawPtr<Opaque>
+
+    /// The selector at the address.
+    public init(raw: RawPtr<Opaque>) {
+        self.raw = raw
+    }
+}
+
+/// An Objective-C protocol, `Protocol *`.
+@derive(Equatable, Debug)
+public struct ObjCProtocol: Sendable {
+    /// Where the protocol is.
+    public let raw: RawPtr<Opaque>
+
+    /// The protocol at the address.
+    public init(raw: RawPtr<Opaque>) {
+        self.raw = raw
+    }
+}
+
+/// Objective-C's runtime, libobjc, which Apple's systems have and others do
+/// not: what makes classes at run time (`ObjCClassDefinition`), registers
+/// selectors and sends messages. It is loaded the first time it is asked
+/// for, and stays.
+///
+/// A class Sable defines gives each of its objects a place for a Sable
+/// value, `attach` and `attached`: how a method, a function given `self`,
+/// reaches the Sable object it stands for. The value is released when the
+/// object is deallocated.
+///
+/// ```sable
+/// // - (NSInteger)increment: the count attached to the object, counted.
+/// fn increment(_ me: ObjCObject, _ command: ObjCSelector) -> I64 {
+///     unsafe {
+///         let count = try! ObjCRuntime.load().attached(to: me, as: Atomic<I64>.self)!
+///         count.add(1)
+///         return count.load()
+///     }
+/// }
+///
+/// #if os(macos) || os(ios)
+/// unsafe {
+///     let objc = try! ObjCRuntime.load()
+///     let definition = try! objc.defineClass("DocCounter", superclass: objc.classNamed("NSObject")!)
+///     try! definition.addMethod(objc.selector("increment"), cFunction(increment), types: ObjCType.method(returning: .I64))
+///     let counter = definition.register()
+///
+///     let send: (ObjCObject, ObjCSelector) -> ObjCObject = objc.messageSender()
+///     let made = send(send(counter.object, objc.selector("alloc")), objc.selector("init"))
+///     objc.attach(Atomic<I64>(0), to: made)
+///     let sendForCount: (ObjCObject, ObjCSelector) -> I64 = objc.messageSender()
+///     assert(sendForCount(made, objc.selector("increment")) == 1)
+///     assert(sendForCount(made, objc.selector("increment")) == 2)
+///     // The count goes with the object.
+///     objc.release(made)
+/// }
+/// #endif
+/// ```
+public struct ObjCRuntime: Sendable {
+    let functions: ObjCFunctions
+
+    init(functions: ObjCFunctions) {
+        self.functions = functions
+    }
+
+    /// The runtime, loaded once; an error where the system has none, which
+    /// is every one but Apple's. Loading it is unsafe, as any library's is.
+    ///
+    /// ```sable
+    /// unsafe {
+    ///     #if os(macos) || os(ios)
+    ///     assert((try? ObjCRuntime.load()) != none)
+    ///     #else
+    ///     assert((try? ObjCRuntime.load()) == none)
+    ///     #endif
+    /// }
+    /// ```
+    public unsafe static fn load() throws(LibraryError) -> ObjCRuntime {
+        let loaded = objcRuntimeLoaded.getOrInit {
+            unsafe {
+                return loadObjCRuntime()
+            }
+        }
+
+        return match loaded {
+            case .Loaded(let functions) => ObjCRuntime(functions: functions)
+            case .Failed(let error)     => throw error
+        }
+    }
+
+    /// The selector of the name, registered: `@selector(add:to:)` is
+    /// `selector("add:to:")`.
+    public fn selector(_ name: String) -> ObjCSelector {
+        return ObjCSelector(raw: name.withCString { (text: CStr) -> RawPtr<Opaque> in functions.registerSelector(text.pointer) })
+    }
+
+    /// The selector's name.
+    public fn name(of selector: ObjCSelector) -> String {
+        unsafe {
+            return CStr(pointer: functions.selectorName(selector.raw)).string
+        }
+    }
+
+    /// The class of the name, if one is loaded: `NSObject` is libobjc's, the
+    /// others are those of the frameworks the program has loaded.
+    public fn classNamed(_ name: String) -> ObjCClass? {
+        let found = name.withCString { (text: CStr) -> RawPtr<Opaque> in functions.lookUpClass(text.pointer) }
+        return found.isNull ? none : ObjCClass(raw: found)
+    }
+
+    /// The class's name.
+    public fn name(of objcClass: ObjCClass) -> String {
+        unsafe {
+            return CStr(pointer: functions.className(objcClass.raw)).string
+        }
+    }
+
+    /// The class the object is an instance of.
+    public fn classOf(_ object: ObjCObject) -> ObjCClass {
+        return ObjCClass(raw: functions.objectClass(object.raw))
+    }
+
+    /// The class's superclass; none for a root class.
+    public fn superclass(of objcClass: ObjCClass) -> ObjCClass? {
+        let found = functions.superclass(objcClass.raw)
+        return found.isNull ? none : ObjCClass(raw: found)
+    }
+
+    /// The protocol of the name, if a loaded image declares it: Foundation's
+    /// `NSCopying` once Foundation is loaded.
+    public fn protocolNamed(_ name: String) -> ObjCProtocol? {
+        let found = name.withCString { (text: CStr) -> RawPtr<Opaque> in functions.lookUpProtocol(text.pointer) }
+        return found.isNull ? none : ObjCProtocol(raw: found)
+    }
+
+    /// The protocol's name.
+    public fn name(of objcProtocol: ObjCProtocol) -> String {
+        unsafe {
+            return CStr(pointer: functions.protocolName(objcProtocol.raw)).string
+        }
+    }
+
+    /// Whether the class, or a superclass, conforms to the protocol.
+    public fn conforms(_ objcClass: ObjCClass, to objcProtocol: ObjCProtocol) -> Bool {
+        return functions.conformsToProtocol(objcClass.raw, objcProtocol.raw) != 0
+    }
+
+    /// A class to define: a subclass of `superclass` of the name, which no
+    /// class loaded may have. Its methods, protocols and instance variables
+    /// are added, then it is registered, after which its objects are made.
+    public fn defineClass(_ name: String, superclass: ObjCClass) throws(ObjCError) -> ObjCClassDefinition {
+        let pair = name.withCString { (text: CStr) -> RawPtr<Opaque> in functions.allocateClassPair(superclass.raw, text.pointer, 0) }
+        if pair.isNull {
+            throw ObjCError.ClassNotDefined(name: name)
+        }
+
+        // A place for the Sable value of each object, and a dealloc that lets
+        // it go: one, in the first of a line of classes Sable defines.
+        let inherited = sableValueIvar.withCString { (ivar: CStr) -> RawPtr<Opaque> in functions.instanceVariable(superclass.raw, ivar.pointer) }
+        if inherited.isNull {
+            let alignment = U8.truncating(MemoryLayout<Int>.size.trailingZeroCount)
+            let added = sableValueIvar.withCString { (ivar: CStr) -> U8 in
+                return "^v".withCString { (types: CStr) -> U8 in
+                    functions.addIvar(pair, ivar.pointer, CSize(MemoryLayout<Int>.size), alignment, types.pointer)
+                }
+            }
+
+            precondition(added != 0, "a new class has no instance variable of the name yet")
+            let dealloc: CFunction<(ObjCObject, ObjCSelector) -> ()> = cFunction(deallocSableObject)
+            _ = "v@:".withCString { (types: CStr) -> U8 in functions.addMethod(pair, selector("dealloc").raw, dealloc.pointer, types.pointer) }
+        }
+
+        return ObjCClassDefinition(functions: functions, raw: pair, name: name)
+    }
+
+    /// `objc_msgSend`, as a function of the message's C type `F`: the
+    /// receiver first, the selector, then the message's arguments. The
+    /// caller vouches that the method has that type.
+    ///
+    /// A struct returned in memory — on x86-64 one of more than 16 bytes,
+    /// such as `NSRect` — is sent through `structureMessageSender`.
+    public unsafe fn messageSender<F: CSignature>() -> F {
+        return CFunction<F>(pointer: functions.messageSend).function()
+    }
+
+    /// `objc_msgSend_stret` on x86-64, for a message whose result is a
+    /// struct C returns in memory; `objc_msgSend` on arm64, which has none.
+    public unsafe fn structureMessageSender<F: CSignature>() -> F {
+        return CFunction<F>(pointer: functions.messageSendReturningStructure).function()
+    }
+
+    /// The object, retained: `[object retain]`.
+    public fn retain(_ object: ObjCObject) -> ObjCObject {
+        return ObjCObject(raw: functions.retain(object.raw))
+    }
+
+    /// The object, released: `[object release]`, which deallocates it once
+    /// nothing else holds it.
+    public fn release(_ object: ObjCObject) {
+        functions.release(object.raw)
+    }
+
+    /// 'body' in an autorelease pool of its own, which releases what was
+    /// autoreleased in it once 'body' returns: `@autoreleasepool { }`.
+    public fn withAutoreleasePool<R, E: Error>(_ body: () throws(E) -> R) throws(E) -> R {
+        let pool = functions.poolPush()
+        defer {
+            functions.poolPop(pool)
+        }
+
+        return try body()
+    }
+
+    /// The Sable value held by an object of a class Sable defined, in place
+    /// of the one held before. It is released when the object is
+    /// deallocated, or another is attached. Attach it before giving the
+    /// object to what may call its methods on another thread.
+    public fn attach<T>(_ value: T, to object: ObjCObject) {
+        let place = sableValuePlace(functions, object)
+        unsafe {
+            let previous = place.load()
+            let held = RawPtr<any Any>.allocate(count: 1)
+            held.initialize(to: value)
+            place.store(held.address)
+            releaseSableValue(previous)
+        }
+    }
+
+    /// The Sable value attached to the object, if it is a `T`; none if
+    /// there is none, or it is of another type.
+    public fn attached<T>(to object: ObjCObject, as type: T.Type) -> T? {
+        let place = sableValuePlace(functions, object)
+        unsafe {
+            let held = place.load()
+            if held == 0 {
+                return none
+            }
+
+            return RawPtr<any Any>(address: held).load() as? T
+        }
+    }
+}
+
+/// What the runtime would not do.
+@derive(Equatable, Debug)
+public union ObjCError: Error {
+    /// The class could not be made: one of the name is loaded already.
+    ClassNotDefined(name: String)
+
+    /// The class has a method of the selector already, of its own.
+    MethodNotAdded(selector: String)
+
+    /// The class has an instance variable of the name already, or was registered.
+    IvarNotAdded(name: String)
+
+    /// The class conforms to the protocol already.
+    ProtocolNotAdded(name: String)
+
+    /// What was not done.
+    public fn description() -> String {
+        return match self {
+            case .ClassNotDefined(let name)    => "the class '\(name)' was not defined: one of the name is loaded already"
+            case .MethodNotAdded(let selector) => "the method '\(selector)' was not added: the class has one of its own"
+            case .IvarNotAdded(let name)       => "the instance variable '\(name)' was not added: the class has one, or is registered"
+            case .ProtocolNotAdded(let name)   => "the protocol '\(name)' was not added: the class conforms to it already"
+        }
+    }
+}
+
+// The instance variable a class Sable defines keeps its Sable value in: the
+// address of an 'any Any', or 0.
+let sableValueIvar = "sable.value"
+
+// Where the object keeps its Sable value: its instance variable, which a
+// class not defined by Sable has none of.
+fn sableValuePlace(_ functions: ObjCFunctions, _ object: ObjCObject) -> RawPtr<Int> {
+    precondition(!object.isNull, "a Sable value attached to nil")
+    let ivar = sableValueIvar.withCString { (name: CStr) -> RawPtr<Opaque> in functions.instanceVariable(functions.objectClass(object.raw), name.pointer) }
+    precondition(!ivar.isNull, "a Sable value is attached to an object of a class Sable defined")
+    return RawPtr<Int>(address: object.raw.address + functions.ivarOffset(ivar))
+}
+
+fn releaseSableValue(_ held: Int) {
+    if held != 0 {
+        unsafe {
+            let value = RawPtr<any Any>(address: held)
+            value.deinitialize()
+            value.deallocate()
+        }
+    }
+}
+
+// The dealloc of the first class in a line of those Sable defines: the Sable
+// value let go of, then the dealloc of the superclass of the first class whose
+// dealloc this is not — the classes above may define this one too.
+fn deallocSableObject(_ me: ObjCObject, _ command: ObjCSelector) {
+    let functions = objcFunctions()
+    let place = sableValuePlace(functions, me)
+    unsafe {
+        let held = place.load()
+        place.store(0)
+        releaseSableValue(held)
+    }
+
+    let own: CFunction<(ObjCObject, ObjCSelector) -> ()> = cFunction(deallocSableObject)
+    var above = functions.objectClass(me.raw)
+    while functions.methodImplementation(above, command.raw) == own.pointer {
+        above = functions.superclass(above)
+    }
+
+    unsafe {
+        // struct objc_super { id receiver; Class super_class; }, the class
+        // whose method is looked for.
+        let receiverAndClass = RawPtr<RawPtr<Opaque>>.allocate(count: 2)
+        receiverAndClass.initialize(to: me.raw, at: 0)
+        receiverAndClass.initialize(to: above, at: 1)
+        let sendSuper: (RawPtr<RawPtr<Opaque>>, ObjCSelector) -> () = CFunction<(RawPtr<RawPtr<Opaque>>, ObjCSelector) -> ()>(
+            pointer: functions.messageSendSuper).function()
+        sendSuper(receiverAndClass, command)
+        receiverAndClass.deallocate()
+    }
+}
+
+// The runtime, once loaded: only what was loaded calls this.
+fn objcFunctions() -> ObjCFunctions {
+    return match objcRuntimeLoaded.get() {
+        case .Some(.Loaded(let functions)) => functions
+        case _                             => fatalError("Objective-C's runtime is called before it was loaded")
+    }
+}
+
+union ObjCLoad: Sendable {
+    Loaded(functions: ObjCFunctions)
+    Failed(error: LibraryError)
+}
+
+let objcRuntimeLoaded = OnceCell<ObjCLoad>()
+
+unsafe fn loadObjCRuntime() -> ObjCLoad {
+    #if os(macos) || os(ios)
+    do {
+        return .Loaded(functions: try ObjCFunctions(library: try DynamicLibrary.open("/usr/lib/libobjc.A.dylib")))
+    } catch {
+        return .Failed(error: error)
+    }
+    #else
+    return .Failed(error: LibraryError.NotLoaded(library: "libobjc", reason: "Objective-C's runtime is Apple's systems', which this is none of"))
+    #endif
+}
+
+// libobjc's functions, each as its header declares it; BOOL read as a U8,
+// as it is on arm64 (bool) and on x86-64 (signed char) alike.
+@immutable
+final class ObjCFunctions: Sendable {
+    let library: DynamicLibrary
+    let lookUpClass: (RawPtr<CChar>) -> RawPtr<Opaque>
+    let lookUpProtocol: (RawPtr<CChar>) -> RawPtr<Opaque>
+    let protocolName: (RawPtr<Opaque>) -> RawPtr<CChar>
+    let registerSelector: (RawPtr<CChar>) -> RawPtr<Opaque>
+    let selectorName: (RawPtr<Opaque>) -> RawPtr<CChar>
+    let className: (RawPtr<Opaque>) -> RawPtr<CChar>
+    let objectClass: (RawPtr<Opaque>) -> RawPtr<Opaque>
+    let superclass: (RawPtr<Opaque>) -> RawPtr<Opaque>
+    let conformsToProtocol: (RawPtr<Opaque>, RawPtr<Opaque>) -> U8
+    let allocateClassPair: (RawPtr<Opaque>, RawPtr<CChar>, CSize) -> RawPtr<Opaque>
+    let registerClassPair: (RawPtr<Opaque>) -> ()
+    let disposeClassPair: (RawPtr<Opaque>) -> ()
+    let addMethod: (RawPtr<Opaque>, RawPtr<Opaque>, RawPtr<Opaque>, RawPtr<CChar>) -> U8
+    let addProtocol: (RawPtr<Opaque>, RawPtr<Opaque>) -> U8
+    let addIvar: (RawPtr<Opaque>, RawPtr<CChar>, CSize, U8, RawPtr<CChar>) -> U8
+    let instanceVariable: (RawPtr<Opaque>, RawPtr<CChar>) -> RawPtr<Opaque>
+    let ivarOffset: (RawPtr<Opaque>) -> Int
+    let methodImplementation: (RawPtr<Opaque>, RawPtr<Opaque>) -> RawPtr<Opaque>
+    let retain: (RawPtr<Opaque>) -> RawPtr<Opaque>
+    let release: (RawPtr<Opaque>) -> ()
+    let poolPush: () -> RawPtr<Opaque>
+    let poolPop: (RawPtr<Opaque>) -> ()
+    let messageSend: RawPtr<Opaque>
+    let messageSendSuper: RawPtr<Opaque>
+    let messageSendReturningStructure: RawPtr<Opaque>
+
+    unsafe init(library: DynamicLibrary) throws(LibraryError) {
+        self.library = library
+        lookUpClass = try library.function("objc_lookUpClass")
+        lookUpProtocol = try library.function("objc_getProtocol")
+        protocolName = try library.function("protocol_getName")
+        registerSelector = try library.function("sel_registerName")
+        selectorName = try library.function("sel_getName")
+        className = try library.function("class_getName")
+        objectClass = try library.function("object_getClass")
+        superclass = try library.function("class_getSuperclass")
+        conformsToProtocol = try library.function("class_conformsToProtocol")
+        allocateClassPair = try library.function("objc_allocateClassPair")
+        registerClassPair = try library.function("objc_registerClassPair")
+        disposeClassPair = try library.function("objc_disposeClassPair")
+        addMethod = try library.function("class_addMethod")
+        addProtocol = try library.function("class_addProtocol")
+        addIvar = try library.function("class_addIvar")
+        instanceVariable = try library.function("class_getInstanceVariable")
+        ivarOffset = try library.function("ivar_getOffset")
+        methodImplementation = try library.function("class_getMethodImplementation")
+        retain = try library.function("objc_retain")
+        release = try library.function("objc_release")
+        poolPush = try library.function("objc_autoreleasePoolPush")
+        poolPop = try library.function("objc_autoreleasePoolPop")
+        messageSend = try symbolAddress(library, "objc_msgSend")
+        messageSendSuper = try symbolAddress(library, "objc_msgSendSuper")
+        #if arch(x86_64)
+        messageSendReturningStructure = try symbolAddress(library, "objc_msgSend_stret")
+        #else
+        messageSendReturningStructure = messageSend
+        #endif
+    }
+}
+
+fn symbolAddress(_ library: DynamicLibrary, _ name: String) throws(LibraryError) -> RawPtr<Opaque> {
+    if let found = library.address(name) {
+        if found != 0 {
+            return RawPtr<Opaque>(address: found)
+        }
+    }
+
+    throw LibraryError.NoSymbol(name: name, library: "\(library.path)")
+}

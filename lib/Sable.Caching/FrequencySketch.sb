@@ -1,0 +1,103 @@
+module Sable.Caching
+
+// How often each key has been asked for of late, roughly: a count-min sketch
+// of four-bit counters, four of them for each key, all halved once so many
+// have been counted that old counts should weigh less (TinyLFU's reset).
+//
+// Readers count what they ask for (one read in sixteen, as writers count
+// one write in sixteen) without the cache's lock, so its words are read
+// and written with relaxed atomics, and a count two threads add at once
+// may be lost: it is rough already. Its words are one block of raw
+// memory: the mask of the table, how many were counted since it was last
+// halved, then the table, of sixteen counters a word.
+struct FrequencySketch {
+    let words: Int
+
+    init(capacity: Int) {
+        var width = 16
+        while width < capacity && width < (1 << 24) {
+            width *= 2
+        }
+
+        unsafe {
+            words = NativeMemory.allocate(byteCount: (2 + width) * 8, alignment: 8).address
+            let all = RawPtr<Int>(address: words)
+            all.initialize(repeating: 0, count: 2 + width)
+            all.store(width - 1, at: 0)
+        }
+    }
+
+    // The sketch whose words are there.
+    init(words: Int) {
+        self.words = words
+    }
+
+    fn free() {
+        unsafe {
+            NativeMemory.deallocate(RawPtr<Int>(address: words))
+        }
+    }
+
+    fn mask() -> Int {
+        unsafe {
+            return RawPtr<Int>(address: words).load()
+        }
+    }
+
+    // The four counters' places: a word of the table and a nibble in it.
+    fn place(_ hash: Int, _ i: Int, _ mask: Int) -> (Int, Int) {
+        var h = U64.truncating(hash) &* 0x9E3779B97F4A7C15
+        h = h &+ U64(i) &* 0xC2B2AE3D27D4EB4F
+        h = (h ^ (h >> 31)) &* 0x94D049BB133111EB
+        h = h ^ (h >> 29)
+        let slot = Int.truncating(h >> 8) & mask
+        let nibble = Int.truncating(h & 15) * 4
+        return (words + (2 + slot) * 8, nibble)
+    }
+
+    fn frequency(_ hash: Int) -> Int {
+        let mask = self.mask()
+        var least = 15
+        for i in 0..<4 {
+            let (word, nibble) = place(hash, i, mask)
+            let count = (Int.atomicLoad(word, relaxed) >> nibble) & 15
+            least = count < least ? count : least
+        }
+
+        return least
+    }
+
+    fn increment(_ hash: Int) {
+        let mask = self.mask()
+        var added = false
+        for i in 0..<4 {
+            let (word, nibble) = place(hash, i, mask)
+            let counters = Int.atomicLoad(word, relaxed)
+            if ((counters >> nibble) & 15) < 15 {
+                Int.atomicStore(word, counters &+ (1 << nibble), relaxed)
+                added = true
+            }
+        }
+
+        if !added {
+            return
+        }
+
+        // Ten counts for each word of the table, then all are halved, by the
+        // one thread that halves the count of them.
+        let additions = Int.atomicLoad(words + 8, relaxed) + 1
+        if additions < (mask + 1) * 10 {
+            Int.atomicStore(words + 8, additions, relaxed)
+        } else if Int.atomicCompareExchange(words + 8, additions - 1, additions / 2, relaxed).1 {
+            halve(mask)
+        }
+    }
+
+    // Every counter halved.
+    fn halve(_ mask: Int) {
+        for slot in 0...mask {
+            let word = words + (2 + slot) * 8
+            Int.atomicStore(word, (Int.atomicLoad(word, relaxed) >> 1) & 0x7777777777777777, relaxed)
+        }
+    }
+}

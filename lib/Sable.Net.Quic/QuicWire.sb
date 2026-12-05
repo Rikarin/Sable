@@ -1,0 +1,184 @@
+module Sable.Net.Quic
+
+// QUIC's wire format (RFC 9000 §16, §17): variable-length integers of 1,
+// 2, 4 or 8 bytes, the first two bits saying which, and fixed-length
+// numbers big-endian.
+
+/// Bytes read from the front, each read FRAME_ENCODING_ERROR if they run
+/// out, or are not what they should be.
+struct QuicReader {
+    let bytes: U8[>..]
+    var at: Int
+    let end: Int
+
+    init(_ bytes: U8[:]) {
+        self.bytes = bytes.toArray()
+        at = 0
+        end = self.bytes.count
+    }
+
+    init(sharing bytes: U8[>..], from at: Int, to end: Int) {
+        self.bytes = bytes
+        self.at = at
+        self.end = end
+    }
+
+    var isAtEnd: Bool => at >= end
+
+    var remaining: Int => end - at
+
+    static fn short() -> QuicError {
+        return QuicError.Transport(.frameEncodingError, reason: "a frame is cut short", byPeer: false)
+    }
+
+    mutating fn byte() throws(QuicError) -> Int {
+        if at >= end {
+            throw QuicReader.short()
+        }
+
+        at += 1
+        return Int(bytes[at - 1])
+    }
+
+    /// A variable-length integer.
+    mutating fn varint() throws(QuicError) -> Int {
+        if at >= end {
+            throw QuicReader.short()
+        }
+
+        let count = 1 << Int(bytes[at] >> 6)
+        if end - at < count {
+            throw QuicReader.short()
+        }
+
+        var value = Int(bytes[at] & 0x3F)
+        for i in 1..<count {
+            value = value << 8 | Int(bytes[at + i])
+        }
+
+        at += count
+        return value
+    }
+
+    /// So many bytes, as a slice of those read: no copy.
+    mutating fn slice(_ count: Int) throws(QuicError) -> U8[:] {
+        if count < 0 || end - at < count {
+            throw QuicReader.short()
+        }
+
+        at += count
+        return bytes[at - count..<at]
+    }
+
+    mutating fn take(_ count: Int) throws(QuicError) -> U8[>..] {
+        if count < 0 || end - at < count {
+            throw QuicReader.short()
+        }
+
+        let taken = bytes[at..<at + count].toArray()
+        at += count
+        return taken
+    }
+}
+
+/// QUIC's variable-length integer (RFC 9000 §16): one, two, four or eight
+/// bytes, the two high bits of the first saying which, up to 2^62 - 1.
+/// HTTP/3's frames are made of them too.
+///
+/// ```sable
+/// var bytes: U8[>..] = []
+/// QuicVarint.append(15293, to: &bytes)
+/// assert(bytes == [0x7B, 0xBD] && QuicVarint.length(of: 15293) == 2)
+/// var at = 0
+/// assert(QuicVarint.read(bytes, at: &at) == 15293 && at == 2)
+/// assert(QuicVarint.read([0x40], at: &at) == none)
+/// ```
+public struct QuicVarint {
+    /// The largest: 2^62 - 1.
+    public static var max: Int => maximumVarint
+
+    /// The value appended, in as few bytes as hold it; it must be from 0
+    /// to `max`.
+    public static fn append(_ value: Int, to bytes: inout U8[>..]) {
+        appendVarint(&bytes, value)
+    }
+
+    /// How many bytes the value takes.
+    public static fn length(of value: Int) -> Int {
+        return varintLength(value)
+    }
+
+    /// The integer at the index, which moves past it; none, and the index
+    /// left, if the bytes end before it does.
+    public static fn read(_ bytes: U8[:], at index: inout Int) -> Int? {
+        if index >= bytes.count {
+            return none
+        }
+
+        let count = 1 << (Int(bytes[index]) >> 6)
+        if bytes.count - index < count {
+            return none
+        }
+
+        var value = Int(bytes[index] & 0x3F)
+        for i in 1..<count {
+            value = value << 8 | Int(bytes[index + i])
+        }
+
+        index += count
+        return value
+    }
+}
+
+/// The variable-length integer appended: in as few bytes as hold it.
+fn appendVarint(_ bytes: inout U8[>..], _ value: Int) {
+    if value < 64 {
+        bytes.append(U8(value))
+    } else if value < 16384 {
+        bytes.append(U8(0x40 | value >> 8))
+        bytes.append(U8(value & 0xFF))
+    } else if value < 1073741824 {
+        bytes.append(U8(0x80 | value >> 24))
+        bytes.append(U8(value >> 16 & 0xFF))
+        bytes.append(U8(value >> 8 & 0xFF))
+        bytes.append(U8(value & 0xFF))
+    } else {
+        bytes.append(U8(0xC0 | value >> 56))
+        var shift = 48
+        while shift >= 0 {
+            bytes.append(U8(value >> shift & 0xFF))
+            shift -= 8
+        }
+    }
+}
+
+/// How many bytes the variable-length integer takes.
+fn varintLength(_ value: Int) -> Int {
+    return value < 64 ? 1 : value < 16384 ? 2 : value < 1073741824 ? 4 : 8
+}
+
+/// The number appended big-endian in so many bytes.
+fn appendNumber(_ bytes: inout U8[>..], _ value: Int, _ count: Int) {
+    var i = count - 1
+    while i >= 0 {
+        bytes.append(U8(value >> (8 * i) & 0xFF))
+        i -= 1
+    }
+}
+
+/// The largest variable-length integer: 2^62 - 1.
+let maximumVarint: Int = 4611686018427387903
+
+/// Whether the bytes are equal, taking as long whichever they are.
+fn sameBytes(_ a: U8[:], _ b: U8[:]) -> Bool {
+    if a.count != b.count {
+        return false
+    }
+
+    var difference: U8 = 0
+    for i in 0..<a.count {
+        difference |= a[i] ^ b[i]
+    }
+
+    return difference == 0
+}

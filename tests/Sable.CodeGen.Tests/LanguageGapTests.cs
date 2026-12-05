@@ -1013,6 +1013,103 @@ public sealed class LanguageGapTests {
             }
             """).Stdout);
 
+    /// <summary>A leading dot in a tuple of an array literal takes its type from another element's tuple, at any depth (#504).</summary>
+    [Fact]
+    public void ALeadingDotInATupleOfAnArrayTakesTheOthersType() =>
+        Assert.Equal(
+            """
+            0a 1b
+            1b 0a
+            7 1x 2 0y
+            0 1
+
+            """,
+            Programs.AssertAgree("""
+            module TupleDots
+
+            enum Level {
+                Low
+                High
+            }
+
+            fn code(_ level: Level) -> Int {
+                return level == .Low ? 0 : 1
+            }
+
+            @main
+            fn main() {
+                let cases = [(Level.Low, "a"), (.High, "b")]
+                print("\(code(cases[0].0))\(cases[0].1) \(code(cases[1].0))\(cases[1].1)")
+                let first = [(.High, "b"), (Level.Low, "a")]
+                print("\(code(first[0].0))\(first[0].1) \(code(first[1].0))\(first[1].1)")
+                let nested = [(7, (Level.High, "x")), (2, (.Low, "y"))]
+                print("\(nested[0].0) \(code(nested[0].1.0))\(nested[0].1.1) \(nested[1].0) \(code(nested[1].1.0))\(nested[1].1.1)")
+                let named = [(level: Level.Low, n: 1), (level: .High, n: 2)]
+                print("\(code(named[0].level)) \(code(named[1].level))")
+            }
+            """).Stdout);
+
+    /// <summary>An array literal of a '@flags' enum's flags is for the overload taking that enum, whether its elements name it or one does and the others follow with a dot (#505).</summary>
+    [Fact]
+    public void AFlagsLiteralIsForTheOverloadTakingItsEnum() =>
+        Assert.Equal(
+            """
+            stages 3
+            usage 3
+            stages 1
+            usage 2
+            stages 2
+            mask 5
+
+            """,
+            Programs.AssertAgree("""
+            module FlagsOverloads
+
+            @flags
+            enum ShaderStage: U32 {
+                None = 0
+                Vertex = 1
+                Fragment = 2
+            }
+
+            @flags
+            enum TextureUsage: U32 {
+                None = 0
+                Copy = 1
+                Bind = 2
+            }
+
+            @flags
+            enum ColourWriteMask: U32 {
+                None = 0
+                Red = 1
+                Green = 2
+                Blue = 4
+            }
+
+            fn toWebGpu(_ stages: ShaderStage) -> String {
+                return "stages \(stages as U32)"
+            }
+
+            fn toWebGpu(_ usage: TextureUsage) -> String {
+                return "usage \(usage as U32)"
+            }
+
+            fn toWebGpu(_ mask: ColourWriteMask) -> String {
+                return "mask \(mask as U32)"
+            }
+
+            @main
+            fn main() {
+                print(toWebGpu([ShaderStage.Vertex, .Fragment]))
+                print(toWebGpu([TextureUsage.Copy, TextureUsage.Bind]))
+                print(toWebGpu([ShaderStage.Vertex]))
+                print(toWebGpu([.Bind]))
+                print(toWebGpu([.Fragment]))
+                print(toWebGpu([.Red, ColourWriteMask.Blue]))
+            }
+            """).Stdout);
+
     /// <summary>Of two members of extensions of one type, the one whose extension says what a type parameter is wins over the one that says what it conforms to.</summary>
     [Fact]
     public void AnExtensionForOneTypeArgumentIsMoreSpecific() =>

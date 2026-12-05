@@ -746,11 +746,12 @@ public sealed partial class Binder {
     ///     calls. What it does not do is let the error leave silently — that is
     ///     checked where the <c>try</c> itself is bound.
     /// </remarks>
-    /// <summary>The union of two error types, either of which may be absent.</summary>
-    static TypeSymbol? Union(TypeSymbol? left, TypeSymbol? right) =>
-        left is null ? right
-        : right is null ? left
-        : StructuralUnionTypeSymbol.Create([left, right]);
+    /// <summary>
+    ///     The union of two error types, either of which may be absent:
+    ///     <c>any Error</c> takes in every other, and Never adds nothing
+    ///     (<see cref="TypeBinder.ErrorUnion" />).
+    /// </summary>
+    static TypeSymbol? Union(TypeSymbol? left, TypeSymbol? right) => TypeBinder.ErrorUnion(left, right);
 
     void MarkThrows(
         TextSpan span,
@@ -1300,7 +1301,7 @@ public sealed partial class Binder {
             LocalDeclarationStatementSyntax declaration => BindLocalDeclaration(declaration),
             ExpressionStatementSyntax expression => Record(
                 expression,
-                new BoundExpressionStatement(expression, BindExpression(expression.Expression))
+                new BoundExpressionStatement(expression, Dropped(expression.Expression, BindExpression(expression.Expression)))
             ),
             IfStatementSyntax ifStatement => BindIf(ifStatement),
             WhileStatementSyntax whileStatement => BindWhile(whileStatement),
@@ -1611,6 +1612,12 @@ public sealed partial class Binder {
             body = BindExpressionBody(function, expression);
         } else if (LogMessageOf(declaration) is { } logMessage) {
             body = BindLogMessage(function, declaration, logMessage);
+        } else if (!declaration.DescendantTokens().Any(static t => t.IsMissing)
+                   && !declaration.Attributes.Any(static a => a.Name.ToString().Trim() is "extern")) {
+            // A local function is no requirement: it has a body, or it is
+            // '@logMessage' (above). '@extern' is reported above; a declaration
+            // the parser could not make sense of had its error there.
+            _diagnostics.Error(ErrorCode.ERR_MissingBody, declaration.Identifier.Span, Compilation.MissingBodyMessage($"'{function.Name}'"));
         }
 
         if ((declaration.Body is not null || declaration.ExpressionBody is not null) && LogMessageOf(declaration) is { } written) {
@@ -5107,6 +5114,10 @@ public sealed partial class Binder {
             return owned;
         }
 
+        if (MoveWrittenAsCall(syntax) is { } moved) {
+            return moved;
+        }
+
         // A call that may pass an '@autoclosure' parameter binds its
         // arguments as a question first: which overload, and so which of
         // them are closure bodies, is not known until they are bound. Each
@@ -5163,6 +5174,30 @@ public sealed partial class Binder {
 
         var dereferenced = new BoundConversion(syntax, referenced, receiver, ConversionKind.Dereference);
         return new BoundConversion(syntax, referenced, dereferenced, ConversionKind.Identity);
+    }
+
+    /// <summary>
+    ///     <c>move(x)</c> where nothing named <c>move</c> is in scope: the
+    ///     operator on <c>x</c>, as <c>move x</c> is. Where a function or a
+    ///     method named <c>move</c> is, it is a call to it, bound as any other
+    ///     (#511). Null for any other call.
+    /// </summary>
+    BoundExpression? MoveWrittenAsCall(InvocationExpressionSyntax syntax) {
+        if (syntax is not {
+                Expression: IdentifierNameSyntax { Identifier.Kind: SyntaxKind.MoveKeyword } callee,
+                TrailingClosure: null,
+                LabeledClosures.Count: 0,
+                ArgumentList.Arguments: { Count: 1 } arguments
+            }
+            || arguments[0] is not { NameToken.IsNone: true, ModifierToken.IsNone: true } argument
+            || Speculate(callee, null) is not BoundError) {
+            return null;
+        }
+
+        var operand = BindExpression(argument.Expression);
+        return operand.HasError
+            ? new BoundError(syntax, operand)
+            : new BoundUnaryOperator(syntax, operand.Type, UnaryOperatorKind.Move, operand);
     }
 
     /// <summary>The expressions a call passes, as written: in parentheses, then its trailing closures.</summary>
@@ -6076,6 +6111,12 @@ public sealed partial class Binder {
             if (ContainsUninferred(wanted, resolved) || _ownerTypeParameters.Any(p => substitution.Lookup(p) is null && TypeSubstitution.Mentions(wanted, p))) {
                 converted.Add(arguments[i]);
                 continue;
+            }
+
+            // '[ShaderStage.Vertex, ShaderStage.Fragment]', bound before the
+            // parameter said it is a '@flags' enum: the flags, together.
+            if (arguments[i] is BoundArray { Elements.IsEmpty: false } flagsArray && Expand(wanted) is NamedTypeSymbol { IsFlags: true } flags) {
+                arguments = arguments.SetItem(i, CombineFlags(flagsArray.Syntax, flagsArray.AsWritten.IsDefaultOrEmpty ? flagsArray.Elements : flagsArray.AsWritten, flags));
             }
 
             converted.Add(
@@ -7049,9 +7090,13 @@ public sealed partial class Binder {
     ///     convert.
     /// </summary>
     ConversionKind? ClassifyByContext(BoundExpression argument, TypeSymbol wanted) =>
-        argument.Syntax is ExpressionSyntax syntax && TakesParameterType(syntax)
+        argument.Syntax is ExpressionSyntax syntax && (TakesParameterType(syntax) || IsFlagsLiteral(syntax, wanted))
             ? ClassifyPart(syntax, wanted)
             : null;
+
+    /// <summary>An array literal where a '@flags' enum is wanted: its flags, together, as <c>[ShaderStage.Vertex, .Fragment]</c>.</summary>
+    bool IsFlagsLiteral(ExpressionSyntax syntax, TypeSymbol wanted) =>
+        Unparenthesised(syntax) is ArrayExpressionSyntax { Elements.Count: > 0 } && Expand(wanted) is NamedTypeSymbol { IsFlags: true };
 
     ConversionKind? ClassifyPart(ExpressionSyntax syntax, TypeSymbol wanted) {
         syntax = Unparenthesised(syntax);
@@ -7065,12 +7110,22 @@ public sealed partial class Binder {
                     ? Combine(tuple.Elements.Select((e, k) => ClassifyPart(e.Expression, types[k])))
                     : null;
 
+            // Each flag is one of the enum, and the literal the enum: an
+            // element that names another enum's is for another overload. One
+            // that waited with a leading dot among them has not been bound.
+            case ArrayExpressionSyntax { Elements.Count: > 0 } flagsArray when target is NamedTypeSymbol { IsFlags: true } flags:
+                return Combine(flagsArray.Elements.Select(e => IsTypedByContext(e) || GetBound(e) is not null
+                    ? ClassifyPart(e, flags)
+                    : _conversions.Classify(Speculate(e, null).Type, flags, false))) is null
+                    ? null
+                    : ConversionKind.LiteralTyping;
+
             case ArrayExpressionSyntax { Elements.Count: > 0 } array when IsTypedByContext(array):
                 return target is ArrayTypeSymbol { ElementType: var element }
                     ? Combine(array.Elements.Select(e => ClassifyPart(e, element)))
                     : null;
 
-            case ConditionalExpressionSyntax conditional when IsTypedByContext(conditional):
+            case ConditionalExpressionSyntax conditional when IsTypedByContext(conditional) || GetBound(conditional) is BoundExpression { Type.IsError: true }:
                 return Combine([ClassifyPart(conditional.WhenTrue, wanted), ClassifyPart(conditional.WhenFalse, wanted)]);
 
             default:
@@ -7485,6 +7540,12 @@ public sealed partial class Binder {
             }
 
             var byContext = ClassifyByContext(arguments[i], wanted);
+            // '[ShaderStage.Vertex, .Fragment]' is the flags of the enum its
+            // elements are of, and of no other.
+            if (byContext is null && arguments[i].Syntax is ExpressionSyntax flagsSyntax && IsFlagsLiteral(flagsSyntax, wanted)) {
+                return Reject($"argument {i + 1} holds flags that are not '{wanted.ToDisplayString()}'");
+            }
+
             var conversion = byContext
                              ?? (KeepsItsElements(arguments[i], wanted)
                                  ? null
@@ -7764,13 +7825,17 @@ public sealed partial class Binder {
             _ => false,
         };
 
-    /// <summary>An array literal's element typed by the others where nothing else types it: an expression of literals alone, or a member of the element type named alone, as <c>.High</c> or <c>.some(1)</c>.</summary>
-    static bool TakesOthersType(ExpressionSyntax syntax) =>
+    /// <summary>An array literal's element typed by the others where nothing else types it: an expression of literals alone, a member of the element type named alone, as <c>.High</c> or <c>.some(1)</c>, or a tuple with such a member, as <c>(.Fragment, "b")</c>.</summary>
+    static bool TakesOthersType(ExpressionSyntax syntax) => IsLiteralOnly(syntax) || NamesImplicitMember(syntax);
+
+    /// <summary>An implicit member, <c>.High</c> or <c>.some(1)</c>, alone or in a tuple literal: what no type is known for without the context's.</summary>
+    static bool NamesImplicitMember(ExpressionSyntax syntax) =>
         syntax switch {
-            ParenthesizedExpressionSyntax parenthesized => TakesOthersType(parenthesized.Expression),
+            ParenthesizedExpressionSyntax parenthesized => NamesImplicitMember(parenthesized.Expression),
             ImplicitMemberAccessExpressionSyntax => true,
             InvocationExpressionSyntax invocation => invocation.Expression is ImplicitMemberAccessExpressionSyntax,
-            _ => IsLiteralOnly(syntax),
+            TupleExpressionSyntax tuple => tuple.Elements.Any(static e => NamesImplicitMember(e.Expression)),
+            _ => false,
         };
 
     /// <summary>
@@ -7806,6 +7871,9 @@ public sealed partial class Binder {
             // '[1, 2]' is typed by its conversion already, as a bare literal
             // is; '[[1, 2]]' and '[c ? 1 : 2]' are not.
             ArrayExpressionSyntax array => array.Elements.Any(static e => Unparenthesised(e) is not LiteralExpressionSyntax && IsTypedByContext(e)),
+            // 'c ? A() : B()' for an 'any Named': neither branch is the
+            // other's type, but each is the parameter's.
+            ConditionalExpressionSyntax => true,
             _ => IsTypedByContext(syntax),
         };
 
@@ -8506,6 +8574,30 @@ public sealed partial class Binder {
     // Closures
     // -----------------------------------------------------------------------
 
+    /// <summary>
+    ///     A value a statement drops: a closure made there and dropped is
+    ///     never run, which nothing could mean (#518). Braces around an arrow
+    ///     closure, <c>{ (x: Int) -> Void => print(x) }</c>, make a closure
+    ///     of none that makes it, so it is reported, as is an arrow closure
+    ///     written alone as a statement.
+    /// </summary>
+    BoundExpression Dropped(ExpressionSyntax syntax, BoundExpression value) {
+        var closure = Unparenthesised(syntax);
+        if (closure is not (ClosureExpressionSyntax or BraceClosureExpressionSyntax) || value is BoundError) {
+            return value;
+        }
+
+        var braced = closure is ClosureExpressionSyntax && syntax.Parent is ExpressionStatementSyntax { Parent: BraceClosureExpressionSyntax { Header: null, Statements.Count: 1 } };
+        _diagnostics.Error(
+            ErrorCode.ERR_ClosureDropped,
+            closure.Span,
+            braced
+                ? "the braces around this closure make a closure of their own, which makes it and drops it, so it never runs; write it without the braces, or as '{ (x: T) -> U in ... }'"
+                : "this closure is made and dropped, so it never runs; call it, or keep it"
+        );
+        return value;
+    }
+
     BoundExpression BindBraceClosure(
         BraceClosureExpressionSyntax syntax,
         TypeSymbol? expectedType
@@ -8757,7 +8849,7 @@ public sealed partial class Binder {
                     [],
                     [
                         _returnType.Equals(Core.Void)
-                            ? new BoundExpressionStatement(expression, value)
+                            ? new BoundExpressionStatement(expression, Dropped(expression, value))
                             : new BoundReturn(expression, value)
                     ]
                 );
@@ -8790,7 +8882,7 @@ public sealed partial class Binder {
                         [],
                         [
                             _returnType.Equals(Core.Void)
-                                ? new BoundExpressionStatement(only, value)
+                                ? new BoundExpressionStatement(only, Dropped(only.Expression, value))
                                 : new BoundReturn(only, value)
                         ]
                     );
@@ -9001,10 +9093,14 @@ public sealed partial class Binder {
     ///     <c>[.Read, .Write]</c> as a <c>@flags</c> enum: its elements
     ///     combined with <c>|</c>; <c>[]</c> is none of them, the integer 0.
     /// </summary>
-    BoundExpression BindFlags(ArrayExpressionSyntax syntax, NamedTypeSymbol flags) {
+    BoundExpression BindFlags(ArrayExpressionSyntax syntax, NamedTypeSymbol flags) =>
+        CombineFlags(syntax, syntax.Elements.Select(e => BindExpression(e, flags)), flags);
+
+    /// <summary>A '@flags' enum's flags, each converted to it as it comes, or'ed together: none of them, its zero.</summary>
+    BoundExpression CombineFlags(SyntaxNode syntax, IEnumerable<BoundExpression> elements, NamedTypeSymbol flags) {
         BoundExpression? combined = null;
-        foreach (var element in syntax.Elements) {
-            var value = Convert(BindExpression(element, flags), flags, element);
+        foreach (var element in elements) {
+            var value = Convert(element, flags, element.Syntax);
             combined = combined is null ? value : new BoundBinaryOperator(syntax, flags, BinaryOperatorKind.Or, combined, value);
         }
 
@@ -9993,6 +10089,12 @@ public sealed partial class Binder {
     BoundExpression BindConditionalExpression(ConditionalExpressionSyntax syntax, TypeSymbol? expectedType = null) {
         var condition = Convert(BindExpression(syntax.Condition, Core.Bool), Core.Bool, syntax.Condition);
 
+        // 'c ? x : none' where a Stroke is wanted is a Stroke?, which the
+        // context then finds is not one; 'none' alone would be no optional.
+        if (expectedType is { IsError: false } and not OptionalTypeSymbol && (MayBeNone(syntax.WhenTrue) || MayBeNone(syntax.WhenFalse))) {
+            expectedType = Optional(expectedType);
+        }
+
         // 'c ? 5 : none' is an Int?: 'none' is no particular optional until
         // the other branch, or the context, says which.
         BoundExpression whenTrue, whenFalse;
@@ -10000,14 +10102,23 @@ public sealed partial class Binder {
             // 'c ? .Red : colour': the leading dot's owner is the other branch's type.
             whenFalse = BindExpression(syntax.WhenFalse);
             whenTrue = BindExpression(syntax.WhenTrue, whenFalse.Type);
-        } else if (IsNoneLiteral(syntax.WhenTrue) && !IsNoneLiteral(syntax.WhenFalse)) {
+        } else if (expectedType is null && IsEmptyCollection(syntax.WhenTrue) && !IsEmptyCollection(syntax.WhenFalse)) {
+            // 'c ? [] : items()': the empty array, or '[:]', is of the other
+            // branch's type, as it is the other way round.
+            whenFalse = BindExpression(syntax.WhenFalse);
+            whenTrue = BindExpression(syntax.WhenTrue, whenFalse.Type);
+        } else if (IsNoneLiteral(syntax.WhenTrue) && !IsNoneLiteral(syntax.WhenFalse)
+                   || MayBeNone(syntax.WhenTrue) && !MayBeNone(syntax.WhenFalse)) {
+            // 'c ? none : x', and 'c ? (d ? none : y) : x': the other branch says what it is optional of.
             whenFalse = BindExpression(syntax.WhenFalse, expectedType);
             whenTrue = BindExpression(syntax.WhenTrue, expectedType ?? Optional(whenFalse.Type));
         } else {
+            // 'c ? x : (d ? y : none)': the nested conditional is an optional
+            // of the first branch's type, as 'none' is.
             whenTrue = BindExpression(syntax.WhenTrue, expectedType);
             whenFalse = BindExpression(
                 syntax.WhenFalse,
-                expectedType ?? (IsNoneLiteral(syntax.WhenFalse) ? Optional(whenTrue.Type) : whenTrue.Type)
+                expectedType ?? (MayBeNone(syntax.WhenFalse) ? Optional(whenTrue.Type) : whenTrue.Type)
             );
         }
 
@@ -10023,6 +10134,14 @@ public sealed partial class Binder {
             } else if (_conversions.HasImplicitConversion(type, whenFalse.Type, IsLiteral(whenTrue))) {
                 type = whenFalse.Type;
                 whenTrue = Convert(whenTrue, type, syntax.WhenTrue);
+            } else if (expectedType is { IsError: false } wanted
+                       && _conversions.HasImplicitConversion(whenTrue.Type, wanted, IsLiteral(whenTrue))
+                       && _conversions.HasImplicitConversion(whenFalse.Type, wanted, IsLiteral(whenFalse))) {
+                // 'c ? A() : B()' where an 'any Named' is wanted: neither is
+                // the other, but each is what is wanted.
+                type = wanted;
+                whenTrue = Convert(whenTrue, type, syntax.WhenTrue);
+                whenFalse = Convert(whenFalse, type, syntax.WhenFalse);
             } else {
                 _diagnostics.Error(
                     ErrorCode.ERR_BranchTypesDiffer,
@@ -10034,8 +10153,37 @@ public sealed partial class Binder {
             }
         }
 
+        // Nothing said what a 'none' is optional of: say so here, not leave a
+        // '??' for a later stage to stop at. A branch in error has said why.
+        if (IsUntypedOptional(type)) {
+            if (!condition.HasError && !whenTrue.HasError && !whenFalse.HasError) {
+                _diagnostics.Error(
+                    ErrorCode.ERR_CannotInferType,
+                    syntax.Span,
+                    "the conditional's type cannot be found: 'none' alone does not say what it is optional of"
+                );
+            }
+
+            return new BoundError(syntax, condition, whenTrue, whenFalse);
+        }
+
         return new BoundConditional(syntax, type, condition, whenTrue, whenFalse);
     }
+
+    /// <summary>An optional of a type nothing has given: a 'none' with no context.</summary>
+    static bool IsUntypedOptional(TypeSymbol type) =>
+        type is OptionalTypeSymbol { UnderlyingType.IsError: true };
+
+    /// <summary>
+    ///     A 'none', or a conditional with one among its branches at any
+    ///     depth: an optional of whatever its other branches are.
+    /// </summary>
+    static bool MayBeNone(ExpressionSyntax expression) =>
+        Unparenthesised(expression) switch {
+            LiteralExpressionSyntax { Token.Kind: SyntaxKind.NoneKeyword } => true,
+            ConditionalExpressionSyntax conditional => MayBeNone(conditional.WhenTrue) || MayBeNone(conditional.WhenFalse),
+            _ => false,
+        };
 
     /// <summary>
     ///     An array literal in an arm, converted to the array type the context
@@ -10050,6 +10198,14 @@ public sealed partial class Binder {
 
     static bool IsImplicitMember(ExpressionSyntax expression) =>
         Unparenthesised(expression) is ImplicitMemberAccessExpressionSyntax or InvocationExpressionSyntax { Expression: ImplicitMemberAccessExpressionSyntax };
+
+    static bool IsEmptyCollection(ExpressionSyntax expression) =>
+        expression switch {
+            ArrayExpressionSyntax { Elements.Count: 0 } => true,
+            DictionaryExpressionSyntax { Entries.Count: 0 } => true,
+            ParenthesizedExpressionSyntax parenthesized => IsEmptyCollection(parenthesized.Expression),
+            _ => false,
+        };
 
     static bool IsNoneLiteral(ExpressionSyntax expression) =>
         expression switch {
@@ -10287,9 +10443,9 @@ public sealed partial class Binder {
         }
 
         // The right side of '??' is typed by the left's unwrapped type, or,
-        // 'a ?? none', the left's own.
+        // 'a ?? none' and 'a ?? (c ? b : none)', the left's own.
         TypeSymbol? expected = syntax.OperatorToken.Kind == SyntaxKind.QuestionQuestionToken
-            ? IsNoneLiteral(syntax.Right) && left.Type is OptionalTypeSymbol ? left.Type : (left.Type as OptionalTypeSymbol)?.UnderlyingType
+            ? MayBeNone(syntax.Right) && left.Type is OptionalTypeSymbol ? left.Type : (left.Type as OptionalTypeSymbol)?.UnderlyingType
             : left.Type;
 
         // The right side of 'a && b' is evaluated only when 'a' holds, and

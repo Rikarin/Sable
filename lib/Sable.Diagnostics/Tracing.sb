@@ -24,26 +24,78 @@ public struct Tracing {
     static let listening: Int = flagCell()
     static let listeners: Mutex<(any SpanListener)[>..]> = Mutex([])
 
+    // The listeners as a span reads them, with no lock: the address of a
+    // cell of raw memory holding the array, one acquiring load. Each change
+    // (under the listeners' lock) publishes a cell of its own and leaves
+    // the one before as it is, never freed, since a span may be reading it:
+    // a few words for each listener added or removed, which a program does
+    // a few times.
+    static let published: Int = flagCell()
+
+    // The listeners a span asks.
+    static fn snapshot() -> (any SpanListener)[>..] {
+        let at = Int.atomicLoad(Tracing.published, 1)
+        if at == 0 {
+            return []
+        }
+
+        unsafe {
+            return RawPtr<(any SpanListener)[>..]>(address: at).load()
+        }
+    }
+
+    // The listeners published, under their lock.
+    static fn publish(_ listeners: (any SpanListener)[>..]) {
+        Runtime.share(listeners)
+        unsafe {
+            let cell = RawPtr<(any SpanListener)[>..]>.allocate(count: 1)
+            cell.initialize(to: listeners)
+            Int.atomicStore(Tracing.published, cell.address, 2)
+        }
+    }
+
     // The current span is a task-local of its own key, bound and unbound
     // here as TaskLocal's 'withValue' does, but with no closure: so that
-    // 'withSpan' calls its body in one place.
+    // 'withSpan' calls its body in one place. The span is kept in an
+    // object the binding holds, read where its field is.
     static let key: Int = Runtime.taskLocalKey()
 
     static fn push(_ span: Span) {
-        unsafe {
-            let place = RawPtr<Span>.allocate(count: 1)
-            place.initialize(to: span)
-            Runtime.pushTaskLocal(Tracing.key, place.address) {
-                unsafe {
-                    place.deinitialize()
-                    place.deallocate()
-                }
-            }
-        }
+        Runtime.pushTaskLocal(Tracing.key, keeping: CurrentSpan(span))
     }
 
     static fn pop() {
         Runtime.popTaskLocal()
+    }
+
+    // Whether ids come from a generator of the program's: one relaxed load
+    // as a span starts, and the generator only then behind its lock.
+    static let customIds: Atomic<Bool> = Atomic<Bool>(false)
+    static let idGenerator: Mutex<(any IdGenerator)?> = Mutex(none)
+
+    /// The generator new traces' and spans' ids come from, from now on;
+    /// none for random ones (`RandomIdGenerator`), as they are unless set.
+    /// See `IdGenerator`.
+    public static fn setIdGenerator(_ generator: (any IdGenerator)?) {
+        Tracing.idGenerator.withLock { held in
+            held = generator
+            Tracing.customIds.store(generator != none)
+        }
+    }
+
+    // The ids of a new span: its trace's (the parent's where it has one) and
+    // its own.
+    static fn newIds(_ parent: TraceId?) -> (TraceId, SpanId) {
+        if !Tracing.customIds.load() {
+            return (parent ?? TraceId.random(), SpanId.random())
+        }
+
+        let generator: (any IdGenerator)? = Tracing.idGenerator.withLock { $0 }
+        guard let made = generator else {
+            return (parent ?? TraceId.random(), SpanId.random())
+        }
+
+        return (parent ?? made.newTraceId(), made.newSpanId())
     }
 
     /// Whether anything listens for spans.
@@ -61,6 +113,7 @@ public struct Tracing {
         let id = Tracing.nextId.add(1)
         Tracing.listeners.withLock { listeners in
             listeners.append(listener)
+            Tracing.publish(listeners)
             Tracing.ids.withLock { $0.append(id) }
             _ = Int.atomicAdd(Tracing.listening, 1, 4)
         }
@@ -99,6 +152,7 @@ public struct Tracing {
                 }
 
                 listeners = left
+                Tracing.publish(left)
                 _ = Int.atomicSub(Tracing.listening, 1, 4)
             }
         }
@@ -161,6 +215,15 @@ public struct Tracing {
             Tracing.pop()
             throw error
         }
+    }
+}
+
+// The span a binding of the current one holds.
+final class CurrentSpan {
+    var span: Span
+
+    init(_ span: Span) {
+        self.span = span
     }
 }
 

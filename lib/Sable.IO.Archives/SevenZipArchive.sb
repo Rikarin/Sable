@@ -1,0 +1,325 @@
+module Sable.IO.Archives
+
+import Sable.IO
+import Sable.IO.Hashing
+import Sable.Text
+
+/// A 7z archive read: its entries are what its header, at its end, says,
+/// and each can be read, or all of them extracted. Folders coded by LZMA,
+/// LZMA2, PPMd, deflate, bzip2 or stored, after the filters BCJ, BCJ2, ARM,
+/// ARM64 and delta, are read, and headers coded so too; archives encrypted
+/// with a password, or in several parts, are not (`IoError.Unsupported`).
+/// Writing them is not done here.
+///
+/// The entries of a folder are one stream of bytes ("solid"): each is read
+/// after those before it in the folder, which reading them in their order,
+/// as `extract` does, does not decode again.
+///
+/// ```sable
+/// let temp = try! Temp.directory()
+/// var bytes: U8[>..] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04, 0x8D, 0x9B, 0xD5, 0x0F]
+/// bytes.append(contentsOf: U8[>..](repeating: 0, count: 20))
+/// try! File.writeBytes(temp.path.appending("empty.7z"), bytes)
+/// let archive = try! SevenZipArchive.open(temp.path.appending("empty.7z"))
+/// assert(archive.entries.isEmpty)
+/// ```
+public final class SevenZipArchive {
+    let source: ArchiveSource
+    let streams: SevenZipStreams
+
+    /// Its files, directories and links, in the header's order.
+    public let entries: SevenZipEntry[>..]
+
+    /// The folder last read, as far as it was read, for the entry after.
+    var cursor: SevenZipCursor?
+
+    /// The archive in a file, which is open as long as this is.
+    public static fn open(_ path: some PathLike) throws(IoError) -> SevenZipArchive {
+        return try SevenZipArchive(source: ArchiveSource(try File.open(path)))
+    }
+
+    /// The archive in memory.
+    public convenience init(_ bytes: U8[>..]) throws(IoError) {
+        try self.init(source: ArchiveSource(bytes))
+    }
+
+    init(source: ArchiveSource) throws(IoError) {
+        self.source = source
+        cursor = none
+        let start = try source.readExactly(at: 0, 32)
+        if start[..<6] != [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
+            throw .InvalidData(what: "this is not a 7z archive")
+        }
+
+        if start[6] != 0 {
+            throw .Unsupported(what: "a 7z archive of version \(start[6]).\(start[7])")
+        }
+
+        if Crc32.hash(start[12..<32]) != start.readU32(at: 8, endian: .Little) {
+            throw SevenZipParser.corrupt("its signature header's CRC is wrong")
+        }
+
+        let offset = start.readU64(at: 12, endian: .Little)
+        let size = start.readU64(at: 20, endian: .Little)
+        if size == 0 {
+            streams = SevenZipStreams()
+            entries = []
+            return
+        }
+
+        if offset > U64(source.size) || size > U64(source.size) - offset || 32 + Int(offset) + Int(size) > source.size {
+            throw SevenZipParser.corrupt("it ends before its header")
+        }
+
+        var header = try source.readExactly(at: 32 + Int(offset), Int(size))
+        if Crc32.hash(header) != start.readU32(at: 28, endian: .Little) {
+            throw SevenZipParser.corrupt("its header's CRC is wrong")
+        }
+
+        // A header coded as a folder is that folder's bytes.
+        var parser = SevenZipParser(header)
+        var times = 0
+        while try parser.byte() == 0x17 {
+            times += 1
+            let coded = try parser.streams()
+            if times > 4 || coded.folders.count != 1 {
+                throw SevenZipParser.corrupt("its header is coded wrongly")
+            }
+
+            let folder = coded.folders[0]
+            if folder.size > (1 << 30) {
+                throw .Unsupported(what: "a 7z header of more than 1 GiB")
+            }
+
+            let input = try SevenZipMethods.folder(folder, coded, source)
+            header = []
+            while header.count < folder.size {
+                let more = try input.read(upTo: folder.size - header.count)
+                if more.isEmpty {
+                    break
+                }
+
+                header.append(contentsOf: more)
+            }
+
+            if let crc = folder.crc, Crc32.hash(header) != crc {
+                throw SevenZipParser.corrupt("its header's CRC is wrong")
+            }
+
+            parser = SevenZipParser(header)
+        }
+
+        parser.at -= 1
+        try parser.expect(0x01, "its header")
+        var id = try parser.byte()
+        if id == 0x02 {
+            while try parser.byte() != 0 {
+                try parser.skip(try parser.number())
+            }
+
+            id = try parser.byte()
+        }
+
+        if id == 0x03 {
+            _ = try parser.streams()
+            id = try parser.byte()
+        }
+
+        var main = SevenZipStreams()
+        if id == 0x04 {
+            main = try parser.streams()
+            id = try parser.byte()
+        }
+
+        var items: SevenZipItem[>..] = []
+        if id == 0x05 {
+            items = try parser.files()
+            id = try parser.byte()
+        }
+
+        if id != 0 {
+            throw SevenZipParser.corrupt("its header does not end")
+        }
+
+        streams = main
+        entries = try SevenZipArchive.list(items, main)
+    }
+
+    /// The entries of the files listed, each in its folder.
+    static fn list(_ items: SevenZipItem[>..], _ streams: SevenZipStreams) throws(IoError) -> SevenZipEntry[>..] {
+        var entries: SevenZipEntry[>..] = []
+        var folder = 0
+        var inFolder = 0
+        var offset = 0
+        var stream = 0
+        for item in items {
+            if !item.hasStream {
+                let isDirectory = !item.isEmptyFile && !item.isAnti || ((item.attributes ?? 0) & 0x10) != 0
+                entries.append(SevenZipEntry(name: item.name, size: 0, crc32: none, modified: item.modified, created: item.created, accessed: item.accessed, attributes: item.attributes, isDirectory: isDirectory, isAnti: item.isAnti, folder: -1, offset: 0, stream: -1))
+                continue
+            }
+
+            while folder < streams.folders.count && inFolder >= streams.streamCounts[folder] {
+                folder += 1
+                inFolder = 0
+                offset = 0
+            }
+
+            if folder >= streams.folders.count || stream >= streams.streamSizes.count {
+                throw SevenZipParser.corrupt("it lists more files with bytes than it has")
+            }
+
+            let size = streams.streamSizes[stream]
+            entries.append(SevenZipEntry(name: item.name, size: size, crc32: streams.streamCrcs[stream], modified: item.modified, created: item.created, accessed: item.accessed, attributes: item.attributes, isDirectory: false, isAnti: false, folder: folder, offset: offset, stream: stream))
+            offset += size
+            inFolder += 1
+            stream += 1
+        }
+
+        return entries
+    }
+
+    /// The entry with the name: the last of them, where there are several.
+    public fn entry(named name: String) -> SevenZipEntry? {
+        var i = entries.count - 1
+        while i >= 0 {
+            if entries[i].name == name {
+                return entries[i]
+            }
+
+            i -= 1
+        }
+
+        return none
+    }
+
+    /// What reads an entry's bytes, decompressed as they are read; at their
+    /// end, their CRC-32 is checked.
+    public fn reader(for entry: SevenZipEntry) throws(IoError) -> SevenZipEntryReader {
+        if entry.folder < 0 {
+            return SevenZipEntryReader(entry, none)
+        }
+
+        var use: SevenZipCursor? = none
+        if let last = cursor, !last.isBusy && last.folder == entry.folder && last.position <= entry.offset {
+            use = last
+        }
+
+        if use == none {
+            use = SevenZipCursor(entry.folder, try SevenZipMethods.folder(streams.folders[entry.folder], streams, source))
+        }
+
+        let found = use!
+        // What comes before it in its folder, passed over.
+        while found.position < entry.offset {
+            let skipped = try found.input.read(upTo: entry.offset - found.position < 1 << 18 ? entry.offset - found.position : 1 << 18)
+            if skipped.isEmpty {
+                throw SevenZipParser.corrupt("a folder ends before its files do")
+            }
+
+            found.position += skipped.count
+        }
+
+        cursor = found
+        return SevenZipEntryReader(entry, found)
+    }
+
+    /// An entry's bytes, all of them: no more than 'limit'.
+    public fn read(_ entry: SevenZipEntry, limit: Int = Int.max) throws(IoError) -> U8[>..] {
+        if entry.size > limit {
+            throw .InvalidData(what: "'\(entry.name)' has more than \(limit) bytes")
+        }
+
+        var reader = try self.reader(for: entry)
+        return try reader.readToEnd()
+    }
+
+    /// Every entry made a file, a directory or a link in a directory, which
+    /// is made if it is not there; anti-items are passed over. An entry that
+    /// would be outside it fails, and those after it are not made; see
+    /// `ExtractOptions`.
+    public fn extract(to directory: some PathLike, options: ExtractOptions = ExtractOptions()) throws(IoError) {
+        let extraction = try Extraction(directory.filePath, options)
+        for entry in entries {
+            if entry.isAnti {
+                continue
+            }
+
+            try extraction.count()
+            if entry.isSymlink {
+                let target = try self.read(entry, limit: 65536)
+                try extraction.link(entry.name, to: String.fromUtf8Lossy(target))
+            } else if entry.isDirectory {
+                try extraction.directory(entry.name, mode: entry.mode, modified: entry.modified)
+            } else {
+                var reader = try self.reader(for: entry)
+                try extraction.file(entry.name, mode: entry.mode, modified: entry.modified, reading: &reader)
+            }
+        }
+
+        try extraction.finish()
+    }
+}
+
+/// A folder's bytes as far as they were read.
+final class SevenZipCursor {
+    let folder: Int
+    let input: ArchiveInput
+    var position: Int
+    var isBusy: Bool
+
+    init(_ folder: Int, _ input: ArchiveInput) {
+        self.folder = folder
+        self.input = input
+        position = 0
+        isBusy = false
+    }
+}
+
+/// A 7z entry's bytes, decompressed as they are read. At their end, that
+/// they are as many as the archive says, and have the CRC-32 it says, is
+/// checked.
+public final class SevenZipEntryReader: Reader {
+    /// What is read.
+    public let entry: SevenZipEntry
+    let cursor: SevenZipCursor?
+    var crc: Crc32
+    var count: Int
+    var ended: Bool
+
+    init(_ entry: SevenZipEntry, _ cursor: SevenZipCursor?) {
+        self.entry = entry
+        self.cursor = cursor
+        crc = Crc32()
+        count = 0
+        ended = false
+        cursor?.isBusy = true
+    }
+
+    public fn read(upTo wanted: Int) throws(IoError) -> U8[>..] {
+        if ended || wanted <= 0 {
+            return []
+        }
+
+        var bytes: U8[>..] = []
+        if let folder = cursor, count < entry.size {
+            bytes = try folder.input.read(upTo: entry.size - count < wanted ? entry.size - count : wanted)
+            folder.position += bytes.count
+            if bytes.isEmpty {
+                throw .InvalidData(what: "'\(entry.name)' is shorter than the archive says")
+            }
+        }
+
+        crc.update(bytes)
+        count += bytes.count
+        if count == entry.size {
+            ended = true
+            cursor?.isBusy = false
+            if let expected = entry.crc32, crc.value != expected {
+                throw .InvalidData(what: "'\(entry.name)' has another checksum than the archive says")
+            }
+        }
+
+        return bytes
+    }
+}

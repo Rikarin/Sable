@@ -1,0 +1,250 @@
+module Lz4Tests
+
+// LZ4: frames the lz4 command wrote, our blocks and frames of every kind of
+// bytes at every level, dictionaries, what is damaged, and what limits stop.
+
+import CompressionData
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Testing
+
+let goldenText = "Sable and LZ4, LZ4 and Sable, and what a frame of it has in it: literals, matches, literals, matches."
+
+/// What lz4 1.9.4 wrote of the text, the same sequences each time: by
+/// default, with each block's checksum, as a legacy frame, and with the
+/// content's length and no checksum.
+let goldenBlock = "e05361626c6520616e64204c5a342c0500010d00011700112c0b00fa21776861742061206672616d65206f662069742068617320696e2069743a206c69746572616c732c206d6174636865732c130050636865732e"
+
+@test
+fn framesOfTheLz4CommandAreDecompressed() throws {
+    let text = goldenText.utf8Bytes()
+    expect((try Lz4.decompress(hex("04224d186440a755000000" + goldenBlock + "00000000f705d609"))) == text)
+    expect((try Lz4.decompress(hex("04224d187440bd55000000" + goldenBlock + "d986c11d00000000f705d609"))) == text)
+    expect((try Lz4.decompress(hex("02214c1855000000" + goldenBlock))) == text)
+    expect((try Lz4.decompress(hex("04224d18684065000000000000009755000000" + goldenBlock + "00000000"))) == text)
+    expect((try Lz4Block.decompress(hex(goldenBlock), maximumLength: 200)) == text)
+    expect((try Lz4.decompress(Lz4.compress([]))).isEmpty)
+}
+
+@test(arguments: [1, 2, 3, 4, 6, 9, 10, 12])
+fn blocksRoundTripAtEveryLevel(_ level: Int) throws {
+    var kind = 0
+    while kind < 8 {
+        for length in sampleLengths {
+            let bytes = sample(kind, length, seed: U64(level + 10))
+            let packed = Lz4Block.compress(bytes, level: level)
+            assert(packed.count <= Lz4Block.maxCompressedLength(length), "level \(level), kind \(kind), \(length) bytes to \(packed.count)")
+            assert((try Lz4Block.decompress(packed, maximumLength: length)) == bytes, "level \(level), kind \(kind), \(length) bytes")
+        }
+
+        kind += 1
+    }
+}
+
+@test(arguments: [1, 2, 3, 5, 8, 9, 11, 12], tags: ["slow"], timeout: .minutes(2))
+fn framesRoundTripAtEveryLevel(_ level: Int) throws {
+    for kind in [0, 3, 4, 5, 7] {
+        let bytes = sample(kind, 300_000, seed: U64(level + 50))
+        let linked = Lz4.compress(bytes, level: level)
+        expect((try Lz4.decompress(linked)) == bytes, "level \(level), kind \(kind)")
+        let independent = Lz4.compress(bytes, level: level, blockSize: 262144, independentBlocks: true, blockChecksum: true, contentChecksum: false)
+        expect((try Lz4.decompress(independent)) == bytes, "level \(level), kind \(kind)")
+    }
+}
+
+@test
+fn accelerationTradesSizeForSpeed() throws {
+    let bytes = sample(5, 200_000)
+    let usual = Lz4Block.compress(bytes)
+    let fast = Lz4Block.compress(bytes, acceleration: 20)
+    let small = Lz4Block.compress(bytes, level: 9)
+    expect(small.count < usual.count && usual.count < fast.count, "\(small.count), \(usual.count), \(fast.count)")
+    expect((try Lz4Block.decompress(fast, maximumLength: bytes.count)) == bytes)
+    // Linked blocks are smaller than independent ones.
+    let linked = Lz4.compress(bytes)
+    let independent = Lz4.compress(bytes, independentBlocks: true)
+    expect(linked.count < independent.count)
+    // A run is a few bytes a block.
+    expect(Lz4.compress(U8[>..](repeating: 7, count: 1_000_000)).count < 5000)
+}
+
+@test(arguments: seeds, tags: ["slow"], timeout: .minutes(1))
+fn piecesOfAnySizeRoundTrip(_ seed: Int) throws {
+    let bytes = sample(seed % 8, 100_000 + seed * 9000, seed: U64(seed))
+    var encoder = Lz4Encoder(level: 1 + seed % 12, blockSize: seed % 3 == 0 ? 262144 : 65536, independentBlocks: seed % 4 == 0, blockChecksum: seed % 5 == 0)
+    let packed = compressInPieces(&encoder, bytes, seed: U64(seed), flushing: seed % 2 == 0)
+    var decoder = Lz4Decoder()
+    expect(try decompressInPieces(&decoder, packed, seed: U64(seed)) == bytes)
+    expect(decoder.isFinished)
+}
+
+@test
+fn whatIsFlushedCanBeDecompressed() throws {
+    let encoder = Lz4Encoder()
+    let decoder = Lz4Decoder()
+    var bytes = ByteBuffer()
+    var round = 0
+    while round < 20 {
+        let piece = sample(4, 100 + round * 37, seed: U64(round))
+        var packed = ByteBuffer()
+        encoder.compress(piece, into: &packed)
+        encoder.flush(into: &packed)
+        let step = try decoder.decompress(packed.bytes, into: &bytes)
+        expect(step == CompressionProgress(consumed: packed.count, produced: piece.count, status: .NeedsInput), "round \(round)")
+        round += 1
+    }
+}
+
+@test
+fn framesFollowOneAnother() throws {
+    let first = Lz4.compress(sample(4, 1000))
+    let second = Lz4.compress(sample(5, 3000), contentChecksum: false)
+    let skippable: U8[>..] = [0x5A, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3]
+    let all = join(join(skippable, first), join(skippable, second))
+    expect((try Lz4.decompress(all)) == join(sample(4, 1000), sample(5, 3000)))
+    var pieces = Lz4Decoder()
+    expect((try decompressInPieces(&pieces, all, seed: 4)) == join(sample(4, 1000), sample(5, 3000)))
+    let decoder = Lz4Decoder()
+    var bytes = ByteBuffer()
+    let step = try decoder.decompress(join(first, [0x04, 0x22, 9, 9]), into: &bytes)
+    expect(step.status == .Finished && step.consumed == first.count)
+    expectThrows(CompressionError.Corrupt("bytes follow the end of the stream")) { _ = try Lz4.decompress(join(first, [1])) }
+    expectThrows(CompressionError.Truncated) { _ = try Lz4.decompress(join(first, [0x04, 0x22, 0x4D])) }
+    expectThrows(CompressionError.Corrupt("no LZ4 frame")) { _ = try Lz4.decompress([1, 2, 3, 4]) }
+    expectThrows(CompressionError.Truncated) { _ = try Lz4.decompress([]) }
+    // A legacy frame, then a frame.
+    let legacy = hex("02214c1855000000" + goldenBlock)
+    expect((try Lz4.decompress(join(legacy, first))) == join(goldenText.utf8Bytes(), sample(4, 1000)))
+}
+
+/// Frames that are wrong, and what is wrong with each.
+let wrongFrames: (U8[>..], String)[>..] = [
+    (hex("04224d18a440a7"), "a frame header of no known kind"),
+    (hex("04224d186440a8"), "the frame header's checksum is wrong"),
+    (hex("04224d18648000"), "a frame header of no known kind"),
+    (hex("04224d186440a7ffff0100"), "a block larger than the frame allows"),
+    (hex("04224d186440a7050000001f6100010000"), "a match from before the data"),
+    (hex("04224d186440a704000000f0ff0a61"), "a block that ends in a sequence"),
+    (hex("04224d186440a7030000001161ff"), "a block that ends in a sequence"),
+]
+
+@test(arguments: wrongFrames)
+fn whatIsWrongIsSaid(_ bytes: U8[>..], _ what: String) {
+    expectThrows(CompressionError.Corrupt(what)) { _ = try Lz4.decompress(bytes) }
+}
+
+@test
+fn wrongChecksumsAreSaid() {
+    var changed = Lz4.compress(sample(4, 100))
+    changed[changed.count - 1] = changed[changed.count - 1] ^ 1
+    expectThrows(CompressionError.Corrupt("the content's checksum is wrong")) { _ = try Lz4.decompress(changed) }
+    var block = Lz4.compress(sample(4, 100), blockChecksum: true, contentChecksum: false)
+    block[block.count - 5] = block[block.count - 5] ^ 1
+    expectThrows(CompressionError.Corrupt("a block's checksum is wrong")) { _ = try Lz4.decompress(block) }
+    var sized = Lz4.compress(sample(4, 100))
+    sized[6] = sized[6] ^ 1
+    expectThrows(CompressionError.Corrupt("the frame header's checksum is wrong")) { _ = try Lz4.decompress(sized) }
+}
+
+@test
+fn aFrameCutShortIsTruncated() {
+    for level in [1, 9] {
+        let packed = Lz4.compress(sample(7, 5000), level: level, blockChecksum: true)
+        var length = 0
+        while length < packed.count {
+            expectThrows(CompressionError.Truncated, "\(length) bytes") { _ = try Lz4.decompress(packed[..<length]) }
+            length += 1 + length / 50
+        }
+    }
+}
+
+@test(tags: ["slow"], timeout: .minutes(3))
+fn damageIsNeverMoreThanAnError() {
+    var seed: U64 = 1
+    var failed = 0
+    while seed <= 2000 {
+        let bytes = sample(Int(seed) % 8, 200 + Int(seed) % 3000, seed: seed)
+        let limits = DecompressionLimits(maximumLength: 1 << 22)
+        let packed = Lz4.compress(bytes, level: 1 + Int(seed) % 12)
+        do {
+            _ = try Lz4.decompress(damaged(packed, seed: seed), limits: limits)
+        } catch {
+            failed += 1
+        }
+
+        // Blocks alone, which nothing checks.
+        let block = Lz4Block.compress(bytes, level: 1 + Int(seed) % 12)
+        do {
+            _ = try Lz4Block.decompress(damaged(block, seed: seed), maximumLength: bytes.count + Int(seed) % 3)
+        } catch {
+            failed += 1
+        }
+
+        seed += 1
+    }
+
+    expect(failed > 2000)
+}
+
+@test
+fn limitsAreKept() throws {
+    let bomb = Lz4.compress(U8[>..](repeating: 0, count: 20_000_000))
+    let most = DecompressionLimits(maximumLength: 19_999_999)
+    expectThrows(CompressionError.LimitExceeded) { _ = try Lz4.decompress(bomb, limits: most) }
+    let ratio = DecompressionLimits(maximumRatio: 100)
+    expectThrows(CompressionError.LimitExceeded) { _ = try Lz4.decompress(bomb, limits: ratio) }
+    // A frame that says it is longer than allowed is refused at its header.
+    let said = Lz4.compress(U8[>..](repeating: 0, count: 100))
+    expectThrows(CompressionError.LimitExceeded) { _ = try Lz4.decompress(said, limits: DecompressionLimits(maximumLength: 99)) }
+    // A block that would be longer than it may.
+    expectThrows(CompressionError.Corrupt("a block larger than it may be")) { _ = try Lz4Block.decompress(Lz4Block.compress(sample(4, 1000)), maximumLength: 999) }
+}
+
+@test(arguments: [1, 3, 9])
+fn dictionariesAreUsed(_ level: Int) throws {
+    let dictionary = sample(4, 100_000, seed: 77)
+    let bytes = sample(4, 5000, seed: 78)
+    let with = Lz4Block.compress(bytes, level: level, dictionary: dictionary)
+    let without = Lz4Block.compress(bytes, level: level)
+    expect(with.count < without.count)
+    expect((try Lz4Block.decompress(with, maximumLength: bytes.count, dictionary: dictionary)) == bytes)
+    expectThrows(CompressionError.Corrupt("a match from before the data")) { _ = try Lz4Block.decompress(with, maximumLength: bytes.count) }
+    for independent in [false, true] {
+        let encoder = Lz4Encoder(level: level, blockSize: 65536, independentBlocks: independent, dictionary: dictionary, dictionaryId: 7)
+        var packed = ByteBuffer()
+        let long = sample(4, 200_000, seed: 79)
+        encoder.compress(long, into: &packed)
+        encoder.finish(into: &packed)
+        expect((try Lz4.decompress(packed.bytes, dictionary: dictionary)) == long)
+        expectThrows(CompressionError.DictionaryNeeded(id: 7)) { _ = try Lz4.decompress(packed.bytes) }
+    }
+}
+
+@test(arguments: [1, 9, 12], tags: ["slow"], timeout: .minutes(5))
+fn lz4ReadsAndWritesOurs(_ level: Int) async throws {
+    let there = await has("lz4")
+    try skip(if: !there, "there is no lz4 command")
+    for kind in [0, 3, 4, 7] {
+        let bytes = sample(kind, 300_000, seed: U64(level))
+        let read = await run("lz4", ["-dcq"], input: Lz4.compress(bytes, level: level, blockChecksum: level == 9))
+        expect(read == bytes, "lz4 reads level \(level), kind \(kind)")
+        let choices: String[>..][>..] = [["-cq", "-\(level)"], ["-cq", "-\(level)", "-BD", "-BX", "-B5"], ["-cq", "-l", "-\(level)"], ["-cq", "--content-size", "--no-frame-crc"]]
+        for options in choices {
+            if let packed = await run("lz4", options, input: bytes) {
+                expect((try Lz4.decompress(packed)) == bytes, "lz4 \(options), kind \(kind)")
+                var decoder = Lz4Decoder()
+                expect((try decompressInPieces(&decoder, packed, seed: 1)) == bytes)
+            }
+        }
+    }
+}
+
+@test
+fn theStreamsToo() throws {
+    let bytes = sample(4, 300_000)
+    let writer = Lz4Writer(MemoryStream(), encoder: Lz4Encoder(level: 5))
+    try writer.write(bytes)
+    try writer.finish()
+    var reader = Lz4Reader(MemoryStream(writer.inner.bytes))
+    expect((try reader.readToEnd()) == bytes)
+}

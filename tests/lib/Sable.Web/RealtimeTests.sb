@@ -1,0 +1,423 @@
+module RealtimeTests
+
+// Sable.Web's WebSockets and server-sent events, served on loopback: over
+// HTTP/1.1 to Sable.Net.Http's own WebSocket and HttpClient, and over
+// HTTP/2 to a client of raw frames. Tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+import Sable.Web
+import Sable.Web.Server
+
+/// An application served on loopback until `stop`.
+@immutable
+final class Served {
+    let server: HttpServer
+    let source: CancellationTokenSource
+    let task: Task<()>
+
+    init(_ server: HttpServer, _ source: CancellationTokenSource, _ task: Task<()>) {
+        self.server = server
+        self.source = source
+        self.task = task
+    }
+
+    var port: Int => server.ports[0]
+
+    fn url(_ scheme: String, _ path: String) -> String {
+        return "\(scheme)://127.0.0.1:\(port)\(path)"
+    }
+
+    fn stop() async {
+        source.cancel()
+        await task.value
+    }
+}
+
+fn serve(_ app: WebApplication) async -> Served {
+    var options = HttpServerOptions()
+    options.endpoints = [ServerEndpoint.loopback(port: 0)]
+    let server = HttpServer(options: options, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
+    try! await server.start(cancellation: CancellationToken.never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    let task = Task.spawn { try! await server.run(cancellation: token) }
+    return Served(server, source, task)
+}
+
+fn direct() -> WebSocketOptions {
+    var options = WebSocketOptions()
+    options.connection.useEnvironmentProxy = false
+    return options
+}
+
+fn echoApp(_ options: WebSocketOptions = WebSocketOptions()) -> WebApplication {
+    let app = WebApplication()
+    app.webSocket("/echo/{room}", options: options) { (socket: WebSocket, context: RequestContext) in
+        try await socket.send(text: "room \(context.route("room") ?? "")")
+        for try await message in socket.messages {
+            if message == .Text("fail") {
+                throw HttpError.InvalidRequest("asked to")
+            }
+
+            try await socket.send(message)
+        }
+    }
+
+    return app
+}
+
+@test
+fn aWebSocketIsAcceptedAndItsHandlerRun() async throws {
+    var options = WebSocketOptions()
+    options.subprotocols = ["chat"]
+    options.compression = true
+    options.fragmentSize = 8
+    let served = await serve(echoApp(options))
+    var client = direct()
+    client.subprotocols = ["other", "chat"]
+    client.compression = true
+    let socket = try await WebSocket.connect(served.url("ws", "/echo/lobby"), options: client)
+    expect(socket.subprotocol == "chat" && socket.isCompressed)
+    expect(try await socket.receive() == .Text("room lobby"))
+    try await socket.send(text: "a message longer than a fragment")
+    expect(try await socket.receive() == .Text("a message longer than a fragment"))
+    try await socket.send(binary: [1, 2, 3])
+    expect(try await socket.receive() == .Binary([1, 2, 3]))
+    try await socket.close()
+    expect(socket.closeStatus == .normalClosure)
+    await served.stop()
+}
+
+@test
+fn aHandlerThatThrowsClosesWith1011() async throws {
+    let served = await serve(echoApp())
+    let socket = try await WebSocket.connect(served.url("ws", "/echo/x"), options: direct())
+    _ = try await socket.receive()
+    try await socket.send(text: "fail")
+    expect(try await socket.receive() == none)
+    expect(socket.closeStatus == .internalError)
+    await served.stop()
+}
+
+@test
+fn anOriginNotAllowedIsRefused() async throws {
+    var options = WebSocketOptions()
+    options.allowedOrigins = ["https://good.example"]
+    let served = await serve(echoApp(options))
+    var client = direct()
+    client.headers.add("Origin", "https://evil.example")
+    await expectThrows(saying: "the response was 403 Forbidden") { _ = try await WebSocket.connect(served.url("ws", "/echo/x"), options: client) }
+    var good = direct()
+    good.headers.add("Origin", "https://GOOD.example")
+    let socket = try await WebSocket.connect(served.url("ws", "/echo/x"), options: good)
+    expect(try await socket.receive() == .Text("room x"))
+    try await socket.close()
+    await served.stop()
+}
+
+@test
+fn aRequestThatIsNotForAWebSocketIsAnswered426() async {
+    let app = echoApp()
+    let plain = await app.handle(HttpServerRequest(.get, "/echo/x"))
+    expect(plain.status == .upgradeRequired && plain.headers["Upgrade"] == "websocket")
+    let http2 = await app.handle(HttpServerRequest(.get, "/echo/x", version: .Http2))
+    expect(http2.status == .badRequest)
+}
+
+@test
+fn anUpgradeThatIsNotAWebSocketsIsAnswered400() async throws {
+    let served = await serve(echoApp())
+    let stream = try await TcpStream.connect(SocketAddress(.v4Loopback, port: served.port))
+    // No Sec-WebSocket-Key.
+    try await stream.write("GET /echo/x HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".utf8Bytes())
+    let reader = Http1Reader(stream)
+    let head = try await reader.readResponseHead()
+    expect(head.status == .badRequest)
+    stream.close()
+    await served.stop()
+}
+
+/// A client of raw HTTP/2 frames, its preface and SETTINGS sent.
+final class RawH2 {
+    let stream: TcpStream
+    let frames: Http2FrameReader
+    var encoder: HpackEncoder = HpackEncoder()
+    var decoder: HpackDecoder = HpackDecoder()
+
+    init(_ stream: TcpStream) {
+        self.stream = stream
+        frames = Http2FrameReader(stream)
+    }
+
+    static fn connect(_ port: Int) async throws -> RawH2 {
+        let client = RawH2(try await TcpStream.connect(SocketAddress(.v4Loopback, port: port)))
+        var bytes = Http2Frame.clientPreface
+        bytes.append(contentsOf: Http2Settings().frame().encoded())
+        try await client.stream.write(bytes)
+        return client
+    }
+
+    fn send(_ frame: Http2Frame) async throws {
+        try await stream.write(frame.encoded())
+    }
+
+    /// An extended CONNECT for a WebSocket at the path.
+    fn connectWebSocket(_ id: Int, _ path: String, _ extra: String[:] = []) async throws {
+        var fields = HttpHeaders()
+        for pair in [":method", "CONNECT", ":protocol", "websocket", ":scheme", "http", ":path", path, ":authority", "a", "sec-websocket-version", "13"].chunks(of: 2) {
+            fields.add(pair[0], pair[1])
+        }
+
+        for pair in extra.chunks(of: 2) {
+            fields.add(pair[0], pair[1])
+        }
+
+        try await send(Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: id, payload: encoder.encode(fields)))
+    }
+
+    /// The next frame on the stream, HEADERS decoded; none at the end.
+    fn next(_ id: Int) async throws -> (Http2Frame, HttpHeaders)? {
+        while let frame = try await frames.next() {
+            var fields = HttpHeaders()
+            if frame.type == .headers {
+                fields = try decoder.decode(frame.headerBlock())
+            }
+
+            if frame.streamId == id && (frame.type == .headers || frame.type == .data || frame.type == .rstStream) {
+                return (frame, fields)
+            }
+        }
+
+        return none
+    }
+
+    /// The payloads of DATA on the stream until there are so many bytes.
+    fn data(_ id: Int, _ count: Int) async throws -> U8[>..] {
+        var all: U8[>..] = []
+        while all.count < count {
+            guard let (frame, _) = try await next(id) else {
+                break
+            }
+
+            all.append(contentsOf: frame.payload)
+        }
+
+        return all
+    }
+}
+
+/// A client's text frame of the text, masked by a key of zeros.
+fn masked(_ text: String) -> U8[>..] {
+    let bytes = text.utf8Bytes()
+    var frame: U8[>..] = [0x81, U8(0x80 | bytes.count), 0, 0, 0, 0]
+    frame.append(contentsOf: bytes)
+    return frame
+}
+
+/// A server's text frame of the text.
+fn unmasked(_ text: String) -> U8[>..] {
+    let bytes = text.utf8Bytes()
+    var frame: U8[>..] = [0x81, U8(bytes.count)]
+    frame.append(contentsOf: bytes)
+    return frame
+}
+
+@test
+fn aWebSocketGoesOverHttp2ByAnExtendedConnect() async throws {
+    var options = WebSocketOptions()
+    options.subprotocols = ["chat"]
+    let served = await serve(echoApp(options))
+    let raw = try await RawH2.connect(served.port)
+    try await raw.connectWebSocket(1, "/echo/h2", ["sec-websocket-protocol", "chat"])
+    let (head, fields) = (try await raw.next(1))!
+    expect(head.type == .headers && fields[":status"] == "200" && fields["sec-websocket-protocol"] == "chat")
+    expect(try await raw.data(1, 9) == unmasked("room h2"))
+    try await raw.send(Http2Frame(.data, streamId: 1, payload: masked("over h2")))
+    expect(try await raw.data(1, 9) == unmasked("over h2"))
+    // A close of 1000: echoed, and the stream ended.
+    try await raw.send(Http2Frame(.data, streamId: 1, payload: [0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8]))
+    expect(try await raw.data(1, 4) == [0x88, 2, 0x03, 0xE8])
+    var ended = false
+    while let (frame, _) = try await raw.next(1) {
+        if frame.has(Http2Frame.endStream) || frame.type == .rstStream {
+            ended = true
+            break
+        }
+    }
+
+    expect(ended)
+    raw.stream.close()
+    await served.stop()
+}
+
+@test
+fn anExtendedConnectOfAnotherVersionIsRefused() async throws {
+    let served = await serve(echoApp())
+    let raw = try await RawH2.connect(served.port)
+    var fields = HttpHeaders()
+    for pair in [":method", "CONNECT", ":protocol", "websocket", ":scheme", "http", ":path", "/echo/x", ":authority", "a", "sec-websocket-version", "8"].chunks(of: 2) {
+        fields.add(pair[0], pair[1])
+    }
+
+    try await raw.send(Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: 1, payload: raw.encoder.encode(fields)))
+    let (_, answer) = (try await raw.next(1))!
+    expect(answer[":status"] == "400")
+    raw.stream.close()
+    await served.stop()
+}
+
+@test
+fn theKeepAliveOfAnAcceptedWebSocketRunsOnItsClock() async throws {
+    let clock = TestClock()
+    let app = WebApplication()
+    var options = WebSocketOptions()
+    options.keepAliveInterval = Duration.seconds(5)
+    options.keepAliveTimeout = Duration.seconds(12)
+    let given = options
+    app.map([.get, .connect], "/quiet") { (context: RequestContext) in
+        context.acceptWebSocket(given, clock: clock) { socket in
+            for try await _ in socket.messages { }
+        }
+    }
+
+    let served = await serve(app)
+    let raw = try await RawH2.connect(served.port)
+    try await raw.connectWebSocket(1, "/quiet")
+    let (_, fields) = (try await raw.next(1))!
+    expect(fields[":status"] == "200")
+    try await clock.waitForSleepers()
+    await clock.advance(by: Duration.seconds(5))
+    expect(try await raw.data(1, 2) == [0x89, 0])
+    await clock.advance(by: Duration.seconds(5))
+    expect(try await raw.data(1, 2) == [0x89, 0])
+    await clock.advance(by: Duration.seconds(5))
+    // Nothing came for 15 seconds: a close of 1001.
+    let close = try await raw.data(1, 4)
+    expect(close[0] == 0x88 && close[2] == 0x03 && close[3] == 0xE9)
+    raw.stream.close()
+    await served.stop()
+}
+
+@test
+fn eventsAreSentAsTheyComeAndResumeAfterTheLastId() async throws {
+    let (events, feed) = AsyncStream<ServerSentEvent>.make()
+    let app = WebApplication()
+    let resumedFrom = Mutex<String?>(none)
+    app.get("/events") { (context: RequestContext) in
+        resumedFrom.withLock { $0 = context.lastEventId }
+        return TypedResults.serverSentEvents(events, retry: Duration.seconds(2))
+    }
+
+    let served = await serve(app)
+    var connection = HttpConnectionOptions()
+    connection.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: connection)
+    var headers = HttpHeaders()
+    headers.add("Last-Event-ID", "41")
+    let response = try await HttpClient(connections).get(served.url("http", "/events"), headers: headers)
+    expect(response.headers["Content-Type"] == "text/event-stream" && response.headers["Cache-Control"] == "no-cache")
+    expect(resumedFrom.withLock { $0 } == "41")
+    let stream = response.body.serverSentEvents(lastEventId: "41")
+    var reader = stream.makeAsyncIterator()
+    feed.yield(ServerSentEvent("first", id: "42"))
+    let first = (try await reader.next())!
+    // The retry came first, in a block of its own.
+    expect(first.data == "first" && first.id == "42" && stream.retry == Duration.seconds(2))
+    feed.yield(ServerSentEvent("second", event: "update"))
+    let second = (try await reader.next())!
+    expect(second.event == "update" && second.id == "42")
+    feed.finish()
+    expect(try await reader.next() == none)
+    connections.closeConnections()
+    await served.stop()
+}
+
+@test
+fn eventsOfASequenceThatThrowsEndTheResponse() async throws {
+    let (events, feed) = AsyncThrowingStream<ServerSentEvent, HttpError>.make()
+    feed.yield(ServerSentEvent("before"))
+    feed.finish(throwing: .InvalidRequest("broken"))
+    let context = RequestContext(HttpServerRequest(.get, "/"))
+    let response = try ServerSentEvents(events).response(in: context)
+    var read: ServerSentEvent[>..] = []
+    await expectThrows {
+        for try await event in response.body.serverSentEvents() {
+            read.append(event)
+        }
+    }
+
+    expect(read == [ServerSentEvent("before")])
+}
+
+@test
+fn anEventStreamIsReadInPiecesOfAnySize() async throws {
+    let (events, feed) = AsyncStream<ServerSentEvent>.make()
+    feed.yield(ServerSentEvent("ab", id: "1"))
+    feed.finish()
+    var result = TypedResults.serverSentEvents(events, retry: .milliseconds(1500))
+    result.retry = .seconds(3)
+    let response = try result.response(in: RequestContext(HttpServerRequest(.get, "/")))
+    expect(response.headers["Cache-Control"] == "no-cache")
+    expect(try await response.body.read(upTo: 0) == [])
+    var small: U8[>..] = []
+    expect(try await response.body.read(into: &small) == 0)
+    var bytes: U8[>..] = []
+    var piece = U8[>..](repeating: 0, count: 4)
+    while true {
+        let n = try await response.body.read(into: &piece)
+        if n == 0 {
+            break
+        }
+
+        bytes.append(contentsOf: piece[0..<n])
+    }
+
+    expect(String.fromUtf8Lossy(bytes) == "retry: 3000\n\nid: 1\ndata: ab\n\n")
+    expect(try await response.body.read(into: &piece) == 0)
+    expect(try await response.body.read(upTo: 8) == [])
+}
+
+/// Sable.Net.Http's own WebSocket over HTTP/2 (RFC 8441): an extended
+/// CONNECT on a connection of prior knowledge, its subprotocol agreed, and
+/// a message larger than a stream's first window each way.
+@test
+fn aWebSocketOfTheClientGoesOverHttp2() async throws {
+    var server = WebSocketOptions()
+    server.subprotocols = ["chat"]
+    let served = await serve(echoApp(server))
+    var options = direct()
+    options.version = .Http2
+    options.subprotocols = ["x", "chat"]
+    let socket = try await WebSocket.connect(served.url("ws", "/echo/h2"), options: options)
+    expect(socket.subprotocol == "chat")
+    expect(try await socket.receive() == .Text("room h2"))
+    try await socket.send(text: "over h2")
+    expect(try await socket.receive() == .Text("over h2"))
+    var large = U8[>..](repeating: 0, count: 1_000_000)
+    for i in 0..<large.count {
+        large[i] = U8(i % 253)
+    }
+
+    try await socket.send(binary: large)
+    expect(try await socket.receive() == .Binary(large))
+    try await socket.close()
+    expect(socket.closeStatus == .normalClosure)
+    await served.stop()
+}
+
+@test
+fn aWebSocketOverHttp2ThatTheServerRefusesThrowsItsStatus() async throws {
+    let served = await serve(echoApp())
+    var options = direct()
+    options.version = .Http2
+    await expectThrows(saying: "the response was 404 Not Found") { _ = try await WebSocket.connect(served.url("ws", "/nowhere"), options: options) }
+    options.connection.allowHttp2 = false
+    await expectThrows { _ = try await WebSocket.connect(served.url("ws", "/echo/x"), options: options) }
+    await served.stop()
+}

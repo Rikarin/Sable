@@ -1,0 +1,163 @@
+module Sable.Net.Quic
+
+import Sable.Time
+
+// qlog (draft-ietf-quic-qlog-main-schema, -quic-events): what a connection
+// does, as JSON-SEQ records (RFC 7464), each a record separator, a JSON
+// object and a line feed, the first the trace's header, in the schema
+// qvis reads (qlog 0.3). Written only where QuicConnectionOptions.qlog
+// asks, so a connection without one pays a check of an optional.
+
+/// Where connections' qlog traces go (`QuicConnectionOptions.qlog`), for
+/// qvis and other tools to show: each record of each connection's, as it
+/// happens, a JSON-SEQ record (RFC 7464) of qlog 0.3's schema, with the
+/// original Destination Connection ID of its connection in hexadecimal.
+/// The records of one connection, in order, the first its header, are a
+/// trace, and a file of them named `<id>.sqlog` is what qvis opens:
+/// packets sent and received, with their frames, those lost, and the
+/// congestion window and RTT as ACKs change them. Records are written on
+/// the connection's task: writing one should not wait long.
+///
+/// ```sable
+/// // Each record printed, as a file of `<id>.sqlog` would keep it.
+/// @immutable
+/// final class Printed: QuicQlogSink {
+///     fn write(_ record: String, connection id: String) {
+///         print("\(id): \(record.utf8Count) bytes")
+///     }
+/// }
+///
+/// var options = QuicConnectionOptions()
+/// options.qlog = Printed()
+/// assert(options.qlog != none)
+/// ```
+public protocol QuicQlogSink: Sendable {
+    /// A record of the connection's: a record separator, a JSON object
+    /// and a line feed.
+    fn write(_ record: String, connection id: String)
+}
+
+/// A connection's qlog trace: where its records go, and the time they are
+/// counted from.
+struct QuicQlogTrace: Sendable {
+    let sink: any QuicQlogSink
+    let id: String
+    let start: Instant
+
+    /// The trace begun, with its header: the connection's end, and the
+    /// original Destination Connection ID that names it (ODCID).
+    init(_ sink: any QuicQlogSink, isClient: Bool, id: String, now: Instant) {
+        self.sink = sink
+        self.id = id
+        start = now
+        let vantage = isClient ? "client" : "server"
+        sink.write("\u{1E}{\"qlog_version\":\"0.3\",\"qlog_format\":\"JSON-SEQ\",\"title\":\"Sable.Net.Quic\",\"trace\":{\"vantage_point\":{\"name\":\"Sable.Net.Quic\",\"type\":\"\(vantage)\"},\"common_fields\":{\"ODCID\":\"\(id)\",\"group_id\":\"\(id)\",\"time_format\":\"relative\",\"reference_time\":0}}}\n", connection: id)
+    }
+
+    /// An event at the time, of the name ("transport:packet_sent") and the
+    /// data, a JSON object.
+    fn event(_ now: Instant, _ name: String, _ data: String) {
+        sink.write("\u{1E}{\"time\":\(QuicQlogTrace.milliseconds((now - start).totalNanoseconds)),\"name\":\"\(name)\",\"data\":\(data)}\n", connection: id)
+    }
+
+    /// Bytes in hexadecimal, as qlog writes connection ids.
+    static fn hex(_ bytes: U8[:]) -> String {
+        var text = ""
+        for byte in bytes {
+            text += "\(Char.fromDigit(Int(byte >> 4), radix: 16)!)\(Char.fromDigit(Int(byte & 15), radix: 16)!)"
+        }
+
+        return text
+    }
+
+    /// Nanoseconds as milliseconds, to the microsecond.
+    static fn milliseconds(_ nanoseconds: Int) -> String {
+        let micro = nanoseconds / 1000
+        let fraction = micro % 1000
+        let digits = fraction < 10 ? "00\(fraction)" : fraction < 100 ? "0\(fraction)" : "\(fraction)"
+        return "\(micro / 1000).\(digits)"
+    }
+
+    /// A packet's header as qlog names it.
+    static fn header(_ space: Int, early: Bool, _ number: Int) -> String {
+        let type = early ? "0RTT" : space == 0 ? "initial" : space == 1 ? "handshake" : "1RTT"
+        return "{\"packet_type\":\"\(type)\",\"packet_number\":\(number)}"
+    }
+
+    /// The frames of a packet sent, as the engine keeps them to know what
+    /// an acknowledgement or a loss of it means.
+    static fn frames(_ frames: SentFrame[:]) -> String {
+        var text = "["
+        for frame in frames {
+            if text.utf8Count > 1 {
+                text += ","
+            }
+
+            text += match frame {
+                case .Crypto(let offset, let count)                  => "{\"frame_type\":\"crypto\",\"offset\":\(offset),\"length\":\(count)}"
+                case .Stream(let id, let offset, let count, let fin) => "{\"frame_type\":\"stream\",\"stream_id\":\(id),\"offset\":\(offset),\"length\":\(count),\"fin\":\(fin)}"
+                case .ResetStream(let id)                            => "{\"frame_type\":\"reset_stream\",\"stream_id\":\(id)}"
+                case .StopSending(let id)                            => "{\"frame_type\":\"stop_sending\",\"stream_id\":\(id)}"
+                case .MaxData                                        => "{\"frame_type\":\"max_data\"}"
+                case .MaxStreamData(let id)                          => "{\"frame_type\":\"max_stream_data\",\"stream_id\":\(id)}"
+                case .MaxStreams(let bidirectional)                  => "{\"frame_type\":\"max_streams\",\"stream_type\":\"\(bidirectional ? "bidirectional" : "unidirectional")\"}"
+                case .NewConnectionId(let sequence)                  => "{\"frame_type\":\"new_connection_id\",\"sequence_number\":\(sequence)}"
+                case .RetireConnectionId(let sequence)               => "{\"frame_type\":\"retire_connection_id\",\"sequence_number\":\(sequence)}"
+                case .HandshakeDone                                  => "{\"frame_type\":\"handshake_done\"}"
+                case .NewToken                                       => "{\"frame_type\":\"new_token\"}"
+                case .MtuProbe(let size)                             => "{\"frame_type\":\"ping\",\"probe_size\":\(size)}"
+                case .Ack(let largest)                               => "{\"frame_type\":\"ack\",\"largest_acknowledged\":\(largest)}"
+                case .DataBlocked                                    => "{\"frame_type\":\"data_blocked\"}"
+            }
+        }
+
+        return text + "]"
+    }
+
+    /// The frames of a packet received.
+    static fn frames(_ frames: QuicFrame[:]) -> String {
+        var text = "["
+        for frame in frames {
+            if text.utf8Count > 1 {
+                text += ","
+            }
+
+            text += match frame {
+                case .Padding                                          => "{\"frame_type\":\"padding\"}"
+                case .Ping                                             => "{\"frame_type\":\"ping\"}"
+                case .Ack(_, let delay, let ranges, _)                 => "{\"frame_type\":\"ack\",\"ack_delay\":\(delay),\"acked_ranges\":\(QuicQlogTrace.ranges(ranges))}"
+                case .ResetStream(let id, let code, let size)          => "{\"frame_type\":\"reset_stream\",\"stream_id\":\(id),\"error_code\":\(code),\"final_size\":\(size)}"
+                case .StopSending(let id, let code)                    => "{\"frame_type\":\"stop_sending\",\"stream_id\":\(id),\"error_code\":\(code)}"
+                case .Crypto(let offset, let data)                     => "{\"frame_type\":\"crypto\",\"offset\":\(offset),\"length\":\(data.count)}"
+                case .NewToken(let token)                              => "{\"frame_type\":\"new_token\",\"length\":\(token.count)}"
+                case .Stream(let id, let offset, let data, let fin)    => "{\"frame_type\":\"stream\",\"stream_id\":\(id),\"offset\":\(offset),\"length\":\(data.count),\"fin\":\(fin)}"
+                case .MaxData(let most)                                => "{\"frame_type\":\"max_data\",\"maximum\":\(most)}"
+                case .MaxStreamData(let id, let most)                  => "{\"frame_type\":\"max_stream_data\",\"stream_id\":\(id),\"maximum\":\(most)}"
+                case .MaxStreams(let bidirectional, let most)          => "{\"frame_type\":\"max_streams\",\"stream_type\":\"\(bidirectional ? "bidirectional" : "unidirectional")\",\"maximum\":\(most)}"
+                case .DataBlocked(let limit)                           => "{\"frame_type\":\"data_blocked\",\"limit\":\(limit)}"
+                case .StreamDataBlocked(let id, let limit)             => "{\"frame_type\":\"stream_data_blocked\",\"stream_id\":\(id),\"limit\":\(limit)}"
+                case .StreamsBlocked(let bidirectional, let limit)     => "{\"frame_type\":\"streams_blocked\",\"stream_type\":\"\(bidirectional ? "bidirectional" : "unidirectional")\",\"limit\":\(limit)}"
+                case .NewConnectionId(let sequence, let prior, _, _)   => "{\"frame_type\":\"new_connection_id\",\"sequence_number\":\(sequence),\"retire_prior_to\":\(prior)}"
+                case .RetireConnectionId(let sequence)                 => "{\"frame_type\":\"retire_connection_id\",\"sequence_number\":\(sequence)}"
+                case .PathChallenge(_)                                 => "{\"frame_type\":\"path_challenge\"}"
+                case .PathResponse(_)                                  => "{\"frame_type\":\"path_response\"}"
+                case .ConnectionClose(let code, _, _, let application) => "{\"frame_type\":\"connection_close\",\"error_space\":\"\(application ? "application" : "transport")\",\"error_code\":\(code)}"
+                case .HandshakeDone                                    => "{\"frame_type\":\"handshake_done\"}"
+                case .Datagram(let data)                               => "{\"frame_type\":\"datagram\",\"length\":\(data.count)}"
+            }
+        }
+
+        return text + "]"
+    }
+
+    /// An ACK's ranges, the lowest first, each [first, last].
+    static fn ranges(_ ranges: QuicRanges) -> String {
+        var text = "["
+        for i in 0..<ranges.count {
+            let (from, to) = ranges.range(at: i)
+            text += "\(i > 0 ? "," : "")[\(from),\(to - 1)]"
+        }
+
+        return text + "]"
+    }
+}

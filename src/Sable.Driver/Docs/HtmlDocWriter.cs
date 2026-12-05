@@ -41,8 +41,9 @@ public static partial class HtmlDocWriter {
 
     /// <summary>A module-level entry's anchor; an extension member's carries its type, so two types' 'count' differ.</summary>
     static string Anchor(DocEntry entry) {
-        var local = entry.Id[(entry.Module.Length + 1)..];
-        return DocEntry.Sanitise(local.Replace('/', '-'));
+        // The extended type's name and a '/' before the entry's own, or nothing.
+        var type = entry.Id[(entry.Module.Length + 1)..^entry.Leaf.Length];
+        return DocEntry.Sanitise(type.Replace('/', '-')) + entry.Anchor;
     }
 
     // ---- Pages -------------------------------------------------------------

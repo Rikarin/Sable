@@ -14,15 +14,38 @@ public abstract class PackageCommand : Command {
     protected static int Guard(Func<int> action) {
         try {
             return action();
-        } catch (ManifestException e) {
-            Console.Error.WriteLine(e.Message);
-        } catch (ResolutionException e) {
-            Console.Error.Write(e.Message);
-        } catch (Exception e) when (e is PackageException or RegistryException or IOException or UnauthorizedAccessException) {
-            Console.Error.WriteLine($"error: {e.Message}");
+        } catch (Exception e) when (IsPackageError(e)) {
+            Report(e);
+            return 1;
         }
+    }
 
-        return 1;
+    /// <summary>
+    ///     Whether <paramref name="e" /> is an error of the package system — a
+    ///     manifest, resolution, the registry, the files — which a command
+    ///     reports (<see cref="Report" />) rather than throws.
+    /// </summary>
+    internal static bool IsPackageError(Exception e) =>
+        e is ManifestException or ResolutionException or PackageException or RegistryException or IOException or UnauthorizedAccessException;
+
+    /// <summary>
+    ///     Writes a package system's error to standard error: a manifest's and a
+    ///     resolution's messages as they are (they say <c>error:</c> themselves),
+    ///     the others as <c>error: &lt;message&gt;</c>.
+    /// </summary>
+    internal static void Report(Exception e) {
+        switch (e) {
+            case ManifestException:
+                Console.Error.WriteLine(e.Message);
+                break;
+            case ResolutionException:
+                // Its message ends in a newline of its own.
+                Console.Error.Write(e.Message);
+                break;
+            default:
+                Console.Error.WriteLine($"error: {e.Message}");
+                break;
+        }
     }
 
     protected static PackageEnvironment Environment => PackageEnvironment.FromProcess();

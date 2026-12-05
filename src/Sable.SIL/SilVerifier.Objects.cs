@@ -91,7 +91,8 @@ public static partial class SilVerifier {
         var names = (Dictionary<SilValue, string>?)null;
         foreach (var block in function.Blocks) {
             foreach (var instruction in block.Instructions) {
-                if (instruction is not AllocRefInst alloc) {
+                // An unassigned local's box is zero until the local is assigned.
+                if (instruction is not AllocRefInst { Unassigned: false } alloc) {
                     continue;
                 }
 

@@ -6,6 +6,7 @@ module HotReloadTests
 //     tools/stdlib-coverage.sh Sable.Interop
 
 import Sable.Interop
+import Sable.IO
 import Sable.Testing
 
 @test
@@ -37,7 +38,71 @@ fn aPatchWithNoNameIsRefusedFirst() {
 }
 
 @test
+fn aPatchWhoseNameHasANulIsRefusedFirst() {
+    do {
+        _ = try HotReload.apply(patch: "patches/\u{0}1.patch")
+        fail("applied")
+    } catch .NotLoaded(_, let reason) {
+        assertEqual(reason, "its name has a NUL in it")
+    } catch {
+        fail("\(error.description())")
+    }
+}
+
+@test
+fn aFileThatIsNoPatchFails() {
+    let path = FilePath("\(Environment.temporaryDirectory)/sable-hot-reload-\(Runtime.processId()).patch")
+    try! File.write(path, "not a patch")
+    let error = expectThrows { _ = try HotReload.apply(patch: path) }
+    expect(!(error?.description() ?? "").isEmpty)
+    try! File.remove(path)
+}
+
+@test
 fn withNothingPendingNothingIsApplied() {
     // Not started by 'sable run --hot', so there are no patches to look for.
+    unsafe {
+        _ = Runtime.removeEnvironment("SABLE_HOT_PATCHES")
+    }
+
     assertEqual(try! HotReload.applyPending(), 0)
+}
+
+/// Runs the body with SABLE_HOT_PATCHES naming a directory of its own, as
+/// 'sable run --hot' names the one it writes its patches to.
+fn withPatches(_ name: String, _ body: (FilePath) -> Void) {
+    let directory = FilePath("\(Environment.temporaryDirectory)/sable-hot-patches-\(Runtime.processId())-\(name)")
+    try! Directory.create(directory, recursive: true)
+    unsafe {
+        _ = Runtime.setEnvironment("SABLE_HOT_PATCHES", "\(directory)")
+    }
+
+    body(directory)
+    unsafe {
+        _ = Runtime.removeEnvironment("SABLE_HOT_PATCHES")
+    }
+
+    try! Directory.remove(directory, recursive: true)
+}
+
+@test
+fn anEmptyDirectoryOfPatchesAppliesNone() {
+    withPatches("empty") { _ in
+        assertEqual(try! HotReload.applyPending(), 0)
+    }
+}
+
+@test
+fn thePatchesAreTakenByTheirNumberAndOneThatFailsIsNotTriedAgain() {
+    withPatches("numbered") { directory in
+        try! File.write(directory.appending("1.patch"), "not a patch")
+        try! File.write(directory.appending("3.patch"), "not reached")
+
+        // 1.patch is found, and fails: this program is not built for it.
+        let error = expectThrows { _ = try HotReload.applyPending() }
+        expect(!(error?.description() ?? "").isEmpty)
+
+        // It counts as taken, and there is no 2.patch: 3.patch waits.
+        assertEqual(try! HotReload.applyPending(), 0)
+    }
 }

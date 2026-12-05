@@ -1,0 +1,2229 @@
+module Sable.Audio
+
+// SILK, Opus's linear-prediction layer (RFC 6716 §4.2), decoded in the
+// fixed-point arithmetic of its reference implementation, with RFC 8251's
+// corrections: the frame's indices and excitation pulses, its LSFs to an LPC
+// filter, the long-term (pitch) and short-term predictions, stereo
+// unmixing, concealment of frames lost, comfort noise, and the resampler
+// to the output's rate. Each quantity is kept in an Int, held to the width
+// the reference gives it where that changes what comes out.
+
+// ---- The reference's fixed-point arithmetic (SigProc_FIX.h, Inlines.h) ----
+
+// A 32-bit pattern as the signed number it is: what C's int32 wraps to.
+@inline(always)
+fn silkS32(_ v: Int) -> Int {
+    return ((v & 0xFFFF_FFFF) ^ 0x8000_0000) - 0x8000_0000
+}
+
+// (a × the low 16 bits of b, signed) >> 16.
+@inline(always)
+fn silkSmulwb(_ a: Int, _ b: Int) -> Int {
+    return (a * signed16(b)) >> 16
+}
+
+@inline(always)
+fn silkSmlawb(_ a: Int, _ b: Int, _ c: Int) -> Int {
+    return a + silkSmulwb(b, c)
+}
+
+@inline(always)
+fn silkSmulbb(_ a: Int, _ b: Int) -> Int {
+    return signed16(a) * signed16(b)
+}
+
+@inline(always)
+fn silkRshiftRound(_ a: Int, _ shift: Int) -> Int {
+    return shift == 1 ? (a >> 1) + (a & 1) : ((a >> (shift - 1)) + 1) >> 1
+}
+
+// (a × b) >> 16 of two 32-bit numbers, as the reference composes it.
+@inline(always)
+fn silkSmulww(_ a: Int, _ b: Int) -> Int {
+    return silkS32(silkSmulwb(a, b) + a * silkRshiftRound(b, 16))
+}
+
+@inline(always)
+fn silkSmlaww(_ a: Int, _ b: Int, _ c: Int) -> Int {
+    return silkS32(silkSmlawb(a, b, c) + b * silkRshiftRound(c, 16))
+}
+
+// The top 32 bits of a 64-bit product.
+@inline(always)
+fn silkSmmul(_ a: Int, _ b: Int) -> Int {
+    return (a * b) >> 32
+}
+
+@inline(always)
+fn silkSat16(_ v: Int) -> Int {
+    return v > 32767 ? 32767 : (v < -32768 ? -32768 : v)
+}
+
+@inline(always)
+fn silkLimit(_ v: Int, _ a: Int, _ b: Int) -> Int {
+    if a > b {
+        return v > a ? a : (v < b ? b : v)
+    }
+
+    return v > b ? b : (v < a ? a : v)
+}
+
+// The leading zeros of a 32-bit pattern: 32 of 0.
+@inline(always)
+fn silkClz32(_ v: Int) -> Int {
+    let u = v & 0xFFFF_FFFF
+    return u == 0 ? 32 : u.leadingZeroCount - 32
+}
+
+@inline(always)
+fn silkRandom(_ seed: Int) -> Int {
+    return silkS32(907633515 + seed * 196314165)
+}
+
+fn silkLshiftSat32(_ a: Int, _ shift: Int) -> Int {
+    return silkLimit(a, -0x8000_0000 >> shift, 0x7FFF_FFFF >> shift) << shift
+}
+
+fn silkSubSat32(_ a: Int, _ b: Int) -> Int {
+    let d = a - b
+    return d > 0x7FFF_FFFF ? 0x7FFF_FFFF : (d < -0x8000_0000 ? -0x8000_0000 : d)
+}
+
+// A 32-bit pattern rotated right (left where negative).
+fn silkRor32(_ a: Int, _ rot: Int) -> Int {
+    let x = a & 0xFFFF_FFFF
+    if rot == 0 {
+        return x
+    } else if rot < 0 {
+        let m = -rot
+        return ((x << m) | (x >> (32 - m))) & 0xFFFF_FFFF
+    }
+
+    return ((x << (32 - rot)) | (x >> rot)) & 0xFFFF_FFFF
+}
+
+// An approximate square root, as the reference has it.
+fn silkSqrtApprox(_ x: Int) -> Int {
+    if x <= 0 {
+        return 0
+    }
+
+    let lz = silkClz32(x)
+    let frac = silkRor32(x, 24 - lz) & 0x7F
+    var y = (lz & 1) != 0 ? 32768 : 46214
+    y >>= lz >> 1
+    return silkSmlawb(y, y, silkSmulbb(213, frac))
+}
+
+// a / b in Q(qres), approximated.
+fn silkDiv32VarQ(_ a: Int, _ b: Int, _ qres: Int) -> Int {
+    let aHeadroom = silkClz32(Int(a.magnitude)) - 1
+    var aNormal = silkS32(a << aHeadroom)
+    let bHeadroom = silkClz32(Int(b.magnitude)) - 1
+    let bNormal = silkS32(b << bHeadroom)
+    let bInverse = (0x7FFF_FFFF >> 2) / (bNormal >> 16)
+    var result = silkSmulwb(aNormal, bInverse)
+    aNormal = silkS32(aNormal - silkS32(silkSmmul(bNormal, result) << 3))
+    result = silkSmlawb(result, aNormal, bInverse)
+    let shift = 29 + aHeadroom - bHeadroom - qres
+    if shift < 0 {
+        return silkLshiftSat32(result, -shift)
+    }
+
+    return shift < 32 ? result >> shift : 0
+}
+
+// 1 / b in Q(qres), approximated.
+fn silkInverse32VarQ(_ b: Int, _ qres: Int) -> Int {
+    let headroom = silkClz32(Int(b.magnitude)) - 1
+    let normal = silkS32(b << headroom)
+    let inverse = (0x7FFF_FFFF >> 2) / (normal >> 16)
+    var result = inverse << 16
+    let error = silkS32(((1 << 29) - silkSmulwb(normal, inverse)) << 3)
+    result = silkSmlaww(result, error, inverse)
+    let shift = 61 - headroom - qres
+    if shift <= 0 {
+        return silkLshiftSat32(result, -shift)
+    }
+
+    return shift < 32 ? result >> shift : 0
+}
+
+// 2^(x / 128), approximated.
+fn silkLog2Lin(_ inLog: Int) -> Int {
+    if inLog < 0 {
+        return 0
+    } else if inLog >= 3967 {
+        return 0x7FFF_FFFF
+    }
+
+    var dst = 1 << (inLog >> 7)
+    let frac = inLog & 0x7F
+    let f = silkSmlawb(frac, silkSmulbb(frac, 128 - frac), -174)
+    if inLog < 2048 {
+        dst = dst + ((dst * f) >> 7)
+    } else {
+        dst = dst + (dst >> 7) * f
+    }
+
+    return dst
+}
+
+// The energy of `count` 16-bit samples, and the right shift that keeps it
+// in 31 bits (silk_sum_sqr_shift).
+fn silkSumSquareShift(_ x: Int[>..], _ at: Int, _ count: Int) -> (Int, Int) {
+    var energy = 0
+    var shift = 0
+    let len = count - 1
+    var i = 0
+    while i < len {
+        energy = silkS32(energy + silkSmulbb(x[at + i], x[at + i]))
+        energy = silkS32(energy + silkSmulbb(x[at + i + 1], x[at + i + 1]))
+        if energy < 0 {
+            energy = (energy & 0xFFFF_FFFF) >> 2
+            shift = 2
+            i += 2
+            break
+        }
+
+        i += 2
+    }
+
+    while i < len {
+        let t = silkS32(silkSmulbb(x[at + i], x[at + i]) + silkSmulbb(x[at + i + 1], x[at + i + 1]))
+        energy = silkS32(energy + ((t & 0xFFFF_FFFF) >> shift))
+        if energy < 0 {
+            energy = (energy & 0xFFFF_FFFF) >> 2
+            shift += 2
+        }
+
+        i += 2
+    }
+
+    if i == len {
+        let t = silkSmulbb(x[at + i], x[at + i])
+        energy = silkS32(energy + ((t & 0xFFFF_FFFF) >> shift))
+    }
+
+    if (energy & 0xC000_0000) != 0 {
+        energy = (energy & 0xFFFF_FFFF) >> 2
+        shift += 2
+    }
+
+    return (energy, shift)
+}
+
+// silk_bwexpander: an LPC filter's coefficients (16 bits) narrowed by a
+// chirp, in place from `at`.
+fn silkBandwidthExpand(_ ar: inout Int[>..], _ at: Int, _ d: Int, _ chirpIn: Int) {
+    var chirp = chirpIn
+    let minusOne = chirp - 65536
+    for i in 0..<(d - 1) {
+        ar[at + i] = signed16(silkRshiftRound(chirp * ar[at + i], 16))
+        chirp += silkRshiftRound(chirp * minusOne, 16)
+    }
+
+    ar[at + d - 1] = signed16(silkRshiftRound(chirp * ar[at + d - 1], 16))
+}
+
+// silk_bwexpander_32, of 32-bit coefficients.
+fn silkBandwidthExpand32(_ ar: inout Int[>..], _ d: Int, _ chirpIn: Int) {
+    var chirp = chirpIn
+    let minusOne = chirp - 65536
+    for i in 0..<(d - 1) {
+        ar[i] = silkSmulww(chirp, ar[i])
+        chirp += silkRshiftRound(chirp * minusOne, 16)
+    }
+
+    ar[d - 1] = silkSmulww(chirp, ar[d - 1])
+}
+
+// silk_LPC_inverse_pred_gain of the filter's `order` coefficients (Q12)
+// from `at`: its inverse prediction gain in Q30, 0 where it is unstable.
+fn silkInversePredictionGain(_ a: Int[>..], _ at: Int, _ order: Int, _ work: inout Int[>..]) -> Int {
+    // Two rows of 16 in `work`: the coefficients in Q24, by turns.
+    var newAt = (order & 1) * 16
+    var dc = 0
+    for k in 0..<order {
+        dc += a[at + k]
+        work[newAt + k] = a[at + k] << 12
+    }
+
+    if dc >= 4096 {
+        return 0
+    }
+
+    let limit = 16773022
+    var invGain = 1 << 30
+    var k = order - 1
+    while k > 0 {
+        if work[newAt + k] > limit || work[newAt + k] < -limit {
+            return 0
+        }
+
+        let rc = -(work[newAt + k] << 7)
+        let rcMult1 = (1 << 30) - silkSmmul(rc, rc)
+        let mult2Q = 32 - silkClz32(Int(rcMult1.magnitude))
+        let rcMult2 = silkInverse32VarQ(rcMult1, mult2Q + 30)
+        invGain = silkS32(silkSmmul(invGain, rcMult1) << 2)
+        let oldAt = newAt
+        newAt = (k & 1) * 16
+        for n in 0..<k {
+            let t = silkSubSat32(work[oldAt + n], silkRshiftRound(work[oldAt + k - n - 1] * rc, 31))
+            let wide = silkRshiftRound(t * rcMult2, mult2Q)
+            // RFC 8251 §6: what does not fit in 32 bits is unstable.
+            if wide > 0x7FFF_FFFF || wide < -0x8000_0000 {
+                return 0
+            }
+
+            work[newAt + n] = wide
+        }
+
+        k -= 1
+    }
+
+    if work[newAt] > limit || work[newAt] < -limit {
+        return 0
+    }
+
+    let rc = -(work[newAt] << 7)
+    let rcMult1 = (1 << 30) - silkSmmul(rc, rc)
+    return silkS32(silkSmmul(invGain, rcMult1) << 2)
+}
+
+// ---- The resampler (resampler*.c) -------------------------------------------
+
+// silk_resampler_state_struct: SILK's rate to the output's, by a copy, a
+// 2× IIR upsampler, that and a fractional FIR, or a downsampling FIR.
+struct SilkResampler {
+    var iir: Int[>..]
+    var fir: Int[>..]
+    var delay: Int[>..]
+
+    // 0 copy, 1 up 2×, 2 up by IIR and FIR, 3 down by FIR.
+    var function: Int
+    var batchSize: Int
+    var invRatio: Int
+    var firOrder: Int
+    var firFractions: Int
+    var inKhz: Int
+    var outKhz: Int
+    var inputDelay: Int
+
+    // The downsampling FIR's coefficients: 0 3/4, 1 2/3, 2 1/2, 3 1/3,
+    // 4 1/4, 5 1/6.
+    var coefficients: Int
+
+    // Work: a batch upsampled, or filtered.
+    var buffer: Int[>..]
+    var input: Int[>..]
+
+    init() {
+        iir = Int[>..](repeating: 0, count: 6)
+        fir = Int[>..](repeating: 0, count: 36)
+        delay = Int[>..](repeating: 0, count: 48)
+        function = 0
+        batchSize = 0
+        invRatio = 0
+        firOrder = 0
+        firFractions = 0
+        inKhz = 0
+        outKhz = 0
+        inputDelay = 0
+        coefficients = 0
+        buffer = Int[>..](repeating: 0, count: 2 * 480 + 36)
+        input = Int[>..](repeating: 0, count: 960)
+    }
+
+    @inline(always)
+    static fn rateId(_ r: Int) -> Int {
+        return (((r >> 12) - (r > 16000 ? 1 : 0)) >> (r > 24000 ? 1 : 0)) - 1
+    }
+
+    static let decoderDelays: I8[15] = [4, 0, 2, 0, 0, 0, 9, 4, 7, 4, 0, 3, 12, 7, 7]
+
+    // silk_resampler_init for decoding, from `inRate` to `outRate`.
+    mutating fn setUp(inRate: Int, outRate: Int) {
+        for i in 0..<6 {
+            iir[i] = 0
+        }
+
+        for i in 0..<36 {
+            fir[i] = 0
+        }
+
+        for i in 0..<48 {
+            delay[i] = 0
+        }
+
+        firOrder = 0
+        firFractions = 0
+        coefficients = 0
+        inputDelay = Int(SilkResampler.decoderDelays[SilkResampler.rateId(inRate) * 5 + SilkResampler.rateId(outRate)])
+        inKhz = inRate / 1000
+        outKhz = outRate / 1000
+        batchSize = inKhz * 10
+        var up2x = 0
+        if outRate > inRate {
+            if outRate == inRate * 2 {
+                function = 1
+            } else {
+                function = 2
+                up2x = 1
+            }
+        } else if outRate < inRate {
+            function = 3
+            if outRate * 4 == inRate * 3 {
+                firFractions = 3
+                firOrder = 18
+                coefficients = 0
+            } else if outRate * 3 == inRate * 2 {
+                firFractions = 2
+                firOrder = 18
+                coefficients = 1
+            } else if outRate * 2 == inRate {
+                firFractions = 1
+                firOrder = 24
+                coefficients = 2
+            } else if outRate * 3 == inRate {
+                firFractions = 1
+                firOrder = 36
+                coefficients = 3
+            } else if outRate * 4 == inRate {
+                firFractions = 1
+                firOrder = 36
+                coefficients = 4
+            } else {
+                firFractions = 1
+                firOrder = 36
+                coefficients = 5
+            }
+        } else {
+            function = 0
+        }
+
+        invRatio = ((inRate << (14 + up2x)) / outRate) << 2
+        while silkSmulww(invRatio, outRate) < inRate << up2x {
+            invRatio += 1
+        }
+    }
+
+    @inline(always)
+    fn coefficient(_ i: Int) -> Int {
+        return match coefficients {
+            case 0 => Int(silkResampler34Coefs[i])
+            case 1 => Int(silkResampler23Coefs[i])
+            case 2 => Int(silkResampler12Coefs[i])
+            case 3 => Int(silkResampler13Coefs[i])
+            case 4 => Int(silkResampler14Coefs[i])
+            case _ => Int(silkResampler16Coefs[i])
+        }
+    }
+
+    // silk_resampler: `count` samples of `from` from `fromAt` into `to`
+    // from `toAt`.
+    mutating fn resample(_ from: Int[>..], _ fromAt: Int, _ count: Int, into to: inout Int[>..], at toAt: Int) {
+        let n = inKhz - inputDelay
+        for i in 0..<n {
+            delay[inputDelay + i] = from[fromAt + i]
+        }
+
+        // The delayed first millisecond, then the rest.
+        for i in 0..<inKhz {
+            input[i] = delay[i]
+        }
+
+        run(inKhz, into: &to, at: toAt)
+        for i in 0..<(count - inKhz) {
+            input[i] = from[fromAt + n + i]
+        }
+
+        run(count - inKhz, into: &to, at: toAt + outKhz)
+        for i in 0..<inputDelay {
+            delay[i] = from[fromAt + count - inputDelay + i]
+        }
+    }
+
+    mutating fn run(_ count: Int, into to: inout Int[>..], at: Int) {
+        if function == 1 {
+            upsample2(0, count, into: &to, at: at)
+        } else if function == 2 {
+            upsampleFir(count, into: &to, at: at)
+        } else if function == 3 {
+            downsampleFir(count, into: &to, at: at)
+        } else {
+            for i in 0..<count {
+                to[at + i] = input[i]
+            }
+        }
+    }
+
+    // silk_resampler_private_up2_HQ: input[from..] doubled, into `to`.
+    mutating fn upsample2(_ from: Int, _ count: Int, into to: inout Int[>..], at: Int) {
+        for k in 0..<count {
+            let in32 = input[from + k] << 10
+            var y = in32 - iir[0]
+            var x = silkSmulwb(y, Int(silkResamplerUp2Hq0[0]))
+            var out1 = iir[0] + x
+            iir[0] = in32 + x
+            y = out1 - iir[1]
+            x = silkSmulwb(y, Int(silkResamplerUp2Hq0[1]))
+            var out2 = iir[1] + x
+            iir[1] = out1 + x
+            y = out2 - iir[2]
+            x = silkSmlawb(y, y, Int(silkResamplerUp2Hq0[2]))
+            out1 = iir[2] + x
+            iir[2] = out2 + x
+            to[at + 2 * k] = silkSat16(silkRshiftRound(out1, 10))
+            y = in32 - iir[3]
+            x = silkSmulwb(y, Int(silkResamplerUp2Hq1[0]))
+            out1 = iir[3] + x
+            iir[3] = in32 + x
+            y = out1 - iir[4]
+            x = silkSmulwb(y, Int(silkResamplerUp2Hq1[1]))
+            out2 = iir[4] + x
+            iir[4] = out1 + x
+            y = out2 - iir[5]
+            x = silkSmlawb(y, y, Int(silkResamplerUp2Hq1[2]))
+            out1 = iir[5] + x
+            iir[5] = out2 + x
+            to[at + 2 * k + 1] = silkSat16(silkRshiftRound(out1, 10))
+        }
+    }
+
+    // silk_resampler_private_IIR_FIR, with RFC 8251 §5's buffer: 2× by
+    // the IIR, then a fractional FIR of 8 taps.
+    mutating fn upsampleFir(_ countIn: Int, into to: inout Int[>..], at: Int) {
+        var count = countIn
+        var from = 0
+        var dst = at
+        for i in 0..<8 {
+            buffer[i] = fir[i]
+        }
+
+        var batch = 0
+        while true {
+            batch = count.min(other: batchSize)
+            var doubled = buffer
+            buffer = []
+            upsample2(from, batch, into: &doubled, at: 8)
+            buffer = doubled
+            let maxIndex = batch << 17
+            var index = 0
+            while index < maxIndex {
+                let t = silkSmulwb(index & 0xFFFF, 12)
+                let b = index >> 16
+                var r = silkSmulbb(buffer[b], Int(silkResamplerFracFir12[t * 4]))
+                r += silkSmulbb(buffer[b + 1], Int(silkResamplerFracFir12[t * 4 + 1]))
+                r += silkSmulbb(buffer[b + 2], Int(silkResamplerFracFir12[t * 4 + 2]))
+                r += silkSmulbb(buffer[b + 3], Int(silkResamplerFracFir12[t * 4 + 3]))
+                r += silkSmulbb(buffer[b + 4], Int(silkResamplerFracFir12[(11 - t) * 4 + 3]))
+                r += silkSmulbb(buffer[b + 5], Int(silkResamplerFracFir12[(11 - t) * 4 + 2]))
+                r += silkSmulbb(buffer[b + 6], Int(silkResamplerFracFir12[(11 - t) * 4 + 1]))
+                r += silkSmulbb(buffer[b + 7], Int(silkResamplerFracFir12[(11 - t) * 4]))
+                to[dst] = silkSat16(silkRshiftRound(r, 15))
+                dst += 1
+                index += invRatio
+            }
+
+            from += batch
+            count -= batch
+            if count > 0 {
+                for i in 0..<8 {
+                    buffer[i] = buffer[(batch << 1) + i]
+                }
+            } else {
+                break
+            }
+        }
+
+        for i in 0..<8 {
+            fir[i] = buffer[(batch << 1) + i]
+        }
+    }
+
+    // silk_resampler_private_down_FIR: a second-order AR filter, then a
+    // FIR of 18, 24 or 36 taps.
+    mutating fn downsampleFir(_ countIn: Int, into to: inout Int[>..], at: Int) {
+        var count = countIn
+        var from = 0
+        var dst = at
+        for i in 0..<firOrder {
+            buffer[i] = fir[i]
+        }
+
+        let a0 = coefficient(0)
+        let a1 = coefficient(1)
+        var batch = 0
+        while true {
+            batch = count.min(other: batchSize)
+            for k in 0..<batch {
+                let out32 = iir[0] + (input[from + k] << 8)
+                buffer[firOrder + k] = out32
+                let shifted = out32 << 2
+                iir[0] = silkSmlawb(iir[1], shifted, a0)
+                iir[1] = silkSmulwb(shifted, a1)
+            }
+
+            let maxIndex = batch << 16
+            var index = 0
+            while index < maxIndex {
+                let b = index >> 16
+                var r = 0
+                if firOrder == 18 {
+                    let phase = silkSmulwb(index & 0xFFFF, firFractions)
+                    let p = 2 + 9 * phase
+                    let q = 2 + 9 * (firFractions - 1 - phase)
+                    r = silkSmulwb(buffer[b], coefficient(p))
+                    for j in 1..<9 {
+                        r = silkSmlawb(r, buffer[b + j], coefficient(p + j))
+                    }
+
+                    for j in 0..<9 {
+                        r = silkSmlawb(r, buffer[b + 17 - j], coefficient(q + j))
+                    }
+                } else {
+                    let half = firOrder / 2
+                    r = silkSmulwb(buffer[b] + buffer[b + firOrder - 1], coefficient(2))
+                    for j in 1..<half {
+                        r = silkSmlawb(r, buffer[b + j] + buffer[b + firOrder - 1 - j], coefficient(2 + j))
+                    }
+                }
+
+                to[dst] = silkSat16(silkRshiftRound(r, 6))
+                dst += 1
+                index += invRatio
+            }
+
+            from += batch
+            count -= batch
+            if count > 1 {
+                for i in 0..<firOrder {
+                    buffer[i] = buffer[batch + i]
+                }
+            } else {
+                break
+            }
+        }
+
+        for i in 0..<firOrder {
+            fir[i] = buffer[batch + i]
+        }
+    }
+}
+
+// ---- A channel (silk_decoder_state and what decodes it) ------------------------
+
+struct SilkChannel {
+    var previousGain: Int
+    var excitation: Int[>..]
+    var lpcState: Int[>..]
+    var outBuffer: Int[>..]
+    var lagPrevious: Int
+    var lastGainIndex: Int
+    var fsKhz: Int
+    var fsApiHz: Int
+    var subframes: Int
+    var frameLength: Int
+    var subframeLength: Int
+    var ltpMemoryLength: Int
+    var lpcOrder: Int
+    var previousNlsf: Int[>..]
+    var firstFrameAfterReset: Bool
+    var framesDecoded: Int
+    var framesPerPacket: Int
+    var ecPreviousSignalType: Int
+    var ecPreviousLagIndex: Int
+    var vadFlags: Int[>..]
+    var lbrrFlag: Int
+    var lbrrFlags: Int[>..]
+    var resampler: SilkResampler
+    var lossCount: Int
+    var previousSignalType: Int
+
+    // The frame's indices (SideInfoIndices).
+    var signalType: Int
+    var quantOffsetType: Int
+    var gainIndices: Int[>..]
+    var nlsfIndices: Int[>..]
+    var nlsfInterpolation: Int
+    var lagIndex: Int
+    var contourIndex: Int
+    var periodicityIndex: Int
+    var ltpIndices: Int[>..]
+    var ltpScaleIndex: Int
+    var seed: Int
+
+    // Comfort noise (silk_CNG_struct).
+    var cngExcitation: Int[>..]
+    var cngNlsf: Int[>..]
+    var cngSynthesis: Int[>..]
+    var cngGain: Int
+    var cngSeed: Int
+    var cngFsKhz: Int
+
+    // Concealment (silk_PLC_struct).
+    var plcPitchQ8: Int
+    var plcLtp: Int[>..]
+    var plcLpc: Int[>..]
+    var plcLastFrameLost: Bool
+    var plcSeed: Int
+    var plcRandomScale: Int
+    var plcEnergy: Int
+    var plcEnergyShift: Int
+    var plcLtpScale: Int
+    var plcGains: Int[>..]
+    var plcFsKhz: Int
+    var plcSubframes: Int
+    var plcSubframeLength: Int
+
+    // The frame's parameters (silk_decoder_control).
+    var pitchLags: Int[>..]
+    var gains: Int[>..]
+    var prediction: Int[>..]
+    var ltpCoefficients: Int[>..]
+    var ltpScale: Int
+
+    // Work.
+    var pulses: Int[>..]
+    var nlsf: Int[>..]
+    var nlsf0: Int[>..]
+    var ltpSignal: Int[>..]
+    var ltpState: Int[>..]
+    var residual: Int[>..]
+    var lpcWork: Int[>..]
+    var scratch: Int[>..]
+    var a32: Int[>..]
+    var cosines: Int[>..]
+    var polyP: Int[>..]
+    var polyQ: Int[>..]
+    var gainWork: Int[>..]
+
+    init() {
+        previousGain = 65536
+        excitation = Int[>..](repeating: 0, count: 320)
+        lpcState = Int[>..](repeating: 0, count: 16)
+        outBuffer = Int[>..](repeating: 0, count: 480)
+        lagPrevious = 0
+        lastGainIndex = 0
+        fsKhz = 0
+        fsApiHz = 0
+        subframes = 0
+        frameLength = 0
+        subframeLength = 0
+        ltpMemoryLength = 0
+        lpcOrder = 0
+        previousNlsf = Int[>..](repeating: 0, count: 16)
+        firstFrameAfterReset = true
+        framesDecoded = 0
+        framesPerPacket = 0
+        ecPreviousSignalType = 0
+        ecPreviousLagIndex = 0
+        vadFlags = Int[>..](repeating: 0, count: 3)
+        lbrrFlag = 0
+        lbrrFlags = Int[>..](repeating: 0, count: 3)
+        resampler = SilkResampler()
+        lossCount = 0
+        previousSignalType = 0
+        signalType = 0
+        quantOffsetType = 0
+        gainIndices = Int[>..](repeating: 0, count: 4)
+        nlsfIndices = Int[>..](repeating: 0, count: 17)
+        nlsfInterpolation = 0
+        lagIndex = 0
+        contourIndex = 0
+        periodicityIndex = 0
+        ltpIndices = Int[>..](repeating: 0, count: 4)
+        ltpScaleIndex = 0
+        seed = 0
+        cngExcitation = Int[>..](repeating: 0, count: 320)
+        cngNlsf = Int[>..](repeating: 0, count: 16)
+        cngSynthesis = Int[>..](repeating: 0, count: 16)
+        cngGain = 0
+        cngSeed = 0
+        cngFsKhz = 0
+        plcPitchQ8 = 0
+        plcLtp = Int[>..](repeating: 0, count: 5)
+        plcLpc = Int[>..](repeating: 0, count: 16)
+        plcLastFrameLost = false
+        plcSeed = 0
+        plcRandomScale = 0
+        plcEnergy = 0
+        plcEnergyShift = 0
+        plcLtpScale = 0
+        plcGains = Int[>..](repeating: 0, count: 2)
+        plcFsKhz = 0
+        plcSubframes = 0
+        plcSubframeLength = 0
+        pitchLags = Int[>..](repeating: 0, count: 4)
+        gains = Int[>..](repeating: 0, count: 4)
+        prediction = Int[>..](repeating: 0, count: 32)
+        ltpCoefficients = Int[>..](repeating: 0, count: 20)
+        ltpScale = 0
+        pulses = Int[>..](repeating: 0, count: 320)
+        nlsf = Int[>..](repeating: 0, count: 16)
+        nlsf0 = Int[>..](repeating: 0, count: 16)
+        ltpSignal = Int[>..](repeating: 0, count: 320)
+        ltpState = Int[>..](repeating: 0, count: 640)
+        residual = Int[>..](repeating: 0, count: 80)
+        lpcWork = Int[>..](repeating: 0, count: 336)
+        scratch = Int[>..](repeating: 0, count: 160)
+        a32 = Int[>..](repeating: 0, count: 16)
+        cosines = Int[>..](repeating: 0, count: 16)
+        polyP = Int[>..](repeating: 0, count: 9)
+        polyQ = Int[>..](repeating: 0, count: 9)
+        gainWork = Int[>..](repeating: 0, count: 32)
+        resetComfortNoise()
+        resetConcealment()
+    }
+
+    // silk_init_decoder.
+    mutating fn reset() {
+        self = SilkChannel()
+    }
+
+    var wideband: Bool => lpcOrder == 16
+
+    // silk_decoder_set_fs.
+    mutating fn setRate(khz: Int, apiHz: Int) {
+        subframeLength = 5 * khz
+        let length = subframes * subframeLength
+        if fsKhz != khz || fsApiHz != apiHz {
+            resampler.setUp(inRate: khz * 1000, outRate: apiHz)
+            fsApiHz = apiHz
+        }
+
+        if fsKhz != khz || length != frameLength {
+            if fsKhz != khz {
+                ltpMemoryLength = 20 * khz
+                lpcOrder = khz == 16 ? 16 : 10
+                firstFrameAfterReset = true
+                lagPrevious = 100
+                lastGainIndex = 10
+                previousSignalType = 0
+                for i in 0..<480 {
+                    outBuffer[i] = 0
+                }
+
+                for i in 0..<16 {
+                    lpcState[i] = 0
+                }
+            }
+
+            fsKhz = khz
+            frameLength = length
+        }
+    }
+
+    // ---- Indices (decode_indices.c) ----
+
+    // `coding`: 0 independently, 1 independently without the LTP's scale,
+    // 2 conditionally on the frame before.
+    mutating fn decodeIndices(_ dec: inout OpusRangeDecoder, frame: Int, lbrr: Bool, coding: Int) {
+        let conditional = coding == 2
+        var ix = 0
+        if lbrr || vadFlags[frame] != 0 {
+            ix = dec.icdf(silkTypeOffsetVadIcdf[0..<4], bits: 8) + 2
+        } else {
+            ix = dec.icdf(silkTypeOffsetNoVadIcdf[0..<2], bits: 8)
+        }
+
+        signalType = ix >> 1
+        quantOffsetType = ix & 1
+        if conditional {
+            gainIndices[0] = dec.icdf(silkDeltaGainIcdf[0..<41], bits: 8)
+        } else {
+            gainIndices[0] = dec.icdf(silkGainIcdf[signalType * 8..<signalType * 8 + 8], bits: 8) << 3
+            gainIndices[0] += dec.icdf(silkUniform8Icdf[0..<8], bits: 8)
+        }
+
+        for i in 1..<subframes {
+            gainIndices[i] = dec.icdf(silkDeltaGainIcdf[0..<41], bits: 8)
+        }
+
+        let order = lpcOrder
+        let base = (signalType >> 1) * 32
+        nlsfIndices[0] = wideband ? dec.icdf(silkNlsfCb1IcdfWb[base..<64], bits: 8) : dec.icdf(silkNlsfCb1IcdfNbMb[base..<64], bits: 8)
+        unpackNlsf(nlsfIndices[0])
+        for i in 0..<order {
+            let at = scratch[i]
+            var v = wideband ? dec.icdf(silkNlsfCb2IcdfWb[at..<72], bits: 8) : dec.icdf(silkNlsfCb2IcdfNbMb[at..<72], bits: 8)
+            if v == 0 {
+                v -= dec.icdf(silkNlsfExtIcdf[0..<7], bits: 8)
+            } else if v == 8 {
+                v += dec.icdf(silkNlsfExtIcdf[0..<7], bits: 8)
+            }
+
+            nlsfIndices[i + 1] = v - 4
+        }
+
+        if subframes == 4 {
+            nlsfInterpolation = dec.icdf(silkNlsfInterpolationFactorIcdf[0..<5], bits: 8)
+        } else {
+            nlsfInterpolation = 4
+        }
+
+        if signalType == 2 {
+            var absolute = true
+            if conditional && ecPreviousSignalType == 2 {
+                let delta = dec.icdf(silkPitchDeltaIcdf[0..<21], bits: 8)
+                if delta > 0 {
+                    lagIndex = ecPreviousLagIndex + delta - 9
+                    absolute = false
+                }
+            }
+
+            if absolute {
+                lagIndex = dec.icdf(silkPitchLagIcdf[0..<32], bits: 8) * (fsKhz >> 1)
+                if fsKhz == 16 {
+                    lagIndex += dec.icdf(silkUniform8Icdf[0..<8], bits: 8)
+                } else if fsKhz == 12 {
+                    lagIndex += dec.icdf(silkUniform6Icdf[0..<6], bits: 8)
+                } else {
+                    lagIndex += dec.icdf(silkUniform4Icdf[0..<4], bits: 8)
+                }
+            }
+
+            ecPreviousLagIndex = lagIndex
+            if fsKhz == 8 {
+                contourIndex = subframes == 4 ? dec.icdf(silkPitchContourNbIcdf[0..<11], bits: 8) : dec.icdf(silkPitchContour10MsNbIcdf[0..<3], bits: 8)
+            } else {
+                contourIndex = subframes == 4 ? dec.icdf(silkPitchContourIcdf[0..<34], bits: 8) : dec.icdf(silkPitchContour10MsIcdf[0..<12], bits: 8)
+            }
+
+            periodicityIndex = dec.icdf(silkLtpPerIndexIcdf[0..<3], bits: 8)
+            for k in 0..<subframes {
+                if periodicityIndex == 0 {
+                    ltpIndices[k] = dec.icdf(silkLtpGainIcdf0[0..<8], bits: 8)
+                } else if periodicityIndex == 1 {
+                    ltpIndices[k] = dec.icdf(silkLtpGainIcdf1[0..<16], bits: 8)
+                } else {
+                    ltpIndices[k] = dec.icdf(silkLtpGainIcdf2[0..<32], bits: 8)
+                }
+            }
+
+            ltpScaleIndex = coding == 0 ? dec.icdf(silkLtpscaleIcdf[0..<3], bits: 8) : 0
+        }
+
+        ecPreviousSignalType = signalType
+        seed = dec.icdf(silkUniform4Icdf[0..<4], bits: 8)
+    }
+
+    // silk_NLSF_unpack: each coefficient's entropy table (into scratch[0..])
+    // and predictor (into scratch[16..]).
+    mutating fn unpackNlsf(_ index: Int) {
+        let order = lpcOrder
+        for i in 0..<(order / 2) {
+            let entry = wideband ? Int(silkNlsfCb2SelectWb[index * order / 2 + i]) : Int(silkNlsfCb2SelectNbMb[index * order / 2 + i])
+            let k = 2 * i
+            scratch[k] = ((entry >> 1) & 7) * 9
+            scratch[16 + k] = wideband ? Int(silkNlsfPredWbQ8[k + (entry & 1) * (order - 1)]) : Int(silkNlsfPredNbMbQ8[k + (entry & 1) * (order - 1)])
+            scratch[k + 1] = ((entry >> 5) & 7) * 9
+            scratch[16 + k + 1] = wideband ? Int(silkNlsfPredWbQ8[k + ((entry >> 4) & 1) * (order - 1) + 1]) : Int(silkNlsfPredNbMbQ8[k + ((entry >> 4) & 1) * (order - 1) + 1])
+        }
+    }
+
+    // ---- Pulses (decode_pulses.c, shell_coder.c, code_signs.c) ----
+
+    mutating fn decodePulses(_ dec: inout OpusRangeDecoder) {
+        let rateLevel = dec.icdf(silkRateLevelsIcdf[(signalType >> 1) * 9..<(signalType >> 1) * 9 + 9], bits: 8)
+        var blocks = frameLength >> 4
+        if blocks * 16 < frameLength {
+            blocks += 1
+        }
+
+        // The blocks' pulse counts in scratch[0..], their shifts in scratch[40..].
+        for i in 0..<blocks {
+            scratch[40 + i] = 0
+            scratch[i] = dec.icdf(silkPulsesPerBlockIcdf[rateLevel * 18..<rateLevel * 18 + 18], bits: 8)
+            while scratch[i] == 17 {
+                scratch[40 + i] += 1
+                let at = 9 * 18 + (scratch[40 + i] == 10 ? 1 : 0)
+                scratch[i] = dec.icdf(silkPulsesPerBlockIcdf[at..<180], bits: 8)
+            }
+        }
+
+        for i in 0..<blocks {
+            if scratch[i] > 0 {
+                shellDecode(&dec, i * 16, scratch[i])
+            } else {
+                for k in 0..<16 {
+                    pulses[i * 16 + k] = 0
+                }
+            }
+        }
+
+        for i in 0..<blocks {
+            let shifts = scratch[40 + i]
+            if shifts > 0 {
+                for k in 0..<16 {
+                    var q = pulses[i * 16 + k]
+                    for _ in 0..<shifts {
+                        q = (q << 1) + dec.icdf(silkLsbIcdf[0..<2], bits: 8)
+                    }
+
+                    pulses[i * 16 + k] = q
+                }
+
+                scratch[i] |= shifts << 5
+            }
+        }
+
+        // The signs.
+        let signs = 7 * (quantOffsetType + (signalType << 1))
+        let count = (frameLength + 8) >> 4
+        for i in 0..<count {
+            let p = scratch[i]
+            if p > 0 {
+                let probability = Int(silkSignIcdf[signs + (p & 0x1F).min(other: 6)])
+                let table: U8[2] = [U8(probability), 0]
+                for j in 0..<16 {
+                    if pulses[i * 16 + j] > 0 {
+                        pulses[i * 16 + j] *= (dec.icdf(table[0..<2], bits: 8) << 1) - 1
+                    }
+                }
+            }
+        }
+    }
+
+    mutating fn split(_ dec: inout OpusRangeDecoder, _ child: Int, _ p: Int, _ table: Int) {
+        if p > 0 {
+            let offset = Int(silkShellCodeTableOffsets[p])
+            var first = 0
+            if table == 0 {
+                first = dec.icdf(silkShellCodeTable0[offset..<152], bits: 8)
+            } else if table == 1 {
+                first = dec.icdf(silkShellCodeTable1[offset..<152], bits: 8)
+            } else if table == 2 {
+                first = dec.icdf(silkShellCodeTable2[offset..<152], bits: 8)
+            } else {
+                first = dec.icdf(silkShellCodeTable3[offset..<152], bits: 8)
+            }
+
+            scratch[child] = first
+            scratch[child + 1] = p - first
+        } else {
+            scratch[child] = 0
+            scratch[child + 1] = 0
+        }
+    }
+
+    // silk_shell_decoder: 16 pulses split in halves down to ones, into
+    // pulses from `at`; the halves in scratch[100..].
+    mutating fn shellDecode(_ dec: inout OpusRangeDecoder, _ at: Int, _ total: Int) {
+        let p3 = 100
+        let p2 = 102
+        let p1 = 106
+        let p0 = 114
+        split(&dec, p3, total, 3)
+        split(&dec, p2, scratch[p3], 2)
+        split(&dec, p1, scratch[p2], 1)
+        split(&dec, p0, scratch[p1], 0)
+        split(&dec, p0 + 2, scratch[p1 + 1], 0)
+        split(&dec, p1 + 2, scratch[p2 + 1], 1)
+        split(&dec, p0 + 4, scratch[p1 + 2], 0)
+        split(&dec, p0 + 6, scratch[p1 + 3], 0)
+        split(&dec, p2 + 2, scratch[p3 + 1], 2)
+        split(&dec, p1 + 4, scratch[p2 + 2], 1)
+        split(&dec, p0 + 8, scratch[p1 + 4], 0)
+        split(&dec, p0 + 10, scratch[p1 + 5], 0)
+        split(&dec, p1 + 6, scratch[p2 + 3], 1)
+        split(&dec, p0 + 12, scratch[p1 + 6], 0)
+        split(&dec, p0 + 14, scratch[p1 + 7], 0)
+        for k in 0..<16 {
+            pulses[at + k] = scratch[p0 + k]
+        }
+    }
+
+    // ---- Parameters (decode_parameters.c and what it calls) ----
+
+    mutating fn decodeParameters(conditional: Bool) {
+        // silk_gains_dequant.
+        for k in 0..<subframes {
+            if k == 0 && !conditional {
+                lastGainIndex = gainIndices[k].max(other: lastGainIndex - 16)
+            } else {
+                let t = gainIndices[k] - 4
+                let threshold = 2 * 36 - 64 + lastGainIndex
+                if t > threshold {
+                    lastGainIndex += (t << 1) - threshold
+                } else {
+                    lastGainIndex += t
+                }
+            }
+
+            lastGainIndex = silkLimit(lastGainIndex, 0, 63)
+            gains[k] = silkLog2Lin((silkSmulwb(1907825, lastGainIndex) + 2090).min(other: 3967))
+        }
+
+        decodeNlsf()
+        nlsfToLpc(16, nlsf)
+        if firstFrameAfterReset {
+            nlsfInterpolation = 4
+        }
+
+        if nlsfInterpolation < 4 {
+            for i in 0..<lpcOrder {
+                nlsf0[i] = previousNlsf[i] + ((nlsfInterpolation * (nlsf[i] - previousNlsf[i])) >> 2)
+            }
+
+            nlsfToLpc(0, nlsf0)
+        } else {
+            for i in 0..<lpcOrder {
+                prediction[i] = prediction[16 + i]
+            }
+        }
+
+        for i in 0..<lpcOrder {
+            previousNlsf[i] = nlsf[i]
+        }
+
+        if lossCount != 0 {
+            silkBandwidthExpand(&prediction, 0, lpcOrder, 63570)
+            silkBandwidthExpand(&prediction, 16, lpcOrder, 63570)
+        }
+
+        if signalType == 2 {
+            decodePitch()
+            for k in 0..<subframes {
+                let ix = ltpIndices[k]
+                for i in 0..<5 {
+                    var v = 0
+                    if periodicityIndex == 0 {
+                        v = Int(silkLtpGainVq0[ix * 5 + i])
+                    } else if periodicityIndex == 1 {
+                        v = Int(silkLtpGainVq1[ix * 5 + i])
+                    } else {
+                        v = Int(silkLtpGainVq2[ix * 5 + i])
+                    }
+
+                    ltpCoefficients[k * 5 + i] = v << 7
+                }
+            }
+
+            ltpScale = Int(silkLtpscalesTableQ14[ltpScaleIndex])
+        } else {
+            for k in 0..<subframes {
+                pitchLags[k] = 0
+            }
+
+            for i in 0..<(5 * subframes) {
+                ltpCoefficients[i] = 0
+            }
+
+            periodicityIndex = 0
+            ltpScale = 0
+        }
+    }
+
+    // silk_decode_pitch.
+    mutating fn decodePitch() {
+        let minLag = 2 * fsKhz
+        let maxLag = 18 * fsKhz
+        let lag = minLag + lagIndex
+        for k in 0..<subframes {
+            var offset = 0
+            if fsKhz == 8 {
+                offset = subframes == 4 ? Int(silkCbLagsStage2[k * 11 + contourIndex]) : Int(silkCbLagsStage210Ms[k * 3 + contourIndex])
+            } else {
+                offset = subframes == 4 ? Int(silkCbLagsStage3[k * 34 + contourIndex]) : Int(silkCbLagsStage310Ms[k * 12 + contourIndex])
+            }
+
+            pitchLags[k] = silkLimit(lag + offset, minLag, maxLag)
+        }
+    }
+
+    // silk_NLSF_decode, into nlsf.
+    mutating fn decodeNlsf() {
+        let order = lpcOrder
+        let index = nlsfIndices[0]
+        for i in 0..<order {
+            nlsf[i] = (wideband ? Int(silkNlsfCb1WbQ8[index * order + i]) : Int(silkNlsfCb1NbMbQ8[index * order + i])) << 7
+        }
+
+        unpackNlsf(index)
+
+        // The residual, dequantised by prediction (into scratch[32..]).
+        let step = wideband ? 9830 : 11796
+        var dst = 0
+        var i = order - 1
+        while i >= 0 {
+            let predicted = silkSmulbb(dst, scratch[16 + i]) >> 8
+            dst = nlsfIndices[i + 1] << 10
+            if dst > 0 {
+                dst -= 102
+            } else if dst < 0 {
+                dst += 102
+            }
+
+            dst = silkSmlawb(predicted, dst, step)
+            scratch[32 + i] = signed16(dst)
+            i -= 1
+        }
+
+        // silk_NLSF_VQ_weights_laroia (into scratch[48..]).
+        var t1 = 131072 / nlsf[0].max(other: 1)
+        var t2 = 131072 / (nlsf[1] - nlsf[0]).max(other: 1)
+        scratch[48] = (t1 + t2).min(other: 32767)
+        var k = 1
+        while k < order - 1 {
+            t1 = 131072 / (nlsf[k + 1] - nlsf[k]).max(other: 1)
+            scratch[48 + k] = (t1 + t2).min(other: 32767)
+            t2 = 131072 / (nlsf[k + 2] - nlsf[k + 1]).max(other: 1)
+            scratch[48 + k + 1] = (t1 + t2).min(other: 32767)
+            k += 2
+        }
+
+        t1 = 131072 / ((1 << 15) - nlsf[order - 1]).max(other: 1)
+        scratch[48 + order - 1] = (t1 + t2).min(other: 32767)
+        for j in 0..<order {
+            let weight = silkSqrtApprox(scratch[48 + j] << 16)
+            let v = nlsf[j] + (scratch[32 + j] << 14) / weight
+            nlsf[j] = silkLimit(v, 0, 32767)
+        }
+
+        stabilizeNlsf()
+    }
+
+    @inline(always)
+    fn deltaMin(_ i: Int) -> Int {
+        return wideband ? Int(silkNlsfDeltaMinWbQ15[i]) : Int(silkNlsfDeltaMinNbMbQ15[i])
+    }
+
+    // silk_NLSF_stabilize, with RFC 8251 §7's saturation.
+    mutating fn stabilizeNlsf() {
+        let l = lpcOrder
+        var loops = 0
+        while loops < 20 {
+            var minDiff = nlsf[0] - deltaMin(0)
+            var at = 0
+            for i in 1..<l {
+                let diff = nlsf[i] - (nlsf[i - 1] + deltaMin(i))
+                if diff < minDiff {
+                    minDiff = diff
+                    at = i
+                }
+            }
+
+            let last = (1 << 15) - (nlsf[l - 1] + deltaMin(l))
+            if last < minDiff {
+                minDiff = last
+                at = l
+            }
+
+            if minDiff >= 0 {
+                return
+            }
+
+            if at == 0 {
+                nlsf[0] = deltaMin(0)
+            } else if at == l {
+                nlsf[l - 1] = (1 << 15) - deltaMin(l)
+            } else {
+                var minCenter = 0
+                for k in 0..<at {
+                    minCenter += deltaMin(k)
+                }
+
+                minCenter += deltaMin(at) >> 1
+                var maxCenter = 1 << 15
+                var k = l
+                while k > at {
+                    maxCenter -= deltaMin(k)
+                    k -= 1
+                }
+
+                maxCenter -= deltaMin(at) >> 1
+                let center = signed16(silkLimit(silkRshiftRound(nlsf[at - 1] + nlsf[at], 1), minCenter, maxCenter))
+                nlsf[at - 1] = center - (deltaMin(at) >> 1)
+                nlsf[at] = nlsf[at - 1] + deltaMin(at)
+            }
+
+            loops += 1
+        }
+
+        // Still unstable: sorted, then held apart from both ends.
+        for i in 1..<l {
+            let value = nlsf[i]
+            var j = i - 1
+            while j >= 0 && value < nlsf[j] {
+                nlsf[j + 1] = nlsf[j]
+                j -= 1
+            }
+
+            nlsf[j + 1] = value
+        }
+
+        nlsf[0] = nlsf[0].max(other: deltaMin(0))
+        for i in 1..<l {
+            nlsf[i] = nlsf[i].max(other: silkSat16(nlsf[i - 1] + deltaMin(i)))
+        }
+
+        nlsf[l - 1] = nlsf[l - 1].min(other: (1 << 15) - deltaMin(l))
+        var i = l - 2
+        while i >= 0 {
+            nlsf[i] = nlsf[i].min(other: nlsf[i + 1] - deltaMin(i + 1))
+            i -= 1
+        }
+    }
+
+    // silk_NLSF2A: the LSFs `from` to an LPC filter in Q12, into
+    // prediction from `at`.
+    mutating fn nlsfToLpc(_ at: Int, _ from: Int[>..]) {
+        let d = lpcOrder
+        let ordering16: U8[16] = [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1]
+        let ordering10: U8[10] = [0, 9, 6, 3, 4, 5, 8, 1, 2, 7]
+        for k in 0..<d {
+            let fInt = from[k] >> 8
+            let fFrac = from[k] - (fInt << 8)
+            let cosine = Int(silkLsfcostabFixQ12[fInt])
+            let delta = Int(silkLsfcostabFixQ12[fInt + 1]) - cosine
+            let slot = d == 16 ? Int(ordering16[k]) : Int(ordering10[k])
+            cosines[slot] = silkRshiftRound((cosine << 8) + delta * fFrac, 4)
+        }
+
+        let dd = d >> 1
+        SilkChannel.findPolynomial(&polyP, cosines, 0, dd)
+        SilkChannel.findPolynomial(&polyQ, cosines, 1, dd)
+        for k in 0..<dd {
+            let p = polyP[k + 1] + polyP[k]
+            let q = polyQ[k + 1] - polyQ[k]
+            a32[k] = -q - p
+            a32[d - k - 1] = q - p
+        }
+
+        var i = 0
+        while i < 10 {
+            var maxAbs = 0
+            var index = 0
+            for k in 0..<d {
+                let v = Int(a32[k].magnitude)
+                if v > maxAbs {
+                    maxAbs = v
+                    index = k
+                }
+            }
+
+            maxAbs = silkRshiftRound(maxAbs, 5)
+            if maxAbs > 32767 {
+                maxAbs = maxAbs.min(other: 163838)
+                let chirp = 65470 - ((maxAbs - 32767) << 14) / ((maxAbs * (index + 1)) >> 2)
+                silkBandwidthExpand32(&a32, d, chirp)
+            } else {
+                break
+            }
+
+            i += 1
+        }
+
+        if i == 10 {
+            for k in 0..<d {
+                prediction[at + k] = silkSat16(silkRshiftRound(a32[k], 5))
+                a32[k] = prediction[at + k] << 5
+            }
+        } else {
+            for k in 0..<d {
+                prediction[at + k] = signed16(silkRshiftRound(a32[k], 5))
+            }
+        }
+
+        for j in 0..<16 {
+            if silkInversePredictionGain(prediction, at, d, &gainWork) < 107374 {
+                silkBandwidthExpand32(&a32, d, 65536 - (2 << j))
+                for k in 0..<d {
+                    prediction[at + k] = signed16(silkRshiftRound(a32[k], 5))
+                }
+            } else {
+                break
+            }
+        }
+    }
+
+    static fn findPolynomial(_ dst: inout Int[>..], _ c: Int[>..], _ first: Int, _ dd: Int) {
+        dst[0] = 1 << 16
+        dst[1] = -c[first]
+        for k in 1..<dd {
+            let f = c[first + 2 * k]
+            dst[k + 1] = (dst[k - 1] << 1) - silkRshiftRound(f * dst[k], 16)
+            var n = k
+            while n > 1 {
+                dst[n] += dst[n - 2] - silkRshiftRound(f * dst[n - 1], 16)
+                n -= 1
+            }
+
+            dst[1] -= f
+        }
+    }
+
+    // silk_LPC_analysis_filter: `input` from inAt through the filter of
+    // `order` in prediction from predAt, into `output` from outAt.
+    static fn analysisFilter(_ output: inout Int[>..], _ outAt: Int, _ input: Int[>..], _ inAt: Int, _ b: Int[>..], _ bAt: Int, _ len: Int, _ order: Int) {
+        for ix in order..<len {
+            let p = inAt + ix - 1
+            var sum = silkSmulbb(input[p], b[bAt])
+            for j in 1..<order {
+                sum = silkS32(sum + silkSmulbb(input[p - j], b[bAt + j]))
+            }
+
+            sum = silkS32((input[p + 1] << 12) - sum)
+            output[outAt + ix] = silkSat16(silkRshiftRound(sum, 12))
+        }
+
+        for i in 0..<order {
+            output[outAt + i] = 0
+        }
+    }
+
+    // ---- Synthesis (decode_core.c) ----
+
+    mutating fn decodeCore(_ dst: inout Int[>..], _ outAt: Int) {
+        let offset = Int(silkQuantizationOffsetsQ10[(signalType >> 1) * 2 + quantOffsetType])
+        let interpolated = nlsfInterpolation < 4
+        var random = seed
+        for i in 0..<frameLength {
+            random = silkRandom(random)
+            var e = pulses[i] << 14
+            if e > 0 {
+                e -= 80 << 4
+            } else if e < 0 {
+                e += 80 << 4
+            }
+
+            e += offset << 4
+            if random < 0 {
+                e = -e
+            }
+
+            excitation[i] = e
+            random = silkS32(random + pulses[i])
+        }
+
+        // sLPC: 16 of history, then a subframe.
+        for i in 0..<16 {
+            lpcWork[i] = lpcState[i]
+        }
+
+        var excitationAt = 0
+        var xqAt = outAt
+        var ltpIndex = ltpMemoryLength
+        var lag = 0
+        for k in 0..<subframes {
+            let aAt = (k >> 1) * 16
+            let bAt = k * 5
+            var type = signalType
+            let gainQ10 = gains[k] >> 6
+            var inverseGain = silkInverse32VarQ(gains[k], 47)
+            var gainAdjust = 1 << 16
+            if gains[k] != previousGain {
+                gainAdjust = silkDiv32VarQ(previousGain, gains[k], 16)
+                for i in 0..<16 {
+                    lpcWork[i] = silkSmulww(gainAdjust, lpcWork[i])
+                }
+            }
+
+            previousGain = gains[k]
+
+            // After a loss of a voiced frame, the first unvoiced subframes
+            // carry its pitch on.
+            if lossCount != 0 && previousSignalType == 2 && signalType != 2 && k < 2 {
+                for i in 0..<5 {
+                    ltpCoefficients[bAt + i] = 0
+                }
+
+                ltpCoefficients[bAt + 2] = 4096
+                type = 2
+                pitchLags[k] = lagPrevious
+            }
+
+            if type == 2 {
+                lag = pitchLags[k]
+                if k == 0 || (k == 2 && interpolated) {
+                    let start = ltpMemoryLength - lag - lpcOrder - 2
+                    if k == 2 {
+                        for i in 0..<(2 * subframeLength) {
+                            outBuffer[ltpMemoryLength + i] = dst[outAt + i]
+                        }
+                    }
+
+                    SilkChannel.analysisFilter(&ltpSignal, start, outBuffer, start + k * subframeLength, prediction, aAt, ltpMemoryLength - start, lpcOrder)
+                    if k == 0 {
+                        inverseGain = silkSmulwb(inverseGain, ltpScale) << 2
+                    }
+
+                    for i in 0..<(lag + 2) {
+                        ltpState[ltpIndex - i - 1] = silkSmulwb(inverseGain, ltpSignal[ltpMemoryLength - i - 1])
+                    }
+                } else if gainAdjust != 1 << 16 {
+                    for i in 0..<(lag + 2) {
+                        ltpState[ltpIndex - i - 1] = silkSmulww(gainAdjust, ltpState[ltpIndex - i - 1])
+                    }
+                }
+            }
+
+            // The residual: the excitation and, if voiced, the long-term
+            // prediction.
+            if type == 2 {
+                var p = ltpIndex - lag + 2
+                for i in 0..<subframeLength {
+                    var predicted = 2
+                    predicted = silkSmlawb(predicted, ltpState[p], ltpCoefficients[bAt])
+                    predicted = silkSmlawb(predicted, ltpState[p - 1], ltpCoefficients[bAt + 1])
+                    predicted = silkSmlawb(predicted, ltpState[p - 2], ltpCoefficients[bAt + 2])
+                    predicted = silkSmlawb(predicted, ltpState[p - 3], ltpCoefficients[bAt + 3])
+                    predicted = silkSmlawb(predicted, ltpState[p - 4], ltpCoefficients[bAt + 4])
+                    p += 1
+                    residual[i] = silkS32(excitation[excitationAt + i] + (predicted << 1))
+                    ltpState[ltpIndex] = silkS32(residual[i] << 1)
+                    ltpIndex += 1
+                }
+            } else {
+                for i in 0..<subframeLength {
+                    residual[i] = excitation[excitationAt + i]
+                }
+            }
+
+            for i in 0..<subframeLength {
+                var predicted = lpcOrder >> 1
+                for j in 0..<lpcOrder {
+                    predicted = silkSmlawb(predicted, lpcWork[16 + i - j - 1], prediction[aAt + j])
+                }
+
+                lpcWork[16 + i] = silkS32(residual[i] + silkS32(predicted << 4))
+                dst[xqAt + i] = silkSat16(silkRshiftRound(silkSmulww(lpcWork[16 + i], gainQ10), 8))
+            }
+
+            for i in 0..<16 {
+                lpcWork[i] = lpcWork[subframeLength + i]
+            }
+
+            excitationAt += subframeLength
+            xqAt += subframeLength
+        }
+
+        for i in 0..<16 {
+            lpcState[i] = lpcWork[i]
+        }
+    }
+
+    // ---- A frame (decode_frame.c) ----
+
+    // A frame into `dst` from outAt, or one concealed where `lost`: how
+    // many samples.
+    mutating fn decodeFrame(_ dec: inout OpusRangeDecoder, _ dst: inout Int[>..], _ outAt: Int, lost: Bool, conditional: Int) -> Int {
+        var length = frameLength
+        ltpScale = 0
+        if !lost {
+            decodeIndices(&dec, frame: framesDecoded, lbrr: false, coding: conditional)
+
+            decodePulses(&dec)
+            decodeParameters(conditional: conditional == 2)
+            length = frameLength
+            decodeCore(&dst, outAt)
+            concealment(&dst, outAt, lost: false)
+            lossCount = 0
+            previousSignalType = signalType
+            firstFrameAfterReset = false
+        } else {
+            concealment(&dst, outAt, lost: true)
+        }
+
+        let kept = ltpMemoryLength - frameLength
+        for i in 0..<kept {
+            outBuffer[i] = outBuffer[frameLength + i]
+        }
+
+        for i in 0..<frameLength {
+            outBuffer[kept + i] = dst[outAt + i]
+        }
+
+        glueFrames(&dst, outAt, length)
+        comfortNoise(&dst, outAt, length)
+        lagPrevious = pitchLags[subframes - 1]
+        return length
+    }
+
+    // An LBRR frame, read and set aside.
+    mutating fn skipFrame(_ dec: inout OpusRangeDecoder, frame: Int, conditional: Bool) {
+        decodeIndices(&dec, frame: frame, lbrr: true, coding: conditional ? 2 : 0)
+
+        decodePulses(&dec)
+    }
+
+    // ---- Concealment (PLC.c) ----
+
+    mutating fn resetConcealment() {
+        plcPitchQ8 = frameLength << 7
+        plcGains[0] = 65536
+        plcGains[1] = 65536
+        plcSubframeLength = 20
+        plcSubframes = 2
+    }
+
+    mutating fn concealment(_ frame: inout Int[>..], _ at: Int, lost: Bool) {
+        if fsKhz != plcFsKhz {
+            resetConcealment()
+            plcFsKhz = fsKhz
+        }
+
+        if lost {
+            conceal(&frame, at)
+            lossCount += 1
+        } else {
+            updateConcealment()
+        }
+    }
+
+    mutating fn updateConcealment() {
+        previousSignalType = signalType
+        var ltpGain = 0
+        if signalType == 2 {
+            var j = 0
+            while j * subframeLength < pitchLags[subframes - 1] {
+                if j == subframes {
+                    break
+                }
+
+                var gain = 0
+                for i in 0..<5 {
+                    gain += ltpCoefficients[(subframes - 1 - j) * 5 + i]
+                }
+
+                if gain > ltpGain {
+                    ltpGain = gain
+                    for i in 0..<5 {
+                        plcLtp[i] = ltpCoefficients[(subframes - 1 - j) * 5 + i]
+                    }
+
+                    plcPitchQ8 = pitchLags[subframes - 1 - j] << 8
+                }
+
+                j += 1
+            }
+
+            for i in 0..<5 {
+                plcLtp[i] = 0
+            }
+
+            plcLtp[2] = signed16(ltpGain)
+            if ltpGain < 11469 {
+                let scale = (11469 << 10) / ltpGain.max(other: 1)
+                for i in 0..<5 {
+                    plcLtp[i] = signed16(silkSmulbb(plcLtp[i], scale) >> 10)
+                }
+            } else if ltpGain > 15565 {
+                let scale = (15565 << 14) / ltpGain.max(other: 1)
+                for i in 0..<5 {
+                    plcLtp[i] = signed16(silkSmulbb(plcLtp[i], scale) >> 14)
+                }
+            }
+        } else {
+            plcPitchQ8 = silkSmulbb(fsKhz, 18) << 8
+            for i in 0..<5 {
+                plcLtp[i] = 0
+            }
+        }
+
+        for i in 0..<lpcOrder {
+            plcLpc[i] = prediction[16 + i]
+        }
+
+        plcLtpScale = ltpScale
+        plcGains[0] = gains[subframes - 2]
+        plcGains[1] = gains[subframes - 1]
+        plcSubframeLength = subframeLength
+        plcSubframes = subframes
+    }
+
+    mutating fn conceal(_ frame: inout Int[>..], _ at: Int) {
+        let gain0 = plcGains[0] >> 6
+        let gain1 = plcGains[1] >> 6
+        if firstFrameAfterReset {
+            for i in 0..<16 {
+                plcLpc[i] = 0
+            }
+        }
+
+        // The last two subframes' excitation, scaled, in scratch.
+        for k in 0..<2 {
+            let gain = k == 0 ? gain0 : gain1
+            for i in 0..<plcSubframeLength {
+                scratch[k * plcSubframeLength + i] = silkSat16(silkSmulww(excitation[i + (k + plcSubframes - 2) * plcSubframeLength], gain) >> 8)
+            }
+        }
+
+        let (energy1, shift1) = silkSumSquareShift(scratch, 0, plcSubframeLength)
+        let (energy2, shift2) = silkSumSquareShift(scratch, plcSubframeLength, plcSubframeLength)
+        var randomAt = 0
+        if energy1 >> shift2 < energy2 >> shift1 {
+            randomAt = ((plcSubframes - 1) * plcSubframeLength - 128).max(other: 0)
+        } else {
+            randomAt = (plcSubframes * plcSubframeLength - 128).max(other: 0)
+        }
+
+        var randomScale = plcRandomScale
+        let attenuation = lossCount.min(other: 1)
+        let harmonicGain = attenuation == 0 ? 32440 : 31130
+        var randomGain = 0
+        if previousSignalType == 2 {
+            randomGain = attenuation == 0 ? 31130 : 26214
+        } else {
+            randomGain = attenuation == 0 ? 32440 : 29491
+        }
+
+        silkBandwidthExpand(&plcLpc, 0, lpcOrder, 64880)
+        if lossCount == 0 {
+            randomScale = 1 << 14
+            if previousSignalType == 2 {
+                for i in 0..<5 {
+                    randomScale = signed16(randomScale - plcLtp[i])
+                }
+
+                randomScale = randomScale.max(other: 3277)
+                randomScale = signed16(silkSmulbb(randomScale, plcLtpScale) >> 14)
+            } else {
+                let invGain = silkInversePredictionGain(plcLpc, 0, lpcOrder, &gainWork)
+                var down = ((1 << 30) >> 3).min(other: invGain)
+                down = ((1 << 30) >> 8).max(other: down)
+                down = down << 3
+                randomGain = silkSmulwb(down, randomGain) >> 14
+            }
+        }
+
+        var random = plcSeed
+        var lag = silkRshiftRound(plcPitchQ8, 8)
+        var ltpIndex = ltpMemoryLength
+        let start = ltpMemoryLength - lag - lpcOrder - 2
+        SilkChannel.analysisFilter(&ltpSignal, start, outBuffer, start, plcLpc, 0, ltpMemoryLength - start, lpcOrder)
+        var inverseGain = silkInverse32VarQ(plcGains[1], 46)
+        inverseGain = inverseGain.min(other: 0x7FFF_FFFF >> 1)
+        for i in (start + lpcOrder)..<ltpMemoryLength {
+            ltpState[i] = silkSmulwb(inverseGain, ltpSignal[i])
+        }
+
+        for _ in 0..<subframes {
+            var p = ltpIndex - lag + 2
+            for _ in 0..<subframeLength {
+                var predicted = 2
+                predicted = silkSmlawb(predicted, ltpState[p], plcLtp[0])
+                predicted = silkSmlawb(predicted, ltpState[p - 1], plcLtp[1])
+                predicted = silkSmlawb(predicted, ltpState[p - 2], plcLtp[2])
+                predicted = silkSmlawb(predicted, ltpState[p - 3], plcLtp[3])
+                predicted = silkSmlawb(predicted, ltpState[p - 4], plcLtp[4])
+                p += 1
+                random = silkRandom(random)
+                let index = (random >> 25) & 127
+                ltpState[ltpIndex] = silkS32(silkSmlawb(predicted, excitation[randomAt + index], randomScale) << 2)
+                ltpIndex += 1
+            }
+
+            for j in 0..<5 {
+                plcLtp[j] = signed16(silkSmulbb(harmonicGain, plcLtp[j]) >> 15)
+            }
+
+            randomScale = signed16(silkSmulbb(randomScale, randomGain) >> 15)
+            plcPitchQ8 = silkSmlawb(plcPitchQ8, plcPitchQ8, 655)
+            plcPitchQ8 = plcPitchQ8.min(other: silkSmulbb(18, fsKhz) << 8)
+            lag = silkRshiftRound(plcPitchQ8, 8)
+        }
+
+        // The LPC synthesis, over the LTP's output in ltpState.
+        let lpcAt = ltpMemoryLength - 16
+        for i in 0..<16 {
+            ltpState[lpcAt + i] = lpcState[i]
+        }
+
+        for i in 0..<frameLength {
+            var predicted = lpcOrder >> 1
+            for j in 0..<lpcOrder {
+                predicted = silkSmlawb(predicted, ltpState[lpcAt + 16 + i - j - 1], plcLpc[j])
+            }
+
+            ltpState[lpcAt + 16 + i] = silkS32(ltpState[lpcAt + 16 + i] + silkS32(predicted << 4))
+            frame[at + i] = silkSat16(silkRshiftRound(silkSmulww(ltpState[lpcAt + 16 + i], gain1), 8))
+        }
+
+        for i in 0..<16 {
+            lpcState[i] = ltpState[lpcAt + frameLength + i]
+        }
+
+        plcSeed = random
+        plcRandomScale = randomScale
+        for i in 0..<4 {
+            pitchLags[i] = lag
+        }
+    }
+
+    // silk_PLC_glue_frames: the first frame after a loss faded up from
+    // the concealment's energy.
+    mutating fn glueFrames(_ frame: inout Int[>..], _ at: Int, _ length: Int) {
+        if lossCount != 0 {
+            let (energy, shift) = silkSumSquareShift(frame, at, length)
+            plcEnergy = energy
+            plcEnergyShift = shift
+            plcLastFrameLost = true
+            return
+        }
+
+        if plcLastFrameLost {
+            var (energy, shift) = silkSumSquareShift(frame, at, length)
+            if shift > plcEnergyShift {
+                plcEnergy = plcEnergy >> (shift - plcEnergyShift)
+            } else if shift < plcEnergyShift {
+                energy = energy >> (plcEnergyShift - shift)
+            }
+
+            if energy > plcEnergy {
+                let lz = silkClz32(plcEnergy) - 1
+                plcEnergy = silkS32(plcEnergy << lz)
+                energy = energy >> (24 - lz).max(other: 0)
+                let fraction = plcEnergy / energy.max(other: 1)
+                var gain = silkSqrtApprox(fraction) << 4
+                var slope = ((1 << 16) - gain) / length
+                slope = slope << 2
+                for i in 0..<length {
+                    frame[at + i] = signed16(silkSmulwb(gain, frame[at + i]))
+                    gain += slope
+                    if gain > 1 << 16 {
+                        break
+                    }
+                }
+            }
+        }
+
+        plcLastFrameLost = false
+    }
+
+    // ---- Comfort noise (CNG.c) ----
+
+    mutating fn resetComfortNoise() {
+        let step = 32767 / (lpcOrder + 1)
+        var acc = 0
+        for i in 0..<lpcOrder {
+            acc += step
+            cngNlsf[i] = acc
+        }
+
+        cngGain = 0
+        cngSeed = 3176576
+    }
+
+    mutating fn comfortNoise(_ frame: inout Int[>..], _ at: Int, _ length: Int) {
+        if fsKhz != cngFsKhz {
+            resetComfortNoise()
+            cngFsKhz = fsKhz
+        }
+
+        if lossCount == 0 && previousSignalType == 0 {
+            for i in 0..<lpcOrder {
+                cngNlsf[i] = signed16(cngNlsf[i] + silkSmulwb(previousNlsf[i] - cngNlsf[i], 16348))
+            }
+
+            var maxGain = 0
+            var subframe = 0
+            for i in 0..<subframes {
+                if gains[i] > maxGain {
+                    maxGain = gains[i]
+                    subframe = i
+                }
+            }
+
+            var i = (subframes - 1) * subframeLength - 1
+            while i >= 0 {
+                cngExcitation[subframeLength + i] = cngExcitation[i]
+                i -= 1
+            }
+
+            for j in 0..<subframeLength {
+                cngExcitation[j] = excitation[subframe * subframeLength + j]
+            }
+
+            for j in 0..<subframes {
+                cngGain += silkSmulwb(gains[j] - cngGain, 4634)
+            }
+        }
+
+        if lossCount != 0 {
+            // The noise's excitation, after 16 of the filter's state.
+            var mask = 255
+            while mask > length {
+                mask >>= 1
+            }
+
+            var random = cngSeed
+            for i in 0..<length {
+                random = silkRandom(random)
+                let index = (random >> 24) & mask
+                lpcWork[16 + i] = silkSat16(silkSmulww(cngExcitation[index], cngGain >> 4))
+            }
+
+            cngSeed = random
+            var saved = nlsf
+            nlsf = cngNlsf
+            nlsfToLpc(0, nlsf)
+            nlsf = saved
+            saved = []
+            for i in 0..<16 {
+                lpcWork[i] = cngSynthesis[i]
+            }
+
+            for i in 0..<length {
+                var sum = lpcOrder >> 1
+                for j in 0..<lpcOrder {
+                    sum = silkSmlawb(sum, lpcWork[16 + i - j - 1], prediction[j])
+                }
+
+                lpcWork[16 + i] = silkS32(lpcWork[16 + i] + silkS32(sum << 4))
+                frame[at + i] = silkSat16(frame[at + i] + silkRshiftRound(sum, 6))
+            }
+
+            for i in 0..<16 {
+                cngSynthesis[i] = lpcWork[length + i]
+            }
+        } else {
+            for i in 0..<lpcOrder {
+                cngSynthesis[i] = 0
+            }
+        }
+    }
+}
+
+// ---- The decoder (dec_API.c) ----------------------------------------------------
+
+struct OpusSilk {
+    // The output's channels and rate.
+    let channels: Int
+    let sampleRate: Int
+
+    var left: SilkChannel
+    var right: SilkChannel
+    var channelsApi: Int
+    var channelsInternal: Int
+    var previousDecodeOnlyMiddle: Bool
+
+    // Stereo (stereo_dec_state).
+    var predictionPrevious: Int[>..]
+    var middle: Int[>..]
+    var side: Int[>..]
+
+    // Work: each channel's frame, two samples of history first, and one
+    // resampled.
+    var frame0: Int[>..]
+    var frame1: Int[>..]
+    var resampled: Int[>..]
+    var prediction: Int[>..]
+
+    init(sampleRate: Int, channels: Int) {
+        self.channels = channels
+        self.sampleRate = sampleRate
+        left = SilkChannel()
+        right = SilkChannel()
+        channelsApi = 0
+        channelsInternal = 0
+        previousDecodeOnlyMiddle = false
+        predictionPrevious = Int[>..](repeating: 0, count: 2)
+        middle = Int[>..](repeating: 0, count: 2)
+        side = Int[>..](repeating: 0, count: 2)
+        frame0 = Int[>..](repeating: 0, count: 322)
+        frame1 = Int[>..](repeating: 0, count: 322)
+        resampled = Int[>..](repeating: 0, count: 960)
+        prediction = Int[>..](repeating: 0, count: 2)
+    }
+
+    // silk_InitDecoder, with RFC 8251 §3's reset of the stereo state.
+    mutating fn reset() {
+        left.reset()
+        right.reset()
+        for i in 0..<2 {
+            predictionPrevious[i] = 0
+            middle[i] = 0
+            side[i] = 0
+        }
+
+        previousDecodeOnlyMiddle = false
+    }
+
+    // silk_stereo_decode_pred, into prediction.
+    mutating fn decodeStereoPrediction(_ dec: inout OpusRangeDecoder) {
+        let n = dec.icdf(silkStereoPredJointIcdf[0..<25], bits: 8)
+        var ix: Int[6] = [0, 0, n / 5, 0, 0, 0]
+        ix[5] = n - 5 * ix[2]
+        for k in 0..<2 {
+            ix[k * 3] = dec.icdf(silkUniform3Icdf[0..<3], bits: 8)
+            ix[k * 3 + 1] = dec.icdf(silkUniform5Icdf[0..<5], bits: 8)
+        }
+
+        for k in 0..<2 {
+            ix[k * 3] += 3 * ix[k * 3 + 2]
+            let low = Int(silkStereoPredQuantQ13[ix[k * 3]])
+            let step = silkSmulwb(Int(silkStereoPredQuantQ13[ix[k * 3] + 1]) - low, 6554)
+            prediction[k] = low + silkSmulbb(step, 2 * ix[k * 3 + 1] + 1)
+        }
+
+        prediction[0] -= prediction[1]
+    }
+
+    // silk_stereo_MS_to_LR: frame0 and frame1, mid and side, to left and
+    // right.
+    mutating fn unmix(fsKhz: Int, length: Int) {
+        frame0[0] = middle[0]
+        frame0[1] = middle[1]
+        frame1[0] = side[0]
+        frame1[1] = side[1]
+        middle[0] = frame0[length]
+        middle[1] = frame0[length + 1]
+        side[0] = frame1[length]
+        side[1] = frame1[length + 1]
+        var pred0 = predictionPrevious[0]
+        var pred1 = predictionPrevious[1]
+        let denominator = 65536 / (8 * fsKhz)
+        let delta0 = silkRshiftRound(silkSmulbb(prediction[0] - predictionPrevious[0], denominator), 16)
+        let delta1 = silkRshiftRound(silkSmulbb(prediction[1] - predictionPrevious[1], denominator), 16)
+        for n in 0..<length {
+            if n < 8 * fsKhz {
+                pred0 += delta0
+                pred1 += delta1
+            } else if n == 8 * fsKhz {
+                pred0 = prediction[0]
+                pred1 = prediction[1]
+            }
+
+            var sum = (frame0[n] + frame0[n + 2] + (frame0[n + 1] << 1)) << 9
+            sum = silkSmlawb(frame1[n + 1] << 8, sum, pred0)
+            sum = silkSmlawb(sum, frame0[n + 1] << 11, pred1)
+            frame1[n + 1] = silkSat16(silkRshiftRound(sum, 8))
+        }
+
+        predictionPrevious[0] = prediction[0]
+        predictionPrevious[1] = prediction[1]
+        for n in 0..<length {
+            let sum = frame0[n + 1] + frame1[n + 1]
+            let diff = frame0[n + 1] - frame1[n + 1]
+            frame0[n + 1] = silkSat16(sum)
+            frame1[n + 1] = silkSat16(diff)
+        }
+    }
+
+    // A SILK frame of `payloadMs` into pcm from `at`, interleaved, at the
+    // output's rate (silk_Decode): how many samples a channel, or -1 where
+    // it cannot be.
+    mutating fn decode(_ dec: inout OpusRangeDecoder, lost: Int, firstFrame: Bool, streamChannels: Int, internalRate: Int, payloadMs: Int, into pcm: inout I16[>..], at: Int) -> Int {
+        let isLost = lost == 1
+        if firstFrame {
+            left.framesDecoded = 0
+            right.framesDecoded = 0
+        }
+
+        if streamChannels > channelsInternal {
+            right.reset()
+        }
+
+        let stereoToMono = streamChannels == 1 && channelsInternal == 2 && internalRate == 1000 * left.fsKhz
+        if left.framesDecoded == 0 {
+            var perPacket = 1
+            var subframes = 4
+            if payloadMs == 0 || payloadMs == 10 {
+                subframes = 2
+            } else if payloadMs == 40 {
+                perPacket = 2
+            } else if payloadMs == 60 {
+                perPacket = 3
+            } else if payloadMs != 20 {
+                return -1
+            }
+
+            let khz = (internalRate >> 10) + 1
+            if khz != 8 && khz != 12 && khz != 16 {
+                return -1
+            }
+
+            left.framesPerPacket = perPacket
+            left.subframes = subframes
+            left.setRate(khz: khz, apiHz: sampleRate)
+            if streamChannels == 2 {
+                right.framesPerPacket = perPacket
+                right.subframes = subframes
+                right.setRate(khz: khz, apiHz: sampleRate)
+            }
+        }
+
+        if channels == 2 && streamChannels == 2 && (channelsApi == 1 || channelsInternal == 1) {
+            predictionPrevious[0] = 0
+            predictionPrevious[1] = 0
+            side[0] = 0
+            side[1] = 0
+            right.resampler = left.resampler
+        }
+
+        channelsApi = channels
+        channelsInternal = streamChannels
+
+        // The packet's VAD and LBRR flags, and its LBRR frames read past.
+        var onlyMiddle = false
+        if !isLost && left.framesDecoded == 0 {
+            for n in 0..<streamChannels {
+                for i in 0..<left.framesPerPacket {
+                    let flag = dec.bit(logp: 1) ? 1 : 0
+                    if n == 0 {
+                        left.vadFlags[i] = flag
+                    } else {
+                        right.vadFlags[i] = flag
+                    }
+                }
+
+                let flag = dec.bit(logp: 1) ? 1 : 0
+                if n == 0 {
+                    left.lbrrFlag = flag
+                } else {
+                    right.lbrrFlag = flag
+                }
+            }
+
+            for n in 0..<streamChannels {
+                var flags: Int[3] = [0, 0, 0]
+                let perPacket = left.framesPerPacket
+                if (n == 0 ? left.lbrrFlag : right.lbrrFlag) != 0 {
+                    if perPacket == 1 {
+                        flags[0] = 1
+                    } else {
+                        let symbol = (perPacket == 2 ? dec.icdf(silkLbrrFlags2Icdf[0..<3], bits: 8) : dec.icdf(silkLbrrFlags3Icdf[0..<7], bits: 8)) + 1
+                        for i in 0..<perPacket {
+                            flags[i] = (symbol >> i) & 1
+                        }
+                    }
+                }
+
+                for i in 0..<3 {
+                    if n == 0 {
+                        left.lbrrFlags[i] = flags[i]
+                    } else {
+                        right.lbrrFlags[i] = flags[i]
+                    }
+                }
+            }
+
+            for i in 0..<left.framesPerPacket {
+                for n in 0..<streamChannels {
+                    let flags = n == 0 ? left.lbrrFlags : right.lbrrFlags
+                    if flags[i] != 0 {
+                        if streamChannels == 2 && n == 0 {
+                            decodeStereoPrediction(&dec)
+                            if right.lbrrFlags[i] == 0 {
+                                onlyMiddle = dec.icdf(silkStereoOnlyCodeMidIcdf[0..<2], bits: 8) == 1
+                            }
+                        }
+
+                        let conditional = i > 0 && flags[i - 1] != 0
+                        if n == 0 {
+                            left.skipFrame(&dec, frame: i, conditional: conditional)
+                        } else {
+                            right.skipFrame(&dec, frame: i, conditional: conditional)
+                        }
+                    }
+                }
+            }
+        }
+
+        if streamChannels == 2 {
+            if !isLost {
+                decodeStereoPrediction(&dec)
+                if right.vadFlags[left.framesDecoded] == 0 {
+                    onlyMiddle = dec.icdf(silkStereoOnlyCodeMidIcdf[0..<2], bits: 8) == 1
+                } else {
+                    onlyMiddle = false
+                }
+            } else {
+                prediction[0] = predictionPrevious[0]
+                prediction[1] = predictionPrevious[1]
+            }
+        }
+
+        if streamChannels == 2 && !onlyMiddle && previousDecodeOnlyMiddle {
+            for i in 0..<480 {
+                right.outBuffer[i] = 0
+            }
+
+            for i in 0..<16 {
+                right.lpcState[i] = 0
+            }
+
+            right.lagPrevious = 100
+            right.lastGainIndex = 10
+            right.previousSignalType = 0
+            right.firstFrameAfterReset = true
+        }
+
+        let hasSide = isLost ? !previousDecodeOnlyMiddle : !onlyMiddle
+        var decodedSamples = 0
+        for n in 0..<streamChannels {
+            if n == 0 || hasSide {
+                let index = left.framesDecoded - n
+                var conditional = 2
+                if index <= 0 {
+                    conditional = 0
+                } else if n > 0 && previousDecodeOnlyMiddle {
+                    conditional = 1
+                }
+
+                if n == 0 {
+                    decodedSamples = left.decodeFrame(&dec, &frame0, 2, lost: isLost, conditional: conditional)
+                } else {
+                    _ = right.decodeFrame(&dec, &frame1, 2, lost: isLost, conditional: conditional)
+                }
+            } else {
+                for i in 0..<decodedSamples {
+                    frame1[2 + i] = 0
+                }
+            }
+
+            if n == 0 {
+                left.framesDecoded += 1
+            } else {
+                right.framesDecoded += 1
+            }
+        }
+
+        if channels == 2 && streamChannels == 2 {
+            unmix(fsKhz: left.fsKhz, length: decodedSamples)
+        } else {
+            frame0[0] = middle[0]
+            frame0[1] = middle[1]
+            middle[0] = frame0[decodedSamples]
+            middle[1] = frame0[decodedSamples + 1]
+        }
+
+        let samplesOut = decodedSamples * sampleRate / (left.fsKhz * 1000)
+        for n in 0..<channels.min(other: streamChannels) {
+            if n == 0 {
+                left.resampler.resample(frame0, 1, decodedSamples, into: &resampled, at: 0)
+            } else {
+                right.resampler.resample(frame1, 1, decodedSamples, into: &resampled, at: 0)
+            }
+
+            for i in 0..<samplesOut {
+                pcm[at + n + channels * i] = I16(resampled[i])
+            }
+        }
+
+        if channels == 2 && streamChannels == 1 {
+            if stereoToMono {
+                right.resampler.resample(frame0, 1, decodedSamples, into: &resampled, at: 0)
+                for i in 0..<samplesOut {
+                    pcm[at + 1 + 2 * i] = I16(resampled[i])
+                }
+            } else {
+                for i in 0..<samplesOut {
+                    pcm[at + 1 + 2 * i] = pcm[at + 2 * i]
+                }
+            }
+        }
+
+        if isLost {
+            left.lastGainIndex = 10
+            right.lastGainIndex = 10
+        } else {
+            previousDecodeOnlyMiddle = onlyMiddle
+        }
+
+        return samplesOut
+    }
+}

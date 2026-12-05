@@ -1,0 +1,91 @@
+module RequestLocalizationMiddlewareTests
+
+// RequestLocalizationMiddleware (Sable.Localization): the locale of each
+// request of a Sable.Web application.
+
+import Sable.Globalization
+import Sable.Localization
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Web
+import Sable.Web.Server
+
+fn localizer() -> Localizer {
+    return try! Localizer.embedded(defaultLocale: "en", [("en", "hello = Hello, { $name }!"), ("sk", "hello = Ahoj, { $name }!"), ("pl", "hello = Cześć, { $name }!")])
+}
+
+fn app(_ options: RequestLocalizationOptions = RequestLocalizationOptions()) -> WebApplication {
+    let app = WebApplication()
+    app.use(RequestLocalizationMiddleware(localizer(), options: options))
+    app.get("/") { (context: RequestContext) in "\(context.locale!.tag) \(context.localize("hello", ["name": .Text("Ada")]) ?? "")" }
+    app.get("/own") { () -> HttpResponse in
+        var response = HttpResponse(.ok)
+        response.headers.add("Content-Language", "de")
+        return response
+    }
+
+    return app
+}
+
+fn get(_ app: WebApplication, _ target: String, _ fields: HttpField[:] = []) async -> HttpResponse {
+    return await app.handle(HttpServerRequest(.get, target, headers: HttpHeaders(fields)))
+}
+
+@test
+fn theQueryComesBeforeTheCookieAndTheCookieBeforeTheHeader() async throws {
+    let web = app()
+    let header = HttpField("Accept-Language", "pl")
+    let cookie = HttpField("Cookie", "a=b; .AspNetCore.Culture=c=sk|uic=sk")
+    var response = await get(web, "/?culture=en", [header, cookie])
+    expect(try await response.body.text() == "en Hello, Ada!" && response.headers["Content-Language"] == "en")
+    response = await get(web, "/", [header, cookie])
+    expect(try await response.body.text() == "sk Ahoj, Ada!" && response.headers["Content-Language"] == "sk")
+    response = await get(web, "/", [header])
+    expect(response.headers["Content-Language"] == "pl")
+    response = await get(web, "/")
+    expect(response.headers["Content-Language"] == "en")
+}
+
+@test
+fn theOptionsNameTheQueryAndTheCookieOrTurnThemOff() async {
+    var options = RequestLocalizationOptions()
+    options.queryKey = "lang"
+    options.cookieName = none
+    options.useAcceptLanguage = false
+    let web = app(options)
+    var response = await get(web, "/?lang=sk&culture=pl", [HttpField("Cookie", ".AspNetCore.Culture=c=pl|uic=pl")])
+    expect(response.headers["Content-Language"] == "sk")
+    response = await get(web, "/", [HttpField("Accept-Language", "pl"), HttpField("Cookie", ".AspNetCore.Culture=c=pl|uic=pl")])
+    expect(response.headers["Content-Language"] == "en")
+    options = RequestLocalizationOptions()
+    options.queryKey = none
+    options.addContentLanguage = false
+    response = await get(app(options), "/?culture=sk")
+    expect(response.headers["Content-Language"] == none)
+}
+
+@test
+fn aResponsesOwnLanguageIsKept() async {
+    let response = await get(app(), "/own", [HttpField("Accept-Language", "sk")])
+    expect(response.headers.values(for: "Content-Language") == ["de"])
+}
+
+@test
+fn withoutTheMiddlewareARequestHasNoLocale() async throws {
+    let web = WebApplication()
+    web.get("/") { (context: RequestContext) in "\(context.locale == none) \(context.localizer == none) \(context.localize("hello") == none)" }
+    let response = await get(web, "/")
+    expect(try await response.body.text() == "true true true")
+}
+
+@test
+fn aMiddlewareOfLocalesAloneLeavesNoLocalizer() async throws {
+    let supported: Locale[>..] = [Locale.of("en")!, Locale.of("sk")!]
+    let web = WebApplication()
+    let middleware = RequestLocalizationMiddleware(RequestLocalization(supported: supported, defaultLocale: supported[0]))
+    web.use(middleware)
+    web.get("/") { (context: RequestContext) in "\(context.locale!.tag) \(context.localizer == none)" }
+    let response = await get(web, "/", [HttpField("Accept-Language", "sk")])
+    expect(try await response.body.text() == "sk true")
+    expect(middleware.locale(of: RequestContext(HttpServerRequest(.get, "/?culture=sk"))).tag == "sk")
+}

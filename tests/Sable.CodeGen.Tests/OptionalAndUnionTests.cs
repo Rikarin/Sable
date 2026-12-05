@@ -231,6 +231,57 @@ public sealed class OptionalAndUnionTests {
             """
         );
 
+    /// <summary>
+    ///     A mutating method called through '?.' changes what the optional
+    ///     holds where it is (#487): on a local, through an inout parameter,
+    ///     through value fields after the '?.', on an element of an array of
+    ///     optionals, in generic code, and with a result; a none is left alone.
+    /// </summary>
+    [Fact]
+    public void AMutatingCallThroughAChainChangesTheOptionalWhereItIs() =>
+        Prints(
+            "1 1\n2 2\ntrue\n1 true\n2\n",
+            """
+            struct Inner {
+                var items: Int[>..] = []
+                mutating fn add(_ v: Int) -> Int {
+                    items.append(v)
+                    return items.count
+                }
+            }
+            struct Holder {
+                var items: Int[>..]? = []
+                var inner: Inner? = Inner()
+            }
+            fn change(_ h: inout Holder) {
+                h.items?.append(1)
+                h.inner?.items.append(1)
+            }
+            fn grow<T>(_ xs: inout T[>..]?, _ v: T) {
+                xs?.append(v)
+            }
+            """,
+            """
+                var h = Holder()
+                h.items?.append(5)
+                let added = h.inner?.add(7)
+                print("\(h.items!.count) \(added ?? -1)")
+                change(&h)
+                print("\(h.items!.count) \(h.inner!.items.count)")
+                var empty: Int[>..]? = none
+                empty?.append(1)
+                let gone = empty?.removeLast()
+                print(empty == none && gone == none)
+                var a: Inner?[>..] = [Inner(), none]
+                a[0]?.items.append(4)
+                a[1]?.items.append(4)
+                print("\(a[0]!.items.count) \(a[1] == none)")
+                var s: String[>..]? = ["a"]
+                grow(&s, "b")
+                print(s!.count)
+            """
+        );
+
     [Fact]
     public void ReachesATupleElementThroughAnOptional() =>
         Prints(
@@ -691,5 +742,258 @@ public sealed class OptionalAndUnionTests {
         Assert.NotEqual(0, run.ExitCode);
         Assert.Equal("4\ntrue\n4\n4\ntrue\n-1\n4\ntrue\n", run.Stdout);
         Assert.Contains("cast to 'String?' failed", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    ///     #521: 'as?' to an optional, of an optional, gives an optional of
+    ///     it: of an '(any Any)?', none of none is some of none (none is an
+    ///     'Int?'), and what it holds is cast with 'as?', so that an
+    ///     optional held is some of it, a number is some of some, and
+    ///     anything else none. Of an 'Int?' it is some of the optional
+    ///     itself. Bound to a 'let' and passed straight on, in the
+    ///     interpreter and natively, in both generics modes.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AConditionalCastToAnOptionalIsAnOptionalOfIt(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        var run = AssertAgree(Program("""
+            fn convert(_ n: Int) -> (any Any)? {
+                if n == 0 {
+                    return none
+                }
+                if n == 1 {
+                    let empty: Int? = none
+                    let value: any Any = empty
+                    return value
+                }
+                if n == 2 {
+                    let value: any Any = "two"
+                    return value
+                }
+                let value: any Any = 42
+                return value
+            }
+
+            fn show(_ x: Int??) -> String {
+                if let held = x {
+                    if let value = held {
+                        return "some(some(\(value)))"
+                    }
+                    return "some(none)"
+                }
+                return "none"
+            }
+            """, """
+                let none0 = convert(0) as? Int?
+                print(show(none0))
+                print(show(convert(1) as? Int?))
+                print(show(convert(2) as? Int?))
+                let held = convert(3) as? Int?
+                print(show(held))
+                let five: Int? = 5
+                let empty: Int? = none
+                print(show(five as? Int?))
+                print(show(empty as? Int?))
+                let nested: Int?? = empty
+                print(show(nested as? Int?))
+                print((convert(3) as? Int?)!! + 1)
+            """));
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal(
+            """
+            some(none)
+            some(none)
+            none
+            some(some(42))
+            some(some(5))
+            some(none)
+            some(none)
+            43
+
+            """,
+            run.Stdout);
+    }
+
+    const string BoxOfAny = """
+        final class Box<T> {
+            var stored: any Any
+
+            init(_ value: T) {
+                stored = value
+            }
+
+            fn keep(_ value: any Any) {
+                stored = value
+            }
+
+            fn read() -> T => stored as! T
+        }
+
+        class Animal {
+            let name: String
+
+            init(_ name: String) {
+                self.name = name
+            }
+        }
+
+        class Dog: Animal { }
+        """;
+
+    /// <summary>
+    ///     #509: an optional kept in an 'any Any' and cast back with 'as! T?',
+    ///     in a generic class as Anbu's ElementProperty does and directly, is
+    ///     what was kept; and an 'any Any' holding the value itself, not an
+    ///     optional of it, cast 'as! Int?' gives that value, as some. Natively,
+    ///     in the interpreter and in both generics modes. One holding something
+    ///     else still traps.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AnOptionalKeptInAnAnyIsCastBack(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        var run = AssertAgree(Program(BoxOfAny, """
+                print("generic: \(Box<Int?>(5).read())")
+                print("generic none: \(Box<Int?>(none).read())")
+                print("generic text: \(Box<String?>("a").read() ?? "-")")
+                print("generic object: \(Box<Animal?>(Dog("rex")).read()?.name ?? "-")")
+                let value: Int? = 5
+                let boxed: any Any = value
+                print("direct: \(boxed as! Int?)")
+                let plain: any Any = 6
+                print("direct flat: \(plain as! Int?)")
+                let word: any Any = "w"
+                print("direct text: \((word as! String?) ?? "-")")
+                let pet: any Any = Dog("max")
+                print("direct object: \((pet as! Animal?)?.name ?? "-")")
+                print("asked: \(plain as? Int ?? -1)")
+                _ = plain as! String?
+            """));
+        Assert.NotEqual(0, run.ExitCode);
+        Assert.Equal(
+            """
+            generic: 5
+            generic none: none
+            generic text: a
+            generic object: rex
+            direct: 5
+            direct flat: 6
+            direct text: w
+            direct object: max
+            asked: 6
+
+            """,
+            run.Stdout);
+        Assert.Contains("cast to 'String?' failed", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    ///     #509: a generic class's 'any Any' given the value itself, not an
+    ///     optional of it, read back 'as! T' with T an optional, is that
+    ///     value, as some: of an object (a nullable optional), a Bool (one
+    ///     with a niche), a struct (a tagged one) and an Int. Unspecialised
+    ///     code asks the runtime, which makes the optional from its wrapped
+    ///     type as the compiler lays it out. Something else is still none,
+    ///     or a trap.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void AValueKeptInAnAnyIsReadBackAsAnOptional(GenericsMode mode) {
+        using var _ = SilGen.UseGenerics(mode);
+        var run = AssertAgree(Program(BoxOfAny + """
+
+            struct Pair {
+                var a: Int
+                var b: String
+            }
+            """, """
+                let box = Box<Int?>(5)
+                box.keep(7)
+                let text = Box<String?>(none)
+                text.keep("b")
+                let pet = Box<Animal?>(none)
+                pet.keep(Dog("rex"))
+                let flag = Box<Bool?>(none)
+                flag.keep(true)
+                let pair = Box<Pair?>(none)
+                pair.keep(Pair(a: 1, b: "two"))
+                print("\(box.read()!) \(text.read() ?? "-") \(pet.read()?.name ?? "-") \(flag.read()!) \(pair.read()?.b ?? "-")")
+                box.keep("no")
+                _ = box.read()
+            """));
+        Assert.NotEqual(0, run.ExitCode);
+        Assert.Equal("7 b rex true two\n", run.Stdout);
+        Assert.Contains("failed", run.Stderr, StringComparison.Ordinal);
+    }
+
+    const string Strokes = """
+        struct Stroke {
+            var width: F32
+        }
+
+        fn record(_ label: String, stroke: Stroke?) {
+            print("\(label): \(stroke == none ? "none" : "\(stroke!.width)")")
+        }
+        """;
+
+    /// <summary>
+    ///     #520: a conditional with a 'none' among its branches, nested in
+    ///     another, written in parentheses or not, takes the optional the
+    ///     parameter asks for — the 'none' on either side, at any depth —
+    ///     and so does one bound alone, after '??' and under a declared type.
+    /// </summary>
+    [Fact]
+    public void ANestedConditionalWithANoneBranchIsAnOptional() =>
+        Assert.Equal(
+            """
+            issue: 1.0
+            unparenthesised: 1.0
+            none first: 1.0
+            none outer: none
+            deeper: 3.0
+            deepest none: none
+            both nested: 1.0
+            bound: 1.0
+            coalesced: 1.0
+            declared: 4.0
+
+            """,
+            AssertAgree(Program(Strokes, """
+                let selected = false
+                let hasBorder = true
+                let border = Stroke(width: 1)
+                record("issue", stroke: selected ? Stroke(width: 2) : (hasBorder ? border : none))
+                record("unparenthesised", stroke: selected ? Stroke(width: 2) : hasBorder ? border : none)
+                record("none first", stroke: selected ? Stroke(width: 2) : (!hasBorder ? none : border))
+                record("none outer", stroke: selected ? (hasBorder ? none : border) : (hasBorder ? none : border))
+                record("deeper", stroke: selected ? border : (hasBorder ? (selected ? none : Stroke(width: 3)) : none))
+                record("deepest none", stroke: selected ? border : (!hasBorder ? border : (selected ? border : none)))
+                record("both nested", stroke: !selected ? (hasBorder ? border : none) : (hasBorder ? none : border))
+                let bound = selected ? Stroke(width: 2) : (hasBorder ? border : none)
+                record("bound", stroke: bound)
+                let missing: Stroke? = none
+                record("coalesced", stroke: missing ?? (hasBorder ? border : none))
+                let declared: Stroke? = selected ? none : (hasBorder ? Stroke(width: 4) : none)
+                record("declared", stroke: declared)
+            """)).Stdout);
+
+    /// <summary>
+    ///     #520: where nothing says what a conditional's 'none' is optional
+    ///     of, or the context wants no optional, the binder says so at the
+    ///     expression; SIL lowering never meets a conditional of no type.
+    /// </summary>
+    [Theory]
+    [InlineData("    let s = hasBorder ? none : none", "the conditional's type cannot be found: 'none' alone does not say what it is optional of")]
+    [InlineData("    let s = hasBorder ? none : (hasBorder ? none : none)", "the conditional's type cannot be found: 'none' alone does not say what it is optional of")]
+    [InlineData("    let s: Stroke = hasBorder ? Stroke(width: 1) : none", "expected 'Stroke' but found 'Stroke?'")]
+    [InlineData("    let s: Stroke = hasBorder ? Stroke(width: 1) : (hasBorder ? none : Stroke(width: 2))", "expected 'Stroke' but found 'Stroke?'")]
+    public void AConditionalOfNoTypeIsReportedByTheBinder(string body, string message) {
+        var result = Pipeline.Compile(new SourceText(Program(Strokes, "    let hasBorder = true\n" + body + "\n    _ = s"), "test.sb"));
+        Assert.Contains(result.Errors, e => e.Contains(message, StringComparison.Ordinal));
+        Assert.DoesNotContain(result.Errors, e => e.Contains("S7000", StringComparison.Ordinal));
     }
 }

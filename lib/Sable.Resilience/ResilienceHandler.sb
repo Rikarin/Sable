@@ -1,0 +1,193 @@
+module Sable.Resilience
+
+import Sable.Concurrency
+import Sable.Net.Http
+import Sable.Time
+
+/// An `HttpHandler` that sends each request through a pipeline to the one it
+/// is in front of: Microsoft.Extensions.Http.Resilience's
+/// `ResilienceHandler`. Each attempt sends the request's body from its
+/// start; a request whose body cannot be sent again (one of a stream) is
+/// sent once, around the pipeline. A response let go — one retried — has
+/// its body closed.
+///
+/// What the pipeline throws is an `HttpError` as it is; a TimeoutError is
+/// `HttpError.Timeout`, a cancellation `Cancelled`, and any other — the
+/// circuit open, the rate limiter's refusal — `Rejected`.
+///
+/// ```sable
+/// let fake = FakeHttpHandler()
+/// fake.respond(.serviceUnavailable)
+/// fake.respond(.ok, text: "at last")
+/// let clock = TestClock()
+/// let client = HttpClient(ResilienceHandler(fake, pipeline: ResiliencePipeline<HttpResponse>.standardHttp(clock: clock)))
+/// let text = Task.spawn { try! await client.getText("https://example.com/") }
+/// await clock.advance(by: Duration.seconds(3))   // the retry's delay, jittered
+/// assert(await text.value == "at last")
+/// ```
+@immutable
+public final class ResilienceHandler: HttpHandler {
+    /// The handler requests are sent through.
+    public let inner: any HttpHandler
+
+    /// What each request is sent through.
+    public let pipeline: ResiliencePipeline<HttpResponse>
+
+    public init(_ inner: any HttpHandler, pipeline: ResiliencePipeline<HttpResponse>) {
+        self.inner = inner
+        self.pipeline = pipeline
+    }
+
+    public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        if let body = request.body {
+            if !body.isReplayable {
+                return try await inner.send(request)
+            }
+        }
+
+        // Each attempt is made of the request in turn: the pipeline's
+        // children (a timeout's, hedging's) share it, so it is lent to them
+        // as HttpClient lends its own to a timeout.
+        let inner = self.inner
+        var response: HttpResponse? = none
+        var failure: (any Error)? = none
+        unsafe {
+            do {
+                response = try await pipeline.execute {
+                    var attempt = request
+                    if let body = request.body {
+                        attempt.body = body.replayed()
+                    }
+
+                    return try await inner.send(attempt)
+                }
+            } catch {
+                failure = error
+            }
+        }
+
+        if let got = response {
+            return got
+        }
+
+        do {
+            throw failure!
+        } catch let error as HttpError {
+            throw error
+        } catch let error as TimeoutError {
+            throw HttpError.Timeout(error.duration)
+        } catch let error as CancellationError {
+            throw HttpError.Cancelled
+        } catch {
+            throw HttpError.Rejected(error)
+        }
+    }
+}
+
+extension ResiliencePipeline where T == HttpResponse {
+    /// Whether an outcome is worth sending again: Microsoft's
+    /// `HttpClientResiliencePredicates.IsTransient` — an error but a
+    /// cancellation (a connection failed, a timeout, a refusal) or a
+    /// response 408, 429 or 5xx.
+    ///
+    /// ```sable
+    /// assert(ResiliencePipeline<HttpResponse>.isTransient(.Ok(HttpResponse(.tooManyRequests))))
+    /// assert(!ResiliencePipeline<HttpResponse>.isTransient(.Ok(HttpResponse(.notFound))))
+    /// ```
+    public static fn isTransient(_ outcome: Outcome<HttpResponse, any Error>) -> Bool {
+        match outcome {
+            case .Ok(let response) => {
+                let code = response.status.code
+                return code == 408 || code == 429 || code >= 500
+            }
+            case .Err(let error) => {
+                if let http = error as? HttpError {
+                    if case .Cancelled = http {
+                        return false
+                    }
+                }
+
+                return !(error is CancellationError)
+            }
+            default => {
+                return false
+            }
+        }
+    }
+
+    /// The delay a response asks for in its `Retry-After`, in seconds, if
+    /// it has one: what the standard pipeline's retries wait.
+    ///
+    /// ```sable
+    /// var busy = HttpResponse(.serviceUnavailable)
+    /// busy.headers["Retry-After"] = "7"
+    /// assert(ResiliencePipeline<HttpResponse>.retryAfter(0, .Ok(busy)) == Duration.seconds(7))
+    /// ```
+    public static fn retryAfter(_ attempt: Int, _ outcome: Outcome<HttpResponse, any Error>) -> Duration? {
+        if let response = outcome.ok {
+            if let text = response.headers["Retry-After"] {
+                if let seconds = try? Int.parse(text.trimmed()) {
+                    return seconds >= 0 ? Duration.seconds(seconds) : none
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Microsoft's standard resilience handler (`AddStandardResilienceHandler`),
+    /// on the clock: at most 1000 requests at once, 30 seconds for all
+    /// attempts, 3 retries of transient outcomes with exponential backoff
+    /// from 2 seconds and jitter (or as long as `Retry-After` says), a
+    /// circuit breaker that opens for 5 seconds once a tenth of at least
+    /// 100 requests in 30 seconds failed, and 10 seconds for each attempt.
+    /// Responses let go have their bodies closed.
+    public static fn standardHttp<C: Clock>(name: String = "standard", clock: C) -> ResiliencePipeline<HttpResponse> {
+        return ResiliencePipelineBuilder<HttpResponse>(name: name, clock: clock)
+            .addConcurrencyLimiter(permitLimit: 1000)
+            .addTimeout(Duration.seconds(30))
+            .addRetry(RetryOptions<HttpResponse>(maxRetryAttempts: 3, delay: Duration.seconds(2), backoff: .Exponential, useJitter: true, shouldHandle: ResiliencePipeline<HttpResponse>.isTransient, delayGenerator: ResiliencePipeline<HttpResponse>.retryAfter))
+            .addCircuitBreaker(CircuitBreakerOptions<HttpResponse>(failureRatio: 0.1, minimumThroughput: 100, samplingDuration: Duration.seconds(30), breakDuration: Duration.seconds(5), shouldHandle: ResiliencePipeline<HttpResponse>.isTransient))
+            .addTimeout(Duration.seconds(10))
+            .onDiscard { response in response.body.close() }
+            .build()
+    }
+
+    /// The standard pipeline, on the monotonic clock.
+    public static fn standardHttp(name: String = "standard") -> ResiliencePipeline<HttpResponse> {
+        return standardHttp(name: name, clock: MonotonicClock())
+    }
+}
+
+extension HttpClientOptions {
+    /// A step that sends each request of the named client through the
+    /// pipeline (`ResilienceHandler`): .NET's `AddResilienceHandler`. The
+    /// pipeline is made once, so its circuit breaker and its limiter last
+    /// across the client's handlers made again.
+    ///
+    /// ```sable
+    /// let fake = FakeHttpHandler()
+    /// fake.respond(.serviceUnavailable)
+    /// fake.respond(.ok, text: "at last")
+    /// let factory = HttpClientFactory()
+    /// factory.configure("api") { options in
+    ///     options.primaryHandler { fake }
+    ///     options.addResilience(ResiliencePipelineBuilder<HttpResponse>(clock: TestClock()).addRetry(RetryOptions<HttpResponse>(delay: Duration.zero, shouldHandle: ResiliencePipeline<HttpResponse>.isTransient)).build())
+    /// }
+    /// assert(try! await factory.client("api").getText("https://example.com/") == "at last")
+    /// ```
+    public mutating fn addResilience(_ pipeline: ResiliencePipeline<HttpResponse>) {
+        addHandler { inner in ResilienceHandler(inner, pipeline: pipeline) }
+    }
+
+    /// The standard resilience step (`standardHttp`) on the clock: .NET's
+    /// `AddStandardResilienceHandler`.
+    public mutating fn addStandardResilience<C: Clock>(name: String = "standard", clock: C) {
+        addResilience(ResiliencePipeline<HttpResponse>.standardHttp(name: name, clock: clock))
+    }
+
+    /// The standard resilience step on the monotonic clock.
+    public mutating fn addStandardResilience(name: String = "standard") {
+        addResilience(ResiliencePipeline<HttpResponse>.standardHttp(name: name))
+    }
+}

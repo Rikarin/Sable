@@ -46,7 +46,10 @@ const invariantRecord = """
     ordinals=
     """
 
-/// A locale's record, its fields by name. Never changed once made.
+/// A locale's record, its fields by name. Never changed once made, and
+/// made once for each record (`recordData`), which every locale given it
+/// shares, on any task.
+@immutable
 final class LocaleData {
     /// The locale the record is of.
     let tag: String
@@ -99,60 +102,101 @@ final class LocaleData {
     }
 }
 
-/// The value a table of 'key=value' lines has for the key.
+/// Each record's data, read the first time a locale is given it and kept for
+/// every locale after, on any task: a place for each record, then the
+/// invariant locale's (`localeRecord(at:)`).
+static let localeDataOfRecords: OnceSlots<LocaleData> = OnceSlots<LocaleData>(count: localeRecordCount + 1)
+
+/// The invariant locale, made the first time it is asked for.
+static let invariantLocale: OnceSlots<Locale> = OnceSlots<Locale>(count: 1)
+
+/// The data of the record at a place, read once.
+fn recordData(_ index: Int) -> LocaleData {
+    return localeDataOfRecords.getOrInit(index) { LocaleData(localeRecord(at: index)) }
+}
+
+/// The value a table of 'key=value' lines has for the key. The table is
+/// looked through where it lies: nothing is made but the value found.
 fn listed(_ table: String, _ key: String) -> String? {
-    for line in table.split('\n') {
-        if let (name, value) = line.splitOnce('=') {
-            if name.toString() == key {
-                return value.toString()
-            }
+    let bytes = table.utf8
+    let end = bytes.count
+    let length = key.utf8Count
+    var start = 0
+    while start < end {
+        var stop = start
+        while stop < end && bytes[stop] != 0x0A {
+            stop += 1
         }
+
+        let equals = start + length
+        if equals < stop && bytes[equals] == 0x3D && table.hasUtf8(from: start, to: equals, equalTo: key) {
+            return table[String.Index(utf8Offset: equals + 1)..<String.Index(utf8Offset: stop)].toString()
+        }
+
+        start = stop + 1
     }
 
     return none
 }
 
 /// The data a locale is given: its own record or its nearest ancestor's, by
-/// the script and region it names, then without them.
+/// the script and region it names, then without them. Each record is read
+/// once (`recordData`).
 fn localeData(language: String, script: String?, territory: String?) -> LocaleData {
     // Norwegian is Bokmål where nothing else is said.
     let name = language == "no" ? "nb" : language
-    var tries: String[>..] = []
-    if let s = script {
-        if let r = territory {
-            tries.append("\(name)-\(s)-\(r)")
+    if script != none || territory != none {
+        var tries: String[>..] = []
+        if let s = script {
+            if let r = territory {
+                tries.append("\(name)-\(s)-\(r)")
+                tries.append("\(name)-\(r)")
+            }
+
+            tries.append("\(name)-\(s)")
+        } else if let r = territory {
             tries.append("\(name)-\(r)")
         }
 
-        tries.append("\(name)-\(s)")
-    } else if let r = territory {
-        tries.append("\(name)-\(r)")
-    }
-
-    tries.append(name)
-    for tag in tries {
-        // A tag's script rules out records in another: 'zh-Hans-TW' is not
-        // what 'zh-TW' is.
-        if let record = localeRecord(tag) {
-            if hasScript(record, script) {
-                return LocaleData(record)
-            }
-        }
-
-        if let parent = listed(localeParents, tag) {
-            if parent == "und" {
-                break
-            }
-
-            if let record = localeRecord(parent) {
-                if hasScript(record, script) {
-                    return LocaleData(record)
-                }
+        for tag in tries {
+            let (data, done) = ownOrParentData(tag, script)
+            if done {
+                return data ?? recordData(localeRecordCount)
             }
         }
     }
 
-    return LocaleData(invariantRecord)
+    let (data, _) = ownOrParentData(name, script)
+    return data ?? recordData(localeRecordCount)
+}
+
+/// The data of the tag's record, or of the record of the parent the
+/// localeParents table gives it, if it is in the script; done when one is,
+/// and when the parent is the root, which the invariant locale's data is.
+fn ownOrParentData(_ tag: String, _ script: String?) -> (LocaleData?, Bool) {
+    // A tag's script rules out records in another: 'zh-Hans-TW' is not
+    // what 'zh-TW' is.
+    if let index = localeRecordIndex(tag) {
+        let data = recordData(index)
+        if hasScript(data, script) {
+            return (data, true)
+        }
+    }
+
+    if let parent = listed(localeParents, tag) {
+        if parent == "und" {
+            return (none, true)
+        }
+
+        if let index = localeRecordIndex(parent) {
+            let data = recordData(index)
+            if hasScript(data, script) {
+                return (data, true)
+            }
+        }
+    }
+
+    return (none, false)
 }
 
 /// The CLDR's parent of the tag (language, script, region), where it names
@@ -165,17 +209,17 @@ fn parentLocale(_ tag: String) -> String? {
 /// said; true for a language the library has no record of, whose script it
 /// does not know.
 fn isLikelyScript(_ language: String, _ script: String) -> Bool {
-    if let record = localeRecord(language == "no" ? "nb" : language) {
-        return hasScript(record, script)
+    if let index = localeRecordIndex(language == "no" ? "nb" : language) {
+        return hasScript(recordData(index), script)
     }
 
     return true
 }
 
-/// Whether the record's locale is written in the script, if one is named.
-fn hasScript(_ record: String, _ script: String?) -> Bool {
+/// Whether the data's locale is written in the script, if one is named.
+fn hasScript(_ data: LocaleData, _ script: String?) -> Bool {
     if let named = script {
-        return LocaleData(record).text("likely").contains("-\(named)-")
+        return data.text("likely").contains("-\(named)-")
     }
 
     return true

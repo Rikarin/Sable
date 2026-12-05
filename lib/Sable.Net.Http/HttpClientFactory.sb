@@ -1,0 +1,335 @@
+module Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Net
+import Sable.Time
+
+/// One step of a named client's handlers: what it makes of the handler
+/// after it, as .NET's `DelegatingHandler` is given its inner one. A
+/// factory makes each step again whenever it makes a client's primary
+/// handler again, so that every step sends through the new one; what a
+/// step keeps between requests (a circuit breaker's state, a token) it
+/// keeps by being made of something made once, outside the closure.
+///
+/// ```sable
+/// let fake = FakeHttpHandler()
+/// fake.respond(.ok)
+/// let layer = HttpHandlerLayer { inner in BearerTokenHandler(inner, token: "t") }
+/// _ = try! await HttpClient(layer.wrap(fake)).get("https://example.com/")
+/// assert(fake.requests[0].headers["Authorization"] == "Bearer t")
+/// ```
+@immutable
+public final class HttpHandlerLayer: Sendable {
+    let make: (any HttpHandler) -> any HttpHandler
+
+    public init(_ make: @escaping @Sendable (any HttpHandler) -> any HttpHandler) {
+        self.make = make
+    }
+
+    /// The step made in front of the handler.
+    public fn wrap(_ inner: any HttpHandler) -> any HttpHandler {
+        return make(inner)
+    }
+}
+
+/// What makes a named client's primary handler: the one that sends over
+/// connections of its own (`HttpClientHandler`), or a test's.
+@immutable
+final class PrimaryHandlerMaker: Sendable {
+    let make: () -> any HttpHandler
+
+    init(_ make: @escaping @Sendable () -> any HttpHandler) {
+        self.make = make
+    }
+}
+
+/// How a named client is made: its base address, fields, timeout, the
+/// steps of its handlers and how long its primary handler is kept. .NET's
+/// `HttpClientFactoryOptions` with `HttpClient`'s own.
+///
+/// ```sable
+/// var options = HttpClientOptions()
+/// options.baseAddress = try! Url.parse("https://api.example.com/")
+/// options.defaultHeaders["User-Agent"] = "sable-app"
+/// options.addHandler { inner in BearerTokenHandler(inner, token: "t") }
+/// options.handlerLifetime = Duration.minutes(5)
+/// assert(options.handlers.count == 1)
+/// ```
+public struct HttpClientOptions: Sendable {
+    /// What relative URLs are resolved against.
+    public var baseAddress: Url? = none
+
+    /// The fields every request is sent with.
+    public var defaultHeaders: HttpHeaders = HttpHeaders()
+
+    /// How long a request may take; none for no limit.
+    public var timeout: Duration? = Duration.seconds(100)
+
+    /// The most bytes `getBytes`, `getText` and `getJson` read.
+    public var maxResponseContentBufferSize: Int = Int.max
+
+    /// The steps of the handlers, the first outermost: it sees a request
+    /// first and its response last.
+    public var handlers: HttpHandlerLayer[>..] = []
+
+    /// How long a primary handler (and its connections, and what it
+    /// resolved of names) is used for new clients before another is made;
+    /// none for as long as the factory lasts. Two minutes, as .NET's.
+    public var handlerLifetime: Duration? = Duration.minutes(2)
+
+    var primary: PrimaryHandlerMaker = PrimaryHandlerMaker({ HttpClientHandler() })
+
+    public init() { }
+
+    /// A step added after (inside) those before.
+    public mutating fn addHandler(_ make: @escaping @Sendable (any HttpHandler) -> any HttpHandler) {
+        handlers.append(HttpHandlerLayer(make))
+    }
+
+    /// A step that logs each request (`HttpLoggingHandler`), to the logger
+    /// whichever handlers of the client send it: .NET's
+    /// `AddHttpClientLogging`, with its redaction.
+    ///
+    /// ```sable
+    /// let log = Logger("http.client", sinks: [])
+    /// log.keepLines()
+    /// let fake = FakeHttpHandler()
+    /// fake.respond(.ok)
+    /// let factory = HttpClientFactory()
+    /// factory.configure("api") { options in
+    ///     options.primaryHandler { fake }
+    ///     options.addLogging(log, clock: TestClock())
+    /// }
+    /// _ = try! await factory.client("api").get("https://example.com/", headers: HttpHeaders([HttpField("Authorization", "Bearer secret")]))
+    /// assert(log.lines()[0].contains("request.authorization=[Redacted]"))
+    /// ```
+    public mutating fn addLogging<C: Clock>(_ logger: Logger, options: HttpLoggingOptions = HttpLoggingOptions(), clock: C) {
+        let shared = Mutex(logger)
+        let erased = FactoryClock(clock)
+        addHandler { inner in HttpLoggingHandler(inner, shared: shared, options: options, clock: erased) }
+    }
+
+    /// The logging step on the monotonic clock.
+    public mutating fn addLogging(_ logger: Logger, options: HttpLoggingOptions = HttpLoggingOptions()) {
+        addLogging(logger, options: options, clock: MonotonicClock())
+    }
+
+    /// The primary handler made so: .NET's `ConfigurePrimaryHttpMessageHandler`.
+    public mutating fn primaryHandler(_ make: @escaping @Sendable () -> any HttpHandler) {
+        primary = PrimaryHandlerMaker(make)
+    }
+}
+
+/// A handler that counts the requests under way through it: what tells a
+/// factory that a primary handler it has stopped giving out is no longer
+/// used.
+@immutable
+final class CountingHandler: HttpHandler {
+    let inner: any HttpHandler
+    let underWay: Atomic<Int> = Atomic(0)
+
+    init(_ inner: any HttpHandler) {
+        self.inner = inner
+    }
+
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        _ = underWay.add(1)
+        defer {
+            _ = underWay.subtract(1)
+        }
+
+        return try await inner.send(request)
+    }
+}
+
+/// A named client's handlers as they were made: the primary one, its
+/// count, the steps in front, and when.
+struct ActiveHandler {
+    var primary: any HttpHandler
+    var counting: CountingHandler
+    var pipeline: any HttpHandler
+    var made: Duration
+}
+
+struct FactoryState {
+    var configured: Dictionary<String, HttpClientOptions> = Dictionary<String, HttpClientOptions>()
+    var active: Dictionary<String, ActiveHandler> = Dictionary<String, ActiveHandler>()
+    var expired: ActiveHandler[>..] = []
+}
+
+/// Clients by name, configured once, their handlers kept and shared between
+/// the clients made, and made again after `handlerLifetime`, so that names
+/// are resolved again and a changed address is reached: .NET's
+/// `IHttpClientFactory`. Clients are cheap: make one where it is needed.
+/// A handler no longer given out is drained: its connections are closed
+/// once no request is under way through it (`removeExpired`, which each
+/// `client` does too). It needs no container; Sable.Hosting's
+/// `addHttpClient` registers one in a `ServiceCollection`.
+///
+/// ```sable
+/// let fake = FakeHttpHandler()
+/// fake.respond(.ok, text: "{\"name\":\"sable\"}", always: true)
+/// let factory = HttpClientFactory()
+/// factory.configure("github") { options in
+///     options.baseAddress = try! Url.parse("https://api.github.com/")
+///     options.defaultHeaders["User-Agent"] = "sable-app"
+///     options.primaryHandler { fake }
+/// }
+/// let client = factory.client("github")
+/// assert(try! await client.getText("repos/rikarin/sable") == "{\"name\":\"sable\"}")
+/// assert(fake.requests[0].url.href == "https://api.github.com/repos/rikarin/sable")
+/// assert(fake.requests[0].headers["User-Agent"] == "sable-app")
+/// ```
+@immutable
+public final class HttpClientFactory: Sendable {
+    let state: Mutex<FactoryState> = Mutex(FactoryState())
+    let clock: FactoryClock
+
+    /// A factory whose handlers' lifetimes, and its clients' timeouts, are
+    /// on the clock.
+    public init<C: Clock>(clock: C) {
+        self.clock = FactoryClock(clock)
+    }
+
+    /// A factory on the monotonic clock.
+    public convenience init() {
+        self.init(clock: MonotonicClock())
+    }
+
+    /// The named client's options changed by the body, after what was said
+    /// of it before. A client already made keeps the handlers it has; the
+    /// next is made of the new options.
+    public fn configure(_ name: String, _ body: (inout HttpClientOptions) -> Void) {
+        state.withLock { all in
+            var options = all.configured[name] ?? HttpClientOptions()
+            body(&options)
+            all.configured[name] = options
+            if let gone = all.active[name] {
+                all.active[name] = none
+                all.expired.append(gone)
+            }
+        }
+    }
+
+    /// The named client's options; those by default for a name never
+    /// configured.
+    public fn options(_ name: String = "") -> HttpClientOptions {
+        return state.withLock { $0.configured[name] ?? HttpClientOptions() }
+    }
+
+    /// The names configured.
+    public var names: String[>..] {
+        get {
+            var all: String[>..] = []
+            for (name, _) in state.withLock({ $0.configured }) {
+                all.append(name)
+            }
+
+            all.sort()
+            return all
+        }
+    }
+
+    /// A client of the name: its options, and its handlers, made now if
+    /// they are not yet or have outlived `handlerLifetime`.
+    public fn client(_ name: String = "") -> HttpClient {
+        let options = self.options(name)
+        return HttpClient(
+            handlers(name), baseAddress: options.baseAddress, defaultHeaders: options.defaultHeaders, timeout: options.timeout,
+            maxResponseContentBufferSize: options.maxResponseContentBufferSize, clock: clock)
+    }
+
+    /// The named client's handlers, outermost first: what its clients send
+    /// through.
+    public fn handlers(_ name: String = "") -> any HttpHandler {
+        let now = clock.elapsed()
+        let made = state.withLock { all -> any HttpHandler in
+            let options = all.configured[name] ?? HttpClientOptions()
+            if let current = all.active[name] {
+                guard let lifetime = options.handlerLifetime else {
+                    return current.pipeline
+                }
+
+                if now - current.made < lifetime {
+                    return current.pipeline
+                }
+
+                all.expired.append(current)
+            }
+
+            let primary = options.primary.make()
+            let counting = CountingHandler(primary)
+            var pipeline: any HttpHandler = counting
+            var i = options.handlers.count - 1
+            while i >= 0 {
+                pipeline = options.handlers[i].wrap(pipeline)
+                i -= 1
+            }
+
+            all.active[name] = ActiveHandler(primary: primary, counting: counting, pipeline: pipeline, made: now)
+            return pipeline
+        }
+
+        removeExpired()
+        return made
+    }
+
+    /// How many primary handlers are given out now.
+    public var activeHandlerCount: Int => state.withLock { $0.active.count }
+
+    /// How many primary handlers no longer given out still have requests
+    /// under way.
+    public var expiredHandlerCount: Int => state.withLock { $0.expired.count }
+
+    /// The primary handlers no longer given out with no request under way
+    /// let go of: an `HttpClientHandler`'s connections closed.
+    public fn removeExpired() {
+        let drained = state.withLock { all -> ActiveHandler[>..] in
+            var kept: ActiveHandler[>..] = []
+            var gone: ActiveHandler[>..] = []
+            for entry in all.expired {
+                if entry.counting.underWay.load() == 0 {
+                    gone.append(entry)
+                } else {
+                    kept.append(entry)
+                }
+            }
+
+            all.expired = kept
+            return gone
+        }
+
+        for entry in drained {
+            if let connections = entry.primary as? HttpClientHandler {
+                connections.closeConnections()
+            }
+        }
+    }
+}
+
+/// A clock of the factory's elapsed time, for its clients' timeouts.
+@immutable
+final class FactoryClock: Clock {
+    let elapsed: () -> Duration
+    let sleeper: async (Duration) throws -> ()
+
+    init<C: Clock>(_ clock: C) {
+        let start = clock.now()
+        elapsed = { clock.now().durationSince(start) }
+        sleeper = { span in try await clock.sleep(for: span) }
+    }
+
+    fn now() -> Instant {
+        return Instant.origin + elapsed()
+    }
+
+    fn sleep(until deadline: Instant) async throws(CancellationError) {
+        let span = deadline - now()
+        do {
+            try await sleeper(span)
+        } catch {
+            throw CancellationError()
+        }
+    }
+}

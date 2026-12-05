@@ -1,5 +1,6 @@
 module Sable.Net
 
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Time
 
@@ -44,6 +45,14 @@ public final class TcpStream: AsyncReader, AsyncWriter {
     /// one, when the system gives up, which takes it a minute or two). A task
     /// cancelled meanwhile throws Cancelled, and no connection is left.
     public static async fn connect(_ address: SocketAddress, timeout: Duration? = none) throws(IoError) -> TcpStream {
+        if Instrumentation.isRecording {
+            return try await SocketTelemetry.connect(address) { try await TcpStream.connectNow(address, timeout) }
+        }
+
+        return try await TcpStream.connectNow(address, timeout)
+    }
+
+    static async fn connectNow(_ address: SocketAddress, _ timeout: Duration?) throws(IoError) -> TcpStream {
         let handle = Runtime.connect(address.familyNumber, address.highBits, address.lowBits, address.scopeNumber, address.port, "")
         if handle == 0 {
             throw socketError("\(address)")
@@ -102,6 +111,60 @@ public final class TcpStream: AsyncReader, AsyncWriter {
     /// connection is open, but only closing it is any use.
     public fn write(_ bytes: U8[:]) async throws(IoError) {
         try await writeTo(handle, bytes)
+    }
+
+    /// So many of the file's bytes from the offset written, as `write`
+    /// writes them: by the system, without passing through the program, where
+    /// it can (sendfile on Linux and macOS); else read and written. How many
+    /// were, fewer at the file's end.
+    ///
+    /// ```sable
+    /// fn send(_ connection: TcpStream, _ path: String) async throws(IoError) -> Int {
+    ///     let file = try File.open(path)
+    ///     return try await connection.sendFile(file, offset: 0, count: try file.metadata().size)
+    /// }
+    /// ```
+    public fn sendFile(_ file: FileHandle, offset: Int, count: Int) async throws(IoError) -> Int {
+        var sent = 0
+        var system = true
+        while sent < count {
+            if system {
+                var raw = 0
+                unsafe {
+                    raw = try file.systemHandle()
+                }
+
+                let got = Runtime.sendFile(handle, raw, offset + sent, count - sent)
+                let status = Runtime.socketStatus()
+                if status == 0 {
+                    if got == 0 {
+                        return sent
+                    }
+
+                    sent += got
+                    continue
+                }
+
+                if status == 2 && Runtime.socketError() == 10 {
+                    system = false
+                    continue
+                }
+
+                try await waitForSocket(handle, writable: true)
+                continue
+            }
+
+            let most = count - sent < 65536 ? count - sent : 65536
+            let bytes = try file.read(at: offset + sent, upTo: most)
+            if bytes.isEmpty {
+                return sent
+            }
+
+            try await writeTo(handle, bytes)
+            sent += bytes.count
+        }
+
+        return sent
     }
 
     /// Nothing more is written: the other end reads to its end. Reading

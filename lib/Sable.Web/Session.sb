@@ -1,0 +1,184 @@
+module Sable.Web
+
+import Sable.Caching
+import Sable.Crypto
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Text
+import Sable.Time
+import Sable.Web.Server
+
+/// The values a user's requests keep between them, by name: ASP.NET
+/// Core's `ISession`. A request's is `context.session`, once
+/// `SessionMiddleware` has loaded it; what is set is saved once the
+/// request is answered.
+public final class Session {
+    /// Its identifier, the cookie's value: 32 random bytes.
+    public internal(set) var id: String
+    var values: Dictionary<String, String>
+    var modified: Bool = false
+    var isNew: Bool
+    var renewed: String? = none
+
+    init(_ id: String, _ values: Dictionary<String, String>, isNew: Bool) {
+        self.id = id
+        self.values = values
+        self.isNew = isNew
+    }
+
+    /// The value of the name; none if it has none.
+    public subscript(name: String) -> String? {
+        get {
+            return values[name]
+        }
+        set {
+            values[name] = newValue
+            modified = true
+        }
+    }
+
+    /// The names it has values of.
+    public var keys: String[>..] {
+        get {
+            var all: String[>..] = []
+            for (key, _) in values {
+                all.append(key)
+            }
+
+            all.sort()
+            return all
+        }
+    }
+
+    /// Every value taken out.
+    public fn clear() {
+        values = Dictionary<String, String>()
+        modified = true
+    }
+
+    /// A new identifier for the same values, the old one forgotten: what
+    /// is done as a user signs in, so that an identifier someone planted
+    /// before is of no use after (session fixation).
+    public fn renew() {
+        if renewed == none {
+            renewed = id
+        }
+
+        id = Session.newId()
+        modified = true
+    }
+
+    /// Whether anything was set since it was loaded.
+    public var isModified: Bool => modified
+
+    static fn newId() -> String {
+        return Base64.encode(SecureRandom.bytes(32), alphabet: .UrlSafe, padding: false)
+    }
+}
+
+/// How sessions are kept: ASP.NET Core's `SessionOptions`.
+///
+/// Secure defaults: the cookie is `HttpOnly`, `SameSite=Lax`, `Secure`
+/// over HTTPS, and of the browser's session; a session is forgotten after
+/// 20 idle minutes; an identifier the store does not know is never taken
+/// up (a new one is made), and no cookie is set until something is put in
+/// the session.
+public struct SessionOptions: Sendable {
+    public var cookie: CookieOptions = CookieOptions(name: ".Sable.Session")
+
+    /// How long a session is kept without a request.
+    public var idleTimeout: Duration = Duration.minutes(20)
+
+    public init() { }
+}
+
+extension RequestContext {
+    /// The request's session; none unless `SessionMiddleware` ran before.
+    public var session: Session? => item("Sable.Web.Session", as: Session.self)
+}
+
+/// The middleware that loads each request's session from a store, and
+/// saves it once the request is answered: ASP.NET Core's
+/// `SessionMiddleware`. The store is any `DistributedCache`:
+/// `MemoryDistributedCache` for one process, a shared one for several.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.use(SessionMiddleware(MemoryDistributedCache()))
+/// app.get("/visit") { (context: RequestContext) -> String in
+///     let session = context.session!
+///     let count = ((try? Int.parse(session["visits"] ?? "0")) ?? 0) + 1
+///     session["visits"] = "\(count)"
+///     return "\(count)"
+/// }
+/// let first = await app.handle(HttpServerRequest(.get, "/visit"))
+/// let cookie = first.headers["Set-Cookie"]!.split(';')[0].toString()
+/// let second = await app.handle(HttpServerRequest(.get, "/visit", headers: HttpHeaders([HttpField("Cookie", cookie)])))
+/// assert(try! await second.body.text() == "2")
+/// ```
+@immutable
+public final class SessionMiddleware: Middleware {
+    public let store: any DistributedCache
+    public let options: SessionOptions
+
+    public init(_ store: any DistributedCache, options: SessionOptions = SessionOptions()) {
+        self.store = store
+        self.options = options
+    }
+
+    static fn key(_ id: String) -> String {
+        return "Sable.Web.Session:" + id
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let session = try await load(context)
+        context.setItem("Sable.Web.Session", session)
+        let response = try await next.run(context)
+        try await save(session, context)
+        return response
+    }
+
+    fn load(_ context: RequestContext) async throws -> Session {
+        if let id = context.cookie(options.cookie.name) {
+            if Antiforgery.isWellFormed(id) {
+                if let bytes = try await store.get(SessionMiddleware.key(id)) {
+                    if let values = try? Json.decode(Dictionary<String, String>.self, fromBytes: bytes) {
+                        return Session(id, values, isNew: false)
+                    }
+                }
+            }
+        }
+
+        return Session(Session.newId(), Dictionary<String, String>(), isNew: true)
+    }
+
+    fn save(_ session: Session, _ context: RequestContext) async throws {
+        let secure = context.request.scheme == "https"
+        if let old = session.renewed {
+            try await store.remove(SessionMiddleware.key(old))
+        }
+
+        if !session.isModified {
+            if !session.isNew {
+                try await store.refresh(SessionMiddleware.key(session.id))
+            }
+
+            return
+        }
+
+        if session.values.isEmpty {
+            try await store.remove(SessionMiddleware.key(session.id))
+            if !session.isNew || session.renewed != none {
+                context.responseHeaders.add("Set-Cookie", options.cookie.expired(secure: secure))
+            }
+
+            return
+        }
+
+        let bytes = try Json.encodeBytes(session.values)
+        try await store.set(SessionMiddleware.key(session.id), bytes, options: CacheEntryOptions(sliding: options.idleTimeout))
+        if session.isNew || session.renewed != none {
+            context.responseHeaders.add("Set-Cookie", options.cookie.setCookie(session.id, secure: secure))
+        }
+    }
+}

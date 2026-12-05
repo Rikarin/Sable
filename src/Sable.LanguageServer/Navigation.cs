@@ -505,13 +505,12 @@ public sealed partial class LanguageServer {
                 continue;
             }
 
-            var selection = member.DescendantTokens().FirstOrDefault(t => t.Text == name || name.EndsWith(t.Text, StringComparison.Ordinal) && t.Text.Length > 0);
             var node = new JsonObject {
                 ["name"] = name,
                 ["detail"] = Detail(member),
                 ["kind"] = SymbolDisplay.SymbolKindOf(member),
                 ["range"] = RangeNode(document.Lines.RangeOf(member.Span)),
-                ["selectionRange"] = RangeNode(document.Lines.RangeOf(selection.IsNone ? member.Span : selection.Span))
+                ["selectionRange"] = RangeNode(document.Lines.RangeOf(SelectionOf(member, name)))
             };
 
             var nested = Outline(document, children);
@@ -547,6 +546,38 @@ public sealed partial class LanguageServer {
             EnumCaseDeclarationSyntax enumCase => (enumCase.Identifier.Text, []),
             _ => ("", Array.Empty<SyntaxNode>()),
         };
+
+    /// <summary>
+    ///     What of a declaration an outline selects: its name, taken from the
+    ///     syntax, not by text (#536: the keyword of <c>struct Mystruct</c>
+    ///     is a suffix of the name and came first).
+    /// </summary>
+    static TextSpan SelectionOf(SyntaxNode member, string name) {
+        var token = member switch {
+            StructDeclarationSyntax type => type.Identifier,
+            ClassDeclarationSyntax type => type.Identifier,
+            ActorDeclarationSyntax type => type.Identifier,
+            ProtocolDeclarationSyntax type => type.Identifier,
+            UnionDeclarationSyntax type => type.Identifier,
+            EnumDeclarationSyntax type => type.Identifier,
+            FunctionDeclarationSyntax function => function.Identifier,
+            OperatorDeclarationSyntax op => op.OperatorToken,
+            FieldDeclarationSyntax field => field.Declarator.Pattern.DescendantTokens().FirstOrDefault(t => t.Kind == SyntaxKind.IdentifierToken && t.Text == name),
+            ConstDeclarationSyntax constant => constant.Identifier,
+            AliasDeclarationSyntax alias => alias.Identifier,
+            UnionCaseDeclarationSyntax unionCase => unionCase.Identifier,
+            EnumCaseDeclarationSyntax enumCase => enumCase.Identifier,
+            ExtensionDeclarationSyntax => default,
+            // init, deinit, subscript: the keyword is the name.
+            _ => member.DescendantTokens().FirstOrDefault(t => t.Text == name),
+        };
+
+        return member switch {
+            ExtensionDeclarationSyntax extension => extension.Type.Span,
+            _ when !token.IsNone && token.Width > 0 => token.Span,
+            _ => member.Span,
+        };
+    }
 
     static string Detail(SyntaxNode member) =>
         member switch {

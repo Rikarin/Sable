@@ -1,0 +1,199 @@
+module JsonSchemaTests
+
+// JsonSchema (Sable.Serialize), draft 2020-12. The JSON Schema Test Suite is
+// run by tools/conformance/jsonschema; here is a case of each keyword's
+// violation as it is reported, and of references.
+
+import Sable.Serialize
+import Sable.Testing
+
+fn schemaOf(_ text: String, documents: [String: JsonValue] = [:]) -> JsonSchema {
+    return try! JsonSchema(try! parse(text), documents: documents)
+}
+
+// The violations of the document, a line each.
+fn violations(_ schema: String, _ document: String) -> String {
+    let compiled = schemaOf(schema)
+    let instance = try! parse(document)
+    let found = compiled.validate(instance)
+    expect(compiled.isValid(instance) == found.isEmpty)
+    var lines: String[>..] = []
+    for violation in found {
+        lines.append(violation.description())
+    }
+
+    return lines.joined(separator: "\n")
+}
+
+@test(arguments: [
+    (#"{"type": ["string", "null"]}"#, "1", #": number is not of the type ["string","null"] (/type)"#),
+    (#"{"type": "integer"}"#, "1.5", #": number is not of the type "integer" (/type)"#),
+    (#"{"type": "integer"}"#, "2.0", ""),
+    (#"{"enum": [1, "a"]}"#, "true", #": true is not one of [1,"a"] (/enum)"#),
+    (#"{"const": {"a": [1]}}"#, #"{"a": [1.0]}"#, ""),
+    (#"{"const": 0}"#, "false", ": false is not 0 (/const)"),
+    (#"{"minimum": 2, "maximum": 1}"#, "1.5", ": 1.5 is less than the minimum, 2 (/minimum)\n: 1.5 is more than the maximum, 1 (/maximum)"),
+    (#"{"exclusiveMinimum": 1, "exclusiveMaximum": 1}"#, "1", ": 1 is not more than 1 (/exclusiveMinimum)\n: 1 is not less than 1 (/exclusiveMaximum)"),
+    (#"{"multipleOf": 0.01}"#, "19.99", ""),
+    (#"{"multipleOf": 2}"#, "7", ": 7 is not a multiple of 2 (/multipleOf)"),
+    (#"{"minLength": 2, "maxLength": 1}"#, #""é""#, #": "é" is shorter than 2 (/minLength)"#),
+    (#"{"maxLength": 1}"#, #""ab""#, #": "ab" is longer than 1 (/maxLength)"#),
+    (#"{"pattern": "^a+$"}"#, #""ab""#, #": "ab" does not match '^a+$' (/pattern)"#),
+    (#"{"minItems": 2, "uniqueItems": true}"#, "[[1]]", ": has 1 items, fewer than 2 (/minItems)"),
+    (#"{"maxItems": 1, "uniqueItems": true}"#, "[1, 1.0]", ": has 2 items, more than 1 (/maxItems)\n: items 0 and 1 are the same (/uniqueItems)"),
+    (#"{"contains": {"type": "string"}}"#, "[1]", ": has no item that matches (/contains)"),
+    (#"{"contains": {"type": "string"}, "minContains": 2, "maxContains": 2}"#, #"["a"]"#, ": has 1 items that match, fewer than 2 (/contains)"),
+    (#"{"contains": {"type": "string"}, "maxContains": 1}"#, #"["a", "b"]"#, ": has 2 items that match, more than 1 (/maxContains)"),
+    (#"{"required": ["a", "b"], "minProperties": 2}"#, #"{"a": 1}"#, ": 'b' is required (/required)\n: has 1 members, fewer than 2 (/minProperties)"),
+    (#"{"maxProperties": 0}"#, #"{"a": 1}"#, ": has 1 members, more than 0 (/maxProperties)"),
+    (#"{"dependentRequired": {"a": ["b"]}}"#, #"{"a": 1}"#, ": 'b' is required when 'a' is there (/dependentRequired/a)"),
+    (#"{"propertyNames": {"maxLength": 1}}"#, #"{"ab": 1}"#, #": "ab" is longer than 1 (/propertyNames/maxLength)"#),
+    (#"{"anyOf": [{"type": "string"}, {"minimum": 2}]}"#, "1", ": matches none of the schemas (/anyOf)"),
+    (#"{"oneOf": [{"type": "number"}, {"minimum": 0}]}"#, "1", ": matches more than one schema: 0 and 1 (/oneOf)"),
+    (#"{"oneOf": [{"type": "string"}]}"#, "1", ": matches none of the schemas (/oneOf)"),
+    (#"{"not": {"type": "number"}}"#, "1", ": matches the schema it must not (/not)"),
+    (#"{"if": {"minimum": 0}, "then": {"multipleOf": 2}, "else": {"const": -1}}"#, "-2", ": -2 is not -1 (/else/const)"),
+    (#"{"if": {"minimum": 0}, "then": {"multipleOf": 2}}"#, "3", ": 3 is not a multiple of 2 (/then/multipleOf)"),
+    (#"{"allOf": [true, false]}"#, "1", ": no value is valid here (/allOf/1)"),
+    (#"{"format": "email"}"#, #""not an address""#, ""),
+])
+fn eachKeywordReportsWhereAndWhy(_ schema: String, _ document: String, _ why: String) {
+    assertEqual(violations(schema, document), why)
+}
+
+@test
+fn violationsAreWhereTheyAreInTheDocument() {
+    let schema = #"{"properties": {"a b": {"items": {"type": "string"}}}, "patternProperties": {"^x": {"type": "null"}}, "additionalProperties": false, "prefixItems": [true]}"#
+    assertEqual(violations(schema, #"{"a b": ["s", 1], "x/y": 0, "z": 1}"#), """
+        /a b/1: number is not of the type "string" (/properties/a b/items/type)
+        /x~1y: number is not of the type "null" (/patternProperties/^x/type)
+        /z: no value is valid here (/additionalProperties)
+        """)
+}
+
+@test
+fn unevaluatedMembersAreThoseNoOtherKeywordEvaluated() {
+    let schema = #"{"allOf": [{"properties": {"a": true}}], "anyOf": [{"properties": {"b": true}}, {"required": ["c"]}], "unevaluatedProperties": false}"#
+    assertEqual(violations(schema, #"{"a": 1, "b": 2}"#), "")
+    assertEqual(violations(schema, #"{"a": 1, "c": 2}"#), "/c: no value is valid here (/unevaluatedProperties)")
+    let items = #"{"prefixItems": [true], "contains": {"type": "string"}, "unevaluatedItems": {"type": "boolean"}}"#
+    assertEqual(violations(items, #"[1, "s", true]"#), "")
+    assertEqual(violations(items, #"[1, "s", 2]"#), #"/2: number is not of the type "boolean" (/unevaluatedItems/type)"#)
+}
+
+@test
+fn referencesFollowIdsPointersAndAnchors() {
+    let schema = ##"""
+        {
+            "$id": "https://example.com/root.json",
+            "properties": {
+                "a": {"$ref": "#/$defs/positive"},
+                "b": {"$ref": "#named"},
+                "c": {"$ref": "other.json#/$defs/text"},
+                "d": {"$ref": "item.json"},
+                "e": {"$ref": "#/$defs/a%25b"}
+            },
+            "$defs": {
+                "positive": {"exclusiveMinimum": 0},
+                "named": {"$anchor": "named", "type": "boolean"},
+                "nested": {"$id": "item.json", "type": "null"},
+                "a%b": {"const": 1}
+            }
+        }
+        """##
+    let other = try! parse(#"{"$defs": {"text": {"type": "string"}}}"#)
+    let compiled = schemaOf(schema, documents: ["https://example.com/other.json": other])
+    expect(compiled.isValid(try! parse(#"{"a": 1, "b": true, "c": "s", "d": null, "e": 1}"#)))
+    var lines: String[>..] = []
+    for violation in compiled.validate(try! parse(#"{"a": 0, "b": 1, "c": 2, "d": 3, "e": 4}"#)) {
+        lines.append(violation.description())
+    }
+
+    assertEqual(lines.joined(separator: "\n"), """
+        /a: 0 is not more than 0 (/properties/a/$ref/exclusiveMinimum)
+        /b: number is not of the type "boolean" (/properties/b/$ref/type)
+        /c: number is not of the type "string" (/properties/c/$ref/type)
+        /d: number is not of the type "null" (/properties/d/$ref/type)
+        /e: 4 is not 1 (/properties/e/$ref/const)
+        """)
+}
+
+@test
+fn aReferenceToNothingIsAViolation() {
+    assertEqual(violations(##"{"$ref": "#/$defs/none"}"##, "1"), ": '#/$defs/none' refers to no schema (/$ref)")
+    assertEqual(violations(##"{"$ref": "#/$defs/~2"}"##, "1"), ": '#/$defs/~2' refers to no schema (/$ref)")
+    assertEqual(violations(##"{"$dynamicRef": "#none"}"##, "1"), ": '#none' refers to no schema (/$dynamicRef)")
+}
+
+@test
+fn aDynamicReferenceFindsTheOutermostAnchor() {
+    let schema = ##"""
+        {
+            "$id": "https://example.com/strings",
+            "$ref": "list",
+            "$defs": {
+                "item": {"$dynamicAnchor": "item", "type": "string"},
+                "list": {"$id": "list", "items": {"$dynamicRef": "#item"}, "$defs": {"item": {"$dynamicAnchor": "item"}}}
+            }
+        }
+        """##
+    assertEqual(violations(schema, #"["a", "b"]"#), "")
+    assertEqual(violations(schema, "[1]"), #"/0: number is not of the type "string" (/$ref/items/$dynamicRef/type)"#)
+}
+
+@test
+fn aSchemaThatRefersToItselfEndsAsAViolation() {
+    assertEqual(violations(##"{"$ref": "#"}"##, "1"), ": the schema refers to itself without end (" + repeatedRef(257) + ")")
+}
+
+fn repeatedRef(_ count: Int) -> String {
+    var all = ""
+    for _ in 0..<count {
+        all = all + "/$ref"
+    }
+
+    return all
+}
+
+@test
+fn aMetaSchemaWithoutTheValidationVocabularyTurnsItOff() {
+    let meta = try! parse(#"{"$id": "https://example.com/meta", "$vocabulary": {"https://json-schema.org/draft/2020-12/vocab/core": true}}"#)
+    let schema = try! JsonSchema(try! parse(#"{"$schema": "https://example.com/meta", "minimum": 10, "properties": {"a": false}}"#), documents: ["https://example.com/meta": meta])
+    expect(schema.isValid(integer(1)))
+    expect(!schema.isValid(try! parse(#"{"a": 1}"#)))
+}
+
+@test
+fn aSchemaIsAnObjectOrABoolean() {
+    expect(schemaOf("true").isValid(JsonValue.Null))
+    assertEqual(violations("false", "null"), ": no value is valid here ()")
+    do {
+        _ = try JsonSchema(text("x"))
+        expect(false, "a string is no schema")
+    } catch {
+        assertEqual(error.description(), "a schema is an object or a boolean, not string")
+    }
+}
+
+@test
+fn aViolationIsEquatable() {
+    let violation = JsonSchemaViolation(instanceLocation: "/a", keywordLocation: "/type", message: "m")
+    expect(violation == JsonSchemaViolation(instanceLocation: "/a", keywordLocation: "/type", message: "m"))
+    expect(violation != JsonSchemaViolation(instanceLocation: "/b", keywordLocation: "/type", message: "m"))
+}
+
+@test(arguments: [
+    ("https://a.com/b/c", "d", "https://a.com/b/d"),
+    ("https://a.com/b/c", "../d", "https://a.com/d"),
+    ("https://a.com/b/c", "./d/./e/..", "https://a.com/b/d/"),
+    ("https://a.com", "d", "https://a.com/d"),
+    ("https://a.com/b/c", "//x.org/y", "https://x.org/y"),
+    ("https://a.com/b/c", "?z", "https://a.com/b/c?z"),
+    ("urn:uuid:1234", "urn:uuid:5678", "urn:uuid:5678"),
+    ("file:///a/b.json", "/c.json", "file:///c.json"),
+])
+fn referencesResolveAsRfc3986Says(_ base: String, _ reference: String, _ resolved: String) {
+    let schema = try! JsonSchema(try! parse(#"{"$id": ""# + base + #"", "$ref": ""# + reference + #""}"#), documents: [resolved: try! parse(#"{"const": 1}"#)])
+    expect(schema.isValid(integer(1)), "\(reference) against \(base) is \(resolved)")
+    expect(!schema.isValid(integer(2)))
+}

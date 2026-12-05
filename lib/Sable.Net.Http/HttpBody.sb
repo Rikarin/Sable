@@ -1,5 +1,6 @@
 module Sable.Net.Http
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.Net
 import Sable.Serialize
@@ -12,6 +13,9 @@ union BodySource {
 
     /// A reader the bytes come from as they are read.
     Stream(any AsyncReader)
+
+    /// A file's bytes from the offset, as many as the body's length.
+    File(FileHandle, Int)
 }
 
 /// The trailer fields of a body, put there by what reads it as they come.
@@ -48,17 +52,32 @@ public final class HttpBody: AsyncReader {
     /// `Content-Type` unless its headers have one.
     public let contentType: String?
 
-    /// Where the trailer fields are put as they come.
-    let trailerBox: TrailerBox
+    /// Where the trailer fields are put as they come: a reader's, or one
+    /// made when they are first set (most bodies have none).
+    var trailerBox: TrailerBox?
 
-    /// The trailer fields that came after a response's body, once it has
-    /// been read to its end.
-    public var trailers: HttpHeaders => trailerBox.headers
+    /// The trailer fields that came after a body, once it has been read to
+    /// its end; set, those a server sends after a response's body, once it
+    /// is read to its end.
+    public var trailers: HttpHeaders {
+        get {
+            return trailerBox?.headers ?? HttpHeaders()
+        }
+        set {
+            if let box = trailerBox {
+                box.headers = newValue
+            } else {
+                let box = TrailerBox()
+                box.headers = newValue
+                trailerBox = box
+            }
+        }
+    }
 
     /// What is called once, as the body is read to its end or is closed.
     var onEnd: (() -> ())? = none
 
-    init(source: BodySource, length: Int?, contentType: String?, trailerBox: TrailerBox = TrailerBox()) {
+    init(source: BodySource, length: Int?, contentType: String?, trailerBox: TrailerBox? = none) {
         self.source = source
         self.length = length
         self.contentType = contentType
@@ -66,7 +85,7 @@ public final class HttpBody: AsyncReader {
     }
 
     /// A body of no bytes.
-    public static var empty: HttpBody => HttpBody(bytes: [])
+    public static var empty: HttpBody => HttpBody(source: .Bytes([]), length: 0, contentType: none)
 
     /// A body of the bytes.
     public convenience init(bytes: U8[:], contentType: String? = none) {
@@ -92,6 +111,39 @@ public final class HttpBody: AsyncReader {
     /// ```
     public convenience init(stream: any AsyncReader, length: Int? = none, contentType: String? = none) {
         self.init(source: .Stream(stream), length: length, contentType: contentType)
+    }
+
+    /// A body of so many of the file's bytes from the offset, read as they
+    /// are sent: a server sends them by the system where it can (sendfile).
+    ///
+    /// ```sable
+    /// try! File.write("body-example.txt", "hello, file")
+    /// let body = HttpBody(file: try! File.open("body-example.txt"), offset: 7, count: 4, contentType: "text/plain")
+    /// assert(body.length == 4 && try! await body.text() == "file")
+    /// try! File.remove("body-example.txt")
+    /// ```
+    public convenience init(file: FileHandle, offset: Int = 0, count: Int, contentType: String? = none) {
+        self.init(source: .File(file, offset), length: count, contentType: contentType)
+    }
+
+    /// A body of the whole file at the path: NotFound and the like if it
+    /// cannot be opened.
+    public static fn file(_ path: String, contentType: String? = none) throws(IoError) -> HttpBody {
+        let file = try File.open(path)
+        return HttpBody(file: file, count: try file.metadata().size, contentType: contentType)
+    }
+
+    /// The file, the offset and the count of the bytes not yet read, of a
+    /// body of a file; none for any other. What sends them by other means
+    /// closes the body after.
+    public var fileRegion: (FileHandle, Int, Int)? {
+        get {
+            if case .File(let file, let start) = source {
+                return (file, start + position, (length ?? 0) - position)
+            }
+
+            return none
+        }
     }
 
     /// A body of the value as JSON, its type application/json.
@@ -156,6 +208,13 @@ public final class HttpBody: AsyncReader {
                 got = try await reader.read(upTo: count)
                 position += got.count
             }
+            case .File(let file, let start) => {
+                let left = (length ?? 0) - position
+                if left > 0 {
+                    got = try file.read(at: start + position, upTo: count < left ? count : left)
+                    position += got.count
+                }
+            }
         }
 
         if got.isEmpty {
@@ -181,6 +240,11 @@ public final class HttpBody: AsyncReader {
                 got = try await reader.read(into: &bytes)
                 position += got
             }
+            case .File(_, _) => {
+                let taken = try await read(upTo: bytes.count)
+                bytes[0..<taken.count] = taken
+                return taken.count
+            }
         }
 
         if got == 0 {
@@ -192,8 +256,20 @@ public final class HttpBody: AsyncReader {
 
     /// The body read no further: what it reads from is let go. A response's
     /// connection closed before its body ended is not kept for another
-    /// request.
+    /// request; a pipe's reader is completed, so that what writes to it
+    /// stops waiting.
     public fn close() {
+        match source {
+            case .Stream(let reader) => {
+                if let pipe = reader as? PipeReader {
+                    unsafe {
+                        _ = Task.detached { await pipe.complete() }
+                    }
+                }
+            }
+            default => { }
+        }
+
         source = .Bytes([])
         position = 0
         ended()

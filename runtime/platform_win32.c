@@ -7,6 +7,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #include <afunix.h>
 #include <iphlpapi.h>
 #include <bcrypt.h>
@@ -259,6 +260,24 @@ static void each_thread_frames(void (*told)(void **frames, int count)) {
 _Noreturn static void stop_trapped(void) {
     fflush(stderr);
     _exit(134);
+}
+
+// An exception nothing handles, in a program that expects to trap: ended
+// with the exception's code, as Windows would end it, but before Windows
+// Error Reporting is asked to report it or show its dialog.
+static LONG WINAPI end_unreported(EXCEPTION_POINTERS *exception) {
+    TerminateProcess(GetCurrentProcess(), (UINT)exception->ExceptionRecord->ExceptionCode);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// What the process ends in from now on is not told to Windows Error
+// Reporting: a trap is not anyway (stop_trapped); an exception nothing
+// handles, an abort() and an error the system would ask about are not
+// either, nor shown in a dialog.
+static void expect_trap(void) {
+    SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    SetUnhandledExceptionFilter(end_unreported);
 }
 
 // ---- Stack overflow ------------------------------------------------------
@@ -799,9 +818,15 @@ static bool library_bounds(void *library, const void *inside, uintptr_t *low, ui
 // ---- The I/O reactor -------------------------------------------------------
 
 // An I/O completion port. A socket's readiness comes to it as a completion
-// through ProcessSocketNotifications (Windows 10 21H1 and later), edge-
-// triggered and persistent, as kqueue's and epoll's come; a wake is a
-// completion posted with no key.
+// through ProcessSocketNotifications (Windows 10 21H1 and later): level-
+// triggered and once, armed again for the ways tasks wait each time one
+// begins to (reactor_arm), as wepoll and mio arm AFD's polls. Its edge-
+// triggered, persistent notifications, kept as epoll's are, were seen to
+// lose readiness: a task that found a socket would block waited for good
+// with bytes to read (an HTTP/2 client never read the WINDOW_UPDATEs its
+// server sent, about one run in six), where a level asked for as it waits
+// cannot have come and gone unseen. A wake is a completion posted with no
+// key.
 static HANDLE reactor_port;
 
 // Winsock, started once, before the first socket call of any kind: a
@@ -830,49 +855,34 @@ static bool reactor_open(void) {
     return reactor_port != NULL;
 }
 
-static bool reactor_notify(PlatformSocket socket, void *key, UINT8 operation) {
+static bool reactor_notify(PlatformSocket socket, void *key, UINT8 operation, int events) {
     SOCK_NOTIFY_REGISTRATION registration = { 0 };
     registration.socket = (SOCKET)socket;
     registration.completionKey = key;
-    registration.eventFilter = SOCK_NOTIFY_REGISTER_EVENT_IN | SOCK_NOTIFY_REGISTER_EVENT_OUT | SOCK_NOTIFY_REGISTER_EVENT_HANGUP;
+    // A hang-up stays: a writer told of it, with its buffer full, would be
+    // told again and again. A reader reads the end, and waits no more.
+    registration.eventFilter = (UINT16)(events & REACTOR_READABLE ? SOCK_NOTIFY_REGISTER_EVENT_IN | SOCK_NOTIFY_REGISTER_EVENT_HANGUP : 0)
+                               | (UINT16)(events & REACTOR_WRITABLE ? SOCK_NOTIFY_REGISTER_EVENT_OUT : 0);
     registration.operation = operation;
-    registration.triggerFlags = SOCK_NOTIFY_TRIGGER_EDGE | SOCK_NOTIFY_TRIGGER_PERSISTENT;
+    registration.triggerFlags = SOCK_NOTIFY_TRIGGER_LEVEL | SOCK_NOTIFY_TRIGGER_ONESHOT;
     return ProcessSocketNotifications(reactor_port, 1, &registration, 0, 0, NULL, NULL) == ERROR_SUCCESS
            && registration.registrationResult == ERROR_SUCCESS;
 }
 
-// What reactor_add posts for a socket ready as it is added, told from the
-// notifications ProcessSocketNotifications posts by this OVERLAPPED: its
-// events are REACTOR_*, in the bytes transferred.
-static OVERLAPPED reactor_already_ready;
-
-// epoll and kqueue report a socket that is ready already as it is added;
-// an edge-triggered registration here is not documented to, and reports
-// the socket's changes from when it is made. A connection to loopback is
-// made before connect's caller has registered the socket, so its task —
-// waiting to be told it is writable, with no call of its own to try first —
-// would wait for an edge that has been and gone. So it is asked here, after
-// the registration, what the socket is ready for already; an edge between
-// the two is reported twice, which costs a call that finds it would block.
+// Armed for both ways at first: what the socket is ready for already is
+// reported, as epoll and kqueue report it as a socket is added — a
+// connection to loopback is made before its task waits to be told it is
+// writable, with no call of its own to try first.
 static bool reactor_add(PlatformSocket socket, void *key) {
-    if (!reactor_notify(socket, key, SOCK_NOTIFY_OP_ENABLE)) {
-        return false;
-    }
+    return reactor_notify(socket, key, SOCK_NOTIFY_OP_ENABLE, REACTOR_READABLE | REACTOR_WRITABLE);
+}
 
-    WSAPOLLFD now = { .fd = (SOCKET)socket, .events = POLLRDNORM | POLLWRNORM };
-    if (WSAPoll(&now, 1, 0) == 1) {
-        DWORD events = (now.revents & (POLLRDNORM | POLLHUP | POLLERR) ? REACTOR_READABLE : 0)
-                       | (now.revents & (POLLWRNORM | POLLHUP | POLLERR) ? REACTOR_WRITABLE : 0);
-        if (events != 0) {
-            PostQueuedCompletionStatus(reactor_port, events, (ULONG_PTR)key, &reactor_already_ready);
-        }
-    }
-
-    return true;
+static void reactor_arm(PlatformSocket socket, void *key, int events) {
+    reactor_notify(socket, key, SOCK_NOTIFY_OP_ENABLE, events);
 }
 
 static void reactor_remove(PlatformSocket socket) {
-    reactor_notify(socket, NULL, SOCK_NOTIFY_OP_REMOVE);
+    reactor_notify(socket, NULL, SOCK_NOTIFY_OP_REMOVE, 0);
 }
 
 static int reactor_wait(ReactorEvent *events, int capacity, int64_t until) {
@@ -895,13 +905,6 @@ static int reactor_wait(ReactorEvent *events, int capacity, int64_t until) {
     int n = 0;
     for (ULONG i = 0; i < count; i++) {
         if (ready[i].lpCompletionKey == 0) {
-            continue;
-        }
-
-        if (ready[i].lpOverlapped == &reactor_already_ready) {
-            events[n].key = (void *)ready[i].lpCompletionKey;
-            events[n].events = (int)ready[i].dwNumberOfBytesTransferred;
-            n++;
             continue;
         }
 
@@ -1109,6 +1112,22 @@ static bool socket_bind(SOCKET handle, const PlatformAddress *address, int flags
     return bind(handle, (struct sockaddr *)&at, length) == 0;
 }
 
+// TransmitFile works through an overlapped socket, which the reactor's
+// sockets are not: the caller copies the file's bytes itself.
+static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_t offset, int64_t count) {
+    (void)socket;
+    (void)file;
+    (void)offset;
+    (void)count;
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+}
+
+// Windows hands no listening socket down by descriptor.
+static PlatformSocket socket_adopt(int64_t descriptor) {
+    (void)descriptor;
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+}
+
 static PlatformSocket socket_listen(const PlatformAddress *address, int backlog, int flags) {
     SOCKET handle = socket_open(address, SOCK_STREAM);
     if (handle == INVALID_SOCKET) {
@@ -1253,26 +1272,162 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
     return sent >= 0 ? sent : socket_status();
 }
 
-static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address) {
+static bool socket_is_six(SOCKET handle);
+
+// UDP segmentation offload (Windows 10 2004 and later): datagrams of a size
+// sent as one buffer, and received as one; named here for older headers.
+#ifndef UDP_SEND_MSG_SIZE
+#define UDP_SEND_MSG_SIZE 2
+#endif
+#ifndef UDP_RECV_MAX_COALESCED_SIZE
+#define UDP_RECV_MAX_COALESCED_SIZE 3
+#endif
+#ifndef UDP_COALESCED_INFO
+#define UDP_COALESCED_INFO 3
+#endif
+
+// Windows marks a datagram with an ECN codepoint only as WSASendMsg's
+// control data, and tells one only as WSARecvMsg's; it sends a buffer as
+// datagrams of a size the same way. A codepoint of -1 marks nothing, a
+// segment of 0 is one datagram.
+static int64_t socket_send_marked(SOCKET handle, const void *bytes, int64_t size, struct sockaddr_storage *to, int length, int codepoint, int64_t segment) {
+    bool four = length == 0 ? !socket_is_six(handle) : to->ss_family == AF_INET || IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)to)->sin6_addr);
+    union {
+        WSACMSGHDR align;
+        char bytes[WSA_CMSG_SPACE(sizeof(INT)) + WSA_CMSG_SPACE(sizeof(DWORD))];
+    } control;
+    memset(&control, 0, sizeof control);
+    WSABUF part = { .len = (ULONG)size, .buf = (char *)bytes };
+    WSAMSG message = { 0 };
+    message.name = length == 0 ? NULL : (LPSOCKADDR)to;
+    message.namelen = length;
+    message.lpBuffers = &part;
+    message.dwBufferCount = 1;
+    message.Control.buf = control.bytes;
+    message.Control.len = 0;
+    WSACMSGHDR *data = (WSACMSGHDR *)control.bytes;
+    if (codepoint >= 0) {
+        data->cmsg_level = four ? IPPROTO_IP : IPPROTO_IPV6;
+        data->cmsg_type = four ? IP_ECN : IPV6_ECN;
+        data->cmsg_len = WSA_CMSG_LEN(sizeof(INT));
+        *(INT *)WSA_CMSG_DATA(data) = codepoint;
+        message.Control.len += WSA_CMSG_SPACE(sizeof(INT));
+        data = (WSACMSGHDR *)(control.bytes + WSA_CMSG_SPACE(sizeof(INT)));
+    }
+
+    if (segment > 0) {
+        data->cmsg_level = IPPROTO_UDP;
+        data->cmsg_type = UDP_SEND_MSG_SIZE;
+        data->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
+        *(DWORD *)WSA_CMSG_DATA(data) = (DWORD)segment;
+        message.Control.len += WSA_CMSG_SPACE(sizeof(DWORD));
+    }
+
+    if (message.Control.len == 0) {
+        message.Control.buf = NULL;
+    }
+
+    DWORD sent = 0;
+    if (WSASendMsg(handle, &message, 0, &sent, NULL, NULL) == 0) {
+        return (int64_t)sent;
+    }
+
+    // A Windows without the offload: the caller sends them one by one.
+    if (segment > 0 && (WSAGetLastError() == WSAEINVAL || WSAGetLastError() == WSAEOPNOTSUPP || WSAGetLastError() == WSAENOPROTOOPT)) {
+        return socket_fail_as(NET_ERROR_UNSUPPORTED);
+    }
+
+    return socket_status();
+}
+
+static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn, int64_t segment) {
     if (size > INT32_MAX) {
         return socket_fail_as(NET_ERROR_TOO_LONG);
     }
 
-    if (address->family == NET_NONE) {
-        return socket_write(socket, bytes, size);
+    struct sockaddr_storage to;
+    int length = 0;
+    if (address->family != NET_NONE) {
+        length = socket_address(address, &to);
+        if (length == 0) {
+            return socket_fail_as(NET_ERROR_INVALID);
+        }
     }
 
-    struct sockaddr_storage to;
-    int length = socket_address(address, &to);
+    if ((ecn & 3) != 0 || segment > 0) {
+        return socket_send_marked((SOCKET)socket, bytes, size, &to, length, (ecn & 3) != 0 ? ecn & 3 : -1, segment);
+    }
+
     if (length == 0) {
-        return socket_fail_as(NET_ERROR_INVALID);
+        return socket_write(socket, bytes, size);
     }
 
     int sent = sendto((SOCKET)socket, bytes, (int)size, 0, (struct sockaddr *)&to, length);
     return sent >= 0 ? sent : socket_status();
 }
 
-static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated) {
+// WSARecvMsg, which is had only through WSAIoctl; the same for every socket.
+static LPFN_WSARECVMSG volatile socket_recvmsg_call;
+
+static int64_t socket_receive_marked(SOCKET handle, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn, int64_t *segment) {
+    LPFN_WSARECVMSG call = socket_recvmsg_call;
+    if (call == NULL) {
+        GUID id = WSAID_WSARECVMSG;
+        DWORD length = 0;
+        if (WSAIoctl(handle, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof id, &call, sizeof call, &length, NULL, NULL) != 0) {
+            return socket_status();
+        }
+
+        socket_recvmsg_call = call;
+    }
+
+    struct sockaddr_storage address;
+    memset(&address, 0, sizeof address);
+    union {
+        WSACMSGHDR align;
+        char bytes[WSA_CMSG_SPACE(sizeof(INT)) * 2 + WSA_CMSG_SPACE(sizeof(DWORD))];
+    } control;
+    WSABUF part = { .len = size > INT32_MAX ? INT32_MAX : (ULONG)size, .buf = bytes };
+    WSAMSG message = { 0 };
+    message.name = (LPSOCKADDR)&address;
+    message.namelen = sizeof address;
+    message.lpBuffers = &part;
+    message.dwBufferCount = 1;
+    message.Control.buf = control.bytes;
+    message.Control.len = sizeof control.bytes;
+    DWORD got = 0;
+    bool marked = *ecn != 0;
+    bool coalesced = *segment != 0;
+    *ecn = 0;
+    *segment = 0;
+    if (call(handle, &message, &got, NULL, NULL) != 0) {
+        if (WSAGetLastError() != WSAEMSGSIZE) {
+            return socket_status();
+        }
+
+        got = (DWORD)part.len;
+    }
+
+    *truncated = (message.dwFlags & MSG_TRUNC) != 0 || got > (DWORD)part.len;
+    for (WSACMSGHDR *data = WSA_CMSG_FIRSTHDR(&message); data != NULL; data = WSA_CMSG_NXTHDR(&message, data)) {
+        if (marked && ((data->cmsg_level == IPPROTO_IP && data->cmsg_type == IP_ECN) || (data->cmsg_level == IPPROTO_IPV6 && data->cmsg_type == IPV6_ECN))) {
+            *ecn = (uint8_t)(*(INT *)WSA_CMSG_DATA(data) & 3);
+        }
+
+        if (coalesced && data->cmsg_level == IPPROTO_UDP && data->cmsg_type == UDP_COALESCED_INFO) {
+            *segment = *(DWORD *)WSA_CMSG_DATA(data);
+        }
+    }
+
+    socket_address_from(&address, message.namelen, from);
+    return got;
+}
+
+static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn, int64_t *segment) {
+    if (*ecn != 0 || *segment != 0) {
+        return socket_receive_marked((SOCKET)socket, bytes, size, from, truncated, ecn, segment);
+    }
+
     struct sockaddr_storage address;
     int length = sizeof address;
     memset(&address, 0, sizeof address);
@@ -1351,6 +1506,22 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
 
         struct linger linger = { .l_onoff = value >= 0, .l_linger = (u_short)(value < 0 ? 0 : value) };
         done = setsockopt(handle, SOL_SOCKET, SO_LINGER, (const char *)&linger, sizeof linger) == 0;
+    } else if (option == NET_OPTION_ECN) {
+        // What is sent is marked as it is sent (socket_send_marked); what
+        // is received is told if asked, by IPv4's option too on a
+        // dual-stack socket.
+        if (value < 0 || value > 3) {
+            WSASetLastError(WSAEINVAL);
+        } else if (socket_is_six(handle)) {
+            done = socket_set(handle, IPPROTO_IPV6, IPV6_RECVECN, 1);
+            (void)socket_set(handle, IPPROTO_IP, IP_RECVECN, 1);
+        } else {
+            done = socket_set(handle, IPPROTO_IP, IP_RECVECN, 1);
+        }
+    } else if (option == NET_OPTION_COALESCE) {
+        // As large as a datagram can be: the system coalesces up to it.
+        DWORD most = value != 0 ? 65535 - 8 - 20 : 0;
+        done = setsockopt(handle, IPPROTO_UDP, UDP_RECV_MAX_COALESCED_SIZE, (const char *)&most, sizeof most) == 0;
     } else if (option != NET_OPTION_IPV6_ONLY && socket_option_name(handle, option, &level, &name)) {
         // An IPv4 interface's index is given in network order.
         done = socket_set(handle, level, name, option == NET_OPTION_MULTICAST_INTERFACE && level == IPPROTO_IP ? (int)htonl((u_long)value) : (int)value);

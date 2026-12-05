@@ -39,16 +39,27 @@ public final class ServiceScope {
     var end: Int = 0
     var isDisposed: Bool = false
 
-    init(_ provider: ServiceProvider, isRoot: Bool) {
+    /// The scope it was begun in, if it was begun in one.
+    public let parent: ServiceScope?
+
+    /// Its tag: what is registered `tagged` with it is shared here, and in
+    /// every scope begun in this one.
+    public let tag: String?
+
+    init(_ provider: ServiceProvider, isRoot: Bool, tag: String? = none, parent: ServiceScope? = none) {
         self.provider = provider
         self.isRoot = isRoot
+        self.tag = tag
+        self.parent = parent
     }
 
-    // Where a singleton is made for the one that asked.
-    init(root asking: ServiceScope) {
-        provider = asking.provider
+    // Where a singleton is made for the one that asked, of the provider whose it is.
+    init(root asking: ServiceScope, _ owner: ServiceProvider) {
+        provider = owner
         isRoot = true
         making = asking.making
+        tag = none
+        parent = none
     }
 
     deinit {
@@ -152,6 +163,179 @@ public final class ServiceScope {
 
         try check(entry)
         return try entry.value(in: self)
+    }
+
+    /// What the closure makes of a scope begun in this one, which ends as it
+    /// does: what is scoped is made again in it, what is tagged with a tag of
+    /// this one is this one's.
+    ///
+    /// ```sable
+    /// class Unit { }
+    ///
+    /// var services = ServiceCollection()
+    /// services.addScoped(Unit.self, tag: "request") { _scope in Unit() }
+    /// (try! services.build()).withScope(tag: "request") { request in
+    ///     let unit = try! request.resolve(Unit.self)
+    ///     request.withScope { inner in assert(try! inner.resolve(Unit.self) === unit) }
+    /// }
+    /// ```
+    public fn withScope<R, E: Error>(tag: String? = none, _ body: (ServiceScope) throws(E) -> R) throws(E) -> R {
+        return try ServiceScope(provider, isRoot: false, tag: tag, parent: self).run(body)
+    }
+
+    /// What the closure makes of a scope begun in this one with registrations
+    /// of its own besides those there are here: Autofac's
+    /// `BeginLifetimeScope(builder => …)`.
+    public fn withScope<R>(tag: String? = none, adding: (inout ServiceCollection) -> Void, _ body: (ServiceScope) throws -> R) throws -> R {
+        let own = try provider.child(adding)
+        defer {
+            own.dispose()
+        }
+
+        return try ServiceScope(own, isRoot: false, tag: tag, parent: self).run(body)
+    }
+
+    /// The service, made in a scope of its own that whoever has it ends,
+    /// disposing what was made there: Autofac's `Owned<T>`.
+    ///
+    /// ```sable
+    /// class Connection: Disposable {
+    ///     var isOpen: Bool = true
+    ///     fn dispose() { isOpen = false }
+    /// }
+    ///
+    /// var services = ServiceCollection()
+    /// services.addTransient(Connection.self) { _scope in Connection() }
+    /// (try! services.build()).withScope { scope in
+    ///     let owned = try! scope.owned(Connection.self)
+    ///     owned.dispose()
+    ///     assert(!owned.value.isOpen)
+    /// }
+    /// ```
+    public fn owned<T>(_ type: T.Type, key: String? = none) throws(ServiceError) -> Owned<T> {
+        let own = ServiceScope(provider, isRoot: false, parent: isRoot ? none : self)
+        do {
+            return Owned(try own.resolve(type, key: key), own)
+        } catch {
+            own.dispose()
+            throw error
+        }
+    }
+
+    /// The type's keyed registrations, each made when its key is asked for:
+    /// Autofac's `IIndex<K, T>`.
+    ///
+    /// ```sable
+    /// var services = ServiceCollection()
+    /// services.addSingleton(Int.self, key: "http", value: 80)
+    /// services.addSingleton(Int.self, key: "https", value: 443)
+    /// (try! services.build()).withScope { scope in
+    ///     let ports = scope.keyed(Int.self)
+    ///     assert(try! ports.resolve("https") == 443 && ports.keys.count == 2)
+    /// }
+    /// ```
+    public fn keyed<T>(_ type: T.Type) -> KeyedServices<T> {
+        return KeyedServices(self, type)
+    }
+
+    /// Every registration of the type and the key whose metadata is an `M`,
+    /// with it, each made the first time its value is read: Autofac's
+    /// `Meta<Lazy<T>, M>`, to choose by what a service says of itself without
+    /// making any other.
+    ///
+    /// ```sable
+    /// struct Weight: Sendable {
+    ///     let grams: Int
+    /// }
+    ///
+    /// var services = ServiceCollection()
+    /// services.add(ServiceDescriptor.of(String.self, .Transient) { _scope in "feather" }.with(metadata: Weight { grams: 1 }))
+    /// services.add(ServiceDescriptor.of(String.self, .Transient) { _scope in "brick" }.with(metadata: Weight { grams: 2000 }))
+    /// (try! services.build()).withScope { scope in
+    ///     let heavy = (try! scope.withMetadata(String.self, Weight.self)).filter { $0.metadata.grams > 100 }.toArray()
+    ///     assert(heavy.count == 1 && heavy[0].value == "brick")
+    /// }
+    /// ```
+    public fn withMetadata<T, M>(_ type: T.Type, _ metadata: M.Type, key: String? = none) throws(ServiceError) -> Meta<T, M>[>..] {
+        var all: Meta<T, M>[>..] = []
+        for entry in try provider.entries(ServiceKey(type, key: key)) {
+            if let said = entry.metadata as? M {
+                all.append(Meta(said, lazily(type, entry)))
+            }
+        }
+
+        return all
+    }
+
+    /// A closure that makes the service of what it is given, each time it is
+    /// called: what was registered `taking` that type (Autofac's `Func<X, T>`).
+    ///
+    /// ```sable
+    /// struct Greeting {
+    ///     let text: String
+    /// }
+    ///
+    /// var services = ServiceCollection()
+    /// services.addSingleton(String.self, value: "hello")
+    /// services.addFactory(Greeting.self, taking: String.self) { scope, name in
+    ///     Greeting { text: "\(try scope.resolve(String.self)), \(name)" }
+    /// }
+    /// (try! services.build()).withScope { scope in
+    ///     let greetings = try! scope.factory(Greeting.self, taking: String.self)
+    ///     assert((try! greetings.make("Ada")).text == "hello, Ada")
+    /// }
+    /// ```
+    public fn factory<A, T>(_ type: T.Type, taking arguments: A.Type, key: String? = none) throws(ServiceError) -> Factory<A, T> {
+        return try resolve(Factory<A, T>.self, key: key)
+    }
+
+    // The nearest scope of the tag: this one, or one it was begun in.
+    fn tagged(_ wanted: String) -> ServiceScope? {
+        var at: ServiceScope? = self
+        while let scope = at {
+            if scope.tag == wanted {
+                return scope
+            }
+
+            at = scope.parent
+        }
+
+        return none
+    }
+
+    fn run<R, E: Error>(_ body: (ServiceScope) throws(E) -> R) throws(E) -> R {
+        do {
+            let result = try body(self)
+            dispose()
+            return result
+        } catch {
+            dispose()
+            throw error
+        }
+    }
+
+    // The entry's service, made when it is first wanted.
+    fn lazily<T>(_ type: T.Type, _ entry: ServiceEntry) -> Lazy<T> {
+        if !isRoot {
+            return Lazy({ self.demand(type, entry) })
+        }
+
+        let provider = self.provider
+        return Lazy([weak provider] () => {
+            guard let provider = provider else {
+                fatalError("\(entry.key) was asked for after its provider had gone")
+            }
+
+            return ServiceScope(provider, isRoot: true).demand(type, entry)
+        })
+    }
+
+    fn demand<T>(_ type: T.Type, _ entry: ServiceEntry) -> T {
+        do {
+            return try give(type, entry)
+        } catch {
+            fatalError(error.description())
+        }
     }
 
     /// A closure that gives the service each time it is called, which traps

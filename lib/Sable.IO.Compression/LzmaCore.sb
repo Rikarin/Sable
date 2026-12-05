@@ -1,0 +1,432 @@
+module Sable.IO.Compression
+
+// LZMA: literals and matches, each bit of them coded by a range coder with a
+// probability of its own, which it learns. Matches are of 2 to 273 bytes,
+// from up to 4 GiB back, or from one of the last four distances (reps). How
+// the probabilities are laid out, in 16-bit words, from the start:
+
+/// IsMatch (12 states × 16 positions), IsRep, IsRepG0, IsRepG1, IsRepG2 (12
+/// each), IsRep0Long (12 × 16), the distance slots (4 × 64), the bits of
+/// distances below 128 (115), the align bits (16), the length coders of
+/// matches and of reps (514 each), then the literals (768 for each context).
+let lzmaIsMatch = 0
+let lzmaIsRep = 192
+let lzmaIsRepG0 = 204
+let lzmaIsRepG1 = 216
+let lzmaIsRepG2 = 228
+let lzmaIsRep0Long = 240
+let lzmaSlots = 432
+let lzmaSpecial = 688
+let lzmaAlign = 803
+let lzmaLength = 819
+let lzmaRepLength = 1333
+let lzmaLiterals = 1847
+
+/// A length coder's: whether it is of 8 or more, of 16 or more, then the
+/// low and middle lengths of each position, and the high ones.
+let lzmaChoice = 0
+let lzmaChoice2 = 1
+let lzmaLow = 2
+let lzmaMid = 130
+let lzmaHigh = 258
+
+/// The most bytes a symbol of LZMA's is coded in, and decodes to.
+let lzmaMaxInput = 20
+let lzmaMaxMatch = 273
+
+/// What an LZMA decoder keeps between symbols: the probabilities, the state,
+/// the reps, the range coder's, and how many bytes it has written.
+final class LzmaState {
+    var lc: Int
+    var lp: Int
+    var pb: Int
+    var probabilities: Block
+    var state: Int
+    var rep0: Int
+    var rep1: Int
+    var rep2: Int
+    var rep3: Int
+    var range: U32
+    var code: U32
+    var position: Int
+
+    /// How much of a match is still to be copied, once there is room.
+    var remaining: Int
+
+    /// Whether the end marker has been read, and whether the input ended
+    /// before a symbol did.
+    var sawEnd: Bool
+    var isShort: Bool
+
+    init() {
+        lc = 3
+        lp = 0
+        pb = 2
+        probabilities = Block(count: 2 * (lzmaLiterals + (0x300 << 3)))
+        state = 0
+        rep0 = 0
+        rep1 = 0
+        rep2 = 0
+        rep3 = 0
+        range = 0xFFFF_FFFF
+        code = 0
+        position = 0
+        remaining = 0
+        sawEnd = false
+        isShort = false
+    }
+
+    /// The literal context bits, literal position bits and position bits of
+    /// a properties byte, (pb × 5 + lp) × 9 + lc: false where it is none.
+    fn setProperties(_ byte: Int) -> Bool {
+        if byte >= 9 * 5 * 5 {
+            return false
+        }
+
+        lc = byte % 9
+        lp = byte / 9 % 5
+        pb = byte / 45
+        let count = 2 * (lzmaLiterals + (0x300 << (lc + lp)))
+        if probabilities.count < count {
+            probabilities = Block(count: count)
+        }
+
+        return true
+    }
+
+    /// Every probability a half, the state and the reps none.
+    fn resetState() {
+        unsafe {
+            let count = lzmaLiterals + (0x300 << (lc + lp))
+            let p = probabilities.address
+            var i = 0
+            while i < count {
+                store16(1024, p &+ 2 &* i)
+                i = i &+ 1
+            }
+        }
+
+        state = 0
+        rep0 = 0
+        rep1 = 0
+        rep2 = 0
+        rep3 = 0
+        remaining = 0
+        sawEnd = false
+    }
+
+    /// Everything of another's taken, to go back to.
+    fn copy(from other: LzmaState) {
+        if probabilities.count < other.probabilities.count {
+            probabilities = Block(count: other.probabilities.count)
+        }
+
+        lc = other.lc
+        lp = other.lp
+        pb = other.pb
+        unsafe {
+            copyBytes(from: other.probabilities.address, to: probabilities.address, 2 * (lzmaLiterals + (0x300 << (lc + lp))))
+        }
+
+        state = other.state
+        rep0 = other.rep0
+        rep1 = other.rep1
+        rep2 = other.rep2
+        rep3 = other.rep3
+        range = other.range
+        code = other.code
+        position = other.position
+        remaining = other.remaining
+        sawEnd = other.sawEnd
+        isShort = other.isShort
+    }
+
+    /// The range coder started from five bytes at an address: false where
+    /// they are not its start.
+    unsafe fn startRange(_ address: Int) -> Bool {
+        if load8(address) != 0 {
+            return false
+        }
+
+        code = (load8(address &+ 1) << 24 | load8(address &+ 2) << 16 | load8(address &+ 3) << 8 | load8(address &+ 4)) unchecked as U32
+        range = 0xFFFF_FFFF
+        return code != range
+    }
+
+    /// Symbols decoded from 'at' into the window's end while there are
+    /// 'lzmaMaxInput' bytes before 'end' (or any, where 'isLast'), until 'most'
+    /// bytes are written or the end marker is read (where 'allowsEnd'): how
+    /// many bytes were written. A match past 'most' is the data's fault where
+    /// it is its end ('isExact'), and is otherwise finished in the next call.
+    /// 'at' is moved past what was read. Where the input ran out within a
+    /// symbol, 'isShort'.
+    unsafe fn decode(_ at: inout Int, _ end: Int, isLast: Bool, window: inout OutputWindow, most: Int, isExact: Bool, allowsEnd: Bool) throws(CompressionError) -> Int {
+        let p = probabilities.address
+        let low = window.start
+        let base = window.end
+        var to = base
+        let stop = base &+ most
+        var rc = LzmaRange(range: range, code: code, at: at)
+        var state = self.state
+        var rep0 = self.rep0
+        var rep1 = self.rep1
+        var rep2 = self.rep2
+        var rep3 = self.rep3
+        let pbMask = (1 << pb) &- 1
+        let lpMask = (1 << lp) &- 1
+        let literalShift = 8 &- lc
+        if remaining > 0 {
+            if rep0 >= to &- low {
+                throw .Corrupt("a match from before the data")
+            }
+
+            let n = remaining < stop &- to ? remaining : stop &- to
+            copyMatch(to: to, distance: rep0 &+ 1, length: n)
+            to = to &+ n
+            remaining = remaining &- n
+        }
+
+        while to < stop && (end &- rc.at >= lzmaMaxInput || isLast && rc.at <= end) {
+            let total = position &+ (to &- base)
+            let posState = total & pbMask
+            if rc.bit(p &+ 2 &* (lzmaIsMatch &+ 16 &* state &+ posState)) == 0 {
+                let previous = to > low ? load8(to &- 1) : 0
+                let literals = p &+ 2 &* (lzmaLiterals &+ 0x300 &* (((total & lpMask) << lc) &+ (previous >> literalShift)))
+                var symbol = 1
+                if state >= 7 {
+                    var matchByte = load8(to &- rep0 &- 1)
+                    while symbol < 0x100 {
+                        let matchBit = matchByte >> 7 & 1
+                        matchByte = matchByte << 1
+                        let b = rc.bit(literals &+ 2 &* (((1 &+ matchBit) << 8) &+ symbol))
+                        symbol = symbol << 1 | b
+                        if matchBit != b {
+                            break
+                        }
+                    }
+                }
+
+                while symbol < 0x100 {
+                    symbol = symbol << 1 | rc.bit(literals &+ 2 &* symbol)
+                }
+
+                store8(symbol & 0xFF, to)
+                to = to &+ 1
+                state = state < 4 ? 0 : (state < 10 ? state &- 3 : state &- 6)
+                continue
+            }
+
+            var count = 0
+            if rc.bit(p &+ 2 &* (lzmaIsRep &+ state)) == 0 {
+                rep3 = rep2
+                rep2 = rep1
+                rep1 = rep0
+                count = rc.length(p &+ 2 &* lzmaLength, posState)
+                state = state < 7 ? 7 : 10
+                let slot = rc.tree(p &+ 2 &* (lzmaSlots &+ 64 &* (count < 3 ? count : 3)), 6)
+                if slot < 4 {
+                    rep0 = slot
+                } else {
+                    let direct = (slot >> 1) &- 1
+                    var distance = (2 | (slot & 1)) << direct
+                    if slot < 14 {
+                        distance = distance &+ rc.reverse(p &+ 2 &* (lzmaSpecial &+ distance &- slot), direct)
+                    } else {
+                        distance = distance &+ (rc.direct(direct &- 4) << 4) &+ rc.reverse(p &+ 2 &* lzmaAlign, 4)
+                    }
+
+                    rep0 = distance & 0xFFFF_FFFF
+                    if rep0 == 0xFFFF_FFFF {
+                        if rc.at > end {
+                            break
+                        }
+
+                        if !allowsEnd {
+                            throw .Corrupt("an end marker where there should be none")
+                        }
+
+                        sawEnd = true
+                        break
+                    }
+                }
+            } else {
+                if rc.bit(p &+ 2 &* (lzmaIsRepG0 &+ state)) == 0 {
+                    if rc.bit(p &+ 2 &* (lzmaIsRep0Long &+ 16 &* state &+ posState)) == 0 {
+                        if rep0 >= to &- low {
+                            if rc.at > end {
+                                break
+                            }
+
+                            throw .Corrupt("a match from before the data")
+                        }
+
+                        state = state < 7 ? 9 : 11
+                        store8(load8(to &- rep0 &- 1), to)
+                        to = to &+ 1
+                        continue
+                    }
+                } else {
+                    var distance = 0
+                    if rc.bit(p &+ 2 &* (lzmaIsRepG1 &+ state)) == 0 {
+                        distance = rep1
+                    } else {
+                        if rc.bit(p &+ 2 &* (lzmaIsRepG2 &+ state)) == 0 {
+                            distance = rep2
+                        } else {
+                            distance = rep3
+                            rep3 = rep2
+                        }
+
+                        rep2 = rep1
+                    }
+
+                    rep1 = rep0
+                    rep0 = distance
+                }
+
+                count = rc.length(p &+ 2 &* lzmaRepLength, posState)
+                state = state < 7 ? 8 : 11
+            }
+
+            count = count &+ 2
+            if rc.at > end {
+                break
+            }
+
+            if rep0 >= to &- low {
+                throw .Corrupt("a match from before the data")
+            }
+
+            if count > stop &- to {
+                if isExact {
+                    throw .Corrupt("a match past the end of the data")
+                }
+
+                remaining = count &- (stop &- to)
+                count = stop &- to
+            }
+
+            copyMatch(to: to, distance: rep0 &+ 1, length: count)
+            to = to &+ count
+        }
+
+        if rc.at > end {
+            isShort = true
+        }
+
+        at = rc.at
+        range = rc.range
+        code = rc.code
+        self.state = state
+        self.rep0 = rep0
+        self.rep1 = rep1
+        self.rep2 = rep2
+        self.rep3 = rep3
+        let written = to &- base
+        position = position &+ written
+        window.end = to
+        return written
+    }
+}
+
+/// A range decoder's range and code, and where its next byte is.
+struct LzmaRange {
+    var range: U32
+    var code: U32
+    var at: Int
+
+    /// One bit by the probability at 'slot', which learns from it.
+    @inline(always)
+    unsafe mutating fn bit(_ slot: Int) -> Int {
+        let probability = load16(slot) unchecked as U32
+        let bound = (range >> 11) &* probability
+        var result = 0
+        if code < bound {
+            range = bound
+            store16((probability &+ ((2048 &- probability) >> 5)) unchecked as Int, slot)
+        } else {
+            range = range &- bound
+            code = code &- bound
+            store16((probability &- (probability >> 5)) unchecked as Int, slot)
+            result = 1
+        }
+
+        if range < 0x0100_0000 {
+            range = range << 8
+            code = code << 8 | (load8(at) unchecked as U32)
+            at = at &+ 1
+        }
+
+        return result
+    }
+
+    /// So many bits, each as likely as not.
+    @inline(always)
+    unsafe mutating fn direct(_ count: Int) -> Int {
+        var bits = 0
+        var i = count
+        while i > 0 {
+            range = range >> 1
+            var t = 0
+            if code >= range {
+                code = code &- range
+                t = 1
+            }
+
+            bits = bits << 1 | t
+            if range < 0x0100_0000 {
+                range = range << 8
+                code = code << 8 | (load8(at) unchecked as U32)
+                at = at &+ 1
+            }
+
+            i = i &- 1
+        }
+
+        return bits
+    }
+
+    /// A number of so many bits, by a tree of probabilities from 'base', the
+    /// most significant first.
+    @inline(always)
+    unsafe mutating fn tree(_ base: Int, _ bits: Int) -> Int {
+        var m = 1
+        var i = 0
+        while i < bits {
+            m = m << 1 | self.bit(base &+ 2 &* m)
+            i = i &+ 1
+        }
+
+        return m &- (1 << bits)
+    }
+
+    /// The same, the least significant first.
+    @inline(always)
+    unsafe mutating fn reverse(_ base: Int, _ bits: Int) -> Int {
+        var m = 1
+        var symbol = 0
+        var i = 0
+        while i < bits {
+            let b = self.bit(base &+ 2 &* m)
+            m = m << 1 | b
+            symbol = symbol | b << i
+            i = i &+ 1
+        }
+
+        return symbol
+    }
+
+    /// A length, less 2, by the coder at 'coder'.
+    @inline(always)
+    unsafe mutating fn length(_ coder: Int, _ posState: Int) -> Int {
+        if self.bit(coder &+ 2 &* lzmaChoice) == 0 {
+            return self.tree(coder &+ 2 &* (lzmaLow &+ 8 &* posState), 3)
+        }
+
+        if self.bit(coder &+ 2 &* lzmaChoice2) == 0 {
+            return 8 &+ self.tree(coder &+ 2 &* (lzmaMid &+ 8 &* posState), 3)
+        }
+
+        return 16 &+ self.tree(coder &+ 2 &* lzmaHigh, 8)
+    }
+}

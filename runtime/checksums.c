@@ -6,14 +6,20 @@
 // times x to the 512 (mod the polynomial), worked out as its two halves times
 // two constants, is added to the lane sixty-four bytes on (Intel's "Fast CRC
 // Computation for Generic Polynomials Using PCLMULQDQ"). The four are then
-// folded into one, and that over any sixteen bytes more. Those sixteen bytes,
-// given to the CRC from a state of zero, give what the whole would have, and
-// tables of eight bytes at a time finish them. One kernel does every
-// polynomial: a reflected CRC's bytes are a little-endian number, the other's
-// a big-endian one.
+// folded into one, and that over any sixteen bytes more; fewer than sixty-four
+// are folded sixteen at a time in one lane. Bytes after the last sixteen are
+// shifted in: the lane and they are sixteen bytes and a few, which are the few,
+// folded, added to the sixteen that end the whole. Those sixteen bytes, given
+// to the CRC from a state of zero, give what the whole would have, and a
+// Barrett reduction (two products more) makes them the register. Where the
+// kind has an instruction of its own (CRC-32C, and CRC-32 on AArch64), the
+// instruction does that and what is under sixty-four bytes; tables of eight
+// bytes at a time do what is under sixteen of the others. One kernel does
+// every polynomial: a reflected CRC's bytes are a little-endian number, the
+// other's a big-endian one.
 //
 // tools/conformance/hashing/constants.py works the constants out and checks
-// the folding against a CRC computed a bit at a time.
+// the folding and the reduction against a CRC computed a bit at a time.
 
 // What 'kind' names, as Sable.IO.Hashing numbers them.
 enum {
@@ -21,6 +27,7 @@ enum {
     CRC_32C = 1,         // Castagnoli's, reflected
     CRC_64_NVME = 2,     // NVM Express's, reflected
     CRC_64_ECMA = 3,     // ECMA-182's, not reflected
+    CRC_64_XZ = 4,       // ECMA-182's, reflected, as xz has it
 };
 
 // For each kind, what a lane's low half and its high half are multiplied by to
@@ -28,11 +35,25 @@ enum {
 // the polynomial, bit-reversed into 64 bits, for a reflected CRC, whose first
 // bytes are the low half; x^512, x^576, x^128 and x^192, aligned to the top,
 // for ECMA-182's, whose first bytes are the high half.
-static const uint64_t crc_constants[4][4] = {
+static const uint64_t crc_constants[5][4] = {
     { 0x653d982200000000, 0xcad38e8f00000000, 0x65673b4600000000, 0x9ba54c6f00000000 },
     { 0x1c19243b00000000, 0x75bba45b00000000, 0x3743f7bd00000000, 0x3171d43000000000 },
     { 0x0c32cdb31e18a84a, 0x62242240ace5045a, 0xeadc41fd2ba3d420, 0x21e9761e252621ac },
     { 0x5f6843ca540df020, 0xddf4b6981205b83f, 0x05f5c3c7eb52fab6, 0x4eb938a7d257740e },
+    { 0x6ae3efbb9dd441f3, 0x081f6054a7842df4, 0xe05dd497ca393ae4, 0xdabe95afc7875f40 },
+};
+
+// For each kind, its Barrett reduction's: what a lane's low half and its high
+// are multiplied by, then the quotient and the polynomial, from x^(64+n) mod
+// P, P less x^n and x^(64+n) / P less x^64 (of a CRC of n bits), bit-reversed
+// into 64 bits for a reflected CRC, and a reflected CRC-32's shifted 31 bits
+// down, so that its register is a half of the lane of its own.
+static const uint64_t crc_barrett[5][4] = {
+    { 0x00000000ccaa009e, 0x00000001db710640, 0x5a72d812fb808b20, 0x00000001db710640 },
+    { 0x000000014cd00bd6, 0x0000000105ec76f0, 0xa434f61c6f5389f8, 0x0000000105ec76f0 },
+    { 0x10f4bb0f129310d6, 0x9a6c9329ac4bc9b5, 0x13f67d194d77cfbb, 0x9a6c9329ac4bc9b5 },
+    { 0x42f0e1eba9ea3693, 0x05f5c3c7eb52fab6, 0x578d29d06cc4f872, 0x42f0e1eba9ea3693 },
+    { 0x6d5f4ad7e3c3afa0, 0xc96c5795d7870f42, 0x4e1f23360b94b1ea, 0xc96c5795d7870f42 },
 };
 
 #if defined(__aarch64__) && !defined(__wasi__)
@@ -108,9 +129,30 @@ SABLE_TARGET_PMULL static inline crc_lane crc_state(uint64_t state, bool reflect
 
 #define crc_xor veorq_u64
 
+// The lane's low half (or high) times a 64-bit polynomial.
+SABLE_TARGET_PMULL static inline crc_lane crc_times(crc_lane x, uint64_t by) {
+    return vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64(x, 0), (poly64_t)by));
+}
+
+SABLE_TARGET_PMULL static inline crc_lane crc_times_high(crc_lane x, uint64_t by) {
+    return vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64(x, 1), (poly64_t)by));
+}
+
+// Each half shifted a bit up.
+#define crc_shifted(x) vshlq_n_u64((x), 1)
+
+SABLE_TARGET_PMULL static inline uint64_t crc_halves(crc_lane x, uint64_t *high) {
+    *high = vgetq_lane_u64(x, 1);
+    return vgetq_lane_u64(x, 0);
+}
+
 // CRC-32 and CRC-32C have instructions of their own, eight bytes at a time.
+static inline bool crc_has_instruction(int64_t kind) {
+    return kind == CRC_32 || kind == CRC_32C;
+}
+
 SABLE_TARGET_PMULL static inline bool crc_by_instruction(int64_t kind, uint64_t *state, const uint8_t *data, int64_t count) {
-    if (kind != CRC_32 && kind != CRC_32C) {
+    if (!crc_has_instruction(kind)) {
         return false;
     }
 
@@ -175,9 +217,28 @@ SABLE_TARGET_PMULL static inline crc_lane crc_state(uint64_t state, bool reflect
 
 #define crc_xor _mm_xor_si128
 
+SABLE_TARGET_PMULL static inline crc_lane crc_times(crc_lane x, uint64_t by) {
+    return _mm_clmulepi64_si128(x, _mm_cvtsi64_si128((long long)by), 0x00);
+}
+
+SABLE_TARGET_PMULL static inline crc_lane crc_times_high(crc_lane x, uint64_t by) {
+    return _mm_clmulepi64_si128(x, _mm_cvtsi64_si128((long long)by), 0x01);
+}
+
+#define crc_shifted(x) _mm_slli_epi64((x), 1)
+
+SABLE_TARGET_PMULL static inline uint64_t crc_halves(crc_lane x, uint64_t *high) {
+    *high = (uint64_t)_mm_extract_epi64(x, 1);
+    return (uint64_t)_mm_cvtsi128_si64(x);
+}
+
 // CRC-32C has an instruction of its own, eight bytes at a time (SSE4.2's).
+static inline bool crc_has_instruction(int64_t kind) {
+    return kind == CRC_32C;
+}
+
 SABLE_TARGET_PMULL static inline bool crc_by_instruction(int64_t kind, uint64_t *state, const uint8_t *data, int64_t count) {
-    if (kind != CRC_32C) {
+    if (!crc_has_instruction(kind)) {
         return false;
     }
 
@@ -201,11 +262,11 @@ SABLE_TARGET_PMULL static inline bool crc_by_instruction(int64_t kind, uint64_t 
 
 // Each kind's tables for eight bytes at a time, made when it is first folded:
 // table[k][i] is what byte i does to the CRC with k bytes after it.
-static uint64_t crc_tables[4][8][256];
-static int crc_tables_made[4];
+static uint64_t crc_tables[5][8][256];
+static int crc_tables_made[5];
 
 static void crc_make_tables(int64_t kind) {
-    static const uint64_t polynomials[4] = { 0xEDB88320, 0x82F63B78, 0x9A6C9329AC4BC9B5, 0x42F0E1EBA9EA3693 };
+    static const uint64_t polynomials[5] = { 0xEDB88320, 0x82F63B78, 0x9A6C9329AC4BC9B5, 0x42F0E1EBA9EA3693, 0xC96C5795D7870F42 };
     uint64_t polynomial = polynomials[kind];
     uint64_t (*table)[256] = crc_tables[kind];
     for (int i = 0; i < 256; i++) {
@@ -273,32 +334,69 @@ SABLE_TARGET_PMULL static uint64_t crc_tail(int64_t kind, uint64_t state, const 
     return crc;
 }
 
-// At least sixty-four bytes, a multiple of sixteen, folded to sixteen at 'out'.
-SABLE_TARGET_PMULL static void crc_fold_all(int64_t kind, uint64_t state, const uint8_t *data, int64_t count, uint8_t *out) {
+// At least sixteen bytes, a multiple of sixteen, folded to a lane of sixteen.
+SABLE_TARGET_PMULL static crc_lane crc_fold_all(int64_t kind, uint64_t state, const uint8_t *data, int64_t count) {
     const uint64_t *k = crc_constants[kind];
     bool reflected = kind != CRC_64_ECMA;
-    poly64x2_t by64 = crc_pair(k[0], k[1]);
     poly64x2_t by16 = crc_pair(k[2], k[3]);
 
     crc_lane x0 = crc_xor(crc_load(data, reflected), crc_state(state, reflected));
-    crc_lane x1 = crc_load(data + 16, reflected);
-    crc_lane x2 = crc_load(data + 32, reflected);
-    crc_lane x3 = crc_load(data + 48, reflected);
-    for (data += 64, count -= 64; count >= 64; data += 64, count -= 64) {
-        x0 = crc_fold(x0, by64, crc_load(data, reflected));
-        x1 = crc_fold(x1, by64, crc_load(data + 16, reflected));
-        x2 = crc_fold(x2, by64, crc_load(data + 32, reflected));
-        x3 = crc_fold(x3, by64, crc_load(data + 48, reflected));
+    data += 16;
+    count -= 16;
+    if (count >= 48) {
+        poly64x2_t by64 = crc_pair(k[0], k[1]);
+        crc_lane x1 = crc_load(data, reflected);
+        crc_lane x2 = crc_load(data + 16, reflected);
+        crc_lane x3 = crc_load(data + 32, reflected);
+        for (data += 48, count -= 48; count >= 64; data += 64, count -= 64) {
+            x0 = crc_fold(x0, by64, crc_load(data, reflected));
+            x1 = crc_fold(x1, by64, crc_load(data + 16, reflected));
+            x2 = crc_fold(x2, by64, crc_load(data + 32, reflected));
+            x3 = crc_fold(x3, by64, crc_load(data + 48, reflected));
+        }
+
+        x0 = crc_fold(x0, by16, x1);
+        x0 = crc_fold(x0, by16, x2);
+        x0 = crc_fold(x0, by16, x3);
     }
 
-    x0 = crc_fold(x0, by16, x1);
-    x0 = crc_fold(x0, by16, x2);
-    x0 = crc_fold(x0, by16, x3);
     for (; count >= 16; data += 16, count -= 16) {
         x0 = crc_fold(x0, by16, crc_load(data, reflected));
     }
 
-    crc_store(out, x0, reflected);
+    return x0;
+}
+
+// The lane with fewer than sixteen bytes after it, as a lane: the first of
+// the lane's bytes, as many as there are after it, folded and added to the
+// sixteen that end the whole (zeros before them change nothing).
+SABLE_TARGET_PMULL static crc_lane crc_shift_in(int64_t kind, crc_lane x, const uint8_t *rest, int64_t count) {
+    const uint64_t *k = crc_constants[kind];
+    bool reflected = kind != CRC_64_ECMA;
+    uint8_t bytes[32] = { 0 };
+    crc_store(bytes + 16 - count, x, reflected);
+    memcpy(bytes + 32 - count, rest, (size_t)count);
+    return crc_fold(crc_load(bytes, reflected), crc_pair(k[2], k[3]), crc_load(bytes + 16, reflected));
+}
+
+// The register sixteen bytes leave, from a state of zero, by Barrett's
+// reduction, the whole in vector registers: see
+// tools/conformance/hashing/constants.py's reduced().
+SABLE_TARGET_PMULL static uint64_t crc_reduce(int64_t kind, crc_lane x) {
+    const uint64_t *k = crc_barrett[kind];
+    crc_lane t = crc_fold(x, crc_pair(k[0], k[1]), crc_state(0, true));
+    uint64_t high;
+    if (kind == CRC_64_ECMA) {
+        crc_lane q = crc_xor(t, crc_times_high(t, k[2]));
+        return crc_halves(crc_xor(t, crc_times_high(q, k[3])), &high);
+    }
+
+    // The low half of (s << 1) mu is that of s mu, shifted a bit up.
+    bool wide = kind == CRC_64_NVME || kind == CRC_64_XZ;
+    crc_lane s = wide ? crc_shifted(t) : t;
+    crc_lane q = crc_xor(s, crc_times(crc_shifted(s), k[2]));
+    uint64_t low = crc_halves(crc_xor(t, crc_times(q, k[3])), &high);
+    return wide ? high << 1 | low >> 63 : high & 0xFFFFFFFF;
 }
 
 #endif
@@ -322,22 +420,27 @@ bool sable_crc_available(void) {
 }
 
 // The CRC's state (not yet complemented) after the bytes at an address, where
-// sable_crc_available says so: what can be, folded, and what is left, and the
-// sixteen bytes the folding leaves, from a state of zero, by instructions or
-// tables.
+// sable_crc_available says so: folded and reduced, or where the kind has an
+// instruction, folded and what is left given to the instruction.
 uint64_t sable_crc_update(int64_t kind, uint64_t state, const void *data, int64_t count) {
 #if defined(SABLE_CRC_HERE)
     const uint8_t *at = data;
-    if (count >= 64) {
-        int64_t whole = count & ~(int64_t)15;
-        uint8_t rest[16];
-        crc_fold_all(kind, state, at, whole, rest);
-        state = crc_tail(kind, 0, rest, 16);
-        at += whole;
-        count -= whole;
+    bool instruction = crc_has_instruction(kind);
+    if (count < (instruction ? 64 : 16)) {
+        return crc_tail(kind, state, at, count);
     }
 
-    return crc_tail(kind, state, at, count);
+    int64_t whole = count & ~(int64_t)15;
+    crc_lane x = crc_fold_all(kind, state, at, whole);
+    at += whole;
+    count -= whole;
+    if (instruction) {
+        uint8_t rest[16];
+        crc_store(rest, x, true);
+        return crc_tail(kind, crc_tail(kind, 0, rest, 16), at, count);
+    }
+
+    return crc_reduce(kind, count > 0 ? crc_shift_in(kind, x, at, count) : x);
 #else
     (void)kind;
     (void)data;

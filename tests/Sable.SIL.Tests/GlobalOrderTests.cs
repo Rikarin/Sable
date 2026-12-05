@@ -229,4 +229,71 @@ public sealed class GlobalOrderTests {
         import Sable.Made
         public let ready: Int[>..] = [through(ReadsNumbers())[1], 1]
         """;
+
+    /// <summary>
+    ///     A static whose initial value calls a function that reads another
+    ///     module's static comes after that static, whichever module the
+    ///     program imports first (#522).
+    /// </summary>
+    [Theory]
+    [InlineData("import Lib.Alpha")]
+    [InlineData("import Lib.Alpha\nimport Lib.Zed")]
+    [InlineData("import Lib.Zed\nimport Lib.Alpha")]
+    public void AStaticIsSetAfterWhatAFunctionItCallsReadsInAnotherModule(string imports) =>
+        Assert.Equal(
+            "[\"light\", \"more\"]\n[\"light\", \"mine\"]\n",
+            Run($"{imports}\nfn main() {{\n    print(Wider.light.names)\n    print(Wider.light(with: [\"mine\"]).names)\n}}", Alpha, Zed)
+        );
+
+    /// <summary>Two modules' statics that need each other through the functions they call are an error (S3411), not a fault (#522).</summary>
+    [Fact]
+    public void StaticsOfTwoModulesThatNeedEachOtherThroughCallsAreAnError() {
+        var diagnostic = Assert.Single(Lowering(
+            "import Lib.Ring\nfn main() { print(Ring.first) }",
+            """
+            module Lib.Ring
+            import Lib.Other
+            public enum Ring {
+                public static let first: Int = Ring.next()
+                static fn next() -> Int { return Other.value + 1 }
+            }
+            """,
+            """
+            module Lib.Other
+            import Lib.Ring
+            public enum Other {
+                public static let value: Int = Other.read()
+                static fn read() -> Int { return Ring.first * 2 }
+            }
+            """));
+        Assert.Equal(ErrorCode.ERR_GlobalInitializationCycle, diagnostic.Code);
+        Assert.Contains("'Ring.first' reads 'Other.value' through 'next()'", diagnostic.Message);
+        Assert.Contains("'Other.value' reads 'Ring.first' through 'read()'", diagnostic.Message);
+    }
+
+    const string Zed = """
+        module Lib.Zed
+        public final class Box {
+            public let names: String[>..]
+            public init(_ names: String[>..]) { self.names = names }
+        }
+        public enum Palette {
+            public static let light: Box = Box(["light"])
+        }
+        """;
+
+    const string Alpha = """
+        module Lib.Alpha
+        import Lib.Zed
+        public enum Wider {
+            public static let light: Box = Wider.light(with: ["more"])
+            public static fn light(with more: String[:]) -> Box {
+                var all = Palette.light.names
+                for name in more {
+                    all.append(name)
+                }
+                return Box(all)
+            }
+        }
+        """;
 }

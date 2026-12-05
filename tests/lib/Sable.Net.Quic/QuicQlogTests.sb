@@ -1,0 +1,158 @@
+module QuicQlogTests
+
+// qlog (draft-ietf-quic-qlog-quic-events): a connection given a sink writes
+// its trace there, JSON-SEQ records of qlog 0.3, the header first, then
+// packets sent and received, their frames, losses and the metrics ACKs
+// change.
+
+import QuicSupport
+import Sable.Concurrency
+import Sable.Net.Quic
+import Sable.Serialize
+import Sable.Testing
+
+@immutable
+final class Kept: QuicQlogSink {
+    let records = Mutex<(String, String)[>..]>([])
+
+    fn write(_ record: String, connection id: String) {
+        records.withLock { $0.append((id, record)) }
+    }
+
+    fn all() -> (String, String)[>..] {
+        return records.withLock { $0 }
+    }
+}
+
+/// The records' JSON objects, each checked to be a JSON-SEQ record.
+fn parsed(_ records: (String, String)[>..], of id: String) throws -> JsonDecoder[>..] {
+    var objects: JsonDecoder[>..] = []
+    for (owner, record) in records {
+        if owner != id {
+            continue
+        }
+
+        try require(record.hasPrefix("\u{1E}") && record.hasSuffix("\n"), record)
+        objects.append(try JsonDecoder.parse(String(record.dropFirst(1).dropLast(1))))
+    }
+
+    return objects
+}
+
+fn names(_ objects: JsonDecoder[>..]) throws -> String[>..] {
+    var names: String[>..] = []
+    for object in objects.dropFirst(1) {
+        names.append(try object.field("name").decodeString())
+    }
+
+    return names
+}
+
+@test
+fn eachEndWritesATraceOfWhatItSendsAndReceives() throws {
+    let identity = QuicTestIdentity()
+    let clientSink = Kept()
+    let serverSink = Kept()
+    var clientOptions = identity.clientOptions()
+    clientOptions.connection.qlog = clientSink
+    var serverOptions = identity.serverOptions()
+    serverOptions.connection.qlog = serverSink
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions)
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(5000))
+    try pair.client.finish(id)
+    expect(pair.run { pair in
+        guard let accepted = pair.server.acceptStream() else {
+            return false
+        }
+
+        return (try? pair.server.read(accepted, upTo: 5001))?.count == 5000
+    })
+
+    let clientRecords = clientSink.all()
+    try require(!clientRecords.isEmpty)
+    let trace = clientRecords[0].0
+    expect(trace.utf8Count >= 16 && trace.allSatisfy { $0.isHexDigit })
+    let client = try parsed(clientRecords, of: trace)
+    // The server's trace is named by the same ODCID: the client's first
+    // Destination Connection ID.
+    let server = try parsed(serverSink.all(), of: trace)
+    try require(client.count > 2 && server.count > 2)
+
+    for (objects, vantage) in [(client, "client"), (server, "server")] {
+        let header = objects[0]
+        expect(try header.field("qlog_version").decodeString() == "0.3")
+        expect(try header.field("qlog_format").decodeString() == "JSON-SEQ")
+        expect(try header.field("trace").field("vantage_point").field("type").decodeString() == vantage)
+        expect(try header.field("trace").field("common_fields").field("ODCID").decodeString() == trace)
+
+        let all = try names(objects)
+        expect(all.contains("transport:packet_sent"))
+        expect(all.contains("transport:packet_received"))
+        expect(all.contains("recovery:metrics_updated"))
+
+        var last = 0.0
+        for object in objects.dropFirst(1) {
+            let time = try object.field("time").decodeFloat()
+            expect(time >= last)
+            last = time
+        }
+    }
+
+    // The client's first packet is an Initial, number 0, with CRYPTO.
+    let first = client[1]
+    expect(try first.field("name").decodeString() == "transport:packet_sent")
+    expect(try first.field("data").field("header").field("packet_type").decodeString() == "initial")
+    expect(try first.field("data").field("header").field("packet_number").decodeInt() == 0)
+    var kinds: String[>..] = []
+    for frame in try first.field("data").field("frames").decodeSequence() {
+        kinds.append(try frame.field("frame_type").decodeString())
+    }
+
+    expect(kinds.contains("crypto"))
+
+    // The server received the client's stream, all 5000 bytes, with its end.
+    var streamed = 0
+    var ended = false
+    for object in server.dropFirst(1) where try object.field("name").decodeString() == "transport:packet_received" {
+        for frame in try object.field("data").field("frames").decodeSequence() where try frame.field("frame_type").decodeString() == "stream" {
+            streamed += try frame.field("length").decodeInt()
+            ended = ended || (try frame.field("fin").decodeBool())
+        }
+    }
+
+    expect(streamed == 5000 && ended)
+}
+
+@test
+fn aLossIsTraced() throws {
+    let identity = QuicTestIdentity()
+    let sink = Kept()
+    var clientOptions = identity.clientOptions()
+    clientOptions.connection.qlog = sink
+    // Every seventeenth of the client's datagrams after the handshake is lost.
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions(), lose: { fromClient, index in fromClient && index > 10 && index % 17 == 0 })
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(20_000))
+    try pair.client.finish(id)
+    expect(pair.run { pair in
+        guard let accepted = pair.server.acceptStream() else {
+            return false
+        }
+
+        return (try? pair.server.read(accepted, upTo: 20_001))?.count == 20_000
+    })
+
+    let all = try names(try parsed(sink.all(), of: sink.all()[0].0))
+    expect(all.contains("recovery:packet_lost"))
+}
+
+@test
+fn noSinkNoTrace() throws {
+    let identity = QuicTestIdentity()
+    var pair = QuicPair(identity)
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    expect(QuicConnectionOptions().qlog == none)
+}

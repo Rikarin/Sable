@@ -1,0 +1,191 @@
+module CommandBufferTests
+
+// CommandBuffer (Sable.Collections.Archetypes): structural changes recorded
+// and played back in order, entities made by the buffer named before they
+// exist, values carried as their bytes, and buffers of threads joined.
+
+import Sable.Collections.Archetypes
+import Sable.Testing
+
+struct Position {
+    var x: F32
+    var y: F32
+    var z: F32
+}
+
+struct Health {
+    var value: I32
+}
+
+@test
+fn commandsArePlayedBackInTheOrderRecorded() {
+    var commands = CommandBuffer()
+    expect(commands.isEmpty)
+    let first = commands.create()
+    let second = commands.create()
+    commands.add(Position(x: 1, y: 2, z: 3), to: first)
+    commands.set(Health(value: 5), on: .Entity(40))
+    commands.add(U8(7), to: second)
+    commands.add(F64(0.25), to: second)
+    commands.remove(Health.self, from: second)
+    commands.destroy(first)
+    assertEqual(commands.count, 8)
+    assertEqual(commands.createdCount, 2)
+
+    var log: String[>..] = []
+    var next: U64 = 100
+    commands.playback(create: {
+        next += 1;
+        return next
+    }) { (command: Command) in
+        log.append("\(command.kind) \(command.entity) \(command.component?.name ?? "-") \(command.bytes.count)")
+        if command.kind == .Add && command.isFor(Position.self) {
+            let p = command.value(as: Position.self)
+            expect(p.x == 1 && p.y == 2 && p.z == 3)
+        }
+
+        if command.kind == .Add && command.isFor(F64.self) {
+            assertEqual(command.value(as: F64.self), 0.25)
+        }
+
+        if command.kind == .Set {
+            assertEqual(command.value(as: Health.self).value, 5)
+        }
+    }
+
+    expect(log == [
+        "Create 101 - 0", "Create 102 - 0", "Add 101 CommandBufferTests.Position 12", "Set 40 CommandBufferTests.Health 4",
+        "Add 102 U8 1", "Add 102 F64 8", "Remove 102 CommandBufferTests.Health 0", "Destroy 101 - 0",
+    ])
+    expect(commands.isEmpty && commands.createdCount == 0)
+}
+
+@test
+fn valuesOfEveryStrideComeBackAsTheyWent() {
+    forAll { (values: I64[>..]) in
+        var commands = CommandBuffer()
+        let target = CommandTarget.Entity(1)
+        for v in values {
+            commands.add(U8.truncating(v), to: target)
+            commands.set(v, on: target)
+            commands.add(I16.truncating(v), to: target)
+        }
+
+        var back: I64[>..] = []
+        var bytes = 0
+        commands.playback(create: { 0 }) { (command: Command) in
+            bytes += command.bytes.count
+            if command.isFor(I64.self) {
+                back.append(command.value(as: I64.self))
+            }
+        }
+
+        expect(back == values)
+        assertEqual(bytes, values.count * 11)
+    }
+}
+
+@test
+fn buffersOfThreadsAreJoinedInOrder() {
+    var main = CommandBuffer()
+    let early = main.create()
+    main.set(U32(1), on: early)
+    var worker = CommandBuffer()
+    let late = worker.create()
+    worker.set(U32(2), on: late)
+    worker.destroy(.Entity(9))
+    main.append(contentsOf: worker)
+    assertEqual(main.count, 5)
+    assertEqual(main.createdCount, 2)
+
+    var seen: String[>..] = []
+    var next: U64 = 0
+    main.playback(create: {
+        next += 1;
+        return next
+    }) { (command: Command) in
+        let value = command.kind == .Set ? "\(command.value(as: U32.self))" : "-"
+        seen.append("\(command.kind) \(command.entity) \(value)")
+    }
+
+    expect(seen == ["Create 1 -", "Set 1 1", "Create 2 -", "Set 2 2", "Destroy 9 -"])
+}
+
+@test
+fn aBufferIsKeptForTheNextFrame() {
+    var commands = CommandBuffer()
+    commands.destroy(.Entity(1))
+    commands.removeAll()
+    expect(commands.isEmpty)
+    _ = commands.create()
+    var made = 0
+    commands.playback(create: {
+        made += 1;
+        return 5
+    }) { _ in }
+
+    assertEqual(made, 1)
+}
+
+@test
+fn aTargetIsAValue() {
+    let a = CommandTarget.Entity(3)
+    expect(a == .Entity(3) && a != .Entity(4) && a != .Created(3))
+    expect(CommandTarget.Created(1) == .Created(1))
+    assertEqual(a.debugDescription(), "Entity(3)")
+    assertEqual(CommandTarget.Created(2).debugDescription(), "Created(2)")
+}
+
+@test
+fn commandsPlayBackIntoStores() {
+    // An engine's playback in small: entities as rows of two stores, moved
+    // as a component is added.
+    let plain = ColumnStore(ColumnLayout([U64.self]))
+    let healthy = ColumnStore(ColumnLayout([U64.self, Health.self]))
+    var commands = CommandBuffer()
+    for _ in 0..<3 {
+        commands.add(Health(value: 50), to: commands.create())
+    }
+
+    var places: [U64: RowLocation] = [:]
+    var next: U64 = 0
+    commands.playback(create: {
+        next += 1;
+        return next
+    }) { (command: Command) in
+        if command.kind == .Create {
+            let at = plain.append()
+            plain.write(command.entity, at: at)
+            places[command.entity] = at
+        } else if command.kind == .Add {
+            let (now, moved) = plain.move(at: places[command.entity]!, to: healthy)
+            if moved != none {
+                places[plain.read(U64.self, at: places[command.entity]!)] = places[command.entity]!
+            }
+
+            let column = healthy.layout.column(of: command.component!)!
+            healthy.block(at: now.block).setBytes(command.bytes, ofColumn: column, at: now.row, version: 1)
+            places[command.entity] = now
+        }
+    }
+
+    expect(plain.isEmpty && healthy.count == 3)
+    var total = 0
+    healthy.forEach(Health.self) { total += Int($0.value) }
+    assertEqual(total, 150)
+}
+
+@test(traps: "Command.value: a U8 is not a U16")
+fn readingAValueAsAnotherTypeTraps() {
+    var commands = CommandBuffer()
+    commands.add(U8(1), to: .Entity(1))
+    commands.playback(create: { 0 }) { (command: Command) in
+        _ = command.value(as: U16.self)
+    }
+}
+
+@test(traps: "entity 0 to create is not recorded yet")
+fn namingAnEntityNotYetCreatedTraps() {
+    var commands = CommandBuffer()
+    commands.destroy(.Created(0))
+}

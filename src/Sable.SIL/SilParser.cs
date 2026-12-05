@@ -858,6 +858,22 @@ public sealed class SilParser {
 
         if (Current is { Kind: TokenKind.Global, Text: "sil_unowned" }) {
             Next();
+            // '@sil_unowned(unsafe) Node' or '... Node?': an uncounted address.
+            if (Current.Text == "(") {
+                Next();
+                if (Current.Text != "unsafe") {
+                    throw Error("@sil_unowned(...) is '(unsafe)'");
+                }
+
+                Next();
+                Expect(")");
+                return ParseTypeBody() switch {
+                    ClassType unsafeReferent => new UnownedStorageType(unsafeReferent, isUnsafe: true),
+                    EnumType optional when TypeMetadata.OptionalPayload(optional) is ClassType payload => new UnownedStorageType(payload, isUnsafe: true, optional),
+                    _ => throw Error("@sil_unowned(unsafe) needs a class or an optional of one"),
+                };
+            }
+
             return ParseTypeBody() is ClassType referent
                 ? new UnownedStorageType(referent)
                 : throw Error("@sil_unowned needs a class");
@@ -871,6 +887,17 @@ public sealed class SilParser {
             Next();
             Expect(")");
             return new OpaqueType(parameter);
+        }
+
+        // '@flags("ShaderStage", U32)': a '@flags' enum, as its metadata knows it.
+        if (Current is { Kind: TokenKind.Global, Text: "flags" }) {
+            Next();
+            Expect("(");
+            var flagsName = Expect(TokenKind.String, "a '@flags' enum's name").Text;
+            Expect(",");
+            var raw = ParseTypeBody();
+            Expect(")");
+            return new FlagsType(flagsName, raw);
         }
 
         if (Current is { Kind: TokenKind.Global, Text: "thick" }) {
@@ -1361,14 +1388,21 @@ public sealed class SilParser {
             }
 
             case "alloc_ref": {
-                var onStack = Accept("[");
-                if (onStack) {
-                    Expect("stack");
+                var onStack = false;
+                var unassigned = false;
+                while (Accept("[")) {
+                    if (Accept("stack")) {
+                        onStack = true;
+                    } else {
+                        Expect("unassigned");
+                        unassigned = true;
+                    }
+
                     Expect("]");
                 }
 
                 instruction = new AllocRefInst(ParseType() as ClassType
-                    ?? throw new SilParseException("alloc_ref needs a class type", line)) { OnStack = onStack };
+                    ?? throw new SilParseException("alloc_ref needs a class type", line)) { OnStack = onStack, Unassigned = unassigned };
                 break;
             }
 

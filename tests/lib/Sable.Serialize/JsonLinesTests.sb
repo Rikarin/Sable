@@ -1,0 +1,243 @@
+module JsonLinesTests
+
+// JsonLines and Json.elements (Sable.Serialize): JSON values a line, and a
+// top-level array's elements, as they are read; and exact(), which refuses
+// a member no field reads.
+
+import Sable.IO
+import Sable.Serialize
+import Sable.Testing
+
+@derive(Serializable, Equatable, Debug)
+struct Reading {
+    var sensor: String
+    var value: Int
+}
+
+fn utf8(_ text: String) -> U8[>..] {
+    var bytes: U8[>..] = []
+    bytes.append(utf8: text)
+    return bytes
+}
+
+// The bytes, a piece at a time; an empty piece is a failure to read.
+final class Pieces: AsyncReader {
+    var left: U8[>..][>..]
+
+    init(_ text: String, size: Int) {
+        let bytes = utf8(text)
+        left = []
+        var at = 0
+        while at < bytes.count {
+            let end = at + size < bytes.count ? at + size : bytes.count
+            left.append(bytes[at..<end].toArray())
+            at = end
+        }
+    }
+
+    init(chunks: U8[>..][>..]) {
+        left = chunks
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if left.isEmpty {
+            return []
+        }
+
+        let first = left[0]
+        left = left[1..<left.count].toArray()
+        if first.isEmpty {
+            throw IoError.Interrupted
+        }
+
+        return first
+    }
+}
+
+final class Sink: AsyncWriter {
+    var all: U8[>..] = []
+    var fails = false
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        if fails {
+            throw IoError.Interrupted
+        }
+
+        all.append(contentsOf: bytes)
+    }
+}
+
+let readings: String = #"{"sensor": "a", "value": 1}"# + "\n\n" + #"{"sensor": "b", "value": 2}"# + "\r\n   \n" + #"{"sensor": "c", "value": 3}"#
+
+fn lines(_ text: String, size: Int) async throws(JsonStreamError) -> String {
+    var seen: String[>..] = []
+    for try await reading in JsonLines.values(of: Reading.self, reading: Pieces(text, size: size)) {
+        seen.append("\(reading.sensor)=\(reading.value)")
+    }
+
+    return seen.joined(separator: " ")
+}
+
+@test
+fn linesAreEncodedAndDecodedWhole() throws {
+    let all: Reading[>..] = [Reading { sensor: "a", value: 1 }, Reading { sensor: "b", value: 2 }]
+    let text = try JsonLines.encode(all)
+    assertEqual(text, #"{"sensor":"a","value":1}"# + "\n" + #"{"sensor":"b","value":2}"# + "\n")
+    assertEqual(try JsonLines.decode(Reading.self, from: text), all)
+    assertEqual(try JsonLines.decode(Reading.self, from: readings).count, 3)
+    assertEqual(try JsonLines.decode(Int.self, from: ""), [])
+    let nothing: Int[>..] = []
+    assertEqual(try JsonLines.encode(nothing), "")
+}
+
+@test(arguments: [1, 2, 7, 1000])
+fn linesAreDecodedAsTheyAreRead(_ size: Int) async throws {
+    assertEqual(try await lines(readings, size: size), "a=1 b=2 c=3")
+    assertEqual(try await lines(readings + "\n", size: size), "a=1 b=2 c=3")
+}
+
+@test
+fn aBadLineIsReportedByItsNumber() async {
+    await expectThrows(saying: "line 3: $.value: expected an integer, found a string") {
+        _ = try await lines(#"{"sensor": "a", "value": 1}"# + "\n\n" + #"{"sensor": "b", "value": "2"}"#, size: 5)
+    }
+
+    await expectThrows(saying: "line 1: not JSON: line 1, column 2: found 'x' where a value was expected") {
+        _ = try await lines("[x]\n", size: 5)
+    }
+
+    await expectThrows(saying: IoError.Interrupted.description()) {
+        for try await _ in JsonLines.values(of: Int.self, reading: Pieces(chunks: [utf8("1\n"), []])) { }
+    }
+
+    expectThrows(saying: "line 2: $: expected an integer, found a Bool") {
+        _ = try JsonLines.decode(Int.self, from: "1\ntrue")
+    }
+}
+
+@test
+fn eachValueIsWrittenAsALine() async throws {
+    let sink = Sink()
+    try await JsonLines.write(Reading { sensor: "a", value: 1 }, to: sink)
+    let pair: Int[>..] = [1, 2]
+    try await JsonLines.write(pair, to: sink)
+    assertEqual(sink.all.toString(), #"{"sensor":"a","value":1}"# + "\n[1,2]\n")
+    sink.fails = true
+    await expectThrows(saying: IoError.Interrupted.description()) {
+        try await JsonLines.write(1, to: sink)
+    }
+
+    await expectThrows(saying: "the value: $: JSON has no nan") {
+        try await JsonLines.write(F64.nan, to: Sink())
+    }
+}
+
+fn elements(_ text: String, size: Int) async throws(JsonStreamError) -> String {
+    var seen: String[>..] = []
+    for try await reading in Json.elements(of: Reading.self, reading: Pieces(text, size: size)) {
+        seen.append("\(reading.sensor)=\(reading.value)")
+    }
+
+    return seen.joined(separator: " ")
+}
+
+let array: String = #" [ {"sensor": "[a,", "value": 1} ,{"sensor": "\"}", "value": 2},"# + "\n\t" + #"{"sensor": "c\\", "value": 3} ] "#
+
+@test(arguments: [1, 3, 8, 1000])
+fn anArraysElementsAreDecodedAsTheyAreRead(_ size: Int) async throws {
+    assertEqual(try await elements(array, size: size), #"[a,=1 "}=2 c\=3"#)
+    assertEqual(try await elements("[]", size: size), "")
+    var numbers: Int[>..] = []
+    for try await n in Json.elements(of: Int.self, reading: Pieces("[1,22 , 333]", size: size)) {
+        numbers.append(n)
+    }
+
+    assertEqual(numbers, [1, 22, 333])
+}
+
+@test(arguments: [
+    ("{}", "byte 0: found something other than an array"),
+    ("[1 2]", "$[0]: not JSON: line 1, column 3: text after the value"),
+    ("[1 }", "byte 3: ',' or ']' was expected"),
+    ("[1,]", "byte 3: a value was expected"),
+    ("[,1]", "byte 1: a value was expected"),
+    ("[1", "byte 2: the text ends inside the array"),
+    ("[1] x", "byte 4: text after the array"),
+    ("", "byte 0: the text ends inside the array"),
+    (#"[1, "a"]"#, "$[1]: $: expected an integer, found a string"),
+    ("[1, tru]", "$[1]: not JSON: line 1, column 4: the text ends where 'true' was expected"),
+])
+fn anArrayThatIsNotOneIsRefusedWhereItStops(_ text: String, _ why: String) async {
+    await expectThrows(saying: why) {
+        for try await _ in Json.elements(of: Int.self, reading: Pieces(text, size: 2)) { }
+    }
+}
+
+@derive(Serializable)
+struct Outer {
+    var name: String
+    var inner: Reading
+    var tags: [String: Int]
+    var list: Reading[>..]
+}
+
+@test
+fn exactRefusesAMemberNoFieldReads() throws {
+    let good = #"{"name": "n", "inner": {"sensor": "s", "value": 1}, "tags": {"x": 1}, "list": [{"sensor": "t", "value": 2}]}"#
+    _ = try Json.decode(Outer.self, from: good, options: exact())
+    let extra = #"{"name": "n", "inner": {"sensor": "s", "value": 1, "unit": "C"}, "tags": {}, "list": []}"#
+    _ = try Json.decode(Outer.self, from: extra)
+    expectThrows(saying: "$.inner: 'unit' is not a member of the type") {
+        _ = try Json.decode(Outer.self, from: extra, options: exact())
+    }
+
+    let inList = #"{"name": "n", "inner": {"sensor": "s", "value": 1}, "tags": {}, "list": [{"sensor": "t", "value": 2, "x": {"deep": 1}}]}"#
+    expectThrows(saying: "$.list[0]: 'x' is not a member of the type") {
+        _ = try Json.decode(Outer.self, fromBytes: utf8(inList), options: exact())
+    }
+
+    expectThrows(saying: "not JSON: line 1, column 15: the key \"name\" appears twice") {
+        _ = try Json.decode(Outer.self, from: #"{"name": "n", "name": "m"}"#, options: exact())
+    }
+}
+
+@test
+fn aDecoderSaysWhatWasNotRead() throws {
+    let root = try JsonDecoder.parse(#"{"a": 1, "b": [{"c": 2}]}"#, options: ParseOptions(rejectUnknownMembers: true))
+    _ = try root.field("a").decodeInt()
+    expectThrows(saying: "$: 'b' is not a member of the type") {
+        try root.requireEveryMemberRead()
+    }
+
+    _ = try root.field("b").decodeSequence()
+    expectThrows(saying: "$.b[0]: 'c' is not a member of the type") {
+        try root.requireEveryMemberRead()
+    }
+
+    _ = try root.field("b").element(0).decodeMap()
+    try root.requireEveryMemberRead()
+    try (try JsonDecoder.parse("{\"a\": 1}")).requireEveryMemberRead()
+}
+
+@derive(Serializable, Equatable, Debug)
+@serialize(untagged)
+union Either {
+    Pair(a: Int, b: String)
+    Single(a: Int)
+}
+
+@test
+fn whatAFailedCaseReadIsNotRead() throws {
+    // Pair reads 'b' and fails at it; Single takes the value, without 'b'.
+    let text = #"{"a": 1, "b": 2}"#
+    assertEqual(try Json.decode(Either.self, from: text), .Single(a: 1))
+    expectThrows(saying: "$: 'b' is not a member of the type") {
+        _ = try Json.decode(Either.self, from: text, options: exact())
+    }
+
+    assertEqual(try Json.decode(Either.self, from: #"{"a": 1, "b": "x"}"#, options: exact()), .Pair(a: 1, b: "x"))
+    assertEqual(try Json.decode(Either.self, from: #"{"a": 1}"#, options: exact()), .Single(a: 1))
+    let nested = #"[{"a": 1}, {"a": 2, "b": "y"}]"#
+    let both: Either[>..] = [.Single(a: 1), .Pair(a: 2, b: "y")]
+    assertEqual(try Json.decode(Either[>..].self, from: nested, options: exact()), both)
+}

@@ -1,0 +1,317 @@
+module Sable.IO.Compression
+
+// Snappy's raw format: the length decompressed, as a varint, then literals
+// and copies of 1 to 64 bytes from up to 2^32 back, by a tag each. What is
+// compressed is cut into fragments of 64 KiB, which match nothing outside
+// them, as Google's snappy does.
+
+/// Bytes at an address compressed to Snappy's elements, without the length:
+/// the tables of hashes of each fragment are made anew.
+final class SnappyMatcher {
+    let table: Block
+
+    static let fragment = 65536
+
+    init() {
+        table = Block(count: 2 * 16384)
+    }
+
+    @inline(always)
+    static unsafe fn hash(_ address: Int, _ shift: U32) -> Int {
+        return ((load32(address) &* 0x1E35_A7BD) >> shift) unchecked as Int
+    }
+
+    /// The bytes from 'start' to 'end' compressed at 'output': where they end.
+    unsafe fn compress(from start: Int, to end: Int, into output: Int) -> Int {
+        var op = output
+        var at = start
+        while at < end {
+            let stop = end &- at < SnappyMatcher.fragment ? end : at &+ SnappyMatcher.fragment
+            op = self.compressFragment(at, stop, op)
+            at = stop
+        }
+
+        return op
+    }
+
+    unsafe fn compressFragment(_ start: Int, _ end: Int, _ output: Int) -> Int {
+        var op = output
+        let count = end &- start
+        if count < 15 {
+            return SnappyMatcher.literal(op, start, count)
+        }
+
+        // A table of 256 to 16384 places, as many as the fragment wants.
+        var log = 8
+        while log < 14 && 1 << log < count {
+            log = log &+ 1
+        }
+
+        let table = self.table.address
+        fillBytes(table, with: 0, 2 << log)
+        let shift = U32(32 - log)
+        let limit = end &- 15
+        var nextEmit = start
+        var ip = start &+ 1
+        var nextHash = SnappyMatcher.hash(ip, shift)
+        while true {
+            // A match found, a step further each time 32 are not.
+            var skip = 32
+            var next = ip
+            var candidate = 0
+            while true {
+                ip = next
+                let slot = table &+ 2 &* nextHash
+                let between = skip >> 5
+                skip = skip &+ 1
+                next = ip &+ between
+                if next > limit {
+                    return SnappyMatcher.literal(op, nextEmit, end &- nextEmit)
+                }
+
+                nextHash = SnappyMatcher.hash(next, shift)
+                candidate = start &+ load16(slot)
+                store16(ip &- start, slot)
+                if load32(ip) == load32(candidate) {
+                    break
+                }
+            }
+
+            op = SnappyMatcher.literal(op, nextEmit, ip &- nextEmit)
+            while true {
+                let length = 4 &+ matchLength(candidate &+ 4, ip &+ 4, from: 0, most: end &- ip &- 4)
+                op = SnappyMatcher.copy(op, ip &- candidate, length)
+                ip = ip &+ length
+                nextEmit = ip
+                if ip >= limit {
+                    return SnappyMatcher.literal(op, nextEmit, end &- nextEmit)
+                }
+
+                store16(ip &- 1 &- start, table &+ 2 &* SnappyMatcher.hash(ip &- 1, shift))
+                let slot = table &+ 2 &* SnappyMatcher.hash(ip, shift)
+                candidate = start &+ load16(slot)
+                store16(ip &- start, slot)
+                if load32(ip) != load32(candidate) {
+                    break
+                }
+            }
+
+            ip = ip &+ 1
+            nextHash = SnappyMatcher.hash(ip, shift)
+        }
+    }
+
+    /// Literals written at 'address': where they end. None are nothing.
+    static unsafe fn literal(_ address: Int, _ from: Int, _ count: Int) -> Int {
+        if count == 0 {
+            return address
+        }
+
+        var op = address
+        let n = count &- 1
+        if n < 60 {
+            store8(n << 2, op)
+            op = op &+ 1
+            if count <= 16 {
+                copy16(from: from, to: op)
+                return op &+ count
+            }
+        } else {
+            let size = n < 256 ? 1 : (n < 65536 ? 2 : (n < 16_777_216 ? 3 : 4))
+            store8((59 &+ size) << 2, op)
+            store32(n unchecked as U32, op &+ 1)
+            op = op &+ 1 &+ size
+        }
+
+        copyBytes(from: from, to: op, count)
+        return op &+ count
+    }
+
+    /// A copy of 'length' bytes from 'distance' back, below 65536, written at
+    /// 'address' as one or more: where they end.
+    static unsafe fn copy(_ address: Int, _ distance: Int, _ length: Int) -> Int {
+        var op = address
+        var left = length
+        while left >= 68 {
+            op = SnappyMatcher.copy2(op, distance, 64)
+            left = left &- 64
+        }
+
+        if left > 64 {
+            op = SnappyMatcher.copy2(op, distance, 60)
+            left = left &- 60
+        }
+
+        if left < 12 && distance < 2048 {
+            store8(1 | (left &- 4) << 2 | (distance >> 8) << 5, op)
+            store8(distance & 0xFF, op &+ 1)
+            return op &+ 2
+        }
+
+        return SnappyMatcher.copy2(op, distance, left)
+    }
+
+    @inline(always)
+    static unsafe fn copy2(_ address: Int, _ distance: Int, _ length: Int) -> Int {
+        store8(2 | (length &- 1) << 2, address)
+        store16(distance, address &+ 1)
+        return address &+ 3
+    }
+}
+
+/// The most bytes so many can be compressed to, without the length before
+/// them: snappy's MaxCompressedLength.
+@inline(always)
+fn snappyBound(_ count: Int) -> Int {
+    return 32 + count + count / 6
+}
+
+/// Elements at 'ip' of 'count' bytes decompressed at 'op', to exactly
+/// 'length' bytes: 0, or below zero what is wrong (see snappyProblem). Up to
+/// 32 bytes past the output may be written, and past the input read where
+/// there is 'slack'.
+unsafe fn snappyDecode(_ ip: Int, _ count: Int, into op: Int, length: Int, slack: Bool) -> Int {
+    var at = ip
+    var to = op
+    let end = ip &+ count
+    let stop = op &+ length
+    // Where 16 bytes may be read at once.
+    let safe = slack ? end : end &- 16
+    while at < end {
+        let tag = load8(at)
+        at = at &+ 1
+
+        // A short literal, or a copy of 1 or 2 bytes' distance from 8 back or
+        // more, far from either end: 16 bytes at a time.
+        if at < safe && stop &- to >= 16 {
+            let kind = tag & 3
+            if kind == 0 && tag < 60 << 2 && (tag >> 2) < 16 {
+                let size = (tag >> 2) &+ 1
+                if size <= end &- at {
+                    copy16(from: at, to: to)
+                    at = at &+ size
+                    to = to &+ size
+                    continue
+                }
+            } else if kind == 1 {
+                let distance = (tag >> 5) << 8 | load8(at)
+                if distance >= 8 && distance <= to &- op {
+                    let from = to &- distance
+                    copy8(from: from, to: to)
+                    copy8(from: from &+ 8, to: to &+ 8)
+                    at = at &+ 1
+                    to = to &+ 4 &+ (tag >> 2 & 7)
+                    continue
+                }
+            } else if kind == 2 && tag < 16 << 2 && at &+ 2 <= end {
+                let distance = load16(at)
+                if distance >= 8 && distance <= to &- op {
+                    let from = to &- distance
+                    copy8(from: from, to: to)
+                    copy8(from: from &+ 8, to: to &+ 8)
+                    at = at &+ 2
+                    to = to &+ (tag >> 2) &+ 1
+                    continue
+                }
+            }
+        }
+
+        var size = 0
+        var distance = 0
+        match tag & 3 {
+            case 0 => {
+                size = tag >> 2
+                if size >= 60 {
+                    let n = size &- 59
+                    if end &- at < n {
+                        return -1
+                    }
+
+                    size = (load32(at) unchecked as Int) & ((1 << (8 &* n)) &- 1)
+                    at = at &+ n
+                }
+
+                size = size &+ 1
+                if size > end &- at {
+                    return -1
+                }
+
+                if size > stop &- to {
+                    return -3
+                }
+
+                copyBytes(from: at, to: to, size)
+                at = at &+ size
+                to = to &+ size
+                continue
+            }
+            case 1 => {
+                if at >= end {
+                    return -1
+                }
+
+                size = 4 &+ (tag >> 2 & 7)
+                distance = (tag >> 5) << 8 | load8(at)
+                at = at &+ 1
+            }
+            case 2 => {
+                if end &- at < 2 {
+                    return -1
+                }
+
+                size = (tag >> 2) &+ 1
+                distance = load16(at)
+                at = at &+ 2
+            }
+            case _ => {
+                if end &- at < 4 {
+                    return -1
+                }
+
+                size = (tag >> 2) &+ 1
+                distance = load32(at) unchecked as Int
+                at = at &+ 4
+            }
+        }
+
+        if distance == 0 || distance > to &- op {
+            return -2
+        }
+
+        if size > stop &- to {
+            return -3
+        }
+
+        copyMatch(to: to, distance: distance, length: size)
+        to = to &+ size
+    }
+
+    return to == stop ? 0 : -4
+}
+
+/// What a negative result of snappyDecode says.
+fn snappyProblem(_ code: Int) -> CompressionError {
+    return match code {
+        case -1 => .Corrupt("an element cut short")
+        case -2 => .Corrupt("a copy from before the data")
+        case -3 => .Corrupt("more bytes than the length says")
+        case _  => .Corrupt("fewer bytes than the length says")
+    }
+}
+
+/// A varint at the start of the bytes, of at most 32 bits: it and its length,
+/// or none where it is not one.
+fn snappyLength(_ source: U8[:]) -> (Int, Int)? {
+    var value = 0
+    var i = 0
+    while i < 5 && i < source.count {
+        let byte = Int(source[i])
+        value |= (byte & 0x7F) << (7 * i)
+        i += 1
+        if byte < 0x80 {
+            return value > 0xFFFF_FFFF ? none : (value, i)
+        }
+    }
+
+    return none
+}

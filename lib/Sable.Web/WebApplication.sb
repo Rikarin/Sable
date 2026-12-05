@@ -1,0 +1,346 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.Configuration
+import Sable.DependencyInjection
+import Sable.Hosting
+import Sable.Net
+import Sable.Net.Http
+import Sable.Validation
+import Sable.Web.Server
+
+// An application: middleware every request goes through, and routes to the
+// endpoints that answer them. A request is routed first, so that
+// middleware sees its endpoint; the middleware run in the order they were
+// added, each calling the next; the last runs the endpoint (its groups'
+// filters, its own, its handler), or answers 404, or 405 if another method
+// has the path. Each request has a scope of the application's services,
+// disposed of once it is answered.
+
+struct AppState {
+    var middleware: (any Middleware)[>..] = []
+    var endpoints: Endpoint[>..] = []
+
+    /// The router of the endpoints, made again once one is added.
+    var router: Router? = none
+
+    /// What was wrong with a route as it was added.
+    var errors: RouteError[>..] = []
+    var services: ServiceProvider? = none
+}
+
+/// What answers the server's requests: the application's pipeline.
+@immutable
+final class AppCore: HttpServerHandler {
+    let state: Mutex<AppState> = Mutex(AppState())
+
+    init() { }
+
+    async fn handle(_ request: HttpServerRequest) throws -> HttpResponse {
+        return await respond(request)
+    }
+
+    /// The router of the endpoints: `Ambiguous` or `InvalidTemplate` if a
+    /// route is not one, or two cannot be told apart.
+    fn router() throws(RouteError) -> Router {
+        return try state.withLock { (all: inout AppState) throws(RouteError) -> Router in
+            if let error = all.errors.first {
+                throw error
+            }
+
+            if let made = all.router {
+                return made
+            }
+
+            let made = Router()
+            for endpoint in all.endpoints {
+                try made.add(endpoint)
+            }
+
+            all.router = made
+            return made
+        }
+    }
+
+    fn respond(_ request: HttpServerRequest) async -> HttpResponse {
+        guard let services = state.withLock({ $0.services }) else {
+            return await run(request, none)
+        }
+
+        return await services.withAsyncScope { scope in await self.run(request, scope) }
+    }
+
+    fn run(_ request: HttpServerRequest, _ scope: ServiceScope?) async -> HttpResponse {
+        let context = RequestContext(request, services: scope)
+        var response = HttpResponse(.internalServerError)
+        do {
+            let router = try self.router()
+            context.setItem("Sable.Web.Router", router)
+            if let found = router.match(request.method, request.path) {
+                context.endpoint = found.0
+                context.routeValues = found.1
+                request.route = found.0.template.text
+            }
+
+            var next: RequestDelegate = { context in try await AppCore.terminal(context, router) }
+            let middleware = state.withLock { $0.middleware }
+            var i = middleware.count - 1
+            while i >= 0 {
+                let each = middleware[i]
+                let inner = next
+                next = { context in try await each.handle(context, next: Next(inner)) }
+                i -= 1
+            }
+
+            response = try await next(context)
+        } catch {
+            response = AppCore.failure(error, context)
+        }
+
+        for field in context.responseHeaders {
+            response.headers.add(field.name, field.value)
+        }
+
+        return typed(response)
+    }
+
+    /// The endpoint's response; 405 if the path is another method's, 404
+    /// if it is none's.
+    static fn terminal(_ context: RequestContext, _ router: Router) async throws -> HttpResponse {
+        if let endpoint = context.endpoint {
+            return try await endpoint.run(context)
+        }
+
+        let allowed = router.allowed(context.request.path)
+        if !allowed.isEmpty {
+            var response = try ProblemDetails.of(.methodNotAllowed).response(in: context)
+            response.headers.add("Allow", allowed.joined(separator: ", "))
+            return response
+        }
+
+        return try ProblemDetails.of(.notFound).response(in: context)
+    }
+
+    /// What a request whose handling threw is answered: a binding's
+    /// problem, 413 for a body past its limit, else 500 and nothing of why.
+    static fn failure(_ error: any Error, _ context: RequestContext) -> HttpResponse {
+        var problem = ProblemDetails.of(.internalServerError)
+        if context.request.isBodyTooLarge {
+            problem = ProblemDetails.of(.contentTooLarge)
+        } else if let binding = error as? BindingError {
+            problem = ProblemDetails.of(binding.status, detail: binding.description())
+        }
+
+        return (try? problem.response(in: context)) ?? HttpResponse(.internalServerError)
+    }
+}
+
+/// What makes a web application: the host's builder (services,
+/// configuration, logging) and the server's options. ASP.NET Core's
+/// `WebApplicationBuilder`.
+///
+/// ```sable
+/// let builder = WebApplication.builder()
+/// builder.server.endpoints = [.loopback(port: 0)]
+/// builder.services.addSingleton(String.self, value: "a greeting")
+/// ```
+public final class WebApplicationBuilder {
+    /// The host's builder.
+    public let host: ApplicationBuilder
+
+    /// The server's options: where it listens, its limits. With no
+    /// endpoint, it listens where configuration's `Urls` says
+    /// ("http://127.0.0.1:8080;http://[::1]:8080"), else on port 5000 of
+    /// loopback.
+    public var server: HttpServerOptions = HttpServerOptions()
+
+    public init(arguments: String[>..] = []) {
+        host = ApplicationBuilder(arguments: arguments)
+    }
+
+    /// The services each request's scope is of.
+    public var services: ServiceCollection {
+        get {
+            return host.container
+        }
+        set {
+            host.container = newValue
+        }
+    }
+
+    /// The application, its host built.
+    public async fn build() throws -> WebApplication {
+        let core = AppCore()
+        let options = server
+        let made = Mutex<HttpServer?>(none)
+        host.services.add("web", make: { context in
+            core.state.withLock { $0.services = context.container }
+            var given = options
+            if given.endpoints.isEmpty {
+                given.endpoints = WebApplicationBuilder.endpoints(context.configuration.value("urls"))
+            }
+
+            let server = HttpServer(options: given, app: core, clock: context.clock)
+            made.withLock { $0 = server }
+            return server
+        })
+
+        let built = try await host.build()
+        return WebApplication(core, built, made.withLock { $0 })
+    }
+
+    /// The endpoints of `Urls`' text: "http://host:port" each, ';' between
+    /// them; port 5000 of loopback if there is none.
+    ///
+    /// ```sable
+    /// let endpoints = WebApplicationBuilder.endpoints("http://127.0.0.1:8080; http://[::1]:9090")
+    /// assert(endpoints.count == 2 && "\(endpoints[1].address)" == "[::1]:9090")
+    /// assert("\(WebApplicationBuilder.endpoints(none)[0].address)" == "127.0.0.1:5000")
+    /// ```
+    public static fn endpoints(_ urls: String?) -> ServerEndpoint[>..] {
+        var found: ServerEndpoint[>..] = []
+        for part in (urls ?? "").split(';') {
+            let text = part.trimmed().toString()
+            guard let url = try? Url.parse(text) else {
+                continue
+            }
+
+            let port = url.port ?? (url.scheme == "https" ? 443 : 80)
+            if url.hostname == "localhost" {
+                found.append(ServerEndpoint.loopback(port: port))
+            } else if url.hostname == "*" || url.hostname == "0.0.0.0" {
+                found.append(ServerEndpoint.any(port: port))
+            } else if let address = try? IpAddress.parse(url.hostname.replacing("[", with: "").replacing("]", with: "")) {
+                found.append(ServerEndpoint(SocketAddress(address, port: port)))
+            }
+        }
+
+        if found.isEmpty {
+            found.append(ServerEndpoint.loopback(port: 5000))
+        }
+
+        return found
+    }
+}
+
+/// A web application: middleware and routes, served by an `HttpServer`
+/// that its host runs. ASP.NET Core's `WebApplication` of minimal APIs;
+/// axum's `Router` with its server.
+///
+/// One made by `WebApplication()` has no host and no server: its requests
+/// are given to `handle`, as a test gives them.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.use { context, next in
+///     var response = try await next.run(context)
+///     response.headers.add("X-Seen", "yes")
+///     return response
+/// }
+/// app.get("/items/{id:int}") { (id: RouteValue<Int>) in JsonBody(id.value * 2) }.named("item")
+/// let response = await app.handle(HttpServerRequest(.get, "/items/21"))
+/// assert(response.headers["X-Seen"] == "yes" && try! await response.body.text() == "42")
+/// assert((await app.handle(HttpServerRequest(.get, "/nothing"))).status == .notFound)
+/// assert((await app.handle(HttpServerRequest(.delete, "/items/1"))).status == .methodNotAllowed)
+/// assert(app.url(name: "item", ["id": "5"]) == "/items/5")
+/// ```
+@immutable
+public final class WebApplication: RouteBuilder {
+    let core: AppCore
+
+    /// The host that runs it; none for one made by `WebApplication()`.
+    public let host: Sable.Hosting.Host?
+
+    /// The server that serves it; none for one made by `WebApplication()`.
+    public let server: HttpServer?
+
+    init(_ core: AppCore, _ host: Sable.Hosting.Host?, _ server: HttpServer?) {
+        self.core = core
+        self.host = host
+        self.server = server
+    }
+
+    /// An application of no host and no server, whose requests' scopes are
+    /// of the services, if it is given any.
+    public convenience init(services: ServiceProvider? = none) {
+        let core = AppCore()
+        core.state.withLock { $0.services = services }
+        self.init(core, none, none)
+    }
+
+    /// A builder of an application, of the program's arguments.
+    public static fn builder(arguments: String[>..] = []) -> WebApplicationBuilder {
+        return WebApplicationBuilder(arguments: arguments)
+    }
+
+    /// The middleware added, after those added before.
+    public fn use(_ middleware: any Middleware) {
+        core.state.withLock { $0.middleware.append(middleware) }
+    }
+
+    /// The closure added as a middleware.
+    public fn use(_ body: @escaping @Sendable async (RequestContext, Next) throws -> HttpResponse) {
+        use(ClosureMiddleware(body))
+    }
+
+    /// A group of routes under the prefix.
+    public fn group(_ base: String) -> RouteGroup {
+        return RouteGroup(self, base)
+    }
+
+    public fn addEndpoint(_ methods: HttpMethod[:], _ pattern: String, _ body: @escaping @Sendable RequestDelegate) -> Endpoint {
+        var template = RouteTemplate(text: pattern, segments: [.Literal(pattern)])
+        var failure: RouteError? = none
+        do {
+            template = try RouteTemplate.parse(pattern)
+        } catch {
+            failure = error
+        }
+
+        let endpoint = Endpoint(template, methods: methods, body)
+        core.state.withLock { all in
+            all.endpoints.append(endpoint)
+            all.router = none
+            if let error = failure {
+                all.errors.append(error)
+            }
+        }
+
+        return endpoint
+    }
+
+    /// The router of its routes: `Ambiguous` if two answer the same
+    /// requests, `InvalidTemplate` if one's template is not one.
+    public fn routes() throws(RouteError) -> Router {
+        return try core.router()
+    }
+
+    /// The path of the endpoint of the name, of the values.
+    public fn url(name: String, _ values: Dictionary<String, String> = Dictionary<String, String>()) -> String? {
+        return (try? core.router())?.url(name: name, values)
+    }
+
+    /// Its response to the request, through its middleware and routes.
+    public fn handle(_ request: HttpServerRequest) async -> HttpResponse {
+        return await core.respond(request)
+    }
+
+    /// The ports its server listens on, once it has started.
+    public var ports: Int[>..] => server?.ports ?? []
+
+    /// Runs the host, and the server with it, until it is stopped: its
+    /// routes are checked first.
+    public fn run() async throws {
+        _ = try routes()
+        guard let running = host else {
+            return
+        }
+
+        try await running.run()
+    }
+
+    /// Asks the host to stop: the server answers the requests under way.
+    public fn stop() {
+        host?.lifetime.requestStop()
+    }
+}

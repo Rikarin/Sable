@@ -167,6 +167,62 @@ public sealed class ExampleProgramTests {
     public void TheEchoServerTalksToItself() =>
         Assert.Equal("hello\n100 of 100 heard themselves\nechoed 995 bytes\n", Run("05-echo-server.sb"));
 
+    [Fact]
+    public void TheTodoApiAnswersItsOwnRequests() =>
+        Assert.Equal(
+            """
+            201 {"id":1,"title":"write the server","done":false}
+            201 {"id":2,"title":"route the requests","done":false}
+            400 {"title":"Bad Request","status":400,"detail":"a todo has a title"}
+            200 {"id":1,"title":"write the server","done":true}
+            200 [{"id":1,"title":"write the server","done":true},{"id":2,"title":"route the requests","done":false}]
+            404 {"title":"Not Found","status":404,"detail":"there is no todo 7"}
+            405 {"title":"Method Not Allowed","status":405}
+
+            """,
+            Run("09-todo-api.sb")
+        );
+
+    [Fact]
+    public void TheOrdersApiOfControllersAnswersItsOwnRequests() =>
+        Assert.Equal(
+            """
+            201 orders.create {"id":1,"item":"tea","quantity":3}
+            201 orders.create {"id":2,"item":"jam","quantity":2}
+            400 - {"type":"https://www.rfc-editor.org/rfc/rfc9110#section-15.5.1","title":"One or more validation errors occurred.","status":400,"instance":"/api/orders","errors":{"item":["'Item' must not be empty."],"quantity":["'Quantity' must be between 1 and 100. You entered 0."]}}
+            403 - {"title":"Forbidden","status":403}
+            200 orders.get {"id":1,"item":"tea","quantity":3}
+            404 orders.get {"title":"Not Found","status":404,"detail":"there is no order 7"}
+            200 orders.list [{"id":1,"item":"tea","quantity":3},{"id":2,"item":"jam","quantity":2}]
+            200 - 2 orders of 5 items
+            400 - {"title":"Bad Request","status":400,"detail":"the API version '3.0' is not supported: one of '1.0', '2.0'"}
+
+            """,
+            Run("10-orders-controllers.sb")
+        );
+
+    [Fact]
+    public void TheChatRoomTalksToItself() =>
+        Assert.Equal(
+            """
+            ada hears: ada joined
+            ada hears: bob joined
+            bob hears: bob joined
+            bob hears: ada: hello, bob
+            ada hears: ada: hello, bob
+            ada hears: bob: hi, ada
+            bob hears: bob: hi, ada
+            ada hears: bob left
+            feed 3: ada: hello, bob
+            feed 4: bob: hi, ada
+            feed 5: bob left
+            feed 6: ada: bye
+            feed 7: ada left
+
+            """,
+            Run("10-chat.sb")
+        );
+
     /// <summary>Run with no pool, for the service: which of its workers serves which request depends on how they interleave.</summary>
     static string Run(string example, IReadOnlyDictionary<string, string>? environment = null) =>
         AssertAgree(File.ReadAllText(Path.Combine(Root, "examples", example)), stepLimit: 50_000_000, environment: environment).Stdout;

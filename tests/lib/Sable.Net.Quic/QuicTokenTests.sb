@@ -1,0 +1,114 @@
+module QuicTokenTests
+
+// NEW_TOKEN (RFC 9000 §8.1.3): a server gives its client a token for next
+// time, which validates the client's address then as a Retry's would.
+
+import QuicSupport
+import Sable.Crypto
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Testing
+import Sable.Time
+
+/// The token in a client's first Initial packet's header.
+fn initialToken(_ datagram: U8[>..]) -> U8[>..] {
+    var at = 5
+    at += 1 + Int(datagram[at])
+    at += 1 + Int(datagram[at])
+    let length = QuicVarint.read(datagram, at: &at)!
+    return datagram[at..<at + length].toArray()
+}
+
+@test
+fn aServerGivesItsClientATokenForNextTime() {
+    let identity = QuicTestIdentity()
+    let cache = QuicTokenCache()
+    var clientOptions = identity.clientOptions()
+    clientOptions.tokenCache = cache
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions(), resetKey: SymmetricKey(pattern(32)))
+    expect(pair.run { pair in pair.client.isEstablished && cache.count(server: "localhost:4433") == 1 })
+
+    // The next connection's first Initial carries it, once.
+    let token = cache.take(server: "localhost:4433")!
+    expect(token.count == 41 && token[0] == 0xFF)
+    cache.add(token, server: "localhost:4433")
+    var next = QuicEngine(host: "localhost", address: serverAddress, options: clientOptions, now: Instant.origin)
+    expect(initialToken(next.poll(now: Instant.origin)!) == token)
+    expect(cache.count(server: "localhost:4433") == 0)
+}
+
+@test
+fn aServerWithNoKeyOrToldNotToGivesNoToken() {
+    let identity = QuicTestIdentity()
+    let cache = QuicTokenCache()
+    var clientOptions = identity.clientOptions()
+    clientOptions.tokenCache = cache
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions())
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    pair.advance(Duration.milliseconds(100))
+    expect(cache.count(server: "localhost:4433") == 0)
+
+    var serverOptions = identity.serverOptions()
+    serverOptions.issuesTokens = false
+    var told = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions, resetKey: SymmetricKey(pattern(32)))
+    expect(told.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    told.advance(Duration.milliseconds(100))
+    expect(cache.count(server: "localhost:4433") == 0)
+}
+
+@test
+fn aTokenLostIsSentAgain() {
+    let identity = QuicTestIdentity()
+    let cache = QuicTokenCache()
+    var clientOptions = identity.clientOptions()
+    clientOptions.tokenCache = cache
+    // Two of the server's datagrams after its first flight are lost; the
+    // token may come twice, where it was taken for lost too soon.
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions(), resetKey: SymmetricKey(pattern(32)), lose: { fromClient, number in !fromClient && (number == 2 || number == 3) })
+    expect(pair.run { pair in cache.count(server: "localhost:4433") >= 1 })
+    expect(pair.dropped == 2)
+}
+
+@test
+fn aListenerTakesATokenOfItsOwnInThePlaceOfARetry() async throws {
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.validatesAddress = true
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let server = Task.spawn { () -> Int in
+        let connection = try! await listener.accept()
+        let stream = try! await connection.acceptStream()
+        let bytes = try! await stream.readAll()
+        try! await stream.write(bytes)
+        stream.finishWriting()
+        try! await stream.flush()
+        return bytes.count
+    }
+
+    let cache = QuicTokenCache()
+    var clientOptions = identity.clientOptions()
+    clientOptions.tokenCache = cache
+    let connection = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: clientOptions)
+    let stream = try await connection.openStream(bidirectional: true)
+    try await stream.write([1, 2, 3])
+    stream.finishWriting()
+    expect(try await stream.readAll() == [1, 2, 3])
+    expect(await server.value == 3)
+    let name = "localhost:\(listener.localAddress.port)"
+    expect(cache.count(server: name) == 1)
+    let token = cache.take(server: name)!
+
+    // An Initial with no token, or a token not of the listener's, is
+    // answered with a Retry; with the token, by the connection itself.
+    let ping: U8[>..] = [0x01]
+    let retry = try require(try await ask(listener, initialDatagram(destination: pattern(8), source: [9, 9, 9, 9], frames: ping)))
+    expect((retry[0] & 0x30) == 0x30)
+    var forged = token
+    forged[forged.count - 1] ^= 1
+    let refused = try require(try await ask(listener, initialDatagram(destination: pattern(8), source: [9, 9, 9, 9], frames: ping, token: forged)))
+    expect((refused[0] & 0x30) == 0x30)
+    let taken = try require(try await ask(listener, initialDatagram(destination: [7, 7, 7, 7, 7, 7, 7, 7], source: [9, 9, 9, 9], frames: ping, token: token)))
+    expect((taken[0] & 0xB0) == 0x80)
+    await connection.close(errorCode: 0)
+    listener.close()
+}

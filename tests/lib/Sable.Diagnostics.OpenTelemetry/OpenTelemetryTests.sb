@@ -1,0 +1,159 @@
+module OpenTelemetryTests
+
+// OpenTelemetry, the SDK set up (Sable.Diagnostics.OpenTelemetry): run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+// Each test shuts what it set up down: its listener and its reader are the
+// process's.
+
+import OtelSupport
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+
+fn options(_ fake: FakeHttpHandler) -> OpenTelemetryOptions {
+    var options = OpenTelemetryOptions(resource: Resource([KeyValue("service.name", "tests")]))
+    options.exporter = OtlpExporter(resource: options.resource, pipeline: fake)
+    options.spanInterval = Duration.seconds(3600)
+    options.metricInterval = Duration.seconds(3600)
+    return options
+}
+
+@test
+fn everySignalIsSentByFlushAndShutdown() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let otel = OpenTelemetry(options(fake))
+    expect(otel.spanProcessor != none && otel.metricReader != none && otel.exporter != none)
+    expect(otel.propagator.fields == ["traceparent", "tracestate"])
+    let counter = Meter("otel-tests").counter("otel.tests.done")
+    let log = LoggerFactory(sinks: [otel.logSink]).logger("otel")
+    Tracer("otel-tests").withSpan("work") { _ in
+        counter.add(1)
+        log.info("inside")
+    }
+
+    await otel.flush()
+    let paths = fake.requests.map { $0.url.path }
+    expect(paths.contains("/v1/traces") && paths.contains("/v1/metrics") && paths.contains("/v1/logs"), "\(paths)")
+    await otel.shutdown()
+    await otel.shutdown()
+    expect(!Tracing.isListening)
+}
+
+// Traces with headers of their own and logs as JSON: each by an exporter
+// of its own, metrics by the one of the general settings.
+@test
+fn aSignalSetApartIsSentByAnExporterOfItsOwn() async {
+    let collector = TestCollector()
+    let serving = collector.serve(connections: 3)
+    var set = OpenTelemetryOptions(resource: Resource([KeyValue("service.name", "tests")]))
+    set.endpoint = collector.endpoint
+    set.headers.add("X-All", "1")
+    set.tracesOtlp.headers = HttpHeaders([HttpField("X-Traces", "1")])
+    set.logsOtlp.exportProtocol = .HttpJson
+    set.spanInterval = Duration.seconds(3600)
+    set.metricInterval = Duration.seconds(3600)
+    set.runtimeMetrics = false
+    let otel = OpenTelemetry(set)
+    expect(otel.exporter !== otel.metricsExporter && otel.exporter !== otel.logsExporter && otel.metricsExporter !== otel.logsExporter)
+    let counter = Meter("otel-apart").counter("otel.apart.done")
+    let log = LoggerFactory(sinks: [otel.logSink]).logger("otel")
+    Tracer("otel-apart").withSpan("work") { _ in
+        counter.add(1)
+        log.info("inside")
+    }
+
+    await otel.shutdown()
+    await serving.value
+    let traces = collector.requests.filter { $0.path == "/v1/traces" }
+    let metrics = collector.requests.filter { $0.path == "/v1/metrics" }
+    let logs = collector.requests.filter { $0.path == "/v1/logs" }
+    require(traces.count == 1 && metrics.count >= 1 && logs.count == 1, "\(collector.requests.map { $0.path })")
+    expect(traces[0].headers["X-Traces"] == "1" && traces[0].headers["X-All"] == none)
+    expect(traces[0].headers["Content-Type"] == "application/x-protobuf")
+    expect(metrics[0].headers["X-All"] == "1" && metrics[0].headers["Content-Type"] == "application/x-protobuf")
+    expect(logs[0].headers["X-All"] == "1" && logs[0].headers["Content-Type"] == "application/json")
+}
+
+@test
+fn aDisabledSdkDoesNothing() async {
+    let fake = FakeHttpHandler()
+    var disabled = options(fake)
+    disabled.disabled = true
+    let otel = OpenTelemetry(disabled)
+    expect(otel.exporter == none && otel.spanProcessor == none && otel.metricReader == none)
+    expect(!Tracing.isListening)
+    otel.logSink.write(LogRecord(level: .Info, name: "n", message: "m", fields: []))
+    await otel.flush()
+    await otel.shutdown()
+    expect(fake.requests.isEmpty)
+}
+
+@test
+fn aSignalNotExportedIsNotListenedFor() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var fewer = options(fake)
+    fewer.traces = false
+    fewer.metrics = false
+    fewer.logs = false
+    let otel = OpenTelemetry(fewer)
+    expect(otel.spanProcessor == none && otel.metricReader == none)
+    expect(!Tracing.isListening)
+    otel.logSink.write(LogRecord(level: .Info, name: "n", message: "m", fields: []))
+    await otel.shutdown()
+    expect(fake.requests.isEmpty)
+}
+
+@test
+fn aViewsBucketsAreThoseOfItsHistogram() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var bucketed = options(fake)
+    bucketed.view("otel.tests.latency", buckets: .Explicit(boundaries: [1.0]))
+    bucketed.view("otel.tests.*", buckets: .Explicit(boundaries: [2.0]))
+    let otel = OpenTelemetry(bucketed)
+    let latency = Meter("otel-tests").histogram("otel.tests.latency")
+    latency.record(0.5)
+    let data = otel.metricReader!.collect().filter { $0.name == "otel.tests.latency" }
+    if case .Histogram(let h) = data[0].points[0].value {
+        expect(h.boundaries == [1.0])
+    } else {
+        expect(false, "not a histogram")
+    }
+
+    await otel.shutdown()
+    Metrics.setBuckets(none, for: "otel.tests.latency")
+}
+
+@test
+fn configureReadsTheEnvironmentThenTheClosure() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let otel = OpenTelemetry.configure { o in
+        o.traces = false
+        o.metrics = false
+        o.exporter = OtlpExporter(resource: o.resource, pipeline: fake)
+    }
+
+    expect(!otel.options.traces)
+    await otel.shutdown()
+}
+
+@test
+fn theSdkSetsTheLibrarysPropagatorExemplarsAndRuntimeMeterUntilItIsShutDown() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var set = options(fake)
+    set.propagator = B3Propagator(singleHeader: true)
+    let otel = OpenTelemetry(set)
+    expect(Instrumentation.propagator.fields == ["b3"])
+    expect(Metrics.exemplarFilter == .TraceBased)
+    let names = otel.metricReader!.collect().map { $0.name }
+    expect(names.contains("sable.memory.live_objects") && names.contains("sable.tasks.alive"))
+    await otel.shutdown()
+    expect(Instrumentation.propagator.fields == ["traceparent", "tracestate"])
+    expect(Metrics.exemplarFilter == .AlwaysOff)
+}

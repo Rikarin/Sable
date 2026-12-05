@@ -75,6 +75,36 @@ public sealed class ExpressionFormTests {
             static e => e.Code == ErrorCode.ERR_NoMatchingOverload
         );
 
+    // #505: a '@flags' literal is of the enum its elements are of, and a
+    // parameter of another enum does not take it.
+    [Fact]
+    public void AFlagsLiteralOfAnotherEnumIsNoArgument() {
+        var error = Assert.Single(ErrorsIn(
+            """
+            @flags
+            enum Stage: U32 {
+                None = 0
+                Vertex = 1
+                Fragment = 2
+            }
+
+            @flags
+            enum Usage: U32 {
+                None = 0
+                Copy = 1
+            }
+
+            fn take(_ usage: Usage) { }
+
+            fn f() {
+                take([Stage.Vertex, .Fragment])
+            }
+            """
+        ));
+        Assert.Equal(ErrorCode.ERR_NoMatchingOverload, error.Code);
+        Assert.Contains("argument 1 holds flags that are not 'Usage'", error.Message, StringComparison.Ordinal);
+    }
+
     // ---- 'if' as a value ------------------------------------------------------
 
     static string TypeOfIf(string source) {

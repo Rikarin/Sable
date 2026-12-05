@@ -1,0 +1,121 @@
+module Http3Bench
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Quic
+import Sable.Net.Tls
+import Sable.Testing
+
+// HttpClient over loopback HTTP/3, a client and a server in one process,
+// the server's certificate of P-256 and pinned by the client: "requests"
+// sends so many GETs one after another on the connection the client keeps,
+// each answered with 64 bytes; "download" GETs one body of so many bytes.
+// The server is HTTP/3 at its barest, over the library's QUIC: its control
+// stream with empty SETTINGS, each request read to its end and answered
+// with a HEADERS frame of :status 200 (the QPACK static table's entry 25)
+// and a DATA frame of the body made once. What it comes to is the bytes
+// the client read. The URL names 127.0.0.1, not localhost, whose IPv6
+// address the client tries first and waits on.
+
+fn answer(_ stream: QuicStream, _ response: U8[:]) async {
+    do {
+        _ = try await stream.readAll()
+        try await stream.write(response)
+        stream.finishWriting()
+    } catch {
+        return
+    }
+}
+
+fn serve(_ listener: QuicListener, _ requests: Int, _ bodySize: Int) async {
+    guard let connection = try? await listener.accept() else {
+        return
+    }
+
+    // The control stream: its type, and SETTINGS of nothing.
+    guard let control = try? await connection.openStream(bidirectional: false) else {
+        return
+    }
+
+    _ = try? await control.write([0x00, 0x04, 0x00])
+    var response: U8[>..] = [0x01, 0x03, 0x00, 0x00, 0xD9]
+    QuicVarint.append(0x00, to: &response)
+    QuicVarint.append(bodySize, to: &response)
+    response.append(repeating: 120, count: bodySize)
+    var answered = 0
+    // The client's control and QPACK streams, kept: one let go is stopped,
+    // which ends the connection.
+    var kept: QuicStream[>..] = []
+    while answered < requests {
+        guard let stream = try? await connection.acceptStream() else {
+            break
+        }
+
+        if !stream.isBidirectional {
+            kept.append(stream)
+            continue
+        }
+
+        let one = response
+        _ = Task.spawn { await answer(stream, one) }
+        answered += 1
+    }
+
+    // Until the client closes: its streams that come after are let be.
+    while let stream = try? await connection.acceptStream() {
+        kept.append(stream)
+    }
+
+    _ = control.id
+    _ = kept.count
+}
+
+fn run(_ server: QuicListenerOptions, _ options: HttpConnectionOptions, _ requests: Int, _ bodySize: Int) async -> String {
+    let listener = try! QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: server)
+    let url = try! Url.parse("https://127.0.0.1:\(listener.localAddress.port)/data")
+    let serving = Task.spawn { await serve(listener, requests, bodySize) }
+    let connections = HttpClientHandler(options: options)
+    let client = HttpClient(connections)
+    var total = 0
+    for _ in 0..<requests {
+        var request = HttpRequest(.get, url)
+        request.version = .Http3
+        request.versionPolicy = .Exact
+        do {
+            let response = try await client.send(request)
+            total += (try await response.body.bytes()).count
+        } catch {
+            total = -1
+            break
+        }
+    }
+
+    connections.closeConnections()
+    await serving.value
+    listener.close()
+    return "\(total)"
+}
+
+@bench(arguments: [("requests", 200), ("download", 4_194_304)])
+fn measure(_ b: Bencher, _ mode: String, _ count: Int) async {
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "localhost"), host: "localhost").selfSigned(with: key)
+    var tls = TlsServerOptions(certificateChain: [certificate], privateKey: key)
+    tls.cipherSuites = [.Aes128GcmSha256]
+    tls.applicationProtocols = ["h3"]
+    var server = QuicListenerOptions(tls: tls)
+    server.issuesTokens = false
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.automaticDecompression = false
+    options.tls = TlsClientOptions(trust: .Pinned([certificate]))
+    let requests = mode == "requests" ? count : 1
+    let bodySize = mode == "requests" ? 64 : count
+    if mode == "download" {
+        b.bytesPerIteration = count
+    }
+
+    b.check(await b.iterateAsync { await run(server, options, requests, bodySize) })
+}

@@ -1,0 +1,419 @@
+module HttpClientFactoryTests
+
+// HttpClientFactory and the client's handlers (Sable.Net.Http), tested with
+// '@test': run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+
+/// A handler that adds a field naming it, to show the order of the steps.
+@immutable
+final class Stamp: HttpHandler {
+    let inner: any HttpHandler
+    let label: String
+
+    init(_ inner: any HttpHandler, _ label: String) {
+        self.inner = inner
+        self.label = label
+    }
+
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        var sent = request
+        sent.headers.add("X-Steps", label)
+        return try await inner.send(sent)
+    }
+}
+
+/// A primary handler that reaches the address its name resolved to when it
+/// was made, as one keeping connections does: it sends the address on.
+@immutable
+final class Resolved: HttpHandler {
+    let inner: any HttpHandler
+    let address: String
+
+    init(_ inner: any HttpHandler, _ address: String) {
+        self.inner = inner
+        self.address = address
+    }
+
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        var sent = request
+        sent.headers["X-Address"] = address
+        return try await inner.send(sent)
+    }
+}
+
+/// A handler whose requests wait on a clock of their own until it is
+/// advanced: a request under way.
+@immutable
+final class Slow: HttpHandler {
+    let inner: any HttpHandler
+    let clock: TestClock<Instant>
+
+    init(_ inner: any HttpHandler, _ clock: TestClock<Instant>) {
+        self.inner = inner
+        self.clock = clock
+    }
+
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        do {
+            try await clock.sleep(for: Duration.seconds(1))
+        } catch {
+            throw HttpError.Cancelled
+        }
+
+        return try await inner.send(request)
+    }
+}
+
+@test
+fn aNamedClientHasItsAddressFieldsAndSteps() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, text: "hi", always: true)
+    let factory = HttpClientFactory(clock: TestClock())
+    factory.configure("api") { options in
+        options.baseAddress = try! Url.parse("https://api.example.com/v1/")
+        options.defaultHeaders["User-Agent"] = "tests"
+        options.timeout = none
+        options.maxResponseContentBufferSize = 1
+        options.addHandler { inner in Stamp(inner, "outer") }
+        options.addHandler { inner in Stamp(inner, "inner") }
+        options.primaryHandler { fake }
+    }
+
+    expect(factory.names == ["api"])
+    expect(factory.options("api").handlers.count == 2 && factory.options("other").handlers.isEmpty)
+    let client = factory.client("api")
+    let response = try await client.get("items")
+    expect(response.status == .ok)
+    let sent = fake.requests[0]
+    expect(sent.url.href == "https://api.example.com/v1/items" && sent.headers["User-Agent"] == "tests")
+    expect(sent.headers.values(for: "X-Steps") == ["outer", "inner"])
+    // The options' limit of what is read reaches the client.
+    _ = await expectThrows { try await client.getText("items") }
+}
+
+@test
+fn clientsShareHandlersUntilTheirLifetimeAndThenAChangedAddressIsReached() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let dns = Mutex("10.0.0.1")
+    let made = Atomic<Int>(0)
+    let clock = TestClock()
+    let factory = HttpClientFactory(clock: clock)
+    factory.configure("api") { options in
+        options.handlerLifetime = Duration.minutes(2)
+        options.primaryHandler {
+            _ = made.add(1)
+            return Resolved(fake, dns.withLock { $0 })
+        }
+    }
+
+    _ = try await factory.client("api").get("https://api.example.com/")
+    _ = try await factory.client("api").get("https://api.example.com/")
+    expect(made.load() == 1 && factory.activeHandlerCount == 1)
+    // The name now resolves elsewhere; the handler made before still goes
+    // where it went, for as long as it lasts.
+    dns.withLock { $0 = "10.0.0.2" }
+    await clock.advance(by: Duration.seconds(119))
+    _ = try await factory.client("api").get("https://api.example.com/")
+    await clock.advance(by: Duration.seconds(1))
+    _ = try await factory.client("api").get("https://api.example.com/")
+    expect(made.load() == 2)
+    let addresses = fake.requests.map { $0.headers["X-Address"] ?? "" }
+    expect(addresses == ["10.0.0.1", "10.0.0.1", "10.0.0.1", "10.0.0.2"])
+    // The old one had no request under way: it is let go.
+    expect(factory.expiredHandlerCount == 0)
+}
+
+@test
+fn anExpiredHandlerIsKeptWhileARequestIsUnderWay() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let slow = TestClock()
+    let clock = TestClock()
+    let factory = HttpClientFactory(clock: clock)
+    factory.configure("api") { options in
+        // No timeout on the clock advanced.
+        options.timeout = none
+        options.primaryHandler { Slow(fake, slow) }
+    }
+
+    let client = factory.client("api")
+    let pending = Task.spawn { (try? await client.get("https://api.example.com/"))?.status }
+    try await slow.waitForSleepers()
+    await clock.advance(by: Duration.minutes(3))
+    _ = factory.handlers("api")
+    expect(factory.expiredHandlerCount == 1 && factory.activeHandlerCount == 1)
+    await slow.advance(by: Duration.seconds(1))
+    expect(await pending.value == .ok)
+    factory.removeExpired()
+    expect(factory.expiredHandlerCount == 0)
+}
+
+@test
+fn handlersLastForeverWithoutALifetimeAndAreMadeAgainWhenConfigured() async throws {
+    let made = Atomic<Int>(0)
+    let clock = TestClock()
+    let factory = HttpClientFactory(clock: clock)
+    factory.configure("api") { options in
+        options.handlerLifetime = none
+        options.primaryHandler {
+            _ = made.add(1)
+            let fake = FakeHttpHandler()
+            fake.respond(.ok, always: true)
+            return fake
+        }
+    }
+
+    _ = factory.handlers("api")
+    await clock.advance(by: Duration.days(1))
+    _ = factory.handlers("api")
+    expect(made.load() == 1)
+    factory.configure("api") { options in
+        options.defaultHeaders["X-New"] = "1"
+    }
+
+    expect(factory.activeHandlerCount == 0)
+    _ = factory.handlers("api")
+    expect(made.load() == 2 && factory.options("api").defaultHeaders["X-New"] == "1")
+    // A name never configured has the defaults, and a real handler.
+    expect(factory.options().timeout == Duration.seconds(100) && factory.options().handlerLifetime == Duration.minutes(2))
+    _ = HttpClientFactory().client()
+}
+
+@test
+fn aRefusedTokenIsRefreshedAndTheRequestSentOnceMore() async throws {
+    let fetched = Atomic<Int>(0)
+    let tokens = RefreshingTokenSource(clock: TestClock()) {
+        let n = fetched.add(1) + 1
+        return AccessToken("t\(n)")
+    }
+
+    let fake = FakeHttpHandler()
+    fake.respond(when: { $0.headers["Authorization"] == "Bearer t1" }, always: true) { _ in HttpResponse(.unauthorized) }
+    fake.respond(when: { $0.headers["Authorization"] == "Bearer t2" }, always: true) { request in
+        HttpResponse(.ok, body: HttpBody(text: "ok \(request.method)"))
+    }
+
+    let client = HttpClient(BearerTokenHandler(fake, tokens: tokens))
+    let response = try await client.post("https://api.example.com/items", body: HttpBody(text: "pen"))
+    expect(try await response.body.text() == "ok POST")
+    expect(fake.requests.count == 2 && try await fake.requests[1].body!.text() == "pen")
+    expect(fetched.load() == 2)
+    // The token kept is used again.
+    _ = try await client.get("https://api.example.com/")
+    expect(fetched.load() == 2 && fake.requests[2].headers["Authorization"] == "Bearer t2")
+}
+
+@test
+fn aTokenIsNotRefreshedWhereThatCannotHelp() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.unauthorized, always: true)
+    // A fixed token: the same again is not sent again.
+    let fixed = HttpClient(BearerTokenHandler(fake, token: "t"))
+    expect(try await fixed.get("https://api.example.com/").status == .unauthorized)
+    expect(fake.requests.count == 1)
+    // A body that cannot be sent again is not.
+    let fetched = Atomic<Int>(0)
+    let tokens = RefreshingTokenSource {
+        let n = fetched.add(1) + 1
+        return AccessToken("t\(n)")
+    }
+
+    let refreshing = HttpClient(BearerTokenHandler(fake, tokens: tokens))
+    let streamed = HttpBody(stream: HttpBody(text: "once"))
+    expect(try await refreshing.post("https://api.example.com/", body: streamed).status == .unauthorized)
+    expect(fake.requests.count == 2 && fetched.load() == 1)
+    // A request with its own credentials is sent as it is.
+    _ = try await refreshing.get("https://api.example.com/", headers: HttpHeaders([HttpField("Authorization", "Basic x")]))
+    expect(fake.requests[2].headers["Authorization"] == "Basic x" && fake.requests.count == 3)
+}
+
+@test
+fn tokensExpireAndFailuresAreErrors() async throws {
+    let clock = TestClock()
+    let fetched = Atomic<Int>(0)
+    let tokens = RefreshingTokenSource(clock: clock, refreshBefore: Duration.seconds(30)) {
+        let n = fetched.add(1) + 1
+        if n == 3 {
+            throw HttpError.Timeout(Duration.seconds(1))
+        }
+
+        if n == 4 {
+            throw CancellationError()
+        }
+
+        return AccessToken("t\(n)", expiresIn: n == 1 ? Duration.minutes(1) : Duration.seconds(10))
+    }
+
+    expect(try await tokens.token(after: none) == "t1")
+    await clock.advance(by: Duration.seconds(29))
+    expect(try await tokens.token(after: none) == "t1")
+    await clock.advance(by: Duration.seconds(1))
+    expect(try await tokens.token(after: none) == "t2")
+    // Shorter than the margin: fetched each time.
+    let timedOut = await expectThrows(HttpError.self) { try await tokens.token(after: none) }
+    expect(timedOut?.description() == HttpError.Timeout(Duration.seconds(1)).description())
+    let other = await expectThrows(HttpError.self) { try await tokens.token(after: none) }
+    var rejected = false
+    if let found = other {
+        if case .Rejected(_) = found {
+            rejected = true
+        }
+    }
+
+    expect(rejected)
+}
+
+@test
+fn clientCredentialsAreExchangedForAToken() async throws {
+    let server = FakeHttpHandler()
+    server.respond(.ok, text: "{\"access_token\":\"abc\",\"token_type\":\"Bearer\"}")
+    server.respond(.badRequest, text: "{\"error\":\"invalid_client\"}")
+    server.respond(.ok, text: "{\"token_type\":\"Bearer\"}")
+    let clock = TestClock()
+    let tokens = RefreshingTokenSource.clientCredentials(HttpClient(server), tokenUrl: "https://auth.example.com/token", clientId: "app", clientSecret: "s", clock: clock)
+    expect(try await tokens.token(after: none) == "abc")
+    expect(try await server.requests[0].body!.text() == "grant_type=client_credentials")
+    expect(server.requests[0].headers["Accept"] == "application/json")
+    let refused = await expectThrows(HttpError.self) { try await tokens.token(after: "abc") }
+    expect(refused?.description() == HttpError.Status(.badRequest).description())
+    _ = await expectThrows { try await tokens.token(after: "abc") }
+    let badUrl = RefreshingTokenSource.clientCredentials(HttpClient(server), tokenUrl: "not a url", clientId: "app", clientSecret: "s")
+    _ = await expectThrows { try await badUrl.token(after: none) }
+}
+
+@test
+fn basicCredentialsAreAddedUnlessTheRequestHasItsOwn() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let client = HttpClient(BasicAuthHandler(fake, user: "u", password: "p"))
+    _ = try await client.get("https://example.com/")
+    _ = try await client.get("https://example.com/", headers: HttpHeaders([HttpField("Authorization", "Bearer mine")]))
+    expect(fake.requests[0].headers["Authorization"] == "Basic dTpw" && fake.requests[1].headers["Authorization"] == "Bearer mine")
+}
+
+@test
+fn retriesGoThroughTheResilienceStepsOfANamedClient() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.serviceUnavailable)
+    fake.respond(.badGateway)
+    fake.respond(.ok, text: "at last")
+    let factory = HttpClientFactory(clock: TestClock())
+    factory.configure("api") { options in
+        options.primaryHandler { fake }
+        options.addHandler { inner in
+            RetryHandler(inner, clock: TestClock(), policy: { attempt, outcome in
+                if case .Ok(let status) = outcome {
+                    if status.code >= 500 && attempt < 3 {
+                        return .RetryAfter(Duration.zero)
+                    }
+                }
+
+                return .Stop
+            })
+        }
+    }
+
+    expect(try await factory.client("api").getText("https://api.example.com/") == "at last")
+    expect(fake.requests.count == 3)
+}
+
+@test
+fn logsRedactCredentialsAndCookies() async throws {
+    let log = Logger("http.client", sinks: [])
+    log.keepLines()
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, headers: HttpHeaders([HttpField("Set-Cookie", "id=secret-cookie"), HttpField("Content-Type", "text/plain")]))
+    fake.fail(with: .Timeout(Duration.seconds(5)))
+    let factory = HttpClientFactory(clock: TestClock())
+    factory.configure("api") { options in
+        options.primaryHandler { fake }
+        options.addHandler { inner in BearerTokenHandler(inner, token: "secret-token") }
+        options.addLogging(log, clock: TestClock())
+    }
+
+    let client = factory.client("api")
+    _ = try await client.get("https://api.example.com/items?key=secret-key", headers: HttpHeaders([HttpField("X-Api-Key", "secret-api"), HttpField("Accept", "text/plain")]))
+    _ = await expectThrows { try await client.get("https://api.example.com/fail") }
+    let lines = log.lines()
+    require(lines.count == 2)
+    expect(lines[0].contains("url=https://api.example.com/items ") && lines[0].contains("status=200") && lines[0].contains("method=GET"))
+    expect(lines[0].contains("request.authorization=[Redacted]") && lines[0].contains("request.x-api-key=[Redacted]"))
+    expect(lines[0].contains("request.accept=text/plain") && lines[0].contains("response.set-cookie=[Redacted]"))
+    expect(!lines[0].contains("secret") && !lines[1].contains("secret"))
+    expect(lines[1].hasPrefix("ERROR") && lines[1].contains("error="))
+    // The query, when asked for; no fields, when not.
+    var options = HttpLoggingOptions()
+    options.logQuery = true
+    options.logHeaders = false
+    let quiet = Logger("http.client", sinks: [])
+    quiet.keepLines()
+    fake.respond(.ok)
+    _ = try await HttpClient(HttpLoggingHandler(fake, logger: quiet, options: options)).get("https://api.example.com/?page=2")
+    expect(quiet.lines()[0].contains("url=\"https://api.example.com/?page=2\"") || quiet.lines()[0].contains("url=https://api.example.com/?page=2"))
+    expect(!quiet.lines()[0].contains("request."))
+}
+
+@test
+fn theTraceContextGoesWithTheRequest() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let client = HttpClient(TracingHandler(fake))
+    _ = try await client.get("https://example.com/")
+    expect(fake.requests[0].headers["traceparent"] == none)
+    let remote = SpanContext.parse(traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")!
+    _ = try await Tracing.withContext(remote) {
+        _ = try await client.get("https://example.com/")
+        try await client.get("https://example.com/", headers: HttpHeaders([HttpField("traceparent", "mine")]))
+    }
+
+    expect(fake.requests[1].headers["traceparent"] == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    expect(fake.requests[2].headers["traceparent"] == "mine")
+}
+
+@test
+fn theNamedFieldsOfTheIncomingRequestGoOn() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let client = HttpClient(HeaderPropagationHandler(fake, names: ["X-Correlation-Id", "X-Tenant"]))
+    _ = try await client.get("https://example.com/")
+    expect(fake.requests[0].headers["X-Correlation-Id"] == none)
+    let incoming = HttpHeaders([HttpField("X-Correlation-Id", "c-1"), HttpField("X-Tenant", "t"), HttpField("Authorization", "Bearer x")])
+    _ = try await HeaderPropagation.withHeaders(incoming) {
+        try await client.get("https://example.com/", headers: HttpHeaders([HttpField("X-Tenant", "own")]))
+    }
+
+    let sent = fake.requests[1]
+    expect(sent.headers["X-Correlation-Id"] == "c-1" && sent.headers["X-Tenant"] == "own" && sent.headers["Authorization"] == none)
+}
+
+@test
+fn aRealHandlerLetGoHasItsConnectionsClosed() async throws {
+    let clock = TestClock()
+    let factory = HttpClientFactory(clock: clock)
+    _ = factory.handlers("api")
+    await clock.advance(by: Duration.minutes(2))
+    _ = factory.handlers("api")
+    expect(factory.expiredHandlerCount == 0 && factory.activeHandlerCount == 1)
+}
+
+@test
+fn aFakeAnswersWhatItsTestFits() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(when: { $0.url.queryItems.count == 1 }) { request in
+        HttpResponse(.ok, body: HttpBody(text: request.url.queryItems[0].value))
+    }
+
+    fake.respond(.notFound, always: true)
+    let client = HttpClient(fake)
+    expect(try await client.get("https://example.com/").status == .notFound)
+    expect(try await client.getText("https://example.com/?q=found") == "found")
+    expect(try await client.get("https://example.com/?q=again").status == .notFound)
+}

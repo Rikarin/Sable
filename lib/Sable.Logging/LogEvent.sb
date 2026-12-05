@@ -1,0 +1,265 @@
+module Sable.Logging
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Serialize
+import Sable.Text
+import Sable.Time
+
+/// An event: when, how severe, its template — the text of its kind, which
+/// sinks group and query by — the properties its template captured and its
+/// enrichers added, the error it carries, and the span it was logged in.
+/// Serilog's `LogEvent`.
+///
+/// ```sable
+/// let event = LogEvent(level: .Warning, template: "Disk {Free} low", properties: [LogProperty("Free", .Int(5))])
+/// assert(event.message == "Disk 5 low" && event.property("Free") == .Int(5))
+/// assert(LogEvent.levelName(.Warning, format: "u3") == "WRN" && LogEvent.levelName(.Info) == "Information")
+/// ```
+public struct LogEvent: Sendable {
+    public var timestamp: UtcDateTime
+    public var level: Level
+    public var template: MessageTemplate
+    public var properties: LogProperty[>..]
+    public var error: LogError?
+    public var traceId: TraceId?
+    public var spanId: SpanId?
+
+    /// An event now, in the current span (`Tracing.currentContext`).
+    public init(
+        level: Level, template: String, properties: LogProperty[>..] = [], error: LogError? = none, timestamp: UtcDateTime = UtcDateTime.now()
+    ) {
+        self.init(level: level, parsed: MessageTemplate.parse(template), properties: properties, error: error, timestamp: timestamp)
+    }
+
+    // An event of a template parsed already.
+    init(level: Level, parsed template: MessageTemplate, properties: LogProperty[>..], error: LogError?, timestamp: UtcDateTime = UtcDateTime.now()) {
+        self.timestamp = timestamp
+        self.level = level
+        self.template = template
+        self.properties = properties
+        self.error = error
+        if let context = Tracing.currentContext {
+            traceId = context.traceId
+            spanId = context.spanId
+        } else {
+            traceId = none
+            spanId = none
+        }
+    }
+
+    /// The message: the template with its properties' values.
+    public var message: String => template.render(properties)
+
+    /// The property of the name; none if it has none.
+    public fn property(_ name: String) -> LogValue? {
+        for property in properties {
+            if property.name == name {
+                return property.value
+            }
+        }
+
+        return none
+    }
+
+    /// Adds the property where it has none of the name (what an enricher
+    /// does), or in place of the one it has if told to.
+    public mutating fn add(_ property: LogProperty, replacing: Bool = false) {
+        for (i, each) in properties.enumerated() {
+            if each.name == property.name {
+                if replacing {
+                    properties[i] = property
+                }
+
+                return
+            }
+        }
+
+        properties.append(property)
+    }
+
+    /// The level's name as Serilog writes it — "Verbose", "Debug",
+    /// "Information", "Warning", "Error", "Fatal" — or in a format: `u`
+    /// upper case, `w` lower, `t` title, and a length ("u3": "INF").
+    public static fn levelName(_ level: Level, format: String = "") -> String {
+        let name = match level {
+            case .Trace    => "Verbose"
+            case .Debug    => "Debug"
+            case .Info     => "Information"
+            case .Warning  => "Warning"
+            case .Error    => "Error"
+            case .Critical => "Fatal"
+        }
+
+        if format.isEmpty {
+            return name
+        }
+
+        let kind = format.at(0)
+        let length = (try? Int.parse(format.slice(from: 1, to: format.count))) ?? name.count
+        // Serilog's short forms of one to four (VRB, DBG, INF, WRN, ERR, FTL;
+        // Verb, Dbug, Info, Warn, Eror, Fatl); past four, the name cut.
+        var short = name
+        if length >= 1 && length <= 4 {
+            let forms = match level {
+                case .Trace    => ["V", "Vb", "Vrb", "Verb"]
+                case .Debug    => ["D", "De", "Dbg", "Dbug"]
+                case .Info     => ["I", "In", "Inf", "Info"]
+                case .Warning  => ["W", "Wn", "Wrn", "Warn"]
+                case .Error    => ["E", "Er", "Err", "Eror"]
+                case .Critical => ["F", "Fa", "Ftl", "Fatl"]
+            }
+
+            short = forms[length - 1]
+        } else if length < name.count {
+            short = name.slice(from: 0, to: length < 0 ? 0 : length)
+        }
+
+        return match kind {
+            case 'u' => short.uppercased()
+            case 'w' => short.lowercased()
+            default  => short
+        }
+    }
+
+    /// The level of a name: Serilog's, OpenTelemetry's or Sable's own
+    /// ("Verbose", "Information", "Fatal", "info", "warn"…), any case.
+    public static fn level(named name: String) -> Level? {
+        return match name.lowercased() {
+            case "verbose", "trace", "vrb", "trc"   => .Trace
+            case "debug", "dbg"                     => .Debug
+            case "information", "info", "inf"       => .Info
+            case "warning", "warn", "wrn"           => .Warning
+            case "error", "err"                     => .Error
+            case "fatal", "critical", "crit", "ftl" => .Critical
+            default                                 => none
+        }
+    }
+}
+
+/// The error an event carries: its text, its kind, and where it was thrown
+/// from where that was captured (`Backtrace`, when SABLE_BACKTRACE is set).
+@derive(Equatable, Debug)
+public struct LogError: Sendable {
+    public let kind: String
+    public let message: String
+    public let backtrace: String[>..]
+
+    public init(kind: String = "", message: String, backtrace: String[>..] = []) {
+        self.kind = kind
+        self.message = message
+        self.backtrace = backtrace
+    }
+
+    /// The error, and where it is now if backtraces are wanted.
+    public init<E: Error>(_ error: E) {
+        kind = ""
+        message = error.description()
+        backtrace = Backtrace.isWanted ? Backtrace.capture().frames : []
+    }
+
+    /// As CLEF's `@x` and a console write it: the message, then each frame
+    /// on a line of its own.
+    public fn description() -> String {
+        let text = TextBuilder(kind.isEmpty ? message : kind + ": " + message)
+        for frame in backtrace {
+            text.append("\n   at ")
+            text.append(frame)
+        }
+
+        return text.build()
+    }
+}
+
+/// A minimum level that can be changed while the program runs — from a
+/// configuration reload or an administrator's endpoint — and is read by
+/// every pipeline given it, at the cost of one load. Serilog's
+/// `LoggingLevelSwitch`.
+///
+/// ```sable
+/// let level = LevelSwitch(.Warning)
+/// assert(!level.allows(.Info))
+/// level.minimumLevel = .Debug
+/// assert(level.allows(.Info))
+/// ```
+@immutable
+public final class LevelSwitch: Sendable {
+    let rankCell: Atomic<Int>
+
+    public init(_ level: Level = .Info) {
+        rankCell = Atomic<Int>(rank(level))
+    }
+
+    public var minimumLevel: Level {
+        get {
+            return LevelSwitch.level(ofRank: rankCell.load())
+        }
+        set {
+            rankCell.store(rank(newValue))
+        }
+    }
+
+    /// Whether an event of the level passes.
+    @inline(always)
+    public fn allows(_ level: Level) -> Bool {
+        return rank(level) >= rankCell.load()
+    }
+
+    static fn level(ofRank r: Int) -> Level {
+        return match r {
+            case 0  => .Trace
+            case 1  => .Debug
+            case 2  => .Info
+            case 3  => .Warning
+            case 4  => .Error
+            default => .Critical
+        }
+    }
+}
+
+/// Properties that every event logged in a block carries, across its
+/// `await`s and in the tasks it spawns (`TaskLocal`): Serilog's
+/// `LogContext.PushProperty`, read by the `.FromContext` enricher, typed
+/// as their values are. (Sable.Diagnostics' `Logger.withScope` fields are
+/// read by it too, as text.)
+///
+/// ```sable
+/// let sink = InMemoryEventSink()
+/// let log = LoggerConfiguration().enrich([.FromContext]).writeTo(sink).create()
+/// LogContext.push("CorrelationId", 42) {
+///     log.info("Handled")
+/// }
+/// log.flushNow()
+/// assert(sink.events[0].property("CorrelationId") == .Int(42))
+/// ```
+public struct LogContext {
+    static let current: TaskLocal<LogProperty[>..]> = TaskLocal([])
+
+    /// The properties pushed where it is called, innermost last.
+    public static var properties: LogProperty[>..] => LogContext.current.value
+
+    /// Runs the body with the property pushed, its value captured as a
+    /// scalar (or the text of a structure).
+    public static fn push<T: Serializable, R, E: Error>(_ name: String, _ value: T, _ body: () throws(E) -> R) throws(E) -> R {
+        return try LogContext.push([LogProperty(name, DestructuringPolicy().capture(value, as: .Scalar))], body)
+    }
+
+    /// Runs the body with the property pushed.
+    public static fn push<T: Serializable, R, E: Error>(_ name: String, _ value: T, _ body: async () throws(E) -> R) async throws(E) -> R {
+        return try await LogContext.push([LogProperty(name, DestructuringPolicy().capture(value, as: .Scalar))], body)
+    }
+
+    /// Runs the body with the properties pushed.
+    public static fn push<R, E: Error>(_ properties: LogProperty[>..], _ body: () throws(E) -> R) throws(E) -> R {
+        var all = LogContext.current.value
+        all.append(contentsOf: properties)
+        return try LogContext.current.withValue(all, body)
+    }
+
+    /// Runs the body with the properties pushed.
+    public static fn push<R, E: Error>(_ properties: LogProperty[>..], _ body: async () throws(E) -> R) async throws(E) -> R {
+        var all = LogContext.current.value
+        all.append(contentsOf: properties)
+        return try await LogContext.current.withValue(all, body)
+    }
+}

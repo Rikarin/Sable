@@ -1,0 +1,161 @@
+module SnappyTests
+
+// Snappy: elements of each kind made by hand after the format's description,
+// our raw and framed streams of every kind of bytes, what is damaged, and
+// what limits stop.
+
+import CompressionData
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Testing
+
+@test
+fn elementsOfEveryKindAreDecompressed() throws {
+    // "abcd", then a 1-byte-distance copy of 8, a 2-byte one of 6 and a
+    // 4-byte one of 5.
+    let raw = hex("17" + "0c61626364" + "1104" + "160800" + "1309000000")
+    expect((try Snappy.decompress(raw)) == "abcdabcdabcdabcdabbcdab".utf8Bytes())
+    expect((try Snappy.decompressedLength(raw)) == 23)
+    // A literal of 61 bytes, whose length takes a byte of its own.
+    let long = U8[>..](repeating: 0x7A, count: 61)
+    expect((try Snappy.decompress(join(hex("3df03c"), long))) == long)
+    // Nothing.
+    expect((try Snappy.decompress([0])).isEmpty)
+}
+
+@test
+fn whatSnzipWritesIsRead() throws {
+    // snzip 1.0.5's output: raw (-t raw), framed (its default), and framed
+    // bytes that do not compress, which it stores. What we write of them is
+    // byte for byte what it does.
+    let text = "so so so so so so so so so so, said snzip: 0123456789".utf8Bytes()
+    let raw = hex("3508736f206603005c2c207361696420736e7a69703a2030313233343536373839")
+    let framed = hex("ff060000734e6150705900250000142fed663508736f206603005c2c207361696420736e7a69703a2030313233343536373839")
+    let stored = hex("ff060000734e6150705901070000441d57729c01e7")
+    expect((try Snappy.decompress(raw)) == text)
+    expect((try Snappy.decompress(framed, framed: true)) == text)
+    expect((try Snappy.decompress(stored, framed: true)) == hex("9c01e7"))
+    expect(Snappy.compress(text) == raw)
+    expect(Snappy.compress(text, framed: true) == framed)
+    expect(Snappy.compress(hex("9c01e7"), framed: true) == stored)
+}
+
+@test
+fn wrongStreamsAreSaid() {
+    let cases: (U8[>..], CompressionError)[>..] = [
+        (hex("040c6162"), .Corrupt("an element cut short")),
+        (hex("08086162630504"), .Corrupt("a copy from before the data")),
+        (hex("0208616263"), .Corrupt("more bytes than the length says")),
+        (hex("0508616263"), .Corrupt("fewer bytes than the length says")),
+        (hex("04f0"), .Corrupt("an element cut short")),
+        (hex("050861626301"), .Corrupt("an element cut short")),
+        (hex("ffffffff7f"), .Corrupt("a length of more than 32 bits")),
+        (hex("8080"), .Truncated),
+        ([], .Truncated),
+    ]
+    for (bytes, error) in cases {
+        expectThrows(error, "\(bytes)") { _ = try Snappy.decompress(bytes) }
+    }
+}
+
+@test(arguments: [0, 1, 2, 3, 4, 5, 6, 7])
+fn rawStreamsRoundTrip(_ kind: Int) throws {
+    for length in sampleLengths {
+        let bytes = sample(kind, length, seed: U64(kind + 3))
+        let packed = Snappy.compress(bytes)
+        expect(packed.count <= Snappy.maxCompressedLength(length), "kind \(kind), \(length) bytes to \(packed.count)")
+        expect((try Snappy.decompress(packed)) == bytes, "kind \(kind), \(length) bytes")
+    }
+
+    let long = sample(kind, 300_000, seed: 5)
+    expect((try Snappy.decompress(Snappy.compress(long))) == long)
+    expect((try Snappy.decompress(Snappy.compress(long, framed: true), framed: true)) == long)
+}
+
+@test
+fn repetitionIsSmaller() {
+    let words = sample(4, 100_000)
+    expect(Snappy.compress(words).count < 50_000)
+    expect(Snappy.compress(U8[>..](repeating: 7, count: 1_000_000)).count < 50_000)
+    // What does not compress is stored in chunks of its own.
+    let random = sample(0, 100_000)
+    let framed = Snappy.compress(random, framed: true)
+    expect(framed.count == 10 + 2 * 8 + 100_000)
+}
+
+@test(arguments: seeds, tags: ["slow"], timeout: .minutes(1))
+fn piecesOfAnySizeRoundTrip(_ seed: Int) throws {
+    let bytes = sample(seed % 8, 50_000 + seed * 5000, seed: U64(seed))
+    var encoder = SnappyEncoder()
+    let packed = compressInPieces(&encoder, bytes, seed: U64(seed), flushing: seed % 2 == 0)
+    var decoder = SnappyDecoder()
+    expect(try decompressInPieces(&decoder, packed, seed: U64(seed)) == bytes)
+    expect(decoder.isFinished)
+}
+
+@test
+fn framesAreCheckedAndPassedOver() throws {
+    let text = "a chunk of text, a chunk of text".utf8Bytes()
+    let framed = Snappy.compress(text, framed: true)
+    expect(framed[..<10].toArray() == hex("ff060000734e61507059"))
+    // Padding and a skippable chunk, a stream again, and an empty one.
+    let padding = hex("fe030000000000" + "80010000aa")
+    let all = join(join(framed, padding), join(framed, hex("ff060000734e61507059")))
+    expect((try Snappy.decompress(all, framed: true)) == join(text, text))
+    expect((try Snappy.decompress(hex("ff060000734e61507059"), framed: true)).isEmpty)
+    var changed = framed
+    changed[14] = changed[14] ^ 1
+    expectThrows(CompressionError.Corrupt("a chunk's checksum is wrong")) { _ = try Snappy.decompress(changed, framed: true) }
+    expectThrows(CompressionError.Corrupt("no Snappy stream")) { _ = try Snappy.decompress(hex("00050000aabbccdd00"), framed: true) }
+    expectThrows(CompressionError.Corrupt("no Snappy stream")) { _ = try Snappy.decompress(hex("ff060000734e61507058"), framed: true) }
+    expectThrows(CompressionError.Corrupt("a chunk of no known type")) { _ = try Snappy.decompress(join(framed, hex("02000000")), framed: true) }
+    expectThrows(CompressionError.Corrupt("a chunk of a length it cannot have")) { _ = try Snappy.decompress(join(framed, hex("01ffff01")), framed: true) }
+    expectThrows(CompressionError.Corrupt("a chunk of a length it cannot have")) { _ = try Snappy.decompress(hex("ff050000"), framed: true) }
+    expectThrows(CompressionError.Truncated) { _ = try Snappy.decompress(framed[..<(framed.count - 1)], framed: true) }
+    expectThrows(CompressionError.Truncated) { _ = try Snappy.decompress([], framed: true) }
+}
+
+@test(tags: ["slow"], timeout: .minutes(3))
+fn damageIsNeverMoreThanAnError() {
+    var seed: U64 = 1
+    var failed = 0
+    while seed <= 2000 {
+        let bytes = sample(Int(seed) % 8, 200 + Int(seed) % 3000, seed: seed)
+        let limits = DecompressionLimits(maximumLength: 1 << 22)
+        do {
+            _ = try Snappy.decompress(damaged(Snappy.compress(bytes), seed: seed), limits: limits)
+        } catch {
+            failed += 1
+        }
+
+        do {
+            _ = try Snappy.decompress(damaged(Snappy.compress(bytes, framed: true), seed: seed), framed: true, limits: limits)
+        } catch {
+            failed += 1
+        }
+
+        seed += 1
+    }
+
+    expect(failed > 2000)
+}
+
+@test
+fn limitsAreKept() throws {
+    let bomb = Snappy.compress(U8[>..](repeating: 0, count: 5_000_000))
+    expectThrows(CompressionError.LimitExceeded) { _ = try Snappy.decompress(bomb, limits: DecompressionLimits(maximumLength: 4_999_999)) }
+    let framed = Snappy.compress(U8[>..](repeating: 0, count: 5_000_000), framed: true)
+    expectThrows(CompressionError.LimitExceeded) { _ = try Snappy.decompress(framed, framed: true, limits: DecompressionLimits(maximumLength: 4_999_999)) }
+    // A raw stream says how long it is before anything is allocated for it.
+    expectThrows(CompressionError.LimitExceeded) { _ = try Snappy.decompress(hex("ffffffff0f00"), limits: DecompressionLimits(maximumRatio: 1000)) }
+}
+
+@test
+fn theStreamsToo() throws {
+    let bytes = sample(4, 300_000)
+    let writer = SnappyWriter(MemoryStream(), encoder: SnappyEncoder())
+    try writer.write(bytes)
+    try writer.finish()
+    var reader = SnappyReader(MemoryStream(writer.inner.bytes))
+    expect((try reader.readToEnd()) == bytes)
+}

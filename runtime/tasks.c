@@ -16,10 +16,13 @@
 // Chase–Lev deque, which the worker pushes to and which every worker,
 // itself included, takes from at the far end, so that a worker runs its
 // tasks in the order they became ready and an idle one steals the oldest.
-// A task made ready on a thread that is not a worker — the program's own,
-// or a timer firing — goes to the global injection queue, one per band.
-// A worker looking for work takes the highest band first: its own queue,
-// the injection queue, then the others'. A worker with nothing to do parks
+// A task made ready on the program's own thread goes to a queue of the main
+// thread's, which only the workers take from, half of it at a time; one made ready on another thread that is no worker —
+// a timer firing, the blocking pool — or put behind the rest by
+// Task.yield(), goes to the global injection queue, one per band. A worker
+// looking for work takes the highest band first: its own queue, the
+// injection queue, the main thread's, then the others'. A worker with
+// nothing to do parks
 // on a condition, until a task is queued or the earliest sleeper is due.
 // Tasks never block a worker: they wait by suspending.
 //
@@ -292,6 +295,7 @@ static struct {
     struct Worker *idle_head;
     int32_t parked, searching, polling, watched;
     int32_t quick; // how many workers are (left_to_others)
+    int64_t task_time; // what each of their tasks took, of late
     struct Worker *timekeeper;
 
     // The number of the next tasks spawned (task_serial).
@@ -559,6 +563,55 @@ static SableTask *deque_take(Deque *deque) {
     return task;
 }
 
+// Half of the main thread's queue, the oldest, as Go's thieves take: the
+// first to run, the rest into 'into', the thief's own of the band, where any
+// worker may take them; how many in 'stolen'. Its tasks have no owner that
+// would run them, so a task taken at a time would cost a search each for
+// tasks often shorter than one. A worker's queue is not taken from so:
+// the tasks there were made ready by the one it runs, and are run fastest
+// where they are, which half a queue taken away undoes (channel-bounded
+// took 15 % more processor time). At most STEAL_MOST, so that what is
+// copied fits on the stack. The tasks are read before 'top' is claimed past them:
+// while it is not, the owner has not grown past or written over their slots
+// (deque_push grows rather than wrap onto them).
+enum { STEAL_MOST = 32 };
+
+static SableTask *deque_steal_half(Deque *deque, Deque *into, int64_t *stolen) {
+    int64_t top = __atomic_load_n(&deque->top, __ATOMIC_ACQUIRE);
+    if (top >= __atomic_load_n(&deque->bottom, __ATOMIC_RELAXED)) {
+        return NULL;
+    }
+
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    int64_t bottom = __atomic_load_n(&deque->bottom, __ATOMIC_ACQUIRE);
+    int64_t count = bottom - top;
+    if (count <= 0) {
+        return NULL;
+    }
+
+    count = count - count / 2;
+    if (count > STEAL_MOST) {
+        count = STEAL_MOST;
+    }
+
+    SableTask *taken[STEAL_MOST];
+    DequeBuffer *buffer = __atomic_load_n(&deque->buffer, __ATOMIC_ACQUIRE);
+    for (int64_t i = 0; i < count; i++) {
+        taken[i] = __atomic_load_n(&buffer->tasks[(top + i) & (buffer->size - 1)], __ATOMIC_RELAXED);
+    }
+
+    if (!__atomic_compare_exchange_n(&deque->top, &top, top + count, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+        return NULL;
+    }
+
+    for (int64_t i = 1; i < count; i++) {
+        deque_push(into, taken[i]);
+    }
+
+    *stolen = count;
+    return taken[0];
+}
+
 // ---- The pool ----------------------------------------------------------------
 
 typedef struct Worker {
@@ -581,6 +634,32 @@ typedef struct Worker {
 static Worker *workers;
 static int worker_count = -1;        // -1 until the pool is started
 static _Thread_local Worker *current_worker;
+
+// Tasks made ready on the program's own thread while there is a pool: the
+// main thread pushes to these as a worker to its own, by band, and only the
+// workers take from them, half a queue at a time (deque_steal_half), without
+// the injection queue's lock. The main thread runs the main actor's tasks
+// alone, from the main queue (main_push), not these. Each counts as active
+// until a worker takes it, as an injected one does.
+static struct {
+    _Alignas(128) Deque queues[BANDS];
+    _Alignas(128) char after[1];
+} main_spawned;
+
+// How many are queued there, as of a moment ago.
+static int64_t main_spawned_count(void) {
+    int64_t count = 0;
+    for (int band = 0; band < BANDS; band++) {
+        count += deque_count(&main_spawned.queues[band]);
+    }
+
+    return count;
+}
+
+// How many are queued that are no worker's own: injected, or the main thread's.
+static int64_t queued_off_workers(void) {
+    return __atomic_load_n(&hot.injected, __ATOMIC_RELAXED) + main_spawned_count();
+}
 
 static PlatformMutex park_lock;
 static PlatformCondition main_condition;  // the main thread waiting
@@ -775,7 +854,7 @@ static int64_t own_queued(Worker *worker) {
 // a worker has said it parks, and another fence, none is missed.
 static bool any_queued(void) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&hot.injected, __ATOMIC_RELAXED) > 0) {
+    if (queued_off_workers() > 0) {
         return true;
     }
 
@@ -805,7 +884,7 @@ static bool loops_open(void) {
 // does, and then looks.
 static bool must_look(void) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&hot.injected, __ATOMIC_RELAXED) > 0 || loops_open()) {
+    if (queued_off_workers() > 0 || loops_open()) {
         return true;
     }
 
@@ -825,16 +904,22 @@ static bool must_look(void) {
 // Tasks that are left to the workers that run, while one watches — sleeps for
 // a moment, and then looks, and takes what is there still (worker_main). So
 // no other is woken for the only task a worker sees, made ready by the one it
-// runs: it will take it as a rule at once. Nor for a few, by a worker or by a
-// thread that is none ('self' NULL), while a worker is quick: it has run so
-// many tasks in so short a time that it will be at them sooner than another
-// would wake, and a wake costs the two more than the tasks. Looked at after
-// the task was queued, and a fence: whoever watches says it no longer does
-// before it looks.
+// runs: it will take it as a rule at once. Nor for a backlog, by a worker or
+// by a thread that is none ('self' NULL), while a worker is quick — it has
+// run so many tasks in so short a time — and the backlog is short in time,
+// not in count: as many of the tasks quick workers ran last as take less
+// than LEAVE, about what a wake and the search after it cost. A burst of
+// tasks each shorter than a wake runs fastest, and cheapest, on the worker
+// that has it; one that takes longer, or more of them, wakes another.
+// Looked at after the task was queued, and a fence: whoever watches says it
+// no longer does before it looks.
 enum { QUICK_TASKS = 8, QUICK_LEFT = 4 };
 
 // What a task takes, at most, on the whole, of those a quick worker ran last.
 static const int64_t QUICK = 4000;
+
+// How long a backlog is left to a quick worker, in nanoseconds.
+static const int64_t LEAVE = 50000;
 
 static bool left_to_others(Worker *self) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -842,8 +927,17 @@ static bool left_to_others(Worker *self) {
         return false;
     }
 
-    int64_t queued = __atomic_load_n(&hot.injected, __ATOMIC_RELAXED) + (self != NULL ? own_queued(self) : 0);
-    return (queued <= 1 && self != NULL) || (queued <= QUICK_LEFT && __atomic_load_n(&hot.quick, __ATOMIC_RELAXED) > 0);
+    int64_t queued = queued_off_workers() + (self != NULL ? own_queued(self) : 0);
+    if (queued <= 1 && self != NULL) {
+        return true;
+    }
+
+    if (__atomic_load_n(&hot.quick, __ATOMIC_RELAXED) == 0) {
+        return false;
+    }
+
+    int64_t each = __atomic_load_n(&hot.task_time, __ATOMIC_RELAXED);
+    return queued <= QUICK_LEFT || queued * each <= LEAVE;
 }
 
 // A worker has found a task: whether it is quick, from now on.
@@ -853,8 +947,16 @@ static void note_task(Worker *self) {
     }
 
     int64_t now = sable_time_monotonic();
-    bool quick = now - self->since < QUICK_TASKS * QUICK;
+    int64_t each = (now - self->since) / QUICK_TASKS;
+    bool quick = each < QUICK;
     self->since = now;
+    // What a quick worker's tasks take, written only as it changes by half
+    // or more, so that the line is mostly read.
+    int64_t known = __atomic_load_n(&hot.task_time, __ATOMIC_RELAXED);
+    if (quick && (each * 2 < known || each > known * 2 || known == 0)) {
+        __atomic_store_n(&hot.task_time, each > 0 ? each : 1, __ATOMIC_RELAXED);
+    }
+
     if (quick != self->quick) {
         self->quick = quick;
         __atomic_fetch_add(&hot.quick, quick ? 1 : -1, __ATOMIC_RELAXED);
@@ -1115,8 +1217,16 @@ static void schedule_at(SableTask *task, bool behind, bool counted) {
         return;
     }
 
+    int band = band_of(__atomic_load_n(&task->priority, __ATOMIC_RELAXED));
     if (current_worker != NULL && !behind) {
-        deque_push(&current_worker->queues[band_of(__atomic_load_n(&task->priority, __ATOMIC_RELAXED))], task);
+        deque_push(&current_worker->queues[band], task);
+    } else if (on_main_thread && !behind && worker_count > 0) {
+        // Before it is there: a worker may take it at once.
+        if (!counted) {
+            active_begin();
+        }
+
+        deque_push(&main_spawned.queues[band], task);
     } else {
         inject(task, counted);
     }
@@ -1227,8 +1337,21 @@ static void schedule_held(SableTask *task) {
     schedule_at(task, false, false);
 }
 
-// The highest band's oldest task: a worker's own, then the injected, then
-// another worker's — the injected first every so often, so that a worker
+// The main thread's oldest, and half of the rest (deque_steal_half).
+static SableTask *main_spawned_take(int band, Worker *self) {
+    int64_t stolen = 0;
+    SableTask *task = deque_steal_half(&main_spawned.queues[band], &self->queues[band], &stolen);
+    if (task != NULL) {
+        // The worker goes on in their place, as for the injected.
+        __atomic_fetch_sub(&hot.active, (uint64_t)stolen, __ATOMIC_SEQ_CST);
+    }
+
+    return task;
+}
+
+// The highest band's oldest task: a worker's own, then the injected, the
+// main thread's, then another worker's — the injected and the main
+// thread's first every so often, so that a worker
 // whose own tasks keep it busy does not starve them. With no pool, the
 // injected alone.
 //
@@ -1240,13 +1363,23 @@ static void schedule_held(SableTask *task) {
 static SableTask *find_work(Worker *self, bool patient) {
     bool injected_first = self != NULL && (++self->searches & 15) == 0;
     for (int band = 0; band < BANDS; band++) {
-        SableTask *task = injected_first ? inject_take(band, self) : NULL;
+        SableTask *task = NULL;
+        if (injected_first) {
+            task = inject_take(band, self);
+            if (task == NULL) {
+                task = main_spawned_take(band, self);
+            }
+        }
+
         if (task == NULL && self != NULL) {
             task = deque_take(&self->queues[band]);
         }
 
         if (task == NULL && !injected_first) {
             task = inject_take(band, self);
+            if (task == NULL && self != NULL) {
+                task = main_spawned_take(band, self);
+            }
         }
 
         for (int i = 1; task == NULL && self != NULL && i < worker_count; i++) {
@@ -1471,6 +1604,8 @@ typedef struct IoSource {
     PlatformSocket socket;      // or the pipe; -1 once closed
     uint8_t kind;               // SOURCE_*
     uint8_t ready;              // REACTOR_* reported and not yet used up
+    uint8_t ecn;                // NET_OPTION_ECN's: 4 and the codepoint, or 0
+    uint8_t coalesce;           // NET_OPTION_COALESCE's
     int32_t users;              // calls on it now
     int64_t generation;
     int64_t index;              // in the table
@@ -1593,6 +1728,8 @@ static int64_t io_source_open(PlatformSocket socket, uint8_t kind, uint8_t ready
     __atomic_store_n(&source->socket, socket, __ATOMIC_RELEASE);
     source->kind = kind;
     source->ready = ready;
+    source->ecn = 0;
+    source->coalesce = 0;
     source->waiter[0] = source->waiter[1] = NULL;
     int64_t handle = source_handle(source);
     spin_unlock(&source->lock);
@@ -1734,6 +1871,15 @@ static void io_would_block(IoSource *source, int direction, uint64_t ticks) {
     spin_unlock(&source->lock);
 }
 
+// Under the source's lock: the reactor asked to report what its tasks
+// wait for, if it is one that reports once (reactor_arm).
+static void io_arm(IoSource *source) {
+    int waiting = (source->waiter[0] != NULL ? REACTOR_READABLE : 0) | (source->waiter[1] != NULL ? REACTOR_WRITABLE : 0);
+    if (waiting != 0 && source->socket != -1 && (source->kind == SOURCE_SOCKET || source->kind == SOURCE_WATCH)) {
+        reactor_arm(source->socket, source, waiting);
+    }
+}
+
 // The reactor says the socket is ready: noted, and the tasks waiting for it woken.
 static void io_ready(IoSource *source, int events) {
     SableTask *woken[2] = { NULL, NULL };
@@ -1746,6 +1892,9 @@ static void io_ready(IoSource *source, int events) {
                 woken[direction] = io_take_waiters(source, direction);
             }
         }
+
+        // Those that wait the other way still are to be told.
+        io_arm(source);
     }
 
     spin_unlock(&source->lock);
@@ -1871,6 +2020,8 @@ static void io_wait_after_suspend(SableTask *task, IoSource *source) {
         if (__atomic_load_n(&task->cancelled, __ATOMIC_SEQ_CST)) {
             io_remove_waiter(source, task);
             go_on = true;
+        } else {
+            io_arm(source);
         }
     }
 
@@ -2147,12 +2298,33 @@ typedef struct TaskLocalValue {
     struct TaskLocalValue *outer;
 } TaskLocalValue;
 
+// A binding's node, from the size classes (memory.c) as a task's memory is:
+// one is made and let go of for every 'withValue' and every span.
+static TaskLocalValue *task_local_alloc(void) {
+    unsigned class = small_class(sizeof(TaskLocalValue));
+    TaskLocalValue *value = class != 0 ? small_alloc(current_thread(), class) : malloc(sizeof(TaskLocalValue));
+    if (value == NULL) {
+        sable_trap("out of memory");
+    }
+
+    return value;
+}
+
+static void task_local_free(TaskLocalValue *value) {
+    unsigned class = small_class(sizeof(TaskLocalValue));
+    if (class != 0) {
+        small_release(current_thread(), value, class);
+    } else {
+        free(value);
+    }
+}
+
 static void task_locals_release(TaskLocalValue *value) {
     while (value != NULL && __atomic_sub_fetch(&value->references, 1, __ATOMIC_ACQ_REL) == 0) {
         TaskLocalValue *outer = value->outer;
         value->destroy(value->holder);
         sable_release(value->holder);
-        free(value);
+        task_local_free(value);
         value = outer;
     }
 }
@@ -2161,10 +2333,7 @@ static void task_locals_release(TaskLocalValue *value) {
 // and 'destroy(holder)' destroys it, once the binding has ended and no task
 // spawned meanwhile has it any more.
 void sable_task_local_push(void (*destroy)(void *), void *holder, int64_t key, int64_t cell) {
-    TaskLocalValue *value = malloc(sizeof *value);
-    if (value == NULL) {
-        sable_trap("out of memory");
-    }
+    TaskLocalValue *value = task_local_alloc();
 
     // The last task to have it may be another thread's.
     sable_share(holder);
@@ -2811,7 +2980,7 @@ static void worker_main(void *argument) {
         // More is queued: another worker to take it, if none is looking.
         // One that was looking asks of every queue, after it stopped: a task
         // queued while it looked woke no one.
-        if ((searched ? any_queued() : own_queued(self) > 0 || __atomic_load_n(&hot.injected, __ATOMIC_RELAXED) > 0) && !left_to_others(self)) {
+        if ((searched ? any_queued() : own_queued(self) > 0 || queued_off_workers() > 0) && !left_to_others(self)) {
             wake_worker_fenced();
         }
 
@@ -2851,6 +3020,10 @@ static void pool_start(void) {
             for (int band = 0; band < BANDS; band++) {
                 workers[i].queues[band].buffer = deque_buffer(64, NULL);
             }
+        }
+
+        for (int band = 0; band < BANDS; band++) {
+            main_spawned.queues[band].buffer = deque_buffer(64, NULL);
         }
     }
 
@@ -3844,7 +4017,7 @@ int64_t sable_task_statistic(int64_t which) {
         }
         case 4: {
             int count = __atomic_load_n(&worker_count, __ATOMIC_ACQUIRE);
-            int64_t queued = __atomic_load_n(&hot.injected, __ATOMIC_RELAXED);
+            int64_t queued = queued_off_workers();
             for (int i = 0; i < count; i++) {
                 queued += own_queued(&workers[i]);
             }

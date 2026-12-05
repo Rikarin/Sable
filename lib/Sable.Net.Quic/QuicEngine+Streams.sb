@@ -1,0 +1,550 @@
+module Sable.Net.Quic
+
+import Sable.Time
+
+extension QuicEngine {
+    /// Whether this end opened the stream.
+    fn isLocal(_ id: Int) -> Bool {
+        return (id & 1) == (isClient ? 0 : 1)
+    }
+
+    /// Whether both ends send on the stream.
+    fn isBidirectional(_ id: Int) -> Bool {
+        return (id & 2) == 0
+    }
+
+    /// Whether the stream has been opened, by either end: one that is not
+    /// kept has then ended.
+    fn wasOpened(_ id: Int) -> Bool {
+        let bidirectional = isBidirectional(id)
+        if isLocal(id) {
+            return id >> 2 < (bidirectional ? openedBidi : openedUni)
+        }
+
+        return id >> 2 < (bidirectional ? peerOpenedBidi : peerOpenedUni)
+    }
+
+    /// A stream new to the engine, its limits as the transport parameters
+    /// of both ends set them.
+    fn newStream(_ id: Int) -> QuicStreamRecord {
+        var stream = QuicStreamRecord()
+        let local = isLocal(id)
+        let bidirectional = isBidirectional(id)
+        let peer = peerParameters ?? QuicTransportParameters()
+        if bidirectional || local {
+            stream.send = QuicSendBuffer()
+            stream.sendLimit = !bidirectional ? peer.initialMaxStreamDataUni : local ? peer.initialMaxStreamDataBidiRemote : peer.initialMaxStreamDataBidiLocal
+        }
+
+        if bidirectional || !local {
+            stream.receive = QuicReceiveBuffer()
+            stream.receiveLimit = options.streamReceiveWindow
+            stream.receiveWindow = options.streamReceiveWindow
+        }
+
+        return stream
+    }
+
+    /// The stream put back where it is kept, or, once nothing more is to
+    /// be done with it, let go: a stream of the peer's then lets it open
+    /// another.
+    mutating fn putBack(_ id: Int, _ stream: QuicStreamRecord) {
+        if !stream.isDone {
+            streams[id] = stream
+            return
+        }
+
+        if !isLocal(id) {
+            if isBidirectional(id) {
+                localMaxBidi += 1
+                maxBidiPending = true
+            } else {
+                localMaxUni += 1
+                maxUniPending = true
+            }
+        }
+    }
+
+    /// The stream a frame of the peer's is of, opening it and those of its
+    /// kind numbered below it if it is the peer's and new; none for one
+    /// that is over.
+    mutating fn streamOf(frame id: Int) throws(QuicError) -> QuicStreamRecord? {
+        if let stream = streams.remove(id) {
+            return stream
+        }
+
+        let index = id >> 2
+        if isLocal(id) {
+            let opened = isBidirectional(id) ? openedBidi : openedUni
+            if index >= opened {
+                throw QuicError.Transport(.streamStateError, reason: "a frame of stream \(id), which this end has not opened", byPeer: false)
+            }
+
+            return none
+        }
+
+        let bidirectional = isBidirectional(id)
+        let opened = bidirectional ? peerOpenedBidi : peerOpenedUni
+        if index < opened {
+            return none
+        }
+
+        let most = bidirectional ? localMaxBidi : localMaxUni
+        if index >= most {
+            throw QuicError.Transport(.streamLimitError, reason: "stream \(id) is past the limit of streams", byPeer: false)
+        }
+
+        var next = opened
+        while next < index {
+            let other = next << 2 | (id & 3)
+            streams[other] = newStream(other)
+            incoming.append(other)
+            next += 1
+        }
+
+        if bidirectional {
+            peerOpenedBidi = index + 1
+        } else {
+            peerOpenedUni = index + 1
+        }
+
+        incoming.append(id)
+        return newStream(id)
+    }
+
+    mutating fn receiveStream(_ id: Int, _ offset: Int, _ data: U8[:], _ fin: Bool) throws(QuicError) {
+        if isLocal(id) && !isBidirectional(id) {
+            throw QuicError.Transport(.streamStateError, reason: "STREAM of a stream this end sends on alone", byPeer: false)
+        }
+
+        guard var stream = try streamOf(frame: id) else {
+            return
+        }
+
+        // Taken out, so that it is not copied to change it.
+        var buffer = stream.receive!
+        stream.receive = none
+        let end = offset + data.count
+        if end > stream.receiveLimit {
+            throw QuicError.Transport(.flowControlError, reason: "stream \(id) past its limit", byPeer: false)
+        }
+
+        if end > buffer.highest {
+            receivedTotal += end - buffer.highest
+            if receivedTotal > receiveLimit {
+                throw QuicError.Transport(.flowControlError, reason: "data past the connection's limit", byPeer: false)
+            }
+        }
+
+        if stream.peerResetCode == none {
+            try buffer.insert(offset: offset, data, fin: fin)
+            if stream.stopSendingCode != none {
+                // Read by no one: credited at once.
+                let all = buffer.read(upTo: Int.max)
+                stream.receive = buffer
+                credit(&stream, all.count)
+            }
+        }
+
+        stream.receive = buffer
+        putBack(id, stream)
+    }
+
+    mutating fn receiveReset(_ id: Int, _ code: Int, _ finalSize: Int) throws(QuicError) {
+        if isLocal(id) && !isBidirectional(id) {
+            throw QuicError.Transport(.streamStateError, reason: "RESET_STREAM of a stream this end sends on alone", byPeer: false)
+        }
+
+        guard var stream = try streamOf(frame: id) else {
+            return
+        }
+
+        // Taken out, so that it is not copied to change it.
+        var buffer = stream.receive!
+        stream.receive = none
+        if let size = buffer.finalSize, size != finalSize {
+            throw QuicError.Transport(.finalSizeError, reason: "a reset's final size is not the stream's", byPeer: false)
+        }
+
+        if finalSize < buffer.highest {
+            throw QuicError.Transport(.finalSizeError, reason: "a reset's final size is under data that came", byPeer: false)
+        }
+
+        if finalSize > stream.receiveLimit {
+            throw QuicError.Transport(.flowControlError, reason: "a reset's final size is past the stream's limit", byPeer: false)
+        }
+
+        receivedTotal += finalSize - buffer.highest
+        if receivedTotal > receiveLimit {
+            throw QuicError.Transport(.flowControlError, reason: "a reset's final size is past the connection's limit", byPeer: false)
+        }
+
+        if stream.peerResetCode == none {
+            stream.peerResetCode = code
+            // What was not read is credited back to the connection.
+            consumedTotal += finalSize - buffer.readOffset
+            buffer.highest = finalSize
+            buffer.finalSize = finalSize
+            stream.receiveLimitPending = false
+            stream.stopSendingPending = false
+            if stream.stopSendingCode != none {
+                stream.receiveObserved = true
+            }
+        }
+
+        stream.receive = buffer
+        putBack(id, stream)
+    }
+
+    mutating fn receiveStopSending(_ id: Int, _ code: Int) throws(QuicError) {
+        if !isLocal(id) && !isBidirectional(id) {
+            throw QuicError.Transport(.streamStateError, reason: "STOP_SENDING of a stream this end only receives", byPeer: false)
+        }
+
+        guard var stream = try streamOf(frame: id) else {
+            return
+        }
+
+        stream.stoppedCode = code
+        if stream.resetCode == none && !(stream.send!.finalSize != none && stream.send!.isAllAcked) {
+            stream.resetCode = code
+            stream.resetPending = true
+        }
+
+        putBack(id, stream)
+    }
+
+    mutating fn receiveMaxStreamData(_ id: Int, _ most: Int) throws(QuicError) {
+        if !isLocal(id) && !isBidirectional(id) {
+            throw QuicError.Transport(.streamStateError, reason: "MAX_STREAM_DATA of a stream this end only receives", byPeer: false)
+        }
+
+        guard var stream = try streamOf(frame: id) else {
+            return
+        }
+
+        if most > stream.sendLimit {
+            stream.sendLimit = most
+        }
+
+        putBack(id, stream)
+    }
+
+    /// So many bytes of the stream read: the stream's window and the
+    /// connection's opened again once half is used.
+    mutating fn credit(_ stream: inout QuicStreamRecord, _ count: Int) {
+        consumedTotal += count
+        if receiveLimit - consumedTotal < options.connectionReceiveWindow / 2 {
+            receiveLimit = consumedTotal + options.connectionReceiveWindow
+            receiveLimitPending = true
+        }
+
+        let buffer = stream.receive!
+        if buffer.finalSize == none && stream.receiveLimit - buffer.readOffset < stream.receiveWindow / 2 {
+            stream.receiveLimit = buffer.readOffset + stream.receiveWindow
+            stream.receiveLimitPending = true
+        }
+    }
+
+    // ---- The application's side -------------------------------------------------
+
+    /// A new stream of this end's, bidirectional or one it sends on alone:
+    /// its number, or none if the peer's limit of streams allows no more
+    /// yet, or the handshake has not given it. QuicError.Closed once the
+    /// connection is closing.
+    public mutating fn openStream(bidirectional: Bool) throws(QuicError) -> Int? {
+        if isClosing {
+            throw error ?? QuicError.Closed
+        }
+
+        if peerParameters == none || (spaces[2].writeKeys == none && !canSendEarlyData) {
+            return none
+        }
+
+        let opened = bidirectional ? openedBidi : openedUni
+        let most = bidirectional ? peerMaxBidi : peerMaxUni
+        if opened >= most {
+            return none
+        }
+
+        let id = opened << 2 | (bidirectional ? 0 : 2) | (isClient ? 0 : 1)
+        if bidirectional {
+            openedBidi += 1
+        } else {
+            openedUni += 1
+        }
+
+        streams[id] = newStream(id)
+        return id
+    }
+
+    /// The next stream the peer opened that is not yet accepted, if any.
+    public mutating fn acceptStream() -> Int? {
+        if incoming.isEmpty {
+            return none
+        }
+
+        return incoming.remove(at: 0)
+    }
+
+    /// Whether the peer opened streams not yet accepted.
+    public var hasIncomingStream: Bool => !incoming.isEmpty
+
+    /// The bytes written to the stream, to send as they may go; the stream
+    /// must be one this end sends on, not finished. QuicError.StreamAborted
+    /// if the peer asked it to stop.
+    public mutating fn write(_ id: Int, _ bytes: U8[:]) throws(QuicError) {
+        try checkSending(id)
+        var stream = streams.remove(id)!
+        stream.send!.write(bytes)
+        streams[id] = stream
+    }
+
+    /// The stream finished: the peer reads its end once what was written
+    /// has come.
+    public mutating fn finish(_ id: Int) throws(QuicError) {
+        try checkSending(id)
+        var stream = streams.remove(id)!
+        stream.send!.finish()
+        streams[id] = stream
+    }
+
+    fn checkSending(_ id: Int) throws(QuicError) {
+        if isClosing {
+            throw error ?? QuicError.Closed
+        }
+
+        guard let stream = streams[id] else {
+            throw QuicError.Closed
+        }
+
+        if stream.send == none || stream.send!.finalSize != none {
+            throw QuicError.Closed
+        }
+
+        if let code = stream.stoppedCode {
+            throw QuicError.StreamAborted(code)
+        }
+
+        if stream.resetCode != none {
+            throw QuicError.Closed
+        }
+    }
+
+    /// How many more bytes may be written to the stream before its buffer
+    /// is full: zero means a writer waits until the peer acknowledges.
+    public fn writableByteCount(_ id: Int) -> Int {
+        guard let stream = streams[id], let buffer = stream.send else {
+            return 0
+        }
+
+        let left = options.streamSendBuffer - buffer.unacknowledged
+        return left > 0 ? left : 0
+    }
+
+    /// Whether everything written to the stream so far, and its end if it
+    /// was written, has been acknowledged, or the stream is gone or reset.
+    public fn isFlushed(_ id: Int) -> Bool {
+        guard let stream = streams[id], let buffer = stream.send else {
+            return true
+        }
+
+        if buffer.finalSize == none {
+            return buffer.unacknowledged == 0 || stream.resetCode != none
+        }
+
+        return buffer.isAllAcked || stream.resetCode != none
+    }
+
+    /// Up to so many bytes of what came on the stream, in order: none if
+    /// none has come yet, or the stream has ended (`isFinished` says
+    /// which). QuicError.StreamAborted if the peer reset it.
+    public mutating fn read(_ id: Int, upTo count: Int) throws(QuicError) -> U8[>..] {
+        var data: U8[>..] = []
+        _ = try read(id) { buffer in
+            data = buffer.read(upTo: count)
+            return data.count
+        }
+
+        return data
+    }
+
+    /// As many bytes of what came on the stream as the slice holds, in
+    /// order, put in it from its start: how many, none if none has come
+    /// yet, or the stream has ended, as `read(_:upTo:)`. No array is made
+    /// for them.
+    public mutating fn read(_ id: Int, into bytes: inout U8[:]) throws(QuicError) -> Int {
+        return try read(id) { buffer in buffer.read(into: &bytes) }
+    }
+
+    /// The stream's received bytes read by 'take', which says how many it
+    /// read, and the flow control credited for them.
+    mutating fn read(_ id: Int, _ take: (inout QuicReceiveBuffer) -> Int) throws(QuicError) -> Int {
+        if isLocal(id) && !isBidirectional(id) {
+            throw QuicError.Closed
+        }
+
+        guard var stream = streams.remove(id) else {
+            return 0
+        }
+
+        if stream.receive == none {
+            streams[id] = stream
+            throw QuicError.Closed
+        }
+
+        if let code = stream.peerResetCode {
+            stream.receiveObserved = true
+            putBack(id, stream)
+            throw QuicError.StreamAborted(code)
+        }
+
+        // Taken out, so that it is not copied to change it.
+        var buffer = stream.receive!
+        stream.receive = none
+        let taken = take(&buffer)
+        let finished = buffer.isFinished
+        stream.receive = buffer
+        if taken > 0 {
+            credit(&stream, taken)
+        }
+
+        if finished && taken == 0 {
+            stream.receiveObserved = true
+        }
+
+        putBack(id, stream)
+        return taken
+    }
+
+    /// Whether the stream's end has been read, or it is gone: a read gives
+    /// no more.
+    public fn isFinished(_ id: Int) -> Bool {
+        guard let stream = streams[id] else {
+            return wasOpened(id)
+        }
+
+        if let buffer = stream.receive {
+            return buffer.isFinished && buffer.readable == 0
+        }
+
+        return true
+    }
+
+    /// Whether a read of the stream would give something now: data, its
+    /// end, or the peer's reset.
+    public fn isReadable(_ id: Int) -> Bool {
+        guard let stream = streams[id] else {
+            return wasOpened(id)
+        }
+
+        guard let buffer = stream.receive else {
+            return true
+        }
+
+        return buffer.readable > 0 || buffer.isFinished || stream.peerResetCode != none
+    }
+
+    /// What is written to the stream is abandoned: RESET_STREAM tells the
+    /// peer, with the code.
+    public mutating fn abortWrite(_ id: Int, errorCode: Int) {
+        guard var stream = streams.remove(id) else {
+            return
+        }
+
+        if stream.send != none && stream.resetCode == none && !stream.send!.isAllAcked {
+            stream.resetCode = errorCode
+            stream.resetPending = true
+        }
+
+        putBack(id, stream)
+    }
+
+    /// What comes on the stream is not wanted: STOP_SENDING asks the peer to
+    /// stop, with the code, and what came is let go.
+    public mutating fn abortRead(_ id: Int, errorCode: Int) {
+        guard var stream = streams.remove(id) else {
+            return
+        }
+
+        if stream.receive != none && stream.stopSendingCode == none {
+            stream.stopSendingCode = errorCode
+            // Taken out, so that it is not copied to change it.
+            var buffer = stream.receive!
+            stream.receive = none
+            let all = buffer.read(upTo: Int.max)
+            stream.receive = buffer
+            credit(&stream, all.count)
+            if buffer.finalSize == none && stream.peerResetCode == none {
+                stream.stopSendingPending = true
+            }
+
+            stream.receiveObserved = true
+        }
+
+        putBack(id, stream)
+    }
+
+    /// The stream's priority: streams of a higher one send first.
+    public mutating fn setPriority(_ id: Int, _ priority: Int) {
+        if var stream = streams.remove(id) {
+            stream.priority = priority
+            streams[id] = stream
+        }
+    }
+
+    /// The stream let go by the application: what it was not done with is
+    /// aborted with the code, and it no longer counts against the peer.
+    public mutating fn release(_ id: Int, errorCode: Int) {
+        guard let stream = streams[id] else {
+            return
+        }
+
+        if stream.receive != none && !stream.receiveObserved {
+            abortRead(id, errorCode: errorCode)
+        }
+
+        if let current = streams[id], let buffer = current.send {
+            if buffer.finalSize == none {
+                abortWrite(id, errorCode: errorCode)
+            }
+        }
+    }
+
+    // ---- Datagrams ----------------------------------------------------------------
+
+    /// An unreliable datagram (RFC 9221) queued to send: QuicError.Closed if
+    /// the peer takes none, or it is too large (`maxDatagramPayload`).
+    public mutating fn sendDatagram(_ bytes: U8[:]) throws(QuicError) {
+        if isClosing {
+            throw error ?? QuicError.Closed
+        }
+
+        guard let most = maxDatagramPayload else {
+            throw QuicError.Closed
+        }
+
+        if bytes.count > most {
+            throw QuicError.Closed
+        }
+
+        if datagramsOut.count >= 128 {
+            _ = datagramsOut.remove(at: 0)
+        }
+
+        datagramsOut.append(bytes.toArray())
+    }
+
+    /// The next datagram that came, if any.
+    public mutating fn receiveDatagram() -> U8[>..]? {
+        if datagramsIn.isEmpty {
+            return none
+        }
+
+        return datagramsIn.remove(at: 0)
+    }
+
+    /// How many streams are open: those of either end that have not yet
+    /// ended both ways, and been let go.
+    public var openStreamCount: Int => streams.count
+}

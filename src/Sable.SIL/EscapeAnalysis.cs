@@ -61,7 +61,7 @@ public sealed class PromoteToStack : ISilPass {
             var inLoop = InLoop(block);
             foreach (var instruction in block.Instructions) {
                 switch (instruction) {
-                    case AllocRefInst { OnStack: false, ClassType.IsCoroutineFrame: false } alloc when !(alloc.ClassType.IsGenericInstance && SilType.MentionsOpaque(alloc.ClassType)) && Promotable(alloc, inLoop, uses, summaries, Dominators, out var holders):
+                    case AllocRefInst { OnStack: false, ClassType.IsCoroutineFrame: false, ClassType.IsLaidOutAtRunTime: false } alloc when Promotable(alloc, inLoop, uses, summaries, Dominators, out var holders):
                         alloc.OnStack = true;
                         promoted.Add((alloc, holders));
                         break;
@@ -71,8 +71,10 @@ public sealed class PromoteToStack : ISilPass {
                         promoted.Add((made, holders));
                         break;
 
-                    // An array literal: its header and its elements together.
-                    case BuiltinInst { Name: "array_literal", Type: ArrayType } literal when !SilBuiltins.IsConstantArray(literal) && Promotable(literal, inLoop, uses, summaries, Dominators, out var holders):
+                    // An array literal: its header and its elements together. A
+                    // slice of it is followed as a copy is: a counted reference
+                    // to the header in the frame, which may not outlive it.
+                    case BuiltinInst { Name: "array_literal", Type: ArrayType } literal when !SilBuiltins.IsConstantArray(literal) && Promotable(literal, inLoop, uses, summaries, Dominators, out var holders, followViews: true):
                         literal.Rename("array_literal_stack");
                         promoted.Add((literal, holders));
                         break;
@@ -98,7 +100,7 @@ public sealed class PromoteToStack : ISilPass {
         var holders = new HashSet<SilValue>();
         var only = new HashSet<SilValue>();
         foreach (var (made, held) in promoted) {
-            if (!held.Any(static h => h is CopyValueInst or LoadInst { Kind: LoadKind.Copy })) {
+            if (!held.Any(static h => h is CopyValueInst or LoadInst { Kind: LoadKind.Copy } || IsView(h))) {
                 only.Add(made);
                 holders.UnionWith(held);
             }
@@ -120,7 +122,7 @@ public sealed class PromoteToStack : ISilPass {
             changed = false;
             foreach (var holder in holders) {
                 if (holder is AllocStackInst { Unmanaged: false } slot && !slots.Contains(slot)
-                    && uses.Of(slot).All(u => u is not StoreInst store || ReferenceEquals(store.Address, slot) && only.Contains(store.Value))) {
+                    && uses.Of(slot).All(u => u is not StoreInst store || ReferenceEquals(store.Address, slot) && (only.Contains(store.Value) || Emptying(store)))) {
                     slots.Add(slot);
                     only.Add(slot);
                     changed = true;
@@ -147,6 +149,16 @@ public sealed class PromoteToStack : ISilPass {
         }
     }
 
+    /// <summary>A slice of what it is made of: a reference to its buffer, counted apart from it.</summary>
+    static bool IsView(SilValue value) => value is BuiltinInst { Name: "slice_of" or "slice_of_borrowed" or "array_slice" or "slice_reinterpret" };
+
+    /// <summary>
+    ///     The empty array stored over a slot's (a loop's array let go as the
+    ///     loop ends): no buffer, nothing counted, so the slot still holds
+    ///     nothing but the object or nothing at all.
+    /// </summary>
+    internal static bool Emptying(StoreInst store) => store is { Kind: StoreKind.Assign, Value: BuiltinInst { Name: "array_empty", Type: ArrayType } };
+
     /// <summary>Whether what an instruction makes may live in the frame: it does not escape, and in a loop, it is gone before the loop comes round.</summary>
     static bool Promotable(
         SilInstruction made,
@@ -154,10 +166,11 @@ public sealed class PromoteToStack : ISilPass {
         Uses uses,
         Dictionary<string, bool[]> summaries,
         Func<Dictionary<SilBlock, HashSet<SilBlock>>> dominators,
-        out HashSet<SilValue> holders
+        out HashSet<SilValue> holders,
+        bool followViews = false
     ) {
         holders = [];
-        return !Escapes(made, uses, summaries, holders) && (!inLoop || GoneBeforeItComesRound(made, holders, uses, dominators()));
+        return !Escapes(made, uses, summaries, holders, followViews) && (!inLoop || GoneBeforeItComesRound(made, holders, uses, dominators()));
     }
 
     /// <summary>

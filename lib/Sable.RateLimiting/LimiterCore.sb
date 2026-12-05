@@ -1,0 +1,363 @@
+module Sable.RateLimiting
+
+import Sable.Concurrency
+import Sable.Time
+
+// Each limiter is a bank of permits — how many are free, what taking and
+// giving them back does, when more come with time — behind one core: a
+// lock over the bank and the queue of acquires waiting, and, for a bank that
+// fills with time, a task that sleeps until it next does and grants the
+// queue what it can, which runs while anything is queued. Time is read
+// lazily: a bank is brought up to now as it is asked, so a limiter that is
+// not waited on runs nothing.
+
+// The time a limiter goes by: how long since it was made, and a wait until
+// so long since.
+@immutable
+final class Timeline: Sendable {
+    let elapsed: () -> Duration
+    let sleep: async (Duration) throws -> ()
+
+    init<C: Clock>(_ clock: C) {
+        let start = clock.now()
+        elapsed = { clock.now().durationSince(start) }
+        sleep = { (at: Duration) in try await clock.sleep(until: start.saturatingAdding(at)) }
+    }
+}
+
+// Permits, and the time they come by; every time given is the timeline's.
+protocol PermitBank: Sendable {
+    // The most one acquire may ask for.
+    var limit: Int { get }
+
+    // Free now.
+    var available: Int { get }
+
+    // Whether a lease's permits come back as it is released.
+    var givesBackOnRelease: Bool { get }
+
+    // Brought up to the time.
+    mutating fn refresh(at now: Duration)
+
+    mutating fn take(_ count: Int, at now: Duration)
+
+    // A lease released, where permits come back as one is.
+    mutating fn giveBack(_ count: Int, at now: Duration)
+
+    // When more permits next come with time, or none where they do not;
+    // asked only while some are short.
+    fn nextRefill(at now: Duration) -> Duration?
+
+    // How long until so many might be had besides those queued for, where
+    // they are short now.
+    fn retryAfter(_ count: Int, queued: Int, at now: Duration) -> Duration?
+
+    // Since when nothing has been out, or none while something is.
+    fn idleSince(at now: Duration) -> Duration?
+}
+
+extension PermitBank {
+    // Permits that come with time do not come back.
+    mutating fn giveBack(_ count: Int, at now: Duration) { }
+}
+
+// An acquire waiting in a queue.
+@immutable
+final class Waiter: Sendable {
+    let id: Int
+    let permits: Int
+
+    // 0 waiting, 1 granted, 2 refused: set under the limiter's lock.
+    let status: Atomic<Int>
+    let woken: WaitList
+
+    init(_ id: Int, _ permits: Int) {
+        self.id = id
+        self.permits = permits
+        status = Atomic(0)
+        woken = WaitList()
+    }
+}
+
+struct LimiterState<B: PermitBank> {
+    var bank: B
+    var queue: Waiter[>..] = []
+    var queued: Int = 0
+    var pumping: Bool = false
+    var succeeded: Int = 0
+    var failed: Int = 0
+    var lastId: Int = 0
+
+    init(_ bank: B) {
+        self.bank = bank
+    }
+
+    // Grants the queue, in its order, what the bank has free.
+    mutating fn drain(_ order: QueueProcessingOrder, at now: Duration) {
+        while !queue.isEmpty {
+            let at = order == QueueProcessingOrder.OldestFirst ? 0 : queue.count - 1
+            let waiter = queue[at]
+            // Zero permits waits for any to be free, and takes none.
+            if bank.available < (waiter.permits > 0 ? waiter.permits : 1) {
+                return
+            }
+
+            bank.take(waiter.permits, at: now)
+            _ = queue.remove(at: at)
+            queued -= waiter.permits
+            succeeded += 1
+            waiter.status.store(1)
+            waiter.woken.wakeAll()
+        }
+    }
+
+    // Takes the waiter out of the queue: whether it was still in it.
+    mutating fn withdraw(_ waiter: Waiter) -> Bool {
+        var i = 0
+        while i < queue.count {
+            if queue[i].id == waiter.id {
+                _ = queue.remove(at: i)
+                queued -= waiter.permits
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+}
+
+// What an acquire comes to at once: a lease, or a place in the queue (and
+// whether it is to start the task that grants it).
+union Admission {
+    Decided(RateLimitLease)
+    Queued(Waiter, Bool)
+}
+
+@immutable
+final class LimiterCore<B: PermitBank>: Sendable {
+    let state: Mutex<LimiterState<B>>
+    let timeline: Timeline
+    let queueLimit: Int
+    let order: QueueProcessingOrder
+
+    init(_ bank: B, queueLimit: Int, order: QueueProcessingOrder, timeline: Timeline) {
+        precondition(queueLimit >= 0, "a queue cannot hold \(queueLimit) permits")
+        state = Mutex(LimiterState<B>(bank))
+        self.queueLimit = queueLimit
+        self.order = order
+        self.timeline = timeline
+    }
+
+    fn check(_ permits: Int) {
+        let limit = state.withLock { $0.bank.limit }
+        precondition(permits >= 0 && permits <= limit, "\(permits) permits asked of a limiter of \(limit)")
+    }
+
+    // A lease of so many, given back as it goes where the bank says.
+    fn granted(_ count: Int) -> RateLimitLease {
+        let gives = state.withLock { $0.bank.givesBackOnRelease }
+        if !gives || count == 0 {
+            return RateLimitLease()
+        }
+
+        return RateLimitLease(onRelease: { self.giveBack(count) })
+    }
+
+    fn giveBack(_ count: Int) {
+        let now = timeline.elapsed()
+        state.withLock { (s: inout LimiterState<B>) -> Void in
+            s.bank.refresh(at: now)
+            s.bank.giveBack(count, at: now)
+            s.drain(order, at: now)
+        }
+    }
+
+    fn tryAcquire(_ permits: Int) -> RateLimitLease {
+        check(permits)
+        let now = timeline.elapsed()
+        let taken = state.withLock { (s: inout LimiterState<B>) -> Bool in
+            s.bank.refresh(at: now)
+            if s.bank.available >= (permits > 0 ? permits : 1) && (s.queued == 0 || order == QueueProcessingOrder.NewestFirst) {
+                s.bank.take(permits, at: now)
+                s.succeeded += 1
+                return true
+            }
+
+            s.failed += 1
+            return false
+        }
+
+        if taken {
+            return granted(permits)
+        }
+
+        return refusal(permits, at: now)
+    }
+
+    fn refusal(_ permits: Int, at now: Duration) -> RateLimitLease {
+        let after = state.withLock { $0.bank.retryAfter(permits, queued: $0.queued, at: now) }
+        return RateLimitLease(failedWithRetryAfter: after)
+    }
+
+    fn acquire(_ permits: Int, _ cancellation: CancellationToken) async throws(CancellationError) -> RateLimitLease {
+        check(permits)
+        try Task.checkCancellation()
+        try cancellation.throwIfCancellationRequested()
+        let now = timeline.elapsed()
+        let admission = state.withLock { (s: inout LimiterState<B>) -> Admission in
+            s.bank.refresh(at: now)
+            if s.bank.available >= (permits > 0 ? permits : 1) && (s.queued == 0 || order == QueueProcessingOrder.NewestFirst) {
+                s.bank.take(permits, at: now)
+                s.succeeded += 1
+                return .Decided(RateLimitLease())
+            }
+
+            if permits > queueLimit {
+                s.failed += 1
+                return .Decided(RateLimitLease(failedWithRetryAfter: s.bank.retryAfter(permits, queued: s.queued, at: now)))
+            }
+
+            if order == QueueProcessingOrder.NewestFirst {
+                while s.queued + permits > queueLimit {
+                    let oldest = s.queue.remove(at: 0)
+                    s.queued -= oldest.permits
+                    s.failed += 1
+                    oldest.status.store(2)
+                    oldest.woken.wakeAll()
+                }
+            } else if s.queued + permits > queueLimit {
+                s.failed += 1
+                return .Decided(RateLimitLease(failedWithRetryAfter: s.bank.retryAfter(permits, queued: s.queued, at: now)))
+            }
+
+            s.lastId += 1
+            let waiter = Waiter(s.lastId, permits)
+            s.queue.append(waiter)
+            s.queued += permits
+            var starts = false
+            if !s.pumping && s.bank.nextRefill(at: now) != none {
+                s.pumping = true
+                starts = true
+            }
+
+            return .Queued(waiter, starts)
+        }
+
+        match admission {
+            case .Decided(let lease) => {
+                // A lease taken at once, made again to give its permits back.
+                if lease.isAcquired {
+                    return granted(permits)
+                }
+
+                return lease
+            }
+            case .Queued(let waiter, let starts) => {
+                if starts {
+                    _ = Task.detached { await self.pump() }
+                }
+
+                return try await wait(waiter, cancellation)
+            }
+        }
+    }
+
+    fn wait(_ waiter: Waiter, _ cancellation: CancellationToken) async throws(CancellationError) -> RateLimitLease {
+        let registration = cancellation.register { waiter.woken.wakeAll() }
+        while true {
+            let ticket = waiter.woken.ticket
+            let status = waiter.status.load()
+            if status == 1 {
+                _ = registration.unregister()
+                return granted(waiter.permits)
+            }
+
+            if status == 2 {
+                _ = registration.unregister()
+                return RateLimitLease(failedWithRetryAfter: none, reason: "put out of the queue by a newer request")
+            }
+
+            if Task.isCancelled || cancellation.isCancellationRequested {
+                _ = registration.unregister()
+                cancel(waiter)
+                throw CancellationError()
+            }
+
+            await waiter.woken.parkCancellably(since: ticket)
+        }
+    }
+
+    // The waiter out of the queue, or, granted meanwhile, its lease
+    // released at once: either may let others through. (Permits that come
+    // with time are then spent, as .NET's are.)
+    fn cancel(_ waiter: Waiter) {
+        let now = timeline.elapsed()
+        state.withLock { (s: inout LimiterState<B>) -> Void in
+            s.bank.refresh(at: now)
+            if !s.withdraw(waiter) && waiter.status.load() == 1 && s.bank.givesBackOnRelease {
+                s.bank.giveBack(waiter.permits, at: now)
+            }
+
+            s.drain(order, at: now)
+        }
+    }
+
+    // Grants the queue as permits come with time, sleeping between, until
+    // nothing is queued.
+    fn pump() async {
+        while true {
+            let now = timeline.elapsed()
+            let next = state.withLock { (s: inout LimiterState<B>) -> Duration? in
+                s.bank.refresh(at: now)
+                s.drain(order, at: now)
+                let refill = s.queue.isEmpty ? none : s.bank.nextRefill(at: now)
+                if refill == none {
+                    s.pumping = false
+                }
+
+                return refill
+            }
+
+            guard let at = next else {
+                return
+            }
+
+            do {
+                try await timeline.sleep(at)
+            } catch {
+                state.withLock { $0.pumping = false }
+                return
+            }
+        }
+    }
+
+    var statistics: RateLimiterStatistics {
+        get {
+            let now = timeline.elapsed()
+            return state.withLock { (s: inout LimiterState<B>) -> RateLimiterStatistics in
+                s.bank.refresh(at: now)
+                return RateLimiterStatistics(availablePermits: s.bank.available, queuedPermits: s.queued, successfulLeases: s.succeeded, failedLeases: s.failed)
+            }
+        }
+    }
+
+    var idleDuration: Duration? {
+        get {
+            let now = timeline.elapsed()
+            return state.withLock { (s: inout LimiterState<B>) -> Duration? in
+                s.bank.refresh(at: now)
+                if !s.queue.isEmpty {
+                    return none
+                }
+
+                if let since = s.bank.idleSince(at: now) {
+                    return now - since
+                }
+
+                return none
+            }
+        }
+    }
+}

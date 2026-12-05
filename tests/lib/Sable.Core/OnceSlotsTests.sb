@@ -1,0 +1,105 @@
+module OnceSlotsTests
+
+// OnceSlots (Sable.Core): places each made once, by whichever task asks
+// first, and counted as a field's values are: shared only once the slots
+// are, then all of them (SABLE_CHECK_SHARED=1 holds the runs to it).
+
+import Sable.Testing
+
+final class Leaf {
+    let n: Int
+    var next: Leaf? = none
+
+    init(_ n: Int) {
+        self.n = n
+    }
+}
+
+@test
+fn eachPlaceIsMadeOnce() {
+    let slots = OnceSlots<Leaf>(count: 4)
+    assertEqual(slots.count, 4)
+    expect(slots.get(2) == none)
+    var made = 0
+    let first = slots.getOrInit(2) {
+        made += 1
+        return Leaf(2)
+    }
+
+    let again = slots.getOrInit(2) {
+        made += 1
+        return Leaf(99)
+    }
+
+    expect(first === again && made == 1)
+    expect(slots.get(2)! === first && slots.get(0) == none)
+    let empty = OnceSlots<String>(count: 0)
+    assertEqual(empty.count, 0)
+}
+
+@test
+fn aPlaceOutsideTraps() {
+    let slots = OnceSlots<Int>(count: 1)
+    expectPanic("a place of the slots") {
+        _ = slots.get(1)
+    }
+
+    expectPanic("a place of the slots") {
+        _ = slots.getOrInit(-1) { 0 }
+    }
+
+    expectPanic("a count of 0 or more") {
+        _ = OnceSlots<Int>(count: -1)
+    }
+}
+
+@test
+fn manyTasksGetTheOneValue() async {
+    let slots = OnceSlots<Leaf>(count: 8)
+    let made = Atomic<Int>(0)
+    let found = await withTaskGroup(of: Int.self) { group in
+        var task = 0
+        while task < 8 {
+            group.spawn {
+                var sum = 0
+                for i in 0..<8 {
+                    sum += slots.getOrInit(i) {
+                        made.add(1)
+                        return Leaf(i)
+                    }.n
+                }
+
+                return sum
+            }
+
+            task += 1
+        }
+
+        var all: Int[>..] = []
+        for await sum in group {
+            all.append(sum)
+        }
+
+        return all
+    }
+
+    assertEqual(found, Int[>..](repeating: 28, count: 8))
+    assertEqual(made.load(), 8)
+}
+
+@test
+fn whatWasMadeBeforeTheSlotsCrossedIsSharedWithThem() async {
+    // Made by this task alone, uncounted atomically; then the slots go to
+    // another, which reads and adds: the walk that shares the slots shares
+    // what they hold, and what is made after is shared as it is stored.
+    let slots = OnceSlots<Leaf>(count: 2)
+    let early = slots.getOrInit(0) { Leaf(1) }
+    early.next = Leaf(10)
+    let worker = Task.spawn {
+        let late = slots.getOrInit(1) { Leaf(2) }
+        return slots.get(0)!.next!.n + late.n
+    }
+
+    assertEqual(await worker.value, 12)
+    assertEqual(slots.get(1)!.n + early.n, 3)
+}

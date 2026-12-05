@@ -1,0 +1,589 @@
+module Sable.Logging
+
+import Sable.Diagnostics
+import Sable.Text
+
+/// A filter over events, in a small query language (Serilog.Expressions'):
+/// parsed and checked once, then run on each event.
+///
+/// - Properties by name, and into a structure by a path (`Order.Total`);
+///   `@l` or `Level`, `@m` (the message), `@mt` (the template), `@x` (the
+///   error's text).
+/// - Literals: numbers, `'text'` (`''` is a quote), `true`, `false`, `null`;
+///   a level by its name (`Warning`, `Error`…) where a level is compared.
+/// - `=`, `<>` (or `!=`), `<`, `<=`, `>`, `>=`; `like` with `%` for any
+///   text and `_` for one character; `ci` after a comparison's right side
+///   makes it ignore case; `is null`, `is not null`; `and`, `or`, `not`,
+///   and parentheses.
+///
+/// A property an event does not have is undefined, and a comparison with
+/// it is false.
+///
+/// ```sable
+/// let filter = try! FilterExpression.parse("Level >= Warning and StatusCode >= 500 or RequestPath like '/health%'")
+/// let failed = LogEvent(level: .Error, template: "{StatusCode}", properties: [LogProperty("StatusCode", .Int(503))])
+/// let health = LogEvent(level: .Info, template: "{RequestPath}", properties: [LogProperty("RequestPath", .Text("/health/ready"))])
+/// assert(filter.matches(failed) && filter.matches(health))
+/// assert(!filter.matches(LogEvent(level: .Info, template: "{StatusCode}", properties: [LogProperty("StatusCode", .Int(503))])))
+/// ```
+public struct FilterExpression: Sendable {
+    public let text: String
+    let root: FilterNode
+
+    /// The expression of the text, or where it is not one.
+    public static fn parse(_ text: String) throws(FilterError) -> FilterExpression {
+        var parser = try FilterParser(text)
+        let root = try parser.expression()
+        if parser.peek() != .End {
+            throw FilterError(text: text, reason: "more after the expression's end: \(parser.peek().description())")
+        }
+
+        return FilterExpression { text: text, root: root }
+    }
+
+    /// Whether the event passes: what the expression comes to is `true`.
+    public fn matches(_ event: LogEvent) -> Bool {
+        if case .Value(.Bool(let b)) = FilterExpression.evaluate(root, event) {
+            return b
+        }
+
+        return false
+    }
+
+    static fn evaluate(_ node: FilterNode, _ event: LogEvent) -> FilterValue {
+        match node {
+            case .Literal(let value) => {
+                return .Value(value)
+            }
+            case .Name(let path) => {
+                let parts = path.split(separator: '.')
+                guard var value = event.property(parts[0]) else {
+                    if let level = LogEvent.level(named: path) {
+                        return .Level(rank(level))
+                    }
+
+                    return .Missing
+                }
+
+                var i = 1
+                while i < parts.count {
+                    guard let inner = value.property(parts[i]) else {
+                        return .Missing
+                    }
+
+                    value = inner
+                    i += 1
+                }
+
+                return .Value(value)
+            }
+            case .Builtin(let name) => {
+                return match name {
+                    case "l"  => .Level(rank(event.level))
+                    case "m"  => .Value(.Text(event.template.render(event.properties, format: "l")))
+                    case "mt" => .Value(.Text(event.template.text))
+                    case "x"  => event.error == none ? .Missing : .Value(.Text(event.error!.description()))
+                    default   => .Missing
+                }
+            }
+            case .Not(let inner) => {
+                if case .Value(.Bool(let b)) = FilterExpression.evaluate(inner[0], event) {
+                    return .Value(.Bool(!b))
+                }
+
+                return .Missing
+            }
+            case .And(let all) => {
+                for each in all {
+                    if case .Value(.Bool(true)) = FilterExpression.evaluate(each, event) {
+                        continue
+                    }
+
+                    return .Value(.Bool(false))
+                }
+
+                return .Value(.Bool(true))
+            }
+            case .Or(let either) => {
+                for each in either {
+                    if case .Value(.Bool(true)) = FilterExpression.evaluate(each, event) {
+                        return .Value(.Bool(true))
+                    }
+                }
+
+                return .Value(.Bool(false))
+            }
+            case .IsNull(let negated, let inner) => {
+                let value = FilterExpression.evaluate(inner[0], event)
+                var isNull = false
+                if case .Missing = value {
+                    isNull = true
+                } else if case .Value(.Null) = value {
+                    isNull = true
+                }
+
+                return .Value(.Bool(negated ? !isNull : isNull))
+            }
+            case .Compare(let op, let ci, let sides) => {
+                let left = FilterExpression.evaluate(sides[0], event)
+                let right = FilterExpression.evaluate(sides[1], event)
+                guard let outcome = FilterExpression.compare(op, ci, left, right) else {
+                    return .Missing
+                }
+
+                return .Value(.Bool(outcome))
+            }
+        }
+    }
+
+    // What the comparison comes to; none where it is undefined.
+    static fn compare(_ op: String, _ ci: Bool, _ left: FilterValue, _ right: FilterValue) -> Bool? {
+        var order: Int? = none
+        var equal: Bool? = none
+        match (left, right) {
+            case (.Level(let a), .Level(let b)) => {
+                order = a < b ? -1 : (a > b ? 1 : 0)
+            }
+            case (.Level(let a), .Value(.Text(let name))) => {
+                if let b = LogEvent.level(named: name) {
+                    order = a < rank(b) ? -1 : (a > rank(b) ? 1 : 0)
+                }
+            }
+            case (.Value(.Text(let name)), .Level(let b)) => {
+                if let a = LogEvent.level(named: name) {
+                    order = rank(a) < b ? -1 : (rank(a) > b ? 1 : 0)
+                }
+            }
+            case (.Value(let a), .Value(let b)) => {
+                if op == "like" {
+                    if case .Text(let text) = a {
+                        if case .Text(let pattern) = b {
+                            return FilterExpression.like(ci ? text.lowercased() : text, ci ? pattern.lowercased() : pattern)
+                        }
+                    }
+
+                    return none
+                }
+
+                if let x = FilterExpression.number(a) {
+                    if let y = FilterExpression.number(b) {
+                        order = x < y ? -1 : (x > y ? 1 : 0)
+                    }
+                } else if case .Text(let s) = a {
+                    if case .Text(let t) = b {
+                        let p = ci ? s.lowercased() : s
+                        let q = ci ? t.lowercased() : t
+                        order = p < q ? -1 : (p > q ? 1 : 0)
+                    }
+                } else {
+                    equal = a == b
+                }
+            }
+            default => { }
+        }
+
+        if op == "like" {
+            return none
+        }
+
+        if let o = order {
+            return match op {
+                case "="  => o == 0
+                case "<>" => o != 0
+                case "<"  => o < 0
+                case "<=" => o <= 0
+                case ">"  => o > 0
+                case ">=" => o >= 0
+                default   => none
+            }
+        }
+
+        if let e = equal {
+            return match op {
+                case "="  => e
+                case "<>" => !e
+                default   => none
+            }
+        }
+
+        return none
+    }
+
+    static fn number(_ value: LogValue) -> F64? {
+        return match value {
+            case .Int(let n)   => n as F64
+            case .Float(let x) => x
+            default            => none
+        }
+    }
+
+    // Whether the text is of the pattern: '%' any run, '_' one character.
+    static fn like(_ text: String, _ pattern: String) -> Bool {
+        let t = charsOf(text)
+        let p = charsOf(pattern)
+        // The usual two-pointer match, backing up to the last '%'.
+        var i = 0
+        var j = 0
+        var star = -1
+        var mark = 0
+        while i < t.count {
+            if j < p.count && (p[j] == '_' || p[j] == t[i]) {
+                i += 1
+                j += 1
+            } else if j < p.count && p[j] == '%' {
+                star = j
+                mark = i
+                j += 1
+            } else if star >= 0 {
+                j = star + 1
+                mark += 1
+                i = mark
+            } else {
+                return false
+            }
+        }
+
+        while j < p.count && p[j] == '%' {
+            j += 1
+        }
+
+        return j == p.count
+    }
+}
+
+/// Why a filter's text is not an expression.
+@derive(Equatable, Debug)
+public struct FilterError: Error {
+    public let text: String
+    public let reason: String
+
+    public fn description() -> String {
+        return "the filter \"\(text)\" is not one: \(reason)"
+    }
+}
+
+// An expression, parsed.
+@derive(Equatable, Debug)
+union FilterNode: Sendable {
+    Literal(LogValue)
+    Name(String)
+    Builtin(String)
+    Not(FilterNode[>..])
+    And(FilterNode[>..])
+    Or(FilterNode[>..])
+    IsNull(negated: Bool, inner: FilterNode[>..])
+    Compare(op: String, ci: Bool, sides: FilterNode[>..])
+}
+
+// What a part of an expression comes to.
+union FilterValue {
+    Value(LogValue)
+    Level(Int)
+    Missing
+}
+
+@derive(Equatable, Debug)
+union FilterToken {
+    Word(String)
+    Builtin(String)
+    Text(String)
+    Number(LogValue)
+    Symbol(String)
+    Open
+    Close
+    End
+
+    fn description() -> String {
+        return match self {
+            case .Word(let w)    => w
+            case .Builtin(let b) => "@" + b
+            case .Text(let t)    => "'" + t + "'"
+            case .Number(let n)  => n.render()
+            case .Symbol(let s)  => s
+            case .Open           => "("
+            case .Close          => ")"
+            case .End            => "the end"
+        }
+    }
+}
+
+// A recursive descent over the tokens: or, and, not, comparison, operand.
+struct FilterParser {
+    let text: String
+    var tokens: FilterToken[>..] = []
+    var at = 0
+
+    init(_ text: String) throws(FilterError) {
+        self.text = text
+        tokens = try FilterParser.scan(text)
+    }
+
+    fn peek() -> FilterToken {
+        return at < tokens.count ? tokens[at] : .End
+    }
+
+    mutating fn next() -> FilterToken {
+        let token = peek()
+        at += 1
+        return token
+    }
+
+    fn isWord(_ word: String) -> Bool {
+        if case .Word(let w) = peek() {
+            return w.lowercased() == word
+        }
+
+        return false
+    }
+
+    fn fail(_ reason: String) -> FilterError {
+        return FilterError(text: text, reason: reason)
+    }
+
+    mutating fn expression() throws(FilterError) -> FilterNode {
+        var all: FilterNode[>..] = [try conjunction()]
+        while isWord("or") {
+            _ = next()
+            all.append(try conjunction())
+        }
+
+        return all.count == 1 ? all[0] : .Or(all)
+    }
+
+    mutating fn conjunction() throws(FilterError) -> FilterNode {
+        var all: FilterNode[>..] = [try negation()]
+        while isWord("and") {
+            _ = next()
+            all.append(try negation())
+        }
+
+        return all.count == 1 ? all[0] : .And(all)
+    }
+
+    mutating fn negation() throws(FilterError) -> FilterNode {
+        if isWord("not") {
+            _ = next()
+            return .Not([try negation()])
+        }
+
+        return try comparison()
+    }
+
+    mutating fn comparison() throws(FilterError) -> FilterNode {
+        let left = try operand()
+        if isWord("is") {
+            _ = next()
+            var negated = false
+            if isWord("not") {
+                _ = next()
+                negated = true
+            }
+
+            if !isWord("null") {
+                throw fail("'is' not followed by 'null' or 'not null'")
+            }
+
+            _ = next()
+            return .IsNull(negated: negated, inner: [left])
+        }
+
+        var op = ""
+        var negated = false
+        if case .Symbol(let s) = peek() {
+            op = s == "!=" ? "<>" : (s == "==" ? "=" : s)
+            if op != "=" && op != "<>" && op != "<" && op != "<=" && op != ">" && op != ">=" {
+                throw fail("no operator '\(s)'")
+            }
+
+            _ = next()
+        } else if isWord("like") {
+            op = "like"
+            _ = next()
+        } else if isWord("not") {
+            _ = next()
+            if !isWord("like") {
+                throw fail("'not' after an operand, and no 'like'")
+            }
+
+            _ = next()
+            op = "like"
+            negated = true
+        } else {
+            return left
+        }
+
+        let right = try operand()
+        var ci = false
+        if isWord("ci") {
+            _ = next()
+            ci = true
+        }
+
+        let compared = FilterNode.Compare(op: op, ci: ci, sides: [left, right])
+        return negated ? .Not([compared]) : compared
+    }
+
+    mutating fn operand() throws(FilterError) -> FilterNode {
+        let token = next()
+        match token {
+            case .Open => {
+                let inner = try expression()
+                if next() != .Close {
+                    throw fail("a '(' not closed")
+                }
+
+                return inner
+            }
+            case .Text(let t) => {
+                return .Literal(.Text(t))
+            }
+            case .Number(let n) => {
+                return .Literal(n)
+            }
+            case .Builtin(let b) => {
+                if b != "l" && b != "m" && b != "mt" && b != "x" {
+                    throw fail("no built-in '@\(b)'")
+                }
+
+                return .Builtin(b)
+            }
+            case .Word(let w) => {
+                return match w.lowercased() {
+                    case "true"  => .Literal(.Bool(true))
+                    case "false" => .Literal(.Bool(false))
+                    case "null"  => .Literal(.Null)
+                    case "level" => .Builtin("l")
+                    default      => .Name(w)
+                }
+            }
+            default => {
+                throw fail("an operand expected, and \(token.description()) found")
+            }
+        }
+    }
+
+    static fn scan(_ text: String) throws(FilterError) -> FilterToken[>..] {
+        var tokens: FilterToken[>..] = []
+        let c = charsOf(text)
+        var i = 0
+        while i < c.count {
+            let ch = c[i]
+            if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+                i += 1
+            } else if ch == '(' {
+                tokens.append(.Open)
+                i += 1
+            } else if ch == ')' {
+                tokens.append(.Close)
+                i += 1
+            } else if ch == '\'' {
+                let value = TextBuilder()
+                i += 1
+                while i < c.count {
+                    if c[i] == '\'' {
+                        if i + 1 < c.count && c[i + 1] == '\'' {
+                            value.append('\'')
+                            i += 2
+                            continue
+                        }
+
+                        break
+                    }
+
+                    value.append(c[i])
+                    i += 1
+                }
+
+                if i >= c.count {
+                    throw FilterError(text: text, reason: "a text not ended by '")
+                }
+
+                i += 1
+                tokens.append(.Text(value.build()))
+            } else if ch.isDigit || (ch == '-' && i + 1 < c.count && c[i + 1].isDigit) {
+                // Digits, then a fraction and an exponent, each if there is one.
+                let start = i
+                i += 1
+                while i < c.count && c[i].isDigit {
+                    i += 1
+                }
+
+                var isInteger = true
+                if i + 1 < c.count && c[i] == '.' && c[i + 1].isDigit {
+                    isInteger = false
+                    i += 2
+                    while i < c.count && c[i].isDigit {
+                        i += 1
+                    }
+                }
+
+                if i < c.count && (c[i] == 'e' || c[i] == 'E') {
+                    var j = i + 1
+                    if j < c.count && (c[j] == '+' || c[j] == '-') {
+                        j += 1
+                    }
+
+                    if j < c.count && c[j].isDigit {
+                        isInteger = false
+                        i = j
+                        while i < c.count && c[i].isDigit {
+                            i += 1
+                        }
+                    }
+                }
+
+                let digits = TextBuilder()
+                for k in start..<i {
+                    digits.append(c[k])
+                }
+
+                let number = digits.build()
+                if isInteger {
+                    guard let n = try? Int.parse(number) else {
+                        throw FilterError(text: text, reason: "\(number) is too large a number")
+                    }
+
+                    tokens.append(.Number(.Int(n)))
+                } else {
+                    guard let x = try? F64.parse(number) else {
+                        throw FilterError(text: text, reason: "\(number) is not a number")
+                    }
+
+                    tokens.append(.Number(.Float(x)))
+                }
+
+                // A number runs into nothing but an operator or a space.
+                if i < c.count && (c[i].isLetter || c[i].isDigit || c[i] == '.' || c[i] == '_') {
+                    throw FilterError(text: text, reason: "\(number) runs into '\(c[i])'")
+                }
+            } else if ch == '@' || ch.isLetter || ch == '_' {
+                let word = TextBuilder()
+                let builtin = ch == '@'
+                if builtin {
+                    i += 1
+                }
+
+                while i < c.count && (c[i].isLetter || c[i].isDigit || c[i] == '_' || c[i] == '.') {
+                    word.append(c[i])
+                    i += 1
+                }
+
+                tokens.append(builtin ? .Builtin(word.build()) : .Word(word.build()))
+            } else {
+                // An operator, of two characters where it is one.
+                var op = String.fromChar(ch)
+                if i + 1 < c.count {
+                    let two = op + String.fromChar(c[i + 1])
+                    if two == "<=" || two == ">=" || two == "<>" || two == "!=" {
+                        op = two
+                    }
+                }
+
+                i += op.count
+                tokens.append(.Symbol(op))
+            }
+        }
+
+        return tokens
+    }
+}

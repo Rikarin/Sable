@@ -1,0 +1,287 @@
+module Sable.Serialize
+
+// The JSON document every JsonDecoder of it reads: its bytes, checked once
+// as JSON, so that a value is found where it lies by stepping over the
+// ones before it, with no tree of the document made. What a struct asks
+// for next is looked for where the last member found ends: the members a
+// type writes are in the order it reads them, so each is found at once.
+//
+// A stream of documents reads each with one input, set to the next one's
+// bytes once the last is decoded, so that its arrays' room is kept.
+final class JsonInput {
+    var bytes: U8[:]
+    var comments: Bool
+
+    // Where the root value starts.
+    var root: Int = 0
+
+    // For each depth, the object whose member was found last there, and
+    // where that member's value starts.
+    var hints: Int[>..] = []
+
+    // Which keys a decoder has read, by where each starts, when unknown
+    // members are refused; empty otherwise.
+    var consumed: U64[>..] = []
+
+    // The keys marked read, in order, while they are kept: a checkpoint is a
+    // place in it, and rolling back unmarks what follows.
+    var journal: Int[>..] = []
+
+    // Where a string with escapes is unescaped before it is made.
+    var scratch: U8[>..] = []
+
+    init(_ bytes: U8[:], comments: Bool) {
+        self.bytes = bytes
+        self.comments = comments
+    }
+
+    // The input made to read another document, its arrays' room kept.
+    fn reset(_ bytes: U8[:], comments: Bool) {
+        self.bytes = bytes
+        self.comments = comments
+        root = 0
+        hints.removeAll(keepingCapacity: true)
+        consumed = []
+        journal.removeAll(keepingCapacity: true)
+    }
+
+    // ---- Stepping over ---------------------------------------------------------
+
+    // The first byte from 'i' on that is neither white space nor, where the
+    // options let there be any, in a comment.
+    fn space(_ i: Int) -> Int {
+        var at = jsonSpaceEnd(bytes, i)
+        while comments && at + 1 < bytes.count && bytes[at] == 0x2F {
+            if bytes[at + 1] == 0x2F {
+                at += 2
+                while at < bytes.count && bytes[at] != 0x0A {
+                    at += 1
+                }
+            } else {
+                at += 2
+                while at + 1 < bytes.count && !(bytes[at] == 0x2A && bytes[at + 1] == 0x2F) {
+                    at += 1
+                }
+
+                at += 2
+            }
+
+            at = jsonSpaceEnd(bytes, at)
+        }
+
+        return at
+    }
+
+    // The quote that closes the string whose opening quote is at 'i'.
+    fn stringEnd(_ i: Int) -> Int {
+        var at = i + 1
+        while true {
+            at = jsonStringStop(bytes, at)
+            if bytes[at] == 0x22 {
+                return at
+            }
+
+            // A backslash and what it escapes; the reader let no control
+            // character through.
+            at += 2
+        }
+    }
+
+    // Where the value that starts at 'i' ends.
+    fn valueEnd(_ i: Int) -> Int {
+        let first = bytes[i]
+        if first == 0x22 {
+            return stringEnd(i) + 1
+        }
+
+        if first != 0x7B && first != 0x5B {
+            var at = i + 1
+            while at < bytes.count && jsonIsScalarByte(bytes[at]) {
+                at += 1
+            }
+
+            return at
+        }
+
+        var depth = 0
+        var at = i
+        while true {
+            let byte = bytes[at]
+            if byte == 0x22 {
+                at = stringEnd(at)
+            } else if byte == 0x7B || byte == 0x5B {
+                depth += 1
+            } else if byte == 0x7D || byte == 0x5D {
+                depth -= 1
+                if depth == 0 {
+                    return at + 1
+                }
+            } else if byte == 0x2F && comments {
+                at = space(at) - 1
+            }
+
+            at += 1
+        }
+    }
+
+    // The first member or element of the object or array at 'i', or its
+    // closing bracket.
+    fn firstItem(_ i: Int) -> Int {
+        return space(i + 1)
+    }
+
+    // The member or element after the value that ends at 'end', or the
+    // closing bracket.
+    fn itemAfter(_ end: Int) -> Int {
+        let at = space(end)
+        return bytes[at] == 0x2C ? space(at + 1) : at
+    }
+
+    // Whether 'i' is past the last member or element: at the closing bracket.
+    fn isClose(_ i: Int) -> Bool {
+        let byte = bytes[i]
+        return byte == 0x7D || byte == 0x5D
+    }
+
+    // The value of the member whose key starts at 'key'.
+    fn memberValue(_ key: Int) -> Int {
+        return space(space(stringEnd(key) + 1) + 1)
+    }
+
+    // The value of the member of the object at 'object' whose key is the
+    // text, or -1. The search starts after the member found last in the
+    // object, as one at that depth, and goes round; the key is read and
+    // compared where it lies.
+    fn find(_ text: String, in object: Int, depth: Int) -> Int {
+        let start = firstItem(object)
+        var from = start
+        let slot = depth * 2
+        if slot + 1 < hints.count && hints[slot] == object {
+            from = itemAfter(valueEnd(hints[slot + 1]))
+        }
+
+        var item = from
+        var wrapped = false
+        while true {
+            if isClose(item) {
+                if wrapped || from == start {
+                    return -1
+                }
+
+                item = start
+                wrapped = true
+            }
+
+            if wrapped && item == from {
+                return -1
+            }
+
+            // A key with no escape is compared byte for byte.
+            let stop = jsonStringStop(bytes, item + 1)
+            let plain = bytes[stop] == 0x22
+            let keyEnd = plain ? stop : stringEnd(item)
+            let value = space(space(keyEnd + 1) + 1)
+            if plain ? jsonBytesEqual(bytes, item + 1, keyEnd, text) : string(item) == text {
+                markRead(item)
+                while hints.count <= slot + 1 {
+                    hints.append(-1)
+                }
+
+                hints[slot] = object
+                hints[slot + 1] = value
+                return value
+            }
+
+            item = itemAfter(valueEnd(value))
+        }
+    }
+
+    // ---- Strings --------------------------------------------------------------
+
+    // The string whose opening quote is at 'i'.
+    fn string(_ i: Int) -> String {
+        let end = stringEnd(i)
+        let start = i + 1
+        if jsonStringStop(bytes, start) == end {
+            unsafe {
+                return String.fromUtf8Unchecked(bytes[start..<end])
+            }
+        }
+
+        scratch.removeAll(keepingCapacity: true)
+        appendUnescapedJson(bytes, start, end, to: &scratch)
+        unsafe {
+            return String.fromUtf8Unchecked(scratch)
+        }
+    }
+
+    // Whether the string whose opening quote is at 'i' is the text.
+    fn stringEquals(_ i: Int, _ text: String) -> Bool {
+        let end = stringEnd(i)
+        let start = i + 1
+        if jsonStringStop(bytes, start) == end {
+            return jsonBytesEqual(bytes, start, end, text)
+        }
+
+        return string(i) == text
+    }
+
+    // ---- What has been read ------------------------------------------------------
+
+    fn isRead(_ key: Int) -> Bool {
+        return consumed.isEmpty || ((consumed[key >> 6] >> U64(key & 63)) & 1) != 0
+    }
+
+    fn markRead(_ key: Int) {
+        if !isRead(key) {
+            consumed[key >> 6] |= 1 << U64(key & 63)
+            journal.append(key)
+        }
+    }
+
+    fn rollBack(to mark: Int) {
+        while journal.count > mark {
+            let key = journal.removeLast()
+            consumed[key >> 6] &= ~(1 << U64(key & 63))
+        }
+    }
+
+    // ---- Where a value is --------------------------------------------------------
+
+    // The path of the value that starts at 'target', found from the root's
+    // down: what an error says.
+    fn path(of target: Int) -> String {
+        var path = "$"
+        var at = root
+        while at != target {
+            let bracket = bytes[at]
+            var item = firstItem(at)
+            var index = 0
+            var found = false
+            while !found && !isClose(item) {
+                let value = bracket == 0x7B ? memberValue(item) : item
+                let end = valueEnd(value)
+                if target >= value && target < end {
+                    path = path + (bracket == 0x7B ? jsonPathKey(string(item)) : "[\(index)]")
+                    at = value
+                    found = true
+                } else {
+                    item = itemAfter(end)
+                    index += 1
+                }
+            }
+
+            if !found {
+                return path
+            }
+        }
+
+        return path
+    }
+}
+
+// Whether the byte can be in a number or a literal (true, false, null).
+@inline(always)
+fn jsonIsScalarByte(_ byte: U8) -> Bool {
+    return byte >= 0x61 && byte <= 0x7A || byte >= 0x30 && byte <= 0x39 || byte == 0x2D || byte == 0x2B || byte == 0x2E || byte == 0x45
+}

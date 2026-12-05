@@ -63,6 +63,34 @@ public sealed partial class OpenedTypeTests {
         Assert.Contains("cast to 'T' failed", execution.Stderr.Replace("cast to 'String' failed", "cast to 'T' failed", StringComparison.Ordinal), StringComparison.Ordinal);
     }
 
+    /// <summary>
+    ///     A cast to a T that is Void: its 'T?' is 'Void?', whose 'Some'
+    ///     carries nothing; and a call giving a T that is Void, inlined, is
+    ///     still a value to store (#507).
+    /// </summary>
+    [Fact]
+    public void AnExistentialIsCastToATypeParameterThatIsVoid() => Prints(
+        """
+        cast true false
+
+        """,
+        Casting + """
+
+        fn given<T>(_ value: any Any, _ type: T.Type) -> T {
+            guard let given = value as? T else {
+                fatalError("no")
+            }
+
+            return given
+        }
+        """,
+        """
+            let nothing: any Any = ()
+            given(nothing, Void.self)
+            print("cast \(cast(Void.self, nothing) != none) \(cast(Void.self, 3 as any Any) != none)")
+        """
+    );
+
     [Fact]
     public void AGenericTypesInstanceIsCastToAGenericProtocols() => Prints(
         "order no no int 3\n",

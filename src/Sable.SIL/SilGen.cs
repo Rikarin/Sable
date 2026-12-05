@@ -262,6 +262,13 @@ public sealed partial class SilGen {
 
     bool _lazyGlobals;
 
+    /// <summary>
+    ///     Whether the program outlives its entry point: a browser's module,
+    ///     which the page calls back into after <c>main</c> has returned
+    ///     (docs/05 §5.2.16), so its globals are set up and never destroyed.
+    /// </summary>
+    bool OutlivesMain => _compilation.SyntaxTrees is [{ Options.TargetOs: "browser" }, ..];
+
     /// <summary>The prefix of a global's own initialiser, in a module lowered for a session.</summary>
     internal const string GlobalInitPrefix = "$global.init.";
 
@@ -1344,6 +1351,7 @@ public sealed partial class SilGen {
             Line = source.GetLinePosition(syntax.Span.Start).Line,
             Inline = InlineOf(symbol),
             Vectorised = symbol.GetAttribute("vectorised") is not null,
+            Derived = _compilation.GetDerivation(symbol) is not null,
         };
 
         if (HasSelf(symbol)) {
@@ -1608,7 +1616,7 @@ public sealed partial class SilGen {
                 return null;
             }
 
-            arguments.Add(Sanitise(lowered.ToString()));
+            arguments.Add(InstanceArgument(argument, lowered));
         }
 
         var name = $"{baseName}$of${string.Join("$", arguments)}";
@@ -3909,6 +3917,34 @@ public sealed partial class SilGen {
     }
 
     /// <summary>
+    ///     A <c>@builtin</c> function, or a type's static one, as a function
+    ///     of its own: a body that applies the builtin to its parameters, so
+    ///     that it can be named as a value. Null when it cannot be lowered.
+    /// </summary>
+    internal string? BuiltinShim(FunctionSymbol builtin, string name, FunctionType type, SyntaxNode at) {
+        var shim = $"{name}$builtin";
+        if (_module.Find(shim) is not null) {
+            return shim;
+        }
+
+        var syntax = builtin.DeclaringSyntax.FirstOrDefault() ?? at;
+        if (SourceOf(syntax) is not { } source) {
+            return null;
+        }
+
+        var function = new SilFunction(shim, type) { SourceFile = source.FileName };
+        BoundExpression? receiver = Owner(builtin) is { } owner && builtin.IsStatic ? new BoundTypeExpression(syntax, SelfOf(owner)) : null;
+        var call = new BoundCall(syntax, receiver, builtin, [..builtin.Parameters.Select(p => (BoundExpression)new BoundParameterAccess(syntax, p))], builtin.ReturnType);
+        BoundStatement[] statements = builtin.ReturnType.Equals(Core.Void)
+            ? [new BoundExpressionStatement(syntax, call), new BoundReturn(syntax, null)]
+            : [new BoundReturn(syntax, call)];
+        new FunctionLowering(this, builtin, function, source, TypeSubstitution.Empty).Lower(new BoundBlock(syntax, [], [..statements]));
+        function.RemoveUnreachableBlocks();
+        _module.Add(function);
+        return shim;
+    }
+
+    /// <summary>
     ///     A named function as a closure's code: a thunk that takes the
     ///     context it does not need, and calls the function.
     /// </summary>
@@ -4262,11 +4298,17 @@ public sealed partial class SilGen {
             }
         }
 
-        // None of its own: the default an extension of the protocol gives —
-        // the one with the requirement's labels and type parameters, where
-        // the extension overloads the name ('clamping(wideValue:)' beside
-        // the generic 'clamping(_:)').
+        // None of its own: the default of a protocol refining the
+        // requirement's that the type conforms to, the most specific, as a
+        // call on the type itself finds; else the default an extension of the
+        // protocol gives — the one with the requirement's labels and type
+        // parameters, where the extension overloads the name
+        // ('clamping(wideValue:)' beside the generic 'clamping(_:)').
         if (Owner(requirement) is { TypeKind: TypeKind.Protocol } protocol) {
+            if (RefinedDefault(concrete, protocol.OriginalDefinition, requirement, relatedOnly: true) is { } refined) {
+                return refined;
+            }
+
             return protocol.OriginalDefinition.Members.OfType<FunctionSymbol>()
                     .Where(f =>
                         f.ContainingSymbol is ExtensionSymbol
@@ -4300,10 +4342,8 @@ public sealed partial class SilGen {
             return null;
         }
 
-        if (In(required, requirement) is { } own) {
-            return own;
-        }
-
+        // The nearest protocol's, as for a method (RefinedDefault): one
+        // refining the requirement's is reached before the requirement's own.
         var seen = new HashSet<NamedTypeSymbol>();
         var pending = new Queue<NamedTypeSymbol>();
         for (var type = (NamedTypeSymbol?)concrete.OriginalDefinition; type is not null; type = SuperclassOf(type)?.OriginalDefinition) {
@@ -4331,18 +4371,19 @@ public sealed partial class SilGen {
             }
         }
 
-        return unrelated;
+        return In(required, requirement) ?? unrelated;
     }
 
     /// <summary>
     ///     The default a protocol that refines the requirement's gives, among
     ///     those the type conforms to: <c>extension Error { fn
     ///     debugDescription() }</c> meets Debug's requirement for every Error.
-    ///     Failing that, one any protocol the type conforms to gives, as the
-    ///     conformance checker finds it: <c>extension Int: Summable {}</c> has
-    ///     its <c>+</c> from AdditiveArithmetic's extension, the built-in one.
+    ///     Failing that (unless <paramref name="relatedOnly" />), one any
+    ///     protocol the type conforms to gives, as the conformance checker
+    ///     finds it: <c>extension Int: Summable {}</c> has its <c>+</c> from
+    ///     AdditiveArithmetic's extension, the built-in one.
     /// </summary>
-    static FunctionSymbol? RefinedDefault(NamedTypeSymbol concrete, NamedTypeSymbol required, FunctionSymbol requirement) {
+    static FunctionSymbol? RefinedDefault(NamedTypeSymbol concrete, NamedTypeSymbol required, FunctionSymbol requirement, bool relatedOnly = false) {
         FunctionSymbol? unrelated = null;
         var seen = new HashSet<NamedTypeSymbol>();
         var pending = new Queue<NamedTypeSymbol>();
@@ -4380,7 +4421,7 @@ public sealed partial class SilGen {
             }
         }
 
-        return unrelated;
+        return relatedOnly ? null : unrelated;
     }
 
     /// <summary>
@@ -4566,7 +4607,7 @@ public sealed partial class SilGen {
             // The existential of Q a box of the type is: the box, the type's
             // metadata, and its tables — constants where the type is known.
             SilValue Witnessed(SilBlock at, SilValue own) {
-                var metadata = at.Append(new MetadataInst(value));
+                var metadata = at.Append(new MetadataInst(MetadataType(candidate, value)));
                 var tables = LayoutProtocols(layout!).Select(p => at.Append(new BuiltinInst($"witness_table_known:{TableName(candidate, p)}", SilType.WitnessTable, metadata)));
                 return at.Append(new StructInst(layout!, [own, metadata, ..tables]));
             }
@@ -4625,8 +4666,31 @@ public sealed partial class SilGen {
                     }
                 }
 
-                current.Append(new BranchInst(joined, [current.Append(new EnumInst(optional, some, produced))]));
+                // 'Void?' carries nothing: what the box held is not given to it.
+                var carried = optional.Cases[some].Payload is null ? null : produced;
+                current.Append(new BranchInst(joined, [current.Append(new EnumInst(optional, some, carried))]));
             }
+        }
+
+        // To an optional, 'x as! Int?': a box holding no Int? but an Int
+        // gives that Int, as some (#509). The optional itself is asked first.
+        if (target is OptionalTypeSymbol { UnderlyingType: var underlying } && wanted is EnumType
+            && ExistentialCast(underlying, at) is var (heldName, heldType) && heldType.Result is EnumType heldOptional && heldOptional.Equals(wanted)) {
+            var held = block.Append(new ApplyInst(block.Append(new FunctionRefInst(heldName, heldType)), heldOptional, [box]));
+            var one = cast.AddBlock();
+            var other = cast.AddBlock();
+            var heldSome = heldOptional.CaseIndex("Some");
+            if (heldOptional.Cases[heldSome].Payload is { } payload) {
+                one.AddArgument(payload, !payload.IsTrivial);
+            }
+
+            block.Append(new SwitchEnumInst(held, [(heldSome, one)], other));
+            one.Append(new BranchInst(joined, [one.Append(new EnumInst(optional, some, held))]));
+            if (!held.Type.IsTrivial) {
+                other.Append(new DestroyValueInst(held));
+            }
+
+            block = other;
         }
 
         block.Append(new BranchInst(joined, [block.Append(new EnumInst(optional, none, null))]));
@@ -4696,6 +4760,9 @@ public sealed partial class SilGen {
         (kind, type) switch {
             (ReferenceKind.Weak, EnumType optional) => new WeakStorageType(optional),
             (ReferenceKind.Unowned, ClassType referent) => new UnownedStorageType(referent),
+            (ReferenceKind.UnownedUnsafe, ClassType referent) => new UnownedStorageType(referent, isUnsafe: true),
+            (ReferenceKind.UnownedUnsafe, EnumType optional) when TypeMetadata.OptionalPayload(optional) is ClassType referent
+                => new UnownedStorageType(referent, isUnsafe: true, optional),
             _ => type,
         };
 
@@ -4709,7 +4776,7 @@ public sealed partial class SilGen {
             return value;
         }
 
-        var made = emit(field is WeakStorageType ? new WeakCopyValueInst(value) : new UnownedCopyValueInst(value));
+        var made = emit(field is WeakStorageType ? new WeakCopyValueInst(value) : new UnownedCopyValueInst(value, field as UnownedStorageType));
         emit(new DestroyValueInst(value));
         return made;
     }
@@ -4752,6 +4819,44 @@ public sealed partial class SilGen {
         };
     }
 
+    /// <summary>
+    ///     The type a metadata of the type is of: a <c>@flags</c> enum's its own
+    ///     (<see cref="FlagsType" />), though its values are its integer, so
+    ///     that unspecialised code given it does not write it out as a number,
+    ///     nor a number as one of its cases (#506); any other type's, the type
+    ///     it lowers to.
+    /// </summary>
+    internal SilType MetadataType(TypeSymbol type, SilType lowered) =>
+        (type, lowered) switch {
+            (NamedTypeSymbol { TypeKind: TypeKind.Enum, IsFlags: true } flags, _) => new FlagsType(TypeName(flags), lowered),
+
+            // An array of them, whose tables are of its elements' too.
+            (ArrayTypeSymbol { ElementType: var element }, ArrayType array) when MetadataType(element, array.Element) is FlagsType of => new ArrayType(of),
+            (ArrayTypeSymbol { ElementType: var element }, SliceType slice) when MetadataType(element, slice.Element) is FlagsType of => new SliceType(of),
+            _ => lowered,
+        };
+
+    /// <summary>
+    ///     A type argument as an instance's name says it: the type it lowers to,
+    ///     but a <c>@flags</c> enum, or a type with one in it, as itself — so
+    ///     that <c>show&lt;ShaderStage&gt;</c> is not <c>show&lt;U32&gt;</c>,
+    ///     whose values are the same integers but are written out otherwise (#506).
+    /// </summary>
+    string InstanceArgument(TypeSymbol argument, SilType lowered) {
+        var text = MetadataType(argument, lowered).ToString();
+        return Sanitise(argument is not NamedTypeSymbol { IsFlags: true } && MentionsFlags(argument) ? $"{text}$flags${argument.ToDisplayString()}" : text);
+    }
+
+    /// <summary>Whether a <c>@flags</c> enum is the type, or among its arguments, its element or what it wraps.</summary>
+    static bool MentionsFlags(TypeSymbol type) =>
+        type switch {
+            NamedTypeSymbol { TypeKind: TypeKind.Enum, IsFlags: true } => true,
+            NamedTypeSymbol named => named.TypeArguments.Any(MentionsFlags),
+            ArrayTypeSymbol array => MentionsFlags(array.ElementType),
+            OptionalTypeSymbol optional => MentionsFlags(optional.UnderlyingType),
+            _ => false,
+        };
+
     /// <summary><c>M.Point</c>; a constructed type adds its arguments: <c>M.Box$of$Int</c>.</summary>
     string TypeName(NamedTypeSymbol type) {
         var name = QualifiedName(type);
@@ -4759,8 +4864,8 @@ public sealed partial class SilGen {
             return name;
         }
 
-        var arguments = type.TypeArguments.Select(a => Lower(a)?.ToString() ?? a.ToDisplayString());
-        return $"{name}$of${string.Join("$", arguments.Select(Sanitise))}";
+        var arguments = type.TypeArguments.Select(a => Lower(a) is { } lowered ? InstanceArgument(a, lowered) : Sanitise(a.ToDisplayString()));
+        return $"{name}$of${string.Join("$", arguments)}";
     }
 
     /// <summary>
@@ -5032,6 +5137,21 @@ public sealed partial class SilGen {
                     _spilled[symbol.Parameters[i]] = slot;
                     _spilledArguments.Add(argument);
                     _parameters.Remove(symbol.Parameters[i]);
+                } else if (!IsByAddress(symbol.Parameters[i]) && Sub(symbol.Parameters[i].Type) is ExistentialTypeSymbol
+                           && argument.Type is not AddressType && ChangesParameter(body, symbol.Parameters[i])) {
+                    // An existential the body changes — 'value.name = "x"',
+                    // 'value.bump()' — lives in a slot of its own, as a 'let'
+                    // local of that type does: a setter or a mutating
+                    // requirement takes its box where it is (#485).
+                    var owned = function.Type.IsOwned(_entry.Arguments.IndexOf(argument));
+                    var slot = NewSlot(argument.Type, symbol.Parameters[i].Name);
+                    Emit(new StoreInst(owned || argument.Type.IsTrivial ? argument : Emit(new CopyValueInst(argument)), slot, StoreKind.Init));
+                    _spilled[symbol.Parameters[i]] = slot;
+                    if (owned) {
+                        _spilledArguments.Add(argument);
+                    }
+
+                    _parameters.Remove(symbol.Parameters[i]);
                 }
             }
 
@@ -5156,7 +5276,7 @@ public sealed partial class SilGen {
                     Emit(new BuiltinInst("task_drain", SilType.Unit));
                 }
 
-                if (ReferenceEquals(symbol, generator._entrySymbol) && generator._globalFields.Count > 0 && !IsGlobalInit(function.Name) && !generator._lazyGlobals && !generator._patch) {
+                if (ReferenceEquals(symbol, generator._entrySymbol) && generator._globalFields.Count > 0 && !IsGlobalInit(function.Name) && !generator._lazyGlobals && !generator._patch && !generator.OutlivesMain) {
                     var unit = new FunctionType([], SilType.Unit);
                     Emit(new ApplyInst(Emit(new FunctionRefInst(GlobalsDeinit, unit)), SilType.Unit));
                 }
@@ -5305,7 +5425,7 @@ public sealed partial class SilGen {
             EndsWithScope(slot);
 
             if (_boxed.Contains(local)) {
-                var box = Emit(new AllocRefInst((ClassType)slot.ElementType));
+                var box = Emit(new AllocRefInst((ClassType)slot.ElementType) { Unassigned = value is null });
                 if (value is not null) {
                     Emit(new StoreInst(Owned(value), Emit(new RefElementAddrInst(box, 0)), StoreKind.Assign));
                 }
@@ -5599,6 +5719,17 @@ public sealed partial class SilGen {
         ///     <c>self</c>, or a field of one, as it is; anything else evaluated
         ///     and held as a temporary, to be <see cref="End" />ed after the use.
         /// </summary>
+        /// <summary>
+        ///     Whether the function's <c>self</c>, where it is at an address,
+        ///     stays as it is while the function runs: a method that does not
+        ///     change it, and no initialiser.
+        /// </summary>
+        bool SelfIsUnchanging => symbol is { IsMutating: false } && symbol.FunctionKind != FunctionKind.Initializer;
+
+        /// <summary>The self at the address, lent: borrowed until the statement ends, or loaded if trivial.</summary>
+        SilValue LendSelf(SilValue address) =>
+            address.Type is AddressType { Pointee.IsTrivial: true } ? Emit(new LoadInst(address, LoadKind.Trivial)) : Hold(Emit(new LoadBorrowInst(address)));
+
         SilValue? Borrow(BoundExpression expression) {
             if (_evaluated.Count > 0 && _evaluated.TryGetValue(expression, out var once)) {
                 return once.Type.IsTrivial ? once : Hold(Emit(new CopyValueInst(once)));
@@ -5672,7 +5803,7 @@ public sealed partial class SilGen {
             }
 
             // A narrowed read is the payload, taken out, or the object cast: a value of its own.
-            if (NarrowedUnion(expression) is not null || NarrowedClass(expression) is not null) {
+            if (NarrowedUnion(expression) is not null || NarrowedClass(expression) is not null || NarrowedExistential(expression) is not null) {
                 return Expression(expression) is { } payload ? Hold(payload) : null;
             }
 
@@ -5697,6 +5828,11 @@ public sealed partial class SilGen {
 
                 case BoundSelfAccess when _selfValue is not null:
                     return _selfValue;
+
+                // One at an address that nothing here can change (a witness's,
+                // read where its caller has it): lent where it is, not copied.
+                case BoundSelfAccess when _selfAddress is { } selfAt && SelfIsUnchanging:
+                    return LendSelf(selfAt);
 
                 // 'super': this object, seen as its superclass.
                 case BoundSuperAccess super when _selfValue is not null && LowerType(super.Type) is ClassType superclass:
@@ -6992,6 +7128,33 @@ public sealed partial class SilGen {
             node is BoundUnaryOperator { OperatorKind: UnaryOperatorKind.Move, Operand: BoundParameterAccess moved } && moved.Parameter == parameter
             || node.Children.Any(child => MovesParameter(child, parameter));
 
+        /// <summary>
+        ///     True when the code stores to part of the parameter, calls a
+        ///     mutating method on it or passes part of it inout:
+        ///     'value.name = "x"', 'value.bump()', 'grow(&amp;value.size)'.
+        /// </summary>
+        static bool ChangesParameter(BoundNode node, ParameterSymbol parameter) {
+            return node switch {
+                BoundAssignment assignment when PartOf(assignment.Target) => true,
+                BoundCall { Function.IsMutating: true, Receiver: { } receiver } when PartOf(receiver) => true,
+                BoundFunctionGroup { Receiver: { } receiver } group when group.Candidates.Any(c => c.IsMutating) && PartOf(receiver) => true,
+                BoundUnaryOperator { OperatorKind: UnaryOperatorKind.AddressOf, Operand: var operand } when PartOf(operand) => true,
+                _ => node.Children.Any(child => child is not null && ChangesParameter(child, parameter)),
+            };
+
+            bool PartOf(BoundExpression expression) =>
+                expression switch {
+                    BoundParameterAccess access => access.Parameter == parameter,
+                    // An existential counts as a reference, but its box is changed where it is.
+                    BoundFieldAccess { Receiver: { } receiver } when !receiver.Type.IsReferenceType || receiver.Type is ExistentialTypeSymbol => PartOf(receiver),
+                    BoundIndexAccess index when !index.Receiver.Type.IsReferenceType => PartOf(index.Receiver),
+                    BoundTupleElementAccess element => PartOf(element.Receiver),
+                    BoundConversion { ConversionKind: ConversionKind.Identity } conversion => PartOf(conversion.Operand),
+                    BoundConversion { IsForceUnwrap: true } unwrap => PartOf(unwrap.Operand),
+                    _ => false,
+                };
+        }
+
         /// <summary>True when the code moves the local's value out: 'move x'.</summary>
         static bool Moves(BoundNode node, LocalSymbol local) =>
             node is BoundUnaryOperator { OperatorKind: UnaryOperatorKind.Move, Operand: BoundLocalAccess moved } && moved.Local == local
@@ -7696,6 +7859,12 @@ public sealed partial class SilGen {
                 return NarrowedObject(expression, narrowedFrom);
             }
 
+            // One a test narrowed from an existential to a type: the value
+            // its box holds, as that type.
+            if (NarrowedExistential(expression) is { } narrowedHeld) {
+                return NarrowedHeld(expression, narrowedHeld);
+            }
+
             switch (expression) {
                 case BoundLiteral literal:
                     return Literal(literal, literal.Type);
@@ -7771,13 +7940,7 @@ public sealed partial class SilGen {
 
                 case BoundConversion { ConversionKind: ConversionKind.OptionalWrap, Operand: BoundCall { Receiver: { } chainedFrom } chainedCall }
                     when IsChainedThrough(chainedFrom, chainedCall.Function):
-                    return OptionalChain(
-                        expression,
-                        chainedFrom,
-                        through => new BoundCall(chainedCall.Syntax, through, chainedCall.Function, chainedCall.Arguments, chainedCall.Type) {
-                            Substitution = chainedCall.Substitution,
-                        }
-                    );
+                    return ChainedCall(expression, chainedCall, chainedFrom, flatten: false);
 
                 // 'x?[i]': the binder unwraps x to index it, and wraps what it
                 // gives; indexed only when there is an x, and none when not.
@@ -7813,14 +7976,7 @@ public sealed partial class SilGen {
                 case BoundCall { Receiver: { } chainedFrom, Type: OptionalTypeSymbol } flatCall
                     when IsChainedThrough(chainedFrom, flatCall.Function)
                     && flatCall.Syntax is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { OperatorToken.Kind: SyntaxKind.QuestionDotToken } }:
-                    return OptionalChain(
-                        expression,
-                        chainedFrom,
-                        through => new BoundCall(flatCall.Syntax, through, flatCall.Function, flatCall.Arguments, flatCall.Type) {
-                            Substitution = flatCall.Substitution,
-                        },
-                        flatten: true
-                    );
+                    return ChainedCall(expression, flatCall, chainedFrom, flatten: true);
 
                 // 'f?(x)': the function called when there is one, its result
                 // wrapped — or, when it gives an optional, that one.
@@ -9407,6 +9563,7 @@ public sealed partial class SilGen {
         /// </summary>
         SilValue? SubscriptForWriteBack(BoundIndexAccess subscripted, FunctionSymbol setter, List<SilValue> borrows) {
             var indices = ImmutableArray.CreateBuilder<BoundExpression>(subscripted.Indices.Length);
+            var indexSlots = new List<SilValue>();
             foreach (var index in subscripted.Indices) {
                 if (Expression(index) is not { } value) {
                     return null;
@@ -9414,6 +9571,7 @@ public sealed partial class SilGen {
 
                 var indexSlot = NewSlot(value.Type, "$index");
                 Emit(new StoreInst(Owned(value), indexSlot, StoreKind.Init));
+                indexSlots.Add(indexSlot);
                 var indexLocal = new LocalSymbol("$index", Core.Module, null, true);
                 _slots[indexLocal] = indexSlot;
                 indices.Add(new BoundLocalAccess(index.Syntax, indexLocal, index.Type));
@@ -9436,7 +9594,14 @@ public sealed partial class SilGen {
             var setterCall = new BoundCall(subscripted.Syntax, subscripted.Receiver, setter, [..indices, taken]) {
                 Substitution = subscripted.Substitution
             };
-            borrows.Add(new WriteBack(() => Expression(setterCall)));
+            // The indices are copied into the read and the setter's call, so
+            // their slots are emptied once it is made: a loop fills them again.
+            borrows.Add(new WriteBack(() => {
+                Expression(setterCall);
+                foreach (var indexSlot in indexSlots) {
+                    Emit(new DestroyAddrInst(indexSlot));
+                }
+            }));
             return slot;
         }
 
@@ -10877,13 +11042,61 @@ public sealed partial class SilGen {
             && !(member.ContainingSymbol is NamedTypeSymbol owner && ReferenceEquals(owner.OriginalDefinition, Core.Optional));
 
         /// <summary>
+        ///     'x?.call()': the method called on what the optional holds. A
+        ///     mutating method of a value is called where the value is, with
+        ///     the chain of value fields to it taken apart down to the
+        ///     optional — 'o.inner?.items.append(1)' calls 'append' on the
+        ///     'items' of the 'inner' in 'o' — so that what it changes stays
+        ///     there (#487).
+        /// </summary>
+        SilValue? ChainedCall(BoundExpression chained, BoundCall call, BoundExpression chainedFrom, bool flatten) {
+            BoundExpression Called(BoundExpression receiver) =>
+                new BoundCall(call.Syntax, receiver, call.Function, call.Arguments, call.Type) { Substitution = call.Substitution };
+
+            if (!call.Function.IsMutating) {
+                return OptionalChain(chained, chainedFrom, Called, flatten);
+            }
+
+            var optional = chainedFrom;
+            Func<BoundExpression, BoundExpression> receiverOf = static through => through;
+            while (optional is BoundFieldAccess { Receiver: { } inner, Type: OptionalTypeSymbol reached, FlattensChain: false } field
+                   && IsChainedThrough(inner, field.Field)) {
+                var outer = receiverOf;
+                receiverOf = through => outer(new BoundFieldAccess(field.Syntax, through, field.Field, reached.UnderlyingType));
+                optional = inner;
+            }
+
+            return OptionalChain(chained, optional, through => Called(receiverOf(through)), flatten, changes: true);
+        }
+
+        /// <summary>
         ///     '?.': the receiver unwrapped into a temporary, the member reached
         ///     through it and its result wrapped; none when the receiver is none.
         /// </summary>
         /// <remarks>With <paramref name="flatten" />, what is reached is optional already, and is the result as it is.</remarks>
-        SilValue? OptionalChain(BoundExpression chained, BoundExpression receiver, Func<BoundExpression, BoundExpression> through, bool flatten = false) {
-            if (Expression(receiver) is not { Type: EnumType optional } value || LowerType(chained.Type) is not EnumType resultType) {
-                return Missing(chained, "this '?.'");
+        /// <remarks>
+        ///     With <paramref name="changes" />, the member is a mutating method
+        ///     of a value, 'h.items?.append(5)': it is called on the optional's
+        ///     payload where it is (<c>enum_payload_addr</c>), as a store through
+        ///     '?.' is (<see cref="ChainedAssignment" />), so that what it changes
+        ///     stays in the optional (#487).
+        /// </remarks>
+        SilValue? OptionalChain(BoundExpression chained, BoundExpression receiver, Func<BoundExpression, BoundExpression> through, bool flatten = false, bool changes = false) {
+            var unwrappedType = ((OptionalTypeSymbol)Sub(receiver.Type)).UnderlyingType;
+            changes = changes && !unwrappedType.IsReferenceType;
+            var borrows = new List<SilValue>();
+            SilValue? place = null;
+            SilValue? received;
+            if (changes) {
+                place = Address(receiver, borrows);
+                received = place is null ? null : Emit(new LoadInst(place));
+            } else {
+                received = Expression(receiver);
+            }
+
+            if (received is not { Type: EnumType optional } value || LowerType(chained.Type) is not EnumType resultType) {
+                EndAll(borrows);
+                return received is null && changes ? null : Missing(chained, "this '?.'");
             }
 
             var some = optional.CaseIndex("Some");
@@ -10895,12 +11108,19 @@ public sealed partial class SilGen {
             Jump(new SwitchEnumInst(value, [(some, present)], absent));
 
             _current = present;
-            var unwrappedType = ((OptionalTypeSymbol)Sub(receiver.Type)).UnderlyingType;
-            var temporary = new LocalSymbol("$chained", Core.Module, null, false);
-            _slots[temporary] = NewSlot(payload.Type, "$chained");
-            BindLocal(temporary, payload, chained.Syntax, declaration: true);
-            Destroy(value);
-            if (Expression(through(new BoundLocalAccess(receiver.Syntax, temporary, unwrappedType))) is { } reached) {
+            BoundExpression reachedThrough;
+            if (changes) {
+                Destroy(value);
+                reachedThrough = new BoundPayloadPlace(receiver.Syntax, unwrappedType, place!, some);
+            } else {
+                var temporary = new LocalSymbol("$chained", Core.Module, null, false);
+                _slots[temporary] = NewSlot(payload.Type, "$chained");
+                BindLocal(temporary, payload, chained.Syntax, declaration: true);
+                Destroy(value);
+                reachedThrough = new BoundLocalAccess(receiver.Syntax, temporary, unwrappedType);
+            }
+
+            if (Expression(through(reachedThrough)) is { } reached) {
                 // A member that gives Void makes a Void?, whose 'Some' carries nothing.
                 var resultSome = resultType.CaseIndex("Some");
                 Branch(after, flatten ? Owned(reached)
@@ -10912,6 +11132,7 @@ public sealed partial class SilGen {
             Branch(after, Emit(new EnumInst(resultType, resultType.CaseIndex("None"), null)));
 
             _current = after;
+            EndAll(borrows);
             return result;
         }
 
@@ -12080,6 +12301,11 @@ public sealed partial class SilGen {
                 }
 
                 // What runs a closure somewhere else, or later (SilGen.Tasks.cs).
+                if (owner is { Name: "Runtime", ContainingSymbol: ModuleSymbol { Name: "Sable.Core" } } && callee.Name == "pushTaskLocal"
+                    && callee.Parameters is [_, { Name: "holder" }]) {
+                    return KeepTaskLocal(call);
+                }
+
                 if (owner is { Name: "Runtime", ContainingSymbol: ModuleSymbol { Name: "Sable.Core" } }
                     && callee.Name is "startThread" or "runLoop" or "setThreadLocal" or "pushTaskLocal") {
                     return HandOver(call, callee.Name switch {
@@ -12325,7 +12551,9 @@ public sealed partial class SilGen {
                         self = AsMutableSliceReceiver(call, self, type.Parameters[0], borrows);
                     }
                 } else if (call.Receiver is null) {
-                    self = _selfValue ?? (_selfAddress is { } address ? Hold(Emit(new LoadInst(address))) : null)
+                    // A self nothing here can change is lent to the call, not copied.
+                    var lends = SelfIsUnchanging && !type.IsOwned(0);
+                    self = _selfValue ?? (_selfAddress is { } address ? lends ? LendSelf(address) : Hold(Emit(new LoadInst(address))) : null)
                         ?? (CapturedSelf() is { } captured ? Hold(captured) : null);
                     if (self is not null && IsOwned(self)) {
                         borrows.Add(self);
@@ -12962,7 +13190,7 @@ public sealed partial class SilGen {
         ///     here, where the type is known. Takes <paramref name="held" />.
         /// </summary>
         SilValue? Existential(StructType layout, TypeSymbol concrete, SilType value, SilValue held, BoundNode at) {
-            var metadata = Emit(new MetadataInst(value));
+            var metadata = Emit(new MetadataInst(generator.MetadataType(concrete, value)));
             var tables = new List<SilValue>();
             foreach (var protocol in generator.LayoutProtocols(layout)) {
                 var table = generator.WitnessTable(concrete, value, protocol, at.Syntax);
@@ -13424,6 +13652,16 @@ public sealed partial class SilGen {
                 return Missing(reference, $"'{callee.Name}' as a value");
             }
 
+            // A '@builtin' has no function of its own to call: one that
+            // applies it is made, as a call of it would.
+            if (callee.Builtin is not null) {
+                if (generator.BuiltinShim(callee, name, type, reference.Syntax) is not { } shim) {
+                    return Missing(reference, $"'{callee.Name}' as a value");
+                }
+
+                name = shim;
+            }
+
             var thunk = generator.Thunk(name, type);
             return Emit(new PartialApplyInst(Emit(new FunctionRefInst(thunk, thick.Implementation)), null, thick));
         }
@@ -13712,6 +13950,23 @@ public sealed partial class SilGen {
                 var view = Emit(new BuiltinInst("slice_reinterpret", viewType, slice, from, to));
                 End(slice);
                 return view;
+            }
+
+            // An element of an array that holds none set once, in place: what
+            // a cache of places made one at a time writes (OnceSlots).
+            if (name == "initializeElement" && call.Arguments is [var cache, var position, var element]) {
+                if (Borrow(cache) is not { } array) {
+                    return null;
+                }
+
+                if (Expression(position) is not { } index || Expression(element) is not { } made) {
+                    End(array);
+                    return null;
+                }
+
+                Emit(new BuiltinInst("array_init_once", SilType.Unit, array, index, Owned(made)));
+                End(array);
+                return UnitValue.Instance;
             }
 
             var builtin = name switch {

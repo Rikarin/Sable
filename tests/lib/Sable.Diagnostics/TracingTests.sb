@@ -214,10 +214,28 @@ fn anUnsampledParentsChildrenAreDropped() {
     expect(inner.context.traceId == remote.traceId && !inner.context.isSampled)
 }
 
+// Nor when every listener drops the span: no sampler is shown them.
+@test
+fn theAttributesAreNotMadeForASpanThatIsDropped() async {
+    let made = Atomic<Int>(0)
+    fn attributes() -> KeyValue[>..] {
+        _ = made.add(1)
+        return [KeyValue("a", 1)]
+    }
+
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter, sampler: AlwaysOffSampler()))
+    tracer.withSpan("dropped", attributes: attributes()) { span in expect(!span.isRecording) }
+    await tracer.withSpan("dropped too", attributes: attributes()) { span in expect(!span.isRecording) }
+    tracer.startSpan("by hand", attributes: attributes()).end()
+    listening.cancel()
+    expect(made.load() == 0 && exporter.spans.isEmpty)
+}
+
 @test
 fn aRatioOfNoneSamplesNoNewTrace() {
     let exporter = InMemorySpanExporter()
-    let listening = Tracing.addListener(SimpleSpanProcessor(exporter, ratio: 0.0))
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter, sampler: ParentBasedSampler(root: TraceIdRatioSampler(0.0))))
     for _ in 0..<20 {
         tracer.withSpan("maybe") { _ in }
     }
@@ -341,18 +359,18 @@ fn idsAreReadAsHexAndMadeAtRandom() {
 fn headersAreInjectedAndExtracted() {
     var headers: [String: String] = [:]
     let empty = Span.invalid.context
-    TraceContextPropagator.inject(empty) { name, value in headers[name] = value }
+    TraceContextPropagator().inject(empty) { name, value in headers[name] = value }
     expect(headers.isEmpty)
-    TraceContextPropagator.injectCurrent { name, value in headers[name] = value }
+    TraceContextPropagator().injectCurrent { name, value in headers[name] = value }
     expect(headers.isEmpty)
-    expect(TraceContextPropagator.extract { headers[$0] } == none)
+    expect(TraceContextPropagator().extract { headers[$0] } == none)
     let remote = SpanContext.parse(traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")!
     Tracing.withContext(remote) {
-        TraceContextPropagator.injectCurrent { name, value in headers[name] = value }
+        TraceContextPropagator().injectCurrent { name, value in headers[name] = value }
     }
     expect(headers["traceparent"] == remote.traceparent)
     expect(headers["tracestate"] == none)
-    expect(TraceContextPropagator.extract { headers[$0] } == remote)
+    expect(TraceContextPropagator().extract { headers[$0] } == remote)
 }
 
 @test
@@ -427,4 +445,81 @@ fn recordsAndEventsDescribeThemselves() {
     expect("\(spans[0]:?)".contains("described"))
     expect(SpanId.parse(hex: "00F067AA0BA902B7") == none)
     expect(SpanId.parse(hex: "00f067aa0ba902b7")!.isValid)
+}
+
+// ---- Links ------------------------------------------------------------------
+
+@test
+fn aSpanKeepsItsLinks() async {
+    let first = SpanContext(traceId: TraceId.random(), spanId: SpanId.random(), flags: 1)
+    let second = SpanContext(traceId: TraceId.random(), spanId: SpanId.random(), isRemote: true)
+    let spans = recorded {
+        let span = tracer.startSpan("batch", links: [SpanLink(first, attributes: [KeyValue("n", 1)])])
+        span.addLink(SpanLink(second))
+        span.end()
+        span.addLink(SpanLink(first))
+        tracer.withSpan("each", links: [SpanLink(second)]) { _ in }
+    }
+
+    expect(spans.map { $0.name } == ["batch", "each"])
+    expect(spans[0].links == [SpanLink(first, attributes: [KeyValue("n", 1)]), SpanLink(second)])
+    expect(spans[1].links == [SpanLink(second)])
+    let awaited = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(awaited))
+    await tracer.withSpan("awaited", links: [SpanLink(first)]) { _ in }
+    listening.cancel()
+    expect(awaited.spans[0].links == [SpanLink(first)])
+    // Nothing listening, the links are not made.
+    Span.invalid.addLink(SpanLink(first))
+    expect(tracer.startSpan("unheard", links: [SpanLink(first)]).isRecording == false)
+}
+
+@test
+fn spanLimitsCutTheLinks() {
+    let context = SpanContext(traceId: TraceId.random(), spanId: SpanId.random())
+    let span = SpanRecord {
+        name: "a", context: context, parentSpanId: none, kind: .Internal, tracer: "t", tracerVersion: "", startTime: 0, endTime: 1,
+        attributes: [], events: [], status: .Unset, links: [SpanLink(context, attributes: [KeyValue("a", 1), KeyValue("b", 2)]), SpanLink(context)],
+        duration: 1,
+    }
+    let cut = SpanLimits(linkCount: 1, linkAttributeCount: 1).apply(span)
+    expect(cut.links == [SpanLink(context, attributes: [KeyValue("a", 1)])])
+    expect(SpanLimits().apply(span).links.count == 2)
+}
+
+// ---- Ids --------------------------------------------------------------------
+
+@immutable
+final class CountingIds: IdGenerator {
+    let next: Atomic<Int> = Atomic<Int>(0)
+
+    fn newTraceId() -> TraceId => TraceId(high: 7, low: U64(next.add(1) + 1))
+
+    fn newSpanId() -> SpanId => SpanId(value: U64(next.add(1) + 1))
+}
+
+@test
+fn idsComeFromTheGeneratorSet() {
+    Tracing.setIdGenerator(CountingIds())
+    let spans = recorded {
+        tracer.withSpan("parent") { _ in
+            tracer.withSpan("child") { _ in }
+        }
+    }
+
+    Tracing.setIdGenerator(none)
+    expect(spans.map { $0.name } == ["child", "parent"])
+    expect(spans[1].context.traceId == TraceId(high: 7, low: 1) && spans[1].context.spanId == SpanId(value: 2))
+    // A child is of its parent's trace; only its own id is made.
+    expect(spans[0].context.traceId == spans[1].context.traceId && spans[0].context.spanId == SpanId(value: 3))
+    let random = recorded { tracer.withSpan("random") { _ in } }
+    expect(random[0].context.traceId.high != 7)
+}
+
+@test
+fn randomIdsAreValidAndDiffer() {
+    let ids = RandomIdGenerator()
+    let a = ids.newTraceId()
+    expect(a.isValid && a != ids.newTraceId())
+    expect(ids.newSpanId().isValid)
 }

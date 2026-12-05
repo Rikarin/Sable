@@ -36,11 +36,13 @@
 #include <unistd.h>
 
 #if defined(__linux__)
+#include <sys/sendfile.h>
 #include <link.h>
 #include <linux/perf_event.h>
 #include <netpacket/packet.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #else
 #if !SABLE_IOS
@@ -464,8 +466,36 @@ static bool program_symbol(const void *at, const char **symbol, const void **sta
 
 #endif
 
+// Whether the program expects to trap (expect_trap): its trap is then no
+// crash to tell the system of.
+static bool trap_expected;
+
+// abort() has the system hear of the crash: macOS's ReportCrash writes a
+// report, and shows a dialog where the process has a window; Linux's
+// systemd-coredump or apport keeps a core. A trap the program expects ends
+// it with the same status, 134, and nothing told. stderr is unbuffered.
 _Noreturn static void stop_trapped(void) {
+    if (__atomic_load_n(&trap_expected, __ATOMIC_ACQUIRE)) {
+        _exit(134);
+    }
+
     abort();
+}
+
+// What the process ends in from now on, a trap or any other signal, is not
+// told to the system's crash reporter: on macOS no exception port hears of
+// it, on Linux nothing may dump its core.
+static void expect_trap(void) {
+    __atomic_store_n(&trap_expected, true, __ATOMIC_RELEASE);
+#if defined(__APPLE__)
+    exception_mask_t crashes = EXC_MASK_CRASH;
+#if defined(EXC_MASK_CORPSE_NOTIFY)
+    crashes |= EXC_MASK_CORPSE_NOTIFY;
+#endif
+    task_set_exception_ports(mach_task_self(), crashes, MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
+#else
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
 }
 
 // ---- The debugger --------------------------------------------------------
@@ -668,7 +698,7 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
         ssize_t written = write(STDERR_FILENO, message, sizeof message - 1);
         (void)written;
         signal(SIGABRT, SIG_DFL);
-        abort();
+        stop_trapped();
     }
 
     // Not an overflow: what the signal does without a handler, as the
@@ -1866,6 +1896,12 @@ static void reactor_wake(void) {
 }
 #endif
 
+static void reactor_arm(PlatformSocket socket, void *key, int events) {
+    (void)socket;
+    (void)key;
+    (void)events;
+}
+
 // ---- Sockets -----------------------------------------------------------------
 
 // What the system said of the last call that failed, as the library tells
@@ -1917,6 +1953,116 @@ static bool socket_prepare(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
     return true;
+}
+
+static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_t offset, int64_t count) {
+#if defined(__linux__)
+    // sendfile has no MSG_NOSIGNAL: SIGPIPE is blocked on the thread for
+    // the call, and one it raised taken, as pipe_write does.
+    sigset_t broken, before, pending;
+    sigemptyset(&broken);
+    sigaddset(&broken, SIGPIPE);
+    sigpending(&pending);
+    bool was_pending = sigismember(&pending, SIGPIPE) == 1;
+    pthread_sigmask(SIG_BLOCK, &broken, &before);
+    int64_t result;
+    for (;;) {
+        off_t at = (off_t)offset;
+        ssize_t sent = sendfile((int)socket, (int)file, &at, (size_t)count);
+        if (sent >= 0) {
+            result = sent;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EINVAL || errno == ENOSYS || errno == EOVERFLOW) {
+            result = socket_fail_as(NET_ERROR_UNSUPPORTED);
+        } else {
+            result = socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+        }
+
+        break;
+    }
+
+    int error = errno;
+    if (result == IO_FAILED && error == EPIPE && !was_pending) {
+        struct timespec none = { 0, 0 };
+        while (sigtimedwait(&broken, NULL, &none) < 0 && errno == EINTR) {
+        }
+    }
+
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    errno = error;
+    return result;
+#elif defined(__APPLE__)
+    // The socket has SO_NOSIGPIPE (socket_prepare).
+    for (;;) {
+        off_t length = (off_t)count;
+        int result = sendfile((int)file, (int)socket, (off_t)offset, &length, NULL, 0);
+        if (result == 0 || length > 0) {
+            return (int64_t)length;
+        }
+
+        if (errno == EINTR) {
+            continue;
+        }
+
+        if (errno == ENOTSOCK || errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP) {
+            return socket_fail_as(NET_ERROR_UNSUPPORTED);
+        }
+
+        return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+    }
+#else
+    (void)socket;
+    (void)file;
+    (void)offset;
+    (void)count;
+    return socket_fail_as(NET_ERROR_UNSUPPORTED);
+#endif
+}
+
+// Whether a stream socket listens. macOS does not answer SO_ACCEPTCONN
+// (ENOPROTOOPT): there, one with a port of its own and no peer is taken as
+// listening, which a socket handed down to listen on is.
+static bool socket_listens(int fd) {
+    int listening = 0;
+    socklen_t size = sizeof listening;
+    if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &size) == 0) {
+        return listening != 0;
+    }
+
+    if (errno != ENOPROTOOPT) {
+        return false;
+    }
+
+    struct sockaddr_storage local;
+    struct sockaddr_storage peer;
+    socklen_t localSize = sizeof local;
+    socklen_t peerSize = sizeof peer;
+    if (getsockname(fd, (struct sockaddr *)&local, &localSize) != 0
+        || getpeername(fd, (struct sockaddr *)&peer, &peerSize) == 0 || errno != ENOTCONN) {
+        return false;
+    }
+
+    if (local.ss_family == AF_INET) {
+        return ((struct sockaddr_in *)&local)->sin_port != 0;
+    }
+
+    return local.ss_family == AF_INET6 && ((struct sockaddr_in6 *)&local)->sin6_port != 0;
+}
+
+static PlatformSocket socket_adopt(int64_t descriptor) {
+    int fd = (int)descriptor;
+    int type = 0;
+    socklen_t typeSize = sizeof type;
+    if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeSize) != 0 || type != SOCK_STREAM || !socket_listens(fd)) {
+        return socket_fail_as(NET_ERROR_INVALID);
+    }
+
+    if (!socket_prepare(fd)) {
+        return socket_fail();
+    }
+
+    return fd;
 }
 
 #ifdef MSG_NOSIGNAL
@@ -2247,7 +2393,64 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
     }
 }
 
-static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address) {
+// Linux's segmentation offload (4.18 and later), named here for older headers.
+#if defined(__linux__)
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
+
+// The bytes sent as datagrams of 'segment' bytes each, the last the rest, in
+// one call: UDP_SEGMENT's control data.
+static int64_t socket_send_segments(int fd, const void *bytes, int64_t size, struct sockaddr_storage *to, socklen_t length, int64_t segment) {
+    struct iovec part = { .iov_base = (void *)bytes, .iov_len = (size_t)size };
+    struct msghdr message = { 0 };
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(uint16_t))];
+    } control;
+    memset(&control, 0, sizeof control);
+    message.msg_name = length == 0 ? NULL : to;
+    message.msg_namelen = length;
+    message.msg_iov = &part;
+    message.msg_iovlen = 1;
+    message.msg_control = control.bytes;
+    message.msg_controllen = sizeof control.bytes;
+    struct cmsghdr *data = CMSG_FIRSTHDR(&message);
+    data->cmsg_level = SOL_UDP;
+    data->cmsg_type = UDP_SEGMENT;
+    data->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+    uint16_t each = (uint16_t)segment;
+    memcpy(CMSG_DATA(data), &each, sizeof each);
+    for (;;) {
+        ssize_t sent = sendmsg(fd, &message, SOCKET_SEND_FLAGS);
+        if (sent >= 0) {
+            return sent;
+        }
+
+        if (errno == EINTR) {
+            continue;
+        }
+
+        // An older kernel, or a device that cannot checksum what it is
+        // given: the caller sends them one by one.
+        if (errno == EINVAL || errno == ENOPROTOOPT || errno == EIO || errno == EOPNOTSUPP) {
+            return socket_fail_as(NET_ERROR_UNSUPPORTED);
+        }
+
+        return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+    }
+}
+#endif
+
+// The system marks what is sent with NET_OPTION_ECN's codepoint itself.
+static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn, int64_t segment) {
+    (void)ecn;
     struct sockaddr_storage to;
     socklen_t length = 0;
     if (address->family != NET_NONE) {
@@ -2255,6 +2458,14 @@ static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t 
         if (length == 0) {
             return socket_fail_as(NET_ERROR_INVALID);
         }
+    }
+
+    if (segment > 0) {
+#if defined(__linux__)
+        return socket_send_segments((int)socket, bytes, size, &to, length, segment);
+#else
+        return socket_fail_as(NET_ERROR_UNSUPPORTED);
+#endif
     }
 
     for (;;) {
@@ -2269,20 +2480,84 @@ static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t 
     }
 }
 
-static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated) {
+// macOS names these only for RFC 3542's API.
+#if defined(__APPLE__)
+#ifndef IPV6_TCLASS
+#define IPV6_TCLASS 36
+#endif
+#ifndef IPV6_RECVTCLASS
+#define IPV6_RECVTCLASS 35
+#endif
+#endif
+
+// The ECN codepoint of a datagram received, from the control data a socket
+// asked to have (NET_OPTION_ECN): the low two bits of IPv4's type of service,
+// or IPv6's traffic class.
+static uint8_t socket_ecn_of(struct msghdr *message) {
+    for (struct cmsghdr *data = CMSG_FIRSTHDR(message); data != NULL; data = CMSG_NXTHDR(message, data)) {
+        if (data->cmsg_level == IPPROTO_IP && (data->cmsg_type == IP_TOS
+#ifdef IP_RECVTOS
+                                                  || data->cmsg_type == IP_RECVTOS
+#endif
+                                                  )) {
+            // One byte on Linux and macOS, an int on some others.
+            if (data->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                int whole;
+                memcpy(&whole, CMSG_DATA(data), sizeof whole);
+                return (uint8_t)(whole & 3);
+            }
+
+            return *(const uint8_t *)CMSG_DATA(data) & 3;
+        }
+
+        if (data->cmsg_level == IPPROTO_IPV6 && data->cmsg_type == IPV6_TCLASS) {
+            int whole;
+            memcpy(&whole, CMSG_DATA(data), sizeof whole);
+            return (uint8_t)(whole & 3);
+        }
+    }
+
+    return 0;
+}
+
+// The size of each datagram of those that came as one (UDP_GRO), or 0.
+static int64_t socket_segment_of(struct msghdr *message) {
+#if defined(__linux__)
+    for (struct cmsghdr *data = CMSG_FIRSTHDR(message); data != NULL; data = CMSG_NXTHDR(message, data)) {
+        if (data->cmsg_level == SOL_UDP && data->cmsg_type == UDP_GRO) {
+            int size;
+            memcpy(&size, CMSG_DATA(data), sizeof size);
+            return size;
+        }
+    }
+#else
+    (void)message;
+#endif
+    return 0;
+}
+
+static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn, int64_t *segment) {
     for (;;) {
         struct sockaddr_storage address;
         struct iovec part = { .iov_base = bytes, .iov_len = (size_t)size };
         struct msghdr message = { 0 };
+        union {
+            struct cmsghdr align;
+            char bytes[CMSG_SPACE(sizeof(int)) * 3];
+        } control;
         memset(&address, 0, sizeof address);
         message.msg_name = &address;
         message.msg_namelen = sizeof address;
         message.msg_iov = &part;
         message.msg_iovlen = 1;
+        message.msg_control = control.bytes;
+        message.msg_controllen = sizeof control.bytes;
         ssize_t got = recvmsg((int)socket, &message, 0);
         if (got >= 0) {
             socket_address_from(&address, message.msg_namelen, from);
             *truncated = (message.msg_flags & MSG_TRUNC) != 0;
+            *ecn = *ecn != 0 ? socket_ecn_of(&message) : 0;
+            *segment = *segment != 0 ? socket_segment_of(&message) : 0;
             return got;
         }
 
@@ -2291,6 +2566,106 @@ static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, 
         }
     }
 }
+
+#if defined(__linux__)
+// The datagrams in one sendmmsg: as many as the system took. A kernel with
+// no sendmmsg sends them one by one.
+static int64_t socket_send_many(PlatformSocket socket, const char *bytes, const int64_t *sizes, int64_t count, const PlatformAddress *address, uint8_t ecn) {
+    struct sockaddr_storage to;
+    socklen_t length = 0;
+    if (address->family != NET_NONE) {
+        length = socket_address(address, &to);
+        if (length == 0) {
+            return socket_fail_as(NET_ERROR_INVALID);
+        }
+    }
+
+    count = count > NET_MANY_MOST ? NET_MANY_MOST : count;
+    struct mmsghdr messages[NET_MANY_MOST];
+    struct iovec parts[NET_MANY_MOST];
+    memset(messages, 0, sizeof messages);
+    int64_t at = 0;
+    for (int64_t i = 0; i < count; i++) {
+        parts[i].iov_base = (void *)(bytes + at);
+        parts[i].iov_len = (size_t)sizes[i];
+        messages[i].msg_hdr.msg_name = length == 0 ? NULL : &to;
+        messages[i].msg_hdr.msg_namelen = length;
+        messages[i].msg_hdr.msg_iov = &parts[i];
+        messages[i].msg_hdr.msg_iovlen = 1;
+        at += sizes[i];
+    }
+
+    for (;;) {
+        int sent = sendmmsg((int)socket, messages, (unsigned int)count, SOCKET_SEND_FLAGS);
+        if (sent >= 0) {
+            return sent;
+        }
+
+        if (errno == EINTR) {
+            continue;
+        }
+
+        if (errno == ENOSYS) {
+            return socket_send_each(socket, bytes, sizes, count, address, ecn);
+        }
+
+        return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+    }
+}
+
+// The datagrams waiting, up to 'most', in one recvmmsg: returns once one has
+// come (MSG_WAITFORONE), the socket not blocking.
+static int64_t socket_receive_many(PlatformSocket socket, char *bytes, int64_t slot, int64_t most, NetReceived *received) {
+    most = most > NET_MANY_MOST ? NET_MANY_MOST : most;
+    bool askEcn = received[0].ecn != 0;
+    bool askSegment = received[0].segment != 0;
+    struct mmsghdr messages[NET_MANY_MOST];
+    struct iovec parts[NET_MANY_MOST];
+    struct sockaddr_storage addresses[NET_MANY_MOST];
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(int)) * 3];
+    } controls[NET_MANY_MOST];
+    memset(messages, 0, sizeof messages);
+    memset(addresses, 0, sizeof addresses);
+    for (int64_t i = 0; i < most; i++) {
+        parts[i].iov_base = bytes + i * slot;
+        parts[i].iov_len = (size_t)slot;
+        messages[i].msg_hdr.msg_name = &addresses[i];
+        messages[i].msg_hdr.msg_namelen = sizeof addresses[i];
+        messages[i].msg_hdr.msg_iov = &parts[i];
+        messages[i].msg_hdr.msg_iovlen = 1;
+        messages[i].msg_hdr.msg_control = controls[i].bytes;
+        messages[i].msg_hdr.msg_controllen = sizeof controls[i].bytes;
+    }
+
+    for (;;) {
+        int got = recvmmsg((int)socket, messages, (unsigned int)most, MSG_WAITFORONE, NULL);
+        if (got >= 0) {
+            for (int i = 0; i < got; i++) {
+                struct msghdr *message = &messages[i].msg_hdr;
+                socket_address_from(&addresses[i], message->msg_namelen, &received[i].from);
+                received[i].count = (int64_t)messages[i].msg_len;
+                received[i].truncated = (message->msg_flags & MSG_TRUNC) != 0;
+                received[i].ecn = askEcn ? socket_ecn_of(message) : 0;
+                received[i].segment = askSegment ? socket_segment_of(message) : 0;
+            }
+
+            return got;
+        }
+
+        if (errno == EINTR) {
+            continue;
+        }
+
+        if (errno == ENOSYS) {
+            return socket_receive_each(socket, bytes, slot, most, received);
+        }
+
+        return socket_blocks() ? IO_WOULD_BLOCK : socket_fail();
+    }
+}
+#endif
 
 static bool socket_name(PlatformSocket socket, bool peer, PlatformAddress *address) {
     struct sockaddr_storage at;
@@ -2363,6 +2738,35 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
 #endif
             break;
         case NET_OPTION_HEADER_INCLUDED: done = !six && socket_set(fd, IPPROTO_IP, IP_HDRINCL, number != 0); errno = six ? EINVAL : errno; break;
+        case NET_OPTION_ECN:
+            if (number < 0 || number > 3) {
+                errno = EINVAL;
+                break;
+            }
+
+            // A dual-stack socket's IPv4 datagrams take IPv4's options; an
+            // IPv6-only socket may refuse them, which is no matter.
+            if (six) {
+                done = socket_set(fd, IPPROTO_IPV6, IPV6_TCLASS, number) && socket_set(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, 1);
+                (void)socket_set(fd, IPPROTO_IP, IP_TOS, number);
+#ifdef IP_RECVTOS
+                (void)socket_set(fd, IPPROTO_IP, IP_RECVTOS, 1);
+#endif
+            } else {
+#ifdef IP_RECVTOS
+                done = socket_set(fd, IPPROTO_IP, IP_TOS, number) && socket_set(fd, IPPROTO_IP, IP_RECVTOS, 1);
+#else
+                errno = ENOPROTOOPT;
+#endif
+            }
+            break;
+        case NET_OPTION_COALESCE:
+#if defined(__linux__)
+            done = socket_set(fd, SOL_UDP, UDP_GRO, number != 0);
+#else
+            errno = ENOPROTOOPT;
+#endif
+            break;
         case NET_OPTION_MULTICAST_LOOP: {
             unsigned char loop = number != 0;
             done = six ? socket_set(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, number != 0)

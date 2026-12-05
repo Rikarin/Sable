@@ -203,7 +203,7 @@ public sealed partial class LlvmEmitter {
         /// </remarks>
         /// <param name="suffix">
         ///     The variant's, for a function written more than once
-        ///     (<c>$baseline</c> and <c>$avx2</c> of a <c>@vectorised</c>
+        ///     (<c>$baseline</c>, <c>$avx2</c> and <c>$avx512</c> of a <c>@vectorised</c>
         ///     one): each its own subprogram, as LLVM requires a subprogram
         ///     to be attached to one function, and drops the whole module's
         ///     debug information, with a warning, where one is not.

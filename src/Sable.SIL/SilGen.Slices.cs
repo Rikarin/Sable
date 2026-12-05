@@ -334,10 +334,12 @@ public sealed partial class SilGen {
         ///     the range. An inline array lends the range as it lends itself
         ///     whole (<c>fixed_lend_mut_copy</c> of the range, a view of its
         ///     elements where LendInlineArrays proves it, and
-        ///     <c>fixed_restore</c>). Of a slice, the range is read out
-        ///     as a view sharing the storage, which a write copies, and stored
-        ///     back over the range (<c>array_store_slice</c>); a slice nothing
-        ///     wrote is still the view, and is not stored. The slice must come
+        ///     <c>fixed_restore</c>). A slice lends its range as an array
+        ///     does (<c>slice_lend_range</c>, <c>slice_return_range</c>). Of
+        ///     anything else, the range is read out as a view sharing the
+        ///     storage, which a write copies, and stored back over the range
+        ///     (<c>array_store_slice</c>); a slice nothing wrote is still the
+        ///     view, and is not stored. The slice must come
         ///     back with the range's count, or the call traps: the callee was
         ///     given a slice, which never changes its count, and only
         ///     replacing it whole can. The array is accessed for the call, as
@@ -411,6 +413,26 @@ public sealed partial class SilGen {
                 borrows.Add(new WriteBack(() => Builtin("fixed_restore", SilType.Unit, place, from, to, Emit(new LoadInst(lentInline, LoadKind.Take)))));
                 BeginAccess(place, modify: true, borrows);
                 return lentInline;
+            }
+
+            // A slice lends its range as an array does (slice_lend_range):
+            // made the only reference to its buffer, which is a view an
+            // array lent it as often as not, its reference the view's for
+            // the call; the lenders before it kept for the return.
+            if (place.Type is AddressType { Pointee: SliceType }) {
+                var sliceType = new SliceType(element);
+                var lentSlice = NewSlot(sliceType, "$slice");
+                var lenders = NewSlot(SilType.Int, "$lenders");
+                void LendSlice() => Emit(new StoreInst(Builtin("slice_lend_range", sliceType, place, from, to, lenders), lentSlice, StoreKind.Init));
+                if (asCallBegins) {
+                    borrows.Add(new DeferredStep(LendSlice));
+                } else {
+                    LendSlice();
+                }
+
+                borrows.Add(new WriteBack(() => Builtin("slice_return_range", SilType.Unit, place, from, to, Emit(new LoadInst(lenders)), Emit(new LoadInst(lentSlice, LoadKind.Take)))));
+                BeginAccess(place, modify: true, borrows);
+                return lentSlice;
             }
 
             var array = Emit(new LoadInst(place));

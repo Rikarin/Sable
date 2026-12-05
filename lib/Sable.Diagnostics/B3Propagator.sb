@@ -1,0 +1,79 @@
+module Sable.Diagnostics
+
+/// Zipkin's B3: a span's context in one 'b3' header,
+/// "{trace}-{span}-{sampled}", or in several, 'x-b3-traceid',
+/// 'x-b3-spanid' and 'x-b3-sampled'. Either is read; one is written, the
+/// single header unless told otherwise. A trace id of 16 digits is read as
+/// the low half of one of 32; "d" and 'x-b3-flags: 1', debug, as sampled.
+/// OpenTelemetry's B3Propagator.
+///
+/// ```sable
+/// let propagator = B3Propagator()
+/// let context = propagator.extract { name in name == "b3" ? "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1" : none }!
+/// assert(context.traceId.hex == "80f198ee56343ba864fe8b2a57d3eff7" && context.isSampled)
+/// var headers: [String: String] = [:]
+/// B3Propagator(singleHeader: false).inject(context) { name, value in headers[name] = value }
+/// assert(headers["x-b3-spanid"] == "e457b5a2e4d86bd1" && headers["x-b3-sampled"] == "1")
+/// ```
+public struct B3Propagator: TextMapPropagator {
+    /// Whether it writes the one 'b3' header, rather than several.
+    public let singleHeader: Bool
+
+    public init(singleHeader: Bool = true) {
+        self.singleHeader = singleHeader
+    }
+
+    public fn inject(_ context: SpanContext, _ put: (String, String) -> Void) {
+        if !context.isValid {
+            return
+        }
+
+        let sampled = context.isSampled ? "1" : "0"
+        if singleHeader {
+            put("b3", "\(context.traceId.hex)-\(context.spanId.hex)-\(sampled)")
+        } else {
+            put("x-b3-traceid", context.traceId.hex)
+            put("x-b3-spanid", context.spanId.hex)
+            put("x-b3-sampled", sampled)
+        }
+    }
+
+    public fn extract(_ header: (String) -> String?) -> SpanContext? {
+        if let single = header("b3") {
+            let parts = single.trimmed().split(separator: '-')
+            if parts.count < 2 {
+                return none
+            }
+
+            let sampled = parts.count < 3 || parts[2] == "1" || parts[2] == "d"
+            return B3Propagator.context(parts[0], parts[1], sampled)
+        }
+
+        guard let trace = header("x-b3-traceid") else {
+            return none
+        }
+
+        guard let span = header("x-b3-spanid") else {
+            return none
+        }
+
+        let flag = header("x-b3-sampled") ?? "1"
+        let sampled = flag == "1" || flag == "true" || header("x-b3-flags") == "1"
+        return B3Propagator.context(trace.trimmed(), span.trimmed(), sampled)
+    }
+
+    public var fields: String[>..] => singleHeader ? ["b3"] : ["x-b3-traceid", "x-b3-spanid", "x-b3-sampled"]
+
+    static fn context(_ trace: String, _ span: String, _ sampled: Bool) -> SpanContext? {
+        guard let traceId = TraceId.parse(hex: trace.count == 16 ? "0000000000000000" + trace : trace) else {
+            return none
+        }
+
+        guard let spanId = SpanId.parse(hex: span) else {
+            return none
+        }
+
+        let context = SpanContext(traceId: traceId, spanId: spanId, flags: sampled ? 1 : 0, isRemote: true)
+        return context.isValid ? context : none
+    }
+}

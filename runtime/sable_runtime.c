@@ -123,6 +123,7 @@ static void coverage_write(void) {}
 #include "foreign.c"
 #include "plugins.c"
 #include "parallel.c"
+#include "audio.c"
 #endif
 #include "diagnostics.c"
 

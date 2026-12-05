@@ -2,12 +2,13 @@ module Sable.Drawing
 
 import Sable.Math.Geometry
 
-/// A surface of RGBA pixels to draw paths on: anti-aliased, each fill
+/// A surface of RGBA pixels to draw paths on: anti-aliased unless
+/// `antialias` is turned off, each fill
 /// composited onto what is there by `blendMode` (source-over at first), in
 /// the colours' own sRGB encoding with premultiplied alpha, as Skia,
 /// tiny-skia and resvg do. A clip limits what is drawn to the paths it was
-/// given; `save` and `restore` keep and bring back the transform, the clip
-/// and the blend mode; a layer is drawn apart and then composited, with an
+/// given; `save` and `restore` keep and bring back the transform, the clip,
+/// the blend mode and whether to anti-alias; a layer is drawn apart and then composited, with an
 /// opacity and a blend mode of its own. `image` is the result, with
 /// straight alpha as the codecs want it.
 ///
@@ -39,6 +40,26 @@ public struct Canvas {
 
     /// How a fill or a stroke is put onto what is there.
     public var blendMode: BlendMode = .SourceOver
+
+    /// Whether fills, strokes and clips cover each pixel by how much of it
+    /// they cover (true at first), or, aliased, all of it or none: a fill
+    /// or a clip covers the pixels whose centres are inside, and a stroke a
+    /// pixel wide or narrower once moved is a line of single pixels,
+    /// Bresenham's between the pixels its points are in, its joins and caps
+    /// left out. So the same pixels are inked however many strokes cross
+    /// them, as `SKPaint.IsAntialias = false`, CSS's `shape-rendering:
+    /// crispEdges` and Cairo's `CAIRO_ANTIALIAS_NONE` draw.
+    ///
+    /// ```sable
+    /// var canvas = Canvas(width: 4, height: 4)
+    /// canvas.antialias = false
+    /// canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 2.4, height: 1)), with: .Solid(Color.black))
+    /// assert(canvas.premultipliedImage.pixels[0..<4].map { $0.a } == [255, 255, 0, 0])
+    /// canvas.stroke(Path2D.parse("M 0.5 1.5 L 3.5 3.5")!, Stroke(width: 1), with: .Solid(Color.black))
+    /// assert(canvas.image[0, 1].a == 255 && canvas.image[1, 2].a == 255 && canvas.image[2, 2].a == 255 && canvas.image[3, 3].a == 255)
+    /// assert(canvas.image[1, 1].a == 0 && canvas.image[2, 3].a == 0)
+    /// ```
+    public var antialias: Bool = true
 
     /// What may be drawn on, and the pixels it can be: none while nothing
     /// is clipped.
@@ -106,6 +127,7 @@ public struct Canvas {
         }
 
         raster.reset(window)
+        raster.aliased = !antialias
         raster.add(path, transform, tolerance)
         if clipMask == none && blendMode == .SourceOver {
             if case .Solid(let color) = paint {
@@ -119,22 +141,28 @@ public struct Canvas {
             rowCoverage.append(contentsOf: U8[>..](repeating: 0, count: window.width - rowCoverage.count))
         }
 
-        let stride = surface.stride
         for y in 0..<window.height {
             raster.sweep(y, rule, &rowCoverage)
-            let deviceY = window.y + y
-            if let mask = clipMask {
-                let start = deviceY * mask.width + window.x
-                for x in 0..<window.width {
-                    let c = Int(rowCoverage[x])
-                    if c != 0 {
-                        rowCoverage[x] = U8(div255(c * Int(mask.values[start + x])))
-                    }
+            paintCoverage(window, y, shader)
+        }
+    }
+
+    /// Composites the shader through `rowCoverage`, as the clip limits it,
+    /// onto the window's row.
+    @inline(always)
+    mutating fn paintCoverage(_ window: Rect, _ y: Int, _ shader: Shader) {
+        let deviceY = window.y + y
+        if let mask = clipMask {
+            let start = deviceY * mask.width + window.x
+            for x in 0..<window.width {
+                let c = Int(rowCoverage[x])
+                if c != 0 {
+                    rowCoverage[x] = U8(div255(c * Int(mask.values[start + x])))
                 }
             }
-
-            paintRow(&surface.pixels, rowCoverage, deviceY * stride + window.x, window.width, F32(window.x) + 0.5, F32(deviceY) + 0.5, shader, blendMode)
         }
+
+        paintRow(&surface.pixels, rowCoverage, deviceY * surface.stride + window.x, window.width, F32(window.x) + 0.5, F32(deviceY) + 0.5, shader, blendMode)
     }
 
     /// Composites the colour, premultiplied, through each row's coverage.
@@ -144,7 +172,8 @@ public struct Canvas {
 
     /// Limits what is drawn from now on to the inside of the path, moved by
     /// `transform`, as the rule says: the clip so far, each pixel's coverage
-    /// multiplied by the path's, so that its edges are anti-aliased.
+    /// multiplied by the path's, so that its edges are anti-aliased (or not,
+    /// as `antialias` says).
     ///
     /// ```sable
     /// var canvas = Canvas(width: 4, height: 1)
@@ -153,7 +182,7 @@ public struct Canvas {
     /// assert(canvas.premultipliedImage.pixels.map { $0.a } == [0, 255, 128, 0])
     /// ```
     public mutating fn clip(_ path: Path2D, rule: FillRule = .NonZero) {
-        var mask = Mask(filling: path, width: surface.width, height: surface.height, rule: rule, transform: transform, tolerance: tolerance)
+        var mask = Mask(filling: path, width: surface.width, height: surface.height, rule: rule, transform: transform, tolerance: tolerance, antialias: antialias)
         if let old = clipMask {
             mask.formIntersection(old)
         }
@@ -171,8 +200,8 @@ public struct Canvas {
         clipBounds = bounds
     }
 
-    /// Keeps the transform, the clip and the blend mode, for `restore` to
-    /// bring back.
+    /// Keeps the transform, the clip, the blend mode and `antialias`, for
+    /// `restore` to bring back.
     ///
     /// ```sable
     /// var canvas = Canvas(width: 4, height: 4)
@@ -183,7 +212,7 @@ public struct Canvas {
     /// assert(canvas.transform == Matrix3x2.identity && canvas.clip == none)
     /// ```
     public mutating fn save() {
-        saved.append(CanvasState(transform: transform, blendMode: blendMode, clipMask: clipMask, clipBounds: clipBounds))
+        saved.append(CanvasState(transform: transform, blendMode: blendMode, antialias: antialias, clipMask: clipMask, clipBounds: clipBounds))
     }
 
     /// Brings back what the last `save` kept, and forgets it; nothing when
@@ -200,6 +229,7 @@ public struct Canvas {
     mutating fn bringBack(_ state: CanvasState) {
         transform = state.transform
         blendMode = state.blendMode
+        antialias = state.antialias
         clipMask = state.clipMask
         clipBounds = state.clipBounds
     }
@@ -280,6 +310,7 @@ public struct Canvas {
 struct CanvasState {
     var transform: Matrix3x2
     var blendMode: BlendMode
+    var antialias: Bool
     var clipMask: Mask?
     var clipBounds: Rect?
 }

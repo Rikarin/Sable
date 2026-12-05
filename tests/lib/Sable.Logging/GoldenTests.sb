@@ -1,0 +1,186 @@
+module GoldenTests
+
+// Templates, destructuring and enrichers (Sable.Logging), whole, against
+// snapshots (__snapshots__/): events logged through a pipeline, their
+// time and trace set to fixed values, written as CLEF and through output
+// templates. A change to what is written shows as a diff of the snapshot;
+// 'sable test --bless' takes it. What a test cannot choose (the machine,
+// the process, the thread) is left out.
+
+import Sable.Diagnostics
+import Sable.Logging
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+@derive(Serializable)
+struct Line {
+    var sku: String
+    var quantity: Int
+}
+
+@derive(Serializable)
+struct Order {
+    var id: Int
+    var customer: String
+    var lines: Line[>..]
+    var tags: [String: Int]
+    var note: String?
+    var paid: Bool
+    var total: F64
+}
+
+@derive(Serializable)
+struct Login {
+    var user: String
+    var password: String
+}
+
+@derive(Serializable)
+union Shape {
+    Circle(radius: F64)
+    Square(side: Int)
+    Empty
+}
+
+@derive(Serializable)
+struct Tree {
+    var name: String
+    var children: Tree[>..]
+}
+
+fn order() -> Order {
+    return Order {
+        id: 42, customer: "Zoë \"Z\" O'Neil", lines: [Line { sku: "a-1", quantity: 2 }, Line { sku: "b-22", quantity: 1 }],
+        tags: ["gift": 1], note: none, paid: true, total: 19.5,
+    }
+}
+
+// Events of a pipeline, logged by the body, with a fixed time a second
+// apart and a fixed trace on every other one.
+fn logged(_ configure: (LoggerConfiguration) -> LoggerConfiguration, _ body: (LogPipeline) -> Void) -> LogEvent[>..] {
+    let sink = InMemoryEventSink()
+    let log = configure(LoggerConfiguration().minimumLevel(.Trace)).writeTo(sink).create()
+    body(log)
+    log.flushNow()
+    var events = sink.events
+    let start = UtcDateTime.of(year: 2026, month: 3, day: 14, hour: 9, minute: 26, second: 53, nanosecond: 589_793_000)!
+    for i in 0..<events.count {
+        events[i].timestamp = start.adding(Duration.seconds(i))
+        if i % 2 == 1 {
+            events[i].traceId = TraceId.parse(hex: "4bf92f3577b34da6a3ce929d0e0e4736")!
+            events[i].spanId = SpanId.parse(hex: "00f067aa0ba902b7")!
+        } else {
+            events[i].traceId = none
+            events[i].spanId = none
+        }
+    }
+
+    return events
+}
+
+// The events as CLEF, a line each, then through each output template.
+fn written(_ events: LogEvent[>..], templates: String[>..] = []) -> String {
+    var text = "CLEF\n"
+    for event in events {
+        text += ClefFormatter().format(event) + "\n"
+    }
+
+    for template in templates {
+        text += "\n\(template)\n"
+        let formatter = OutputTemplateFormatter(template)
+        for event in events {
+            text += formatter.format(event)
+        }
+    }
+
+    return text
+}
+
+@test
+fn templates() {
+    let nothing: Int? = none
+    let events = logged({ $0 }) { log in
+        log.info("Plain text, no holes")
+        log.info("Order {OrderId} shipped in {Elapsed}ms", 42, 7)
+        log.debug("Padded {N:03} {F:.2} {Right,8}|{Left,-8}|", 7, 3.14159, "r", "l")
+        log.warning("Braces {{literal}} and {Name}", "x")
+        log.error("Fewer values than holes: {A} {B}", 1)
+        log.info("More values than holes: {A}", 1, 2)
+        log.verbose("Positional {1} then {0}", "zero", "one")
+        log.info("Quoted {Text} and stringified {$Value}", "a \"b\" c\n", Line { sku: "s", quantity: 3 })
+        log.fatal("Bools {Yes} {No}, none {Nothing}", true, false, nothing)
+        log.info("Unicode {Name} and a tab\t", "日本語 ✓")
+    }
+
+    assertSnapshot(written(events, templates: [
+        OutputTemplateFormatter.defaultTemplate,
+        "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level}] {Level:u3} {Level:w4} {Message}{NewLine}",
+        "{Level,-11}|{Message:lj}|{Properties}{NewLine}",
+        "{TraceId} {SpanId} {Message:l}{NewLine}",
+    ]))
+}
+
+@test
+fn destructuring() {
+    var bounded = DestructuringPolicy()
+    bounded.maxDepth = 2
+    bounded.maxStringLength = 5
+    bounded.maxCollectionCount = 1
+    bounded.masked = ["password"]
+    let tree = Tree { name: "root", children: [Tree { name: "a", children: [Tree { name: "a1", children: [] }] }, Tree { name: "b", children: [] }] }
+    let list: Int[>..] = [1, 2, 3]
+    let shapes: Shape[>..] = [.Circle(radius: 1.5), .Square(side: 2), .Empty]
+    let free = logged({ $0 }) { log in
+        log.info("Placed {@Order}", order())
+        log.info("Scalar {Order}", order().id)
+        log.info("Stringified {$Order}", order())
+        log.info("Shapes {@Shapes}", shapes)
+        log.info("Tree {@Tree}", tree)
+        log.info("Login {@Login}", Login { user: "ann", password: "hunter2" })
+        log.info("Map {@Map} list {@List}", ["b": 2, "a": 1], list)
+    }
+
+    let limited = logged({ $0.destructure(bounded) }) { log in
+        log.info("Placed {@Order}", order())
+        log.info("Tree {@Tree}", tree)
+        log.info("Login {@Login}", Login { user: "annabelle", password: "hunter2" })
+        log.info("List {@List}", list)
+    }
+
+    assertSnapshot(written(free, templates: ["{Message}{NewLine}", "{Message:lj}{NewLine}"]), named: "free")
+    assertSnapshot(written(limited, templates: ["{Message}{NewLine}"]), named: "limited")
+}
+
+// An enricher of its own: a property of the event's level.
+@immutable
+final class Severity: LogEnricher {
+    fn enrich(_ event: inout LogEvent) {
+        event.add(LogProperty("Severe", .Bool(rank(event.level) >= rank(.Error))))
+    }
+}
+
+@test
+fn enrichers() {
+    let events = logged({ configuration in
+        configuration.enrich([
+            .FromContext, .EnvironmentName("staging"), .ApplicationVersion("1.4.0"), .Property("Application", .Text("orders")),
+            .Property("RequestId", .Text("set by the enricher")), .Custom(Severity()),
+        ])
+    }) { log in
+        log.info("No context")
+        LogContext.push("RequestId", "r-1") {
+            log.warning("In request {Path}", "/orders")
+            LogContext.push("RequestId", "r-2") {
+                LogContext.push([LogProperty("Attempt", .Int(2)), LogProperty("User", .Text("ann"))]) {
+                    log.error("Nested, the innermost wins")
+                }
+            }
+        }
+
+        log.forContext("Orders.Billing").info("A source {Application}", "given wins over enriched")
+        log.forContext("Cart", 3).debug("A property of its own")
+    }
+
+    assertSnapshot(written(events, templates: ["{Timestamp:HH:mm:ss} {SourceContext} {Message} {Properties}{NewLine}"]))
+}

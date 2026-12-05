@@ -1,0 +1,134 @@
+module Sable.Resilience
+
+import Sable.Concurrency
+import Sable.Time
+
+/// When a pipeline sends a call again without waiting for the first:
+/// Polly's `HedgingStrategyOptions<T>`. If the call has not finished after
+/// `delay`, another is started beside it, and so on, up to
+/// `maxHedgedAttempts` more; one whose outcome `shouldHandle` says yes to
+/// starts the next at once. The first outcome it says no to is the
+/// pipeline's, and the others are cancelled; if every one fails, the last
+/// to finish is.
+///
+/// ```sable
+/// let options = HedgingOptions<Int>(maxHedgedAttempts: 2, delay: Duration.milliseconds(100))
+/// assert(options.delay == Duration.milliseconds(100))
+/// ```
+public struct HedgingOptions<T>: Sendable {
+    /// How many attempts may be made besides the first.
+    public var maxHedgedAttempts: Int
+
+    /// How long an attempt is given before the next is started beside it;
+    /// none starts the next only once one has failed, as a retry with no
+    /// delay would.
+    public var delay: Duration?
+
+    // Which outcomes are failures.
+    let handles: OutcomeTest<T>
+
+    /// Polly's defaults: one more attempt, after 2 seconds; `shouldHandle`
+    /// says which outcomes are failures.
+    public init(maxHedgedAttempts: Int = 1, delay: Duration? = Duration.seconds(2), shouldHandle: @escaping @Sendable (Outcome<T, any Error>) -> Bool = ResiliencePipeline<T>.handlesErrors) {
+        precondition(maxHedgedAttempts >= 1, "\(maxHedgedAttempts) hedged attempts")
+        self.maxHedgedAttempts = maxHedgedAttempts
+        self.delay = delay
+        handles = OutcomeTest<T>(shouldHandle)
+    }
+}
+
+@immutable
+final class HedgingStrategy<T>: Sendable {
+    let options: HedgingOptions<T>
+
+    init(_ options: HedgingOptions<T>) {
+        self.options = options
+    }
+
+    // The attempts are children, each giving its place, its outcome left in
+    // a lock (as the timeout's is); a child that gives -1 is the delay over.
+    fn execute(_ next: @escaping @Sendable async () throws -> T, _ context: PipelineContext<T>) async throws -> T {
+        let most = options.maxHedgedAttempts
+        let delay = options.delay
+        let clock = context.clock
+        var empty: Outcome<T, any Error>?[>..] = []
+        for _ in 0...most {
+            empty.append(none)
+        }
+
+        let outcomes = Mutex(empty)
+        var winner = 0
+        unsafe {
+            winner = await withTaskGroup(of: Int.self) { group in
+                group.spawn {
+                    let got = await capture(next)
+                    outcomes.withLock { $0[0] = got }
+                    return 0
+                }
+
+                var started = 1
+                var running = 1
+                var ticking = false
+                var last = -1
+                if let wait = delay {
+                    group.spawn {
+                        try? await clock.sleep(for: wait)
+                        return -1
+                    }
+
+                    ticking = true
+                }
+
+                while let done = await group.next() {
+                    var another = false
+                    if done < 0 {
+                        ticking = false
+                        another = started <= most
+                    } else {
+                        running -= 1
+                        let outcome = outcomes.withLock { $0[done] }!
+                        if last >= 0 {
+                            context.drop(outcomes.withLock { $0[last] }!)
+                        }
+
+                        last = done
+                        if !options.handles.test(outcome) || (started > most && running == 0) {
+                            group.cancelAll()
+                            return done
+                        }
+
+                        another = started <= most
+                    }
+
+                    if another {
+                        let place = started
+                        context.telemetry.report("Hedging", "OnHedging", attempt: place)
+                        group.spawn {
+                            let got = await capture(next)
+                            outcomes.withLock { $0[place] = got }
+                            return place
+                        }
+
+                        started += 1
+                        running += 1
+                        if !ticking && started <= most {
+                            if let wait = delay {
+                                group.spawn {
+                                    try? await clock.sleep(for: wait)
+                                    return -1
+                                }
+
+                                ticking = true
+                            }
+                        }
+                    }
+                }
+
+                return last
+            }
+        }
+
+        let outcome = outcomes.withLock { $0[winner] }
+        return try outcome!.get()
+    }
+}

@@ -68,6 +68,11 @@ public struct TlsServerConnection: Sendable {
     /// The name the client asked for (server_name); none if it named none.
     public private(set) var serverName: String? = none
 
+    /// The certificate chain and key of the name the client asked for, the
+    /// options' own if no named one is for it: chosen with the ClientHello.
+    var chain: Certificate[>..] = []
+    var key: PrivateKey? = none
+
     /// A server that answers as the options say, its random and ephemeral
     /// key made afresh.
     public init(options: TlsServerOptions) {
@@ -79,8 +84,84 @@ public struct TlsServerConnection: Sendable {
     /// key of a group not given is made afresh.
     public init(options: TlsServerOptions, random: U8[:], keyShares: TlsKeyShare[:]) {
         self.options = options
+        chain = options.certificateChain
+        key = options.privateKey
         self.random = random.toArray()
         self.keyShares = keyShares.toArray()
+    }
+
+    /// A server whose handshake QUIC carries (RFC 9001), as a client's is
+    /// (`TlsClientConnection.init(host:options:quicTransportParameters:)`):
+    /// the transport parameters are sent in its EncryptedExtensions, a
+    /// client must send its own, and an application protocol must be
+    /// chosen.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let certificate = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: key)
+    /// var serverOptions = TlsServerOptions(certificateChain: [certificate], privateKey: key)
+    /// serverOptions.applicationProtocols = ["hq-interop"]
+    /// var clientOptions = TlsClientOptions(trust: .Pinned([certificate]))
+    /// clientOptions.applicationProtocols = ["hq-interop"]
+    /// var client = TlsClientConnection(host: "localhost", options: clientOptions, quicTransportParameters: [1, 1, 9])
+    /// var server = TlsServerConnection(options: serverOptions, quicTransportParameters: [1, 1, 8])
+    /// try! server.receive(client.takeHandshakeData()[0].bytes, at: .Initial)
+    /// for data in server.takeHandshakeData() {
+    ///     try! client.receive(data.bytes, at: data.level)
+    /// }
+    ///
+    /// try! server.receive(client.takeHandshakeData()[0].bytes, at: .Handshake)
+    /// assert(client.isHandshakeComplete && server.isHandshakeComplete)
+    /// assert(client.peerTransportParameters! == [1, 1, 8] && server.peerTransportParameters! == [1, 1, 9])
+    /// assert(server.takeSecrets().count == 4)
+    /// ```
+    public init(options: TlsServerOptions, quicTransportParameters: U8[:], earlyDataContext: U8[:] = []) {
+        self.init(options: options)
+        records.quic = TlsQuic(localParameters: quicTransportParameters)
+        records.quic!.earlyDataContext = earlyDataContext.toArray()
+    }
+
+    /// Whether the client's early data was taken: its secret, of level
+    /// EarlyData, is the first `takeSecrets` gives, and its
+    /// EncryptedExtensions says so.
+    public private(set) var isEarlyDataAccepted = false
+
+    /// The handshake's bytes to send at each level, taken: none are left.
+    /// Only a server whose handshake QUIC carries has any.
+    public mutating fn takeHandshakeData() -> TlsHandshakeData[>..] {
+        if records.quic == none {
+            return []
+        }
+
+        let taken = records.quic!.outgoing
+        records.quic!.outgoing = []
+        return taken
+    }
+
+    /// The traffic secrets made since they were last taken, each of its
+    /// level and direction, in the order they were made.
+    public mutating fn takeSecrets() -> TlsLevelSecret[>..] {
+        if records.quic == none {
+            return []
+        }
+
+        let taken = records.quic!.secrets
+        records.quic!.secrets = []
+        return taken
+    }
+
+    /// The client's transport parameters, once its ClientHello has come;
+    /// none for a handshake QUIC does not carry.
+    public var peerTransportParameters: U8[>..]? => records.quic?.peerParameters
+
+    /// The level this end reads the handshake at.
+    public var readLevel: TlsEncryptionLevel => records.quic?.peerLevel ?? TlsEncryptionLevel.Initial
+
+    /// The handshake's bytes that came from the client at a level, from
+    /// CRYPTO frames, in order, as a client's `receive(_:at:)` takes them.
+    public mutating fn receive(_ bytes: U8[:], at level: TlsEncryptionLevel) throws(TlsError) {
+        try receiveQuic(&records, bytes, at: level)
+        try receive([])
     }
 
     /// Whether the handshake is over and application data may flow.
@@ -234,7 +315,13 @@ public struct TlsServerConnection: Sendable {
         let lifetime = options.ticketLifetime.totalSeconds > 604800 ? 604800 : options.ticketLifetime.totalSeconds
         let random = SecureRandom.bytes(4)
         let ageAdd = Int(random[0]) << 24 | Int(random[1]) << 16 | Int(random[2]) << 8 | Int(random[3])
-        guard let ticket = SessionTicket(suite: suite, issued: time.secondsSinceEpoch, lifetime: lifetime, preSharedKey: preSharedKey).sealed(with: key) else {
+        let early = records.quic != none && options.earlyDataReplayCache != none
+        var made = SessionTicket(suite: suite, issued: time.secondsSinceEpoch, lifetime: lifetime, preSharedKey: preSharedKey)
+        made.ageAdd = ageAdd
+        made.earlyData = early
+        made.applicationProtocol = applicationProtocol ?? ""
+        made.context = records.quic?.earlyDataContext ?? []
+        guard let ticket = made.sealed(with: key) else {
             return
         }
 
@@ -243,7 +330,13 @@ public struct TlsServerConnection: Sendable {
         appendNumber(&body, ageAdd, 4)
         appendVector(&body, nonce, 1)
         appendVector(&body, ticket, 2)
-        appendVector(&body, [], 2)
+        var extensions: U8[>..] = []
+        if early {
+            // Over QUIC, all or none (RFC 9001 §4.6.1).
+            appendExtension(&extensions, 42, [0xFF, 0xFF, 0xFF, 0xFF])
+        }
+
+        appendVector(&body, extensions, 2)
         try records.send(handshakeMessage(4, body))
     }
 
@@ -252,7 +345,7 @@ public struct TlsServerConnection: Sendable {
     /// those offered: its binder checked (RFC 8446 §4.2.11.2), over the
     /// transcript before the hello and the hello up to the binders. None if
     /// no ticket is taken.
-    fn resumption(_ hello: ClientHello, _ message: U8[:], _ earlier: U8[:], suite: TlsCipherSuite) throws(TlsError) -> (SymmetricKey, Int)? {
+    fn resumption(_ hello: ClientHello, _ message: U8[:], _ earlier: U8[:], suite: TlsCipherSuite) throws(TlsError) -> (SessionTicket, Int)? {
         guard let key = options.ticketKey else {
             return none
         }
@@ -278,10 +371,41 @@ public struct TlsServerConnection: Sendable {
                 throw TlsError.Failed(.decryptError, reason: "a ticket's binder that is not the hello's")
             }
 
-            return (ticket.preSharedKey, i)
+            return (ticket, i)
         }
 
         return none
+    }
+
+    /// Whether the early data the hello offers is taken (RFC 8446 §4.2.10,
+    /// §8; RFC 9001 §4.6): over QUIC, with a replay cache, resuming the
+    /// first ticket offered, one that said early data is taken, with its
+    /// suite, its application protocol and its QUIC limits, a ticket age
+    /// the client gives within the window of the server's reckoning, and a
+    /// binder not seen within it.
+    fn takesEarlyData(_ hello: ClientHello, _ ticket: SessionTicket, _ index: Int, suite: TlsCipherSuite) -> Bool {
+        guard let cache = options.earlyDataReplayCache, let quic = records.quic else {
+            return false
+        }
+
+        if !hello.offersEarlyData || index != 0 || retriedGroup != 0 || !ticket.earlyData || ticket.suite != suite {
+            return false
+        }
+
+        if (applicationProtocol ?? "") != ticket.applicationProtocol || ticket.context != quic.earlyDataContext {
+            return false
+        }
+
+        // Ages in milliseconds; the server's known to the second.
+        let now = time.secondsSinceEpoch
+        let age = (hello.ages[0] - ticket.ageAdd) & 0xFFFF_FFFF
+        let reckoned = (now - ticket.issued) * 1000
+        let window = cache.window.totalMilliseconds + 1000
+        if age > reckoned + window || age < reckoned - window {
+            return false
+        }
+
+        return cache.admit(hello.binders[0], at: now)
     }
 
     fn transcriptHash() -> U8[>..] {
@@ -335,11 +459,16 @@ public struct TlsServerConnection: Sendable {
             throw TlsError.Failed(.handshakeFailure, reason: "no cipher suite the client offers is taken")
         }
 
-        guard let scheme = TlsServerConnection.signatureScheme(for: options.privateKey, offered: hello.signatureSchemes) else {
+        if let named = options.certificate(for: hello.serverName) {
+            chain = named.certificateChain
+            key = named.privateKey
+        }
+
+        guard let scheme = TlsServerConnection.signatureScheme(for: key!, offered: hello.signatureSchemes) else {
             throw TlsError.Failed(.handshakeFailure, reason: "the client takes no signature the server's key makes")
         }
 
-        if options.certificateChain.isEmpty {
+        if chain.isEmpty {
             throw TlsError.Failed(.internalError, reason: "a server with no certificate")
         }
 
@@ -381,6 +510,23 @@ public struct TlsServerConnection: Sendable {
             return false
         }
 
+        // RFC 9001 §8.1, §8.2 and §8.4.
+        if records.quic != none {
+            if hello.quicParameters == none {
+                throw TlsError.Failed(.missingExtension, reason: "a client that sent no QUIC transport parameters")
+            }
+
+            if !hello.sessionId.isEmpty {
+                throw TlsError.Failed(.illegalParameter, reason: "a ClientHello over QUIC with a legacy session id")
+            }
+
+            if options.applicationProtocols.isEmpty || hello.applicationProtocols.isEmpty {
+                throw TlsError.Failed(.noApplicationProtocol, reason: "no application protocol to choose")
+            }
+
+            records.quic!.peerParameters = hello.quicParameters
+        }
+
         if !options.applicationProtocols.isEmpty && !hello.applicationProtocols.isEmpty {
             for name in options.applicationProtocols {
                 if applicationProtocol == none && hello.applicationProtocols.contains(name) {
@@ -407,6 +553,13 @@ public struct TlsServerConnection: Sendable {
         isResumed = resumed != none
         cipherSuite = suite
         records.suite = suite
+        if let (ticket, index) = resumed, takesEarlyData(hello, ticket, index, suite: suite) {
+            // The client_early_traffic_secret, of the ClientHello alone.
+            isEarlyDataAccepted = true
+            let early = TlsKeySchedule(suite, preSharedKey: ticket.preSharedKey)
+            let secret = early.deriveSecret("c e traffic", transcriptHash: transcriptHash())
+            records.quic!.secrets.append(TlsLevelSecret(level: .EarlyData, isOwn: false, secret: secret))
+        }
 
         // Written where it is sent from, each length filled in after.
         let publicBytes = own.publicBytes
@@ -452,8 +605,8 @@ public struct TlsServerConnection: Sendable {
         transcript.append(contentsOf: serverHello)
 
         var preSharedKey: SymmetricKey? = none
-        if let (key, _) = resumed {
-            preSharedKey = key
+        if let (ticket, _) = resumed {
+            preSharedKey = ticket.preSharedKey
         }
 
         var schedule = TlsKeySchedule(suite, preSharedKey: preSharedKey)
@@ -481,6 +634,16 @@ public struct TlsServerConnection: Sendable {
             appendVector(&flight, name.utf8Bytes(), 1)
             endVector(&flight, list, 2)
             endVector(&flight, data, 2)
+        }
+
+        if let quic = records.quic {
+            appendNumber(&flight, 57, 2)
+            appendVector(&flight, quic.localParameters, 2)
+        }
+
+        if isEarlyDataAccepted {
+            appendNumber(&flight, 42, 2)
+            appendNumber(&flight, 0, 2)
         }
 
         endVector(&flight, encrypted, 2)
@@ -512,7 +675,7 @@ public struct TlsServerConnection: Sendable {
             body = beginVector(&flight, 3)
             flight.append(0)
             let entries = beginVector(&flight, 3)
-            for certificate in options.certificateChain {
+            for certificate in chain {
                 appendVector(&flight, certificate.der, 3)
                 appendNumber(&flight, 0, 2)
             }
@@ -522,7 +685,7 @@ public struct TlsServerConnection: Sendable {
             transcript.append(contentsOf: flight[start..<flight.count])
 
             let content = certificateVerifyContent(server: true, transcriptHash: transcriptHash())
-            let signature = TlsServerConnection.sign(content, scheme: scheme, key: options.privateKey)
+            let signature = TlsServerConnection.sign(content, scheme: scheme, key: key!)
             start = flight.count
             flight.append(15)
             body = beginVector(&flight, 3)
@@ -556,9 +719,13 @@ public struct TlsServerConnection: Sendable {
             room += 9 + name.utf8Count
         }
 
+        if let quic = records.quic {
+            room += 4 + quic.localParameters.count + 4
+        }
+
         if !isResumed {
-            room += 8 + 8 + TlsServerConnection.signatureRoom(options.privateKey)
-            for certificate in options.certificateChain {
+            room += 8 + 8 + TlsServerConnection.signatureRoom(key!)
+            for certificate in chain {
                 room += certificate.der.count + 5
             }
         }
@@ -624,10 +791,15 @@ struct ClientHello {
     var keyShares: (Int, U8[>..])[>..] = []
     var applicationProtocols: String[>..] = []
     var serverName: String? = none
+    var quicParameters: U8[>..]? = none
     var groups: Int[>..] = []
     var pskModes: Int[>..] = []
     var identities: U8[>..][>..] = []
+    var ages: Int[>..] = []
     var binders: U8[>..][>..] = []
+
+    /// Whether it offers early data (early_data, RFC 8446 §4.2.10).
+    var offersEarlyData = false
 
     /// How many bytes the binders take at the end of the hello, their
     /// length's two among them.
@@ -710,6 +882,12 @@ struct ClientHello {
                         hello.versions.append(try versions.number(2))
                     }
                 }
+                case 57 => {
+                    hello.quicParameters = try data.take(data.remaining)
+                }
+                case 42 => {
+                    hello.offersEarlyData = true
+                }
                 case 10 => {
                     var groups = try data.reader(2, "supported_groups")
                     while !groups.isAtEnd {
@@ -726,7 +904,7 @@ struct ClientHello {
                     var identities = try data.reader(2, "pre_shared_key's identities")
                     while !identities.isAtEnd {
                         hello.identities.append(try identities.vector(2))
-                        _ = try identities.number(4)
+                        hello.ages.append(try identities.number(4))
                     }
 
                     let start = data.at
@@ -771,12 +949,18 @@ struct ClientHello {
 }
 
 /// What a ticket of the server seals: the session's suite, when it was
-/// issued and for how long, in seconds, and its pre-shared key.
+/// issued and for how long, in seconds, and its pre-shared key; the age_add
+/// it was sent with, whether it said early data is taken, and the
+/// application protocol and QUIC limits early data is held to.
 struct SessionTicket {
     let suite: TlsCipherSuite
     let issued: Int
     let lifetime: Int
     let preSharedKey: SymmetricKey
+    var ageAdd: Int = 0
+    var earlyData: Bool = false
+    var applicationProtocol: String = ""
+    var context: U8[>..] = []
 
     init(suite: TlsCipherSuite, issued: Int, lifetime: Int, preSharedKey: SymmetricKey) {
         self.suite = suite
@@ -793,6 +977,10 @@ struct SessionTicket {
         appendNumber(&plain, issued, 8)
         appendNumber(&plain, lifetime, 4)
         appendVector(&plain, preSharedKey.bytes(), 1)
+        appendNumber(&plain, ageAdd, 4)
+        plain.append(earlyData ? 1 : 0)
+        appendVector(&plain, applicationProtocol.utf8Bytes(), 1)
+        appendVector(&plain, context, 2)
         defer {
             secureZero(&plain)
         }
@@ -820,7 +1008,16 @@ struct SessionTicket {
             return none
         }
 
-        return SessionTicket(suite: suite, issued: issued, lifetime: lifetime, preSharedKey: SymmetricKey(secret))
+        guard let ageAdd = try? reader.number(4), let early = try? reader.number(1), let name = try? reader.vector(1), let context = try? reader.vector(2) else {
+            return none
+        }
+
+        var ticket = SessionTicket(suite: suite, issued: issued, lifetime: lifetime, preSharedKey: SymmetricKey(secret))
+        ticket.ageAdd = ageAdd
+        ticket.earlyData = early == 1
+        ticket.applicationProtocol = Runtime.decodeUtf8(bytes: name) ?? ""
+        ticket.context = context
+        return ticket
     }
 }
 

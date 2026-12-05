@@ -901,4 +901,81 @@ public sealed class SliceTests {
             Assert.Contains("allocations 1,", stats, StringComparison.Ordinal);
         }
     }
+
+    /// <summary>
+    ///     A range of a slice passed inout is lent as a range of an array
+    ///     is: a write through a range of a range of a large array, and a
+    ///     copy into a range of one, allocate nothing; a callee that keeps a
+    ///     copy, replaces the view or lets it go leaves the slice right; a
+    ///     slice sharing an array's buffer copies its run, the array's kept;
+    ///     strings, which are counted, come back whole.
+    /// </summary>
+    [Fact]
+    public void ARangeOfASliceLentToACalleeComesBackWhole() {
+        var source = Program(
+            """
+            fn touch(_ bytes: inout U8[:]) { bytes[0] = 1 }
+            fn deeper(_ bytes: inout U8[:]) { touch(&bytes[10..<20]) }
+            fn fill(_ bytes: inout U8[:], from other: U8[:]) { bytes[4..<8].copy(from: other) }
+            fn within(_ bytes: inout U8[:], from other: U8[:]) { fill(&bytes[1000..<2000], from: other) }
+            fn keepAndTouch(_ bytes: inout Int[:]) -> Int[:] {
+                let kept = bytes
+                bytes[1] = 7
+                return kept
+            }
+            fn replace(_ bytes: inout Int[:]) {
+                let other: Int[>..] = [5, 6]
+                bytes = other[0...]
+            }
+            fn nothing(_ bytes: inout Int[:]) { bytes = bytes[0..<0] }
+            fn twice(_ bytes: inout Int[:]) -> Int[:] {
+                let kept = keepAndTouch(&bytes[1..<3])
+                replace(&bytes[0..<2])
+                nothing(&bytes[2..<2])
+                return kept
+            }
+            fn name(_ names: inout String[:]) { names[0] = "z" }
+            fn names(_ names: inout String[:]) { name(&names[1...1]) }
+            """,
+            """
+                let nine = U8[>..](repeating: 9, count: 4)
+                var a = U8[>..](repeating: 0, count: 16384)
+                deeper(&a[100..<16384])
+                within(&a[0..<a.count], from: nine)
+                print(Int(a[110]) + Int(a[1004]) + Int(a[1007]))
+                var b: Int[>..] = [1, 2, 3, 4, 5]
+                let kept = twice(&b[1..<5])
+                print("\(b) \(kept)")
+                let c: Int[>..] = [1, 2, 3, 4]
+                var view = c[0...]
+                replace(&view[2..<4])
+                print("\(view) \(c)")
+                var d: String[>..] = ["a", "b", "c"]
+                names(&d[0..<3])
+                print("\(d)")
+            """
+        );
+        Assert.Equal("19\n[1, 5, 6, 7, 5] [3, 4]\n[1, 2, 5, 6] [1, 2, 3, 4]\n[\"a\", \"z\", \"c\"]\n", AssertAgree(source).Stdout);
+
+        if (CanBuild) {
+            var allocating = Program(
+                """
+                fn touch(_ bytes: inout U8[:]) { bytes[0] = 1 }
+                fn deeper(_ bytes: inout U8[:]) { touch(&bytes[10..<20]) }
+                fn fill(_ bytes: inout U8[:], from other: U8[:]) { bytes[4..<8].copy(from: other) }
+                fn within(_ bytes: inout U8[:], from other: U8[:]) { fill(&bytes[1000..<2000], from: other) }
+                """,
+                """
+                    let nine = U8[>..](repeating: 9, count: 4)
+                    var a = U8[>..](repeating: 0, count: 16384)
+                    deeper(&a[100..<16384])
+                    within(&a[0..<a.count], from: nine)
+                    print(Int(a[110]) + Int(a[1004]))
+                """
+            );
+            Assert.Equal("10\n", AssertAgree(allocating).Stdout);
+            var stats = BuildAndRun(allocating, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" }).Stderr;
+            Assert.Contains("allocations 2,", stats, StringComparison.Ordinal);
+        }
+    }
 }

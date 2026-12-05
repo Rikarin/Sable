@@ -110,8 +110,9 @@ They run for every package with a file that imports the module, and their
 attributes are known in the files that do: Sable.Diagnostics' `@events`
 (and `@event` on its methods), Sable.DependencyInjection's
 `@injectable` and `@container`, Sable.Localization's `@localizable` (which
-reads the package's inputs, §8.3), Sable.Syntax's `@syntax`, and
-Sable.Testing's `@mockable`.
+reads the package's inputs, §8.3), Sable.Syntax's `@syntax`,
+Sable.Testing's `@mockable`, and Sable.Web's `@controller` (and the verbs,
+binding sources, filters and versions on its methods and their parameters).
 
 So writing `@json` in your package takes one thing: depending on the package
 whose generator answers to `json`. A transitive dependency's generators do not

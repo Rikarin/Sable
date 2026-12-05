@@ -1,0 +1,156 @@
+module Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.Diagnostics
+
+// What an HttpClient records of its requests where something listens
+// (Instrumentation.isRecording), by OpenTelemetry's HTTP client
+// conventions: a client span named for the method, its context sent on in
+// the request's headers by the instrumentation's propagator (and the
+// current baggage), and the meter "Sable.Net.Http"'s
+// http.client.request.duration and http.client.active_requests. A request
+// is measured until its response's head has come, as .NET's HttpClient
+// does; the retries a handler makes are within it. Made the first time it
+// is needed, so that a program that never records has no meter of it.
+@immutable
+final class HttpClientTelemetry {
+    static let made: Mutex<HttpClientTelemetry?> = Mutex(none)
+
+    let tracer: Tracer
+    let duration: Histogram<F64>
+    let active: UpDownCounter<Int>
+
+    init() {
+        tracer = Tracer("Sable.Net.Http")
+        let meter = Meter("Sable.Net.Http")
+        duration = meter.histogram("http.client.request.duration", unit: "s", description: "Duration of HTTP client requests.", buckets: Instrumentation.durationBuckets)
+        active = meter.upDownCounter("http.client.active_requests", unit: "{request}", description: "Number of outbound HTTP requests that are currently active on the client.")
+    }
+
+    static fn shared() -> HttpClientTelemetry {
+        return HttpClientTelemetry.made.withLock { made in
+            if let telemetry = made {
+                return telemetry
+            }
+
+            let telemetry = HttpClientTelemetry()
+            made = telemetry
+            return telemetry
+        }
+    }
+
+    // The request sent by the body, recorded.
+    @inline(never)
+    static fn send(_ request: HttpRequest, _ body: async (HttpRequest) throws(HttpError) -> HttpResponse) async throws(HttpError) -> HttpResponse {
+        let telemetry = HttpClientTelemetry.shared()
+        let url = request.url
+        let port = url.effectivePort ?? 0
+        let method = HttpClientTelemetry.method(request.method)
+        let base: KeyValue[>..] = [
+            KeyValue("http.request.method", method), KeyValue("server.address", url.hostname), KeyValue("server.port", port),
+            KeyValue("url.scheme", url.scheme),
+        ]
+        let started = Runtime.monotonicNanoseconds()
+        if Metrics.isCollecting {
+            telemetry.active.add(1, base)
+        }
+
+        var attributes = base
+        attributes.append(KeyValue("url.full", url.scheme + "://" + url.hostAndPort + request.target))
+        var outcome: Outcome<HttpResponse, HttpError>? = none
+        await telemetry.tracer.withSpan(method == "_OTHER" ? "HTTP" : method, kind: .Client, attributes: attributes) { span in
+            var outgoing = request
+            if span.context.isValid {
+                Instrumentation.propagator.inject(span.context) { name, value in outgoing.headers.set(name, value) }
+            }
+
+            Baggage.injectCurrent { name, value in outgoing.headers.set(name, value) }
+            do {
+                let response = try await body(outgoing)
+                let code = response.status.code
+                span.setAttributes([
+                    KeyValue("http.response.status_code", code), KeyValue("network.protocol.version", HttpClientTelemetry.version(response.version)),
+                ])
+                if code >= 400 {
+                    span.setAttribute(KeyValue("error.type", "\(code)"))
+                    span.setStatus(.Error(""))
+                }
+
+                outcome = .Ok(response)
+            } catch {
+                span.setAttribute(KeyValue("error.type", HttpClientTelemetry.errorType(error)))
+                span.setStatus(.Error(error.description()))
+                outcome = .Err(error)
+            }
+        }
+
+        if Metrics.isCollecting {
+            telemetry.active.add(-1, base)
+            var measured = base
+            match outcome! {
+                case .Ok(let response) => {
+                    measured.append(KeyValue("http.response.status_code", response.status.code))
+                    measured.append(KeyValue("network.protocol.version", HttpClientTelemetry.version(response.version)))
+                    if response.status.code >= 400 {
+                        measured.append(KeyValue("error.type", "\(response.status.code)"))
+                    }
+                }
+                case .Err(let error) => {
+                    measured.append(KeyValue("error.type", HttpClientTelemetry.errorType(error)))
+                }
+                default => { }
+            }
+
+            telemetry.duration.record(F64(Runtime.monotonicNanoseconds() - started) / 1e9, measured)
+        }
+
+        match outcome! {
+            case .Ok(let response) => {
+                return response
+            }
+            case .Err(let error) => {
+                throw error
+            }
+            default => {
+                throw HttpError.Cancelled
+            }
+        }
+    }
+
+    // A method's name as the conventions have it: one of HTTP's own, or
+    // "_OTHER", so that a method cannot make a metric's attributes endless.
+    static fn method(_ method: HttpMethod) -> String {
+        let name = method.name
+        let known = ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH", "QUERY"]
+        return known.contains(name) ? name : "_OTHER"
+    }
+
+    static fn version(_ version: HttpVersion) -> String {
+        return match version {
+            case .Http10 => "1.0"
+            case .Http11 => "1.1"
+            case .Http2  => "2"
+            case .Http3  => "3"
+        }
+    }
+
+    // What failed, as a word.
+    static fn errorType(_ error: HttpError) -> String {
+        return match error {
+            case .InvalidUrl(_)         => "invalid_url"
+            case .InvalidRequest(_)     => "invalid_request"
+            case .Io(_)                 => "connection_error"
+            case .Tls(_)                => "secure_connection_error"
+            case .InvalidResponse(_)    => "invalid_response"
+            case .Protocol(_, _)        => "http_protocol_error"
+            case .Timeout(_)            => "timeout"
+            case .Cancelled             => "cancelled"
+            case .TooManyRedirects(_)   => "too_many_redirects"
+            case .ContentTooLarge(_)    => "content_too_large"
+            case .Status(_)             => "status"
+            case .Decode(_)             => "decode_error"
+            case .VersionUnavailable(_) => "version_unavailable"
+            default                     => "_OTHER"
+        }
+    }
+}

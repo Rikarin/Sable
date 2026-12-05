@@ -94,6 +94,32 @@ public sealed class LiteralTests {
         Assert.Contains(diagnostics, static d => d.Code == ErrorCode.ERR_HexFloatNeedsExponent);
     }
 
+    [Fact]
+    public void HexFloatNeedsADigitBeforeItsPoint() {
+        // spec/grammar.ebnf: a hex float is 'HexLit "." HexDigits "p" ...',
+        // and HexLit has at least one digit after '0x' (#541).
+        var (_, diagnostics) = TestHelpers.LexWithDiagnostics("0x.8p1");
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal(ErrorCode.ERR_NumericLiteralNoDigits, diagnostic.Code);
+
+        Assert.Contains(
+            TestHelpers.LexWithDiagnostics("0x_.8p1").Diagnostics,
+            static d => d.Code == ErrorCode.ERR_NumericLiteralNoDigits
+        );
+    }
+
+    [Theory]
+    [InlineData("0x0.8p1", 1.0)]
+    [InlineData("0x1p3", 8.0)]
+    [InlineData("0x1.8p3", 12.0)]
+    public void HexFloatsWithADigitBeforeThePointAreAccepted(string text, double expected) {
+        var (tokens, diagnostics) = TestHelpers.LexWithDiagnostics(text);
+        Assert.Empty(diagnostics);
+        var token = tokens[0];
+        Assert.Equal(SyntaxKind.FloatLiteralToken, token.Kind);
+        Assert.Equal(expected, (double)token.Value!, 9);
+    }
+
     // ---- Characters -------------------------------------------------------
 
     [Theory]

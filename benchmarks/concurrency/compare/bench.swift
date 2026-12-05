@@ -61,8 +61,19 @@ func sleepers(_ count: Int) async {
         }
     }
     var usage = rusage()
+    #if os(Linux)
+    // Glibc's RUSAGE_SELF is an enum; getrusage takes its raw value.
+    getrusage(__rusage_who_t(RUSAGE_SELF.rawValue), &usage)
+    #else
     getrusage(RUSAGE_SELF, &usage)
-    print("\(count) sleepers: \((now() - start) / 1_000_000) ms, peak \(usage.ru_maxrss / 1024 / 1024) MiB")
+    #endif
+    // ru_maxrss is in bytes on macOS, in KiB on Linux.
+    #if os(Linux)
+    let peak = usage.ru_maxrss / 1024
+    #else
+    let peak = usage.ru_maxrss / 1024 / 1024
+    #endif
+    print("\(count) sleepers: \((now() - start) / 1_000_000) ms, peak \(peak) MiB")
 }
 
 let which = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "all"

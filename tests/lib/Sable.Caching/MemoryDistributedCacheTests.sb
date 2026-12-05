@@ -1,0 +1,45 @@
+module MemoryDistributedCacheTests
+
+import Sable.Caching
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Testing
+import Sable.Time
+
+@test
+async fn bytesAreKeptByKeyForAsLongAsTheOptionsSay() {
+    let clock = TestClock()
+    let cache = MemoryDistributedCache(capacity: 8, clock: clock)
+    try! await cache.set("a", [1, 2, 3], options: CacheEntryOptions(sliding: Duration.seconds(5)))
+    try! await cache.set("b", [4, 5, 6, 7, 8], options: CacheEntryOptions())
+    assertEqual(cache.entries.size, 8)
+    await clock.advance(by: Duration.seconds(4))
+    try! await cache.refresh("a")
+    await clock.advance(by: Duration.seconds(4))
+    assertEqual(try! await cache.get("a"), [1, 2, 3])
+    await clock.advance(by: Duration.seconds(6))
+    assertEqual(try! await cache.get("a"), none)
+    // Full, it keeps out what is asked for no more often than what it
+    // holds, as .NET's keeps out what does not fit.
+    try! await cache.set("c", [9, 9, 9, 9], options: CacheEntryOptions())
+    assertEqual(try! await cache.get("c"), none)
+    assertEqual(try! await cache.get("b"), [4, 5, 6, 7, 8])
+    try! await cache.remove("b")
+    assertEqual(cache.entries.count, 0)
+}
+
+@test
+fn aContainerGivesTheCaches() {
+    var services = ServiceCollection()
+    services.addHybridCache(capacity: 10)
+    let alone = try! (try! services.build()).resolve(HybridCache.self)
+    expect(alone.distributed == none)
+    assertEqual(alone.local.capacity, 10)
+    services.addDistributedMemoryCache(capacity: 100)
+    let provider = try! services.build()
+    let cache = try! provider.resolve(HybridCache.self)
+    expect(cache.distributed != none)
+    expect(cache === (try! provider.resolve(HybridCache.self)))
+    let distributed = try! provider.resolve((any DistributedCache).self) as! MemoryDistributedCache
+    assertEqual(distributed.entries.capacity, 100)
+}

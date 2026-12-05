@@ -1,0 +1,813 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Net.Http
+import Sable.Text
+import Sable.Time
+import Sable.Web.Server
+
+/// The media types of files, by their extensions: the common ones of the
+/// web, which a program may add to.
+///
+/// ```sable
+/// assert(MediaTypes.of("site.css") == "text/css; charset=utf-8")
+/// assert(MediaTypes.of("archive.tar.GZ") == "application/gzip")
+/// assert(MediaTypes.of("README") == none)
+/// ```
+public struct MediaTypes {
+    /// The media type of the file's name; none for an extension it does not
+    /// know.
+    public static fn of(_ name: String, extra: Dictionary<String, String> = Dictionary<String, String>()) -> String? {
+        let lowered = name.asciiLowercased()
+        guard let dot = lowered.lastIndex(of: '.') else {
+            return none
+        }
+
+        let ext = lowered[lowered.index(after: dot)...].toString()
+        if let found = extra[ext] {
+            return found
+        }
+
+        return match ext {
+            case "html" | "htm" => "text/html; charset=utf-8"
+            case "css"          => "text/css; charset=utf-8"
+            case "js" | "mjs"   => "text/javascript; charset=utf-8"
+            case "json" | "map" => "application/json"
+            case "webmanifest"  => "application/manifest+json"
+            case "txt"          => "text/plain; charset=utf-8"
+            case "md"           => "text/markdown; charset=utf-8"
+            case "csv"          => "text/csv; charset=utf-8"
+            case "xml"          => "application/xml"
+            case "svg"          => "image/svg+xml"
+            case "png"          => "image/png"
+            case "jpg" | "jpeg" => "image/jpeg"
+            case "gif"          => "image/gif"
+            case "webp"         => "image/webp"
+            case "avif"         => "image/avif"
+            case "ico"          => "image/x-icon"
+            case "woff"         => "font/woff"
+            case "woff2"        => "font/woff2"
+            case "ttf"          => "font/ttf"
+            case "otf"          => "font/otf"
+            case "wasm"         => "application/wasm"
+            case "pdf"          => "application/pdf"
+            case "zip"          => "application/zip"
+            case "gz"           => "application/gzip"
+            case "mp4"          => "video/mp4"
+            case "webm"         => "video/webm"
+            case "mp3"          => "audio/mpeg"
+            case "ogg"          => "audio/ogg"
+            case "wav"          => "audio/wav"
+            default             => none
+        }
+    }
+}
+
+/// How static files are served: ASP.NET Core's `StaticFileOptions`,
+/// `DefaultFilesOptions` and `DirectoryBrowserOptions` in one.
+///
+/// Secure defaults: a file of an extension of no known media type is not
+/// served (it could be a program's own data), nor one whose name, or a
+/// directory's on its path, begins with '.' (".git", ".env"), and a
+/// directory's files are not listed. A path that leaves the root (".."),
+/// or that holds a NUL, a '\' or a ':', is refused.
+///
+/// ```sable
+/// let options = StaticFileOptions()
+/// assert(options.defaultFiles == ["index.html"] && !options.directoryBrowsing && !options.serveUnknownFileTypes)
+/// ```
+public struct StaticFileOptions: Sendable {
+    /// The path the files are under in URLs: "/static" serves
+    /// "/static/a.css" from the root's "a.css"; "" serves them at the top.
+    public var requestPath: String = ""
+
+    /// The files a directory's path serves, the first there.
+    public var defaultFiles: String[>..] = ["index.html"]
+
+    /// Whether a directory with none of them is listed.
+    public var directoryBrowsing: Bool = false
+
+    /// Whether a file of no known media type is served, as
+    /// `application/octet-stream`.
+    public var serveUnknownFileTypes: Bool = false
+
+    /// Whether names that begin with '.' are served.
+    public var serveHiddenFiles: Bool = false
+
+    /// Media types by extension (no '.'), over the known ones.
+    public var contentTypes: Dictionary<String, String> = Dictionary<String, String>()
+
+    /// `Cache-Control` of every file; none for none.
+    public var cacheControl: String? = none
+
+    /// Whether a file's ".br" or ".gz" beside it is served in its place to
+    /// a client that takes the coding.
+    public var precompressed: Bool = true
+
+    public init() { }
+}
+
+/// A file as it is answered: its bytes, media type, validators and
+/// coding.
+struct FileRepresentation {
+    var bytes: U8[>..]
+    var contentType: String
+    var etag: String
+    var lastModified: UtcDateTime?
+    var cacheControl: String?
+    var encoding: String? = none
+    var varies: Bool = false
+}
+
+/// Conditional and range requests of a representation (RFC 9110 §13,
+/// §14): 304, 412, 206 and 416, as they say.
+struct FileResponder {
+    static fn respond(_ request: HttpServerRequest, _ file: FileRepresentation) -> HttpResponse {
+        var headers = HttpHeaders()
+        headers.add("ETag", file.etag)
+        if let modified = file.lastModified {
+            headers.add("Last-Modified", HttpServer.httpDate(modified))
+        }
+
+        if let cache = file.cacheControl {
+            headers.add("Cache-Control", cache)
+        }
+
+        if let coding = file.encoding {
+            headers.add("Content-Encoding", coding)
+        }
+
+        if file.varies {
+            headers.add("Vary", "Accept-Encoding")
+        }
+
+        headers.add("Accept-Ranges", "bytes")
+
+        // If-Match, then If-Unmodified-Since (§13.2.2).
+        if let wanted = request.headers.combined(for: "If-Match") {
+            if !FileResponder.matches(wanted, file.etag, strongly: true) {
+                return FileResponder.empty(.preconditionFailed, headers)
+            }
+        } else if let since = FileResponder.date(request.headers["If-Unmodified-Since"]) {
+            if let modified = file.lastModified {
+                if modified.secondsSinceEpoch > since.secondsSinceEpoch {
+                    return FileResponder.empty(.preconditionFailed, headers)
+                }
+            }
+        }
+
+        // If-None-Match, then If-Modified-Since.
+        if let noneMatch = request.headers.combined(for: "If-None-Match") {
+            if FileResponder.matches(noneMatch, file.etag, strongly: false) {
+                return FileResponder.empty(.notModified, headers)
+            }
+        } else if let since = FileResponder.date(request.headers["If-Modified-Since"]) {
+            if let modified = file.lastModified {
+                if modified.secondsSinceEpoch <= since.secondsSinceEpoch {
+                    return FileResponder.empty(.notModified, headers)
+                }
+            }
+        }
+
+        let total = file.bytes.count
+        if let range = request.headers["Range"] {
+            if FileResponder.rangeStillApplies(request, file) {
+                guard let span = FileResponder.span(range, total) else {
+                    headers.add("Content-Range", "bytes */\(total)")
+                    return FileResponder.empty(HttpStatus(code: 416), headers)
+                }
+
+                if span.0 >= 0 {
+                    headers.add("Content-Range", "bytes \(span.0)-\(span.1)/\(total)")
+                    headers.add("Content-Length", "\(span.1 - span.0 + 1)")
+                    let part = file.bytes[span.0...span.1].toArray()
+                    return HttpResponse(.partialContent, headers: headers, body: HttpBody(bytes: request.method == .head ? U8[>..]() : part, contentType: file.contentType))
+                }
+            }
+        }
+
+        headers.add("Content-Length", "\(total)")
+        return HttpResponse(.ok, headers: headers, body: HttpBody(bytes: request.method == .head ? U8[>..]() : file.bytes, contentType: file.contentType))
+    }
+
+    static fn empty(_ status: HttpStatus, _ headers: HttpHeaders) -> HttpResponse {
+        var all = headers
+        _ = all.remove("Content-Length")
+        if status != .notModified {
+            all.add("Content-Length", "0")
+        }
+
+        return HttpResponse(status, headers: all)
+    }
+
+    /// Whether an If-Match or If-None-Match list has the tag: "*" has
+    /// every one; a weak comparison takes "W/" tags, a strong one none.
+    static fn matches(_ list: String, _ etag: String, strongly: Bool) -> Bool {
+        let own = FileResponder.opaque(etag)
+        for part in list.split(',') {
+            let tag = part.trimmed().toString()
+            if tag == "*" {
+                return true
+            }
+
+            if strongly && (tag.hasPrefix("W/") || etag.hasPrefix("W/")) {
+                continue
+            }
+
+            if FileResponder.opaque(tag) == own {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn opaque(_ tag: String) -> String {
+        return tag.hasPrefix("W/") ? String.fromUtf8Lossy(tag.utf8Bytes()[2...]) : tag
+    }
+
+    /// An HTTP date (IMF-fixdate); none for another form.
+    static fn date(_ text: String?) -> UtcDateTime? {
+        guard let given = text else {
+            return none
+        }
+
+        return try? UtcDateTime.parse(given.trimmed().toString(), pattern: "ddd, dd MMM yyyy HH:mm:ss 'GMT'")
+    }
+
+    /// Whether If-Range lets the range be served: none, or its validator
+    /// the representation's (a strong tag, or the exact date).
+    static fn rangeStillApplies(_ request: HttpServerRequest, _ file: FileRepresentation) -> Bool {
+        guard let condition = request.headers["If-Range"] else {
+            return true
+        }
+
+        let text = condition.trimmed().toString()
+        if text.hasPrefix("\"") {
+            return !file.etag.hasPrefix("W/") && text == file.etag
+        }
+
+        guard let at = FileResponder.date(text), let modified = file.lastModified else {
+            return false
+        }
+
+        return at.secondsSinceEpoch == modified.secondsSinceEpoch
+    }
+
+    /// The first and last byte of a single "bytes=" range; (-1, -1) for a
+    /// field that is not one this serves (another unit, several ranges),
+    /// which is answered whole; none for a range of no byte of the file
+    /// (416).
+    static fn span(_ field: String, _ total: Int) -> (Int, Int)? {
+        let text = field.trimmed().toString()
+        if !text.hasPrefix("bytes=") || text.contains(",") {
+            return (-1, -1)
+        }
+
+        let spec = String.fromUtf8Lossy(text.utf8Bytes()[6...]).trimmed().toString()
+        guard let dash = spec.firstIndex(of: '-') else {
+            return (-1, -1)
+        }
+
+        let first = spec[..<dash].toString()
+        let last = spec[spec.index(after: dash)...].toString()
+        if first.isEmpty {
+            // The last n bytes.
+            guard let count = try? Int.parse(last) else {
+                return (-1, -1)
+            }
+
+            if count <= 0 || total == 0 {
+                return none
+            }
+
+            return (total - count > 0 ? total - count : 0, total - 1)
+        }
+
+        guard let start = try? Int.parse(first) else {
+            return (-1, -1)
+        }
+
+        if start < 0 {
+            return (-1, -1)
+        }
+
+        if start >= total {
+            return none
+        }
+
+        if last.isEmpty {
+            return (start, total - 1)
+        }
+
+        guard let end = try? Int.parse(last) else {
+            return (-1, -1)
+        }
+
+        if end < start {
+            return (-1, -1)
+        }
+
+        return (start, end < total - 1 ? end : total - 1)
+    }
+}
+
+/// The path's segments, percent-decoded; none for one that is not a
+/// file's (empty or dot segments, NUL, '\', ':', bad escapes).
+fn fileSegments(_ path: String, hidden: Bool) -> String[>..]? {
+    var segments: String[>..] = []
+    for part in path.split('/') {
+        let raw = part.toString()
+        if raw.isEmpty {
+            continue
+        }
+
+        guard let name = percentDecoded(raw) else {
+            return none
+        }
+
+        if name == "." || name == ".." || name.contains("\0") || name.contains("\\") || name.contains(":") || name.contains("/") {
+            return none
+        }
+
+        if !hidden && name.hasPrefix(".") {
+            return none
+        }
+
+        segments.append(name)
+    }
+
+    return segments
+}
+
+/// The text with its %XX escapes decoded as UTF-8; none for a bad escape.
+fn percentDecoded(_ text: String) -> String? {
+    let bytes = text.utf8Bytes()
+    var made: U8[>..] = []
+    var i = 0
+    while i < bytes.count {
+        if bytes[i] == 0x25 {
+            if i + 2 >= bytes.count {
+                return none
+            }
+
+            guard let high = hexValue(bytes[i + 1]), let low = hexValue(bytes[i + 2]) else {
+                return none
+            }
+
+            made.append(high * 16 + low)
+            i += 3
+        } else {
+            made.append(bytes[i])
+            i += 1
+        }
+    }
+
+    return String.fromUtf8Lossy(made)
+}
+
+fn hexValue(_ byte: U8) -> U8? {
+    if byte >= 0x30 && byte <= 0x39 {
+        return byte - 0x30
+    }
+
+    if byte >= 0x41 && byte <= 0x46 {
+        return byte - 0x41 + 10
+    }
+
+    if byte >= 0x61 && byte <= 0x66 {
+        return byte - 0x61 + 10
+    }
+
+    return none
+}
+
+/// The rest of the request's path under the prefix; none if it is not
+/// under it.
+fn underPrefix(_ path: String, _ under: String) -> String? {
+    if under.isEmpty || under == "/" {
+        return path
+    }
+
+    let base = under.hasSuffix("/") ? String.fromUtf8Lossy(under.utf8Bytes()[..<(under.utf8Count - 1)]) : under
+    if path == base {
+        return "/"
+    }
+
+    if path.hasPrefix(base + "/") {
+        return String.fromUtf8Lossy(path.utf8Bytes()[base.utf8Count...])
+    }
+
+    return none
+}
+
+/// The text with HTML's special characters escaped.
+fn htmlEscaped(_ text: String) -> String {
+    var made = ""
+    for scalar in text.scalars {
+        made += match scalar {
+            case '&'  => "&amp;"
+            case '<'  => "&lt;"
+            case '>'  => "&gt;"
+            case '"'  => "&quot;"
+            case '\'' => "&#39;"
+            default   => "\(scalar)"
+        }
+    }
+
+    return made
+}
+
+/// The middleware that serves files under a root, of a file system: ASP.NET
+/// Core's `StaticFileMiddleware` (with `DefaultFiles` and
+/// `DirectoryBrowser`). It answers GET and HEAD of a path it has a file
+/// for, with `ETag`, `Last-Modified`, conditional requests (304, 412) and
+/// single byte ranges (206, 416); a ".br" or ".gz" beside the file is
+/// served in its place to a client that takes it. Every other request
+/// goes on to what follows.
+///
+/// A file is read whole as it is answered: for a site's assets, not for
+/// large downloads.
+///
+/// ```sable
+/// let files = InMemoryFileSystem(["wwwroot/site.css": "body { }", "wwwroot/.env": "secret"])
+/// let app = WebApplication()
+/// app.use(StaticFileMiddleware(files, root: "wwwroot"))
+/// let css = await app.handle(HttpServerRequest(.get, "/site.css"))
+/// assert(css.status == .ok && css.contentType == "text/css; charset=utf-8" && css.headers["ETag"] != none)
+/// let again = await app.handle(HttpServerRequest(.get, "/site.css", headers: HttpHeaders([HttpField("If-None-Match", css.headers["ETag"]!)])))
+/// assert(again.status == .notModified)
+/// assert((await app.handle(HttpServerRequest(.get, "/.env"))).status == .notFound)
+/// assert((await app.handle(HttpServerRequest(.get, "/%2e%2e/secret"))).status == .notFound)
+/// ```
+@immutable
+public final class StaticFileMiddleware: Middleware {
+    public let files: any FileSystem
+    public let root: String
+    public let options: StaticFileOptions
+
+    public init(_ files: any FileSystem, root: String, options: StaticFileOptions = StaticFileOptions()) {
+        self.files = files
+        self.root = root
+        self.options = options
+    }
+
+    /// The middleware of the machine's files under the root.
+    public convenience init(root: String, options: StaticFileOptions = StaticFileOptions()) {
+        self.init(DiskFileSystem(), root: root, options: options)
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let request = context.request
+        if request.method != .get && request.method != .head {
+            return try await next.run(context)
+        }
+
+        guard let rest = underPrefix(request.path, options.requestPath), let segments = fileSegments(rest, hidden: options.serveHiddenFiles) else {
+            return try await next.run(context)
+        }
+
+        var path = root
+        for segment in segments {
+            path += "/" + segment
+        }
+
+        guard let found = try? files.metadata(path) else {
+            return try await next.run(context)
+        }
+
+        if found.isDirectory {
+            // A directory's path ends in '/', so that its files' relative
+            // links resolve in it.
+            if !request.path.hasSuffix("/") {
+                var headers = HttpHeaders()
+                headers.add("Location", request.path + "/" + (request.query.isEmpty ? "" : "?" + request.query))
+                headers.add("Content-Length", "0")
+                if (options.defaultFiles.contains { (try? self.files.metadata(path + "/" + $0))?.isFile ?? false }) || options.directoryBrowsing {
+                    return HttpResponse(.movedPermanently, headers: headers)
+                }
+
+                return try await next.run(context)
+            }
+
+            for name in options.defaultFiles {
+                if let file = try? files.metadata(path + "/" + name) {
+                    if file.isFile {
+                        return try serve(request, path + "/" + name, name, file)
+                    }
+                }
+            }
+
+            if options.directoryBrowsing {
+                return try listing(request, path)
+            }
+
+            return try await next.run(context)
+        }
+
+        if !found.isFile {
+            return try await next.run(context)
+        }
+
+        let name = segments.isEmpty ? "" : segments[segments.count - 1]
+        guard let response = try serveIfTyped(request, path, name, found) else {
+            return try await next.run(context)
+        }
+
+        return response
+    }
+
+    fn serveIfTyped(_ request: HttpServerRequest, _ path: String, _ name: String, _ found: FileMetadata) throws -> HttpResponse? {
+        if MediaTypes.of(name, extra: options.contentTypes) == none && !options.serveUnknownFileTypes {
+            return none
+        }
+
+        return try serve(request, path, name, found)
+    }
+
+    fn serve(_ request: HttpServerRequest, _ path: String, _ name: String, _ found: FileMetadata) throws -> HttpResponse {
+        let media = MediaTypes.of(name, extra: options.contentTypes) ?? "application/octet-stream"
+        var chosenPath = path
+        var chosen = found
+        var coding: String? = none
+        var varies = false
+        if options.precompressed {
+            var offered: String[>..] = []
+            for (suffix, name) in [(".br", "br"), (".gz", "gzip")] {
+                if let sibling = try? files.metadata(path + suffix) {
+                    if sibling.isFile {
+                        offered.append(name)
+                    }
+                }
+            }
+
+            if !offered.isEmpty {
+                varies = true
+                if let picked = ContentEncoding.preferred(request.headers.combined(for: "Accept-Encoding"), among: offered) {
+                    coding = picked
+                    chosenPath = path + (picked == "br" ? ".br" : ".gz")
+                    chosen = try files.metadata(chosenPath)
+                }
+            }
+        }
+
+        let bytes = try files.readBytes(chosenPath)
+        let modified = chosen.modified
+        let tag = "\"\(chosen.size:x)-\(modified.secondsSinceEpoch:x)\(coding == none ? "" : "-" + coding!)\""
+        let file = FileRepresentation(
+            bytes: bytes, contentType: media, etag: tag, lastModified: UtcDateTime.fromUnix(modified.secondsSinceEpoch), cacheControl: options.cacheControl,
+            encoding: coding, varies: varies)
+        return FileResponder.respond(request, file)
+    }
+
+    /// The directory's files as an HTML page; hidden ones left out unless
+    /// they are served.
+    fn listing(_ request: HttpServerRequest, _ path: String) throws -> HttpResponse {
+        let title = htmlEscaped(request.path)
+        var page = "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Index of \(title)</title></head><body><h1>Index of \(title)</h1><ul>\n"
+        for name in try files.list(path) {
+            if !options.serveHiddenFiles && name.hasPrefix(".") {
+                continue
+            }
+
+            let isDirectory = (try? files.metadata(path + "/" + name))?.isDirectory ?? false
+            let shown = htmlEscaped(name + (isDirectory ? "/" : ""))
+            page += "<li><a href=\"\(shown)\">\(shown)</a></li>\n"
+        }
+
+        page += "</ul></body></html>\n"
+        return typed(HttpResponse(.ok, body: HttpBody(text: page, contentType: "text/html; charset=utf-8")))
+    }
+}
+
+/// One of `StaticAssets`: a file, its fingerprint, and its bytes as
+/// they are served.
+@immutable
+public final class StaticAsset: Sendable {
+    /// Its path under the root, '/' between the names.
+    public let path: String
+
+    /// Its fingerprint: ten base-36 digits of its SHA-256.
+    public let fingerprint: String
+    public let contentType: String
+    let bytes: U8[>..]
+    let brotli: U8[>..]?
+    let gzip: U8[>..]?
+
+    init(_ path: String, _ fingerprint: String, _ contentType: String, _ bytes: U8[>..], _ brotli: U8[>..]?, _ gzip: U8[>..]?) {
+        self.path = path
+        self.fingerprint = fingerprint
+        self.contentType = contentType
+        self.bytes = bytes
+        self.brotli = brotli
+        self.gzip = gzip
+    }
+
+    /// Its path with the fingerprint before its extension.
+    public var fingerprintedPath: String {
+        get {
+            guard let dot = path.lastIndex(of: '.') else {
+                return path + "." + fingerprint
+            }
+
+            if let slash = path.lastIndex(of: '/') {
+                if slash > dot {
+                    return path + "." + fingerprint
+                }
+            }
+
+            return path[..<dot].toString() + "." + fingerprint + path[dot...].toString()
+        }
+    }
+}
+
+/// A site's assets fingerprinted by their content: ASP.NET Core's
+/// `MapStaticAssets`. Each file under the root is read once, as the
+/// assets are made, and served both at its own path and at a path with
+/// its fingerprint ("css/site.css" at "/css/site.3k8x0vqf2d.css"). The
+/// fingerprinted path never changes what it serves, so it is cached for a
+/// year (`immutable`); the plain one is revalidated each time (`no-cache`,
+/// by its strong `ETag`). Text assets are compressed once, with Brotli and
+/// gzip, and served so to a client that takes them.
+///
+/// The same rules of which files are served hold as for
+/// `StaticFileMiddleware`: no hidden names, no unknown media types.
+///
+/// ```sable
+/// let files = InMemoryFileSystem(["wwwroot/css/site.css": "body { color: red }"])
+/// let assets = try! StaticAssets.scan(files, root: "wwwroot")
+/// let url = assets.url("css/site.css")!
+/// assert(url.hasPrefix("/css/site.") && url.hasSuffix(".css") && url != "/css/site.css")
+/// let app = WebApplication()
+/// app.use(assets)
+/// let response = await app.handle(HttpServerRequest(.get, url))
+/// assert(response.status == .ok && response.headers["Cache-Control"] == "max-age=31536000, immutable")
+/// assert((await app.handle(HttpServerRequest(.get, "/css/site.css"))).headers["Cache-Control"] == "no-cache")
+/// ```
+@immutable
+public final class StaticAssets: Middleware {
+    /// The path the assets are under in URLs, "" for the top.
+    public let requestPath: String
+    let byPath: Dictionary<String, StaticAsset>
+    let byFingerprinted: Dictionary<String, StaticAsset>
+
+    init(_ requestPath: String, _ assets: StaticAsset[>..]) {
+        self.requestPath = requestPath
+        var plain = Dictionary<String, StaticAsset>()
+        var printed = Dictionary<String, StaticAsset>()
+        for asset in assets {
+            plain[asset.path] = asset
+            printed[asset.fingerprintedPath] = asset
+        }
+
+        byPath = plain
+        byFingerprinted = printed
+    }
+
+    /// The assets of the files under the root, read and fingerprinted now.
+    public static fn scan(
+        _ files: any FileSystem, root: String, requestPath: String = "", options: StaticFileOptions = StaticFileOptions()
+    ) throws(IoError) -> StaticAssets {
+        var found: StaticAsset[>..] = []
+        var pending: String[>..] = [""]
+        let compression = ResponseCompressionOptions()
+        while !pending.isEmpty {
+            let directory = pending.removeLast()
+            let full = directory.isEmpty ? root : root + "/" + directory
+            for name in try files.list(full) {
+                if !options.serveHiddenFiles && name.hasPrefix(".") {
+                    continue
+                }
+
+                let relative = directory.isEmpty ? name : directory + "/" + name
+                let metadata = try files.metadata(full + "/" + name)
+                if metadata.isDirectory {
+                    pending.append(relative)
+                    continue
+                }
+
+                if name.hasSuffix(".br") || name.hasSuffix(".gz") {
+                    continue
+                }
+
+                var known = MediaTypes.of(name, extra: options.contentTypes)
+                if known == none && options.serveUnknownFileTypes {
+                    known = "application/octet-stream"
+                }
+
+                guard let media = known else {
+                    continue
+                }
+
+                let bytes = try files.readBytes(full + "/" + name)
+                let print = StaticAssets.fingerprint(bytes)
+                var brotli: U8[>..]? = none
+                var gzip: U8[>..]? = none
+                if compression.compresses(media) && bytes.count >= compression.minimumLength {
+                    let br = Brotli.compress(bytes, quality: 11)
+                    if br.count < bytes.count {
+                        brotli = br
+                    }
+
+                    let gz = Gzip.compress(bytes, level: 9)
+                    if gz.count < bytes.count {
+                        gzip = gz
+                    }
+                }
+
+                found.append(StaticAsset(relative, print, media, bytes, brotli, gzip))
+            }
+        }
+
+        return StaticAssets(requestPath, found)
+    }
+
+    /// The machine's files under the root.
+    public static fn scan(root: String, requestPath: String = "", options: StaticFileOptions = StaticFileOptions()) throws(IoError) -> StaticAssets {
+        return try StaticAssets.scan(DiskFileSystem(), root: root, requestPath: requestPath, options: options)
+    }
+
+    /// Ten base-36 digits of the bytes' SHA-256.
+    static fn fingerprint(_ bytes: U8[:]) -> String {
+        let digest = Sha256.hash(bytes).bytes
+        var value: U64 = 0
+        for i in 0..<8 {
+            value = (value << 8) | U64(digest[i])
+        }
+
+        let digits = "0123456789abcdefghijklmnopqrstuvwxyz".utf8Bytes()
+        var made: U8[>..] = []
+        for _ in 0..<10 {
+            made.append(digits[Int(value % 36)])
+            value /= 36
+        }
+
+        return String.fromUtf8Lossy(made)
+    }
+
+    /// The asset of the path under the root.
+    public fn asset(_ path: String) -> StaticAsset? {
+        return byPath[path.hasPrefix("/") ? String.fromUtf8Lossy(path.utf8Bytes()[1...]) : path]
+    }
+
+    /// The URL of the asset of the path, fingerprinted, as a page links to
+    /// it; none if there is no such asset.
+    public fn url(_ path: String) -> String? {
+        guard let found = asset(path) else {
+            return none
+        }
+
+        let base = requestPath.hasSuffix("/") ? requestPath : requestPath + "/"
+        return base + found.fingerprintedPath
+    }
+
+    /// How many assets there are.
+    public var count: Int => byPath.count
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let request = context.request
+        if request.method != .get && request.method != .head {
+            return try await next.run(context)
+        }
+
+        guard let rest = underPrefix(request.path, requestPath), let segments = fileSegments(rest, hidden: true) else {
+            return try await next.run(context)
+        }
+
+        let key = segments.joined(separator: "/")
+        var immutable = true
+        var found = byFingerprinted[key]
+        if found == none {
+            immutable = false
+            found = byPath[key]
+        }
+
+        guard let asset = found else {
+            return try await next.run(context)
+        }
+
+        var offered: String[>..] = []
+        if asset.brotli != none {
+            offered.append("br")
+        }
+
+        if asset.gzip != none {
+            offered.append("gzip")
+        }
+
+        var bytes = asset.bytes
+        var coding: String? = none
+        if let picked = ContentEncoding.preferred(request.headers.combined(for: "Accept-Encoding"), among: offered) {
+            coding = picked
+            bytes = picked == "br" ? asset.brotli! : asset.gzip!
+        }
+
+        let file = FileRepresentation(
+            bytes: bytes, contentType: asset.contentType, etag: "\"\(asset.fingerprint)\(coding == none ? "" : "-" + coding!)\"", lastModified: none,
+            cacheControl: immutable ? "max-age=31536000, immutable" : "no-cache", encoding: coding, varies: !offered.isEmpty)
+        return FileResponder.respond(request, file)
+    }
+}

@@ -1,0 +1,264 @@
+module Sable.Diagnostics
+
+import Sable.Concurrency
+
+/// Names and values that go with a request from service to service, beside
+/// its trace: a tenant, a user's id, a feature flag. Current for a piece of
+/// work (`withValue`), across every `await` and in the tasks it spawns, as a
+/// span is; carried in W3C's 'baggage' header (`inject`, `extract`).
+/// OpenTelemetry's Baggage, .NET's `Activity.Baggage`. What it holds is sent
+/// on to every service after, so it holds nothing secret.
+///
+/// ```sable
+/// let baggage = Baggage().setting("tenant", "acme").setting("user", "7 ann")
+/// baggage.withValue {
+///     assert(Baggage.current["tenant"] == "acme")
+///     var headers: [String: String] = [:]
+///     Baggage.injectCurrent { name, value in headers[name] = value }
+///     assert(headers["baggage"] == "tenant=acme,user=7%20ann")
+///     assert(Baggage.extract { headers[$0] } == baggage)
+/// }
+/// assert(Baggage.current.isEmpty)
+/// ```
+@derive(Equatable, Debug)
+public struct Baggage: Sendable {
+    /// The names, in the order set, and their values.
+    public let names: String[>..]
+    public let values: String[>..]
+
+    static let local: TaskLocal<Baggage> = TaskLocal(Baggage())
+
+    /// Baggage of nothing.
+    public init() {
+        names = []
+        values = []
+    }
+
+    init(names: String[>..], values: String[>..]) {
+        self.names = names
+        self.values = values
+    }
+
+    /// The baggage current where this is asked: none bound is empty.
+    public static var current: Baggage => Baggage.local.value
+
+    public var isEmpty: Bool => names.isEmpty
+
+    public var count: Int => names.count
+
+    /// The value of the name, if it has one.
+    public subscript(_ name: String) -> String? {
+        get {
+            for i in 0..<names.count {
+                if names[i] == name {
+                    return values[i]
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// This baggage with the name's value set, in place of the one it had.
+    public fn setting(_ name: String, _ value: String) -> Baggage {
+        var names = self.names
+        var values = self.values
+        for i in 0..<names.count {
+            if names[i] == name {
+                values[i] = value
+                return Baggage(names: names, values: values)
+            }
+        }
+
+        names.append(name)
+        values.append(value)
+        return Baggage(names: names, values: values)
+    }
+
+    /// This baggage without the name.
+    public fn removing(_ name: String) -> Baggage {
+        var names: String[>..] = []
+        var values: String[>..] = []
+        for i in 0..<self.names.count {
+            if self.names[i] != name {
+                names.append(self.names[i])
+                values.append(self.values[i])
+            }
+        }
+
+        return Baggage(names: names, values: values)
+    }
+
+    /// The body run with this baggage current.
+    public fn withValue<R, E: Error>(_ body: () throws(E) -> R) throws(E) -> R {
+        return try Baggage.local.withValue(self, body)
+    }
+
+    /// The async body run with this baggage current.
+    public fn withValue<R, E: Error>(_ body: async () throws(E) -> R) async throws(E) -> R {
+        return try await Baggage.local.withValue(self, body)
+    }
+
+    /// The 'baggage' header: "name=value,…", each percent-encoded where
+    /// it must be. Nothing for empty baggage.
+    public fn inject(_ put: (String, String) -> Void) {
+        if isEmpty {
+            return
+        }
+
+        var header = ""
+        for i in 0..<names.count {
+            if i > 0 {
+                header = header + ","
+            }
+
+            header = header + Baggage.encoded(names[i]) + "=" + Baggage.encoded(values[i])
+        }
+
+        put("baggage", header)
+    }
+
+    /// The current baggage's header set, if it has any.
+    public static fn injectCurrent(_ put: (String, String) -> Void) {
+        Baggage.current.inject(put)
+    }
+
+    /// The baggage the 'baggage' header carries, its properties (";…")
+    /// passed over; empty where there is none. A member that is not a
+    /// name and a value is passed over.
+    public static fn extract(_ header: (String) -> String?) -> Baggage {
+        var baggage = Baggage()
+        guard let text = header("baggage") else {
+            return baggage
+        }
+
+        for member in text.split(separator: ',') {
+            let entry = member.split(separator: ';')
+            if entry.isEmpty {
+                continue
+            }
+
+            let pair = entry[0]
+            guard let at = pair.indexOf(character: '=') else {
+                continue
+            }
+
+            let name = Baggage.decoded(pair.slice(from: 0, to: at).trimmed())
+            if !name.isEmpty {
+                baggage = baggage.setting(name, Baggage.decoded(pair.slice(from: at + 1, to: pair.count).trimmed()))
+            }
+        }
+
+        return baggage
+    }
+
+    // The text with every byte but a letter, a digit and "!#$&'*+-.^_`|~"
+    // written as '%' and two hex digits.
+    static fn encoded(_ text: String) -> String {
+        var bytes: U8[>..] = []
+        let hex: U8[>..] = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46]
+        for b in text.utf8.toArray() {
+            let plain = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+                || b == 0x21 || b == 0x23 || b == 0x24 || b == 0x26 || b == 0x27 || b == 0x2A || b == 0x2B || b == 0x2D
+                || b == 0x2E || b == 0x5E || b == 0x5F || b == 0x60 || b == 0x7C || b == 0x7E
+            if plain {
+                bytes.append(b)
+            } else {
+                bytes.append(0x25)
+                bytes.append(hex[Int(b >> 4)])
+                bytes.append(hex[Int(b & 15)])
+            }
+        }
+
+        return Baggage.text(bytes)
+    }
+
+    // The text with each '%' and two hex digits as the byte they write.
+    static fn decoded(_ text: String) -> String {
+        let source = text.utf8.toArray()
+        var bytes: U8[>..] = []
+        var i = 0
+        while i < source.count {
+            if source[i] == 0x25 && i + 2 < source.count && Baggage.digit(source[i + 1]) >= 0 && Baggage.digit(source[i + 2]) >= 0 {
+                bytes.append(U8(Baggage.digit(source[i + 1]) * 16 + Baggage.digit(source[i + 2])))
+                i += 3
+            } else {
+                bytes.append(source[i])
+                i += 1
+            }
+        }
+
+        return Baggage.text(bytes)
+    }
+
+    static fn digit(_ b: U8) -> Int {
+        if b >= 0x30 && b <= 0x39 {
+            return Int(b) - 0x30
+        }
+
+        if b >= 0x41 && b <= 0x46 {
+            return Int(b) - 0x41 + 10
+        }
+
+        if b >= 0x61 && b <= 0x66 {
+            return Int(b) - 0x61 + 10
+        }
+
+        return -1
+    }
+
+    // Bytes as text, a byte that is not UTF-8 as U+FFFD.
+    static fn text(_ bytes: U8[>..]) -> String {
+        var valid: U8[>..] = []
+        var i = 0
+        while i < bytes.count {
+            let length = Baggage.sequenceLength(bytes, i)
+            if length == 0 {
+                valid.append(contentsOf: [0xEF, 0xBF, 0xBD])
+                i += 1
+            } else {
+                valid.append(contentsOf: bytes[i..<(i + length)].toArray())
+                i += length
+            }
+        }
+
+        unsafe {
+            return Runtime.stringFromValidUtf8(valid)
+        }
+    }
+
+    // How long the UTF-8 sequence at 'at' is, or 0 where it is not one.
+    static fn sequenceLength(_ bytes: U8[>..], _ at: Int) -> Int {
+        let first = bytes[at]
+        var length = 0
+        if first < 0x80 {
+            return 1
+        } else if first >= 0xC2 && first <= 0xDF {
+            length = 2
+        } else if first >= 0xE0 && first <= 0xEF {
+            length = 3
+        } else if first >= 0xF0 && first <= 0xF4 {
+            length = 4
+        } else {
+            return 0
+        }
+
+        if at + length > bytes.count {
+            return 0
+        }
+
+        for j in 1..<length {
+            if (bytes[at + j] & 0xC0) != 0x80 {
+                return 0
+            }
+        }
+
+        // Neither too long a form, nor a surrogate, nor past U+10FFFF.
+        let second = bytes[at + 1]
+        if (first == 0xE0 && second < 0xA0) || (first == 0xED && second >= 0xA0) || (first == 0xF0 && second < 0x90) || (first == 0xF4 && second >= 0x90) {
+            return 0
+        }
+
+        return length
+    }
+}

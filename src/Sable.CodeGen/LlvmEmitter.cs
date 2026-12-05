@@ -206,7 +206,7 @@ public sealed partial class LlvmEmitter {
         }
 
         if (module.EntryPoint is { } entry && module.Find(entry) is { } main) {
-            functions.Append(MainShim(main, keepEntry: _debug is not null, wasm: _arch == "wasm32"));
+            functions.Append(MainShim(main, keepEntry: _debug is not null, wasm: _arch == "wasm32", browser: _target.Platform == NativePlatform.Browser));
         }
 
         // What runs as the image is loaded: a library's start, and the witness tables a unit registers.
@@ -476,6 +476,20 @@ public sealed partial class LlvmEmitter {
                   ret void
                 {"}"}
 
+                define internal i1 @sable.quiet(ptr %object) alwaysinline nounwind {"{"}
+                entry:
+                  %none = icmp eq ptr %object, null
+                  br i1 %none, label %quiet, label %present
+                present:
+                  %flagsField = getelementptr inbounds {"{"} ptr, i32, i32 {"}"}, ptr %object, i32 0, i32 2
+                  %flags = load atomic i32, ptr %flagsField unordered, align 4, !tbaa {TbaaCount}
+                  %immortalBit = and i32 %flags, 1
+                  %immortal = icmp ne i32 %immortalBit, 0
+                  ret i1 %immortal
+                quiet:
+                  ret i1 true
+                {"}"}
+
                 define internal void @sable.share(ptr %object) alwaysinline nounwind {"{"}
                 entry:
                   %none = icmp eq ptr %object, null
@@ -622,6 +636,7 @@ public sealed partial class LlvmEmitter {
                                 declare void @sable_trap_uncaught(ptr, ptr) noreturn cold
                                 declare void @sable_trap_hook_set(ptr, ptr)
                                 declare void @sable_trap_hook_take(ptr, ptr, ptr)
+                                declare void @sable_trap_expected()
                                 declare zeroext i1 @sable_debugger_attached()
                                 declare void @sable_watchdog(i64, i64, ptr)
                                 declare void @llvm.debugtrap()
@@ -820,6 +835,8 @@ public sealed partial class LlvmEmitter {
                                 declare void @sable_array_store_slice(ptr nocapture, ptr, i64, i64, ptr, i64, i64)
                                 declare void @sable_array_lend_range(ptr nocapture, ptr, i64, i64)
                                 declare void @sable_array_return_range(ptr nocapture, ptr, i64, i64, ptr, i64, i64)
+                                declare void @sable_slice_lend_range(ptr nocapture, ptr, i64, i64, ptr nocapture)
+                                declare void @sable_slice_return_range(ptr nocapture, ptr, i64, i64, i64, ptr, i64, i64)
                                 declare void @sable_slice_store_slice(ptr nocapture, ptr, i64, i64, ptr, i64, i64)
                                 declare ptr @sable_slice_mutable_element(ptr nocapture, ptr, i64)
                                 declare void @sable_slice_make_unique(ptr nocapture, ptr)
@@ -870,6 +887,7 @@ public sealed partial class LlvmEmitter {
                                 declare void @sable_thread_release(i64)
                                 declare i64 @sable_thread_current()
                                 declare i64 @sable_thread_id(i64)
+                                declare i64 @sable_thread_index()
                                 declare ptr @sable_thread_name(i64)
                                 declare zeroext i1 @sable_thread_join(i64, i64)
                                 declare zeroext i1 @sable_thread_ended(i64)
@@ -941,6 +959,7 @@ public sealed partial class LlvmEmitter {
                                 declare void @sable_epoch_pin()
                                 declare void @sable_epoch_unpin()
                                 declare void @sable_epoch_retire(ptr)
+                                declare i64 @sable_epoch_advance()
                                 declare void @sable_waitlist_free(ptr)
                                 declare void @sable_waitlist_wake(ptr)
                                 declare void @sable_waitlist_wake_one(ptr)
@@ -961,17 +980,23 @@ public sealed partial class LlvmEmitter {
                                 declare i64 @sable_net_write(i64, ptr, i64, i64)
                                 declare i64 @sable_net_read_into(i64, ptr, i64)
                                 declare ptr @sable_net_receive(i64, i64, ptr)
+                                declare i64 @sable_net_receive_into(i64, ptr, i64)
+                                declare i64 @sable_net_receive_many(i64, ptr, i64, i64)
                                 declare zeroext i1 @sable_net_name(i64, i1 zeroext)
                                 declare zeroext i1 @sable_net_set_option(i64, i64, i64)
                                 declare i64 @sable_net_option(i64, i64)
                                 declare zeroext i1 @sable_net_membership(i64, i1 zeroext, i64, i64, i64, i64)
                                 declare void @sable_net_shutdown(i64, i1 zeroext)
+                                declare i64 @sable_net_send_file(i64, i64, i64, i64)
+                                declare i64 @sable_net_adopt(i64)
                                 declare void @sable_net_close(i64)
                                 declare i64 @sable_net_listen(i64, i64, i64, i64, i64, ptr, i64, i64)
                                 declare i64 @sable_net_connect(i64, i64, i64, i64, i64, ptr)
                                 declare i64 @sable_net_datagram(i64, i64, i64, i64, i64, ptr, i64)
                                 declare zeroext i1 @sable_net_connect_datagram(i64, i64, i64, i64, i64, i64, ptr)
-                                declare i64 @sable_net_send(i64, ptr, i64, i64, i64, i64, i64, i64, i64, ptr)
+                                declare i64 @sable_net_send(i64, ptr, i64, i64, i64, i64, i64, i64, i64, ptr, i64)
+                                declare i64 @sable_net_send_many(i64, ptr, i64, i64, ptr, i64, i64, i64, i64, i64, i64, i64, ptr)
+                                declare i64 @sable_net_received(i64)
                                 declare i64 @sable_net_resolve(ptr, i64)
                                 declare i64 @sable_net_resolve_event(i64)
                                 declare i64 @sable_net_resolved(i64)
@@ -994,6 +1019,7 @@ public sealed partial class LlvmEmitter {
                                 declare ptr @sable_access_state_here() nounwind
                                 declare void @sable_access_end(ptr, ptr)
                                 declare ptr @sable_inline_new_stack(ptr, ptr, i64)
+                                @sable_frame_block_metadata = external constant [80 x i8]
                                 declare ptr @sable_stack_object(ptr, ptr, i64)
                                 declare ptr @sable_stack_array(ptr, ptr, i64)
                                 declare ptr @sable_inline_unique(ptr)
@@ -1083,6 +1109,8 @@ public sealed partial class LlvmEmitter {
                                 declare zeroext i1 @sable_string_buffer_valid(ptr, i64)
                                 declare void @llvm.dbg.declare(metadata, metadata, metadata)
                                 declare void @llvm.dbg.value(metadata, metadata, metadata)
+                                declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+                                declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
 
                                 """;
 
@@ -1098,7 +1126,15 @@ public sealed partial class LlvmEmitter {
     ///     <c>__main_argc_argv</c>; from IR nothing renames it, and a
     ///     <c>main</c> of that shape is left undefined.
     /// </param>
-    static string MainShim(SilFunction entry, bool keepEntry, bool wasm = false) {
+    /// <param name="browser">
+    ///     For the browser, whose module is a reactor (NativeBuild's
+    ///     BrowserLinkFlags): nothing calls <c>main</c> as it starts, so it is
+    ///     exported as <c>main</c> too, which takes the arguments the loader
+    ///     gives (wasi-libc's <c>__main_void</c>, as a command's start does)
+    ///     and returns the program's status. The instance stays: the page
+    ///     calls its exports after.
+    /// </param>
+    static string MainShim(SilFunction entry, bool keepEntry, bool wasm = false, bool browser = false) {
         var call = $"@{Global(entry.Name)}()" + (keepEntry ? " noinline" : "");
         var name = wasm ? "__main_argc_argv" : "main";
         // By the type the function has: a throwing one's pair comes back, where
@@ -1111,7 +1147,10 @@ public sealed partial class LlvmEmitter {
             (false, null) => $"  call {type} {call}\n  ret i32 0\n",
             _ => $"  %p = call {type} {call}\n  ret i32 0\n",
         };
-        return $"define i32 @{name}(i32 %argc, ptr %argv) {{\n  call void @sable_set_arguments(i32 %argc, ptr %argv)\n{body}}}\n";
+        var shim = $"define i32 @{name}(i32 %argc, ptr %argv) {{\n  call void @sable_set_arguments(i32 %argc, ptr %argv)\n{body}}}\n";
+        return browser
+            ? shim + "\ndeclare i32 @__main_void()\n\ndefine i32 @\"sable.browser.main\"() \"wasm-export-name\"=\"main\" {\n  %r = call i32 @__main_void()\n  ret i32 %r\n}\n"
+            : shim;
     }
 
     /// <summary>
@@ -1256,6 +1295,28 @@ public sealed partial class LlvmEmitter {
 
     /// <summary>What a value of the type is in LLVM: the address of its storage for one held in memory.</summary>
     static string ValueType(SilType type) => Held(type) ? "ptr" : Type(type);
+
+    /// <summary>
+    ///     A parameter's type, in every signature a Sable function is defined,
+    ///     declared or called by: Unit — a generic function's T where T is
+    ///     Void, or Never — as the empty struct, since LLVM has no parameters
+    ///     of type void; a mask of more than 32 lanes as the integer of its
+    ///     bits (<see cref="MaskBits" />); anything else as its value.
+    /// </summary>
+    static string ParameterType(SilType type) =>
+        type == SilType.Unit ? "{}" : MaskBits(type) is { } bits ? $"i{bits}" : ValueType(type);
+
+    /// <summary>
+    ///     The lanes of a mask passed as an integer: one of more than 32
+    ///     (<c>SIMDMask&lt;64&gt;</c>). AArch64's SelectionDAG, which Apple
+    ///     arm64 builds use at -O0 (<see cref="NativeTarget.IrFlags" />),
+    ///     crashes lowering a function with a <c>&lt;64 x i1&gt;</c>
+    ///     parameter — one returned, or passed to a call, it lowers. The
+    ///     callee takes the bits and casts them back where it starts; a caller
+    ///     casts the mask to its bits. Optimised, both casts go.
+    /// </summary>
+    static int? MaskBits(SilType type) =>
+        type is VectorType { Count: > 32 and var count, Element: var element } && element == SilType.Bool ? count : null;
 
     /// <summary>A function whose result is held in memory (<see cref="Held" />): given where to write it, first.</summary>
     static bool ReturnsInMemory(FunctionType type) => type.Result != SilType.Unit && SilType.IsInMemory(type.Result);
@@ -1479,6 +1540,11 @@ public sealed partial class LlvmEmitter {
             return;
         }
 
+        // An unsafe unowned reference is an address: nothing to count, copy or visit.
+        if (type is UnownedStorageType { IsUnsafe: true }) {
+            return;
+        }
+
         // A weak or unowned reference keeps nothing alive.
         if (type is WeakStorageType or UnownedStorageType) {
             // But another thread may read it, and retain the object: an unowned
@@ -1499,6 +1565,59 @@ public sealed partial class LlvmEmitter {
 
         output.Append(indent).Append($"call void {Witness(type, what)}({Type(type)} {value}){dbg}\n");
     }
+
+    /// <summary>
+    ///     Where the references a value holds are, when each is one a retain
+    ///     or release counts (<see cref="Ownership(StringBuilder, string, Witnessing, SilType, string, string)" />'s
+    ///     <c>sable.retain</c>) and there are no more than a few: the indices
+    ///     of each, part within part, as <c>extractvalue</c> and
+    ///     <c>getelementptr</c> take them. Null for a value that holds
+    ///     another kind — a weak reference, an enum's payload, an inline
+    ///     array of references, a struct with a deinit — or too many.
+    /// </summary>
+    List<int[]>? CountedReferences(SilType type) {
+        if (_countedReferences.TryGetValue(type, out var known)) {
+            return known;
+        }
+
+        var found = new List<int[]>();
+        bool Walk(SilType part, List<int> path) {
+            if (SilType.IsBitwise(part)) {
+                return true;
+            }
+
+            if (part is ScalarType or ClassType or ArrayType or StructType { IsInline: true } || part is EnumType nullable && IsNullable(nullable)) {
+                found.Add([..path]);
+                return found.Count <= 16;
+            }
+
+            (IReadOnlyList<SilType> Parts, IReadOnlyList<int> Slots)? parts = part switch {
+                StructType { Deinit: null, IsNoncopyable: false } structType => ([..StructParts(structType)], LayoutOf(structType).Slots),
+                TupleType tuple => (tuple.Elements, LayoutOf(tuple).Slots),
+                _ => null,
+            };
+            if (parts is not var (elements, slots)) {
+                return false;
+            }
+
+            for (var i = 0; i < elements.Count; i++) {
+                path.Add(slots[i]);
+                var fits = Walk(elements[i], path);
+                path.RemoveAt(path.Count - 1);
+                if (!fits) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        var result = type is StructType { IsInline: false } or TupleType && Walk(type, []) ? found : null;
+        _countedReferences[type] = result;
+        return result;
+    }
+
+    readonly Dictionary<SilType, List<int[]>?> _countedReferences = [];
 
     /// <summary>
     ///     The function that copies, destroys or visits what a value held in
@@ -1926,7 +2045,7 @@ public sealed partial class LlvmEmitter {
 
             var name = symbol[SymbolPrefix.Length..];
             declarations.Append(unit.External.TryGetValue(name, out var type)
-                ? $"declare hidden {ReturnType(type)} @{Global(name)}({string.Join(", ", ResultPlaces(type).Concat(type.Parameters.Select(static p => p is AddressType ? "ptr noalias" : p == SilType.Unit ? "{}" : ValueType(p))))})\n"
+                ? $"declare hidden {ReturnType(type)} @{Global(name)}({string.Join(", ", ResultPlaces(type).Concat(type.Parameters.Select(static p => p is AddressType ? "ptr noalias" : ParameterType(p))))})\n"
                 : $"declare hidden void @{Global(name)}()\n");
         }
 
@@ -2270,7 +2389,7 @@ public sealed partial class LlvmEmitter {
 
     // =======================================================================
 
-    sealed partial class FunctionEmitter(LlvmEmitter module, SilFunction function, string suffix = "") {
+    sealed partial class FunctionEmitter(LlvmEmitter module, SilFunction function, string suffix = "", bool copy = false) {
         /// <summary>What each SIL value is called, or its constant text.</summary>
         readonly Dictionary<SilValue, string> _names = [];
 
@@ -2287,6 +2406,12 @@ public sealed partial class LlvmEmitter {
 
         /// <summary>Scratch slots, allocated once in the entry block so that a loop does not grow the stack.</summary>
         readonly StringBuilder _entryAllocas = new();
+
+        /// <summary>The slots whose lifetimes are marked where they are used (LlvmLifetimes).</summary>
+        readonly List<string> _lifetimeSlots = [];
+
+        /// <summary>Of those, the ones that start empty, and the line that empties each.</summary>
+        readonly Dictionary<string, string> _clearedSlots = new(StringComparer.Ordinal);
 
         string? _accessState;
 
@@ -2335,16 +2460,106 @@ public sealed partial class LlvmEmitter {
         HeaderlessObjects? _headerless;
 
         /// <summary>The array literals this function makes in its frame with no header, which a debugger, too, would read.</summary>
-        HeaderlessArrays FrameArrays => _frameArrays ??= module._debug is null ? StackHeaders.FindArrays(function) : HeaderlessArrays.None;
+        HeaderlessArrays FrameArrays => _frameArrays ??= module._debug is null ? StackHeaders.FindArrays(function, () => module.HeaderReaders) : HeaderlessArrays.None;
 
         HeaderlessArrays? _frameArrays;
+
+        /// <summary>
+        ///     The slots destroyed uncounted (PromoteToStack): each holds only
+        ///     objects made here that nothing copies. An inline block in one is
+        ///     its only reference all its life — made in the frame, or on the
+        ///     heap when it outgrew the frame or did not fit — and never
+        ///     immortal: unique, with no header read to know it.
+        /// </summary>
+        HashSet<SilValue> SoleBlockSlots => _soleBlockSlots ??= function.Blocks
+            .SelectMany(static b => b.Instructions)
+            .OfType<DestroyAddrInst>()
+            .Where(static d => d is { Uncounted: true, Address: AllocStackInst { Unmanaged: false, ElementType: StructType } })
+            .Select(static d => d.Address)
+            .ToHashSet<SilValue>(ReferenceEqualityComparer.Instance);
+
+        HashSet<SilValue>? _soleBlockSlots;
+
+        /// <summary>
+        ///     The blocks made in the frame that go only into such slots: made
+        ///     by the code here as a frame block (the runtime's
+        ///     sable_frame_block_metadata), with no call and nothing for the
+        ///     leak check to count, as the slot's uncounted destroy passes over it.
+        /// </summary>
+        HashSet<SilInstruction> SoleBlocks => _soleBlocks ??= SoleBlocksOf();
+
+        HashSet<SilInstruction>? _soleBlocks;
+
+        HashSet<SilInstruction> SoleBlocksOf() {
+            var made = function.Blocks.SelectMany(static b => b.Instructions)
+                .Where(static i => i is BuiltinInst { Name: "inline_new_stack" })
+                .ToHashSet<SilInstruction>(ReferenceEqualityComparer.Instance);
+            if (made.Count == 0) {
+                return made;
+            }
+
+            foreach (var user in function.Blocks.SelectMany(static b => b.Instructions)) {
+                foreach (var operand in user.Operands) {
+                    if (operand is SilInstruction block && made.Contains(block)
+                        && !(user is StoreInst store && ReferenceEquals(store.Value, block) && SoleBlockSlots.Contains(store.Address))) {
+                        made.Remove(block);
+                    }
+                }
+            }
+
+            return made;
+        }
+
+        /// <summary>
+        ///     The uncounted destroy of an object made in the frame: an inline
+        ///     block made as a frame block (<see cref="SoleBlocks" />) is passed
+        ///     over, with no call; any other, the runtime's.
+        /// </summary>
+        void DestroyUncounted(SilType type, string pointer) {
+            if (type is not StructType { IsInline: true }) {
+                Line($"call void @sable_destroy_uncounted(ptr {pointer})");
+                return;
+            }
+
+            var check = NewLabel("blockframe");
+            var destroy = NewLabel("blockdestroy");
+            var done = NewLabel("blockdone");
+            var none = Fresh();
+            Line($"{none} = icmp eq ptr {pointer}, null");
+            Line($"br i1 {none}, label %{done}, label %{check}");
+            Continue(check);
+            var metadata = Fresh();
+            var inFrame = Fresh();
+            Line($"{metadata} = load ptr, ptr {pointer}");
+            Line($"{inFrame} = icmp eq ptr {metadata}, @sable_frame_block_metadata");
+            Line($"br i1 {inFrame}, label %{done}, label %{destroy}");
+            Continue(destroy);
+            Line($"call void @sable_destroy_uncounted(ptr {pointer})");
+            Line($"br label %{done}");
+            Continue(done);
+        }
 
         /// <summary>The headerless array literal a value is, or a slot holds: its elements alone, as many as its operands.</summary>
         BuiltinInst? FrameArray(SilValue value) => FrameArrays.Holders.GetValueOrDefault(value);
 
+        /// <summary>The layout of a headerless array lent to a function: a header, of which that function reads the count and the elements' address, and the elements.</summary>
+        string LentArrayType(BuiltinInst literal) => $"{{ %SableArrayHeader, [{literal.Operands.Count} x {Type(((ArrayType)literal.Type).Element)}] }}";
+
+        /// <summary>The elements of a headerless array, where the value or a slot holding it points: past its header, for one lent.</summary>
+        string FrameElements(BuiltinInst literal, string array) {
+            if (!FrameArrays.Lent.Contains(literal)) {
+                return array;
+            }
+
+            var elements = Fresh();
+            Line($"{elements} = getelementptr inbounds {LentArrayType(literal)}, ptr {array}, i32 0, i32 1");
+            return elements;
+        }
+
         /// <summary>An element's address in a headerless array: its index checked against the literal's count, unless proved in range.</summary>
-        string FrameElement(BuiltinInst literal, string elements, string index, bool check) {
+        string FrameElement(BuiltinInst literal, string array, string index, bool check) {
             var element = ((ArrayType)literal.Type).Element;
+            var elements = FrameElements(literal, array);
             if (check) {
                 IndexTraps(index, literal.Operands.Count.ToString(CultureInfo.InvariantCulture), 1);
             }
@@ -2362,7 +2577,7 @@ public sealed partial class LlvmEmitter {
         }
 
         /// <summary>The elements of a headerless array released, each where it is.</summary>
-        void DestroyFrameArray(BuiltinInst literal, string elements, bool mayBeNull) {
+        void DestroyFrameArray(BuiltinInst literal, string array, bool mayBeNull) {
             var element = ((ArrayType)literal.Type).Element;
             if (element.IsTrivial) {
                 return;
@@ -2372,11 +2587,12 @@ public sealed partial class LlvmEmitter {
             if (done is not null) {
                 var empty = Fresh();
                 var release = NewLabel("arrayrelease");
-                Line($"{empty} = icmp eq ptr {elements}, null");
+                Line($"{empty} = icmp eq ptr {array}, null");
                 Line($"br i1 {empty}, label %{done}, label %{release}");
                 Continue(release);
             }
 
+            var elements = FrameElements(literal, array);
             for (var i = 0; i < literal.Operands.Count; i++) {
                 var at = Fresh();
                 var value = Fresh();
@@ -3276,7 +3492,13 @@ public sealed partial class LlvmEmitter {
                 // §2.3): nothing else the callee can reach is the same storage.
                 // That is LLVM's noalias, and what lets it keep an array's
                 // buffer and count in registers across writes to elements.
-                parameters.Add(argument.Type is AddressType ? $"ptr noalias{Dereferenceable(argument)} %p{i}" : $"{ArgumentType(argument.Type)}{Dereferenceable(argument)} %p{i}");
+                parameters.Add(argument.Type is AddressType ? $"ptr noalias{Dereferenceable(argument)} %p{i}" : $"{ParameterType(argument.Type)}{Dereferenceable(argument)} %p{i}");
+
+                // A wide mask comes as its bits (MaskBits): its lanes again, first.
+                if (MaskBits(argument.Type) is { } bits) {
+                    _names[argument] = $"%p{i}.lanes";
+                    _entryAllocas.Append($"  %p{i}.lanes = bitcast i{bits} %p{i} to <{bits} x i1>\n");
+                }
             }
 
             // Unspecialised code's metadata (#297): what its opaque values are
@@ -3343,8 +3565,14 @@ public sealed partial class LlvmEmitter {
             var symbol = Global(function.Name + suffix);
             text.Append("define ").Append(linkage).Append(ReturnType(function.Type)).Append(" @").Append(symbol)
                 .Append('(').Append(string.Join(", ", parameters)).Append(") nounwind")
-                .Append(suffix == BaselineSuffix ? " alwaysinline"
+                .Append(copy ? function.Inline switch {
+                            SilInline.Always => " alwaysinline",
+                            SilInline.Never => " noinline",
+                            _ => "",
+                        } + " " + (suffix == WidestSuffix ? WidestTarget : WideTarget)
+                    : suffix == BaselineSuffix ? " alwaysinline"
                     : suffix == WideSuffix ? " " + WideAttributes
+                    : suffix == WidestSuffix ? " " + WidestAttributes
                     : function.Inline switch {
                         SilInline.Always => " alwaysinline",
                         SilInline.Never => " noinline",
@@ -3440,17 +3668,18 @@ public sealed partial class LlvmEmitter {
                     }
 
                     _entryAllocas.Append(SilType.IsInMemory(argument.Type) ? $"  {slot} = alloca ptr\n" : $"  {slot} = alloca {Type(argument.Type)}{StorageAlign(argument.Type)}\n")
-                        .Append($"  store {ArgumentType(argument.Type)} {_names[argument]}, ptr {slot}\n");
+                        .Append($"  store {ValueType(argument.Type)} {_names[argument]}, ptr {slot}\n");
                     foreach (var (variable, expression) in declarations) {
                         _entryAllocas.Append($"  call void @llvm.dbg.declare(metadata ptr {slot}, metadata {variable}, metadata !DIExpression({expression})){EntryLocation}\n");
                     }
                 }
             }
 
+            var body = new StringBuilder();
             foreach (var block in function.Blocks) {
-                text.Append(_labels[block]).Append(":\n");
+                body.Append(_labels[block]).Append(":\n");
                 if (block == function.Entry) {
-                    text.Append(_entryAllocas);
+                    body.Append(_entryAllocas);
                 }
 
                 foreach (var argument in block.Arguments) {
@@ -3459,15 +3688,16 @@ public sealed partial class LlvmEmitter {
                         continue;
                     }
 
-                    text.Append("  ").Append(_names[argument]).Append(" = phi ").Append(Type(argument.Type)).Append(' ')
+                    body.Append("  ").Append(_names[argument]).Append(" = phi ").Append(Type(argument.Type)).Append(' ')
                         .Append(string.Join(", ", incoming.Select(static i => $"[ {i.Value}, %{i.From} ]")))
                         .Append('\n');
                 }
 
-                text.Append(_bodies[block]);
+                body.Append(_bodies[block]);
             }
 
-            text.Append(_extra);
+            body.Append(_extra);
+            text.Append(LlvmLifetimes.Mark(body.ToString(), _lifetimeSlots, _clearedSlots));
             text.Append("}\n");
             return text.ToString();
         }
@@ -3643,7 +3873,53 @@ public sealed partial class LlvmEmitter {
         }
 
         /// <summary>A retain (copy) or release (destroy) of a value, as its type needs.</summary>
-        void Own(bool copy, SilType type, string value) => module.Ownership(_out, "  ", copy, type, value, _dbg);
+        /// <remarks>
+        ///     A struct of several references, copied or destroyed by a call
+        ///     of its witness, calls it only when one of them is counted:
+        ///     each is tested first, here, for empty or immortal, which a
+        ///     retain or release would leave as it is (#526). A large struct
+        ///     whose fields are mostly empty arrays is then copied for the
+        ///     price of a test a field.
+        /// </remarks>
+        void Own(bool copy, SilType type, string value) {
+            var inMemory = SilType.IsInMemory(type);
+            if (value == "null" || module.CountedReferences(type) is not { Count: > 0 } references || !inMemory && references.Count < 3) {
+                module.Ownership(_out, "  ", copy, type, value, _dbg);
+                return;
+            }
+
+            var llvmType = Type(type);
+            string? counted = null;
+            foreach (var path in references) {
+                var indices = string.Join(", ", path);
+                var reference = Fresh();
+                if (inMemory) {
+                    var at = Fresh();
+                    Line($"{at} = getelementptr inbounds {llvmType}, ptr {value}, i32 0, {string.Join(", ", path.Select(static i => $"i32 {i}"))}");
+                    Line($"{reference} = load ptr, ptr {at}");
+                } else {
+                    Line($"{reference} = extractvalue {llvmType} {value}, {indices}");
+                }
+
+                var quiet = Fresh();
+                Line($"{quiet} = call i1 @sable.quiet(ptr {reference})");
+                if (counted is null) {
+                    counted = quiet;
+                } else {
+                    var both = Fresh();
+                    Line($"{both} = and i1 {counted}, {quiet}");
+                    counted = both;
+                }
+            }
+
+            var witness = NewLabel("own");
+            var done = NewLabel("owned");
+            Line($"br i1 {counted}, label %{done}, label %{witness}");
+            Continue(witness);
+            module.Ownership(_out, "  ", copy, type, value, _dbg);
+            Line($"br label %{done}");
+            Continue(done);
+        }
 
         /// <summary>Starts a new LLVM block inside the current SIL block: after a check, the code that runs when it passes.</summary>
         void Continue(string label) {
@@ -3960,13 +4236,18 @@ public sealed partial class LlvmEmitter {
                     // Storage for something with references starts empty: all
                     // zeros. One that holds without owning is never destroyed,
                     // so what it held before it is written is never read.
-                    if (!alloc.ElementType.IsTrivial && !alloc.Unmanaged) {
-                        if (SilType.IsBitwise(alloc.ElementType)) {
-                            // Bits alone: nothing in it is ever destroyed.
-                        } else if (SilType.IsInMemory(alloc.ElementType)) {
-                            Line($"call void @llvm.memset.p0.i64(ptr {name}, i8 0, i64 {OpaqueSize(alloc.ElementType)}, i1 false)");
+                    // Bits alone need nothing: nothing in them is ever
+                    // destroyed. A slot of the entry block is cleared where
+                    // its lifetime starts (LlvmLifetimes).
+                    _lifetimeSlots.Add(name);
+                    if (!alloc.ElementType.IsTrivial && !alloc.Unmanaged && !SilType.IsBitwise(alloc.ElementType)) {
+                        var clear = SilType.IsInMemory(alloc.ElementType)
+                            ? $"call void @llvm.memset.p0.i64(ptr {name}, i8 0, i64 {OpaqueSize(alloc.ElementType)}, i1 false)"
+                            : $"store {Type(alloc.ElementType)} zeroinitializer, ptr {name}";
+                        if (alloc.Block == function.Entry) {
+                            _clearedSlots[name] = clear;
                         } else {
-                            Line($"store {Type(alloc.ElementType)} zeroinitializer, ptr {name}");
+                            Line(clear);
                         }
                     }
 
@@ -4062,6 +4343,15 @@ public sealed partial class LlvmEmitter {
                     return;
                 }
 
+                // A headerless array's slot emptied (StackHeaders.FindArrays): its elements released where they are.
+                case StoreInst emptying when FrameArrays.Destroys.TryGetValue(emptying, out var emptied): {
+                    var old = Fresh();
+                    Line($"{old} = load ptr, ptr {Name(emptying.Address)}, !tbaa {TbaaReference}");
+                    Line($"store ptr null, ptr {Name(emptying.Address)}, !tbaa {TbaaReference}");
+                    DestroyFrameArray(emptied, old, mayBeNull: true);
+                    return;
+                }
+
                 case StoreInst store: {
                     // Assigning destroys what was there, after the new value is in.
                     string? old = null;
@@ -4119,6 +4409,28 @@ public sealed partial class LlvmEmitter {
                     _names[weak] = WeakOptional((EnumType)weak.Type, target);
                     return;
                 }
+
+                // An unsafe one is the address, uncounted; read, the object retained.
+                case UnownedCopyValueInst { Storage.IsUnsafe: true } unsafeCopy:
+                    _names[unsafeCopy] = Name(unsafeCopy.Value);
+                    return;
+
+                case StrongCopyUnownedValueInst { Value.Type: UnownedStorageType { IsUnsafe: true } } unsafeRead:
+                    _names[unsafeRead] = Name(unsafeRead.Value);
+                    Own(true, unsafeRead.Type, _names[unsafeRead]);
+                    return;
+
+                case LoadUnownedInst { Address.Type: AddressType { Pointee: UnownedStorageType { IsUnsafe: true } } } unsafeLoad: {
+                    var name = Fresh();
+                    _names[unsafeLoad] = name;
+                    Line($"{name} = load ptr, ptr {Name(unsafeLoad.Address)}");
+                    Own(true, unsafeLoad.Type, name);
+                    return;
+                }
+
+                case StoreUnownedInst { Address.Type: AddressType { Pointee: UnownedStorageType { IsUnsafe: true } } } unsafeStore:
+                    Line($"store ptr {Name(unsafeStore.Value)}, ptr {Name(unsafeStore.Address)}");
+                    return;
 
                 // A struct's unowned field as a value is the object, its unowned count raised.
                 case UnownedCopyValueInst unowned: {
@@ -4193,7 +4505,7 @@ public sealed partial class LlvmEmitter {
                 // The only reference to an object made in the frame: destroyed where it is, uncounted.
                 case DestroyValueInst { Uncounted: true } destroy when Type(destroy.Value.Type) == "ptr":
                     if (!DestroyHeaderless(destroy, Name(destroy.Value))) {
-                        Line($"call void @sable_destroy_uncounted(ptr {Name(destroy.Value)})");
+                        DestroyUncounted(destroy.Value.Type, Name(destroy.Value));
                     }
 
                     return;
@@ -4220,7 +4532,7 @@ public sealed partial class LlvmEmitter {
                         DestroyContext(destroy, old);
                     } else if (destroy.Uncounted && Type(type) == "ptr") {
                         if (!DestroyHeaderless(destroy, old)) {
-                            Line($"call void @sable_destroy_uncounted(ptr {old})");
+                            DestroyUncounted(type, old);
                         }
                     } else {
                         Own(false, type, old);
@@ -4280,12 +4592,19 @@ public sealed partial class LlvmEmitter {
 
                     // A generic class of types only metadata knows (#297): its
                     // metadata made at run time, which says how large it is.
-                    if (alloc.ClassType.IsGenericInstance && SilType.MentionsOpaque(alloc.ClassType)) {
+                    // One in the frame is laid out as any is (PromoteToStack).
+                    var madeAtRunTime = alloc.ClassType.IsGenericInstance && SilType.MentionsOpaque(alloc.ClassType);
+                    string RunTimeMetadata() {
                         var classMetadata = OpaqueMetadata(alloc.ClassType);
                         var objectField = Fresh();
                         Line($"{objectField} = getelementptr inbounds %SableTypeMetadata, ptr {classMetadata}, i32 0, i32 13");
                         var objectMetadata = Fresh();
                         Raw(module.LoadRef(objectMetadata, objectField));
+                        return objectMetadata;
+                    }
+
+                    if (madeAtRunTime && !alloc.OnStack) {
+                        var objectMetadata = RunTimeMetadata();
                         var sizeField = Fresh();
                         Line($"{sizeField} = getelementptr inbounds %SableMetadata, ptr {objectMetadata}, i32 0, i32 5");
                         var objectSize = Fresh();
@@ -4320,7 +4639,8 @@ public sealed partial class LlvmEmitter {
                         // In the frame: the header made there, freed with it.
                         // Aligned as the heap's blocks are, which the layout assumes.
                         var memory = Scratch(ObjectType(alloc.ClassType), HeapAlign);
-                        Line($"{name} = call ptr @sable_stack_object(ptr {memory}, ptr {module.ClassMetadata(alloc.ClassType)}, i64 {size})");
+                        var metadata = madeAtRunTime ? RunTimeMetadata() : module.ClassMetadata(alloc.ClassType);
+                        Line($"{name} = call ptr @sable_stack_object(ptr {memory}, ptr {metadata}, i64 {size})");
                         return;
                     }
 
@@ -5154,17 +5474,14 @@ public sealed partial class LlvmEmitter {
         ///     What a call calls, and with what: a function as it is; a closure
         ///     by its code, with its context passed after the arguments.
         /// </summary>
-        /// <summary>
-        ///     A parameter's or an argument's type: Unit — a generic
-        ///     function's T where T is Void, or Never — is passed as the empty
-        ///     struct, since LLVM has no parameters of type void.
-        /// </summary>
-        string ArgumentType(SilType type) => type == SilType.Unit ? "{}" : ValueType(type);
-
         /// <param name="places">Where what the callee gives back held in memory goes: its result's place, then its error's.</param>
         (string Target, string Arguments) Callee(SilValue callee, IEnumerable<SilValue> arguments, IEnumerable<string>? places = null) {
             var passed = (places ?? []).Select(static p => $"ptr {p}")
-                .Concat(arguments.Select(a => $"{ArgumentType(a.Type)} {(a.Type == SilType.Unit ? "zeroinitializer" : Aligned(a))}")).ToList();
+                .Concat(arguments.Select(a => $"{ParameterType(a.Type)} {Passed(a)}")).ToList();
+            if (callee is FunctionRefInst reference && module.BuildCallee(reference.Function, suffix) is var target && target != reference.Function) {
+                return ("@" + Global(target), string.Join(", ", passed));
+            }
+
             if (callee.Type is not ThickFunctionType) {
                 return (Name(callee), string.Join(", ", passed));
             }
@@ -5175,6 +5492,21 @@ public sealed partial class LlvmEmitter {
             Line($"{context} = extractvalue {{ ptr, ptr }} {Name(callee)}, 1");
             passed.Add($"ptr {context}");
             return (code, string.Join(", ", passed));
+        }
+
+        /// <summary>An argument as its parameter takes it (<see cref="ParameterType" />).</summary>
+        string Passed(SilValue argument) {
+            if (argument.Type == SilType.Unit) {
+                return "zeroinitializer";
+            }
+
+            if (MaskBits(argument.Type) is not { } bits) {
+                return Aligned(argument);
+            }
+
+            var cast = Fresh();
+            Line($"{cast} = bitcast <{bits} x i1> {Name(argument)} to i{bits}");
+            return cast;
         }
 
         /// <summary>
@@ -5191,6 +5523,7 @@ public sealed partial class LlvmEmitter {
             var slot = Fresh();
             var value = Fresh();
             _entryAllocas.Append($"  {slot} = alloca {Type(pointee)}, align {Align(pointee)}\n");
+            _lifetimeSlots.Add(slot);
             Line($"{value} = load {Type(pointee)}, ptr {Name(argument)}{access}");
             Line($"store {Type(pointee)} {value}, ptr {slot}, align {Align(pointee)}");
             _writeBacks.Add($"{Type(pointee)}|{slot}|{Name(argument)}|{access}|{Align(pointee)}");
@@ -5716,6 +6049,10 @@ public sealed partial class LlvmEmitter {
 
                 case "epoch_retire":
                     Line($"call void @sable_epoch_retire(ptr {RawAddress(operands[0])})");
+                    return;
+
+                case "epoch_advance":
+                    Line($"{Result()} = call i64 @sable_epoch_advance()");
                     return;
 
                 case "rwlock_read": {
@@ -6274,7 +6611,9 @@ public sealed partial class LlvmEmitter {
 
                 // Bytes read from a socket into a slice, made the only
                 // reference to its run first: none read into an empty one.
-                case "bytes_net_read": {
+                case "bytes_net_read":
+                case "bytes_net_receive":
+                case "bytes_net_receive_many": {
                     var type = (SliceType)((AddressType)builtin.Operands[0].Type).Pointee;
                     var slice = Fresh();
                     var empty = Fresh();
@@ -6288,7 +6627,13 @@ public sealed partial class LlvmEmitter {
                     Line($"br i1 {empty}, label %{none}, label %{any}");
                     Continue(any);
                     var first = SliceMutableElement(operands[0], "0", type);
-                    Line($"{read} = call i64 @sable_net_read_into(i64 {operands[1]}, ptr {first}, i64 {count})");
+                    var function = builtin.Name switch {
+                        "bytes_net_read" => "sable_net_read_into",
+                        "bytes_net_receive" => "sable_net_receive_into",
+                        _ => "sable_net_receive_many",
+                    };
+                    var slot = builtin.Name == "bytes_net_receive_many" ? $", i64 {operands[2]}" : "";
+                    Line($"{read} = call i64 @{function}(i64 {operands[1]}, ptr {first}, i64 {count}{slot})");
                     var from = _currentLabel;
                     Line($"br label %{after}");
                     Continue(none);
@@ -6410,6 +6755,11 @@ public sealed partial class LlvmEmitter {
 
                 case "crc_available":
                     Line($"{Result()} = call zeroext i1 @sable_crc_available()");
+                    return;
+
+                // Each build of a '@vectorised' function its own registers' size.
+                case "vector_bytes":
+                    Line($"{Result()} = add i64 0, {VectorBytes(suffix)}");
                     return;
 
                 case "crypto_blocks_raw":
@@ -6718,6 +7068,10 @@ public sealed partial class LlvmEmitter {
                     return;
                 }
 
+                case "trap_expected":
+                    Line("call void @sable_trap_expected()");
+                    return;
+
                 case "watchdog":
                     Line($"call void @sable_watchdog(i64 {operands[0]}, i64 {operands[1]}, ptr {operands[2]})");
                     return;
@@ -6733,7 +7087,7 @@ public sealed partial class LlvmEmitter {
                 case "debugger_break": {
                     var attached = Fresh();
                     Line($"{attached} = call zeroext i1 @sable_debugger_attached()");
-                    if (module._target.Platform == NativePlatform.Wasi) {
+                    if (module._target.Family == NativePlatform.Wasi) {
                         return;
                     }
 
@@ -7120,8 +7474,30 @@ public sealed partial class LlvmEmitter {
                 // One nothing reads the header of (StackHeaders.FindArrays): its elements alone.
                 case "array_literal_stack" when FrameArrays.Arrays.Contains(builtin): {
                     var element = ((ArrayType)builtin.Type).Element;
-                    var memory = Scratch($"[{operands.Length} x {Type(element)}]", HeapAlign);
-                    _names[builtin] = memory;
+                    string memory;
+
+                    // One lent to a function that only counts and reads it:
+                    // of its header, what that function reads, and the
+                    // capacity, as the runtime's would be; nothing counted.
+                    if (FrameArrays.Lent.Contains(builtin)) {
+                        var lent = Scratch(LentArrayType(builtin), HeapAlign);
+                        var countField = Fresh();
+                        var capacityField = Fresh();
+                        var elementsField = Fresh();
+                        memory = Fresh();
+                        Line($"{memory} = getelementptr inbounds {LentArrayType(builtin)}, ptr {lent}, i32 0, i32 1");
+                        Line($"{countField} = getelementptr inbounds %SableArrayHeader, ptr {lent}, i32 0, i32 1");
+                        Line($"store i64 {operands.Length}, ptr {countField}, !tbaa {TbaaHeader}");
+                        Line($"{capacityField} = getelementptr inbounds %SableArrayHeader, ptr {lent}, i32 0, i32 2");
+                        Line($"store i64 {operands.Length}, ptr {capacityField}, !tbaa {TbaaHeader}");
+                        Line($"{elementsField} = getelementptr inbounds %SableArrayHeader, ptr {lent}, i32 0, i32 3");
+                        Line($"store ptr {memory}, ptr {elementsField}, !tbaa {TbaaHeader}");
+                        _names[builtin] = lent;
+                    } else {
+                        memory = Scratch($"[{operands.Length} x {Type(element)}]", HeapAlign);
+                        _names[builtin] = memory;
+                    }
+
                     for (var i = 0; i < operands.Length; i++) {
                         var at = Fresh();
                         Line($"{at} = getelementptr inbounds [{operands.Length} x {Type(element)}], ptr {memory}, i64 0, i64 {i}");
@@ -7174,11 +7550,22 @@ public sealed partial class LlvmEmitter {
 
                 // An array literal that does not escape its frame: made there,
                 // header and elements, each element stored where it goes.
+                // Room is left for the appends it is proved to have
+                // (StackHeaders.Room): its capacity is theirs too, so that
+                // they append where it is and nothing moves to the heap.
                 case "array_literal_stack" when !Held(((ArrayType)builtin.Type).Element): {
                     var arrayType = (ArrayType)builtin.Type;
-                    var layout = $"{{ [48 x i8], [{operands.Length} x {Type(arrayType.Element)}] }}";
+                    var room = StackHeaders.Room(builtin, Size(arrayType.Element));
+                    var layout = $"{{ [48 x i8], [{operands.Length + room} x {Type(arrayType.Element)}] }}";
                     var memory = Scratch(layout, HeapAlign);
-                    Line($"{Result()} = call ptr @sable_stack_array(ptr {memory}, ptr {module.ArrayMetadata(arrayType)}, i64 {operands.Length})");
+                    var made = Result();
+                    Line($"{made} = call ptr @sable_stack_array(ptr {memory}, ptr {module.ArrayMetadata(arrayType)}, i64 {operands.Length})");
+                    if (room > 0) {
+                        var capacity = Fresh();
+                        Line($"{capacity} = getelementptr inbounds %SableArrayHeader, ptr {made}, i32 0, i32 2");
+                        Line($"store i64 {operands.Length + room}, ptr {capacity}, !tbaa {TbaaHeader}");
+                    }
+
                     for (var i = 0; i < operands.Length; i++) {
                         var element = Fresh();
                         Line($"{element} = getelementptr inbounds {layout}, ptr {memory}, i32 0, i32 1, i64 {i}");
@@ -7233,6 +7620,18 @@ public sealed partial class LlvmEmitter {
                         Own(true, builtin.Type, value);
                     }
 
+                    return;
+                }
+
+                // Set once, in place: shared first if the buffer is, as a store into it would be.
+                case "array_init_once": {
+                    var elementType = ((ArrayType)builtin.Operands[0].Type).Element;
+                    var at = InlineElement(operands[0], operands[1], elementType);
+                    if (!elementType.IsTrivial) {
+                        ShareInto(operands[0], () => Share(elementType, operands[2]), mayBeNull: true);
+                    }
+
+                    StoreElement(elementType, operands[2], at);
                     return;
                 }
 
@@ -7479,6 +7878,33 @@ public sealed partial class LlvmEmitter {
                     var (buffer, start, count) = (SlicePart(operands[3], source, 0), SlicePart(operands[3], source, 1), SlicePart(operands[3], source, 2));
                     SiteForRuntime();
                     Line($"call void @sable_array_return_range(ptr {operands[0]}, ptr {ArrayMetadataOf(arrayType)}, i64 {operands[1]}, i64 {operands[2]}, ptr {buffer}, i64 {start}, i64 {count})");
+                    return;
+                }
+
+                // 'f(&slice[1..<3])': the same, of a slice in a place
+                // (sable_slice_lend_range), the lenders before it kept in
+                // the slot at operand 3 for the return.
+                case "slice_lend_range": {
+                    var sliceType = (SliceType)((AddressType)builtin.Operands[0].Type).Pointee;
+                    SiteForRuntime();
+                    Line($"call void @sable_slice_lend_range(ptr {operands[0]}, ptr {ArrayMetadataOf(new ArrayType(sliceType.Element))}, i64 {operands[1]}, i64 {operands[2]}, ptr {operands[3]})");
+                    var whole = Fresh();
+                    var start = Fresh();
+                    var length = Fresh();
+                    Line($"{whole} = load {Type(sliceType)}, ptr {operands[0]}");
+                    var buffer = SlicePart(whole, sliceType, 0);
+                    Line($"{start} = add i64 {SlicePart(whole, sliceType, 1)}, {operands[1]}");
+                    Line($"{length} = sub i64 {operands[2]}, {operands[1]}");
+                    _names[builtin] = MakeSlice((SliceType)builtin.Type, buffer, start, length);
+                    return;
+                }
+
+                case "slice_return_range": {
+                    var sliceType = (SliceType)((AddressType)builtin.Operands[0].Type).Pointee;
+                    var source = (SliceType)builtin.Operands[4].Type;
+                    var (buffer, start, count) = (SlicePart(operands[4], source, 0), SlicePart(operands[4], source, 1), SlicePart(operands[4], source, 2));
+                    SiteForRuntime();
+                    Line($"call void @sable_slice_return_range(ptr {operands[0]}, ptr {ArrayMetadataOf(new ArrayType(sliceType.Element))}, i64 {operands[1]}, i64 {operands[2]}, i64 {operands[3]}, ptr {buffer}, i64 {start}, i64 {count})");
                     return;
                 }
 
@@ -7849,6 +8275,42 @@ public sealed partial class LlvmEmitter {
                 // than the count, and an array of bytes is aligned to 1.
                 case "inline_new_stack": {
                     const int Room = 96;
+                    var layout = InlineLayout.Of((StructType)builtin.Type);
+
+                    // One only its slot holds (SoleBlocks): its header, length
+                    // and empty value written here, as the runtime would, but
+                    // with the frame block's type, which nothing counts. One
+                    // whose empty value does not fit starts on the heap.
+                    if (SoleBlocks.Contains(builtin)) {
+                        if (layout.EmptySize > Room) {
+                            Line($"{Result()} = call ptr @sable_inline_new(ptr {module.InlineLayoutGlobal((StructType)builtin.Type)})");
+                            return;
+                        }
+
+                        var frame = Scratch($"[{BytesOffset + Room} x i8]", 16);
+                        var strong = Fresh();
+                        var flags = Fresh();
+                        var length = Fresh();
+                        var capacity = Fresh();
+                        Line($"store ptr @sable_frame_block_metadata, ptr {frame}, align 16");
+                        Line($"{strong} = getelementptr inbounds i8, ptr {frame}, i64 8");
+                        Line($"store i32 1, ptr {strong}, align 8");
+                        Line($"{flags} = getelementptr inbounds i8, ptr {frame}, i64 12");
+                        Line($"store i32 8, ptr {flags}, align 4"); // SABLE_STACK
+                        Line($"{length} = getelementptr inbounds i8, ptr {frame}, i64 16");
+                        Line($"store i64 {layout.EmptySize}, ptr {length}, align 16");
+                        Line($"{capacity} = getelementptr inbounds i8, ptr {frame}, i64 24");
+                        Line($"store i64 {Room}, ptr {capacity}, align 8");
+                        if (layout.EmptySize > 0) {
+                            var bytes = Fresh();
+                            Line($"{bytes} = getelementptr inbounds i8, ptr {frame}, i64 {BytesOffset}");
+                            Line($"call void @llvm.memset.p0.i64(ptr align 16 {bytes}, i8 0, i64 {layout.EmptySize}, i1 false)");
+                        }
+
+                        _names[builtin] = frame;
+                        return;
+                    }
+
                     var memory = Scratch($"[{BytesOffset + Room} x i8]", 16);
                     Line($"{Result()} = call ptr @sable_inline_new_stack(ptr {memory}, ptr {module.InlineLayoutGlobal((StructType)builtin.Type)}, i64 {Room})");
                     return;
@@ -7857,6 +8319,14 @@ public sealed partial class LlvmEmitter {
                 case "inline_base":
                     Line($"{Result()} = getelementptr inbounds i8, ptr {operands[0]}, i64 {BytesOffset}");
                     return;
+
+                // The only reference all its life (SoleBlockSlots): its bytes, its header unread.
+                case "inline_unique" when SoleBlockSlots.Contains(builtin.Operands[0]): {
+                    var block = Fresh();
+                    Line($"{block} = load ptr, ptr {operands[0]}");
+                    Line($"{Result()} = getelementptr inbounds i8, ptr {block}, i64 {BytesOffset}");
+                    return;
+                }
 
                 // Already the only reference, and not immortal: its bytes, with no call.
                 case "inline_unique": {

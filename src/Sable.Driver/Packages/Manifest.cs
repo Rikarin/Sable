@@ -83,7 +83,7 @@ public static class DependencyCondition {
 
         var (kind, value) = (text[..open], text[(open + 1)..^1]);
         return (kind, value) switch {
-            ("os", "macos" or "linux" or "windows" or "wasi" or "ios" or "android") or ("arch", "arm64" or "x64" or "wasm32") => (kind, value),
+            ("os", "macos" or "linux" or "windows" or "wasi" or "browser" or "ios" or "android") or ("arch", "arm64" or "x64" or "wasm32") => (kind, value),
             _ => null,
         };
     }
@@ -378,6 +378,16 @@ public sealed partial class Manifest {
 
     /// <summary>Whether <paramref name="name" /> is a package name: lower-case, <c>org/name</c> allowed.</summary>
     public static bool IsValidPackageName(string name) => PackageName().IsMatch(name);
+
+    /// <summary>
+    ///     Splits a command line's <c>name[@version]</c> at its <c>@</c>: the
+    ///     name, and what follows the <c>@</c> (null without one). An <c>@</c>
+    ///     that begins it is the name's; neither part is checked here.
+    /// </summary>
+    public static (string Name, string? Version) SplitSpecification(string specification) =>
+        specification is [_, ..] && specification.IndexOf('@', 1) is > 0 and var at
+            ? (specification[..at], specification[(at + 1)..])
+            : (specification, null);
 
     /// <summary>Reads the manifest at <paramref name="path" />.</summary>
     /// <exception cref="ManifestException">It is not a valid manifest.</exception>
@@ -938,7 +948,7 @@ public sealed partial class Manifest {
 
                         var when = String(detail, "when", $"{path}.when");
                         if (when is not null && !DependencyCondition.IsValid(when)) {
-                            Error(detail, "when", $"{path}.when", $"'{when}' is not a condition: os(macos), os(linux), os(windows), os(wasi), arch(arm64), arch(x64) or arch(wasm32)");
+                            Error(detail, "when", $"{path}.when", $"'{when}' is not a condition: os(macos), os(linux), os(windows), os(wasi), os(browser), arch(arm64), arch(x64) or arch(wasm32)");
                         }
 
                         result.Add(new(
@@ -990,7 +1000,7 @@ public sealed partial class Manifest {
                 : null;
             var when = String(detail, "when", $"{path}.when") ?? shared.When;
             if (when is not null && !DependencyCondition.IsValid(when)) {
-                Error(detail, "when", $"{path}.when", $"'{when}' is not a condition: os(macos), os(linux), os(windows), os(wasi), arch(arm64), arch(x64) or arch(wasm32)");
+                Error(detail, "when", $"{path}.when", $"'{when}' is not a condition: os(macos), os(linux), os(windows), os(wasi), os(browser), arch(arm64), arch(x64) or arch(wasm32)");
             }
 
             return shared with {

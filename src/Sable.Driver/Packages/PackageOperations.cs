@@ -18,9 +18,7 @@ public static class PackageOperations {
     ///     file up to date. Undone when it does not resolve.
     /// </summary>
     public static string Add(Workspace workspace, PackageEnvironment environment, LocalPackage member, string specification, bool dev, string? path) {
-        var at = specification.IndexOf('@', 1);
-        var name = at < 0 ? specification : specification[..at];
-        var requirementText = at < 0 ? null : specification[(at + 1)..];
+        var (name, requirementText) = Manifest.SplitSpecification(specification);
         if (!Manifest.IsValidPackageName(name)) {
             throw new PackageException($"'{name}' is not a package name");
         }

@@ -1,0 +1,249 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.Configuration
+import Sable.DependencyInjection
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Web.Server
+
+// Testing an application in memory: ASP.NET Core's TestServer and
+// WebApplicationFactory, axum's `oneshot`. A TestServer is an `HttpHandler`,
+// so a test talks to the application with Sable.Net.Http's own `HttpClient`;
+// a request goes to the application's pipeline as the server's would, with
+// no socket, and its response's body is read as it is written.
+
+/// An application's requests answered in memory: what `HttpClient` sends
+/// through it reaches the application's middleware and routes as a
+/// server's request would, with no socket between.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.get("/hello/{name}") { (name: RouteValue<String>) in "hello, \(name.value)" }
+/// let client = TestServer(app).client()
+/// assert(try! await client.getText("/hello/ada") == "hello, ada")
+/// ```
+@immutable
+public final class TestServer: HttpHandler {
+    public let app: WebApplication
+
+    /// The origin the requests seem to be made to.
+    public let baseAddress: Url
+
+    public init(_ app: WebApplication, baseAddress: String = "http://localhost/") {
+        self.app = app
+        self.baseAddress = try! Url.parse(baseAddress)
+    }
+
+    /// The application's response to the request.
+    public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        let served = TestServer.serverRequest(request)
+        var response = await app.handle(served)
+        response.url = request.url
+        return response
+    }
+
+    /// The request as the server would read it: its target, fields (Host
+    /// among them, and the body's length and type) and body.
+    static fn serverRequest(_ request: HttpRequest) -> HttpServerRequest {
+        var headers = request.headers
+        if !headers.contains("Host") {
+            headers.add("Host", request.authority)
+        }
+
+        let body = request.body ?? HttpBody.empty
+        if let length = body.length {
+            if length > 0 && !headers.contains("Content-Length") {
+                headers.add("Content-Length", "\(length)")
+            }
+        }
+
+        if let type = body.contentType {
+            if !headers.contains("Content-Type") {
+                headers.add("Content-Type", type)
+            }
+        }
+
+        return HttpServerRequest(request.method, request.target, headers: headers, body: body, version: request.version >= .Http2 ? .Http11 : request.version)
+    }
+
+    /// A client of the application, its URLs relative to the base address;
+    /// with `cookies`, it keeps what the application sets and sends it
+    /// back, as a browser does.
+    public fn client(cookies: Bool = true, defaultHeaders: HttpHeaders = HttpHeaders()) -> HttpClient {
+        if cookies {
+            return HttpClient(TestCookies(self, CookieJar()), baseAddress: baseAddress, defaultHeaders: defaultHeaders)
+        }
+
+        return HttpClient(self, baseAddress: baseAddress, defaultHeaders: defaultHeaders)
+    }
+
+    /// A WebSocket to the path, its other end the application's, over
+    /// pipes: `InvalidRequest` if the application does not upgrade the
+    /// request.
+    public fn webSocket(_ path: String, options: WebSocketOptions = WebSocketOptions()) async throws(HttpError) -> WebSocket {
+        var url = baseAddress
+        do {
+            url = try Url.parse(path, relativeTo: baseAddress)
+        } catch {
+            throw HttpError.InvalidUrl(path)
+        }
+
+        let toServer = Pipe()
+        let toClient = Pipe()
+        let app = self.app
+        let serverReader = toServer.reader
+        let serverWriter = toClient.writer
+        unsafe {
+            _ = Task.detached { await TestServer.serveUpgrade(app, Http1Reader(serverReader), serverWriter) }
+        }
+
+        let writer = toServer.writer
+        return try await WebSocket.connect(url, reader: Http1Reader(toClient.reader), writer: writer, options: options, ending: {
+            unsafe {
+                _ = Task.detached { await writer.complete() }
+            }
+        })
+    }
+
+    /// The upgrade request read off the reader answered by the application:
+    /// the connection handed to it if it upgrades, else its response's head
+    /// written and the connection ended.
+    static fn serveUpgrade(_ app: WebApplication, _ reader: Http1Reader, _ writer: PipeWriter) async {
+        guard let read = try? await reader.readRequestHead(), let head = read else {
+            await writer.complete()
+            return
+        }
+
+        let request = HttpServerRequest(head.method, head.target, headers: head.headers, body: HttpBody.empty, version: head.version)
+        let response = await app.handle(request)
+        if response.status == .switchingProtocols {
+            if let takeOver = request.upgradeHandler {
+                await takeOver(UpgradedConnection(head, reader, writer, { }))
+                await writer.complete()
+                return
+            }
+        }
+
+        var headers = response.headers
+        headers.set("Content-Length", "0")
+        _ = try? await writer.write(Http1.responseHead(Http1ResponseHead(response.status, headers: headers)))
+        await writer.complete()
+    }
+}
+
+/// A test server's requests with a jar's cookies, and its responses'
+/// cookies put in the jar.
+@immutable
+final class TestCookies: HttpHandler {
+    let inner: TestServer
+    let jar: Mutex<CookieJar>
+
+    init(_ inner: TestServer, _ jar: CookieJar) {
+        self.inner = inner
+        self.jar = Mutex(jar)
+    }
+
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        var outgoing = request
+        if !outgoing.headers.contains("Cookie") {
+            if let cookie = jar.withLock({ $0.header(for: request.url) }) {
+                outgoing.headers.add("Cookie", cookie)
+            }
+        }
+
+        let response = try await inner.send(outgoing)
+        for value in response.headers.values(for: "Set-Cookie") {
+            jar.withLock { $0.store(value, from: request.url) }
+        }
+
+        return response
+    }
+}
+
+/// An application made for a test as the program makes it, with what the
+/// test changes: services replaced, configuration added. ASP.NET Core's
+/// `WebApplicationFactory`. Its requests go through a `TestServer` in
+/// memory; `listen()` serves it on a port of loopback too, for a client of
+/// real sockets.
+///
+/// ```sable
+/// fn configure(_ builder: WebApplicationBuilder) {
+///     builder.services.addSingleton(String.self, value: "the program's")
+/// }
+///
+/// fn routes(_ app: WebApplication) {
+///     app.get("/") { (context: RequestContext) in try context.service(String.self) }
+/// }
+///
+/// let test = try! await TestApplication.build(configure, overriding: { services in
+///     services.replaceSingleton(String.self, value: "the test's")
+/// }, routes: routes)
+/// assert(try! await test.client().getText("/") == "the test's")
+/// ```
+public final class TestApplication {
+    public let app: WebApplication
+    public let server: TestServer
+
+    /// The application, its requests answered in memory.
+    public init(_ app: WebApplication) {
+        self.app = app
+        server = TestServer(app)
+    }
+
+    /// The application its builder makes, as the program's `configure` and
+    /// `routes` make it, with the test's configuration over the program's
+    /// and its changes to the services made last.
+    public static fn build(
+        configuration: [String: String] = [:], _ configure: (WebApplicationBuilder) throws -> () = { _ in },
+        overriding: (inout ServiceCollection) -> () = { _ in }, routes: (WebApplication) throws -> ()
+    ) async throws -> TestApplication {
+        let builder = WebApplication.builder()
+        builder.host.options.handleSignals = false
+        builder.server.endpoints = [.loopback(port: 0)]
+        try configure(builder)
+        if !configuration.isEmpty {
+            builder.host.configuration.addValues(configuration)
+        }
+
+        var services = builder.services
+        overriding(&services)
+        builder.services = services
+        let app = try await builder.build()
+        try routes(app)
+        return TestApplication(app)
+    }
+
+    /// A client of the application in memory.
+    public fn client(cookies: Bool = true, defaultHeaders: HttpHeaders = HttpHeaders()) -> HttpClient {
+        return server.client(cookies: cookies, defaultHeaders: defaultHeaders)
+    }
+
+    /// A WebSocket to the path, in memory.
+    public fn webSocket(_ path: String, options: WebSocketOptions = WebSocketOptions()) async throws(HttpError) -> WebSocket {
+        return try await server.webSocket(path, options: options)
+    }
+
+    /// The application's host run, and its server serving a port of
+    /// loopback (an application built by `build`; nothing for one of no
+    /// host): the base of its URLs, once it listens.
+    public fn listen() async throws -> String {
+        guard let host = app.host else {
+            throw HttpError.InvalidRequest("the application has no host to run")
+        }
+
+        let app = self.app
+        unsafe {
+            _ = Task.detached { try? await app.run() }
+        }
+
+        _ = await host.lifetime.started.cancellationRequested()
+        return "http://127.0.0.1:\(app.ports[0])"
+    }
+
+    /// The host stopped, if it runs.
+    public fn stop() {
+        app.stop()
+    }
+}

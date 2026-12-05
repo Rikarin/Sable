@@ -1,0 +1,114 @@
+module Sable.Net.Quic
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Net
+import Sable.Time
+
+/// The tokens servers gave in NEW_TOKEN frames, kept for the next
+/// connection to each (RFC 9000 §8.1.3): its first Initial carries one, so
+/// that a server that validates addresses need not send a Retry first, nor
+/// hold back what it sends till the client's address is known. Each token
+/// is used once, the newest first. Shared by the connections whose options
+/// share it, as `TlsSessionCache` is.
+///
+/// ```sable
+/// let cache = QuicTokenCache()
+/// var options = QuicClientOptions()
+/// options.tokenCache = cache
+/// cache.add([1, 2, 3], server: "example.com:443")
+/// assert(cache.count(server: "example.com:443") == 1)
+/// assert(cache.take(server: "example.com:443") == [1, 2, 3])
+/// assert(cache.take(server: "example.com:443") == none)
+/// ```
+@immutable
+public final class QuicTokenCache: Sendable {
+    let tokens: Mutex<[String: U8[>..][>..]]>
+
+    /// How many tokens are kept of each server: the oldest go first.
+    public let perServer: Int
+
+    public init(perServer: Int = 4) {
+        tokens = Mutex([String: U8[>..][>..]]())
+        self.perServer = perServer
+    }
+
+    /// A token of the server's — its name and port, as "host:port" — kept.
+    public fn add(_ token: U8[:], server: String) {
+        let most = perServer
+        tokens.withLock { all in
+            var kept = all[server] ?? []
+            kept.append(token.toArray())
+            while kept.count > most {
+                _ = kept.remove(at: 0)
+            }
+
+            all[server] = kept
+        }
+    }
+
+    /// The newest token of the server's, taken: none if there is none.
+    public fn take(server: String) -> U8[>..]? {
+        return tokens.withLock { all in
+            guard var kept = all[server] else {
+                return none
+            }
+
+            if kept.isEmpty {
+                return none
+            }
+
+            let token = kept.removeLast()
+            all[server] = kept
+            return token
+        }
+    }
+
+    /// How many tokens of the server's are kept.
+    public fn count(server: String) -> Int {
+        return tokens.withLock { all in all[server]?.count ?? 0 }
+    }
+}
+
+extension QuicEngine {
+    /// The first byte of a NEW_TOKEN's token, told apart from a Retry's,
+    /// whose first byte is a connection id's length, 20 at most.
+    static var addressTokenMark: U8 => 0xFF
+
+    /// A NEW_TOKEN's token for a client at the address: the mark, when it
+    /// was made, and an HMAC of both and the address's IP — not its port,
+    /// which a NAT may change — under the key.
+    static fn addressToken(for address: SocketAddress, key: SymmetricKey, at now: Instant) -> U8[>..] {
+        var token: U8[>..] = [QuicEngine.addressTokenMark]
+        appendNumber(&token, now.durationSince(Instant.origin).totalNanoseconds, 8)
+        token.append(contentsOf: QuicEngine.addressTag(token, address, key))
+        return token
+    }
+
+    /// Whether the token is a NEW_TOKEN's of the key for the address, made
+    /// no longer than the lifetime before now.
+    static fn checkAddressToken(_ token: U8[:], address: SocketAddress, key: SymmetricKey, now: Instant, lifetime: Duration) -> Bool {
+        if token.count != 9 + 32 || token[0] != QuicEngine.addressTokenMark {
+            return false
+        }
+
+        let tag = QuicEngine.addressTag(token[0..<9], address, key)
+        if !sameBytes(token[9..<token.count], tag[0..<tag.count]) {
+            return false
+        }
+
+        var made = 0
+        for i in 1..<9 {
+            made = made << 8 | Int(token[i])
+        }
+
+        let age = now.durationSince(Instant.origin).totalNanoseconds - made
+        return age >= 0 && age <= lifetime.totalNanoseconds
+    }
+
+    static fn addressTag(_ head: U8[:], _ address: SocketAddress, _ key: SymmetricKey) -> U8[>..] {
+        var message = head.toArray()
+        message.append(contentsOf: "\(address.ip)".utf8Bytes())
+        return Hmac<Sha256>.authenticationCode(for: message, using: key).bytes
+    }
+}

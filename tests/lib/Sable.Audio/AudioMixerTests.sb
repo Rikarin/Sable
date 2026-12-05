@@ -1,0 +1,106 @@
+module AudioMixerTests
+
+// AudioMixer (Sable.Audio): voices added together, panned, looped, stopped
+// and changed, slots reused, and a render that allocates nothing.
+
+import Sable.Audio
+import Sable.Testing
+
+fn ones(_ frames: Int, channels: Int = 1, rate: Int = 1000) -> AudioBuffer {
+    return AudioBuffer(samples: F32[>..](repeating: 1, count: frames * channels), channels: channels, sampleRate: rate)
+}
+
+@test
+fn voicesAreAddedTogether() {
+    let mixer = AudioMixer(channels: 2, sampleRate: 1000)
+    _ = mixer.play(ones(3, channels: 2), gain: 0.5)
+    _ = mixer.play(ones(8, channels: 2), gain: 0.25)
+    var target = F32[>..](repeating: 9, count: 12)
+    mixer.render(into: &target[0..<target.count])
+    expect(target == [0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25])
+    assertEqual(mixer.playingCount, 1)
+    mixer.gain = 2
+    mixer.render(into: &target[0..<target.count])
+    expect(target == [0.5, 0.5, 0.5, 0.5, 0, 0, 0, 0, 0, 0, 0, 0])
+    assertEqual(mixer.playingCount, 0)
+    assertEqual(mixer.renderedFrames, 12)
+}
+
+@test
+fn monoIsPannedIntoStereoAndCopiedIntoMore() {
+    let stereo = AudioMixer(channels: 2, sampleRate: 1000)
+    _ = stereo.play(ones(1), pan: -1)
+    _ = stereo.play(ones(1), pan: 0)
+    var target = F32[>..](repeating: 0, count: 2)
+    stereo.render(into: &target[0..<target.count])
+    expect((target[0] - (1 + 0.70710677)).abs() < 0.00001 && (target[1] - 0.70710677).abs() < 0.00001)
+    let surround = AudioMixer(channels: 6, sampleRate: 1000)
+    _ = surround.play(ones(2), gain: 0.5)
+    var six = F32[>..](repeating: 0, count: 12)
+    surround.render(into: &six[0..<six.count])
+    expect(six == F32[>..](repeating: 0.5, count: 12))
+}
+
+@test
+fn aLoopingVoicePlaysUntilStopped() {
+    let mixer = AudioMixer(channels: 1, sampleRate: 1000)
+    let voice = mixer.play(AudioBuffer(samples: [1, 2, 3], channels: 1, sampleRate: 1000), looping: true)!
+    var target = F32[>..](repeating: 0, count: 7)
+    mixer.render(into: &target[0..<target.count])
+    expect(target == [1, 2, 3, 1, 2, 3, 1])
+    mixer.setGain(2, of: voice)
+    mixer.render(into: &target[0..<target.count])
+    expect(target == [4, 6, 2, 4, 6, 2, 4])
+    expect(mixer.isPlaying(voice))
+    mixer.stop(voice)
+    expect(!mixer.isPlaying(voice))
+    mixer.render(into: &target[0..<target.count])
+    expect(target == F32[>..](repeating: 0, count: 7))
+}
+
+@test
+fn aSlotIsReusedAndItsOldVoiceIsNotTheNew() {
+    let mixer = AudioMixer(channels: 1, sampleRate: 1000, voices: 2)
+    let a = mixer.play(ones(100))!
+    let b = mixer.play(ones(100))!
+    expect(mixer.play(ones(1)) == none)
+    mixer.stop(a)
+    let c = mixer.play(ones(100))!
+    expect(c != a && !mixer.isPlaying(a) && mixer.isPlaying(c) && mixer.isPlaying(b))
+    // Stopping or changing the old voice leaves the new one be.
+    mixer.stop(a)
+    mixer.setGain(0, of: a)
+    expect(mixer.isPlaying(c))
+    var target = F32[>..](repeating: 0, count: 1)
+    mixer.render(into: &target[0..<target.count])
+    assertEqual(target[0], 2)
+    mixer.stopAll()
+    assertEqual(mixer.playingCount, 0)
+    // An empty sound is over before it starts.
+    expect(!mixer.isPlaying(mixer.play(AudioBuffer(silence: 0, channels: 1, sampleRate: 1000))!))
+}
+
+@test
+fn renderingAllocatesNothing() {
+    let mixer = AudioMixer(channels: 2, sampleRate: 1000)
+    _ = mixer.play(ones(5000), pan: 0.3, looping: true)
+    _ = mixer.play(ones(700, channels: 2), gain: 0.1)
+    var target = F32[>..](repeating: 0, count: 512)
+    let made = allocations(during: () => {
+        for _ in 0..<20 {
+            mixer.render(into: &target[0..<target.count])
+        }
+    })
+
+    expect(made == 0, "\(made) allocations")
+}
+
+@test(traps: "AudioMixer.play: a sound at 2000 for a mixer at 1000")
+fn aSoundAtAnotherRateTraps() {
+    _ = AudioMixer(channels: 1, sampleRate: 1000).play(ones(1, rate: 2000))
+}
+
+@test(traps: "AudioMixer.play: a sound of 2 channels for a mixer of 6")
+fn aSoundOfOtherChannelsTraps() {
+    _ = AudioMixer(channels: 6, sampleRate: 1000).play(ones(1, channels: 2))
+}

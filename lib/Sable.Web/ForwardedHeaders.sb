@@ -1,0 +1,195 @@
+module Sable.Web
+
+import Sable.Net
+import Sable.Net.Http
+import Sable.Web.Server
+
+/// Which of a proxy's `X-Forwarded-*` fields are read, and from which
+/// proxies: ASP.NET Core's `ForwardedHeadersOptions`.
+///
+/// Secure defaults: the fields are believed only from a proxy on loopback
+/// (`knownProxies`, `knownNetworks`), only one proxy's worth of each
+/// (`forwardLimit`), and `X-Forwarded-Host` not at all unless
+/// `allowedHosts` names hosts (a client can send it as easily as a proxy).
+///
+/// ```sable
+/// let options = ForwardedHeadersOptions()
+/// assert(options.forwardLimit == 1 && options.trusts(IpAddress.v4Loopback))
+/// assert(!options.trusts(IpAddress(203, 0, 113, 9)))
+/// ```
+public struct ForwardedHeadersOptions: Sendable {
+    /// Read `X-Forwarded-For`: the client's address.
+    public var forwardFor: Bool = true
+
+    /// Read `X-Forwarded-Proto`: the scheme the client used.
+    public var forwardProto: Bool = true
+
+    /// Read `X-Forwarded-Host`, if it is one of `allowedHosts`.
+    public var forwardHost: Bool = false
+
+    /// The hosts `X-Forwarded-Host` may name (as `HostFilteringOptions`
+    /// matches them).
+    public var allowedHosts: String[>..] = []
+
+    /// How many proxies' entries are taken, from the last; none for every
+    /// one (only where every proxy is known).
+    public var forwardLimit: Int? = 1
+
+    /// The proxies believed, by address.
+    public var knownProxies: IpAddress[>..] = [IpAddress.v4Loopback, IpAddress.v6Loopback]
+
+    /// The networks whose proxies are believed.
+    public var knownNetworks: IpNetwork[>..] = []
+
+    public init() { }
+
+    /// Whether a request from the address is believed.
+    public fn trusts(_ address: IpAddress) -> Bool {
+        let plain = address.canonical
+        for proxy in knownProxies {
+            if proxy.canonical == plain {
+                return true
+            }
+        }
+
+        for network in knownNetworks {
+            if network.contains(plain) {
+                return true
+            }
+        }
+
+        return false
+    }
+}
+
+/// The middleware that reads what a reverse proxy says of the request it
+/// passes on, the client's address, scheme and host, and hands on the
+/// request as the client made it: ASP.NET Core's
+/// `ForwardedHeadersMiddleware`. What was there before is left in the
+/// context's items, as "Sable.Web.OriginalRemoteAddress",
+/// "Sable.Web.OriginalScheme" and "Sable.Web.OriginalHost".
+///
+/// A request that came straight from the client (no connection address,
+/// as a test's) is taken to come from loopback.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.use(ForwardedHeadersMiddleware())
+/// app.get("/") { (context: RequestContext) in "\(context.request.scheme) \(context.request.connection.remoteAddress!)" }
+/// let headers = HttpHeaders([HttpField("X-Forwarded-For", "203.0.113.9"), HttpField("X-Forwarded-Proto", "https")])
+/// let response = await app.handle(HttpServerRequest(.get, "/", headers: headers))
+/// assert(try! await response.body.text() == "https 203.0.113.9:0")
+/// ```
+@immutable
+public final class ForwardedHeadersMiddleware: Middleware {
+    public let options: ForwardedHeadersOptions
+
+    public init(_ options: ForwardedHeadersOptions = ForwardedHeadersOptions()) {
+        self.options = options
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        apply(context)
+        return try await next.run(context)
+    }
+
+    /// The forwarded fields applied to the context's request.
+    public fn apply(_ context: RequestContext) {
+        let request = context.request
+        var connection = request.connection
+        var remote = connection.remoteAddress ?? SocketAddress(IpAddress.v4Loopback, port: 0)
+        if !options.trusts(remote.ip) {
+            return
+        }
+
+        let fors = options.forwardFor ? ForwardedHeadersMiddleware.entries(request.headers, "X-Forwarded-For") : []
+        let protos = options.forwardProto ? ForwardedHeadersMiddleware.entries(request.headers, "X-Forwarded-Proto") : []
+        let hosts = options.forwardHost ? ForwardedHeadersMiddleware.entries(request.headers, "X-Forwarded-Host") : []
+        var scheme = request.scheme
+        var authority = request.authority
+        var changed = false
+
+        // From the last entry, the proxy nearest: each taken while the one
+        // that gave it is believed, up to the limit.
+        var taken = 0
+        var i = 1
+        while options.forwardLimit == none || taken < options.forwardLimit! {
+            let address = i <= fors.count ? fors[fors.count - i] : none
+            let proto = i <= protos.count ? protos[protos.count - i] : none
+            let host = i <= hosts.count ? hosts[hosts.count - i] : none
+            if address == none && proto == none && host == none {
+                break
+            }
+
+            if let text = address {
+                guard let parsed = ForwardedHeadersMiddleware.address(text) else {
+                    break
+                }
+
+                remote = parsed
+            }
+
+            if let text = proto {
+                let lowered = text.asciiLowercased()
+                if lowered != "http" && lowered != "https" {
+                    break
+                }
+
+                scheme = lowered
+            }
+
+            if let text = host {
+                if !HostFilteringOptions(allowedHosts: options.allowedHosts).allows(text) {
+                    break
+                }
+
+                authority = text
+            }
+
+            changed = true
+            taken += 1
+            i += 1
+            if !options.trusts(remote.ip) {
+                break
+            }
+        }
+
+        if !changed {
+            return
+        }
+
+        if let original = connection.remoteAddress {
+            context.setItem("Sable.Web.OriginalRemoteAddress", original)
+        }
+
+        context.setItem("Sable.Web.OriginalScheme", request.scheme)
+        context.setItem("Sable.Web.OriginalHost", request.authority)
+        connection.remoteAddress = remote
+        context.request = request.replacing(scheme: scheme, authority: authority, connection: connection)
+    }
+
+    /// The field's entries, ',' between them, in the order sent.
+    static fn entries(_ headers: HttpHeaders, _ name: String) -> String[>..] {
+        var found: String[>..] = []
+        for value in headers.values(for: name) {
+            for part in value.split(',') {
+                let text = part.trimmed().toString()
+                if !text.isEmpty {
+                    found.append(text)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// An entry of `X-Forwarded-For`: an address, with its port or not
+    /// ("203.0.113.9", "203.0.113.9:4711", "[2001:db8::1]:4711", "2001:db8::1").
+    static fn address(_ text: String) -> SocketAddress? {
+        if let address = try? IpAddress.parse(text) {
+            return SocketAddress(address, port: 0)
+        }
+
+        return try? SocketAddress.parse(text)
+    }
+}

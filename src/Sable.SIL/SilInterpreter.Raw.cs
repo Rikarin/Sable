@@ -80,6 +80,30 @@ public sealed partial class SilInterpreter {
         return at;
     }
 
+    /// <summary>
+    ///     A block holding a value it does not own, as a field does: its
+    ///     address, for a place that has none of its own here. Freed, it
+    ///     lets go of nothing.
+    /// </summary>
+    long Mirror(SilType type, object? value) {
+        var element = Concrete(type);
+        var at = (_rawNext + 15) / 16 * 16;
+        var size = Math.Max(TypeLayout.Stride(element), 1);
+        _rawNext = at + size + 16;
+        var block = new RawBlock(at, size);
+        _rawBlocks.Add(at, block);
+        if (value is not null) {
+            if (Encode(element, value) is { } bytes) {
+                bytes.CopyTo(block.Bytes, 0);
+                Array.Fill(block.Written, true, 0, bytes.Length);
+            } else {
+                block.Values[0] = (element, value);
+            }
+        }
+
+        return at;
+    }
+
     void EndLoan() {
         if (!_loans.TryPop(out var loan) || loan.Block is not { } block) {
             return;
@@ -420,6 +444,9 @@ public sealed partial class SilInterpreter {
     /// <summary>Blocks retired, and freed of them (Runtime.memoryStatistic 10 and 11).</summary>
     long _blocksRetired, _blocksReclaimed;
 
+    /// <summary>The global epoch, as Runtime.epochAdvance moves it on.</summary>
+    long _epoch;
+
     /// <summary>
     ///     An epoch, interpreted: one thread runs every task, so a block
     ///     retired while it is pinned is freed as it unpins, when no pinned
@@ -457,6 +484,14 @@ public sealed partial class SilInterpreter {
                 }
 
                 return null;
+
+            case "epoch_advance":
+                // No thread but this one can be pinned: unpinned, it moves on.
+                if (_epochDepth == 0) {
+                    _epoch++;
+                }
+
+                return _epoch;
 
             default:
                 throw new InvalidOperationException($"unknown builtin {builtin.Name}");

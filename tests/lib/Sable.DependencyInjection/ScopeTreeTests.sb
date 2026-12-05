@@ -1,0 +1,239 @@
+module ScopeTreeTests
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Testing
+
+import InjectionSupport
+
+final class Unit: Disposable {
+    let record: Record
+    let name: String
+
+    init(_ record: Record, _ name: String) {
+        self.record = record
+        self.name = name
+    }
+
+    fn dispose() { record.add("disposed \(name)") }
+}
+
+@test
+fn aScopeBegunInAnotherMakesItsOwn() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped(Unit.self) { _scope in Unit(record, "unit") }
+    (try! services.build()).withScope { outer in
+        let mine = try! outer.resolve(Unit.self)
+        expect(outer.parent == none && outer.tag == none)
+        outer.withScope { inner in
+            expect(inner.parent === outer)
+            expect((try! inner.resolve(Unit.self)) !== mine)
+        }
+
+        assertEqual(record.all, "disposed unit")
+    }
+
+    assertEqual(record.all, "disposed unit disposed unit")
+}
+
+@test
+fn aTaggedServiceIsSharedInItsScopeAndThoseBegunInIt() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped(Unit.self, tag: "request") { _scope in Unit(record, "request") }
+    let provider = try! services.build()
+    provider.withScope(tag: "request") { request in
+        assertEqual(request.tag, "request")
+        let unit = try! request.resolve(Unit.self)
+        request.withScope { inner in
+            inner.withScope(tag: "other") { innermost in
+                expect((try! innermost.resolve(Unit.self)) === unit)
+            }
+        }
+
+        assertEqual(record.all, "")
+    }
+
+    assertEqual(record.all, "disposed request")
+    provider.withScope(tag: "request") { request in
+        request.withScope { inner in
+            let made = try! inner.resolve(Unit.self)
+            expect(made === (try! request.resolve(Unit.self)))
+        }
+
+        // Made in the inner one, it is still the request's.
+        assertEqual(record.all, "disposed request")
+    }
+
+    assertEqual(record.all, "disposed request disposed request")
+}
+
+@test
+fn aTaggedServiceWithNoScopeOfItsTagIsSaid() {
+    var services = ServiceCollection()
+    services.addScoped(Int.self, tag: "request") { _scope in 1 }
+    provider(services).withScope { scope in
+        let error = expectThrows(ServiceError.self) { _ = try scope.resolve(Int.self) }
+        assertEqual(error?.description() ?? "", "Int is shared in a scope tagged \"request\", and was asked for in none")
+    }
+}
+
+fn provider(_ services: ServiceCollection) -> ServiceProvider {
+    return try! services.build()
+}
+
+protocol Handles { }
+
+@injectable
+final class Handler: Handles {
+    let unit: Unit
+    init(unit: Unit) { self.unit = unit }
+}
+
+@test
+fn taggedAndTypedRegistrations() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped(Unit.self, tag: "job") { _scope in Unit(record, "job") }
+    services.addScoped(Handler.self, tag: "job")
+    services.addScoped((any Handles).self, Handler.self, tag: "job")
+    (try! services.build()).withScope(tag: "job") { job in
+        let handling = try! job.resolve(Handler.self)
+        job.withScope { inner in
+            expect((try! inner.resolve(Handler.self)) === handling)
+            expect((try! inner.resolve((any Handles).self)) as! Handler !== handling)
+        }
+    }
+
+    // A singleton may still not hold one.
+    var held = ServiceCollection()
+    held.addScoped(Unit.self, tag: "job") { _scope in Unit(record, "job") }
+    held.add(ServiceDescriptor.of(Handler.self, .Singleton))
+    expect(problems(held).contains("a singleton would hold a scoped service: ScopeTreeTests.Handler -> ScopeTreeTests.Unit"))
+}
+
+@test
+fn aScopeMayAddRegistrationsOfItsOwn() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addSingleton(String.self, value: "app")
+    services.addScoped(Unit.self) { _scope in Unit(record, "app") }
+    services.addSingleton(Int[>..].self) { scope in [(try scope.resolve(String.self)).count] }
+    let provider = try! services.build()
+    try! provider.withScope(adding: { added in
+        added.addSingleton(String.self, value: "scope")
+        added.add(ServiceDescriptor.of(Unit.self, .Singleton) { _scope in Unit(record, "own singleton") })
+        added.addTransient(Int.self, key: "length") { scope in (try scope.resolve(String.self)).count }
+    }) { scope in
+        // Its own before the provider's.
+        assertEqual(try! scope.resolve(String.self), "scope")
+        assertEqual(try! scope.resolveAll(String.self), ["app", "scope"])
+        assertEqual(try! scope.resolve(Int.self, key: "length"), 5)
+
+        // The provider's singleton is made of the provider's registrations.
+        assertEqual(try! scope.resolve(Int[>..].self), [3])
+        assertEqual((try! scope.resolve(Unit.self)).name, "own singleton")
+    }
+
+    // Its singletons are its own, disposed as it ends.
+    assertEqual(record.all, "disposed own singleton")
+    expect(!provider.contains(Int.self, key: "length"))
+    assertEqual(try! provider.resolve(String.self), "app")
+    assertEqual(try! provider.resolve(Int[>..].self), [3])
+}
+
+@test
+fn aScopesOwnRegistrationsAreChecked() {
+    let provider = try! ServiceCollection().build()
+    let error = expectThrows(ServiceError.self) {
+        try provider.withScope(adding: { added in
+            added.add(ServiceDescriptor.of(String.self, .Transient, from: [ServiceDependency(Int.self)]) { _scope in "" })
+        }) { _scope in }
+    }
+
+    expect((error?.description() ?? "").contains("nothing provides Int: String -> Int"))
+    let waiting = expectThrows(ServiceError.self) {
+        try provider.withScope(adding: { $0.addSingleton(Int.self) { _scope in
+            await Task.yield()
+            return 1
+        } }) { _scope in }
+    }
+
+    expect((waiting?.description() ?? "").contains("must be waited for"))
+}
+
+@test
+fn aScopeInAScopeMayAddRegistrationsAndTagsReachThrough() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped(Unit.self, tag: "outer") { _scope in Unit(record, "outer") }
+    services.addSingleton(Int.self, value: 1)
+    let provider = try! services.build()
+    provider.withScope(tag: "outer") { outer in
+        let unit = try! outer.resolve(Unit.self)
+        try! outer.withScope(tag: "inner", adding: { $0.addScoped(Int.self) { _scope in 2 } }) { inner in
+            assertEqual(try! inner.resolve(Int.self), 2)
+            expect((try! inner.resolve(Unit.self)) === unit)
+            try! inner.withScope(adding: { $0.addSingleton(Int.self, value: 3) }) { innermost in
+                assertEqual(try! innermost.resolveAll(Int.self), [1, 2, 3])
+            }
+        }
+
+        assertEqual(try! outer.resolve(Int.self), 1)
+    }
+}
+
+@test
+fn aScopeEndsAsItsClosureThrows() {
+    let record = Record()
+    var services = ServiceCollection()
+    services.addScoped(Unit.self) { _scope in Unit(record, "u") }
+    let provider = try! services.build()
+    expectThrows(saying: "out") {
+        try provider.withScope(adding: { _ in }) { scope in
+            _ = try scope.resolve(Unit.self)
+            throw TestError("out")
+        }
+    }
+
+    assertEqual(record.all, "disposed u")
+    provider.withScope { scope in
+        expectThrows(saying: "in") {
+            try scope.withScope(adding: { _ in }) { inner in
+                _ = try inner.resolve(Unit.self)
+                throw TestError("in")
+            }
+        }
+
+        assertEqual(record.all, "disposed u disposed u")
+    }
+}
+
+@test
+async fn anAsyncScopeMayBeTagged() {
+    var services = ServiceCollection()
+    services.addScoped(Int[>..].self, tag: "t") { _scope in [1] }
+    let provider = try! services.build()
+    let got = await provider.withAsyncScope(tag: "t") { scope in try! scope.resolve(Int[>..].self) }
+    assertEqual(got, [1])
+}
+
+@test
+fn anOpenGenericOfAScopesProviderIsClosedApart() {
+    var services = ServiceCollection()
+    services.addScoped(open: Repository.self, MemoryRepository.self)
+    services.addScoped(Connection.self)
+    let provider = try! services.build()
+    try! provider.withScope(adding: { $0.addTransient(open: Log.self, Log.self) }) { scope in
+        let orders = try! scope.resolve((any Repository<Order>).self) as! MemoryRepository<Order>
+        assertEqual(orders.describe(), "InjectionSupport.Order by InjectionSupport.MemoryRepository<InjectionSupport.Order>")
+        expect(orders === (try! scope.resolve((any Repository<Order>).self) as! MemoryRepository<Order>))
+        expect(orders.isOn(try! scope.resolve(Connection.self)))
+    }
+
+    // What the scope added is not the provider's.
+    provider.withScope { scope in
+        expectThrows(ServiceError.self) { _ = try scope.resolve((any Repository<Order>).self) }
+    }
+}

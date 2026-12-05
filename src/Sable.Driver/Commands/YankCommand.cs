@@ -15,14 +15,14 @@ public sealed class YankCommand : PackageCommand {
         }
 
         var undo = rest.Remove("--undo");
-        if (rest is not [var specification] || specification.IndexOf('@', 1) is not (> 0 and var at)
-            || !SemVersion.TryParse(specification[(at + 1)..], out var version, out _)) {
+        if (rest is not [var specification] || Manifest.SplitSpecification(specification) is not (var name, { } versionText)
+            || !SemVersion.TryParse(versionText, out var version, out _)) {
             return BadUsage();
         }
 
         return Guard(() => {
             var directory = Workspace.FindManifestDirectory(Directory.GetCurrentDirectory());
-            PackageOperations.Yank(directory is null ? null : LoadWorkspace(), Environment, specification[..at], version, undo,
+            PackageOperations.Yank(directory is null ? null : LoadWorkspace(), Environment, name, version, undo,
                 location is null ? null : Environment.Open(location));
             return 0;
         });

@@ -218,6 +218,11 @@ public sealed partial class LlvmEmitter {
                             Own(true, made.Element, operands[0]);
                         }
 
+                        // The copy may have tested its references in blocks of its own: the turn ends in the last.
+                        if (_currentLabel != loop) {
+                            _out.Replace($"[ {next}, %{loop} ]", $"[ {next}, %{_currentLabel} ]");
+                        }
+
                         Line($"{next} = add nuw nsw i64 {index}, 1");
                         Line($"{more} = icmp slt i64 {next}, {made.Count}");
                         Line($"br i1 {more}, label %{loop}, label %{done}");

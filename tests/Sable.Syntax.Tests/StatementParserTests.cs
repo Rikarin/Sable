@@ -25,8 +25,40 @@ public sealed class StatementParserTests {
     [InlineData("any(x)", "(ExpressionStatement (Invocation (IdentifierName any) (ArgumentList (Argument (IdentifierName x)))))")]
     [InlineData("let q = open + 1", "(LocalDeclarationStatement let (VariableDeclarator (BindingPattern q) (EqualsValueClause = (Binary (IdentifierName open) + (Literal 1)))))")]
     [InlineData("items.forEach { set($0) }", "(ExpressionStatement (Invocation (MemberAccess (IdentifierName items) . (IdentifierName forEach)) (BraceClosure (ExpressionStatement (Invocation (IdentifierName set) (ArgumentList (Argument (ImplicitParameter $ 0))))))))")]
+    // #503: a trailing closure that reads 'set' is not an accessor block.
+    [InlineData("run { set }", "(ExpressionStatement (Invocation (IdentifierName run) (BraceClosure (ExpressionStatement (IdentifierName set)))))")]
+    [InlineData("items.map { get }", "(ExpressionStatement (Invocation (MemberAccess (IdentifierName items) . (IdentifierName map)) (BraceClosure (ExpressionStatement (IdentifierName get)))))")]
+    [InlineData("run { set(value) }", "(ExpressionStatement (Invocation (IdentifierName run) (BraceClosure (ExpressionStatement (Invocation (IdentifierName set) (ArgumentList (Argument (IdentifierName value))))))))")]
     public void AWordThatBeginsNoExpressionIsAName(string source, string expected) =>
         Assert.Equal(expected, Parse(source));
+
+    // #544: so are 'convenience', 'associatedtype', 'unchecked', and
+    // 'comptime' where no brace follows it.
+    [Theory]
+    [InlineData("convenience")]
+    [InlineData("associatedtype")]
+    [InlineData("unchecked")]
+    [InlineData("comptime")]
+    public void AContextualKeywordIsANameInAnExpression(string word) {
+        Assert.Equal(
+            $"(LocalDeclarationStatement let (VariableDeclarator (BindingPattern n) (EqualsValueClause = (Binary (IdentifierName {word}) + (Literal 1)))))",
+            Parse($"let n = {word} + 1")
+        );
+        Assert.Equal(
+            $"(ExpressionStatement (Invocation (IdentifierName f) (ArgumentList (Argument (IdentifierName {word})))))",
+            Parse($"f({word})")
+        );
+        Assert.Equal(
+            $"(ExpressionStatement (Assignment (IdentifierName {word}) = (Literal 2)))",
+            Parse($"{word} = 2")
+        );
+    }
+
+    [Fact]
+    public void ComptimeBeforeABraceIsStillABlock() {
+        Assert.StartsWith("(ComptimeStatement comptime (Block", Parse("comptime { let x = 1 }"), StringComparison.Ordinal);
+        Assert.Contains("(Cast (IdentifierName x) unchecked as", Parse("let y = x unchecked as U8"), StringComparison.Ordinal);
+    }
 
     [Fact]
     public void ParsesLocalBinding() =>
@@ -229,6 +261,43 @@ public sealed class StatementParserTests {
         Assert.NotNull(doStatement.Catches[0].Pattern);
         Assert.Null(doStatement.Catches[1].Pattern);
     }
+
+    // #543: the brace after 'catch e' or 'catch E.Case' is the catch's body;
+    // a record pattern there, or where a brace opens a body elsewhere, is
+    // known by what follows its closing brace.
+    [Theory]
+    [InlineData(
+        "do { } catch e { print(e) }",
+        "(BindingPattern e)"
+    )]
+    [InlineData(
+        "do { } catch Bad.Oops { }",
+        "(UnionCasePattern (SimpleNameType Bad) . Oops)"
+    )]
+    [InlineData(
+        "do { } catch e {\n    print(e)\n} catch Bad.Oops where x { }",
+        "(BindingPattern e)"
+    )]
+    [InlineData(
+        "do { } catch Bad { code } { print(code) }",
+        "(RecordPattern (SimpleNameType Bad) (FieldPattern code))"
+    )]
+    [InlineData(
+        "do { } catch Bad { code } where code > 1 { }",
+        "(RecordPattern (SimpleNameType Bad) (FieldPattern code))"
+    )]
+    public void ABraceAfterACatchPatternIsTheBody(string source, string pattern) {
+        var doStatement = Assert.IsType<DoStatementSyntax>(ParseRoot(source));
+        Assert.Equal(pattern, TreeDump.Dump(doStatement.Catches[0].Pattern!));
+        Assert.NotNull(doStatement.Catches[0].Body);
+    }
+
+    [Theory]
+    [InlineData("if case Point { x: 0 } = p { }", "(RecordPattern (SimpleNameType Point) (FieldPattern x (LiteralPattern 0)))")]
+    [InlineData("while case Point { x } = next() { }", "(RecordPattern (SimpleNameType Point) (FieldPattern x))")]
+    [InlineData("let n = match p { case Point { x } => x\n default => 0 }", "(RecordPattern (SimpleNameType Point) (FieldPattern x))")]
+    public void ARecordPatternBeforeABodyIsStillOne(string source, string pattern) =>
+        Assert.Contains(pattern, Parse(source), StringComparison.Ordinal);
 
     [Fact]
     public void ParsesSwitchWithFallthrough() {

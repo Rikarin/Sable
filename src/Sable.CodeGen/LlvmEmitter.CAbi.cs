@@ -127,10 +127,14 @@ public sealed partial class LlvmEmitter {
         return arguments;
     }
 
-    /// <summary>How C passes a value of the type as an argument, were the registers never to run out.</summary>
+    /// <summary>
+    ///     How C passes a value of the type as an argument, were the registers
+    ///     never to run out. A mask of more than 32 lanes, which C has no type
+    ///     for, is the integer of its bits, as Sable passes it (<see cref="MaskBits" />).
+    /// </summary>
     CType CArgument(SilType type) {
         if (type is not StructType structure) {
-            return new(CPassing.Direct, Type(type), Extension(type));
+            return new(CPassing.Direct, MaskBits(type) is { } bits ? $"i{bits}" : Type(type), Extension(type));
         }
 
         if (IsPointer(structure)) {
@@ -370,7 +374,7 @@ public sealed partial class LlvmEmitter {
             // The runtime's own functions are declared already, one the module
             // exports is defined here, and a C symbol is declared once.
             if (!indirect && !Declarations.Contains($"@{symbol}(", StringComparison.Ordinal) && !MathDeclarations.Contains($"@{symbol}(", StringComparison.Ordinal) && !RuntimeCallDeclarations.Contains($"@{symbol}(", StringComparison.Ordinal) && !module.Exports.ContainsValue(symbol) && declared.Add(symbol)) {
-                text.Append($"declare {cResult} @\"{symbol}\"({string.Join(", ", cParameters)})\n");
+                text.Append($"declare {cResult} @\"{symbol}\"({string.Join(", ", cParameters)}){WasmImport(symbol)}\n");
             }
 
             // Sable's signature: a struct held in memory (one with an inline
@@ -379,7 +383,7 @@ public sealed partial class LlvmEmitter {
             var placed = ReturnsInMemory(type);
             text.Append($"define internal {(placed ? "void" : Type(type.Result))} @{Global(name)}(")
                 .Append(string.Join(", ", (placed ? ["ptr noalias %result.place"] : Array.Empty<string>())
-                    .Concat(type.Parameters.Select((p, i) => $"{ValueType(p)} {(i < codeParameters ? "%code" : $"%a{i - codeParameters}")}"))))
+                    .Concat(type.Parameters.Select((p, i) => $"{ParameterType(p)} {(i < codeParameters ? "%code" : $"%a{i - codeParameters}")}"))))
                 .Append(") alwaysinline {\nentry:\n");
             if (indirect) {
                 text.Append("  %target = inttoptr i64 %code to ptr\n");
@@ -476,16 +480,46 @@ public sealed partial class LlvmEmitter {
     }
 
     /// <summary>
+    ///     A function the module's WebAssembly host gives it (<c>@extern("js")</c>),
+    ///     whose symbol is its import's module and name, <c>env.requestFrame</c>:
+    ///     what wasm-ld imports it as, needing no definition of it. Nothing
+    ///     for a C symbol, which has no dot.
+    /// </summary>
+    static string WasmImport(string symbol) =>
+        symbol.IndexOf('.') is var dot and > 0
+            ? $" \"wasm-import-module\"=\"{symbol[..dot]}\" \"wasm-import-name\"=\"{symbol[(dot + 1)..]}\""
+            : "";
+
+    /// <summary>
     ///     The module's functions C calls: each a wrapper of C's signature,
-    ///     by the C name, that takes what C passes and calls the function.
+    ///     by the C name, that takes what C passes and calls the function. On
+    ///     WebAssembly each is an export of the module by that name too: the
+    ///     host, a page's JavaScript or an engine's embedder, is what calls it.
     /// </summary>
     string ExportedFunctions(SilModule module) {
         var text = new StringBuilder();
+        var wasmExports = new List<string>();
         foreach (var (name, symbol) in module.Exports) {
             if (module.Find(name) is { } function && (_reachable?.Contains(name) ?? true)) {
                 // A Windows DLL exports only what is marked so.
-                ExportedFunction(text, name, function.Type, (_windows && module.IsLibrary ? "dllexport " : ""), $"\"{symbol}\"");
+                ExportedFunction(text, name, function.Type, (_windows && module.IsLibrary ? "dllexport " : ""), $"\"{symbol}\"",
+                    IsWasm ? $" \"wasm-export-name\"=\"{symbol}\"" : "");
+                if (IsWasm) {
+                    wasmExports.Add($"\"{symbol}\"");
+                }
             }
+        }
+
+        // The browser's 'main' (MainShim).
+        if (_target.Platform == NativePlatform.Browser && module.EntryPoint is { } entry && module.Find(entry) is not null) {
+            wasmExports.Add("\"sable.browser.main\"");
+        }
+
+        // What the module exports, kept through link-time optimisation:
+        // wasm-ld sees no 'wasm-export-name' in bitcode before LTO has
+        // internalised, and dropped, what it did not know was used.
+        if (wasmExports.Count > 0) {
+            text.Append($"@llvm.compiler.used = appending global [{wasmExports.Count} x ptr] [{string.Join(", ", wasmExports.Select(static s => "ptr @" + s))}], section \"llvm.metadata\"\n\n");
         }
 
         // Those given to C by their addresses, which C may call on any thread too.
@@ -498,7 +532,7 @@ public sealed partial class LlvmEmitter {
         return text.ToString();
     }
 
-    void ExportedFunction(StringBuilder text, string name, FunctionType type, string linkage, string symbol) {
+    void ExportedFunction(StringBuilder text, string name, FunctionType type, string linkage, string symbol, string attributes = "") {
         var result = CResult(type.Result);
         var arguments = CArguments(type.Parameters, indirectResult: result is null);
         var cParameters = new List<string>();
@@ -508,7 +542,7 @@ public sealed partial class LlvmEmitter {
 
         cParameters.AddRange(arguments.Select(static (a, i) => $"{a.Coerced}{(a.Attributes.Length > 0 ? " " + a.Attributes : "")} %c{i}"));
         var cResult = result is null ? "void" : $"{(result.Attributes.Length > 0 ? result.Attributes + " " : "")}{result.Coerced}";
-        text.Append($"define {linkage}{cResult} @{symbol}({string.Join(", ", cParameters)}) {{\nentry:\n  call void @sable_foreign_enter()\n");
+        text.Append($"define {linkage}{cResult} @{symbol}({string.Join(", ", cParameters)}){attributes} {{\nentry:\n  call void @sable_foreign_enter()\n");
 
         // A struct held in memory (one with an inline array) is passed as the
         // address of its storage, and one returned is written where it is given.
@@ -537,7 +571,7 @@ public sealed partial class LlvmEmitter {
                     text.Append($"  %a{i} = load {Type(parameter)}, ptr %s{i}\n");
                     break;
                 case CPassing.Direct:
-                    passed.Add($"{Type(parameter)} %c{i}");
+                    passed.Add($"{ParameterType(parameter)} %c{i}");
                     continue;
                 default:
                     if (inMemory) {

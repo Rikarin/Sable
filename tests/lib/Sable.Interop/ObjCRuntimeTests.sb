@@ -1,0 +1,304 @@
+module ObjCRuntimeTests
+
+// ObjCRuntime, ObjCClassDefinition and ObjCType (Sable.Interop): Objective-C
+// classes defined at run time, whose methods are Sable functions that
+// Foundation calls. Objective-C's runtime is macOS's: elsewhere what needs it
+// is skipped, and only the encodings and the error it is loaded with run. Run with
+//     tools/stdlib-coverage.sh Sable.Interop
+
+import Sable.Interop
+import Sable.Testing
+
+let notMacOS = "Objective-C's runtime and Foundation are macOS's"
+
+fn isMacOS() -> Bool => Platform.operatingSystem == .MacOS
+
+// What an object of a class defined here stands for: a number, and a count of
+// those let go of, which a leak would leave short.
+final class Item {
+    let value: I64
+    let released: Atomic<Int>
+
+    init(_ value: I64, _ released: Atomic<Int>) {
+        self.value = value
+        self.released = released
+    }
+
+    deinit {
+        released.add(1)
+    }
+}
+
+struct Point {
+    var x: F64
+    var y: F64
+}
+
+struct Size {
+    var width: F64
+    var height: F64
+}
+
+struct Rect {
+    var origin: Point
+    var size: Size
+}
+
+fn rectType() -> ObjCType {
+    return .Structure(name: "CGRect", fields: [.Structure(name: "CGPoint", fields: [.F64, .F64]), .Structure(name: "CGSize", fields: [.F64, .F64])])
+}
+
+fn runtime() -> ObjCRuntime {
+    unsafe {
+        return try! ObjCRuntime.load()
+    }
+}
+
+fn foundation() {
+    unsafe {
+        _ = try! DynamicLibrary.open("/System/Library/Frameworks/Foundation.framework/Foundation")
+    }
+}
+
+fn value(of object: ObjCObject) -> I64 {
+    return runtime().attached(to: object, as: Item.self)!.value
+}
+
+// - (NSComparisonResult)compare:(id)other, which NSArray's sort calls.
+fn compare(_ me: ObjCObject, _ command: ObjCSelector, _ other: ObjCObject) -> I64 {
+    let (a, b) = (value(of: me), value(of: other))
+    return a < b ? -1 : a > b ? 1 : 0
+}
+
+// - (id)copyWithZone:(NSZone *)zone, NSCopying's, which NSDictionary calls on a key.
+fn copyWithZone(_ me: ObjCObject, _ command: ObjCSelector, _ zone: RawPtr<Opaque>) -> ObjCObject {
+    return runtime().retain(me)
+}
+
+// - (id)plus:(id)other: a new object of the sum, autoreleased as a method's result is.
+fn plus(_ me: ObjCObject, _ command: ObjCSelector, _ other: ObjCObject) -> ObjCObject {
+    let objc = runtime()
+    let item = objc.attached(to: me, as: Item.self)!
+    let sum = make(objc, objc.classOf(me), item.value + value(of: other), item.released)
+    unsafe {
+        let autorelease: (ObjCObject, ObjCSelector) -> ObjCObject = objc.messageSender()
+        return autorelease(sum, objc.selector("autorelease"))
+    }
+}
+
+// - (NSRect)inset:(NSRect)rect by:(F64)amount, a struct by value each way.
+fn inset(_ me: ObjCObject, _ command: ObjCSelector, _ rect: Rect, _ amount: F64) -> Rect {
+    return Rect(origin: Point(x: rect.origin.x + amount, y: rect.origin.y + amount),
+        size: Size(width: rect.size.width - 2.0 * amount, height: rect.size.height - 2.0 * amount))
+}
+
+// - (NSSize)half:(NSSize)size, a struct returned in registers.
+fn half(_ me: ObjCObject, _ command: ObjCSelector, _ size: Size) -> Size {
+    return Size(width: size.width / 2.0, height: size.height / 2.0)
+}
+
+// + (NSInteger)answer, a class method.
+fn answer(_ me: ObjCObject, _ command: ObjCSelector) -> I64 {
+    return 42
+}
+
+fn make(_ objc: ObjCRuntime, _ objcClass: ObjCClass, _ value: I64, _ released: Atomic<Int>) -> ObjCObject {
+    unsafe {
+        let send: (ObjCObject, ObjCSelector) -> ObjCObject = objc.messageSender()
+        let made = send(send(objcClass.object, objc.selector("alloc")), objc.selector("init"))
+        objc.attach(Item(value, released), to: made)
+        return made
+    }
+}
+
+// A subclass of NSObject, of the name, conforming to NSCopying, whose methods
+// are those above.
+fn defineNumber(_ objc: ObjCRuntime, _ name: String) -> ObjCClass {
+    foundation()
+    let definition = try! objc.defineClass(name, superclass: objc.classNamed("NSObject")!)
+    unsafe {
+        try! definition.addMethod(objc.selector("compare:"), cFunction(compare), types: ObjCType.method(returning: .I64, .Object))
+        try! definition.addMethod(objc.selector("copyWithZone:"), cFunction(copyWithZone), types: ObjCType.method(returning: .Object, .Pointer(to: .Void)))
+        try! definition.addMethod(objc.selector("plus:"), cFunction(plus), types: ObjCType.method(returning: .Object, .Object))
+        try! definition.addMethod(objc.selector("inset:by:"), cFunction(inset), types: ObjCType.method(returning: rectType(), rectType(), .F64))
+        let size = ObjCType.Structure(name: "CGSize", fields: [.F64, .F64])
+        try! definition.addMethod(objc.selector("half:"), cFunction(half), types: ObjCType.method(returning: size, size))
+        try! definition.addClassMethod(objc.selector("answer"), cFunction(answer), types: ObjCType.method(returning: .I64))
+    }
+
+    try! definition.addProtocol(objc.protocolNamed("NSCopying")!)
+    return definition.register()
+}
+
+@test
+fn aTypeIsEncodedAsTheRuntimeWritesIt() {
+    let all: ObjCType[>..] = [.Void, .Object, .Class, .Selector, .Bool, .I8, .U8, .I16, .U16, .I32, .U32, .I64, .U64, .F32, .F64, .CString]
+    expect(all.map { $0.encoding }.joined() == "v@#:BcCsSiIqQfd*")
+    expect(ObjCType.Pointer(to: .Pointer(to: .I32)).encoding == "^^i")
+    expect(rectType().encoding == "{CGRect={CGPoint=dd}{CGSize=dd}}")
+    expect(ObjCType.Structure(name: "Empty", fields: []).encoding == "{Empty=}")
+}
+
+@test
+fn aMethodsTypesBeginWithTheReceiverAndTheSelector() {
+    expect(ObjCType.method(returning: .Void) == "v@:")
+    expect(ObjCType.method(returning: .I64, .Object) == "q@:@")
+    expect(ObjCType.method(returning: rectType(), rectType(), .F64) == "{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}d")
+}
+
+@test
+fn theRuntimeIsLoadedWhereThereIsOne() {
+    unsafe {
+        if isMacOS() || Platform.operatingSystem == .IOS {
+            let objc = try! ObjCRuntime.load()
+            expect(objc.name(of: objc.classNamed("NSObject")!) == "NSObject")
+            expect(objc.classNamed("NoSuchClassAnywhere") == none)
+            expect(objc.protocolNamed("NoSuchProtocolAnywhere") == none)
+        } else {
+            let failed = expectThrows(LibraryError.self) { _ = try ObjCRuntime.load() }
+            // Loading again says the same: the outcome is kept.
+            let again = expectThrows(LibraryError.self) { _ = try ObjCRuntime.load() }
+            expect(failed == again)
+            expect(failed!.description().contains("Apple"))
+        }
+    }
+}
+
+@test
+fn foundationCallsTheMethodsOfAClassDefinedInSable() throws {
+    try skip(if: !isMacOS(), notMacOS)
+    let objc = runtime()
+    let number = defineNumber(objc, "SableTestsNumber")
+    let released = Atomic<Int>(0)
+    expect(objc.conforms(number, to: objc.protocolNamed("NSCopying")!))
+    expect(objc.name(of: number) == "SableTestsNumber")
+    expect(objc.superclass(of: number) == objc.classNamed("NSObject"))
+    expect(objc.classNamed("SableTestsNumber") == number)
+
+    objc.withAutoreleasePool {
+        let numbers = [make(objc, number, 3, released), make(objc, number, 1, released), make(objc, number, 2, released)]
+        expect(objc.classOf(numbers[0]) == number)
+        unsafe {
+            // NSArray's sort sends compare: to the objects.
+            let arrayOf: (ObjCObject, ObjCSelector, RawPtr<ObjCObject>, U64) -> ObjCObject = objc.messageSender()
+            let array = numbers.withPointer { arrayOf(objc.classNamed("NSArray")!.object, objc.selector("arrayWithObjects:count:"), $0, 3) }
+            let sortedBy: (ObjCObject, ObjCSelector, ObjCSelector) -> ObjCObject = objc.messageSender()
+            let sorted = sortedBy(array, objc.selector("sortedArrayUsingSelector:"), objc.selector("compare:"))
+            let at: (ObjCObject, ObjCSelector, U64) -> ObjCObject = objc.messageSender()
+            expect([0, 1, 2].map { value(of: at(sorted, objc.selector("objectAtIndex:"), U64($0))) } == [1, 2, 3])
+
+            // NSDictionary copies its key: NSCopying's copyWithZone:.
+            let dictionaryOf: (ObjCObject, ObjCSelector, ObjCObject, ObjCObject) -> ObjCObject = objc.messageSender()
+            let dictionary = dictionaryOf(objc.classNamed("NSDictionary")!.object, objc.selector("dictionaryWithObject:forKey:"), numbers[1], numbers[0])
+            let lookUp: (ObjCObject, ObjCSelector, ObjCObject) -> ObjCObject = objc.messageSender()
+            expect(lookUp(dictionary, objc.selector("objectForKey:"), numbers[0]) == numbers[1])
+
+            // NSObject's performSelector:withObject: sends plus:, whose result
+            // is autoreleased.
+            let perform: (ObjCObject, ObjCSelector, ObjCSelector, ObjCObject) -> ObjCObject = objc.messageSender()
+            expect(value(of: perform(numbers[0], objc.selector("performSelector:withObject:"), objc.selector("plus:"), numbers[2])) == 5)
+            let responds: (ObjCObject, ObjCSelector, ObjCSelector) -> U8 = objc.messageSender()
+            expect(responds(numbers[0], objc.selector("respondsToSelector:"), objc.selector("plus:")) != 0)
+            expect(responds(numbers[0], objc.selector("respondsToSelector:"), objc.selector("minus:")) == 0)
+        }
+
+        for made in numbers {
+            objc.release(made)
+        }
+    }
+
+    // Every object deallocated, the sum the pool held too, and each one's Item with it.
+    expect(released.load() == 4)
+}
+
+@test
+fn aStructCrossesByValueEachWay() throws {
+    try skip(if: !isMacOS(), notMacOS)
+    let objc = runtime()
+    let number = defineNumber(objc, "SableTestsGeometry")
+    let released = Atomic<Int>(0)
+    let made = make(objc, number, 0, released)
+    unsafe {
+        // 32 bytes, returned in memory on x86-64 (objc_msgSend_stret), in d0-d3 on arm64.
+        let insetBy: (ObjCObject, ObjCSelector, Rect, F64) -> Rect = objc.structureMessageSender()
+        let rect = insetBy(made, objc.selector("inset:by:"), Rect(origin: Point(x: 1.0, y: 2.0), size: Size(width: 10.0, height: 20.0)), 1.5)
+        expect([rect.origin.x, rect.origin.y, rect.size.width, rect.size.height] == [2.5, 3.5, 7.0, 17.0])
+        let halved: (ObjCObject, ObjCSelector, Size) -> Size = objc.messageSender()
+        let size = halved(made, objc.selector("half:"), Size(width: 3.0, height: 5.0))
+        expect([size.width, size.height] == [1.5, 2.5])
+        let answerOf: (ObjCObject, ObjCSelector) -> I64 = objc.messageSender()
+        expect(answerOf(number.object, objc.selector("answer")) == 42)
+    }
+
+    objc.release(made)
+    expect(released.load() == 1)
+}
+
+@test
+fn aSubclassOfOneDefinedInSableKeepsItsSableValue() throws {
+    try skip(if: !isMacOS(), notMacOS)
+    let objc = runtime()
+    let number = defineNumber(objc, "SableTestsBase")
+    let definition = try! objc.defineClass("SableTestsDerived", superclass: number)
+    try! definition.addIvar("extra", size: 8, alignment: 8, types: ObjCType.F64.encoding)
+    let derived = definition.register()
+    let released = Atomic<Int>(0)
+    let made = make(objc, derived, 7, released)
+    expect(value(of: made) == 7)
+    // Attached again: the first let go of at once.
+    objc.attach(Item(8, released), to: made)
+    expect(released.load() == 1)
+    expect(value(of: made) == 8)
+    expect(objc.attached(to: made, as: String.self) == none)
+    objc.release(made)
+    expect(released.load() == 2)
+}
+
+@test
+fn whatTheRuntimeWillNotDoIsAnError() throws {
+    try skip(if: !isMacOS(), notMacOS)
+    let objc = runtime()
+    let root = objc.classNamed("NSObject")!
+    expectThrows(ObjCError.ClassNotDefined(name: "NSObject")) { _ = try objc.defineClass("NSObject", superclass: root) }
+
+    let definition = try! objc.defineClass("SableTestsRefused", superclass: root)
+    let types = ObjCType.method(returning: .I64)
+    unsafe {
+        try! definition.addMethod(objc.selector("answer"), cFunction(answer), types: types)
+        expectThrows(ObjCError.MethodNotAdded(selector: "answer")) { try definition.addMethod(objc.selector("answer"), cFunction(answer), types: types) }
+        // dealloc is the definition's own, which lets go of the Sable value.
+        expectThrows(ObjCError.MethodNotAdded(selector: "dealloc")) { try definition.addMethod(objc.selector("dealloc"), cFunction(answer), types: types) }
+    }
+
+    try! definition.addIvar("count", size: 4, alignment: 4, types: ObjCType.I32.encoding)
+    expectThrows(ObjCError.IvarNotAdded(name: "count")) { try definition.addIvar("count", size: 4, alignment: 4, types: "i") }
+    foundation()
+    let copying = objc.protocolNamed("NSCopying")!
+    expect(objc.name(of: copying) == "NSCopying")
+    try! definition.addProtocol(copying)
+    expectThrows(ObjCError.ProtocolNotAdded(name: "NSCopying")) { try definition.addProtocol(copying) }
+    expect(objc.name(of: objc.selector("answer")) == "answer")
+}
+
+@test
+fn anErrorSaysWhatWasNotDone() {
+    expect(ObjCError.ClassNotDefined(name: "X").description().contains("'X'"))
+    expect(ObjCError.MethodNotAdded(selector: "x").description().contains("'x'"))
+    expect(ObjCError.IvarNotAdded(name: "y").description().contains("'y'"))
+    expect(ObjCError.ProtocolNotAdded(name: "z").description().contains("'z'"))
+}
+
+@test
+fn aDefinitionLetGoOfUnregisteredIsDisposedOf() throws {
+    try skip(if: !isMacOS(), notMacOS)
+    let objc = runtime()
+    do {
+        let abandoned = try! objc.defineClass("SableTestsAbandoned", superclass: objc.classNamed("NSObject")!)
+        expect(abandoned.name == "SableTestsAbandoned")
+    }
+
+    // Never registered, it is no class by its name, and the name is free.
+    expect(objc.classNamed("SableTestsAbandoned") == none)
+    let again = try! objc.defineClass("SableTestsAbandoned", superclass: objc.classNamed("NSObject")!)
+    expect(objc.name(of: again.register()) == "SableTestsAbandoned")
+}

@@ -1,0 +1,63 @@
+module PrometheusTextTests
+
+// PrometheusText (Sable.Diagnostics.OpenTelemetry): run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.Testing
+
+fn data(_ name: String, _ kind: InstrumentKind, _ value: MetricValue, unit: String = "", description: String = "", isInteger: Bool = false, attributes: KeyValue[>..] = []) -> MetricData {
+    return MetricData {
+        meter: "m", meterVersion: "", name: name, unit: unit, description: description, kind: kind, isInteger: isInteger,
+        points: [MetricPoint { attributes: attributes, value: value }], time: 0,
+    }
+}
+
+@test(arguments: [
+    ("a.b", "s", "a_b_seconds"), ("size", "By", "size_bytes"), ("x_seconds", "s", "x_seconds"), ("9lives", "", "_9lives"),
+    ("used", "1", "used_ratio"), ("odd", "kg/m", "odd_kg_m"), ("items", "{item}", "items"),
+])
+fn aNameIsPrometheuss(_ name: String, _ unit: String, _ expected: String) {
+    expect(PrometheusText.name(name, unit) == expected)
+}
+
+@test
+fn aGaugeAndAnUpDownCounterAreGauges() {
+    let text = PrometheusText.format([
+        data("temp", .Gauge, .Gauge(21.5), unit: "Cel"), data("queue", .UpDownCounter, .Sum(-3.0), isInteger: true, attributes: [KeyValue("q", "a\"b\\c\nd")]),
+    ])
+    expect(text == "# TYPE temp_celsius gauge\ntemp_celsius 21.5\n# TYPE queue gauge\nqueue{q=\"a\\\"b\\\\c\\nd\"} -3\n", text)
+}
+
+@test
+fn aHistogramsBucketsAreCumulative() {
+    let h = HistogramData { count: 3, sum: 0.75, min: 0.1, max: 0.5, boundaries: [0.25, 1.0], counts: [1, 2, 0] }
+    let text = PrometheusText.format([data("latency", .Histogram, .Histogram(h), unit: "s", description: "How long.\nReally.")])
+    expect(text == "# HELP latency_seconds How long.\\nReally.\n# TYPE latency_seconds histogram\nlatency_seconds_bucket{le=\"0.25\"} 1\nlatency_seconds_bucket{le=\"1\"} 3\nlatency_seconds_bucket{le=\"+Inf\"} 3\nlatency_seconds_sum 0.75\nlatency_seconds_count 3\n", text)
+}
+
+@test
+fn anExponentialHistogramsBucketsAreAtItsBounds() {
+    let h = ExponentialHistogramData { count: 4, sum: 5.0, min: 0.0, max: 3.0, scale: 0, zeroCount: 1, offset: 0, counts: [2, 1] }
+    let text = PrometheusText.format([data("x", .Histogram, .ExponentialHistogram(h))])
+    expect(text == "# TYPE x histogram\nx_bucket{le=\"0\"} 1\nx_bucket{le=\"2\"} 3\nx_bucket{le=\"4\"} 4\nx_bucket{le=\"+Inf\"} 4\nx_sum 5\nx_count 4\n", text)
+    let fine = ExponentialHistogramData { count: 1, sum: 1.0, min: 1.0, max: 1.0, scale: 1, zeroCount: 0, offset: 1, counts: [1] }
+    expect(PrometheusText.format([data("y", .Histogram, .ExponentialHistogram(fine))]).contains("y_bucket{le=\"2\"} 1"))
+    let coarse = ExponentialHistogramData { count: 1, sum: 1.0, min: 1.0, max: 1.0, scale: -1, zeroCount: 0, offset: 0, counts: [1] }
+    expect(PrometheusText.format([data("z", .Histogram, .ExponentialHistogram(coarse))]).contains("z_bucket{le=\"4\"} 1"))
+}
+
+@test
+fn openMetricsNamesTheFamilyAndEnds() {
+    let text = PrometheusText.format([data("requests", .Counter, .Sum(2.0), unit: "s", isInteger: true)], openMetrics: true)
+    expect(text == "# TYPE requests_seconds counter\n# UNIT requests_seconds seconds\nrequests_seconds_total 2\n# EOF\n", text)
+    expect(PrometheusText.contentType(openMetrics: true).hasPrefix("application/openmetrics-text"))
+    expect(PrometheusText.contentType().hasPrefix("text/plain; version=0.0.4"))
+}
+
+@test
+fn aLargeNumberIsWrittenAsANumber() {
+    let text = PrometheusText.format([data("big", .Gauge, .Gauge(1e20))])
+    expect(text.contains("big 1"), text)
+}

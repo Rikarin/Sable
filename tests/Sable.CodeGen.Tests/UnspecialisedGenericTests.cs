@@ -188,6 +188,66 @@ public sealed partial class UnspecialisedGenericTests {
                 print("\(10) \(same.count())")
             """);
 
+    /// <summary>
+    ///     A witness lends its self to the requirement's body rather than
+    ///     copying it: what the body keeps or returns is still its own copy,
+    ///     and a mutating requirement still changes the caller's value.
+    /// </summary>
+    [Fact]
+    public void AWitnessLendsItsSelf() =>
+        Prints(
+            "box a 2\nbox a\nbox b 1\ngone b\nbox a 3\ngone a\n",
+            """
+            final class Box {
+                let name: String
+                init(_ name: String) { self.name = name }
+                deinit { print("gone \(name)") }
+            }
+
+            protocol Holder {
+                fn describe() -> String
+                fn kept() -> Self
+                mutating fn swap(_ box: Box)
+                fn size() -> Int
+            }
+
+            extension Holder {
+                fn shown() -> String => describe()
+            }
+
+            struct Pair: Holder {
+                var box: Box
+                var n: Int
+                fn describe() -> String => "box \(box.name) \(n)"
+                fn kept() -> Self => self
+                mutating fn swap(_ box: Box) {
+                    self.box = box
+                    n = n - 1
+                }
+                fn size() -> Int => n
+            }
+
+            fn shown<H: Holder>(_ h: H) -> String => h.shown()
+            fn kept<H: Holder>(_ h: H) -> H => h.kept()
+            fn swapped<H: Holder>(_ h: H, _ box: Box) -> H {
+                var copy = h
+                copy.swap(box)
+                return copy
+            }
+            """,
+            """
+                let a = Box("a")
+                let pair = Pair { box: a, n: 2 }
+                print(shown(pair))
+                let same = kept(pair)
+                print("box \(same.box.name)")
+                do {
+                    let other = swapped(pair, Box("b"))
+                    print(shown(other))
+                }
+                print(shown(Pair { box: kept(pair).box, n: pair.size() + 1 }))
+            """);
+
     [Fact]
     public void ARequirementThatThrowsThrowsThroughGenericCode() =>
         Prints(
@@ -2311,5 +2371,35 @@ public sealed partial class UnspecialisedGenericTests {
                 print(Holder<I32>.bytes(3))
                 print(Holder<U8>.optional())
                 print(Uses<U16>.width())
+            """);
+
+    /// <summary>
+    ///     A generic class's optional closure field is stored as the class's
+    ///     own definition has it, its <c>T</c> hidden: describing an array of
+    ///     <c>Box&lt;Int&gt;</c> writes the field as laid out (#492).
+    /// </summary>
+    [Fact]
+    public void DescribingAGenericClassWithAnOptionalClosureFieldReadsItAsStored() =>
+        Prints(
+            "[Box<Int>(coercion: none, each: none), Box<Int>(coercion: <(Int) -> Int>, each: none)]\n2\n",
+            """
+            final class Box<T: Equatable> {
+                let coercion: ((T) -> T)?
+                let each: ((Int, T, T) -> Void)?
+
+                init(coerce: ((T) -> T)? = none) {
+                    coercion = coerce
+                    each = none
+                }
+
+                fn apply(_ value: T) -> T => coercion?(value) ?? value
+            }
+            """,
+            """
+                var all: Box<Int>[>..] = []
+                all.append(Box<Int>())
+                all.append(Box<Int>(coerce: { x in x + 1 }))
+                print(Reflect.describe(all))
+                print(all[1].apply(1))
             """);
 }

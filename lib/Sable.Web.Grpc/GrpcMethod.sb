@@ -1,0 +1,260 @@
+module Sable.Web.Grpc
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net.Grpc
+import Sable.Net.Http
+import Sable.Serialize.Protobuf
+import Sable.Time
+import Sable.Web
+
+/// What answers the calls of a method.
+alias GrpcRun = async (GrpcServerStream, GrpcContext) throws -> ()
+
+/// A method of a service: its path ("/helloworld.Greeter/SayHello") and
+/// what answers it, of any of gRPC's four kinds. A thrown `GrpcStatus` is
+/// the call's; any other error ends it `unknown`.
+@immutable
+public final class GrpcMethod {
+    public let path: String
+    let run: GrpcRun
+
+    /// Whether a call has one response (unary, a client's stream), which
+    /// is sent whole with its status once the method ends.
+    let oneResponse: Bool
+
+    init(_ path: String, oneResponse: Bool = false, _ run: @escaping @Sendable GrpcRun) {
+        self.path = path
+        self.oneResponse = oneResponse
+        self.run = run
+    }
+
+    /// A unary method: one request, one response.
+    public static fn unary<Request: ProtoCodable, Response: ProtoCodable>(_ path: String, _ handle: @escaping @Sendable async (Request, GrpcContext) throws -> Response) -> GrpcMethod {
+        return GrpcMethod(path, oneResponse: true, { (stream: GrpcServerStream, context: GrpcContext) throws -> () in
+            let request = try await GrpcMethod.single(stream, Request.self)
+            let response = try await handle(request, context)
+            try await stream.send(message: response)
+        })
+    }
+
+    /// A method of a server's stream: one request, the responses it sends.
+    public static fn serverStreaming<Request: ProtoCodable, Response: ProtoCodable>(_ path: String, _ handle: @escaping @Sendable async (Request, GrpcResponseWriter<Response>, GrpcContext) throws -> ()) -> GrpcMethod {
+        return GrpcMethod(path, { (stream: GrpcServerStream, context: GrpcContext) throws -> () in
+            let request = try await GrpcMethod.single(stream, Request.self)
+            try await handle(request, GrpcResponseWriter<Response>(stream), context)
+        })
+    }
+
+    /// A method of a client's stream: the requests as they come, one
+    /// response.
+    public static fn clientStreaming<Request: ProtoCodable, Response: ProtoCodable>(_ path: String, _ handle: @escaping @Sendable async (GrpcRequests<Request>, GrpcContext) throws -> Response) -> GrpcMethod {
+        return GrpcMethod(path, oneResponse: true, { (stream: GrpcServerStream, context: GrpcContext) throws -> () in
+            let response = try await handle(GrpcRequests<Request>(stream), context)
+            try await stream.send(message: response)
+        })
+    }
+
+    /// A method of streams both ways.
+    public static fn duplex<Request: ProtoCodable, Response: ProtoCodable>(_ path: String, _ handle: @escaping @Sendable async (GrpcRequests<Request>, GrpcResponseWriter<Response>, GrpcContext) throws -> ()) -> GrpcMethod {
+        return GrpcMethod(path, { (stream: GrpcServerStream, context: GrpcContext) throws -> () in
+            try await handle(GrpcRequests<Request>(stream), GrpcResponseWriter<Response>(stream), context)
+        })
+    }
+
+    /// The one request of a unary call or a server's stream.
+    static fn single<Request: ProtoCodable>(_ stream: GrpcServerStream, _ type: Request.Type) async throws(GrpcStatus) -> Request {
+        guard let bytes = try await stream.receive() else {
+            throw GrpcStatus(.internalError, "the call has no request")
+        }
+
+        if try await stream.receive() != none {
+            throw GrpcStatus(.internalError, "the call has more than one request")
+        }
+
+        return try decodeRequest(bytes, type)
+    }
+
+    /// The response to a call: its head once the method sends its first
+    /// response, or a trailers-only response if it ends first; its status
+    /// whichever comes first of the method's end, its deadline and the
+    /// client going away.
+    fn serve(_ context: RequestContext, _ options: GrpcServiceOptions) async -> HttpResponse {
+        let method = self
+        let request = context.request
+        let type = request.headers["content-type"] ?? ""
+        if !type.hasPrefix("application/grpc") {
+            return HttpResponse(.unsupportedMediaType, headers: HttpHeaders([HttpField("Accept", "application/grpc")]))
+        }
+
+        // A stream of the client's comes when it comes.
+        request.minBodyDataRate = none
+        // gRPC-Web's calls are answered in their own mode, their trailers
+        // the body's last frame.
+        let web = GrpcWebMode.of(type)
+        let contentType = web?.contentType ?? "application/grpc"
+        var headers = HttpHeaders()
+        headers.add("content-type", contentType)
+        headers.add("grpc-accept-encoding", "gzip")
+        let encoding = request.headers["grpc-encoding"]
+        if let named = encoding {
+            if named != "identity" && named != "gzip" {
+                var refused = headers
+                for field in GrpcStatus(.unimplemented, "the encoding '\(named)' is not supported").fields() {
+                    refused.add(field.name, field.value)
+                }
+
+                return HttpResponse(.ok, headers: refused)
+            }
+        }
+
+        var timeout: Duration? = none
+        if let text = request.headers["grpc-timeout"] {
+            timeout = GrpcCallOptions.parseTimeout(text)
+        }
+
+        let grpc = GrpcContext(context, path, timeout)
+        grpc.compressResponses = options.compressResponses
+        let acceptsGzip = request.headers.hasToken("gzip", in: "grpc-accept-encoding")
+        var source: any AsyncReader = request.body
+        if web == .Text {
+            source = GrpcWebTextReader(request.body)
+        }
+
+        // A call of one response needs no pipe: its frame is held until the
+        // method ends, and sent with the status.
+        var writer: PipeWriter? = none
+        var body: HttpBody? = none
+        if !oneResponse {
+            let pipe = Pipe()
+            writer = pipe.writer
+            body = HttpBody(stream: pipe.reader, contentType: contentType)
+        }
+
+        let stream = GrpcServerStream(GrpcFrameReader(source, maxMessageSize: options.maxReceiveMessageSize, encoding: encoding), writer, body, grpc, acceptsGzip: acceptsGzip, web: web)
+        let outcome = Oneshot<GrpcStatus>()
+        let interceptors = options.interceptors
+        unsafe {
+            let work = Task.detached {
+                var status = GrpcStatus(.ok)
+                do {
+                    for interceptor in interceptors {
+                        try await interceptor.intercept(grpc)
+                    }
+
+                    try await method.run(stream, grpc)
+                } catch {
+                    if let given = error as? GrpcStatus {
+                        status = given
+                    } else {
+                        status = GrpcStatus(.unknown, error.description())
+                    }
+                }
+
+                _ = outcome.send(status)
+            }
+
+            var timer: Task<()>? = none
+            if let deadline = timeout {
+                timer = Task.detached {
+                    do {
+                        try await Task.sleep(nanoseconds: deadline.totalNanoseconds)
+                    } catch {
+                        return
+                    }
+
+                    if outcome.send(GrpcStatus(.deadlineExceeded, "the deadline of \(deadline) passed")) {
+                        work.cancel()
+                    }
+                }
+            }
+
+            let gone = context.cancellation.register({
+                if outcome.send(GrpcStatus(.cancelled, "the client went away")) {
+                    work.cancel()
+                }
+            })
+
+            if oneResponse {
+                let status = await outcome.receive() ?? GrpcStatus(.unknown)
+                timer?.cancel()
+                _ = gone.unregister()
+                return GrpcMethod.response(stream, status, headers, grpc, contentType)
+            }
+
+            _ = Task.detached {
+                let status = await outcome.receive() ?? GrpcStatus(.unknown)
+                timer?.cancel()
+                _ = gone.unregister()
+                await stream.finish(status, grpc.responseTrailers)
+            }
+        }
+
+        let started = await stream.ready.receive() ?? false
+        if started {
+            if stream.gzip {
+                headers.add("grpc-encoding", "gzip")
+            }
+
+            for field in grpc.responseHeaders {
+                headers.add(field.name, field.value)
+            }
+
+            return HttpResponse(.ok, headers: headers, body: body!)
+        }
+
+        let status = stream.state.withLock { $0.status } ?? GrpcStatus(.unknown)
+        return GrpcMethod.trailersOnly(status, headers, grpc)
+    }
+
+    /// The response to a call of one response, once its method has ended
+    /// with the status: its frame and the status in its trailers, or a
+    /// trailers-only response if it sent none.
+    static fn response(_ stream: GrpcServerStream, _ status: GrpcStatus, _ head: HttpHeaders, _ grpc: GrpcContext, _ contentType: String) -> HttpResponse {
+        guard var frames = stream.end(status) else {
+            return GrpcMethod.trailersOnly(status, head, grpc)
+        }
+
+        var headers = head
+        if stream.gzip {
+            headers.add("grpc-encoding", "gzip")
+        }
+
+        for field in grpc.responseHeaders {
+            headers.add(field.name, field.value)
+        }
+
+        var trailers = grpc.responseTrailers
+        for field in status.fields() {
+            trailers.set(field.name, field.value)
+        }
+
+        if stream.web != none {
+            frames.append(contentsOf: stream.encoded(GrpcFrame.encodeTrailers(trailers)))
+            return HttpResponse(.ok, headers: headers, body: HttpBody(bytes: frames, contentType: contentType))
+        }
+
+        let body = HttpBody(bytes: frames, contentType: contentType)
+        body.trailers = trailers
+        return HttpResponse(.ok, headers: headers, body: body)
+    }
+
+    /// A call that ended before it sent a response: its status in the
+    /// response's head (a trailers-only response).
+    static fn trailersOnly(_ status: GrpcStatus, _ head: HttpHeaders, _ grpc: GrpcContext) -> HttpResponse {
+        var headers = head
+        for field in grpc.responseHeaders {
+            headers.add(field.name, field.value)
+        }
+
+        for field in status.fields() {
+            headers.add(field.name, field.value)
+        }
+
+        for field in grpc.responseTrailers {
+            headers.add(field.name, field.value)
+        }
+
+        return HttpResponse(.ok, headers: headers)
+    }
+}

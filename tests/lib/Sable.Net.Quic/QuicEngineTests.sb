@@ -1,0 +1,602 @@
+module QuicEngineTests
+
+// QuicEngine (Sable.Net.Quic): a client and a server driven by hand against
+// each other, with a clock of the test's own, through the handshake,
+// streams, flow control, loss, datagrams and the ways a connection ends.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Net.Quic
+
+import QuicSupport
+import Sable.Crypto
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Time
+
+/// What came on the stream, read as it comes until its end, with the
+/// datagrams passed and the clock moved on as needed.
+fn readAll(_ pair: inout QuicPair, _ id: Int, server reading: Bool) throws -> U8[>..] {
+    var all: U8[>..] = []
+    let done = pair.run(turns: 20000) { pair in
+        while true {
+            let chunk = reading ? try! pair.server.read(id, upTo: 65536) : try! pair.client.read(id, upTo: 65536)
+            if chunk.isEmpty {
+                break
+            }
+
+            all.append(contentsOf: chunk)
+        }
+
+        return reading ? pair.server.isFinished(id) : pair.client.isFinished(id)
+    }
+
+    require(done, "the stream did not end")
+    return all
+}
+
+/// Bytes written to the stream as its buffer takes them, then its end,
+/// with the other end reading them all: what it read.
+fn send(_ pair: inout QuicPair, _ bytes: U8[>..], on id: Int, fromClient: Bool) -> U8[>..] {
+    var written = 0
+    var finished = false
+    var all: U8[>..] = []
+    let done = pair.run(turns: 50000) { pair in
+        while !finished {
+            let room = fromClient ? pair.client.writableByteCount(id) : pair.server.writableByteCount(id)
+            if written == bytes.count {
+                if fromClient {
+                    try! pair.client.finish(id)
+                } else {
+                    try! pair.server.finish(id)
+                }
+
+                finished = true
+                break
+            }
+
+            if room == 0 {
+                break
+            }
+
+            let end = written + room < bytes.count ? written + room : bytes.count
+            if fromClient {
+                try! pair.client.write(id, bytes[written..<end])
+            } else {
+                try! pair.server.write(id, bytes[written..<end])
+            }
+
+            written = end
+        }
+
+        if !fromClient && pair.client.hasIncomingStream {
+            _ = pair.client.acceptStream()
+        }
+
+        while true {
+            let chunk = fromClient ? try! pair.server.read(id, upTo: 65536) : try! pair.client.read(id, upTo: 65536)
+            if chunk.isEmpty {
+                break
+            }
+
+            all.append(contentsOf: chunk)
+        }
+
+        return finished && (fromClient ? pair.server.isFinished(id) : pair.client.isFinished(id))
+    }
+
+    require(done, "the transfer did not end: \(all.count) of \(bytes.count) bytes came")
+    return all
+}
+
+@test
+fn theHandshakeAgreesTheProtocolAndShowsTheServersCertificate() {
+    let identity = QuicTestIdentity()
+    let pair = QuicPair(identity)
+    require(pair.client.isEstablished && pair.server.isEstablished)
+    expect(pair.client.applicationProtocol == "test" && pair.server.applicationProtocol == "test")
+    expect(pair.client.peerCertificates == [identity.certificate])
+    expect(pair.server.serverName == "localhost")
+    expect(pair.client.cipherSuite == pair.server.cipherSuite && pair.client.cipherSuite != none)
+    expect(pair.client.isClient && !pair.server.isClient)
+    expect(pair.client.packetsLost == 0 && pair.server.packetsLost == 0)
+    expect(pair.client.packetsSent > 0 && pair.server.packetsReceived > 0)
+    expect(!pair.client.localConnectionIds.isEmpty && !pair.server.localConnectionIds.isEmpty)
+    expect(pair.client.remoteAddress == serverAddress && pair.server.remoteAddress == clientAddress)
+    expect(pair.client.error == none && !pair.client.isClosing)
+}
+
+@test
+fn aClientAndAServerWithNoProtocolInCommonFailTheHandshake() {
+    let identity = QuicTestIdentity()
+    var pair = QuicPair(clientOptions: identity.clientOptions(["a"]), serverOptions: identity.serverOptions(["b"]))
+    pair.exchange()
+    expect(!pair.client.isEstablished)
+    match pair.client.error! {
+        case .Transport(let error, _, let byPeer) => {
+            expect(error == QuicTransportError.crypto(.noApplicationProtocol) && byPeer)
+        }
+        default => expect(false, "the client has \(pair.client.error)")
+    }
+
+    match pair.server.error! {
+        case .HandshakeFailed(let error) => expect(error.alert == TlsAlert.noApplicationProtocol)
+        default                          => expect(false, "the server has \(pair.server.error)")
+    }
+}
+
+@test
+fn aClientThatDoesNotTrustTheCertificateFailsTheHandshake() {
+    let identity = QuicTestIdentity()
+    let other = QuicTestIdentity()
+    var pair = QuicPair(clientOptions: other.clientOptions(), serverOptions: identity.serverOptions())
+    pair.exchange()
+    expect(!pair.client.isEstablished && pair.client.isClosing)
+    match pair.client.error! {
+        case .HandshakeFailed(_) => { }
+        default                  => expect(false, "the client has \(pair.client.error)")
+    }
+
+    match pair.server.error! {
+        case .Transport(let error, _, let byPeer) => expect(error.code >= 0x100 && error.code < 0x200 && byPeer)
+        default                                   => expect(false, "the server has \(pair.server.error)")
+    }
+}
+
+@test
+fn aStreamCarriesBytesBothWays() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    let id = try require(pair.client.openStream(bidirectional: true))
+    expect(id == 0)
+    try pair.client.write(id, [1, 2, 3])
+    try pair.client.write(id, [4])
+    try pair.client.finish(id)
+    pair.exchange()
+    expect(pair.server.hasIncomingStream)
+    let accepted = require(pair.server.acceptStream())
+    expect(accepted == 0 && pair.server.acceptStream() == none)
+    expect(pair.server.isReadable(accepted))
+    expect(try pair.server.read(accepted, upTo: 2) == [1, 2])
+    expect(try pair.server.read(accepted, upTo: 10) == [3, 4])
+    expect(try pair.server.read(accepted, upTo: 10) == [] && pair.server.isFinished(accepted))
+    try pair.server.write(accepted, [9, 8])
+    try pair.server.finish(accepted)
+    pair.exchange()
+    expect(try pair.client.read(id, upTo: 10) == [9, 8])
+    expect(try pair.client.read(id, upTo: 10) == [] && pair.client.isFinished(id))
+    expect(pair.client.isFlushed(id))
+    pair.advance(.milliseconds(100))
+    expect(pair.client.openStreamCount == 0 && pair.server.openStreamCount == 0)
+}
+
+@test
+fn aUnidirectionalStreamOfEachEndIsNumberedAsRfc9000Says() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    let clients = try require(pair.client.openStream(bidirectional: false))
+    let servers = try require(pair.server.openStream(bidirectional: false))
+    let serverBidi = try require(pair.server.openStream(bidirectional: true))
+    expect(clients == 2 && servers == 3 && serverBidi == 1)
+    try pair.client.write(clients, [1])
+    try pair.client.finish(clients)
+    try pair.server.write(servers, [2])
+    try pair.server.finish(servers)
+    pair.exchange()
+    expect(pair.server.acceptStream() == 2 && pair.client.acceptStream() == 3)
+    expect(try pair.server.read(clients, upTo: 4) == [1] && try pair.client.read(servers, upTo: 4) == [2])
+    // A unidirectional stream reads at one end and writes at the other.
+    expect(expectThrows(QuicError.self) { try pair.client.write(servers, [0]) } != none)
+    expect(expectThrows(QuicError.self) { _ = try pair.client.read(clients, upTo: 1) } != none)
+}
+
+@test(arguments: [1, 70000, 3_000_000])
+fn aTransferOfSoManyBytesComesWhole(count: Int) throws {
+    var pair = QuicPair(QuicTestIdentity())
+    let id = try require(pair.client.openStream(bidirectional: true))
+    let bytes = pattern(count)
+    expect(send(&pair, bytes, on: id, fromClient: true) == bytes)
+    expect(send(&pair, bytes, on: id, fromClient: false) == bytes)
+    expect(pair.client.packetsLost == 0)
+}
+
+@test(arguments: [3, 5, 11])
+fn aTransferComesWholeWhenOneDatagramInSoManyIsLost(every: Int) throws {
+    let identity = QuicTestIdentity()
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions(), lose: { fromClient, index in index > 4 && index % every == (fromClient ? 1 : 2) })
+    pair.exchange()
+    require(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    let id = try require(pair.client.openStream(bidirectional: true))
+    let bytes = pattern(400_000)
+    expect(send(&pair, bytes, on: id, fromClient: true) == bytes)
+    expect(send(&pair, bytes, on: id, fromClient: false) == bytes)
+    expect(pair.dropped > 0 && pair.client.packetsLost + pair.server.packetsLost > 0)
+}
+
+@test(arguments: [0, 1])
+fn theHandshakeCompletesWhenOneOfTheServersFirstDatagramsIsLost(lost: Int) {
+    let identity = QuicTestIdentity()
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions(), lose: { fromClient, index in !fromClient && index == lost })
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    expect(pair.dropped == 1)
+}
+
+@test
+fn theHandshakeCompletesWhenTheClientsSecondFlightIsLost() {
+    let identity = QuicTestIdentity()
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions(), lose: { fromClient, index in fromClient && (index == 1 || index == 2) })
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    expect(pair.dropped >= 1)
+}
+
+@test
+fn theClientsFirstDatagramIsPaddedTo1200Bytes() {
+    let identity = QuicTestIdentity()
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: identity.clientOptions(), now: Instant.origin)
+    let first = client.poll(now: Instant.origin)!
+    expect(first.count >= 1200)
+    expect((first[0] & 0xF0) == 0xC0)
+    expect(QuicEngine.accepting(first[0..<1199], from: clientAddress, options: identity.serverOptions(), now: Instant.origin) == none)
+    expect(QuicEngine.accepting([1, 2, 3], from: clientAddress, options: identity.serverOptions(), now: Instant.origin) == none)
+}
+
+@test
+fn aServerSendsNoMoreThanThreeTimesWhatItReceivedBeforeTheAddressIsValidated() {
+    let identity = QuicTestIdentity()
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: identity.clientOptions(), now: Instant.origin)
+    let first = client.poll(now: Instant.origin)!
+    var server = QuicEngine.accepting(first, from: clientAddress, options: identity.serverOptions(), now: Instant.origin)!
+    var sent = 0
+    var now = Instant.origin
+    for _ in 0..<10 {
+        while let datagram = server.poll(now: now) {
+            sent += datagram.count
+        }
+
+        now = now + Duration.seconds(1)
+        server.handleTimeout(now: now)
+    }
+
+    expect(sent > 0 && sent <= 3 * first.count)
+}
+
+@test
+fn aPeersStreamLimitHoldsNewStreamsBackUntilOthersEnd() throws {
+    let identity = QuicTestIdentity()
+    var serverOptions = identity.serverOptions()
+    serverOptions.connection.maxInboundBidirectionalStreams = 2
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: serverOptions)
+    pair.exchange()
+    let a = try require(pair.client.openStream(bidirectional: true))
+    let b = try require(pair.client.openStream(bidirectional: true))
+    expect(try pair.client.openStream(bidirectional: true) == none)
+    for id in [a, b] {
+        try pair.client.write(id, [1])
+        try pair.client.finish(id)
+    }
+
+    pair.exchange()
+    for _ in 0..<2 {
+        let id = require(pair.server.acceptStream())
+        _ = try pair.server.read(id, upTo: 10)
+        _ = try pair.server.read(id, upTo: 10)
+        try pair.server.finish(id)
+    }
+
+    pair.exchange()
+    for id in [a, b] {
+        _ = try pair.client.read(id, upTo: 10)
+    }
+
+    expect(pair.run { pair in
+        if let id = try? pair.client.openStream(bidirectional: true) {
+            return id != none
+        }
+
+        return false
+    })
+}
+
+@test
+fn aStreamWindowSmallerThanTheTransferIsMovedOnAsTheReaderReads() throws {
+    let identity = QuicTestIdentity()
+    var serverOptions = identity.serverOptions()
+    serverOptions.connection.streamReceiveWindow = 4096
+    serverOptions.connection.connectionReceiveWindow = 8192
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: serverOptions)
+    pair.exchange()
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, pattern(100_000))
+    pair.exchange()
+    // Nothing read: no more than the window came.
+    let accepted = require(pair.server.acceptStream())
+    let first = try pair.server.read(accepted, upTo: 1_000_000)
+    expect(first.count == 4096)
+    try pair.client.finish(id)
+    let rest = try readAll(&pair, accepted, server: true)
+    expect(first.count + rest.count == 100_000)
+}
+
+@test
+fn aWriterThatAbortsResetsTheStreamAndTheReaderSeesItsCode() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, [1, 2, 3])
+    pair.exchange()
+    let accepted = require(pair.server.acceptStream())
+    pair.client.abortWrite(id, errorCode: 77)
+    pair.exchange()
+    expect(pair.server.isReadable(accepted))
+    expect(same(expectThrows(QuicError.self) { _ = try pair.server.read(accepted, upTo: 10) }, .StreamAborted(77)))
+    expect(same(expectThrows(QuicError.self) { try pair.client.write(id, [4]) }, .Closed))
+}
+
+@test
+fn aReaderThatAbortsAsksTheWriterToStop() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, [1, 2, 3])
+    pair.exchange()
+    let accepted = require(pair.server.acceptStream())
+    pair.server.abortRead(accepted, errorCode: 5)
+    pair.exchange()
+    expect(same(expectThrows(QuicError.self) { try pair.client.write(id, [4]) }, .StreamAborted(5)))
+    // The writer's end is reset in answer, as RFC 9000 §3.5 says.
+    pair.server.release(accepted, errorCode: 0)
+    pair.advance(.milliseconds(200))
+    expect(pair.server.openStreamCount == 0)
+}
+
+@test
+fn aStreamReleasedBeforeItEndsIsAbortedBothWays() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, [1])
+    pair.exchange()
+    let accepted = require(pair.server.acceptStream())
+    pair.client.release(id, errorCode: 9)
+    // The client's RESET_STREAM and STOP_SENDING come; the server has not
+    // yet answered.
+    while let datagram = pair.client.poll(now: pair.now) {
+        pair.server.receive(datagram, from: clientAddress, now: pair.now)
+    }
+
+    expect(same(expectThrows(QuicError.self) { _ = try pair.server.read(accepted, upTo: 10) }, .StreamAborted(9)))
+    expect(same(expectThrows(QuicError.self) { try pair.server.write(accepted, [1]) }, .StreamAborted(9)))
+}
+
+@test
+fn higherPriorityStreamsSendFirst() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    let low = try require(pair.client.openStream(bidirectional: false))
+    let high = try require(pair.client.openStream(bidirectional: false))
+    pair.client.setPriority(high, 10)
+    try pair.client.write(low, pattern(1000))
+    try pair.client.write(high, pattern(1000))
+    // One datagram: the high stream's bytes go in it first.
+    let datagram = require(pair.client.poll(now: pair.now))
+    pair.server.receive(datagram, from: clientAddress, now: pair.now)
+    // Opening the high stream opened the low one, numbered below it.
+    expect(pair.server.acceptStream() == low && pair.server.acceptStream() == high)
+    expect(try pair.server.read(high, upTo: 2000).count == 1000)
+    expect(try pair.server.read(low, upTo: 2000).count < 1000)
+}
+
+@test
+fn datagramsGoWhenBothEndsTakeThem() throws {
+    let identity = QuicTestIdentity()
+    var clientOptions = identity.clientOptions()
+    clientOptions.connection.maxDatagramFrameSize = 1200
+    var serverOptions = identity.serverOptions()
+    serverOptions.connection.maxDatagramFrameSize = 1200
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions)
+    pair.exchange()
+    let most = require(pair.client.maxDatagramPayload)
+    expect(most > 1000 && most < 1200)
+    try pair.client.sendDatagram([1, 2, 3])
+    try pair.server.sendDatagram([4])
+    pair.exchange()
+    expect(pair.server.receiveDatagram() == [1, 2, 3] && pair.server.receiveDatagram() == none)
+    expect(pair.client.receiveDatagram() == [4])
+    // The largest grows as the path's MTU is found; one past it is refused.
+    let now = require(pair.client.maxDatagramPayload)
+    expect(same(expectThrows(QuicError.self) { try pair.client.sendDatagram(pattern(now + 1)) }, .Closed))
+}
+
+@test
+fn datagramsAreRefusedWhenThePeerTakesNone() {
+    var pair = QuicPair(QuicTestIdentity())
+    expect(pair.client.maxDatagramPayload == none)
+    expect(same(expectThrows(QuicError.self) { try pair.client.sendDatagram([1]) }, .Closed))
+}
+
+@test
+fn aClosedConnectionTellsThePeerItsCodeAndReason() {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.client.close(errorCode: 7, reason: "bye", now: pair.now)
+    expect(pair.client.isClosing && !pair.client.isClosed)
+    pair.exchange()
+    expect(pair.server.isClosing)
+    expect(same(pair.server.error, .Application(7, reason: "bye", byPeer: true)))
+    expect(same(pair.client.error, .Application(7, reason: "bye", byPeer: false)))
+    expect(expectThrows(QuicError.self) { _ = try pair.server.openStream(bidirectional: true) } != none)
+    pair.advance(.seconds(10))
+    expect(pair.client.isClosed && pair.server.isClosed)
+    expect(pair.client.nextTimeout == none)
+}
+
+@test
+fn aConnectionWithNothingSentForItsIdleTimeoutEnds() {
+    let identity = QuicTestIdentity()
+    var clientOptions = identity.clientOptions()
+    clientOptions.connection.idleTimeout = .seconds(5)
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions())
+    pair.exchange()
+    require(pair.client.isEstablished)
+    pair.lose = { _, _ in true }
+    pair.advance(.seconds(4))
+    expect(!pair.client.isClosing)
+    pair.advance(.seconds(30))
+    expect(pair.client.isClosed && same(pair.client.error, .IdleTimeout))
+    expect(pair.server.isClosed && same(pair.server.error, .IdleTimeout))
+}
+
+@test
+fn theRoundTripIsMeasured() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, [1])
+    while let datagram = pair.client.poll(now: pair.now) {
+        pair.server.receive(datagram, from: clientAddress, now: pair.now + Duration.milliseconds(20))
+    }
+
+    pair.now = pair.now + Duration.milliseconds(50)
+    pair.server.handleTimeout(now: pair.now)
+    while let datagram = pair.server.poll(now: pair.now) {
+        pair.client.receive(datagram, from: serverAddress, now: pair.now + Duration.milliseconds(20))
+    }
+
+    expect(pair.client.smoothedRtt > Duration.milliseconds(1))
+    expect(pair.client.congestionWindow > 0)
+}
+
+@test(arguments: [QuicCongestionControl.NewReno, .Cubic])
+fn eachCongestionControllerCarriesATransferWithLoss(control: QuicCongestionControl) throws {
+    let identity = QuicTestIdentity()
+    var clientOptions = identity.clientOptions()
+    clientOptions.connection.congestionControl = control
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions(), lose: { fromClient, index in fromClient && index > 10 && index % 17 == 0 })
+    pair.exchange()
+    let id = try require(pair.client.openStream(bidirectional: false))
+    let bytes = pattern(300_000)
+    expect(send(&pair, bytes, on: id, fromClient: true) == bytes)
+}
+
+@test
+fn aClientMovedToAnotherAddressIsFollowedOnceThePathIsValidated() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, [1])
+    let moved = SocketAddress(.v4Loopback, port: 50001)
+    while let datagram = pair.client.poll(now: pair.now) {
+        pair.server.receive(datagram, from: moved, now: pair.now)
+    }
+
+    for _ in 0..<10 {
+        while let datagram = pair.server.poll(now: pair.now) {
+            pair.client.receive(datagram, from: serverAddress, now: pair.now)
+        }
+
+        while let datagram = pair.client.poll(now: pair.now) {
+            pair.server.receive(datagram, from: moved, now: pair.now)
+        }
+    }
+
+    expect(pair.server.remoteAddress == moved)
+    let accepted = require(pair.server.acceptStream())
+    expect(try pair.server.read(accepted, upTo: 4) == [1])
+}
+
+@test
+fn aDatagramOfNoiseIsIgnored() {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.server.receive([0x40, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30], from: clientAddress, now: pair.now)
+    pair.server.receive([], from: clientAddress, now: pair.now)
+    pair.server.receive(pattern(1300), from: clientAddress, now: pair.now)
+    pair.exchange()
+    expect(pair.server.isEstablished && pair.server.error == none)
+}
+
+@test
+fn aStatelessResetOfTheServersTokenEndsTheClientsConnection() throws {
+    let identity = QuicTestIdentity()
+    let key = SymmetricKey(pattern(32))
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions(), resetKey: key)
+    pair.exchange()
+    require(pair.client.isEstablished)
+    // The server's first id is the one the client sends to; its token is
+    // an HMAC of it under the key.
+    let serverId = pair.server.localConnectionIds[0]
+    var token = Hmac<Sha256>.authenticationCode(for: serverId, using: key).bytes
+    token.removeLast(16)
+    var reset: U8[>..] = [0x41]
+    reset.append(contentsOf: pattern(30))
+    reset.append(contentsOf: token)
+    // One of a token not the server's is noise.
+    var other = reset
+    other[other.count - 1] ^= 1
+    pair.client.receive(other, from: serverAddress, now: pair.now)
+    expect(!pair.client.isClosing)
+    pair.client.receive(reset, from: serverAddress, now: pair.now)
+    expect(pair.client.isClosing && same(pair.client.error, .StatelessReset))
+}
+
+@test
+fn aNewPathThatDoesNotAnswerIsGivenUp() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.milliseconds(100))
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, [1])
+    // One datagram comes from another host; then nothing comes either way
+    // for a while.
+    let moved = SocketAddress(IpAddress(127, 0, 0, 2), port: 50002)
+    let datagram = require(pair.client.poll(now: pair.now))
+    pair.server.receive(datagram, from: moved, now: pair.now)
+    expect(pair.server.remoteAddress == moved)
+    pair.lose = { _, _ in true }
+    pair.advance(.seconds(2))
+    expect(pair.server.remoteAddress == clientAddress)
+    pair.lose = { _, _ in false }
+    pair.advance(.seconds(2))
+    let accepted = require(pair.server.acceptStream())
+    expect(try pair.server.read(accepted, upTo: 4) == [1])
+}
+
+@test(arguments: [QuicCongestionControl.NewReno, .Cubic])
+fn aLongOutageIsPersistentCongestionAndTheTransferRecovers(control: QuicCongestionControl) throws {
+    let identity = QuicTestIdentity()
+    var clientOptions = identity.clientOptions()
+    clientOptions.connection.congestionControl = control
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions(), lose: { fromClient, index in fromClient && index >= 60 && index < 140 })
+    pair.exchange()
+    pair.advance(.milliseconds(100))
+    let id = try require(pair.client.openStream(bidirectional: false))
+    let bytes = pattern(600_000)
+    expect(send(&pair, bytes, on: id, fromClient: true) == bytes)
+    expect(pair.client.packetsLost > 10)
+}
+
+@test
+fn datagramsOfBrokenHeadersAreIgnored() {
+    var pair = QuicPair(QuicTestIdentity())
+    var long: U8[>..] = [0xC0, 0, 0, 0, 1, 8]
+    long.append(contentsOf: pattern(8))
+    for broken in [
+        [0xC0] as U8[>..],
+        [0xC0, 0, 0, 0, 1],
+        [0xC0, 0, 0, 0, 1, 21],
+        [0xC0, 0, 0, 0, 1, 2, 1],
+        joined(long, [21]),
+        joined(long, [0, 0x44]),
+        joined(long, [0, 0x40]),
+        joined(long, [0, 0x30, 1, 2]),
+        joined(long, [0, 1, 0x44, 0]),
+        [0xE0, 0, 0, 0, 2, 0, 0],
+        [0xD0, 0, 0, 0, 1, 0, 0, 0x01, 0],
+        [0x40, 1, 2, 3],
+    ] {
+        pair.server.receive(broken, from: clientAddress, now: pair.now)
+        pair.client.receive(broken, from: serverAddress, now: pair.now)
+    }
+
+    pair.exchange()
+    expect(pair.server.error == none && pair.client.error == none)
+}
+
+@test(arguments: [true, false])
+fn theHandshakeCompletesWhenOneEndsFlightsAreLostSeveralTimes(clientLoses: Bool) {
+    let identity = QuicTestIdentity()
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions(), lose: { fromClient, index in fromClient == clientLoses && index >= (clientLoses ? 1 : 0) && index < 6 })
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    expect(pair.dropped >= 2)
+    pair.advance(.seconds(1))
+    expect(pair.client.error == none && pair.server.error == none)
+}

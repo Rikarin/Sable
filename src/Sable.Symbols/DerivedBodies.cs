@@ -33,8 +33,12 @@ internal sealed partial class DerivedBodies(CoreTypes core, Func<string, string,
         var type = derivation.Type;
         var self = type.IsGenericDefinition ? type.Construct([..type.TypeParameters]) : type;
 
-        if (derivation.Member is DerivedMember.Encode or DerivedMember.Decode) {
-            var statements = derivation.Member == DerivedMember.Encode ? Encode(type, self) : Decode(type, self);
+        if (derivation.Member is DerivedMember.Encode or DerivedMember.Decode or DerivedMember.Describe) {
+            var statements = derivation.Member switch {
+                DerivedMember.Encode => Encode(type, self),
+                DerivedMember.Decode => Decode(type, self),
+                _ => Describe(type, self),
+            };
             return statements is null ? null : new BoundBlock(_at, [], [..statements]);
         }
 

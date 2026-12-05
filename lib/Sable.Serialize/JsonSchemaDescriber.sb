@@ -1,0 +1,377 @@
+module Sable.Serialize
+
+// The Describer JsonSchema.of uses: a JSON Schema (draft 2020-12) of what
+// the type writes as JSON, as JsonEncoder writes it. A named struct or
+// union is a definition under '$defs', referred to by '$ref' wherever it
+// is, so that a type that holds itself is a schema that does; an enum is
+// its names. A generic type is written out where it is, its name being the
+// same whatever its arguments: one that holds itself, three deep, is
+// anything there.
+
+// What is being described: its kind, and what has been said of it so far.
+const describingOptional = 0
+const describingSequence = 1
+const describingMap = 2
+const describingStruct = 3
+const describingUnion = 4
+const describingCase = 5
+const describingTuple = 6
+
+// How deep a generic type is written out in itself.
+const genericNesting = 3
+
+struct DescribeFrame {
+    var kind: Int
+    var name: String? = none
+    var generic = false
+    var unique = false
+    var children: JsonValue[>..] = []
+    var properties: Member[>..] = []
+    var needed: JsonValue[>..] = []
+    var flattened: JsonValue[>..] = []
+    var key: String? = none
+    var keyRequired = false
+    var flatten = false
+    var tag: String? = none
+    var content: String? = none
+    var untagged = false
+    var caseName = ""
+}
+
+final class JsonSchemaDescriber: Describer {
+    var frames: DescribeFrame[>..] = []
+    var result: JsonValue = JsonValue.Bool(value: true)
+    var definitions: Member[>..] = []
+    var describing: String[>..] = []
+
+    init() { }
+
+    // The schema made, with its definitions.
+    fn document() -> JsonValue {
+        var members: Member[>..] = [member("$schema", text("https://json-schema.org/draft/2020-12/schema"))]
+        for m in membersOf(result) {
+            members.append(m)
+        }
+
+        if !definitions.isEmpty {
+            members.append(member("$defs", object(definitions)))
+        }
+
+        return object(members)
+    }
+
+    fn emit(_ schema: JsonValue) {
+        if frames.isEmpty {
+            result = schema
+            return
+        }
+
+        var top = frames.removeLast()
+        if top.kind == describingStruct {
+            if top.flatten {
+                top.flattened.append(schema)
+                top.flatten = false
+            } else if let key = top.key {
+                top.properties.append(member(key, schema))
+                if top.keyRequired {
+                    top.needed.append(text(key))
+                }
+
+                top.key = none
+            }
+        } else {
+            top.children.append(schema)
+        }
+
+        frames.append(top)
+    }
+
+    fn typed(_ name: String) -> Member {
+        return member("type", text(name))
+    }
+
+    fn reference(_ name: String) -> JsonValue {
+        return object([member("$ref", text("#/$defs/" + escapePointerToken(name)))])
+    }
+
+    fn isDefined(_ name: String) -> Bool {
+        for m in definitions {
+            if m.key == name {
+                return true
+            }
+        }
+
+        return describing.contains(name)
+    }
+
+    fn describeAny() {
+        emit(object([]))
+    }
+
+    fn describeNull() {
+        emit(object([typed("null")]))
+    }
+
+    fn describeBool() {
+        emit(object([typed("boolean")]))
+    }
+
+    fn describeInt(bits: Int) {
+        var members: Member[>..] = [typed("integer")]
+        if bits < 64 {
+            members.append(member("minimum", integer(-(1 << (bits - 1)))))
+            members.append(member("maximum", integer((1 << (bits - 1)) - 1)))
+        }
+
+        emit(object(members))
+    }
+
+    fn describeUInt(bits: Int) {
+        var members: Member[>..] = [typed("integer"), member("minimum", integer(0))]
+        if bits < 64 {
+            members.append(member("maximum", integer((1 << bits) - 1)))
+        }
+
+        emit(object(members))
+    }
+
+    fn describeFloat() {
+        emit(object([typed("number")]))
+    }
+
+    fn describeString(format: String?) {
+        if format == "char" {
+            emit(object([typed("string"), member("minLength", integer(1)), member("maxLength", integer(1))]))
+        } else if let named = format {
+            emit(object([typed("string"), member("format", text(named))]))
+        } else {
+            emit(object([typed("string")]))
+        }
+    }
+
+    fn describeBytes() {
+        emit(object([typed("string"), member("contentEncoding", text("base64"))]))
+    }
+
+    fn beginOptional() {
+        frames.append(DescribeFrame(kind: describingOptional))
+    }
+
+    fn endOptional() {
+        let frame = frames.removeLast()
+        emit(object([member("anyOf", array([only(frame), object([typed("null")])]))]))
+    }
+
+    // The one schema the frame was given.
+    fn only(_ frame: DescribeFrame) -> JsonValue {
+        return frame.children.isEmpty ? object([]) : frame.children[0]
+    }
+
+    fn beginSequence(unique: Bool) {
+        frames.append(DescribeFrame(kind: describingSequence, unique: unique))
+    }
+
+    fn endSequence() {
+        let frame = frames.removeLast()
+        var members: Member[>..] = [typed("array"), member("items", only(frame))]
+        if frame.unique {
+            members.append(member("uniqueItems", boolean(true)))
+        }
+
+        emit(object(members))
+    }
+
+    fn beginMap() {
+        frames.append(DescribeFrame(kind: describingMap))
+    }
+
+    fn endMap() {
+        let frame = frames.removeLast()
+        emit(object([typed("object"), member("additionalProperties", only(frame))]))
+    }
+
+    // Whether the named type is to be described: false when it is only
+    // referred to, the reference emitted.
+    fn begin(_ name: String?, generic: Bool) -> Bool {
+        guard let named = name else {
+            return true
+        }
+
+        // A generic type's name is the same whatever its arguments: it may
+        // be in itself (a Box of a Box) as often as that, then is anything.
+        if generic {
+            var nested = 0
+            for outer in describing {
+                if outer == named {
+                    nested += 1
+                }
+            }
+
+            if nested >= genericNesting {
+                emit(object([]))
+                return false
+            }
+        }
+
+        if !generic && isDefined(named) {
+            emit(reference(named))
+            return false
+        }
+
+        describing.append(named)
+        return true
+    }
+
+    // The schema of the named type made: a definition referred to, or
+    // itself where it is.
+    fn finish(_ schema: JsonValue, _ frame: DescribeFrame) {
+        guard let named = frame.name else {
+            emit(schema)
+            return
+        }
+
+        describing.removeLast()
+        if frame.generic {
+            emit(schema)
+        } else {
+            definitions.append(member(named, schema))
+            emit(reference(named))
+        }
+    }
+
+    fn beginStruct(_ name: String?, generic: Bool) -> Bool {
+        if !begin(name, generic: generic) {
+            return false
+        }
+
+        frames.append(DescribeFrame(kind: describingStruct, name: name, generic: generic))
+        return true
+    }
+
+    fn describeField(_ key: String, isRequired: Bool) {
+        var top = frames.removeLast()
+        top.key = key
+        top.keyRequired = isRequired
+        frames.append(top)
+    }
+
+    fn flattenNext() {
+        var top = frames.removeLast()
+        top.flatten = true
+        frames.append(top)
+    }
+
+    fn endStruct() {
+        let frame = frames.removeLast()
+        var members: Member[>..] = [typed("object"), member("properties", object(frame.properties))]
+        if !frame.needed.isEmpty {
+            members.append(member("required", array(frame.needed)))
+        }
+
+        var schema = object(members)
+        if !frame.flattened.isEmpty {
+            var all: JsonValue[>..] = [schema]
+            for part in frame.flattened {
+                all.append(part)
+            }
+
+            schema = object([member("allOf", array(all))])
+        }
+
+        finish(schema, frame)
+    }
+
+    fn describeEnum(_ name: String, cases: String[>..]) {
+        var names: JsonValue[>..] = []
+        for c in cases {
+            names.append(text(c))
+        }
+
+        emit(object([typed("string"), member("enum", array(names))]))
+    }
+
+    fn beginUnion(_ name: String, generic: Bool, tag: String?, content: String?, untagged: Bool) -> Bool {
+        if !begin(name, generic: generic) {
+            return false
+        }
+
+        frames.append(DescribeFrame(kind: describingUnion, name: name, generic: generic, tag: tag, content: content, untagged: untagged))
+        return true
+    }
+
+    // The union being described.
+    fn currentUnion() -> DescribeFrame {
+        return frames[frames.count - 1]
+    }
+
+    fn describeUnitCase(_ name: String) {
+        let frame = currentUnion()
+        if frame.untagged {
+            emit(object([typed("null")]))
+        } else if let tag = frame.tag {
+            emit(tagged(tag, name))
+        } else {
+            emit(object([member("const", text(name))]))
+        }
+    }
+
+    // An object with the tag of the case, and what else.
+    fn tagged(_ tag: String, _ name: String, _ more: Member[>..] = [], _ needed: JsonValue[>..] = []) -> JsonValue {
+        var properties: Member[>..] = [member(tag, object([member("const", text(name))]))]
+        var needs: JsonValue[>..] = [text(tag)]
+        for m in more {
+            properties.append(m)
+        }
+
+        for n in needed {
+            needs.append(n)
+        }
+
+        return object([typed("object"), member("properties", object(properties)), member("required", array(needs))])
+    }
+
+    fn beginCase(_ name: String) {
+        frames.append(DescribeFrame(kind: describingCase, caseName: name))
+    }
+
+    fn endCase() {
+        let frame = frames.removeLast()
+        let payload = only(frame)
+        let owner = currentUnion()
+        if owner.untagged {
+            emit(payload)
+        } else if let tag = owner.tag {
+            if let content = owner.content {
+                emit(tagged(tag, frame.caseName, [member(content, payload)], [text(content)]))
+            } else {
+                emit(object([member("allOf", array([tagged(tag, frame.caseName), payload]))]))
+            }
+        } else {
+            emit(object([
+                typed("object"),
+                member("properties", object([member(frame.caseName, payload)])),
+                member("required", array([text(frame.caseName)])),
+                member("additionalProperties", boolean(false)),
+            ]))
+        }
+    }
+
+    fn endUnion() {
+        let frame = frames.removeLast()
+        finish(object([member(frame.untagged ? "anyOf" : "oneOf", array(frame.children))]), frame)
+    }
+
+    fn beginTuple(count: Int) {
+        frames.append(DescribeFrame(kind: describingTuple))
+    }
+
+    fn endTuple() {
+        let frame = frames.removeLast()
+        emit(object([
+            typed("array"),
+            member("prefixItems", array(frame.children)),
+            member("items", boolean(false)),
+            member("minItems", integer(frame.children.count)),
+        ]))
+    }
+}

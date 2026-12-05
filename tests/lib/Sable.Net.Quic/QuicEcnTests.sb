@@ -1,0 +1,123 @@
+module QuicEcnTests
+
+// ECN (RFC 9000 §13.4): datagrams go marked ECT(0) while the peer's ACKs
+// show the marks arrive; a path that clears them turns marking off, and
+// CE is congestion with nothing lost.
+
+import QuicSupport
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Testing
+import Sable.Time
+
+/// A pair whose client has a stream of so many bytes sent and read.
+fn sent(_ count: Int, _ pair: inout QuicPair) throws -> Bool {
+    _ = pair.run { pair in pair.client.isEstablished && pair.server.isEstablished }
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(count))
+    try pair.client.finish(id)
+    return pair.run { pair in
+        guard let accepted = pair.server.acceptStream() else {
+            return false
+        }
+
+        return (try? pair.server.read(accepted, upTo: count + 1))?.count == count
+    }
+}
+
+@test
+fn aPathThatCarriesTheMarksIsValidated() throws {
+    let identity = QuicTestIdentity()
+    var pair = QuicPair(identity)
+    expect(try sent(10_000, &pair))
+    expect(pair.client.isEcnValidated && pair.server.isEcnValidated)
+    expect(pair.client.ecnCodepoint == .Ect0 && pair.server.ecnCodepoint == .Ect0)
+}
+
+@test(arguments: [EcnCodepoint.NotEct, EcnCodepoint.Ect1])
+fn aPathThatChangesTheMarksTurnsMarkingOff(_ arrives: EcnCodepoint) throws {
+    let identity = QuicTestIdentity()
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions())
+    pair.ecnPath = { mark in mark == .Ect0 ? arrives : mark }
+    expect(try sent(10_000, &pair))
+    expect(!pair.client.isEcnValidated && pair.client.ecnCodepoint == .NotEct)
+    expect(!pair.server.isEcnValidated && pair.server.ecnCodepoint == .NotEct)
+}
+
+@test
+fn congestionMarkedIsBackedOffFromWithNothingLost() throws {
+    let identity = QuicTestIdentity()
+    var pair = QuicPair(identity)
+    expect(try sent(200_000, &pair))
+    let window = pair.client.congestionWindow
+    expect(pair.dropped == 0)
+
+    // The path marks everything CE: the window shrinks, though nothing
+    // is lost, and the marks still count as ECN working.
+    pair.ecnPath = { mark in mark.isCapable ? .Ce : mark }
+    expect(try sent(50_000, &pair))
+    expect(pair.client.congestionWindow < window, "\(pair.client.congestionWindow) \(window)")
+    expect(pair.dropped == 0)
+    expect(pair.client.isEcnValidated)
+}
+
+@test
+fn anEndAskedNotToMarksNothingAndCountsWhatComes() throws {
+    let identity = QuicTestIdentity()
+    var clientOptions = identity.clientOptions()
+    clientOptions.connection.ecn = false
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions())
+    expect(try sent(10_000, &pair))
+    expect(pair.client.ecnCodepoint == .NotEct && !pair.client.isEcnValidated)
+    // The server's marks arrive, and the client's ACKs count them.
+    expect(pair.server.isEcnValidated)
+
+    pair.server.ecnUnavailable()
+    expect(pair.server.ecnCodepoint == .NotEct)
+}
+
+@test
+fn marksLostWithEverythingElseTurnMarkingOff() throws {
+    let identity = QuicTestIdentity()
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions())
+    // The server's first flights are lost, as on a path that drops what is
+    // marked: before any of its marks is seen to arrive, it stops marking.
+    pair.lose = { fromClient, number in !fromClient && number < 12 }
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    expect(pair.server.ecnCodepoint == .NotEct && !pair.server.isEcnValidated)
+}
+
+@test
+fn overLoopbackTheMarksArriveAndAreValidated() async throws {
+    let probe = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    try skip(if: (try? probe.setEcn(.Ect0)) == none, "the system cannot mark datagrams for ECN (WebAssembly, the interpreter)")
+    probe.close()
+
+    let identity = QuicTestIdentity()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: identity.serverOptions())
+    let server = Task.spawn { () -> Int in
+        let connection = try! await listener.accept()
+        let stream = try! await connection.acceptStream()
+        let bytes = try! await stream.readAll()
+        try! await stream.write(bytes)
+        stream.finishWriting()
+        try! await stream.flush()
+        return bytes.count
+    }
+
+    let connection = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions())
+    let stream = try await connection.openStream(bidirectional: true)
+    try await stream.write(pattern(5000))
+    stream.finishWriting()
+    expect(try await stream.readAll() == pattern(5000))
+    expect(await server.value == 5000)
+    expect(connection.isEcnValidated)
+
+    var options = identity.clientOptions()
+    options.connection.ecn = false
+    let unmarked = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: options)
+    expect(!unmarked.isEcnValidated)
+    await unmarked.close(errorCode: 0)
+    await connection.close(errorCode: 0)
+    listener.close()
+}

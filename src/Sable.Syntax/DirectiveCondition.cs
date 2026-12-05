@@ -22,6 +22,7 @@ internal sealed class DirectiveCondition {
     readonly ParseOptions _options;
     int _position;
     bool _failed;
+    bool _unterminatedComment;
 
     DirectiveCondition(string text, ParseOptions options) {
         _text = text;
@@ -31,8 +32,20 @@ internal sealed class DirectiveCondition {
     /// <summary>Evaluates a condition, reporting whether it was well formed.</summary>
     public static bool Evaluate(string text, ParseOptions options, out string? error) {
         var evaluator = new DirectiveCondition(text, options);
+        if (evaluator.AtEnd) {
+            error = evaluator._unterminatedComment
+                ? UnterminatedComment
+                : "expected a condition after the directive";
+            return false;
+        }
+
         var value = evaluator.ParseOr();
         evaluator.SkipWhitespace();
+
+        if (evaluator._unterminatedComment) {
+            error = UnterminatedComment;
+            return false;
+        }
 
         if (!evaluator._failed && evaluator._position < evaluator._text.Length) {
             error = $"unexpected '{evaluator._text[evaluator._position..].Trim()}' "
@@ -48,11 +61,52 @@ internal sealed class DirectiveCondition {
         return error is null && value;
     }
 
+    const string UnterminatedComment =
+        "a '/*' comment in a conditional-compilation condition must end on the directive's line";
+
+    /// <summary>
+    ///     Skips whitespace and comments: a comment after a condition is trivia,
+    ///     as it is anywhere else (spec/lexical.md §8). The condition grammar
+    ///     has no strings, so neither <c>//</c> nor <c>/*</c> can be part of
+    ///     a well-formed condition.
+    /// </summary>
     void SkipWhitespace() {
-        while (_position < _text.Length && char.IsWhiteSpace(_text[_position])) {
-            _position++;
+        while (_position < _text.Length) {
+            if (char.IsWhiteSpace(_text[_position])) {
+                _position++;
+            } else if (StartsWith("//")) {
+                _position = _text.Length;
+            } else if (StartsWith("/*")) {
+                SkipBlockComment();
+            } else {
+                return;
+            }
         }
     }
+
+    /// <summary>Skips a block comment, which nests as it does in code.</summary>
+    void SkipBlockComment() {
+        var depth = 0;
+        while (_position < _text.Length) {
+            if (StartsWith("/*")) {
+                depth++;
+                _position += 2;
+            } else if (StartsWith("*/")) {
+                _position += 2;
+                if (--depth == 0) {
+                    return;
+                }
+            } else {
+                _position++;
+            }
+        }
+
+        // The directive ends with its line, so the comment cannot go on.
+        _unterminatedComment = true;
+    }
+
+    bool StartsWith(string text) =>
+        string.CompareOrdinal(_text, _position, text, 0, text.Length) == 0;
 
     bool AtEnd {
         get {

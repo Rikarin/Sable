@@ -51,8 +51,9 @@ public class BuildCommand : Command {
           --exclusivity=...  keep the dynamic exclusivity checks, or drop them; by default
                              kept in a debug or -O0 build, dropped in an optimised one
           --target <triple>  build for another machine: aarch64-unknown-linux-gnu, x86_64-apple-darwin,
-                             x86_64-pc-windows-msvc, wasm32-wasi, arm64-apple-ios-simulator (also
-                             written out as <output>.app, signed ad hoc), aarch64-linux-android, ...
+                             x86_64-pc-windows-msvc, wasm32-wasi, wasm32-browser (with sable.mjs, the
+                             page's loader, beside it), arm64-apple-ios-simulator (also written out as
+                             <output>.app, signed ad hoc), aarch64-linux-android, ...
                              (default: this one)
           --min-os <v>       the oldest version of the target's system to build for, "14" or
                              "10.0.19041" (default: macOS 13, Windows 10; or the triple's own,
@@ -258,7 +259,7 @@ public class BuildCommand : Command {
         var sharedTrees = options.Shared.Select(file => SyntaxTree.Parse(new SourceText(File.ReadAllText(file), Path.GetFileName(file)), Pipeline.ParseOptionsFor(options.Optimise, target))).ToList();
         string? manifest = null;
         if (options.PluginHost || options.Hot || options.Emit is "plugin" or "patch") {
-            if (!target.HasRuntime || target.Platform == NativePlatform.Wasi) {
+            if (!target.HasRuntime || target.Family == NativePlatform.Wasi) {
                 Console.Error.WriteLine($"sable: a program for {target.Triple} loads no plugins");
                 return 1;
             }
@@ -503,7 +504,8 @@ public sealed class RunCommand : BuildCommand {
           --target <triple>  build for a phone and run it there: arm64-apple-ios-simulator on a booted
                              simulator (SABLE_IOS_SIMULATOR names one), aarch64-linux-android on the
                              device or emulator adb lists (ANDROID_SERIAL names one); or for WASI
-                             (wasm32-wasi, wasm32-wasip1-threads, wasm32-wasip2), run by wasmtime
+                             (wasm32-wasi, wasm32-wasip1-threads, wasm32-wasip2), run by wasmtime;
+                             or for the browser (wasm32-browser), run by Node in a page's stead
         """;
 
     protected override bool TakesProgramArguments => true;

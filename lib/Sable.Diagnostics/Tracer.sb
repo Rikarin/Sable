@@ -30,12 +30,18 @@ public final class Tracer {
     // A closure given here is inlined into the caller's code, in both
     // places, and makes no context (InlineClosures).
     @inline(always)
-    public fn withSpan<R, E: Error>(_ name: String, kind: SpanKind = .Internal, attributes: @autoclosure () -> KeyValue[>..] = [], _ body: (Span) throws(E) -> R) throws(E) -> R {
+    public fn withSpan<R, E: Error>(
+        _ name: String, kind: SpanKind = .Internal, attributes: @autoclosure () -> KeyValue[>..] = [], links: @autoclosure () -> SpanLink[>..] = [],
+        _ body: (Span) throws(E) -> R
+    ) throws(E) -> R {
         if !Tracing.isListening {
             return try body(Span(context: SpanContext.zero, state: none))
         }
 
-        let span = enter(name, kind, attributes())
+        // A span no listener samples is given no attributes: none are
+        // worked out, since no sampler is shown them.
+        let start = decide(name, kind, parent: Tracing.currentContext)
+        let span = Tracer.enter(begin(start, name, kind, start.wanting.isEmpty ? [] : attributes(), start.wanting.isEmpty ? [] : links()))
         do {
             let result = try body(span)
             Tracer.leave(span)
@@ -49,12 +55,18 @@ public final class Tracer {
     /// The async body run in a span of the name: current across its every
     /// `await`, and in the tasks it spawns.
     @inline(always)
-    public fn withSpan<R, E: Error>(_ name: String, kind: SpanKind = .Internal, attributes: @autoclosure () -> KeyValue[>..] = [], _ body: async (Span) throws(E) -> R) async throws(E) -> R {
+    public fn withSpan<R, E: Error>(
+        _ name: String, kind: SpanKind = .Internal, attributes: @autoclosure () -> KeyValue[>..] = [], links: @autoclosure () -> SpanLink[>..] = [],
+        _ body: async (Span) throws(E) -> R
+    ) async throws(E) -> R {
         if !Tracing.isListening {
             return try await body(Span(context: SpanContext.zero, state: none))
         }
 
-        let span = enter(name, kind, attributes())
+        // A span no listener samples is given no attributes: none are
+        // worked out, since no sampler is shown them.
+        let start = decide(name, kind, parent: Tracing.currentContext)
+        let span = Tracer.enter(begin(start, name, kind, start.wanting.isEmpty ? [] : attributes(), start.wanting.isEmpty ? [] : links()))
         do {
             let result = try await body(span)
             Tracer.leave(span)
@@ -67,8 +79,7 @@ public final class Tracer {
 
     // A span started under the current one, and made current itself.
     @inline(never)
-    fn enter(_ name: String, _ kind: SpanKind, _ attributes: KeyValue[>..]) -> Span {
-        let span = start(name, kind, attributes, parent: Tracing.currentContext)
+    static fn enter(_ span: Span) -> Span {
         Tracing.push(span)
         return span
     }
@@ -97,16 +108,23 @@ public final class Tracer {
     /// span.addEvent("half way")
     /// span.end()
     /// ```
-    public fn startSpan(_ name: String, kind: SpanKind = .Internal, attributes: @autoclosure () -> KeyValue[>..] = [], parent: SpanContext?? = none) -> Span {
+    public fn startSpan(
+        _ name: String, kind: SpanKind = .Internal, attributes: @autoclosure () -> KeyValue[>..] = [], links: @autoclosure () -> SpanLink[>..] = [],
+        parent: SpanContext?? = none
+    ) -> Span {
         if !Tracing.isListening {
             return Span.invalid
         }
 
         let given: SpanContext? = parent ?? Tracing.currentContext
-        return start(name, kind, attributes(), parent: given)
+        let start = decide(name, kind, parent: given)
+        return begin(start, name, kind, start.wanting.isEmpty ? [] : attributes(), start.wanting.isEmpty ? [] : links())
     }
 
-    fn start(_ name: String, _ kind: SpanKind, _ attributes: KeyValue[>..], parent given: SpanContext?) -> Span {
+    // What the listeners decide of a span about to start under the parent:
+    // its context, and those that want it (none: it is dropped).
+    @inline(never)
+    fn decide(_ name: String, _ kind: SpanKind, parent given: SpanContext?) -> SpanStart {
         var parent: SpanContext? = none
         if let context = given {
             if context.isValid {
@@ -114,8 +132,8 @@ public final class Tracer {
             }
         }
 
-        let listeners = Tracing.listeners.withLock { $0 }
-        let traceId = parent?.traceId ?? TraceId.random()
+        let listeners = Tracing.snapshot()
+        let (traceId, spanId) = Tracing.newIds(parent?.traceId)
         var decision = SamplingDecision.Drop
         var wanting: (any SpanListener)[>..] = []
         for listener in listeners {
@@ -130,17 +148,33 @@ public final class Tracer {
         }
 
         let flags = decision == .RecordAndSample ? 1 : 0
-        let context = SpanContext(traceId: traceId, spanId: SpanId.random(), flags: flags, traceState: parent?.traceState ?? "")
-        if decision == .Drop {
-            return Span(context: context, state: none)
+        let context = SpanContext(traceId: traceId, spanId: spanId, flags: flags, traceState: parent?.traceState ?? "")
+        return SpanStart(context: context, parentSpanId: parent?.spanId, wanting: wanting)
+    }
+
+    // The span decided, started: a span of no state if none wants it.
+    @inline(never)
+    fn begin(_ start: SpanStart, _ name: String, _ kind: SpanKind, _ attributes: KeyValue[>..], _ links: SpanLink[>..]) -> Span {
+        if start.wanting.isEmpty {
+            return Span(context: start.context, state: none)
         }
 
-        let state = SpanState(name: name, context: context, parentSpanId: parent?.spanId, kind: kind, tracer: self, attributes: attributes, listeners: wanting)
-        let span = Span(context: context, state: state)
-        for listener in wanting {
+        let state = SpanState(
+            name: name, context: start.context, parentSpanId: start.parentSpanId, kind: kind, tracer: self, attributes: attributes, links: links,
+            listeners: start.wanting,
+        )
+        let span = Span(context: start.context, state: state)
+        for listener in start.wanting {
             listener.started(span)
         }
 
         return span
     }
+}
+
+// A span about to start: its context, and the listeners that want it.
+struct SpanStart {
+    let context: SpanContext
+    let parentSpanId: SpanId?
+    let wanting: (any SpanListener)[>..]
 }

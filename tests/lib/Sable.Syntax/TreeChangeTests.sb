@@ -1,0 +1,74 @@
+module TreeChangeTests
+
+// A tree's new text parsed again (withChangedText), the changes between two
+// trees, and references that find a node again, over Calc.
+
+import CalcSupport
+import CalcSyntax
+import Sable.Syntax
+import Sable.Testing
+
+@test
+fn aTreeIsParsedAgainWithItsChangedText() {
+    let tree = SyntaxTree(SourceText("a = 1;\nb = 2;\nc = 3;\n"), CalcParser.parse("a = 1;\nb = 2;\nc = 3;\n").root.green, path: "x.calc")
+    let text = tree.text.withChanges([TextChange(TextSpan(start: 11, length: 1), "20")])
+    let changed = tree.withChangedText(text, parse: CalcParser.parse)
+    assertEqual(changed.root.fullText, "a = 1;\nb = 20;\nc = 3;\n")
+    assertEqual(changed.path, "x.calc")
+    let before = require(ProgramSyntax.cast(tree.root)).statements[0].node.green
+    let after = require(ProgramSyntax.cast(changed.root)).statements[0].node.green
+    expect(before === after, "what the change did not reach is kept")
+    assertEqual(changed.changes(since: tree), [TextChange(TextSpan(start: 10, length: 2), " 20")])
+    assertEqual(changed.changedSpans(since: tree), [TextSpan(start: 10, length: 3)])
+}
+
+@test
+fn theChangesBetweenTwoTreesMakeOneTheOther() {
+    forAll(CalcText.statements().flatMap({ pieces in
+        CalcText.edits(of: pieces.count).map({ edit in (pieces, edit) })
+    })) { (pair: (String[>..], (Int, Int, String[>..]))) in
+        let pieces = pair.0
+        let edit = pair.1
+        let old = CalcParser.parse(pieces.joined(separator: ""))
+        let (new, _) = CalcParser.reparse(old, [CalcText.change(pieces, edit)])
+        let changes = new.changes(since: old)
+        assertEqual(TextChange.apply(changes, to: old.root.fullText), new.root.fullText)
+        // In order, apart, and each with its text where changedSpans says.
+        let spans = new.changedSpans(since: old)
+        assertEqual(spans.count, changes.count)
+        for (i, change) in changes.enumerated() {
+            assertEqual(new.text.text(of: spans[i]), change.newText)
+        }
+
+        // Unrelated trees too: nothing shared.
+        let fresh = CalcParser.parse(new.root.fullText)
+        assertEqual(TextChange.apply(fresh.changes(since: old), to: old.root.fullText), fresh.root.fullText)
+    }
+}
+
+@test
+fn aTreeHasNoChangesSinceItself() {
+    let tree = CalcParser.parse("x = 1;")
+    assertEqual(tree.changes(since: tree), [])
+    let same = CalcParser.parse("x = 1;")
+    assertEqual(same.changes(since: tree), [])
+    let longer = CalcParser.parse("x = 1; y = 2;")
+    assertEqual(TextChange.apply(longer.changes(since: tree), to: "x = 1;"), "x = 1; y = 2;")
+}
+
+@test
+fn aReferenceFindsItsNodeAgain() {
+    let tree = CalcParser.parse("x = 1 + f(2, y);\nprint x;")
+    for node in tree.root.descendantNodesAndSelf() {
+        let reference = SyntaxReference(tree, node)
+        assertEqual(reference.node, node)
+        assertEqual(reference.fullSpan, node.fullSpan)
+        assertEqual(reference.span, node.span)
+        expect(reference.tree === tree)
+    }
+
+    let other = CalcParser.parse("x = 1 + f(2, y);\nprint x;")
+    expectPanic("a reference is to a node of its tree") {
+        _ = SyntaxReference(other, tree.root.childNode(0)!)
+    }
+}

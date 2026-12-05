@@ -150,20 +150,13 @@ public sealed class ExpressionParserTests {
             Parse("relocate(from: a, to: &b, out c)")
         );
 
-    [Fact]
-    public void MovePrefixKeywordShadowsACallToAFunctionNamedMove() {
-        // 'move' is a prefix operator, so 'move(x)' is a move of a parenthesised
-        // expression, not a call.
-        Assert.Equal(
-            "(PrefixUnary move (Parenthesized (IdentifierName x)))",
-            Parse("move(x)")
-        );
-    }
-
-    // #448: a labelled tuple, or one of several elements, moved and dropped
-    // is never meant; written against the 'move', it is a call to a function
-    // named so. Spaced, it is still the operator on a tuple.
+    // #448, #511: written against the 'move', a group is a call to a
+    // function named so; the binder makes 'move(x)' the operator only where
+    // none is in scope. Spaced, or with no parentheses, it is the operator.
     [Theory]
+    [InlineData("move(x)", "(Invocation (IdentifierName move) (ArgumentList (Argument (IdentifierName x))))")]
+    [InlineData("move (x)", "(PrefixUnary move (Parenthesized (IdentifierName x)))")]
+    [InlineData("move x", "(PrefixUnary move (IdentifierName x))")]
     [InlineData("move(child, to: i)", "(Invocation (IdentifierName move) (ArgumentList (Argument (IdentifierName child)) (Argument to (IdentifierName i))))")]
     [InlineData("move(a, b)", "(Invocation (IdentifierName move) (ArgumentList (Argument (IdentifierName a)) (Argument (IdentifierName b))))")]
     [InlineData("move()", "(Invocation (IdentifierName move) (ArgumentList))")]
@@ -324,6 +317,40 @@ public sealed class ExpressionParserTests {
     [InlineData("f { (p: U8[..4], q: Buf<Int, 4>) -> U8[2] in p }")]
     public void AClosuresParameterMayBeOfALength(string source) =>
         Assert.Contains("(ClosureHeader", Parse(source), StringComparison.Ordinal);
+
+    /// <summary>'??', '..&lt;' and 'async' may be in a closure parameter's type (#547).</summary>
+    [Theory]
+    [InlineData("{ (x: Int??) -> Int in\n    x ?? 0 ?? 0\n}")]
+    [InlineData("{ (xs: Int[>..<]) -> Int in xs.count }")]
+    [InlineData("{ (g: async (Int) -> Int) -> Int in 1 }")]
+    public void AClosuresParameterTypeMayHoldMoreOperators(string source) =>
+        Assert.Contains("(ClosureHeader", Parse(source), StringComparison.Ordinal);
+
+    [Theory]
+    [InlineData("{ a ?? b }")]
+    [InlineData("{ for x in xs { } }")]
+    [InlineData("{ a..<b }")]
+    public void AClosureBodyWithTheseOperatorsHasNoHeader(string source) =>
+        Assert.DoesNotContain("(ClosureHeader", Parse(source), StringComparison.Ordinal);
+
+    /// <summary>'Int??' and a throwing or async function type are type arguments (#546).</summary>
+    [Theory]
+    [InlineData("f<Int??>(none)", "(GenericName f (TypeArgumentList < (OptionalType (OptionalType")]
+    [InlineData("Gen<Int??, String?>()", "(GenericName Gen (TypeArgumentList < (OptionalType (OptionalType")]
+    [InlineData("make<(Int) throws -> Int>(h)", "(GenericName make (TypeArgumentList < (FunctionType")]
+    [InlineData("make<(Int) rethrows -> Int>(h)", "(GenericName make (TypeArgumentList < (FunctionType")]
+    [InlineData("make<(Int) throws(E) -> Int>(h)", "(GenericName make (TypeArgumentList < (FunctionType")]
+    [InlineData("Box<async (Int) -> Int>(v: 1)", "(GenericName Box (TypeArgumentList < (FunctionType")]
+    [InlineData("Box<(async (Int) throws -> Int)?>()", "(GenericName Box (TypeArgumentList < (OptionalType")]
+    public void ThrowingAndDoublyOptionalTypesAreTypeArguments(string source, string expected) =>
+        Assert.Contains(expected, Parse(source), StringComparison.Ordinal);
+
+    [Theory]
+    [InlineData("a < b ?? c > (d)")]
+    [InlineData("f(a < b ?? c, d > (e))")]
+    [InlineData("a < b??c > (d)")]
+    public void ACoalescingAfterLessThanIsAnOperand(string source) =>
+        Assert.DoesNotContain("TypeArgumentList", Parse(source), StringComparison.Ordinal);
 
     [Theory]
     [InlineData("a < (b)")]

@@ -1,0 +1,105 @@
+module Sable.IO.Compression
+
+import Sable.IO.Hashing
+
+/// Bytes compressed to Snappy's stream format (`.sz`) as they come: chunks of
+/// 64 KiB each, compressed where that makes them smaller, with a CRC-32C of
+/// what each holds. Snappier's `SnappyStream`.
+///
+/// ```sable
+/// let encoder = SnappyEncoder()
+/// var packed = ByteBuffer()
+/// encoder.compress([1, 2, 3], into: &packed)
+/// encoder.finish(into: &packed)
+/// assert(try! Snappy.decompress(packed.bytes, framed: true) == [1, 2, 3])
+/// ```
+public final class SnappyEncoder: Compressor {
+    let matcher: SnappyMatcher
+    let held: Block
+    var count: Int
+    let room: Block
+    var hasBegun: Bool
+    var isFinished: Bool
+
+    public init() {
+        matcher = SnappyMatcher()
+        held = Block(count: SnappyMatcher.fragment + 64)
+        count = 0
+        room = Block(count: snappyBound(SnappyMatcher.fragment) + 64)
+        hasBegun = false
+        isFinished = false
+    }
+
+    public fn compress(_ source: U8[:], into output: inout ByteBuffer) {
+        precondition(!isFinished, "compressing after the end of the stream")
+        var at = 0
+        while at < source.count {
+            if count == SnappyMatcher.fragment {
+                self.writeChunk(into: &output)
+            }
+
+            let room = SnappyMatcher.fragment - count
+            let taken = source.count - at < room ? source.count - at : room
+            unsafe {
+                NativeMemory.copy(from: source[at..<at + taken], to: RawPtr<U8>(address: held.address &+ count))
+            }
+
+            count += taken
+            at += taken
+        }
+    }
+
+    public fn flush(into output: inout ByteBuffer) {
+        precondition(!isFinished, "flushing after the end of the stream")
+        self.writeChunk(into: &output)
+    }
+
+    public fn finish(into output: inout ByteBuffer) {
+        precondition(!isFinished, "the stream is finished already")
+        self.writeChunk(into: &output)
+        isFinished = true
+    }
+
+    /// What is held as a chunk, after the stream's identifier if it is the
+    /// first.
+    fn writeChunk(into output: inout ByteBuffer) {
+        if !hasBegun {
+            hasBegun = true
+            output.write(bytes: [0xFF, 6, 0, 0, 0x73, 0x4E, 0x61, 0x50, 0x70, 0x59])
+        }
+
+        if count == 0 {
+            return
+        }
+
+        unsafe {
+            clearAfter(held.address &+ count)
+            var crc = Crc32(.Castagnoli)
+            crc.update(at: held.address, count: count)
+            // The length, a varint of at most three bytes, then the elements.
+            var at = room.address
+            var left = count
+            while left >= 0x80 {
+                store8(left & 0x7F | 0x80, at)
+                at = at &+ 1
+                left = left >> 7
+            }
+
+            store8(left, at)
+            let packed = matcher.compress(from: held.address, to: held.address &+ count, into: at &+ 1) &- room.address
+            let isStored = packed >= count - count / 8
+            let size = isStored ? count : packed
+            let length = size + 4
+            output.writeU32(U32(isStored ? 1 : 0) | U32(length) << 8)
+            output.writeU32(snappyMask(crc.value))
+            output.append(from: RawPtr<U8>(address: isStored ? held.address : room.address), byteCount: size)
+        }
+
+        count = 0
+    }
+}
+
+/// A CRC as the stream format holds it: turned, and added to.
+fn snappyMask(_ crc: U32) -> U32 {
+    return ((crc >> 15) | (crc << 17)) &+ 0xA282_EAD8
+}

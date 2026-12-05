@@ -32,8 +32,12 @@ public sealed partial class SilGen {
     /// <summary>How many levels deep a description follows a value before writing '...': objects may form cycles.</summary>
     const int ReflectionDepth = 8;
 
-    /// <summary>The functions synthesised so far, by question and type.</summary>
-    readonly Dictionary<(string Question, TypeSymbol Type), string> _reflectors = [];
+    /// <summary>
+    ///     The functions synthesised so far, by question and type, and by the
+    ///     layout the value has where it is not the type's own (null): a field
+    ///     of a generic class stored as its unspecialised definition lays it out.
+    /// </summary>
+    readonly Dictionary<(string Question, TypeSymbol Type, SilType? Layout), string> _reflectors = [];
 
     /// <summary>
     ///     True for a member <c>Sable.Core</c> or <c>Sable.Interop</c> declares
@@ -383,13 +387,20 @@ public sealed partial class SilGen {
     ///     time it is asked. Boxing the parts lowers a conversion of each to
     ///     <c>any Any</c>, which wants the call's place in the source: <paramref name="site" />.
     /// </summary>
-    string? Reflector(string question, TypeSymbol type, (SyntaxNode At, SourceText Text)? site = null) {
-        if (_reflectors.TryGetValue((question, type), out var known)) {
-            return known;
-        }
+    string? Reflector(string question, TypeSymbol type, (SyntaxNode At, SourceText Text)? site = null) =>
+        Lower(type) is { } lowered ? Reflector(question, type, lowered, site) : null;
 
-        if (Lower(type) is not { } lowered) {
-            return null;
+    /// <summary>
+    ///     <see cref="Reflector(string, TypeSymbol, ValueTuple{SyntaxNode, SourceText}?)" />
+    ///     for a value of the type laid out as <paramref name="lowered" />,
+    ///     which may not be the type's own lowering: a class field of type
+    ///     <c>((T) -&gt; T)?</c> keeps <c>T</c> hidden in <c>Box&lt;Int&gt;</c>
+    ///     when generics are not specialised.
+    /// </summary>
+    string Reflector(string question, TypeSymbol type, SilType lowered, (SyntaxNode At, SourceText Text)? site = null) {
+        var layout = lowered.Equals(Lower(type)) ? null : lowered;
+        if (_reflectors.TryGetValue((question, type, layout), out var known)) {
+            return known;
         }
 
         var name = $"$reflect.{question}${Sanitise(type.ToDisplayString())}";
@@ -398,7 +409,7 @@ public sealed partial class SilGen {
         }
 
         var function = new SilFunction(name, ReflectorType(question, lowered, BoxesType()));
-        _reflectors[(question, type)] = name;
+        _reflectors[(question, type, layout)] = name;
         _module.Add(function);
 
         var s = new Synthesis(function);
@@ -450,7 +461,7 @@ public sealed partial class SilGen {
     ///     own would be. It borrows the value and gives the box.
     /// </summary>
     string? Boxer(TypeSymbol type, ExistentialTypeSymbol anyAny, (SyntaxNode At, SourceText Text) site) {
-        if (_reflectors.TryGetValue(("box", type), out var known)) {
+        if (_reflectors.TryGetValue(("box", type, null), out var known)) {
             return known;
         }
 
@@ -465,7 +476,7 @@ public sealed partial class SilGen {
         }
 
         var function = new SilFunction(name, signature);
-        _reflectors[("box", type)] = name;
+        _reflectors[("box", type, null)] = name;
         var at = site.At;
         var boxed = new BoundConversion(at, anyAny, new BoundParameterAccess(at, symbol.Parameters[0]), ConversionKind.Existential);
         new FunctionLowering(this, symbol, function, site.Text, TypeSubstitution.Empty).Lower(new BoundBlock(at, [], [new BoundReturn(at, boxed)]));
@@ -509,7 +520,9 @@ public sealed partial class SilGen {
             return s.Emit(new ApplyInst(describer, SilType.String, value, depth));
         }
 
-        if (ShapeOf(type, lowered) == Shape.Opaque || Reflector("describe", type) is not { } describe) {
+        // The value as it is laid out, which a field of a generic class not
+        // specialised need not be as its type alone would be.
+        if (ShapeOf(type, lowered) == Shape.Opaque || Reflector("describe", type, lowered) is not { } describe) {
             return s.Text($"<{type.ToDisplayString()}>");
         }
 
@@ -733,7 +746,7 @@ public sealed partial class SilGen {
     ///     methods, cases, conformances and attributes, all constants.
     /// </summary>
     string? TypeInfoBuilder(NamedTypeSymbol type, StructType info) {
-        if (_reflectors.TryGetValue(("info", type), out var known)) {
+        if (_reflectors.TryGetValue(("info", type, null), out var known)) {
             return known;
         }
 
@@ -767,13 +780,29 @@ public sealed partial class SilGen {
 
         SilValue Flag(bool value) => s.Emit(new IntegerLiteralInst(SilType.Bool, value ? 1 : 0));
 
+        // What a field's attributes are made by, as the type's are.
+        var fieldValuesIndex = fieldInfo.FieldIndex("attributeValues");
+        var fieldValuesType = fieldValuesIndex >= 0 ? fieldInfo.Fields[fieldValuesIndex].Type : null;
+        var missing = false;
         values["fields"] = Records(fieldInfo, StoredParts(type).Select(p => new Dictionary<string, Func<SilValue>> {
             // A property kept in 'field' is the property, as its users see it.
             ["name"] = () => s.Text(p.Field.DisplayName),
             ["typeName"] = () => s.Text(p.Type.ToDisplayString()),
             ["isMutable"] = () => Flag(p.Field.BackedProperty is { } property ? property.HasSetter : p.Field.IsMutable),
             ["isPublic"] = () => Flag((p.Field.BackedProperty ?? p.Field).DeclaredAccessibility == Accessibility.Public),
+            ["attributeNames"] = () => s.Strings((p.Field.BackedProperty ?? p.Field).Attributes.Where(static a => !a.FromExtension).Select(static a => a.Written)),
+            ["attributeValues"] = () => {
+                if (fieldValuesType is null || AttributeValuesBuilder(p.Field.BackedProperty ?? p.Field, fieldValuesType) is not { } builder) {
+                    missing = true;
+                    return Zero(s, fieldValuesType ?? SilType.Unit);
+                }
+
+                return s.Emit(new ApplyInst(s.Emit(new FunctionRefInst(builder, new FunctionType([], fieldValuesType))), fieldValuesType, []));
+            },
         }));
+        if (missing) {
+            return null;
+        }
 
         var members = TypeSubstitution.For(type);
         var methods = type.OriginalDefinition.Members.OfType<FunctionSymbol>()
@@ -823,25 +852,27 @@ public sealed partial class SilGen {
         }
 
         s.Emit(new ReturnInst(s.Emit(new StructInst(info, made))));
-        _reflectors[("info", type)] = name;
+        _reflectors[("info", type, null)] = name;
         _module.Add(function);
         return name;
     }
 
     /// <summary>
-    ///     The function that makes a type's own attributes' values, as
+    ///     The function that makes a type's or a field's own attributes' values, as
     ///     <c>(any Attribute)[&gt;..]</c>: each attribute's initialiser called
     ///     with its arguments, constants all, lowered as the binder bound them.
     /// </summary>
-    string? AttributeValuesBuilder(NamedTypeSymbol type, SilType arrayType) {
-        var name = $"$reflect.attributes${Sanitise(type.ToDisplayString())}";
+    string? AttributeValuesBuilder(Symbol owner, SilType arrayType) {
+        var definition = owner is NamedTypeSymbol type ? type.OriginalDefinition : owner;
+        var shown = owner is NamedTypeSymbol named ? named.ToDisplayString() : $"{(owner.ContainingSymbol as NamedTypeSymbol)?.OriginalDefinition.ToDisplayString()}.{owner.Name}";
+        var name = $"$reflect.attributes${Sanitise(shown)}";
         if (_module.Find(name) is not null) {
             return name;
         }
 
         var function = new SilFunction(name, new FunctionType([], arrayType));
-        var attributes = _compilation.UserAttributesOf(type.OriginalDefinition);
-        if (attributes.Count == 0 || Core.Attribute is not { } protocol || type.OriginalDefinition.DeclaringSyntax is not [var declaration, ..]) {
+        var attributes = _compilation.UserAttributesOf(definition);
+        if (attributes.Count == 0 || Core.Attribute is not { } protocol || definition.DeclaringSyntax is not [var declaration, ..]) {
             var s = new Synthesis(function);
             s.Emit(new ReturnInst(s.Emit(new BuiltinInst("array_empty", arrayType))));
             _module.Add(function);
@@ -860,7 +891,7 @@ public sealed partial class SilGen {
         var existential = new ExistentialTypeSymbol(protocol);
         var array = new BoundArray(declaration, new ArrayTypeSymbol(existential, ArrayKind.Grow),
             [..attributes.Select(a => (BoundExpression)new BoundConversion(a.Value.Syntax, existential, a.Value, ConversionKind.Existential))]);
-        var symbol = FunctionSymbol.Synthesized(name, type.OriginalDefinition);
+        var symbol = FunctionSymbol.Synthesized(name, definition is NamedTypeSymbol ? definition : definition.ContainingSymbol!);
         new FunctionLowering(this, symbol, function, tree.Text, TypeSubstitution.Empty).Lower(new BoundBlock(declaration, [], [new BoundReturn(declaration, array)]));
         function.RemoveUnreachableBlocks();
         _module.Add(function);
@@ -950,6 +981,11 @@ public sealed partial class SilGen {
                 return Missing(call, $"the builtin '{owner}.{call.Function.Name}'");
             }
 
+            // An existential's answers are what it holds, where that reflects itself.
+            if (type is ExistentialTypeSymbol && argument is not (BoundTypeExpression or BoundMetatype) && Held(call, argument, type) is { } held) {
+                return held;
+            }
+
             // Questions about the type alone are answered here and now.
             switch (call.Function.Name) {
                 case "typeName":
@@ -1005,6 +1041,28 @@ public sealed partial class SilGen {
             var result = Emit(new ApplyInst(Emit(new FunctionRefInst(reflector, signature)), signature.Result, arguments));
             End(value);
             return result;
+        }
+
+        /// <summary>
+        ///     <c>Reflect.caseName(x)</c> of an existential: <c>Reflect.heldCaseName(x)</c>,
+        ///     which asks what <c>x</c> holds for its mirror, if it is <c>Reflectable</c>,
+        ///     and otherwise answers as of the existential; the existential's name is
+        ///     given to the questions that write it.
+        /// </summary>
+        SilValue? Held(BoundCall call, BoundExpression argument, TypeSymbol type) {
+            var name = "held" + char.ToUpperInvariant(call.Function.Name[0]) + call.Function.Name[1..];
+            if (OwnerOf(call.Function) is not { } reflect
+                || reflect.GetMembers(name).OfType<FunctionSymbol>().FirstOrDefault(static f => f.IsStatic && f.Parameters.Length is 1 or 2) is not { } helper
+                || helper.Parameters[0].Type is not ExistentialTypeSymbol anyAny) {
+                return null;
+            }
+
+            var at = call.Syntax;
+            BoundExpression subject = type.Equals(anyAny) ? argument : new BoundConversion(at, anyAny, argument, ConversionKind.Existential);
+            var arguments = helper.Parameters.Length == 2
+                ? [subject, new BoundLiteral(at, helper.Parameters[1].Type, type.ToDisplayString())]
+                : new[] { subject };
+            return Expression(new BoundCall(at, new BoundTypeExpression(at, reflect), helper, [..arguments], helper.ReturnType));
         }
 
         /// <summary>An argument only its type is wanted of: a type names nothing to run; a value is run and let go.</summary>

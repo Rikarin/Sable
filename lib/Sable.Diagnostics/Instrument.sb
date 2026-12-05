@@ -36,6 +36,14 @@ final class Instrument {
     let octave: F64[>..]
     let plain: MetricSeries
 
+    // How many exemplars a series keeps: one a bucket of a histogram of
+    // explicit bounds, the reservoir's size for any other.
+    let exemplarSlots: Int
+
+    // Whether the slots are a reservoir (Metrics.setExemplarReservoirSize),
+    // not a histogram's buckets.
+    let reservoir: Bool
+
     // The address of the table's cell, once there is one: 0 until a set of
     // attributes is first recorded.
     let tableCell: AtomicCells
@@ -83,7 +91,11 @@ final class Instrument {
         self.maxSize = maxSize
         self.maxScale = maxScale
         self.octave = octave
-        self.plain = MetricSeries(attributes: [], cellCount: Instrument.cells(kind, boundaries), exponential: maxSize > 0)
+        let bucketed = kind == .Histogram && maxSize == 0
+        let slots = bucketed ? boundaries.count + 1 : Metrics.exemplarReservoirSize
+        self.exemplarSlots = slots
+        self.reservoir = !bucketed && slots > 1
+        self.plain = MetricSeries(attributes: [], cellCount: Instrument.cells(kind, boundaries), exponential: maxSize > 0, exemplarSlots: slots)
         self.tableCell = AtomicCells(count: 1)
         self.lock = Mutex(0)
     }
@@ -126,7 +138,7 @@ final class Instrument {
         if address == 0 {
             unsafe {
                 let made = RawPtr<SeriesTable>.allocate(count: 1)
-                made.initialize(to: SeriesTable(exponential: maxSize > 0, cellCount: Instrument.cells(kind, boundaries)))
+                made.initialize(to: SeriesTable(exponential: maxSize > 0, cellCount: Instrument.cells(kind, boundaries), exemplarSlots: exemplarSlots))
                 let (found, exchanged) = Int.atomicCompareExchange(tableCell.address(0), 0, made.address, 3)
                 if exchanged {
                     address = made.address
@@ -149,6 +161,40 @@ final class Instrument {
         } else {
             series.cells.addF64(0, number)
         }
+
+        if unlikely(Int.atomicLoad(Metrics.exemplarCell, 0) != 0) {
+            offer(number, 0, series)
+        }
+    }
+
+    // The measurement kept as the slot's exemplar, if the filter lets it:
+    // the last one wins; in a reservoir, the slot is the n-th measurement's
+    // since the last collection, or past the slots, a random one of n.
+    @inline(never)
+    fn offer(_ value: F64, _ given: Int, _ series: MetricSeries) {
+        let filter = Int.atomicLoad(Metrics.exemplarCell, 0)
+        let context = Tracing.currentContext
+        if filter == 2 {
+            guard let sampled = context else {
+                return
+            }
+
+            if !sampled.isSampled {
+                return
+            }
+        }
+
+        var slot = given
+        if reservoir {
+            let seen = series.offered.add(1)
+            slot = seen < exemplarSlots ? seen : Int.random(in: 0..<seen + 1)
+            if slot >= exemplarSlots {
+                return
+            }
+        }
+
+        let exemplar = Exemplar(value: value, time: Runtime.wallClockNanoseconds(), context: context)
+        series.exemplars.withLock { $0[slot] = exemplar }
     }
 
     fn set(_ integer: Int, _ number: F64, _ series: MetricSeries) {
@@ -185,6 +231,9 @@ final class Instrument {
         cells.addF64(1, value)
         cells.boundF64(2, value, greater: false)
         cells.boundF64(3, value, greater: true)
+        if unlikely(Int.atomicLoad(Metrics.exemplarCell, 0) != 0) {
+            offer(value, exemplarSlots > 1 ? bucket(value) : 0, series)
+        }
     }
 
     // The explicit bucket of the value: the first whose bound it is no more
@@ -252,7 +301,8 @@ final class Instrument {
 
             for series in all {
                 if let value = point(series) {
-                    points.append(MetricPoint(attributes: series.attributes, value: value))
+                    points.append(MetricPoint(attributes: series.attributes, value: value, exemplars: series.kept()))
+                    series.offered.store(0)
                 }
             }
         }
@@ -313,9 +363,20 @@ final class MetricSeries {
     // buckets, made as a value first falls in it; 0 for none yet.
     let chunks: AtomicCells?
 
-    init(attributes: KeyValue[>..], cellCount: Int, exponential: Bool) {
+    // The exemplars kept, a slot each (Instrument.exemplarSlots), and how
+    // many measurements were offered a reservoir's since it was collected.
+    let exemplars: Mutex<Exemplar?[>..]>
+    let offered: Atomic<Int> = Atomic<Int>(0)
+
+    init(attributes: KeyValue[>..], cellCount: Int, exponential: Bool, exemplarSlots: Int) {
         self.attributes = attributes
         self.cells = AtomicCells(count: cellCount)
+        var slots: Exemplar?[>..] = []
+        for _ in 0..<exemplarSlots {
+            slots.append(none)
+        }
+
+        self.exemplars = Mutex(slots)
         // A histogram's min and max start where any value passes them.
         if cellCount > 4 {
             cells.storeF64(2, F64.infinity)
@@ -335,6 +396,20 @@ final class MetricSeries {
                     }
                 }
             }
+        }
+    }
+
+    // The exemplars kept, in their slots' order.
+    fn kept() -> Exemplar[>..] {
+        return exemplars.withLock { slots in
+            var all: Exemplar[>..] = []
+            for slot in slots {
+                if let exemplar = slot {
+                    all.append(exemplar)
+                }
+            }
+
+            return all
         }
     }
 
@@ -422,10 +497,12 @@ final class SeriesTable {
     let overflow: MetricSeries
     let exponential: Bool
     let cellCount: Int
+    let exemplarSlots: Int
 
-    init(exponential: Bool, cellCount: Int) {
+    init(exponential: Bool, cellCount: Int, exemplarSlots: Int) {
         self.exponential = exponential
         self.cellCount = cellCount
+        self.exemplarSlots = exemplarSlots
         tags = AtomicCells(count: tableSize)
         unsafe {
             slots = RawPtr<MetricSeries?>.allocate(count: tableSize)
@@ -433,7 +510,7 @@ final class SeriesTable {
         }
 
         count = Mutex(0)
-        overflow = MetricSeries(attributes: [KeyValue("otel.metric.overflow", true)], cellCount: cellCount, exponential: exponential)
+        overflow = MetricSeries(attributes: [KeyValue("otel.metric.overflow", true)], cellCount: cellCount, exponential: exponential, exemplarSlots: exemplarSlots)
     }
 
     deinit {
@@ -502,7 +579,7 @@ final class SeriesTable {
                 return overflow
             }
 
-            let series = MetricSeries(attributes: attributes, cellCount: cellCount, exponential: exponential)
+            let series = MetricSeries(attributes: attributes, cellCount: cellCount, exponential: exponential, exemplarSlots: exemplarSlots)
             unsafe {
                 slots.store(.Some(series), at: at)
             }

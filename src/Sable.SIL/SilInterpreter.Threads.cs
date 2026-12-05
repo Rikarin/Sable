@@ -49,6 +49,10 @@ public sealed partial class SilInterpreter {
 
     void ReleaseLocal(TaskLocal? local) {
         while (local is not null && --local.References == 0) {
+            if (local.Destroy == SilGen.KeepName) {
+                FreeRaw(local.Cell);
+            }
+
             RunHeld(local.Destroy, local.Holder, 0);
             local = local.Outer;
         }
@@ -98,6 +102,9 @@ public sealed partial class SilInterpreter {
 
             case "thread_id":
                 return operands[0];
+
+            case "thread_index":
+                return CurrentThread.Id;
 
             case "thread_name":
                 return Allocate(new HeapString(_threads[(long)operands[0]!].Name));
@@ -228,6 +235,15 @@ public sealed partial class SilInterpreter {
                     RunHeld(local.Destroy, local.Holder, depth);
                 }
 
+                return null;
+            }
+
+            // A binding that keeps its value in an object's one field: the
+            // field is given an address, a block holding what it does, for
+            // as long as the binding lasts (nothing writes the field meanwhile).
+            case "task_local_push" when (string)operands[0]! == SilGen.KeepName: {
+                var holder = (HeapObject)operands[1]!;
+                Current.Locals = new((long)operands[2]!, Mirror(holder.Type.Fields[0].Type, holder.Fields[0]), (string)operands[0]!, holder, Current.Locals);
                 return null;
             }
 

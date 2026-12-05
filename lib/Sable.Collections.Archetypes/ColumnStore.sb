@@ -1,0 +1,282 @@
+module Sable.Collections.Archetypes
+
+import Sable.Concurrency
+
+/// Where a row is in a store: its block, and its row in the block.
+public struct RowLocation: Hashable, Debug {
+    /// The block's index in the store.
+    public var block: Int
+
+    /// The row's index in the block.
+    public var row: Int
+
+    public init(block: Int, row: Int) {
+        self.block = block
+        self.row = row
+    }
+
+    public operator == (lhs: RowLocation, rhs: RowLocation) -> Bool => lhs.block == rhs.block && lhs.row == rhs.row
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(block)
+        hasher.combine(row)
+    }
+
+    public fn debugDescription() -> String => "RowLocation(block: \(block), row: \(row))"
+}
+
+/// Every row of one layout, in as few blocks as hold them: an archetype's
+/// storage. Rows are added to the last block, and a row taken out is
+/// filled from the last row of the last block, so every block but the last
+/// is full and iterating goes through no gaps. A block emptied at the end is
+/// let go, but for the first, so a store that grows and shrinks round a
+/// block's edge does not make and free one each time.
+///
+/// What the store hands out to be changed is marked changed at its
+/// `version`, which the engine moves on (a frame's, a system's turn's).
+/// Locations change as rows are taken out: what each removal moved is said,
+/// for the engine to note where its entity now is.
+///
+/// ```sable
+/// struct Position { var x: F32; var y: F32 }
+/// struct Velocity { var x: F32; var y: F32 }
+///
+/// let store = ColumnStore(ColumnLayout([Position.self, Velocity.self]))
+/// for i in 0..<5000 {
+///     store.write(Velocity(x: 1, y: F32(i % 2)), at: store.append())
+/// }
+///
+/// store.version = 1
+/// store.forEach(Position.self, Velocity.self) { (p: inout Position, v: Velocity) in
+///     p.x += v.x
+///     p.y += v.y
+/// }
+///
+/// assert(store.count == 5000 && store.blockCount == 5)
+/// assert(store.read(Position.self, at: RowLocation(block: 3, row: 0)).x == 1)
+/// ```
+public final class ColumnStore {
+    /// The layout of every block of the store.
+    public let layout: ColumnLayout
+
+    /// The version what the store hands out to be changed is marked with.
+    public var version: U32 = 0
+
+    var blocks: ColumnBlock[>..<] = []
+    var rows: Int = 0
+
+    /// An empty store of the layout, with no block yet.
+    public init(_ layout: ColumnLayout) {
+        self.layout = layout
+    }
+
+    /// How many rows the store holds.
+    public var count: Int => rows
+
+    /// Whether it holds no row.
+    public var isEmpty: Bool => rows == 0
+
+    /// How many blocks it has: the last of them may be part full, or empty.
+    public var blockCount: Int => blocks.count
+
+    /// A block of the store, to go through its columns or hand to a thread.
+    /// Rows are added and taken out through the store, so that it stays
+    /// packed.
+    public fn block(at index: Int) -> ColumnBlock => blocks[index]
+
+    /// Adds a row, every column of it zeroed, and gives where it is.
+    public fn append() -> RowLocation {
+        let last = blocks.count - 1
+        if last < 0 || blocks[last].isFull {
+            blocks.append(ColumnBlock(layout))
+        }
+
+        let index = blocks.count - 1
+        rows += 1
+        return RowLocation(block: index, row: blocks[index].appendRow())
+    }
+
+    /// Takes a row out, filling its place from the store's last row, and
+    /// gives where the row that filled it was — none when the row taken out
+    /// was the last.
+    ///
+    /// ```sable
+    /// let store = ColumnStore(ColumnLayout([I64.self]))
+    /// let first = store.append()
+    /// store.write(I64(7), at: store.append())
+    /// assert(store.remove(at: first) == RowLocation(block: 0, row: 1))
+    /// assert(store.read(I64.self, at: first) == 7 && store.count == 1)
+    /// ```
+    public fn remove(at location: RowLocation) -> RowLocation? {
+        precondition(location.block >= 0 && location.block < blocks.count, "ColumnStore.remove: block \(location.block) is out of range for a store of \(blocks.count)")
+        let tailIndex = blocks.count - 1
+        let block = blocks[location.block]
+        rows -= 1
+        if location.block == tailIndex {
+            let moved = block.removeRow(at: location.row)
+            dropEmptyTail()
+            return moved == none ? none : RowLocation(block: tailIndex, row: moved!)
+        }
+
+        let tail = blocks[tailIndex]
+        let lastRow = tail.count - 1
+        tail.copyRow(at: lastRow, to: block, at: location.row, version: version)
+        _ = tail.removeRow(at: lastRow)
+        dropEmptyTail()
+        return RowLocation(block: tailIndex, row: lastRow)
+    }
+
+    /// Moves a row into another store, of another layout: a row added there
+    /// with the columns the two have in common (the rest zeroed, for the
+    /// caller to write), and the row taken out here as `remove` does. Gives
+    /// where the row is there, and where the row that filled its place here
+    /// was. The moved columns are marked changed at the other store's
+    /// version.
+    ///
+    /// ```sable
+    /// let still = ColumnStore(ColumnLayout([F64.self]))
+    /// let moving = ColumnStore(ColumnLayout([F64.self, F32.self]))
+    /// let at = still.append()
+    /// still.write(3.5, at: at)
+    /// let (now, moved) = still.move(at: at, to: moving)
+    /// moving.write(F32(1), at: now)
+    /// assert(moved == none && still.isEmpty && moving.read(F64.self, at: now) == 3.5)
+    /// ```
+    public fn move(at location: RowLocation, to target: ColumnStore) -> (location: RowLocation, moved: RowLocation?) {
+        precondition(target !== self, "ColumnStore.move: a row moved into its own store")
+        let source = blocks[location.block]
+        let placed = target.append()
+        source.copyRow(at: location.row, to: target.blocks[placed.block], at: placed.row, version: target.version)
+        return (location: placed, moved: remove(at: location))
+    }
+
+    /// Takes every row out, keeping one block for the rows to come.
+    public fn removeAll() {
+        while blocks.count > 1 {
+            _ = blocks.removeLast()
+        }
+
+        if blocks.count == 1 {
+            blocks[0].removeAll()
+        }
+
+        rows = 0
+    }
+
+    // ---- Values -----------------------------------------------------------
+
+    /// A row's value of a column, by the column's type.
+    public fn read<T>(_ type: T.Type, at location: RowLocation) -> T => blocks[location.block].read(type, at: location.row)
+
+    /// Stores a row's value of a column, by the value's type, marked changed
+    /// at the store's version.
+    public fn write<T>(_ value: T, at location: RowLocation) {
+        blocks[location.block].write(value, at: location.row, version: version)
+    }
+
+    /// Calls the body for each row with its value of a column, to change
+    /// where it is, block by block. Allocates nothing.
+    @inline(always)
+    public fn forEach<A: PlainData>(_ a: A.Type, _ body: (inout A) -> Void) {
+        for block in blocks {
+            block.forEach(a, version: version, body)
+        }
+    }
+
+    /// Calls the body for each row with its value of one column, to change
+    /// where it is, and of another, to read, block by block. Allocates
+    /// nothing.
+    @inline(always)
+    public fn forEach<A: PlainData, B: PlainData>(_ a: A.Type, _ b: B.Type, _ body: (inout A, B) -> Void) {
+        for block in blocks {
+            block.forEach(a, b, version: version, body)
+        }
+    }
+
+    /// Calls the body for each row with its value of one column, to change
+    /// where it is, and of two others, to read, block by block. Allocates
+    /// nothing.
+    @inline(always)
+    public fn forEach<A: PlainData, B: PlainData, C: PlainData>(_ a: A.Type, _ b: B.Type, _ c: C.Type, _ body: (inout A, B, C) -> Void) {
+        for block in blocks {
+            block.forEach(a, b, c, version: version, body)
+        }
+    }
+
+    /// Calls the body for each block, several at a time and in no order, on
+    /// at most `degree` threads (0: as many as there are workers): each
+    /// block is one thread's while the body has it. The body changes the
+    /// block's columns, not its rows, and gives what it changed the store's
+    /// version; nothing else may use the store meanwhile.
+    ///
+    /// ```sable
+    /// let store = ColumnStore(ColumnLayout([I32.self]))
+    /// for _ in 0..<3000 {
+    ///     _ = store.append()
+    /// }
+    ///
+    /// let stamp = store.version
+    /// store.parallelForEachBlock { block in
+    ///     block.forEach(I32.self, version: stamp) { $0 += 2 }
+    /// }
+    ///
+    /// var total = 0
+    /// store.forEach(I32.self) { total += Int($0) }
+    /// assert(total == 6000)
+    /// ```
+    public fn parallelForEachBlock(degree: Int = 0, _ body: @Sendable (ColumnBlock) -> Void) {
+        let all = blocks
+        unsafe {
+            // Each thread counts the blocks it is given, and their layout.
+            Runtime.share(all)
+            parallelFor(0..<all.count, degree: degree) { (index: Int) in
+                body(all[index])
+            }
+        }
+    }
+
+    /// As `forEach` of one column changed and another read, block by block
+    /// several at a time on at most `degree` threads (0: as many as there are
+    /// workers), in no order: the body runs alongside itself, so what it
+    /// captures is Sendable.
+    ///
+    /// ```sable
+    /// let store = ColumnStore(ColumnLayout([F32.self, I32.self]))
+    /// for i in 0..<2500 {
+    ///     store.write(I32(i % 3), at: store.append())
+    /// }
+    ///
+    /// store.parallelForEach(F32.self, I32.self) { (x: inout F32, n: I32) in
+    ///     x = F32(n) * 2
+    /// }
+    ///
+    /// var total: F32 = 0
+    /// store.forEach(F32.self) { total += $0 }
+    /// assert(total == 4998)
+    /// ```
+    public fn parallelForEach<A: PlainData, B: PlainData>(_ a: A.Type, _ b: B.Type, degree: Int = 0, _ body: @Sendable (inout A, B) -> Void) {
+        let stamp = version
+        parallelForEachBlock(degree: degree) { (block: ColumnBlock) in
+            block.forEach(a, b, version: stamp, body)
+        }
+    }
+
+    /// Whether any block's column of a type may have changed after
+    /// `version`.
+    public fn hasChanged(_ type: Type, since version: U32) -> Bool {
+        for block in blocks {
+            if block.hasChanged(type, since: version) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // Lets go of emptied blocks at the end, but for the first.
+    fn dropEmptyTail() {
+        while blocks.count > 1 && blocks[blocks.count - 1].isEmpty {
+            _ = blocks.removeLast()
+        }
+    }
+}

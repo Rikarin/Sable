@@ -339,6 +339,12 @@ public struct Runtime {
     @builtin("thread_id")
     public static fn threadId(_ thread: Int) -> Int
 
+    // How many of the runtime's threads were made before the calling one: a
+    // small number of its own, for what threads count apart, so that each
+    // writes a cache line of its own.
+    @builtin("thread_index")
+    public static fn threadIndex() -> Int
+
     @builtin("thread_name")
     public static fn threadName(_ thread: Int) -> String
 
@@ -446,6 +452,13 @@ public struct Runtime {
     @builtin
     public static fn pushTaskLocal(_ key: Int, _ cell: Int, _ destroy: () -> ())
 
+    // Bound where the value is the one stored property of an object of a
+    // final class (the cell where the property is), which the binding holds
+    // and lets go of once no task has it: nothing run, and no closure made,
+    // to destroy it.
+    @builtin
+    public static fn pushTaskLocal<Holder>(_ key: Int, keeping holder: Holder)
+
     @builtin("task_local_pop")
     public static fn popTaskLocal()
 
@@ -468,6 +481,14 @@ public struct Runtime {
 
     @builtin("epoch_retire")
     public static fn epochRetire(_ block: Int)
+
+    // The global epoch, moved on first if every pinned thread has pinned in
+    // it: for a collection that keeps what it unlinked itself, to destroy
+    // what is in it too. What it unlinked before a call, tagged with what
+    // the call returns, no pinned thread can reach once a later call
+    // returns two more.
+    @builtin("epoch_advance")
+    public static fn epochAdvance() -> Int
 
     // ---- Locks, and reader/writer locks -------------------------------------
 
@@ -599,6 +620,17 @@ public struct Runtime {
     @builtin("net_write")
     public static fn writeSocket(_ socket: Int, _ bytes: U8[:]) -> Int
 
+    /// Up to 'count' of the file's bytes from the offset sent on the socket
+    /// by the system (sendfile): how many, or none with 'socketStatus'
+    /// saying why not (Unsupported where the system cannot).
+    @builtin("net_send_file")
+    public static fn sendFile(_ socket: Int, _ file: Int, _ offset: Int, _ count: Int) -> Int
+
+    /// A listening socket the process was given open (by its descriptor),
+    /// watched from now on: its handle, or 0.
+    @builtin("net_adopt")
+    public static fn adoptSocket(_ descriptor: Int) -> Int
+
     /// A datagram socket bound to the address.
     @builtin("net_datagram")
     public static fn datagramSocket(_ family: Int, _ high: Int, _ low: Int, _ scope: Int, _ port: Int, _ path: String, _ flags: Int) -> Int
@@ -608,13 +640,40 @@ public struct Runtime {
     public static fn connectDatagramSocket(_ socket: Int, _ family: Int, _ high: Int, _ low: Int, _ scope: Int, _ port: Int, _ path: String) -> Bool
 
     /// A datagram sent to the address: its family 0, to the one it is
-    /// connected to.
+    /// connected to. A segment over 0 and under the count sends the bytes
+    /// as datagrams of so many each, the last the rest, in one call; where
+    /// the system cannot, it fails Unsupported.
     @builtin("net_send")
-    public static fn sendDatagram(_ socket: Int, _ bytes: U8[:], _ family: Int, _ high: Int, _ low: Int, _ scope: Int, _ port: Int, _ path: String) -> Int
+    public static fn sendDatagram(_ socket: Int, _ bytes: U8[:], _ family: Int, _ high: Int, _ low: Int, _ scope: Int, _ port: Int, _ path: String, _ segment: Int) -> Int
 
     /// A datagram received, and whom it is from.
     @builtin("net_receive")
     public static fn receiveDatagram(_ socket: Int, _ most: Int) -> U8[>..]
+
+    /// A datagram received into the slice, as much of it as it holds, how
+    /// many bytes; and whom it is from. None into an empty one.
+    public static fn receiveDatagram(_ socket: Int, into bytes: inout U8[:]) -> Int {
+        return bytes.receiveDatagram(socket)
+    }
+
+    /// Datagrams sent to the address, as 'sendDatagram' sends one, of the
+    /// sizes, back to back in the bytes: how many went, in one call where
+    /// the system can (Linux's sendmmsg), one by one elsewhere; 64 at most.
+    @builtin("net_send_many")
+    public static fn sendDatagrams(_ socket: Int, _ bytes: U8[:], _ sizes: Int[:], _ family: Int, _ high: Int, _ low: Int, _ scope: Int, _ port: Int, _ path: String) -> Int
+
+    /// Datagrams received into the slice, each into a slot of so many bytes
+    /// from its start, as many as are waiting and fit: how many, in one call
+    /// where the system can (Linux's recvmmsg); 64 at most. Each one's count
+    /// and source are 'receivedDatagram''s.
+    public static fn receiveDatagrams(_ socket: Int, into bytes: inout U8[:], slot: Int) -> Int {
+        return bytes.receiveDatagrams(socket, slot)
+    }
+
+    /// Of the datagrams 'receiveDatagrams' received, the one of the index
+    /// made the last call's, its source 'socketAddress''s: its count, or -1.
+    @builtin("net_received")
+    public static fn receivedDatagram(_ index: Int) -> Int
 
     /// The socket's own address, or its peer's, for 'socketAddress'.
     @builtin("net_name")
@@ -915,6 +974,19 @@ public struct Runtime {
     @builtin("trap_hook_take")
     public static fn takeTrapHook(otherwise: @escaping (String, String, String[>..]) -> Void) -> (String, String, String[>..]) -> Void
 
+    /// Has the program expect to trap: from now on what ends it — a trap,
+    /// with status 134 as ever, or anything else — is not told to the
+    /// system as a crash, so that no crash report, core or error-reporting
+    /// dialog is made of it. What a test that must trap asks in its process.
+    /// Nothing while a debugger is attached, which is to stop at the trap.
+    ///
+    /// ```sable
+    /// // In the process a test that must trap is run in, before its body:
+    /// Runtime.expectTrap()
+    /// ```
+    @builtin("trap_expected")
+    public static fn expectTrap()
+
     // ---- Strings, in one call --------------------------------------------
     // What String's conformances and Sable.Text are written over: hashing
     // and ordering by the UTF-8 bytes, and joining, in one call rather than
@@ -981,6 +1053,62 @@ public struct Runtime {
         unsafe {
             return Runtime.stringFromValidUtf8(bytes)
         }
+    }
+
+    /// How many bytes the ill-formed sequence that starts at an offset
+    /// takes: the maximal subpart of a sequence it is (Unicode §3.9, "U+FFFD
+    /// Substitution of Maximal Subparts"), 1 to 3, or -1 when the bytes end
+    /// before the sequence could. The second byte's range is narrower after
+    /// four leads, as Table 3-7 has it: no overlong forms (E0, F0), no
+    /// surrogates (ED), nothing past U+10FFFF (F4). What `U8[:].toString()`
+    /// and Sable.Text's Utf8Error are written over.
+    ///
+    /// ```sable
+    /// let overlong: U8[>..] = [0xE0, 0x80, 0xAF]
+    /// assert(Runtime.illFormedUtf8Length(overlong, at: 0) == 1)
+    /// let cut: U8[>..] = [0x41, 0xE2, 0x82]
+    /// assert(Runtime.illFormedUtf8Length(cut, at: 1) == -1)
+    /// ```
+    public static fn illFormedUtf8Length(_ bytes: U8[:], at: Int) -> Int {
+        let lead = bytes[at]
+        var need = 1
+        if lead >= 0xC2 && lead <= 0xDF {
+            need = 2
+        } else if lead >= 0xE0 && lead <= 0xEF {
+            need = 3
+        } else if lead >= 0xF0 && lead <= 0xF4 {
+            need = 4
+        }
+
+        var k = 1
+        while k < need {
+            if at + k >= bytes.count {
+                return -1
+            }
+
+            let byte = bytes[at + k]
+            var low: U8 = 0x80
+            var high: U8 = 0xBF
+            if k == 1 {
+                if lead == 0xE0 {
+                    low = 0xA0
+                } else if lead == 0xED {
+                    high = 0x9F
+                } else if lead == 0xF0 {
+                    low = 0x90
+                } else if lead == 0xF4 {
+                    high = 0x8F
+                }
+            }
+
+            if byte < low || byte > high {
+                return k
+            }
+
+            k = k + 1
+        }
+
+        return 1
     }
 
     /// The bytes as a string, copied and not checked: they must be
@@ -1091,4 +1219,12 @@ extension U8[:] {
     /// Bytes of the socket read into these, as 'Runtime.readSocket(_:into:)'.
     @builtin("bytes_net_read")
     mutating fn readSocket(_ socket: Int) -> Int
+
+    /// A datagram received into these, as 'Runtime.receiveDatagram(_:into:)'.
+    @builtin("bytes_net_receive")
+    mutating fn receiveDatagram(_ socket: Int) -> Int
+
+    /// Datagrams received into these, as 'Runtime.receiveDatagrams(_:into:slot:)'.
+    @builtin("bytes_net_receive_many")
+    mutating fn receiveDatagrams(_ socket: Int, _ slot: Int) -> Int
 }

@@ -1,0 +1,214 @@
+module OtlpExporterTests
+
+// OtlpExporter (Sable.Diagnostics.OpenTelemetry): to a FakeHttpHandler, and
+// to a collector of the tests' own on loopback. Run with
+//     tools/stdlib-coverage.sh Sable.Diagnostics.OpenTelemetry
+
+import OtelSupport
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Diagnostics.OpenTelemetry
+import Sable.IO.Compression
+import Sable.Net.Http
+import Sable.Serialize.Protobuf
+import Sable.Testing
+import Sable.Time
+
+let resource = Resource([KeyValue("service.name", "orders")])
+
+fn span(_ name: String) -> SpanRecord {
+    return SpanRecord {
+        name: name, context: SpanContext(traceId: TraceId.random(), spanId: SpanId.random()), parentSpanId: none, kind: .Internal,
+        tracer: "t", tracerVersion: "", startTime: 1, endTime: 2, attributes: [], events: [], status: .Unset, duration: 1,
+    }
+}
+
+fn counter(_ value: F64, kind: InstrumentKind = .Counter) -> MetricData {
+    return MetricData {
+        meter: "m", meterVersion: "", name: "requests", unit: "", description: "", kind: kind, isInteger: true,
+        points: [MetricPoint { attributes: [], value: .Sum(value) }], time: 10,
+    }
+}
+
+// A policy that sends again at once, up to three times, after a 503.
+fn quickly(_ attempt: Int, _ outcome: Outcome<HttpStatus, HttpError>) -> RetryDecision {
+    if case .Ok(let status) = outcome {
+        if status.code == 503 && attempt < 3 {
+            return .RetryAfter(Duration.zero)
+        }
+    }
+
+    return .Stop
+}
+
+@test
+fn eachSignalGoesToItsPath() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let exporter = OtlpExporter(endpoint: "http://collector:4318/", resource: resource, pipeline: fake)
+    expect(exporter.endpoint == "http://collector:4318")
+    exporter.export([span("a"), span("b")])
+    exporter.export([counter(3.0)])
+    exporter.write(LogRecord(level: .Info, name: "l", message: "m", fields: []))
+    exporter.export([] as SpanRecord[>..])
+    exporter.export([] as MetricData[>..])
+    exporter.flush()
+    expect(await exporter.forceFlush())
+    let requests = fake.requests
+    expect(requests.map { $0.url.path } == ["/v1/traces", "/v1/metrics", "/v1/logs"])
+    expect(requests[0].body!.contentType == "application/x-protobuf")
+    expect(exporter.exported == 4 && exporter.failed == 0 && exporter.dropped == 0)
+    await exporter.shutdown()
+}
+
+@test
+fn aBodyIsGzippedWithTheHeadersGiven() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    var headers = HttpHeaders()
+    headers.set("Authorization", "Bearer k")
+    let exporter = OtlpExporter(headers: headers, compression: .Gzip, resource: resource, pipeline: fake)
+    exporter.export([span("a")])
+    await exporter.shutdown()
+    let request = fake.requests[0]
+    expect(request.url.href == "http://localhost:4318/v1/traces")
+    expect(request.headers["Content-Encoding"] == "gzip" && request.headers["Authorization"] == "Bearer k")
+    let body = try await request.body!.bytes()
+    expect(Message(try Gzip.decompress(body)).one(1).one(2).one(2).text(5) == "a")
+}
+
+@test
+fn aRequestIsSentAgainAsThePolicySays() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.serviceUnavailable)
+    fake.respond(.ok)
+    let exporter = OtlpExporter(resource: resource, pipeline: fake, retry: quickly)
+    exporter.export([span("a")])
+    await exporter.shutdown()
+    expect(fake.requests.count == 2)
+    expect(exporter.exported == 1 && exporter.failed == 0)
+}
+
+@test
+fn aRefusalOrAFailureIsCounted() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.badRequest)
+    fake.fail(with: .Io(.TimedOut))
+    let exporter = OtlpExporter(resource: resource, pipeline: fake, retry: quickly)
+    exporter.export([span("a"), span("b")])
+    exporter.export([span("c")])
+    await exporter.shutdown()
+    expect(exporter.failed == 3 && exporter.exported == 0)
+}
+
+@test
+fn aPartialSuccessCountsWhatWasRejected() async {
+    var reply = ProtoWriter()
+    reply.beginLengthDelimited(1)
+    reply.writeInt64(1, 2)
+    reply.endLengthDelimited()
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, bytes: reply.bytes)
+    let exporter = OtlpExporter(resource: resource, pipeline: fake)
+    exporter.export([span("a"), span("b"), span("c")])
+    await exporter.shutdown()
+    expect(exporter.exported == 1 && exporter.failed == 2)
+}
+
+@test(arguments: [
+    ([0x0A, 0x02, 0x12, 0x00] as U8[>..], 0), ([0x12, 0x00, 0x0A, 0x02, 0x08, 0x05] as U8[>..], 5), ([0x0A, 0x05] as U8[>..], 0),
+])
+fn aResponseIsReadForWhatWasRejected(_ response: U8[>..], _ rejected: Int) {
+    expect(OtlpExporter.rejected(response) == rejected)
+}
+
+@test
+fn whatIsGivenAfterShutdownIsDropped() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let exporter = OtlpExporter(resource: resource, pipeline: fake)
+    await exporter.shutdown()
+    exporter.export([span("late")])
+    expect(exporter.dropped == 1)
+    expect(!(await exporter.forceFlush()))
+}
+
+@test
+fn logRecordsAreSentInBatchesOfTheirSize() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let exporter = OtlpExporter(resource: resource, maxLogBatchSize: 2, pipeline: fake)
+    expect(exporter.maxLogBatchSize == 2)
+    for i in 0..<5 {
+        exporter.write(LogRecord(level: .Info, name: "l", message: "\(i)", fields: []))
+    }
+
+    expect(await exporter.forceFlush())
+    expect(fake.requests.count == 3)
+    expect(exporter.exported == 5)
+    await exporter.shutdown()
+}
+
+@test
+fn deltasAreWhatChangedSinceTheLastExport() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let exporter = OtlpExporter(resource: resource, temporality: .Delta, pipeline: fake)
+    exporter.export([counter(3.0), counter(10.0, kind: .UpDownCounter)])
+    exporter.export([counter(5.0), counter(12.0, kind: .UpDownCounter)])
+    await exporter.shutdown()
+    let first = Message(try await fake.requests[0].body!.bytes()).one(1).one(2).all(2)
+    let second = Message(try await fake.requests[1].body!.bytes()).one(1).one(2).all(2)
+    expect(Int(first[0].one(7).one(1).number(6)) == 3 && first[0].one(7).number(2) == 1)
+    expect(Int(second[0].one(7).one(1).number(6)) == 2)
+    expect(Int(second[1].one(7).one(1).number(6)) == 12 && second[1].one(7).number(2) == 2)
+    expect(second[0].one(7).one(1).number(2) == 10)
+}
+
+@test
+fn viewsAreAppliedBeforeExport() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, always: true)
+    let exporter = OtlpExporter(resource: resource, views: [MetricView("requests", drop: true)], pipeline: fake)
+    expect(exporter.views.count == 1 && exporter.temporality == .Cumulative && exporter.compression == .None)
+    exporter.export([counter(3.0)])
+    await exporter.shutdown()
+    expect(fake.requests.isEmpty)
+}
+
+@test(arguments: [(408, false), (429, true), (500, false), (502, true), (503, true), (504, true)])
+fn theRetryableStatusesAreOtlps(_ code: Int, _ retried: Bool) {
+    let decision = OtlpExporter.retryPolicy(1, .Ok(HttpStatus(code: code)))
+    expect((decision != .Stop) == retried)
+}
+
+@test
+fn aFailedConnectionIsRetriedFiveTimesAtMost() {
+    expect(OtlpExporter.retryPolicy(1, .Err(.Io(.TimedOut))) == .RetryAfter(Duration.seconds(1)))
+    expect(OtlpExporter.retryPolicy(4, .Err(.Io(.TimedOut))) == .RetryAfter(Duration.seconds(8)))
+    expect(OtlpExporter.retryPolicy(5, .Err(.Io(.TimedOut))) == .Stop)
+    expect(OtlpExporter.retryPolicy(1, .Err(.InvalidUrl("x"))) == .Stop)
+}
+
+@test
+fn aCollectorOnLoopbackIsSentEverySignal() async throws {
+    let collector = TestCollector(statuses: [503])
+    let serving = collector.serve()
+    var headers = HttpHeaders()
+    headers.set("x-api-key", "secret")
+    let exporter = OtlpExporter(endpoint: collector.endpoint, headers: headers, compression: .Gzip, resource: resource, pipeline: directHandler(), retry: quickly)
+    exporter.export([span("GET /orders")])
+    exporter.export([counter(7.0)])
+    exporter.write(LogRecord(level: .Error, name: "orders", message: "failed", fields: [field("order", 9)]))
+    await exporter.shutdown()
+    await serving.value
+    let requests = collector.requests
+    expect(requests.map { $0.path } == ["/v1/traces", "/v1/traces", "/v1/metrics", "/v1/logs"])
+    expect(requests[0].headers["x-api-key"] == "secret")
+    expect(Message(requests[1].body).one(1).one(2).one(2).text(5) == "GET /orders")
+    expect(Message(requests[1].body).one(1).one(1).attributes(1) == ["service.name=s:orders"])
+    expect(Int(Message(requests[2].body).one(1).one(2).one(2).one(7).one(1).number(6)) == 7)
+    let log = Message(requests[3].body).one(1).one(2).one(2)
+    expect(log.one(5).text(1) == "failed" && log.attributes(6) == ["order=s:9"])
+    expect(exporter.exported == 3 && exporter.failed == 0)
+}

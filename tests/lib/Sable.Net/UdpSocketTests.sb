@@ -53,6 +53,40 @@ fn aDatagramLongerThanAskedForIsCutShort() async throws {
 }
 
 @test
+fn datagramsAreReceivedIntoOneBuffer() async throws {
+    let a = try loopback()
+    let b = try loopback()
+    try await a.send([1, 2, 3], to: b.localAddress)
+    try await a.send([], to: b.localAddress)
+    try await a.send([4, 5, 6, 7, 8], to: b.localAddress)
+    var buffer = U8[>..](repeating: 0, count: 4)
+    let first = try await b.receive(into: &buffer)
+    assertEqual(first.count, 3)
+    assertEqual(buffer[0..<3].toArray(), [1, 2, 3])
+    assertEqual(first.source, a.localAddress)
+    expect(!first.isTruncated)
+    expect(first.segmentSize == none)
+    assertEqual((try await b.receive(into: &buffer)).count, 0)
+    let cut = try await b.receive(into: &buffer)
+    assertEqual(cut.count, 4)
+    assertEqual(buffer, [4, 5, 6, 7])
+    expect(cut.isTruncated)
+}
+
+@test
+fn aDatagramIsReceivedIntoPartOfABuffer() async throws {
+    let a = try loopback()
+    let b = try loopback()
+    try await a.send([9, 8], to: b.localAddress)
+    var buffer = U8[>..](repeating: 0, count: 6)
+    let got = try await b.receive(into: &buffer[2..<6])
+    assertEqual(got.count, 2)
+    assertEqual(buffer, [0, 0, 9, 8, 0, 0])
+    var empty: U8[>..] = []
+    await expectThrows(saying: "'an empty buffer' was given something the system does not take") { try await b.receive(into: &empty) }
+}
+
+@test
 fn aDatagramTooLongForOneIsRefused() async throws {
     let a = try loopback()
     let b = try loopback()
@@ -284,4 +318,235 @@ fn aClosedSocketSaysSoWhateverIsAsked() async {
     expectThrows { try a.join(group: group) }
     expectThrows { try a.leave(group: group) }
     expect(a.peerAddress == none)
+}
+
+@test(arguments: [false, true])
+fn aDatagramNotToBeBrokenUpStillGoes(_ six: Bool) async throws {
+    let loopback = six ? IpAddress.v6Loopback : IpAddress.v4Loopback
+    let receiver = try UdpSocket.bind(SocketAddress(loopback, port: 0))
+    let sender = try UdpSocket.bind(SocketAddress(loopback, port: 0))
+    try skip(if: (try? sender.setDontFragment(true)) == none, "the system cannot keep a datagram from being broken up (WebAssembly)")
+    // Loopback carries far more than this in one piece.
+    let bytes = U8[>..](repeating: 5, count: 1400)
+    try await sender.send(bytes, to: receiver.localAddress)
+    let datagram = try await receiver.receive()
+    expect(datagram.bytes == bytes)
+    try sender.setDontFragment(false)
+    sender.close()
+    receiver.close()
+}
+
+@test
+fn anEcnCodepointIsItsTwoBits() {
+    for bits in 0..<8 {
+        let codepoint = EcnCodepoint(bits: bits)
+        expect(codepoint.bits == (bits & 3))
+        expect(codepoint.isCapable == ((bits & 3) != 0))
+    }
+}
+
+@test(arguments: [false, true])
+fn aDatagramCarriesItsEcnCodepoint(_ six: Bool) async throws {
+    let loopback = six ? IpAddress.v6Loopback : IpAddress.v4Loopback
+    let receiver = try UdpSocket.bind(SocketAddress(loopback, port: 0))
+    let sender = try UdpSocket.bind(SocketAddress(loopback, port: 0))
+    let marks = (try? sender.setEcn(.Ect0)) != none && (try? receiver.setEcn(.NotEct)) != none
+    try skip(if: !marks, "the system cannot mark datagrams for ECN, or tell their marks (WebAssembly, the interpreter)")
+
+    try await sender.send([1], to: receiver.localAddress)
+    expect((try await receiver.receive()).ecn == .Ect0)
+    // CE is a router's to mark: Windows refuses to send it.
+    try sender.setEcn(.Ect1)
+    try await sender.send([2], to: receiver.localAddress)
+    expect((try await receiver.receive()).ecn == .Ect1)
+    try sender.setEcn(.NotEct)
+    try await sender.send([3], to: receiver.localAddress)
+    expect((try await receiver.receive()).ecn == .NotEct)
+
+    // A socket not asked tells none.
+    let other = try UdpSocket.bind(SocketAddress(loopback, port: 0))
+    try sender.setEcn(.Ect0)
+    try await sender.send([4], to: other.localAddress)
+    expect((try await other.receive()).ecn == .NotEct)
+}
+
+/// Datagrams of a size sent as one buffer arrive as so many datagrams,
+/// whether the system sent them in one call or one by one; a socket asked
+/// to coalesce them may have several come as one, and its segments are
+/// they.
+@test(arguments: [false, true])
+fn datagramsOfASizeAreSentAsOne(_ coalesce: Bool) async throws {
+    let receiver = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let sender = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    if coalesce {
+        try skip(if: (try? receiver.setCoalescing(true)) == none, "the system does not coalesce datagrams received (macOS, WebAssembly, the interpreter)")
+    }
+
+    var bytes = U8[>..](repeating: 0, count: 2500)
+    for i in 0..<bytes.count {
+        bytes[i] = U8(i / 1000)
+    }
+
+    try await sender.send(bytes, to: receiver.localAddress, segmentSize: 1000)
+    var sizes: Int[>..] = []
+    var first: U8[>..] = []
+    var total = 0
+    while total < 2500 {
+        let datagram = try await receiver.receive()
+        for segment in datagram.segments {
+            sizes.append(segment.count)
+            total += segment.count
+            first.append(segment[0])
+        }
+    }
+
+    expect(sizes == [1000, 1000, 500])
+    expect(first == [0, 1, 2])
+
+    // One no longer than the segment is one datagram as it is.
+    try await sender.send([9, 9], to: receiver.localAddress, segmentSize: 1000)
+    let one = try await receiver.receive()
+    expect(one.bytes == [9, 9] && one.segmentSize == none && one.segments.count == 1)
+}
+
+/// Received into a buffer, datagrams that came as one say their size.
+@test
+fn datagramsCoalescedIntoABufferSayTheirSize() async throws {
+    let receiver = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let sender = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    try skip(if: (try? receiver.setCoalescing(true)) == none, "the system does not coalesce datagrams received (macOS, WebAssembly, the interpreter)")
+    try await sender.send(U8[>..](repeating: 7, count: 2500), to: receiver.localAddress, segmentSize: 1000)
+    var buffer = U8[>..](repeating: 0, count: 65535)
+    var total = 0
+    var sizes: Int[>..] = []
+    while total < 2500 {
+        let got = try await receiver.receive(into: &buffer)
+        total += got.count
+        sizes.append(got.segmentSize ?? got.count)
+    }
+
+    expect(total == 2500 && sizes.allSatisfy { $0 == 1000 || $0 == 500 })
+}
+
+@test(arguments: [(none, [5]), (2, [2, 2, 1]), (5, [5]), (1, [1, 1, 1, 1, 1])])
+fn aCoalescedDatagramIsSplitIntoItsSegments(_ size: Int?, _ counts: Int[>..]) {
+    let datagram = Datagram(bytes: [1, 2, 3, 4, 5], source: SocketAddress(.v4Loopback, port: 9), isTruncated: false, ecn: .NotEct, segmentSize: size)
+    let segments = datagram.segments
+    expect(segments.map { $0.count } == counts)
+    var joined: U8[>..] = []
+    for segment in segments {
+        joined.append(contentsOf: segment)
+    }
+
+    expect(joined == datagram.bytes)
+}
+
+@test
+fn datagramsOfSizesGoInOneSend() async throws {
+    let a = try loopback()
+    let b = try loopback()
+    var bytes = U8[>..](repeating: 0, count: 600)
+    for i in 0..<600 {
+        bytes[i] = U8(i % 251)
+    }
+
+    try await a.send(bytes, sizes: [100, 300, 0, 200], to: b.localAddress)
+    var at = 0
+    for size in [100, 300, 0, 200] {
+        let datagram = try await b.receive()
+        assertEqual(datagram.bytes, bytes[at..<at + size].toArray())
+        assertEqual(datagram.source, a.localAddress)
+        at += size
+    }
+}
+
+@test
+fn moreThanASendCanTakeGoesInSeveral() async throws {
+    let a = try loopback()
+    let b = try loopback()
+    let sizes = Int[>..](repeating: 3, count: 150)
+    try await a.send(U8[>..](repeating: 5, count: 450), sizes: sizes, to: b.localAddress)
+    for _ in 0..<150 {
+        assertEqual((try await b.receive()).bytes, [5, 5, 5])
+    }
+}
+
+@test
+fn datagramsAreReceivedIntoSlots() async throws {
+    let a = try loopback()
+    let b = try loopback()
+    try await a.send([1, 2, 3], to: b.localAddress)
+    try await a.send([], to: b.localAddress)
+    try await a.send([4, 5, 6, 7, 8, 9], to: b.localAddress)
+    var buffer = U8[>..](repeating: 0, count: 4 * 4)
+    var datagrams: ReceivedDatagram[>..] = []
+    var got: U8[>..][>..] = []
+    var cut: Bool[>..] = []
+    while got.count < 3 {
+        try await b.receive(into: &buffer, slot: 4, datagrams: &datagrams)
+        expect(!datagrams.isEmpty)
+        for (index, datagram) in datagrams.enumerated() {
+            assertEqual(datagram.source, a.localAddress)
+            got.append(buffer[index * 4..<index * 4 + datagram.count].toArray())
+            cut.append(datagram.isTruncated)
+        }
+    }
+
+    assertEqual(got, [[1, 2, 3], [], [4, 5, 6, 7]])
+    assertEqual(cut, [false, false, true])
+}
+
+@test
+fn sizesOrSlotsThatDoNotFitAreRefused() async throws {
+    let a = try loopback()
+    await expectThrows(IoError.self) {
+        try await a.send([1, 2, 3], sizes: [2, 2], to: a.localAddress)
+    }
+    await expectThrows(IoError.self) {
+        try await a.send([1, 2, 3], sizes: [-1], to: a.localAddress)
+    }
+    var buffer = U8[>..](repeating: 0, count: 8)
+    var datagrams: ReceivedDatagram[>..] = []
+    await expectThrows(saying: "'a slot of 0 bytes' was given something the system does not take") {
+        try await a.receive(into: &buffer, slot: 0, datagrams: &datagrams)
+    }
+    await expectThrows(saying: "'a slot of 9 bytes' was given something the system does not take") {
+        try await a.receive(into: &buffer, slot: 9, datagrams: &datagrams)
+    }
+    a.close()
+    await expectThrows(saying: "the connection failed or was closed") {
+        try await a.send([1], sizes: [1], to: a.localAddress)
+    }
+}
+
+@test
+fn aBatchedReceiveWaitsForADatagram() async throws {
+    let a = try loopback()
+    let b = try loopback()
+    let waiting = Task.spawn {
+        var buffer = U8[>..](repeating: 0, count: 64)
+        var datagrams: ReceivedDatagram[>..] = []
+        try? await b.receive(into: &buffer, slot: 32, datagrams: &datagrams)
+        let empty: U8[>..] = []
+        return datagrams.isEmpty ? empty : buffer[0..<datagrams[0].count].toArray()
+    }
+
+    await Task.yield()
+    try await a.send([1, 2], sizes: [2], to: b.localAddress)
+    assertEqual(await waiting.value, [1, 2])
+}
+
+@test
+fn batchesOnAClosedSocketThrow() async throws {
+    let a = try loopback()
+    a.close()
+    var buffer = U8[>..](repeating: 0, count: 8)
+    var datagrams: ReceivedDatagram[>..] = []
+    let closed = "the connection failed or was closed"
+    await expectThrows(saying: closed) {
+        try await a.receive(into: &buffer, slot: 8, datagrams: &datagrams)
+    }
+    await expectThrows(saying: closed) {
+        try await a.send([1, 2], sizes: [1, 1], to: SocketAddress(.v4Loopback, port: 9))
+    }
 }

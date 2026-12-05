@@ -1,0 +1,128 @@
+module Sable.Net.Tls
+
+import Sable.Crypto
+
+/// An encryption level of a handshake carried by QUIC (RFC 9001 §4): the
+/// handshake's messages go in CRYPTO frames of the packets of their level,
+/// not in TLS records, and each level's packets are protected with keys of
+/// its own.
+///
+/// ```sable
+/// assert(TlsEncryptionLevel.Initial < TlsEncryptionLevel.Handshake)
+/// assert(TlsEncryptionLevel.Application.index == 3)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum TlsEncryptionLevel: Comparable, Sendable {
+    /// Initial packets: the hellos, under keys of the connection id.
+    Initial
+
+    /// 0-RTT packets: the client's early data.
+    EarlyData
+
+    /// Handshake packets: the rest of the handshake.
+    Handshake
+
+    /// 1-RTT packets: everything after it.
+    Application
+
+    /// Its place in the order the levels come in, 0 to 3.
+    public var index: Int => match self {
+        case .Initial     => 0
+        case .EarlyData   => 1
+        case .Handshake   => 2
+        case .Application => 3
+    }
+
+    public operator < (lhs: TlsEncryptionLevel, rhs: TlsEncryptionLevel) -> Bool {
+        return lhs.index < rhs.index
+    }
+}
+
+/// Bytes of the handshake to send at a level, in that level's CRYPTO
+/// frames, after those sent at it before.
+public struct TlsHandshakeData: Sendable {
+    /// The level they go at.
+    public let level: TlsEncryptionLevel
+
+    /// The handshake's bytes.
+    public let bytes: U8[>..]
+
+    public init(level: TlsEncryptionLevel, bytes: U8[:]) {
+        self.level = level
+        self.bytes = bytes.toArray()
+    }
+}
+
+/// A traffic secret the handshake made, for a level and a direction: what
+/// QUIC derives the keys of that level's packets from (RFC 9001 §5.1).
+public struct TlsLevelSecret: Sendable {
+    /// The level it is of.
+    public let level: TlsEncryptionLevel
+
+    /// Whether it protects what this end sends; what the other end sends if
+    /// not.
+    public let isOwn: Bool
+
+    /// The secret.
+    public let secret: SymmetricKey
+
+    public init(level: TlsEncryptionLevel, isOwn: Bool, secret: SymmetricKey) {
+        self.level = level
+        self.isOwn = isOwn
+        self.secret = secret
+    }
+}
+
+/// What a connection's handshake keeps when it is carried by QUIC rather
+/// than by records: the messages to send at each level, the secrets made,
+/// and the transport parameters of each end (RFC 9001 §8.2).
+struct TlsQuic: Sendable {
+    /// This end's transport parameters, sent in quic_transport_parameters.
+    let localParameters: U8[>..]
+
+    /// The other end's, once they have come.
+    var peerParameters: U8[>..]? = none
+
+    /// A server's: what of QUIC early data is held to, sealed in its
+    /// tickets — a ticket of other limits takes none (RFC 9001 §4.6.1).
+    var earlyDataContext: U8[>..] = []
+
+    var outgoing: TlsHandshakeData[>..] = []
+    var secrets: TlsLevelSecret[>..] = []
+
+    /// The level this end writes at, and the one it reads at.
+    var ownLevel: TlsEncryptionLevel = .Initial
+    var peerLevel: TlsEncryptionLevel = .Initial
+
+    init(localParameters: U8[:]) {
+        self.localParameters = localParameters.toArray()
+    }
+
+    /// A message to send at this end's level: after the last bytes queued,
+    /// if they are of the same level.
+    mutating fn send(_ message: U8[:]) {
+        if !outgoing.isEmpty && outgoing[outgoing.count - 1].level == ownLevel {
+            var bytes = outgoing[outgoing.count - 1].bytes
+            bytes.append(contentsOf: message)
+            outgoing[outgoing.count - 1] = TlsHandshakeData(level: ownLevel, bytes: bytes)
+        } else {
+            outgoing.append(TlsHandshakeData(level: ownLevel, bytes: message))
+        }
+    }
+
+    /// This end's next secret: it writes at the next level.
+    mutating fn useOwn(_ secret: SymmetricKey) {
+        ownLevel = TlsQuic.next(ownLevel)
+        secrets.append(TlsLevelSecret(level: ownLevel, isOwn: true, secret: secret))
+    }
+
+    /// The other end's next secret: it is read at the next level.
+    mutating fn usePeer(_ secret: SymmetricKey) {
+        peerLevel = TlsQuic.next(peerLevel)
+        secrets.append(TlsLevelSecret(level: peerLevel, isOwn: false, secret: secret))
+    }
+
+    static fn next(_ level: TlsEncryptionLevel) -> TlsEncryptionLevel {
+        return level == .Initial ? TlsEncryptionLevel.Handshake : TlsEncryptionLevel.Application
+    }
+}

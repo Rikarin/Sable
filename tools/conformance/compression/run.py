@@ -3,14 +3,21 @@
 
     python3 -I tools/conformance/compression/run.py <data> [corpus file ...]
 
-<data> has brotli's and zstd's sources, unpacked (README.md says which). Every
-brotli stream of its tests is what its file has; zstd's golden frames are
-decompressed, or refused, as they should be, and its other golden files are
-compressed and compared; and Python's zlib and Sable's deflate read each other,
-by every strategy, window and level. The corpus files, if any are given, are
-compressed at each level and read by the gzip, zstd and brotli commands, where
-there are such, and what those make is read here."""
+<data> has brotli's, zstd's and xz's sources, bzip2's samples and golang/snappy's
+test data, unpacked (README.md says which). Every brotli stream of its tests is
+what its file has; zstd's golden frames are decompressed, or refused, as they
+should be, and its other golden files are compressed and compared; xz's test
+files, of xz, .lzma and lzip, are read as xz reads them, or refused; bzip2's
+samples are what their references are; snappy's raw stream is its text; and
+Python's zlib and Sable's deflate read each other, by every strategy, window and
+level. The corpus files, if any are given, are compressed at each level and read
+by the gzip, zstd, brotli, lz4, xz, bzip2 and lzip commands, where there are
+such, and what those make is read here; and 7-Zip's archives of them, by each
+method, are opened and extracted. Snappy, framed and raw, and snzip read what
+each other write, of sizes about its blocks and the corpus files (on Windows,
+snzip in WSL)."""
 
+import os
 import pathlib
 import shutil
 import subprocess
@@ -21,13 +28,34 @@ import zlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from common import Tally, ask, build
 
-LEVELS = {"gzip": range(0, 10), "zstd": [-5, -1, *range(1, 20)], "brotli": range(0, 12)}
-READERS = {"gzip": ["gzip", "-dc"], "zstd": ["zstd", "-dcq"], "brotli": ["brotli", "-dc"]}
+LEVELS = {
+    "gzip": range(0, 10), "zstd": [-5, -1, *range(1, 20)], "brotli": range(0, 12), "lz4": range(1, 13),
+    "xz": range(0, 10), "lzma": range(0, 10), "lzip": range(0, 10), "bzip2": range(1, 10),
+}
+COMMANDS = {"gzip": "gzip", "zstd": "zstd", "brotli": "brotli", "lz4": "lz4", "xz": "xz", "lzma": "xz", "lzip": "lzip", "bzip2": "bzip2"}
+READERS = {
+    "gzip": ["gzip", "-dc"], "zstd": ["zstd", "-dcq"], "brotli": ["brotli", "-dc"], "lz4": ["lz4", "-dcq"],
+    "xz": ["xz", "-dc"], "lzma": ["xz", "-dc", "--format=lzma"], "lzip": ["lzip", "-dc"], "bzip2": ["bzip2", "-dc"],
+}
 WRITERS = {
     "gzip": lambda level: ["gzip", "-c", f"-{max(level, 1)}"],
     "zstd": lambda level: ["zstd", "-cq", f"-{level}" if level > 0 else f"--fast={-level}"],
     "brotli": lambda level: ["brotli", "-c", "-q", str(level)],
+    "lz4": lambda level: ["lz4", "-cq", f"-{level}"],
+    "xz": lambda level: ["xz", "-c", f"-{level}"],
+    "lzma": lambda level: ["xz", "-c", "--format=lzma", f"-{level}"],
+    "lzip": lambda level: ["lzip", "-c", f"-{level}"],
+    "bzip2": lambda level: ["bzip2", "-c", f"-{level}"],
 }
+# 7-Zip's methods, and filters before them.
+SEVEN_ZIP = [["-m0=LZMA"], ["-m0=LZMA2", "-mmt=4"], ["-m0=PPMd"], ["-m0=Deflate"], ["-m0=BZip2"], ["-m0=Copy"],
+             ["-m0=BCJ2", "-m1=LZMA", "-m2=LZMA", "-m3=LZMA", "-mb0s0:1", "-mb0s1:2", "-mb0s2:3"],
+             ["-m0=Delta:4", "-m1=LZMA2"], ["-m0=ARM64", "-m1=LZMA2"], ["-m0=ARMT", "-m1=LZMA2"],
+             ["-m0=PPC", "-m1=LZMA2"], ["-m0=SPARC", "-m1=LZMA2"], ["-ms=off"], ["-mhc=off"]]
+XZ_FILES = {".xz": "xz", ".lzma": "lzma", ".lz": "lzip"}
+# Good to xz, which reads lzip as lzip 1.17 did; refused by lzip since 1.18
+# (version 0) and 1.20 (trailing bytes that begin as a member), as by Sable.
+LZIP_REFUSED = {"good-1-v0.lz", "good-1-v0-trailing-1.lz", "good-2-v0-v1.lz", "good-2-v1-v0.lz", "good-1-v1-trailing-2.lz"}
 
 
 def samples():
@@ -43,6 +71,85 @@ def samples():
         "mixed": text[:50_000] + bytes(noise[:50_000]) + bytes(60_000) + text[20_000:90_000],
         "far": (text[:32_768] + bytes(noise[:40])) * 4,
     }
+
+
+def snzip():
+    """How snzip is run: a function of its switches and the files it reads
+    and writes, true where it succeeded; None if there is no snzip. It is
+    $SNZIP (its words), or the snzip command, or, on Windows, snzip in WSL
+    (on its path or in ~/.local/bin), given its files' WSL paths: wsl.exe
+    loses the end of standard input now and then, which leaves snzip
+    waiting."""
+    def run(command, switches, source, target):
+        with open(source, "rb") as given, open(target, "wb") as made:
+            try:
+                done = subprocess.run([*command, *switches], stdin=given, stdout=made, stderr=subprocess.DEVNULL, timeout=120)
+            except subprocess.TimeoutExpired:
+                return False
+        return done.returncode == 0
+
+    if "SNZIP" in os.environ:
+        return lambda switches, source, target: run(os.environ["SNZIP"].split(), switches, source, target)
+    if shutil.which("snzip"):
+        return lambda switches, source, target: run(["snzip"], switches, source, target)
+    if shutil.which("wsl.exe") is None:
+        return None
+    script = 'PATH="$HOME/.local/bin:$PATH"; i=$(wslpath "$1"); o=$(wslpath "$2"); shift 2; exec snzip "$@" < "$i" > "$o"'
+    found = subprocess.run(["wsl.exe", "-e", "sh", "-c", 'PATH="$HOME/.local/bin:$PATH" exec snzip -h'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if b"framing2" not in found.stdout:
+        return None
+
+    def in_wsl(switches, source, target):
+        try:
+            done = subprocess.run(["wsl.exe", "-e", "sh", "-c", script, "snzip", str(source), str(target), *switches],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        except subprocess.TimeoutExpired:
+            return False
+        return done.returncode == 0
+    return in_wsl
+
+
+def snappy_samples():
+    """What snzip is checked with: nothing, one byte, sizes either side of
+    Snappy's 64 KiB block and snzip's 32 KiB legacy one, what does not
+    compress, and much."""
+    made = samples()
+    text, noise = made["text"], made["noise"]
+    sizes = {}
+    for size in (32_767, 32_768, 32_769, 65_535, 65_536, 65_537, 131_071, 131_072, 131_073, 196_609):
+        sizes[f"text {size}"] = (text * (size // len(text) + 1))[:size]
+        sizes[f"noise {size}"] = (noise * (size // len(noise) + 1))[:size]
+    large = (made["mixed"] + made["far"]) * 40
+    return {**made, **sizes, "large": large[:20_000_000]}
+
+
+def check_snzip(question, scratch, tally, corpus):
+    """Snappy against snzip both ways, for each format Sable has: framing2
+    (snzip's default, the stream format) and raw; and the formats snzip has
+    that Sable has not, skipped."""
+    command = snzip()
+    if command is None:
+        tally.skip("snzip", "no such command")
+        return
+    for name in ("framing", "hadoop-snappy", "snappy-java", "snappy-in-java", "comment-43", "iwa", "snzip"):
+        tally.skip(f"snzip {name}", "not a format of Sable's")
+    made = scratch / "made"
+    back = scratch / "back"
+    inputs = [*snappy_samples().items(), *((path, pathlib.Path(path).read_bytes()) for path in corpus)]
+    plain = scratch / "plain"
+    for format, codec in (("framing2", "snappy"), ("raw", "snappy-raw")):
+        for name, content in inputs:
+            plain.write_bytes(content)
+            reply = question("compress", codec, plain, made, 0)
+            read = reply.isdigit() and command(["-dc", "-t", format], made, back)
+            tally.check(f"snzip {format} reads", read and back.read_bytes() == content, f"{name}: {reply}, snzip {'read it' if read else 'failed'}")
+            # snzip's blocks of each size; raw is one block, of the size given.
+            for switches in ([], ["-b", "1000"], ["-b", "4096"], ["-b", "65536"]) if format == "framing2" else ([],):
+                sized = ["-s", str(len(content))] if format == "raw" else []
+                written = command(["-c", "-t", format, *sized, *switches], plain, made)
+                reply = question("decompress", codec, made, back) if written else "snzip failed"
+                tally.check(f"snzip {format} writes", reply.isdigit() and back.read_bytes() == content, f"{name} {' '.join(switches)}: {reply}")
 
 
 def main():
@@ -88,6 +195,45 @@ def main():
                     reply = question("dictionary", "zstd", dictionary, plain)
                     tally.check("zstd dictionaries", reply.isdigit(), f"{dictionary.name}: {reply}")
 
+        # xz's test files: the good are read as xz reads them, the bad
+        # refused; the unsupported are refused or read, and never otherwise.
+        files = next(iter(sorted(data.glob("xz*/**/tests/files"))), None)
+        if files is None:
+            tally.skip("xz files", "not there")
+        else:
+            for packed in sorted(files.iterdir()):
+                kind = packed.name.split("-")[0]
+                codec = XZ_FILES.get(packed.suffix)
+                if codec is None:
+                    continue
+                reply = question("decompress", codec, packed, made)
+                if packed.name in LZIP_REFUSED:
+                    tally.check(f"{codec} good files", reply.startswith("error"), f"{packed.name} (refused as lzip does): {reply}")
+                elif kind == "good":
+                    right = reply.isdigit()
+                    if right and shutil.which("xz") and codec != "lzip":
+                        theirs = subprocess.run([*READERS[codec], str(packed)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                        right = theirs.returncode != 0 or theirs.stdout == made.read_bytes()
+                    tally.check(f"{codec} good files", right, f"{packed.name}: {reply}")
+                elif kind == "bad":
+                    tally.check(f"{codec} bad files", reply.startswith("error"), f"{packed.name}: {reply}")
+                else:
+                    tally.check(f"{codec} unsupported files", reply.startswith("error") or reply.isdigit(), f"{packed.name}: {reply}")
+
+        # bzip2's samples, read and written.
+        for packed in sorted(data.glob("bzip2*/**/sample*.bz2")):
+            reference = packed.with_suffix(".ref")
+            reply = question("decompress", "bzip2", packed, made)
+            tally.check("bzip2 samples", reply.isdigit() and made.read_bytes() == reference.read_bytes(), f"{packed.name}: {reply}")
+            for level in LEVELS["bzip2"]:
+                reply = question("compress", "bzip2", reference, made, level)
+                tally.check("bzip2 samples written", reply.isdigit(), f"{reference.name} at {level}: {reply}")
+
+        # golang/snappy's raw stream.
+        for packed in sorted(data.glob("snappy*/**/*.rawsnappy")):
+            reply = question("decompress", "snappy-raw", packed, made)
+            tally.check("snappy streams", reply.isdigit() and made.read_bytes() == packed.with_suffix("").read_bytes(), f"{packed.name}: {reply}")
+
         # Python's zlib.
         plain = scratch / "plain"
         for name, content in samples().items():
@@ -106,21 +252,36 @@ def main():
                     reply = question("compress", codec, plain, made, level)
                     tally.check(f"{codec} to zlib", reply.isdigit() and zlib.decompress(made.read_bytes(), window) == content, f"{name} at {level}: {reply}")
 
+        check_snzip(question, scratch, tally, sys.argv[2:])
+
         # The commands.
         for path in sys.argv[2:]:
             content = pathlib.Path(path).read_bytes()
             for codec, levels in LEVELS.items():
-                if shutil.which(codec) is None:
+                if shutil.which(COMMANDS[codec]) is None:
                     tally.skip(codec, "no such command")
                     continue
                 for level in levels:
                     reply = question("compress", codec, path, made, level)
-                    read = subprocess.run([*READERS[codec], str(made)] if codec != "gzip" else ["gzip", "-dc"], stdin=made.open("rb"), stdout=subprocess.PIPE).stdout
+                    with made.open("rb") as source:
+                        read = subprocess.run(READERS[codec], stdin=source, stdout=subprocess.PIPE).stdout
                     tally.check(f"{codec} command reads", read == content, f"{path} at {level}: {reply}")
                     with made.open("wb") as target:
                         subprocess.run([*WRITERS[codec](level), path], stdout=target, check=True)
                     reply = question("decompress", codec, made, scratch / "back")
                     tally.check(f"{codec} command writes", reply.isdigit() and (scratch / "back").read_bytes() == content, f"{path} at {level}: {reply}")
+            if shutil.which("7z") is None:
+                tally.skip("7z", "no such command")
+                continue
+            for switches in SEVEN_ZIP:
+                archive = scratch / "made.7z"
+                archive.unlink(missing_ok=True)
+                subprocess.run(["7z", "a", "-bd", "-y", *switches, str(archive), path], stdout=subprocess.DEVNULL, check=True)
+                out = scratch / "out"
+                shutil.rmtree(out, ignore_errors=True)
+                reply = question("archive", archive, out)
+                extracted = out / pathlib.Path(path).name
+                tally.check("7z archives", reply == "1" and extracted.read_bytes() == content, f"{path} by {' '.join(switches)}: {reply}")
     tally.finish()
 
 

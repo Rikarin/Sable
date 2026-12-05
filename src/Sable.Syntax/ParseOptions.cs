@@ -21,7 +21,8 @@ public sealed record ParseOptions {
 
     /// <summary>
     ///     The target operating system, as <c>os(...)</c> matches it:
-    ///     <c>macos</c>, <c>linux</c>, <c>windows</c> or <c>wasi</c>. The
+    ///     <c>macos</c>, <c>linux</c>, <c>windows</c>, <c>wasi</c>, <c>browser</c>,
+    ///     <c>ios</c> or <c>android</c>. The
     ///     machine running the compiler unless a target says otherwise.
     /// </summary>
     public string TargetOs { get; init; } = HostOs;

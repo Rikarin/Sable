@@ -1,0 +1,159 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net.Http
+import Sable.Time
+import Sable.Web.Server
+
+// WebSockets of a web application: ASP.NET Core's `UseWebSockets` and
+// `AcceptWebSocketAsync`, axum's `ws`. A request for one is an upgrade over
+// HTTP/1.1 (RFC 6455) or an extended CONNECT over HTTP/2 (RFC 8441); both
+// come to the same handler with the same `WebSocket`, the type the client
+// (Sable.Net.Http) connects with.
+
+extension RouteBuilder {
+    /// A WebSocket endpoint at the pattern: a request for a WebSocket is
+    /// accepted as the options say — the subprotocols and compression
+    /// agreed to, the origins taken, the keep-alive — and the handler given
+    /// the WebSocket and the request's context; once it returns, the
+    /// WebSocket is closed, with 1011 if it threw. Any other request is
+    /// answered 426 (400 over HTTP/2), one of an origin not allowed 403.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.webSocket("/echo") { (socket: WebSocket, context: RequestContext) in
+    ///     for try await message in socket.messages {
+    ///         try await socket.send(message)
+    ///     }
+    /// }
+    /// let response = await app.handle(HttpServerRequest(.get, "/echo"))
+    /// assert(response.status == .upgradeRequired)
+    /// ```
+    @discardable
+    public fn webSocket(_ pattern: String, options: WebSocketOptions = WebSocketOptions(), _ handle: @escaping @Sendable async (WebSocket, RequestContext) throws -> ()) -> Endpoint {
+        return addEndpoint([.get, .connect], pattern, { context in
+            // The context goes with the WebSocket to the task that runs
+            // the handler, once the request's own task is done with it.
+            unsafe {
+                return context.acceptWebSocket(options, { socket in try await handle(socket, context) })
+            }
+        })
+    }
+}
+
+extension RequestContext {
+    /// Whether the request asks for a WebSocket: an upgrade over HTTP/1.1,
+    /// or an extended CONNECT over HTTP/2.
+    public var isWebSocketRequest: Bool => request.isWebSocketRequest
+
+    /// The response that accepts the request's WebSocket and runs the
+    /// handler over it once the response is sent, on the monotonic clock;
+    /// what a handler or a middleware returns.
+    public fn acceptWebSocket(_ options: WebSocketOptions = WebSocketOptions(), _ handle: @escaping @Sendable async (WebSocket) throws -> ()) -> HttpResponse {
+        return acceptWebSocket(options, clock: MonotonicClock(), handle)
+    }
+
+    /// The response that accepts the request's WebSocket, its keep-alive on
+    /// the clock: over HTTP/1.1 101 and the connection taken over, over
+    /// HTTP/2 200 and the stream's bodies the WebSocket's bytes. The
+    /// handler is given the WebSocket once the response is sent; once it
+    /// returns, the WebSocket is closed — with 1011 if it threw — and the
+    /// connection or the stream ended. A request that is not for a
+    /// WebSocket is answered 426 (400 over HTTP/2), one whose `Origin` the
+    /// options do not allow 403.
+    public fn acceptWebSocket<C: Clock>(_ options: WebSocketOptions, clock: C, _ handle: @escaping @Sendable async (WebSocket) throws -> ()) -> HttpResponse {
+        let request = self.request
+        if !request.isWebSocketRequest {
+            var headers = HttpHeaders()
+            headers.add("Content-Length", "0")
+            if request.version == .Http11 {
+                headers.add("Upgrade", "websocket")
+                return HttpResponse(.upgradeRequired, headers: headers)
+            }
+
+            return HttpResponse(.badRequest, headers: headers)
+        }
+
+        if !options.allows(origin: request.headers["Origin"]) {
+            var headers = HttpHeaders()
+            headers.add("Content-Length", "0")
+            return HttpResponse(.forbidden, headers: headers)
+        }
+
+        if request.method != .connect {
+            return request.upgrade { connection in
+                var socket: WebSocket? = none
+                do {
+                    socket = try await WebSocket.accept(
+                        connection.head, reader: connection.reader, writer: connection.writer, subprotocols: options.subprotocols,
+                        compression: options.compression, maxMessageSize: options.maxMessageSize, headers: options.headers, ending: { connection.close() })
+                } catch {
+                    // Not a WebSocket's request after all: 400, as the
+                    // server would answer it.
+                    try? await connection.writer.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8Bytes())
+                    connection.close()
+                    return
+                }
+
+                await runWebSocket(socket!, options, clock, handle)
+            }
+        }
+
+        var bad = HttpHeaders()
+        bad.add("Content-Length", "0")
+        if request.headers["Sec-WebSocket-Version"] != "13" {
+            return HttpResponse(.badRequest, headers: bad)
+        }
+
+        let agreed = WebSocket.agree(request.headers, subprotocols: options.subprotocols, compression: options.compression)
+        let pipe = Pipe()
+        let writer = pipe.writer
+        let socket = WebSocket.over(request.body, writer: writer, agreed, maxMessageSize: options.maxMessageSize, ending: {
+            unsafe {
+                _ = Task.detached { await writer.complete() }
+            }
+        })
+
+        unsafe {
+            _ = Task.detached { await runWebSocket(socket, options, clock, handle) }
+        }
+
+        var headers = agreed.headers
+        headers.append(contentsOf: options.headers)
+        return HttpResponse(.ok, headers: headers, body: HttpBody(stream: pipe.reader))
+    }
+}
+
+/// The handler run over the WebSocket, with its keep-alive beside it, and
+/// the WebSocket closed after.
+fn runWebSocket<C: Clock>(_ socket: WebSocket, _ options: WebSocketOptions, _ clock: C, _ handle: @Sendable async (WebSocket) throws -> ()) async {
+    socket.fragmentSize = options.fragmentSize
+    var keeping: Task<()>? = none
+    if let every = options.keepAliveInterval {
+        let timeout = options.keepAliveTimeout
+        unsafe {
+            keeping = Task.detached { await socket.keepAlive(every: every, timeout: timeout, clock: clock) }
+        }
+    }
+
+    var failed = false
+    do {
+        try await handle(socket)
+    } catch {
+        failed = true
+    }
+
+    if let task = keeping {
+        task.cancel()
+    }
+
+    // A WebSocket closed has let its connection go already.
+    if !socket.isClosed {
+        try? await socket.close(failed ? .internalError : .normalClosure)
+    }
+
+    if let task = keeping {
+        await task.value
+    }
+}

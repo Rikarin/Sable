@@ -93,6 +93,38 @@ jobs:
           dotnet test tests/Sable.Symbols.Tests -c Release --no-build --logger "console;verbosity=minimal" --filter "$TEST_FILTER" \
             --blame-hang-timeout 30m --blame-hang-dump-type none
 
+      # The library's vectorised code at each width the processor can be held
+      # to (docs/06 §6.4, "SIMD"; #229): the baseline, its '@vectorised'
+      # functions' SSE2 builds and the runtime's portable kernels
+      # (SABLE_PORTABLE=1); AVX2 (SABLE_PORTABLE=avx2); and the widest the
+      # runner has, AVX-512 where it has it, which the log says. On Linux
+      # arm64, NEON. The modules are those with #229's vectorised code.
+      - name: Vectorised library code at each width
+        if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          if [ "${{ matrix.os }}" = ubuntu-24.04 ]; then
+            grep -q -m1 avx512bw /proc/cpuinfo && echo "This runner has AVX-512." || echo "This runner has no AVX-512: its build is not run."
+            widths="1 avx2 widest"
+          else
+            widths="widest"
+          fi
+          failed=()
+          for width in $widths; do
+            for module in Sable.Core Sable.Collections Sable.IO.Hashing Sable.Math Sable.Text Sable.Serialize; do
+              echo "::group::$module ($width)"
+              if [ "$width" = widest ]; then
+                src/Sable.Driver/bin/Release/net11.0/sable test "tests/lib/$module" || failed+=("$module ($width)")
+              else
+                SABLE_PORTABLE="$width" src/Sable.Driver/bin/Release/net11.0/sable test "tests/lib/$module" || failed+=("$module ($width)")
+              fi
+              echo "::endgroup::"
+            done
+          done
+          if [ ${#failed[@]} -gt 0 ]; then
+            echo "Failed: ${failed[*]}"
+            exit 1
+          fi
+
       # The tests that measure time, alone: with the rest of the suite running
       # beside them a shared runner's two or three cores are not theirs. One
       # project at a time (-m:1), as each would be what the other measures.
@@ -301,8 +333,11 @@ jobs:
   # is wasi-sdk's clang, which has wasm-ld, compiler-rt's WebAssembly
   # builtins and wasi-libc's sysroots together; the compiler finds the
   # sysroot in /opt/wasi-sdk by itself. wasmtime is 46: 47 took wasi-threads out.
+  # And for wasm32-browser, WASI's module built as a reactor the page calls
+  # back into: Node stands in for the page, with the loader a page imports
+  # (runtime/browser/sable.mjs) and requestAnimationFrame played by a queue.
   wasi:
-    name: WASI (wasm32-wasi, wasm32-wasip1-threads and wasm32-wasip2 under wasmtime)
+    name: WASI (wasm32-wasi, wasm32-wasip1-threads and wasm32-wasip2 under wasmtime; wasm32-browser under Node)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -332,6 +367,10 @@ jobs:
       - name: Show wasmtime
         run: wasmtime --version
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Runtime compiles for WASI
         run: |
           "$CC" --target=wasm32-wasi --sysroot=/opt/wasi-sdk/share/wasi-sysroot \
@@ -344,11 +383,14 @@ jobs:
       - name: Build
         run: dotnet build tests/Sable.CodeGen.Tests -c Release
 
-      - name: WASI tests
+      # BrowserTests build examples/browser-canvas, which imports the page's
+      # functions, is called back from requestAnimationFrame, and gives the
+      # page its pixels where they are in its memory.
+      - name: WASI and browser tests
         run: >-
           dotnet test tests/Sable.CodeGen.Tests -c Release --no-build
           --logger "console;verbosity=normal"
-          --filter "Category!=Fuzz&Category!=Timing&FullyQualifiedName~WasiTests"
+          --filter "Category!=Fuzz&Category!=Timing&(FullyQualifiedName~WasiTests|FullyQualifiedName~BrowserTests)"
 
       - name: Hello, world under wasmtime
         run: |
@@ -361,6 +403,12 @@ jobs:
       - name: Sable.Math's fixed-point tests under wasmtime
         run: >-
           src/Sable.Driver/bin/Release/net11.0/sable test --target wasm32-wasi
+          tests/lib/Sable.Math/Fixed32Tests.sb tests/lib/Sable.Math/Fixed64Tests.sb
+
+      # The same in the browser's module, run by Node as by a page.
+      - name: Sable.Math's fixed-point tests in the browser's module under Node
+        run: >-
+          src/Sable.Driver/bin/Release/net11.0/sable test --target wasm32-browser
           tests/lib/Sable.Math/Fixed32Tests.sb tests/lib/Sable.Math/Fixed64Tests.sb
 
       # Sable.Concurrency's tests on WASI's threads, the pool's workers

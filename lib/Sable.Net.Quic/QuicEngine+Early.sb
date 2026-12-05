@@ -1,0 +1,95 @@
+module Sable.Net.Quic
+
+import Sable.Net.Tls
+import Sable.Time
+
+// 0-RTT (RFC 9001 §4.6, RFC 9000 §7.4.1): a client that resumes a session
+// whose server takes early data sends its first streams' data in 0-RTT
+// packets, held to the limits of the server's transport parameters it
+// remembered of the session, before the handshake is over. A server that
+// takes it reads them with the keys of early data till the handshake is
+// complete; one that does not drops them, and the client sends again in
+// 1-RTT packets what they carried.
+
+extension QuicEngine {
+    /// Whether a client may send early data now: it offered it, and the
+    /// handshake is not over. Streams it opens and writes go in 0-RTT
+    /// packets, which an attacker may replay to the server (RFC 8446 §8).
+    public var canSendEarlyData: Bool => isClient && earlyState == .Offered && earlyKeys != none && peerParameters != none
+
+    /// Whether the server took the client's early data: a client knows once
+    /// the server's handshake messages have come.
+    public var isEarlyDataAccepted: Bool => earlyState == .Accepted
+
+    /// The server's transport parameters remembered of the session, whose
+    /// limits early data is held to till the server's own come.
+    mutating fn rememberPeerParameters(_ bytes: U8[:]) throws(QuicError) {
+        let parameters = try QuicTransportParameters.parse(bytes, fromServer: true)
+        peerParameters = parameters
+        peerParametersRemembered = true
+        sendLimit = parameters.initialMaxData
+        peerMaxBidi = parameters.initialMaxStreamsBidi
+        peerMaxUni = parameters.initialMaxStreamsUni
+    }
+
+    /// The server's answer to the early data offered, with its transport
+    /// parameters: if it took it, they may not lower the limits
+    /// remembered (RFC 9000 §7.4.1); if not, what 0-RTT packets carried is
+    /// lost, to be sent again, and the streams opened are held to the new
+    /// limits.
+    mutating fn earlyDataAnswered(_ remembered: QuicTransportParameters, _ now: Instant) throws(QuicError) {
+        let parameters = peerParameters!
+        if tls.isEarlyDataAccepted {
+            if parameters.initialMaxData < remembered.initialMaxData || parameters.initialMaxStreamDataBidiLocal < remembered.initialMaxStreamDataBidiLocal || parameters.initialMaxStreamDataBidiRemote < remembered.initialMaxStreamDataBidiRemote || parameters.initialMaxStreamDataUni < remembered.initialMaxStreamDataUni || parameters.initialMaxStreamsBidi < remembered.initialMaxStreamsBidi || parameters.initialMaxStreamsUni < remembered.initialMaxStreamsUni {
+                throw QuicError.Transport(.protocolViolation, reason: "a server that took early data and lowered its limits", byPeer: false)
+            }
+
+            earlyState = .Accepted
+            if sendLimit < remembered.initialMaxData {
+                sendLimit = remembered.initialMaxData
+            }
+
+            return
+        }
+
+        earlyState = .Rejected
+        earlyKeys = none
+        var space = spaces[2]
+        var lost: SentPacket[>..] = []
+        var kept: SentPacket[>..] = []
+        for packet in space.inFlight {
+            if packet.isEarly {
+                lost.append(packet)
+                if packet.isInFlight {
+                    congestion.removed(packet.size)
+                }
+
+                if packet.isAckEliciting {
+                    space.ackElicitingInFlight -= 1
+                }
+            } else {
+                kept.append(packet)
+            }
+        }
+
+        space.sent = kept
+        space.sentHead = 0
+        spaces[2] = space
+        for packet in lost {
+            for i in 0..<packet.frames.count {
+                let frame = packet.frames[i]
+                frameLost(frame, 2)
+            }
+        }
+
+        // The streams opened: held to the server's limits now.
+        for (id, var stream) in streams {
+            if isLocal(id) && stream.send != none {
+                stream.sendLimit = isBidirectional(id) ? parameters.initialMaxStreamDataBidiRemote : parameters.initialMaxStreamDataUni
+                streams[id] = stream
+            }
+        }
+
+        setLossTimer(now)
+    }
+}

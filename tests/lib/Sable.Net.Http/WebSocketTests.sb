@@ -11,6 +11,8 @@ import Sable.Net.Http
 import Sable.Net.Tls
 import Sable.Testing
 import Sable.Text
+import Sable.Time
+import Sable.Concurrency
 
 /// A server that accepts one WebSocket and echoes every message, until the
 /// client closes: how many messages it echoed. "close:N" closes with N.
@@ -301,6 +303,49 @@ fn aFrameThatBreaksTheProtocolClosesTheWebSocket(_ broken: String) async throws 
     listener.close()
 }
 
+@test(arguments: [
+    (0, 1002),
+    (999, 1002),
+    (1004, 1002),
+    (1005, 1002),
+    (1006, 1002),
+    (1015, 1002),
+    (1016, 1002),
+    (2999, 1002),
+    (5000, 1002),
+    (1000, -1),
+    (1011, -1),
+    (3000, -1),
+    (4999, -1),
+])
+fn aCloseIsTakenOnlyWithACodeThatMayBeSent(_ code: Int, _ refused: Int) async throws {
+    let frames: U8[>..] = [0x88, 2, U8(code >> 8), U8(code & 0xFF)]
+    let listener = listen()
+    let server = Task.spawn { await rawServer(listener, frames) }
+    let socket = try await WebSocket.connect(url(listener), options: plain())
+    if refused < 0 {
+        expect(try await socket.receive() == none)
+        expect(socket.closeStatus == WebSocketCloseStatus(code: code))
+    } else {
+        await expectThrows(saying: "the WebSocket failed (1002 protocol error): a close frame of code \(code)") { _ = try await socket.receive() }
+        expect(socket.closeStatus == WebSocketCloseStatus(code: refused))
+    }
+
+    _ = await server.value
+    listener.close()
+}
+
+@test
+fn aCloseWhoseReasonIsNotUtf8ClosesWithInvalidPayload() async throws {
+    let listener = listen()
+    let server = Task.spawn { await rawServer(listener, [0x88, 4, 0x03, 0xE8, 0xFF, 0xFE]) }
+    let socket = try await WebSocket.connect(url(listener), options: plain())
+    await expectThrows(saying: "the WebSocket failed (1007 invalid payload): a close frame's reason is not UTF-8") { _ = try await socket.receive() }
+    expect(socket.closeStatus == .invalidPayload)
+    _ = await server.value
+    listener.close()
+}
+
 @test
 fn aConnectionEndingWithoutACloseThrows() async throws {
     let listener = listen()
@@ -354,4 +399,257 @@ fn closeStatusesSayWhatTheyAre() {
     for code in [1000, 1001, 1002, 1003, 1005, 1006, 1007, 1008, 1009, 1010, 1011] {
         expect("\(WebSocketCloseStatus(code: code))".count > 5)
     }
+}
+
+@test
+fn aServerAgreesToTheFirstSubprotocolOfferedThatItHas() {
+    var headers = HttpHeaders()
+    headers.add("Sec-WebSocket-Protocol", "a, b")
+    headers.add("Sec-WebSocket-Protocol", "c")
+    headers.add("Sec-WebSocket-Extensions", "x-other, permessage-deflate")
+    // The client's order: "b" before "c".
+    let agreed = WebSocket.agree(headers, subprotocols: ["c", "b"], compression: true)
+    expect(agreed.subprotocol == "b" && agreed.compressed)
+    expect(agreed.headers["Sec-WebSocket-Extensions"] == "permessage-deflate; server_no_context_takeover")
+    let refused = WebSocket.agree(headers, subprotocols: ["d"], compression: false)
+    expect(refused.subprotocol == none && !refused.compressed && refused.headers.isEmpty)
+}
+
+/// A server's WebSocket over pipes, as over a stream of HTTP/2: what the
+/// test sends it, and what it writes.
+struct Piped {
+    let socket: WebSocket
+    let input: Pipe
+    let output: Pipe
+
+    init(_ ending: @escaping () -> () = { }) {
+        input = Pipe()
+        output = Pipe()
+        socket = WebSocket.over(input.reader, writer: output.writer, WebSocket.agree(HttpHeaders()), ending: ending)
+    }
+
+    /// Bytes the WebSocket wrote: so many.
+    fn written(_ count: Int) async -> U8[>..] {
+        var all: U8[>..] = []
+        while all.count < count {
+            guard let got = try? await output.reader.read(upTo: count - all.count) else {
+                break
+            }
+
+            if got.isEmpty {
+                break
+            }
+
+            all.append(contentsOf: got)
+        }
+
+        return all
+    }
+}
+
+@test
+fn aMessageLongerThanTheFragmentSizeGoesInFragments() async throws {
+    let piped = Piped()
+    piped.socket.fragmentSize = 4
+    try await piped.socket.send(text: "hello world")
+    let frames = await piped.written(17)
+    expect(frames[0..<6] == [0x01, 4, 104, 101, 108, 108])
+    expect(frames[6..<12] == [0x00, 4, 111, 32, 119, 111])
+    expect(frames[12..<17] == [0x80, 3, 114, 108, 100])
+    try await piped.socket.send(binary: [1, 2])
+    expect(await piped.written(4) == [0x82, 2, 1, 2])
+}
+
+@test
+fn messagesAreGoneThroughUntilTheClose() async throws {
+    let piped = Piped()
+    // Masked by a key of zeros: "a", "b", then a close of 1000.
+    try await piped.input.writer.write([0x81, 0x81, 0, 0, 0, 0, 97, 0x82, 0x81, 0, 0, 0, 0, 98, 0x88, 0x82, 0, 0, 0, 0, 0x03, 0xE8])
+    var got: WebSocketMessage[>..] = []
+    for try await message in piped.socket.messages {
+        got.append(message)
+    }
+
+    expect(got == [.Text("a"), .Binary([98])])
+    expect(piped.socket.closeStatus == .normalClosure && piped.socket.isClosed)
+}
+
+@test
+fn theKeepAlivePingsAndClosesAWebSocketThatGoesQuiet() async throws {
+    let clock = TestClock()
+    let ended = Atomic(false)
+    let piped = Piped({ ended.store(true) })
+    let socket = piped.socket
+    let reading = Task.spawn {
+        while true {
+            guard let message = try? await socket.receive() else {
+                return
+            }
+
+            if message == none {
+                return
+            }
+        }
+    }
+
+    let keeping = Task.spawn { await socket.keepAlive(every: Duration.seconds(10), timeout: Duration.seconds(25), clock: clock) }
+    try await clock.waitForSleepers()
+    await clock.advance(by: Duration.seconds(10))
+    expect(await piped.written(2) == [0x89, 0])
+    // A pong comes: the other end is there.
+    try await piped.input.writer.write([0x8A, 0x80, 0, 0, 0, 0])
+    await Task.settle()
+    await clock.advance(by: Duration.seconds(10))
+    expect(await piped.written(2) == [0x89, 0])
+    await clock.advance(by: Duration.seconds(10))
+    expect(await piped.written(2) == [0x89, 0])
+    await clock.advance(by: Duration.seconds(10))
+    expect(await piped.written(2) == [0x89, 0])
+    // Nothing for 30 seconds since the pong: closed with 1001.
+    await clock.advance(by: Duration.seconds(10))
+    let close = await piped.written(4)
+    expect(close[0] == 0x88 && close[2] == 0x03 && close[3] == 0xE9)
+    await keeping.value
+    expect(socket.isClosed && socket.closeStatus == .goingAway && ended.load())
+    await piped.input.writer.complete()
+    await reading.value
+}
+
+@test
+fn messagesAreReceivedIntoTheBufferGiven() async throws {
+    let listener = listen()
+    // Binary [1, 2] | "Hel" | ping | "lo" (FIN) | text "é" | close 1000.
+    let frames: U8[>..] = [0x82, 2, 1, 2, 0x01, 3, 72, 101, 108, 0x89, 0, 0x80, 2, 108, 111, 0x81, 2, 0xC3, 0xA9, 0x88, 2, 0x03, 0xE8]
+    let server = Task.spawn { await rawServer(listener, frames) }
+    let socket = try await WebSocket.connect(url(listener), options: plain())
+    var buffer: U8[>..] = [9, 9, 9, 9, 9, 9, 9, 9]
+    expect(try await socket.receive(into: &buffer) == .binary)
+    expect(buffer == [1, 2])
+    let capacity = buffer.capacity
+    expect(try await socket.receive(into: &buffer) == .text)
+    expect(String.fromUtf8Lossy(buffer) == "Hello" && buffer.capacity >= capacity)
+    expect(try await socket.receive(into: &buffer) == .text)
+    expect(String.fromUtf8Lossy(buffer) == "é")
+    expect(try await socket.receive(into: &buffer) == none)
+    expect(socket.closeStatus == .normalClosure)
+    _ = await server.value
+    listener.close()
+}
+
+@test
+fn bytesAreSentAsAMessageOfTheTypeGiven() async throws {
+    let listener = listen()
+    let server = Task.spawn { await echo(listener) }
+    let socket = try await WebSocket.connect(url(listener), options: plain())
+    try await socket.send("hé".utf8Bytes(), type: .text)
+    expect(try await socket.receive() == .Text("hé"))
+    try await socket.send([0, 255], type: .binary)
+    expect(try await socket.receive() == .Binary([0, 255]))
+    try await socket.close()
+    expect(await server.value == 2)
+    listener.close()
+}
+
+@test
+fn framesOfEveryLengthOneAfterAnotherGoBothWays() async throws {
+    // The buffer frames are made in is kept for the next up to 64 KiB, and
+    // a longer one is let go of.
+    let listener = listen()
+    let server = Task.spawn { await echo(listener) }
+    let socket = try await WebSocket.connect(url(listener), options: plain())
+    var buffer: U8[>..] = []
+    for length in [70_000, 3, 65_536, 200, 0] {
+        var message = U8[>..](repeating: 0, count: length)
+        for i in 0..<length {
+            message[i] = U8.truncating(i * 7)
+        }
+
+        try await socket.send(binary: message)
+        expect(try await socket.receive(into: &buffer) == .binary)
+        expect(buffer == message)
+    }
+
+    try await socket.close()
+    expect(await server.value == 5)
+    listener.close()
+}
+
+@test
+fn messageTypesAreTold() {
+    expect(WebSocketMessageType.text != .binary)
+}
+
+/// An HTTP/2 server of prior knowledge that writes `first` after the
+/// client's preface, `then` once the client's request (a HEADERS frame) has
+/// come, so the client knows the stream answered, and reads what the client
+/// sends until it closes.
+fn http2AtOnce(_ listener: TcpListener, _ first: U8[>..], _ then: U8[>..]) async {
+    guard let tcp = try? await listener.accept() else {
+        return
+    }
+
+    let frames = Http2FrameReader(tcp)
+    do {
+        if try await frames.readPreface() {
+            try await tcp.write(first)
+            var answered = false
+            while let frame = try await frames.next() {
+                if !answered && frame.type == .headers {
+                    answered = true
+                    try await tcp.write(then)
+                }
+            }
+        }
+    } catch { }
+
+    tcp.close()
+}
+
+fn http2Frames(_ list: Http2Frame[:]) -> U8[>..] {
+    var bytes: U8[>..] = []
+    for frame in list {
+        bytes.append(contentsOf: frame.encoded())
+    }
+
+    return bytes
+}
+
+fn overHttp2() -> WebSocketOptions {
+    var options = plain()
+    options.version = .Http2
+    return options
+}
+
+@test(arguments: ["tunnel", "no extended connect", "refused", "no settings"])
+fn aWebSocketGoesOverAnHttp2Tunnel(_ what: String) async throws {
+    let listener = listen()
+    var settings = Http2Settings()
+    settings.enableConnectProtocol = what != "no extended connect"
+    let first = what == "no settings" ? http2Frames([Http2Frame(.goaway, payload: [0, 0, 0, 0, 0, 0, 0, 0])]) : http2Frames([settings.frame()])
+    let then = what == "refused"
+        ? http2Frames([Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: 1, payload: block([":status", "404"]))])
+        : http2Frames([
+            Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "200"])),
+            Http2Frame(.data, streamId: 1, payload: [0x81, 0x02, 0x68, 0x69]),
+            Http2Frame(.data, streamId: 1, payload: [0x88, 0x02, 0x03, 0xE8]),
+        ])
+    let server = Task.spawn { await http2AtOnce(listener, first, then) }
+    do {
+        let socket = try await WebSocket.connect(url(listener), options: overHttp2())
+        expect(what == "tunnel")
+        expect(try await socket.receive() == .Text("hi"))
+        expect(try await socket.receive() == none)
+        expect(socket.closeStatus == .normalClosure)
+        try await socket.close()
+    } catch {
+        let text = "\(error)"
+        match what {
+            case "no extended connect" => expect(text.contains("SETTINGS_ENABLE_CONNECT_PROTOCOL"), text)
+            case "refused"             => expect(text.contains("404"), text)
+            default                    => expect(what == "no settings", text)
+        }
+    }
+
+    listener.close()
+    await server.value
 }

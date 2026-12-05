@@ -3,6 +3,13 @@ module Sable.Serialize.Xml
 import Sable.Serialize
 import Sable.Text
 
+// What an XmlDecoder reads: an element, an attribute of one, the text of
+// one ('#text'), or what is not there.
+const xmlReadsElement = 0
+const xmlReadsAttribute = 1
+const xmlReadsText = 2
+const xmlReadsNothing = 3
+
 /// The Decoder that reads XML as XmlEncoder writes it: an element, or an
 /// attribute's value, at a path (`$.items[3].name`) that every error names.
 /// A field is the first child element of its local name, an attribute for
@@ -12,6 +19,9 @@ import Sable.Text
 /// Everything is text, so an untagged union reads the first case whose
 /// payload its text can be. What `Xml.decode` uses.
 ///
+/// The document is checked once and then read where it lies: no tree of
+/// it is made, and text is made a string only when it is read.
+///
 /// ```sable
 /// let root = try! XmlDecoder.parse("<p x='1'><q>2</q></p>")
 /// assert(try! root.field("@x").decodeInt() == 1)
@@ -19,38 +29,57 @@ import Sable.Text
 /// assert(root.field("r").isMissing)
 /// assert(root.field("q").path == "$.q")
 /// ```
-public final class XmlDecoder: Decoder {
-    /// The element it reads; none for an attribute, text or a field that
-    /// is not there.
-    public let element: XmlElement?
-    let scalarText: String?
-    let parent: XmlDecoder?
+public struct XmlDecoder: Decoder {
+    let source: XmlSource
+
+    // Where the element it reads starts; for an attribute, text or what is
+    // missing, the element it is of or would be in (-1 if that is missing).
+    let at: Int
+
+    // What it reads: one of xmlReadsElement and the rest.
+    let reads: Int
+
+    // How many elements are around the one at 'at'.
+    let depth: Int
+
+    // The key or index it was found by; an index of -2 when the key is the
+    // whole path, for what is missing beneath what is not an element.
     let key: String?
     let index: Int
     let excluded: String[>..]?
 
-    init(_ element: XmlElement?, text: String?, parent: XmlDecoder?, key: String?, index: Int, excluded: String[>..]? = none) {
-        self.element = element
-        self.scalarText = text
-        self.parent = parent
+    init(_ source: XmlSource, _ at: Int, _ reads: Int, _ depth: Int, _ key: String?, _ index: Int, _ excluded: String[>..]? = none) {
+        self.source = source
+        self.at = at
+        self.reads = reads
+        self.depth = depth
         self.key = key
         self.index = index
         self.excluded = excluded
     }
 
-    /// A decoder of the element.
+    /// A decoder of the element, written out and read again.
     public init(_ element: XmlElement) {
-        self.init(element, text: none, parent: none, key: none, index: -1)
+        var bytes: U8[>..] = []
+        bytes.append(utf8: (try? Xml.print(element)) ?? "")
+        if let source = try? XmlSource.checked(move bytes, XmlOptions(ignoresWhitespace: true)) {
+            self.init(source, source.root, xmlReadsElement, 0, none, -1)
+        } else {
+            self.init(XmlSource([]), -1, xmlReadsNothing, 0, none, -1)
+        }
     }
 
     /// A decoder of the root element of the document the text is, white
     /// space between elements left out; SerializeError.Syntax when it is not
     /// well-formed.
     public static fn parse(_ text: String, _ options: XmlOptions = XmlOptions()) throws(SerializeError) -> XmlDecoder {
+        var bytes = takeXmlScratch()
+        bytes.append(utf8: text)
         var reading = options
         reading.ignoresWhitespace = true
         do {
-            return XmlDecoder(try Xml.parse(text, reading).root)
+            let source = try XmlSource.checked(move bytes, reading)
+            return XmlDecoder(source, source.root, xmlReadsElement, 0, none, -1)
         } catch {
             throw SerializeError.Syntax(reason: "not XML: " + error.description())
         }
@@ -59,58 +88,69 @@ public final class XmlDecoder: Decoder {
     /// Where the value is, from the document's root.
     public var path: String {
         get {
-            if let parent = parent {
-                if let key = key {
-                    return parent.path + xmlPathKey(key)
-                }
-
-                return index >= 0 ? parent.path + "[\(index)]" : parent.path
+            if index == -2 {
+                return key!
             }
 
-            return "$"
+            var path = at < 0 ? "$" : source.path(to: at, inclusive: reads != xmlReadsElement)
+            if let key = key {
+                path = path + xmlPathKey(key)
+            } else if index >= 0 {
+                path = path + "[\(index)]"
+            }
+
+            return path
         }
+    }
+
+    // What is missing beneath it, found by the key or index.
+    fn missing(_ key: String?, _ index: Int) -> XmlDecoder {
+        if reads == xmlReadsElement {
+            return XmlDecoder(source, at, xmlReadsNothing, depth, key, index)
+        }
+
+        var path = self.path
+        if let key = key {
+            path = path + xmlPathKey(key)
+        } else if index >= 0 {
+            path = path + "[\(index)]"
+        }
+
+        return XmlDecoder(source, -1, xmlReadsNothing, depth, path, -2)
+    }
+
+    // The child element at 'child', found by the key or index.
+    fn child(_ child: Int, _ key: String?, _ index: Int) -> XmlDecoder {
+        return XmlDecoder(source, child, xmlReadsElement, depth + 1, key, index)
+    }
+
+    // That it is read as a struct, map or sequence, for its values' paths.
+    fn entered() {
+        source.record(depth, at, key, index)
     }
 
     // ---- What it holds ---------------------------------------------------
 
-    public var isMissing: Bool => element == none && scalarText == none
+    public var isMissing: Bool => reads == xmlReadsNothing
 
     /// Whether it is an element of `xsi:nil="true"`.
-    public var isNull: Bool {
-        get {
-            if let element = element {
-                return element.attribute("nil", namespace: xmlNamespaceXsi) == "true"
-            }
-
-            return false
-        }
-    }
+    public var isNull: Bool => reads == xmlReadsElement && source.isNil(at)
 
     public var kind: DecodedKind {
         get {
-            if scalarText != none {
-                return .String
+            if reads == xmlReadsNothing {
+                return .Missing
             }
 
-            guard let element = element else {
-                return .Missing
+            if reads != xmlReadsElement {
+                return .String
             }
 
             if isNull {
                 return .Null
             }
 
-            if element.hasElements {
-                return .Map
-            }
-
-            for attribute in element.attributes {
-                if !attribute.isNamespaceDeclaration {
-                    return .Map
-                }
-            }
-
-            return .String
+            return source.firstChild(at) >= 0 || source.hasAttributes(at) ? .Map : .String
         }
     }
 
@@ -119,7 +159,8 @@ public final class XmlDecoder: Decoder {
             return SerializeError.MissingField(path: path)
         }
 
-        return SerializeError.TypeMismatch(path: path, expected: expected, found: isNull ? "nil" : element != none && element!.hasElements ? "elements" : "text")
+        let found = isNull ? "nil" : reads == xmlReadsElement && source.firstChild(at) >= 0 ? "elements" : "text"
+        return SerializeError.TypeMismatch(path: path, expected: expected, found: found)
     }
 
     public fn invalid(_ reason: String) -> SerializeError {
@@ -132,29 +173,56 @@ public final class XmlDecoder: Decoder {
 
     // The text here: an attribute's, or an element's that holds no elements.
     fn text(_ expected: String) throws(SerializeError) -> String {
-        if let text = scalarText {
-            return text
+        if reads == xmlReadsAttribute {
+            return source.attributeText(at, key!, from: 1)!
         }
 
-        guard let element = element else {
+        if reads == xmlReadsText {
+            return source.text(at, deep: true)
+        }
+
+        if reads == xmlReadsNothing || isNull || source.firstChild(at) >= 0 {
             throw mismatch(expected)
         }
 
-        if element.hasElements || isNull {
-            throw mismatch(expected)
-        }
-
-        return element.text
+        return source.text(at, deep: false)
     }
 
     fn trimmed(_ expected: String) throws(SerializeError) -> String {
         return xmlTrimmed(try text(expected))
     }
 
+    // The bounds of the text, its white space at either end left out, when
+    // nothing in it is replaced; (-1, -1) otherwise, and where it is not
+    // text, for `text` to say why.
+    fn plain() -> (Int, Int) {
+        if reads == xmlReadsAttribute {
+            return source.plainAttribute(at, key!, from: 1)
+        }
+
+        if reads != xmlReadsElement || source.isNil(at) {
+            return (-1, -1)
+        }
+
+        let (start, end) = source.plainText(at)
+        return start < 0 ? (-1, -1) : source.trim(start, end)
+    }
+
     // ---- Values ----------------------------------------------------------
 
     /// `true` or `1`, `false` or `0`.
     public fn decodeBool() throws(SerializeError) -> Bool {
+        let (start, end) = plain()
+        if start >= 0 {
+            if source.equals(start, end, "true", from: 0) || source.equals(start, end, "1", from: 0) {
+                return true
+            }
+
+            if source.equals(start, end, "false", from: 0) || source.equals(start, end, "0", from: 0) {
+                return false
+            }
+        }
+
         let text = try trimmed("a Bool")
         if text == "true" || text == "1" {
             return true
@@ -168,6 +236,13 @@ public final class XmlDecoder: Decoder {
     }
 
     public fn decodeInt() throws(SerializeError) -> Int {
+        let (start, end) = plain()
+        if start >= 0 {
+            if let value = xmlInt(source.bytes, start, end) {
+                return value
+            }
+        }
+
         let text = try trimmed("an integer")
         guard let value = try? Int.parse(text) else {
             throw invalid("'\(text)' is not an Int")
@@ -177,6 +252,13 @@ public final class XmlDecoder: Decoder {
     }
 
     public fn decodeUInt() throws(SerializeError) -> U64 {
+        let (start, end) = plain()
+        if start >= 0 {
+            if let value = xmlDigits(source.bytes, start, end, 19) {
+                return value
+            }
+        }
+
         let text = try trimmed("an unsigned integer")
         guard let value = try? U64.parse(text) else {
             throw invalid("'\(text)' is not a U64")
@@ -187,6 +269,13 @@ public final class XmlDecoder: Decoder {
 
     /// A number, `INF`, `-INF` or `NaN`.
     public fn decodeFloat() throws(SerializeError) -> F64 {
+        let (start, end) = plain()
+        if start >= 0 {
+            if let value = xmlFloat(source.bytes, start, end) {
+                return value
+            }
+        }
+
         let text = try trimmed("a number")
         if text == "INF" {
             return F64.infinity
@@ -224,79 +313,104 @@ public final class XmlDecoder: Decoder {
     // ---- Sequences -------------------------------------------------------
 
     public fn decodeSequence() throws(SerializeError) -> XmlDecoder[>..] {
-        guard let element = element else {
+        if reads != xmlReadsElement || isNull {
             throw mismatch("a sequence")
         }
 
-        if isNull {
-            throw mismatch("a sequence")
-        }
-
+        entered()
         var all: XmlDecoder[>..] = []
-        for child in element.elements {
-            all.append(XmlDecoder(child, text: none, parent: self, key: none, index: all.count))
+        var each = source.firstChild(at)
+        while each >= 0 {
+            all.append(child(each, none, all.count))
+            each = source.nextSibling(each)
         }
 
         return all
     }
 
-    public fn element(_ index: Int) -> XmlDecoder {
-        var child: XmlElement? = none
-        if let element = element {
-            let all = element.elements
-            if index >= 0 && index < all.count {
-                child = all[index]
-            }
+    /// The child elements, each decoded where it is.
+    public fn decodeElements<T: Serializable>(_ type: T.Type) throws(SerializeError) -> T[>..] {
+        if reads != xmlReadsElement || isNull {
+            throw mismatch("a sequence")
         }
 
-        return XmlDecoder(child, text: none, parent: self, key: none, index: index)
+        entered()
+        var values: T[>..] = []
+        values.reserveCapacity(source.childCount(at))
+        var each = source.firstChild(at)
+        while each >= 0 {
+            values.append(try T.decode(from: child(each, none, values.count)))
+            each = source.nextSibling(each)
+        }
+
+        return values
+    }
+
+    public fn element(_ index: Int) -> XmlDecoder {
+        if reads != xmlReadsElement || index < 0 {
+            return missing(none, index)
+        }
+
+        entered()
+        var each = source.firstChild(at)
+        var i = 0
+        while each >= 0 && i < index {
+            each = source.nextSibling(each)
+            i += 1
+        }
+
+        return each >= 0 ? child(each, none, index) : missing(none, index)
     }
 
     // ---- Maps and structs ------------------------------------------------
 
     public fn decodeMap() throws(SerializeError) -> DecodedMember<XmlDecoder>[>..] {
-        guard let element = element else {
+        if reads != xmlReadsElement {
             throw mismatch("a map")
         }
 
+        entered()
         var all: DecodedMember<XmlDecoder>[>..] = []
-        for child in element.elements {
-            let key = child.attribute("key") ?? child.localName
+        var each = source.firstChild(at)
+        while each >= 0 {
+            let key = source.attributeText(each, "key", from: 0) ?? source.localName(each)
             if !excludes(key) {
-                all.append(DecodedMember { key: key, value: XmlDecoder(child, text: none, parent: self, key: key, index: -1) })
+                all.append(DecodedMember { key: key, value: child(each, key, -1) })
             }
+
+            each = source.nextSibling(each)
         }
 
         return all
     }
 
     public fn beginStruct(_ name: String) throws(SerializeError) {
-        if element == none || isNull {
+        if reads != xmlReadsElement || isNull {
             throw mismatch("an element (\(name))")
         }
     }
 
     public fn field(_ key: String) -> XmlDecoder {
-        var child: XmlElement? = none
-        var text: String? = none
-        if let element = element {
-            if !excludes(key) {
-                if key.hasPrefix("@") {
-                    text = element.attribute(xmlSlice(key, 1, key.utf8Count))
-                } else if key == "#text" {
-                    text = element.text
-                } else {
-                    for each in element.elements {
-                        if each.localName == key {
-                            child = each
-                            break
-                        }
-                    }
-                }
-            }
+        if reads != xmlReadsElement {
+            return missing(key, -1)
         }
 
-        return XmlDecoder(child, text: text, parent: self, key: key, index: -1)
+        entered()
+        if excludes(key) {
+            return missing(key, -1)
+        }
+
+        if key.utf8Count > 0 && key.utf8[0] == 0x40 {
+            let found = source.attribute(at, key, from: 1) >= 0
+            return XmlDecoder(source, at, found ? xmlReadsAttribute : xmlReadsNothing, depth, key, -1)
+        }
+
+        if key == "#text" {
+            return XmlDecoder(source, at, xmlReadsText, depth, key, -1)
+        }
+
+        let found = source.find(key, in: at, depth: depth + 1)
+        return found >= 0 ? child(found, key, -1) : missing(key, -1)
     }
 
     public fn hasField(_ key: String) -> Bool {
@@ -317,17 +431,17 @@ public final class XmlDecoder: Decoder {
             all.append(key)
         }
 
-        return XmlDecoder(element, text: scalarText, parent: parent, key: key, index: index, excluded: all)
+        return XmlDecoder(source, at, reads, depth, key, index, all)
     }
 
     // ---- Unions ----------------------------------------------------------
 
     /// The name of the one child element, or the text.
     public fn caseName() throws(SerializeError) -> String {
-        if let element = element {
-            let all = element.elements
-            if !all.isEmpty {
-                return all[0].localName
+        if reads == xmlReadsElement {
+            let first = source.firstChild(at)
+            if first >= 0 {
+                return source.localName(first)
             }
         }
 
@@ -335,14 +449,15 @@ public final class XmlDecoder: Decoder {
     }
 
     public fn casePayload() -> XmlDecoder {
-        if let element = element {
-            let all = element.elements
-            if !all.isEmpty {
-                return XmlDecoder(all[0], text: none, parent: self, key: all[0].localName, index: -1)
+        if reads == xmlReadsElement {
+            let first = source.firstChild(at)
+            if first >= 0 {
+                entered()
+                return child(first, source.localName(first), -1)
             }
         }
 
-        return XmlDecoder(none, text: none, parent: self, key: none, index: -1)
+        return missing(none, -1)
     }
 }
 

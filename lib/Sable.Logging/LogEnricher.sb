@@ -1,0 +1,87 @@
+module Sable.Logging
+
+import Sable.Concurrency
+import Sable.Diagnostics
+
+/// What adds properties to every event of a pipeline: Serilog's
+/// `ILogEventEnricher`. An enricher adds a property only where the event
+/// has none of its name (`LogEvent.add`).
+public protocol LogEnricher: Sendable {
+    fn enrich(_ event: inout LogEvent)
+}
+
+/// The enrichers a pipeline is built with (`LoggerConfiguration.enrich`):
+///
+/// - `FromContext`: what `LogContext.push` and `Logger.withScope` hold.
+/// - `MachineName`, `ProcessId`, `ThreadId`: "MachineName", "ProcessId",
+///   "ThreadId".
+/// - `EnvironmentName(name)`, `ApplicationVersion(version)`:
+///   "EnvironmentName", "ApplicationVersion".
+/// - `TraceContext`: the span's "TraceId" and "SpanId", as hexadecimal.
+/// - `Property(name, value)`: one of its own; `Custom` any other.
+///
+/// ```sable
+/// var event = LogEvent(level: .Info, template: "Started")
+/// Enrichment.Property("app", .Text("orders")).enrich(&event)
+/// Enrichment.ProcessId.enrich(&event)
+/// assert(event.property("app") == .Text("orders") && event.property("ProcessId") != none)
+/// ```
+public union Enrichment: LogEnricher {
+    FromContext
+    MachineName
+    ProcessId
+    ThreadId
+    EnvironmentName(String)
+    ApplicationVersion(String)
+    TraceContext
+    Property(String, LogValue)
+    Custom(any LogEnricher)
+
+    public fn enrich(_ event: inout LogEvent) {
+        match self {
+            case .FromContext => {
+                for field in Logger.scope {
+                    event.add(LogProperty(field.key, .Text(field.value)))
+                }
+
+                // The innermost of a name wins.
+                let pushed = LogContext.properties
+                var i = pushed.count - 1
+                while i >= 0 {
+                    event.add(pushed[i])
+                    i -= 1
+                }
+            }
+            case .MachineName => {
+                event.add(LogProperty("MachineName", .Text(Platform.hostName)))
+            }
+            case .ProcessId => {
+                event.add(LogProperty("ProcessId", .Int(Runtime.processId())))
+            }
+            case .ThreadId => {
+                event.add(LogProperty("ThreadId", .Int(Thread.current.id)))
+            }
+            case .EnvironmentName(let name) => {
+                event.add(LogProperty("EnvironmentName", .Text(name)))
+            }
+            case .ApplicationVersion(let version) => {
+                event.add(LogProperty("ApplicationVersion", .Text(version)))
+            }
+            case .TraceContext => {
+                if let trace = event.traceId {
+                    event.add(LogProperty("TraceId", .Text(trace.hex)))
+                }
+
+                if let span = event.spanId {
+                    event.add(LogProperty("SpanId", .Text(span.hex)))
+                }
+            }
+            case .Property(let name, let value) => {
+                event.add(LogProperty(name, value))
+            }
+            case .Custom(let enricher) => {
+                enricher.enrich(&event)
+            }
+        }
+    }
+}

@@ -1,0 +1,427 @@
+module Sable.Collections.Archetypes
+
+// A column's bytes, an object of its own so that a loop may change one
+// column of a block while it reads others, each a slice of its own bytes.
+final class ColumnBytes {
+    var bytes: U8[>..]
+
+    init(_ count: Int) {
+        bytes = U8[>..](repeating: 0, count: count)
+    }
+
+    // Bytes stored over the column's from a place on.
+    fn put(_ source: U8[:], at offset: Int) {
+        var i = 0
+        let n = source.count
+        while i < n {
+            bytes[offset + i] = source[i]
+            i += 1
+        }
+    }
+
+    // Bytes copied from one place of the column to another, where they are:
+    // a slice of the column stored over it would have to copy all of it.
+    fn copy(_ from: Int, to: Int, _ count: Int) {
+        bytes.withMutablePointer { (start: RawPtr<U8>) in
+            unsafe {
+                NativeMemory.copy(from: start.advanced(by: from), to: start.advanced(by: to), byteCount: count)
+            }
+        }
+    }
+}
+
+/// One block of rows of a layout, a run of bytes a column: the chunk of an
+/// archetype. A system that reads two of an archetype's eight components
+/// goes through two of its columns, and the bytes the cache brings are the
+/// bytes it uses.
+///
+/// Rows are added at the end, zeroed, and taken out by moving the last row
+/// into the gap, so a block is always packed and the order of its rows is
+/// no one's to count on. Each column has a version, the one given with the
+/// last access that could change it, by which a system skips what has not
+/// changed since it last looked. Indices of rows and columns are checked.
+///
+/// ```sable
+/// struct Position { var x: F32; var y: F32 }
+/// struct Velocity { var x: F32; var y: F32 }
+///
+/// let block = ColumnBlock(ColumnLayout([Position.self, Velocity.self]))
+/// for i in 0..<3 {
+///     let row = block.appendRow()
+///     block.write(Velocity(x: F32(i), y: 1), at: row, version: 1)
+/// }
+///
+/// block.forEach(Position.self, Velocity.self, version: 2) { (p: inout Position, v: Velocity) in
+///     p.x += v.x
+///     p.y += v.y
+/// }
+///
+/// assert(block.read(Position.self, at: 2).x == 2)
+/// assert(block.hasChanged(Position.self, since: 1) && !block.hasChanged(Velocity.self, since: 1))
+/// ```
+public final class ColumnBlock {
+    /// Which columns the block has, shared with every block of the archetype.
+    public let layout: ColumnLayout
+
+    let columns: ColumnBytes[>..]
+    var versions: U32[>..]
+    var rows: Int = 0
+
+    /// An empty block of the layout, its bytes zeroed.
+    public init(_ layout: ColumnLayout) {
+        self.layout = layout
+        var made: ColumnBytes[>..] = []
+        for stride in layout.strides {
+            made.append(ColumnBytes(stride * layout.capacity))
+        }
+
+        columns = made
+        versions = U32[>..](repeating: 0, count: layout.columnCount)
+    }
+
+    /// How many rows the block holds.
+    public var count: Int => rows
+
+    /// How many rows it has room for: its layout's capacity.
+    public var capacity: Int => layout.capacity
+
+    /// Whether it holds no row.
+    public var isEmpty: Bool => rows == 0
+
+    /// Whether it has no room for another row.
+    public var isFull: Bool => rows >= layout.capacity
+
+    // ---- Rows -------------------------------------------------------------
+
+    /// Adds a row at the end, every column of it zeroed, and gives its index.
+    /// Traps when the block is full.
+    public fn appendRow() -> Int {
+        precondition(rows < layout.capacity, "ColumnBlock.appendRow: full, at \(layout.capacity)")
+        let row = rows
+        rows += 1
+        var column = 0
+        while column < columns.count {
+            let stride = layout.strides[column]
+            let place = columns[column]
+            place.bytes[row * stride..<(row + 1) * stride].fill(0)
+            column += 1
+        }
+
+        return row
+    }
+
+    /// Takes a row out by moving the last row into its place, and gives the
+    /// index the moved row had — none when the row taken out was the last.
+    ///
+    /// ```sable
+    /// let block = ColumnBlock(ColumnLayout([I32.self]))
+    /// for i in 0..<3 {
+    ///     block.write(I32(i), at: block.appendRow(), version: 0)
+    /// }
+    ///
+    /// assert(block.removeRow(at: 0) == 2 && block.read(I32.self, at: 0) == 2)
+    /// assert(block.removeRow(at: 1) == none && block.count == 1)
+    /// ```
+    public fn removeRow(at row: Int) -> Int? {
+        check(row, "ColumnBlock.removeRow")
+        let last = rows - 1
+        rows = last
+        if row == last {
+            return none
+        }
+
+        var column = 0
+        while column < columns.count {
+            let stride = layout.strides[column]
+            let place = columns[column]
+            place.copy(last * stride, to: row * stride, stride)
+            column += 1
+        }
+
+        return last
+    }
+
+    /// Takes every row out. The bytes stay as they were, to be zeroed as rows
+    /// are added again.
+    public fn removeAll() {
+        rows = 0
+    }
+
+    /// Copies a row's columns that the other block's layout has too into one
+    /// of its rows, which marks them changed at `version` there; the other
+    /// columns of that row are left as they are. The two may be one block.
+    ///
+    /// ```sable
+    /// let from = ColumnBlock(ColumnLayout([I32.self, F64.self]))
+    /// let to = ColumnBlock(ColumnLayout([F64.self, U8.self]))
+    /// let row = from.appendRow()
+    /// from.write(2.5, at: row, version: 0)
+    /// from.copyRow(at: row, to: to, at: to.appendRow(), version: 7)
+    /// assert(to.read(F64.self, at: 0) == 2.5 && to.version(of: F64.self) == 7)
+    /// ```
+    public fn copyRow(at row: Int, to target: ColumnBlock, at targetRow: Int, version: U32) {
+        check(row, "ColumnBlock.copyRow")
+        target.check(targetRow, "ColumnBlock.copyRow")
+        let source = layout
+        let destination = target.layout
+        let same = source === destination
+        var column = 0
+        while column < columns.count {
+            let to = same ? column : destination.column(of: source.columnTypes[column]) ?? -1
+            if to >= 0 {
+                let stride = source.strides[column]
+                let from = columns[column]
+                let into = target.columns[to]
+                if from === into {
+                    into.copy(row * stride, to: targetRow * stride, stride)
+                } else {
+                    into.put(from.bytes[row * stride..<(row + 1) * stride], at: targetRow * stride)
+                }
+
+                target.versions[to] = version
+            }
+
+            column += 1
+        }
+    }
+
+    /// Moves a row into another block, of another layout: a row added there,
+    /// given the columns the two have in common (the rest zeroed, for the
+    /// caller to write), and the row taken out here as `removeRow` does.
+    /// Gives the row's index there, and the index the row moved into its
+    /// place here had (none when it was the last). This is how an entity's
+    /// components move as one is added or removed: the moved columns are
+    /// marked changed at `version` there.
+    ///
+    /// ```sable
+    /// let plain = ColumnBlock(ColumnLayout([F32.self]))
+    /// let tagged = ColumnBlock(ColumnLayout([F32.self, U16.self]))
+    /// plain.write(F32(1), at: plain.appendRow(), version: 0)
+    /// plain.write(F32(2), at: plain.appendRow(), version: 0)
+    /// let (row, moved) = plain.moveRow(at: 0, to: tagged, version: 1)
+    /// tagged.write(U16(9), at: row, version: 1)
+    /// assert(moved == 1 && plain.read(F32.self, at: 0) == 2)
+    /// assert(tagged.read(F32.self, at: row) == 1 && tagged.read(U16.self, at: row) == 9)
+    /// ```
+    public fn moveRow(at row: Int, to target: ColumnBlock, version: U32) -> (row: Int, moved: Int?) {
+        check(row, "ColumnBlock.moveRow")
+        precondition(target !== self, "ColumnBlock.moveRow: a row moved into its own block")
+        let placed = target.appendRow()
+        copyRow(at: row, to: target, at: placed, version: version)
+        return (row: placed, moved: removeRow(at: row))
+    }
+
+    // ---- Typed values -----------------------------------------------------
+
+    /// A row's value of a column, by the column's type. Traps when the
+    /// layout has no column of the type.
+    public fn read<T>(_ type: T.Type, at row: Int) -> T {
+        check(row, "ColumnBlock.read")
+        let place = columns[layout.required(type, "ColumnBlock.read")]
+        return place.bytes.withPointer { (start: RawPtr<U8>) -> T in
+            unsafe {
+                return start.cast(to: T.self).load(at: row)
+            }
+        }
+    }
+
+    /// Stores a row's value of a column, by the value's type, which marks the
+    /// column changed at `version`.
+    public fn write<T>(_ value: T, at row: Int, version: U32) {
+        check(row, "ColumnBlock.write")
+        let column = layout.required(T.self, "ColumnBlock.write")
+        versions[column] = version
+        let place = columns[column]
+        place.bytes.withMutablePointer { (start: RawPtr<U8>) in
+            unsafe {
+                start.cast(to: T.self).store(value, at: row)
+            }
+        }
+    }
+
+    /// A column's values, one a row, to read: a slice that shares the
+    /// column's bytes until the block next changes them, when it keeps the
+    /// values it had. Does not mark the column changed.
+    ///
+    /// ```sable
+    /// let block = ColumnBlock(ColumnLayout([U32.self]))
+    /// block.write(U32(5), at: block.appendRow(), version: 0)
+    /// assert(block.column(U32.self) == [5])
+    /// ```
+    public fn column<T: PlainData>(_ type: T.Type) -> T[:] {
+        let place = columns[layout.required(type, "ColumnBlock.column")]
+        return place.bytes[0..<rows * MemoryLayout<T>.stride].reinterpreted(as: T.self)
+    }
+
+    /// Calls the body with a column's values, one a row, to change where
+    /// they are: the slice is the block's own bytes, nothing copied, which a
+    /// vectorised loop wants. Marks the column changed at `version`.
+    ///
+    /// ```sable
+    /// let block = ColumnBlock(ColumnLayout([F32.self]))
+    /// for _ in 0..<4 {
+    ///     _ = block.appendRow()
+    /// }
+    ///
+    /// block.withColumn(F32.self, version: 3) { (xs: inout F32[:]) in
+    ///     for i in 0..<xs.count {
+    ///         xs[i] = F32(i) * 0.5
+    ///     }
+    /// }
+    ///
+    /// assert(block.column(F32.self) == [0, 0.5, 1, 1.5] && block.version(of: F32.self) == 3)
+    /// ```
+    public fn withColumn<T: PlainData, R>(_ type: T.Type, version: U32, _ body: (inout T[:]) -> R) -> R {
+        let column = layout.required(type, "ColumnBlock.withColumn")
+        versions[column] = version
+        let place = columns[column]
+        return body(&place.bytes[0..<rows * MemoryLayout<T>.stride].reinterpreted(as: T.self))
+    }
+
+    /// Calls the body for each row with its value of a column, to change
+    /// where it is; the column is marked changed at `version`. Allocates
+    /// nothing; the loop is over a slice of the column, which the optimiser
+    /// may vectorise with the body inlined into it.
+    @inline(always)
+    public fn forEach<A: PlainData>(_ a: A.Type, version: U32, _ body: (inout A) -> Void) {
+        let ca = layout.required(a, "ColumnBlock.forEach")
+        versions[ca] = version
+        let target = columns[ca]
+        visitRows(&target.bytes[0..<rows * MemoryLayout<A>.stride].reinterpreted(as: A.self), body)
+    }
+
+    /// Calls the body for each row with its value of one column, to change
+    /// where it is, and of another, to read: `(inout Position, Velocity)`.
+    /// Only the first column is marked changed at `version`. Allocates
+    /// nothing; the loop is over a slice of each column, which the
+    /// optimiser may vectorise. Traps when the two are one column.
+    @inline(always)
+    public fn forEach<A: PlainData, B: PlainData>(_ a: A.Type, _ b: B.Type, version: U32, _ body: (inout A, B) -> Void) {
+        let ca = layout.required(a, "ColumnBlock.forEach")
+        let cb = layout.required(b, "ColumnBlock.forEach")
+        precondition(ca != cb, "ColumnBlock.forEach: one column both changed and read")
+        versions[ca] = version
+        let n = rows
+        let bs = columns[cb].bytes[0..<n * MemoryLayout<B>.stride].reinterpreted(as: B.self)
+        let target = columns[ca]
+        visitRows(&target.bytes[0..<n * MemoryLayout<A>.stride].reinterpreted(as: A.self), bs, body)
+    }
+
+    /// Calls the body for each row with its value of one column, to change
+    /// where it is, and of two others, to read. Only the first column is
+    /// marked changed at `version`. Allocates nothing. Traps when the first
+    /// is one of the others.
+    @inline(always)
+    public fn forEach<A: PlainData, B: PlainData, C: PlainData>(_ a: A.Type, _ b: B.Type, _ c: C.Type, version: U32, _ body: (inout A, B, C) -> Void) {
+        let ca = layout.required(a, "ColumnBlock.forEach")
+        let cb = layout.required(b, "ColumnBlock.forEach")
+        let cc = layout.required(c, "ColumnBlock.forEach")
+        precondition(ca != cb && ca != cc, "ColumnBlock.forEach: one column both changed and read")
+        versions[ca] = version
+        let n = rows
+        let bs = columns[cb].bytes[0..<n * MemoryLayout<B>.stride].reinterpreted(as: B.self)
+        let cs = columns[cc].bytes[0..<n * MemoryLayout<C>.stride].reinterpreted(as: C.self)
+        let target = columns[ca]
+        visitRows(&target.bytes[0..<n * MemoryLayout<A>.stride].reinterpreted(as: A.self), bs, cs, body)
+    }
+
+    // ---- Bytes ------------------------------------------------------------
+
+    /// A row's bytes of a column, a copy: what is moved between blocks or
+    /// recorded, for a column whose type the caller has only as a `Type`.
+    ///
+    /// ```sable
+    /// let block = ColumnBlock(ColumnLayout([U16.self]))
+    /// block.write(U16(0x0201), at: block.appendRow(), version: 0)
+    /// assert(block.bytes(ofColumn: 0, at: 0) == [1, 2])
+    /// ```
+    public fn bytes(ofColumn column: Int, at row: Int) -> U8[>..] {
+        check(row, "ColumnBlock.bytes")
+        let stride = layout.strides[column]
+        var copy: U8[>..] = []
+        copy.append(contentsOf: columns[column].bytes[row * stride..<(row + 1) * stride])
+        return copy
+    }
+
+    /// Stores a row's bytes of a column, as many as its type's stride, which
+    /// marks the column changed at `version`.
+    ///
+    /// ```sable
+    /// let block = ColumnBlock(ColumnLayout([U16.self]))
+    /// block.setBytes([3, 0], ofColumn: 0, at: block.appendRow(), version: 2)
+    /// assert(block.read(U16.self, at: 0) == 3)
+    /// ```
+    public fn setBytes(_ bytes: U8[:], ofColumn column: Int, at row: Int, version: U32) {
+        check(row, "ColumnBlock.setBytes")
+        let stride = layout.strides[column]
+        precondition(bytes.count == stride, "ColumnBlock.setBytes: \(bytes.count) bytes for a column of \(stride)")
+        versions[column] = version
+        let place = columns[column]
+        place.put(bytes, at: row * stride)
+    }
+
+    // ---- Versions ---------------------------------------------------------
+
+    /// The version a column was last handed out at to be changed.
+    public fn version(ofColumn column: Int) -> U32 => versions[column]
+
+    /// The version a type's column was last handed out at to be changed.
+    /// Traps when the layout has no column of it.
+    public fn version(of type: Type) -> U32 => versions[layout.required(type, "ColumnBlock.version")]
+
+    /// Whether a type's column may have changed after `version`: a system's
+    /// filter, given the version it last ran at.
+    public fn hasChanged(_ type: Type, since version: U32) -> Bool => self.version(of: type) > version
+
+    /// Marks a column changed at `version`, for a change made some other way.
+    public fn markChanged(_ type: Type, version: U32) {
+        versions[layout.required(type, "ColumnBlock.markChanged")] = version
+    }
+
+    // ---- Helpers ----------------------------------------------------------
+
+    @inline(always)
+    fn check(_ row: Int, _ what: String) {
+        if row < 0 || row >= rows {
+            outOfRange(row, what)
+        }
+    }
+
+    @inline(never)
+    fn outOfRange(_ row: Int, _ what: String) -> Never {
+        Runtime.trap("\(what): row \(row) is out of range for a block of \(rows)", "")
+    }
+}
+
+// The loops of the iterations: each value copied out, given to the body and
+// stored back, which leaves the optimiser a loop over slices it can
+// vectorise (an element of a slice lent to a closure where it is, it cannot).
+@inline(always)
+fn visitRows<A>(_ xs: inout A[:], _ body: (inout A) -> Void) {
+    let n = xs.count
+    for i in 0..<n {
+        var x = xs[i]
+        body(&x)
+        xs[i] = x
+    }
+}
+
+@inline(always)
+fn visitRows<A, B>(_ xs: inout A[:], _ ys: B[:], _ body: (inout A, B) -> Void) {
+    let n = xs.count
+    for i in 0..<n {
+        var x = xs[i]
+        body(&x, ys[i])
+        xs[i] = x
+    }
+}
+
+@inline(always)
+fn visitRows<A, B, C>(_ xs: inout A[:], _ ys: B[:], _ zs: C[:], _ body: (inout A, B, C) -> Void) {
+    let n = xs.count
+    for i in 0..<n {
+        var x = xs[i]
+        body(&x, ys[i], zs[i])
+        xs[i] = x
+    }
+}

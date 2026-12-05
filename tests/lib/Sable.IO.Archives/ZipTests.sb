@@ -223,8 +223,13 @@ fn aMethodThatIsNotReadIsRefused() throws {
     changed = good
     changed[directory + 8] = changed[directory + 8] | 1
     let secret = try ZipArchive(changed)
-    expect(secret.entries[0].isEncrypted)
-    expectThrows(saying: "'an encrypted zip entry, 'first'' is not supported here") { _ = try secret.read(secret.entries[0]) }
+    expect(secret.entries[0].isEncrypted && secret.entries[0].encryption == .ZipCrypto)
+    expectThrows(saying: "'first' may not be used so") { _ = try secret.read(secret.entries[0]) }
+    // PKWARE's strong encryption.
+    changed[directory + 8] = changed[directory + 8] | 0x41
+    let strong = try ZipArchive(changed)
+    expect(strong.entries[0].isEncrypted && strong.entries[0].encryption == none)
+    expectThrows(saying: "'a zip entry, 'first', encrypted in a way not read here' is not supported here") { _ = try strong.read(strong.entries[0]) }
 }
 
 @test
@@ -321,7 +326,6 @@ fn damageIsNeverMoreThanAnError() {
 
 @test
 fn directoriesAreArchivedAndExtracted(temp: TemporaryFiles) throws {
-    try skip(if: !linksMayBeMade(temp.path), "symbolic links may not be made here")
     try makeTree(temp.path.appending("in"))
     let path = temp.path.appending("a.zip")
     try Zip.create(path, from: temp.path.appending("in"))
@@ -329,6 +333,12 @@ fn directoriesAreArchivedAndExtracted(temp: TemporaryFiles) throws {
     expect(try isTree(temp.path.appending("out")))
     let before = (try File.metadata(temp.path.appending("in/a.txt"))).modified
     expect((try File.metadata(temp.path.appending("out/a.txt"))).modified.secondsSinceEpoch == before.secondsSinceEpoch)
+    // One time for every file, where the options say it.
+    var stamped = ZipOptions()
+    stamped.modified = UtcDateTime.fromUnix(1_700_000_000)
+    try Zip.create(temp.path.appending("b.zip"), from: temp.path.appending("in"), options: stamped)
+    let made = try ZipArchive.open(temp.path.appending("b.zip"))
+    expect(!made.entries.isEmpty && made.entries.allSatisfy { $0.modified.secondsSinceEpoch == 1_700_000_000 })
     // A second time, nothing is there already.
     expect(problem { try Zip.extract(path, to: temp.path.appending("out")) }.hasSuffix("already"))
     var options = ExtractOptions()
@@ -343,8 +353,11 @@ fn directoriesAreArchivedAndExtracted(temp: TemporaryFiles) throws {
     try Zip.extract(path, to: temp.path.appending("plain"), options: options)
     expect(((try File.metadata(temp.path.appending("plain/a.txt"))).permissions.mode & 0o111) == 0)
     expect(!File.exists(temp.path.appending("plain/sub/link")))
-    options.links = .Refused
-    expectThrows(saying: "a link, 'sub/link', leads to '../a.txt'") { _ = try Zip.extract(path, to: temp.path.appending("none"), options: options) }
+    // Where links may be made, the tree has one.
+    if File.exists(temp.path.appending("in/sub/link")) {
+        options.links = .Refused
+        expectThrows(saying: "a link, 'sub/link', leads to '../a.txt'") { _ = try Zip.extract(path, to: temp.path.appending("none"), options: options) }
+    }
 }
 
 @test(arguments: ["../up", "a/../../up", "/root", "..", "a/..", "..\\up", "a\\..\\..\\up", "C:\\x", "c:x", "\\x", "a\0b"])

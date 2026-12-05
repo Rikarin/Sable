@@ -853,12 +853,36 @@ over released where it is, and its destroy releases its elements in order,
 inline (nothing, for elements with nothing to release). A loop over a
 local array borrows it rather than copying it (`BorrowLets`: the loop lets
 go of its slot before the array is destroyed), so one iterated is its
-elements alone too. One appended to, sliced, changed while a loop goes
-over it, handed to a callee or the runtime, of elements of a size known
-only at run time, or built with debug information keeps its header, which
-the runtime's operations read for the count, the capacity, the elements'
-address and whether they are still in the frame. Inline blocks
-keep theirs: every operation on one is the runtime's. The JSON program loses
+elements alone too, though the loop's slot is emptied after it (a store
+of the empty array, which destroys the literal in place). One lent to a
+callee that only counts, reads or iterates its parameter (the summary of
+`StackHeaders.Summarise`, extended to arrays) is written in the frame with
+its header and elements together, the header's count, capacity and
+elements' address stored inline, with no call to the runtime and no
+destroy of the header. One appended to, sliced, changed while a loop goes
+over it, handed to the runtime or to a callee that may keep or grow it, of
+elements of a size known only at run time, or built with debug
+information keeps the runtime's header. Appended to, its count is no
+longer the literal's but state the inline append and every read find in
+the header (its count, capacity and elements' address), and the runtime's
+growth rewrites; so it is given room in the frame for each append to its
+slot when none is in a loop (`StackHeaders.Room`), its capacity theirs
+too, and appends there, inline, nothing moved to the heap. Sliced, it is
+made in the frame when no slice outlives the function (a slice followed
+as a copy is): a slice is a counted reference to the header, through
+which it reads the elements' address, so its destroys stay counted and a
+write through the slice copies the run first; before, a slice kept the
+literal on the heap. An
+inline block that nothing copies, kept in a slot destroyed uncounted, is
+its only reference all its life, in the frame or on the heap once it
+outgrew it, and never immortal: each write reaches its bytes with no test
+of the header for uniqueness and no call to make it unique. Made in the
+frame, it is written there with no call (its header's type the runtime's
+`sable_frame_block_metadata`, its count one, flagged as in the frame), no
+leak bookkeeping, and its destroy a test of that type, with no call while
+it stays in the frame. The header's 16 bytes stay: the block's bytes are
+at a fixed offset from its address, and the runtime's growth of it reads
+the count and the flags. The JSON program loses
 187 allocations; the order record of §3.8 loses all of them. A loop of
 100,000 turns that calls a closure capturing its counter, makes an object,
 and reads an array literal made 500,001 allocations and makes 1. Orders' four
@@ -1595,9 +1619,13 @@ loop versioning, simplification again (#179, #228).
   every path from its store to its destroys, a loop's turn however many
   blocks long — borrows it, so the retain at the top of each turn and the
   release at the bottom pair across the turn and go (`BorrowLets`; never
-  past a call, a write outside the function's slots, or a release that
-  could run a deinit, and a copy made from the binding to publish to
-  another task is its own). The same holds an array's element bound by
+  past a write outside the function's slots or a release that could run a
+  deinit, and a copy made from the binding to publish to another task is
+  its own). Of an object's field, a call is such a write only where its
+  callee may write that field: `ObjectWrites` summarises, per function
+  and over its calls, the fields of objects it may write, each named by
+  the class that declares it — or anything, for a release that could run
+  a deinit or a call of what is not known (#526). The same holds an array's element bound by
   `let p = items[i]` — a struct of any number of references, only read
   through its fields — where the array was: no copy and no destroy, as
   `for p in items` holds one, when the array is lent or its storage stays
@@ -1610,7 +1638,12 @@ loop versioning, simplification again (#179, #228).
   read as it is (#477); where nothing inlines (-O1, -Oz), a call of a
   function that only views what it is lent, the getter `utf8`, is made
   where it is called (`ExpandViews`), so the copy is the caller's to
-  borrow. An element switched on
+  borrow. Part of an element is read where the element is, a call in
+  between notwithstanding: an entry of an inline array in it
+  (`results[i].ring[k]`), the borrow of the array carried past the read;
+  and an element that holds an inline array, passed to a call that could
+  change the array (`size(tree.styles[i])`), is passed in place, the array
+  held for the call, one retain, rather than copied whole (#486). An element switched on
   is read in place when the array's borrow outlives the switch, a load switched on is borrowed
   when the case it does not destroy in only traps (`!`), and a copy loaded
   out of a slot destroyed after it is put away whole — into an enum, an
@@ -1654,8 +1687,10 @@ in the frame. Not yet: hoisting a release out of a loop when the value it
 releases is not a `let` the loop borrows (the general case of docs/02
 §2.2's release hoisting and sinking); updating an entry in place rather
 than copying it out and back (words' remaining 400,000); the header of an
-array in the frame that is grown, sliced or lent, and of an inline block in
-the frame, which the runtime's operations on them read; a copy of an upcast of an object made
+array in the frame that is grown, sliced or lent to the runtime, which the
+runtime's operations on it read (one lent to a callee that only reads it,
+and an inline block in the frame, are made with no call; one sliced is in
+the frame and one grown a counted number of times grows there, §3.7); a copy of an upcast of an object made
 in the function (shapes' boxes); and devirtualising a speculative call by
 profile rather than by class shape.
 
@@ -2205,8 +2240,9 @@ the await it is at.
 by other work as these ran, with `tools/bench/concurrency.sh` and
 `benchmarks/concurrency/compare/` (.NET 11's tasks, `dotnet run -c
 Release`; Swift 6.4's, `swiftc -O`; Go is not installed here: its
-port, `compare/bench.go`, and the Go column of the library's
-`task-spawn` and `channel-bounded`, are the Benchmarks workflow's). A million tasks each sleeping a second (`sleepers.sb`) take
+port, `compare/bench.go`, is run by the Benchmarks workflow's
+`concurrency` job, which runs `tools/bench/concurrency.sh` whole, the
+ports after Sable's, on Linux). A million tasks each sleeping a second (`sleepers.sb`) take
 1.46 s with no pool and 1.93 s on ten workers — the time is spawning
 them — and 1.07 GB at the peak, 1.04 KB a task: the task, its slab's first
 576-byte chunk inside it (896 bytes together), its `Task` object and its
@@ -2250,6 +2286,101 @@ them sooner — with no pool nothing runs during the burst at all — and
 accepting them eagerly in the reactor was written and left out: it took
 descriptors the program had not asked for, to gain no more than a task
 already accepting does. Go's listeners read the same limit.)
+
+**Against .NET and Go, by processor time** — the library's `task-spawn`
+(a hundred batches of two thousand tasks, spawned and awaited from the
+program's own task) and `channel-bounded` (four tasks sending a hundred
+thousand numbers through a channel of room for 64 to a fifth), on the
+Benchmarks workflow's four-core runner: 229 ms against .NET's 68 and
+Go's 184; 43.4 ms against .NET's 105 and Go's 7.92. A sample's time
+there is processor time, of every thread, and what costs it is the pool,
+not the tasks. Measured on 2026-12-03 on an i7-13700K (8+8 cores, 24
+threads, Windows 11), loaded by other work, with `sable bench --counters`
+(cycles, of the process) and the jobs `SABLE_WORKERS=0`, `1`, `4` and
+`24`:
+
+| `task-spawn`, 200,000 tasks | no pool | 1 worker | 4 workers | 24 workers |
+|---|---|---|---|---|
+| from the program's own task | 119 M cycles, 36 ms | 301 M, 50 ms | 702 M, 64 ms | 912 M, 71 ms |
+| from a task on the pool | 119 M, 38 ms | 120 M, 38 ms | 500 M, 50 ms | 616 M, 54 ms |
+| `channel-bounded` | 12.3 M, 3.8 ms | 12.3 M, 3.5 ms | 38.4 M, 5.6 ms | 38.1 M, 5.5 ms |
+
+The tasks themselves cost about 600 cycles each — 180 ns by the clock
+with no pool, half what .NET's take of processor time — and the rest is
+in two parts:
+
+- **The main thread's hand-off.** A task spawned on the program's own
+  thread, which is no worker, goes to the injection queue, under its
+  lock, for a worker to take; and the main thread, awaiting each, spins
+  until the worker has run it (`SABLE_STATS`, a thousand batches on one
+  worker: 14 wakes of the main thread from a park, 1281 of the
+  reactor), two threads' cycles for one's work. From a task on the one
+  worker the same costs nothing more than with no pool; from the main
+  thread, 2.5 times as much.
+- **Workers stealing tasks shorter than a wake.** With more workers
+  than one, the idle ones are woken, spin and steal, a task at a time,
+  tasks of 600 cycles: on four workers, 95 thousand wakes of workers for
+  two million tasks, each a few microseconds of spinning and a
+  condition's wait — more than the tasks they take. Nor are more workers
+  faster by the clock, here: the work is one task's loop, spawning, and
+  the rest only take from it. `channel-bounded` is the same: three times
+  the cycles on four workers as on one.
+
+Go's runtime spends less on both: a goroutine that a channel readies runs
+next on the same processor (`runnext`), no more than half the processors
+spin looking for work, and a thief takes half a queue at a time; the
+main goroutine is one like any other.
+
+Of what that named to be done, two are built and one is half built,
+measured on the same machine as loaded (about 90 % of its processor
+busy), by the processor time of whole processes — the median of seven —
+since its cycles, under that load, were as far apart between runs of one
+build as between builds. The program spawns a thousand batches of two
+thousand tasks from the program's own task and awaits each; the other
+runs `channel-bounded` three hundred times:
+
+| processor time | no pool | 4 workers | 24 workers |
+|---|---|---|---|
+| spawn and await, before | 0.47 s | 1.94 s | 2.67 s |
+| spawn and await, now | 0.47 s | 1.23 s | 1.53 s |
+| `channel-bounded` ×300, before | | 4.3–5.0 s | 3.8–4.2 s |
+| `channel-bounded` ×300, now | | 4.4–5.0 s | 4.0–4.4 s |
+
+(each range the medians of three sets of runs at different times: the
+load moved them more than the change did, and `channel-bounded` on 24
+workers is the one to measure again where the load is steady.)
+
+By the clock the first is faster too (809 to 696 ms on four workers, 918
+to 689 on 24), and `sable bench --counters` reads the library's
+`task-spawn` as 625 M cycles to 409 M on four workers, 840 to 419 M on
+24.
+
+1. **Tasks made ready on the main thread** go to a queue of its own, a
+   deque by band that it alone pushes to and only the workers take from,
+   not to the injection queue under its lock. Each counts as active until
+   a worker takes it, as an injected one does.
+2. **A thief takes half of that queue** (at most 32), the rest into its own
+   queue. Not of another worker's: there the tasks were made ready by the
+   one it runs, and run fastest where they are. Taking half of those cost
+   `channel-bounded` 15 % more processor time on four workers, and gave
+   `task-spawn` nothing more, so it was left out.
+3. **A backlog is left to a quick worker while it is short in time**, not
+   in count: quick workers note what their tasks took of late, and a task
+   queued wakes no other while a quick one runs and the backlog's tasks
+   at that rate take less than 50 µs, about what a wake and the search
+   after it cost. On four workers the program woke workers 9,116 times
+   rather than 41,028, and watched 4,675 times rather than 23,568.
+
+What is left is the main thread's hand-off itself: with one worker the
+program takes 0.86 s against no pool's 0.47 — each task made on one core
+and run on another, its kilobyte crossing between their caches. Go has
+none, as its main goroutine is one like any other, run by a processor
+that runs what it spawns as it waits; .NET's tasks continue on its pool,
+not on the main thread. Here the program's own task is the main actor's,
+as Swift's is, and its thread runs no other task, so that a task that
+leaves the main actor leaves its thread (`sable_actor_hop`). The CI
+runner's `task-spawn` was 229 ms against .NET's 68; the change above
+takes about half away, which is not yet .NET's.
 
 Task-local values are `Sable.Concurrency.TaskLocal` (#57): bound by
 `withValue` on the task's own list, which its children take a reference

@@ -1,0 +1,654 @@
+module GrpcTests
+
+// Sable.Web.Grpc's services and Sable.Net.Grpc's channel, talking over
+// loopback: a service of each of gRPC's four kinds of method, generated
+// with '@protobuf' from a `.proto` file's text, its deadlines, metadata,
+// statuses, compression and interceptors, gRPC-Web, and the health and
+// reflection services. The channel's own parts (gRPC-Web's frames, name
+// resolution and load balancing) are tested by Sable.Net.Grpc's tests. Tested
+// with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Web.Grpc
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Grpc
+import Sable.Net.Http
+import Sable.Serialize.Protobuf
+import Sable.Testing
+import Sable.Time
+import Sable.Web
+import Sable.Web.Grpc
+import Sable.Web.Server
+
+@protobuf(server: true, source: """
+    syntax = "proto3";
+    package demo;
+
+    message Number {
+      int64 value = 1;
+    }
+
+    message Total {
+      int64 sum = 1;
+      int32 count = 2;
+    }
+
+    service Calculator {
+      // The number back, and the caller's 'x-name' as the response's.
+      rpc Echo(Number) returns (Number);
+      rpc Count(Number) returns (stream Number);
+      rpc Sum(stream Number) returns (Total);
+      rpc Running(stream Number) returns (stream Total);
+      // Fails with the number as its status code, or an error not a
+      // status if it is negative.
+      rpc Fail(Number) returns (Number);
+      // Answers once the call is cancelled.
+      rpc Wait(Number) returns (Number);
+    }
+    """)
+enum Demo { }
+
+/// The calculator.
+struct Calculator: CalculatorService {
+    fn echo(_ request: Demo.Number, _ context: GrpcContext) async throws -> Demo.Number {
+        context.responseHeaders.add("x-name", context.metadata["x-name"] ?? "")
+        context.responseTrailers.add("x-trailer", "\(request.value)")
+        return request
+    }
+
+    fn count(_ request: Demo.Number, _ responses: GrpcResponseWriter<Demo.Number>, _ context: GrpcContext) async throws {
+        // 'x-each' asks for every other response compressed, the first so.
+        let each = context.metadata["x-each"] != none
+        var n = 1
+        while n <= request.value {
+            if each {
+                context.compressResponses = n % 2 == 1
+            }
+
+            var number = Demo.Number()
+            number.value = n
+            try await responses.send(number)
+            n += 1
+        }
+    }
+
+    fn sum(_ requests: GrpcRequests<Demo.Number>, _ context: GrpcContext) async throws -> Demo.Total {
+        // 'x-each' asks for only the numbers that came compressed.
+        let each = context.metadata["x-each"] != none
+        var total = Demo.Total()
+        for try await number in requests {
+            if each && !context.lastMessageCompressed {
+                continue
+            }
+
+            total.sum += number.value
+            total.count += 1
+        }
+
+        return total
+    }
+
+    fn running(_ requests: GrpcRequests<Demo.Number>, _ responses: GrpcResponseWriter<Demo.Total>, _ context: GrpcContext) async throws {
+        var total = Demo.Total()
+        for try await number in requests {
+            total.sum += number.value
+            total.count += 1
+            try await responses.send(total)
+        }
+    }
+
+    fn fail(_ request: Demo.Number, _ context: GrpcContext) async throws -> Demo.Number {
+        context.responseTrailers.add("x-failed", "yes")
+        if request.value < 0 {
+            throw IoError.UnexpectedEof
+        }
+
+        throw GrpcStatus(GrpcStatusCode(rawValue: request.value), "failed as asked: ünïcode %")
+    }
+
+    fn wait(_ request: Demo.Number, _ context: GrpcContext) async throws -> Demo.Number {
+        _ = await context.cancellation.cancellationRequested()
+        return request
+    }
+}
+
+/// An application served on loopback until `stop`.
+@immutable
+final class Served {
+    let server: HttpServer
+    let source: CancellationTokenSource
+    let task: Task<()>
+
+    init(_ server: HttpServer, _ source: CancellationTokenSource, _ task: Task<()>) {
+        self.server = server
+        self.source = source
+        self.task = task
+    }
+
+    var address: String => "http://127.0.0.1:\(server.ports[0])"
+
+    fn stop() async {
+        source.cancel()
+        await task.value
+    }
+}
+
+fn serve(_ options: GrpcServiceOptions = GrpcServiceOptions()) async -> Served {
+    let app = WebApplication()
+    app.mapGrpcService(Calculator(), options: options)
+    app.mapGrpcService(health)
+    app.mapGrpcService(GrpcReflectionService([Calculator(), health]))
+    var serverOptions = HttpServerOptions()
+    serverOptions.endpoints = [ServerEndpoint.loopback(port: 0)]
+    let server = HttpServer(options: serverOptions, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
+    try! await server.start(cancellation: CancellationToken.never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    let task = Task.spawn { try! await server.run(cancellation: token) }
+    return Served(server, source, task)
+}
+
+let health: GrpcHealthService = GrpcHealthService()
+
+fn channel(_ served: Served, _ interceptors: (any GrpcClientInterceptor)[>..] = []) -> GrpcChannel {
+    var options = GrpcChannelOptions()
+    options.connection.useEnvironmentProxy = false
+    options.interceptors = interceptors
+    return try! GrpcChannel(served.address, options: options)
+}
+
+fn number(_ value: Int) -> Demo.Number {
+    var number = Demo.Number()
+    number.value = value
+    return number
+}
+
+@test
+fn aUnaryCallIsAnsweredWithItsMetadata() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    let client = Demo.CalculatorClient(channel)
+    var options = GrpcCallOptions()
+    options.metadata.add("x-name", "ada")
+    let call = try await GrpcCall<Demo.Number, Demo.Number>.start(channel, "/demo.Calculator/Echo", options: options)
+    try await call.send(number(42))
+    await call.complete()
+    expect(try await call.headers()["x-name"] == "ada")
+    expect(try await call.receive()! == number(42))
+    expect(try await call.receive() == none)
+    expect(call.status!.code == .ok)
+    expect(call.trailers["x-trailer"] == "42")
+    expect(try await client.echo(number(-7)) == number(-7))
+    channel.close()
+    await served.stop()
+}
+
+@test
+fn aServerStreamsItsResponses() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    let client = Demo.CalculatorClient(channel)
+    let call = try await client.count(number(5))
+    var seen: Int[>..] = [(try await call.receive())!.value]
+    // Its one request went with its head: while it runs it takes no more.
+    let thrown = await expectThrows(GrpcStatus.self) { try await call.send(number(6)) }
+    expect(thrown?.code == .failedPrecondition)
+    await call.complete()
+    for try await got in call.responses {
+        seen.append(got.value)
+    }
+
+    expect(seen == [1, 2, 3, 4, 5])
+    // Ended well, it takes a request as one that is not wanted.
+    try await call.send(number(7))
+    let empty = try await client.count(number(0))
+    expect(try await empty.receive() == none)
+    channel.close()
+    await served.stop()
+}
+
+@test
+fn aClientStreamsItsRequests() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    let call = try await Demo.CalculatorClient(channel).sum()
+    for n in 1...100 {
+        try await call.send(number(n))
+    }
+
+    await call.complete()
+    let total = try await call.receive()!
+    expect(total.sum == 5050 && total.count == 100)
+    channel.close()
+    await served.stop()
+}
+
+@test
+fn bothEndsStreamAtOnce() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    let call = try await Demo.CalculatorClient(channel).running()
+    // Each request is answered before the next is sent: the streams are
+    // open both ways at once.
+    for n in 1...10 {
+        try await call.send(number(n))
+        let total = try await call.receive()!
+        expect(total.sum == n * (n + 1) / 2 && total.count == I32(n))
+    }
+
+    await call.complete()
+    expect(try await call.receive() == none)
+    channel.close()
+    await served.stop()
+}
+
+@test
+fn aStatusThrownIsTheCallersWithItsMessage() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    let client = Demo.CalculatorClient(channel)
+    let thrown = await expectThrows(GrpcStatus.self) { _ = try await client.fail(number(5)) }
+    expect(thrown?.code == .notFound)
+    expect(thrown?.message == "failed as asked: ünïcode %")
+    let call = try await GrpcCall<Demo.Number, Demo.Number>.serverStreaming(channel, "/demo.Calculator/Fail", number(5))
+    _ = await expectThrows(GrpcStatus.self) { _ = try await call.receive() }
+    expect(call.trailers["x-failed"] == "yes")
+    let other = await expectThrows(GrpcStatus.self) { _ = try await client.fail(number(-1)) }
+    expect(other?.code == .unknown)
+    let unimplemented = await expectThrows(GrpcStatus.self) {
+        _ = try await GrpcCall<Demo.Number, Demo.Number>.unary(channel, "/demo.Calculator/Nothing", number(1))
+    }
+
+    expect(unimplemented?.code == .unimplemented)
+    channel.close()
+    await served.stop()
+}
+
+@test
+fn aDeadlineEndsTheCallAtBothEnds() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    let client = Demo.CalculatorClient(channel)
+    // The method answers only once it is cancelled, which the deadline
+    // does; which end tells first, the call ends deadlineExceeded.
+    let thrown = await expectThrows(GrpcStatus.self) { _ = try await client.wait(number(1), options: GrpcCallOptions(timeout: .milliseconds(50))) }
+    expect(thrown?.code == .deadlineExceeded)
+    channel.close()
+    await served.stop()
+}
+
+@test
+fn aCancelledCallEndsCancelled() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    let call = try await Demo.CalculatorClient(channel).running()
+    try await call.send(number(1))
+    _ = try await call.receive()
+    call.cancel()
+    let thrown = await expectThrows(GrpcStatus.self) { _ = try await call.receive() }
+    expect(thrown?.code == .cancelled)
+    let again = await expectThrows(GrpcStatus.self) { try await call.send(number(2)) }
+    expect(again?.code == .cancelled)
+    channel.close()
+    await served.stop()
+}
+
+@test
+fn messagesAreCompressedBothWays() async throws {
+    var options = GrpcServiceOptions()
+    options.compressResponses = true
+    let served = await serve(options)
+    let channel = channel(served)
+    let client = Demo.CalculatorClient(channel, options: GrpcCallOptions(compressed: true))
+    expect(try await client.echo(number(1 << 40)) == number(1 << 40))
+    let call = try await client.count(number(3))
+    expect(try await call.headers()["grpc-encoding"] == "gzip")
+    channel.close()
+    await served.stop()
+}
+
+@test
+fn compressionIsChosenForEachMessage() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    var options = GrpcCallOptions(compressed: true)
+    options.metadata.add("x-each", "yes")
+    let sum = try await GrpcCall<Demo.Number, Demo.Total>.start(channel, "/demo.Calculator/Sum", options: options)
+    try await sum.send(number(1))
+    try await sum.send(number(2), compressed: false)
+    try await sum.send(number(4), compressed: true)
+    await sum.complete()
+    expect(try await sum.receive()!.sum == 5)
+    // A call begun uncompressed named no encoding: none of its are.
+    var plain = options
+    plain.compressed = false
+    let uncompressed = try await GrpcCall<Demo.Number, Demo.Total>.start(channel, "/demo.Calculator/Sum", options: plain)
+    try await uncompressed.send(number(8), compressed: true)
+    await uncompressed.complete()
+    expect(try await uncompressed.receive()!.sum == 0)
+    // The server's choice, a response at a time; the first named gzip.
+    let count = try await GrpcCall<Demo.Number, Demo.Number>.start(channel, "/demo.Calculator/Count", options: options)
+    try await count.send(number(4))
+    await count.complete()
+    expect(try await count.headers()["grpc-encoding"] == "gzip")
+    var came: Bool[>..] = []
+    while let _ = try await count.receive() {
+        came.append(count.lastMessageCompressed)
+    }
+
+    expect(came == [true, false, true, false])
+    // Without 'x-each' and the service's compression, none is.
+    let unasked = try await Demo.CalculatorClient(channel).count(number(1))
+    expect(try await unasked.receive()!.value == 1)
+    expect(!unasked.lastMessageCompressed)
+    expect(try await unasked.headers()["grpc-encoding"] == none)
+    channel.close()
+    await served.stop()
+}
+
+@test
+fn aMessageLongerThanTakenIsResourceExhausted() async throws {
+    var options = GrpcServiceOptions()
+    options.maxReceiveMessageSize = 4
+    let served = await serve(options)
+    let channel = channel(served)
+    let thrown = await expectThrows(GrpcStatus.self) { _ = try await Demo.CalculatorClient(channel).echo(number(1 << 40)) }
+    expect(thrown?.code == .resourceExhausted)
+    channel.close()
+    await served.stop()
+}
+
+struct Stamp: GrpcClientInterceptor {
+    fn intercept(_ method: String, _ metadata: inout HttpHeaders) async throws(GrpcStatus) {
+        metadata.set("x-name", method)
+    }
+}
+
+struct Gate: GrpcServerInterceptor {
+    fn intercept(_ context: GrpcContext) async throws(GrpcStatus) {
+        if context.metadata["x-name"] == none {
+            throw GrpcStatus(.unauthenticated, "who is calling?")
+        }
+    }
+}
+
+@test
+fn interceptorsRunBeforeEachCall() async throws {
+    var options = GrpcServiceOptions()
+    options.interceptors = [Gate()]
+    let served = await serve(options)
+    let bare = channel(served)
+    let refused = await expectThrows(GrpcStatus.self) { _ = try await Demo.CalculatorClient(bare).echo(number(1)) }
+    expect(refused?.code == .unauthenticated)
+    let stamped = channel(served, [Stamp()])
+    let call = try await Demo.CalculatorClient(stamped).count(number(1))
+    expect(try await call.headers().contains("content-type"))
+    expect(try await call.receive()! == number(1))
+    bare.close()
+    stamped.close()
+    await served.stop()
+}
+
+@test
+fn theHealthServiceAnswersAndTellsOfChanges() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    let check = try await GrpcCall<GrpcHealthCheckRequest, GrpcHealthCheckResponse>.unary(channel, "/grpc.health.v1.Health/Check", GrpcHealthCheckRequest(service: ""))
+    expect(check.status == .Serving)
+    let missing = await expectThrows(GrpcStatus.self) {
+        _ = try await GrpcCall<GrpcHealthCheckRequest, GrpcHealthCheckResponse>.unary(channel, "/grpc.health.v1.Health/Check", GrpcHealthCheckRequest(service: "demo.Calculator"))
+    }
+
+    expect(missing?.code == .notFound)
+    let watch = try await GrpcCall<GrpcHealthCheckRequest, GrpcHealthCheckResponse>.serverStreaming(channel, "/grpc.health.v1.Health/Watch", GrpcHealthCheckRequest(service: "demo.Calculator"))
+    expect(try await watch.receive()!.status == .ServiceUnknown)
+    health.setStatus("demo.Calculator", .Serving)
+    expect(try await watch.receive()!.status == .Serving)
+    health.setStatus("demo.Calculator", .NotServing)
+    expect(try await watch.receive()!.status == .NotServing)
+    watch.cancel()
+    channel.close()
+    await served.stop()
+}
+
+@test
+fn generatedMessagesAreProtobufAndJson() throws {
+    var total = Demo.Total()
+    total.sum = 300
+    total.count = -1
+    let bytes = total.serializedBytes()
+    expect(bytes == [0x08, 0xAC, 0x02, 0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01])
+    expect(try Demo.Total.parse(bytes) == total)
+    expect(try total.jsonString() == "{\"sum\":\"300\",\"count\":-1}")
+    expect(try Demo.Total.parse(json: "{\"sum\": 5}").sum == 5)
+    expect(try Demo.Total.parse([]) == Demo.Total())
+}
+
+@test
+fn aCallNotAsTheMethodTakesIsRefused() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    let path = "/demo.Calculator/Echo"
+
+    // Not gRPC at all.
+    var plain = HttpRequest(.post, try Url.parse(served.address + path), body: HttpBody(text: "7"))
+    plain.version = .Http2
+    plain.versionPolicy = .Exact
+    let refused = try await channel.sender.send(plain)
+    expect(refused.status == .unsupportedMediaType)
+    refused.body.close()
+
+    // Compressed in a way it does not know.
+    var options = GrpcCallOptions()
+    options.metadata.add("grpc-encoding", "deflate")
+    let unknown = await expectThrows(GrpcStatus.self) {
+        _ = try await GrpcCall<Demo.Number, Demo.Number>.unary(channel, path, number(1), options: options)
+    }
+
+    expect(unknown?.code == .unimplemented)
+
+    // A unary method sent no request, or two.
+    let empty = try await GrpcCall<Demo.Number, Demo.Number>.start(channel, path)
+    await empty.complete()
+    let nothing = await expectThrows(GrpcStatus.self) { _ = try await empty.receive() }
+    expect(nothing == GrpcStatus(.internalError, "the call has no request"))
+
+    let two = try await GrpcCall<Demo.Number, Demo.Number>.start(channel, path)
+    try await two.send(number(1))
+    try await two.send(number(2))
+    await two.complete()
+    let many = await expectThrows(GrpcStatus.self) { _ = try await two.receive() }
+    expect(many == GrpcStatus(.internalError, "the call has more than one request"))
+    channel.close()
+    await served.stop()
+}
+
+// ---- Server reflection ---------------------------------------------------------
+
+alias Reflection = GrpcCall<GrpcReflection.ServerReflectionRequest, GrpcReflection.ServerReflectionResponse>
+
+fn ask(_ call: Reflection, _ asked: GrpcReflection.ServerReflectionRequest.MessageRequest?) async throws -> GrpcReflection.ServerReflectionResponse.MessageResponse? {
+    var request = GrpcReflection.ServerReflectionRequest()
+    request.host = "here"
+    request.messageRequest = asked
+    try await call.send(request)
+    let response = try await call.receive()!
+    expect(response.validHost == "here" && response.originalRequest == request)
+    return response.messageResponse
+}
+
+/// The files of a reflection's answer, each as protoc describes it.
+fn files(_ answer: GrpcReflection.ServerReflectionResponse.MessageResponse?) -> ProtoFileDescriptor[>..] {
+    if case .FileDescriptorResponse(let found) = answer! {
+        return found.fileDescriptorProto.map({ ProtoFileDescriptor($0) })
+    }
+
+    return []
+}
+
+fn errorCode(_ answer: GrpcReflection.ServerReflectionResponse.MessageResponse?) -> I32 {
+    if case .ErrorResponse(let error) = answer! {
+        return error.errorCode
+    }
+
+    return 0
+}
+
+@test
+fn reflectionListsTheServicesAndTheirFiles() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    let call = try await Reflection.start(channel, "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo")
+    if case .ListServicesResponse(let list) = (try await ask(call, .ListServices("")))! {
+        expect(list.service.map({ $0.name }) == ["demo.Calculator", "grpc.health.v1.Health", "grpc.reflection.v1.ServerReflection", "grpc.reflection.v1alpha.ServerReflection"])
+    } else {
+        fail("no list of services")
+    }
+
+    let demo = files(try await ask(call, .FileContainingSymbol("demo.Calculator")))
+    expect(demo.count == 1 && demo[0].name == "Demo.proto" && demo[0].packageName == "demo")
+    expect(demo[0].symbols.contains("demo.Total") && demo[0].symbols.contains("demo.Calculator.Running"))
+    expect(files(try await ask(call, .FileContainingSymbol(".demo.Number")))[0].name == "Demo.proto")
+    expect(files(try await ask(call, .FileByFilename("Demo.proto")))[0].bytes == demo[0].bytes)
+    let health = files(try await ask(call, .FileContainingSymbol("grpc.health.v1.Health.Watch")))
+    expect(health[0].name == "grpc/health/v1/health.proto")
+    let itself = files(try await ask(call, .FileContainingSymbol("grpc.reflection.v1.ServerReflection")))
+    expect(itself[0].name == "grpc/reflection/v1/reflection.proto")
+    expect(errorCode(try await ask(call, .FileContainingSymbol("demo.Nothing"))) == 5)
+    expect(errorCode(try await ask(call, .FileByFilename("nothing.proto"))) == 5)
+    expect(errorCode(try await ask(call, none)) == 3)
+    await call.complete()
+    expect(try await call.receive() == none)
+    channel.close()
+    await served.stop()
+}
+
+@test
+fn reflectionFindsExtensions() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    let call = try await Reflection.start(channel, "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo")
+    if case .AllExtensionNumbersResponse(let numbers) = (try await ask(call, .AllExtensionNumbersOfType("demo.Number")))! {
+        expect(numbers.baseTypeName == "demo.Number" && numbers.extensionNumber.isEmpty)
+    } else {
+        fail("no numbers")
+    }
+
+    expect(errorCode(try await ask(call, .AllExtensionNumbersOfType("demo.Nothing"))) == 5)
+    var ext = GrpcReflection.ExtensionRequest()
+    ext.containingType = "demo.Number"
+    ext.extensionNumber = 100
+    expect(errorCode(try await ask(call, .FileContainingExtension(ext))) == 5)
+    await call.complete()
+    channel.close()
+    await served.stop()
+}
+
+/// A FileDescriptorProto of the name, package and imports alone.
+fn described(_ name: String, _ imports: String[>..]) -> ProtoFileDescriptor {
+    var writer = ProtoWriter()
+    writer.writeString(1, name)
+    writer.writeString(2, "a")
+    for imported in imports {
+        writer.writeString(3, imported)
+    }
+
+    return ProtoFileDescriptor(writer.bytes)
+}
+
+fn echo(_ request: GrpcHealthCheckRequest, _ context: GrpcContext) throws -> GrpcHealthCheckRequest {
+    return request
+}
+
+/// A service of no generated code: its files are given by hand, or none.
+struct Described: GrpcService {
+    let given: ProtoFileDescriptor[>..]
+
+    fn grpcMethods() -> GrpcMethod[>..] {
+        return [GrpcMethod.unary("/a.Svc/Do", echo), GrpcMethod.unary("/a.Svc/Again", echo), GrpcMethod.unary("/Bare", echo)]
+    }
+
+    fn grpcFiles() -> ProtoFileDescriptor[>..] {
+        return given
+    }
+}
+
+struct Plain: GrpcService {
+    fn grpcMethods() -> GrpcMethod[>..] {
+        return [GrpcMethod.unary("/b.Plain/Do", { (request: GrpcHealthCheckRequest, context: GrpcContext) throws -> GrpcHealthCheckRequest in request })]
+    }
+}
+
+fn answered(_ reflection: GrpcReflectionService, _ asked: GrpcReflection.ServerReflectionRequest.MessageRequest?) -> GrpcReflection.ServerReflectionResponse.MessageResponse? {
+    var request = GrpcReflection.ServerReflectionRequest()
+    request.host = "h"
+    request.messageRequest = asked
+    let response = reflection.answer(request)
+    expect(response.validHost == "h" && response.originalRequest == request)
+    return response.messageResponse
+}
+
+@test
+fn reflectionSendsAFileWithAllItImports() {
+    // a imports b, which imports a again, and a file not served.
+    let a = described("a.proto", ["b.proto", "missing.proto"])
+    let b = described("b.proto", ["a.proto"])
+    let reflection = GrpcReflectionService([Described(given: [a, b]), Described(given: [b]), Plain(), health, health])
+    expect(Plain().grpcFiles().isEmpty)
+    expect(files(answered(reflection, .FileByFilename("a.proto"))).map({ $0.name }) == ["a.proto", "b.proto"])
+    expect(files(answered(reflection, .FileByFilename("b.proto"))).map({ $0.name }) == ["b.proto", "a.proto"])
+    if case .ListServicesResponse(let list) = answered(reflection, .ListServices("*"))! {
+        expect(list.service.map({ $0.name }) == ["a.Svc", "b.Plain", "grpc.health.v1.Health", "grpc.reflection.v1.ServerReflection", "grpc.reflection.v1alpha.ServerReflection"])
+    } else {
+        fail("no list of services")
+    }
+
+    expect(reflection.grpcFiles()[0].name == "grpc/reflection/v1/reflection.proto")
+    expect(errorCode(answered(reflection, none)) == 3)
+}
+
+// ---- gRPC-Web --------------------------------------------------------------------
+
+fn webChannel(_ served: Served, _ mode: GrpcWebMode) -> GrpcChannel {
+    var options = GrpcChannelOptions()
+    options.connection.useEnvironmentProxy = false
+    options.web = mode
+    return try! GrpcChannel(served.address, options: options)
+}
+
+@test(arguments: [GrpcWebMode.Binary, GrpcWebMode.Text])
+fn gRPCWebCallsAreAnsweredInTheirMode(_ mode: GrpcWebMode) async throws {
+    let served = await serve()
+    let channel = webChannel(served, mode)
+    let client = Demo.CalculatorClient(channel)
+    var options = GrpcCallOptions()
+    options.metadata.add("x-name", "web")
+    let call = try await GrpcCall<Demo.Number, Demo.Number>.unary(channel, "/demo.Calculator/Echo", number(9), options: options)
+    expect(call == number(9))
+    let echo = try await GrpcCall<Demo.Number, Demo.Number>.start(channel, "/demo.Calculator/Echo", options: options)
+    try await echo.send(number(3))
+    await echo.complete()
+    expect(try await echo.headers()["content-type"] == mode.contentType)
+    expect(try await echo.receive()! == number(3))
+    expect(try await echo.receive() == none)
+    expect(echo.trailers["x-trailer"] == "3" && echo.trailers["grpc-status"] == "0")
+    let count = try await client.count(number(4))
+    var seen: Int[>..] = []
+    for try await got in count.responses {
+        seen.append(got.value)
+    }
+
+    expect(seen == [1, 2, 3, 4])
+    let sum = try await client.sum()
+    for n in 1...3 {
+        try await sum.send(number(n))
+    }
+
+    await sum.complete()
+    expect(try await sum.receive()!.sum == 6)
+    let thrown = await expectThrows(GrpcStatus.self) { _ = try await client.fail(number(7)) }
+    expect(thrown?.code == .permissionDenied && thrown?.message == "failed as asked: ünïcode %")
+    channel.close()
+    await served.stop()
+}

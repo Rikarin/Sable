@@ -1,0 +1,301 @@
+module Sable.Net.Grpc
+
+import Sable.Serialize
+import Sable.Serialize.Protobuf
+import Sable.Time
+
+/// How a channel's calls are made, as gRPC's service config says
+/// (grpc/doc/service_config.md): each method's timeout and retries, how
+/// retries are throttled, and how a call picks its server. What
+/// `GrpcChannelOptions.serviceConfig` holds; `parse` reads the JSON a
+/// resolver or a program gives.
+///
+/// ```sable
+/// let config = try! GrpcServiceConfig.parse("""
+///     {"methodConfig": [{"name": [{"service": "demo.Echo"}],
+///       "retryPolicy": {"maxAttempts": 3, "initialBackoff": "0.1s", "maxBackoff": "1s",
+///         "backoffMultiplier": 2, "retryableStatusCodes": ["UNAVAILABLE"]}}]}
+///     """)
+/// let policy = config.method("/demo.Echo/Say")!.retryPolicy!
+/// assert(policy.maxAttempts == 3 && policy.retryableStatusCodes == [.unavailable])
+/// ```
+public struct GrpcServiceConfig: Sendable {
+    /// What each method is called with: the first whose names hold the
+    /// method, else the first that holds its service, else the first that
+    /// names neither.
+    public var methodConfigs: GrpcMethodConfig[>..] = []
+
+    /// How far failures may use up the channel's retries.
+    public var retryThrottling: GrpcRetryThrottling? = none
+
+    /// How each call picks its server: the first policy of
+    /// `loadBalancingConfig` this knows, else `loadBalancingPolicy`.
+    public var loadBalancing: GrpcLoadBalancing? = none
+
+    public init() { }
+
+    /// The config of the method called at the path ("/package.Service/Method").
+    public fn method(_ path: String) -> GrpcMethodConfig? {
+        let parts = path.split("/", omittingEmpty: true)
+        let service = parts.count >= 1 ? parts[0] : ""
+        let method = parts.count >= 2 ? parts[1] : ""
+        var ofService: GrpcMethodConfig? = none
+        var ofAll: GrpcMethodConfig? = none
+        for config in methodConfigs {
+            for name in config.names {
+                if name.service == service && name.method == method {
+                    return config
+                }
+
+                if name.service == service && name.method == none && ofService == none {
+                    ofService = config
+                }
+
+                if name.service == none && ofAll == none {
+                    ofAll = config
+                }
+            }
+        }
+
+        return ofService ?? ofAll
+    }
+
+    /// The config the JSON gives; what it holds that is not about retries
+    /// or timeouts is passed over. InvalidArgument for one that is not a
+    /// service config, or whose retry policy breaks gRPC's rules.
+    public static fn parse(_ json: String) throws(GrpcStatus) -> GrpcServiceConfig {
+        var value = JsonValue.Null
+        do {
+            value = try Sable.Serialize.parse(json)
+        } catch {
+            throw GrpcStatus(.invalidArgument, "the service config is not JSON: \(error.description())")
+        }
+
+        if case .Object(_) = value { } else {
+            throw GrpcStatus(.invalidArgument, "a service config is an object")
+        }
+
+        var config = GrpcServiceConfig()
+        for entry in itemsOf(field(value, "methodConfig") ?? JsonValue.Array(items: [])) {
+            config.methodConfigs.append(try GrpcMethodConfig.read(entry))
+        }
+
+        if let throttling = field(value, "retryThrottling") {
+            let tokens = asNumber(field(throttling, "maxTokens") ?? JsonValue.Null) ?? 0.0
+            let ratio = asNumber(field(throttling, "tokenRatio") ?? JsonValue.Null) ?? 0.0
+            if tokens <= 0.0 || tokens > 1000.0 || ratio <= 0.0 {
+                throw GrpcStatus(.invalidArgument, "retryThrottling's maxTokens is from 1 to 1000 and its tokenRatio above 0")
+            }
+
+            config.retryThrottling = GrpcRetryThrottling(maxTokens: Int(tokens), tokenRatio: ratio)
+        }
+
+        for policy in itemsOf(field(value, "loadBalancingConfig") ?? JsonValue.Array(items: [])) {
+            for name in keysOf(policy) {
+                if config.loadBalancing == none {
+                    config.loadBalancing = GrpcLoadBalancing.named(name)
+                }
+            }
+        }
+
+        if config.loadBalancing == none, let name = asText(field(value, "loadBalancingPolicy") ?? JsonValue.Null) {
+            config.loadBalancing = GrpcLoadBalancing.named(name.lowercased())
+        }
+
+        return config
+    }
+}
+
+/// A service, or one of its methods: a method config's name. Neither is
+/// every method of every service.
+@derive(Equatable)
+public struct GrpcMethodName: Sendable {
+    /// The service's full name: "demo.Echo".
+    public var service: String?
+
+    /// The method's name: "Say".
+    public var method: String?
+
+    public init(service: String? = none, method: String? = none) {
+        self.service = service
+        self.method = method
+    }
+}
+
+/// How the methods it names are called.
+public struct GrpcMethodConfig: Sendable {
+    public var names: GrpcMethodName[>..] = []
+
+    /// Each call's deadline, unless its options give one.
+    public var timeout: Duration? = none
+
+    /// How a call that fails is tried again.
+    public var retryPolicy: GrpcRetryPolicy? = none
+
+    public init(names: GrpcMethodName[>..] = [], timeout: Duration? = none, retryPolicy: GrpcRetryPolicy? = none) {
+        self.names = names
+        self.timeout = timeout
+        self.retryPolicy = retryPolicy
+    }
+
+    static fn read(_ entry: JsonValue) throws(GrpcStatus) -> GrpcMethodConfig {
+        var config = GrpcMethodConfig()
+        for name in itemsOf(field(entry, "name") ?? JsonValue.Array(items: [])) {
+            let service = asText(field(name, "service") ?? JsonValue.Null)
+            let method = asText(field(name, "method") ?? JsonValue.Null)
+            if method != none && (service ?? "") == "" {
+                throw GrpcStatus(.invalidArgument, "a method config's name gives a method without its service")
+            }
+
+            config.names.append(GrpcMethodName(service: service == "" ? none : service, method: method == "" ? none : method))
+        }
+
+        if let timeout = field(entry, "timeout") {
+            config.timeout = try GrpcServiceConfig.duration(timeout, "timeout")
+        }
+
+        if let policy = field(entry, "retryPolicy") {
+            config.retryPolicy = try GrpcRetryPolicy.read(policy)
+        }
+
+        return config
+    }
+}
+
+extension GrpcServiceConfig {
+    /// A duration as JSON gives one: seconds and a fraction, then "s".
+    static fn duration(_ value: JsonValue, _ what: String) throws(GrpcStatus) -> Duration {
+        guard let text = asText(value) else {
+            throw GrpcStatus(.invalidArgument, "the \(what) is a string of seconds: \"0.5s\"")
+        }
+
+        guard let parsed = try? ProtoDuration.parse(json: "\"" + text + "\"") else {
+            throw GrpcStatus(.invalidArgument, "'\(text)' is not a duration: \"0.5s\"")
+        }
+
+        return .nanoseconds(parsed.seconds * 1_000_000_000 + Int(parsed.nanos))
+    }
+}
+
+/// How a call that fails is tried again (gRFC A6): up to `maxAttempts`
+/// in all, while it ends with one of the codes and has had no answer, after
+/// a wait drawn at random up to a backoff that grows by the multiplier
+/// from the initial one to the most.
+///
+/// ```sable
+/// let policy = GrpcRetryPolicy(maxAttempts: 4, initialBackoff: .milliseconds(100), maxBackoff: .seconds(1), backoffMultiplier: 2.0, retryableStatusCodes: [.unavailable])
+/// assert(policy.backoff(after: 1) == .milliseconds(100))
+/// assert(policy.backoff(after: 3) == .milliseconds(400))
+/// assert(policy.backoff(after: 9) == .seconds(1))
+/// ```
+@derive(Equatable)
+public struct GrpcRetryPolicy: Sendable {
+    /// The attempts in all, the first among them: from 2, and no more
+    /// than 5 are made whatever it says.
+    public var maxAttempts: Int
+    public var initialBackoff: Duration
+    public var maxBackoff: Duration
+    public var backoffMultiplier: F64
+    public var retryableStatusCodes: GrpcStatusCode[>..]
+
+    public init(maxAttempts: Int, initialBackoff: Duration, maxBackoff: Duration, backoffMultiplier: F64, retryableStatusCodes: GrpcStatusCode[>..]) {
+        self.maxAttempts = maxAttempts
+        self.initialBackoff = initialBackoff
+        self.maxBackoff = maxBackoff
+        self.backoffMultiplier = backoffMultiplier
+        self.retryableStatusCodes = retryableStatusCodes
+    }
+
+    /// The most the wait before the next attempt may be, after so many
+    /// attempts: the initial backoff, grown by the multiplier for each
+    /// after the first, up to the most.
+    public fn backoff(after attempts: Int) -> Duration {
+        var nanos = F64(initialBackoff.totalNanoseconds)
+        let most = F64(maxBackoff.totalNanoseconds)
+        var grown = 1
+        while grown < attempts && nanos < most {
+            nanos = nanos * backoffMultiplier
+            grown += 1
+        }
+
+        return .nanoseconds(Int(nanos < most ? nanos : most))
+    }
+
+    /// Whether a call that ended with the code is tried again.
+    public fn retries(_ code: GrpcStatusCode) -> Bool {
+        return retryableStatusCodes.contains(code)
+    }
+
+    static fn read(_ value: JsonValue) throws(GrpcStatus) -> GrpcRetryPolicy {
+        let attempts = asNumber(field(value, "maxAttempts") ?? JsonValue.Null) ?? 0.0
+        if attempts < 2.0 {
+            throw GrpcStatus(.invalidArgument, "a retry policy's maxAttempts is 2 or more")
+        }
+
+        let initial = try GrpcServiceConfig.duration(field(value, "initialBackoff") ?? JsonValue.Null, "initialBackoff")
+        let most = try GrpcServiceConfig.duration(field(value, "maxBackoff") ?? JsonValue.Null, "maxBackoff")
+        let multiplier = asNumber(field(value, "backoffMultiplier") ?? JsonValue.Null) ?? 0.0
+        if initial <= .zero || most <= .zero || multiplier <= 0.0 {
+            throw GrpcStatus(.invalidArgument, "a retry policy's backoffs and multiplier are above 0")
+        }
+
+        var codes: GrpcStatusCode[>..] = []
+        for code in itemsOf(field(value, "retryableStatusCodes") ?? JsonValue.Null) {
+            if let number = asNumber(code) {
+                codes.append(GrpcStatusCode(rawValue: Int(number)))
+            } else if let name = asText(code), let named = GrpcStatusCode.named(name) {
+                codes.append(named)
+            } else {
+                throw GrpcStatus(.invalidArgument, "a retry policy's retryableStatusCodes are codes: \"UNAVAILABLE\"")
+            }
+        }
+
+        if codes.isEmpty {
+            throw GrpcStatus(.invalidArgument, "a retry policy names a status code to retry")
+        }
+
+        return GrpcRetryPolicy(
+            maxAttempts: Int(attempts) < 5 ? Int(attempts) : 5, initialBackoff: initial, maxBackoff: most, backoffMultiplier: multiplier,
+            retryableStatusCodes: codes,
+        )
+    }
+}
+
+/// How far failures may use up a channel's retries (gRFC A6): it holds
+/// `maxTokens` tokens, each failure takes one and each success gives back
+/// `tokenRatio`, and a call is tried again only while more than half are
+/// left.
+///
+/// ```sable
+/// let throttling = GrpcRetryThrottling(maxTokens: 10, tokenRatio: 0.5)
+/// assert(throttling.maxTokens == 10)
+/// ```
+@derive(Equatable)
+public struct GrpcRetryThrottling: Sendable {
+    public var maxTokens: Int
+    public var tokenRatio: F64
+
+    public init(maxTokens: Int, tokenRatio: F64) {
+        self.maxTokens = maxTokens
+        self.tokenRatio = tokenRatio
+    }
+}
+
+extension GrpcStatusCode {
+    /// The code gRPC names so: "UNAVAILABLE".
+    ///
+    /// ```sable
+    /// assert(GrpcStatusCode.named("NOT_FOUND") == .notFound)
+    /// assert(GrpcStatusCode.named("NOPE") == none)
+    /// ```
+    public static fn named(_ name: String) -> GrpcStatusCode? {
+        for number in 0..<17 {
+            let code = GrpcStatusCode(rawValue: number)
+            if code.name == name {
+                return code
+            }
+        }
+
+        return none
+    }
+}

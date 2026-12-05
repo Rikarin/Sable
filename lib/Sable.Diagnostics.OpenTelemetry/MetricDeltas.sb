@@ -1,0 +1,66 @@
+module Sable.Diagnostics.OpenTelemetry
+
+import Sable.Concurrency
+import Sable.Diagnostics
+
+// What an exporter of deltas remembers: each point's cumulative value as
+// last exported, and when that was, so that the next export is what has
+// changed since. Counters' and histograms' points become deltas; the rest
+// (up-down counters, gauges) are as collected.
+@immutable
+final class MetricDeltas {
+    let last: Mutex<[String: MetricValue]> = Mutex([:])
+    let lastTime: Atomic<Int>
+
+    init(start: Int) {
+        lastTime = Atomic<Int>(start)
+    }
+
+    // The metrics as deltas, and the time they are deltas from.
+    fn deltas(_ metrics: MetricData[>..]) -> (MetricData[>..], Int) {
+        var time = 0
+        for metric in metrics {
+            time = metric.time > time ? metric.time : time
+        }
+
+        let start = lastTime.exchange(time > 0 ? time : lastTime.load())
+        var all: MetricData[>..] = []
+        last.withLock { last in
+            for metric in metrics {
+                let kind = metric.kind
+                if kind != .Counter && kind != .ObservableCounter && kind != .Histogram {
+                    all.append(metric)
+                    continue
+                }
+
+                var points: MetricPoint[>..] = []
+                for point in metric.points {
+                    let key = MetricDeltas.key(metric, point.attributes)
+                    var value = point.value
+                    if let before = last[key] {
+                        value = MetricPoints.delta(point.value, before) ?? point.value
+                    }
+
+                    last[key] = point.value
+                    // Only the exemplars measured since the last export.
+                    let exemplars = point.exemplars.filter { $0.time > start }
+                    points.append(MetricPoint { attributes: point.attributes, value: value, exemplars: exemplars })
+                }
+
+                all.append(MetricData {
+                    meter: metric.meter, meterVersion: metric.meterVersion, name: metric.name, unit: metric.unit,
+                    description: metric.description, kind: metric.kind, isInteger: metric.isInteger, points: points, time: metric.time,
+                })
+            }
+        }
+
+        return (all, start)
+    }
+
+    // The meter, the instrument and the attributes, in an order of their own.
+    static fn key(_ metric: MetricData, _ attributes: KeyValue[>..]) -> String {
+        var parts = attributes.map { $0.description() }
+        parts.sort()
+        return metric.meter + "\n" + metric.meterVersion + "\n" + metric.name + "\n" + parts.joined(separator: "\n")
+    }
+}

@@ -29,6 +29,41 @@ public sealed class CliTests {
         Assert.Equal(2, SableProcess.Run(fixture.Root, fixture.Home, "help", "nothing").ExitCode);
     }
 
+    /// <summary>
+    ///     An empty <c>name[@version]</c> is a usage error for <c>yank</c>,
+    ///     and not a package name for <c>add</c> and <c>install</c>, not a
+    ///     crash (#538).
+    /// </summary>
+    [Fact]
+    public void AnEmptyPackageSpecificationIsRefused() {
+        using var fixture = new PackageFixture();
+        var yank = SableProcess.Run(fixture.Root, fixture.Home, "yank", "");
+        Assert.True(yank.ExitCode == 2, yank.Output + yank.Errors);
+        Assert.Contains("usage: sable yank", yank.Errors, StringComparison.Ordinal);
+        Assert.DoesNotContain("Unhandled exception", yank.Errors, StringComparison.Ordinal);
+
+        var package = fixture.Package("app", "app", "0.1.0", "", ("src/main.sb", "module Main\n\nfn main() {\n}\n"));
+        var add = SableProcess.Run(package, fixture.Home, "add", "");
+        Assert.True(add.ExitCode == 1, add.Output + add.Errors);
+        Assert.Contains("'' is not a package name", add.Errors, StringComparison.Ordinal);
+        Assert.DoesNotContain("Unhandled exception", add.Errors, StringComparison.Ordinal);
+
+        var install = SableProcess.Run(fixture.Root, fixture.Home, "install", "");
+        Assert.True(install.ExitCode == 1, install.Output + install.Errors);
+        Assert.Contains("'' is not a package name", install.Errors, StringComparison.Ordinal);
+        Assert.DoesNotContain("Unhandled exception", install.Errors, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("", "", null)]
+    [InlineData("mathx", "mathx", null)]
+    [InlineData("mathx@1.2", "mathx", "1.2")]
+    [InlineData("alice/mathx@", "alice/mathx", "")]
+    [InlineData("@x", "@x", null)]
+    [InlineData("a@b@c", "a", "b@c")]
+    public void APackageSpecificationIsSplitAtItsAt(string specification, string name, string? version) =>
+        Assert.Equal((name, version), Manifest.SplitSpecification(specification));
+
     [Fact]
     public void TestAndBenchSayAFileIsOptional() {
         Assert.Contains("usage: sable test [<file.sb>|<directory>...]", new TestCommand().Usage, StringComparison.Ordinal);
@@ -482,7 +517,7 @@ public sealed class CliTests {
     }
 
     /// <summary>What <paramref name="program" /> prints, built with the binding <paramref name="bound" /> and the C of '<paramref name="name" />.c'.</summary>
-    static string RunWithC(PackageFixture fixture, string program, string bound, string name, params string[] link) {
+    internal static string RunWithC(PackageFixture fixture, string program, string bound, string name, params string[] link) {
         var result = Pipeline.Compile(
             [SyntaxTree.Parse(new SourceText(program, "main.sb")), SyntaxTree.Parse(new SourceText(bound, name + ".sb"))], null, false);
         Assert.True(result.Succeeded, string.Join("\n", result.Errors));
@@ -579,7 +614,8 @@ public sealed class CliTests {
         Assert.Contains("@flags\npublic enum WGPUBufferUsage: U64 {\n    WGPUBufferUsage_None = 0\n", bound, StringComparison.Ordinal);
         Assert.Contains("    WGPUBufferUsage_Huge = 9223372036854775808\n", bound, StringComparison.Ordinal);
         Assert.Contains("@flags\npublic enum TMode: U32 {\n    TMode_Read = 1\n    TMode_Write = 4\n}", bound, StringComparison.Ordinal);
-        Assert.DoesNotContain("not_flags", bound, StringComparison.Ordinal);
+        // Another 'static const' value is a constant of its type.
+        Assert.Contains("public let not_flags: CInt = 3\n", bound, StringComparison.Ordinal);
         Assert.Contains("public var usage: WGPUBufferUsage = []", bound, StringComparison.Ordinal);
         // A struct starting with the chain's header is held by a chain, its 'sType' the one its name says.
         Assert.Contains("public struct WGPUShaderSourceWGSL: Chainable {\n    public var chain: WGPUChainedStruct = WGPUChainedStruct(sType: .WGPUSType_ShaderSourceWGSL)", bound, StringComparison.Ordinal);

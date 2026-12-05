@@ -1,0 +1,176 @@
+module InterceptorTests
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Testing
+
+import InjectionSupport
+
+@derive(Equatable)
+union LedgerError: Error {
+    Closed
+
+    fn description() -> String { return "closed" }
+    fn debugDescription() -> String { return "closed" }
+}
+
+@interceptable
+protocol Ledger {
+    fn balance() -> Int
+    fn deposit(_ amount: Int, from source: String)
+    fn withdraw(_ amount: Int) throws -> Int
+    fn close() throws(LedgerError)
+    async fn audit(_ note: @autoclosure () -> String) -> String
+    fn subscribe(_ listener: @escaping (Int) -> Void)
+}
+
+final class Book: Ledger {
+    var total: Int = 0
+    var listeners: ((Int) -> Void)[>..] = []
+
+    fn balance() -> Int { return total }
+
+    fn deposit(_ amount: Int, from source: String) {
+        total += amount
+        for each in listeners {
+            each(total)
+        }
+    }
+
+    fn withdraw(_ amount: Int) throws -> Int {
+        if amount > total {
+            throw TestError("only \(total)")
+        }
+
+        total -= amount
+        return total
+    }
+
+    fn close() throws(LedgerError) { throw LedgerError.Closed }
+
+    async fn audit(_ note: @autoclosure () -> String) -> String {
+        await Task.yield()
+        return "audited \(note())"
+    }
+
+    fn subscribe(_ listener: @escaping (Int) -> Void) { listeners.append(listener) }
+}
+
+// Says each call, as it is called and in order.
+struct Tracing: Interceptor {
+    let record: Record
+    let name: String
+
+    fn intercept(_ invocation: Invocation) throws -> any Any {
+        record.add("\(name):\(invocation.method)\(invocation.arguments.count)")
+        return try invocation.proceed()
+    }
+
+    async fn interceptAsync(_ invocation: Invocation) throws -> any Any {
+        record.add("\(name):async \(invocation.method)")
+        return try await invocation.proceedAsync()
+    }
+}
+
+// Tries again, a bounded number of times.
+struct Retrying: Interceptor {
+    let times: Int
+
+    fn intercept(_ invocation: Invocation) throws -> any Any {
+        var left = times
+        while true {
+            do {
+                return try invocation.proceed()
+            } catch {
+                left -= 1
+                if left == 0 {
+                    throw error
+                }
+            }
+        }
+    }
+}
+
+// Answers a balance of its own.
+struct Overriding: Interceptor {
+    fn intercept(_ invocation: Invocation) throws -> any Any {
+        return invocation.method == "balance()" ? 1000 : try invocation.proceed()
+    }
+}
+
+fn ledger(_ interceptors: (any Interceptor)[>..]) -> any Ledger {
+    var services = ServiceCollection()
+    services.addTransient((any Ledger).self) { _scope in Book() }
+    services.intercept((any Ledger).self, by: InterceptedLedger.self, with: interceptors)
+    return try! (try! services.build()).resolve((any Ledger).self)
+}
+
+@test
+fn eachCallGoesThroughTheInterceptorsTheFirstOutermost() {
+    let record = Record()
+    let book = ledger([Tracing { record: record, name: "a" }, Tracing { record: record, name: "b" }])
+    book.deposit(5, from: "cash")
+    assertEqual(book.balance(), 5)
+    assertEqual(record.all, "a:deposit(_:from:)2 b:deposit(_:from:)2 a:balance()0 b:balance()0")
+}
+
+@test
+fn anInterceptorMayAnswerItself() {
+    let book = ledger([Overriding()])
+    assertEqual(book.balance(), 1000)
+    book.deposit(1, from: "x")
+    assertEqual(try! book.withdraw(1), 0)
+}
+
+@test
+fn whatIsThrownGoesThroughAndMayBeTriedAgain() {
+    let book = ledger([Retrying { times: 2 }])
+    let error = expectThrows(TestError.self) { _ = try book.withdraw(3) }
+    assertEqual(error?.description() ?? "", "only 0")
+    expectThrows(LedgerError.Closed) { try book.close() }
+}
+
+@test
+async fn aCallThatWaitsGoesThroughInterceptAsync() {
+    let record = Record()
+    let book = ledger([Tracing { record: record, name: "t" }, Retrying { times: 1 }])
+    assertEqual(await book.audit("books"), "audited books")
+    assertEqual(record.all, "t:async audit(_:)")
+}
+
+@test
+fn aClosureThatEscapesIsPassedOn() {
+    let record = Record()
+    let book = ledger([])
+    book.subscribe { total in record.add("\(total)") }
+    book.deposit(2, from: "a")
+    assertEqual(record.all, "2")
+}
+
+@test
+fn anInvocationSaysWhatIsCalled() {
+    let invocation = Invocation((any Ledger).self, "balance()", [1, "a"], through: []) { 3 }
+    expect(invocation.service == (any Ledger).self)
+    expect(!invocation.isAsync)
+    assertEqual(invocation.arguments.count, 2)
+    assertEqual(try! invocation.returning(Int.self), 3)
+}
+
+@test
+async fn aCallThatDoesNotWaitMayBeProceededAsync() {
+    let invocation = Invocation(Int.self, "n()", [], through: [Tracing { record: Record(), name: "x" }]) { 4 }
+    assertEqual(try! await invocation.returningAsync(Int.self), 4)
+    let waiting = Invocation(Int.self, "w()", [], through: [], waiting: { 5 })
+    expect(waiting.isAsync)
+    assertEqual(try! await waiting.returningAsync(Int.self), 5)
+}
+
+// Says nothing of itself: each call goes on.
+struct Passing: Interceptor { }
+
+@test
+fn anInterceptorThatSaysNothingGoesOn() {
+    let book = ledger([Passing()])
+    book.deposit(3, from: "x")
+    assertEqual(book.balance(), 3)
+}

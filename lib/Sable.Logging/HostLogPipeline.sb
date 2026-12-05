@@ -1,0 +1,117 @@
+module Sable.Logging
+
+import Sable.Concurrency
+import Sable.Configuration
+import Sable.Diagnostics
+import Sable.Hosting
+
+extension ApplicationBuilder {
+    /// The host's loggers write to a pipeline (Serilog's `UseSerilog`),
+    /// made as the host is built: from the configuration's section, in
+    /// `LoggerConfiguration.from`'s shape, where there is one, then by
+    /// `configure`. It is `Log.logger` too. Its minimum level follows the
+    /// section's `MinimumLevel` as the configuration is reloaded; it is
+    /// flushed and closed once the host has stopped, its last lines in it.
+    /// The host's own filters (`Logging:LogLevel`) are passed first.
+    ///
+    /// ```sable
+    /// let sink = InMemoryEventSink()
+    /// let builder = ApplicationBuilder()
+    /// builder.options.handleSignals = false
+    /// builder.configuration.addValues(["Serilog:Properties:App": "orders"])
+    /// builder.useLogPipeline { $0.writeTo(sink) }
+    /// let host = try! await builder.build()
+    /// host.logging.logger("orders").info("placed")
+    /// _ = host.lifetime.started.register { host.lifetime.requestStop() }
+    /// try! await host.run()
+    /// assert(sink.messages.contains("placed") && sink.messages.contains("stopped"))
+    /// assert(sink.events[0].property("App") == .Text("orders"))
+    /// ```
+    public mutating fn useLogPipeline(
+        section name: String = "Serilog", settings: LogSettings = LogSettings(), _ configure: @escaping (LoggerConfiguration) -> LoggerConfiguration = { $0 }
+    ) {
+        let deferred = DeferredLogSink()
+        logging.sinks = [deferred]
+        services.add("logging") { context in
+            let section = context.configuration.section(name)
+            let levels = LevelSwitch(try LoggerConfiguration.defaultLevel(section) ?? .Info)
+            let configured = try LoggerConfiguration.from(section, settings: settings).levelSwitch(levels)
+            let pipeline = configure(configured).create()
+            deferred.set(pipeline)
+            Log.set(pipeline)
+            let configuration = context.configuration
+            context.lifetime.onReload {
+                if let level = try? LoggerConfiguration.defaultLevel(configuration.section(name)) {
+                    levels.minimumLevel = level ?? .Info
+                }
+            }
+
+            context.lifetime.onStopped {
+                await pipeline.close()
+            }
+            return DeferredLogSink.Service()
+        }
+    }
+}
+
+extension LoggerConfiguration {
+    // The section's minimum level, a level or its `Default`; none where it
+    // says none.
+    static fn defaultLevel(_ section: ConfigurationSection) throws(ConfigurationError) -> Level? {
+        let minimum = section.section("MinimumLevel")
+        let named = minimum.value == none ? minimum.section("Default") : minimum
+        guard let text = named.value else {
+            return none
+        }
+
+        return try LoggerConfiguration.level(text, named, section.path)
+    }
+}
+
+// The sink the host's loggers are given before the pipeline is made: what
+// is written before then is kept, up to a limit, and given to it once it is.
+@immutable
+final class DeferredLogSink: LogSink {
+    let state: Mutex<DeferredLogState> = Mutex(DeferredLogState())
+
+    fn write(_ record: LogRecord) {
+        let target: LogPipeline? = state.withLock { kept in
+            if kept.pipeline == none && kept.early.count < 1000 {
+                kept.early.append(record)
+            }
+
+            return kept.pipeline
+        }
+
+        target?.sink.write(record)
+    }
+
+    fn flush() {
+        state.withLock { $0.pipeline }?.flushNow()
+    }
+
+    fn set(_ pipeline: LogPipeline) {
+        let early = state.withLock { kept in
+            kept.pipeline = pipeline
+            let all = kept.early
+            kept.early = []
+            return all
+        }
+
+        for record in early {
+            pipeline.sink.write(record)
+        }
+    }
+
+    // The host's service of the pipeline: made as the host is built, its
+    // work done then.
+    @immutable
+    final class Service: HostedService {
+        async fn run(cancellation: CancellationToken) throws { }
+    }
+}
+
+struct DeferredLogState {
+    var pipeline: LogPipeline? = none
+    var early: LogRecord[>..] = []
+}

@@ -76,6 +76,10 @@ _Noreturn static void stop_trapped(void) {
     __builtin_trap();
 }
 
+// There is no crash reporter to keep quiet: the engine says the trap.
+static void expect_trap(void) {
+}
+
 static void platform_start(void) {
 }
 
@@ -541,6 +545,12 @@ static void reactor_wake(void) {
     reactor_woken = true;
 }
 
+static void reactor_arm(PlatformSocket socket, void *key, int events) {
+    (void)socket;
+    (void)key;
+    (void)events;
+}
+
 // ---- Sockets -----------------------------------------------------------------
 
 // TCP and UDP over IPv4 and IPv6; never Unix domain sockets, multicast,
@@ -821,7 +831,12 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
     }
 }
 
-static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address) {
+static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn, int64_t segment) {
+    (void)ecn;
+    if (segment > 0) {
+        return socket_fail_as(NET_ERROR_UNSUPPORTED);
+    }
+
     struct sockaddr_storage to;
     socklen_t length = 0;
     if (address->family != NET_NONE) {
@@ -848,7 +863,9 @@ static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t 
 // whether it was. One thread, so the room is the runtime's own.
 static char datagram_room[65536];
 
-static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated) {
+static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn, int64_t *segment) {
+    *ecn = 0;
+    *segment = 0;
     for (;;) {
         struct sockaddr_storage address;
         socklen_t length = sizeof address;
@@ -1038,6 +1055,12 @@ static int reactor_wait(ReactorEvent *events, int capacity, int64_t until) {
 static void reactor_wake(void) {
 }
 
+static void reactor_arm(PlatformSocket socket, void *key, int events) {
+    (void)socket;
+    (void)key;
+    (void)events;
+}
+
 // WASI preview 1 can only accept on a socket the engine opened for the
 // program; it cannot open one, nor resolve a name.
 static int socket_fail_as(int kind) {
@@ -1101,15 +1124,19 @@ static int64_t socket_write(PlatformSocket socket, const void *bytes, int64_t si
     return socket_unsupported();
 }
 
-static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address) {
+static int64_t socket_send_to(PlatformSocket socket, const void *bytes, int64_t size, const PlatformAddress *address, uint8_t ecn, int64_t segment) {
+    (void)segment;
     (void)socket;
     (void)bytes;
     (void)size;
     (void)address;
+    (void)ecn;
     return socket_unsupported();
 }
 
-static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated) {
+static int64_t socket_receive(PlatformSocket socket, void *bytes, int64_t size, PlatformAddress *from, bool *truncated, uint8_t *ecn, int64_t *segment) {
+    (void)ecn;
+    (void)segment;
     (void)socket;
     (void)bytes;
     (void)size;
@@ -1173,6 +1200,20 @@ static int host_resolve(const char *host, int family, PlatformAddress **addresse
     return -1;
 }
 #endif
+
+// WASI has no sendfile, and hands no socket down by descriptor.
+static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_t offset, int64_t count) {
+    (void)socket;
+    (void)file;
+    (void)offset;
+    (void)count;
+    return socket_unsupported();
+}
+
+static PlatformSocket socket_adopt(int64_t descriptor) {
+    (void)descriptor;
+    return socket_unsupported();
+}
 
 static int interfaces_list(PlatformInterface **interfaces) {
     *interfaces = NULL;

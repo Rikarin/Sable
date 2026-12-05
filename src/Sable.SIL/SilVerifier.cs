@@ -257,13 +257,13 @@ public static partial class SilVerifier {
             case StoreWeakInst weak when weak.Address.Type is not AddressType { Pointee: WeakStorageType storage } || storage.Optional != weak.Value.Type:
                 return $"store_weak of {weak.Value.Type} to {weak.Address.Type}";
 
-            case StoreUnownedInst unowned when unowned.Address.Type is not AddressType { Pointee: UnownedStorageType storage } || storage.Referent != unowned.Value.Type:
+            case StoreUnownedInst unowned when unowned.Address.Type is not AddressType { Pointee: UnownedStorageType storage } || storage.Value != unowned.Value.Type:
                 return $"store_unowned of {unowned.Value.Type} to {unowned.Address.Type}";
 
             case WeakCopyValueInst weak when weak.Value.Type is not EnumType { Cases: [("Some", ClassType), ("None", null)] }:
                 return $"weak_copy_value of {weak.Value.Type}, which is no optional class reference";
 
-            case UnownedCopyValueInst unowned when unowned.Value.Type is not ClassType:
+            case UnownedCopyValueInst unowned when unowned.Storage is { } storage ? storage.Value != unowned.Value.Type : unowned.Value.Type is not ClassType:
                 return $"unowned_copy_value of {unowned.Value.Type}, which is no class reference";
 
             case StrongCopyWeakValueInst weak when weak.Value.Type is not WeakStorageType:

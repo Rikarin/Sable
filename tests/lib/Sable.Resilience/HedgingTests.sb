@@ -1,0 +1,98 @@
+module HedgingTests
+
+// The hedging strategy (Sable.Resilience), on a TestClock: run with
+//     tools/stdlib-coverage.sh Sable.Resilience
+
+import Sable.Concurrency
+import Sable.Resilience
+import Sable.Testing
+import Sable.Time
+
+import ResilienceSupport
+
+@test
+fn aSlowCallIsHedgedAndTheFirstAnswerWins() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let pipeline = ResiliencePipelineBuilder<String>(name: "h", clock: clock)
+        .addHedging(HedgingOptions<String>(maxHedgedAttempts: 2, delay: Duration.seconds(1)))
+        .onEvent(events.add)
+        .build()
+    let calls = Atomic(0)
+    let cancelled = Atomic(0)
+    let answer = Task.spawn {
+        try! await pipeline.execute {
+            // The first takes a minute, the second ten seconds.
+            let wait = calls.add(1) == 0 ? Duration.minutes(1) : Duration.seconds(10)
+            do {
+                try await clock.sleep(for: wait)
+            } catch {
+                _ = cancelled.add(1)
+                throw error
+            }
+
+            return "after \(wait)"
+        }
+    }
+
+    await clock.advance(by: Duration.seconds(11))
+    assertEqual(await answer.value, "after 10s")
+    assertEqual(calls.load(), 3)
+    assertEqual(cancelled.load(), 2)
+    assertEqual(events.text, "Hedging.OnHedging#1, Hedging.OnHedging#2")
+}
+
+@test
+fn aQuickCallIsNotHedged() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addHedging()
+        .onEvent(events.add)
+        .build()
+    assertEqual(try! await pipeline.execute { 1 }, 1)
+    assertEqual(events.text, "")
+}
+
+@test
+fn aFailedAttemptStartsTheNextAtOnce() async {
+    let clock = TestClock()
+    let discarded = Atomic(0)
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addHedging(HedgingOptions<Int>(maxHedgedAttempts: 2, delay: none, shouldHandle: { $0.isFailure || $0.ok == 0 }))
+        .onDiscard { _value in _ = discarded.add(1) }
+        .build()
+    let calls = Atomic(0)
+    let value = try! await pipeline.execute {
+        let n = calls.add(1)
+        if n == 0 {
+            throw Broken.Down
+        }
+
+        return n == 1 ? 0 : 7
+    }
+
+    assertEqual(value, 7)
+    assertEqual(calls.load(), 3)
+    assertEqual(discarded.load(), 1)
+}
+
+@test
+fn whenEveryAttemptFailsTheLastIsThrown() async {
+    let clock = TestClock()
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addHedging(HedgingOptions<Int>(maxHedgedAttempts: 2, delay: Duration.seconds(1)))
+        .build()
+    let calls = Atomic(0)
+    let result = Task.spawn {
+        await pipeline.executeOutcome {
+            let n = calls.add(1)
+            try await clock.sleep(for: Duration.seconds(5))
+            throw Bad(n)
+        }
+    }
+
+    await clock.advance(by: Duration.seconds(10))
+    assertEqual((await result.value).error as? Bad, Bad(2))
+    assertEqual(calls.load(), 3)
+}

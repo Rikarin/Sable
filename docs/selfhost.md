@@ -109,6 +109,19 @@ bytes rather than text (no file the compiler carries needs them), and
 `#embed` in a file of the standard library itself, which is no file on disk
 inside the compiler (S3690).
 
+## The baseline
+
+`tools/selfhost/baseline.py` measures a compiler's wall time and peak memory:
+`sable check` of five library modules, a program's SIL and IR at `-O0` and
+`-O2` with the library known, a first build in an empty cache and the next,
+a body edit and an interface edit in a 30-package workspace
+(tools/incremental), and with `--lsp` the language server's latencies
+(tools/Sable.LspBench, `--server` for any compiler's). By default it measures
+the C# driver as it is released (Release, ReadyToRun, self-contained), and
+`--record` appends to `benchmarks/selfhost/history.tsv`, where the Sable
+compiler's rows are compared with the C# one's of the same platform. The
+*Benchmarks* workflow's `compiler` job records the C# compiler's on each run.
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts

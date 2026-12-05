@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""The compile time and memory the compiler written in Sable is held to (#496).
+
+    tools/selfhost/baseline.py [--compiler <sable>] [--runs N] [--lsp] [--record] [name ...]
+
+Measures a compiler's wall time and peak memory (the process's largest
+resident set, or working set on Windows) on what a user waits for:
+
+    check-<Module>      sable check lib/<Module>: a module's own files, bound
+                        and checked whole (front end only)
+    sil-O0, sil-O2      sable dump sil examples/06-shop.sb: parse, bind, lower
+                        and the passes, with the library known to check
+    ir-O0, ir-O2        the same through to LLVM IR (no clang)
+    hello-cold          sable build examples/01-hello.sb in an empty
+                        SABLE_HOME: the library's unit and the runtime built
+                        into the cache first (clang's time is in it)
+    hello-warm          the same again, the cache warm
+    incremental-body    a function body edited in the middle package of a
+                        30-package workspace (tools/incremental/genworkspace.py),
+                        rebuilt
+    incremental-api     a public function added to it, rebuilt
+    lsp-*               with --lsp, tools/Sable.LspBench's latencies, from its
+                        output (milliseconds only)
+
+The compiler is the one given, or the C# driver published as it is released
+(Release, ReadyToRun, self-contained) into a scratch directory. Each measure
+is run --runs times (default 3) and the fastest kept, with its memory.
+
+--record appends a row per measure to benchmarks/selfhost/history.tsv: the
+date, the commit (`+` for uncommitted changes), which compiler, the OS and
+architecture, the measure, milliseconds and peak megabytes. The Sable
+compiler's rows are compared with the C# one's of the same OS: no slower and
+no bigger (#496, "No slower, no bigger").
+"""
+
+import argparse
+import datetime
+import os
+import pathlib
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+HISTORY = ROOT / "benchmarks" / "selfhost" / "history.tsv"
+HEADER = "date\tcommit\tcompiler\tplatform\tmeasure\tms\tpeak_mb\n"
+MODULES = ["Sable.Core", "Sable.Collections", "Sable.Text", "Sable.Serialize", "Sable.Net.Http"]
+
+
+def commit():
+    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    return head + ("+" if dirty else "")
+
+
+def rid():
+    machine = platform.machine().lower()
+    arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
+    system = {"Windows": "win", "Darwin": "osx", "Linux": "linux"}[platform.system()]
+    return f"{system}-{arch}"
+
+
+def publish(directory):
+    """The C# driver as release.yml packages it: Release, ReadyToRun, self-contained."""
+    subprocess.run(["dotnet", "publish", str(ROOT / "src" / "Sable.Driver"), "-c", "Release", "-r", rid(), "--self-contained",
+                    "-p:PublishReadyToRun=true", "-m:2", "-o", str(directory), "--nologo", "-v", "quiet"], check=True)
+    return str(directory / ("sable.exe" if os.name == "nt" else "sable"))
+
+
+def peak_of_windows(handle):
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+    counters = Counters()
+    counters.cb = ctypes.sizeof(Counters)
+    psapi = ctypes.WinDLL("psapi")
+    psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    if not psapi.GetProcessMemoryInfo(wintypes.HANDLE(int(handle)), ctypes.byref(counters), counters.cb):
+        return 0.0
+    return counters.PeakWorkingSetSize / (1024 * 1024)
+
+
+def run(arguments, cwd, environment):
+    """Runs a command to its end: (milliseconds, peak megabytes, exit code, output)."""
+    start = time.perf_counter()
+    process = subprocess.Popen(arguments, cwd=cwd, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if os.name == "nt":
+        output, _ = process.communicate()
+        elapsed = (time.perf_counter() - start) * 1000
+        return elapsed, peak_of_windows(process._handle), process.returncode, output
+    # POSIX: wait4 says the child's own peak (kilobytes on Linux, bytes on macOS).
+    output = process.stdout.read()
+    _, status, usage = os.wait4(process.pid, 0)
+    elapsed = (time.perf_counter() - start) * 1000
+    process.returncode = os.waitstatus_to_exitcode(status)
+    scale = 1024 * 1024 if sys.platform == "darwin" else 1024
+    return elapsed, usage.ru_maxrss / scale, process.returncode, output
+
+
+class Measures:
+    def __init__(self, sable, runs, selected):
+        self.sable = sable
+        self.runs = runs
+        self.selected = selected
+        self.results = []
+
+    def wanted(self, name):
+        return not self.selected or any(name.startswith(s) for s in self.selected)
+
+    def environment(self, home):
+        environment = dict(os.environ)
+        environment["SABLE_HOME"] = str(home)
+        environment.pop("SABLE_GENERICS", None)
+        return environment
+
+    def measure(self, name, arguments, cwd, home, prepare=None, runs=None):
+        if not self.wanted(name):
+            return
+        best = None
+        for _ in range(runs or self.runs):
+            if prepare:
+                prepare()
+            ms, peak, code, output = run([self.sable, *arguments], cwd, self.environment(home))
+            if code not in (0, 1):
+                sys.stderr.write(output.decode("utf-8", errors="replace")[-4000:])
+                sys.exit(f"baseline: {name} failed with exit code {code}")
+            if best is None or ms < best[0]:
+                best = (ms, peak)
+        self.results.append((name, best[0], best[1]))
+        print(f"{name:24} {best[0]:10.0f} ms {best[1]:8.0f} MB", flush=True)
+
+
+def measure_all(measures, scratch, lsp):
+    warm = scratch / "home-warm"
+    # The library known to check, and the runtime built, before what is warm.
+    run([measures.sable, "build", str(ROOT / "examples" / "01-hello.sb"), "-o", str(scratch / "hello-prime")], ROOT, measures.environment(warm))
+    run([measures.sable, "dump", "ir", "examples/06-shop.sb", "-O2"], ROOT, measures.environment(warm))
+
+    for module in MODULES:
+        measures.measure(f"check-{module}", ["check", f"lib/{module}"], ROOT, warm)
+    for level in ("0", "2"):
+        measures.measure(f"sil-O{level}", ["dump", "sil", "examples/06-shop.sb", f"-O{level}"], ROOT, warm)
+        measures.measure(f"ir-O{level}", ["dump", "ir", "examples/06-shop.sb", f"-O{level}"], ROOT, warm)
+
+    cold = scratch / "home-cold"
+    measures.measure("hello-cold", ["build", str(ROOT / "examples" / "01-hello.sb"), "-o", str(scratch / "hello-cold")], ROOT, cold,
+                     prepare=lambda: shutil.rmtree(cold, ignore_errors=True), runs=1)
+    measures.measure("hello-warm", ["build", str(ROOT / "examples" / "01-hello.sb"), "-o", str(scratch / "hello-warm")], ROOT, cold)
+
+    if measures.wanted("incremental"):
+        workspace = scratch / "workspace"
+        subprocess.run([sys.executable, str(ROOT / "tools" / "incremental" / "genworkspace.py"), str(workspace), "--packages", "30"], check=True, stdout=subprocess.DEVNULL)
+        app = workspace / "app"
+        home = scratch / "home-incremental"
+        run([measures.sable, "build"], app, measures.environment(home))
+        sources = sorted((workspace / "pkg15").rglob("*.sb"))
+        target = next(s for s in sources if "fn area" in s.read_text(encoding="utf-8"))
+        original = target.read_text(encoding="utf-8")
+        edits = iter(range(1000))
+
+        def body():
+            # A new constant in a body: the package's interface is unchanged.
+            target.write_text(original.replace("case .Dot(let x) => x", f"case .Dot(let x) => x + {next(edits)}", 1), encoding="utf-8")
+
+        def api():
+            target.write_text(original + f"\npublic fn added{next(edits)}() -> Int {{ return 1 }}\n", encoding="utf-8")
+
+        measures.measure("incremental-body", ["build"], app, home, prepare=body)
+        measures.measure("incremental-api", ["build"], app, home, prepare=api)
+        target.write_text(original, encoding="utf-8")
+
+    if lsp and measures.wanted("lsp"):
+        done = subprocess.run(["dotnet", "run", "-c", "Release", "--project", str(ROOT / "tools" / "Sable.LspBench"), "--", "--files", "60", "--server", measures.sable],
+                              cwd=ROOT, capture_output=True, text=True)
+        print(done.stdout)
+        # Its report's lines: '  <name> n=<count>  p50 <ms> ms  p95 <ms> ms  p99 ...'.
+        for name, p50, p95 in re.findall(r"^\s+(\S+)\s+n=\s*\d+\s+p50\s+([0-9.]+) ms\s+p95\s+([0-9.]+) ms", done.stdout, re.MULTILINE):
+            measures.results.append((f"lsp-{name}-p50", float(p50), 0.0))
+            measures.results.append((f"lsp-{name}-p95", float(p95), 0.0))
+        first = re.search(r"first diagnostics: ([0-9]+) ms", done.stdout)
+        if first:
+            measures.results.append(("lsp-first-diagnostics", float(first.group(1)), 0.0))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--compiler", help="the sable to measure (default: the C# driver published as released)")
+    parser.add_argument("--name", help="what the compiler is called in the record (default: csharp-r2r, or the file's name)")
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--lsp", action="store_true", help="also measure the language server with tools/Sable.LspBench")
+    parser.add_argument("--record", action="store_true", help="append the results to benchmarks/selfhost/history.tsv")
+    parser.add_argument("names", nargs="*", help="measures to run, by prefix (default: all)")
+    options = parser.parse_args()
+
+    with tempfile.TemporaryDirectory(prefix="sable-baseline-") as directory:
+        scratch = pathlib.Path(directory)
+        sable = options.compiler or publish(scratch / "sable")
+        name = options.name or ("csharp-r2r" if options.compiler is None else pathlib.Path(options.compiler).stem)
+        measures = Measures(sable, options.runs, options.names)
+        measure_all(measures, scratch, options.lsp)
+
+    if options.record:
+        HISTORY.parent.mkdir(parents=True, exist_ok=True)
+        new = not HISTORY.exists()
+        date = datetime.date.today().isoformat()
+        where = f"{platform.system().lower()}-{platform.machine().lower()}"
+        with HISTORY.open("a", encoding="utf-8", newline="\n") as history:
+            if new:
+                history.write(HEADER)
+            for measure, ms, peak in measures.results:
+                history.write(f"{date}\t{commit()}\t{name}\t{where}\t{measure}\t{ms:.0f}\t{peak:.0f}\n")
+
+
+if __name__ == "__main__":
+    main()

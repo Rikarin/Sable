@@ -8,7 +8,7 @@ using System.Text.Json.Nodes;
 // Completion latency of `sable lsp` on a generated 200,000-line project
 // (docs/04 Phase 5's exit criterion: < 50 ms at p95).
 //
-//   dotnet run -c Release --project tools/Sable.LspBench [-- --files 180 --sites 24]
+//   dotnet run -c Release --project tools/Sable.LspBench [-- --files 180 --sites 24 --server <sable>]
 //
 // It writes a multi-file, multi-module project to a temporary folder,
 // starts `sable lsp` as a separate process, as an editor does, opens one
@@ -27,8 +27,13 @@ var root = Path.Combine(Path.GetTempPath(), "sable-lsp-bench", Guid.NewGuid().To
 var lines = Generate(root, files);
 Console.WriteLine($"project: {files} files, {lines:N0} lines, in {root}");
 
-var sable = Path.Combine(AppContext.BaseDirectory, "sable.dll");
-using var server = Process.Start(new ProcessStartInfo("dotnet", [sable, "lsp"]) {
+// '--server <sable>': another compiler's server, such as one written in
+// Sable (tools/selfhost/baseline.py); the one built beside this by default.
+var serverIndex = Array.IndexOf(args, "--server");
+var serverStart = serverIndex >= 0 && serverIndex + 1 < args.Length
+    ? new ProcessStartInfo(args[serverIndex + 1], ["lsp"])
+    : new ProcessStartInfo("dotnet", [Path.Combine(AppContext.BaseDirectory, "sable.dll"), "lsp"]);
+using var server = Process.Start(new ProcessStartInfo(serverStart.FileName, serverStart.ArgumentList) {
     RedirectStandardInput = true,
     RedirectStandardOutput = true,
     RedirectStandardError = true,

@@ -132,6 +132,25 @@ public final class Binder {
     /// What the assignment being bound stores to, its parentheses taken off.
     var storeTarget: SyntaxNode? = none
 
+    /// The defaults being put into a call around this one, each where it
+    /// is declared and what it is the default of.
+    var defaultsBeingBound: DefaultBeingBound[>..] = []
+
+    /// The first of 'defaultsBeingBound' is the declaration this binder
+    /// binds, not a call that left it off.
+    var bindsDeclaredDefault: Bool = false
+
+    /// The binder whose call started 'defaultsBeingBound', and that call:
+    /// where a cycle is reported.
+    var defaultOrigin: Binder? = none
+    var defaultOriginCall: SyntaxNode? = none
+
+    /// What the declaration's generic parameters are in the call a default
+    /// is put into: 'var q: Q<E> = Q<E>()', left off an 'S<Int>''s
+    /// initialiser, makes a 'Q<Int>'. Every type the default names is read
+    /// through it.
+    var typeArguments: TypeSubstitution? = none
+
     // Statements
 
     /// How many loops the statement being bound is inside.
@@ -467,9 +486,6 @@ public final class Binder {
     }
 
     /// Binds a stored member's initialiser against its declared type.
-    ///
-    /// TODO(#496): FirstSelfUse's check, that a field's initial value does
-    /// not use self.
     public fn bindInitializer(_ value: ExpressionSyntax, _ expected: TypeSymbol) -> BoundExpression {
         pushScope()
         var result = bindExpression(value, expectedType: expected.isError ? none : expected)
@@ -477,8 +493,124 @@ public final class Binder {
             result = convert(result, expected, value.node)
         }
 
+        // A stored field's initial value is stored before the initialiser's
+        // body runs, in declaration order, when the other fields may hold
+        // nothing yet: 'var x: Int = y' would read a 'y' not yet there. A
+        // lazy one is computed on its first read, from a finished instance.
+        // One written 'lazy' that cannot be (S3113) has said enough.
+        if let field = containingSymbol as? FieldSymbol, !field.isStatic, !field.isLazy, !Binder.writtenLazy(field), let (use, what) = Binder.firstSelfUse(result) {
+            error(.ERR_UseBeforeAssignment, use.syntax.span, "\(what) is used here before the instance exists: a field's initial value cannot use 'self'")
+        }
+
         popScope()
         return result
+    }
+
+    /// Whether a field's declaration says 'lazy'.
+    static fn writtenLazy(_ field: FieldSymbol) -> Bool {
+        guard field.declaringSyntax.count > 0, let declaration = FieldDeclarationSyntax.cast(field.declaringSyntax[0]) else {
+            return false
+        }
+
+        return Symbol.hasModifier(declaration.modifiers, .LazyKeyword)
+    }
+
+    /// The first place a bound tree uses self, explicitly or not, and how
+    /// to name it.
+    static fn firstSelfUse(_ node: BoundNode) -> (BoundNode, String)? {
+        if let access = node as? BoundFieldAccess, access.receiver is BoundSelfAccess {
+            return (node, "'\(access.field.name)'")
+        }
+
+        if let call = node as? BoundCall, call.receiver == none, !call.function.isStatic, call.function.functionKind == .Ordinary, call.function.containingSymbol is NamedTypeSymbol || call.function.containingSymbol is ExtensionSymbol {
+            return (node, "'\(call.function.name)'")
+        }
+
+        if node is BoundSelfAccess {
+            return (node, "'self'")
+        }
+
+        if node is BoundSuperAccess {
+            return (node, "'super'")
+        }
+
+        for child in node.children {
+            if let found = firstSelfUse(child) {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    // -----------------------------------------------------------------------
+    // Defaults put into a call
+    // -----------------------------------------------------------------------
+
+    /// Makes this the binder of a parameter's default value or a stored
+    /// field's initial value, as declared: a default that needs itself is
+    /// reported here, once, rather than at every call that leaves it off.
+    public fn forDeclaredDefault(_ owner: Symbol) -> Binder {
+        if owner.declaringSyntax.count == 1 {
+            defaultsBeingBound = [DefaultBeingBound(owner.declaringSyntax[0], owner.name)]
+            bindsDeclaredDefault = true
+        }
+
+        return self
+    }
+
+    /// True when the default declared at 'key' is already being put in
+    /// further out: a call in it leaves it off again ('var b: Int = S(a:
+    /// 2).b' in S, or two functions whose defaults call each other), so it
+    /// has no value to put in (S3412). The declaration's own binder reports
+    /// it; a call elsewhere just gets an error in its place.
+    fn alreadyDefaulting(_ call: SyntaxNode, _ name: String, _ key: SyntaxNode) -> Bool {
+        guard let at = defaultsBeingBound.firstIndex(where: { $0.key == key }) else {
+            return false
+        }
+
+        let origin = defaultOrigin ?? self
+        let originCall = defaultOriginCall ?? call
+        if at == 0 && origin.bindsDeclaredDefault && !origin.diagnosticBag.items.contains(where: { $0.code == .ERR_DefaultValueCycle && $0.span == originCall.span }) {
+            var names: String[>..] = []
+            for being in defaultsBeingBound {
+                names.append("'\(being.name)'")
+            }
+
+            names.append("'\(name)'")
+            origin.error(
+                .ERR_DefaultValueCycle,
+                originCall.span,
+                "the default value of '\(name)' needs itself (\(names.joined(separator: " → "))): a default is put into each call that leaves it off, so this one would be put in without end"
+            )
+        }
+
+        return true
+    }
+
+    /// A binder for the default declared at 'key', put in at 'call': it
+    /// knows every default being put in around it.
+    fn within(_ inner: Binder, _ call: SyntaxNode, _ key: SyntaxNode, _ name: String, _ typeArguments: TypeSubstitution? = none) -> Binder {
+        inner.defaultsBeingBound = defaultsBeingBound
+        inner.defaultsBeingBound.append(DefaultBeingBound(key, name))
+        inner.defaultOrigin = defaultOrigin ?? self
+        inner.defaultOriginCall = defaultOriginCall ?? call
+        if let arguments = typeArguments, !arguments.isEmpty {
+            inner.typeArguments = arguments
+        } else {
+            inner.typeArguments = none
+        }
+
+        return inner
+    }
+
+    /// A type written in the code being bound, as 'typeArguments' has it.
+    fn sub(_ type: TypeSymbol) -> TypeSymbol {
+        if let arguments = typeArguments {
+            return arguments.apply(type)
+        }
+
+        return type
     }
 
     // -----------------------------------------------------------------------
@@ -726,7 +858,7 @@ public final class Binder {
 
         var declaredType: TypeSymbol? = none
         if let annotation = declarator.typeAnnotation {
-            declaredType = compilation.typeBinder.bindType(annotation.type, containingSymbol, scope)
+            declaredType = sub(compilation.typeBinder.bindType(annotation.type, containingSymbol, scope))
         }
 
         // 'async let x = f()': the initial value is a child task's work,
@@ -740,8 +872,7 @@ public final class Binder {
         if let initSyntax = declarator.initializer {
             if isAsyncLet {
                 let child = bindAsyncLetChild(initSyntax.value, declaredType)
-                // TODO(#496): CheckTaskCaptures(child, "'async let'"),
-                // src/Sable.Symbols/Binder.cs:3294.
+                checkTaskCaptures(child, "'async let'")
                 initializer = child
             } else {
                 var value = bindExpression(initSyntax.value, expectedType: declaredType)
@@ -1543,7 +1674,52 @@ public final class Binder {
             return "expected '\(wanted)' but found '\(actual)'"
         }
 
-        // TODO(#496): two 'some P' of different origins (DescribeOpaqueOrigin).
+        // Two functions' 'some Shape' results are two types that print
+        // alike: each is told apart by what chose its hidden type.
+        if let wantedOpaque = target as? OpaqueTypeSymbol, let foundOpaque = found as? OpaqueTypeSymbol {
+            let why = wantedOpaque.origin === foundOpaque.origin ? "each choice of its type parameters gives a type of its own" : "each function's or variable's '\(wanted)' is a type of its own"
+            return "expected the '\(wanted)' \(Binder.describeOpaqueOrigin(wantedOpaque)) but found the one \(Binder.describeOpaqueOrigin(foundOpaque)); \(why)"
+        }
+
         return "expected '\(wanted)' but found a different type also written '\(actual)'"
+    }
+
+    static fn describeOpaqueOrigin(_ opaque: OpaqueTypeSymbol) -> String {
+        // 'make(1)' and 'make("x")' return two types from one function.
+        var context = ""
+        if !opaque.context.isEmpty {
+            var parts: String[>..] = []
+            for parameter in opaque.context.parameters {
+                parts.append("\(parameter.name) = \(opaque.context.lookup(parameter)!.toDisplayString())")
+            }
+
+            context = " with " + parts.joined(separator: ", ")
+        }
+
+        if let function = opaque.origin as? FunctionSymbol {
+            if let owner = function.containingSymbol as? TypeSymbol {
+                return "returned by '\(owner.name).\(function.name)()'\(context)"
+            }
+
+            return "returned by '\(function.name)()'\(context)"
+        }
+
+        if let local = opaque.origin as? LocalSymbol {
+            return "of '\(local.name)'"
+        }
+
+        return "of a parameter"
+    }
+}
+
+/// A default being put into a call: where it is declared, and what it is
+/// the default of.
+struct DefaultBeingBound {
+    let key: SyntaxNode
+    let name: String
+
+    init(_ key: SyntaxNode, _ name: String) {
+        self.key = key
+        self.name = name
     }
 }

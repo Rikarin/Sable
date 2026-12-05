@@ -10,8 +10,8 @@ module Compiler.Symbols
 // TODO(#496): not ported yet, each where it would go: 'r.toOwned()' of a
 // reference (OwnedCopy), 'move(x)' as a call (MoveWrittenAsCall), an open
 // '@flags' arrays, 'some P' parameters,
-// what a call marks for actors and Sendable, and the checks on what a
-// default or a call may use (ReportUnmetDerivation, Copyability).
+// and the checks on what a
+// default or a call may use (ReportUnmetDerivation).
 
 import Compiler.Syntax
 import Sable.Collections
@@ -938,7 +938,26 @@ extension Binder {
             }
         }
 
-        // TODO(#496): UnmetByOwner, Copyability.Refusal.
+        // What only a closure said was not known as the overload was chosen.
+        if !uninferred, let unmet = unmetByOwner(resolved, substitution, settled: true) {
+            let what = resolved.functionKind == .Initializer ? "this initialiser" : "'\(resolved.name)'"
+            error(.ERR_DoesNotConform, syntax.span, "'\(resolved.containingSymbol?.name ?? "")' has \(what) only where \(unmet)")
+        }
+
+        // A type parameter is Copyable unless it says '~Copyable': a
+        // move-only argument is refused here, at the call, not later inside
+        // the body that copies it. An initialiser's are its type's.
+        var parametersOfCall = resolved.typeParameters
+        if resolved.functionKind == .Initializer, let constructedType = Binder.initializedType(resolved), constructedType.typeArguments.isEmpty {
+            parametersOfCall.append(contentsOf: constructedType.typeParameters)
+        }
+
+        let callee = resolved.functionKind == .Initializer ? resolved.containingSymbol?.name ?? "" : resolved.name
+        for typeParameter in parametersOfCall {
+            if let argument = substitution.lookup(typeParameter), let refusal = TypeBinder.copyabilityRefusal(typeParameter, argument, callee) {
+                error(.ERR_NoncopyableTypeArgument, syntax.span, refusal)
+            }
+        }
 
         if resolved.isMutating, let mutated = group.receiver, !mutated.type.isReferenceType, !mutated.isAssignable {
             error(.ERR_NotMutable, syntax.span, "'\(resolved.name)' is mutating, so it needs a value it can change")
@@ -983,13 +1002,29 @@ extension Binder {
 
         // An async generator's call only captures its arguments: what
         // waits is 'next()'.
-        //
-        // TODO(#496): a call that crosses into an actor waits too
-        // (CrossesIntoActor, src/Sable.Symbols/Binder.cs:6317), and what
-        // crosses into a task or an actor (CheckSendableClosure,
-        // CheckSendable).
         if resolved.isAsync && !resolved.isGenerator {
             markAsync(syntax.span, "'\(resolved.name)'")
+        } else if crossesIntoActor(resolved) {
+            markAsync(syntax.span, "'\(resolved.name)', isolated to \(Binder.onMainActor(resolved) ? "the main actor" : "its actor"),")
+        }
+
+        // A task's body runs alongside the code that made it: what it
+        // captures crosses.
+        if converted.count == resolved.parameters.count {
+            for i in 0..<converted.count {
+                if resolved.parameters[i].isSendable {
+                    checkSendableClosure(converted[i], "'\(resolved.name)'", scoped: ScopeChecker.isScopedSpawn(resolved))
+                }
+            }
+        }
+
+        // What goes into the actor, and what comes back out, crosses.
+        if crossesIntoActor(resolved) {
+            for i in 0..<converted.count {
+                checkSendable(converted[i].type, converted[i].syntax.span, "argument \(i + 1) of '\(resolved.name)'", resolved)
+            }
+
+            checkSendable(substitution.apply(resolved.returnType), syntax.span, "the result of '\(resolved.name)'", resolved)
         }
 
         var result = substitution.apply(resolved.returnType)
@@ -1117,13 +1152,14 @@ extension Binder {
     }
 
     /// A left-off parameter's default value, bound afresh for this call in
-    /// the file and the function that declare it.
-    ///
-    /// TODO(#496): a memberwise initialiser's field default (FieldDefault),
-    /// TODO(#496): a memberwise initialiser's field default (FieldDefault),
-    /// a default that needs itself (AlreadyDefaulting), and the
-    /// declaration's type arguments read through the call (Within, Sub).
+    /// the file and the function that declare it: the default names what
+    /// is visible there, not at the call. Its diagnostics were reported
+    /// once, with the declaration, so they are not reported again here.
     fn defaultArgument(_ call: SyntaxNode, _ parameter: ParameterSymbol, _ substitution: TypeSubstitution) -> BoundExpression? {
+        if let field = Binder.memberwiseField(parameter) {
+            return fieldDefault(call, field, substitution.apply(parameter.type), substitution)
+        }
+
         guard parameter.declaringSyntax.count == 1, let declared = ParameterSyntax.cast(parameter.declaringSyntax[0]), let clause = declared.defaultValue else {
             return none
         }
@@ -1147,8 +1183,35 @@ extension Binder {
             }
         }
 
-        let inner = Binder(compilation, fileScope, container)
+        if alreadyDefaulting(call, parameter.name, declared.node) {
+            return BoundError(call)
+        }
+
+        let inner = within(Binder(compilation, fileScope, container), call, declared.node, parameter.name, substitution)
         return inner.bindDefaultValue(clause.value, parameter, substitution.apply(parameter.type))
+    }
+
+    /// A field's initial value, as a memberwise initialiser left it to:
+    /// bound afresh in the file that declares the field, as a parameter's
+    /// default is. A lazy property's storage starts as none.
+    fn fieldDefault(_ call: SyntaxNode, _ field: FieldSymbol, _ type: TypeSymbol, _ typeArguments: TypeSubstitution? = none) -> BoundExpression? {
+        guard field.declaringSyntax.count == 1, let declaration = FieldDeclarationSyntax.cast(field.declaringSyntax[0]), let fileScope = compilation.fileScopeOf(declaration.node) else {
+            return none
+        }
+
+        if let property = field.backedProperty, property.isLazy {
+            return BoundLiteral(declaration.declarator.node, type, none)
+        }
+
+        guard let initializer = declaration.declarator.initializer else {
+            return none
+        }
+
+        if alreadyDefaulting(call, field.name, declaration.node) {
+            return BoundError(call)
+        }
+
+        return within(Binder(compilation, fileScope, field), call, declaration.node, field.name, typeArguments).bindInitializer(initializer.value, type)
     }
 
     /// A number written with literals and operators alone: 'U128(1 << 100)'.

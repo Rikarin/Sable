@@ -4,10 +4,8 @@ module Compiler.Symbols
 // binding them reports. What 'sable dump bound' reads (GetBoundRoots).
 //
 // TODO(#496): what is not here yet, each where the C# has it:
-// '@logMessage' bodies, parameters' default values (BindParameterDefaults),
-// the checks run on a body once it is bound (CompileTimeRules,
-// CheckForeignSignature, CheckConvenience, CheckTestFunctions, constant
-// folding), types declared inside bodies, and the questions the tooling
+// '@logMessage' bodies, the checks run on a body once it is bound
+// (CheckTestFunctions), the comptime blocks lowering runs (RecordComptime, GetComptimeBlocks), types declared inside bodies, and the questions the tooling
 // asks (GetSymbolOf of an expression, data and control flow).
 
 import Compiler.Syntax
@@ -147,10 +145,12 @@ public final class SemanticModel {
     }
 
     fn bindMember(_ member: SyntaxNode, _ scope: FileScope) {
+        checkUnsafeModifier(member)
         if let declaration = FunctionDeclarationSyntax.cast(member) {
             bindBody(member, declaration.body?.node, declaration.expressionBody?.node, scope)
         } else if let declaration = InitDeclarationSyntax.cast(member) {
             bindBody(member, declaration.body?.node, none, scope)
+            checkConvenience(declaration)
         } else if let declaration = DeinitDeclarationSyntax.cast(member) {
             bindBody(member, declaration.body?.node, none, scope)
         } else if let declaration = OperatorDeclarationSyntax.cast(member) {
@@ -186,10 +186,98 @@ public final class SemanticModel {
         }
     }
 
+    /// 'unsafe' modifies a function or an initialiser alone (S3471): what
+    /// a caller must vouch for is a call. Not the 'unsafe' of
+    /// 'unowned(unsafe)', which follows a parenthesis.
+    fn checkUnsafeModifier(_ member: SyntaxNode) {
+        if FunctionDeclarationSyntax.cast(member) != none || InitDeclarationSyntax.cast(member) != none {
+            return
+        }
+
+        var previous: U16 = 0
+        for child in SemanticModel.leadingElements(member) {
+            if case .Node(let node) = child {
+                if AttributeSyntax.cast(node) == none {
+                    return
+                }
+            } else if case .Token(let token) = child {
+                if token.kind == SableKind.UnsafeKeyword.raw && previous != SableKind.OpenParenToken.raw {
+                    diagnostics.append(SableDiagnostic.error(.ERR_UnsafeNotAFunction, token.span, "only a function can be 'unsafe': what its caller vouches for is a call"))
+                    return
+                }
+
+                previous = token.kind
+            }
+        }
+    }
+
+    /// A node's children, the lists among them opened: its attributes one
+    /// by one, then its modifiers' tokens, and so on.
+    static fn leadingElements(_ node: SyntaxNode) -> SyntaxElement[>..] {
+        var elements: SyntaxElement[>..] = []
+        for child in node.children {
+            if case .Node(let inner) = child, inner.isList {
+                for element in inner.children {
+                    elements.append(element)
+                }
+            } else {
+                elements.append(child)
+            }
+        }
+
+        return elements
+    }
+
+    /// A 'convenience init' hands the work to another initialiser of its
+    /// type, 'self.init(…)', which initialises the fields: one that does not
+    /// is an ordinary initialiser, so it says so.
+    fn checkConvenience(_ declaration: InitDeclarationSyntax) {
+        guard Symbol.hasModifier(declaration.modifiers, .ConvenienceKeyword), let body = bound[declaration.node] else {
+            return
+        }
+
+        if !SemanticModel.delegates(body) {
+            diagnostics.append(SableDiagnostic.error(
+                .ERR_ConvenienceMustDelegate,
+                declaration.initKeyword.span,
+                "a 'convenience init' hands the work to another initialiser, 'self.init(…)'; without one, drop 'convenience'"
+            ))
+        }
+    }
+
+    static fn delegates(_ node: BoundNode) -> Bool {
+        if let call = node as? BoundCall, call.function.functionKind == .Initializer, call.receiver is BoundSelfAccess {
+            return true
+        }
+
+        return node.children.contains(where: { SemanticModel.delegates($0) })
+    }
+
+    /// Binds a parameter's default value against the parameter's type. It
+    /// is part of the signature rather than of the body, so it is bound even
+    /// for a declaration that has none.
+    fn bindParameterDefaults(_ function: FunctionSymbol, _ scope: FileScope) {
+        for parameter in function.parameters {
+            guard parameter.declaringSyntax.count > 0, let syntax = ParameterSyntax.cast(parameter.declaringSyntax[0]), let clause = syntax.defaultValue else {
+                continue
+            }
+
+            let binder = Binder(compilation, scope, function).forDeclaredDefault(parameter)
+            _ = binder.bindDefaultValue(clause.value, parameter, parameter.type)
+            collect(binder)
+        }
+    }
+
     /// Binds whichever body a member declaration carries.
     fn bindBody(_ declaration: SyntaxNode, _ body: SyntaxNode?, _ expressionBody: SyntaxNode?, _ scope: FileScope) {
         guard let function = compilation.getDeclaredSymbol(declaration) as? FunctionSymbol else {
             return
+        }
+
+        bindParameterDefaults(function, scope)
+
+        if let written = FunctionDeclarationSyntax.cast(declaration), written.attributes.count > 0 {
+            diagnostics.append(contentsOf: compilation.checkForeignSignature(function, written))
         }
 
         if body == none && expressionBody == none {
@@ -204,6 +292,11 @@ public final class SemanticModel {
         }
 
         collect(binder)
+
+        // What runs in the compiler: a const fn's body, a comptime block.
+        if let made = bound[declaration] {
+            diagnostics.append(contentsOf: CompileTimeRules.checkBody(made, function))
+        }
     }
 
     fn bindSubscript(_ declaration: SubscriptDeclarationSyntax, _ scope: FileScope) {
@@ -234,10 +327,8 @@ public final class SemanticModel {
 
         // A property kept in 'field', or observed, starts with its initial
         // value in its storage.
-        //
-        // TODO(#496): 'defaultOf: field' (src/Sable.Symbols/SemanticModel.cs:640).
         if let initializer = declaration.declarator.initializer {
-            bindInitializer(initializer.value, field.backingField ?? field, field.type, scope)
+            bindInitializer(initializer.value, field.backingField ?? field, field.type, scope, defaultOf: field)
         }
 
         bindAccessors(declaration.accessors, field, field.type, scope)
@@ -405,6 +496,17 @@ public final class SemanticModel {
         }
 
         bindInitializer(declaration.initializer.value, constant, constant.type, scope)
+        if let value = initializers[constant] {
+            diagnostics.append(contentsOf: CompileTimeRules.checkConstant(value, constant))
+
+            // Plain integer arithmetic is checked as it is bound, so that
+            // the editor reports its overflow (S3201); the value itself, and
+            // anything that calls, is computed by lowering, in the
+            // interpreter, which reports the same way.
+            if !value.hasError {
+                diagnostics.append(contentsOf: ConstantFolding.check(value, compilation.core))
+            }
+        }
     }
 
     fn bindComptime(_ declaration: ComptimeDeclarationSyntax, _ scope: FileScope) {
@@ -420,8 +522,10 @@ public final class SemanticModel {
         let void = compilation.core.void
         function.returnTypeResolver = { void }
         let binder = Binder(compilation, scope, function)
-        bound[declaration.node] = binder.bindFunctionBody(function, declaration.body)
+        let body = binder.bindFunctionBody(function, declaration.body)
+        bound[declaration.node] = body
         collect(binder)
+        diagnostics.append(contentsOf: CompileTimeRules.checkComptime(body))
     }
 
     /// Binds the accessors of a computed member, each as a little function.
@@ -572,8 +676,12 @@ public final class SemanticModel {
         return function
     }
 
-    fn bindInitializer(_ value: ExpressionSyntax, _ owner: Symbol, _ expected: TypeSymbol, _ scope: FileScope) {
+    fn bindInitializer(_ value: ExpressionSyntax, _ owner: Symbol, _ expected: TypeSymbol, _ scope: FileScope, defaultOf: Symbol? = none) {
         let binder = Binder(compilation, scope, owner)
+        if let declared = defaultOf {
+            _ = binder.forDeclaredDefault(declared)
+        }
+
         let value = binder.bindInitializer(value, expected)
         if let field = owner as? FieldSymbol {
             if initializers[field] == none {

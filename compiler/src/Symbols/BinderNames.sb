@@ -226,7 +226,7 @@ extension Binder {
         if lookupLocal(name) == none {
             let found = compilation.typeBinder.lookup(name, containingSymbol, scope, node.span, report: false)
             if found is NamedTypeSymbol || found is AliasSymbol {
-                let type = compilation.typeBinder.bindGenericName(syntax, containingSymbol, scope)
+                let type = sub(compilation.typeBinder.bindGenericName(syntax, containingSymbol, scope))
                 if type.isError {
                     return BoundError(node)
                 }
@@ -356,10 +356,18 @@ extension Binder {
 
         // A type parameter can be named, to reach a static member through
         // what it is constrained to: 'T.decode(from: reader)'.
-        //
-        // TODO(#496): in a default put into a call, the parameter is what
-        // the call gave it (Sub).
         if let named = compilation.typeBinder.lookup(name, containingSymbol, scope, syntax.span, report: false) as? TypeParameterSymbol {
+            // In a default put into a call, the parameter is what the call
+            // gave it.
+            let given = sub(named)
+            if let value = given as? ValueTypeArgumentSymbol, let givenType = named.valueType {
+                return BoundLiteral(syntax, givenType, LiteralValue.Int64(Int(value.value)))
+            }
+
+            if given !== named {
+                return BoundTypeExpression(syntax, given)
+            }
+
             if let valueType = named.valueType {
                 return BoundValueParameter(syntax, named, valueType)
             }
@@ -497,7 +505,7 @@ extension Binder {
 
         // 'Sable.Collections.Deque<Int>' names the type with its arguments.
         if let generic = GenericNameSyntax.cast(syntax.name.node), members[0] is NamedTypeSymbol || members[0] is AliasSymbol {
-            let type = compilation.typeBinder.bindGenericName(members[0], generic, containingSymbol, scope)
+            let type = sub(compilation.typeBinder.bindGenericName(members[0], generic, containingSymbol, scope))
             if type.isError {
                 return BoundError(node)
             }
@@ -609,8 +617,13 @@ extension Binder {
                 }
             }
 
-            // TODO(#496): 'task.value' waits for the task (MarkAsync), and an
-            // actor's isolated field (CheckIsolatedField).
+            // 'task.value' waits for the task.
+            if field.isAsyncGetter {
+                markAsync(syntax.span, "reading '\(field.name)'")
+            }
+
+            checkIsolatedField(syntax, field)
+
             let access = BoundFieldAccess(syntax, receiver, field, type: substitution.apply(field.type))
             access.substitution = receiver == none && field.isStatic ? substitution : TypeSubstitution.empty
             return access
@@ -619,7 +632,7 @@ extension Binder {
         if let type = member as? NamedTypeSymbol {
             // 'Outer.Inner<Int>': a nested generic type, with its arguments.
             if let access = MemberAccessExpressionSyntax.cast(syntax), let generic = GenericNameSyntax.cast(access.name.node) {
-                let named = compilation.typeBinder.bindGenericName(type, generic, containingSymbol, scope)
+                let named = sub(compilation.typeBinder.bindGenericName(type, generic, containingSymbol, scope))
                 if named.isError {
                     return BoundError(syntax)
                 }

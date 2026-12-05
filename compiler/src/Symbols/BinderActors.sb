@@ -1,0 +1,321 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs: what crosses into an actor or a task
+// (docs/02 §2.7, SYNTAX.md §19): a call into an actor waits its turn, an
+// actor's state is read by waiting and changed only by the actor, and what
+// goes in and comes out, or is captured by a task's closure, is Sendable
+// (CrossesIntoActor through CheckSendable).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Binder {
+    /// A call into an actor from outside it: the actor runs one call at a
+    /// time, so its caller may have to wait its turn (docs/02 §2.7).
+    fn crossesIntoActor(_ callee: FunctionSymbol) -> Bool {
+        return !callee.isStatic && callee.functionKind == .Ordinary && isolatedFromHere(callee)
+    }
+
+    /// A member of an actor reached from outside it: anything but what is
+    /// static or declared 'nonisolated'.
+    fn isolatedFromHere(_ member: Symbol) -> Bool {
+        if member.isNonisolated {
+            return false
+        }
+
+        // '@MainActor' pins a declaration, or everything in a type, to the
+        // main executor: code elsewhere reaches it as it reaches an actor.
+        if Binder.onMainActor(member) {
+            return !Binder.onMainActor(containingSymbol) && !Binder.isEntryPoint(containingSymbol)
+        }
+
+        guard let actorType = Binder.ownerOf(member) as? NamedTypeSymbol, actorType.typeKind == .Actor else {
+            return false
+        }
+
+        let definition = actorType.originalDefinition
+        var at: Symbol? = containingSymbol
+        while let here = at {
+            if here === definition {
+                return false
+            }
+
+            if let extended = here as? ExtensionSymbol, extended.extendedType === definition {
+                return false
+            }
+
+            at = here.containingSymbol
+        }
+
+        return true
+    }
+
+    /// What a member belongs to: its type, or the type its extension extends.
+    static fn ownerOf(_ member: Symbol) -> Symbol? {
+        if let extended = member.containingSymbol as? ExtensionSymbol {
+            return extended.extendedType
+        }
+
+        return member.containingSymbol
+    }
+
+    /// Whether a declaration, or what it is in, is '@MainActor'.
+    static fn onMainActor(_ symbol: Symbol) -> Bool {
+        var at: Symbol? = symbol
+        while let here = at, !(here is ModuleSymbol) {
+            if here.hasAttribute("MainActor") {
+                return true
+            }
+
+            at = here.containingSymbol
+        }
+
+        return false
+    }
+
+    /// The program's entry point, or code inside it: it runs on the main
+    /// executor.
+    static fn isEntryPoint(_ symbol: Symbol) -> Bool {
+        var at: Symbol? = symbol
+        while let here = at, !(here is ModuleSymbol) {
+            if let function = here as? FunctionSymbol, function.containingSymbol is ModuleSymbol, function.name == "main" || function.hasAttribute("main") {
+                return true
+            }
+
+            at = here.containingSymbol
+        }
+
+        return false
+    }
+
+    /// What a member is isolated to, as a diagnostic says it.
+    static fn isolation(_ member: Symbol) -> String {
+        if Binder.onMainActor(member) {
+            return "the main actor"
+        }
+
+        return "the actor '\(Binder.ownerOf(member)?.name ?? "")'"
+    }
+
+    /// An actor's stored property reached from outside it (SYNTAX.md §19):
+    /// read only by waiting for the actor, as a call is; never changed but
+    /// by the actor itself. A 'let' cannot change, so reading one does not
+    /// wait.
+    fn checkIsolatedField(_ syntax: SyntaxNode, _ field: FieldSymbol) {
+        if field.isStatic || !isolatedFromHere(field) {
+            return
+        }
+
+        if assignedSpine.contains(where: { $0 == syntax }) {
+            error(.ERR_ActorStateFromOutside, syntax.span, "'\(field.name)' is the state of \(Binder.isolation(field)), which only it changes; give it a method that changes it, and call that")
+            return
+        }
+
+        if !field.isMutable && !field.isComputed {
+            return
+        }
+
+        markAsync(syntax.span, "reading '\(field.name)', isolated to \(Binder.isolation(field)),")
+        checkSendable(field.type, syntax.span, "'\(field.name)'", field)
+    }
+
+    /// What is passed to a '@Sendable' parameter: a closure written there,
+    /// whose captures are checked; a named function, which captures
+    /// nothing; or a '@Sendable' parameter, checked where its closure was
+    /// written. Any other closure's captures cannot be seen.
+    fn checkSendableClosure(_ argument: BoundExpression, _ spawner: String, scoped: Bool = false) {
+        var unconverted = argument
+        while let conversion = unconverted as? BoundConversion {
+            unconverted = conversion.operand
+        }
+
+        if let closure = unconverted as? BoundClosure {
+            checkTaskCaptures(closure, spawner, scoped: scoped)
+            return
+        }
+
+        if let access = unconverted as? BoundParameterAccess, access.parameter.isSendable {
+            return
+        }
+
+        if unconverted is BoundFunctionReference || unconverted is BoundFunctionGroup || unconverted is BoundError {
+            return
+        }
+
+        let type = unconverted.type
+        let functionLike = type is FunctionTypeSymbol || type is TypeParameterSymbol || ((type as? OptionalTypeSymbol)?.underlyingType is FunctionTypeSymbol)
+        if functionLike {
+            error(
+                .ERR_TaskCaptureNotSendable,
+                argument.syntax.span,
+                "the closure \(spawner) runs alongside the code around it must be written here, or be a named function or a '@Sendable' parameter, so that what it captures can be seen to be Sendable"
+            )
+        }
+    }
+
+    /// What a task's closure captures (SYNTAX.md §19): it runs alongside
+    /// the code that spawned it, maybe on another thread, so everything it
+    /// captures crosses a boundary as an actor's arguments do, and must be
+    /// Sendable. A 'var' would be shared between the two, each changing what
+    /// the other reads: it is captured by value, '[x = x]', or not at all. A
+    /// thread of a 'Thread.scope' may, where it is the thread's alone, which
+    /// ScopeChecker sees to.
+    fn checkTaskCaptures(_ closure: BoundClosure, _ spawner: String, scoped: Bool = false) {
+        var inner = Set<Symbol>()
+        inner.insert(closure.symbol)
+        var listed = Set<Symbol>()
+        for capture in closure.captures {
+            listed.insert(capture.symbol)
+            if let value = capture.initializer {
+                var seen: TypeSymbol[>..] = []
+                if let listedReason = Sendability.why(value.type, &seen) {
+                    reportTaskCapture(capture.syntax, capture.symbol.name, value.type, listedReason, spawner)
+                }
+            }
+        }
+
+        var reported = Set<Symbol>()
+        var selfReported = false
+        var pending: BoundNode[>..] = [closure.body]
+        var nodes: BoundNode[>..] = []
+        while !pending.isEmpty {
+            let node = pending.removeLast()
+            nodes.append(node)
+            if let nested = node as? BoundClosure {
+                inner.insert(nested.symbol)
+            } else if let local = node as? BoundLocalFunction {
+                inner.insert(local.symbol)
+            }
+
+            for child in node.children {
+                pending.append(child)
+            }
+        }
+
+        // A closure that cannot wait runs on another thread with no way to
+        // wait for an actor's turn: it may not touch an actor's state.
+        let synchronous = (closure.type as? FunctionTypeSymbol).map { !$0.isAsync } ?? false
+        for node in nodes {
+            // In an 'unsafe' block the programmer vouches for what is shared.
+            let vouched = ScopeChecker.inUnsafe(node.syntax)
+            if synchronous && !vouched, let isolated = Binder.isolatedMemberIn(node) {
+                error(
+                    .ERR_IsolatedStateInSendableClosure,
+                    node.syntax.span,
+                    "'\(isolated.name)' is isolated to \(Binder.isolation(isolated)), and the closure \(spawner) runs on another thread cannot wait for its turn; read what it needs before, or make the closure async, so that it hops"
+                )
+            }
+
+            if vouched {
+                continue
+            }
+
+            if let access = node as? BoundLocalAccess {
+                let local = access.local
+                guard let owner = local.containingSymbol, !inner.contains(owner), !listed.contains(local), !reported.contains(local) else {
+                    continue
+                }
+
+                reported.insert(local)
+                var seen: TypeSymbol[>..] = []
+                if local.isMutable && !scoped {
+                    error(
+                        .ERR_TaskCaptureNotSendable,
+                        access.syntax.span,
+                        "'\(local.name)' is a 'var' the task made by \(spawner) would share with the code around it, each changing what the other reads; copy it into a 'let' to capture, or capture its value in a capture list, '[\(local.name) = \(local.name)]'"
+                    )
+                } else if let reason = Sendability.why(local.type, &seen) {
+                    reportTaskCapture(access.syntax, local.name, local.type, reason, spawner)
+                }
+            } else if let access = node as? BoundParameterAccess {
+                let parameter = access.parameter
+                guard let owner = parameter.containingSymbol, !inner.contains(owner), !reported.contains(parameter) else {
+                    continue
+                }
+
+                reported.insert(parameter)
+                if parameter.modifier == .InOut && !listed.contains(parameter) && !scoped {
+                    reportSharedStorage(access, parameter.name, "an 'inout' parameter", spawner)
+                    continue
+                }
+
+                // A '@Sendable' closure parameter was checked where it was
+                // written.
+                var seen: TypeSymbol[>..] = []
+                if !parameter.isSendable, let reason = Sendability.why(parameter.type, &seen) {
+                    reportTaskCapture(access.syntax, parameter.name, parameter.type, reason, spawner)
+                }
+            } else if let access = node as? BoundSelfAccess, !selfReported {
+                selfReported = true
+                if access.isMutable && !access.type.isReferenceType {
+                    reportSharedStorage(access, "self", "the value a 'mutating' member changes", spawner)
+                    continue
+                }
+
+                var seen: TypeSymbol[>..] = []
+                if let reason = Sendability.why(access.type, &seen) {
+                    reportTaskCapture(access.syntax, "self", access.type, reason, spawner)
+                }
+            }
+        }
+    }
+
+    fn reportSharedStorage(_ access: BoundExpression, _ name: String, _ what: String, _ spawner: String) {
+        error(
+            .ERR_TaskCaptureNotSendable,
+            access.syntax.span,
+            "'\(name)' is \(what), which the task made by \(spawner) would share with the code around it, each changing what the other reads; copy it into a 'let' to capture"
+        )
+    }
+
+    /// The actor-isolated member a node reaches: a 'var' of an actor, or a
+    /// method of one; '@MainActor' state too.
+    static fn isolatedMemberIn(_ node: BoundNode) -> Symbol? {
+        var member: Symbol? = none
+        if let access = node as? BoundFieldAccess, !access.field.isStatic, access.field.isMutable || access.field.isComputed {
+            member = access.field
+        } else if let call = node as? BoundCall, !call.function.isStatic, call.function.functionKind == .Ordinary {
+            member = call.function
+        }
+
+        guard let found = member, Binder.isActorIsolated(found) else {
+            return none
+        }
+
+        return found
+    }
+
+    static fn isActorIsolated(_ member: Symbol) -> Bool {
+        if member.isNonisolated {
+            return false
+        }
+
+        if let owner = Binder.ownerOf(member) as? NamedTypeSymbol, owner.typeKind == .Actor {
+            return true
+        }
+
+        return Binder.onMainActor(member)
+    }
+
+    fn reportTaskCapture(_ at: SyntaxNode, _ name: String, _ type: TypeSymbol, _ reason: String, _ spawner: String) {
+        error(
+            .ERR_TaskCaptureNotSendable,
+            at.span,
+            "'\(name)' is captured by the task \(spawner) makes, which runs alongside the code around it, so it must be Sendable, and '\(type.toDisplayString())' is not: \(reason)"
+        )
+    }
+
+    /// Reports a value crossing into or out of an actor whose type is not
+    /// Sendable.
+    fn checkSendable(_ type: TypeSymbol, _ span: TextSpan, _ what: String, _ member: Symbol) {
+        var seen: TypeSymbol[>..] = []
+        if let reason = Sendability.why(type, &seen) {
+            error(
+                .ERR_NotSendable,
+                span,
+                "\(what) crosses the boundary of \(Binder.isolation(member)), so it must be Sendable, and '\(type.toDisplayString())' is not: \(reason)"
+            )
+        }
+    }
+}

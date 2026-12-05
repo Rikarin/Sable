@@ -1,0 +1,147 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/ConstantFolding.cs.
+
+import Compiler.Syntax
+import Sable.Math
+import Sable.Syntax
+
+/// Integer arithmetic in a 'const''s initialiser, worked out as the
+/// compiler reads it, so that one that overflows its type ('const Big: Int
+/// = 9223372036854775807 + 1') or divides by zero is an error here rather
+/// than a trap when the program starts.
+///
+/// Only what is plainly integer arithmetic folds: literals, the built-in
+/// unary and binary operators over them, and the conversions that give a
+/// literal its type. Anything else, a call or another constant, is left to
+/// run, and so is everything around it.
+struct ConstantFolding {
+    let core: CoreTypes
+    var diagnostics: SableDiagnostic[>..] = []
+    var reported = false
+
+    init(_ core: CoreTypes) {
+        self.core = core
+    }
+
+    /// The overflow or division by zero an integer expression has, if any:
+    /// the first one.
+    static fn check(_ expression: BoundExpression, _ core: CoreTypes) -> SableDiagnostic[>..] {
+        var folding = ConstantFolding(core)
+        _ = folding.of(expression)
+        return folding.diagnostics
+    }
+
+    mutating fn report(_ at: BoundExpression, _ message: String) {
+        if !reported {
+            reported = true
+            diagnostics.append(SableDiagnostic.error(.ERR_ConstantOverflow, at.syntax.span, message))
+        }
+    }
+
+    mutating fn checked(_ value: BigInt, _ at: BoundExpression) -> BigInt? {
+        guard let range = core.integerRange(at.type) else {
+            return none
+        }
+
+        if value >= range.low && value <= range.high {
+            return value
+        }
+
+        report(at, "the constant '\(at.syntax.text.trimmed())' is \(value), which does not fit in '\(at.type.toDisplayString())' (\(range.low) through \(range.high))")
+        return none
+    }
+
+    fn literal(_ value: LiteralValue?, _ type: TypeSymbol) -> BigInt? {
+        var number: BigInt? = none
+        if let given = value {
+            match given {
+                case .Int64(let small):
+                    number = BigInt(small)
+                case .Token(let token):
+                    // A literal past U64's range is not one C#'s 'long' or
+                    // 'ulong' holds, and does not fold.
+                    if case .Integer(let wide) = token, wide <= U128(U64.max) {
+                        number = BigInt(wide)
+                    }
+                case .Int128(_):
+                    number = none
+            }
+        }
+
+        guard let found = number, let range = core.integerRange(type), found >= range.low && found <= range.high else {
+            return none
+        }
+
+        return found
+    }
+
+    mutating fn of(_ node: BoundExpression) -> BigInt? {
+        if let literal = node as? BoundLiteral {
+            return self.literal(literal.value, literal.type)
+        }
+
+        if let conversion = node as? BoundConversion, conversion.conversionKind == .Identity || conversion.conversionKind == .LiteralTyping {
+            // A literal given its type: its range was checked where it was
+            // bound.
+            if let literal = conversion.operand as? BoundLiteral {
+                return self.literal(literal.value, conversion.type)
+            }
+
+            if !core.isInteger(conversion.type) {
+                return none
+            }
+
+            guard let inner = of(conversion.operand) else {
+                return none
+            }
+
+            return checked(inner, conversion)
+        }
+
+        if let unary = node as? BoundUnaryOperator {
+            if unary.operatorKind == .Negate {
+                guard let operand = of(unary.operand) else {
+                    return none
+                }
+
+                return checked(-operand, unary)
+            }
+
+            if unary.operatorKind == .Plus {
+                return of(unary.operand)
+            }
+
+            return none
+        }
+
+        if let binary = node as? BoundBinaryOperator, binary.method == none, core.isInteger(binary.type) {
+            guard let left = of(binary.left), let right = of(binary.right) else {
+                return none
+            }
+
+            if (binary.operatorKind == .Divide || binary.operatorKind == .Remainder) && right.isZero {
+                report(binary, "the constant '\(binary.syntax.text.trimmed())' divides by zero")
+                return none
+            }
+
+            match binary.operatorKind {
+                case .Add:
+                    return checked(left + right, binary)
+                case .Subtract:
+                    return checked(left - right, binary)
+                case .Multiply:
+                    return checked(left * right, binary)
+                // Division truncates toward zero, as the machine's does.
+                case .Divide:
+                    return checked(left / right, binary)
+                case .Remainder:
+                    return checked(left % right, binary)
+                default:
+                    return none
+            }
+        }
+
+        return none
+    }
+}

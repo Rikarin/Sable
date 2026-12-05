@@ -1,0 +1,252 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/CompileTimeRules.cs.
+//
+// MightNeedChecking, which spares most bodies the walk by a search of their
+// text, is not here: the walk finds nothing in a body with no 'const' or
+// 'comptime' in it, so what is reported is the same.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What code that runs in the compiler may do (SYNTAX.md §21): a 'const''s
+/// value, a 'const fn''s body, a 'comptime' block.
+///
+/// Such code is run by SIL lowering, in the interpreter, while the program
+/// is compiled; so it must mean the same on every machine that compiles it,
+/// and must not do anything a build should not. It may allocate, loop,
+/// branch and call; what it calls must be a 'const fn', something the
+/// compiler made (a memberwise initialiser, a derived '=='), or a member of
+/// Sable.Core that neither reads, writes nor waits. It may not use
+/// 'unsafe', nor read a global that is set at run time.
+///
+/// A 'comptime' block in a function body runs before the function ever
+/// does, so it cannot see the function's parameters, locals or 'self'; only
+/// what it declares itself.
+public struct CompileTimeRules {
+    /// Checks a constant's bound value. Whether a literal fits its type is
+    /// the binder's (S3200), as for any literal.
+    public static fn checkConstant(_ value: BoundExpression, _ constant: FieldSymbol) -> SableDiagnostic[>..] {
+        var walker = CompileTimeWalker("the constant '\(constant.name)'", none)
+        walker.visit(value)
+        return walker.diagnostics
+    }
+
+    /// Checks a function's bound body: all of it, for a 'const fn';
+    /// otherwise each 'comptime' block and local 'const fn' in it.
+    public static fn checkBody(_ body: BoundNode, _ function: FunctionSymbol) -> SableDiagnostic[>..] {
+        if function.isConst {
+            var walker = CompileTimeWalker("the const fn '\(function.name)'", none)
+            walker.visit(body)
+            return walker.diagnostics
+        }
+
+        var diagnostics: SableDiagnostic[>..] = []
+        CompileTimeRules.findNested(body, &diagnostics)
+        return diagnostics
+    }
+
+    /// Checks a top-level 'comptime' block.
+    public static fn checkComptime(_ block: BoundBlock) -> SableDiagnostic[>..] {
+        var walker = CompileTimeWalker("a 'comptime' block", block.syntax.span)
+        walker.visit(block)
+        return walker.diagnostics
+    }
+
+    static fn findNested(_ node: BoundNode, _ diagnostics: inout SableDiagnostic[>..]) {
+        if let comptime = node as? BoundScopedBlock, comptime.scopeKind == .Comptime {
+            var walker = CompileTimeWalker("a 'comptime' block", comptime.syntax.span)
+            walker.visit(comptime.body)
+            diagnostics.append(contentsOf: walker.diagnostics)
+            return
+        }
+
+        if let local = node as? BoundLocalFunction, local.symbol.isConst, let body = local.body {
+            var walker = CompileTimeWalker("the const fn '\(local.symbol.name)'", none)
+            walker.visit(body)
+            diagnostics.append(contentsOf: walker.diagnostics)
+            return
+        }
+
+        for child in node.children {
+            CompileTimeRules.findNested(child, &diagnostics)
+        }
+    }
+
+    /// Whether code run in the compiler may call the function.
+    public static fn mayCall(_ function: FunctionSymbol) -> Bool {
+        if function.isConst {
+            return true
+        }
+
+        // A protocol's requirement, called on a type parameter: which
+        // function that is, is known only once the code runs.
+        if let owner = function.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
+            return true
+        }
+
+        // What the compiler wrote: a memberwise initialiser, a derived
+        // member.
+        guard function.declaringSyntax.count == 1 else {
+            return true
+        }
+
+        let declared = function.declaringSyntax[0]
+        let written = FunctionDeclarationSyntax.cast(declared) != none || InitDeclarationSyntax.cast(declared) != none || OperatorDeclarationSyntax.cast(declared) != none
+            || AccessorSyntax.cast(declared) != none || SubscriptDeclarationSyntax.cast(declared) != none || DeinitDeclarationSyntax.cast(declared) != none
+        if !written {
+            return true
+        }
+
+        return CompileTimeRules.inCore(function) && CompileTimeRules.effectOf(function) == none
+    }
+
+    /// Whether Sable.Core declares the symbol: told by the file it is
+    /// written in, since an extension anywhere can add to a core type.
+    static fn inCore(_ symbol: Symbol) -> Bool {
+        var current: Symbol? = symbol
+        while let here = current {
+            if let moduleSymbol = here as? ModuleSymbol {
+                return moduleSymbol.name == CoreLibrary.moduleName
+            }
+
+            if !here.declaringSyntax.isEmpty {
+                var node = here.declaringSyntax[0]
+                while let parent = Compilation.syntaxParent(node) {
+                    node = parent
+                }
+
+                guard let unit = CompilationUnitSyntax.cast(node), let declared = unit.moduleName else {
+                    return false
+                }
+
+                return declared.name.node.text.trimmed() == CoreLibrary.moduleName
+            }
+
+            current = here.containingSymbol
+        }
+
+        return false
+    }
+
+    /// The part of Sable.Core that reads, writes or waits, which the symbol
+    /// is part of; or none.
+    static fn effectOf(_ symbol: Symbol) -> String? {
+        var current: Symbol? = symbol
+        while let here = current {
+            if let type = here as? NamedTypeSymbol, type.name == "Runtime" || type.name == "Task" || type.name == "Region", CompileTimeRules.inCore(type) {
+                return type.name
+            }
+
+            if let function = here as? FunctionSymbol, function.name == "print", CompileTimeRules.inCore(function) {
+                return "print"
+            }
+
+            current = here.containingSymbol
+        }
+
+        return none
+    }
+
+    static fn isConstant(_ field: FieldSymbol) -> Bool {
+        return field.declaringSyntax.count == 1 && ConstDeclarationSyntax.cast(field.declaringSyntax[0]) != none
+    }
+}
+
+/// A walk of code run in the compiler, reporting what it may not do.
+struct CompileTimeWalker {
+    let what: String
+    let block: TextSpan?
+    var diagnostics: SableDiagnostic[>..] = []
+    var reported: Int[>..] = []
+
+    init(_ what: String, _ block: TextSpan?) {
+        self.what = what
+        self.block = block
+    }
+
+    mutating fn report(_ at: SyntaxNode, _ message: String) {
+        let start = at.span.start
+        if reported.contains(start) {
+            return
+        }
+
+        reported.append(start)
+        diagnostics.append(SableDiagnostic.error(.ERR_NotConstant, at.span, message))
+    }
+
+    fn outside(_ declarations: SyntaxNode[>..]) -> Bool {
+        guard let span = block else {
+            return false
+        }
+
+        guard let declaration = declarations.first else {
+            return true
+        }
+
+        return declaration.span.start < span.start || declaration.span.end > span.end
+    }
+
+    mutating fn visit(_ node: BoundNode) {
+        if let call = node as? BoundCall, !CompileTimeRules.mayCall(call.function) {
+            if let effectName = CompileTimeRules.effectOf(call.function) {
+                report(call.syntax, "\(what) runs at compile time, so it cannot use '\(effectName)', which reads, writes or waits")
+            } else {
+                report(call.syntax, "\(what) runs at compile time, so it can call only a 'const fn'; '\(call.function.name)' is not one")
+            }
+        } else if let call = node as? BoundCall, call.function.name == "compileError", call.arguments.count == 1, CompileTimeRules.inCore(call.function), !CompileTimeWalker.isStringLiteral(call.arguments[0]) {
+            report(call.arguments[0].syntax, "'compileError' takes its message as a string literal")
+        } else if let reference = node as? BoundFunctionReference, !CompileTimeRules.mayCall(reference.function) {
+            report(reference.syntax, "\(what) runs at compile time, so it can use only a 'const fn'; '\(reference.function.name)' is not one")
+        } else if let binary = node as? BoundBinaryOperator, let method = binary.method, !CompileTimeRules.mayCall(method) {
+            report(binary.syntax, "\(what) runs at compile time, so it can use only a 'const' operator; this '\(method.name)' is not one")
+        } else if let awaited = node as? BoundUnaryOperator, awaited.operatorKind == .Await {
+            report(awaited.syntax, "\(what) runs at compile time, so it cannot wait")
+        } else if let unary = node as? BoundUnaryOperator, let method = unary.method, !CompileTimeRules.mayCall(method) {
+            report(unary.syntax, "\(what) runs at compile time, so it can use only a 'const' operator; this '\(method.name)' is not one")
+        } else if let unsafeBlock = node as? BoundScopedBlock, unsafeBlock.scopeKind == .Unsafe {
+            report(unsafeBlock.syntax, "\(what) runs at compile time, so it cannot use 'unsafe'")
+            return
+        } else if let access = node as? BoundFieldAccess, CompileTimeWalker.setAtRunTime(access.field) {
+            // A global set at run time: 'static let', a module-level 'var'.
+            report(access.syntax, "\(what) runs at compile time, so it can read only constants; '\(access.field.name)' is set when the program runs")
+        } else if let access = node as? BoundFieldAccess, access.field.isComputed, access.field.builtin == none, !(CompileTimeRules.inCore(access.field) && CompileTimeRules.effectOf(access.field) == none) {
+            // An instance property computed by code nobody marked const.
+            report(access.syntax, "\(what) runs at compile time, so it cannot read the computed property '\(access.field.name)'")
+        } else if let local = node as? BoundLocalAccess, outside(local.local.declaringSyntax) {
+            report(local.syntax, "\(what) runs before the function does, so it cannot see '\(local.local.name)'")
+            return
+        } else if let parameter = node as? BoundParameterAccess, outside(parameter.parameter.declaringSyntax) {
+            report(parameter.syntax, "\(what) runs before the function does, so it cannot see '\(parameter.parameter.name)'")
+            return
+        } else if let access = node as? BoundSelfAccess, block != none {
+            report(access.syntax, "\(what) runs before the function does, so it cannot see 'self'")
+            return
+        }
+
+        for child in node.children {
+            visit(child)
+        }
+    }
+
+    static fn setAtRunTime(_ field: FieldSymbol) -> Bool {
+        if !field.isStatic && !(field.containingSymbol is ModuleSymbol) {
+            return false
+        }
+
+        if CompileTimeRules.isConstant(field) {
+            return false
+        }
+
+        return !(field.isComputed && CompileTimeRules.inCore(field) && CompileTimeRules.effectOf(field) == none)
+    }
+
+    static fn isStringLiteral(_ expression: BoundExpression) -> Bool {
+        guard let literal = expression as? BoundLiteral, let value = literal.value, case .Token(let token) = value, case .Text(_) = token else {
+            return false
+        }
+
+        return true
+    }
+}

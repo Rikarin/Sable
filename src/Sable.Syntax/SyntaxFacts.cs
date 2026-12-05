@@ -197,6 +197,16 @@ public static class SyntaxFacts {
             SyntaxKind.GetKeyword => true,
             SyntaxKind.SetKeyword => true,
 
+            // The effects that end a function's signature, so that
+            // 'fn f() throws' without a body is a declaration of its own
+            // (S3112), not the start of the next line's statement. Nothing
+            // continues after them on the next line but what a continuation
+            // token begins ('->', 'where'); 'throws(E)' and 'async let' are
+            // on one line.
+            SyntaxKind.ThrowsKeyword => true,
+            SyntaxKind.RethrowsKeyword => true,
+            SyntaxKind.AsyncKeyword => true,
+
             // Jump keywords terminate even when bare; see AlwaysTerminates.
             SyntaxKind.ReturnKeyword => true,
             SyntaxKind.BreakKeyword => true,

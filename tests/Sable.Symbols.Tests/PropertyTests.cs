@@ -90,15 +90,19 @@ public sealed class PropertyTests {
     public void AMemberWithNoBodyIsReported(string source) =>
         Assert.Contains(ErrorsIn(source), static e => e.Code == ErrorCode.ERR_MissingBody);
 
-    // #551: a local function is no requirement. (A newline straight after
-    // 'throws', 'async' or 'rethrows' does not end the statement yet: that is
-    // the parser's half of the issue, so these end the body.)
+    // #551: a local function is no requirement, and a newline straight after
+    // 'throws', 'async' or 'rethrows' ends it, so the next line is a statement
+    // of its own and S3112 is the only error.
     [Theory]
     [InlineData("fn main() {\n    fn f() -> Int\n    print(\"after\")\n}")]
     [InlineData("fn main() {\n    fn f() -> Int\n    print(f())\n}")]
     [InlineData("fn main() {\n    fn f() throws\n}")]
     [InlineData("fn main() {\n    fn f() async\n}")]
     [InlineData("fn main() {\n    fn f() rethrows\n}")]
+    [InlineData("fn main() {\n    fn f() throws\n    print(\"after\")\n}")]
+    [InlineData("fn main() {\n    fn f() async\n    print(\"after\")\n}")]
+    [InlineData("fn main() {\n    fn f() rethrows\n    print(\"after\")\n}")]
+    [InlineData("fn main() {\n    fn f() async throws\n    print(\"after\")\n}")]
     public void ALocalFunctionWithNoBodyIsReported(string source) {
         var error = Assert.Single(ErrorsIn(source));
         Assert.Equal(ErrorCode.ERR_MissingBody, error.Code);
@@ -107,10 +111,15 @@ public sealed class PropertyTests {
 
     [Theory]
     [InlineData("protocol P { var n: Int { get }\n    fn f() -> Int\n    subscript(i: Int) -> Int { get } }")]
+    [InlineData("protocol P {\n    fn f() throws\n    fn g() async\n    fn h(_ x: () throws -> Void) rethrows\n    fn k() async throws\n}")]
     [InlineData("abstract class Shape { abstract fn area() -> Int }")]
     [InlineData("struct S { var n: Int = 0 { get\n    set => field = newValue } }")]
     public void ARequirementOrSuppliedBodyIsNot(string source) =>
         Assert.DoesNotContain(ErrorsIn(source), static e => e.Code == ErrorCode.ERR_MissingBody);
+
+    [Fact]
+    public void RequirementsEndingInAnEffectEachOnALineCheckClean() =>
+        Assert.Empty(ErrorsIn("protocol P {\n    fn f() throws\n    fn g() async\n    fn k() async throws\n    fn h() -> Int\n}"));
 
     [Theory]
     [InlineData("struct S { lazy let a: Int = 1 }")]

@@ -25,6 +25,19 @@ public sealed class GeneratedCodeTests {
         }
     }
 
+    /// <summary>The Sable compiler's syntax (#496) is generated from the same schema, and kept as honest.</summary>
+    [Fact]
+    public void TheSableCompilersFilesMatchTheSchema() {
+        foreach (var (name, expected) in SableSyntaxGenerator.GenerateAll()) {
+            var path = Path.Combine(RepositoryPaths.Root, name);
+            Assert.True(File.Exists(path), $"{name} has not been generated");
+            Assert.True(
+                expected == File.ReadAllText(path),
+                $"{name} is out of date.\nRun: dotnet run --project tools/Sable.Syntax.Generator"
+            );
+        }
+    }
+
     [Fact]
     public void SchemaKindsAllExistInSyntaxKind() {
         // Generate() throws if the schema names a kind the enum does not have.

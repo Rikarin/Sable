@@ -17,5 +17,7 @@ public static class RepositoryPaths {
 
     public static string SchemaFile => Path.Combine(Root, "src", "Sable.Syntax", "Syntax.xml");
     public static string SyntaxKindFile => Path.Combine(Root, "src", "Sable.Syntax", "SyntaxKind.cs");
+    public static string SyntaxFactsFile => Path.Combine(Root, "src", "Sable.Syntax", "SyntaxFacts.cs");
+    public static string DiagnosticsFile => Path.Combine(Root, "src", "Sable.Syntax", "Diagnostics.cs");
     public static string OutputDirectory => Path.Combine(Root, "src", "Sable.Syntax", "Generated");
 }

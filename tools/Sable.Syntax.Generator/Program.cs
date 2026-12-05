@@ -2,16 +2,18 @@ using Sable.Syntax.Generator;
 
 var check = args.Contains("--check", StringComparer.Ordinal);
 
-var files = SyntaxGenerator.Generate(
-    File.ReadAllText(RepositoryPaths.SchemaFile),
-    File.ReadAllText(RepositoryPaths.SyntaxKindFile)
-);
+var schema = File.ReadAllText(RepositoryPaths.SchemaFile);
+var kinds = File.ReadAllText(RepositoryPaths.SyntaxKindFile);
+var files = SyntaxGenerator.Generate(schema, kinds)
+    .Select(static f => (Path: Path.Combine(RepositoryPaths.OutputDirectory, f.Key), Name: f.Key, Content: f.Value))
+    .ToList();
 
-Directory.CreateDirectory(RepositoryPaths.OutputDirectory);
+// The Sable compiler's syntax (#496), from the same schema.
+files.AddRange(SableSyntaxGenerator.GenerateAll()
+    .Select(static f => (Path: Path.Combine(RepositoryPaths.Root, f.Name), f.Name, f.Content)));
 
 var stale = new List<string>();
-foreach (var (name, content) in files) {
-    var path = Path.Combine(RepositoryPaths.OutputDirectory, name);
+foreach (var (path, name, content) in files) {
     var existing = File.Exists(path) ? File.ReadAllText(path) : null;
 
     if (existing == content) {
@@ -24,6 +26,7 @@ foreach (var (name, content) in files) {
         continue;
     }
 
+    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
     File.WriteAllText(path, content);
     Console.WriteLine($"  written    {name}  ({content.Length:N0} chars)");
 }

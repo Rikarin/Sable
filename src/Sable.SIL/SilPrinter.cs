@@ -92,6 +92,10 @@ public static class SilPrinter {
                         builder.Append(" empty_from ").Append(emptyFrom);
                     }
 
+                    if (classType.UnmanagedFields.Count > 0) {
+                        builder.Append(" unmanaged(").Append(string.Join(", ", classType.UnmanagedFields)).Append(')');
+                    }
+
                     builder.Append(Described(classType)).Append('\n');
                     break;
             }

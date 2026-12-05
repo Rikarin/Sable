@@ -1652,7 +1652,19 @@ loop versioning, simplification again (#179, #228).
   is read in place when the array's borrow outlives the switch, a load switched on is borrowed
   when the case it does not destroy in only traps (`!`), and a copy loaded
   out of a slot destroyed after it is put away whole — into an enum, an
-  array — is taken instead (`entries[i]!.value = v`).
+  array — is taken instead (`entries[i]!.value = v`). A closure made in the
+  frame holds what it captures without a count where something else keeps
+  it longer (#573, `BorrowCaptures`): `tree.cast(ray) { self.triangle($0) }`
+  in a method of a struct of arrays copied `self` into its context on every
+  query, counts every thread sharing the tree wrote, so ten threads ran
+  slower than one. The context does not outlive the frame, the closure's
+  code only reads the field, and what was copied is a parameter, a value
+  held until after each destroy of the closure, or a local's slot nothing
+  writes meanwhile: the field is stored without the copy and is left out
+  when the context is destroyed (`sil_class … unmanaged(0)`). The field is
+  the context class's, so every context of the class made must be such a
+  one (TriangleTree's queries, 131K retains to 0 a run of 16K rays and
+  points; ten threads 3.5× quicker than before, 8.6× quicker than one).
 - **Simplification.** Constant folding (now division, remainder and shifts
   that cannot trap, and extracts of what the function made), decided
   branches and checks, dominator-scoped common subexpressions over trivial

@@ -602,6 +602,10 @@ public static partial class SilVerifier {
             case StoreInst { Address: AllocStackInst { Unmanaged: true } }:
                 return [];
 
+            // Nor does a context's field that holds what it captured without owning it.
+            case StoreInst { Address: RefElementAddrInst { Reference.Type: ClassType context } field } when context.UnmanagedFields.Contains(field.Field):
+                return [];
+
             case StoreInst:
                 return [0];
 

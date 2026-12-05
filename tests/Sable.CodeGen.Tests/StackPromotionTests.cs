@@ -352,8 +352,9 @@ public sealed class StackPromotionTests {
             static i => i is DestroyValueInst { Uncounted: true, Value: PartialApplyInst });
         if (CanBuild) {
             var stats = BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" }).Stderr;
-            // The box's, captured, and the printed lines': none of the loop's thousand closures.
-            Assert.Matches(@"retains 1, releases [0-9]\b", stats);
+            // None: the closure made in the frame holds the box unowned (#573), and none of the loop's
+            // thousand closures is counted.
+            Assert.Matches(@"retains 0, releases [0-9]\b", stats);
         }
     }
 

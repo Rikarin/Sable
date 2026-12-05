@@ -201,6 +201,11 @@ public sealed class BorrowHeld : ISilPass {
             };
         }
 
+        return Lives(copy, index, destroys, Ends);
+    }
+
+    /// <summary>Along every path from the instruction to one of the destroys, nothing ends what it needs.</summary>
+    internal static bool Lives(SilInstruction copy, int index, HashSet<SilInstruction> destroys, Func<SilInstruction, bool> ends) {
         var seen = new HashSet<SilBlock>(ReferenceEqualityComparer.Instance);
         var pending = new Stack<(SilBlock Block, int Start)>();
         pending.Push((copy.Block, index + 1));
@@ -214,7 +219,7 @@ public sealed class BorrowHeld : ISilPass {
                 }
 
                 // Back round to the copy with the one before still alive: not one copy.
-                if (ReferenceEquals(instruction, copy) || Ends(instruction)) {
+                if (ReferenceEquals(instruction, copy) || ends(instruction)) {
                     return false;
                 }
             }

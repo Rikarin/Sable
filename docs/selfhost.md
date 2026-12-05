@@ -153,8 +153,13 @@ conversions comes with bodies), `Sendability.sb`, `PlainData.sb`,
 lib/ from the directory it runs in, not by `#embed` yet. Over examples/,
 tests/corpus, tests/negative and tests/programs, 145 of 147 files are
 identical to the C# compiler's at `-O0`. The other two, examples/06-shop and
-10-orders-controllers, need the library's generators, which the port does
-not run yet. What else is left is marked `TODO(#496)` where it would go:
+10-orders-controllers, need the library's generators (`@injectable`,
+`@controller`). The C# `dump symbols` expands them first
+(`LibraryGenerators.Expand`), and a generator is a Sable program: it is
+bound, lowered to SIL and run by `SilInterpreter`
+(`SourceGenerators.Execute`). So the port runs them once it has bodies, SIL
+and the interpreter; until then these two files are expected to differ, and
+nothing stands in for the generators' output. What else is left is marked `TODO(#496)` where it would go:
 quick fixes on diagnostics, the program's own attributes' values, and
 binding bodies.
 

@@ -7929,13 +7929,18 @@ public sealed partial class Binder {
     /// <summary>An array literal's element typed by the others where nothing else types it: an expression of literals alone, a member of the element type named alone, as <c>.High</c> or <c>.some(1)</c>, or a tuple with such a member, as <c>(.Fragment, "b")</c>.</summary>
     static bool TakesOthersType(ExpressionSyntax syntax) => IsLiteralOnly(syntax) || NamesImplicitMember(syntax);
 
-    /// <summary>An implicit member, <c>.High</c> or <c>.some(1)</c>, alone or in a tuple literal: what no type is known for without the context's.</summary>
+    /// <summary>
+    ///     An implicit member, <c>.High</c> or <c>.some(1)</c>, alone or in a
+    ///     tuple literal, or a <c>none</c> in one: what no type is known for
+    ///     without the context's. A <c>none</c> alone is an optional of the
+    ///     others' type already.
+    /// </summary>
     static bool NamesImplicitMember(ExpressionSyntax syntax) =>
         syntax switch {
             ParenthesizedExpressionSyntax parenthesized => NamesImplicitMember(parenthesized.Expression),
             ImplicitMemberAccessExpressionSyntax => true,
             InvocationExpressionSyntax invocation => invocation.Expression is ImplicitMemberAccessExpressionSyntax,
-            TupleExpressionSyntax tuple => tuple.Elements.Any(static e => NamesImplicitMember(e.Expression)),
+            TupleExpressionSyntax tuple => tuple.Elements.Any(static e => NamesImplicitMember(e.Expression) || IsNoneSyntax(e.Expression)),
             _ => false,
         };
 

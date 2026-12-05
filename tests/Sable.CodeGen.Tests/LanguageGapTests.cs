@@ -1110,6 +1110,52 @@ public sealed class LanguageGapTests {
             }
             """).Stdout);
 
+    /// <summary>
+    ///     A tuple of an array literal whose later element is an implicit
+    ///     member or 'none' takes its type from the first element, or from the
+    ///     annotation (#576).
+    /// </summary>
+    [Fact]
+    public void ATupleOfAnArrayTakesTheFirstElementsType() =>
+        Assert.Equal(
+            """
+            2 0 1
+            3 0 1 none
+            none 0
+            2 none
+            1 0
+
+            """,
+            Programs.AssertAgree("""
+            module TupleArrays
+
+            public enum Kind {
+                Union
+                Difference
+            }
+
+            fn code(_ kind: Kind?) -> String {
+                if let kind = kind {
+                    return kind == .Union ? "0" : "1"
+                }
+                return "none"
+            }
+
+            @main
+            fn main() {
+                let cases = [(1, Kind.Union), (2, .Difference)]
+                print("\(cases.count) \(code(cases[0].1)) \(code(cases[1].1))")
+                let optional = [(1, Kind.Union as Kind?), (2, .Difference), (3, none)]
+                print("\(optional.count) \(code(optional[0].1)) \(code(optional[1].1)) \(code(optional[2].1))")
+                let leading = [(1, none), (2, Kind.Union as Kind?)]
+                print("\(code(leading[0].1)) \(code(leading[1].1))")
+                let annotated: (Int, Kind?)[>..] = [(1, .Difference), (2, none)]
+                print("\(annotated[1].0) \(code(annotated[1].1))")
+                let nested = [(1, (Kind.Union as Kind?, 2)), (2, (none, 3))]
+                print("\(nested[0].0) \(code(nested[0].1.0))")
+            }
+            """).Stdout);
+
     /// <summary>Of two members of extensions of one type, the one whose extension says what a type parameter is wins over the one that says what it conforms to.</summary>
     [Fact]
     public void AnExtensionForOneTypeArgumentIsMoreSpecific() =>

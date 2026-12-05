@@ -54,7 +54,7 @@ public sealed class TestCommand : HarnessCommand {
           --in-process       run the tests one after another in one process, the first failure ending it
           --harness-out <p>  build the harness to p, with '-g' to debug it ('<p> --run-test <name>'), and run nothing
           --target <triple>  build the files' harness for a phone and run it there: arm64-apple-ios-simulator
-                             on a booted simulator, in one process (as --in-process), aarch64-linux-android
+                             on a booted simulator, in one process (as --in-process), aarch64- or x86_64-linux-android
                              on the device or emulator adb lists; or for WASI (wasm32-wasi,
                              wasm32-wasip1-threads, wasm32-wasip2), run by wasmtime in one process; or
                              for the browser (wasm32-browser), run by Node in a page's stead, in one process

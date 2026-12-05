@@ -920,9 +920,12 @@ another minimum compiles anew.
 
 ### 5.2.13 Phones: iOS and Android
 
-Three targets are phones' (#316): `aarch64-apple-ios` (a device),
-`arm64-apple-ios-simulator` (the simulator on an Apple-silicon Mac) and
-`aarch64-linux-android`. `#if os(ios)` and `#if os(android)` are their
+Four targets are phones' (#316): `aarch64-apple-ios` (a device),
+`arm64-apple-ios-simulator` (the simulator on an Apple-silicon Mac),
+`aarch64-linux-android` (a device) and `x86_64-linux-android` (the
+emulator on an x86-64 host, whose hardware virtualisation runs an x86_64
+system image at its own speed; iOS's simulator is arm64 alone).
+`#if os(ios)` and `#if os(android)` are their
 own, as Swift has them: Android is not `os(linux)` nor iOS `os(macos)`,
 and the library's tests of those that hold for both say so
 (`#if os(linux) || os(android)`). `NativeTarget.Family` is what each builds
@@ -973,7 +976,9 @@ directories named) run the program where it runs (`DeviceRun`):
 - Android: the executable is pushed to `/data/local/tmp` and run by `adb
   shell`, whose status is the program's, on `ANDROID_SERIAL` or the first
   device adb lists — an emulator booted with `emulator -avd <name>
-  -no-window`.
+  -no-window`. A device that does not run the target's ABI
+  (`ro.product.cpu.abilist`: `arm64-v8a`, `x86_64`) is said, with the
+  target that it does run.
 - WASI (not a phone, but run as one is): the module is run by wasmtime
   (`WASMTIME`, or on the path) with this directory (`--dir=.`), the network
   and name lookups (`-S inherit-network=y,allow-ip-name-lookup=y`), and
@@ -994,29 +999,32 @@ has no Java of its own; its `ANativeActivity_onCreate` starts the runtime
 `main` on a thread of its own, finishing the activity when it returns,
 with standard output to logcat. Packaged by the SDK's build-tools —
 `aapt2 link` with the manifest and `android.jar`, the library under
-`lib/arm64-v8a/`, `zipalign`, `apksigner` with a debug key — and installed
-with `adb install`, started with `am start -W`; an AAB is `bundletool`'s.
-`tools/android/apk.sh <file.sb>` is that plan by hand, until the compiler
-does it: the file exports `sable_app_main`, which
-`tools/android/native_activity.c` runs; it made an APK that ran on the
-API 36.1 emulator. A JNI entry (`JNI_OnLoad`, `Java_<class>_<method>`) is for an app that has
-Java of its own and calls into Sable, the same library with more exports.
+`lib/<abi>/` (`arm64-v8a`, `x86_64`), `zipalign`, `apksigner` with a
+debug key — and installed with `adb install`, started with `am start -W`;
+an AAB is `bundletool`'s. `tools/android/apk.sh <file.sb>` is that plan by
+hand, until the compiler does it: the file exports `sable_app_main`, which
+`tools/android/native_activity.c` runs (`tools/android/hello.sb` is one),
+built for the ABI the device says it runs and against its API level's
+platform (an app built against a preview platform installs on that preview
+alone); its status is the app's. A JNI entry (`JNI_OnLoad`,
+`Java_<class>_<method>`) is for an app that has Java of its own and calls
+into Sable, the same library with more exports.
 
 *CI.* iOS needs a macOS runner with Xcode and an iOS simulator runtime,
 which GitHub's macOS images have: ci.yml's `ios` job boots one, runs
 MobileTests with `SABLE_MOBILE_TESTS=ios` (they fail rather than pass
 without a simulator) and `sable test tests/lib/Sable.Core --target
-arm64-apple-ios-simulator`. Android needs an arm64 emulator, which needs an
-arm64 host with hardware virtualisation: GitHub's x86-64 Linux runners have
-KVM, but run x86-64 system images only, and its arm64 macOS runners have no
-nested virtualisation. So ci.yml's `android` job builds — the runtime with
-the image's NDK, MobileTests' parts that need no device, a program — and
-runs nothing. Running there needs a self-hosted Apple-silicon runner with
-the SDK's command-line tools, the NDK r30, the emulator and an arm64 system
-image (`avdmanager create avd`, `emulator -avd <name> -no-window -no-audio
--gpu swiftshader_indirect`, `adb wait-for-device`), then
-`SABLE_MOBILE_TESTS=android`; or an `x86_64-linux-android` target, which
-the compiler does not build for yet, run on KVM.
+arm64-apple-ios-simulator`. An arm64 Android emulator needs an arm64 host
+with hardware virtualisation, which no hosted runner gives (the arm64 macOS
+runners have no nested virtualisation); GitHub's x86-64 Linux runners have
+KVM, which runs an x86_64 system image. So ci.yml's `android` job installs
+the emulator and an x86_64 image with the SDK's `sdkmanager`, makes a
+device with `avdmanager create avd`, boots it (`emulator -avd <name>
+-no-window -no-audio -gpu swiftshader_indirect`, then `adb wait-for-device`
+and `sys.boot_completed`), and runs MobileTests with
+`SABLE_MOBILE_TESTS=android`, `sable test tests/lib/Sable.Core --target
+x86_64-linux-android` and `tools/android/apk.sh`'s app there, with the
+image's NDK. `aarch64-linux-android` is built there, not run.
 
 ### 5.2.14 Sysroots: another machine's C library
 

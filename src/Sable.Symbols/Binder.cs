@@ -11059,9 +11059,14 @@ public sealed partial class Binder {
         && union.Members.OfType<UnionCaseSymbol>().All(static c => !c.HasPayload)
         || type is TupleTypeSymbol tuple && tuple.ElementTypes.All(HasBuiltinEquality);
 
-    /// <summary>What <c>===</c> compares: a class reference, or an optional one.</summary>
+    /// <summary>
+    ///     What <c>===</c> compares: a class reference, or an optional one,
+    ///     and a value of a type parameter bounded by a class, which is one
+    ///     whatever the parameter is made (#563).
+    /// </summary>
     static bool IsIdentityOperand(TypeSymbol type) =>
-        (type is OptionalTypeSymbol optional ? optional.UnderlyingType : type).IsReferenceType;
+        (type is OptionalTypeSymbol optional ? optional.UnderlyingType : type) is var held
+        && (held.IsReferenceType || held is TypeParameterSymbol parameter && parameter.Constraints.Any(static c => c is NamedTypeSymbol { IsReferenceType: true }));
 
     bool IsBuiltinOperand(TypeSymbol type) =>
         Core.IsNumeric(type) || type.Equals(Core.String) || type.Equals(Core.Bool) || type.Equals(Core.Char)

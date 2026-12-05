@@ -426,18 +426,16 @@ the scripts of tier 3, vertical directions, variations, AAT, cluster levels
 names. A CFF font's case is shaped from a TrueType-flavoured copy, its
 outlines left out (shaping reads none).
 
-Of 5,923 cases, 491 pass, 24 fail and 5,408 are skipped. The failures:
-Arabic's fallback shaping for fonts without GSUB and `stch` (14, #425),
-fallback mark positioning in a font without GPOS (2, #425), a variation
-sequence (1, #427), four of Unicode's SHARAN-1 by a unit of rounding at
-`--font-size=1000` with FreeType's metrics, a mark on an Arabic ligature
-that a multiple substitution follows (1), `rand`'s random alternates (1)
-and a language HarfBuzz maps otherwise (1). `Font` keeps a glyph a cmap
+Of 5,923 cases, 510 pass, 5 fail and 5,408 are skipped. A case of
+hb-shape's `--font-size` is shaped at that size (`OpenTypeShaper.size`),
+each of the font's values scaled by itself as HarfBuzz scales it. The
+failures are Unicode's SHARAN-1, by a unit, which HarfBuzz's `DISABLED`
+file lists for rounding differences. `Font` keeps a glyph a cmap
 names past the glyph count, as HarfBuzz does (FreeType drops it), reads a
 Mac cmap as Mac Roman or, where its language is Turkish, Mac Turkish, and
 reads `kern` tables of Apple's version and format 2. `shape.py --pick`
 wrote `tests/lib/Sable.Drawing/shaping/cases.txt`, 213 of the AOTS and
-text-rendering-tests cases that pass and 115 of the in-house Arabic, Hebrew,
+text-rendering-tests cases that pass and 133 of the in-house Arabic, Hebrew,
 Mongolian, Phags-pa, cursive and fraction cases that pass, with their fonts
 (`LICENSE-aots`, `LICENSE-text-rendering-tests`, `LICENSE-harfbuzz`), which
 `ShapingTests` reads.

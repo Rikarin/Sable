@@ -5720,6 +5720,19 @@ public sealed partial class Binder {
     static bool IsFunctionSyntax(ExpressionSyntax expression) =>
         Unparenthesised(expression) is ClosureExpressionSyntax or BraceClosureExpressionSyntax or KeyPathExpressionSyntax;
 
+    /// <summary>
+    ///     An argument whose error type only stands in until a candidate
+    ///     types it: a closure not bound yet, or a tuple whose only errors are
+    ///     <c>none</c>s, as in <c>("a", none)</c>. It is no error of its own.
+    /// </summary>
+    static bool WaitsForItsType(BoundExpression argument) =>
+        argument switch {
+            BoundUnboundClosure => true,
+            BoundLiteral { Syntax: ExpressionSyntax syntax } => IsNoneSyntax(syntax),
+            BoundTuple tuple => tuple.Elements.All(static e => !TypeSubstitution.ContainsError(e.Type) || WaitsForItsType(e)),
+            _ => false,
+        };
+
     static bool IsNoneSyntax(ExpressionSyntax expression) =>
         Unparenthesised(expression) is LiteralExpressionSyntax { Token.Kind: SyntaxKind.NoneKeyword };
 
@@ -7105,6 +7118,10 @@ public sealed partial class Binder {
             case ImplicitMemberAccessExpressionSyntax or InvocationExpressionSyntax { Expression: ImplicitMemberAccessExpressionSyntax }:
                 return target is null or FunctionTypeSymbol || IsMisshapen(syntax, wanted) ? null : ConversionKind.LiteralTyping;
 
+            // 'none' is any optional, and nothing else.
+            case LiteralExpressionSyntax { Token.Kind: SyntaxKind.NoneKeyword }:
+                return wanted is OptionalTypeSymbol ? ConversionKind.LiteralTyping : null;
+
             case TupleExpressionSyntax tuple when IsTypedByContext(tuple):
                 return target is TupleTypeSymbol { ElementTypes: var types } && types.Length == tuple.Elements.Count
                     ? Combine(tuple.Elements.Select((e, k) => ClassifyPart(e.Expression, types[k])))
@@ -7357,7 +7374,7 @@ public sealed partial class Binder {
         // is not also ambiguous between every 'print'.
         // A closure, 'none' or '[]' not bound yet stands in with an error
         // type, and is no error.
-        var argumentError = arguments.Any(static a => a is not BoundUnboundClosure && TypeSubstitution.ContainsError(a.Type));
+        var argumentError = arguments.Any(static a => TypeSubstitution.ContainsError(a.Type) && !WaitsForItsType(a));
 
         // A function's name stands in with one too, until a candidate says
         // which function type it is to be.
@@ -7890,6 +7907,8 @@ public sealed partial class Binder {
         Unparenthesised(syntax) switch {
             ImplicitMemberAccessExpressionSyntax => true,
             InvocationExpressionSyntax { Expression: ImplicitMemberAccessExpressionSyntax } => true,
+            // 'none' is of no type until its place gives one: '("a", none)' for a '(String, String?)'.
+            LiteralExpressionSyntax { Token.Kind: SyntaxKind.NoneKeyword } => true,
             TupleExpressionSyntax tuple => tuple.Elements.Any(static e => IsTypedByContext(e.Expression)),
             // An array literal has no storage kind of its own: '[["a"]]' is a 'String[:][:]' where one is wanted.
             ArrayExpressionSyntax { Elements.Count: > 0 } => true,

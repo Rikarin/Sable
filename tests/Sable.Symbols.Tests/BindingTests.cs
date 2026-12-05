@@ -183,6 +183,7 @@ public sealed class BindingTests {
                          fn rows(_ xs: U8[>..][>..]) -> U8 { return xs[0][0] }
                          fn rows(_ xs: String[:][:]) -> String { return xs[0][0] }
                          fn cube(_ xs: U8[>..][>..][>..]) -> Int { return xs.count }
+                         fn note(_ t: (String, String?, Int)) -> Int { return t.2 }
                          """;
 
     [Theory]
@@ -203,6 +204,9 @@ public sealed class BindingTests {
     [InlineData("let v = cube([[[1, 2], [3]], [[4]]])", "Int")]
     [InlineData("let v: U8[>..][>..] = [[1, 2], [3]]", "U8[>..][>..]")]
     [InlineData("let v: U8[>..][>..][>..] = [[[1]], [[2, 3]]]", "U8[>..][>..][>..]")]
+    // 'none' in a tuple is the optional its element is.
+    [InlineData("let v = note((\"a\", none, 1))", "Int")]
+    [InlineData("var found: (String, String?, Int)[>..] = []\nfound.append((\"a\", none, 1))\nlet v = found[0].1", "String?")]
     public void AnArgumentsPartsTakeTheirTypesFromTheParameters(string body, string expected) =>
         Assert.Equal(expected, TypeOfLast(body, Parts));
 
@@ -219,6 +223,7 @@ public sealed class BindingTests {
     [InlineData("let name = \"a\"\nlet v = marks([(name, .Fast)])")]
     [InlineData("let name = \"a\"\nlet v = mark((name, .Missing))")]
     [InlineData("let name = \"a\"\nlet v = mark((name, .NonZero, 1))")]
+    [InlineData("let v = mark((\"a\", none))")]
     public void APartOfAnotherTypeIsStillRefused(string body) =>
         Assert.NotEmpty(ErrorsIn(body, Parts));
 

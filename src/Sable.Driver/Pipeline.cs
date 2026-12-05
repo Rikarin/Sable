@@ -18,6 +18,14 @@ public sealed record CompileResult(
 
     /// <summary>For a build measured for coverage, the counters it was given.</summary>
     public CoverageMap? Coverage { get; init; }
+
+    /// <summary>
+    ///     The standard library was checked and lowered whole with the program,
+    ///     since it was not yet known to check cleanly (<see cref="LibraryCheck" />):
+    ///     the same program compiled again lowers only what it reaches, and its
+    ///     SIL and IR leave out what this one's had of the library besides.
+    /// </summary>
+    public bool CheckedLibraryWhole { get; init; }
 }
 
 /// <summary>
@@ -101,7 +109,8 @@ public static partial class Pipeline {
         bool denyReflection = false,
         string? optLevel = null,
         bool checkArc = false,
-        ISilPass? profile = null
+        ISilPass? profile = null,
+        Action<string, SilModule>? afterPass = null
     ) {
         (program, var generatorErrors, var generatorWarnings) = LibraryGenerators.Expand(program);
         if (generatorErrors.Count > 0) {
@@ -129,7 +138,7 @@ public static partial class Pipeline {
         }
 
         // The warnings go with whatever comes back, an error or the IR.
-        var result = CompileChecked(compilation, program, errors, debugDirectory, checkExclusivity, timings, level, target, checkOverflow, library, denyReflection, checkArc, standard, profile: profile) with { Warnings = warnings };
+        var result = CompileChecked(compilation, program, errors, debugDirectory, checkExclusivity, timings, level, target, checkOverflow, library, denyReflection, checkArc, standard, profile: profile, afterPass: afterPass) with { Warnings = warnings, CheckedLibraryWhole = check is not null && standard is null };
         if (standard is null && result.Succeeded) {
             check?.Passed();
         }
@@ -153,7 +162,8 @@ public static partial class Pipeline {
         bool checkArc,
         Func<SyntaxTree, bool>? onDemand,
         Func<Compilation, (SilModule, IReadOnlyList<(Diagnostic Diagnostic, SyntaxTree? Tree)>)>? lower = null,
-        ISilPass? profile = null
+        ISilPass? profile = null,
+        Action<string, SilModule>? afterPass = null
     ) {
         if (errors.Count > 0) {
             return new(null, null, errors);
@@ -200,7 +210,8 @@ public static partial class Pipeline {
             try {
                 using var _ = BuildTimings.Of(timings, "passes");
                 SilPassManager.RemoveUnreachable(module);
-                SilPassManager.Run(module, SilPassManager.ForLevel(optLevel, profile));
+                afterPass?.Invoke("lowering", module);
+                SilPassManager.Run(module, SilPassManager.ForLevel(optLevel, profile), afterPass);
             } catch (SilPassException failure) {
                 return new(module, null, [$"internal error: {failure.Message}"]);
             }

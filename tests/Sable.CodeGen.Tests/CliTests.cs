@@ -173,6 +173,35 @@ public sealed class CliTests {
     }
 
     [Fact]
+    public void DumpIsTheSameWhateverTheCacheHeld() {
+        // The first build in a cache checks and lowers the standard library
+        // whole; 'sable dump' is the same from a cold cache as from a warm one (#496).
+        using var fixture = new PackageFixture();
+        fixture.Write("main.sb", """
+            module Main
+
+            fn main() {
+                let words = ["b", "a"].sorted()
+                print(words.joined(separator: ", "))
+            }
+
+            """);
+        var cold = SableProcess.Run(fixture.Root, fixture.Home, "dump", "ir", "main.sb", "-O2");
+        var warm = SableProcess.Run(fixture.Root, fixture.Home, "dump", "ir", "main.sb", "-O2");
+        Assert.True(cold.ExitCode == 0, cold.Errors);
+        Assert.Contains("define", cold.Output, StringComparison.Ordinal);
+        Assert.Equal(cold.Output, warm.Output);
+
+        var passes = SableProcess.Run(fixture.Root, fixture.Home, "dump", "sil", "main.sb", "--each-pass");
+        Assert.StartsWith("// after lowering\n", passes.Output, StringComparison.Ordinal);
+        Assert.Contains("// after promote-slots\n", passes.Output, StringComparison.Ordinal);
+
+        var tree = SableProcess.Run(fixture.Root, fixture.Home, "dump", "tree", "main.sb", "main.sb");
+        Assert.StartsWith("=== main.sb\nCompilationUnit 0..", tree.Output, StringComparison.Ordinal);
+        Assert.Equal(2, SableProcess.Run(fixture.Root, fixture.Home, "dump", "bytecode", "main.sb").ExitCode);
+    }
+
+    [Fact]
     public void CompletionsNameEveryCommandAndItsOptions() {
         using var fixture = new PackageFixture();
         foreach (var shell in (string[])["bash", "zsh", "fish"]) {

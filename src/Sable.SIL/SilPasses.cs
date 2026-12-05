@@ -422,7 +422,11 @@ public static class SilPassManager {
         Environment.GetEnvironmentVariable("SABLE_VERIFY_PASSES") is "1" or "true" or "yes";
 #endif
 
-    public static void Run(SilModule module, IEnumerable<ISilPass> passes) {
+    /// <param name="afterEach">
+    ///     Called with each pass's name and the module as the pass left it:
+    ///     what <c>sable dump sil --each-pass</c> prints (#496).
+    /// </param>
+    public static void Run(SilModule module, IEnumerable<ISilPass> passes, Action<string, SilModule>? afterEach = null) {
         // A build without dynamic exclusivity checks loses them before the
         // passes, which then see the code as it runs.
         if (!module.CheckExclusivity) {
@@ -432,6 +436,7 @@ public static class SilPassManager {
         var each = VerifiesEachPass;
         foreach (var pass in passes) {
             pass.Run(module);
+            afterEach?.Invoke(pass.Name, module);
             if (each) {
                 Verify(module, $"the '{pass.Name}' pass");
             }

@@ -1,0 +1,202 @@
+# Self-hosting: the compiler in Sable (#496)
+
+The compiler is being ported from C# (`src/`) to Sable, layer by layer, each
+layer held byte for byte to the C# one's output before the next is started.
+This file is where the port stands: the seams it is compared at, how to
+compare, what the C# leans on .NET for and what Sable has for each, and the
+baseline the Sable compiler may not be slower or bigger than.
+
+## The seams
+
+Every layer's output has a text form that `sable dump` writes, the same
+whatever the machine, the time, the cache or the order anything ran in:
+
+| `sable dump …` | What | Written by |
+|---|---|---|
+| `tree <file>…` | each file's green tree, then its syntax diagnostics | `Sable.Syntax.SyntaxDump` |
+| `diagnostics <file>…` | what `sable check <file>` reports, errors then warnings, as printed | the driver |
+| `interface <Module>…` | a standard library module's interface (docs/05 §5.4) | the driver |
+| `sil <file> [--each-pass]` | the program's SIL after the passes, or after lowering and each pass | `SilPrinter` |
+| `ir <file>` | the program's LLVM IR, as `sable build --emit llvm-ir` prints it | `LlvmEmitter` |
+
+All take `-O` (or `-O0` … `-Oz` for `sil` and `ir`) and `--target <triple>`;
+`SABLE_GENERICS` picks the generics mode as for a build. A directory stands
+for every `.sb` file under it, in ordinal order, and several files' dumps are
+each headed `=== <file>`. Output is UTF-8 with `\n`.
+
+### The tree
+
+```
+CompilationUnit 0..152
+  ModuleDeclaration 0..22
+    List 0..0
+    ModuleKeyword 0..6 "module" trailing=[WhitespaceTrivia 6..7 " "]
+    …
+        IdentifierToken 16..21 "Hello" terminates trailing=[NewLineTrivia 21..22 "\n"]
+        -
+```
+
+- A node is its `SyntaxKind`'s name and its full span; its slots follow,
+  indented two spaces, an empty slot as `-` so that slots keep their places.
+  A list (plain or separated) is `List`.
+- A token is its kind, its span (without trivia) and its text, then:
+  `missing` (made by error recovery), `terminates` (a statement ends after
+  it), `value=` its decoded value, `parts=[…]` an interpolated string token's
+  parts (`literal`/`hole`, span, text), and `leading=[…]`/`trailing=[…]` its
+  trivia, each kind, span and text.
+- Values: `true`/`false`, a quoted string, `integer <decimal>` (up to 128
+  bits), `double 0x<16 hex digits>` (the IEEE bits: no one's way of printing
+  a double has to agree with another's).
+- Every offset is in UTF-8 bytes from the start of the file.
+- Text is quoted with `\\`, `\"`, `\n`, `\r`, `\t`, and `\u{X}` for any other
+  control character or a lone surrogate; the rest is written as it is.
+- A diagnostic is `error`/`warning`, its code, its span and its message, and
+  each related place on a line of its own, `  related <span> <message>`.
+
+### The interface
+
+`unit`, `settings`, a `source <file> <sha-256>` line for each file, `module`,
+`extension`, `generic <name> [writes]`, `inlinable`, `debug-describing` and
+`prepared` lines, sorted where the interface keeps a set; then `symbols <n>`
+and the symbol section's bytes in hexadecimal, 32 to a line (its format is
+`SymbolInterface`'s, which the Sable compiler writes the same); then `sil`
+and the unit's SIL text. The compiler's identity is left out: it is what
+differs.
+
+### SIL and IR
+
+What a build lowers depends on whether the standard library is known to check
+cleanly yet (`LibraryCheck`): the first build in a cache checks and lowers it
+whole, later ones only what the program reaches, and the two builds' SIL and
+IR differ in what of the library they carry besides. The dump is always the
+second kind: when a compile had to check the library whole it compiles again.
+
+## Comparing
+
+```
+tools/selfhost/compare.py <layer> --candidate <sable> [<path>…]
+```
+
+runs `dump <layer>` with the reference (the C# driver's Debug build, or
+`--reference`, or `$SABLE_REFERENCE`) and the candidate over the corpus —
+lib/, tests/, examples/, benchmarks/ and tools/fuzz/ by default; every module
+of lib/ for `interface`; the programs of examples/, tests/programs,
+tests/corpus and benchmarks/ for `sil` and `ir` — at `-O0` and `-O2` and in
+both generics modes, and stops at the first difference with the file, the
+line of the dump and both lines (`--keep-going` counts them all instead). A
+compiler that does not run at all (an exit code other than 0 or 1) is an
+error, never agreement. The fuzzers' corpora are generated, not committed:
+pass their directory to compare them.
+
+## What the C# compiler uses from .NET
+
+From reading `src/` (bin/ and obj/ left out), not from running it; counts
+are approximate. The compiler has no package dependencies, no `unsafe`
+code, two `stackalloc`s, and calls native code only in the SIL interpreter.
+LLVM is used as text: IR is written and `clang`/`lld` run as processes.
+
+### Reflection and the assembly
+
+| .NET | Where | For | Sable |
+|---|---|---|---|
+| `GetManifestResourceNames/Stream`, `<EmbeddedResource>` | 7 files: `Driver/Library.cs`, `CodeGen/NativeBuild.cs`, `Symbols/CoreLibrary.cs`, `Symbols/LibraryTiers.cs`, `Driver/DiagnosticDocs.cs`, `CodeGen/BuildCache.cs` | the standard library's source, its generators and `package.sb`; the runtime's C, `runtime/browser/*.mjs`, `sable_lldb.py`; `docs/diagnostics/*.md`; all hashed into the compiler's identity | **Gap 1** (below): nothing embeds files in a program |
+| `AssemblyInformationalVersion`, `ModuleVersionId` | 7 files: `CodeGen/BuildCache.cs`, `Driver/Toolchains.cs`, `Driver/Packages/*`, `SIL/LibraryInterface.cs` | the compiler's version and build identity, keying every cache | **Gap 2**: no build identity; hashing the executable (`Environment.executablePath`, Sable.Crypto `Sha256`) would do |
+| `Assembly.GetTypes`, `Activator.CreateInstance` | `Driver/Commands/Command.cs` | finding the commands | Sable.Core `Type.callableSubtypes()` with `@reflectable(callable)`, or a list |
+| `AssemblyLoadContext` | `Symbols/Lints/Lints.cs` | lint plugins as .NET assemblies | Sable.Interop `PluginContext` |
+| `GetProperty().GetValue`, `Enum.GetValues/Parse` | `Driver/Repl/ReplSession.cs`, `SIL/SilParser.cs`, `Syntax/SyntaxFacts.cs` | a node's identifier; an enum's cases by name | Sable.Core `Reflect`, `Mirror`; listing an enum's cases is a small gap (6) |
+| `JsonSerializer` (reflection) | `Driver/Build/ResultCache.cs`, `Driver/Generators/GeneratorRuns.cs`, `LanguageServer/JsonRpc.cs` | cache entries, LSP responses | Sable.Serialize `Json` with `@derive(Serializable)` |
+
+### Text
+
+| .NET | Where | For | Sable |
+|---|---|---|---|
+| System.Text.Json (`JsonNode`, `JsonDocument`, `Utf8JsonWriter`) | 31 files: all of LanguageServer, Driver's bindgen, test events, registry | JSON-RPC, clang's JSON AST, tool output | Sable.Serialize `JsonValue`, `JsonReader` (`maxDepth`), `JsonWriter`, `JsonEncoder`/`JsonDecoder` |
+| Regex: 70 `[GeneratedRegex]`, ~18 run-time | 32 files: Driver 17, CodeGen 9 | scanning IR text, clang remarks, C macros in bindgen, TOML, globs | Sable.Text `Regex` (lookaround with `.Backtracking`); compiled at build time is a small gap (6) |
+| `XmlWriter`; `XDocument` (the syntax generator) | `Driver/TestReport.cs`, `Driver/CoberturaReport.cs`; `tools/Sable.Syntax.Generator` | JUnit and Cobertura reports; reading `Syntax.xml` | Sable.Serialize.Xml `XmlWriter`, `XmlDocument` |
+| `StringBuilder` | 74 files | IR, C, messages | Sable.Text `TextBuilder`; Sable.Core `StringWriter` |
+| `CultureInfo.InvariantCulture`, ordinal comparison, `ToString("x16")` | everywhere | culture-free text | Sable's formatting has no culture; `FormatSpec`, Sable.Text `Hex` |
+| `Encoding.UTF8`, `Rune`, `char.Is*` | 52 files | bytes to text, scalars of literals, the lexer's classes | `String` is UTF-8; Sable.Text `Utf8`/`Utf16`; Sable.Core `Char`, `Unicode` |
+| `Convert.ToHexStringLower`, `Guid.NewGuid`, `HashCode` | 15 files | hashes as text, temporary names | Sable.Text `Hex`, Sable.Core `UUID.random()`, `Hasher` |
+
+### Collections
+
+| .NET | Where | For | Sable |
+|---|---|---|---|
+| `ImmutableArray<T>` (~500 uses) | 57 files | the symbol model's, syntax's and SIL's lists | arrays are copy-on-write values: `T[]` |
+| `ImmutableDictionary`/`ImmutableHashSet`, `FrozenDictionary`/`FrozenSet` | `LanguageServer/Workspace.cs`, `Syntax/SyntaxFacts.cs` | LSP snapshots; the keyword table | Sable.Collections `ImmutableDictionary`, `ImmutableSet`, `FrozenDictionary`, `FrozenSet` |
+| `Dictionary`, `HashSet`, `List`, `Stack`, `Queue`, `Sorted*`, `PriorityQueue`, `LinkedList`, `BitArray` | everywhere | | Sable.Core `Dictionary`, arrays; Sable.Collections `Set`, `Stack`, `Queue`, `Deque`, `SortedDictionary`, `SortedSet`, `PriorityQueue`, `LinkedList`, `BitSet`, `OrderedDictionary` |
+| `ReferenceEqualityComparer` (~170), `ReferenceEquals`, `RuntimeHelpers.GetHashCode` | 124 files: SIL 65, Symbols 38 | sets and maps keyed by object identity (SIL values, instructions, bound nodes) | `===` tests identity; **gap 3**: nothing hashes a class reference by identity |
+| `ConditionalWeakTable` | 15 files: SIL 10, `CodeGen/LlvmEmitter.Layout.cs`, `LanguageServer/LineIndex.cs` | caches attached to objects, dying with them | **Gap 4**: no weak table; keep the cache on the owner, or key by an id |
+
+### Concurrency
+
+| .NET | Where | For | Sable |
+|---|---|---|---|
+| `Parallel.For/ForEach` | `Driver/Build/IncrementalBuild.cs`, `Syntax/SyntaxTree.cs` | parsing, binding, lowering units at once | Sable.Concurrency `parallelFor`, `parallelForEach`, `WorkerPool` |
+| `Task`, `async`/`await`, `TaskCompletionSource` | 20 files: LanguageServer 15 | clang jobs; the LSP's loops | Sable.Core `Task`, `TaskGroup`; Sable.Concurrency `Promise`, `Channel` |
+| `lock` (80), `SemaphoreSlim`, `Interlocked`, `Volatile` | 24 + 15 files | console and LSP writes, clang throttling, counters | Sable.Concurrency `Mutex`, `Semaphore`, `AsyncSemaphore`; Sable.Core `Atomic` |
+| `[ThreadStatic]`, `ThreadLocal`, `Thread` | 12 files | per-thread scratch in passes; a big-stack thread | Sable.Concurrency `ThreadLocal`, `Thread` |
+| `ConcurrentDictionary`, `ConcurrentQueue` | 17 files: `CodeGen/SymbolNames.cs`, `Symbols/Compilation.cs` | memo caches shared by parallel builds | Sable.Concurrency `ConcurrentDictionary`, `ConcurrentQueue` (`Sendable` keys and values) |
+| `CancellationToken`, `Lazy<T>` | 15 + 18 files | LSP cancellation; probing the toolchain once | Sable.Concurrency `CancellationToken`, `Lazy`, `Once`; Sable.Core `OnceCell` |
+
+### Processes, files, the system
+
+| .NET | Where | For | Sable |
+|---|---|---|---|
+| `Process` | 19 files | clang, linkers, llvm-ar, xcrun, git, adb, node, wasmtime, lldb, the program under test | Sable.Process `Command`, `Child`, `Process.run` |
+| `File`, `Directory`, `Path`, `FileInfo`, times | ~80 files | sources, caches, atomic directory swaps, sysroots, packages | Sable.IO `File`, `Directory`, `FilePath`, `Glob`, `TempDirectory`, `MappedFile` |
+| streams, `BinaryReader/Writer`, `BinaryPrimitives`, `BitConverter` | 37 files | `.sbi` and cache files, archives, LSP stdio | Sable.IO `FileHandle`, `Streams`; Sable.Core `ByteReader`, `Array+Binary`, `F64.bits` |
+| `FileSystemWatcher` | `SIL/SilInterpreter.FileSystem.cs` | an interpreted program's watches | Sable.IO `FileWatcher` |
+| `Environment`, `OperatingSystem.Is*`, `RuntimeInformation` | 44 + 21 files | SABLE_* variables, the host, home and cache folders | Sable.IO `Environment`; Sable.Core `Platform` |
+| `Console` (`SetOut`, `ReadKey`, `CancelKeyPress`) | 39 files | CLI output, the REPL, Ctrl-C | Sable.IO `Console`; Sable.Process `Console.onInterrupt`; redirecting the process's console is a small gap (6) |
+| `Stopwatch`, `DateTime.UtcNow` | 13 + 28 files | timings, cache ages, timeouts | Sable.Time `Stopwatch`, `MonotonicClock`, `SystemClock` |
+| `HttpClient`, `HttpListener` | 3 files | the package registry, toolchain downloads | Sable.Net.Http `HttpClient`; Sable.Web.Server |
+| named pipes, Unix sockets | `Driver/DiagnosticsClient.cs` | `sable diag` | Sable.IO.Ipc `LocalStream` |
+| tar, gzip, zstd, Brotli | 5 files | package archives, .deb sysroots, compressed interfaces | Sable.IO.Archives `TarReader`/`TarWriter`; Sable.IO.Compression `Gzip`, `Zstd`, `Brotli` |
+| `SHA256`, `IncrementalHash` | 26 files | cache keys, fingerprints | Sable.Crypto `Sha256` |
+| `ECDsa`, `RandomNumberGenerator` | 4 files | registry signatures, tokens | Sable.Crypto `P256`; Sable.Core `SystemRandomNumberGenerator` |
+| `BigInteger`, `Int128`/`UInt128`, `Half`, `BitOperations` | 12 + 9 files | literals and folding past 64 bits | Sable.Math `BigInt`; Sable.Core `I128`, `U128`, `F16`, `FixedWidthInteger` |
+| `Span`, `stackalloc`, `u8` literals | 15 files | allocation-free lexing and headers | slices `T[:]`, inline arrays |
+
+### The SIL interpreter's native calls
+
+The interpreter never touches real memory: raw pointers are simulated blocks
+(`SilInterpreter.Raw.cs`), and it cannot call C (`SilInterpreter.cs`). Its
+native calls are libm through `NativeLibrary` (`Libm.cs`, so interpreted
+`sin` gives native bits: Sable.Core's `F64` functions are native already);
+`library_open`/`symbol` (Sable.Interop `DynamicLibrary`); `dup`/`close` and
+`DuplicateHandle` (Sable.Interop `OwnedFd`, `OwnedHandle`); the POSIX and
+Win32 file system calls behind `runtime/fs.c` (Sable.IO `File`, `Directory`,
+or the runtime's own C called directly); `kill` and signals (Sable.Process);
+the user's locale (Sable.Globalization `Locale.current`); and sockets with
+`Socket.Select` (Sable.Net; no public readiness API, so an interpreter in
+Sable waits with `async`). Its values are boxed `object?` read back with
+casts: in Sable a `union` of value kinds.
+
+### Gaps
+
+1. **Embedding files in a program**: the library's source, the runtime's C,
+   the diagnostics' docs. Step 0's own item; see below.
+2. **A build identity** for cache keys: hashing the executable would do.
+3. **Hashing by identity**: ~170 `ReferenceEqualityComparer` uses key maps
+   and sets by object. Nothing in Sable hashes a class reference by address.
+4. **Weak-keyed caches** (`ConditionalWeakTable`, 15 files).
+5. **Surviving a crash**: 88 `catch (Exception)`, 16 in the language server,
+   keep it alive after a bug in analysis. A Sable panic cannot be caught, and
+   `Task.catchingPanic` (spec/SYNTAX.md §18) is not in lib/.
+6. Smaller: regexes compiled at build time, an enum's cases listed,
+   redirecting the console, socket readiness.
+
+### What the C# leans on in the language
+
+To be checked as the port reaches it: LINQ chains (~5,750 calls; Sable.Core's
+`map`, `filter`, `sorted`, `grouped`, lazy sequences), lambdas (~8,600),
+property patterns and `switch` expressions (~5,700 `is` patterns; `match` with
+record patterns), records with `with` (~190; no `with` expression in Sable),
+`partial` classes whose parts declare fields (156, SilInterpreter in 16
+parts), `yield return` (177; generators), class hierarchies (~1,900
+`override`s), exceptions (849 `throw`, 98 filtered `catch`; typed `throws`),
+`out var` and deconstruction (~1,800), `?.`/`??` (~3,400), unchecked
+arithmetic that wraps (35 places; Sable traps, `&+`), and `string` as UTF-16
+with O(1) indexing (the lexer, `SourceText`, LSP positions: Sable's `String`
+is UTF-8, so offsets are bytes and the LSP's UTF-16 positions are converted).

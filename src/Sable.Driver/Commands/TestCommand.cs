@@ -48,6 +48,8 @@ public sealed class TestCommand : HarnessCommand {
                              over 60 s is said to be); a test's own @test(timeout:) wins
           --seed <n>         make the property tests' cases from this seed, as a failure's report gives it,
                              or from one chosen, with 'random' (default: the same each run)
+          --cases-scale <f>  multiply every property test's cases by f, rounded up, as a nightly run does
+                             (default: SABLE_TEST_CASES_SCALE, else 1); shown beside the seed
           --junit <path>     write the results there too, as JUnit's XML
           --trx <path>       write the results there too, as Visual Studio's TRX
           --json <path>      write the results there too, a JSON object a line; with '-', print the run
@@ -407,5 +409,6 @@ public sealed class TestCommand : HarnessCommand {
         ["--explicit"] = false,
         ["--filter"] = true,
         ["--seed"] = true,
+        ["--cases-scale"] = true,
     };
 }

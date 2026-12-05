@@ -136,7 +136,13 @@ reader passes over what it does not know. What a test attaches
 
 A run's property tests have the same cases each time, so that it fails for what
 was changed and not by chance. `--seed <n>`, or SABLE_TEST_SEED, makes them of
-another seed, as a failure gives it; `random` chooses one. `--bless`,
+another seed, as a failure gives it; `random` chooses one. `--cases-scale <f>`,
+or SABLE_TEST_CASES_SCALE, multiplies every property test's cases by f,
+rounded up and at least one: a nightly run's many more, from the same tests.
+The run's header says both (`running 12 tests (seed 1, cases scale 15)`), and
+a failure gives both to make its case again. SABLE_TEST_TRACE_CASES=1 says
+each case on standard error before it runs, for one that hangs or ends the
+process. `--bless`,
 or SABLE_UPDATE_SNAPSHOTS=1, writes the snapshots the tests compare with. The
 editor's Test Explorer shows each suite, its tests, and each case under its
 function, with their tags and why one is skipped. What a test is

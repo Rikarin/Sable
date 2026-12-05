@@ -1287,7 +1287,8 @@ static void heap_snapshot(Buffer *out, bool retained) {
 
 // The heap as Sable.Diagnostics' Heap reads it, a line each, tab-separated:
 // "type", a count and a type's name; "cycle", as write_cycle has it.
-// 0 is what the innermost watch saw made and still alive, with its cycles;
+// 0 is what the innermost watch saw made and still alive, with its cycles
+// and, last, "total" and the bytes those objects take (object_bytes);
 // 1 every object alive, by type, with their bytes, and 2 with the objects
 // that keep the most alive too (heap_snapshot). A watch's report, taken while
 // other threads change what is looked at, may be wrong: it is for objects
@@ -1300,6 +1301,14 @@ SableString *sable_heap_report(int64_t which) {
         spin_lock(&walk_lock);
         if (heap_gather(&watch_set, watch_starts[watch_depth - 1], INT64_MAX)) {
             heap_write(&out, false, true);
+            int64_t total = 0;
+            for (int64_t i = 0; i < leaked_count; i++) {
+                total += object_bytes(leaked[i]);
+            }
+
+            buffer_text(&out, "total\t");
+            buffer_number(&out, total);
+            buffer_text(&out, "\n");
         }
 
         heap_forget();

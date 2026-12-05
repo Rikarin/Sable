@@ -1949,6 +1949,12 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   arrays, dictionaries, sets, ranges and `Outcome` are Arbitrary; `Gen` is for
   anything else (`Gen.number(in: 0...9).array(count: 1...5)`). A body that
   traps is shrunk by running the test again, a process for each case.
+  `--cases-scale <f>` or SABLE_TEST_CASES_SCALE multiplies every `forAll`'s
+  `cases`, rounded up (a nightly run's 15×, with the same tests), and is said
+  beside the seed in the run's header and in a failure; `maxHeapGrowth:` fails,
+  and shrinks, a case whose body leaves more bytes alive than that
+  (`Heap.watch`'s `bytes`); SABLE_TEST_TRACE_CASES=1 says each case on
+  standard error before it runs. None of them uses the clock.
   `Choices(bytes:)` makes a fuzz target's values of its input, each choice
   of as many bytes as it needs: a `@fuzz` function may take any `Arbitrary`
   values (docs/05 §5.1).

@@ -1,5 +1,6 @@
 module Sable.Testing
 
+import Sable.Diagnostics
 import Sable.Text
 
 // Property tests: a body that should hold of every value is tried with many
@@ -7,9 +8,18 @@ import Sable.Text
 // can be before it is shown. A run's cases are its seed's, the same each run
 // unless '--seed' or SABLE_TEST_SEED gives another: a number, or 'random'.
 //
-// A body fails by an expectation it does not meet, by throwing, or by
-// trapping. A trap ends the process: the test run again, in a process for
-// each case, finds the simplest that traps.
+// '--cases-scale' or SABLE_TEST_CASES_SCALE multiplies every property's
+// 'cases', rounded up and at least 1: a nightly run's 15 times as many, with
+// the same tests. The run's header says it beside the seed, and a failure
+// says both, which make its cases again. SABLE_TEST_TRACE_CASES=1 says each
+// case on standard error before its body runs, so that one that never ends,
+// or ends the process, is known. Neither uses the clock: '--timeout' is still
+// what ends a test that hangs.
+//
+// A body fails by an expectation it does not meet, by throwing, by trapping,
+// or, given 'maxHeapGrowth', by leaving the heap grown by more bytes than
+// that. A trap ends the process: the test run again, in a process for each
+// case, finds the simplest that traps.
 
 /// Fails the test unless the body holds of arbitrary values of its type,
 /// so many of them: no expectation of it fails, and it neither throws nor
@@ -21,8 +31,8 @@ import Sable.Text
 ///     expect(numbers.sorted().count == numbers.count)
 /// }
 /// ```
-public fn forAll<T: Arbitrary>(cases: Int = 100, file: String = #file, line: Int = #line, _ body: @escaping (T) throws -> Void) {
-    forAll(Gen.arbitrary(T.self), cases: cases, file: file, line: line, body)
+public fn forAll<T: Arbitrary>(cases: Int = 100, maxHeapGrowth: Int? = none, file: String = #file, line: Int = #line, _ body: @escaping (T) throws -> Void) {
+    forAll(Gen.arbitrary(T.self), cases: cases, maxHeapGrowth: maxHeapGrowth, file: file, line: line, body)
 }
 
 /// The same of arbitrary pairs.
@@ -32,91 +42,85 @@ public fn forAll<T: Arbitrary>(cases: Int = 100, file: String = #file, line: Int
 ///     expect(a &+ b == b &+ a)
 /// }
 /// ```
-public fn forAll<A: Arbitrary, B: Arbitrary>(cases: Int = 100, file: String = #file, line: Int = #line, _ body: @escaping (A, B) throws -> Void) {
-    forAll(Gen.arbitrary(A.self), Gen.arbitrary(B.self), cases: cases, file: file, line: line, body)
+public fn forAll<A: Arbitrary, B: Arbitrary>(cases: Int = 100, maxHeapGrowth: Int? = none, file: String = #file, line: Int = #line, _ body: @escaping (A, B) throws -> Void) {
+    forAll(Gen.arbitrary(A.self), Gen.arbitrary(B.self), cases: cases, maxHeapGrowth: maxHeapGrowth, file: file, line: line, body)
 }
 
 /// The same of arbitrary threes.
-public fn forAll<A: Arbitrary, B: Arbitrary, C: Arbitrary>(cases: Int = 100, file: String = #file, line: Int = #line, _ body: @escaping (A, B, C) throws -> Void) {
-    forAll(Gen.arbitrary(A.self), Gen.arbitrary(B.self), Gen.arbitrary(C.self), cases: cases, file: file, line: line, body)
+public fn forAll<A: Arbitrary, B: Arbitrary, C: Arbitrary>(cases: Int = 100, maxHeapGrowth: Int? = none, file: String = #file, line: Int = #line, _ body: @escaping (A, B, C) throws -> Void) {
+    forAll(Gen.arbitrary(A.self), Gen.arbitrary(B.self), Gen.arbitrary(C.self), cases: cases, maxHeapGrowth: maxHeapGrowth, file: file, line: line, body)
 }
 
 /// Fails the test unless the body holds of what the generator makes.
 ///
+/// With `maxHeapGrowth`, a case fails, and is made simpler as any failing
+/// case is, if what its body made and left alive takes more than so many
+/// bytes (`Heap.watch`'s `bytes`): what was there before the body, its
+/// arguments among them, is not counted, nor is what it frees.
+///
 /// ```sable
 /// forAll(Gen.number(in: 1...100)) { (n: Int) in expect(100 / n >= 1) }
+/// // Each case may keep no more than a kilobyte.
+/// forAll(Gen.number(in: 0...100), maxHeapGrowth: 1024) { (n: Int) in
+///     let squares = (0..<n).map { $0 * $0 }
+///     expect(squares.count == n)
+/// }
 /// ```
-public fn forAll<T>(_ generator: Gen<T>, cases: Int = 100, file: String = #file, line: Int = #line, _ body: @escaping (T) throws -> Void) {
-    let property = PropertyRun(cases, file, line)
+public fn forAll<T>(_ generator: Gen<T>, cases: Int = 100, maxHeapGrowth: Int? = none, file: String = #file, line: Int = #line, _ body: @escaping (T) throws -> Void) {
+    let property = PropertyRun(cases, maxHeapGrowth, file, line)
     property.run { choices in
         let value = generator.make(choices)
         property.arguments = () => "\(value:?)"
         if !choices.isRejected {
-            do {
-                try body(value)
-            } catch {
-                property.threw("\(error)")
-            }
+            property.check { try body(value) }
         }
     }
 }
 
 /// Fails the test unless the body holds of what the two generators make.
-public fn forAll<A, B>(_ first: Gen<A>, _ second: Gen<B>, cases: Int = 100, file: String = #file, line: Int = #line, _ body: @escaping (A, B) throws -> Void) {
-    let property = PropertyRun(cases, file, line)
+public fn forAll<A, B>(_ first: Gen<A>, _ second: Gen<B>, cases: Int = 100, maxHeapGrowth: Int? = none, file: String = #file, line: Int = #line, _ body: @escaping (A, B) throws -> Void) {
+    let property = PropertyRun(cases, maxHeapGrowth, file, line)
     property.run { choices in
         let a = first.make(choices)
         let b = second.make(choices)
         property.arguments = () => "\(a:?), \(b:?)"
         if !choices.isRejected {
-            do {
-                try body(a, b)
-            } catch {
-                property.threw("\(error)")
-            }
+            property.check { try body(a, b) }
         }
     }
 }
 
 /// Fails the test unless the body holds of what the three generators make.
-public fn forAll<A, B, C>(_ first: Gen<A>, _ second: Gen<B>, _ third: Gen<C>, cases: Int = 100, file: String = #file, line: Int = #line,
+public fn forAll<A, B, C>(_ first: Gen<A>, _ second: Gen<B>, _ third: Gen<C>, cases: Int = 100, maxHeapGrowth: Int? = none, file: String = #file, line: Int = #line,
     _ body: @escaping (A, B, C) throws -> Void) {
-    let property = PropertyRun(cases, file, line)
+    let property = PropertyRun(cases, maxHeapGrowth, file, line)
     property.run { choices in
         let a = first.make(choices)
         let b = second.make(choices)
         let c = third.make(choices)
         property.arguments = () => "\(a:?), \(b:?), \(c:?)"
         if !choices.isRejected {
-            do {
-                try body(a, b, c)
-            } catch {
-                property.threw("\(error)")
-            }
+            property.check { try body(a, b, c) }
         }
     }
 }
 
 /// Fails the test unless the body, which waits, holds of arbitrary values
 /// of its type.
-public async fn forAll<T: Arbitrary>(cases: Int = 100, file: String = #file, line: Int = #line, _ body: @escaping async (T) throws -> Void) {
-    await forAll(Gen.arbitrary(T.self), cases: cases, file: file, line: line, body)
+public async fn forAll<T: Arbitrary>(cases: Int = 100, maxHeapGrowth: Int? = none, file: String = #file, line: Int = #line, _ body: @escaping async (T) throws -> Void) {
+    await forAll(Gen.arbitrary(T.self), cases: cases, maxHeapGrowth: maxHeapGrowth, file: file, line: line, body)
 }
 
 /// Fails the test unless the body, which waits, holds of what the
 /// generator makes. (Several values are a 'zip' of their generators.)
-public async fn forAll<T>(_ generator: Gen<T>, cases: Int = 100, file: String = #file, line: Int = #line, _ body: @escaping async (T) throws -> Void) {
-    let property = PropertyRun(cases, file, line)
+public async fn forAll<T>(_ generator: Gen<T>, cases: Int = 100, maxHeapGrowth: Int? = none, file: String = #file, line: Int = #line, _ body: @escaping async (T) throws -> Void) {
+    let property = PropertyRun(cases, maxHeapGrowth, file, line)
     property.begin()
     while let choices = property.nextCase() {
         let value = generator.make(choices)
         property.arguments = () => "\(value:?)"
         if !choices.isRejected {
-            do {
-                try await body(value)
-            } catch {
-                property.threw("\(error)")
-            }
+            await property.checkLater { try await body(value) }
         }
 
         property.endCase(choices, retry: none)
@@ -134,6 +138,9 @@ final class PropertyRun {
     let cases: Int
     let file: String
     let line: Int
+
+    // The most bytes a case may leave the heap grown by; none for no limit.
+    let maxHeapGrowth: Int?
 
     // Which of the test's it is, from 0.
     let number: Int
@@ -156,9 +163,11 @@ final class PropertyRun {
     // Whether this process was started for one case of it.
     let isReplay: Bool
 
-    init(_ cases: Int, _ file: String, _ line: Int) {
+    init(_ cases: Int, _ maxHeapGrowth: Int?, _ file: String, _ line: Int) {
         precondition(cases > 0, "a property is tried with at least one case")
-        self.cases = cases
+        precondition((maxHeapGrowth ?? 0) >= 0, "a heap may grow by no fewer than 0 bytes")
+        self.cases = TestState.scaled(cases)
+        self.maxHeapGrowth = maxHeapGrowth
         self.file = file
         self.line = line
         number = TestState.properties.add(1)
@@ -238,6 +247,56 @@ final class PropertyRun {
 
     fn threw(_ error: String) {
         say("the body threw an error: \(error) (\(file):\(line))")
+    }
+
+    // The case's body run: said first, when cases are traced, and watched,
+    // when the heap's growth is limited.
+    fn check(_ body: () throws -> Void) {
+        trace()
+        do {
+            guard let limit = maxHeapGrowth else {
+                try body()
+                return
+            }
+
+            limitGrowth(try Heap.watch(body), limit)
+        } catch {
+            threw("\(error)")
+        }
+    }
+
+    // The same of a body that waits.
+    async fn checkLater(_ body: async () throws -> Void) {
+        trace()
+        do {
+            guard let limit = maxHeapGrowth else {
+                try await body()
+                return
+            }
+
+            limitGrowth(try await Heap.watch(body), limit)
+        } catch {
+            threw("\(error)")
+        }
+    }
+
+    // Fails the case if what its body left alive takes more than the limit.
+    fn limitGrowth(_ report: HeapReport, _ limit: Int) {
+        if report.bytes > limit {
+            let types = report.types.prefix(3).map({ "\($0.count) \($0.name)" }).joined(separator: ", ")
+            say("the case grew the heap by \(report.bytes) bytes, more than the \(limit) it may: \(types) (\(file):\(line))")
+        }
+    }
+
+    // The case about to run, on standard error, when cases are traced: so
+    // that a case that never ends, or ends the process, is known.
+    fn trace() {
+        if !TestState.tracesCases {
+            return
+        }
+
+        let which = isReplay ? "in a process of its own" : isDone ? "shrinking" : "case \(ran + 1) of \(cases)"
+        Runtime.writeError("forAll (\(file):\(line)) \(which): \(arguments())\n")
     }
 
     // The case has been run: whether it failed, and then, run again as
@@ -323,7 +382,9 @@ final class PropertyRun {
             report.append("\n    made simpler from \(firstSeen)")
         }
 
-        report.append("\n    case \(ran) of \(cases), of seed \(TestState.seed): 'sable test --seed \(TestState.seed)' runs it again")
+        let scale = TestState.casesScale == 1 ? "" : " --cases-scale \(TestState.scaleText())"
+        let of = scale.isEmpty ? "of seed \(TestState.seed)" : "of \(TestState.runSettings())"
+        report.append("\n    case \(ran) of \(cases), \(of): 'sable test --seed \(TestState.seed)\(scale)' runs it again")
         fail(report.build())
     }
 

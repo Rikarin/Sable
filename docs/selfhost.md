@@ -178,14 +178,20 @@ names, module members, member lookup through protocols and extensions,
 access), member access (`BinderMembers.sb`), calls (`BinderCalls.sb`:
 arguments, initializers, calls to values and to groups, default
 arguments) and overload resolution with inference (`BinderOverloads.sb`).
-Closures, effects, implicit members, opened existentials and union cases
-are `TODO(#496)` in those files' headers.
+A third binds assignment and operators (`BinderOperators.sb`), statements
+(`BinderStatements.sb`: `if`, `guard`, conditions and what they narrow,
+loops, jumps), patterns and `match` (`BinderPatterns.sb`, with
+`Exhaustiveness.sb`), and tuple, array, dictionary and record literals
+(`BinderLiterals.sb`); `ControlFlowGraph.sb` and `FlowAnalysis.sb` say
+whether a branch leaves. Closures, effects (`try`, `throw`, `await`),
+implicit members, element access, opened existentials and union cases are
+`TODO(#496)` in those files' headers.
 What it cannot bind yet is an `Error` node (an `ErrorStatement` for a
 statement). Over the same 147 files, every root is written but for local
-types' members, and 877 of 2,107 bodies and 17 files are identical to the
-C# compiler's at `-O0`; the first node that differs is most often an
-assignment, an operator, a `match`, a record expression or a closure,
-which are the next slices.
+types' members, and 1,577 of 2,107 bodies and 37 files are identical to
+the C# compiler's at `-O0`; the first node that differs is most often a
+closure, a `try`, a union case's construction, an element access or a
+`throw`, which are the next slices.
 
 TypeEquivalence's union-find is a list searched with `equals`, because types
 hash by identity here.

@@ -138,6 +138,11 @@ public final class Binder {
     /// the names inside it inherit; false outside a declaration.
     var declaringMutable: Bool = false
 
+    // Blocks
+
+    /// How many 'unsafe' blocks the code being bound is inside.
+    var unsafeDepth: Int = 0
+
     // Literals
 
     /// The array literals among a call's arguments, until each is bound:
@@ -507,6 +512,26 @@ public final class Binder {
             return bindDo(doStatement)
         }
 
+        if let switchStatement = SwitchStatementSyntax.cast(node) {
+            return bindSwitch(switchStatement)
+        }
+
+        if let fallthroughStatement = FallthroughStatementSyntax.cast(node) {
+            return bindFallthrough(fallthroughStatement)
+        }
+
+        if let unsafeBlock = UnsafeStatementSyntax.cast(node) {
+            return bindScopedBlock(statement, .Unsafe, none, none, unsafeBlock.body)
+        }
+
+        if let comptime = ComptimeStatementSyntax.cast(node) {
+            return bindScopedBlock(statement, .Comptime, none, none, comptime.body)
+        }
+
+        if let regionStatement = RegionStatementSyntax.cast(node) {
+            return bindScopedBlock(statement, .Region, regionStatement.identifier, regionStatement.source, regionStatement.body)
+        }
+
         if EmptyStatementSyntax.cast(node) != none {
             return BoundBlock(node, [], [])
         }
@@ -762,6 +787,14 @@ public final class Binder {
             return bindRecordExpression(written)
         }
 
+        if let cast = CastExpressionSyntax.cast(node) {
+            return bindCast(cast)
+        }
+
+        if let test = TypeTestExpressionSyntax.cast(node) {
+            return bindTypeTest(test)
+        }
+
         if let matched = MatchExpressionSyntax.cast(node) {
             return bindMatch(matched, expectedType)
         }
@@ -774,8 +807,20 @@ public final class Binder {
             return bindThrowExpression(thrown)
         }
 
+        if let range = RangeExpressionSyntax.cast(node) {
+            return bindRange(range, expectedType)
+        }
+
         if let dictionary = DictionaryExpressionSyntax.cast(node) {
             return bindDictionary(dictionary, expectedType)
+        }
+
+        if let builtin = BuiltinExpressionSyntax.cast(node) {
+            return bindBuiltin(builtin, expectedType)
+        }
+
+        if let written = TypeExpressionSyntax.cast(node) {
+            return bindTypeExpression(written)
         }
 
         if let closure = ClosureExpressionSyntax.cast(node) {
@@ -788,6 +833,14 @@ public final class Binder {
 
         if let implicitParameter = ImplicitParameterExpressionSyntax.cast(node) {
             return bindImplicitParameter(implicitParameter)
+        }
+
+        if let keyPath = KeyPathExpressionSyntax.cast(node) {
+            return bindKeyPath(keyPath, expectedType)
+        }
+
+        if let root = KeyPathRootExpressionSyntax.cast(node) {
+            return bindKeyPathRoot(root)
         }
 
         if let tried = TryExpressionSyntax.cast(node) {
@@ -865,12 +918,6 @@ public final class Binder {
         return unary.operatorToken.kind == SableKind.MinusToken.raw
     }
 
-    /// Reports an integer literal that its type cannot hold.
-    ///
-    /// TODO(#496): the check itself, with Core.IntegerRange, once a value
-    /// beyond an I128 can be compared here (the C# uses BigInteger).
-    fn checkIntegerFits(_ literal: BoundLiteral, _ type: TypeSymbol) { }
-
     fn bindInterpolatedString(_ syntax: InterpolatedStringExpressionSyntax) -> BoundExpression {
         var parts: BoundExpression[>..] = []
         var formats: BoundFormatSpec?[>..] = []
@@ -878,9 +925,7 @@ public final class Binder {
             if let hole = InterpolationSyntax.cast(content.node) {
                 let part = asValue(bindExpression(hole.expression))
                 parts.append(part)
-
-                // TODO(#496): BindFormatSpec.
-                formats.append(none)
+                formats.append(hole.formatToken == none ? none : bindFormatSpec(hole, part))
             }
         }
 

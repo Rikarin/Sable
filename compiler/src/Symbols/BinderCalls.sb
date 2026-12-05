@@ -9,11 +9,9 @@ module Compiler.Symbols
 //
 // TODO(#496): not ported yet, each where it would go: 'r.toOwned()' of a
 // reference (OwnedCopy), 'move(x)' as a call (MoveWrittenAsCall), an open
-// alias's initialiser (InferAlias), '@flags' arrays, shared ('T&')
-// arguments, 'some P' parameters, what a call marks for actors and
-// Sendable, the checks on what a default or a call may use
-// (ReportUnmetDerivation, CheckUnsafeUse, Copyability), a call given
-// '#expression' (CapturingExpression), and the inout and marker checks.
+// alias's initialiser (InferAlias), '@flags' arrays, 'some P' parameters,
+// what a call marks for actors and Sendable, and the checks on what a
+// default or a call may use (ReportUnmetDerivation, Copyability).
 
 import Compiler.Syntax
 import Sable.Collections
@@ -521,7 +519,12 @@ extension Binder {
                 arguments[i] = bindExpression(syntaxes[i], expectedType: type.parameterTypes[i])
             }
 
-            // TODO(#496): CheckWritableArgument and CheckArgumentMarker.
+            // '(inout Int) -> ()' called with '&n': n is changed where it is.
+            if type.isInOut(i) {
+                checkWritableArgument(arguments[i], keyword: "inout")
+            }
+
+            checkArgumentMarker(syntaxes[i], type.isInOut(i) ? .InOut : .None, "argument \(i + 1)")
             converted.append(convert(arguments[i], type.parameterTypes[i], arguments[i].syntax))
         }
 
@@ -567,8 +570,8 @@ extension Binder {
             ownerTypeParameters = bare.typeParameters
         }
 
-        // TODO(#496): CheckLogTemplate.
         let call = bindResolvedCall(syntax, group, arguments, labels, syntaxes, expectedType, outer)
+        checkLogTemplate(call)
         ownerTypeParameters = savedOwner
         return call
     }
@@ -738,10 +741,12 @@ extension Binder {
                     arguments[i] = BoundConversion(arguments[i].syntax, reference.referencedType, arguments[i], .Dereference)
                 }
 
-                // TODO(#496): CheckWritableArgument.
+                checkWritableArgument(arguments[i], taking)
             }
 
-            // TODO(#496): CheckArgumentMarker.
+            if i < syntaxes.count {
+                checkArgumentMarker(syntaxes[i], taking.modifier, "'\(taking.name)'")
+            }
 
             // 'f(move x)': the variable's value taken, not a copy of it.
             if i < syntaxes.count, let parent = Compilation.syntaxParent(syntaxes[i].node), let argument = ArgumentSyntax.cast(parent),
@@ -756,11 +761,12 @@ extension Binder {
                 continue
             }
 
-            // TODO(#496): '@flags' arrays (CombineFlags) and shared arguments
-            // (SharedArgument).
+            // TODO(#496): '@flags' arrays (CombineFlags).
             let madeAlready = (arguments[i] as? BoundClosure).map { $0.isAutoclosure } ?? false
             if taking.isAutoclosure && !madeAlready, let lazyWanted = wanted as? FunctionTypeSymbol, lazyWanted.parameterTypes.isEmpty {
                 converted.append(wrapAutoclosure(arguments[i], lazyWanted))
+            } else if taking.isByReference && !taking.isVariadic, let shared = wanted as? ReferenceTypeSymbol {
+                converted.append(sharedArgument(arguments[i], shared))
             } else {
                 converted.append(convert(arguments[i], wanted, arguments[i].syntax))
             }
@@ -956,13 +962,14 @@ extension Binder {
         }
 
         reportUse(resolved, usedAt)
+        checkUnsafeUse(resolved, syntax, "call it")
 
         let call = BoundCall(syntax, group.receiver, resolved, converted, type: result)
         call.substitution = substitution
 
-        // A call that opens a Type: its result erased.
-        // TODO(#496): CapturingExpression, tried first, src/Sable.Symbols/Binder.Expressions.cs:78.
-        let made = openedCall(call, resolved, substitution, syntax)
+        // A call given '#expression', or one that opens a Type: its result
+        // erased.
+        let made = capturingExpression(call) ?? openedCall(call, resolved, substitution, syntax)
         result = made.type
 
         // A call through '?.' that gives an optional already gives that one.
@@ -1050,9 +1057,9 @@ extension Binder {
     /// the file and the function that declare it.
     ///
     /// TODO(#496): a memberwise initialiser's field default (FieldDefault),
-    /// '#expression', a default that needs itself (AlreadyDefaulting), the
-    /// and the declaration's type arguments read through the call (Within,
-    /// Sub).
+    /// TODO(#496): a memberwise initialiser's field default (FieldDefault),
+    /// a default that needs itself (AlreadyDefaulting), and the
+    /// declaration's type arguments read through the call (Within, Sub).
     fn defaultArgument(_ call: SyntaxNode, _ parameter: ParameterSymbol, _ substitution: TypeSubstitution) -> BoundExpression? {
         guard parameter.declaringSyntax.count == 1, let declared = ParameterSyntax.cast(parameter.declaringSyntax[0]), let clause = declared.defaultValue else {
             return none
@@ -1060,6 +1067,12 @@ extension Binder {
 
         guard let fileScope = compilation.fileScopeOf(declared.node), let container = parameter.containingSymbol else {
             return none
+        }
+
+        // What the call's first argument is written as, and the values in
+        // it: the call is bound around it (capturingExpression).
+        if let builtin = BuiltinExpressionSyntax.cast(clause.value.node), builtin.nameToken.text == "expression" {
+            return BoundBuiltin(call, substitution.apply(parameter.type), "expression")
         }
 
         // A default that is a place in the source alone is the call's place.

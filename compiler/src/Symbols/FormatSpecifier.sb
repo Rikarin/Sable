@@ -1,0 +1,241 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/FormatSpecifier.cs: the format spec after an
+// interpolation's colon, '\(x:>8.2)', read: the compiler's twin of
+// 'FormatSpec.parse' in lib/Sable.Core/FormatSpec.sb, whose form it reads
+// (SYNTAX.md §16). The binder checks it against the value's type, and it
+// becomes the 'FormatSpec' value the hole is written with.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+public struct FormatSpecifier {
+    public var fill: Char = ' '
+
+    /// The 'FormatAlignment' case: 'Automatic', 'Left', 'Center' or 'Right'.
+    public var alignment: String = "Automatic"
+
+    /// The 'FormatSign' case: 'Negative', 'Always' or 'Space'.
+    public var sign: String = "Negative"
+
+    public var alternate: Bool = false
+    public var zeroPadded: Bool = false
+    public var width: Int = 0
+    public var separator: Char? = none
+    public var precision: Int? = none
+
+    /// The 'FormatKind' case, 'Automatic' when no letter ends the spec.
+    public var kind: String = "Automatic"
+
+    /// The letter that named the kind, as written; none for 'Automatic'.
+    public var kindLetter: Char? = none
+
+    public init() { }
+
+    /// True when the spec writes a sign, '#', '0' or a separator: what only
+    /// a number has. '#?' is not one of them: it writes any value's Debug
+    /// description laid out over lines.
+    public var hasNumberOptions: Bool => sign != "Negative" || alternate && !isPrettyDebug || zeroPadded || separator != none
+
+    /// '#?': the value as Debug describes it, laid out over lines, nested
+    /// parts indented.
+    public var isPrettyDebug: Bool => kind == "Debug" && alternate
+
+    /// The kind a letter names, or none.
+    static fn kindOf(_ letter: Char) -> String? {
+        match letter {
+            case 'd' => return "Decimal"
+            case 'x' => return "Hex"
+            case 'X' => return "UpperHex"
+            case 'o' => return "Octal"
+            case 'b' => return "Binary"
+            case 'e' => return "Exponent"
+            case 'E' => return "UpperExponent"
+            case 'f' => return "Fixed"
+            case 'g' => return "General"
+            case 'G' => return "UpperGeneral"
+            case '%' => return "Percent"
+            case '?' => return "Debug"
+            default  => return none
+        }
+    }
+
+    /// The kinds that write an integer, and those that write a float.
+    public static let integerKinds: String[>..] = ["Automatic", "Decimal", "Hex", "UpperHex", "Octal", "Binary", "Debug"]
+
+    /// See 'integerKinds'.
+    public static let floatKinds: String[>..] = ["Automatic", "Exponent", "UpperExponent", "Fixed", "General", "UpperGeneral", "Percent", "Debug"]
+
+    static fn alignmentOf(_ c: Char) -> String? {
+        match c {
+            case '<' => return "Left"
+            case '^' => return "Center"
+            case '>' => return "Right"
+            default  => return none
+        }
+    }
+
+    /// The spec the text writes:
+    /// '[[fill] align] [sign] [#] [0] [width] [, or _] [.precision] [kind]'.
+    /// None when it is not one, with the scalar where it stops being one
+    /// and why (the C#'s 'out' parameters, as the second and third of the
+    /// triple).
+    public static fn parse(_ text: String) -> (FormatSpecifier?, Int, String) {
+        var scalars: Char[>..] = []
+        for c in text {
+            scalars.append(c)
+        }
+
+        var spec = FormatSpecifier()
+        var i = 0
+        if scalars.count >= 2, let aligned = FormatSpecifier.alignmentOf(scalars[1]) {
+            spec.fill = scalars[0]
+            spec.alignment = aligned
+            i = 2
+        } else if scalars.count >= 1, let alone = FormatSpecifier.alignmentOf(scalars[0]) {
+            spec.alignment = alone
+            i = 1
+        }
+
+        if i < scalars.count && (scalars[i] == '+' || scalars[i] == '-' || scalars[i] == ' ') {
+            let c = scalars[i]
+            spec.sign = c == '+' ? "Always" : c == ' ' ? "Space" : "Negative"
+            i += 1
+        }
+
+        if i < scalars.count && scalars[i] == '#' {
+            spec.alternate = true
+            i += 1
+        }
+
+        if i < scalars.count && scalars[i] == '0' {
+            spec.zeroPadded = true
+            i += 1
+        }
+
+        let (width, afterWidth, widthError) = FormatSpecifier.number(scalars, i)
+        if let problem = widthError {
+            return (none, i, problem)
+        }
+
+        i = afterWidth
+        spec.width = width ?? 0
+        if i < scalars.count && (scalars[i] == ',' || scalars[i] == '_') {
+            spec.separator = scalars[i]
+            i += 1
+        }
+
+        if i < scalars.count && scalars[i] == '.' {
+            i += 1
+            let (precision, afterPrecision, precisionError) = FormatSpecifier.number(scalars, i)
+            if let problem = precisionError {
+                return (none, i, problem)
+            }
+
+            i = afterPrecision
+            guard let digits = precision else {
+                return (none, i, "a '.' is followed by the precision, a number")
+            }
+
+            spec.precision = digits
+        }
+
+        if i < scalars.count, let kind = FormatSpecifier.kindOf(scalars[i]) {
+            spec.kind = kind
+            spec.kindLetter = scalars[i]
+            i += 1
+        }
+
+        if i < scalars.count {
+            return (none, i, "'\(scalars[i])' has no meaning there; a spec is [[fill] align] [sign] [#] [0] [width] [, or _] [.precision] [kind]")
+        }
+
+        return (spec, 0, "")
+    }
+
+    /// A width or a precision: decimal digits, none, or too many for one.
+    /// What it is, where it ends, and why it is not one.
+    static fn number(_ scalars: Char[>..], _ start: Int) -> (Int?, Int, String?) {
+        var i = start
+        var total = 0
+        while i < scalars.count && scalars[i] >= '0' && scalars[i] <= '9' {
+            total = total * 10 + (scalars[i].codePoint - 48)
+
+            // A field wider than a string can be is a mistake, and a number
+            // past it would not fit the Int it becomes.
+            if total > 2147483647 {
+                return (none, i, "a width or a precision is at most 2147483647")
+            }
+
+            i += 1
+        }
+
+        return (i == start ? none : total, i, none)
+    }
+
+    /// The 'FormatSpec' value this spec is: a record literal of the fields
+    /// that are not what the type starts them as. None when Sable.Core has
+    /// no 'FormatSpec' to make.
+    public fn bind(_ core: CoreTypes, _ syntax: SyntaxNode) -> BoundExpression? {
+        guard let type = core.formatSpec else {
+            return none
+        }
+
+        var fields: BoundRecordField[>..] = []
+        let defaults = FormatSpecifier()
+        if fill != defaults.fill {
+            FormatSpecifier.set(&fields, type, "fill", syntax, LiteralValue.Token(SyntaxValue.Character(fill)), none)
+        }
+
+        if alignment != defaults.alignment {
+            FormatSpecifier.set(&fields, type, "alignment", syntax, LiteralValue.Token(SyntaxValue.Text(alignment)), none)
+        }
+
+        if sign != defaults.sign {
+            FormatSpecifier.set(&fields, type, "sign", syntax, LiteralValue.Token(SyntaxValue.Text(sign)), none)
+        }
+
+        if alternate {
+            FormatSpecifier.set(&fields, type, "alternate", syntax, LiteralValue.Token(SyntaxValue.Boolean(true)), none)
+        }
+
+        if zeroPadded {
+            FormatSpecifier.set(&fields, type, "zeroPadded", syntax, LiteralValue.Token(SyntaxValue.Boolean(true)), none)
+        }
+
+        if width != 0 {
+            FormatSpecifier.set(&fields, type, "width", syntax, LiteralValue.Int64(width), none)
+        }
+
+        if let written = separator {
+            FormatSpecifier.set(&fields, type, "separator", syntax, LiteralValue.Token(SyntaxValue.Character(written)), core.char)
+        }
+
+        if let digits = precision {
+            FormatSpecifier.set(&fields, type, "precision", syntax, LiteralValue.Int64(digits), core.int)
+        }
+
+        if kind != defaults.kind {
+            FormatSpecifier.set(&fields, type, "kind", syntax, LiteralValue.Token(SyntaxValue.Text(kind)), none)
+        }
+
+        return BoundRecordExpression(syntax, type, fields)
+    }
+
+    /// The field named, given a literal of its type, or of 'underlying'
+    /// made optional (the C#'s Some) where that is given.
+    static fn set(_ fields: inout BoundRecordField[>..], _ type: NamedTypeSymbol, _ name: String, _ syntax: SyntaxNode, _ value: LiteralValue, _ underlying: TypeSymbol?) {
+        for member in type.members(named: name) {
+            if let field = member as? FieldSymbol {
+                if let inner = underlying {
+                    fields.append(BoundRecordField(field, BoundConversion(syntax, field.type, BoundLiteral(syntax, inner, value), .OptionalWrap)))
+                } else {
+                    fields.append(BoundRecordField(field, BoundLiteral(syntax, field.type, value)))
+                }
+
+                return
+            }
+        }
+    }
+}

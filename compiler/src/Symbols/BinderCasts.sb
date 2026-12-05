@@ -1,0 +1,507 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Binder.cs: casts ('as', 'as?', 'as!', 'unchecked as'),
+// type tests ('is'), ranges ('a..<b', 'a...b', the one-sided forms, and a
+// range counted from the end), and the checks on what an argument is
+// marked with and whether a call may write it (BindCast through
+// InvalidCast, BindRange, BindRelativeRange, BindTypeTest, BindCastTarget,
+// CheckWritableArgument, CheckArgumentMarker, SharedArgument).
+//
+// TODO(#496): QuickFixes.With (src/Sable.Symbols/QuickFixes.cs), the fix
+// that adds or removes an argument's marker: CheckArgumentMarker reports
+// the diagnostic without it. Sub, the declaration's type arguments read
+// through a call (src/Sable.Symbols/Binder.cs:6613): a cast's type is used
+// as bound.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Binder {
+    // -----------------------------------------------------------------------
+    // Casts
+    // -----------------------------------------------------------------------
+
+    fn bindCast(_ syntax: CastExpressionSyntax) -> BoundExpression {
+        let node = syntax.node
+        guard let target = bindCastTarget(syntax.type, syntax.expression) else {
+            return BoundError(node, [bindExpression(syntax.expression)])
+        }
+
+        // A plain 'as' says what type a value is to have, so the operand is
+        // bound expecting it: 'none as Int?' is that type's none, and
+        // '[1] as Int[>..]?' an array of that kind. A number literal is
+        // given the type so, as 'let x: T = literal' gives it: '255 as U8'
+        // and '18446744073709551615 as U128' are that type's values, held to
+        // its range where they are written. Any other number is bound as it
+        // is, so that 'as' to another number stays the checked conversion
+        // below; and 'unchecked as' wraps a literal as it does any number.
+        let isPlain = syntax.questionOrBangToken == none
+        let isUnchecked = syntax.uncheckedKeyword != none
+        var expected: TypeSymbol? = none
+        if isPlain {
+            if !core.isNumeric(target) {
+                expected = target
+            } else if !isUnchecked && Binder.isNumberLiteral(syntax.expression) {
+                expected = target
+            }
+        }
+
+        let operand = bindExpression(syntax.expression, expectedType: expected)
+
+        // 'as?' yields an optional; 'as' and 'as!' yield the type itself.
+        let isOptional = syntax.questionOrBangToken?.kind == SableKind.QuestionToken.raw
+        let type: TypeSymbol = isOptional ? OptionalTypeSymbol(target) : target
+
+        if operand.hasError || target.isError {
+            return BoundConversion(node, type, operand, .Explicit)
+        }
+
+        let source = operand.type
+        let written = syntax.asKeyword.text + (syntax.questionOrBangToken?.text ?? "")
+
+        // Between two numeric types (spec/SYNTAX.md §16): 'as' traps on a
+        // value the target cannot hold, 'unchecked as' wraps or truncates.
+        // Either always gives a number, so neither has a '?' or '!' form.
+        if core.isNumeric(source) && core.isNumeric(target) {
+            if !isPlain {
+                return invalidCast(syntax, operand, "'\(written)' tests what a value is, and '\(source.toDisplayString())' is always a number: convert it with 'as' or 'unchecked as'")
+            }
+
+            if source.equals(target) {
+                return BoundConversion(node, type, operand, .Identity)
+            }
+
+            let numeric = BoundConversion(node, type, operand, .Explicit)
+            numeric.isUnchecked = isUnchecked
+            return numeric
+        }
+
+        // A character and an integer convert through its code point: 'c as
+        // U32', and 'n as Char', which traps on a number that is no Unicode
+        // scalar. Nothing wraps to a character, so 'unchecked' goes only the
+        // other way, keeping the code point's low bits: 'c unchecked as U8'.
+        if source.equals(core.char) && core.isInteger(target) || core.isInteger(source) && target.equals(core.char) {
+            if !isPlain {
+                return invalidCast(syntax, operand, "'\(written)' tests what a value is, and '\(source.toDisplayString())' is always one: convert it with 'as'")
+            }
+
+            if isUnchecked && target.equals(core.char) {
+                return invalidCast(syntax, operand, "a number that is not a Unicode scalar has no character to wrap to: convert it with 'as', which traps on one, or 'Char.fromCodePoint', which gives none")
+            }
+
+            let scalar = BoundConversion(node, type, operand, .Explicit)
+            scalar.isUnchecked = isUnchecked
+            return scalar
+        }
+
+        // Between an enum and an integer (spec/SYNTAX.md §10): a case is the
+        // integer it names, and an integer the case that names it, or a trap.
+        if isPlain && !isUnchecked && (source.typeKind == .Enum && core.isInteger(target) || core.isInteger(source) && target.typeKind == .Enum) {
+            return BoundConversion(node, type, operand, .Explicit)
+        }
+
+        if isUnchecked {
+            return invalidCast(syntax, operand, "'unchecked as' converts one numeric type to another, and '\(source.toDisplayString())' to '\(target.toDisplayString())' is not that")
+        }
+
+        // Between classes, a cast goes up or down one line of inheritance; a
+        // downcast is checked as the program runs. Classes on different
+        // lines have no object in common, so the cast could never succeed.
+        var sourceClass = source
+        if let optionalSource = source as? OptionalTypeSymbol {
+            sourceClass = optionalSource.underlyingType
+        }
+
+        if sourceClass is NamedTypeSymbol && sourceClass.typeKind == .Class && target is NamedTypeSymbol && target.typeKind == .Class {
+            let isUpcast = conversions.classify(sourceClass, target, false) != none
+            if !isUpcast && conversions.classify(target, sourceClass, false) == none {
+                return invalidCast(syntax, operand, "'\(sourceClass.toDisplayString())' and '\(target.toDisplayString())' are unrelated classes, so no object is both and the cast can never succeed")
+            }
+
+            // Up the line, nothing needs checking: 'dog as Animal' is an
+            // upcast.
+            if isUpcast && sourceClass === source {
+                let upcast = convert(operand, target, node)
+                return isOptional ? BoundConversion(node, type, upcast, .OptionalWrap) : upcast
+            }
+
+            return BoundConversion(node, type, operand, .Explicit)
+        }
+
+        // A cast that always succeeds is the conversion the context would
+        // make anyway: 'dog as Animal', 'point as any Shape'.
+        if isPlain && conversions.classify(source, target, Binder.isLiteral(operand)) != none {
+            return convert(operand, target, node)
+        }
+
+        // 'xs as Int[]': an array that grew, as one that is done growing,
+        // and back. Both are a buffer, shared until either is changed.
+        if isPlain, let grown = source as? ArrayTypeSymbol, let made = target as? ArrayTypeSymbol, Binder.isWholeBuffer(grown), Binder.isWholeBuffer(made),
+            grown.elementType.equals(made.elementType) {
+            return BoundConversion(node, type, operand, .Identity)
+        }
+
+        // What a value is may be known only as the program runs: an
+        // existential, a type parameter, a union of types, an optional.
+        if Binder.isDynamicallyTyped(source) || Binder.isDynamicallyTyped(target) {
+            return BoundConversion(node, type, operand, .Explicit)
+        }
+
+        return invalidCast(syntax, operand, "'\(source.toDisplayString())' cannot be cast to '\(target.toDisplayString())'")
+    }
+
+    /// An array that grows, or is done growing, of no fixed size: what 'as'
+    /// turns into one another.
+    static fn isWholeBuffer(_ array: ArrayTypeSymbol) -> Bool {
+        let kind = array.arrayKind
+        return (kind == .Grow || kind == .GrowShrink || kind == .Fixed) && array.capacity == none && array.capacityParameter == none
+    }
+
+    /// An integer or float literal as written, negated or in parentheses or
+    /// not: '5', '-2.5', '(-1)'.
+    static fn isNumberLiteral(_ syntax: ExpressionSyntax) -> Bool {
+        let node = syntax.node
+        if let literal = LiteralExpressionSyntax.cast(node) {
+            let kind = literal.token.kind
+            return kind == SableKind.IntegerLiteralToken.raw || kind == SableKind.FloatLiteralToken.raw
+        }
+
+        if let unary = PrefixUnaryExpressionSyntax.cast(node) {
+            return unary.operatorToken.kind == SableKind.MinusToken.raw && Binder.isNumberLiteral(unary.operand)
+        }
+
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
+            return Binder.isNumberLiteral(parenthesized.expression)
+        }
+
+        return false
+    }
+
+    /// A type whose values may turn out, as the program runs, to be some
+    /// other type.
+    static fn isDynamicallyTyped(_ type: TypeSymbol) -> Bool {
+        if type is ExistentialTypeSymbol || type is OpaqueTypeSymbol || type is CompositionTypeSymbol || type is StructuralUnionTypeSymbol {
+            return true
+        }
+
+        if type is RecursiveUnionTypeSymbol || type is TypeParameterSymbol || type is OptionalTypeSymbol {
+            return true
+        }
+
+        return type is NamedTypeSymbol && type.typeKind == .Protocol
+    }
+
+    fn invalidCast(_ syntax: CastExpressionSyntax, _ operand: BoundExpression, _ message: String) -> BoundExpression {
+        error(.ERR_InvalidCast, syntax.node.span, message)
+        return BoundError(syntax.node, [operand])
+    }
+
+    // -----------------------------------------------------------------------
+    // Ranges
+    // -----------------------------------------------------------------------
+
+    /// Binds 'a..<b' to a 'Range<T>' and 'a...b' to a 'ClosedRange<T>'; the
+    /// one-sided forms to 'PartialRangeUpTo' ('..<b'), 'PartialRangeThrough'
+    /// ('...b') and 'PartialRangeFrom' ('a...'), all declared in Sable.Core.
+    fn bindRange(_ syntax: RangeExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let node = syntax.node
+        let isInclusive = syntax.operatorToken.kind == SableKind.DotDotDotToken.raw
+        var definition: NamedTypeSymbol? = none
+        var name = ""
+        if syntax.left != none && syntax.right != none {
+            definition = isInclusive ? core.closedRange : core.range
+            name = isInclusive ? "ClosedRange" : "Range"
+        } else if syntax.left == none && syntax.right != none {
+            definition = isInclusive ? core.partialRangeThrough : core.partialRangeUpTo
+            name = isInclusive ? "PartialRangeThrough" : "PartialRangeUpTo"
+        } else {
+            definition = core.partialRangeFrom
+            name = "PartialRangeFrom"
+        }
+
+        // 'a..<' stops before an end it does not name: there is no such
+        // range.
+        if let left = syntax.left, syntax.right == none, !isInclusive {
+            error(.ERR_HalfOpenRangeWithoutEnd, syntax.operatorToken.span, "'..<' stops before its upper bound, and this range has none; write the bound, or 'a...' for the values from 'a' on")
+            _ = bindExpression(left)
+            return BoundError(node)
+        }
+
+        var bound: TypeSymbol? = none
+        if let expected = expectedType as? NamedTypeSymbol, expected.typeArguments.count == 1, core.isAnyRange(expected) {
+            bound = expected.typeArguments[0]
+        }
+
+        var lower: BoundExpression? = none
+        if let left = syntax.left {
+            lower = bindExpression(left, expectedType: bound)
+        }
+
+        var upper: BoundExpression? = none
+        if let right = syntax.right {
+            var wanted = bound
+            if wanted == none, let low = lower {
+                wanted = low.type
+            }
+
+            upper = bindExpression(right, expectedType: wanted)
+        }
+
+        // '1..<^1', '^3...': a bound counted from the end makes a range a
+        // collection resolves against its own end.
+        let lowerFromEnd = lower.map { core.isFromEnd($0.type) } ?? false
+        let upperFromEnd = upper.map { core.isFromEnd($0.type) } ?? false
+        if lowerFromEnd || upperFromEnd {
+            return bindRelativeRange(syntax, lower, upper, isInclusive)
+        }
+
+        var element = bound
+        if element == none, let low = lower {
+            element = low.type
+        }
+
+        if element == none, let high = upper {
+            element = high.type
+        }
+
+        guard let elementType = element else {
+            error(.ERR_CannotInferType, node.span, "a range with no bounds has nothing to say what it ranges over")
+            return BoundError(node)
+        }
+
+        if let low = lower {
+            lower = convert(low, elementType, low.syntax)
+        }
+
+        if let high = upper {
+            upper = convert(high, elementType, high.syntax)
+        }
+
+        guard let made = definition else {
+            error(.ERR_NameNotFound, node.span, "no struct '\(name)<Bound>' is declared in Sable.Core, so there is no range for this to make")
+            return BoundError(node)
+        }
+
+        // A range's bounds are ordered: 'Range<Bound: Comparable>'.
+        if !elementType.isError {
+            for constraint in made.typeParameters[0].constraints {
+                if !Conversions.satisfies(elementType, constraint, conversions.equivalence) {
+                    error(.ERR_DoesNotConform, node.span, "'\(elementType.toDisplayString())' does not conform to '\(constraint.toDisplayString())', which a range requires of its bounds")
+                }
+            }
+        }
+
+        let result = BoundRange(node, made.construct([elementType]), lower, upper, isInclusive)
+        record(node, result)
+        return result
+    }
+
+    /// A range with a bound written '^n' ('1..<^1', '^3...', '..<^1',
+    /// '^2...^1') as the Sable.Core struct 'RelativeRange': each bound an
+    /// offset and whether it counts from the end. A range with no upper
+    /// bound runs to '^0', the end; one with no lower bound starts at 0.
+    fn bindRelativeRange(_ syntax: RangeExpressionSyntax, _ lower: BoundExpression?, _ upper: BoundExpression?, _ isInclusive: Bool) -> BoundExpression {
+        let node = syntax.node
+        guard let relative = core.relativeRange, let fromEnd = core.fromEnd else {
+            error(.ERR_NameNotFound, node.span, "no struct 'RelativeRange' is declared in Sable.Core, so there is no range counted from the end for this to make")
+            var nested: BoundExpression[>..] = []
+            if let low = lower {
+                nested.append(low)
+            }
+
+            if let high = upper {
+                nested.append(high)
+            }
+
+            return BoundError(node, nested)
+        }
+
+        var count: FieldSymbol? = none
+        for member in fromEnd.members {
+            if let field = member as? FieldSymbol, field.name == "n", !field.isStatic {
+                count = field
+                break
+            }
+        }
+
+        let (lowerOffset, lowerFromEnd) = relativeSide(syntax, lower, false, count!)
+        let (upperOffset, upperFromEnd) = relativeSide(syntax, upper, true, count!)
+        if lowerOffset.hasError || upperOffset.hasError {
+            return BoundError(node, [lowerOffset, upperOffset])
+        }
+
+        let names: String[>..] = ["lower", "lowerFromEnd", "upper", "upperFromEnd", "closed"]
+        let values: BoundExpression[>..] = [
+            lowerOffset,
+            BoundLiteral(node, core.bool, LiteralValue.Token(SyntaxValue.Boolean(lowerFromEnd))),
+            upperOffset,
+            BoundLiteral(node, core.bool, LiteralValue.Token(SyntaxValue.Boolean(upperFromEnd))),
+            BoundLiteral(node, core.bool, LiteralValue.Token(SyntaxValue.Boolean(isInclusive && upper != none))),
+        ]
+
+        var fields: FieldSymbol[>..] = []
+        for member in relative.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed {
+                fields.append(field)
+            }
+        }
+
+        if fields.count != names.count || fields.contains(where: { !names.contains($0.name) }) {
+            error(.ERR_NameNotFound, node.span, "Sable.Core's 'RelativeRange' is not the struct of 'lower', 'lowerFromEnd', 'upper', 'upperFromEnd' and 'closed' a range counted from the end is made of")
+            return BoundError(node, [lowerOffset, upperOffset])
+        }
+
+        var made: BoundRecordField[>..] = []
+        for field in fields {
+            for i in 0..<names.count {
+                if names[i] == field.name {
+                    made.append(BoundRecordField(field, values[i]))
+                }
+            }
+        }
+
+        let result = BoundRecordExpression(node, relative, made)
+        record(node, result)
+        return result
+    }
+
+    /// A bound counted from the end gives its count; one counted from the
+    /// start, itself; a missing one, the start or the end (the C#'s local
+    /// Side).
+    fn relativeSide(_ syntax: RangeExpressionSyntax, _ side: BoundExpression?, _ isUpper: Bool, _ count: FieldSymbol) -> (BoundExpression, Bool) {
+        guard let given = side else {
+            return (BoundLiteral(syntax.node, core.int, LiteralValue.Int64(0)), isUpper)
+        }
+
+        if let written = given as? BoundRecordExpression, written.fields.count == 1, core.isFromEnd(written.type) {
+            return (written.fields[0].value, true)
+        }
+
+        if core.isFromEnd(given.type) {
+            return (BoundFieldAccess(given.syntax, given, count), true)
+        }
+
+        return (convert(given, core.int, given.syntax), false)
+    }
+
+    // -----------------------------------------------------------------------
+    // Type tests
+    // -----------------------------------------------------------------------
+
+    fn bindTypeTest(_ syntax: TypeTestExpressionSyntax) -> BoundExpression {
+        let operand = bindExpression(syntax.expression)
+        guard let target = bindCastTarget(syntax.type, syntax.expression) else {
+            return BoundError(syntax.node, [operand])
+        }
+
+        return BoundTypeTest(syntax.node, core.bool, operand, target)
+    }
+
+    /// The type of 'x is T' or 'x as? T'. One that names a value holding a
+    /// type, a 'Type' or a 'T.Type', rather than a type is S3098: a cast is
+    /// to a type written out, and a type known only at run time tests a
+    /// value with 't.isInstance(x)'. None then, so that the cast is an error
+    /// and no more is said of it.
+    fn bindCastTarget(_ syntax: TypeSyntax, _ operand: ExpressionSyntax) -> TypeSymbol? {
+        if let simple = SimpleNameTypeSyntax.cast(syntax.node), simple.typeArgumentList == none {
+            let name = simple.identifier.text
+            var held: TypeSymbol? = none
+            if let found = lookupLocal(name) {
+                if let local = found as? LocalSymbol {
+                    held = local.type
+                } else if let parameter = found as? ParameterSymbol {
+                    held = parameter.type
+                }
+            }
+
+            if let value = held, value is MetatypeTypeSymbol || value.equals(core.type),
+                compilation.typeBinder.lookup(name, containingSymbol, scope, syntax.node.span, report: false) == none {
+                error(
+                    .ERR_RuntimeTypeInCast,
+                    syntax.node.span,
+                    "'\(name)' is a value of type '\(value.toDisplayString())', not a type: a cast needs its type written out, and '\(name).isInstance(\(operand.node.text))' tests the value against a type known only at run time"
+                )
+                return none
+            }
+        }
+
+        return compilation.typeBinder.bindType(syntax, containingSymbol, scope)
+    }
+
+    // -----------------------------------------------------------------------
+    // Arguments a call may write
+    // -----------------------------------------------------------------------
+
+    /// An 'inout' or 'out' argument is written by the callee, so it must be
+    /// a place an assignment could write: 'inc(&n)' changes 'n' as
+    /// 'n = n + 1' would, and is refused where that is.
+    fn checkWritableArgument(_ argument: BoundExpression, _ parameter: ParameterSymbol) {
+        checkWritableArgument(argument, keyword: parameter.modifier == .Out ? "out" : "inout")
+    }
+
+    /// '&' at a call marks an argument the call may write: an 'inout' or
+    /// 'out' one has it (or, for 'out', the word), and nothing else does. A
+    /// 'T&' parameter only reads, so its argument is written plainly.
+    ///
+    /// TODO(#496): QuickFixes.With, src/Sable.Symbols/QuickFixes.cs: the
+    /// fixes "Add '&'" and "Remove '&'" are not attached.
+    fn checkArgumentMarker(_ argument: ExpressionSyntax, _ modifier: ParameterModifier, _ what: String) {
+        guard let parent = Compilation.syntaxParent(argument.node), let written = ArgumentSyntax.cast(parent) else {
+            return
+        }
+
+        let marker = written.modifierToken
+        let writes = modifier == .InOut || modifier == .Out
+        let isAmpersand = marker?.kind == SableKind.AmpersandToken.raw
+        let isOut = marker?.kind == SableKind.OutKeyword.raw
+        if writes && marker == none {
+            let keyword = modifier == .Out ? "out" : "inout"
+            error(.ERR_ArgumentMarker, argument.node.span, "\(what) is '\(keyword)': the call may write this argument, so it is marked '&\(argument.node.text)'")
+        } else if let token = marker, isAmpersand && !writes || isOut && modifier != .Out {
+            let word = isAmpersand ? "&" : "out"
+            var message = "'\(word)' marks an argument the call may write, and \(what) is not "
+            message += word == "&" ? "'inout' or 'out'" : "'out'"
+            if word == "&" && !writes {
+                message += ": pass it as it is, '\(argument.node.text)'"
+            }
+
+            error(.ERR_ArgumentMarker, token.span, message)
+        }
+    }
+
+    /// An argument for a 'T&' parameter: the place it names, or a value with
+    /// no place, which the call holds in a temporary of its own for the
+    /// length of the call.
+    fn sharedArgument(_ argument: BoundExpression, _ parameterType: ReferenceTypeSymbol) -> BoundExpression {
+        if argument.hasError || argument.type is ReferenceTypeSymbol || Binder.isPlace(argument) || argument is BoundConditional {
+            return convert(argument, parameterType, argument.syntax)
+        }
+
+        let value = convert(argument, parameterType.referencedType, argument.syntax)
+        if value.hasError {
+            return value
+        }
+
+        let shared = BoundConversion(argument.syntax, parameterType, value, .Reference)
+        bound[argument.syntax] = shared
+        return shared
+    }
+
+    fn checkWritableArgument(_ argument: BoundExpression, keyword: String) {
+        var place = argument
+        if let unary = argument as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            place = unary.operand
+        }
+
+        if place.hasError {
+            return
+        }
+
+        if !place.isAssignable && !initialisesLetField(place) {
+            error(.ERR_NotAssignable, argument.syntax.span, "an '\(keyword)' argument is written by the call, so it must be a mutable binding")
+        } else if let field = place as? BoundFieldAccess, let setter = field.field.setterAccessibility, !isAccessible(field.field, setter) {
+            error(.ERR_NotAssignable, argument.syntax.span, "'\(field.field.name)' can be read here but not written: its setter is \(Binder.accessibilityWord(setter))")
+        }
+    }
+}

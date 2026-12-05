@@ -118,10 +118,11 @@ sable --version
 
 Sable compiles through `clang`, which it does not install: on macOS run
 `xcode-select --install`; on Linux install `clang` and `lld` with your package
-manager. You need `lldb` only for `sable debug`. `sable toolchain install
-<version>` installs other versions beside it, `sable toolchain default
-<version>` makes one the default (the one `~/.sable/bin/sable` runs), and
-`sable toolchain pin` picks one for a workspace.
+manager. You need `lldb` (or `gdb`, on Linux) only for `sable debug`. `sable
+toolchain install <version>` installs other versions beside it, `sable
+toolchain default <version>` makes one the default (the one
+`~/.sable/bin/sable` runs), and `sable toolchain pin` picks one for a
+workspace.
 
 The release is also a container image with clang included:
 
@@ -219,7 +220,7 @@ features, build profiles and build scripts are all described in
 | `sable fmt` | format source; there are no options, by design |
 | `sable lint`, `sable fix` | run the lints, at the levels your manifest sets; apply their fixes |
 | `sable doc` | generate documentation |
-| `sable debug` | build with debug info and run under lldb, with Sable-aware formatters |
+| `sable debug` | build with debug info and run under lldb (or gdb with `--gdb`), with Sable-aware formatters |
 | `sable repl` | an interactive session |
 | `sable add`, `remove`, `update`, `tree`, `vendor` | manage dependencies |
 | `sable publish`, `yank`, `search`, `install` | work with a registry |

@@ -1,0 +1,129 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/LayoutChecker.cs: a value type that contains itself.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// Rejects a value type that contains itself, which would need infinite
+/// storage.
+///
+/// A struct is laid out inline (docs/02 §2.1), and so is everything it holds
+/// by value: other structs, tuples, optionals. A path through those back to
+/// the struct it started from is an infinite size. A class reference, an
+/// array or a union breaks the chain — a class and an array's storage are
+/// elsewhere, and a union boxes a recursive case automatically (docs/03
+/// §3.3).
+public struct LayoutChecker {
+    public static fn check(_ type: NamedTypeSymbol, _ diagnostics: DiagnosticBag) {
+        if type.typeKind != .Struct {
+            return
+        }
+
+        var path: String[>..] = []
+        var visiting: NamedTypeSymbol[>..] = []
+
+        for field in LayoutChecker.storedFields(type) {
+            path.append("\(type.name).\(field.name)")
+            if LayoutChecker.reaches(field.type, type.originalDefinition, &path, &visiting) {
+                let span = field.location ?? type.location ?? TextSpan(start: 0, length: 0)
+                var anchor: SyntaxNode? = none
+                if !field.declarations.isEmpty {
+                    anchor = field.declarations[0]
+                } else if !type.declarations.isEmpty {
+                    anchor = type.declarations[0]
+                }
+
+                let previous = diagnostics.anchoredAt(anchor)
+                diagnostics.error(
+                    .ERR_InfiniteSize,
+                    span,
+                    "'\(type.name)' contains itself by value (\(path.joined(separator: " → ")) → \(type.name)), "
+                    + "so it would have no finite size; hold it through a class, an array, "
+                    + "or a union case instead"
+                )
+                diagnostics.restore(previous)
+                return
+            }
+
+            _ = path.removeLast()
+        }
+    }
+
+    static fn storedFields(_ type: NamedTypeSymbol) -> FieldSymbol[>..] {
+        var fields: FieldSymbol[>..] = []
+        for member in type.members {
+            if let field = member as? FieldSymbol, !field.isStatic && !field.isComputed {
+                fields.append(field)
+            }
+        }
+
+        return fields
+    }
+
+    /// True when a value of 'type' holds a 'target' inline.
+    static fn reaches(
+        _ type: TypeSymbol,
+        _ target: NamedTypeSymbol,
+        _ path: inout String[>..],
+        _ visiting: inout NamedTypeSymbol[>..]
+    ) -> Bool {
+        if let optional = type as? OptionalTypeSymbol {
+            return LayoutChecker.reaches(optional.underlyingType, target, &path, &visiting)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            for element in tuple.elementTypes {
+                if LayoutChecker.reaches(element, target, &path, &visiting) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        guard let named = type as? NamedTypeSymbol, named.typeKind == .Struct else {
+            return false
+        }
+
+        if named.originalDefinition === target {
+            return true
+        }
+
+        // A cycle that does not pass through the target is some other
+        // struct's problem, and is reported there.
+        let definition = named.originalDefinition
+        if visiting.contains(where: { $0.equals(definition) }) {
+            return false
+        }
+
+        visiting.append(definition)
+
+        let substitution = TypeSubstitution.forType(named)
+        for field in LayoutChecker.storedFields(definition) {
+            path.append("\(named.name).\(field.name)")
+            if LayoutChecker.reaches(substitution.apply(field.type), target, &path, &visiting) {
+                return true
+            }
+
+            _ = path.removeLast()
+        }
+
+        LayoutChecker.forget(definition, &visiting)
+        return false
+    }
+
+    /// Takes 'definition' out of 'visiting' (the C#'s HashSet.Remove).
+    static fn forget(_ definition: NamedTypeSymbol, _ visiting: inout NamedTypeSymbol[>..]) {
+        var i = visiting.count - 1
+        while i >= 0 {
+            if visiting[i].equals(definition) {
+                _ = visiting.remove(at: i)
+                return
+            }
+
+            i -= 1
+        }
+    }
+}

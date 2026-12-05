@@ -1172,9 +1172,11 @@ extension Compilation {
             return
         }
 
-        // TODO(#496): '@available''s arguments (Availability.Of), reported as
-        // "'@" + its error, src/Sable.Symbols/Compilation.Attributes.cs:854
         if name == "available" {
+            if let error = Availability.of(attribute.argumentList).1 {
+                reportDeclaration(.ERR_MalformedAttribute, span, "'@" + error)
+            }
+
             return
         }
 
@@ -1256,35 +1258,96 @@ extension Compilation {
 
     /// A use of a declaration, as '@deprecated' and '@available' have it: a
     /// deprecated one is warned of, unless the use is in it or in something
-    /// deprecated too. 'at' is where the use is, for the '#available' checks
-    /// around it.
+    /// deprecated too. One available only on other platforms than the one
+    /// being built for is an error (S3096), and so is one available only
+    /// from a later version of the system than the build is for (S3668) —
+    /// unless the use is in code that is itself only for those platforms or
+    /// versions, or checked by 'if #available'. 'at' is where the use is,
+    /// for the '#available' checks around it.
     fn reportUse(_ diagnostics: DiagnosticBag, _ used: Symbol, _ span: TextSpan, _ context: Symbol?, _ scope: FileScope?, _ at: SyntaxNode? = none) {
-        // TODO(#496): '@available': S3096 for one only on other platforms
-        // than the target, S3668 for one only from a later version
-        // (Availability, OsVersions, ParseOptions.MinimumOsVersion),
-        // src/Sable.Symbols/Compilation.Attributes.cs:946
-        guard let deprecation = attributeFactsOf(used) else {
+        let (deprecation, availability) = attributeFactsOf(used)
+        if deprecation == none && availability == none {
             return
         }
 
         let definition = Compilation.definitionOf(used)
+        var options = self.options
+        if let fileScope = scope {
+            options = fileScope.tree.options
+        }
+
+        let target = options.targetOs
         var inDeprecated = false
+        var availableHere = false
+        var known: OsVersion? = none
         var here = context
         while let symbol = here {
             if symbol === definition {
                 return
             }
 
-            if attributeFactsOf(symbol) != none {
+            // Code that is itself only for some of the platforms may use
+            // what is available on all of those; code only for a later
+            // version, what that version has.
+            let (ownDeprecation, ownAvailability) = attributeFactsOf(symbol)
+            if ownDeprecation != none {
                 inDeprecated = true
+            }
+
+            if let needed = availability, let own = ownAvailability, !own.others, own.platforms.allSatisfy({ needed.isOn($0.0) }) {
+                availableHere = true
+            }
+
+            if let own = ownAvailability {
+                known = Availability.max(known, own.versionOn(target))
             }
 
             here = symbol.containingSymbol
         }
 
-        if !inDeprecated {
-            let why = deprecation.isEmpty ? "" : ": \(deprecation)"
+        if let message = deprecation, !inDeprecated {
+            let why = message.isEmpty ? "" : ": \(message)"
             diagnostics.add(SableDiagnostic.warning(.WRN_Deprecated, span, "'\(used.name)' is deprecated\(why)"))
+        }
+
+        guard let available = availability else {
+            return
+        }
+
+        if !available.isOn(target) && !availableHere {
+            var platforms: String[>..] = []
+            for platform in available.platforms {
+                platforms.append(platform.0)
+            }
+
+            diagnostics.add(SableDiagnostic.error(
+                .ERR_NotAvailable,
+                span,
+                "'\(used.name)' is available only on \(platforms.joined(separator: " and ")), and this builds for \(target)"
+            ))
+            return
+        }
+
+        if let oldestNeeded = available.versionOn(target) {
+            let guaranteed = Availability.max(Availability.max(known, options.minimumOsVersion), Availability.checked(at, target))
+            var short = true
+            if let counted = guaranteed {
+                short = counted < oldestNeeded
+            }
+
+            if short {
+                let shown = OsVersions.display(oldestNeeded)
+                var minimum = ""
+                if let oldest = options.minimumOsVersion {
+                    minimum = OsVersions.display(oldest)
+                }
+
+                diagnostics.add(SableDiagnostic.error(
+                    .ERR_AvailableFromLaterVersion,
+                    span,
+                    "'\(used.name)' is available on \(target) from \(shown), and this builds for \(target) \(minimum) and later: check with 'if #available(\(target): \"\(shown)\", *)', or mark what uses it '@available(\(target): \"\(shown)\", *)'"
+                ))
+            }
         }
     }
 
@@ -1297,28 +1360,32 @@ extension Compilation {
         return symbol
     }
 
-    /// What '@deprecated' says of a declaration: the message it is
-    /// deprecated with ("" for none), or none when it is not.
-    /// TODO(#496): what '@available' says (Availability.Of), and the C#'s
-    /// cache of both, src/Sable.Symbols/Compilation.Attributes.cs:978
-    fn attributeFactsOf(_ symbol: Symbol) -> String? {
+    /// What '@deprecated' and '@available' say of a declaration: the message
+    /// it is deprecated with ("" for none), and the platforms and versions it
+    /// is available on — none for each it does not say.
+    fn attributeFactsOf(_ symbol: Symbol) -> (String?, Availability?) {
         let definition = Compilation.definitionOf(symbol)
-        if !definition.hasAttribute("deprecated") || definition.declaringSyntax.isEmpty {
-            return none
+        if let known = attributeFacts[definition] {
+            return known
         }
 
         var deprecation: String? = none
-        for attribute in Compilation.attributesOf(definition.declaringSyntax[0]) {
-            if Compilation.attributeName(attribute) != "deprecated" {
-                continue
-            }
-
-            deprecation = ""
-            if let list = attribute.argumentList, list.arguments.count == 1, let message = Compilation.stringLiteral(list.arguments[0].expression.node) {
-                deprecation = message
+        var availability: Availability? = none
+        if (definition.hasAttribute("deprecated") || definition.hasAttribute("available")) && !definition.declaringSyntax.isEmpty {
+            for attribute in Compilation.attributesOf(definition.declaringSyntax[0]) {
+                let name = Compilation.attributeName(attribute)
+                if name == "deprecated" {
+                    deprecation = ""
+                    if let list = attribute.argumentList, list.arguments.count == 1, let message = Compilation.stringLiteral(list.arguments[0].expression.node) {
+                        deprecation = message
+                    }
+                } else if name == "available" {
+                    availability = Availability.of(attribute.argumentList).0
+                }
             }
         }
 
-        return deprecation
+        attributeFacts[definition] = (deprecation, availability)
+        return (deprecation, availability)
     }
 }

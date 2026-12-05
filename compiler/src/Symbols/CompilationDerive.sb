@@ -714,19 +714,79 @@ extension Compilation {
     }
 }
 
+/// A construction and a protocol whose derived conformance is being
+/// decided.
+struct DerivedQuestion {
+    let type: TypeSymbol
+    let proto: NamedTypeSymbol
+}
+
 /// When a conformance '@derive' gave a generic type holds.
 struct DerivedConformance {
-    // TODO(#496): Holds, which decides a construction's conformance by its
-    // substituted fields (TypeSubstitution, TypeEquivalence),
-    // src/Sable.Symbols/Compilation.Derive.cs:701
+    /// The pairs being decided, so that a recursive type (a tree of itself)
+    /// is assumed to conform while its own fields are asked about.
+    static var assumed: DerivedQuestion[>..] = []
+
+    /// True when every stored field of this construction, with its type
+    /// arguments substituted, conforms to the protocol.
+    static fn holds(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ context: TypeEquivalence?) -> Bool {
+        for question in DerivedConformance.assumed {
+            if question.type.equals(type) && question.proto.equals(proto) {
+                return true
+            }
+        }
+
+        DerivedConformance.assumed.append(DerivedQuestion(type: type, proto: proto))
+        defer {
+            DerivedConformance.forget(type, proto)
+        }
+
+        let substitution = TypeSubstitution.forType(type)
+        for (_, _, fieldType) in DerivedConformance.fields(type.originalDefinition) {
+            if !DerivedConformance.fieldConforms(substitution.apply(fieldType), proto, context) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn forget(_ type: TypeSymbol, _ proto: NamedTypeSymbol) {
+        var i = DerivedConformance.assumed.count - 1
+        while i >= 0 {
+            let question = DerivedConformance.assumed[i]
+            if question.type.equals(type) && question.proto.equals(proto) {
+                _ = DerivedConformance.assumed.remove(at: i)
+                return
+            }
+
+            i -= 1
+        }
+    }
 
     /// True when a field of the type can be compared, hashed, ordered or
-    /// described as the protocol asks.
-    static fn fieldConforms(_ type: TypeSymbol, _ proto: NamedTypeSymbol) -> Bool {
-        // TODO(#496): Conversions.Satisfies, and an optional or an array
-        // whose element conforms to Equatable; until then every field
-        // conforms, src/Sable.Symbols/Compilation.Derive.cs:722
-        return true
+    /// described as the protocol asks. Beyond what conforms, an optional or
+    /// an array compares where what it holds does: two are equal when both
+    /// are none or hold equal values, or are as long as each other and
+    /// equal element by element; '==' on them is the language's own.
+    static fn fieldConforms(_ type: TypeSymbol, _ proto: NamedTypeSymbol, _ context: TypeEquivalence? = none) -> Bool {
+        if Conversions.satisfies(type, proto, context) {
+            return true
+        }
+
+        if proto.name != "Equatable" {
+            return false
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return DerivedConformance.fieldConforms(optional.underlyingType, proto, context)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return DerivedConformance.fieldConforms(array.elementType, proto, context)
+        }
+
+        return false
     }
 
     /// What a derived member reads: a struct's stored fields, or every

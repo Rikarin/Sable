@@ -1,0 +1,174 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Availability.cs: what '@available' says of a
+// declaration, and '#available' asks of the system.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What '@available' says of a declaration, or '#available' asks of the
+/// system (spec/SYNTAX.md §22.1, docs/05 §5.2.12): platforms, each with the
+/// oldest version of it that has the declaration — 'macos: "14"', or 'linux'
+/// for any — and whether every other platform has it too, '*'. Without '*',
+/// the platforms named are the only ones.
+struct Availability {
+    let platforms: (String, OsVersion?)[>..]
+    let others: Bool
+
+    init(_ platforms: (String, OsVersion?)[>..], _ others: Bool) {
+        self.platforms = platforms
+        self.others = others
+    }
+
+    /// The platforms '@available' may name: what '#if os(...)' tests
+    /// (ParseOptions.targetOs).
+    static let platformNames: String[>..] = ["macos", "ios", "linux", "android", "windows", "wasi", "browser"]
+
+    /// Whether a build for 'os' has it at all.
+    fn isOn(_ os: String) -> Bool {
+        return others || platforms.contains(where: { $0.0 == os })
+    }
+
+    /// The oldest version of 'os' that has it: none for any, or when it is
+    /// not on that system.
+    fn versionOn(_ os: String) -> OsVersion? {
+        for platform in platforms {
+            if platform.0 == os {
+                return platform.1
+            }
+        }
+
+        return none
+    }
+
+    /// What the arguments say, or why they are wrong: each a platform,
+    /// 'macos', or one with its version as a string, 'macos: "14"', or '*'.
+    /// The C#'s 'out string? error' is the second of the pair.
+    static fn of(_ list: ArgumentListSyntax?) -> (Availability?, String?) {
+        var arguments: ArgumentSyntax[>..] = []
+        if let written = list {
+            for argument in written.arguments {
+                arguments.append(argument)
+            }
+        }
+
+        let names = Availability.platformNames.joined(separator: ", ")
+        if arguments.isEmpty {
+            return (
+                none,
+                "'available' names the platforms, among \(names), with the oldest version of each that has it, and '*' for every other: 'available(macos: \"14\", *)'"
+            )
+        }
+
+        var platforms: (String, OsVersion?)[>..] = []
+        var others = false
+        for argument in arguments {
+            if argument.nameToken == none, let star = IdentifierNameSyntax.cast(argument.expression.node), star.identifier.kind == SableKind.StarToken.raw {
+                others = true
+                continue
+            }
+
+            var name = ""
+            var version: OsVersion? = none
+            var platform: IdentifierNameSyntax? = none
+            if argument.nameToken == none && argument.modifierToken == none, let identifier = IdentifierNameSyntax.cast(argument.expression.node),
+                identifier.identifier.kind == SableKind.IdentifierToken.raw {
+                platform = identifier
+            }
+
+            var written: String? = none
+            if argument.nameToken != none && argument.modifierToken == none, let literal = LiteralExpressionSyntax.cast(argument.expression.node),
+                literal.token.kind == SableKind.StringLiteralToken.raw {
+                written = Compilation.stringLiteral(literal.node)
+            }
+
+            if let identifier = platform {
+                name = identifier.identifier.text
+            } else if let text = written, let token = argument.nameToken {
+                name = token.text
+                version = OsVersions.parse(text)
+                if version == none {
+                    return (none, "'\(text)' is no version: a version is one to three numbers, as '\(name): \"14\"' or '\(name): \"10.0.19041\"' write it")
+                }
+            } else {
+                return (none, "'\(argument.node.text.trimmed())' is neither a platform nor one with its version: write 'macos', 'macos: \"14\"' or '*'")
+            }
+
+            if !Availability.platformNames.contains(name) {
+                return (none, "'\(name)' is no platform: 'available' names some of \(names)")
+            }
+
+            if version != none && !OsVersions.hasVersions(name) {
+                return (none, "\(name) has no versions to name: write '\(name)' alone")
+            }
+
+            if platforms.contains(where: { $0.0 == name }) {
+                return (none, "'\(name)' is named twice")
+            }
+
+            platforms.append((name, version))
+        }
+
+        return (Availability(platforms, others), none)
+    }
+
+    /// The oldest version of 'os' that code at 'node' may count on beyond
+    /// the build's minimum: the one an enclosing 'if #available(...)' or
+    /// 'while' body, or an earlier 'guard #available(...)' of an enclosing
+    /// block, has checked. None for none.
+    static fn checked(_ node: SyntaxNode?, _ os: String) -> OsVersion? {
+        var known: OsVersion? = none
+        var child = node
+        while let current = child, let parent = Compilation.syntaxParent(current) {
+            if let statement = IfStatementSyntax.cast(parent) {
+                if current == statement.body.node {
+                    known = Availability.max(known, Availability.asked(statement.conditions, os))
+                }
+            } else if let loop = WhileStatementSyntax.cast(parent) {
+                if current == loop.body.node {
+                    known = Availability.max(known, Availability.asked(loop.conditions, os))
+                }
+            } else if let block = BlockSyntax.cast(parent) {
+                for statement in block.statements {
+                    if statement.node.span.start >= current.span.start {
+                        break
+                    }
+
+                    if let guarded = GuardStatementSyntax.cast(statement.node) {
+                        known = Availability.max(known, Availability.asked(guarded.conditions, os))
+                    }
+                }
+            }
+
+            child = parent
+        }
+
+        return known
+    }
+
+    /// What the '#available' conditions of a list say of 'os', together.
+    static fn asked(_ conditions: SeparatedSyntaxList<ConditionSyntax>, _ os: String) -> OsVersion? {
+        var known: OsVersion? = none
+        for condition in conditions {
+            if let expression = ExpressionConditionSyntax.cast(condition.node), let builtin = BuiltinExpressionSyntax.cast(expression.expression.node),
+                builtin.nameToken.text == "available", let list = builtin.argumentList, let asked = Availability.of(list).0, let version = asked.versionOn(os) {
+                known = Availability.max(known, version)
+            }
+        }
+
+        return known
+    }
+
+    static fn max(_ a: OsVersion?, _ b: OsVersion?) -> OsVersion? {
+        guard let first = a else {
+            return b
+        }
+
+        guard let second = b else {
+            return a
+        }
+
+        return first >= second ? first : second
+    }
+}

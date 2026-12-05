@@ -1,0 +1,307 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/CycleChecker.cs: classes that hold one another
+// strongly.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// A field of a class's, and a class it holds strongly.
+struct StrongEdge {
+    let field: FieldSymbol
+    let target: NamedTypeSymbol
+}
+
+/// A step of a way round: the class it leaves and the field it leaves by.
+struct StrongStep {
+    let from: NamedTypeSymbol
+    let field: FieldSymbol
+}
+
+/// Warns of classes that hold one another strongly (docs/02 §2.2): a
+/// type-level strong-reference graph, whose cycles through two or more
+/// classes are reported, each once, with the way round printed.
+///
+/// An edge runs from a class to each class one of its stored fields holds
+/// strongly — directly, or inside an optional, a tuple, an array, a struct
+/// (field by field) or a union's payload. A 'weak' or 'unowned' field is no
+/// edge, which is how such a cycle is broken. A protocol, a closure or a type
+/// parameter could hold anything, and is no edge either: the check is not
+/// sound — the shape objects are linked in at run time is what decides — but
+/// it catches the parent that holds its children and the child that holds
+/// its parent strongly every time.
+///
+/// A class that holds its own kind — a list's 'next', a tree's children — is
+/// not reported: such links usually run one way, and the objects they make
+/// form no cycle.
+public struct CycleChecker {
+    public static fn check(_ type: NamedTypeSymbol, _ diagnostics: DiagnosticBag) {
+        if !CycleChecker.isClass(type) || type !== type.originalDefinition {
+            return
+        }
+
+        // The classes that reach this one and that it reaches: the strongly
+        // connected set it is in, which is reported once, by its first member.
+        let reached = CycleChecker.reachable(type)
+        if !reached.contains(type) {
+            return
+        }
+
+        var members: NamedTypeSymbol[>..] = []
+        for other in reached.items {
+            if other !== type && CycleChecker.reachable(other).contains(type) {
+                members.append(other)
+            }
+        }
+
+        if members.isEmpty || members.contains(where: { CycleChecker.order($0, type) < 0 }) {
+            return
+        }
+
+        guard let cycle = CycleChecker.shortestWayRound(type) else {
+            return
+        }
+
+        var steps: String[>..] = []
+        for step in cycle {
+            steps.append("\(step.from.name).\(step.field.name)")
+        }
+
+        let path = steps.joined(separator: " → ") + " → \(type.name)"
+
+        // At the field, unless the class inherits it: then at the class.
+        var at: Symbol = type
+        if cycle[0].field.containingSymbol === type && cycle[0].field.location != none {
+            at = cycle[0].field
+        }
+
+        let anchor: SyntaxNode? = at.declarations.isEmpty ? none : at.declarations[0]
+        let previous = diagnostics.anchoredAt(anchor)
+        diagnostics.add(SableDiagnostic.warning(
+            .WRN_StrongReferenceCycle,
+            at.location ?? TextSpan(start: 0, length: 0),
+            "'\(type.name)' is in a strong reference cycle (\(path)): objects linked this way keep one another alive "
+            + "and are never freed; make one of these references 'weak' or 'unowned'"
+        ))
+        diagnostics.restore(previous)
+    }
+
+    static fn isClass(_ type: TypeSymbol) -> Bool {
+        return type.typeKind == .Class || type.typeKind == .Actor
+    }
+
+    /// Which of two classes a cycle is reported at: the one declared first
+    /// (in a file of their own, the place is all a symbol knows), then by
+    /// name.
+    static fn order(_ a: NamedTypeSymbol, _ b: NamedTypeSymbol) -> Int {
+        let placeA = a.location?.start ?? 0
+        let placeB = b.location?.start ?? 0
+        if placeA != placeB {
+            return placeA < placeB ? -1 : 1
+        }
+
+        let nameA = "\(a.containingSymbol?.name ?? "").\(a.name)"
+        let nameB = "\(b.containingSymbol?.name ?? "").\(b.name)"
+        if nameA == nameB {
+            return 0
+        }
+
+        return nameA < nameB ? -1 : 1
+    }
+
+    /// The classes a class's objects hold strongly, step by step: every
+    /// class reachable, itself included only by a way through another.
+    static fn reachable(_ start: NamedTypeSymbol) -> ClassSet {
+        var reached = ClassSet()
+        var pending: NamedTypeSymbol[>..] = []
+        for edge in CycleChecker.edges(start) {
+            if edge.target !== start && reached.add(edge.target) {
+                pending.append(edge.target)
+            }
+        }
+
+        var next = 0
+        while next < pending.count {
+            let current = pending[next]
+            next += 1
+            for edge in CycleChecker.edges(current) {
+                if reached.add(edge.target) {
+                    pending.append(edge.target)
+                }
+            }
+        }
+
+        return reached
+    }
+
+    /// The fewest fields that lead from a class back to itself through
+    /// another class; none when none do.
+    static fn shortestWayRound(_ start: NamedTypeSymbol) -> StrongStep[>..]? {
+        var cameFrom: Dictionary<Symbol, StrongStep> = [:]
+        var pending: NamedTypeSymbol[>..] = []
+        for edge in CycleChecker.edges(start) {
+            if edge.target !== start && !cameFrom.contains(edge.target) {
+                cameFrom[edge.target] = StrongStep(from: start, field: edge.field)
+                pending.append(edge.target)
+            }
+        }
+
+        var next = 0
+        while next < pending.count {
+            let current = pending[next]
+            next += 1
+            for edge in CycleChecker.edges(current) {
+                if edge.target === start {
+                    var cycle: StrongStep[>..] = [StrongStep(from: current, field: edge.field)]
+                    var at = current
+                    while at !== start {
+                        guard let step = cameFrom[at] else {
+                            fatalError("a class reached has a step it was reached by")
+                        }
+
+                        cycle.insert(step, at: 0)
+                        at = step.from
+                    }
+
+                    return cycle
+                }
+
+                if !cameFrom.contains(edge.target) {
+                    cameFrom[edge.target] = StrongStep(from: current, field: edge.field)
+                    pending.append(edge.target)
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The classes a class's stored fields, its superclasses' included, hold
+    /// strongly, each with the field.
+    static fn edges(_ type: NamedTypeSymbol) -> StrongEdge[>..] {
+        var found: StrongEdge[>..] = []
+        var seen = Set<Symbol>()
+        var current: NamedTypeSymbol? = type
+        while let named = current, seen.insert(named.originalDefinition) {
+            current = none
+            for baseType in named.baseTypes {
+                if let baseClass = baseType as? NamedTypeSymbol, CycleChecker.isClass(baseClass) {
+                    current = baseClass
+                    break
+                }
+            }
+
+            let substitution = TypeSubstitution.forType(named)
+            for field in CycleChecker.storedFields(named.originalDefinition) {
+                if field.referenceKind != .Strong {
+                    continue
+                }
+
+                var targets = ClassSet()
+                var visiting = Set<Symbol>()
+                CycleChecker.held(substitution.apply(field.type), &targets, &visiting)
+                for target in targets.items {
+                    found.append(StrongEdge(field: field, target: target))
+                }
+            }
+        }
+
+        return found
+    }
+
+    static fn storedFields(_ type: NamedTypeSymbol) -> FieldSymbol[>..] {
+        var fields: FieldSymbol[>..] = []
+        for member in type.members {
+            if let field = member as? FieldSymbol, !field.isStatic && !field.isComputed {
+                fields.append(field)
+            }
+        }
+
+        return fields
+    }
+
+    /// The classes a value of a type holds strongly, without going through
+    /// another object.
+    static fn held(_ type: TypeSymbol, _ classes: inout ClassSet, _ visiting: inout Set<Symbol>) {
+        if let optional = type as? OptionalTypeSymbol {
+            CycleChecker.held(optional.underlyingType, &classes, &visiting)
+            return
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            for element in tuple.elementTypes {
+                CycleChecker.held(element, &classes, &visiting)
+            }
+
+            return
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            CycleChecker.held(array.elementType, &classes, &visiting)
+            return
+        }
+
+        if let unionType = type as? StructuralUnionTypeSymbol {
+            for alternative in unionType.cases {
+                CycleChecker.held(alternative, &classes, &visiting)
+            }
+
+            return
+        }
+
+        guard let named = type as? NamedTypeSymbol else {
+            return
+        }
+
+        if CycleChecker.isClass(named) {
+            _ = classes.add(named.originalDefinition)
+            return
+        }
+
+        guard named.typeKind == .Struct || named.typeKind == .Union, visiting.insert(named.originalDefinition) else {
+            return
+        }
+
+        let substitution = TypeSubstitution.forType(named)
+        for field in CycleChecker.storedFields(named.originalDefinition) {
+            if field.referenceKind == .Strong {
+                CycleChecker.held(substitution.apply(field.type), &classes, &visiting)
+            }
+        }
+
+        for member in named.originalDefinition.members {
+            if let unionCase = member as? UnionCaseSymbol {
+                for payload in unionCase.payload {
+                    CycleChecker.held(substitution.apply(payload.type), &classes, &visiting)
+                }
+            }
+        }
+
+        _ = visiting.remove(named.originalDefinition)
+    }
+}
+
+/// Classes by identity, in the order they were added (the C#'s HashSet
+/// with ReferenceEqualityComparer, which iterates so while nothing is
+/// removed).
+struct ClassSet {
+    var items: NamedTypeSymbol[>..] = []
+    var known: Set<Symbol> = Set<Symbol>()
+
+    init() { }
+
+    fn contains(_ type: NamedTypeSymbol) -> Bool {
+        return known.contains(type)
+    }
+
+    /// Adds 'type'; false when it was there already.
+    mutating fn add(_ type: NamedTypeSymbol) -> Bool {
+        if !known.insert(type) {
+            return false
+        }
+
+        items.append(type)
+        return true
+    }
+}

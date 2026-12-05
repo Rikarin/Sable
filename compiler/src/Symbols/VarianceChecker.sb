@@ -1,0 +1,165 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/VarianceChecker.cs: declaration-site variance.
+
+import Compiler.Syntax
+import Sable.Syntax
+
+/// Where a type appears in a signature, as variance reads it.
+enum VariancePosition: U8 {
+    Output
+    Input
+    Invariant
+}
+
+/// Checks declaration-site variance: an 'out' parameter may not appear in
+/// an input position, nor an 'in' parameter in an output one.
+///
+/// docs/03 §3.4: generic types are invariant, and only a protocol may
+/// declare variance, because only a protocol existential can be used
+/// variantly. Use-site variance is not supported.
+///
+/// The check is the usual one: walk each member's signature tracking the
+/// position's polarity, flipping it under a function parameter and under an
+/// 'in' argument, and report a parameter used against its declaration.
+public struct VarianceChecker {
+    public static fn check(_ type: NamedTypeSymbol, _ diagnostics: DiagnosticBag) {
+        if type.typeKind != .Protocol {
+            return
+        }
+
+        if !type.typeParameters.contains(where: { $0.variance != .None }) {
+            return
+        }
+
+        for member in type.members {
+            if let function = member as? FunctionSymbol {
+                for parameter in function.parameters {
+                    VarianceChecker.walk(parameter.type, .Input, type, member, diagnostics)
+                }
+
+                VarianceChecker.walk(function.returnType, .Output, type, member, diagnostics)
+            } else if let field = member as? FieldSymbol {
+                // A property that can be written is both read and written;
+                // a computed one is writable only where it has a setter.
+                let writable = field.isComputed ? field.hasSetter : field.isMutable
+                VarianceChecker.walk(
+                    field.type,
+                    writable ? .Invariant : .Output,
+                    type,
+                    member,
+                    diagnostics
+                )
+            }
+        }
+    }
+
+    static fn walk(
+        _ type: TypeSymbol,
+        _ position: VariancePosition,
+        _ owner: NamedTypeSymbol,
+        _ member: Symbol,
+        _ diagnostics: DiagnosticBag
+    ) {
+        if let parameter = type as? TypeParameterSymbol, owner.typeParameters.contains(where: { $0 === parameter }) {
+            var allowed = true
+            if parameter.variance == .Out {
+                allowed = position == .Output
+            } else if parameter.variance == .In {
+                allowed = position == .Input
+            }
+
+            if allowed {
+                return
+            }
+
+            let declared = parameter.variance == .Out ? "out" : "in"
+            let span = member.location ?? owner.location ?? TextSpan(start: 0, length: 0)
+            var anchor: SyntaxNode? = none
+            if !member.declarations.isEmpty {
+                anchor = member.declarations[0]
+            } else if !owner.declarations.isEmpty {
+                anchor = owner.declarations[0]
+            }
+
+            let previous = diagnostics.anchoredAt(anchor)
+            diagnostics.error(
+                .ERR_VarianceViolation,
+                span,
+                "'\(parameter.name)' is declared "
+                + "'\(declared)', so it may "
+                + "not appear in \(VarianceChecker.describe(position)) position of "
+                + "'\(owner.name).\(member.name)'"
+            )
+            diagnostics.restore(previous)
+            return
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            VarianceChecker.walk(optional.underlyingType, position, owner, member, diagnostics)
+            return
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            // An array is mutable, so its element is invariant.
+            VarianceChecker.walk(array.elementType, .Invariant, owner, member, diagnostics)
+            return
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            VarianceChecker.walk(reference.referencedType, .Invariant, owner, member, diagnostics)
+            return
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            for element in tuple.elementTypes {
+                VarianceChecker.walk(element, position, owner, member, diagnostics)
+            }
+
+            return
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            for parameter in function.parameterTypes {
+                VarianceChecker.walk(parameter, VarianceChecker.flip(position), owner, member, diagnostics)
+            }
+
+            VarianceChecker.walk(function.returnType, position, owner, member, diagnostics)
+            return
+        }
+
+        if let named = type as? NamedTypeSymbol, !named.typeArguments.isEmpty {
+            for i in 0..<named.typeArguments.count {
+                var declared: VarianceKind = .None
+                if i < named.originalDefinition.typeParameters.count {
+                    declared = named.originalDefinition.typeParameters[i].variance
+                }
+
+                var inner: VariancePosition = .Invariant
+                if declared == .Out {
+                    inner = position
+                } else if declared == .In {
+                    inner = VarianceChecker.flip(position)
+                }
+
+                VarianceChecker.walk(named.typeArguments[i], inner, owner, member, diagnostics)
+            }
+        }
+    }
+
+    static fn flip(_ position: VariancePosition) -> VariancePosition {
+        return match position {
+            case .Output    => .Input
+            case .Input     => .Output
+            case .Invariant => .Invariant
+        }
+    }
+
+    static fn describe(_ position: VariancePosition) -> String {
+        return match position {
+            case .Output    => "an output"
+            case .Input     => "an input"
+            case .Invariant => "an invariant"
+        }
+    }
+}

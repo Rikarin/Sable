@@ -385,6 +385,28 @@ and `font.py ops` makes `SableTestOps.otf`, a font of every charstring
 operator and of a dozen malformed charstrings, which `CffTests` reads with
 their `.expected`.
 
+## drawing: colour fonts
+
+`colour.py` reads COLR (versions 0 and 1), CPAL, CBDT/CBLC and sbix, written
+apart from Sable's reader from OpenType 1.9's chapters on them, with a PNG
+decoder of its own, and makes `golden/colour.txt`'s lines scenes of
+`canvas.py`'s reference renderer: `canvas.py` writes them as
+`golden/colour-<name>.png` (`--check` compares, as for the other scenes;
+`--resvg` leaves them out, as SVG cannot say a sweep or a paint graph's
+composites). `ColorFontTests` draws the same glyphs with
+`Canvas.drawGlyphs`. The fonts, in `tests/lib/Sable.Drawing/fonts/` with
+their licences beside them: ChromaCheck's four (MIT, one glyph in each
+format), two subsets of Noto Color Emoji from HarfBuzz's test fonts (OFL
+1.1), and four of https://github.com/googlefonts/color-fonts (Apache 2.0):
+`test_glyphs-glyf_colr_1.ttf`, of every paint of COLR version 1, and Noto
+Emoji's writing hand in COLR version 1, sbix and gzipped SVG. Every pixel of
+the 24 scenes agrees within 8 of the reference, but for a seam: that font's
+circles are four quarters wound in turn one way and the other, whose areas
+the canvas sums in a pixel, as FreeType does, and `colour.txt` counts those
+pixels. Where a sweep's two angles are one, both draw the colour line of no
+length as Firefox does: padded, the first colour before the angle and the
+last from it; repeated or reflected, nothing.
+
 ## drawing: HarfBuzz's shaping tests
 
 `data/harfbuzz/`, HarfBuzz 10.1.0

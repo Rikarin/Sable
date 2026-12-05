@@ -1,0 +1,1299 @@
+module Sable.Drawing
+
+import Sable.IO.Compression
+import Sable.Math.Geometry
+import Sable.Text
+
+// A font's colour glyphs, of whichever of OpenType's colour tables it has:
+// COLR version 0 (a glyph as layers of other glyphs, each in a colour of
+// CPAL's palettes), COLR version 1 (a graph of paints: solid colours,
+// gradients, glyphs as clips, transforms and composites), CBDT/CBLC and
+// sbix (an image a size, PNG, JPEG or TIFF) and `SVG ` (an SVG document for
+// a range of glyphs). A table's header is checked when the font is read and
+// thrown if it is malformed; what a glyph's data points to is checked when
+// it is read, every read bounded.
+
+/// A layer of a COLR version 0 colour glyph: a glyph whose outline is
+/// filled with a colour of the palette, or with the foreground colour (the
+/// text's) where the layer asks for it (palette entry 0xFFFF).
+///
+/// ```sable
+/// let layer = ColorLayer(glyph: GlyphID(3), color: Color.red)
+/// assert(!layer.isForeground && layer.color == Color.red)
+/// ```
+@derive(Equatable, Debug)
+public struct ColorLayer: Sendable {
+    /// The glyph whose outline the layer is.
+    public var glyph: GlyphID
+
+    /// The colour it is filled with: the palette's, or the foreground.
+    public var color: Color
+
+    /// Whether `color` is the foreground colour, not the palette's.
+    public var isForeground: Bool
+
+    /// The layer.
+    public init(glyph: GlyphID, color: Color, isForeground: Bool = false) {
+        self.glyph = glyph
+        self.color = color
+        self.isForeground = isForeground
+    }
+}
+
+/// A colour glyph's paint graph, COLR version 1's (a version 0 glyph's
+/// layers are one too), its coordinates the font's units with y up, as
+/// outlines are. Each node paints over what the nodes before it painted;
+/// `Fill` paints everywhere it is not clipped, and `Glyph` clips what it
+/// holds to the glyph's outline. The palette's colours are resolved, the
+/// foreground colour put where an entry is 0xFFFF; a variable font's paints
+/// are its default instance's.
+///
+/// ```sable
+/// let paint = ColorPaint.Glyph(GlyphID(2), .Fill(.Solid(Color.blue)))
+/// assert(paint == .Glyph(GlyphID(2), .Fill(.Solid(Color.blue))))
+/// ```
+@derive(Equatable, Debug)
+public union ColorPaint {
+    /// The paints, each over those before it (PaintColrLayers).
+    Layers(ColorPaint[>..]),
+
+    /// A solid colour or a gradient, everywhere (PaintSolid and the
+    /// linear, radial and sweep gradients, as `Paint` says them: a sweep
+    /// is a conic gradient).
+    Fill(Paint),
+
+    /// The paint, clipped to the glyph's outline (PaintGlyph).
+    Glyph(GlyphID, ColorPaint),
+
+    /// The paint, its coordinates moved by the transform (PaintTransform,
+    /// PaintTranslate, PaintScale, PaintRotate, PaintSkew).
+    Transform(Matrix3x2, ColorPaint),
+
+    /// The source put onto the backdrop by the mode, each drawn apart, and
+    /// the result painted over what is there (PaintComposite).
+    Composite(source: ColorPaint, mode: BlendMode, backdrop: ColorPaint),
+
+    /// The paint clipped to the box, as the COLR table's clip list says of
+    /// a glyph.
+    Clip(RectF, ColorPaint),
+}
+
+/// A colour glyph's image, of a strike of CBDT/CBLC or sbix: its bytes in
+/// their format, and where it goes for the strike's size (`ppem` pixels to
+/// the em), in pixels from the glyph's origin on the baseline: its left
+/// edge `left` to the right, its top edge `top` above.
+///
+/// ```sable
+/// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/NotoColorEmoji.subset.ttf")
+/// let bitmap = try! font.bitmap(of: GlyphID(1), size: 20)!
+/// assert(bitmap.format == .Png && bitmap.ppem == 109)
+/// let image = try! bitmap.decode()
+/// assert(image.width == bitmap.width && image.height == bitmap.height)
+/// ```
+@derive(Debug)
+public struct GlyphBitmap: Sendable {
+    /// The image's bytes: a PNG, a JPEG or a TIFF.
+    public var data: U8[>..]
+
+    /// Which of them.
+    public var format: ImageFormat
+
+    /// The strike's size: how many pixels its em is.
+    public var ppem: Int
+
+    /// How far, in the strike's pixels, the image's left edge is to the
+    /// right of the glyph's origin, and its top edge above the baseline.
+    public var left: Int
+    public var top: Int
+
+    /// How big the image is, in pixels.
+    public var width: Int
+    public var height: Int
+
+    /// The bitmap.
+    public init(data: U8[>..], format: ImageFormat, ppem: Int, left: Int, top: Int, width: Int, height: Int) {
+        self.data = data
+        self.format = format
+        self.ppem = ppem
+        self.left = left
+        self.top = top
+        self.width = width
+        self.height = height
+    }
+
+    /// The image the bytes hold.
+    public fn decode() throws(ImageError) -> Image<Rgba8> {
+        return try Image<Rgba8>.decode(data)
+    }
+}
+
+/// The SVG document of the font's `SVG ` table that draws a glyph: the
+/// document of the range of glyphs it is in (unzipped where it was
+/// gzipped), whose element of id `elementID` ("glyph" and the glyph's
+/// index) is the glyph, in the font's units with y down.
+///
+/// ```sable
+/// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/chromacheck-svg.ttf")
+/// let doc = try! font.svgDocument(of: GlyphID(1))!
+/// assert(doc.text.contains("<svg") && doc.elementID == "glyph1")
+/// ```
+@derive(Equatable, Debug)
+public struct SvgGlyphDocument: Sendable {
+    /// The document.
+    public var text: String
+
+    /// The glyph asked for.
+    public var glyph: GlyphID
+
+    /// The range of glyphs the document draws, from the first to the last.
+    public var firstGlyph: GlyphID
+    public var lastGlyph: GlyphID
+
+    /// The document.
+    public init(text: String, glyph: GlyphID, firstGlyph: GlyphID, lastGlyph: GlyphID) {
+        self.text = text
+        self.glyph = glyph
+        self.firstGlyph = firstGlyph
+        self.lastGlyph = lastGlyph
+    }
+
+    /// The id of the glyph's element in the document.
+    public var elementID: String => "glyph\(glyph.value)"
+}
+
+extension Font {
+    /// Whether the font has colour glyphs, of any of COLR, CBDT, sbix and
+    /// `SVG `.
+    ///
+    /// ```sable
+    /// let colr = try! Font.load("tests/lib/Sable.Drawing/fonts/chromacheck-colr.ttf")
+    /// let plain = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// assert(colr.hasColorGlyphs && !plain.hasColorGlyphs)
+    /// ```
+    public var hasColorGlyphs: Bool {
+        get {
+            let t = colorTables
+            return t.baseCount > 0 || t.paintCount > 0 || t.strikeCount > 0 || t.sbixStrikes > 0 || t.svgCount > 0
+        }
+    }
+
+    /// Whether the glyph is a colour glyph: COLR has layers or a paint for
+    /// it, a strike of CBDT or sbix an image, or `SVG ` a document.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/chromacheck-colr.ttf")
+    /// assert(font.isColorGlyph(GlyphID(1)) && !font.isColorGlyph(GlyphID(0)))
+    /// ```
+    public fn isColorGlyph(_ glyph: GlyphID) -> Bool {
+        let g = Int(glyph.value)
+        if colorTables.paintRecord(bytes, g) >= 0 || colorTables.baseRecord(bytes, g) >= 0 {
+            return true
+        }
+
+        for s in 0..<colorTables.strikeCount {
+            if colorTables.locateCbdt(bytes, s, g).1 > 0 {
+                return true
+            }
+        }
+
+        for s in 0..<colorTables.sbixStrikes {
+            if colorTables.sbixGlyph(bytes, s, g, glyphCount).1 >= 8 {
+                return true
+            }
+        }
+
+        return colorTables.svgRecord(bytes, g) >= 0
+    }
+
+    /// How many palettes CPAL has: 0 without CPAL.
+    public var paletteCount: Int => colorTables.paletteCount
+
+    /// The palette's colours, by entry: empty for a palette the font has
+    /// not.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/chromacheck-colr.ttf")
+    /// assert(font.paletteCount == 1 && font.palette(1).isEmpty)
+    /// assert(font.palette(0) == [Color(Rgba8(r: 200, g: 0, b: 0))])
+    /// ```
+    public fn palette(_ index: Int) -> Color[>..] {
+        var colors: Color[>..] = []
+        if index < 0 || index >= colorTables.paletteCount {
+            return colors
+        }
+
+        for entry in 0..<colorTables.paletteEntries {
+            colors.append(colorTables.color(bytes, index, entry, Color.black))
+        }
+
+        return colors
+    }
+
+    /// The glyph's COLR version 0 layers, bottom first, each in its colour
+    /// of the palette (the first where the font has not the one given) or
+    /// in `foreground` where it asks for the foreground: empty for a glyph
+    /// that has none. A glyph COLR version 1 paints is its `colorPaint`'s.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/chromacheck-colr.ttf")
+    /// let layers = font.colorLayers(of: GlyphID(1))
+    /// assert(layers == [ColorLayer(glyph: GlyphID(1), color: Color(Rgba8(r: 200, g: 0, b: 0)))])
+    /// assert(font.colorLayers(of: GlyphID(0)).isEmpty)
+    /// ```
+    public fn colorLayers(of glyph: GlyphID, palette: Int = 0, foreground: Color = Color.black) -> ColorLayer[>..] {
+        var layers: ColorLayer[>..] = []
+        let record = colorTables.baseRecord(bytes, Int(glyph.value))
+        if record < 0 {
+            return layers
+        }
+
+        let first = fontU16(bytes, record + 2)
+        let count = fontU16(bytes, record + 4)
+        for k in first..<(first + count) {
+            let at = colorTables.layersAt + 4 * k
+            let entry = fontU16(bytes, at + 2)
+            layers.append(ColorLayer(glyph: GlyphID(U16(fontU16(bytes, at))), color: colorTables.color(bytes, palette, entry, foreground), isForeground: entry == 0xFFFF))
+        }
+
+        return layers
+    }
+
+    /// The glyph's paint graph: COLR version 1's, clipped to its clip box
+    /// where the font gives one, or its version 0 layers as glyphs filled
+    /// with their colours; none where COLR has neither. Colours are the
+    /// palette's (the first where the font has not the one given), the
+    /// foreground's where an entry is 0xFFFF. A gradient's colour line is
+    /// made to run from 0 to 1, its geometry moved to match, and a sweep's
+    /// is a conic gradient's from 0 to 360 degrees. A PaintColrGlyph of a
+    /// glyph being read already (a cycle) paints nothing. A paint graph
+    /// nested more than 64 deep, of more than 65,536 paints, or that reads
+    /// past its table throws.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/test_glyphs-glyf_colr_1.ttf")
+    /// let paint = try! font.colorPaint(of: font.glyph(for: '\u{F0100}')!)!
+    /// if case .Clip(let box, .Glyph(_, .Fill(.Linear(let gradient)))) = paint {
+    ///     assert(box == RectF(x: 100, y: 250, width: 800, height: 700) && gradient.spread == .Repeat)
+    /// } else {
+    ///     assertionFailure("a clipped glyph of a linear gradient")
+    /// }
+    /// let v0 = try! Font.load("tests/lib/Sable.Drawing/fonts/chromacheck-colr.ttf")
+    /// assert(try! v0.colorPaint(of: GlyphID(1)) == .Layers([.Glyph(GlyphID(1), .Fill(.Solid(Color(Rgba8(r: 200, g: 0, b: 0)))))]))
+    /// ```
+    public fn colorPaint(of glyph: GlyphID, palette: Int = 0, foreground: Color = Color.black) throws(FontError) -> ColorPaint? {
+        let g = Int(glyph.value)
+        if colorTables.paintRecord(bytes, g) >= 0 {
+            var reader = PaintReader(bytes: bytes, tables: colorTables, palette: palette, foreground: foreground)
+            return try reader.glyph(g, 0)
+        }
+
+        let layers = colorLayers(of: glyph, palette: palette, foreground: foreground)
+        if layers.isEmpty {
+            return none
+        }
+
+        var paints: ColorPaint[>..] = []
+        for layer in layers {
+            paints.append(.Glyph(layer.glyph, .Fill(.Solid(layer.color))))
+        }
+
+        return .Layers(paints)
+    }
+
+    /// The box COLR's clip list clips the glyph's paint graph to, in font
+    /// units with y up: none where it gives none.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/test_glyphs-glyf_colr_1.ttf")
+    /// let box = font.colorClipBox(of: font.glyph(for: '\u{F0100}')!)!
+    /// assert(box.width > 0 && box.height > 0)
+    /// ```
+    public fn colorClipBox(of glyph: GlyphID) -> RectF? {
+        return colorTables.clipBox(bytes, Int(glyph.value))
+    }
+
+    /// The glyph's image for text `size` pixels to the em, of CBDT/CBLC or
+    /// else sbix: of the strikes that have one, the smallest at least that
+    /// size, or the largest where none is. None where no strike has one;
+    /// thrown where its data is malformed, or of a format this reader does
+    /// not read (CBDT's other than PNG's 17, 18 and 19, sbix's `mask` and
+    /// `pdf `). An sbix glyph that is another's (`dupe`) is that glyph's
+    /// image.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/NotoColorEmoji.subset.multiple_size_tables.ttf")
+    /// assert(try! font.bitmap(of: GlyphID(1), size: 20)!.ppem == 109)
+    /// assert(try! font.bitmap(of: GlyphID(1), size: 150)!.ppem == 210)
+    /// let sbix = try! Font.load("tests/lib/Sable.Drawing/fonts/chromacheck-sbix.ttf")
+    /// assert(try! sbix.bitmap(of: GlyphID(1), size: 16)!.format == .Png)
+    /// ```
+    public fn bitmap(of glyph: GlyphID, size: F32) throws(FontError) -> GlyphBitmap? {
+        let g = Int(glyph.value)
+        var best = -1
+        var bestPpem = 0
+        for s in 0..<colorTables.strikeCount {
+            if colorTables.locateCbdt(bytes, s, g).1 > 0 {
+                let ppem = Int(bytes[colorTables.strikeRecord(s) + 45])
+                if better(ppem, than: bestPpem, best >= 0, size) {
+                    best = s
+                    bestPpem = ppem
+                }
+            }
+        }
+
+        if best >= 0 {
+            return try colorTables.cbdtBitmap(bytes, best, g)
+        }
+
+        for s in 0..<colorTables.sbixStrikes {
+            if colorTables.sbixGlyph(bytes, s, g, glyphCount).1 >= 8 {
+                let ppem = fontU16(bytes, colorTables.sbixStrike(bytes, s))
+                if better(ppem, than: bestPpem, best >= 0, size) {
+                    best = s
+                    bestPpem = ppem
+                }
+            }
+        }
+
+        if best >= 0 {
+            return try colorTables.sbixBitmap(bytes, best, g, glyphCount)
+        }
+
+        return none
+    }
+
+    /// Whether a strike of `ppem` is better for the size than the best so
+    /// far: the smallest at least the size, else the largest.
+    fn better(_ ppem: Int, than best: Int, _ any: Bool, _ size: F32) -> Bool {
+        if !any {
+            return true
+        }
+
+        let fits = F32(ppem) >= size
+        let bestFits = F32(best) >= size
+        if fits != bestFits {
+            return fits
+        }
+
+        return fits ? ppem < best : ppem > best
+    }
+
+    /// The SVG document of the `SVG ` table that draws the glyph: none
+    /// where it has none; thrown where the document is past the table's
+    /// end, will not unzip, or is not UTF-8. `SvgDocument` reads and draws
+    /// it, as `Canvas.drawGlyphs` does.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/noto_handwriting-picosvgz.ttf")
+    /// let hand = font.glyph(for: '\u{270D}')!
+    /// let doc = try! font.svgDocument(of: hand)!
+    /// assert(doc.text.contains("id=\"\(doc.elementID)\"") && doc.firstGlyph.value <= hand.value)
+    /// assert(try! font.svgDocument(of: GlyphID(0)) == none)
+    /// ```
+    public fn svgDocument(of glyph: GlyphID) throws(FontError) -> SvgGlyphDocument? {
+        let record = colorTables.svgRecord(bytes, Int(glyph.value))
+        if record < 0 {
+            return none
+        }
+
+        let t = colorTables
+        let offset = fontU32(bytes, record + 4)
+        let length = fontU32(bytes, record + 8)
+        if offset > t.svgEnd - t.svgListAt || length > t.svgEnd - t.svgListAt - offset {
+            throw .Corrupt("an SVG document past its table's end")
+        }
+
+        var data = bytes[(t.svgListAt + offset)..<(t.svgListAt + offset + length)].toArray()
+        if data.count >= 3 && data[0] == 0x1F && data[1] == 0x8B && data[2] == 0x08 {
+            do {
+                data = try Gzip.decompress(data, limits: DecompressionLimits(maximumLength: 64 << 20, maximumRatio: 1000))
+            } catch {
+                throw .Corrupt("an SVG document that will not unzip: \(error.description())")
+            }
+        }
+
+        var text = ""
+        do {
+            text = try String.fromUtf8(data)
+        } catch {
+            throw .Corrupt("an SVG document not of UTF-8")
+        }
+
+        return SvgGlyphDocument(text: text, glyph: glyph, firstGlyph: GlyphID(U16(fontU16(bytes, record))), lastGlyph: GlyphID(U16(fontU16(bytes, record + 2))))
+    }
+}
+
+/// Where the colour tables are, as offsets into the font's bytes, their
+/// headers checked; 0 counts for a table the font has not.
+struct ColorTables: Sendable {
+    // COLR: its extent; version 0's base glyph records (6 bytes each,
+    // sorted by glyph) and layer records (4 bytes); version 1's base glyph
+    // paint records (6 bytes, sorted), its layer list's paint offsets and
+    // clip list's clips (7 bytes, sorted).
+    var colrAt = 0
+    var colrEnd = 0
+    var baseAt = 0
+    var baseCount = 0
+    var layersAt = 0
+    var layerCount = 0
+    var paintListAt = 0
+    var paintCount = 0
+    var layerListAt = 0
+    var layerListCount = 0
+    var clipListAt = 0
+    var clipCount = 0
+
+    // CPAL: its palettes' first records and the colour records (BGRA).
+    var cpalAt = 0
+    var paletteEntries = 0
+    var paletteCount = 0
+    var colorRecordsAt = 0
+
+    // CBLC's strikes (48 bytes each) and CBDT's extent.
+    var cblcAt = 0
+    var cblcEnd = 0
+    var strikeCount = 0
+    var cbdtAt = 0
+    var cbdtEnd = 0
+
+    // sbix's strikes, and the table's end.
+    var sbixAt = 0
+    var sbixEnd = 0
+    var sbixStrikes = 0
+
+    // SVG's document records (12 bytes each, sorted) and the table's end.
+    var svgListAt = 0
+    var svgCount = 0
+    var svgEnd = 0
+
+    init() { }
+
+    init(_ bytes: U8[:], _ directory: FontDirectory, _ glyphCount: Int) throws(FontError) {
+        if let colr = directory.find("COLR") {
+            try readColr(bytes, colr)
+        }
+
+        if let cpal = directory.find("CPAL") {
+            if cpal.length < 12 {
+                throw .Corrupt("a CPAL table too short")
+            }
+
+            let o = cpal.offset
+            paletteEntries = fontU16(bytes, o + 2)
+            paletteCount = fontU16(bytes, o + 4)
+            let records = fontU16(bytes, o + 6)
+            let recordsAt = fontU32(bytes, o + 8)
+            if 12 + 2 * paletteCount > cpal.length || recordsAt > cpal.length || 4 * records > cpal.length - recordsAt {
+                throw .Corrupt("CPAL's palettes past its end")
+            }
+
+            for p in 0..<paletteCount {
+                if fontU16(bytes, o + 12 + 2 * p) + paletteEntries > records {
+                    throw .Corrupt("CPAL's palette \(p) past its colour records")
+                }
+            }
+
+            cpalAt = o
+            colorRecordsAt = o + recordsAt
+        }
+
+        if let cblc = directory.find("CBLC") {
+            if let cbdt = directory.find("CBDT") {
+                let major = cblc.length >= 8 ? fontU16(bytes, cblc.offset) : 0
+                if major != 2 && major != 3 {
+                    throw .Corrupt("a CBLC table of no version known")
+                }
+
+                let count = fontU32(bytes, cblc.offset + 4)
+                if count > (cblc.length - 8) / 48 {
+                    throw .Corrupt("CBLC's strikes past its end")
+                }
+
+                cblcAt = cblc.offset
+                cblcEnd = cblc.offset + cblc.length
+                strikeCount = count
+                cbdtAt = cbdt.offset
+                cbdtEnd = cbdt.offset + cbdt.length
+            }
+        }
+
+        if let sbix = directory.find("sbix") {
+            if sbix.length < 8 {
+                throw .Corrupt("an sbix table too short")
+            }
+
+            let count = fontU32(bytes, sbix.offset + 4)
+            if count > (sbix.length - 8) / 4 {
+                throw .Corrupt("sbix's strikes past its end")
+            }
+
+            for s in 0..<count {
+                let strike = fontU32(bytes, sbix.offset + 8 + 4 * s)
+                if strike > sbix.length - 4 || glyphCount + 1 > (sbix.length - strike - 4) / 4 {
+                    throw .Corrupt("sbix's strike \(s) past its end")
+                }
+            }
+
+            sbixAt = sbix.offset
+            sbixEnd = sbix.offset + sbix.length
+            sbixStrikes = count
+        }
+
+        if let svg = directory.find("SVG ") {
+            if svg.length < 10 {
+                throw .Corrupt("an SVG table too short")
+            }
+
+            let list = fontU32(bytes, svg.offset + 2)
+            if list > svg.length - 2 {
+                throw .Corrupt("SVG's document list past its end")
+            }
+
+            let count = fontU16(bytes, svg.offset + list)
+            if 12 * count > svg.length - list - 2 {
+                throw .Corrupt("SVG's document records past its end")
+            }
+
+            svgListAt = svg.offset + list
+            svgCount = count
+            svgEnd = svg.offset + svg.length
+        }
+    }
+
+    mutating fn readColr(_ bytes: U8[:], _ colr: FontTable) throws(FontError) {
+        let o = colr.offset
+        let length = colr.length
+        if length < 14 {
+            throw .Corrupt("a COLR table too short")
+        }
+
+        let version = fontU16(bytes, o)
+        let bases = fontU16(bytes, o + 2)
+        let basesAt = fontU32(bytes, o + 4)
+        let layersAtOffset = fontU32(bytes, o + 8)
+        let layers = fontU16(bytes, o + 12)
+        if (bases > 0 && (basesAt > length || 6 * bases > length - basesAt)) || (layers > 0 && (layersAtOffset > length || 4 * layers > length - layersAtOffset)) {
+            throw .Corrupt("COLR's records past its end")
+        }
+
+        for k in 0..<bases {
+            let r = o + basesAt + 6 * k
+            if fontU16(bytes, r + 2) + fontU16(bytes, r + 4) > layers {
+                throw .Corrupt("COLR's glyph \(fontU16(bytes, r))'s layers past its layer records")
+            }
+        }
+
+        colrAt = o
+        colrEnd = o + length
+        baseAt = o + basesAt
+        baseCount = bases
+        layersAt = o + layersAtOffset
+        layerCount = layers
+        if version == 0 {
+            return
+        }
+
+        if length < 34 {
+            throw .Corrupt("a COLR version 1 table too short")
+        }
+
+        let list = fontU32(bytes, o + 14)
+        if list != 0 {
+            if list > length - 4 || fontU32(bytes, o + list) > (length - list - 4) / 6 {
+                throw .Corrupt("COLR's base glyph list past its end")
+            }
+
+            paintListAt = o + list
+            paintCount = fontU32(bytes, o + list)
+        }
+
+        let layerList = fontU32(bytes, o + 18)
+        if layerList != 0 {
+            if layerList > length - 4 || fontU32(bytes, o + layerList) > (length - layerList - 4) / 4 {
+                throw .Corrupt("COLR's layer list past its end")
+            }
+
+            layerListAt = o + layerList
+            layerListCount = fontU32(bytes, o + layerList)
+        }
+
+        let clips = fontU32(bytes, o + 22)
+        if clips != 0 {
+            if clips > length - 5 || fontU32(bytes, o + clips + 1) > (length - clips - 5) / 7 {
+                throw .Corrupt("COLR's clip list past its end")
+            }
+
+            clipListAt = o + clips
+            clipCount = fontU32(bytes, o + clips + 1)
+        }
+    }
+
+    /// The version 0 base glyph record of the glyph, -1 for none.
+    fn baseRecord(_ bytes: U8[:], _ glyph: Int) -> Int {
+        return search(bytes, baseAt, baseCount, 6, glyph)
+    }
+
+    /// The version 1 base glyph paint record of the glyph, -1 for none.
+    fn paintRecord(_ bytes: U8[:], _ glyph: Int) -> Int {
+        return search(bytes, paintListAt + 4, paintCount, 6, glyph)
+    }
+
+    /// Of `count` records of `width` bytes from `at`, sorted by the glyph
+    /// they start with, the glyph's; -1 for none.
+    fn search(_ bytes: U8[:], _ at: Int, _ count: Int, _ width: Int, _ glyph: Int) -> Int {
+        var low = 0
+        var high = count
+        while low < high {
+            let mid = (low + high) / 2
+            let g = fontU16(bytes, at + width * mid)
+            if g == glyph {
+                return at + width * mid
+            } else if g < glyph {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        return -1
+    }
+
+    /// The glyph's clip box, of the clip whose range it is in.
+    fn clipBox(_ bytes: U8[:], _ glyph: Int) -> RectF? {
+        let at = clipListAt + 5
+        var low = 0
+        var high = clipCount
+        while low < high {
+            let mid = (low + high) / 2
+            let clip = at + 7 * mid
+            if fontU16(bytes, clip + 2) < glyph {
+                low = mid + 1
+            } else if fontU16(bytes, clip) > glyph {
+                high = mid
+            } else {
+                let box = clipListAt + fontU24(bytes, clip + 4)
+                if box + 9 > colrEnd || (bytes[box] != 1 && bytes[box] != 2) {
+                    return none
+                }
+
+                let xMin = F32(fontI16(bytes, box + 1))
+                let yMin = F32(fontI16(bytes, box + 3))
+                return RectF(x: xMin, y: yMin, width: F32(fontI16(bytes, box + 5)) - xMin, height: F32(fontI16(bytes, box + 7)) - yMin)
+            }
+        }
+
+        return none
+    }
+
+    /// The colour of the palette's entry, `foreground` for 0xFFFF: of the
+    /// first palette where the font has not the one given, transparent for
+    /// an entry it has not.
+    fn color(_ bytes: U8[:], _ palette: Int, _ entry: Int, _ foreground: Color) -> Color {
+        if entry == 0xFFFF {
+            return foreground
+        }
+
+        if entry >= paletteEntries || paletteCount == 0 {
+            return Color.transparent
+        }
+
+        let p = palette >= 0 && palette < paletteCount ? palette : 0
+        let at = colorRecordsAt + 4 * (fontU16(bytes, cpalAt + 12 + 2 * p) + entry)
+        return Color(Rgba8(r: bytes[at + 2], g: bytes[at + 1], b: bytes[at], a: bytes[at + 3]))
+    }
+
+    /// Where CBLC's strike's record is.
+    fn strikeRecord(_ strike: Int) -> Int => cblcAt + 8 + 48 * strike
+
+    /// Where the glyph's data is in CBDT, in the strike, its length (0 for
+    /// none), its index subtable's big metrics (formats 2 and 5, -1 for
+    /// none) and its image format.
+    fn locateCbdt(_ bytes: U8[:], _ strike: Int, _ glyph: Int) -> (Int, Int, Int, Int) {
+        let record = strikeRecord(strike)
+        if glyph < fontU16(bytes, record + 40) || glyph > fontU16(bytes, record + 42) {
+            return (0, 0, -1, 0)
+        }
+
+        let array = cblcAt + fontU32(bytes, record)
+        let count = fontU32(bytes, record + 8)
+        if array > cblcEnd || count > (cblcEnd - array) / 8 {
+            return (0, 0, -1, 0)
+        }
+
+        for k in 0..<count {
+            let entry = array + 8 * k
+            let first = fontU16(bytes, entry)
+            let last = fontU16(bytes, entry + 2)
+            if glyph < first || glyph > last {
+                continue
+            }
+
+            let sub = array + fontU32(bytes, entry + 4)
+            if sub > cblcEnd - 8 {
+                return (0, 0, -1, 0)
+            }
+
+            let indexFormat = fontU16(bytes, sub)
+            let imageAt = fontU32(bytes, sub + 4)
+            let i = glyph - first
+            var start = 0
+            var end = 0
+            var metrics = -1
+            if indexFormat == 1 || indexFormat == 3 {
+                let w = indexFormat == 1 ? 4 : 2
+                if sub + 8 + w * (i + 2) > cblcEnd {
+                    return (0, 0, -1, 0)
+                }
+
+                start = w == 4 ? fontU32(bytes, sub + 8 + 4 * i) : fontU16(bytes, sub + 8 + 2 * i)
+                end = w == 4 ? fontU32(bytes, sub + 12 + 4 * i) : fontU16(bytes, sub + 10 + 2 * i)
+            } else if indexFormat == 2 {
+                if sub + 20 > cblcEnd {
+                    return (0, 0, -1, 0)
+                }
+
+                let size = fontU32(bytes, sub + 8)
+                start = size * i
+                end = start + size
+                metrics = sub + 12
+            } else if indexFormat == 4 {
+                if sub + 12 > cblcEnd {
+                    return (0, 0, -1, 0)
+                }
+
+                let n = fontU32(bytes, sub + 8)
+                if n > (cblcEnd - sub - 16) / 4 {
+                    return (0, 0, -1, 0)
+                }
+
+                let found = search(bytes, sub + 12, n, 4, glyph)
+                if found < 0 {
+                    return (0, 0, -1, 0)
+                }
+
+                start = fontU16(bytes, found + 2)
+                end = fontU16(bytes, found + 6)
+            } else if indexFormat == 5 {
+                if sub + 24 > cblcEnd {
+                    return (0, 0, -1, 0)
+                }
+
+                let n = fontU32(bytes, sub + 20)
+                if n > (cblcEnd - sub - 24) / 2 {
+                    return (0, 0, -1, 0)
+                }
+
+                let found = search(bytes, sub + 24, n, 2, glyph)
+                if found < 0 {
+                    return (0, 0, -1, 0)
+                }
+
+                let size = fontU32(bytes, sub + 8)
+                start = size * ((found - sub - 24) / 2)
+                end = start + size
+                metrics = sub + 12
+            } else {
+                return (0, 0, -1, 0)
+            }
+
+            if end <= start || imageAt > cbdtEnd - cbdtAt || end > cbdtEnd - cbdtAt - imageAt {
+                return (0, 0, -1, 0)
+            }
+
+            return (cbdtAt + imageAt + start, end - start, metrics, fontU16(bytes, sub + 2))
+        }
+
+        return (0, 0, -1, 0)
+    }
+
+    /// The glyph's image in CBDT's strike, which has one.
+    fn cbdtBitmap(_ bytes: U8[:], _ strike: Int, _ glyph: Int) throws(FontError) -> GlyphBitmap {
+        let (at, length, indexMetrics, subFormat) = locateCbdt(bytes, strike, glyph)
+        var metrics = indexMetrics
+        var data = at
+        if subFormat == 17 {
+            metrics = at
+            data = at + 5
+        } else if subFormat == 18 {
+            metrics = at
+            data = at + 8
+        } else if subFormat != 19 {
+            throw .Unsupported("CBDT image format \(subFormat)")
+        }
+
+        if metrics < 0 || data + 4 > at + length {
+            throw .Corrupt("CBDT glyph \(glyph)'s data too short")
+        }
+
+        let size = fontU32(bytes, data)
+        if size > at + length - data - 4 {
+            throw .Corrupt("CBDT glyph \(glyph)'s image past its data")
+        }
+
+        let ppem = Int(bytes[strikeRecord(strike) + 45])
+        return GlyphBitmap(data: bytes[(data + 4)..<(data + 4 + size)].toArray(), format: .Png, ppem: ppem, left: Int(bytes[metrics + 2] unchecked as I8), top: Int(bytes[metrics + 3] unchecked as I8), width: Int(bytes[metrics + 1]), height: Int(bytes[metrics]))
+    }
+
+    /// Where sbix's strike is.
+    fn sbixStrike(_ bytes: U8[:], _ strike: Int) -> Int => sbixAt + fontU32(bytes, sbixAt + 8 + 4 * strike)
+
+    /// Where the glyph's data is in sbix's strike, and its length, header
+    /// and all (0 for none).
+    fn sbixGlyph(_ bytes: U8[:], _ strike: Int, _ glyph: Int, _ glyphCount: Int) -> (Int, Int) {
+        if glyph >= glyphCount {
+            return (0, 0)
+        }
+
+        let at = sbixStrike(bytes, strike)
+        let start = fontU32(bytes, at + 4 + 4 * glyph)
+        let end = fontU32(bytes, at + 8 + 4 * glyph)
+        if end <= start || end > sbixEnd - at {
+            return (0, 0)
+        }
+
+        return (at + start, end - start)
+    }
+
+    /// The glyph's image in sbix's strike, which has one.
+    fn sbixBitmap(_ bytes: U8[:], _ strike: Int, _ glyph: Int, _ glyphCount: Int) throws(FontError) -> GlyphBitmap? {
+        let found = sbixGlyph(bytes, strike, glyph, glyphCount)
+        var at = found.0
+        var length = found.1
+        var kind = fontU32(bytes, at + 4)
+        let x = fontI16(bytes, at)
+        let y = fontI16(bytes, at + 2)
+        if kind == 0x64757065 {
+            // 'dupe': another glyph's image, once.
+            if length < 10 {
+                throw .Corrupt("sbix glyph \(glyph)'s dupe too short")
+            }
+
+            let other = fontU16(bytes, at + 8)
+            let duplicate = sbixGlyph(bytes, strike, other, glyphCount)
+            at = duplicate.0
+            length = duplicate.1
+            if length < 8 {
+                return none
+            }
+
+            kind = fontU32(bytes, at + 4)
+        }
+
+        var format = ImageFormat.Png
+        if kind == 0x6A706720 {
+            format = .Jpeg
+        } else if kind == 0x74696666 {
+            format = .Tiff
+        } else if kind != 0x706E6720 {
+            throw .Unsupported("sbix graphic type \(tagText(kind))")
+        }
+
+        let data = bytes[(at + 8)..<(at + length)].toArray()
+        var info = ImageInfo(width: 0, height: 0, format: format, bitDepth: 8, hasAlpha: true)
+        do {
+            info = try ImageInfo.read(data)
+        } catch {
+            throw .Corrupt("sbix glyph \(glyph)'s image: \(error.description())")
+        }
+
+        return GlyphBitmap(data: data, format: format, ppem: fontU16(bytes, sbixStrike(bytes, strike)), left: x, top: y + info.height, width: info.width, height: info.height)
+    }
+
+    /// The SVG document record whose range has the glyph, -1 for none.
+    fn svgRecord(_ bytes: U8[:], _ glyph: Int) -> Int {
+        let at = svgListAt + 2
+        var low = 0
+        var high = svgCount
+        while low < high {
+            let mid = (low + high) / 2
+            let record = at + 12 * mid
+            if fontU16(bytes, record + 2) < glyph {
+                low = mid + 1
+            } else if fontU16(bytes, record) > glyph {
+                high = mid
+            } else {
+                return record
+            }
+        }
+
+        return -1
+    }
+}
+
+/// A table's tag as its four characters.
+fn tagText(_ tag: Int) -> String {
+    var units: U16[>..] = []
+    for shift in [24, 16, 8, 0] {
+        let c = (tag >> shift) & 0xFF
+        units.append(c >= 0x20 && c < 0x7F ? U16(c) : 0x3F)
+    }
+
+    return String.fromUtf16Lossy(units)
+}
+
+/// Reads COLR version 1's paints into a `ColorPaint`, bounded in depth and
+/// in how many it reads.
+struct PaintReader {
+    var bytes: U8[:]
+    var tables: ColorTables
+    var palette: Int
+    var foreground: Color
+    var count = 0
+
+    // The base glyphs being read, outermost first: one of them that a
+    // PaintColrGlyph names again is a cycle, and paints nothing.
+    var active: Int[>..] = []
+
+    init(bytes: U8[:], tables: ColorTables, palette: Int, foreground: Color) {
+        self.bytes = bytes
+        self.tables = tables
+        self.palette = palette
+        self.foreground = foreground
+    }
+
+    /// The paint of the base glyph, clipped to its clip box if it has one;
+    /// nothing (no layers) for a glyph COLR version 1 has none of, or that
+    /// is being read already.
+    mutating fn glyph(_ g: Int, _ depth: Int) throws(FontError) -> ColorPaint {
+        let record = tables.paintRecord(bytes, g)
+        if record < 0 || active.contains(g) {
+            return .Layers([])
+        }
+
+        active.append(g)
+        let paint = try read(tables.paintListAt + fontU32(bytes, record + 2), depth + 1)
+        active.removeLast()
+        if let box = tables.clipBox(bytes, g) {
+            return .Clip(box, paint)
+        }
+
+        return paint
+    }
+
+    /// Throws unless `n` bytes from `at` are in COLR.
+    fn need(_ at: Int, _ n: Int) throws(FontError) {
+        if at < tables.colrAt || at > tables.colrEnd - n {
+            throw .Corrupt("a COLR paint past its table's end")
+        }
+    }
+
+    /// The paint at `at`.
+    mutating fn read(_ at: Int, _ depth: Int) throws(FontError) -> ColorPaint {
+        if depth > 64 {
+            throw .Corrupt("COLR paints nested more than 64 deep")
+        }
+
+        count += 1
+        if count > 65536 {
+            throw .Corrupt("a COLR glyph of more than 65,536 paints")
+        }
+
+        try need(at, 1)
+        let format = Int(bytes[at])
+        match format {
+            case 1 => {
+                try need(at, 6)
+                let n = Int(bytes[at + 1])
+                let first = fontU32(bytes, at + 2)
+                if first > tables.layerListCount || n > tables.layerListCount - first {
+                    throw .Corrupt("a COLR paint's layers past the layer list")
+                }
+
+                var layers: ColorPaint[>..] = []
+                for k in first..<(first + n) {
+                    layers.append(try read(tables.layerListAt + fontU32(bytes, tables.layerListAt + 4 + 4 * k), depth + 1))
+                }
+
+                return .Layers(layers)
+            }
+            case 2, 3 => {
+                try need(at, 5)
+                return .Fill(.Solid(stopColor(fontU16(bytes, at + 1), f2dot14(at + 3))))
+            }
+            case 4, 5 => {
+                try need(at, 16)
+                let stops = try colorLine(at + fontU24(bytes, at + 1), format == 5)
+                return .Fill(linear(stops.0, stops.1, point(at + 4), point(at + 8), point(at + 12)))
+            }
+            case 6, 7 => {
+                try need(at, 16)
+                let stops = try colorLine(at + fontU24(bytes, at + 1), format == 7)
+                return .Fill(radial(stops.0, stops.1, point(at + 4), F32(fontU16(bytes, at + 8)), point(at + 10), F32(fontU16(bytes, at + 14))))
+            }
+            case 8, 9 => {
+                try need(at, 12)
+                let stops = try colorLine(at + fontU24(bytes, at + 1), format == 9)
+                return .Fill(sweep(stops.0, stops.1, point(at + 4), 180 * f2dot14(at + 8), 180 * f2dot14(at + 10)))
+            }
+            case 10 => {
+                try need(at, 6)
+                return .Glyph(GlyphID(U16(fontU16(bytes, at + 4))), try child(at, depth))
+            }
+            case 11 => {
+                try need(at, 3)
+                return try glyph(fontU16(bytes, at + 1), depth)
+            }
+            case 12, 13 => {
+                try need(at, 7)
+                let t = at + fontU24(bytes, at + 4)
+                try need(t, 24)
+                let m = Matrix3x2(fixed(t), fixed(t + 4), fixed(t + 8), fixed(t + 12), fixed(t + 16), fixed(t + 20))
+                return .Transform(m, try child(at, depth))
+            }
+            case 14, 15 => {
+                try need(at, 8)
+                return .Transform(Matrix3x2(translation: Vector2(F32(fontI16(bytes, at + 4)), F32(fontI16(bytes, at + 6)))), try child(at, depth))
+            }
+            case 16, 17, 18, 19 => {
+                try need(at, format >= 18 ? 12 : 8)
+                return .Transform(around(Matrix3x2(scale: Vector2(f2dot14(at + 4), f2dot14(at + 6))), at + 8, format >= 18), try child(at, depth))
+            }
+            case 20, 21, 22, 23 => {
+                try need(at, format >= 22 ? 10 : 6)
+                let s = f2dot14(at + 4)
+                return .Transform(around(Matrix3x2(scale: Vector2(s, s)), at + 6, format >= 22), try child(at, depth))
+            }
+            case 24, 25, 26, 27 => {
+                try need(at, format >= 26 ? 10 : 6)
+                return .Transform(around(Matrix3x2(rotation: f2dot14(at + 4) * F32.pi), at + 6, format >= 26), try child(at, depth))
+            }
+            case 28, 29, 30, 31 => {
+                try need(at, format >= 30 ? 12 : 8)
+                let x = F32.tan(f2dot14(at + 4) * F32.pi)
+                let y = F32.tan(f2dot14(at + 6) * F32.pi)
+                return .Transform(around(Matrix3x2(1, y, -x, 1, 0, 0), at + 8, format >= 30), try child(at, depth))
+            }
+            case 32 => {
+                try need(at, 8)
+                let mode = try compositeMode(Int(bytes[at + 4]))
+                let source = try read(at + fontU24(bytes, at + 1), depth + 1)
+                let backdrop = try read(at + fontU24(bytes, at + 5), depth + 1)
+                return .Composite(source: source, mode: mode, backdrop: backdrop)
+            }
+            case _ => {
+                throw .Unsupported("COLR paint format \(format)")
+            }
+        }
+    }
+
+    /// The paint a paint's Offset24 at `at + 1` points to.
+    mutating fn child(_ at: Int, _ depth: Int) throws(FontError) -> ColorPaint {
+        return try read(at + fontU24(bytes, at + 1), depth + 1)
+    }
+
+    /// The transform about the centre at `at` (two FWORDs) where `centred`.
+    fn around(_ m: Matrix3x2, _ at: Int, _ centred: Bool) -> Matrix3x2 {
+        if !centred {
+            return m
+        }
+
+        let c = point(at)
+        return Matrix3x2(translation: Vector2(-c.x, -c.y)) * m * Matrix3x2(translation: Vector2(c.x, c.y))
+    }
+
+    fn point(_ at: Int) -> PointF => PointF(x: F32(fontI16(bytes, at)), y: F32(fontI16(bytes, at + 2)))
+
+    fn f2dot14(_ at: Int) -> F32 => F32(fontI16(bytes, at)) / 16384
+
+    fn fixed(_ at: Int) -> F32 => F32(fontI32(bytes, at)) / 65536
+
+    fn stopColor(_ entry: Int, _ alpha: F32) -> Color {
+        let c = tables.color(bytes, palette, entry, foreground)
+        let a = c.a * alpha
+        return c.withAlpha(a < 0 ? 0 : (a > 1 ? 1 : a))
+    }
+
+    /// The colour line's stops, sorted by offset, and its extend.
+    fn colorLine(_ at: Int, _ variable: Bool) throws(FontError) -> (GradientStop[>..], Spread) {
+        try need(at, 3)
+        let n = fontU16(bytes, at + 1)
+        let width = variable ? 10 : 6
+        try need(at, 3 + width * n)
+        var stops: GradientStop[>..] = []
+        for k in 0..<n {
+            let s = at + 3 + width * k
+            stops.append(GradientStop(f2dot14(s), stopColor(fontU16(bytes, s + 2), f2dot14(s + 4))))
+        }
+
+        // Stable, so stops at one offset keep their order.
+        var k = 1
+        while k < stops.count {
+            var j = k
+            while j > 0 && stops[j - 1].offset > stops[j].offset {
+                let t = stops[j - 1]
+                stops[j - 1] = stops[j]
+                stops[j] = t
+                j -= 1
+            }
+
+            k += 1
+        }
+
+        let extend = Int(bytes[at])
+        return (stops, extend == 1 ? .Repeat : (extend == 2 ? .Reflect : .Pad))
+    }
+
+    /// The offsets made to run from 0 to 1, and where 0 and 1 were: none
+    /// for no stops, or all at one offset.
+    fn normalized(_ stops: inout GradientStop[>..]) -> (F32, F32)? {
+        if stops.isEmpty {
+            return none
+        }
+
+        let low = stops[0].offset
+        let high = stops[stops.count - 1].offset
+        if high - low < 1.0 / 16384 {
+            return none
+        }
+
+        for k in 0..<stops.count {
+            stops[k].offset = (stops[k].offset - low) / (high - low)
+        }
+
+        return (low, high)
+    }
+
+    /// The solid colour of a colour line with no length: its last stop's,
+    /// transparent for none.
+    fn degenerate(_ stops: GradientStop[>..]) -> Paint {
+        return .Solid(stops.isEmpty ? Color.transparent : stops[stops.count - 1].color)
+    }
+
+    /// The linear gradient from p0 towards p1, its colours constant along
+    /// lines parallel to p0 p2: from p0 to p1 projected onto the
+    /// perpendicular to p0 p2 through p0.
+    fn linear(_ line: GradientStop[>..], _ spread: Spread, _ p0: PointF, _ p1: PointF, _ p2: PointF) -> Paint {
+        var stops = line
+        guard let range = normalized(&stops) else { return degenerate(line) }
+        let low = range.0
+        let high = range.1
+        let nx = p2.y - p0.y
+        let ny = p0.x - p2.x
+        let n2 = nx * nx + ny * ny
+        var end = p1
+        if n2 != 0 {
+            let k = ((p1.x - p0.x) * nx + (p1.y - p0.y) * ny) / n2
+            end = PointF(x: p0.x + k * nx, y: p0.y + k * ny)
+        }
+
+        let dx = end.x - p0.x
+        let dy = end.y - p0.y
+        let from = PointF(x: p0.x + low * dx, y: p0.y + low * dy)
+        let to = PointF(x: p0.x + high * dx, y: p0.y + high * dy)
+        return .Linear(LinearGradient(from: from, to: to, stops: stops, spread: spread))
+    }
+
+    /// The two-point conical gradient from the circle (c0, r0) to (c1, r1).
+    fn radial(_ line: GradientStop[>..], _ spread: Spread, _ c0: PointF, _ r0: F32, _ c1: PointF, _ r1: F32) -> Paint {
+        var stops = line
+        guard let range = normalized(&stops) else { return degenerate(line) }
+        let low = range.0
+        let high = range.1
+        let dx = c1.x - c0.x
+        let dy = c1.y - c0.y
+        let dr = r1 - r0
+        let start = PointF(x: c0.x + low * dx, y: c0.y + low * dy)
+        let end = PointF(x: c0.x + high * dx, y: c0.y + high * dy)
+        return .Radial(RadialGradient(center: end, radius: r0 + high * dr, focus: start, focalRadius: r0 + low * dr, stops: stops, spread: spread))
+    }
+
+    /// The sweep about the centre from `start` to `end` degrees,
+    /// counter-clockwise with y up, as a conic gradient over the whole turn
+    /// from 0 degrees: the colour line extended over the angles from 0 to
+    /// 360, as COLR's sweeps are drawn, its stops where their angles are.
+    fn sweep(_ line: GradientStop[>..], _ spread: Spread, _ center: PointF, _ start: F32, _ end: F32) -> Paint {
+        var stops = line
+        guard let range = normalized(&stops) else { return degenerate(line) }
+        let a0 = start + range.0 * (end - start)
+        let span = (start + range.1 * (end - start)) - a0
+        if span.abs() < 1.0 / 64 {
+            // Coincident angles: padded, the first colour before the angle
+            // and the last from it; repeated or reflected, nothing.
+            if spread != .Pad {
+                return .Solid(Color.transparent)
+            }
+
+            let at = a0 <= 0 ? F32(0) : (a0 >= 360 ? F32(1) : a0 / 360)
+            let first = stops[0].color
+            let last = stops[stops.count - 1].color
+            return .Conic(ConicGradient(center: center, startAngle: 0, endAngle: 2 * F32.pi, stops: [GradientStop(0, first), GradientStop(at, first), GradientStop(at, last), GradientStop(1, last)], spread: .Pad))
+        }
+
+        // The stops of each period of the colour line (t from n to n + 1)
+        // that 0 to 360 degrees reach, reflected in odd periods where it
+        // reflects; no more than 256 periods, past which the stops are
+        // closer than a pixel.
+        let t0 = (0 - a0) / span
+        let t1 = (360 - a0) / span
+        let low = t0 < t1 ? t0 : t1
+        let high = t0 < t1 ? t1 : t0
+        var first = spread == .Pad ? F32(0) : low.floor()
+        var last = spread == .Pad ? F32(0) : high.floor()
+        if last - first > 255 {
+            last = first + 255
+        }
+
+        var cuts: GradientStop[>..] = []
+        var n = first
+        while n <= last {
+            let odd = spread == .Reflect && (n / 2).floor() * 2 != n
+            for k in 0..<stops.count {
+                let s = odd ? stops[stops.count - 1 - k] : stops[k]
+                let t = n + (odd ? 1 - s.offset : s.offset)
+                let angle = a0 + t * span
+                if angle > 0 && angle < 360 {
+                    cuts.append(GradientStop(angle / 360, s.color))
+                }
+            }
+
+            n += 1
+        }
+
+        if span < 0 {
+            cuts.reverse()
+        }
+
+        var turn: GradientStop[>..] = [GradientStop(0, colorAt(stops, spread, t0))]
+        turn.append(contentsOf: cuts)
+        turn.append(GradientStop(1, colorAt(stops, spread, t1)))
+        return .Conic(ConicGradient(center: center, startAngle: 0, endAngle: 2 * F32.pi, stops: turn, spread: .Pad))
+    }
+
+    /// The colour of the normalised stops at t, spread, interpolated
+    /// premultiplied as the canvas interpolates.
+    fn colorAt(_ stops: GradientStop[>..], _ spread: Spread, _ t: F32) -> Color {
+        let s = spread.apply(t)
+        if s <= stops[0].offset {
+            return stops[0].color
+        }
+
+        var k = 0
+        while k + 1 < stops.count && stops[k + 1].offset < s {
+            k += 1
+        }
+
+        if k + 1 == stops.count {
+            return stops[k].color
+        }
+
+        let a = stops[k].color.premultiplied()
+        let b = stops[k + 1].color.premultiplied()
+        let f = (s - stops[k].offset) / (stops[k + 1].offset - stops[k].offset)
+        let alpha = a.a + (b.a - a.a) * f
+        if alpha <= 0 {
+            return Color.transparent
+        }
+
+        return Color(r: (a.r + (b.r - a.r) * f) / alpha, g: (a.g + (b.g - a.g) * f) / alpha, b: (a.b + (b.b - a.b) * f) / alpha, a: alpha)
+    }
+
+    /// COLR's composite mode as a blend mode.
+    fn compositeMode(_ mode: Int) throws(FontError) -> BlendMode {
+        let modes: BlendMode[>..] = [.Clear, .Copy, .Destination, .SourceOver, .DestinationOver, .SourceIn, .DestinationIn, .SourceOut, .DestinationOut, .SourceAtop, .DestinationAtop, .Xor, .Lighter, .Screen, .Overlay, .Darken, .Lighten, .ColorDodge, .ColorBurn, .HardLight, .SoftLight, .Difference, .Exclusion, .Multiply, .Hue, .Saturation, .Color, .Luminosity]
+        if mode >= modes.count {
+            throw .Unsupported("COLR composite mode \(mode)")
+        }
+
+        return modes[mode]
+    }
+}

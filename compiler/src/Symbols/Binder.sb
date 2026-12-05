@@ -16,7 +16,7 @@ module Compiler.Symbols
 // holds beyond that is bound to a BoundError, without a diagnostic, where
 // the C#'s BindStatementCore and BindExpressionCore would go on; and the
 // checks run after binding (flow, definite assignment, escapes,
-// generators, effects) are not run.
+// generators) are not run.
 
 import Compiler.Syntax
 import Sable.Collections
@@ -145,6 +145,58 @@ public final class Binder {
     /// HashSet).
     var arrayArguments: SyntaxNode[>..] = []
 
+    // Effects
+
+    /// The error type the enclosing function declared, or none when it does
+    /// not throw. An error has to reach one of these, or a 'catch'.
+    var declaredThrows: TypeSymbol? = none
+
+    /// True inside a 'rethrows' body, where the only errors allowed out are
+    /// the ones the function's own closure parameters raise.
+    var rethrowing: Bool = false
+
+    /// Depth of 'try' operands being bound.
+    var tryDepth: Int = 0
+
+    /// Depth of 'do' bodies that have a 'catch'.
+    var catchDepth: Int = 0
+
+    /// True when something under the innermost 'try' can throw.
+    var threwInTry: Bool = false
+
+    /// What the innermost 'do' body can throw, which is what its 'catch'
+    /// clauses match against.
+    var thrownInBody: TypeSymbol? = none
+
+    /// True when the innermost 'do' body throws something that did not come
+    /// from a closure parameter, which a 'rethrows' function may not let out
+    /// should its catches not take it.
+    var threwOwnError: Bool = false
+
+    /// What the closure body just bound can let out, which is what its
+    /// function type claims.
+    var closureThrows: TypeSymbol? = none
+
+    /// The loop whose 'next()' is being bound without 'for try'; none
+    /// elsewhere.
+    var iterating: ForStatementSyntax? = none
+
+    /// The throwing closures a 'rethrows' body is allowed to throw through:
+    /// its own parameters, and the locals that hold one (the C#'s HashSet,
+    /// searched with '===').
+    var rethrowSources: Symbol[>..] = []
+
+    /// The 'error' the inline catch being bound introduced.
+    var catchError: LocalSymbol? = none
+
+    /// Why the body being bound may not yield, when it does and is not a
+    /// generator: said at each 'yield'.
+    var notGenerator: String? = none
+
+    /// Depth of 'defer' bodies being bound, which run as their scope ends and
+    /// so cannot yield.
+    var deferDepth: Int = 0
+
     public init(_ compilation: Compilation, _ scope: FileScope, _ containingSymbol: Symbol) {
         self.compilation = compilation
         self.scope = scope
@@ -184,10 +236,19 @@ public final class Binder {
     public fn bindFunctionBody(_ function: FunctionSymbol, _ body: BlockSyntax) -> BoundBlock {
         let savedSymbol = containingSymbol
         let savedReturn = returnType
-        let savedAsync = inAsyncContext
+        let savedEffects = saveEffects()
         enter(function)
         returnType = function.returnType
+        declaredThrows = function.thrownType
+        rethrowing = function.isRethrows
         inAsyncContext = function.isAsync
+        seedRethrowSources(function)
+
+        // TODO(#496): StartGenerator (src/Sable.Symbols/Binder.cs:180), and
+        // a generator's body throwing what its 'next()' does.
+        let savedGenerator = (notGenerator, deferDepth)
+        notGenerator = none
+        deferDepth = 0
 
         pushScope()
         for parameter in function.parameters {
@@ -195,11 +256,13 @@ public final class Binder {
         }
 
         let block = bindBlock(body)
-        inAsyncContext = savedAsync
 
         // TODO(#496): ControlFlowGraph, CheckFlow, DefiniteAssignment and
         // CheckEscapes, run here over the body.
         popScope()
+        restoreEffects(savedEffects)
+        notGenerator = savedGenerator.0
+        deferDepth = savedGenerator.1
         enter(savedSymbol)
         returnType = savedReturn
         return block
@@ -209,10 +272,16 @@ public final class Binder {
     public fn bindExpressionBody(_ function: FunctionSymbol, _ expression: ExpressionSyntax) -> BoundBlock {
         let savedSymbol = containingSymbol
         let savedReturn = returnType
-        let savedAsync = inAsyncContext
+        let savedEffects = saveEffects()
         enter(function)
         returnType = function.returnType
+        declaredThrows = function.thrownType
+        rethrowing = function.isRethrows
         inAsyncContext = function.isAsync
+        seedRethrowSources(function)
+        let savedGenerator = (notGenerator, deferDepth)
+        notGenerator = none
+        deferDepth = 0
 
         pushScope()
         for parameter in function.parameters {
@@ -220,12 +289,14 @@ public final class Binder {
         }
 
         var value = bindExpression(expression, expectedType: returnType)
-        inAsyncContext = savedAsync
         if !returnType.equals(core.void) {
             value = convertResult(value, expression.node)
         }
 
         popScope()
+        restoreEffects(savedEffects)
+        notGenerator = savedGenerator.0
+        deferDepth = savedGenerator.1
         enter(savedSymbol)
         returnType = savedReturn
         return BoundBlock(expression.node, [], [BoundReturn(expression.node, value)])
@@ -392,6 +463,14 @@ public final class Binder {
             return bindReturn(returned)
         }
 
+        if let thrown = ThrowStatementSyntax.cast(node) {
+            return bindThrow(thrown)
+        }
+
+        if let yielded = YieldStatementSyntax.cast(node) {
+            return bindYield(yielded)
+        }
+
         if let breakStatement = BreakStatementSyntax.cast(node) {
             return bindBreak(breakStatement)
         }
@@ -400,12 +479,20 @@ public final class Binder {
             return bindContinue(continueStatement)
         }
 
+        if let deferred = DeferStatementSyntax.cast(node) {
+            return bindDefer(deferred)
+        }
+
         if let guardStatement = GuardStatementSyntax.cast(node) {
             return bindGuard(guardStatement)
         }
 
         if let labeled = LabeledStatementSyntax.cast(node) {
             return bindLabeled(labeled)
+        }
+
+        if let doStatement = DoStatementSyntax.cast(node) {
+            return bindDo(doStatement)
         }
 
         if EmptyStatementSyntax.cast(node) != none {
@@ -482,6 +569,7 @@ public final class Binder {
         }
 
         declare(local.name, local)
+        trackRethrowSource(local, initializer)
         let result = BoundLocalDeclaration(declaration.node, local, initializer)
         record(declaration.node, result)
         return result
@@ -628,8 +716,16 @@ public final class Binder {
             return bindIfExpression(ifExpression, expectedType)
         }
 
+        if let thrown = ThrowExpressionSyntax.cast(node) {
+            return bindThrowExpression(thrown)
+        }
+
         if let dictionary = DictionaryExpressionSyntax.cast(node) {
             return bindDictionary(dictionary, expectedType)
+        }
+
+        if let tried = TryExpressionSyntax.cast(node) {
+            return bindTry(tried, expectedType)
         }
 
         // TODO(#496): the other expressions of BindExpressionCore.

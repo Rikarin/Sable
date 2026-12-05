@@ -6,12 +6,6 @@ module Compiler.Symbols
 // and 'continue'.
 //
 // TODO(#496):
-// - TrackRethrowSource (Binder.cs:894), for an 'if let' of a closure the
-//   body may rethrow from: rethrowing is not tracked yet.
-// - 'for try' (BindIteration, Binder.cs:2380): whether 'next()' threw is
-//   not tracked yet (_threwInTry, _thrownInBody, _tryDepth), so its call is
-//   never wrapped in a BoundTry, nothing is reported about the 'try', and
-//   'for await' counts no await depth.
 // - CaptureScope and CaptureScopeInGap (the semantic model's scopes).
 
 import Compiler.Syntax
@@ -277,7 +271,7 @@ extension Binder {
             local.typeResolver = { resolved }
             declare(name, local)
 
-            // TODO(#496): TrackRethrowSource(local, source).
+            trackRethrowSource(local, source)
             return BoundConditionBinding(node, core.bool, source, none, local)
         }
 
@@ -519,11 +513,53 @@ extension Binder {
         let iteratorType = makeIterator.type
         iterator.typeResolver = { iteratorType }
 
-        // TODO(#496): 'for await' awaits each value and 'for try' marks it
-        // as 'try iterator.next()' would (Binder.cs:2380-2430): the await
-        // depth, _threwInTry, _thrownInBody, _iterating and the BoundTry
-        // wrapping 'next()'.
-        let next = bindIterationCall(statement.sequence.node, BoundLocalAccess(statement.sequence.node, iterator, narrowed: makeIterator.type), "next")
+        // 'for await' awaits each value, as 'await iterator.next()' would,
+        // and 'for try' marks it as 'try iterator.next()' would: a sequence
+        // whose Failure is not Never throws as it is gone through.
+        if isAwait {
+            awaitDepth += 1
+        }
+
+        let isTry = statement.tryKeyword != none
+        let outerThrew = threwInTry
+        let outerThrown = thrownInBody
+        let outerIterating = iterating
+        if isTry {
+            threwInTry = false
+            thrownInBody = none
+            tryDepth += 1
+            iterating = none
+        } else {
+            iterating = statement
+        }
+
+        var next = bindIterationCall(statement.sequence.node, BoundLocalAccess(statement.sequence.node, iterator, narrowed: makeIterator.type), "next")
+
+        iterating = outerIterating
+        if let tryKeyword = statement.tryKeyword {
+            tryDepth -= 1
+            let threw = threwInTry
+            let thrown = thrownInBody
+            threwInTry = outerThrew || (threw && tryDepth > 0)
+            thrownInBody = TypeBinder.errorUnion(outerThrown, thrown)
+
+            if !threw && !next.hasError {
+                diagnosticBag.add(SableDiagnostic.warning(.WRN_NothingThrowsHere, tryKeyword.span, "going through '\(sequence.type.toDisplayString())' cannot throw, so the loop needs no 'try'"))
+            } else if threw && !canThrowHere() {
+                error(.ERR_ThrowsNotDeclared, tryKeyword.span, "this loop's errors have nowhere to go: declare 'throws', or catch them")
+            } else if let failure = thrown {
+                checkErrorFits(failure, statement.sequence.node.span, "this loop")
+            }
+
+            // As 'try iterator.next()': where an error leaves the loop.
+            if threw {
+                next = BoundTry(statement.sequence.node, next.type, next, .Propagate, none)
+            }
+        }
+
+        if isAwait {
+            awaitDepth -= 1
+        }
 
         if next.hasError {
             return none

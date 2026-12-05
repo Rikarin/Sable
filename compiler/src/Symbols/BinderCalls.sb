@@ -13,8 +13,8 @@ module Compiler.Symbols
 // the callee (BindImplicitMemberAccess), an open alias's initialiser
 // (InferAlias), 'operator ()' (BindOperatorCall), '@autoclosure'
 // arguments, closures' parameter types and what they settle, '@flags'
-// arrays, shared ('T&') arguments, 'some P' parameters, the effects a
-// call marks (throws, async, actors, Sendable), the checks on what a
+// arrays, shared ('T&') arguments, 'some P' parameters, what a call
+// marks for actors and Sendable, the checks on what a
 // default or a call may use (ReportUnmetDerivation, CheckUnsafeUse,
 // Copyability), a call that opens a Type (OpenedCall,
 // CapturingExpression), and the inout and marker checks.
@@ -164,12 +164,18 @@ extension Binder {
         return result
     }
 
-    /// TODO(#496): the effects a speculative binding marks are not saved
-    /// and restored (SaveEffects), as none are marked yet.
     fn speculate(_ syntax: ExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        let effects = saveEffects()
+        let thrown = thrownInBody
+        let threwOwn = threwOwnError
+        let claimed = closureThrows
         diagnosticBag.suppress()
         let result = bindExpression(syntax, expectedType: expectedType)
         diagnosticBag.unsuppress()
+        restoreEffects(effects)
+        thrownInBody = thrown
+        threwOwnError = threwOwn
+        closureThrows = claimed
         return result
     }
 
@@ -521,8 +527,21 @@ extension Binder {
             converted.append(convert(arguments[i], type.parameterTypes[i], arguments[i].syntax))
         }
 
-        // TODO(#496): what the call throws and whether it waits (MarkThrows,
-        // MarkAsync).
+        // Before conversion, so that a closure that cannot throw is still
+        // seen as one that cannot: converting it to the parameter's throwing
+        // type would hide exactly the thing 'rethrows' is asking about.
+        if type.isRethrows {
+            if let rethrown = Binder.rethrownBy(arguments), !throwsNothing(rethrown) {
+                markThrows(node.span, "this call", rethrown, viaParameter: isRethrowSource(callee) || passesOwnParameter(arguments))
+            }
+        } else if let thrown = type.thrownType {
+            markThrows(node.span, "this call", thrown, viaParameter: isRethrowSource(callee))
+        }
+
+        if type.isAsync {
+            markAsync(node.span, "this call")
+        }
+
         return BoundIndirectCall(node, type.returnType, callee, converted)
     }
 
@@ -823,9 +842,53 @@ extension Binder {
             error(.ERR_NotMutable, syntax.span, "'\(resolved.name)' is mutating, so it needs a value it can change")
         }
 
-        // TODO(#496): what the call throws and whether it waits, and what
-        // crosses into a task or an actor (MarkThrows, MarkAsync,
-        // CheckSendableClosure, CheckSendable).
+        if resolved.isGenerator {
+            // A generator's call only captures its arguments: what throws is 'next()'.
+        } else if resolved.isRethrows {
+            // Not what the signature says it may throw, but what these
+            // arguments actually can: 'withLock(m) { 1 }' does not throw.
+            // A 'rethrows(E)' throws E as well, here what E is for this
+            // call: 'xs.map { … }' over an array throws nothing.
+            var also: TypeSymbol? = none
+            if let own = resolved.rethrownAlso {
+                also = substitution.apply(own)
+            }
+
+            let rethrown = Binder.rethrownBy(arguments)
+            var applied: TypeSymbol? = none
+            if let known = rethrown {
+                applied = substitution.apply(known)
+            }
+
+            if let thrownHere = TypeBinder.errorUnion(also, applied), !throwsNothing(thrownHere) {
+                var fromArguments = true
+                if let known = rethrown {
+                    fromArguments = throwsNothing(known) || passesOwnParameter(arguments)
+                }
+
+                var fromAlso = true
+                if let own = also {
+                    fromAlso = throwsNothing(own) || fitsRethrownAlso(own)
+                }
+
+                markThrows(syntax.span, "'\(resolved.name)'", thrownHere, viaParameter: fromArguments && fromAlso)
+            }
+        } else if let thrown = resolved.thrownType, !throwsNothing(substitution.apply(thrown)) {
+            // 'throws(E)' with E inferred as Never, from a closure that
+            // cannot throw, cannot throw either.
+            markThrows(syntax.span, "'\(resolved.name)'", substitution.apply(thrown))
+        }
+
+        // An async generator's call only captures its arguments: what
+        // waits is 'next()'.
+        //
+        // TODO(#496): a call that crosses into an actor waits too
+        // (CrossesIntoActor, src/Sable.Symbols/Binder.cs:6317), and what
+        // crosses into a task or an actor (CheckSendableClosure,
+        // CheckSendable).
+        if resolved.isAsync && !resolved.isGenerator {
+            markAsync(syntax.span, "'\(resolved.name)'")
+        }
 
         var result = substitution.apply(resolved.returnType)
 

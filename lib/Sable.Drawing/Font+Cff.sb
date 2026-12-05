@@ -326,10 +326,20 @@ struct CffOutlines: Sendable {
     var charset: Int
     var limit: Int
 
+    /// Where the table starts, its strings, and of its Top DICT the ROS
+    /// (registry and ordering as strings, and the supplement) of a
+    /// CID-keyed font, its CIDCount, and its FontMatrix.
+    var base: Int
+    var strings: CffIndex
+    var ros: (Int, Int, Int)?
+    var cidCount: Int
+    var fontMatrix: F64[>..]
+
     /// The table from `base`, `length` long, of a font of `glyphs` glyphs.
     init(_ bytes: U8[:], _ base: Int, _ length: Int, _ glyphs: Int) throws(FontError) {
         let limit = base + length
         self.limit = limit
+        self.base = base
         if length < 4 {
             throw .Truncated
         }
@@ -346,7 +356,7 @@ struct CffOutlines: Sendable {
 
         let names = try CffIndex(bytes, base + headerSize, limit)
         let tops = try CffIndex(bytes, names.end, limit)
-        let strings = try CffIndex(bytes, tops.end, limit)
+        strings = try CffIndex(bytes, tops.end, limit)
         globalSubrs = try CffIndex(bytes, strings.end, limit)
         if tops.count < 1 {
             throw .Corrupt("no Top DICT")
@@ -354,6 +364,29 @@ struct CffOutlines: Sendable {
 
         let (topStart, topEnd) = try tops.item(bytes, 0)
         let top = try CffDict(bytes, topStart, topEnd)
+        fontMatrix = [0.001, 0, 0, 0.001, 0, 0]
+        if let (a, b) = top.find(1207) {
+            if b - a != 6 {
+                throw .Corrupt("a FontMatrix of \(b - a) numbers")
+            }
+
+            fontMatrix = []
+            for k in a..<b {
+                fontMatrix.append(top.operands[k])
+            }
+        }
+
+        ros = none
+        cidCount = 8720
+        if let (a, b) = top.find(1230) {
+            if b - a != 3 {
+                throw .Corrupt("an ROS of \(b - a) operands")
+            }
+
+            ros = (try cffWhole(top.operands[a]), try cffWhole(top.operands[a + 1]), try cffWhole(top.operands[a + 2]))
+            cidCount = (try top.integers(1234, 1) ?? [8720])[0]
+        }
+
         let kind = try top.number(1206, 2)
         if kind != 2 {
             throw .Unsupported("charstrings of type \(kind)")
@@ -395,6 +428,59 @@ struct CffOutlines: Sendable {
         } else {
             privates.append(try CffPrivate(bytes, top, base, limit))
         }
+    }
+
+    /// The string `sid` names: of the String INDEX for 391 and up, "" for
+    /// a standard string or one past the INDEX.
+    fn string(_ sid: Int, _ bytes: U8[:]) -> String {
+        let k = sid - 391
+        if k < 0 || k >= strings.count {
+            return ""
+        }
+
+        guard let (a, b) = try? strings.item(bytes, k) else { return "" }
+        var units: U16[>..] = []
+        for at in a..<b {
+            units.append(U16(bytes[at]))
+        }
+
+        return String.fromUtf16Lossy(units)
+    }
+
+    /// The charset's value of the glyph: its name's string, or of a
+    /// CID-keyed font its CID; glyph 0 is 0, and a predefined charset (0, 1
+    /// or 2) maps a glyph to itself. None where the charset is malformed
+    /// before it.
+    fn charsetValue(_ glyph: Int, _ bytes: U8[:]) -> Int? {
+        if glyph <= 0 || charset <= 2 {
+            return glyph
+        }
+
+        let format = Int(bytes[charset])
+        if format == 0 {
+            let at = charset + 1 + 2 * (glyph - 1)
+            return at + 2 <= limit ? fontU16(bytes, at) : none
+        }
+
+        if format != 1 && format != 2 {
+            return none
+        }
+
+        let size = format == 1 ? 3 : 4
+        var at = charset + 1
+        var g = 1
+        while at + size <= limit {
+            let first = fontU16(bytes, at)
+            let left = format == 1 ? Int(bytes[at + 2]) : fontU16(bytes, at + 2)
+            if glyph <= g + left {
+                return first + glyph - g
+            }
+
+            g += left + 1
+            at += size
+        }
+
+        return none
     }
 
     /// The glyph's Private DICT.

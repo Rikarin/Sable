@@ -5,6 +5,7 @@
     python3 -I tools/conformance/drawing/font.py expect <font> <out>
     python3 -I tools/conformance/drawing/font.py subset <font> <out> <text> [<family>]
     python3 -I tools/conformance/drawing/font.py ops <out>
+    python3 -I tools/conformance/drawing/font.py collection <out> <font>...
 
 `check` builds fontanswer.sb and asks it, for each font, for what Sable reads
 of it: the metrics and names, the glyph of each character the cmap maps, the
@@ -18,7 +19,10 @@ reads of the committed font. `subset` keeps of a font the glyphs of the text
 formats 4 and 12 for Windows and 0 and 6 for the Mac, and the `kern` pairs
 between them; of a CFF font, cff.py's subset of its CFF table, and the
 family named <family>. `ops` writes cff.py's font of every charstring
-operator. tests/lib/Sable.Drawing/fonts/ holds what they made.
+operator. `collection` puts the fonts in one collection (a `.ttc`, version
+1), each face's tables as they are, a table of the same bytes as another
+face's written once and shared. tests/lib/Sable.Drawing/fonts/ holds what
+they made.
 
 `laid_out` lays out tests/lib/Sable.Drawing/golden/text.txt's strings as the
 canvas's simple shaper does (cmap, advances, then `kern`), as path data,
@@ -781,6 +785,41 @@ def sfnt(tables):
     return bytes(out + body)
 
 
+def collection(fonts):
+    faces = []
+    for data in fonts:
+        version, n = struct.unpack(">IH", data[:6])
+        tables = []
+        for k in range(n):
+            tag, _, at, length = struct.unpack(">4sIII", data[12 + 16 * k:28 + 16 * k])
+            tables.append((tag, data[at:at + length]))
+        faces.append((version, sorted(tables)))
+    header = 12 + 4 * len(faces)
+    directories = [12 + 16 * len(t) for _, t in faces]
+    at = header + sum(directories)
+    body = bytearray()
+    placed = {}
+    out = bytearray(struct.pack(">4sHHI", b"ttcf", 1, 0, len(faces)))
+    offset = header
+    for size in directories:
+        out += struct.pack(">I", offset)
+        offset += size
+    for version, tables in faces:
+        n = len(tables)
+        power = 1
+        while power * 2 <= n:
+            power *= 2
+        out += struct.pack(">IHHHH", version, n, 16 * power, int(math.log2(power)), 16 * n - 16 * power)
+        for tag, data in tables:
+            if data not in placed:
+                placed[data] = at + len(body)
+                body += data
+                while len(body) % 4:
+                    body.append(0)
+            out += struct.pack(">4sIII", tag, checksum(data), placed[data], len(data))
+    return bytes(out + body)
+
+
 def checksum(data):
     padded = data + b"\0" * (-len(data) % 4)
     return sum(struct.unpack(f">{len(padded) // 4}I", padded)) & 0xFFFFFFFF
@@ -882,6 +921,8 @@ def main(args):
     elif args[0] == "subset":
         family = args[4] if len(args) > 4 else None
         pathlib.Path(args[2]).write_bytes(subset(Font(pathlib.Path(args[1]).read_bytes()), args[3], family))
+    elif args[0] == "collection":
+        pathlib.Path(args[1]).write_bytes(collection([pathlib.Path(a).read_bytes() for a in args[2:]]))
     elif args[0] == "ops":
         pathlib.Path(args[1]).write_bytes(ops_font())
     else:

@@ -1,0 +1,358 @@
+module Sable.Drawing
+
+// What a font's tables say of it beyond what drawing and shaping use, as a
+// PDF writer describes a font (ISO 32000-2 9.6–9.9): its bytes and tables,
+// its names in every language, the fields of `head`, `hhea` and `OS/2`, the
+// shape of its CFF, the characters its cmap maps, and its identity. Every
+// field is read where the table has room for it; what is past a table's end
+// is not read.
+
+import Sable.Crypto
+
+extension Font {
+    /// The font's bytes as it was read from them: of a face of a
+    /// collection, the whole collection.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// assert(font.data.count == 27488)
+    /// ```
+    public var data: U8[:] => bytes[0..<bytes.count]
+
+    /// The tags of the face's tables, in the directory's order.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// assert(font.tableTags.contains("glyf") && !font.tableTags.contains("CFF "))
+    /// ```
+    public var tableTags: String[>..] {
+        get {
+            var tags: String[>..] = []
+            tags.reserveCapacity(tables.count)
+            for t in tables {
+                tags.append(fontTagText(t.tag))
+            }
+
+            return tags
+        }
+    }
+
+    /// The bytes of the face's table of the tag, its four characters
+    /// ("OS/2", "CFF "); none where the font has none.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// let head = font.table("head")!
+    /// assert(head.count == 54 && head.readU32(at: 12, endian: .Big) == 0x5F0F3CF5)
+    /// assert(font.table("fvar") == none)
+    /// ```
+    public fn table(_ tag: String) -> U8[:]? {
+        guard let t = findTable(tag) else { return none }
+        return bytes[t.offset..<(t.offset + t.length)]
+    }
+
+    /// Whether its outlines are TrueType's or CFF's.
+    public var outlineFormat: FontOutlineFormat => cff == none ? .TrueType : .Cff
+
+    /// Of a CID-keyed CFF font, its character collection (the Top DICT's
+    /// ROS); none for a name-keyed one and for TrueType.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestCid.otf")
+    /// let ros = font.cidSystemInfo!
+    /// assert(ros.registry == "Adobe" && ros.ordering == "Identity")
+    /// ```
+    public var cidSystemInfo: CidSystemInfo? {
+        get {
+            guard let c = cff else { return none }
+            guard let (registry, ordering, supplement) = c.ros else { return none }
+            return CidSystemInfo(registry: c.string(registry, bytes), ordering: c.string(ordering, bytes), supplement: supplement)
+        }
+    }
+
+    /// Of a CFF font, its Top DICT's FontMatrix, from its units to the em's
+    /// (a b c d e f, the default 0.001 0 0 0.001 0 0, a thousand units to
+    /// the em); none for TrueType, whose em is `header.unitsPerEm`.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestCff.otf")
+    /// assert(font.fontMatrix! == [0.001, 0, 0, 0.001, 0, 0])
+    /// ```
+    public var fontMatrix: F64[>..]? => cff?.fontMatrix
+
+    /// Of a CID-keyed CFF font, the CID of the glyph (as its charset names
+    /// it), which a PDF's content stream shows the glyph by; none for
+    /// another font, a glyph past `glyphCount`, or a charset malformed
+    /// before it.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestCid.otf")
+    /// assert(font.cid(of: GlyphID.notdef) == 0 && font.cid(of: GlyphID(1)) != none)
+    /// ```
+    public fn cid(of glyph: GlyphID) -> Int? {
+        guard let c = cff else { return none }
+        let g = Int(glyph.value)
+        if c.ros == none || g >= glyphCount {
+            return none
+        }
+
+        return c.charsetValue(g, bytes)
+    }
+
+    /// The faces of the font in the bytes: of a collection (`.ttc`), how
+    /// many it has; 1 for a font of one face. Thrown where the bytes are no
+    /// font or a collection's header is malformed.
+    public static fn collectionCount(_ bytes: U8[:]) throws(FontError) -> Int {
+        if bytes.count < 4 {
+            throw .Truncated
+        }
+
+        let tag = fontU32(bytes, 0)
+        if tag == 0x74746366 {
+            return try fontFaceCount(bytes)
+        }
+
+        if tag != 0x00010000 && tag != 0x4F54544F && tag != 0x74727565 {
+            throw .UnknownFormat
+        }
+
+        return 1
+    }
+
+    /// The face's identity: SHA-256 of the bytes it was read from and its
+    /// index in them, so that a face read twice is known as one. It is
+    /// worked out on each call, over every byte: keep it.
+    ///
+    /// ```sable
+    /// let a = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// let b = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// assert(a.fingerprint == b.fingerprint && a.fingerprint.count == 32)
+    /// ```
+    public var fingerprint: Digest {
+        get {
+            var hash = Sha256()
+            hash.update(bytes)
+            let index: U8[>..] = [U8((collectionIndex >> 24) & 0xFF), U8((collectionIndex >> 16) & 0xFF), U8((collectionIndex >> 8) & 0xFF), U8(collectionIndex & 0xFF)]
+            hash.update(index)
+            return hash.finalizeAndReset()
+        }
+    }
+
+    /// Every record of the `name` table whose text can be read (of Unicode,
+    /// Windows' Unicode encodings, or the Mac's Roman), in the table's
+    /// order: each name in each language it has, as `FontName`. A record
+    /// past the table's end is left out; a font without `name` has none.
+    public var names: FontName[>..] {
+        get {
+            var result: FontName[>..] = []
+            guard let t = findTable("name") else { return result }
+            if t.length < 6 {
+                return result
+            }
+
+            let count = fontU16(bytes, t.offset + 2)
+            let strings = fontU16(bytes, t.offset + 4)
+            // Of version 1, the language tags after the records.
+            var tagsAt = 0
+            var tagCount = 0
+            if fontU16(bytes, t.offset) == 1 && 6 + 12 * count + 2 <= t.length {
+                tagsAt = t.offset + 6 + 12 * count + 2
+                tagCount = fontU16(bytes, tagsAt - 2)
+            }
+
+            for k in 0..<count {
+                if 6 + 12 * k + 12 > t.length {
+                    break
+                }
+
+                let r = t.offset + 6 + 12 * k
+                let platform = fontU16(bytes, r)
+                let encoding = fontU16(bytes, r + 2)
+                let languageID = fontU16(bytes, r + 4)
+                let length = fontU16(bytes, r + 8)
+                let offset = fontU16(bytes, r + 10)
+                if strings + offset + length > t.length {
+                    continue
+                }
+
+                let wide = platform == 0 || (platform == 3 && (encoding == 0 || encoding == 1 || encoding == 10))
+                if !wide && !(platform == 1 && encoding == 0) {
+                    continue
+                }
+
+                var language = ""
+                if languageID >= 0x8000 {
+                    let n = languageID - 0x8000
+                    if n < tagCount && tagsAt + 4 * n + 4 <= t.offset + t.length {
+                        let tagLength = fontU16(bytes, tagsAt + 4 * n)
+                        let tagOffset = fontU16(bytes, tagsAt + 4 * n + 2)
+                        if strings + tagOffset + tagLength <= t.length {
+                            language = nameText(bytes, (t.offset + strings + tagOffset, tagLength, true))
+                        }
+                    }
+                } else if platform == 3 {
+                    language = windowsLanguageTag(languageID)
+                } else if platform == 1 {
+                    language = macLanguageTag(languageID)
+                }
+
+                let text = nameText(bytes, (t.offset + strings + offset, length, wide))
+                result.append(FontName(id: fontU16(bytes, r + 6), platform: platform, encoding: encoding, languageID: languageID, language: language, text: text))
+            }
+
+            return result
+        }
+    }
+
+    /// Every character the cmap maps to a glyph, with the glyph, in
+    /// code-point order: what `glyph(for:)` finds, read the other way. A
+    /// glyph several characters map to is there for each; surrogates, and
+    /// glyph 0, are left out.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// let mappings = font.characters
+    /// assert(mappings.contains { $0.0 == 'A' && $0.1 == font.glyph(for: 'A')! })
+    /// assert(mappings.allSatisfy { font.glyph(for: $0.0) == $0.1 })
+    /// ```
+    public var characters: (Char, GlyphID)[>..] {
+        get {
+            var pairs: (Int, Int)[>..] = []
+            let format = cmapFormat >= 0 ? cmapFormat : symbolFormat
+            cmapPairs(bytes, cmapAt, format, cmapEnd, &pairs)
+            if macEncoding != 0 {
+                // Bytes of 128 and up are the Mac encoding's characters.
+                var mapped: (Int, Int)[>..] = []
+                for (c, g) in pairs {
+                    if c < 128 {
+                        mapped.append((c, g))
+                    } else if macEncoding != 3 && c < 256 {
+                        var u = Int(macRomanCodes[c - 128])
+                        if macEncoding == 2 && c >= 0xDA && c <= 0xDF {
+                            u = Int(macTurkishCodes[c - 0xDA])
+                        } else if macEncoding == 2 && c == 0xF5 {
+                            u = 0
+                        }
+
+                        if u != 0 {
+                            mapped.append((u, g))
+                        }
+                    }
+                }
+
+                pairs = mapped
+            }
+
+            if cmapFormat < 0 {
+                // A symbol cmap also finds a character at the code it is put
+                // at: its glyph there, where its own code has none.
+                var direct = pairs
+                var derived: (Int, Int)[>..] = []
+                if symbolRemap == 1 {
+                    for (c, g) in direct {
+                        if c >= 0xF000 && c < 0xF100 {
+                            derived.append((c - 0xF000, g))
+                        }
+                    }
+                } else {
+                    let table = symbolRemap == 2 ? arabicPuaSimplified[0..<arabicPuaSimplified.count] : arabicPuaTraditional[0..<arabicPuaTraditional.count]
+                    for record in table {
+                        let c = Int(record >> 16)
+                        let g = cmapGlyph(bytes, cmapAt, symbolFormat, cmapEnd, Int(record & 0xFFFF))
+                        if g != 0 {
+                            derived.append((c, g))
+                        }
+                    }
+                }
+
+                direct.append(contentsOf: derived)
+                pairs = direct
+            }
+
+            // In code-point order, the first of a code point kept: a symbol
+            // cmap's own mapping comes before the derived one.
+            pairs.sort { $0.0 < $1.0 }
+            var result: (Char, GlyphID)[>..] = []
+            result.reserveCapacity(pairs.count)
+            var last = -1
+            for (c, g) in pairs {
+                if c == last || g == 0 || g > 0xFFFF {
+                    continue
+                }
+
+                guard let character = Char.fromCodePoint(c) else { continue }
+                last = c
+                result.append((character, GlyphID(U16(g))))
+            }
+
+            return result
+        }
+    }
+}
+
+/// A tag's four characters.
+fn fontTagText(_ tag: U32) -> String {
+    var units: U16[>..] = []
+    for shift in [24, 16, 8, 0] {
+        units.append(U16((tag >> U32(shift)) & 0xFF))
+    }
+
+    return String.fromUtf16Lossy(units)
+}
+
+/// Appends each code point the cmap subtable at `at` of the format (0, 4,
+/// 6 or 12) maps, with its glyph, as its lookup finds it: a segment or
+/// group covers only what those before it do not, so that each code point
+/// comes once and the count is bounded by the code points.
+fn cmapPairs(_ bytes: U8[:], _ at: Int, _ format: Int, _ end: Int, _ pairs: inout (Int, Int)[>..]) {
+    if format == 0 {
+        for c in 0..<256 {
+            pairs.append((c, Int(bytes[at + 6 + c])))
+        }
+    } else if format == 6 {
+        let first = fontU16(bytes, at + 6)
+        let count = fontU16(bytes, at + 8)
+        for k in 0..<count {
+            pairs.append((first + k, fontU16(bytes, at + 10 + 2 * k)))
+        }
+    } else if format == 4 {
+        let segments = fontU16(bytes, at + 6) / 2
+        var next = 0
+        for k in 0..<segments {
+            let last = fontU16(bytes, at + 14 + 2 * k)
+            var c = fontU16(bytes, at + 16 + 2 * segments + 2 * k)
+            if c < next {
+                c = next
+            }
+
+            while c <= last {
+                pairs.append((c, cmap4(bytes, at, end, c)))
+                c += 1
+            }
+
+            if last + 1 > next {
+                next = last + 1
+            }
+        }
+    } else if format == 12 {
+        let groups = fontU32(bytes, at + 12)
+        var next = 0
+        for k in 0..<groups {
+            let group = at + 16 + 12 * k
+            var c = fontU32(bytes, group)
+            let last = fontU32(bytes, group + 4)
+            if c < next {
+                c = next
+            }
+
+            while c <= last && c <= 0x10FFFF {
+                pairs.append((c, cmap12(bytes, at, c)))
+                c += 1
+            }
+
+            if last + 1 > next {
+                next = last + 1
+            }
+        }
+    }
+}

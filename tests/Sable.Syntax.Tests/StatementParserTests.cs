@@ -54,6 +54,54 @@ public sealed class StatementParserTests {
         );
     }
 
+    // #582: and wherever a pattern or a closure binds a name: a contextual
+    // keyword there parses as the same tree an identifier does.
+    public static TheoryData<string, string> ContextualKeywordBindings() {
+        string[] words = ["set", "get", "willSet", "didSet", "convenience", "associatedtype", "unchecked", "comptime"];
+        string[] forms = [
+            "for (_, NAME) in pairs { print(NAME) }",
+            "for (_, (_, NAME)) in nested { }",
+            "for (NAME, other) in pairs { }",
+            "if case let NAME? = value { }",
+            "if case (NAME, _) = pair { }",
+            "if case .Some(let NAME) = value { }",
+            "if case [_, ...let NAME] = items { }",
+            "if case Point { x: NAME } = p { }",
+            "match value { case (_, NAME) => NAME }",
+            "match value { case .Some(let NAME) => NAME }",
+            "do { } catch Failure.bad(let NAME) { }",
+            "let f = { NAME in NAME + 1 }",
+            "let f = { (NAME: Int) in NAME + 1 }",
+            "let f = (NAME: Int) => NAME + 1",
+            "let f = NAME => NAME + 1",
+        ];
+
+        var data = new TheoryData<string, string>();
+        foreach (var word in words) {
+            foreach (var form in forms) {
+                data.Add(word, form);
+            }
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(ContextualKeywordBindings))]
+    public void AContextualKeywordIsANameInABindingPosition(string word, string form) =>
+        Assert.Equal(
+            Parse(form.Replace("NAME", "zz", StringComparison.Ordinal)).Replace("zz", word, StringComparison.Ordinal),
+            Parse(form.Replace("NAME", word, StringComparison.Ordinal))
+        );
+
+    [Fact]
+    public void SetIsBoundInAForLoopsTuplePattern() =>
+        Assert.Equal(
+            "(ForStatement for (TuplePattern (WildcardPattern _) (BindingPattern set)) in (IdentifierName pairs) "
+            + "(Block (ExpressionStatement (Invocation (IdentifierName print) (ArgumentList (Argument (IdentifierName set)))))))",
+            Parse("for (_, set) in pairs { print(set) }")
+        );
+
     [Fact]
     public void ComptimeBeforeABraceIsStillABlock() {
         Assert.StartsWith("(ComptimeStatement comptime (Block", Parse("comptime { let x = 1 }"), StringComparison.Ordinal);

@@ -1324,8 +1324,11 @@ internal sealed class Parser {
             case SyntaxKind.OpenParenToken when !_noArrow && LooksLikeArrowClosure():
                 return ParseArrowClosure(null);
 
-            case SyntaxKind.IdentifierToken
-                when !_noArrow && Peek(1).Kind == SyntaxKind.FatArrowToken:
+            // 'set => set + 1': a contextual keyword names a parameter too.
+            case var kind
+                when (kind == SyntaxKind.IdentifierToken || SyntaxFacts.IsContextualKeyword(kind))
+                     && !_noArrow
+                     && Peek(1).Kind == SyntaxKind.FatArrowToken:
                 return ParseArrowClosure(null);
 
             case SyntaxKind.OpenParenToken:
@@ -2597,6 +2600,8 @@ internal sealed class Parser {
                     return Peek(offset + 1).Kind != SyntaxKind.ColonToken;
 
                 case SyntaxKind.IdentifierToken:
+                // '{ set in ... }': a contextual keyword names a parameter.
+                case var kind when SyntaxFacts.IsContextualKeyword(kind):
                 case SyntaxKind.UnderscoreToken:
                 case SyntaxKind.CommaToken:
                 case SyntaxKind.ColonToken:
@@ -2859,7 +2864,10 @@ internal sealed class Parser {
             case SyntaxKind.NoneKeyword:
                 return new LiteralPatternGreen(null, EatToken());
 
+            // 'for (_, set) in pairs': a contextual keyword is a name wherever
+            // a pattern binds one (spec/lexical.md §5).
             case SyntaxKind.IdentifierToken:
+            case var kind when SyntaxFacts.IsContextualKeyword(kind):
                 return ParseNamedPattern();
 
             default:
@@ -3046,7 +3054,7 @@ internal sealed class Parser {
 
         var dots = EatToken();
         var letKeyword = TryEatToken(SyntaxKind.LetKeyword);
-        var identifier = At(SyntaxKind.IdentifierToken) ? EatToken() : null;
+        var identifier = At(SyntaxKind.IdentifierToken) || Current.IsContextualKeywordToken() ? EatToken() : null;
         return new RestPatternGreen(dots, letKeyword, identifier);
     }
 
@@ -3085,7 +3093,7 @@ internal sealed class Parser {
                 or SyntaxKind.MultilineStringLiteralToken
                 or SyntaxKind.RawStringLiteralToken => true,
             SyntaxKind.TrueKeyword or SyntaxKind.FalseKeyword or SyntaxKind.NoneKeyword => true,
-            _ => false,
+            _ => SyntaxFacts.IsContextualKeyword(kind),
         };
 
     // =======================================================================

@@ -29,6 +29,7 @@ python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/http/run.py h2spec path/to/h2spec | redbot path/to/redbot
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
+python3 -I tools/conformance/text/scripts.py data/ucd
 python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
 python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server
@@ -593,6 +594,18 @@ class, none of them a bracket, at each paragraph level a line's bitset names
 writes the committed subset, `tests/lib/Sable.Text/ucd/BidiTest.txt` and
 `BidiCharacterTest.txt` (its docstring says which cases), which
 `tests/lib/Sable.Text/BidiTests.sb` reads.
+
+## text: the Script and Script_Extensions properties
+
+`data/ucd/`, `Scripts.txt`, `ScriptExtensions.txt` and
+`PropertyValueAliases.txt` of Unicode 16.0.0, from the same place (SHA-256
+`9e88f0a6…5508e0039`, `049117ce…715980700` and `440fd3e5…e8e2620bf9`). The UCD
+has no test file of scripts, so `scripts.py` asks `scripts.sb` for every code
+point's `Char.script` and `Char.scriptExtensions` and compares them with what
+it reads in the files itself (not as `tools/unicode-tables.py` reads them):
+all 1,112,064 scalars agree on both. Script runs have no such data: ICU's
+TestUScriptRunAPI case and others of the kinds Chromium's ScriptRunIterator
+tests are in `tests/lib/Sable.Text/ScriptTests.sb`.
 
 ## random: PractRand
 

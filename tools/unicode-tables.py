@@ -14,6 +14,7 @@ named below, fetched by hand once, never at build time:
     emoji-data.txt  (from emoji/)
     DerivedBidiClass.txt  (from extracted/)
     BidiBrackets.txt  BidiMirroring.txt  ArabicShaping.txt
+    Scripts.txt  ScriptExtensions.txt  PropertyValueAliases.txt
 
 from https://www.unicode.org/Public/<version>/ucd/. They are not committed
 (.gitignore); the tables made from them are. The UCD's conformance tests
@@ -25,10 +26,11 @@ UCD_VERSION below, run this, copy the five tests over, make the bidi
 subset again (tools/conformance/text/run.py <data> --subset), and run the
 Char, String and Sable.Text tests (tests/lib/Sable.Core/, tests/lib/Sable.Text/).
 
-It writes three files: lib/Sable.Core/UnicodeTables.sb, the properties of a
+It writes four files: lib/Sable.Core/UnicodeTables.sb, the properties of a
 scalar Char answers, lib/Sable.Text/UnicodeTextTables.sb, what text
-segmentation, normalization and the bidirectional algorithm need (described
-after the first's), and lib/Sable.Drawing/ArabicFallbackTables.sb, the
+segmentation, normalization, the bidirectional algorithm and scripts need
+(described after the first's), lib/Sable.Text/Script.sb, the Script enum
+(a case for each value of PropertyValueAliases.txt's sc), and lib/Sable.Drawing/ArabicFallbackTables.sb, the
 Arabic presentation forms OpenTypeShaper falls back on (described last). The bidirectional algorithm's conformance tests
 (BidiTest.txt, BidiCharacterTest.txt) are too big to commit:
 tools/conformance/text/run.py runs them, and a subset of them is committed.
@@ -110,6 +112,14 @@ The text tables (Sable.Text):
   JOINING_TYPE: U (0, every code point not listed), C, D, L, R, T. A code
   point the file does not list is T if its general category is Mn, Me or
   Cf, as DerivedJoiningType.txt has it, and U otherwise.
+- script, staged: Script (Scripts.txt; Unknown where it gives none), as
+  Script's raw value: Unknown (0), Common (1), Inherited (2), then the
+  others in the order of their ISO 15924 codes. scriptAbbreviations is
+  those codes, four letters each, in the same order.
+- scriptExtensions, staged: 0 where Script_Extensions (ScriptExtensions.txt)
+  is the scalar's Script alone, else 1 + where its set starts in
+  scriptExtensionSets: how many scripts (1 digit), then each (2 digits), the
+  scalar's own Script first where it is one of them.
 - compositionFirst, staged: for the first scalar of primary composites, where
   its pairs start in compositionPairs (10 bits) and how many there are. A
   pair is the second scalar and the composite, 3 digits of base 64 each, in
@@ -695,6 +705,9 @@ def text_tables(ucd):
     exclusions = property_set(ucd, "DerivedNormalizationProps.txt", "Full_Composition_Exclusion")
     full_canonical, full_compatible, compositions = decompositions(rows, exclusions)
 
+    scripts = script_names(ucd)
+    script_by_point, script_extensions = script_values(ucd, scripts)
+
     parts = [
         staged_table("graphemeBreak", grapheme_values,
                      "Grapheme_Cluster_Break (GraphemeBreakProperty.txt), + 16 for Extended_Pictographic "
@@ -719,6 +732,7 @@ def text_tables(ucd):
         staged_table("joiningType", joining_values(ucd, category),
                      "Joining_Type (ArabicShaping.txt; T for Mn, Me and Cf it does not list): "
                      "U, C, D, L, R, T as 0 to 5."),
+        *script_tables(script_by_point, script_extensions, scripts),
         *normalization_tables(combining, full_canonical, full_compatible, compositions),
     ]
 
@@ -734,6 +748,104 @@ def text_tables(ucd):
     print(f"wrote {TEXT_OUTPUT}: {os.path.getsize(TEXT_OUTPUT)} bytes")
     write_bidi_port(bidi_classes, brackets, rows)
     write_line_port(line_values)
+    write_script_enum(scripts)
+
+
+# ---- Scripts (UAX #24) ------------------------------------------------------
+
+SCRIPT_OUTPUT = "lib/Sable.Text/Script.sb"
+SCRIPT_FIRST = ["Zzzz", "Zyyy", "Zinh"]
+
+
+def script_names(ucd):
+    """(ISO 15924 code, long name) of every Script value, in Script's order."""
+    names = {}
+    for fields in data_lines(os.path.join(ucd, "PropertyValueAliases.txt")):
+        if fields[0] == "sc":
+            names[fields[1]] = fields[2]
+    order = SCRIPT_FIRST + sorted(c for c in names if c not in SCRIPT_FIRST)
+    assert len(order) < 256
+    return [(c, names[c]) for c in order]
+
+
+def script_values(ucd, scripts):
+    """Every code point's Script, and its Script_Extensions where they are not that alone."""
+    by_code = {c: i for i, (c, _) in enumerate(scripts)}
+    by_name = {n: i for i, (_, n) in enumerate(scripts)}
+    values = [by_code["Zzzz"]] * 0x110000
+    for fields in data_lines(os.path.join(ucd, "Scripts.txt")):
+        low, high = code_range(fields[0])
+        values[low:high + 1] = [by_name[fields[1]]] * (high - low + 1)
+    extensions = {}
+    for fields in data_lines(os.path.join(ucd, "ScriptExtensions.txt")):
+        low, high = code_range(fields[0])
+        members = [by_code[c] for c in fields[1].split()]
+        for c in range(low, high + 1):
+            own = values[c]
+            ordered = ([own] if own in members else []) + [m for m in members if m != own]
+            if ordered != [own]:
+                extensions[c] = tuple(ordered)
+    return values, extensions
+
+
+def script_tables(values, extensions, scripts):
+    offsets, pool = {}, ""
+    for c in sorted(extensions):
+        members = extensions[c]
+        if members not in offsets:
+            offsets[members] = len(pool)
+            pool += digits64(len(members), 1) + "".join(digits64(m, 2) for m in members)
+    pointers = [0] * 0x110000
+    for c, members in extensions.items():
+        pointers[c] = offsets[members] + 1
+    return [
+        staged_table("script", values,
+                     "Script (Scripts.txt), as Script's raw value: Unknown, Common, Inherited, then by ISO 15924 code."),
+        "// Each Script's ISO 15924 code, four letters, in the order of the raw values.\n"
+        f"const scriptAbbreviations = \"{''.join(c for c, _ in scripts)}\"\n",
+        staged_table("scriptExtensions", pointers,
+                     "Script_Extensions (ScriptExtensions.txt): 0 where it is the Script alone, else 1 + where "
+                     "the set starts in scriptExtensionSets."),
+        "// Sets of Script_Extensions: how many scripts (1 digit), then each (2 digits), the Script first.\n"
+        f"const scriptExtensionSets = {lines_literal([pool + '0' * 8])}\n",
+    ]
+
+
+def write_script_enum(scripts):
+    cases = []
+    for code, name in scripts:
+        if code == "Zzzz":
+            doc = "Zzzz: of no script, as an unassigned or private-use code point."
+        elif code == "Zyyy":
+            doc = "Zyyy: of more than one script, as punctuation, digits and spaces."
+        elif code == "Zinh":
+            doc = "Zinh: of the script of the scalar it follows, as a combining mark."
+        else:
+            doc = f"{code}: {name.replace('_', ' ')}."
+        cases.append(f"    /// {doc}\n    {name.replace('_', '')}\n")
+    text = (
+        "module Sable.Text\n\n"
+        "// Generated by tools/unicode-tables.py from the Unicode Character Database\n"
+        f"// {UCD_VERSION}; do not edit. Scripts.sb has the rest of Script.\n\n"
+        "/// A writing system, as Unicode's Script property names it (UAX #24):\n"
+        "/// the script a scalar is of, Common for one many scripts use and\n"
+        "/// Inherited for one that takes its base's. The raw values are Unknown,\n"
+        "/// Common and Inherited, then the others in the order of their ISO\n"
+        "/// 15924 codes.\n"
+        "///\n"
+        "/// ```sable\n"
+        "/// assert('a'.script == .Latin)\n"
+        "/// assert('\\u{05D0}'.script == .Hebrew)\n"
+        "/// assert(Script.OldItalic.abbreviation == \"Ital\")\n"
+        "/// ```\n"
+        "@derive(Equatable, Hashable, Debug)\n"
+        "public enum Script: U8 {\n"
+        + "\n".join(cases)
+        + "}\n"
+    )
+    with open(SCRIPT_OUTPUT, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    print(f"wrote {SCRIPT_OUTPUT}: {len(scripts)} scripts")
 
 
 # ---- Sable.Drawing's Arabic fallback ----------------------------------------

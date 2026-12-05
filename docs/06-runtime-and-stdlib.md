@@ -1732,7 +1732,7 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     compiled, and `@logMessage` functions, whose
                     placeholders are their parameters, `@sensitive` ones
                     redacted),
-                    Backtrace, Panic, Debugger; tracing: Tracer (withSpan,
+                    Backtrace, Panic, Task.catchingPanic, Debugger; tracing: Tracer (withSpan,
                     startSpan), Span, SpanContext (W3C traceparent),
                     TextMapPropagator (TraceContextPropagator, B3Propagator,
                     JaegerPropagator, CompositePropagator), Baggage (W3C,
@@ -4863,9 +4863,16 @@ print `fatal error: ` and the message, the caller's place, a backtrace with
 `SABLE_BACKTRACE` set (each frame by its line in a `-g` build), and call `abort()` — or
 run the program's panic hook in place of the report (`Panic.setHook`, Sable.Diagnostics).
 An error that leaves `main` is reported the same way, as `uncaught error: `, and ends the
-program with status 1. Supervisors that need to survive a panic run the
-supervised code in a separate task on a separate stack with a guard page, and
-recover at the task boundary.
+program with status 1. Supervisors and test harnesses that must survive a
+panic run the code in `Task.catchingPanic { … }` (SYNTAX.md §18): the
+runtime's `sable_panic_catch` sets a place to go back to (`_setjmp`, or on
+Windows `setjmp` with the frame cleared so that `longjmp` unwinds nothing),
+and a trap with a place in the source goes back there instead of ending the
+program. The frames between are dropped, what they held leaked; the
+thread's exclusive accesses, release nesting and epoch pin are put back. A
+task's step, a parallel loop and a closure C calls are barriers a trap goes
+back past to no place set outside them. WASI has no such place: there the
+closure runs and a panic in it is reported as not caught.
 
 ## 6.7 Concurrency runtime
 

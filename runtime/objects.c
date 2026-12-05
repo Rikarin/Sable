@@ -825,7 +825,7 @@ static void run_image_exit_hooks(int64_t image) {
 // most, and how many were given back to the system.
 static int64_t slabs_held, slabs_most, slabs_returned;
 
-// With SABLE_CHECK_LEAKS set, a program that ends with objects still alive
+// With SABLE_CHECK_LEAKS set (not '0'), a program that ends with objects still alive
 // says how many: tests run every program this way. With SABLE_STATS set, it
 // says what ARC did. Run as the program exits (platform.h).
 SABLE_AT_EXIT(sable_report) {
@@ -837,12 +837,10 @@ SABLE_AT_EXIT(sable_report) {
     forget_immortal_reach();
 
     int64_t live_objects = live_object_count();
-    if (live_objects != 0 && !process_exiting && getenv("SABLE_CHECK_LEAKS") != NULL) {
+    if (live_objects != 0 && !process_exiting && tracking_all) {
         fflush(stdout);
         fprintf(stderr, "sable: %lld object(s) leaked\n", (long long)live_objects);
-        if (tracking_all) {
-            report_leaks();
-        }
+        report_leaks();
     }
 
     if (getenv("SABLE_STATS") != NULL) {

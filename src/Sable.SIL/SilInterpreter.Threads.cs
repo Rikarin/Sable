@@ -114,10 +114,12 @@ public sealed partial class SilInterpreter {
                 var (thread, outer, task) = (_threads[(long)operands[2]!], CurrentThread, _currentTask);
                 _currentThread = thread;
                 _currentTask = new();
+                _panicBarrier++;
                 try {
                     RunHeld((string)operands[0]!, (HeapObject)operands[1]!, depth);
                     DestroyLocals(thread);
                 } finally {
+                    _panicBarrier--;
                     _currentThread = outer;
                     _currentTask = task;
                 }
@@ -197,7 +199,13 @@ public sealed partial class SilInterpreter {
                 return IntArray([]);
 
             case "thread_loop":
-                RunHeld((string)operands[0]!, (HeapObject)operands[1]!, depth);
+                _panicBarrier++;
+                try {
+                    RunHeld((string)operands[0]!, (HeapObject)operands[1]!, depth);
+                } finally {
+                    _panicBarrier--;
+                }
+
                 return null;
 
             case "thread_block_new":

@@ -1,0 +1,742 @@
+module Compiler.Symbols
+
+// The symbol table of src/Sable.Symbols/SymbolInterface.cs's SymbolWriter,
+// written as SymbolInterface.WriteText writes it: a line for each
+// declaration in the table's order, '#index', the header's values, '|' and
+// the body's, each value as the bytes hold it. What 'sable dump symbols'
+// writes (#496).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Text
+
+/// What each declaration is in the table (the C#'s Entry).
+enum Entry: U8 {
+    Unused
+    Module
+    Type
+    TypeParameter
+    Function
+    Parameter
+    Field
+    Alias
+    UnionCase
+    EnumCase
+    Extension
+}
+
+/// What each type written is (the C#'s Tag).
+enum Tag: U8 {
+    None
+    Named
+    TypeParameter
+    Array
+    Optional
+    Reference
+    Tuple
+    Function
+    StructuralUnion
+    Existential
+    Opaque
+    Metatype
+    Error
+    Value
+    Composition
+    DependentMember
+    RecursiveUnion
+    ExternalNamed
+    ExternalTypeParameter
+}
+
+/// What a type parameter is to its owner.
+enum Role: U8 {
+    Declared
+    SelfParameter
+    Associated
+}
+
+public final class SymbolWriter {
+    let modules: ModuleSymbol[>..]
+    let context: ModuleSymbol[>..]?
+    let roots: Symbol[>..]
+
+    var table: Symbol[>..] = []
+    var ids: Dictionary<Symbol, Int> = [:]
+    var own: Set<Symbol> = Set<Symbol>()
+
+    /// Types of the written modules a type names that are not declared yet.
+    var missing: NamedTypeSymbol[>..] = []
+
+    /// Where the values go, a space before each.
+    var text: TextBuilder = TextBuilder()
+
+    public init(_ modules: ModuleSymbol[>..], context: ModuleSymbol[>..]? = none, roots: Symbol[>..] = []) {
+        self.modules = modules
+        self.context = context
+        self.roots = roots
+        for unit in modules {
+            own.insert(unit)
+        }
+    }
+
+    /// The table as text.
+    public static fn write(_ modules: ModuleSymbol[>..], context: ModuleSymbol[>..]? = none) -> String {
+        let writer = SymbolWriter(modules, context: context)
+        return writer.writeText()
+    }
+
+    public fn writeText() -> String {
+        declareAll()
+        let output = TextBuilder()
+        for i in 0..<table.count {
+            text = TextBuilder()
+            writeHeader(table[i])
+            let header = text.build()
+            text = TextBuilder()
+            writeBody(table[i])
+            output.append("#\(i)")
+            output.append(header)
+            output.append(" |")
+            output.append(text.build())
+            output.append("\n")
+        }
+
+        return output.build()
+    }
+
+    /// The table: every declaration written, in order.
+    fn declareAll() {
+        // Every module first: a type of one may be extended by another.
+        for unit in modules {
+            ids[unit] = table.count
+            table.append(unit)
+        }
+
+        for unit in modules {
+            for member in unit.members {
+                declareMember(member)
+            }
+        }
+
+        for root in roots {
+            _ = declare(root)
+        }
+
+        // Members other units' extensions add to these modules' types are
+        // theirs; what these modules' extensions add to other units' types
+        // is these modules', and is written with what it extends.
+        for unit in modules {
+            for foreign in foreignExtensions(unit) {
+                _ = declare(foreign)
+            }
+        }
+
+        // Types of these modules no member list holds are declared as the
+        // types written name them, until none is new.
+        var done = 0
+        while done < table.count {
+            let upTo = table.count
+            let kept = text
+            while done < upTo {
+                text = TextBuilder()
+                writeBody(table[done])
+                done += 1
+            }
+
+            text = kept
+            let found = missing
+            for type in found {
+                _ = declare(type)
+            }
+
+            missing = []
+        }
+    }
+
+    /// The extensions a module declares of types that are not its own, in
+    /// the order they extend them.
+    fn foreignExtensions(_ unit: ModuleSymbol) -> ExtensionSymbol[>..] {
+        var found: ExtensionSymbol[>..] = []
+        var seen: Set<Symbol> = Set<Symbol>()
+        for type in allTypes() {
+            if seen.contains(type) {
+                continue
+            }
+
+            seen.insert(type)
+
+            // A conformance's extension is listed; one that only adds members is found by them.
+            var candidates: ExtensionSymbol[>..] = type.extensions
+            for member in type.members {
+                if let ext = member.containingSymbol as? ExtensionSymbol {
+                    candidates.append(ext)
+                }
+            }
+
+            for ext in candidates {
+                if let declaring = ext.declaringModule, declaring === unit, ids[ext] == none {
+                    found.append(ext)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Every type the written symbols' types and members name, of any
+    /// module: where the foreign extensions are found.
+    fn allTypes() -> NamedTypeSymbol[>..] {
+        var found: NamedTypeSymbol[>..] = []
+        var seen: Set<Symbol> = Set<Symbol>()
+        for unit in allModules() {
+            SymbolWriter.collect(unit, &found, &seen)
+        }
+
+        return found
+    }
+
+    static fn collect(_ symbol: Symbol, _ found: inout NamedTypeSymbol[>..], _ seen: inout Set<Symbol>) {
+        if seen.contains(symbol) {
+            return
+        }
+
+        seen.insert(symbol)
+        var members: Symbol[>..] = []
+        if let unit = symbol as? ModuleSymbol {
+            members = unit.members
+        } else if let named = symbol as? NamedTypeSymbol {
+            members = named.originalDefinition.members
+            found.append(named.originalDefinition)
+        }
+
+        for member in members {
+            if member is NamedTypeSymbol {
+                SymbolWriter.collect(member, &found, &seen)
+            }
+        }
+    }
+
+    /// The modules the written ones import, and they themselves.
+    fn allModules() -> ModuleSymbol[>..] {
+        var all: ModuleSymbol[>..] = []
+        var seen: Set<Symbol> = Set<Symbol>()
+        for unit in modules {
+            SymbolWriter.addModule(unit, &all, &seen)
+        }
+
+        for unit in context ?? [] {
+            SymbolWriter.addModule(unit, &all, &seen)
+        }
+
+        return all
+    }
+
+    static fn addModule(_ unit: ModuleSymbol, _ all: inout ModuleSymbol[>..], _ seen: inout Set<Symbol>) {
+        if seen.contains(unit) {
+            return
+        }
+
+        seen.insert(unit)
+        all.append(unit)
+        for imported in unit.imports {
+            SymbolWriter.addModule(imported, &all, &seen)
+        }
+    }
+
+    fn declare(_ symbol: Symbol) -> Int {
+        if let known = ids[symbol] {
+            return known
+        }
+
+        let id = table.count
+        ids[symbol] = id
+        table.append(symbol)
+        if let type = symbol as? NamedTypeSymbol {
+            for parameter in type.typeParameters {
+                _ = declare(parameter)
+            }
+
+            if let selfParameter = type.selfTypeParameter {
+                _ = declare(selfParameter)
+            }
+
+            for associated in type.associatedTypes {
+                _ = declare(associated)
+            }
+
+            // An extension first, so that its members find it.
+            for ext in type.extensions {
+                if ext.declaringModule == none || own.contains(ext.declaringModule!) {
+                    _ = declare(ext)
+                }
+            }
+
+            for member in type.members {
+                declareMember(member)
+            }
+        } else if let ext = symbol as? ExtensionSymbol {
+            for aliased in ext.typeParameterAliases {
+                _ = declare(aliased)
+            }
+
+            // A foreign extension's members are in the type it extends, among that unit's.
+            let extended = ext.extendedType.originalDefinition
+            if !own.contains(extended.containingModule!) {
+                for member in extended.members {
+                    if let container = member.containingSymbol, container === ext {
+                        declareMember(member)
+                    }
+                }
+            }
+        } else if let function = symbol as? FunctionSymbol {
+            for parameter in function.typeParameters {
+                _ = declare(parameter)
+            }
+
+            for parameter in function.parameters {
+                _ = declare(parameter)
+            }
+        } else if let unionCase = symbol as? UnionCaseSymbol {
+            for parameter in unionCase.payload {
+                _ = declare(parameter)
+            }
+        } else if let aliasDeclared = symbol as? AliasSymbol {
+            for parameter in aliasDeclared.typeParameters {
+                _ = declare(parameter)
+            }
+        }
+
+        return id
+    }
+
+    fn declareMember(_ member: Symbol) {
+        // A member another unit's extension adds is that unit's.
+        if let ext = member.containingSymbol as? ExtensionSymbol, let declaring = ext.declaringModule, !own.contains(declaring) {
+            return
+        }
+
+        if member is NamedTypeSymbol || member is FunctionSymbol || member is FieldSymbol || member is AliasSymbol || member is UnionCaseSymbol || member is EnumCaseSymbol {
+            // An extension the type does not list (an array's or an
+            // optional's carrier's) is declared as its first member is.
+            if let ext = member.containingSymbol as? ExtensionSymbol {
+                _ = declare(ext)
+            }
+
+            _ = declare(member)
+        }
+    }
+
+    fn idOf(_ symbol: Symbol?) -> Int {
+        guard let known = symbol else {
+            return -1
+        }
+
+        return ids[known] ?? -1
+    }
+
+    // ---- Values, as TextValueWriter writes them ---------------------------
+
+    fn write(_ value: Bool) {
+        text.append(value ? " true" : " false")
+    }
+
+    fn write(_ value: Int) {
+        text.append(" \(value)")
+    }
+
+    fn write(_ value: String) {
+        text.append(" ")
+        SyntaxDump.quote(text, value)
+    }
+
+    fn writeString(_ value: String?) {
+        write(value != none)
+        if let present = value {
+            write(present)
+        }
+    }
+
+    // ---- Declarations -----------------------------------------------------
+
+    fn writeHeader(_ symbol: Symbol) {
+        var entry: Entry = .Unused
+        if symbol is ModuleSymbol {
+            entry = .Module
+        } else if symbol is NamedTypeSymbol {
+            entry = .Type
+        } else if symbol is TypeParameterSymbol {
+            entry = .TypeParameter
+        } else if symbol is FunctionSymbol {
+            entry = .Function
+        } else if symbol is ParameterSymbol {
+            entry = .Parameter
+        } else if symbol is FieldSymbol {
+            entry = .Field
+        } else if symbol is AliasSymbol {
+            entry = .Alias
+        } else if symbol is UnionCaseSymbol {
+            entry = .UnionCase
+        } else if symbol is EnumCaseSymbol {
+            entry = .EnumCase
+        } else if symbol is ExtensionSymbol {
+            entry = .Extension
+        } else {
+            fatalError("no entry for a \(symbol.kind)")
+        }
+
+        write(Int(entry as U8))
+        write(symbol.name)
+        write(symbol is ExtensionSymbol ? -1 : idOf(symbol.containingSymbol))
+        write(Int(symbol.declaredAccessibility as U8))
+        write(symbol.isSynthesized)
+        write(symbol.isNonisolated)
+        write(symbol.attributes.count)
+        for attribute in symbol.attributes {
+            write(attribute.name)
+            writeString(attribute.argumentList)
+            write(attribute.fromExtension)
+        }
+
+        if let type = symbol as? NamedTypeSymbol {
+            write(SymbolWriter.listed(type))
+            write(Int(type.typeKind as U8))
+            write(type.isVariableSize)
+            write(SymbolWriter.flags([type.isOpen, type.isNoncopyable, type.isInlineLayout, type.isPacked, type.isReflectable, type.isFlags, type.isSealed, type.isFinal, type.isAbstract]))
+            write(Int(type.alignment))
+        } else if let parameter = symbol as? TypeParameterSymbol {
+            write(parameter.ordinal)
+            write(Int(SymbolWriter.roleOf(parameter) as U8))
+            write(Int(parameter.variance as U8))
+            write(parameter.allowsNoncopyable)
+        } else if let function = symbol as? FunctionSymbol {
+            write(Int(function.functionKind as U8))
+            write(Int(function.fixity as U8))
+            write(SymbolWriter.flags([function.isStatic, function.isAsync, function.isMutating, function.isPolymorphic, function.isOverride, function.isOpen, function.isFinal, function.isConst, function.isUnsafe, function.isRethrows, function.isAbstract, function.hasBody]))
+            writeString(function.foreignName)
+            writeString(function.exportName)
+            writeString(function.builtin)
+        } else if let parameter = symbol as? ParameterSymbol {
+            writeString(parameter.label)
+            write(parameter.ordinal)
+            write(Int(parameter.modifier as U8))
+            write(SymbolWriter.flags([parameter.hasDefaultValue, parameter.isVariadic, parameter.isEscaping, parameter.isAutoclosure, parameter.isSendable]))
+        } else if let field = symbol as? FieldSymbol {
+            write(SymbolWriter.flags([field.isMutable, field.isAsyncGetter, field.isStatic, field.isLazy, field.isImmortal, field.isOverride, field.isFinal, field.isComputed, field.hasSetter, field.isAbstract, field.hasInitializer, field.isConstant]))
+            write(field.setterAccessibility.map { Int($0 as U8) } ?? 255)
+            write(Int(field.referenceKind as U8))
+            writeString(field.exportName)
+            writeString(field.builtin)
+
+            // What a type elsewhere may be given it as: 'SIMD<F32, lanes>'.
+            if field.isConstant {
+                let value = field.integerValue
+                write(value != none)
+                write(Int(value ?? 0))
+            }
+        } else if let aliasDeclared = symbol as? AliasSymbol {
+            write(SymbolWriter.listed(aliasDeclared))
+        } else if let enumCase = symbol as? EnumCaseSymbol {
+            write(enumCase.hasExplicitValue)
+            write(Int(enumCase.rawValue))
+        } else if let ext = symbol as? ExtensionSymbol {
+            writeString(ext.declaringModule?.name)
+            writeType(ext.extendedType.originalDefinition)
+            var listed = false
+            for each in ext.extendedType.originalDefinition.extensions {
+                if each === ext {
+                    listed = true
+                }
+            }
+
+            write(listed)
+        }
+    }
+
+    /// Whether a symbol is among its container's members, as all but a
+    /// carrier type are.
+    static fn listed(_ symbol: Symbol) -> Bool {
+        var members: Symbol[>..] = []
+        if let unit = symbol.containingSymbol as? ModuleSymbol {
+            members = unit.members
+        } else if let type = symbol.containingSymbol as? NamedTypeSymbol {
+            members = type.members
+        } else if let ext = symbol.containingSymbol as? ExtensionSymbol {
+            members = ext.extendedType.originalDefinition.members
+        } else {
+            return true
+        }
+
+        for member in members {
+            if member === symbol {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn roleOf(_ parameter: TypeParameterSymbol) -> Role {
+        guard let owner = parameter.containingSymbol as? NamedTypeSymbol else {
+            return .Declared
+        }
+
+        if let selfParameter = owner.selfTypeParameter, selfParameter === parameter {
+            return .SelfParameter
+        }
+
+        for associated in owner.associatedTypes {
+            if associated === parameter {
+                return .Associated
+            }
+        }
+
+        return .Declared
+    }
+
+    static fn flags(_ flags: Bool[>..]) -> Int {
+        var value = 0
+        for i in 0..<flags.count {
+            if flags[i] {
+                value |= 1 << i
+            }
+        }
+
+        return value
+    }
+
+    fn writeBody(_ symbol: Symbol) {
+        if let type = symbol as? NamedTypeSymbol {
+            writeType(type.extendedArray)
+            writeType(type.extendedOptional)
+            writeTypes(type.baseTypes)
+            writeRequirements(type.sameTypeRequirements, type.conformanceRequirements)
+            var conformers: TypeSymbol[>..] = []
+            for conformer in type.arrayConformers {
+                conformers.append(conformer)
+            }
+
+            writeTypes(conformers)
+            var derived: TypeSymbol[>..] = []
+            for conformance in type.derivedConformances {
+                derived.append(conformance)
+            }
+
+            writeTypes(derived)
+            write(type.optionalConformances.count)
+            for ext in type.optionalConformances {
+                write(idOf(ext))
+            }
+
+            write(type.valuePredicates.count)
+            for predicate in type.valuePredicates {
+                write(predicate.text)
+                writeNode(predicate.root)
+            }
+        } else if let parameter = symbol as? TypeParameterSymbol {
+            writeTypes(parameter.constraints)
+            writeType(parameter.defaultType)
+            writeType(parameter.valueType)
+        } else if let function = symbol as? FunctionSymbol {
+            writeType(function.returnType)
+            writeType(function.thrownType)
+            writeType(function.rethrownAlso)
+            writeType(function.hiddenResultType)
+            writeType(function.explicitProtocol)
+            writeRequirements(function.sameTypeRequirements, function.conformanceRequirements)
+        } else if let parameter = symbol as? ParameterSymbol {
+            writeType(parameter.type)
+        } else if let field = symbol as? FieldSymbol {
+            writeType(field.type)
+            writeType(field.hiddenType)
+            write(idOf(field.backingField))
+            write(idOf(field.backedProperty))
+        } else if let aliasDeclared = symbol as? AliasSymbol {
+            writeType(aliasDeclared.type)
+        } else if let ext = symbol as? ExtensionSymbol {
+            writeTypes(ext.conformances)
+            writeRequirements(ext.sameTypeRequirements, ext.conformanceRequirements)
+        }
+    }
+
+    fn writeRequirements(_ same: SameTypeRequirement[>..], _ conformance: ConformanceRequirement[>..]) {
+        write(same.count)
+        for requirement in same {
+            writeType(requirement.left)
+            writeType(requirement.right)
+        }
+
+        write(conformance.count)
+        for requirement in conformance {
+            writeType(requirement.subject)
+            writeType(requirement.constraint)
+        }
+    }
+
+    fn writeTypes(_ types: TypeSymbol[>..]) {
+        write(types.count)
+        for type in types {
+            writeType(type)
+        }
+    }
+
+    fn tag(_ tag: Tag) {
+        write(Int(tag as U8))
+    }
+
+    fn writeType(_ written: TypeSymbol?) {
+        guard let type = written else {
+            tag(.None)
+            return
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            let id = idOf(named.originalDefinition)
+            if id >= 0 {
+                tag(.Named)
+                write(id)
+            } else {
+                if let unit = named.originalDefinition.containingModule, own.contains(unit) {
+                    missing.append(named.originalDefinition)
+                }
+
+                tag(.ExternalNamed)
+                writeExternal(named.originalDefinition)
+            }
+
+            writeTypes(named.typeArguments)
+        } else if let parameter = type as? TypeParameterSymbol {
+            let parameterId = idOf(parameter)
+            if parameterId >= 0 {
+                tag(.TypeParameter)
+                write(parameterId)
+            } else if let owner = parameter.containingSymbol as? NamedTypeSymbol, idOf(owner.originalDefinition) < 0 {
+                // Another unit's type's parameter: its 'Element', by its owner and name.
+                if let unit = owner.originalDefinition.containingModule, own.contains(unit) {
+                    missing.append(owner.originalDefinition)
+                }
+
+                tag(.ExternalTypeParameter)
+                writeExternal(owner.originalDefinition)
+                write(parameter.name)
+            } else {
+                // A parameter no declaration here owns: a function's 'some P'.
+                tag(.Error)
+                write(parameter.name)
+            }
+        } else if let array = type as? ArrayTypeSymbol {
+            tag(.Array)
+            writeType(array.elementType)
+            write(Int(array.arrayKind as U8))
+            write(array.capacity.map { Int($0) } ?? -1)
+            writeType(array.capacityParameter)
+        } else if let optional = type as? OptionalTypeSymbol {
+            tag(.Optional)
+            writeType(optional.underlyingType)
+            write(optional.isImplicitlyUnwrapped)
+        } else if let reference = type as? ReferenceTypeSymbol {
+            tag(.Reference)
+            writeType(reference.referencedType)
+            writeString(reference.relativeWidth)
+            writeString(reference.pool)
+        } else if let tuple = type as? TupleTypeSymbol {
+            tag(.Tuple)
+            writeTypes(tuple.elementTypes)
+            for label in tuple.elementNames {
+                writeString(label)
+            }
+        } else if let function = type as? FunctionTypeSymbol {
+            tag(.Function)
+            writeTypes(function.parameterTypes)
+            writeType(function.returnType)
+            write(function.isAsync)
+            writeType(function.thrownType)
+            write(function.isRethrows)
+            write(function.inOutParameters.count)
+            for inOut in function.inOutParameters {
+                write(inOut)
+            }
+
+            write(function.escapingParameters.count)
+            for escaping in function.escapingParameters {
+                write(escaping)
+            }
+        } else if let structural = type as? StructuralUnionTypeSymbol {
+            tag(.StructuralUnion)
+            writeTypes(structural.cases)
+        } else if let existential = type as? ExistentialTypeSymbol {
+            tag(.Existential)
+            writeType(existential.constraint)
+        } else if let opaque = type as? OpaqueTypeSymbol {
+            tag(.Opaque)
+            writeType(opaque.constraint)
+            write(idOf(opaque.origin))
+            writeTypes(opaque.arguments)
+        } else if let metatype = type as? MetatypeTypeSymbol {
+            tag(.Metatype)
+            writeType(metatype.instanceType)
+        } else if let error = type as? ErrorTypeSymbol {
+            tag(.Error)
+            write(error.name)
+        } else if let value = type as? ValueTypeArgumentSymbol {
+            tag(.Value)
+            write(Int(value.value))
+        } else if let composition = type as? CompositionTypeSymbol {
+            tag(.Composition)
+            writeTypes(composition.parts)
+        } else if let dependent = type as? DependentMemberTypeSymbol {
+            tag(.DependentMember)
+            writeType(dependent.baseType)
+            writeType(dependent.associated)
+        } else if let recursive = type as? RecursiveUnionTypeSymbol {
+            tag(.RecursiveUnion)
+            write(idOf(recursive.aliasSymbol))
+        } else {
+            fatalError("no tag for the type '\(type.toDisplayString())'")
+        }
+    }
+
+    /// A type of another unit: its module's name and its dotted path in it.
+    fn writeExternal(_ type: NamedTypeSymbol) {
+        var path: String[>..] = []
+        var at: Symbol? = type
+        while let named = at as? NamedTypeSymbol {
+            path.insert(named.name, at: 0)
+            if let ext = named.containingSymbol as? ExtensionSymbol {
+                at = ext.extendedType
+            } else {
+                at = named.containingSymbol
+            }
+        }
+
+        write((at as? ModuleSymbol)?.name ?? "")
+        write(path.joined(separator: "."))
+    }
+
+    fn writeNode(_ node: ValuePredicateNode) {
+        match node {
+            case .Number(let value) => {
+                write(0)
+                write(Int(value))
+            }
+            case .Truth(let value) => {
+                write(1)
+                write(value)
+            }
+            case .Parameter(let parameterName) => {
+                write(2)
+                write(parameterName)
+            }
+            case .Unary(let op, let operand) => {
+                write(3)
+                write(op)
+                writeNode(operand)
+            }
+            case .Binary(let op, let left, let right) => {
+                write(4)
+                write(op)
+                writeNode(left)
+                writeNode(right)
+            }
+        }
+    }
+}

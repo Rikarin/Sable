@@ -1,0 +1,372 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Symbol.cs: what a name can refer to, and the attributes
+// a declaration carries.
+
+import Compiler.Syntax
+import Sable.Syntax
+import Sable.Text
+
+public enum SymbolKind {
+    Module
+    NamedType
+    TypeParameter
+    Function
+    Field
+    Property
+    Parameter
+    Local
+    Alias
+    UnionCase
+    EnumCase
+    ArrayType
+    TupleType
+    FunctionType
+    OptionalType
+    ReferenceType
+    StructuralUnionType
+    ExistentialType
+    OpaqueType
+    ErrorType
+    Extension
+    DependentMemberType
+    MetatypeType
+
+    /// '4' in 'Buf<Int, 4>'.
+    ValueTypeArgument
+}
+
+/// Visibility, per spec/SYNTAX.md §2.
+public enum Accessibility: U8 {
+    Private
+    Internal
+    Package
+    Public
+}
+
+/// What kind of type a named type is.
+public enum TypeKind: U8 {
+    Struct
+    Class
+    Actor
+    Protocol
+    Union
+    Enum
+    Error
+    Builtin
+}
+
+/// Anything a name can refer to: a module, a type, a member, a local.
+///
+/// Symbols are made from syntax as declaring reaches it. A symbol knows
+/// where it was declared, which is what lets a diagnostic point at the
+/// source.
+///
+/// A symbol is equal only to itself, and hashed by a number of its own
+/// given as it is made: Sable has no hashing by identity yet (#578), and
+/// the C# keys its tables by reference.
+public abstract class Symbol: Hashable {
+    static var made: Int = 0
+
+    /// The order it was made in, which keys it in a table.
+    public let serial: Int
+
+    var declaringSyntax: SyntaxNode[>..]
+    var synthesized: Bool? = none
+    var attributesKnown: SymbolAttribute[>..]? = none
+    var nonisolatedKnown: Bool? = none
+
+    init(_ declaration: SyntaxNode? = none) {
+        Symbol.made += 1
+        serial = Symbol.made
+        if let node = declaration {
+            declaringSyntax = [node]
+        } else {
+            declaringSyntax = []
+        }
+    }
+
+    public operator == (lhs: Symbol, rhs: Symbol) -> Bool {
+        return lhs === rhs
+    }
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(serial)
+    }
+
+    public abstract var kind: SymbolKind { get }
+
+    public abstract var name: String { get }
+
+    /// The symbol this one is declared inside, or none for a module.
+    public open var containingSymbol: Symbol? => none
+
+    /// The syntax that declared this symbol; empty for synthesised ones.
+    public open var declarations: SyntaxNode[>..] => declaringSyntax
+
+    /// Whether any source declares the symbol.
+    public open var isDeclared: Bool => !declaringSyntax.isEmpty
+
+    public open var declaredAccessibility: Accessibility => .Internal
+
+    /// True for symbols the compiler made rather than the source: an
+    /// implicit initialiser, a flags type's 'contains'. One bound from source
+    /// is synthesised when nothing declares it.
+    public var isSynthesized: Bool {
+        get {
+            return synthesized ?? !isDeclared
+        }
+        set {
+            synthesized = newValue
+        }
+    }
+
+    /// The attributes written on the declaration, and on the extension it
+    /// is declared in, in source order.
+    public var attributes: SymbolAttribute[>..] {
+        get {
+            if let known = attributesKnown {
+                return known
+            }
+
+            let found = SymbolAttribute.of(declarations)
+            attributesKnown = found
+            return found
+        }
+        set {
+            attributesKnown = newValue
+        }
+    }
+
+    /// Declared 'nonisolated': a function or a property, or an accessor of
+    /// one, reached on an actor from anywhere, without a hop.
+    public var isNonisolated: Bool {
+        get {
+            return nonisolatedKnown ?? Symbol.declaredNonisolated(declarations)
+        }
+        set {
+            nonisolatedKnown = newValue
+        }
+    }
+
+    static fn declaredNonisolated(_ declarations: SyntaxNode[>..]) -> Bool {
+        for syntax in declarations {
+            var at: SyntaxNode? = syntax
+            while let node = at {
+                if let function = FunctionDeclarationSyntax.cast(node) {
+                    return Symbol.hasModifier(function.modifiers, .NonisolatedKeyword)
+                }
+
+                if let field = FieldDeclarationSyntax.cast(node) {
+                    return Symbol.hasModifier(field.modifiers, .NonisolatedKeyword)
+                }
+
+                at = node.parent
+            }
+        }
+
+        return false
+    }
+
+    static fn hasModifier(_ modifiers: SyntaxTokenList, _ kind: SableKind) -> Bool {
+        for modifier in modifiers {
+            if modifier.kind == kind.raw {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether the declaration has the attribute of this name.
+    public fn hasAttribute(_ name: String) -> Bool {
+        for attribute in attributes {
+            if attribute.name == name {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The first attribute of this name, if the declaration has one.
+    public fn attribute(_ name: String) -> SymbolAttribute? {
+        for attribute in attributes {
+            if attribute.name == name {
+                return attribute
+            }
+        }
+
+        return none
+    }
+
+    /// The module this symbol ultimately belongs to.
+    public var containingModule: ModuleSymbol? {
+        get {
+            var at: Symbol? = self
+            while let symbol = at {
+                if let found = symbol as? ModuleSymbol {
+                    return found
+                }
+
+                at = symbol.containingSymbol
+            }
+
+            return none
+        }
+    }
+
+    /// The dotted path from the module down to this symbol.
+    public open var qualifiedName: String {
+        get {
+            guard let container = containingSymbol else {
+                return name
+            }
+
+            if let outer = container as? ModuleSymbol, outer.name.isEmpty {
+                return name
+            }
+
+            let parent = container.qualifiedName
+            return parent.isEmpty ? name : parent + "." + name
+        }
+    }
+}
+
+/// An attribute as a symbol holds it: its name, 'inline' for
+/// '@inline(always)', and its argument list as written, '(always)' or
+/// '("c", "abs")', none when there is none.
+///
+/// 'fromExtension': written on the extension the declaration is in rather
+/// than on the declaration.
+@derive(Equatable)
+public struct SymbolAttribute {
+    public let name: String
+    public let argumentList: String?
+    public let fromExtension: Bool
+
+    public init(_ name: String, _ argumentList: String?, fromExtension: Bool = false) {
+        self.name = name
+        self.argumentList = argumentList
+        self.fromExtension = fromExtension
+    }
+
+    /// The attributes of declarations, in order, with those of the extension
+    /// each is in after its own.
+    static fn of(_ declarations: SyntaxNode[>..]) -> SymbolAttribute[>..] {
+        var found: SymbolAttribute[>..] = []
+        for declaration in declarations {
+            SymbolAttribute.add(declaration, &found, false)
+            var at = declaration.parent
+            while let parent = at {
+                if ExtensionDeclarationSyntax.cast(parent) != none {
+                    SymbolAttribute.add(parent, &found, true)
+                    break
+                }
+
+                if DeclarationSyntax.cast(parent) != none {
+                    break
+                }
+
+                at = parent.parent
+            }
+        }
+
+        return found
+    }
+
+    static fn add(_ declaration: SyntaxNode, _ found: inout SymbolAttribute[>..], _ fromExtension: Bool) {
+        for child in declaration.childNodes {
+            if let attribute = AttributeSyntax.cast(child) {
+                let made = SymbolAttribute.from(attribute)
+                found.append(SymbolAttribute(made.name, made.argumentList, fromExtension: fromExtension))
+            }
+        }
+    }
+
+    /// The attribute an '@name(arguments)' is.
+    public static fn from(_ attribute: AttributeSyntax) -> SymbolAttribute {
+        let list = attribute.argumentList.map { $0.node.text.trimmed() }
+        return SymbolAttribute(attribute.name.node.text.trimmed(), list)
+    }
+
+    /// Each argument's text, trimmed, in order; empty when there is no list.
+    public var arguments: String[>..] {
+        get {
+            guard let list = argumentList else {
+                return []
+            }
+
+            return SymbolAttribute.splitArguments(list)
+        }
+    }
+
+    /// The top-level arguments of '(a, (b, c), "d,e")': split at commas
+    /// outside brackets and strings.
+    static fn splitArguments(_ list: String) -> String[>..] {
+        var characters: Char[>..] = []
+        for c in list {
+            characters.append(c)
+        }
+
+        var from = 0
+        var to = characters.count
+        if to >= 2 && characters[0] == '(' && characters[to - 1] == ')' {
+            from = 1
+            to -= 1
+        }
+
+        var arguments: String[>..] = []
+        var depth = 0
+        var start = from
+        var quoted = false
+        var i = from
+        while i < to {
+            let c = characters[i]
+            if quoted {
+                if c == '\\' {
+                    i += 1
+                } else if c == '"' {
+                    quoted = false
+                }
+
+                i += 1
+                continue
+            }
+
+            if c == '"' {
+                quoted = true
+            } else if c == '(' || c == '[' || c == '{' {
+                depth += 1
+            } else if c == ')' || c == ']' || c == '}' {
+                depth -= 1
+            } else if c == ',' && depth == 0 {
+                arguments.append(SymbolAttribute.text(characters, start, i).trimmed())
+                start = i + 1
+            }
+
+            i += 1
+        }
+
+        let last = SymbolAttribute.text(characters, start, to).trimmed()
+        if !last.isEmpty {
+            arguments.append(last)
+        }
+
+        return arguments
+    }
+
+    static fn text(_ characters: Char[>..], _ from: Int, _ to: Int) -> String {
+        let builder = TextBuilder()
+        var i = from
+        while i < to {
+            builder.append(characters[i])
+            i += 1
+        }
+
+        return builder.build()
+    }
+
+    /// The attribute as written: 'inline(always)', without the '@'.
+    public var written: String => name + (argumentList ?? "")
+}

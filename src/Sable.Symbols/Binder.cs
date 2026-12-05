@@ -1843,6 +1843,21 @@ public sealed partial class Binder {
         return new BoundIfExpression(syntax, type ?? Core.Never, body);
     }
 
+    /// <summary>
+    ///     <c>unsafe { … }</c> where a value is wanted: the block's last line is
+    ///     its value, of the type the context asks for or else its own, and
+    ///     what the block calls is vouched for as in the statement.
+    /// </summary>
+    BoundExpression BindUnsafeExpression(UnsafeExpressionSyntax syntax, TypeSymbol? expectedType) {
+        var type = expectedType;
+        _unsafeDepth++;
+        var block = BindValueBlock(syntax.Statement.Body, ref type, "an 'unsafe' block");
+        _unsafeDepth--;
+
+        var body = Record(syntax.Statement, new BoundScopedBlock(syntax.Statement, ScopeKind.Unsafe, null, null, block));
+        return new BoundUnsafeExpression(syntax, type ?? Core.Never, body);
+    }
+
     BoundIf BindIfValue(IfStatementSyntax statement, ref TypeSymbol? type) {
         PushScope();
         var condition = BindConditionList(statement.Conditions, statement);
@@ -1880,11 +1895,12 @@ public sealed partial class Binder {
     }
 
     /// <summary>
-    ///     A branch of an <c>if</c> that gives a value: its statements, the last
+    ///     A branch of an <c>if</c> that gives a value, or an <c>unsafe</c>
+    ///     block that does (<paramref name="what" />): its statements, the last
     ///     of which is the value, converted to <paramref name="type" /> — or, if
     ///     no type is known yet, setting it.
     /// </summary>
-    BoundBlock BindValueBlock(BlockSyntax block, ref TypeSymbol? type) {
+    BoundBlock BindValueBlock(BlockSyntax block, ref TypeSymbol? type, string what = "an 'if'") {
         PushScope();
 
         var statements = ImmutableArray.CreateBuilder<BoundStatement>();
@@ -1934,7 +1950,9 @@ public sealed partial class Binder {
             _diagnostics.Error(
                 ErrorCode.ERR_BranchTypesDiffer,
                 block.Statements.Count > 0 ? block.Statements[^1].Span : block.Span,
-                "this branch gives no value: an 'if' that gives one ends each branch with it"
+                what == "an 'if'"
+                    ? "this branch gives no value: an 'if' that gives one ends each branch with it"
+                    : $"this block gives no value: {what} that gives one ends with it"
             );
         }
 
@@ -2852,6 +2870,7 @@ public sealed partial class Binder {
             TypeTestExpressionSyntax test => BindTypeTest(test),
             MatchExpressionSyntax match => BindMatch(match, expectedType),
             IfExpressionSyntax ifExpression => BindIfExpression(ifExpression, expectedType),
+            UnsafeExpressionSyntax unsafeExpression => BindUnsafeExpression(unsafeExpression, expectedType),
             ThrowExpressionSyntax throwExpression => BindThrowExpression(throwExpression),
             RangeExpressionSyntax range => BindRange(range, expectedType),
             DictionaryExpressionSyntax dictionary => BindDictionary(dictionary, expectedType),

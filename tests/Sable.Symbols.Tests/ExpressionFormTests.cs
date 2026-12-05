@@ -216,6 +216,80 @@ public sealed class ExpressionFormTests {
             """
         );
 
+    // ---- 'unsafe' as a value (#542) ---------------------------------------------
+
+    static string TypeOfUnsafe(string source) {
+        var compilation = Compilation.Create($"module M\n{source}");
+        var errors = compilation.GetAllDiagnostics().Where(static d => d.Severity == DiagnosticSeverity.Error).ToList();
+        Assert.True(errors.Count == 0, string.Join("\n", errors.Select(static e => $"{e.Id}: {e.Message}")));
+
+        var tree = compilation.SyntaxTrees[0];
+        var unsafeExpression = tree.Root.DescendantNodes().OfType<UnsafeExpressionSyntax>().First();
+        return compilation.GetSemanticModel(tree).GetTypeOf(unsafeExpression)!.ToDisplayString();
+    }
+
+    [Fact]
+    public void AnUnsafeBlockGivesItsLastLinesType() =>
+        Assert.Equal(
+            "String",
+            TypeOfUnsafe(
+                """
+                unsafe fn name() -> String { return "ann" }
+                fn f() -> String {
+                    let s = unsafe {
+                        let n = name()
+                        n + "!"
+                    }
+                    return s
+                }
+                """
+            )
+        );
+
+    [Fact]
+    public void AnUnsafeBlockTakesTheTypeTheContextAsksFor() =>
+        Assert.Equal("F64", TypeOfUnsafe("fn f() -> F64 {\n    let x: F64 = unsafe { 3 }\n    return x\n}"));
+
+    [Fact]
+    public void AnUnsafeFnNeedsNoMoreUnsafeInAnUnsafeExpression() =>
+        AssertClean(
+            """
+            unsafe fn twice(_ x: Int) -> Int { return x * 2 }
+            fn f() -> Int {
+                let g = unsafe { twice }
+                return unsafe { twice(2) } + g(1)
+            }
+            """
+        );
+
+    [Fact]
+    public void OutsideTheExpressionAnUnsafeFnStillNeedsUnsafe() {
+        var errors = ErrorsIn(
+            """
+            unsafe fn twice(_ x: Int) -> Int { return x * 2 }
+            fn f() -> Int {
+                let a = unsafe { 1 }
+                return a + twice(2)
+            }
+            """
+        );
+        Assert.Equal(ErrorCode.ERR_UnsafeCallOutsideUnsafe, Assert.Single(errors).Code);
+    }
+
+    [Fact]
+    public void AnUnsafeBlockThatGivesNoValueIsReported() {
+        var error = Assert.Single(ErrorsIn("fn f() -> Int {\n    let a: Int = unsafe {\n        let b = 1\n    }\n    return a\n}"));
+        Assert.Equal(ErrorCode.ERR_BranchTypesDiffer, error.Code);
+        Assert.Equal("this block gives no value: an 'unsafe' block that gives one ends with it", error.Message);
+    }
+
+    [Fact]
+    public void AnUnsafeExpressionIsNotRunAtCompileTime() =>
+        Assert.Contains(
+            ErrorsIn("fn f() {\n    comptime {\n        let m = unsafe { 3 }\n    }\n}"),
+            static e => e.Message.Contains("cannot use 'unsafe'", StringComparison.Ordinal)
+        );
+
     // ---- Methods as values ------------------------------------------------------
 
     [Fact]

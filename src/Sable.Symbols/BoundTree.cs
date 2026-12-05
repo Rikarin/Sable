@@ -451,6 +451,17 @@ public sealed class BoundIfExpression(SyntaxNode syntax, TypeSymbol type, BoundI
     public override IEnumerable<BoundNode> Children => [Body];
 }
 
+/// <summary>
+///     <c>unsafe { … }</c> as a value. <see cref="Body" /> is the block, an
+///     unsafe scope, ending with an expression statement holding the value,
+///     already of <see cref="BoundExpression.Type" />, unless it always leaves.
+/// </summary>
+public sealed class BoundUnsafeExpression(SyntaxNode syntax, TypeSymbol type, BoundScopedBlock body)
+    : BoundExpression(syntax, type) {
+    public BoundScopedBlock Body { get; } = body;
+    public override IEnumerable<BoundNode> Children => [Body];
+}
+
 public sealed class BoundAssignment(
     SyntaxNode syntax,
     BoundExpression target,

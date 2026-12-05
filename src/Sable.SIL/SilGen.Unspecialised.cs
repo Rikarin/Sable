@@ -1753,7 +1753,7 @@ public sealed partial class SilGen {
                 BoundRange range => Simple(range.Type),
                 BoundLiteral { Value: null, Type: OptionalTypeSymbol } => true,
                 BoundBinaryOperator { OperatorKind: BinaryOperatorKind.Coalesce } => true,
-                BoundTuple or BoundTupleElementAccess or BoundMatch or BoundIfExpression => true,
+                BoundTuple or BoundTupleElementAccess or BoundMatch or BoundIfExpression or BoundUnsafeExpression => true,
                 // A generic struct or union of them, made where the metadata says.
                 BoundRecordExpression or BoundUnionCaseConstruction or BoundUnionCaseGroup => true,
                 BoundDictionary => true,

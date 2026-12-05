@@ -2418,6 +2418,9 @@ unsafe {
 }
 ```
 
+Where a value is wanted, an `unsafe` block gives its last line, as an `if`'s
+branch does: `let first = unsafe { p.load(as: U8.self) }`.
+
 Sable.Core's raw memory: `RawPtr<T>`, an address and the type of what is
 there (`RawPtr<Opaque>` for C's `void *`), and `NonNull<T>`, one that is not
 null; `UnsafeBuffer<T>`, a run of values that, once made, is a checked

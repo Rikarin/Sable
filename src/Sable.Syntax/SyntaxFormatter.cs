@@ -929,9 +929,11 @@ public static class SyntaxFormatter {
 
         static bool StartsOnItsOwnLine(SyntaxNode node, SyntaxKind parentKind) =>
             // 'else if' is one line: the 'if' continues the 'else'.
-            // An 'if' that gives a value stays where the value goes: 'let s = if c {'.
+            // An 'if' or 'unsafe' that gives a value stays where the value
+            // goes: 'let s = if c {', 'let p = unsafe {'.
             (node is StatementSyntax && node.Kind != SyntaxKind.Block
-                                     && parentKind is not (SyntaxKind.ElseClause or SyntaxKind.LabeledStatement or SyntaxKind.IfExpression)
+                                     && parentKind is not (SyntaxKind.ElseClause or SyntaxKind.LabeledStatement
+                                         or SyntaxKind.IfExpression or SyntaxKind.UnsafeExpression)
                                      && !(node.Parent is { } parent && IsCase(parent) && IsOneLineCase(parent))
                                      && !IsArmStatement(node))
             || IsMember(node)
@@ -1009,7 +1011,8 @@ public static class SyntaxFormatter {
                     or AccessorSyntax
                     or ExpressionSyntax
                     or MatchArmSyntax
-                    or GuardStatementSyntax => IsSimpleBlock(block) && WrittenOnOneLine(block),
+                    or GuardStatementSyntax
+                    or UnsafeStatementSyntax { Parent: UnsafeExpressionSyntax } => IsSimpleBlock(block) && WrittenOnOneLine(block),
 
                 // 'if a { return 1 } else { return 2 }': the whole chain on
                 // one line as written, each block of it one simple statement.

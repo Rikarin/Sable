@@ -305,6 +305,7 @@ public enum SyntaxKind : ushort {
     DiscardExpression = 1163,
     KeyPathExpression = 1164,
     KeyPathRootExpression = 1165,
+    UnsafeExpression = 1166,
 
     // ---- Pattern nodes (1200-1299) ----------------------------------------
     WildcardPattern = 1200,

@@ -1276,6 +1276,12 @@ internal sealed class Parser {
             case SyntaxKind.IfKeyword:
                 return new IfExpressionGreen(ParseIfStatement());
 
+            // 'let p = unsafe { f() }': an 'unsafe' block gives its last
+            // line where a value is wanted, as an 'if' does. At the start of
+            // a statement it is the statement.
+            case SyntaxKind.UnsafeKeyword when Peek(1).Kind == SyntaxKind.OpenBraceToken:
+                return new UnsafeExpressionGreen(new UnsafeStatementGreen(EatToken(), ParseBlock()));
+
             // 'case .Gap => throw e', 'x ?? throw e': where a value is wanted,
             // a 'throw' leaves instead of giving one. It takes the whole
             // expression after it, as the statement does.
@@ -1674,7 +1680,7 @@ internal sealed class Parser {
                 or SyntaxKind.CaretToken
                 or SyntaxKind.AmpersandToken => true,
             SyntaxKind.AwaitKeyword or SyntaxKind.MoveKeyword or SyntaxKind.TryKeyword => true,
-            SyntaxKind.MatchKeyword or SyntaxKind.IfKeyword or SyntaxKind.CapitalSelfKeyword => true,
+            SyntaxKind.MatchKeyword or SyntaxKind.IfKeyword or SyntaxKind.UnsafeKeyword => true,
             SyntaxKind.OpenBraceToken or SyntaxKind.DollarToken or SyntaxKind.BackslashToken => true,
             _ => IsSoftKeyword(kind),
         };

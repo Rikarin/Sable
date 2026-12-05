@@ -527,6 +527,23 @@ public sealed class StatementParserTests {
         Assert.IsType<IfStatementSyntax>(ifExpression.Statement.ElseClause!.Body);
     }
 
+    // #542: grammar.ebnf's PrimaryExpr has '"unsafe" Block'.
+    [Fact]
+    public void AnUnsafeBlockWhereAValueIsWantedIsAnExpression() {
+        var root = ParseRoot("let z = unsafe { 3 }");
+        var declaration = Assert.IsType<LocalDeclarationStatementSyntax>(root);
+        var unsafeExpression = Assert.IsType<UnsafeExpressionSyntax>(declaration.Declarator.Initializer!.Value);
+        Assert.Equal(SyntaxKind.UnsafeKeyword, unsafeExpression.Statement.UnsafeKeyword.Kind);
+        Assert.Single(unsafeExpression.Statement.Body.Statements);
+
+        var returned = Assert.IsType<ReturnStatementSyntax>(ParseRoot("return unsafe { f() } + 1"));
+        Assert.IsType<UnsafeExpressionSyntax>(Assert.IsType<BinaryExpressionSyntax>(returned.Expression).Left);
+    }
+
+    [Fact]
+    public void AnUnsafeBlockAtAStatementsStartIsTheStatement() =>
+        Assert.IsType<UnsafeStatementSyntax>(ParseRoot("unsafe { f() }"));
+
     [Fact]
     public void AThrowWhereAValueIsWantedIsAnExpressionTakingAllAfterIt() {
         var root = ParseRoot("let n = o ?? throw Failure.Missing(a + b)");

@@ -81,7 +81,7 @@ public sealed class SyntaxGeneratorTests {
     [InlineData("@syntax\nunion U { @category A(x: SyntaxToken) }", "'@category' names a category or more")]
     [InlineData("@syntax\nunion U { @trivia A(x: SyntaxToken) }", "'@trivia' is a kind of trivia, which has no slots; 'A' has them")]
     [InlineData("@syntax\nunion U { A(SyntaxToken) }", "each slot of 'A' has a label: its accessor's name")]
-    [InlineData("@syntax\nunion U { A(x: Int) }", "the slot 'x' of 'A' is of 'Int', which is neither a kind of node of 'U' nor one of its categories")]
+    [InlineData("@syntax\nunion U { A(x: Int) }", "the slot 'x' of 'A' is of 'Int', which is neither a kind of node of 'U', one of its categories nor 'SyntaxNode'")]
     [InlineData("@syntax\nunion U { A(x: SyntaxList<ASyntax>?) }", "the slot 'x' of 'A' is 'SyntaxList<ASyntax>?': a slot is 'SyntaxToken', a view, 'SyntaxList<View>', 'SeparatedSyntaxList<View>' or 'SyntaxTokenList', a token or a view optional")]
     [InlineData("@syntax\nunion U { A(x: SyntaxTokenList?) }", "the slot 'x' of 'A' is 'SyntaxTokenList?'")]
     [InlineData("@syntax\nunion U { @kinds(\"B\") A }", "'@kinds' names the kinds of a node that share its view; 'A' is a token")]

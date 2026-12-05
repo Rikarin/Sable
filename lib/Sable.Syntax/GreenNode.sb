@@ -49,16 +49,11 @@ public final class GreenNode: Sendable {
     // finding one is not a sum of those before it; empty for a smaller one.
     let offsets: I32[>..]
 
-    /// What is attached to it to find it again (SyntaxAnnotation): kept
-    /// through rewrites and edits that keep it, and by a reparse that reuses
-    /// it. Not part of what it is: equivalence ignores them.
-    public let annotations: SyntaxAnnotation[>..]
+    // What few nodes have: annotations, diagnostics and a token's value,
+    // kept apart so that a node without them is smaller.
+    let extra: GreenExtra?
 
-    /// The errors found here, relative to its start, its trivia counted:
-    /// its own, not its children's.
-    public let ownDiagnostics: SyntaxDiagnostic[>..]
-
-    init(kind: U16, width: Int, text: String, shape: GreenShape, marks: GreenMarks, children: GreenNode?[>..], leading: GreenNode[>..], trailing: GreenNode[>..], diagnostics: SyntaxDiagnostic[>..], offsets: I32[>..] = [], annotations: SyntaxAnnotation[>..] = []) {
+    init(kind: U16, width: Int, text: String, shape: GreenShape, marks: GreenMarks, children: GreenNode?[>..], leading: GreenNode[>..], trailing: GreenNode[>..], diagnostics: SyntaxDiagnostic[>..], offsets: I32[>..] = [], annotations: SyntaxAnnotation[>..] = [], value: SyntaxValue? = none) {
         self.kind = kind
         self.width = width
         self.text = text
@@ -67,10 +62,40 @@ public final class GreenNode: Sendable {
         self.children = children
         self.leading = leading
         self.trailing = trailing
-        self.ownDiagnostics = diagnostics
         self.offsets = offsets
-        self.annotations = annotations
+        self.extra = annotations.isEmpty && diagnostics.isEmpty && value == none ? none : GreenExtra(annotations: annotations, diagnostics: diagnostics, value: value)
     }
+
+    /// What is attached to it to find it again (SyntaxAnnotation): kept
+    /// through rewrites and edits that keep it, and by a reparse that reuses
+    /// it. Not part of what it is: equivalence ignores them.
+    public var annotations: SyntaxAnnotation[>..] => extra?.annotations ?? []
+
+    /// The errors found here, relative to its start, its trivia counted:
+    /// its own, not its children's.
+    public var ownDiagnostics: SyntaxDiagnostic[>..] => extra?.diagnostics ?? []
+
+    /// What a token stands for, as its language reads its text: a literal's
+    /// number, a string's text with its escapes done. None for a token that
+    /// stands for nothing but itself, and for a node or trivia.
+    ///
+    /// ```sable
+    /// let three = GreenNode.token(5, "0x3", value: .Integer(3))
+    /// assert(three.value == .Integer(3) && three.text == "0x3")
+    /// assert(GreenNode.token(1, "x").value == none)
+    /// ```
+    public var value: SyntaxValue? => extra?.value
+
+    /// Whether the token is flagged: one bit a language gives a meaning, as
+    /// Sable's 'a statement ends after it'. Kept with the token's trivia
+    /// changed, and part of what it is.
+    ///
+    /// ```sable
+    /// let end = GreenNode.token(1, "x", flagged: true)
+    /// assert(end.isFlagged && !end.flagged(false).isFlagged)
+    /// assert(end.withTrivia(leading: [GreenNode.trivia(9, " ")], trailing: []).isFlagged)
+    /// ```
+    public var isFlagged: Bool => marks.contains(.Flagged)
 
     /// How many slots a node has before it keeps their offsets: a list
     /// longer than that is indexed in constant time.
@@ -78,10 +103,11 @@ public final class GreenNode: Sendable {
 
     // ---- Making them ------------------------------------------------------
 
-    /// A token: its text, and the trivia before and after it.
-    public static fn token(_ kind: U16, _ text: String, leading: GreenNode[>..] = [], trailing: GreenNode[>..] = [], diagnostics: SyntaxDiagnostic[>..] = []) -> GreenNode {
+    /// A token: its text, the trivia before and after it, what it stands
+    /// for (`value`) and whether it is flagged (`isFlagged`).
+    public static fn token(_ kind: U16, _ text: String, leading: GreenNode[>..] = [], trailing: GreenNode[>..] = [], diagnostics: SyntaxDiagnostic[>..] = [], value: SyntaxValue? = none, flagged: Bool = false) -> GreenNode {
         var width = text.utf8Count
-        var marks: GreenMarks = []
+        var marks: GreenMarks = flagged ? .Flagged : []
         for piece in leading {
             precondition(piece.isTrivia, "a token's leading trivia is trivia")
             width += piece.width
@@ -98,18 +124,37 @@ public final class GreenNode: Sendable {
             marks = marks | .Diagnostics
         }
 
-        return GreenNode(kind: kind, width: width, text: text, shape: .Token, marks: marks, children: [], leading: leading, trailing: trailing, diagnostics: diagnostics)
+        return GreenNode(kind: kind, width: width, text: text, shape: .Token, marks: marks, children: [], leading: leading, trailing: trailing, diagnostics: diagnostics, value: value)
     }
 
     /// A token the text does not have, where the parser expected one: no
-    /// text, no width, and usually a diagnostic that says what was expected.
-    public static fn missing(_ kind: U16, diagnostics: SyntaxDiagnostic[>..] = []) -> GreenNode {
+    /// text, and usually a diagnostic that says what was expected. It has no
+    /// width but its trivia's, which is text the parser kept with it.
+    ///
+    /// ```sable
+    /// let close = GreenNode.missing(3, leading: [GreenNode.trivia(9, " ")])
+    /// assert(close.isMissing && close.text == "" && close.width == 1)
+    /// ```
+    public static fn missing(_ kind: U16, leading: GreenNode[>..] = [], trailing: GreenNode[>..] = [], diagnostics: SyntaxDiagnostic[>..] = []) -> GreenNode {
+        var width = 0
         var marks: GreenMarks = .Missing
+        for piece in leading {
+            precondition(piece.isTrivia, "a token's leading trivia is trivia")
+            width += piece.width
+            marks = marks | piece.inherited
+        }
+
+        for piece in trailing {
+            precondition(piece.isTrivia, "a token's trailing trivia is trivia")
+            width += piece.width
+            marks = marks | piece.inherited
+        }
+
         if !diagnostics.isEmpty {
             marks = marks | .Diagnostics
         }
 
-        return GreenNode(kind: kind, width: 0, text: "", shape: .Token, marks: marks, children: [], leading: [], trailing: [], diagnostics: diagnostics)
+        return GreenNode(kind: kind, width: width, text: "", shape: .Token, marks: marks, children: [], leading: leading, trailing: trailing, diagnostics: diagnostics)
     }
 
     /// A piece of trivia: what a token carries that is not part of the
@@ -199,7 +244,7 @@ public final class GreenNode: Sendable {
         var all = ownDiagnostics
         all.append(contentsOf: more)
         let marks = more.isEmpty ? self.marks : self.marks | .Diagnostics
-        return GreenNode(kind: kind, width: width, text: text, shape: shape, marks: marks, children: children, leading: leading, trailing: trailing, diagnostics: all, offsets: offsets, annotations: annotations)
+        return GreenNode(kind: kind, width: width, text: text, shape: shape, marks: marks, children: children, leading: leading, trailing: trailing, diagnostics: all, offsets: offsets, annotations: annotations, value: value)
     }
 
     /// The same node with another child in one slot: none takes it away.
@@ -222,14 +267,25 @@ public final class GreenNode: Sendable {
         return GreenNode.node(kind, slots, diagnostics: ownDiagnostics).carrying(annotations)
     }
 
-    /// The same token with other trivia.
+    /// The same token with other trivia, its value and flag kept.
     public fn withTrivia(leading: GreenNode[>..], trailing: GreenNode[>..]) -> GreenNode {
         precondition(isToken, "only a token has trivia")
         if isMissing {
             return self
         }
 
-        return GreenNode.token(kind, text, leading: leading, trailing: trailing, diagnostics: ownDiagnostics).carrying(annotations)
+        return GreenNode.token(kind, text, leading: leading, trailing: trailing, diagnostics: ownDiagnostics, value: value, flagged: isFlagged).carrying(annotations)
+    }
+
+    /// The same token flagged or not: itself if it is already.
+    public fn flagged(_ on: Bool) -> GreenNode {
+        precondition(isToken, "only a token is flagged")
+        if on == isFlagged {
+            return self
+        }
+
+        let marks = on ? self.marks | .Flagged : self.marks & ~GreenMarks.Flagged
+        return GreenNode(kind: kind, width: width, text: text, shape: shape, marks: marks, children: children, leading: leading, trailing: trailing, diagnostics: ownDiagnostics, offsets: offsets, annotations: annotations, value: value)
     }
 
     /// The same node, token or piece of trivia with those annotations as well
@@ -275,14 +331,14 @@ public final class GreenNode: Sendable {
         }
 
         var marks: GreenMarks = all.isEmpty ? [] : .Annotations
-        let kept: GreenMarks[>..] = [.Missing, .ContainsMissing, .Diagnostics, .ContainsDiagnostics, .ContainsAnnotations, .Elastic, .Structured, .ContainsStructured]
+        let kept: GreenMarks[>..] = [.Missing, .ContainsMissing, .Diagnostics, .ContainsDiagnostics, .ContainsAnnotations, .Elastic, .Structured, .ContainsStructured, .Flagged]
         for flag in kept {
             if self.marks.contains(flag) {
                 marks = marks | flag
             }
         }
 
-        return GreenNode(kind: kind, width: width, text: text, shape: shape, marks: marks, children: children, leading: leading, trailing: trailing, diagnostics: ownDiagnostics, offsets: offsets, annotations: all)
+        return GreenNode(kind: kind, width: width, text: text, shape: shape, marks: marks, children: children, leading: leading, trailing: trailing, diagnostics: ownDiagnostics, offsets: offsets, annotations: all, value: value)
     }
 
     // ---- What it is -------------------------------------------------------
@@ -542,8 +598,9 @@ public final class GreenNode: Sendable {
         }
     }
 
-    /// Whether the two are the same tree: kinds, texts, trivia, slots and
-    /// diagnostics alike, whether or not they are the same objects. Ignoring
+    /// Whether the two are the same tree: kinds, texts, values, flags,
+    /// trivia, slots and diagnostics alike, whether or not they are the same
+    /// objects. Ignoring
     /// trivia, the two are the same tokens in the same nodes however they
     /// are spaced and commented: kinds, texts, missing tokens and slots
     /// alike, and neither trivia nor diagnostics (which are placed by the
@@ -569,7 +626,7 @@ public final class GreenNode: Sendable {
                 return false
             }
         } else {
-            if width != other.width || isMissing != other.isMissing || containsMissing != other.containsMissing || containsDiagnostics != other.containsDiagnostics || ownDiagnostics != other.ownDiagnostics {
+            if width != other.width || isMissing != other.isMissing || isFlagged != other.isFlagged || containsMissing != other.containsMissing || containsDiagnostics != other.containsDiagnostics || ownDiagnostics != other.ownDiagnostics || value != other.value {
                 return false
             }
 
@@ -685,4 +742,36 @@ enum GreenMarks: U16 {
     Elastic = 64
     Structured = 128
     ContainsStructured = 256
+    Flagged = 512
+}
+
+// What few GreenNodes carry.
+@immutable
+final class GreenExtra: Sendable {
+    let annotations: SyntaxAnnotation[>..]
+    let diagnostics: SyntaxDiagnostic[>..]
+    let value: SyntaxValue?
+
+    init(annotations: SyntaxAnnotation[>..], diagnostics: SyntaxDiagnostic[>..], value: SyntaxValue?) {
+        self.annotations = annotations
+        self.diagnostics = diagnostics
+        self.value = value
+    }
+}
+
+/// What a token stands for (`GreenNode.value`): a literal's number, text or
+/// character, or a truth value.
+///
+/// ```sable
+/// let value: SyntaxValue = .Text("a\nb")
+/// assert(value == .Text("a\nb") && value != .Integer(1))
+/// ```
+@frozen
+@derive(Equatable, Hashable, Debug)
+public union SyntaxValue: Sendable {
+    Boolean(Bool)
+    Integer(U128)
+    Float(F64)
+    Text(String)
+    Character(Char)
 }

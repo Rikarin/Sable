@@ -429,4 +429,52 @@ public sealed class LifetimeTests {
                 )
             ).Stdout
         );
+    /// <summary>
+    ///     A type parameter bounded by <c>AnyObject</c> (#578): held weakly in
+    ///     a generic struct and class, compared with <c>===</c>, and keyed by
+    ///     its <c>ObjectIdentity</c> — the same object the same identity, a
+    ///     weak one none once its object goes, natively and interpreted.
+    /// </summary>
+    [Fact]
+    public void AnObjectOfATypeParameterIsHeldWeaklyAndKeyedByIdentity() =>
+        Assert.Equal(
+            "true true false\ntrue false\n5 -1\ntrue true true\n",
+            AssertAgree(
+                Program(
+                    """
+                    class Node {
+                        var n: Int
+                        init(_ n: Int) { self.n = n }
+                    }
+
+                    struct Entry<K: AnyObject> {
+                        weak var held: K? = none
+                    }
+
+                    class Holder<T: AnyObject> {
+                        weak var held: T? = none
+                        init(_ held: T) { self.held = held }
+                        fn holds(_ other: T) -> Bool => held === other
+                    }
+
+                    fn same<T: AnyObject>(_ a: T, _ b: T) -> Bool => a === b
+                    """,
+                    """
+                        var b: Node? = Node(3)
+                        let c = Node(3)
+                        let holder = Holder(b!)
+                        print("\(holder.held === b) \(holder.holds(b!)) \(holder.holds(c))")
+                        print("\(same(b!, b!) && ObjectIdentity(b!) == ObjectIdentity(b!)) \(same(b!, c) || ObjectIdentity(b!) == ObjectIdentity(c))")
+                        var index: [ObjectIdentity: Int] = [:]
+                        index[ObjectIdentity(c)] = 5
+                        print("\(index[ObjectIdentity(c)] ?? -1) \(index[ObjectIdentity(b!)] ?? -1)")
+                        var entry = Entry<Node>()
+                        entry.held = b
+                        let copy = entry
+                        b = none
+                        print("\(holder.held === none) \(entry.held === none) \(copy.held === none)")
+                    """
+                )
+            ).Stdout
+        );
 }

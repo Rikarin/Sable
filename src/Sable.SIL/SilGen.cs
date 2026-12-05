@@ -13950,6 +13950,22 @@ public sealed partial class SilGen {
                 return name == "addressEnd" ? UnitValue.Instance : made;
             }
 
+            // Where an object is: its identity, for as long as it lives (ObjectIdentity, #578).
+            if (name == "objectAddress" && call.Arguments is [var identified]) {
+                if (Borrow(identified) is not { } held) {
+                    return null;
+                }
+
+                if (held.Type is not ClassType) {
+                    End(held);
+                    return Missing(call, $"the address of a '{held.Type}', which is not an object");
+                }
+
+                var objectAt = Emit(new BuiltinInst("object_address", SilType.Int, held));
+                End(held);
+                return objectAt;
+            }
+
             if (name is "sliceAddress" or "sliceEnd" && call.Arguments is [var viewed]) {
                 if (Borrow(viewed) is not { } slice) {
                     return null;

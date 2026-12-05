@@ -751,7 +751,7 @@ public sealed partial class SemanticModel {
     void CheckReferenceKind(FieldDeclarationSyntax declaration, FieldSymbol field) {
         var span = declaration.Declarator.Span;
         switch (field.ReferenceKind) {
-            case ReferenceKind.Weak when !field.IsMutable || field.Type is not OptionalTypeSymbol { UnderlyingType.TypeKind: TypeKind.Class }:
+            case ReferenceKind.Weak when !field.IsMutable || field.Type is not OptionalTypeSymbol { UnderlyingType: var weakly } || !ClassBound.Is(weakly):
                 _diagnostics.Add(Diagnostic.Error(
                     ErrorCode.ERR_WeakNeedsOptionalClass,
                     span,
@@ -760,7 +760,7 @@ public sealed partial class SemanticModel {
                 ));
                 break;
 
-            case ReferenceKind.Unowned when field.Type.TypeKind != TypeKind.Class:
+            case ReferenceKind.Unowned when !ClassBound.Is(field.Type):
                 _diagnostics.Add(Diagnostic.Error(
                     ErrorCode.ERR_UnownedNeedsClass,
                     span,

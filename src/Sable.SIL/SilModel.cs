@@ -2859,6 +2859,11 @@ public static class SilBuiltins {
             return operands is [var value] ? new([value], SilType.Unit) : null;
         }
 
+        // 'ObjectIdentity(object)': where the object is, as an Int (#578).
+        if (name == "object_address") {
+            return operands is [ClassType] ? new([operands[0]], SilType.Int) : null;
+        }
+
         // 'a === b': whether two references are to the one object.
         if (name == "ref_identical") {
             return operands is [ClassType, ClassType] ? new([operands[0], operands[1]], SilType.Bool) : null;

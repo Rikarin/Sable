@@ -2009,6 +2009,15 @@ room (`benchmarks/library/small-vec`).
   randomised hashing rather than SipHash's keyed-PRF guarantee, which costs
   about 40% on string-keyed maps (`map-string`, measured) and was not
   taken.
+- **Identity.** An object is a key by identity through `ObjectIdentity`
+  (`lib/Sable.Core/ObjectIdentity.sb`, #578): its address, the builtin
+  `object_address` (a `ptrtoint` natively; in the interpreter a number given
+  each object when first asked, 16 apart), equal exactly when `===` is and
+  hashed as an Int. It does not keep the object, so an address may be given
+  again once its object is gone. `WeakKeyDictionary` (Sable.Collections),
+  ConditionalWeakTable's role, keys an `[ObjectIdentity: …]` by it and holds
+  each key `weak`, checking the key is still the object on each lookup;
+  gone keys' values are swept out as adding doubles the table.
 
 `Sable.Core` reaches the runtime through `@builtin("name")`: a bodiless
 declaration, allowed only in the standard library (`Sable.Core` and the

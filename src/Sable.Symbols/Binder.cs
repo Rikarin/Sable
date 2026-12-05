@@ -9180,7 +9180,7 @@ public sealed partial class Binder {
 
         var weak = kind == CaptureKind.Weak;
         var objectType = weak && value.Type is OptionalTypeSymbol optional ? optional.UnderlyingType : value.Type;
-        if (objectType.TypeKind is not (TypeKind.Class or TypeKind.Actor)) {
+        if (!ClassBound.Is(objectType)) {
             _diagnostics.Error(
                 weak ? ErrorCode.ERR_WeakNeedsOptionalClass : ErrorCode.ERR_UnownedNeedsClass,
                 item.Span,
@@ -11090,7 +11090,7 @@ public sealed partial class Binder {
     /// </summary>
     static bool IsIdentityOperand(TypeSymbol type) =>
         (type is OptionalTypeSymbol optional ? optional.UnderlyingType : type) is var held
-        && (held.IsReferenceType || held is TypeParameterSymbol parameter && parameter.Constraints.Any(static c => c is NamedTypeSymbol { IsReferenceType: true }));
+        && ClassBound.Is(held);
 
     bool IsBuiltinOperand(TypeSymbol type) =>
         Core.IsNumeric(type) || type.Equals(Core.String) || type.Equals(Core.Bool) || type.Equals(Core.Char)

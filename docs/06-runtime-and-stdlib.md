@@ -4723,7 +4723,8 @@ composes with generics (`@derive(Equatable)` on `Pair<T, U>` yields a
 conditional conformance `where T: Equatable, U: Equatable`).
 
 `Serializable` writes a struct as an object of its fields, an enum as its
-case's name, and a union's case tagged externally (`{"Circle": {"radius":
+case's name (a `@flags` enum as the integer it is, any set of its bits read
+back), and a union's case tagged externally (`{"Circle": {"radius":
 1}}`, a case that carries nothing as its bare name) unless the type says
 otherwise; a payload of one unlabelled value is that value, of labelled
 values an object, of several unlabelled ones an array. `@serialize` tunes

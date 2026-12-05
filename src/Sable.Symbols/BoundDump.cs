@@ -18,11 +18,11 @@ namespace Sable.Symbols;
 public static class BoundDump {
     /// <summary>Each of the file's bound bodies, under a line that names what owns it.</summary>
     public static string Of(SemanticModel model, string text) {
-        var offsets = new SyntaxDump.Utf8Offsets(text);
+        var offsets = new Offsets(model.SyntaxTree.Root, text);
         var builder = new StringBuilder();
         foreach (var (owner, node) in model.GetBoundRoots()) {
             builder.Append(node is BoundBlock ? "body " : "initializer ").Append(owner.Kind).Append(' ');
-            SyntaxDump.Span(builder, offsets, owner.Span.Start, owner.Span.End);
+            SyntaxDump.Span(builder, offsets.For(owner), owner.Span.Start, owner.Span.End);
             if (Owner(model, owner) is { } symbol) {
                 builder.Append(' ').Append(symbol);
             }
@@ -37,7 +37,7 @@ public static class BoundDump {
     static Symbol? Owner(SemanticModel model, SyntaxNode owner) =>
         owner is AccessorSyntax accessor ? model.GetAccessorSymbol(accessor) : model.GetSymbolOf(owner);
 
-    static void Write(StringBuilder builder, BoundNode node, int depth, SyntaxDump.Utf8Offsets offsets) {
+    static void Write(StringBuilder builder, BoundNode node, int depth, Offsets offsets) {
         Line(builder, depth, Kind(node), node.Syntax, offsets);
         switch (node) {
             case BoundExpression expression:
@@ -96,16 +96,16 @@ public static class BoundDump {
         }
     }
 
-    static void Line(StringBuilder builder, int depth, string kind, SyntaxNode syntax, SyntaxDump.Utf8Offsets offsets) {
+    static void Line(StringBuilder builder, int depth, string kind, SyntaxNode syntax, Offsets offsets) {
         builder.Append(' ', depth * 2).Append(kind).Append(' ');
-        SyntaxDump.Span(builder, offsets, syntax.Span.Start, syntax.Span.End);
+        SyntaxDump.Span(builder, offsets.For(syntax), syntax.Span.Start, syntax.Span.End);
     }
 
     /// <summary>The node's class without 'Bound': <c>Call</c>, <c>LocalDeclaration</c>.</summary>
     static string Kind(BoundNode node) => node.GetType().Name["Bound".Length..];
 
     /// <summary>What the node settled, after its type.</summary>
-    static void Details(StringBuilder builder, BoundNode node, SyntaxDump.Utf8Offsets offsets) {
+    static void Details(StringBuilder builder, BoundNode node, Offsets offsets) {
         switch (node) {
             case BoundLiteral literal:
                 builder.Append(' ');
@@ -303,12 +303,40 @@ public static class BoundDump {
     }
 
     /// <summary>A local, by its name and where it is declared: two of one name are two locals.</summary>
-    static void Local(StringBuilder builder, LocalSymbol local, SyntaxDump.Utf8Offsets offsets) {
+    static void Local(StringBuilder builder, LocalSymbol local, Offsets offsets) {
         builder.Append(local.Name).Append('@');
         if (local.DeclaringSyntax is [var declaration, ..]) {
-            builder.Append(offsets.Of(declaration.Span.Start).ToString(CultureInfo.InvariantCulture));
+            builder.Append(offsets.For(declaration).Of(declaration.Span.Start).ToString(CultureInfo.InvariantCulture));
         } else {
             builder.Append('-');
+        }
+    }
+
+    /// <summary>
+    ///     The UTF-8 offsets of the file dumped, and of any other a node comes
+    ///     from — a default argument is bound from the library file that
+    ///     declares it — each node's read in its own file's text.
+    /// </summary>
+    sealed class Offsets(SyntaxNode root, string text) {
+        readonly SyntaxDump.Utf8Offsets _own = new(text);
+        readonly Dictionary<SyntaxNode, SyntaxDump.Utf8Offsets> _others = new(ReferenceEqualityComparer.Instance);
+
+        public SyntaxDump.Utf8Offsets For(SyntaxNode node) {
+            var top = node;
+            while (top.Parent is { } parent) {
+                top = parent;
+            }
+
+            if (ReferenceEquals(top, root)) {
+                return _own;
+            }
+
+            if (!_others.TryGetValue(top, out var offsets)) {
+                offsets = new SyntaxDump.Utf8Offsets(top.ToFullString());
+                _others[top] = offsets;
+            }
+
+            return offsets;
         }
     }
 }

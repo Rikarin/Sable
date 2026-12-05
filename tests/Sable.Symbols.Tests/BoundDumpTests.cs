@@ -94,4 +94,17 @@ public sealed class BoundDumpTests {
         Assert.Contains("      LocalAccess 49..51 : Int é@26\n", dump, StringComparison.Ordinal);
         Assert.Contains("        LocalAccess 60..61 : Int x@41\n", dump, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void ANodeFromAnotherFileIsPlacedInThatFilesBytes() {
+        // The default is bound where it is declared: in 'other.sb', where
+        // 'é' before it is two bytes, and not in the short file dumped.
+        const string other = "module Probe\n// é\nfn f(_ n: Int = 12345) {\n}\n";
+        const string probe = "module Probe\nfn g() {\n    f()\n}\n";
+        var declaring = SyntaxTree.Parse(new(other, "other.sb"));
+        var tree = SyntaxTree.Parse(new(probe, "probe.sb"));
+        var compilation = Compilation.Create([declaring, tree]);
+        var dump = BoundDump.Of(compilation.GetSemanticModel(tree), probe);
+        Assert.Contains(" Literal 35..40 : Int integer 12345\n", dump, StringComparison.Ordinal);
+    }
 }

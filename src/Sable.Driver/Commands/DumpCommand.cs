@@ -217,6 +217,13 @@ public sealed class DumpCommand : Command {
         var compilation = Compilation.Create([..program, ..Library.For(program)]);
         output.Append(SymbolInterface.WriteText([compilation.GetFileScope(tree).Module], compilation.Modules));
         var text = tree.Text.Text;
+
+        // A related place in another file, the library's say, is written in
+        // that file's offsets.
+        var texts = new Dictionary<SyntaxNode, string>(ReferenceEqualityComparer.Instance);
+        foreach (var each in compilation.SyntaxTrees) {
+            texts[each.Root] = each.Text.Text;
+        }
         var diagnostics = compilation.GetDiagnostics()
             .OrderBy(static d => d.Span.Start)
             .ThenBy(static d => d.Span.Length)
@@ -224,7 +231,7 @@ public sealed class DumpCommand : Command {
             .ThenBy(static d => d.Message, StringComparer.Ordinal);
         foreach (var diagnostic in diagnostics) {
             output.Append(diagnostic.Span.End <= text.Length
-                ? SyntaxDump.Diagnostic(diagnostic, text)
+                ? SyntaxDump.Diagnostic(diagnostic, text, root => texts.GetValueOrDefault(root))
                 : $"{diagnostic.Severity.ToString().ToLowerInvariant()} {diagnostic.Id} elsewhere {diagnostic.Message}").Append('\n');
         }
     }

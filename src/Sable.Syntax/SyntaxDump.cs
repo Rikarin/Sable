@@ -36,7 +36,7 @@ public static class SyntaxDump {
         var offsets = new Utf8Offsets(tree.Text.Text);
         Write(builder, tree.Root.Green, 0, 0, offsets);
         foreach (var diagnostic in tree.Diagnostics) {
-            builder.Append(Diagnostic(diagnostic, offsets)).Append('\n');
+            builder.Append(Diagnostic(diagnostic, offsets, null)).Append('\n');
         }
 
         return builder.ToString();
@@ -59,7 +59,7 @@ public static class SyntaxDump {
         }
 
         foreach (var diagnostic in diagnostics) {
-            builder.Append(Diagnostic(diagnostic, offsets)).Append('\n');
+            builder.Append(Diagnostic(diagnostic, offsets, null)).Append('\n');
         }
 
         return builder.ToString();
@@ -69,9 +69,18 @@ public static class SyntaxDump {
     ///     A diagnostic as a line: its severity, code, span in UTF-8 bytes and
     ///     message, then each related place as <c>  related start..end message</c>.
     /// </summary>
-    public static string Diagnostic(Diagnostic diagnostic, string text) => Diagnostic(diagnostic, new Utf8Offsets(text));
+    public static string Diagnostic(Diagnostic diagnostic, string text) => Diagnostic(diagnostic, new Utf8Offsets(text), null);
 
-    static string Diagnostic(Diagnostic diagnostic, Utf8Offsets offsets) {
+    /// <summary>
+    ///     As <see cref="Diagnostic(Sable.Syntax.Diagnostic, string)" />, with each
+    ///     related place in a file of its own in that file's UTF-8 offsets:
+    ///     <paramref name="textOf" /> gives the text of the file whose root a
+    ///     place's anchor is under, or null for <paramref name="text" />'s.
+    /// </summary>
+    public static string Diagnostic(Diagnostic diagnostic, string text, Func<SyntaxNode, string?> textOf) =>
+        Diagnostic(diagnostic, new Utf8Offsets(text), textOf);
+
+    static string Diagnostic(Diagnostic diagnostic, Utf8Offsets offsets, Func<SyntaxNode, string?>? textOf) {
         var builder = new StringBuilder();
         builder.Append(diagnostic.Severity switch {
             DiagnosticSeverity.Error => "error",
@@ -84,12 +93,23 @@ public static class SyntaxDump {
         Quote(builder, diagnostic.Message);
         foreach (var related in diagnostic.Related) {
             builder.Append("\n  related ");
-            Span(builder, offsets, related.Span.Start, related.Span.End);
+            var relatedOffsets = related.Anchor is { } anchor && textOf?.Invoke(RootOf(anchor)) is { } other
+                ? new Utf8Offsets(other)
+                : offsets;
+            Span(builder, relatedOffsets, related.Span.Start, related.Span.End);
             builder.Append(' ');
             Quote(builder, related.Message);
         }
 
         return builder.ToString();
+    }
+
+    static SyntaxNode RootOf(SyntaxNode node) {
+        while (node.Parent is { } parent) {
+            node = parent;
+        }
+
+        return node;
     }
 
     static void Write(StringBuilder builder, GreenNode? node, int position, int depth, Utf8Offsets offsets) {

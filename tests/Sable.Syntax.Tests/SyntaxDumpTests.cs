@@ -70,6 +70,22 @@ public sealed class SyntaxDumpTests {
     }
 
     [Fact]
+    public void ARelatedPlaceInAnotherFileIsInThatFilesBytes() {
+        // 'é' is one UTF-16 unit and two UTF-8 bytes, so 'b' is at 9 in the
+        // other file's units and 10 in its bytes; the main file is ASCII.
+        var main = SyntaxTree.Parse("let a = 1\n");
+        var other = SyntaxTree.Parse("// é\nlet b = 2\n");
+        var anchor = other.Root.DescendantNodes().First(static n => n.Span.Start == 9);
+        var diagnostic = new Diagnostic(ErrorCode.ERR_DuplicateDeclaration, DiagnosticSeverity.Error, new TextSpan(4, 1), "m")
+            .WithRelated(new DiagnosticLocation(anchor, new TextSpan(9, 1), "there"));
+
+        Assert.Equal($"error {diagnostic.Id} 4..5 \"m\"\n  related 10..11 \"there\"",
+            SyntaxDump.Diagnostic(diagnostic, main.Text.Text, root => ReferenceEquals(root, other.Root) ? other.Text.Text : null));
+        // Without the other file's text, the place is read as the main file's.
+        Assert.Contains("related 9..10", SyntaxDump.Diagnostic(diagnostic, main.Text.Text));
+    }
+
+    [Fact]
     public void AMissingTokenSaysSo() {
         var dump = SyntaxDump.Of(SyntaxTree.Parse("let = 1\n"));
         Assert.Contains("IdentifierToken 4..4 \"\" missing", dump);

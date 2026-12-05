@@ -63,6 +63,25 @@ public enum Spread: Sendable {
     }
 }
 
+/// How a gradient mixes the colours of two stops between them.
+///
+/// ```sable
+/// let stops: GradientStop[>..] = [GradientStop(0, Color(r: 1, g: 0, b: 0, a: 0)), GradientStop(1, Color.blue)]
+/// let mixed = LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 2, y: 0), stops: stops)
+/// let straight = LinearGradient(from: PointF(x: 0, y: 0), to: PointF(x: 2, y: 0), stops: stops, interpolation: .Straight)
+/// assert(mixed.color(at: PointF(x: 1, y: 0)).r == 0 && straight.color(at: PointF(x: 1, y: 0)).r == 0.5)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum GradientInterpolation: Sendable {
+    /// Premultiplied, as CSS mixes them: a transparent stop's colour does
+    /// not show.
+    Premultiplied
+
+    /// Each channel apart from the alpha, as SVG 1.1, PDF and resvg mix
+    /// them.
+    Straight
+}
+
 /// A colour of a gradient and where along it, from 0 to 1, it is.
 ///
 /// ```sable
@@ -108,17 +127,21 @@ public struct LinearGradient: Sendable {
     /// What moves the gradient's coordinates to the path's.
     public var transform: Matrix3x2
 
+    /// How the colours are mixed between the stops.
+    public var interpolation: GradientInterpolation
+
     /// The gradient from `start` to `end`.
-    public init(from start: PointF, to end: PointF, stops: GradientStop[>..], spread: Spread = .Pad, transform: Matrix3x2 = Matrix3x2.identity) {
+    public init(from start: PointF, to end: PointF, stops: GradientStop[>..], spread: Spread = .Pad, transform: Matrix3x2 = Matrix3x2.identity, interpolation: GradientInterpolation = .Premultiplied) {
         self.start = start
         self.end = end
         self.stops = stops
         self.spread = spread
         self.transform = transform
+        self.interpolation = interpolation
     }
 
     /// The colour at the point, in the gradient's coordinates, interpolated
-    /// premultiplied.
+    /// as `interpolation` says.
     public fn color(at point: PointF) -> Color {
         let shader = Shader(.Linear(self), Matrix3x2.identity, 1)
         return shader.colorAt(point.x, point.y)
@@ -160,9 +183,12 @@ public struct RadialGradient: Sendable {
     /// What moves the gradient's coordinates to the path's.
     public var transform: Matrix3x2
 
+    /// How the colours are mixed between the stops.
+    public var interpolation: GradientInterpolation
+
     /// The gradient out from the focus (the centre unless given) to the
     /// circle.
-    public init(center: PointF, radius: F32, focus: PointF? = none, focalRadius: F32 = 0, stops: GradientStop[>..], spread: Spread = .Pad, transform: Matrix3x2 = Matrix3x2.identity) {
+    public init(center: PointF, radius: F32, focus: PointF? = none, focalRadius: F32 = 0, stops: GradientStop[>..], spread: Spread = .Pad, transform: Matrix3x2 = Matrix3x2.identity, interpolation: GradientInterpolation = .Premultiplied) {
         self.center = center
         self.radius = radius
         self.focus = focus ?? center
@@ -170,6 +196,7 @@ public struct RadialGradient: Sendable {
         self.stops = stops
         self.spread = spread
         self.transform = transform
+        self.interpolation = interpolation
     }
 
     /// The colour at the point, in the gradient's coordinates: transparent
@@ -210,14 +237,18 @@ public struct ConicGradient: Sendable {
     /// What moves the gradient's coordinates to the path's.
     public var transform: Matrix3x2
 
+    /// How the colours are mixed between the stops.
+    public var interpolation: GradientInterpolation
+
     /// The gradient round the centre.
-    public init(center: PointF, startAngle: F32 = 0, endAngle: F32? = none, stops: GradientStop[>..], spread: Spread = .Pad, transform: Matrix3x2 = Matrix3x2.identity) {
+    public init(center: PointF, startAngle: F32 = 0, endAngle: F32? = none, stops: GradientStop[>..], spread: Spread = .Pad, transform: Matrix3x2 = Matrix3x2.identity, interpolation: GradientInterpolation = .Premultiplied) {
         self.center = center
         self.startAngle = startAngle
         self.endAngle = endAngle ?? startAngle + 2 * F32.pi
         self.stops = stops
         self.spread = spread
         self.transform = transform
+        self.interpolation = interpolation
     }
 
     /// The colour at the point, in the gradient's coordinates.
@@ -235,6 +266,10 @@ public enum SamplingFilter: Sendable {
 
     /// The four pixels nearest, weighted by how near, premultiplied.
     Bilinear
+
+    /// The sixteen pixels nearest, weighted by Mitchell and Netravali's
+    /// cubic (B = C = 1/3), premultiplied, as Skia's bicubic sampling.
+    Bicubic
 }
 
 /// An image painted as a pattern: its pixel (x, y) covers the square from
@@ -301,6 +336,10 @@ struct Shader {
     var colors: F32[>..] = []
     var spread: Spread = .Pad
 
+    /// Whether the stops' colours are kept straight, and premultiplied
+    /// after they are mixed.
+    var straight: Bool = false
+
     /// What the kind needs: a linear gradient's start and its direction
     /// over its length squared; a radial one's focus, the centre less the
     /// focus, the radii, and the quadratic's a; a conic one's centre, start
@@ -336,7 +375,7 @@ struct Shader {
             case .Linear(let g) => {
                 kind = 1
                 local = g.transform
-                prepareStops(g.stops, g.spread)
+                prepareStops(g.stops, g.spread, g.interpolation)
                 let dx = g.end.x - g.start.x
                 let dy = g.end.y - g.start.y
                 let squared = dx * dx + dy * dy
@@ -353,7 +392,7 @@ struct Shader {
             case .Radial(let g) => {
                 kind = 2
                 local = g.transform
-                prepareStops(g.stops, g.spread)
+                prepareStops(g.stops, g.spread, g.interpolation)
                 p0 = g.focus.x
                 p1 = g.focus.y
                 p2 = g.center.x - g.focus.x
@@ -369,7 +408,7 @@ struct Shader {
             case .Conic(let g) => {
                 kind = 3
                 local = g.transform
-                prepareStops(g.stops, g.spread)
+                prepareStops(g.stops, g.spread, g.interpolation)
                 p0 = g.center.x
                 p1 = g.center.y
                 p2 = g.startAngle
@@ -397,12 +436,23 @@ struct Shader {
         } else {
             kind = 0
         }
+
+        // Where the image's pixels land on the device's whole, moved but
+        // not scaled, it is read pixel by pixel, as Skia reads it. The
+        // forward transform is what is tested: Skia inverts in F64, so a
+        // scale a rounding off 1 stays off 1, which an inverse in F32 can
+        // round back to it.
+        let forward = local * device
+        if kind == 4 && filter == .Bicubic && forward.m11 == 1 && forward.m22 == 1 && forward.m12 == 0 && forward.m21 == 0 {
+            filter = .Nearest
+        }
     }
 
     /// The stops in order, each offset within 0 to 1 and no less than the
     /// one before, as SVG reads them; their colours premultiplied.
-    mutating fn prepareStops(_ stops: GradientStop[>..], _ spread: Spread) {
+    mutating fn prepareStops(_ stops: GradientStop[>..], _ spread: Spread, _ interpolation: GradientInterpolation) {
         self.spread = spread
+        straight = interpolation == .Straight
         offsets.reserveCapacity(stops.count)
         colors.reserveCapacity(stops.count * 4)
         var last: F32 = 0
@@ -415,9 +465,10 @@ struct Shader {
             last = at
             offsets.append(at)
             let a = stop.color.a < 0 ? 0 : (stop.color.a > 1 ? 1 : stop.color.a)
-            colors.append(stop.color.r * a)
-            colors.append(stop.color.g * a)
-            colors.append(stop.color.b * a)
+            let k = straight ? 1 : a
+            colors.append(stop.color.r * k)
+            colors.append(stop.color.g * k)
+            colors.append(stop.color.b * k)
             colors.append(a)
         }
 
@@ -497,11 +548,11 @@ struct Shader {
         let s = spread.apply(t)
         let n = offsets.count
         if s <= offsets[0] {
-            return SIMD<F32, 4>.load(from: colors, at: 0)
+            return premultiplied(SIMD<F32, 4>.load(from: colors, at: 0))
         }
 
         if s >= offsets[n - 1] {
-            return SIMD<F32, 4>.load(from: colors, at: (n - 1) * 4)
+            return premultiplied(SIMD<F32, 4>.load(from: colors, at: (n - 1) * 4))
         }
 
         // Some offset after the first is more than s: the last is.
@@ -514,7 +565,21 @@ struct Shader {
         let f = (s - lo) / (offsets[i] - lo)
         let c0 = SIMD<F32, 4>.load(from: colors, at: (i - 1) * 4)
         let c1 = SIMD<F32, 4>.load(from: colors, at: i * 4)
-        return c0 + (c1 - c0) * f
+        return premultiplied(c0 + (c1 - c0) * f)
+    }
+
+    /// The stops' colour mixed, premultiplied where it was kept straight.
+    @inline(always)
+    fn premultiplied(_ v: SIMD<F32, 4>) -> SIMD<F32, 4> {
+        if !straight {
+            return v
+        }
+
+        var p = v
+        p[0] = v[0] * v[3]
+        p[1] = v[1] * v[3]
+        p[2] = v[2] * v[3]
+        return p
     }
 
     /// The colour, premultiplied from 0 to 1 a lane, of the paint of the
@@ -572,6 +637,10 @@ struct Shader {
 
         let u = x - 0.5
         let v = y - 0.5
+        if filter == .Bicubic {
+            return bicubic(u, v)
+        }
+
         let u0 = u.floor()
         let v0 = v.floor()
         let fx = u - u0
@@ -587,6 +656,36 @@ struct Shader {
         let w01 = (1 - fx) * fy
         let w11 = fx * fy
         return (r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11, g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11, b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11, a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11)
+    }
+
+    /// The image at the point of its coordinates less a half, from the
+    /// sixteen texels about it: each channel clamped to 0 and the alpha.
+    fn bicubic(_ u: F32, _ v: F32) -> (F32, F32, F32, F32) {
+        let u0 = u.floor()
+        let v0 = v.floor()
+        let fx = u - u0
+        let fy = v - v0
+        let ix = Int(u0)
+        let iy = Int(v0)
+        let wx = mitchellWeights(fx)
+        let wy = mitchellWeights(fy)
+        var r: F32 = 0
+        var g: F32 = 0
+        var b: F32 = 0
+        var a: F32 = 0
+        for j in 0..<4 {
+            for i in 0..<4 {
+                let w = wx[i] * wy[j]
+                let (tr, tg, tb, ta) = texel(ix - 1 + i, iy - 1 + j)
+                r += tr * w
+                g += tg * w
+                b += tb * w
+                a += ta * w
+            }
+        }
+
+        a = a.maximum(0).minimum(1)
+        return (r.maximum(0).minimum(a), g.maximum(0).minimum(a), b.maximum(0).minimum(a), a)
     }
 
     /// The colour of the device's point, premultiplied 8-bit with the
@@ -606,10 +705,46 @@ struct Shader {
         let py = x * inverse.m12 + y * inverse.m22 + inverse.m32
         // toByte's rounding and clamping, a lane each: the conversion
         // saturates, and makes NaN zero.
-        let bytes = SIMD<U8, 4>.converting(premultipliedAt(px, py, kind) * (opacity * 255) + 0.5)
+        let v = premultipliedAt(px, py, kind)
+        if straight && kind != 4 {
+            return straightBytes(v)
+        }
+
+        let bytes = SIMD<U8, 4>.converting(v * (opacity * 255) + 0.5)
         return Rgba8(r: bytes[0], g: bytes[1], b: bytes[2], a: bytes[3])
     }
+
+    /// The colour of stops mixed straight, premultiplied as an 8-bit
+    /// pipeline premultiplies it (Skia's, and so resvg's): each channel and
+    /// the alpha rounded to 8 bits first, their product divided by 256
+    /// after 255 is added.
+    fn straightBytes(_ v: SIMD<F32, 4>) -> Rgba8 {
+        let a = v[3]
+        let a8 = toByte(a * opacity * 255)
+        if !(a > 0) || a8 == 0 {
+            return Rgba8(r: 0, g: 0, b: 0, a: 0)
+        }
+
+        let k = Int(a8)
+        let r = (Int(toByte(v[0] / a * 255)) * k + 255) >> 8
+        let g = (Int(toByte(v[1] / a * 255)) * k + 255) >> 8
+        let b = (Int(toByte(v[2] / a * 255)) * k + 255) >> 8
+        return Rgba8(r: U8(r), g: U8(g), b: U8(b), a: a8)
+    }
 }
+
+/// The weights of the four texels about a point t of the way from the
+/// second to the third: Mitchell and Netravali's cubic, B = C = 1/3.
+fn mitchellWeights(_ t: F32) -> F32[4] {
+    let s = 1 - t
+    return [mitchellOuter(1 + t), mitchellInner(t), mitchellInner(s), mitchellOuter(1 + s)]
+}
+
+/// The cubic within 1 of the point.
+fn mitchellInner(_ x: F32) -> F32 => ((7 * x - 12) * x * x + 16.0 / 3) / 6
+
+/// The cubic from 1 to 2 of the point.
+fn mitchellOuter(_ x: F32) -> F32 => (((-7.0 / 3) * x + 12) * x * x - 20 * x + 32.0 / 3) / 6
 
 /// A value from 0 to 255, rounded and clamped, as a byte.
 @inline(always)

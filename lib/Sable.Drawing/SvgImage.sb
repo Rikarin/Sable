@@ -1,0 +1,195 @@
+module Sable.Drawing
+
+import Sable.Math.Geometry
+import Sable.Text
+
+/// The bytes of a `data:` URL: Base64 where it says `;base64` (white
+/// space in it allowed), else percent-encoded; and whether its media type
+/// is SVG. None for what is not one.
+fn decodeDataUrl(_ url: String) -> (U8[>..], Bool)? {
+    let bytes = url.trimmed().utf8Bytes()
+    if bytes.count < 5 || (bytes[0] | 0x20) != 0x64 || (bytes[1] | 0x20) != 0x61 || (bytes[2] | 0x20) != 0x74 || (bytes[3] | 0x20) != 0x61 || bytes[4] != 0x3A {
+        return none
+    }
+
+    var comma = 5
+    while comma < bytes.count && bytes[comma] != 0x2C {
+        comma += 1
+    }
+
+    if comma >= bytes.count {
+        return none
+    }
+
+    let meta = String.fromUtf8Lossy(bytes[5..<comma]).lowercased()
+    let svg = meta.hasPrefix("image/svg+xml")
+    if meta.hasSuffix(";base64") {
+        var clean: U8[>..] = []
+        for i in comma + 1..<bytes.count {
+            let b = bytes[i]
+            if !isCssSpace(b) {
+                clean.append(b)
+            }
+        }
+
+        do {
+            return (try Base64.decode(bytes: clean), svg)
+        } catch {
+            return none
+        }
+    }
+
+    var result: U8[>..] = []
+    var i = comma + 1
+    while i < bytes.count {
+        if bytes[i] == 0x25 && i + 2 < bytes.count {
+            if let hi = hexDigit(bytes[i + 1]), let lo = hexDigit(bytes[i + 2]) {
+                result.append(U8(hi << 4 | lo))
+                i += 3
+                continue
+            }
+        }
+
+        result.append(bytes[i])
+        i += 1
+    }
+
+    return (result, svg)
+}
+
+/// Whether the bytes are XML text rather than an image's: they start, past
+/// white space and a byte order mark, with `<`.
+fn looksLikeXml(_ bytes: U8[>..]) -> Bool {
+    var i = 0
+    if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        i = 3
+    }
+
+    while i < bytes.count && isCssSpace(bytes[i]) {
+        i += 1
+    }
+
+    return i < bytes.count && bytes[i] == 0x3C
+}
+
+extension SvgRender {
+    /// An `<image>`: a raster image (PNG, JPEG, or any format `Image`
+    /// decodes, within `imageLimits`) or an SVG document, from a `data:` URL
+    /// or the bytes `resources` gives for its `href`, fitted to its
+    /// rectangle as its `preserveAspectRatio` says. A width or a height
+    /// missing is the image's own.
+    mutating fn image<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle) {
+        if !style.visible {
+            return
+        }
+
+        guard let href = prop(index, "href") else { return }
+        let fs = style.fontSize
+        let x = lengthX(index, "x", 0, fs)
+        let y = lengthY(index, "y", 0, fs)
+        var w = optionalLength(index, "width", viewport.width, fs)
+        var h = optionalLength(index, "height", viewport.height, fs)
+        if let v = w {
+            if v.isNaN || v < 0 {
+                w = none
+            }
+        }
+
+        if let v = h {
+            if v.isNaN || v < 0 {
+                h = none
+            }
+        }
+
+        drawHref(&sink, href, x, y, w, h, parseAspect(prop(index, "preserveAspectRatio")), style)
+    }
+
+    /// The image of the `href` fitted to the rectangle (a side missing the
+    /// image's own, or found from the other) as the aspect says.
+    mutating fn drawHref<S: DrawingSink>(_ sink: inout S, _ href: String, _ rect: RectF, _ aspect: SvgAspect, _ style: SvgStyle) {
+        drawHref(&sink, href, rect.x, rect.y, rect.width, rect.height, aspect, style)
+    }
+
+    mutating fn drawHref<S: DrawingSink>(_ sink: inout S, _ href: String, _ x: F32, _ y: F32, _ w: F32?, _ h: F32?, _ aspect: SvgAspect, _ style: SvgStyle) {
+        var bytes: U8[>..] = []
+        var svg = false
+        if let (data, isSvg) = decodeDataUrl(href) {
+            bytes = data
+            svg = isSvg
+        } else if href.hasPrefix("#") {
+            return
+        } else if let found = options.resources(href) {
+            bytes = found
+        } else {
+            return
+        }
+
+        if svg || looksLikeXml(bytes) || isGzip(bytes) {
+            if nesting >= options.maxNesting {
+                return
+            }
+
+            guard let inner = try? SvgDocument.parse(bytes: bytes) else { return }
+            let own = inner.size.pixels
+            let rect = fitted(x, y, w, h, own.width, own.height)
+            if !(rect.width > 0) || !(rect.height > 0) || !(own.width > 0) || !(own.height > 0) {
+                return
+            }
+
+            sink.pushClip(Path2D.rect(rect), rule: .NonZero)
+            let box = RectF(x: 0, y: 0, width: own.width, height: own.height)
+            let place = aspect.transform(from: box, to: rect)
+            pushTransform(&sink, place)
+            // What a nested document refers to outside itself is not
+            // looked for, as resvg does not: only `data:` URLs are read.
+            var nested = options
+            nested.resources = { _ in none }
+            var r = SvgRender(inner, nested, nesting: nesting + 1)
+            r.ctms = [ctm]
+            r.drawn = drawn
+            r.root(&sink, box)
+            drawn = r.drawn
+            popTransform(&sink)
+            sink.popClip()
+            return
+        }
+
+        guard let decoded = try? Image<Rgba8>.decode(bytes, limits: options.imageLimits) else { return }
+        let iw = F32(decoded.width)
+        let ih = F32(decoded.height)
+        let rect = fitted(x, y, w, h, iw, ih)
+        if !(rect.width > 0) || !(rect.height > 0) || decoded.width == 0 || decoded.height == 0 {
+            return
+        }
+
+        let place = aspect.transform(from: RectF(x: 0, y: 0, width: iw, height: ih), to: rect)
+        let clips = aspect.slice && !aspect.stretches
+        if clips {
+            sink.pushClip(Path2D.rect(rect), rule: .NonZero)
+        }
+
+        pushTransform(&sink, place)
+        sink.drawImage(decoded, in: RectF(x: 0, y: 0, width: iw, height: ih), filter: style.imageSampling)
+        popTransform(&sink)
+        if clips {
+            sink.popClip()
+        }
+    }
+
+    /// An image's rectangle: its width and height those given, or found
+    /// from the other and its own aspect ratio, or its own.
+    fn fitted(_ x: F32, _ y: F32, _ width: F32?, _ height: F32?, _ ownWidth: F32, _ ownHeight: F32) -> RectF {
+        var w = width ?? 0
+        var h = height ?? 0
+        if width == none && height == none {
+            w = ownWidth
+            h = ownHeight
+        } else if width == none {
+            w = ownHeight > 0 ? h * ownWidth / ownHeight : 0
+        } else if height == none {
+            h = ownWidth > 0 ? w * ownHeight / ownWidth : 0
+        }
+
+        return RectF(x: x, y: y, width: w, height: h)
+    }
+}

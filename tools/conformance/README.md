@@ -23,6 +23,7 @@ python3 -I tools/conformance/compression/throughput.py [--rounds N] [--codec lz4
 python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif --jpeg data/libjpeg-turbo --webp data/libwebp-test-data --tiff data/libtiff/test/images
 python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check]
 python3 -I tools/conformance/drawing/font.py check data/fonts/*.ttf data/fonts/*.otf
+python3 -I tools/conformance/drawing/svg.py data/resvg-0.50.0/crates/resvg/tests [--only shapes/rect] [--save renders]
 python3 -I tools/conformance/drawing/shape.py data/harfbuzz/test/shape/data
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
@@ -309,6 +310,49 @@ against the committed PNG and fails where one is more than 2 off; with
 `canvas.py --resvg --check` with resvg 0.50.0 (Homebrew, macOS) reproduces
 every committed resvg PNG exactly; another version of resvg may differ at
 edges, and its renders are made again with `canvas.py --resvg`.
+
+## drawing: resvg's SVG tests
+
+`data/resvg-0.50.0/`, the source of resvg's tag v0.50.0
+(https://github.com/linebender/resvg/archive/refs/tags/v0.50.0.tar.gz,
+SHA-256 `ea6629ec…195beb1`, MIT or Apache 2.0; its test fonts are OFL or
+Apache 2.0, each with its licence beside it), unpacked. Its
+`crates/resvg/tests/tests/<area>/<feature>/<name>.svg` cases each have
+resvg's render beside them, 300 pixels wide. `svg.py` builds `svganswer.sb`,
+which renders each case with `SvgDocument` as resvg's harness does (300
+pixels wide, a root font size of 12, the suite's fonts by family) and
+compares it with resvg's, premultiplied, with DrawingSupport's tolerance (3
+in a channel, 64 on an edge). A case passes where no more than a 400th of
+its pixels are further off. Skipped are colour fonts (`text/color-font`,
+#561, which the issue leaves to that one); Malayalam
+(`text/font-family/noto-sans-malayalam-1`, which needs the Indic shaper,
+#559); the six cases resvg's own harness does not run (an invalid size or
+encoding, and a radial gradient whose rounding differs by machine); the two
+where resvg reads a CSS 4 colour of mixed numbers and percentages as no
+colour; and the cases whose title marks them undefined, "(UB)". The script
+lists each with its reason.
+
+With resvg 0.50.0's suite, all 1707 of the cases in scope pass (73 are
+skipped):
+
+| area | passed | failed | skipped |
+|---|---|---|---|
+| shapes | 133 | 0 | 0 |
+| structure | 255 | 0 | 12 |
+| painting | 307 | 0 | 7 |
+| paint-servers | 154 | 0 | 9 |
+| masking | 98 | 0 | 2 |
+| filters | 399 | 0 | 17 |
+| text | 361 | 0 | 26 |
+
+`--save` writes each render and resvg's side by side to compare them.
+
+`--pick tests/lib/Sable.Drawing/svg <part/name>...` copied the cases
+SvgTests draws: 201, up to two of each feature directory (three of each
+filter's, and of markers, context paints, blend modes, masks and style
+sheets) with neither text nor an image file (text needs the suite's Noto
+fonts, which are not committed), the smallest that pass, with resvg's
+licence beside them.
 
 ## drawing: fonts
 

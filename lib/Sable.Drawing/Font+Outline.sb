@@ -109,12 +109,26 @@ extension Font {
 
         let contours = fontI16(bytes, start)
         if contours >= 0 {
+            let first = p.count
+            let firstEnd = p.ends.count
             try collectSimple(start, end, contours, &p)
+            if !coordinates.isEmpty {
+                vary(glyph, first, firstEnd, &p)
+            }
+
             return
         }
 
         let base = p.count
         var at = start + 10
+        // A variable font moves each component's offset, as gvar has one
+        // point for each.
+        var moves: (F32[>..], F32[>..])? = none
+        if !coordinates.isEmpty {
+            moves = componentDeltas(glyph, start, end)
+        }
+
+        var component = 0
         while true {
             if at + 4 > end {
                 throw .Truncated
@@ -183,6 +197,13 @@ extension Font {
             if xy {
                 dx = F32(a1)
                 dy = F32(a2)
+                if let (mx, my) = moves {
+                    if component < mx.count {
+                        dx += mx[component]
+                        dy += my[component]
+                    }
+                }
+
                 if (flags & 0x800) != 0 && (flags & 0x1000) == 0 {
                     let ox = dx
                     dx = a * ox + c * dy
@@ -209,10 +230,58 @@ extension Font {
                 throw .Corrupt("more than 2^20 points")
             }
 
+            component += 1
             if (flags & 0x20) == 0 {
                 return
             }
         }
+    }
+
+    /// Moves the simple glyph's points, from `first` on, by gvar's deltas
+    /// at the font's coordinates.
+    fn vary(_ glyph: Int, _ first: Int, _ firstEnd: Int, _ p: inout GlyphPoints) {
+        let n = p.count - first
+        p.relativeEnds.removeAll(keepingCapacity: true)
+        for k in firstEnd..<p.ends.count {
+            p.relativeEnds.append(p.ends[k] - first)
+        }
+
+        let xs = p.xs[first..<p.count].toArray()
+        let ys = p.ys[first..<p.count].toArray()
+        if !glyphDeltas(glyph, n + 4, xs, ys, p.relativeEnds, &p.dx, &p.dy) {
+            return
+        }
+
+        for i in 0..<n {
+            p.xs[first + i] += p.dx[i]
+            p.ys[first + i] += p.dy[i]
+        }
+    }
+
+    /// The deltas of the composite glyph's component offsets, one per
+    /// component: none where gvar varies it not.
+    fn componentDeltas(_ glyph: Int, _ start: Int, _ end: Int) -> (F32[>..], F32[>..])? {
+        var count = 0
+        var at = start + 10
+        while at + 4 <= end && count < 1024 {
+            let flags = fontU16(bytes, at)
+            at += 4 + ((flags & 1) != 0 ? 4 : 2)
+            at += (flags & 0x08) != 0 ? 2 : ((flags & 0x40) != 0 ? 4 : ((flags & 0x80) != 0 ? 8 : 0))
+            count += 1
+            if (flags & 0x20) == 0 {
+                break
+            }
+        }
+
+        var dx: F32[>..] = []
+        var dy: F32[>..] = []
+        let noPoints: F32[>..] = []
+        let noEnds: Int[>..] = []
+        if !glyphDeltas(glyph, count + 4, noPoints, noPoints, noEnds, &dx, &dy) {
+            return none
+        }
+
+        return (dx, dy)
     }
 
     fn f2dot14(_ at: Int) -> F32 => F32(fontI16(bytes, at)) / 16384
@@ -312,6 +381,12 @@ struct GlyphPoints {
 
     /// A simple glyph's flags, while its coordinates are read.
     var flags: U8[>..] = []
+
+    /// A variable glyph's deltas, and its contours' ends from its first
+    /// point, while they are found.
+    var dx: F32[>..] = []
+    var dy: F32[>..] = []
+    var relativeEnds: Int[>..] = []
 
     /// A CFF glyph's machine, in place of the points.
     var charString: CharStringRun = CharStringRun()

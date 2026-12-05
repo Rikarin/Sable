@@ -1,0 +1,633 @@
+module Sable.Drawing
+
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Text
+
+/// What a `fill` or a `stroke` says to paint with.
+@derive(Equatable, Debug)
+union SvgPaintSpec {
+    Nothing,
+    Solid(Color),
+    CurrentColor,
+
+    /// A paint server by id, and the colour to paint where there is none
+    /// or it paints nothing (none for nothing; `currentColor` where the
+    /// flag is set).
+    Server(String, Color?, Bool),
+
+    /// The fill or the stroke of the context element: the shape a marker
+    /// is on, or the `<use>` an element is drawn by (SVG 2).
+    ContextFill,
+    ContextStroke,
+}
+
+/// The inherited properties of an element, computed from its parent's and
+/// its own.
+struct SvgStyle {
+    var fill: SvgPaintSpec = .Solid(Color.black)
+    var fillOpacity: F32 = 1
+    var fillRule: FillRule = .NonZero
+    var stroke: SvgPaintSpec = .Nothing
+    var strokeOpacity: F32 = 1
+    var strokeWidth: SvgLength = SvgLength(1)
+    var lineCap: LineCap = .Butt
+    var lineJoin: LineJoin = .Miter
+    var miterLimit: F32 = 4
+    var dashArray: SvgLength[>..] = []
+    var dashOffset: SvgLength = SvgLength(0)
+    var color: Color = Color.black
+    var visible: Bool = true
+    var clipRule: FillRule = .NonZero
+    var fontFamilies: String[>..] = ["serif"]
+    var fontSize: F32 = 16
+    var fontWeight: Int = 400
+    var italic: Bool = false
+    var fontStretch: F32 = 100
+    var textAnchor: Int = 0
+    var letterSpacing: F32 = 0
+    var wordSpacing: F32 = 0
+    var dominantBaseline: String = "auto"
+
+    /// What is painted first, second and third: 0 the fill, 1 the stroke,
+    /// 2 the markers.
+    var paintOrder: Int[3] = [0, 1, 2]
+
+    /// The markers' ids, at the start, the middle vertices and the end.
+    var markerStart: String? = none
+    var markerMid: String? = none
+    var markerEnd: String? = none
+    var imageSampling: SamplingFilter = .Bicubic
+    var antialias: Bool = true
+
+    init() { }
+}
+
+/// The value of `url(#id)`, `url("#id")` or `#id`, and what is after it.
+fn parseUrl(_ text: String) -> (String, String)? {
+    let bytes = text.trimmed().utf8Bytes()
+    if bytes.count > 0 && bytes[0] == 0x23 {
+        return (String.fromUtf8Lossy(bytes[1..<bytes.count]), "")
+    }
+
+    if bytes.count < 5 || bytes[0] != 0x75 || bytes[1] != 0x72 || bytes[2] != 0x6C || bytes[3] != 0x28 {
+        return none
+    }
+
+    var close = 4
+    while close < bytes.count && bytes[close] != 0x29 {
+        close += 1
+    }
+
+    if close >= bytes.count {
+        return none
+    }
+
+    var from = 4
+    var to = close
+    while from < to && (isCssSpace(bytes[from]) || bytes[from] == 0x22 || bytes[from] == 0x27) {
+        from += 1
+    }
+
+    while to > from && (isCssSpace(bytes[to - 1]) || bytes[to - 1] == 0x22 || bytes[to - 1] == 0x27) {
+        to -= 1
+    }
+
+    if from >= to || bytes[from] != 0x23 {
+        return none
+    }
+
+    let rest = String.fromUtf8Lossy(bytes[close + 1..<bytes.count]).trimmed()
+    return (String.fromUtf8Lossy(bytes[from + 1..<to]), rest)
+}
+
+fn parsePaint(_ text: String) -> SvgPaintSpec? {
+    let t = text.trimmed()
+    if t == "none" {
+        return .Nothing
+    }
+
+    if t == "currentColor" || t == "currentcolor" {
+        return .CurrentColor
+    }
+
+    if t.hasPrefix("url(") {
+        guard let (id, rest) = parseUrl(t) else { return none }
+        if rest == "currentColor" || rest == "currentcolor" {
+            return .Server(id, none, true)
+        }
+
+        if rest.isEmpty || rest == "none" {
+            return .Server(id, none, false)
+        }
+
+        // A fallback that is no colour (one followed by `icc-color()`)
+        // makes the whole paint invalid, as svgtypes reads it.
+        guard let fallback = Color.parse(rest) else { return none }
+        return .Server(id, fallback, false)
+    }
+
+    if t == "context-fill" {
+        return .ContextFill
+    }
+
+    if t == "context-stroke" {
+        return .ContextStroke
+    }
+
+    if let c = Color.parse(t) {
+        return .Solid(c)
+    }
+
+    return none
+}
+
+/// A `paint-order`: up to three of `fill`, `stroke` and `markers`, each
+/// once, those not named after in that order; `normal`, or anything not
+/// valid, is the order of those three.
+fn parsePaintOrder(_ text: String) -> Int[3] {
+    let normal: Int[3] = [0, 1, 2]
+    let words = text.splitWhitespace()
+    if words.isEmpty || words.count > 3 {
+        return normal
+    }
+
+    var order: Int[>..] = []
+    for w in words {
+        var k = -1
+        if w == "fill" {
+            k = 0
+        } else if w == "stroke" {
+            k = 1
+        } else if w == "markers" {
+            k = 2
+        }
+
+        if k < 0 || order.contains(k) {
+            return normal
+        }
+
+        order.append(k)
+    }
+
+    for k in 0..<3 {
+        if !order.contains(k) {
+            order.append(k)
+        }
+    }
+
+    return [order[0], order[1], order[2]]
+}
+
+/// A marker property's id: "" for `none`, none for what is not valid.
+fn parseMarker(_ text: String) -> String? {
+    let t = text.trimmed()
+    if t == "none" {
+        return ""
+    }
+
+    guard let (id, rest) = parseUrl(t) else { return none }
+    return rest.isEmpty ? id : none
+}
+
+/// A number, or a percentage of 1.
+fn parseUnit(_ text: String) -> F32? {
+    let t = text.trimmed()
+    guard let length = SvgLength.parse(t) else { return none }
+    if length.unit == .Percent {
+        return length.value / 100
+    }
+
+    return length.unit == .None ? length.value : none
+}
+
+fn clampUnit(_ v: F32) -> F32 => v < 0 ? 0 : (v > 1 ? 1 : v)
+
+/// The font size a `font-size` value gives, of the parent's.
+fn parseFontSize(_ text: String, _ parent: F32) -> F32? {
+    let t = text.trimmed()
+    // A step apart is 1.2 times, from the parent's size, as resvg reads
+    // the keywords.
+    let keywords: String[9] = ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "smaller", "larger"]
+    let steps: Int[9] = [-3, -2, -1, 0, 1, 2, 3, -1, 1]
+    for k in 0..<9 {
+        if t == keywords[k] {
+            var size = parent
+            let n = steps[k]
+            for _ in 0..<(n < 0 ? -n : n) {
+                size = n < 0 ? size / 1.2 : size * 1.2
+            }
+
+            return size
+        }
+    }
+
+    guard let length = SvgLength.parse(t) else { return none }
+    let px = length.resolved(relativeTo: parent, fontSize: parent)
+    return px >= 0 ? px : none
+}
+
+/// The families of a `font-family` list, quoted or not.
+fn parseFontFamilies(_ text: String) -> String[>..] {
+    var found: String[>..] = []
+    for part in text.split(",") {
+        let name = String(String(part).trimmed().trimmed(where: { $0 == '"' || $0 == '\'' })).trimmed()
+        if name != "" {
+            found.append(name)
+        }
+    }
+
+    return found
+}
+
+extension SvgStyle {
+    /// Whether the stroke is painted before the fill.
+    var strokeFirst: Bool {
+        get {
+            var f = 0
+            var k = 0
+            for i in 0..<3 {
+                if paintOrder[i] == 0 {
+                    f = i
+                } else if paintOrder[i] == 1 {
+                    k = i
+                }
+            }
+
+            return k < f
+        }
+    }
+
+    /// The style of an element of these properties, of a parent of this
+    /// style; values not valid are ignored, as `inherit` is.
+    fn child(_ props: [String: String], _ diagonal: F32) -> SvgStyle {
+        var s = self
+        if props.isEmpty {
+            return s
+        }
+
+        if let v = props["color"] {
+            if let c = Color.parse(v) {
+                s.color = c
+            }
+        }
+
+        // A paint in error is black for a fill and none for a stroke, as
+        // resvg has it.
+        if let v = props["fill"] {
+            s.fill = parsePaint(v) ?? .Solid(Color.black)
+        }
+
+        if let v = props["stroke"] {
+            s.stroke = parsePaint(v) ?? .Nothing
+        }
+
+        if let v = props["fill-opacity"] {
+            if let n = parseUnit(v) {
+                s.fillOpacity = clampUnit(n)
+            }
+        }
+
+        if let v = props["stroke-opacity"] {
+            if let n = parseUnit(v) {
+                s.strokeOpacity = clampUnit(n)
+            }
+        }
+
+        if let v = props["fill-rule"] {
+            if v.trimmed() == "evenodd" {
+                s.fillRule = .EvenOdd
+            } else if v.trimmed() == "nonzero" {
+                s.fillRule = .NonZero
+            }
+        }
+
+        if let v = props["clip-rule"] {
+            if v.trimmed() == "evenodd" {
+                s.clipRule = .EvenOdd
+            } else if v.trimmed() == "nonzero" {
+                s.clipRule = .NonZero
+            }
+        }
+
+        if let v = props["stroke-width"] {
+            if let l = SvgLength.parse(v) {
+                if l.value >= 0 {
+                    s.strokeWidth = l
+                }
+            }
+        }
+
+        if let v = props["stroke-linecap"] {
+            match v.trimmed() {
+                case "butt"   => { s.lineCap = .Butt }
+                case "round"  => { s.lineCap = .Round }
+                case "square" => { s.lineCap = .Square }
+                case _        => { }
+            }
+        }
+
+        if let v = props["stroke-linejoin"] {
+            match v.trimmed() {
+                case "miter", "miter-clip", "arcs" => { s.lineJoin = .Miter }
+                case "round"                       => { s.lineJoin = .Round }
+                case "bevel"                       => { s.lineJoin = .Bevel }
+                case _                             => { }
+            }
+        }
+
+        if let v = props["stroke-miterlimit"] {
+            if let l = SvgLength.parse(v) {
+                if l.unit == .None && l.value >= 1 {
+                    s.miterLimit = l.value
+                }
+            }
+        }
+
+        if let v = props["stroke-dasharray"] {
+            let t = v.trimmed()
+            if t == "none" {
+                s.dashArray = []
+            } else if t != "inherit" {
+                var dashes: SvgLength[>..] = []
+                var valid = true
+                var reader = PathDataReader(bytes: t.utf8Bytes())
+                while reader.at < reader.bytes.count {
+                    guard let l = reader.length() else {
+                        valid = false
+                        break
+                    }
+
+                    dashes.append(l)
+                    reader.skipSpace()
+                }
+
+                if valid {
+                    s.dashArray = dashes
+                }
+            }
+        }
+
+        if let v = props["stroke-dashoffset"] {
+            if let l = SvgLength.parse(v) {
+                s.dashOffset = l
+            }
+        }
+
+        if let v = props["visibility"] {
+            match v.trimmed() {
+                case "visible"            => { s.visible = true }
+                case "hidden", "collapse" => { s.visible = false }
+                case _                    => { }
+            }
+        }
+
+        if let v = props["font-size"] {
+            if let size = parseFontSize(v, s.fontSize) {
+                s.fontSize = size
+            }
+        }
+
+        if let v = props["font-family"] {
+            let families = parseFontFamilies(v)
+            if !families.isEmpty && v.trimmed() != "inherit" {
+                s.fontFamilies = families
+            }
+        }
+
+        if let v = props["font-weight"] {
+            // As usvg reads it: the keywords and the hundreds alone.
+            match v.trimmed() {
+                case "normal" => { s.fontWeight = 400 }
+                case "bold"   => { s.fontWeight = 700 }
+                case "bolder" => {
+                    // As resvg (and Chrome) step: 300 from 400, else 100.
+                    let w = s.fontWeight + (s.fontWeight == 400 ? 300 : 100)
+                    s.fontWeight = w > 900 ? 900 : w
+                }
+                case "lighter" => {
+                    let w = s.fontWeight - (s.fontWeight == 400 ? 200 : 100)
+                    s.fontWeight = w < 100 ? 100 : w
+                }
+                case "100", "200", "300", "400", "500", "600", "700", "800", "900" => {
+                    s.fontWeight = (try? Int.parse(v.trimmed())) ?? s.fontWeight
+                }
+                case _ => { }
+            }
+        }
+
+        if let v = props["font-stretch"] {
+            match v.trimmed() {
+                case "narrower", "condensed" => { s.fontStretch = 75 }
+                case "ultra-condensed"       => { s.fontStretch = 50 }
+                case "extra-condensed"       => { s.fontStretch = 62.5 }
+                case "semi-condensed"        => { s.fontStretch = 87.5 }
+                case "semi-expanded"         => { s.fontStretch = 112.5 }
+                case "wider", "expanded"     => { s.fontStretch = 125 }
+                case "extra-expanded"        => { s.fontStretch = 150 }
+                case "ultra-expanded"        => { s.fontStretch = 200 }
+                case "inherit"               => { }
+                case _                       => { s.fontStretch = 100 }
+            }
+        }
+
+        if let v = props["font-style"] {
+            let t = v.trimmed()
+            if t == "italic" || t == "oblique" {
+                s.italic = true
+            } else if t == "normal" {
+                s.italic = false
+            }
+        }
+
+        if let v = props["text-anchor"] {
+            match v.trimmed() {
+                case "start"  => { s.textAnchor = 0 }
+                case "middle" => { s.textAnchor = 1 }
+                case "end"    => { s.textAnchor = 2 }
+                case _        => { }
+            }
+        }
+
+        if let v = props["letter-spacing"] {
+            if v.trimmed() == "normal" {
+                s.letterSpacing = 0
+            } else if let l = SvgLength.parse(v) {
+                s.letterSpacing = l.resolved(relativeTo: diagonal, fontSize: s.fontSize)
+            }
+        }
+
+        if let v = props["word-spacing"] {
+            if v.trimmed() == "normal" {
+                s.wordSpacing = 0
+            } else if let l = SvgLength.parse(v) {
+                s.wordSpacing = l.resolved(relativeTo: diagonal, fontSize: s.fontSize)
+            }
+        }
+
+        if let v = props["dominant-baseline"] {
+            let t = v.trimmed()
+            if t != "inherit" {
+                s.dominantBaseline = t
+            }
+        }
+
+        if let v = props["paint-order"] {
+            s.paintOrder = parsePaintOrder(v)
+        }
+
+        if let v = props["marker-start"] {
+            if let id = parseMarker(v) {
+                s.markerStart = id.isEmpty ? none : id
+            }
+        }
+
+        if let v = props["marker-mid"] {
+            if let id = parseMarker(v) {
+                s.markerMid = id.isEmpty ? none : id
+            }
+        }
+
+        if let v = props["marker-end"] {
+            if let id = parseMarker(v) {
+                s.markerEnd = id.isEmpty ? none : id
+            }
+        }
+
+        if let v = props["image-rendering"] {
+            match v.trimmed() {
+                case "optimizeSpeed", "pixelated", "crisp-edges" => { s.imageSampling = .Nearest }
+                case "auto", "optimizeQuality", "high-quality"   => { s.imageSampling = .Bicubic }
+                case "smooth"                                    => { s.imageSampling = .Bilinear }
+                case _                                           => { }
+            }
+        }
+
+        if let v = props["shape-rendering"] {
+            match v.trimmed() {
+                case "crispEdges", "optimizeSpeed" => { s.antialias = false }
+                case "auto", "geometricPrecision"  => { s.antialias = true }
+                case _                             => { }
+            }
+        }
+
+        return s
+    }
+}
+
+/// The transform an attribute lists: `matrix`, `translate`, `scale`,
+/// `rotate` (about a centre), `skewX` and `skewY`, applied to a point last
+/// first. Identity for what is not a transform list.
+///
+/// ```sable
+/// let svg = try! SvgDocument.parse("<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><rect width='1' height='1' transform='translate(3 0) rotate(90, 0.5, 0.5)'/></svg>")
+/// assert(svg.rasterize()[3, 0].a == 255 && svg.rasterize()[0, 0].a == 0)
+/// ```
+fn parseTransform(_ text: String) -> Matrix3x2? {
+    let bytes = text.utf8Bytes()
+    var result = Matrix3x2.identity
+    var i = 0
+    while i < bytes.count {
+        while i < bytes.count && (isCssSpace(bytes[i]) || bytes[i] == 0x2C) {
+            i += 1
+        }
+
+        if i >= bytes.count {
+            break
+        }
+
+        let start = i
+        while i < bytes.count && (bytes[i] | 0x20) >= 0x61 && (bytes[i] | 0x20) <= 0x7A {
+            i += 1
+        }
+
+        let name = String.fromUtf8Lossy(bytes[start..<i])
+        while i < bytes.count && isCssSpace(bytes[i]) {
+            i += 1
+        }
+
+        if i >= bytes.count || bytes[i] != 0x28 {
+            return none
+        }
+
+        var close = i
+        while close < bytes.count && bytes[close] != 0x29 {
+            close += 1
+        }
+
+        if close >= bytes.count {
+            return none
+        }
+
+        var reader = PathDataReader(bytes: bytes[i + 1..<close].toArray())
+        var n: F32[>..] = []
+        while let v = reader.number() {
+            n.append(v)
+        }
+
+        reader.skipSpace()
+        if reader.at != reader.bytes.count {
+            return none
+        }
+
+        i = close + 1
+        var m = Matrix3x2.identity
+        match name {
+            case "matrix" => {
+                if n.count != 6 {
+                    return none
+                }
+
+                m = Matrix3x2(n[0], n[1], n[2], n[3], n[4], n[5])
+            }
+            case "translate" => {
+                if n.count == 1 {
+                    m = Matrix3x2(translation: Vector2(n[0], 0))
+                } else if n.count == 2 {
+                    m = Matrix3x2(translation: Vector2(n[0], n[1]))
+                } else {
+                    return none
+                }
+            }
+            case "scale" => {
+                if n.count == 1 {
+                    m = Matrix3x2(scale: Vector2(n[0], n[0]))
+                } else if n.count == 2 {
+                    m = Matrix3x2(scale: Vector2(n[0], n[1]))
+                } else {
+                    return none
+                }
+            }
+            case "rotate" => {
+                let a = (n.count > 0 ? n[0] : 0) * F32.pi / 180
+                if n.count == 1 {
+                    m = Matrix3x2(rotation: a)
+                } else if n.count == 3 {
+                    m = Matrix3x2(rotation: a, about: Vector2(n[1], n[2]))
+                } else {
+                    return none
+                }
+            }
+            case "skewX" => {
+                if n.count != 1 {
+                    return none
+                }
+
+                m = Matrix3x2(1, 0, F32.tan(n[0] * F32.pi / 180), 1, 0, 0)
+            }
+            case "skewY" => {
+                if n.count != 1 {
+                    return none
+                }
+
+                m = Matrix3x2(1, F32.tan(n[0] * F32.pi / 180), 0, 1, 0, 0)
+            }
+            case _ => return none
+        }
+
+        // The later transform applies to the point first.
+        result = m * result
+    }
+
+    return result
+}

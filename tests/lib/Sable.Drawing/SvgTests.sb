@@ -1,0 +1,1126 @@
+module SvgTests
+
+// The SVG renderer (Sable.Drawing's SvgDocument): what it reads, the size it
+// reports, and what it draws through a sink, by a recording sink and on a
+// canvas; and resvg's renders of the cases of its suite in svg/, which
+// tools/conformance/drawing/svg.py chose from those that pass.
+
+import DrawingSupport
+import Sable.Drawing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Text
+
+let ns = "xmlns='http://www.w3.org/2000/svg'"
+
+fn svg(_ body: String, _ attributes: String = "width='20' height='20'") -> SvgDocument => try! SvgDocument.parse("<svg \(ns) \(attributes)>\(body)</svg>")
+
+fn render(_ body: String, _ attributes: String = "width='20' height='20'", options: SvgRenderOptions = SvgRenderOptions()) -> Image<Rgba8> => svg(body, attributes).rasterize(options: options)
+
+fn rgb(_ r: U8, _ g: U8, _ b: U8) -> Rgba8 => Rgba8(r: r, g: g, b: b)
+
+let red: Rgba8 = rgb(255, 0, 0)
+let lime: Rgba8 = rgb(0, 255, 0)
+let blue: Rgba8 = rgb(0, 0, 255)
+let clear = Rgba8(r: 0, g: 0, b: 0, a: 0)
+
+fn near(_ a: Rgba8, _ b: Rgba8, within: Int = 2) -> Bool {
+    return (Int(a.r) - Int(b.r)).abs() <= within && (Int(a.g) - Int(b.g)).abs() <= within && (Int(a.b) - Int(b.b)).abs() <= within && (Int(a.a) - Int(b.a)).abs() <= within
+}
+
+let testFont: Font = try! Font.load(drawingData("fonts/SableTestSans.ttf"))
+
+fn withFont() -> SvgRenderOptions {
+    var options = SvgRenderOptions()
+    options.fonts = { _ in testFont }
+    return options
+}
+
+/// What a sink was asked to do, a line each.
+struct Recorder: DrawingSink {
+    var calls: String[>..] = []
+    var runs: GlyphRun[>..] = []
+    var images: Image<Rgba8>[>..] = []
+
+    mutating fn pushTransform(_ transform: Matrix3x2) {
+        calls.append("transform \(transform.m11) \(transform.m12) \(transform.m21) \(transform.m22) \(transform.m31) \(transform.m32)")
+    }
+
+    mutating fn popTransform() {
+        calls.append("pop transform")
+    }
+
+    mutating fn pushClip(_ path: Path2D, rule: FillRule) {
+        calls.append("clip \(rule == .EvenOdd ? "evenodd" : "nonzero")")
+    }
+
+    mutating fn popClip() {
+        calls.append("pop clip")
+    }
+
+    mutating fn pushLayer(opacity: F32, blend: BlendMode) {
+        calls.append("layer \(opacity) \(blend)")
+    }
+
+    mutating fn popLayer() {
+        calls.append("pop layer")
+    }
+
+    mutating fn pushMask(_ kind: MaskKind) {
+        calls.append("mask \(kind)")
+    }
+
+    mutating fn beginMaskedContent() {
+        calls.append("masked")
+    }
+
+    mutating fn popMask() {
+        calls.append("pop mask")
+    }
+
+    mutating fn fill(_ path: Path2D, with paint: Paint, rule: FillRule) {
+        calls.append("fill")
+    }
+
+    mutating fn stroke(_ path: Path2D, _ stroke: Stroke, with paint: Paint) {
+        calls.append("stroke \(stroke.width)")
+    }
+
+    mutating fn drawImage(_ image: Image<Rgba8>, in rect: RectF, filter: SamplingFilter) {
+        calls.append("image \(image.width)x\(image.height)")
+        images.append(image)
+    }
+
+    mutating fn drawGlyphs(_ run: GlyphRun, with paint: Paint) {
+        calls.append("glyphs \(run.text)")
+        runs.append(run)
+    }
+}
+
+fn record(_ document: SvgDocument, options: SvgRenderOptions = SvgRenderOptions()) -> Recorder {
+    var recorder = Recorder()
+    document.render(into: &recorder, options: options)
+    return recorder
+}
+
+// ---- Reading ---------------------------------------------------------------
+
+@test
+fn textThatIsNotXmlOrNotSvgIsAnError() {
+    _ = expectThrows(SvgError.self) { _ = try SvgDocument.parse("<svg") }
+    _ = expectThrows(SvgError.self) { _ = try SvgDocument.parse("<html xmlns='http://www.w3.org/1999/xhtml'/>") }
+    _ = expectThrows(SvgError.self) { _ = try SvgDocument.parse("<svg xmlns='http://example.com/other'/>") }
+    do {
+        _ = try SvgDocument.parse("<g/>")
+    } catch {
+        expect(error == .NotSvg("the root element is <g>, not <svg>"))
+        expect(error.description() == "the document is not SVG: the root element is <g>, not <svg>")
+    }
+
+    do {
+        _ = try SvgDocument.parse("<svg")
+    } catch {
+        expect(error.description().hasPrefix("the SVG is not well-formed XML: "))
+    }
+}
+
+@test
+fn aRootInNoNamespaceIsRead() {
+    let document = try! SvgDocument.parse("<svg width='2' height='2'><rect width='2' height='2' fill='blue'/></svg>")
+    expect(document.rasterize()[1, 1] == blue)
+}
+
+@test
+fn elementsOfOtherNamespacesAndUnknownOnesAreIgnored() {
+    let image = render("<foo:rect xmlns:foo='http://example.com' width='20' height='20' fill='red'/><unknown><rect width='20' height='20' fill='red'/></unknown><rect width='10' height='10' fill='lime' bogus='1'/>")
+    expect(image[5, 5] == lime)
+    expect(image[15, 15] == clear)
+}
+
+@test
+fn entitiesOfADocumentTypeAreExpandedAndBounded() {
+    let text = "<!DOCTYPE svg [<!ENTITY c 'lime'>]><svg \(ns) width='2' height='2'><rect width='2' height='2' fill='&c;'/></svg>"
+    expect(try! SvgDocument.parse(text).rasterize()[0, 0] == lime)
+    var laughs = "<!DOCTYPE svg [<!ENTITY a 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'>"
+    var previous = "a"
+    for k in 0..<8 {
+        let name = "e\(k)"
+        laughs += "<!ENTITY \(name) '"
+        for _ in 0..<10 {
+            laughs += "&\(previous);"
+        }
+
+        laughs += "'>"
+        previous = name
+    }
+
+    laughs += "]><svg \(ns)><text>&\(previous);</text></svg>"
+    _ = expectThrows(SvgError.self) { _ = try SvgDocument.parse(laughs) }
+}
+
+@test
+fn elementsBeyondTheLimitAreLeftOut() {
+    let document = try! SvgDocument.parse("<svg \(ns)><g><rect/><rect/></g><rect/></svg>", SvgOptions(maxElements: 3))
+    expect(document.elementCount == 3)
+}
+
+@test
+fn idsAreListedInDocumentOrderOnce() {
+    let document = svg("<g id='a'><rect id='b'/><rect id='a'/></g>")
+    expect(document.elementIDs == ["a", "b"])
+}
+
+// ---- Size ------------------------------------------------------------------
+
+@test(arguments: [("10", SvgLength(10)), ("10px", SvgLength(10, .Px)), ("1e1", SvgLength(10)), ("-2.5mm", SvgLength(-2.5, .Mm)), (" 3in ", SvgLength(3, .In)), ("4pt", SvgLength(4, .Pt)), ("5pc", SvgLength(5, .Pc)), ("6em", SvgLength(6, .Em)), ("7ex", SvgLength(7, .Ex)), ("8cm", SvgLength(8, .Cm)), ("9%", SvgLength(9, .Percent)), (".5", SvgLength(0.5))])
+fn lengthsAreReadWithTheirUnits(_ text: String, _ length: SvgLength) {
+    expect(SvgLength.parse(text) == length)
+}
+
+@test(arguments: ["", "px", "1 2", "1zz", "--1"])
+fn whatIsNotALengthIsNone(_ text: String) {
+    expect(SvgLength.parse(text) == none)
+}
+
+@test
+fn lengthsAreResolvedAtNinetySixPixelsAnInch() {
+    expect(SvgLength(2.54, .Cm).resolved(relativeTo: 0) == 96)
+    expect((SvgLength(25.4, .Mm).resolved(relativeTo: 0) - 96).abs() < 0.001)
+    expect(SvgLength(72, .Pt).resolved(relativeTo: 0) == 96)
+    expect(SvgLength(6, .Pc).resolved(relativeTo: 0) == 96)
+    expect(SvgLength(2, .Ex).resolved(relativeTo: 0, fontSize: 10) == 10)
+    expect(SvgLength(25, .Percent).resolved(relativeTo: 40) == 10)
+}
+
+@test
+fn theSizeIsReportedWithoutRendering() {
+    let size = svg("", "width='2in' height='50%' viewBox='10 20 40 30' preserveAspectRatio='xMaxYMin slice'").size
+    expect(size.width == SvgLength(2, .In) && size.height == SvgLength(50, .Percent))
+    expect(size.viewBox == RectF(x: 10, y: 20, width: 40, height: 30))
+    expect(size.preserveAspectRatio == SvgAspect(alignX: 1, alignY: 0, slice: true))
+    expect(size.aspectRatio! == F32(40) / 30)
+    // A percentage of the height is found from the width by the view box.
+    expect(size.pixels == SizeF(width: 192, height: 72))
+}
+
+@test
+fn aMissingSizeIsOneHundredPercentOfTheViewBox() {
+    let size = svg("", "viewBox='0 0 30 10'").size
+    expect(size.width == SvgLength(100, .Percent) && size.height == SvgLength(100, .Percent))
+    expect(size.pixels == SizeF(width: 30, height: 10))
+    let bare = svg("", "").size
+    expect(bare.pixels == SizeF(width: 100, height: 100) && bare.viewBox == none)
+    expect(svg("", "width='0' height='5'").size.aspectRatio! == 0)
+    expect(svg("", "width='5' height='0'").size.aspectRatio == none)
+}
+
+@test(arguments: ["0 0 0 10", "0 0 10", "0 0 -1 5", "a b c d"])
+fn aViewBoxNotValidIsNone(_ text: String) {
+    expect(svg("", "viewBox='\(text)'").size.viewBox == none)
+}
+
+@test
+fn aNegativeOrBadSizeIsOneHundredPercent() {
+    let size = svg("", "width='-5' height='x'").size
+    expect(size.width == SvgLength(100, .Percent) && size.height == SvgLength(100, .Percent))
+}
+
+@test(arguments: ["xMinYMin", "xMidYMin", "xMaxYMin", "xMinYMid", "xMidYMid meet", "xMaxYMid", "xMinYMax", "xMidYMax", "defer xMaxYMax slice"])
+fn aspectsAreRead(_ text: String) {
+    expect(SvgAspect.parse(text) != none)
+}
+
+@test(arguments: ["", "xMidYMid bogus", "xMidyMid", "xMinYMinX", "defer"])
+fn whatIsNotAnAspectIsNone(_ text: String) {
+    expect(SvgAspect.parse(text) == none)
+}
+
+@test
+fn anAspectFitsOrCoversOrStretches() {
+    let box = RectF(x: 0, y: 0, width: 10, height: 20)
+    let port = RectF(x: 0, y: 0, width: 40, height: 40)
+    let meet = SvgAspect(alignX: 0, alignY: 0).transform(from: box, to: port)
+    expect(meet.transform(PointF(x: 10, y: 20)) == PointF(x: 20, y: 40))
+    let slice = SvgAspect(alignX: 0.5, alignY: 1, slice: true).transform(from: box, to: port)
+    expect(slice.transform(PointF(x: 10, y: 20)) == PointF(x: 40, y: 40))
+    expect(slice.transform(PointF(x: 0, y: 0)) == PointF(x: 0, y: -40))
+    let stretch = SvgAspect.parse("none")!.transform(from: box, to: port)
+    expect(stretch.transform(PointF(x: 10, y: 20)) == PointF(x: 40, y: 40))
+    expect(SvgAspect().transform(from: RectF.zero, to: port) == Matrix3x2.identity)
+}
+
+@test
+fn rasterizingScalesToAWidthOrAHeightOrBoth() {
+    let document = svg("<rect width='10' height='10' fill='blue'/>", "width='10' height='5'")
+    let wide = document.rasterize(width: 20)
+    expect(wide.width == 20 && wide.height == 10 && wide[19, 9] == blue)
+    let high = document.rasterize(height: 10)
+    expect(high.width == 20 && high.height == 10)
+    let both = document.rasterize(width: 4, height: 4, background: Color.white)
+    expect(both.width == 4 && both.height == 4 && both[3, 3] == blue)
+    expect(svg("", "width='0' height='0'").rasterize().width == 0)
+}
+
+// ---- Style -----------------------------------------------------------------
+
+@test
+fn theCascadeGoesFromAttributesToSheetsToTheStyleAttribute() {
+    let sheet = "<style>rect { fill: red } .a { fill: blue } #x { fill: lime } g > rect.b { fill: blue } g rect.c { fill: lime } rect.d { fill: lime !important } [data-k='v'] { fill: blue } rect:first-child { stroke: none }</style>"
+    let image = render(sheet + "<g><rect id='x' class='a' width='4' height='4'/><rect class='a' x='4' width='4' height='4' fill='lime'/><rect class='b' x='8' width='4' height='4'/><rect class='c' x='12' width='4' height='4'/><rect class='d' x='16' width='4' height='4' style='fill: red'/><rect data-k='v' y='4' width='4' height='4'/><rect y='8' width='4' height='4' style='fill:lime;stroke:none'/></g>")
+    expect(image[1, 1] == lime)
+    expect(image[5, 1] == blue)
+    expect(image[9, 1] == blue)
+    expect(image[13, 1] == lime)
+    expect(image[17, 1] == lime)
+    expect(image[1, 5] == blue)
+    expect(image[1, 9] == lime)
+}
+
+@test
+fn selectorsAndRulesNotSupportedAreLeftOut() {
+    let sheet = "<style><![CDATA[ /* a comment */ @media print { rect { fill: red } } @import 'x.css'; rect + rect, rect ~ rect, rect:hover, [a~='b'] { fill: red } rect, bogus { fill: lime } ]]></style>"
+    let image = render(sheet + "<rect width='4' height='4'/><rect x='4' width='4' height='4'/>")
+    expect(image[1, 1] == lime && image[5, 1] == lime)
+}
+
+@test
+fn aSheetOfAnotherTypeIsIgnored() {
+    let image = render("<style type='text/xsl'>rect { fill: red }</style><rect width='4' height='4' fill='lime'/>")
+    expect(image[1, 1] == lime)
+}
+
+@test
+fn propertiesAreInheritedAndCurrentColorFollowsColor() {
+    let image = render("<g fill='currentColor' color='blue'><rect width='4' height='4'/><rect x='4' width='4' height='4' color='lime'/><rect x='8' width='4' height='4' fill='inherit'/></g>")
+    expect(image[1, 1] == blue && image[5, 1] == lime && image[9, 1] == blue)
+}
+
+@test(arguments: [("#0f0", lime), ("#00ff0080", Rgba8(r: 0, g: 255, b: 0, a: 128)), ("rgb(0, 255, 0)", lime), ("rgba(0,0,255,0.5)", Rgba8(r: 0, g: 0, b: 255, a: 128)), ("rgb(0% 100% 0%)", lime), ("hsl(240, 100%, 50%)", blue), ("hsla(120deg 100% 50% / 1)", lime), ("Lime", lime), ("transparent", clear), ("none", clear)])
+fn coloursAreReadAsCssWritesThem(_ text: String, _ pixel: Rgba8) {
+    expect(near(render("<rect width='20' height='20' fill='\(text)'/>")[5, 5], pixel, within: 1))
+}
+
+@test
+fn aFillNotValidIsBlackAndAStrokeNotValidIsNone() {
+    // As usvg reads them, rather than leaving the inherited paint.
+    expect(render("<g fill='lime'><rect width='20' height='20' fill='nonsense'/></g>")[5, 5] == rgb(0, 0, 0))
+    let stroked = render("<g stroke='lime' stroke-width='4'><rect x='5' y='5' width='10' height='10' fill='none' stroke='nonsense'/></g>")
+    expect(stroked[5, 5] == clear)
+}
+
+@test
+fn theFontShorthandAndKeywordsSetTheFont() {
+    var options = SvgRenderOptions()
+    var asked: SvgFontQuery[>..] = []
+    options.fonts = { query in
+        asked.append(query)
+        return testFont
+    }
+
+    _ = render("<text style='font: italic bold 12px/2 \"My Font\", serif' font='bold 30px Q' y='10'>a</text><text font-size='large' font-weight='bolder' y='10'>b</text><text font-size='2em' font-weight='lighter' font-style='oblique' font-family=\"'Q', sans-serif\" y='10'>c</text><text font-size='smaller' font-weight='300' y='10'>d</text>", options: options)
+    expect(asked.count >= 4)
+    expect(asked[0] == SvgFontQuery(families: ["My Font", "serif"], weight: 700, italic: true))
+    expect(asked[1] == SvgFontQuery(families: ["serif"], weight: 700, italic: false))
+    expect(asked[2] == SvgFontQuery(families: ["Q", "sans-serif"], weight: 200, italic: true))
+    expect(asked[3].weight == 300)
+}
+
+@test
+fn theRootsFontSizeIsAnOptionAndNamedSizesStepByAFifth() {
+    var options = SvgRenderOptions()
+    var sizes: F32[>..] = []
+    options.fontSize = 10
+    options.fonts = { _ in testFont }
+    let recorder = record(svg("<text y='10'>a</text><text y='10' font-size='large'>b</text><text y='10' font-size='medium'>c</text><g font-size='20'><text y='10' font-size='smaller'>d</text></g>"), options: options)
+    for run in recorder.runs {
+        sizes.append(run.size)
+    }
+
+    expect(sizes.count == 4 && sizes[0] == 10 && (sizes[1] - 12).abs() < 0.01 && sizes[2] == 10 && (sizes[3] - 20 / 1.2).abs() < 0.01)
+}
+
+// ---- Structure -------------------------------------------------------------
+
+@test
+fn whatIsInDefsAndHiddenElementsAreNotDrawn() {
+    let image = render("<defs><rect width='20' height='20' fill='red'/></defs><rect width='20' height='20' fill='red' display='none'/><g visibility='hidden'><rect width='10' height='10' fill='red'/><rect x='10' width='10' height='10' fill='lime' visibility='visible'/></g><g style='display:none'><rect width='20' height='20' fill='red'/></g>")
+    expect(image[5, 5] == clear && image[15, 5] == lime && image[5, 15] == clear)
+}
+
+@test
+fn useDrawsWhatItRefersToMovedAndInheritingFromIt() {
+    let image = render("<defs><rect id='r' width='5' height='5'/></defs><use href='#r' fill='lime'/><use xlink:href='#r' xmlns:xlink='http://www.w3.org/1999/xlink' x='10' fill='blue'/><use href='#missing'/><use href='#r' x='10' y='10' transform='translate(-5 0)' fill='lime'/>")
+    expect(image[2, 2] == lime && image[12, 2] == blue && image[7, 12] == lime && image[2, 12] == clear)
+}
+
+@test
+fn useCyclesAndDeepNestingAreCutOff() {
+    let image = render("<g id='a'><use href='#a'/><rect width='5' height='5' fill='lime'/></g><use id='b' href='#c'/><use id='c' href='#b'/>")
+    expect(image[2, 2] == lime)
+    var body = "<rect id='u0' width='2' height='2' fill='lime'/>"
+    for k in 1..<40 {
+        body += "<g id='u\(k)'><use href='#u\(k - 1)'/><use href='#u\(k - 1)'/></g>"
+    }
+
+    var options = SvgRenderOptions()
+    options.maxElementsDrawn = 10000
+    let recorder = record(svg(body), options: options)
+    expect(recorder.calls.filter { $0 == "fill" }.count < 10000)
+}
+
+@test
+fn aSymbolIsAViewportOfItsOwn() {
+    let image = render("<symbol id='s' viewBox='0 0 2 2'><rect width='2' height='2' fill='lime'/><rect x='2' width='2' height='2' fill='red'/></symbol><use href='#s' x='4' y='4' width='8' height='8'/>")
+    expect(image[5, 5] == lime && image[11, 11] == lime && image[13, 5] == clear && image[2, 2] == clear)
+}
+
+@test
+fn aNestedSvgClipsUnlessItsOverflowIsVisible() {
+    let image = render("<svg x='2' y='2' width='4' height='4'><rect width='10' height='10' fill='lime'/></svg><svg x='10' y='2' width='4' height='4' overflow='visible'><rect width='8' height='8' fill='blue'/></svg><svg width='0' height='5'><rect width='20' height='20' fill='red'/></svg>")
+    expect(image[3, 3] == lime && image[8, 8] == clear && image[16, 8] == blue)
+}
+
+@test
+fn aNestedSvgFitsItsViewBox() {
+    let image = render("<svg x='0' y='0' width='20' height='10' viewBox='0 0 1 1' preserveAspectRatio='xMinYMin meet'><rect width='1' height='1' fill='lime'/></svg>")
+    expect(image[5, 5] == lime && image[15, 5] == clear)
+}
+
+@test
+fn aSwitchDrawsItsFirstChildThatApplies() {
+    let image = render("<switch><rect width='20' height='20' fill='red' requiredExtensions='http://example.com/x'/><rect width='20' height='20' fill='red' systemLanguage='fr, de'/><rect width='20' height='20' fill='lime' systemLanguage='en-US'/><rect width='20' height='20' fill='red'/></switch>")
+    expect(image[5, 5] == lime)
+    var options = SvgRenderOptions()
+    options.languages = ["fr"]
+    let french = render("<switch><rect width='20' height='20' fill='blue' systemLanguage='fr-CA'/><rect width='20' height='20' fill='red'/></switch>", options: options)
+    expect(french[5, 5] == blue)
+}
+
+// ---- Shapes and transforms ---------------------------------------------------
+
+@test
+fn shapesAreDrawn() {
+    let image = render("<rect x='1' y='1' width='6' height='6' rx='2' fill='lime'/><circle cx='14' cy='4' r='3' fill='lime'/><ellipse cx='4' cy='14' rx='3' ry='2' fill='lime'/><polygon points='10,10 18,10 18,18' fill='lime'/><polyline points='10,19 19,19' stroke='lime' fill='none'/><line x1='0' y1='9.5' x2='20' y2='9.5' stroke='blue'/>")
+    expect(image[4, 4] == lime && image[1, 1].a < 128)
+    expect(image[14, 4] == lime && image[14, 0] == clear)
+    expect(image[4, 14] == lime && image[4, 11] == clear)
+    expect(image[17, 12] == lime && image[11, 17] == clear)
+    expect(image[15, 19].g > 100)
+    expect(image[5, 9] == blue)
+}
+
+@test
+fn shapesOfNoSizeDrawNothing() {
+    let recorder = record(svg("<rect width='0' height='5'/><rect width='5' height='-1'/><circle r='0'/><ellipse rx='0'/><ellipse/><polygon points='1 1'/><path d=''/><path/><polyline/>"))
+    expect(recorder.calls.isEmpty)
+}
+
+@test
+fn anEllipseOfOneRadiusTakesItForTheOtherAndARectsRadiiAreClamped() {
+    let image = render("<ellipse cx='10' cy='10' rx='5' fill='lime'/><rect width='4' height='4' rx='-1' ry='10' fill='blue'/>")
+    expect(image[10, 6] == lime && image[10, 4] == clear)
+    expect(image[2, 2] == blue && image[0, 0].a < 100)
+}
+
+@test
+fn pathDataIsDrawnUpToAnError() {
+    let image = render("<path d='M 0 0 H 10 V 10 H 0 Z M 10 10 H 20 V 20 H 10 Z L x' fill='lime'/>")
+    expect(image[5, 5] == lime && image[15, 15] == lime)
+}
+
+@test(arguments: [("translate(10 10)", 12, 12), ("translate(10)", 12, 2), ("scale(2)", 6, 6), ("scale(2, 1)", 6, 2), ("rotate(90 2.5 2.5)", 2, 2), ("matrix(1 0 0 1 10 0)", 12, 2), ("skewX(45)", 4, 2), ("skewY(45)", 2, 4), ("translate(20 0) rotate(90)", 18, 2), ("bogus(1)", 2, 2)])
+fn transformsMoveWhatIsDrawn(_ transform: String, _ x: Int, _ y: Int) {
+    let image = render("<rect width='5' height='5' fill='lime' transform='\(transform)'/>")
+    expect(image[x, y] == lime)
+}
+
+@test
+fn aTransformThatSquashesDrawsNothing() {
+    expect(record(svg("<rect width='5' height='5' transform='scale(0)'/>")).calls.isEmpty)
+}
+
+@test
+fn transformOriginMovesAboutAPoint() {
+    let image = render("<rect width='10' height='10' fill='lime' transform='scale(0.5)' transform-origin='10 10'/>")
+    expect(image[7, 7] == lime && image[2, 2] == clear)
+}
+
+@test(arguments: [("left top", 2, 2), ("center", 7, 7), ("right bottom", 18, 18), ("bottom", 7, 18), ("50% 10px", 7, 7), ("bogus", 2, 2)])
+fn transformOriginKeywordsArePlacesInTheViewport(_ origin: String, _ x: Int, _ y: Int) {
+    // Half the size about the origin: the 10 by 10 square's corner moves
+    // halfway to it.
+    let image = render("<rect width='20' height='20' fill='lime' transform='scale(0.5)' transform-origin='\(origin)'/>")
+    expect(image[x, y] == lime)
+}
+
+@test
+fn theRootsTransformIsAboutTheMiddleOfItsViewport() {
+    let image = render("<rect width='20' height='20' fill='lime'/>", "width='20' height='20' transform='scale(0.5)'")
+    expect(image[10, 10] == lime && image[2, 2] == clear && image[17, 17] == clear)
+    let origin = render("<rect width='20' height='20' fill='lime'/>", "width='20' height='20' transform='scale(0.5)' transform-origin='0 0'")
+    expect(origin[2, 2] == lime && origin[12, 12] == clear)
+    expect(record(svg("<rect width='2' height='2'/>", "transform='scale(0)'")).calls.isEmpty)
+}
+
+@test
+fn aSymbolsOpacityIsDrawnAndItsTransformIgnored() {
+    let image = render("<symbol id='s' opacity='0.5' transform='translate(10 0)'><rect width='5' height='5' fill='lime'/></symbol><use href='#s'/>")
+    expect(image[2, 2].a > 120 && image[2, 2].a < 135 && image[12, 2] == clear)
+}
+
+@test
+fn aSwitchSkipsWhatItDoesNotKnow() {
+    let image = render("<switch><unknown/><rect width='20' height='20' fill='lime'/></switch>")
+    expect(image[5, 5] == lime)
+}
+
+@test
+fn styleSetsNoGeometry() {
+    let image = render("<style>#r { width: 20px; height: 20px }</style><rect id='r' width='5' height='5' fill='lime' style='x: 10px'/>")
+    expect(image[2, 2] == lime && image[12, 12] == clear)
+}
+
+@test
+fn anEllipsesNegativeRadiusIsTheOther() {
+    let image = render("<ellipse cx='10' cy='10' rx='-1' ry='5' fill='lime'/>")
+    expect(image[10, 6] == lime && image[6, 10] == lime)
+}
+
+@test
+fn pathDataStartsWithAMove() {
+    expect(record(svg("<path d='L 10 10 20 20'/>")).calls.isEmpty)
+}
+
+// ---- Painting --------------------------------------------------------------
+
+@test
+fn fillRulesAndOpacitiesApply() {
+    let ring = "M 0 0 H 20 V 20 H 0 Z M 5 5 H 15 V 15 H 5 Z"
+    let image = render("<path d='\(ring)' fill='lime' fill-rule='evenodd'/>")
+    expect(image[10, 10] == clear && image[2, 2] == lime)
+    let half = render("<rect width='20' height='20' fill='blue' fill-opacity='0.5'/><rect width='10' height='10' fill='lime' opacity='50%'/>")
+    expect(near(half[15, 15], Rgba8(r: 0, g: 0, b: 255, a: 128), within: 1))
+    // Half lime over half blue: three quarters opaque, two thirds lime.
+    expect(near(half[5, 5], Rgba8(r: 0, g: 170, b: 85, a: 191), within: 2))
+}
+
+@test
+fn aStrokeOfNoWidthDrawsNothingAndDashesApply() {
+    let recorder = record(svg("<rect width='5' height='5' fill='none' stroke='red' stroke-width='0'/>"))
+    expect(recorder.calls.isEmpty)
+    let image = render("<line x1='0' y1='10' x2='20' y2='10' stroke='lime' stroke-width='4' stroke-dasharray='5 5' stroke-dashoffset='0' stroke-linecap='butt'/><line x1='0' y1='2' x2='20' y2='2' stroke='blue' stroke-width='2' stroke-dasharray='5' stroke-linecap='square' stroke-linejoin='round' stroke-miterlimit='2'/>")
+    expect(image[2, 10] == lime && image[7, 10] == clear && image[12, 10] == lime)
+    expect(image[5, 2] == blue && image[8, 2] == clear)
+    let solid = render("<line x1='0' y1='10' x2='20' y2='10' stroke='lime' stroke-width='4' stroke-dasharray='5 -1'/><line x1='0' y1='2' x2='20' y2='2' stroke='lime' stroke-width='2' stroke-dasharray='0 0'/>")
+    expect(solid[7, 10] == lime && solid[7, 2] == lime)
+}
+
+@test
+fn paintOrderPutsTheStrokeFirst() {
+    let image = render("<rect x='5' y='5' width='10' height='10' fill='lime' stroke='blue' stroke-width='4' paint-order='stroke'/>")
+    expect(image[6, 6] == lime && image[4, 4] == blue)
+}
+
+@test
+fn linearGradientsFollowTheirUnitsAndInherit() {
+    let defs = "<defs><linearGradient id='g'><stop offset='0' stop-color='lime'/><stop offset='1' stop-color='blue'/></linearGradient><linearGradient id='h' href='#g' x1='0' x2='0' y1='0' y2='1' spreadMethod='repeat'/><linearGradient id='u' href='#g' gradientUnits='userSpaceOnUse' x1='0' x2='20'/></defs>"
+    let image = render(defs + "<rect width='20' height='10' fill='url(#g)'/><rect y='10' width='20' height='10' fill='url(#h)'/>")
+    expect(image[0, 5].g > 240 && image[19, 5].b > 240)
+    expect(image[10, 10].g > 240 && image[10, 19].b > 220)
+    let user = render(defs + "<rect width='10' height='20' fill='url(#u)'/>")
+    expect(user[9, 5].g > 110 && user[9, 5].g < 145)
+}
+
+@test
+fn radialGradientsHaveTheirCentreAndFocus() {
+    let image = render("<radialGradient id='r' cx='0.5' cy='0.5' r='0.5' fx='0.5' fy='0.5' fr='0' spreadMethod='reflect' gradientTransform='rotate(0)'><stop offset='0' stop-color='lime'/><stop offset='100%' stop-color='blue' stop-opacity='1'/></radialGradient><rect width='20' height='20' fill='url(#r)'/>")
+    expect(image[10, 10].g > 230 && image[19, 10].b > 200)
+}
+
+@test
+fn degenerateGradientsPaintTheirLastStopOrNothing() {
+    let image = render("<linearGradient id='one'><stop stop-color='lime'/></linearGradient><linearGradient id='none'/><linearGradient id='flat' x2='0'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><radialGradient id='zero' r='0'><stop stop-color='red'/><stop offset='1' stop-color='lime'/></radialGradient><rect width='5' height='5' fill='url(#one)'/><rect x='5' width='5' height='5' fill='url(#none)'/><rect x='10' width='5' height='5' fill='url(#flat)'/><rect x='15' width='5' height='5' fill='url(#zero)'/><rect y='10' width='5' height='5' fill='url(#missing) lime'/><rect x='5' y='10' width='5' height='5' fill='url(#missing)'/><line x1='10' y1='15' x2='20' y2='15' stroke='url(#one)'/>")
+    expect(image[2, 2] == lime && image[7, 2] == clear && image[12, 2] == blue && image[17, 2] == lime)
+    expect(image[2, 12] == lime && image[7, 12] == clear)
+    // A gradient of one stop is its colour, whatever the bounding box.
+    expect(image[15, 15].g == 255 && image[15, 15].a > 100)
+}
+
+@test
+fn stopsTakeCurrentColorAndOpacity() {
+    let image = render("<linearGradient id='g' color='lime'><stop offset='0' stop-color='currentColor' stop-opacity='0.5'/><stop offset='1' stop-color='currentColor' stop-opacity='0.5'/></linearGradient><rect width='20' height='20' fill='url(#g)'/>")
+    expect(near(image[10, 10], Rgba8(r: 0, g: 255, b: 0, a: 128), within: 1))
+}
+
+@test
+fn stopsOfDifferentOpacitiesMixTheirColoursStraight() {
+    // From transparent white to opaque black: halfway is a grey half
+    // opaque, not a black one.
+    let image = render("<linearGradient id='g'><stop offset='0' stop-color='white' stop-opacity='0'/><stop offset='1' stop-color='black'/></linearGradient><rect width='20' height='20' fill='url(#g)'/>")
+    let mid = image[10, 10]
+    expect(mid.a > 120 && mid.a < 145 && mid.r > 100 && mid.r < 150)
+}
+
+@test
+fn aServerThatPaintsNothingFallsBack() {
+    let image = render("<linearGradient id='empty'/><rect width='10' height='10' fill='url(#empty) lime'/><rect x='10' width='10' height='10' color='blue' fill='url(#missing) currentColor'/><linearGradient id='g' gradientTransform='matrix(0 0 0 0 0 0)'><stop stop-color='lime'/><stop offset='1' stop-color='lime'/></linearGradient><rect y='10' width='10' height='10' fill='url(#g)'/>")
+    expect(image[5, 5] == lime && image[15, 5] == blue && image[5, 15] == lime)
+}
+
+@test
+fn patternsAreTiledAndClipped() {
+    let image = render("<pattern id='p' width='10' height='10' patternUnits='userSpaceOnUse'><rect width='5' height='5' fill='lime'/></pattern><pattern id='q' href='#p' patternTransform='translate(5 5)'/><rect width='20' height='10' fill='url(#p)'/><rect y='10' width='20' height='10' fill='url(#q)' fill-opacity='0.5'/>")
+    expect(image[2, 2] == lime && image[7, 2] == clear && image[12, 2] == lime && image[17, 7] == clear)
+    expect(image[7, 17].a > 120 && image[7, 17].a < 135 && image[2, 12] == clear)
+}
+
+@test
+fn patternsOfTheBoundingBoxAndAViewBoxScale() {
+    let image = render("<pattern id='p' width='0.5' height='0.5' patternContentUnits='objectBoundingBox'><rect width='0.25' height='0.25' fill='lime'/></pattern><pattern id='v' width='10' height='10' patternUnits='userSpaceOnUse' viewBox='0 0 2 2'><rect width='1' height='1' fill='blue'/></pattern><rect width='20' height='10' fill='url(#p)'/><rect y='10' width='20' height='10' stroke='url(#v)' stroke-width='4' fill='none'/>")
+    expect(image[2, 1] == lime && image[7, 1] == clear && image[12, 1] == lime)
+    expect(image[1, 11] == blue)
+}
+
+// ---- Clipping and masking ----------------------------------------------------
+
+@test
+fn aClipPathOfOneShapeIsAClip() {
+    let document = svg("<clipPath id='c'><circle cx='10' cy='10' r='5'/></clipPath><rect width='20' height='20' fill='lime' clip-path='url(#c)'/>")
+    expect(record(document).calls == ["clip nonzero", "fill", "pop clip"])
+    let image = document.rasterize()
+    expect(image[10, 10] == lime && image[1, 1] == clear)
+}
+
+@test
+fn aClipPathOfSeveralShapesIsTheirUnion() {
+    let document = svg("<clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='0.5' height='0.5'/><rect x='0.5' y='0.5' width='0.5' height='0.5' clip-rule='evenodd'/><use href='#u'/><text>x</text></clipPath><rect id='u' width='0' height='0'/><rect width='20' height='20' fill='lime' clip-path='url(#c)'/>")
+    expect(record(document, options: withFont()).calls == ["mask Alpha", "fill", "fill", "fill", "masked", "fill", "pop mask"])
+    let image = document.rasterize()
+    expect(image[5, 5] == lime && image[15, 15] == lime && image[15, 5] == clear)
+}
+
+@test
+fn anEmptyClipPathOrAnotherElementHidesTheElementAndOneNotThereIsIgnored() {
+    let image = render("<clipPath id='e'/><rect width='10' height='10' fill='red' clip-path='url(#e)'/><rect x='10' width='10' height='10' fill='lime' clip-path='url(#missing)'/><rect y='10' width='10' height='10' fill='red' clip-path='url(#r)'/><rect id='r'/>")
+    expect(image[5, 5] == clear && image[15, 5] == lime && image[5, 15] == clear)
+}
+
+@test
+fn aClipPathOrMaskReferringBackToItselfIgnoresTheReference() {
+    let image = render("<clipPath id='a' clip-path='url(#a)'><rect width='10' height='20'/></clipPath><rect width='20' height='20' fill='lime' clip-path='url(#a)'/>")
+    expect(image[5, 5] == lime && image[15, 5] == clear)
+    let masked = render("<mask id='m' mask='url(#m)'><rect width='10' height='20' fill='white' mask='url(#m)'/></mask><rect width='20' height='20' fill='lime' mask='url(#m)'/>")
+    expect(masked[5, 5] == lime && masked[15, 5] == clear)
+    let tiled = render("<pattern id='p' width='20' height='20' patternUnits='userSpaceOnUse'><rect width='10' height='10' fill='url(#p) lime'/></pattern><rect width='20' height='20' fill='url(#p)'/>")
+    expect(tiled[5, 5] == clear)
+}
+
+@test
+fn aChildOfAClipPathMayBeClippedItself() {
+    let image = render("<clipPath id='half'><rect width='10' height='20'/></clipPath><clipPath id='c'><rect width='20' height='10' clip-path='url(#half)'/><rect y='15' width='20' height='5'/></clipPath><rect width='20' height='20' fill='lime' clip-path='url(#c)'/>")
+    expect(image[5, 5] == lime && image[15, 5] == clear && image[15, 17] == lime && image[5, 12] == clear)
+}
+
+@test
+fn aClipPathMayItselfBeClipped() {
+    let image = render("<clipPath id='a'><rect width='10' height='20'/></clipPath><clipPath id='b' clip-path='url(#a)'><rect width='20' height='10'/></clipPath><rect width='20' height='20' fill='lime' clip-path='url(#b)'/>")
+    expect(image[5, 5] == lime && image[15, 5] == clear && image[5, 15] == clear)
+}
+
+@test
+fn masksAreOfLuminanceOrAlpha() {
+    let document = svg("<mask id='m'><rect width='10' height='20' fill='white'/><rect x='10' width='10' height='20' fill='black'/></mask><mask id='a' mask-type='alpha' maskUnits='userSpaceOnUse' x='0' y='0' width='20' height='20'><rect width='20' height='10' fill='black'/></mask><rect width='20' height='20' fill='lime' mask='url(#m)'/><rect width='20' height='20' fill='blue' mask='url(#a)' opacity='0.5'/>")
+    let calls = record(document).calls
+    expect(calls[0] == "mask Luminance" && calls.contains("masked") && calls.contains("mask Alpha"))
+    let image = document.rasterize()
+    expect(image[5, 15] == lime && image[15, 15] == clear)
+    expect(image[15, 5].a > 120 && image[15, 5].a < 135)
+}
+
+@test
+fn maskContentOfTheBoundingBoxAndNestedMasks() {
+    let image = render("<mask id='inner'><rect width='20' height='10' fill='white'/></mask><mask id='m' maskContentUnits='objectBoundingBox' mask='url(#inner)'><rect width='0.5' height='1' fill='white'/></mask><rect width='20' height='20' fill='lime' mask='url(#m)'/><rect width='5' height='5' mask='url(#missing)'/>")
+    expect(image[5, 5] == lime && image[15, 5] == clear && image[5, 15] == clear)
+}
+
+@test
+fn opacityAndBlendModesMakeLayers() {
+    let calls = record(svg("<g opacity='0.5' style='mix-blend-mode: multiply'><rect width='2' height='2'/></g><g style='isolation: isolate'><rect width='2' height='2'/></g><g opacity='0'><rect width='2' height='2'/></g>")).calls
+    expect(calls == ["layer 0.5 Multiply", "fill", "pop layer", "layer 1.0 SourceOver", "fill", "pop layer"])
+    let image = render("<rect width='20' height='20' fill='rgb(128,128,128)'/><rect width='20' height='20' fill='red' style='mix-blend-mode: screen'/>")
+    expect(near(image[5, 5], rgb(255, 128, 128)))
+}
+
+// ---- Images ----------------------------------------------------------------
+
+fn pngDataUrl(_ image: Image<Rgba8>) -> String => "data:image/png;base64," + Base64.encode(image.encoded(as: .Png))
+
+@test
+fn imagesOfDataUrlsAreDrawnFitted() {
+    let pixels = Image<Rgba8>(width: 2, height: 1, pixels: [lime, blue])
+    let url = pngDataUrl(pixels)
+    let image = render("<image href='\(url)' width='20' height='20' image-rendering='optimizeSpeed'/>")
+    // Fitted, meet, in the middle: 20 by 10 from y = 5.
+    expect(image[5, 10] == lime && image[15, 10] == blue && image[5, 2] == clear)
+    let sliced = render("<image href='\(url)' width='20' height='20' preserveAspectRatio='xMinYMin slice' style='image-rendering: pixelated'/>")
+    expect(sliced[5, 5] == lime && sliced[19, 19] == lime)
+    let own = render("<image href='\(url)' x='1' y='1'/>")
+    expect(own[1, 1] == lime && own[2, 1] == blue && own[3, 1] == clear)
+    let wide = render("<image href='\(url)' width='8'/><image href='\(url)' y='10' height='2'/>")
+    expect(near(wide[1, 1], lime) && near(wide[7, 3], blue) && near(wide[3, 11], blue))
+}
+
+@test
+fn imagesAreFoundThroughTheResourcesFunction() {
+    let png = Image<Rgba8>(width: 1, height: 1, pixels: [blue]).encoded(as: .Png)
+    var options = SvgRenderOptions()
+    var asked: String[>..] = []
+    options.resources = { href in
+        asked.append(href)
+        return href == "a.png" ? png : none
+    }
+
+    let image = render("<image href='a.png' width='20' height='20'/><image href='b.png' width='20' height='20'/><image href='#x'/><image/>", options: options)
+    expect(image[10, 10] == blue && asked == ["a.png", "b.png"])
+}
+
+@test
+fn imagesInErrorOrTooLargeAreNotDrawn() {
+    var options = SvgRenderOptions()
+    options.imageLimits = ImageLimits(maximumWidth: 1, maximumHeight: 1)
+    let big = pngDataUrl(Image<Rgba8>(width: 2, height: 2, fill: lime))
+    let recorder = record(svg("<image href='\(big)' width='5' height='5'/><image href='data:image/png;base64,!!!' width='5' height='5'/><image href='data:text/plain,abc' width='5' height='5'/><image href='data:nothing'/>"), options: options)
+    expect(recorder.calls.isEmpty)
+}
+
+@test
+fn svgImagesAreDrawnAsDocumentsAndNestBounded() {
+    let inner = "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10' fill='lime'/></svg>"
+    let url = inner.replacing("<", with: "%3C").replacing(">", with: "%3E").replacing("#", with: "%23").replacing("'", with: "%27")
+    let image = render("<image href='data:image/svg+xml;utf8,\(url)' width='20' height='20'/>")
+    expect(image[10, 10] == lime)
+    var options = SvgRenderOptions()
+    options.resources = { href in "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><image href='self.svg' width='4' height='4'/><rect width='1' height='1' fill='blue'/></svg>".utf8Bytes() }
+    let nested = render("<image href='self.svg' width='20' height='20'/>", options: options)
+    expect(nested[0, 0] == blue)
+    options.resources = { _ in "<html/>".utf8Bytes() }
+    expect(render("<image href='x.svg' width='20' height='20'/>", options: options).pixels.allSatisfy { $0.a == 0 })
+}
+
+// ---- Text ------------------------------------------------------------------
+
+@test
+fn textReachesTheSinkAsGlyphRunsWithTheirText() {
+    let recorder = record(svg("<text x='2' y='15' font-size='10'>  Hello <tspan fill='blue'>big</tspan>\n world  </text>"), options: withFont())
+    expect(recorder.calls == ["glyphs Hello ", "glyphs big", "glyphs  world"])
+    let run = recorder.runs[0]
+    expect(run.origin == PointF(x: 2, y: 15) && run.size == 10)
+    expect(run.glyphs.map { $0.cluster } == [0, 1, 2, 3, 4, 5])
+    expect((recorder.runs[1].origin.x - (2 + run.advance)).abs() < 0.001)
+}
+
+@test
+fn withoutAFontTextIsNotDrawn() {
+    expect(record(svg("<text y='10'>abc</text>")).calls.isEmpty)
+}
+
+@test
+fn positionListsPutEachCharacter() {
+    let recorder = record(svg("<text x='1 5 9' y='10' dy='0 2'>abcd<tspan x='15' dx='1'>e</tspan></text>"), options: withFont())
+    // A character given no place of its own is shaped with the one before.
+    expect(recorder.runs.map { $0.text } == ["a", "b", "cd", "e"])
+    expect(recorder.runs[0].origin == PointF(x: 1, y: 10))
+    expect(recorder.runs[1].origin == PointF(x: 5, y: 12))
+    expect(recorder.runs[2].origin.x == 9)
+    expect(recorder.runs[3].origin.x == 16)
+}
+
+@test
+fn anchorsMoveEachChunk() {
+    let start = record(svg("<text x='10' y='10'>ab</text>"), options: withFont()).runs[0]
+    let middle = record(svg("<text x='10' y='10' text-anchor='middle'>ab</text>"), options: withFont()).runs[0]
+    let end = record(svg("<text x='10' y='10' text-anchor='end'>ab</text>"), options: withFont()).runs[0]
+    expect((middle.origin.x - (10 - start.advance / 2)).abs() < 0.001)
+    expect((end.origin.x - (10 - start.advance)).abs() < 0.001)
+}
+
+@test
+fn spacingWidensTheRun() {
+    let plain = record(svg("<text y='10'>a b</text>"), options: withFont()).runs[0]
+    // Each character placed apart: `b` 2 after `a`, 2 + 3 after the space.
+    let spaced = record(svg("<text y='10' letter-spacing='2' word-spacing='3'>a b</text>"), options: withFont()).runs
+    require(spaced.last!.text == "b")
+    var units = 0
+    for g in plain.glyphs {
+        units += g.xAdvance
+    }
+
+    let toB = F32(plain.glyphs[0].xAdvance + plain.glyphs[1].xAdvance) * plain.advance / F32(units)
+    expect((spaced.last!.origin.x - spaced[0].origin.x - toB - 7).abs() < 0.01)
+    let normal = record(svg("<text y='10' letter-spacing='normal' word-spacing='normal'>a b</text>"), options: withFont()).runs[0]
+    expect(normal.advance == plain.advance)
+}
+
+@test
+fn rotatedCharactersAreRunsOfTheirOwnTurned() {
+    let recorder = record(svg("<text x='5' y='10' rotate='90 0'>abc</text>"), options: withFont())
+    expect(recorder.runs.map { $0.text } == ["a", "bc"])
+    expect(recorder.calls.contains { $0.hasPrefix("transform") } && recorder.calls.contains("pop transform"))
+    let all = record(svg("<text x='5' y='10' rotate='30'>ab</text>"), options: withFont())
+    expect(all.runs.map { $0.text } == ["a", "b"])
+}
+
+@test
+fn movedCharactersAreShapedWithTheirNeighbours() {
+    let recorder = record(svg("<text x='0' y='10' dx='0 5'>ab</text>"), options: withFont())
+    expect(recorder.runs.map { $0.text } == ["a", "b"])
+    expect(recorder.runs[0].glyphs[0].cluster == 0 && recorder.runs[1].glyphs[0].cluster == 0)
+    expect((recorder.runs[1].origin.x - recorder.runs[0].advance - 5).abs() < 0.001)
+}
+
+@test(arguments: ["middle", "central", "hanging", "text-before-edge", "text-after-edge", "mathematical", "alphabetic"])
+fn dominantBaselinesMoveTheGlyphs(_ baseline: String) {
+    let run = record(svg("<text y='10' dominant-baseline='\(baseline)'>a</text>"), options: withFont()).runs[0]
+    expect(baseline == "alphabetic" ? run.origin.y == 10 : run.origin.y != 10)
+}
+
+@test
+fn spacesArePreservedWhereAsked() {
+    let recorder = record(svg("<text y='10' xml:space='preserve'> a  b\tc </text><text y='10' style='white-space: pre'>x  y</text>"), options: withFont())
+    // `white-space` is not read, as usvg reads it not.
+    expect(recorder.runs[0].text == " a  b c " && recorder.runs[1].text == "x y")
+}
+
+@test
+fn textIsFilledStrokedDecoratedAndPainted() {
+    let document = svg("<linearGradient id='g'><stop stop-color='lime'/><stop offset='1' stop-color='blue'/></linearGradient><pattern id='p' width='4' height='4' patternUnits='userSpaceOnUse'><rect width='2' height='2'/></pattern><text y='15' font-size='16' text-decoration='underline overline line-through' stroke='blue' paint-order='stroke'>A<tspan fill='url(#g)'>B</tspan><tspan fill='url(#p)'>C</tspan><tspan fill='none'>D</tspan><tspan fill='url(#nope) lime' visibility='hidden'>E</tspan></text>")
+    let calls = record(document, options: withFont()).calls
+    expect(calls.contains("glyphs A") && calls.contains("glyphs B") && !calls.contains("glyphs C") && !calls.contains("glyphs D") && !calls.contains("glyphs E"))
+    expect(calls.filter { $0.hasPrefix("stroke") }.count >= 4)
+    let image = document.rasterize(options: withFont())
+    expect(image.pixels.contains { $0.a > 200 })
+}
+
+@test
+fn textIsAClipAndHasABoundingBox() {
+    let image = render("<clipPath id='c'><text x='0' y='18' font-size='20'>H</text></clipPath><rect width='20' height='20' fill='lime' clip-path='url(#c)'/><linearGradient id='g'><stop stop-color='blue'/><stop offset='1' stop-color='blue'/></linearGradient>", options: withFont())
+    expect(image.pixels.contains { $0 == lime } && image.pixels.contains { $0.a == 0 })
+}
+
+let variableTestFont: Font = try! Font.load(drawingData("fonts/SableTestVar.ttf"))
+
+/// The run of the text, where one has it alone.
+fn runOf(_ runs: GlyphRun[>..], _ text: String) -> GlyphRun? {
+    for run in runs {
+        if run.text == text {
+            return run
+        }
+    }
+
+    return none
+}
+
+/// The runs' texts, end to end.
+fn textOf(_ runs: GlyphRun[>..]) -> String {
+    var text = ""
+    for run in runs {
+        text += run.text
+    }
+
+    return text
+}
+
+@test
+fn textOnAPathFollowsItAndStopsAtItsEnd() {
+    let document = svg("<path id='p' d='M2 18 Q 10 0 18 18 T 30 10 A 4 4 0 0 1 22 10 C 20 20 10 20 2 18'/><text font-size='4' text-decoration='underline'><textPath href='#p' startOffset='10%'>abc</textPath><textPath href='#p' side='right' startOffset='2'>d</textPath><textPath href='#nothing'>e</textPath><textPath path='M0 5 L 20 5' startOffset='1'>fg</textPath><textPath href='#p' startOffset='1000'>h</textPath></text>")
+    let recorder = record(document, options: withFont())
+    let text = textOf(recorder.runs)
+    expect(text.contains("a") && text.contains("d") && text.contains("g"))
+    expect(!text.contains("e") && !text.contains("h"))
+    expect(recorder.calls.contains { $0.hasPrefix("transform") })
+    let image = document.rasterize(options: withFont())
+    expect(image.pixels.contains { $0.a != 0 })
+}
+
+@test
+fn textLengthSpreadsOrSquashesTheText() {
+    let plain = record(svg("<text y='10'>abc</text>"), options: withFont()).runs
+    let plainEnd = plain.last!.origin.x + plain.last!.advance
+    let spread = record(svg("<text y='10' textLength='60'>abc</text>"), options: withFont()).runs
+    expect(spread.last!.origin.x + spread.last!.advance > plainEnd + 10)
+    let squashed = record(svg("<text y='10' textLength='10' lengthAdjust='spacingAndGlyphs'>abc</text>"), options: withFont())
+    expect(squashed.calls.contains { $0.hasPrefix("transform") })
+    let nested = record(svg("<text y='10'><tspan textLength='40'>ab</tspan>c</text>"), options: withFont()).runs
+    expect(textOf(nested) == "abc")
+}
+
+@test(arguments: ["tb", "tb-rl", "vertical-rl", "vertical-lr"])
+fn verticalTextGoesDown(_ mode: String) {
+    let runs = record(svg("<text x='10' y='2' writing-mode='\(mode)'>ab1\u{6F22}</text>"), options: withFont()).runs
+    require(runs.count >= 2)
+    expect(textOf(runs) == "ab1\u{6F22}")
+    let image = svg("<text x='10' y='2' writing-mode='\(mode)' text-decoration='underline'>ab</text>", "width='20' height='40'").rasterize(options: withFont())
+    expect(image.pixels.contains { $0.a != 0 })
+}
+
+@test
+fn bidirectionalTextIsReordered() {
+    let runs = record(svg("<text x='2' y='10'>ab \u{5D0}\u{5D1} c</text><text x='2' y='20' direction='rtl' unicode-bidi='bidi-override'>abc</text>"), options: withFont()).runs
+    expect(textOf(runs).contains("c"))
+}
+
+@test
+fn trefDrawsTheTextOfWhatItRefersTo() {
+    let runs = record(svg("<text id='t' y='5'>ab</text><text y='15'><tref href='#t'/>c<tref href='#nothing'/></text>"), options: withFont()).runs
+    expect(textOf(runs) == "ababc")
+}
+
+@test
+fn baselineShiftsMoveSpansUpAndDown() {
+    let runs = record(svg("<text y='10' font-size='16'>a<tspan baseline-shift='super'>b</tspan><tspan baseline-shift='sub'>c</tspan><tspan baseline-shift='2'>d</tspan><tspan baseline-shift='50%'>e</tspan><tspan baseline-shift='baseline'>f</tspan><tspan baseline-shift='bogus'>g</tspan></text>"), options: withFont()).runs
+    require(runOf(runs, "b") != none && runOf(runs, "c") != none && runOf(runs, "d") != none && runOf(runs, "e") != none)
+    expect(runOf(runs, "b")!.origin.y < 10 && runOf(runs, "c")!.origin.y > 10)
+    expect((runOf(runs, "d")!.origin.y - 8).abs() < 0.01 && (runOf(runs, "e")!.origin.y - 2).abs() < 0.01)
+}
+
+@test
+fn anchorsPlaceEachChunk() {
+    let runs = record(svg("<text y='10' text-anchor='middle'><tspan x='10'>ab</tspan><tspan x='30' y='20'>cd</tspan></text><text y='30' x='40' text-anchor='end'>ef<tspan font-size='30'>g</tspan><tspan font-weight='bold' letter-spacing='1'>h</tspan></text>", "width='60' height='40'"), options: withFont()).runs
+    require(runOf(runs, "ab") != none && runOf(runs, "cd") != none)
+    let ab = runOf(runs, "ab")!
+    expect((ab.origin.x + ab.advance / 2 - 10).abs() < 0.01)
+    let cd = runOf(runs, "cd")!
+    expect((cd.origin.x + cd.advance / 2 - 30).abs() < 0.01 && cd.origin.y == 20)
+    expect(textOf(runs).hasSuffix("efgh"))
+}
+
+@test
+fn fontVariationsAndWeightsVaryAVariableFont() {
+    var options = SvgRenderOptions()
+    options.fonts = { _ in variableTestFont }
+    let plain = record(svg("<text y='10'>I</text>"), options: options).runs[0]
+    let bold = record(svg("<text y='10' style=\"font-variation-settings: 'wght' 900\">I</text>"), options: options).runs[0]
+    expect(bold.advance > plain.advance)
+    let weighted = record(svg("<text y='10' font-weight='900'>I</text>"), options: options).runs[0]
+    expect(weighted.advance == bold.advance)
+    let wide = record(svg("<text y='10' font-stretch='ultra-expanded'>I</text>"), options: options).runs[0]
+    expect(wide.advance > plain.advance)
+    let bad = record(svg("<text y='10' style=\"font-variation-settings: 'wg' 9, wght\">I</text>"), options: options).runs[0]
+    expect(bad.advance == plain.advance)
+    let optical = record(svg("<text y='10' font-optical-sizing='none' font-style='italic'>I</text>"), options: options).runs[0]
+    expect(optical.advance == plain.advance)
+}
+
+@test
+fn aCharacterTheFontHasNotComesFromTheFallback() {
+    var options = SvgRenderOptions()
+    options.fonts = { _ in variableTestFont }
+    options.fallbackFont = { c, used in used.count < 2 ? testFont : none }
+    let runs = record(svg("<text y='10'>IaL</text><text y='20'>I<tspan font-size='20'>b</tspan></text>"), options: options).runs
+    expect(textOf(runs) == "IaLIb")
+    var lost = 0
+    for run in runs {
+        for g in run.glyphs {
+            if g.glyph == GlyphID.notdef {
+                lost += 1
+            }
+        }
+    }
+
+    expect(lost == 0)
+}
+
+@test
+fn spansOfOtherFontsAndSizesShareALine() {
+    let runs = record(svg("<text y='10'>a<tspan font-size='20'>b</tspan><tspan font-weight='bold'>c</tspan><tspan font-variant='small-caps'>d</tspan><tspan style='font-kerning: none; font-feature-settings: \"liga\" 0'>ef</tspan><tspan baseline-shift='super' font-size='50%'>2</tspan></text>"), options: withFont()).runs
+    expect(textOf(runs) == "abcdef2")
+    let decorated = svg("<text y='15' font-size='12' text-decoration='line-through'>a<tspan text-decoration='overline' fill='blue'>b</tspan></text>").rasterize(options: withFont())
+    expect(decorated.pixels.contains { $0.a != 0 })
+}
+
+// ---- Filters ---------------------------------------------------------------
+
+@test
+fn aBlurReachesTheSinkAsAnImage() {
+    let document = svg("<filter id='f'><feGaussianBlur stdDeviation='2'/></filter><rect x='5' y='5' width='10' height='10' fill='lime' filter='url(#f)'/>")
+    let recorder = record(document)
+    expect(recorder.calls.contains("image 12x12") && recorder.images.count == 1)
+    let image = document.rasterize()
+    expect(image[10, 10].g > 200 && image[5, 5].a > 30 && image[5, 5].a < 200 && image[1, 1].a < 20)
+}
+
+@test
+fn aDropShadowOfOffsetBlurFloodCompositeAndMerge() {
+    let filter = "<filter id='f' x='-50%' y='-50%' width='200%' height='200%' color-interpolation-filters='sRGB'><feOffset in='SourceAlpha' dx='4' dy='4' result='o'/><feGaussianBlur in='o' stdDeviation='0.5' result='b'/><feFlood flood-color='blue' flood-opacity='1' result='c'/><feComposite in='c' in2='b' operator='in' result='s'/><feMerge><feMergeNode in='s'/><feMergeNode in='SourceGraphic'/></feMerge></filter>"
+    let image = render(filter + "<rect x='2' y='2' width='8' height='8' fill='lime' filter='url(#f)'/>")
+    expect(image[5, 5] == lime)
+    expect(near(image[12, 12], blue, within: 5))
+    expect(image[1, 18].a == 0)
+}
+
+@test
+fn feDropShadowAndBlendsAndMatrices() {
+    let image = render("<filter id='d' x='-1' y='-1' width='3' height='3'><feDropShadow dx='3' dy='3' stdDeviation='0' flood-color='blue'/></filter><filter id='m'><feColorMatrix type='matrix' values='0 0 0 0 0  1 0 0 0 0  0 0 0 0 0  0 0 0 1 0'/></filter><filter id='s'><feColorMatrix type='saturate' values='0'/><feColorMatrix type='hueRotate' values='90'/><feColorMatrix type='luminanceToAlpha'/></filter><filter id='bl'><feFlood flood-color='rgb(128,128,128)' result='g'/><feBlend in='SourceGraphic' in2='g' mode='multiply'/></filter><rect width='6' height='6' fill='lime' filter='url(#d)'/><rect x='10' width='6' height='6' fill='red' filter='url(#m)'/><rect y='10' width='6' height='6' fill='white' filter='url(#s)'/><rect x='10' y='10' width='6' height='6' fill='white' filter='url(#bl)'/>")
+    expect(image[2, 2] == lime && near(image[7, 7], blue, within: 3))
+    expect(near(image[12, 2], lime, within: 3))
+    expect(image[2, 12].a > 200)
+    expect(near(image[12, 12], rgb(128, 128, 128), within: 3))
+}
+
+@test
+fn compositeOperatorsAndComponentTransfers() {
+    let ops = ["over", "in", "out", "atop", "xor", "lighter"]
+    var body = ""
+    for k in 0..<ops.count {
+        body += "<filter id='c\(k)'><feFlood flood-color='blue' result='b'/><feComposite in='SourceGraphic' in2='b' operator='\(ops[k])'/></filter><rect x='\(k * 3)' width='3' height='3' fill='lime' filter='url(#c\(k))'/>"
+    }
+
+    body += "<filter id='ar'><feFlood flood-color='blue' result='b'/><feComposite in='SourceGraphic' in2='b' operator='arithmetic' k1='0' k2='1' k3='1' k4='0'/></filter><rect y='5' width='3' height='3' fill='lime' filter='url(#ar)'/>"
+    body += "<filter id='t' color-interpolation-filters='linearRGB'><feComponentTransfer><feFuncR type='table' tableValues='1 1'/><feFuncG type='discrete' tableValues='0'/><feFuncB type='linear' slope='0' intercept='1'/><feFuncA type='gamma' amplitude='1' exponent='1' offset='0'/></feComponentTransfer></filter><rect x='5' y='5' width='3' height='3' fill='black' filter='url(#t)'/>"
+    let image = render(body)
+    expect(near(image[1, 1], lime, within: 3))
+    expect(near(image[16, 1], rgb(0, 255, 255), within: 3))
+    expect(near(image[1, 6], rgb(0, 255, 255), within: 3))
+    expect(near(image[6, 6], rgb(255, 0, 255), within: 3))
+}
+
+@test
+fn aFilterOfNoPrimitivesOrAMissingOneHidesTheElement() {
+    let image = render("<filter id='u'><feUnknown/></filter><filter id='e'/><rect width='5' height='5' fill='red' filter='url(#u)'/><rect x='5' width='5' height='5' fill='red' filter='url(#missing)'/><rect x='10' width='5' height='5' fill='red' filter='url(#e)'/><rect x='15' y='12' width='5' height='5' fill='lime' filter='blur(2px)'/><g filter='url(#u)'/>")
+    expect(image[2, 2] == clear && image[7, 2] == clear && image[12, 2] == clear)
+    // A filter function blurs.
+    expect(image[17, 14].g > 0 && image[17, 14].a > 50 && image[17, 14].a < 255)
+}
+
+@test
+fn aFilterOfTheBoundingBoxNeedsOne() {
+    let image = render("<filter id='f'><feFlood flood-color='red'/></filter><g filter='url(#f)'/><line x2='20' filter='url(#f)' stroke='red'/><filter id='p' primitiveUnits='objectBoundingBox' filterUnits='userSpaceOnUse' x='0' y='0' width='20' height='20'><feFlood flood-color='lime' x='0' y='0' width='0.5' height='0.5'/><feOffset dx='0.1'/></filter><rect x='10' y='10' width='10' height='10' filter='url(#p)'/>")
+    expect(image[15, 12] == lime && image[17, 12] == clear && image[2, 2] == clear)
+}
+
+@test
+fn aHugeFilterRegionIsScaledDown() {
+    var options = SvgRenderOptions()
+    options.imageLimits = ImageLimits(maximumWidth: 8, maximumHeight: 8)
+    let recorder = record(svg("<filter id='f'><feGaussianBlur stdDeviation='1'/></filter><rect width='20' height='20' filter='url(#f)'/>"), options: options)
+    expect(recorder.images.count == 1 && recorder.images[0].width <= 9 && recorder.images[0].height <= 9)
+}
+
+@test(arguments: ["blur(1px)", "blur()", "blur(0.1em)", "drop-shadow(2px 2px 1px red)", "drop-shadow(rgba(0, 0, 255, 0.5) 1px 1px)", "drop-shadow(2px 2px hsl(120 100% 50%))", "drop-shadow(2px 2px #00f)", "drop-shadow(1px 2px currentColor)", "drop-shadow(1mm 1px)", "hue-rotate(90deg)", "hue-rotate(0.25turn)", "hue-rotate(1rad)", "hue-rotate(100grad)", "hue-rotate(0)", "hue-rotate()", "brightness(150%)", "contrast(0.5)", "grayscale(1)", "invert(100%)", "opacity(0.5)", "saturate(3)", "sepia()", "grayscale(2) sepia(50%)", "url(#f) invert(1)", "url(#missing) invert(1)", "none"])
+fn filterFunctionsAreFilters(_ value: String) {
+    let image = render("<filter id='f'><feOffset dx='1'/></filter><rect x='5' y='5' width='10' height='10' fill='lime' color='blue' filter='\(value)'/>")
+    expect(image[10, 10].a > 0, value)
+}
+
+@test(arguments: ["blur(-1px)", "blur(1px", "blur(1px 2px)", "blur(1%)", "drop-shadow(1px)", "drop-shadow(red)", "drop-shadow(1px 1px 1px 1px)", "drop-shadow(1px 1px nonsense)", "hue-rotate(1px)", "invert(-1)", "brightness(a)", "nonsense(1)", "invert(1),", "(1)", "blur(1px) bogus"])
+fn filterFunctionsInErrorHideTheElementOrAreIgnored(_ value: String) {
+    // usvg: a list in error draws the element unfiltered, a reference to
+    // nothing hides it; either way, it does not fail.
+    let image = render("<rect x='5' y='5' width='10' height='10' fill='lime' filter='\(value)'/>")
+    expect(image[10, 10].a == 0 || image[10, 10] == lime, "\(value): \(image[10, 10])")
+}
+
+@test(arguments: ["duplicate", "wrap", "none", "bogus"])
+fn convolutionsReadTheirKernelAndEdges(_ edge: String) {
+    let kernels = "<filter id='a'><feConvolveMatrix order='3' kernelMatrix='0 1 0 1 -4 1 0 1 0' edgeMode='\(edge)'/></filter><filter id='b'><feConvolveMatrix order='3 2' kernelMatrix='1 1 1 1 1 1' divisor='3' bias='0.2' targetX='1' targetY='0' preserveAlpha='true' edgeMode='\(edge)'/></filter><filter id='c'><feConvolveMatrix order='2' kernelMatrix='1 0 0 1' divisor='0'/></filter><filter id='d'><feConvolveMatrix order='3' kernelMatrix='1 1' /></filter><filter id='e'><feConvolveMatrix order='0'/></filter><filter id='g'><feConvolveMatrix order='3' kernelMatrix='1 1 1 1 1 1 1 1 1' targetX='5'/></filter>"
+    let image = render(kernels + "<rect width='8' height='8' fill='lime' filter='url(#a)'/><rect x='10' width='8' height='8' fill='red' fill-opacity='0.5' filter='url(#b)'/><rect y='10' width='8' height='8' fill='blue' filter='url(#c)'/><rect x='10' y='10' width='3' height='3' fill='blue' filter='url(#d)'/><rect x='14' y='10' width='3' height='3' fill='blue' filter='url(#e)'/><rect x='14' y='14' width='3' height='3' fill='blue' filter='url(#g)'/>")
+    expect(image[14, 4].a > 0)
+}
+
+@test(arguments: [("turbulence", "stitch"), ("fractalNoise", "stitch"), ("turbulence", "noStitch"), ("fractalNoise", "noStitch")])
+fn turbulenceMakesNoise(_ kind: String, _ stitch: String) {
+    let image = render("<filter id='t' x='0' y='0' width='1' height='1' color-interpolation-filters='sRGB'><feTurbulence type='\(kind)' baseFrequency='0.2 0.1' numOctaves='3' seed='-2.5' stitchTiles='\(stitch)'/></filter><rect width='20' height='20' filter='url(#t)'/>")
+    var differ = false
+    for x in 1..<20 {
+        if image[x, 10] != image[0, 10] {
+            differ = true
+        }
+    }
+
+    expect(differ)
+}
+
+@test
+fn feImageDrawsAnElementOrAnImageAndTheBackgroundIsTheSource() {
+    let url = pngDataUrl(Image<Rgba8>(width: 2, height: 1, pixels: [lime, blue]))
+    let image = render("<rect id='r' width='4' height='4' fill='blue'/><filter id='i' x='0' y='0' width='1' height='1'><feImage href='#r'/></filter><filter id='j' x='0' y='0' width='1' height='1'><feImage href='\(url)' preserveAspectRatio='none' image-rendering='optimizeSpeed'/></filter><filter id='k'><feImage href='#i'/></filter><filter id='bg'><feOffset in='BackgroundImage' dx='0'/><feComposite in2='FillPaint'/></filter><rect y='10' width='10' height='10' filter='url(#i)'/><rect x='10' y='10' width='10' height='10' filter='url(#j)'/><rect x='10' width='5' height='5' fill='lime' filter='url(#bg)'/><rect x='16' width='4' height='4' filter='url(#k)'/>")
+    expect(near(image[1, 11], blue) && near(image[11, 15], lime) && near(image[18, 15], blue))
+    expect(image[12, 2].a > 0)
+}
+
+// ---- Elements alone, and the sink's commands ------------------------------------
+
+@test
+fn anElementIsRenderedAloneByItsId() {
+    let document = svg("<g fill='lime' transform='translate(100 100)'><rect id='glyph1' width='4' height='4'/></g>", "viewBox='0 0 1 1'")
+    var canvas = Canvas(width: 4, height: 4)
+    expect(document.render(element: "glyph1", into: &canvas))
+    expect(canvas.image[2, 2] == lime)
+    var whole = Canvas(width: 4, height: 4)
+    expect(document.render(element: "nothing", into: &whole) == false)
+}
+
+@test
+fn theRootIsFittedIntoAViewport() {
+    let recorder = record(svg("<rect width='1' height='1'/>", "width='10' height='10' viewBox='0 0 1 1'"))
+    expect(recorder.calls == ["transform 10.0 0.0 0.0 10.0 0.0 0.0", "fill", "pop transform"])
+}
+
+@test
+fn aCanvasMasksAndDrawsImagesAsASink() {
+    var canvas = Canvas(width: 4, height: 1)
+    canvas.pushMask(.Alpha)
+    canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 2, height: 1)), with: .Solid(Color.black.withAlpha(0.5)), rule: .NonZero)
+    canvas.beginMaskedContent()
+    canvas.drawImage(Image<Rgba8>(width: 1, height: 1, fill: lime), in: RectF(x: 0, y: 0, width: 4, height: 1), filter: .Bilinear)
+    canvas.popMask()
+    expect(near(canvas.image[0, 0], Rgba8(r: 0, g: 255, b: 0, a: 128), within: 1) && canvas.image[3, 0].a == 0)
+    canvas.drawImage(Image<Rgba8>(width: 0, height: 0, fill: lime), in: RectF(x: 0, y: 0, width: 4, height: 1), filter: .Nearest)
+    canvas.pushLayer(opacity: 1, blend: .SourceOver)
+    canvas.popLayer()
+}
+
+// ---- resvg's cases -----------------------------------------------------------
+
+let resvgCases: String[>..] = svgCaseNames()
+
+fn svgCaseNames() -> String[>..] {
+    var names: String[>..] = []
+    do {
+        for name in try Directory.list(drawingData("svg")) {
+            if name.hasSuffix(".svg") {
+                names.append(String(name.trimmingSuffix(".svg")))
+            }
+        }
+    } catch { }
+
+    return names
+}
+
+/// The fonts of fonts/ for resvg's text cases: SableTestSans for every family.
+fn caseOptions() -> SvgRenderOptions {
+    var options = SvgRenderOptions()
+    options.fonts = { _ in testFont }
+    return options
+}
+
+@test
+fn resvgsCasesAreThere() {
+    expect(resvgCases.count >= 100)
+}
+
+@test
+fn resvgsCasesAreDrawnAsResvgDrawsThem() throws {
+    var failed: String[>..] = []
+    for name in resvgCases {
+        let document = try SvgDocument.parse(bytes: try File.readBytes(drawingData("svg/\(name).svg")))
+        let expected = (try Png.decode(try File.readBytes(drawingData("svg/\(name).png"))) as Image<Rgba8>).premultiplied()
+        let drawn = document.rasterize(width: 300, options: caseOptions()).premultiplied()
+        if let why = differenceFromResvg(drawn, expected, outliers: drawn.width * drawn.height / 400) {
+            failed.append("\(name): \(why)")
+        }
+    }
+
+    expect(failed.isEmpty, "\(failed)")
+}

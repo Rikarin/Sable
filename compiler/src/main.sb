@@ -7,11 +7,16 @@ module Main
 // writes what 'sable dump' of the C# compiler writes, byte for byte, which
 // tools/selfhost/compare.py checks.
 //
+//     sable dump symbols <file.sb|directory>... [-O]
+//
+// what declaring makes of each file, with the library it imports.
+//
 //     sable dump reparse <file.sb|directory>... [-O]
 //
 // makes edits all over each file and reparses it incrementally after each,
 // and says where the tree or the diagnostics differ from a full parse's.
 
+import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 import Sable.IO
@@ -100,6 +105,14 @@ fn main() -> Int {
         }
 
         return failed ? 1 : 0
+    } else if layer == "symbols" {
+        for input in inputs {
+            if inputs.count > 1 {
+                output.append("=== \(input.replacing("\\", with: "/"))\n")
+            }
+
+            output.append(symbols(input, options))
+        }
     } else {
         return usage()
     }
@@ -160,6 +173,51 @@ fn reparse(_ text: String, _ options: ParseOptions) -> (Int, String?) {
     return (edits, none)
 }
 
+/// What declaring makes of a file, with what it imports of the library: the
+/// symbols of its module, then every diagnostic of the compilation, those
+/// of other files by their message alone. DumpCommand.Symbols.
+///
+/// TODO(#496): the library's source generators (LibraryGenerators.Expand)
+/// are not run.
+fn symbols(_ path: String, _ options: ParseOptions) -> String {
+    let text = source(path)
+    let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options))
+    var files: SourceFile[>..] = [tree]
+    files.append(contentsOf: Library.forProgram(files, options))
+    let compilation = Compilation(files, options)
+    let output = TextBuilder()
+    output.append(SymbolWriter.write([compilation.getFileScope(tree).moduleSymbol], context: compilation.modules))
+    var diagnostics = compilation.getDiagnostics()
+    diagnostics.sort(by: { a, b in
+        if a.span.start != b.span.start {
+            return a.span.start < b.span.start
+        }
+
+        if a.span.length != b.span.length {
+            return a.span.length < b.span.length
+        }
+
+        if a.id != b.id {
+            return a.id < b.id
+        }
+
+        return a.message < b.message
+    })
+
+    for diagnostic in diagnostics {
+        if diagnostic.span.start + diagnostic.span.length <= text.utf8Count {
+            output.append(SyntaxDump.diagnostic(diagnostic))
+        } else {
+            let severity = diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info"
+            output.append("\(severity) \(diagnostic.id) elsewhere \(diagnostic.message)")
+        }
+
+        output.append("\n")
+    }
+
+    return output.build()
+}
+
 /// A file's text as .NET's File.ReadAllText gives it: a byte order mark
 /// left out, each ill-formed sequence U+FFFD.
 fn source(_ path: String) -> String {
@@ -200,7 +258,7 @@ fn hostArch() -> String {
 }
 
 fn usage() -> Int {
-    printFailure("usage: sable dump tokens|tree|reparse <file.sb|directory>... [-O]")
+    printFailure("usage: sable dump tokens|tree|symbols|reparse <file.sb|directory>... [-O]")
     return 2
 }
 

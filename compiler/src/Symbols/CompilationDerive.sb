@@ -1,0 +1,766 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Compilation.Derive.cs: '@derive(Equatable, Hashable,
+// Comparable, Debug)' (docs/06 §6.5).
+//
+// Derivation is conformance synthesis the compiler knows how to do, not
+// source generation: the members are symbols on the type, made once every
+// type is declared, and their bodies are bound trees built straight from the
+// type's fields (DerivedBodies), which SIL lowering takes as it takes any
+// other body. On a generic type the conformance is conditional:
+// 'Pair<A, B>' is Equatable where its fields' types are. Only structs,
+// unions and enums derive: a class has identity.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// A member '@derive' makes.
+public enum DerivedMember {
+    /// '==', field by field: Equatable.
+    Equals
+
+    /// '<', lexicographic in declaration order: Comparable.
+    LessThan
+
+    /// 'hash(into:)', each field fed to the hasher: Hashable.
+    Hash
+
+    /// 'debugDescription()', as source would write the value: Debug.
+    Debug
+
+    /// 'encode(to:)', field by field to an Encoder: Sable.Serialize's Serializable.
+    Encode
+
+    /// 'static decode(from:)', field by field from a Decoder: Serializable.
+    Decode
+
+    /// 'static describe(to:)', what 'encode' writes said of the type to a Describer: Serializable.
+    Describe
+
+    /// 'static arbitrary(from:)', field by field from choices: Sable.Testing's Arbitrary.
+    Arbitrary
+
+    /// 'static rules(_:)', a rule for each attribute that names one: Sable.Validation's Validatable.
+    Rules
+
+    /// 'static describeCallables()', the members '@reflectable(callable)' makes callable: Sable.Core's Callable.
+    DescribeCallables
+
+    /// 'static callMember(_:on:with:)', one called: Callable.
+    CallMember
+
+    /// 'static callMemberAsync(_:on:with:)', one that waits called: Callable.
+    CallMemberAsync
+
+    /// 'pack(into:)', field by field to a BitWriter: Sable.Serialize's BitPackable.
+    Pack
+
+    /// 'static unpack(from:)', field by field from a BitReader: BitPackable.
+    Unpack
+
+    /// 'pack(into:against:)', each field against the baseline's: BitPackable.
+    PackAgainst
+
+    /// 'static unpack(from:against:)': BitPackable.
+    UnpackAgainst
+}
+
+/// One member '@derive' made, and where it was asked for.
+public struct Derivation {
+    public let function: FunctionSymbol
+    public let type: NamedTypeSymbol
+    public let proto: NamedTypeSymbol
+    public let member: DerivedMember
+    public let tree: SourceFile
+
+    public init(_ function: FunctionSymbol, _ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ member: DerivedMember, _ tree: SourceFile) {
+        self.function = function
+        self.type = type
+        self.proto = proto
+        self.member = member
+        self.tree = tree
+    }
+
+    /// Whether, on a generic type, the conformance holds only where its
+    /// fields' types conform.
+    public var isConditional: Bool => member != .DescribeCallables && member != .CallMember && member != .CallMemberAsync
+
+    /// The '@derive', or '@reflectable(callable)', that asked for it.
+    public var attribute: AttributeSyntax => AttributeSyntax.cast(function.declaringSyntax[0])!
+}
+
+extension Compilation {
+    /// The protocols '@derive' knows, in the order their members are made.
+    static fn derivable() -> (String, DerivedMember)[>..] {
+        return [
+            ("Equatable", .Equals),
+            ("Comparable", .LessThan),
+            ("Hashable", .Hash),
+            ("Debug", .Debug),
+            ("Serializable", .Encode),
+            ("Serializable", .Decode),
+            ("Serializable", .Describe),
+            ("Arbitrary", .Arbitrary),
+            ("Validatable", .Rules),
+            ("BitPackable", .Pack),
+            ("BitPackable", .Unpack),
+            ("BitPackable", .PackAgainst),
+            ("BitPackable", .UnpackAgainst),
+        ]
+    }
+
+    /// Every member '@derive' made, in the order the program asked for them.
+    public var derivedMembers: Derivation[>..] => derived
+
+    /// The derivation that made a function, if one did.
+    public fn getDerivation(_ function: FunctionSymbol) -> Derivation? {
+        return derivedByFunction[function]
+    }
+
+    // TODO(#496): GetDerivedBody and ProtocolRequirement, the bodies
+    // DerivedBodies builds (BoundBlock), src/Sable.Symbols/Compilation.Derive.cs:132
+
+    fn coreProtocol(_ name: String) -> NamedTypeSymbol? {
+        guard let proto = getModule("Sable.Core")?.type(named: name), proto.typeKind == .Protocol else {
+            return none
+        }
+
+        return proto
+    }
+
+    /// A protocol '@derive' knows: Sable.Core's, Sable.Serialize's
+    /// Serializable and BitPackable, Sable.Testing's Arbitrary or
+    /// Sable.Validation's Validatable.
+    fn derivableProtocol(_ name: String) -> NamedTypeSymbol? {
+        var found: NamedTypeSymbol? = none
+        if name == "Serializable" || name == "BitPackable" {
+            found = serializeType(name)
+        } else if name == "Arbitrary" {
+            found = testingType(name)
+        } else if name == "Validatable" {
+            found = validationType(name)
+        } else {
+            found = coreProtocol(name)
+        }
+
+        guard let proto = found, proto.typeKind == .Protocol else {
+            return none
+        }
+
+        return proto
+    }
+
+    /// A type of Sable.Testing's, which a derived Arbitrary conformance uses.
+    fn testingType(_ name: String) -> NamedTypeSymbol? {
+        return getModule("Sable.Testing")?.type(named: name)
+    }
+
+    /// A type of Sable.Serialize's, which a derived Serializable conformance uses.
+    fn serializeType(_ name: String) -> NamedTypeSymbol? {
+        return getModule("Sable.Serialize")?.type(named: name)
+    }
+
+    /// A type of Sable.Validation's, which a derived Validatable conformance uses.
+    fn validationType(_ name: String) -> NamedTypeSymbol? {
+        return getModule("Sable.Validation")?.type(named: name)
+    }
+
+    // TODO(#496): BindValidationRules, BindBitPacking, ValidationRulesOf,
+    // BitsOf and BindFieldDefault bind (Binder), src/Sable.Symbols/Compilation.Derive.cs:174
+
+    /// Whether a derive attribute among a declaration's names this protocol.
+    static fn derives(_ declaration: SyntaxNode, _ name: String) -> Bool {
+        for attribute in Compilation.attributesOf(declaration) {
+            guard Compilation.attributeName(attribute) == "derive", let list = attribute.argumentList else {
+                continue
+            }
+
+            if list.arguments.contains(where: { $0.expression.node.text.trimmed() == name }) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The struct a field declaration an attribute is written on is in.
+    static fn structOfField(_ attribute: AttributeSyntax) -> SyntaxNode? {
+        guard let parent = Compilation.syntaxParent(attribute.node), FieldDeclarationSyntax.cast(parent) != none else {
+            return none
+        }
+
+        guard let type = Compilation.syntaxParent(parent), StructDeclarationSyntax.cast(type) != none else {
+            return none
+        }
+
+        return type
+    }
+
+    /// True for an attribute on a field of a struct that derives
+    /// BitPackable, by what is written.
+    static fn isOnBitPackableField(_ attribute: AttributeSyntax) -> Bool {
+        guard let type = Compilation.structOfField(attribute) else {
+            return false
+        }
+
+        return Compilation.derives(type, "BitPackable")
+    }
+
+    /// True for an attribute on a field of a struct that derives
+    /// Validatable, by what is written: a type declared in a body derives
+    /// only as the body is bound.
+    static fn isValidationRule(_ attribute: AttributeSyntax) -> Bool {
+        guard let type = Compilation.structOfField(attribute) else {
+            return false
+        }
+
+        return Compilation.derives(type, "Validatable")
+    }
+
+    /// Makes the members of every '@derive' declared since the last call.
+    fn declareDerivations() {
+        while derivationsDeclared < derivations.count {
+            let (type, attribute, scope) = derivations[derivationsDeclared]
+            derivationsDeclared += 1
+            if let fileScope = scope {
+                derive(type, attribute, fileScope.tree)
+            }
+        }
+    }
+
+    /// Records a member '@derive' made.
+    fn addDerivation(_ derivation: Derivation) {
+        derived.append(derivation)
+        derivedByFunction[derivation.function] = derivation
+    }
+
+    /// '@reflectable(callable)' (docs/06 §6.3): the type conforms to
+    /// Callable, whose three members describe and call its public ones.
+    fn deriveCallable(_ type: NamedTypeSymbol, _ attribute: AttributeSyntax, _ tree: SourceFile) {
+        guard let proto = coreProtocol("Callable"), let member = getModule("Sable.Core")?.type(named: "CallableMember") else {
+            return
+        }
+
+        // Copyability.IsNoncopyable.
+        if type.isNoncopyable || type.originalDefinition.isNoncopyable {
+            reportDeclaration(
+                .ERR_NotReflectableKind,
+                attribute.node.span,
+                "'\(type.name)' is moved, never copied, so no 'any Any' holds one for a member to be called on: it cannot be '@reflectable(callable)'"
+            )
+            return
+        }
+
+        let anything = ExistentialTypeSymbol(CompositionTypeSymbol([]))
+        let error = ExistentialTypeSymbol(coreProtocol("Error")!)
+        let kinds: DerivedMember[>..] = [.DescribeCallables, .CallMember, .CallMemberAsync]
+        for kind in kinds {
+            let function = FunctionSymbol(Compilation.derivedName(kind), type, attribute.node, .Public, .Ordinary)
+            function.isStatic = true
+            function.isAsync = kind == .CallMemberAsync
+            // Outside the actor, or the main one, the type is on: a call hops to it.
+            function.isNonisolated = true
+            if kind == .DescribeCallables {
+                function.returnTypeResolver = { ArrayTypeSymbol(member, .Grow) }
+            } else {
+                let index = ParameterSymbol("index", "_", function, none, 0)
+                index.typeResolver = { self.core.int }
+                let receiver = ParameterSymbol("receiver", "on", function, none, 1)
+                receiver.typeResolver = { anything }
+                receiver.modifier = .InOut
+                let arguments = ParameterSymbol("arguments", "with", function, none, 2)
+                arguments.typeResolver = { ArrayTypeSymbol(anything, .Slice) }
+                function.parameters = [index, receiver, arguments]
+                function.returnTypeResolver = { anything }
+                function.thrownTypeResolver = { error }
+            }
+
+            type.addMember(function)
+            addDerivation(Derivation(function, type, proto, kind, tree))
+        }
+
+        typeBinder.defer({ Compilation.addBaseType(type, proto) })
+    }
+
+    /// Whether a '@reflectable' asks for its type's members to be callable.
+    fn asksCallable(_ attribute: AttributeSyntax) -> Bool {
+        guard Compilation.attributeName(attribute) == "reflectable", let list = attribute.argumentList, list.arguments.count == 1 else {
+            return false
+        }
+
+        return list.arguments[0].expression.node.text.trimmed() == "callable"
+    }
+
+    fn derive(_ type: NamedTypeSymbol, _ attribute: AttributeSyntax, _ tree: SourceFile) {
+        if Compilation.attributeName(attribute) == "reflectable" {
+            deriveCallable(type, attribute, tree)
+            return
+        }
+
+        let kind = type.typeKind
+        if kind != .Struct && kind != .Union && kind != .Enum {
+            reportDeclaration(
+                .ERR_CannotDerive,
+                attribute.node.span,
+                kind == .Class || kind == .Actor
+                ? "'@derive' is for structs, unions and enums; '\(type.name)' is a \(kind == .Class ? "class" : "actor"), "
+                + "whose objects have identity, so equality and hashing by its fields would be wrong — write '==' and 'hash(into:)' for it"
+                : "'@derive' is for structs, unions and enums, not '\(type.name)'"
+            )
+            return
+        }
+
+        guard let arguments = attribute.argumentList, arguments.arguments.count > 0 else {
+            reportDeclaration(.ERR_UnknownDerivation, attribute.node.span, "'@derive' names what to derive, as in '@derive(Equatable, Hashable)'")
+            return
+        }
+
+        // What was asked for, by name; Hashable and Comparable both refine
+        // Equatable, so either brings '==' unless the type writes its own.
+        var asked = Set<String>()
+        var written: Dictionary<String, ArgumentSyntax> = [:]
+        let derivable = Compilation.derivable()
+        for argument in arguments.arguments {
+            let name = argument.expression.node.text.trimmed()
+
+            // A struct or union is copied unless it is '@noncopy', so 'Copy'
+            // makes nothing: it says the type is copied, and that is checked.
+            if name == "Copy" {
+                if type.isNoncopyable {
+                    reportDeclaration(
+                        .ERR_CannotDerive,
+                        argument.node.span,
+                        "'\(type.name)' is '@noncopy', so it is moved, never copied: '@derive(Copy)' cannot hold of it"
+                    )
+                }
+
+                continue
+            }
+
+            if !derivable.contains(where: { $0.0 == name }) {
+                reportDeclaration(
+                    .ERR_UnknownDerivation,
+                    argument.node.span,
+                    "'\(name)' cannot be derived; '@derive' knows Equatable, Hashable, Comparable, Debug, Serializable, BitPackable, Arbitrary, Validatable and Copy"
+                )
+                continue
+            }
+
+            // A '@flags' enum's values are sets of its cases, the integer
+            // each is: compared, hashed and described as that, never ordered.
+            if type.isFlags && name != "Equatable" && name != "Hashable" && name != "Debug" {
+                reportDeclaration(
+                    .ERR_CannotDerive,
+                    argument.node.span,
+                    "'\(type.name)' is a '@flags' enum, whose values are sets of its cases: it derives Equatable, Hashable and Debug, not '\(name)'"
+                )
+                continue
+            }
+
+            if !asked.contains(name) {
+                asked.insert(name)
+                written[name] = argument
+            }
+        }
+
+        if asked.contains("Hashable") || asked.contains("Comparable") {
+            asked.insert("Equatable")
+        }
+
+        let selfType = Compilation.selfOf(type)
+        for (protocolName, member) in derivable {
+            if !asked.contains(protocolName) {
+                continue
+            }
+
+            let argument = written[protocolName]
+            var isExplicit = argument != none
+            let at = argument?.node.span ?? attribute.node.span
+
+            // A protocol of several members is reported of once, as its first is made.
+            var firstMember: DerivedMember = member
+            for (name, each) in derivable {
+                if name == protocolName {
+                    firstMember = each
+                    break
+                }
+            }
+
+            let firstOfProtocol = firstMember == member
+            guard let proto = derivableProtocol(protocolName) else {
+                if !firstOfProtocol {
+                    continue
+                }
+
+                var message = "'@derive(\(protocolName))' needs Sable.Core's '\(protocolName)', which is not here"
+                if protocolName == "Serializable" || protocolName == "BitPackable" {
+                    message = "'@derive(\(protocolName))' needs Sable.Serialize: 'import Sable.Serialize'"
+                } else if protocolName == "Arbitrary" {
+                    message = "'@derive(Arbitrary)' needs Sable.Testing: 'import Sable.Testing'"
+                } else if protocolName == "Validatable" {
+                    message = "'@derive(Validatable)' needs Sable.Validation: 'import Sable.Validation'"
+                }
+
+                reportDeclaration(.ERR_CannotDerive, at, message)
+                continue
+            }
+
+            if member == .Rules && (type.typeKind != .Struct || validationType("Rules") == none) {
+                reportDeclaration(.ERR_CannotDerive, at, "'@derive(Validatable)' is for structs, whose fields' attributes are the rules; '\(type.name)' is not one")
+                continue
+            }
+
+            let packs = member == .Pack || member == .Unpack || member == .PackAgainst || member == .UnpackAgainst
+            if packs && (serializeType("BitWriter") == none || serializeType("BitReader") == none || serializeType("BitReadError") == none) {
+                continue
+            }
+
+            if member == .Pack && type.typeKind != .Struct {
+                reportDeclaration(.ERR_CannotDerive, at, "'@derive(BitPackable)' is for structs, written field by field; '\(type.name)' is not one")
+                break
+            }
+
+            let serialize = member == .Encode || member == .Decode || member == .Describe
+            if serialize && (serializeType("Encoder") == none || serializeType("Decoder") == none || serializeType("SerializeError") == none) {
+                continue
+            }
+
+            if member == .Describe && serializeType("Describer") == none {
+                continue
+            }
+
+            // The options '@serialize' gives are checked once, as the first
+            // of the two members is made.
+            if member == .Encode && !checkSerializeOptions(type) {
+                break
+            }
+
+            let memberName = Compilation.derivedName(member)
+            var hasher: NamedTypeSymbol? = none
+            if member == .Hash {
+                hasher = getModule("Sable.Core")?.type(named: "Hasher")
+                if hasher == none {
+                    reportDeclaration(.ERR_CannotDerive, at, "'@derive(Hashable)' needs Sable.Core's 'Hasher', which is not here")
+                    continue
+                }
+            }
+
+            // 'pack(into:)' and 'pack(into:against:)' share a name, and are
+            // told apart by their labels: one the type declares is not made.
+            var declared = false
+            for existing in type.members(named: memberName) {
+                guard let f = existing as? FunctionSymbol else {
+                    declared = true
+                    break
+                }
+
+                if derivedByFunction[f] == none && (!packs || Compilation.hasLabels(f, Compilation.packLabels(member))) {
+                    declared = true
+                    break
+                }
+            }
+
+            if declared {
+                // An implied '==' the type already has is the one to use.
+                if isExplicit {
+                    reportDeclaration(
+                        .ERR_CannotDerive,
+                        at,
+                        "'\(type.name)' declares its own '\(memberName)', so there is nothing for '@derive(\(protocolName))' to make; drop one or the other"
+                    )
+                }
+
+                continue
+            }
+
+            let function = declareDerivedMember(type, selfType, member, attribute, hasher)
+            if !firstOfProtocol && (protocolName == "Serializable" || protocolName == "BitPackable") {
+                isExplicit = false
+            }
+
+            let derivation = Derivation(function, type, proto, member, tree)
+            addDerivation(derivation)
+
+            if type.isGenericDefinition && !type.derivedConformances.contains(where: { $0 === proto }) {
+                type.derivedConformances.append(proto)
+            }
+
+            // After the type's own base list is bound, which replaces the list.
+            typeBinder.defer({ Compilation.addBaseType(type, proto) })
+
+            // TODO(#496): a field's '@bits' is bound where it is written, as
+            // part of the body (BindBitPacking, deferred late), and a derived
+            // Validatable's rules are its body (BindValidationRules),
+            // src/Sable.Symbols/Compilation.Derive.cs:504
+            if member == .Rules {
+                continue
+            }
+
+            // Implied, it is checked by what implied it: a field that is not
+            // Hashable is reported once, as not Hashable.
+            if isExplicit {
+                typeBinder.deferLate({ self.checkDerivedFields(type, proto, at) })
+            }
+        }
+    }
+
+    /// What '@serialize' on a type says is well formed.
+    fn checkSerializeOptions(_ type: NamedTypeSymbol) -> Bool {
+        // TODO(#496): SerializeOptions.Check, reporting each malformed
+        // '@serialize' as ERR_CannotDerive, src/Sable.Symbols/SerializeOptions.cs:134
+        return true
+    }
+
+    /// The labels of a member of BitPackable: what tells its two 'pack's,
+    /// and two 'unpack's, apart.
+    static fn packLabels(_ member: DerivedMember) -> String[>..] {
+        return match member {
+            case .Pack        => ["into"]
+            case .PackAgainst => ["into", "against"]
+            case .Unpack      => ["from"]
+            default           => ["from", "against"]
+        }
+    }
+
+    static fn hasLabels(_ function: FunctionSymbol, _ labels: String[>..]) -> Bool {
+        if function.parameters.count != labels.count {
+            return false
+        }
+
+        var i = 0
+        while i < labels.count {
+            let parameter = function.parameters[i]
+            if (parameter.label ?? parameter.name) != labels[i] {
+                return false
+            }
+
+            i += 1
+        }
+
+        return true
+    }
+
+    /// A derived member's name (the C#'s NameOf(DerivedMember)).
+    static fn derivedName(_ member: DerivedMember) -> String {
+        return match member {
+            case .Equals                 => "=="
+            case .LessThan               => "<"
+            case .Hash                   => "hash"
+            case .Encode                 => "encode"
+            case .Decode                 => "decode"
+            case .Describe               => "describe"
+            case .Arbitrary              => "arbitrary"
+            case .Rules                  => "rules"
+            case .DescribeCallables      => "describeCallables"
+            case .CallMember             => "callMember"
+            case .CallMemberAsync        => "callMemberAsync"
+            case .Pack, .PackAgainst     => "pack"
+            case .Unpack, .UnpackAgainst => "unpack"
+            default                      => "debugDescription"
+        }
+    }
+
+    /// The member's symbol on the type: '==' and '<' static operators of
+    /// two, 'hash(into hasher: inout Hasher)' and 'debugDescription()'
+    /// methods, and the others' signatures.
+    fn declareDerivedMember(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol, _ member: DerivedMember, _ attribute: AttributeSyntax, _ hasher: NamedTypeSymbol?) -> FunctionSymbol {
+        let isOperator = member == .Equals || member == .LessThan
+        let function = FunctionSymbol(Compilation.derivedName(member), type, attribute.node, type.declaredAccessibility, isOperator ? .Operator : .Ordinary)
+        function.isStatic = isOperator || member == .Decode || member == .Describe || member == .Arbitrary || member == .Rules || member == .Unpack || member == .UnpackAgainst
+
+        // 'pack(into writer: inout BitWriter)', 'static unpack(from reader:
+        // inout BitReader) throws(BitReadError) -> Self', and each with
+        // 'against baseline: Self' after.
+        if member == .Pack || member == .Unpack || member == .PackAgainst || member == .UnpackAgainst {
+            let reads = member == .Unpack || member == .UnpackAgainst
+            let stream = serializeType(reads ? "BitReader" : "BitWriter")!
+            let first = ParameterSymbol(reads ? "reader" : "writer", reads ? "from" : "into", function, none, 0)
+            first.typeResolver = { stream }
+            first.modifier = .InOut
+            var parameters: ParameterSymbol[>..] = [first]
+            if member == .PackAgainst || member == .UnpackAgainst {
+                let baseline = ParameterSymbol("baseline", "against", function, none, 1)
+                baseline.typeResolver = { selfType }
+                parameters.append(baseline)
+            }
+
+            function.parameters = parameters
+            if reads {
+                let error = serializeType("BitReadError")!
+                function.thrownTypeResolver = { error }
+                function.returnTypeResolver = { selfType }
+            } else {
+                function.returnTypeResolver = { self.core.void }
+            }
+
+            type.addMember(function)
+            return function
+        }
+
+        if member == .Arbitrary {
+            // 'static arbitrary(from choices: Choices) -> Self'.
+            let choices = testingType("Choices")
+            let parameter = ParameterSymbol("choices", "from", function, none, 0)
+            parameter.typeResolver = {
+                if let found = choices {
+                    return found
+                }
+
+                return ErrorTypeSymbol.instance
+            }
+
+            function.parameters = [parameter]
+            function.returnTypeResolver = { selfType }
+            type.addMember(function)
+            return function
+        }
+
+        // 'rules(_ r: inout Rules<Self>)'.
+        if member == .Rules {
+            let rules = validationType("Rules")!
+            let parameter = ParameterSymbol("r", "_", function, none, 0)
+            parameter.typeResolver = { rules.construct([selfType]) }
+            parameter.modifier = .InOut
+            function.parameters = [parameter]
+            function.returnTypeResolver = { self.core.void }
+            type.addMember(function)
+            return function
+        }
+
+        // 'static describe<S: Describer>(to describer: S)'.
+        if member == .Describe {
+            let describer = TypeParameterSymbol("S", function, none, 0)
+            describer.constraints = [serializeType("Describer")!]
+            function.typeParameters = [describer]
+            let parameter = ParameterSymbol("describer", "to", function, none, 0)
+            parameter.typeResolver = { describer }
+            function.parameters = [parameter]
+            function.returnTypeResolver = { self.core.void }
+            type.addMember(function)
+            return function
+        }
+
+        if member == .Encode || member == .Decode {
+            let error = serializeType("SerializeError")!
+            // 'encode<E: Encoder>(to encoder: E)', 'decode<D: Decoder>(from decoder: D)'.
+            let encodes = member == .Encode
+            let format = TypeParameterSymbol(encodes ? "E" : "D", function, none, 0)
+            format.constraints = [serializeType(encodes ? "Encoder" : "Decoder")!]
+            function.typeParameters = [format]
+            let parameter = encodes ? ParameterSymbol("encoder", "to", function, none, 0) : ParameterSymbol("decoder", "from", function, none, 0)
+            parameter.typeResolver = { format }
+            function.parameters = [parameter]
+            function.thrownTypeResolver = { error }
+            if encodes {
+                function.returnTypeResolver = { self.core.void }
+            } else {
+                function.returnTypeResolver = { selfType }
+            }
+
+            type.addMember(function)
+            return function
+        }
+
+        if isOperator {
+            let lhs = ParameterSymbol("lhs", none, function, none, 0)
+            lhs.typeResolver = { selfType }
+            let rhs = ParameterSymbol("rhs", none, function, none, 1)
+            rhs.typeResolver = { selfType }
+            function.parameters = [lhs, rhs]
+        } else if member == .Hash {
+            let parameter = ParameterSymbol("hasher", "into", function, none, 0)
+            parameter.typeResolver = { hasher! }
+            parameter.modifier = .InOut
+            function.parameters = [parameter]
+        } else {
+            function.parameters = []
+        }
+
+        var result: NamedTypeSymbol = core.bool
+        if member == .Hash {
+            result = core.void
+        } else if member == .Debug {
+            result = core.string
+        }
+
+        function.returnTypeResolver = { result }
+        type.addMember(function)
+        return function
+    }
+
+    /// Every field's type has to conform for the derived member to be
+    /// written: one that never can is an error, naming it.
+    fn checkDerivedFields(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ at: TextSpan) {
+        for (field, owner, fieldType) in DerivedConformance.fields(type) {
+            // On a generic type, a field that mentions a parameter conforms
+            // or not for each construction: the conformance is conditional.
+            if fieldType.isError || type.isGenericDefinition && DerivedConformance.mentionsParameters(type, fieldType) {
+                continue
+            }
+
+            if DerivedConformance.fieldConforms(fieldType, proto) {
+                continue
+            }
+
+            let what = owner == none ? "its field '\(field)'" : "the payload '\(field)' of its case '\(owner!)'"
+            reportDeclaration(
+                .ERR_DerivedFieldDoesNotConform,
+                at,
+                "'\(type.name)' cannot derive '\(proto.name)': \(what) is of type "
+                + "'\(fieldType.toDisplayString())', which is not '\(proto.name)'"
+            )
+        }
+    }
+}
+
+/// When a conformance '@derive' gave a generic type holds.
+struct DerivedConformance {
+    // TODO(#496): Holds, which decides a construction's conformance by its
+    // substituted fields (TypeSubstitution, TypeEquivalence),
+    // src/Sable.Symbols/Compilation.Derive.cs:701
+
+    /// True when a field of the type can be compared, hashed, ordered or
+    /// described as the protocol asks.
+    static fn fieldConforms(_ type: TypeSymbol, _ proto: NamedTypeSymbol) -> Bool {
+        // TODO(#496): Conversions.Satisfies, and an optional or an array
+        // whose element conforms to Equatable; until then every field
+        // conforms, src/Sable.Symbols/Compilation.Derive.cs:722
+        return true
+    }
+
+    /// What a derived member reads: a struct's stored fields, or every
+    /// case's payload, with the case it belongs to.
+    static fn fields(_ type: NamedTypeSymbol) -> (String, String?, TypeSymbol)[>..] {
+        var found: (String, String?, TypeSymbol)[>..] = []
+        if type.typeKind == .Union {
+            for member in type.members {
+                guard let unionCase = member as? UnionCaseSymbol else {
+                    continue
+                }
+
+                for payload in unionCase.payload {
+                    let caseName: String? = unionCase.name
+                    found.append((payload.label ?? "\(payload.ordinal)", caseName, payload.type))
+                }
+            }
+
+            return found
+        }
+
+        for field in DerivedConformance.storedFields(type) {
+            found.append((field.displayName, none, field.type))
+        }
+
+        return found
+    }
+
+    static fn storedFields(_ type: NamedTypeSymbol) -> FieldSymbol[>..] {
+        return Compilation.storedFields(type)
+    }
+
+    /// True when a type is written in terms of the generic type's parameters.
+    static fn mentionsParameters(_ type: NamedTypeSymbol, _ written: TypeSymbol) -> Bool {
+        return type.typeParameters.contains(where: { Compilation.mentions(written, $0) })
+    }
+}

@@ -1,0 +1,569 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Compilation.ArrayExtensions.cs:
+// 'extension<Element> Element[>..] { … }', members for every array of a
+// kind, whatever its element.
+//
+// An array type has no name to write parameters after, as 'extension
+// Box<T>' does, so an array extension declares them after the keyword, as
+// a generic function does after 'fn'. Each kind of array is extended on its
+// own, except the slice: every array can be viewed as one, so what
+// 'Element[:]' declares, every kind has. The members belong to a type made
+// for the extension (a carrier): generic over its parameters, unnamed,
+// holding the array type it extends (NamedTypeSymbol.extendedArray).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What looking a member up on an array found, or the requirement that kept
+/// it from being found. TODO(#496): the C#'s Substitution, a
+/// TypeSubstitution, is the map here,
+/// src/Sable.Symbols/Compilation.ArrayExtensions.cs:385
+struct ArrayMemberLookup {
+    let members: Symbol[>..]
+    let owner: NamedTypeSymbol?
+    let substitution: Dictionary<TypeParameterSymbol, TypeSymbol>
+    let unmet: String?
+
+    init(_ members: Symbol[>..], _ owner: NamedTypeSymbol?, _ substitution: Dictionary<TypeParameterSymbol, TypeSymbol>, _ unmet: String?) {
+        self.members = members
+        self.owner = owner
+        self.substitution = substitution
+        self.unmet = unmet
+    }
+}
+
+extension Compilation {
+    /// The types array extensions declare their members on, one for each
+    /// 'extension T[]': no module lists them among its members, so what
+    /// walks the program's declarations by its symbols walks these too.
+    public var arrayCarriers: NamedTypeSymbol[>..] => arrayExtensions
+
+    fn unparenthesised(_ written: TypeSyntax) -> TypeSyntax {
+        var syntax = written
+        while let parenthesized = ParenthesizedTypeSyntax.cast(syntax.node) {
+            syntax = parenthesized.type
+        }
+
+        return syntax
+    }
+
+    /// A named type's name as written, without its arguments.
+    fn writtenName(_ syntax: TypeSyntax) -> String {
+        if let simple = SimpleNameTypeSyntax.cast(syntax.node) {
+            return simple.identifier.text
+        }
+
+        if let qualified = QualifiedNameSyntax.cast(syntax.node) {
+            return "\(qualified.left.node.text.trimmed()).\(qualified.right.identifier.text)"
+        }
+
+        return syntax.node.text.trimmed()
+    }
+
+    fn isArrayExtension(_ declaration: ExtensionDeclarationSyntax) -> Bool {
+        let node = unparenthesised(declaration.type).node
+        return FixedSizeArrayTypeSyntax.cast(node) != none || InlineArrayTypeSyntax.cast(node) != none
+            || GrowArrayTypeSyntax.cast(node) != none || SliceTypeSyntax.cast(node) != none
+    }
+
+    /// What 'ArrayKind.ToString()' says.
+    static fn kindName(_ kind: ArrayKind) -> String {
+        return match kind {
+            case .Fixed      => "Fixed"
+            case .Inline     => "Inline"
+            case .Grow       => "Grow"
+            case .GrowShrink => "GrowShrink"
+            case .Slice      => "Slice"
+        }
+    }
+
+    fn attachArrayExtension(_ declaration: ExtensionDeclarationSyntax, _ scope: FileScope?) {
+        let syntax = unparenthesised(declaration.type)
+        let home: Symbol = scope?.moduleSymbol ?? core.unit
+
+        // A capacity would make an extension of one size of array; the
+        // members are every size's.
+        var size: ExpressionSyntax? = none
+        var kind: ArrayKind = .Slice
+        if let fixedSize = FixedSizeArrayTypeSyntax.cast(syntax.node) {
+            size = fixedSize.size
+            kind = .Fixed
+        } else if let inline = InlineArrayTypeSyntax.cast(syntax.node) {
+            size = inline.capacity
+            kind = .Inline
+        } else if let grow = GrowArrayTypeSyntax.cast(syntax.node) {
+            kind = grow.rangeToken.kind == SableKind.DotDotLessToken.raw ? .GrowShrink : .Grow
+        }
+
+        if let written = size {
+            reportDeclaration(
+                .ERR_MalformedArrayExtension,
+                written.node.span,
+                "an array extension is for every size of the array: write 'T[]' or 'T[..]', without one"
+            )
+        }
+
+        // Named for its kind, and numbered within its module: the name is
+        // what its members' code is named for, never written or shown.
+        var ordinal = 0
+        for carrier in arrayExtensions {
+            if let owner = carrier.containingSymbol, owner === home, let array = carrier.extendedArray, array.arrayKind == kind {
+                ordinal += 1
+            }
+        }
+
+        let carrier = NamedTypeSymbol("Array$\(Compilation.kindName(kind))$\(ordinal)", .Struct, home, declaration.node, .Public)
+
+        if let typeParameters = declaration.typeParameters {
+            var made: TypeParameterSymbol[>..] = []
+            var i = 0
+            for parameter in typeParameters.parameters {
+                made.append(TypeParameterSymbol(parameter.identifier.text, carrier, parameter.node, i))
+                i += 1
+            }
+
+            carrier.typeParameters = made
+        }
+
+        guard let array = typeBinder.bindType(syntax, carrier, scope) as? ArrayTypeSymbol else {
+            return
+        }
+
+        let extended = ArrayTypeSymbol(array.elementType, array.arrayKind)
+        carrier.extendedArray = extended
+
+        // Each parameter is the element, or in it: one the array does not
+        // mention could never be inferred.
+        for parameter in carrier.typeParameters {
+            if !Compilation.mentions(array.elementType, parameter) {
+                reportDeclaration(
+                    .ERR_MalformedArrayExtension,
+                    parameter.declaringSyntax[0].span,
+                    "'\(parameter.name)' is not in '\(syntax.node.text.trimmed())', so nothing could say what it is"
+                )
+            }
+        }
+
+        typeBinder.bindArrayExtension(carrier, declaration, scope)
+
+        if let baseTypes = declaration.baseTypes {
+            declareArrayConformances(carrier, baseTypes, scope)
+        }
+
+        let ext = ExtensionSymbol(carrier, declaration.node, declaringModule: scope?.moduleSymbol)
+        recordDeclaration(declaration.node, ext)
+        arrayExtensions.append(carrier)
+
+        // An initialiser, in an extension of every growable array of a
+        // kind: such an array always has a value to begin from, '[]'.
+        let growable = extended.arrayKind == .Grow || extended.arrayKind == .GrowShrink
+        for member in declaration.members {
+            if !(growable && InitDeclarationSyntax.cast(member) != none) && rejectInExtension(member) {
+                continue
+            }
+
+            declareMember(member, ext)
+        }
+    }
+
+    /// 'extension<Element> Element[:]: Sequence': every array of the kind
+    /// conforms, where its element meets the extension's constraints. The
+    /// protocols are bound now, as every type has been declared, so that
+    /// whether an array conforms can be asked as soon as any signature is
+    /// bound; each protocol, and each it refines, keeps the extension, as an
+    /// array has no declaration to keep them.
+    fn declareArrayConformances(_ carrier: NamedTypeSymbol, _ baseTypes: BaseTypeListSyntax, _ scope: FileScope?) {
+        var protocols: TypeSymbol[>..] = []
+        for syntax in baseTypes.types {
+            let bound = typeBinder.bindType(syntax, carrier, scope)
+            if bound.isError {
+                continue
+            }
+
+            guard let named = bound as? NamedTypeSymbol, named.typeKind == .Protocol else {
+                reportDeclaration(
+                    .ERR_MalformedArrayExtension,
+                    syntax.node.span,
+                    "an array can conform to a protocol, and '\(bound.toDisplayString())' is not one"
+                )
+                continue
+            }
+
+            protocols.append(named)
+        }
+
+        carrier.baseTypes = protocols
+
+        var registered = Set<NamedTypeSymbol>()
+        var pending: NamedTypeSymbol[>..] = []
+        for proto in protocols {
+            if let named = proto as? NamedTypeSymbol {
+                pending.append(named)
+            }
+        }
+
+        // The C# pushes them on a stack, so the last is taken first.
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            let proto = next.originalDefinition
+            if registered.contains(proto) {
+                continue
+            }
+
+            registered.insert(proto)
+            proto.arrayConformers.append(carrier)
+            for refined in proto.baseTypes {
+                if let parent = refined as? NamedTypeSymbol, parent.typeKind == .Protocol {
+                    pending.append(parent)
+                }
+            }
+        }
+
+        // A requirement may be met by what any array extension declares, as
+        // 'count' is by the slice's. What the conformance asks is checked
+        // once every signature is bound, as a named type's is.
+        findArrayMembers(carrier)
+        typeBinder.deferConformanceCheck(carrier)
+    }
+
+    /// What may meet a conformance's requirements: the conforming module's
+    /// own members before another's, which is an extension of arrays it does
+    /// not know, and does not change what its conformance means.
+    fn findArrayMembers(_ carrier: NamedTypeSymbol) {
+        // TODO(#496): NamedTypeSymbol has no ArrayMembersNamed to set yet
+        // (TypeSymbol.sb); it is
+        // 'carrier.arrayMembersNamed = { self.orderedArrayMembers(carrier, $0) }',
+        // src/Sable.Symbols/Compilation.ArrayExtensions.cs:207
+    }
+
+    /// What FindArrayMembers' closure gives: the members an array has by this
+    /// name, the carrier's module's first.
+    fn orderedArrayMembers(_ carrier: NamedTypeSymbol, _ name: String) -> Symbol[>..] {
+        guard let extended = carrier.extendedArray, let found = lookupArrayMember(extended, name), found.owner != none else {
+            return []
+        }
+
+        var own: Symbol[>..] = []
+        var others: Symbol[>..] = []
+        for member in found.members {
+            if let found = Compilation.arrayModuleOf(member), let owner = carrier.containingSymbol, found === owner {
+                own.append(member)
+            } else {
+                others.append(member)
+            }
+        }
+
+        own.append(contentsOf: others)
+        return own
+    }
+
+    static fn arrayModuleOf(_ member: Symbol) -> Symbol? {
+        if let ext = member.containingSymbol as? ExtensionSymbol {
+            return ext.extendedType.containingSymbol
+        }
+
+        return member.containingSymbol?.containingSymbol
+    }
+
+    /// The members an array has by this name, from its kind's extensions or
+    /// else the slice's: what implements a protocol's requirement on it.
+    public fn arrayMembersNamed(_ array: ArrayTypeSymbol, _ name: String) -> Symbol[>..] {
+        guard let found = lookupArrayMember(array, name), found.owner != none else {
+            return []
+        }
+
+        return found.members
+    }
+
+    /// The members of an array with this name: the array kind's own
+    /// extensions' if they have one, otherwise the slice's, which every
+    /// array has. 'unmet' names the requirement a member's element did not
+    /// meet, when that is all that kept it from being found.
+    fn lookupArrayMember(_ array: ArrayTypeSymbol, _ name: String) -> ArrayMemberLookup? {
+        var unmet: String? = none
+        for slices in [false, true] {
+            var members: Symbol[>..] = []
+            var owner: NamedTypeSymbol? = none
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+
+            for carrier in arrayExtensions {
+                guard let pattern = carrier.extendedArray else {
+                    continue
+                }
+
+                if slices ? pattern.arrayKind != .Slice || array.arrayKind == .Slice : pattern.arrayKind != array.arrayKind {
+                    continue
+                }
+
+                let named = carrier.members(named: name)
+                if named.isEmpty {
+                    continue
+                }
+
+                guard let substitution = Compilation.matchArray(carrier, array) else {
+                    continue
+                }
+
+                if let requirement = Compilation.unmet(carrier, substitution) {
+                    if unmet == none {
+                        unmet = requirement
+                    }
+
+                    continue
+                }
+
+                members.append(contentsOf: named)
+                if owner == none {
+                    owner = carrier
+                }
+
+                for (parameter, argument) in substitution {
+                    map[parameter] = argument
+                }
+            }
+
+            if owner != none {
+                return ArrayMemberLookup(members, owner, map, none)
+            }
+        }
+
+        guard let requirement = unmet else {
+            return none
+        }
+
+        return ArrayMemberLookup([], none, [:], requirement)
+    }
+
+    /// Every member an array has, for completion: the kind's own first, as
+    /// lookup finds them before the slice's.
+    fn arrayMembers(_ array: ArrayTypeSymbol) -> Symbol[>..] {
+        var own: Symbol[>..] = []
+        var others: Symbol[>..] = []
+        for carrier in arrayExtensions {
+            guard let substitution = Compilation.matchArray(carrier, array), Compilation.unmet(carrier, substitution) == none else {
+                continue
+            }
+
+            if let pattern = carrier.extendedArray, pattern.arrayKind == array.arrayKind {
+                own.append(contentsOf: carrier.members)
+            } else {
+                others.append(contentsOf: carrier.members)
+            }
+        }
+
+        own.append(contentsOf: others)
+        return own
+    }
+
+    /// The first constraint of the extension the element does not meet,
+    /// said as the extension says it.
+    static fn unmet(_ carrier: NamedTypeSymbol, _ substitution: Dictionary<TypeParameterSymbol, TypeSymbol>) -> String? {
+        // TODO(#496): whether each argument satisfies its parameter's
+        // constraints (Conversions.Satisfies, PlainData.Because); until then
+        // every element meets them,
+        // src/Sable.Symbols/Compilation.ArrayExtensions.cs:312
+        return none
+    }
+
+    /// What an array extension's parameters stand for on this array, or none
+    /// when the extension is not for it: the kinds must agree (a slice's
+    /// extension is every kind's) and the elements match.
+    public static fn matchArray(_ carrier: NamedTypeSymbol, _ type: TypeSymbol) -> Dictionary<TypeParameterSymbol, TypeSymbol>? {
+        let definition = carrier.originalDefinition
+        guard let pattern = definition.extendedArray, let array = type as? ArrayTypeSymbol else {
+            return none
+        }
+
+        if pattern.arrayKind != array.arrayKind && pattern.arrayKind != .Slice {
+            return none
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        return Compilation.unify(pattern.elementType, array.elementType, definition, &map) ? map : none
+    }
+
+    static fn unify(_ pattern: TypeSymbol, _ actual: TypeSymbol, _ carrier: NamedTypeSymbol, _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>) -> Bool {
+        if let parameter = pattern as? TypeParameterSymbol, let owner = parameter.containingSymbol, owner === carrier {
+            if let bound = map[parameter] {
+                return bound.equals(actual)
+            }
+
+            map[parameter] = actual
+            return true
+        }
+
+        if let array = pattern as? ArrayTypeSymbol, let other = actual as? ArrayTypeSymbol, other.arrayKind == array.arrayKind {
+            return Compilation.unify(array.elementType, other.elementType, carrier, &map)
+        }
+
+        if let optional = pattern as? OptionalTypeSymbol, let other = actual as? OptionalTypeSymbol {
+            return Compilation.unify(optional.underlyingType, other.underlyingType, carrier, &map)
+        }
+
+        if let tuple = pattern as? TupleTypeSymbol, let other = actual as? TupleTypeSymbol, other.elementTypes.count == tuple.elementTypes.count {
+            var i = 0
+            while i < tuple.elementTypes.count {
+                if !Compilation.unify(tuple.elementTypes[i], other.elementTypes[i], carrier, &map) {
+                    return false
+                }
+
+                i += 1
+            }
+
+            return true
+        }
+
+        if let named = pattern as? NamedTypeSymbol, named.isConstructed, let other = actual as? NamedTypeSymbol, other.isConstructed,
+            named.originalDefinition === other.originalDefinition {
+            var i = 0
+            while i < named.typeArguments.count {
+                if !Compilation.unify(named.typeArguments[i], other.typeArguments[i], carrier, &map) {
+                    return false
+                }
+
+                i += 1
+            }
+
+            return true
+        }
+
+        return pattern.equals(actual)
+    }
+
+    /// True when a type is, or is built from, the parameter
+    /// (TypeSubstitution.Mentions).
+    static fn mentions(_ type: TypeSymbol, _ parameter: TypeParameterSymbol) -> Bool {
+        if let p = type as? TypeParameterSymbol {
+            return p === parameter
+        }
+
+        if let member = type as? DependentMemberTypeSymbol {
+            return Compilation.mentions(member.baseType, parameter)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return Compilation.mentions(array.elementType, parameter)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return Compilation.mentions(optional.underlyingType, parameter)
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            return Compilation.mentions(reference.referencedType, parameter)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { Compilation.mentions($0, parameter) })
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeArguments.contains(where: { Compilation.mentions($0, parameter) })
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return function.parameterTypes.contains(where: { Compilation.mentions($0, parameter) }) || Compilation.mentions(function.returnType, parameter)
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            return Compilation.mentions(metatype.instanceType, parameter)
+        }
+
+        return false
+    }
+
+    /// What a construction's parameters stand for (TypeSubstitution.For).
+    /// TODO(#496): TypeSubstitution, src/Sable.Symbols/TypeSubstitution.cs
+    static fn substitutionFor(_ type: NamedTypeSymbol) -> Dictionary<TypeParameterSymbol, TypeSymbol> {
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        let parameters = type.originalDefinition.typeParameters
+        var i = 0
+        while i < parameters.count && i < type.typeArguments.count {
+            map[parameters[i]] = type.typeArguments[i]
+            i += 1
+        }
+
+        return map
+    }
+
+    /// A type with the parameters a map names replaced (TypeSubstitution.Apply,
+    /// for the shapes declaring meets). TODO(#496): TypeSubstitution,
+    /// src/Sable.Symbols/TypeSubstitution.cs:75
+    static fn substitute(_ type: TypeSymbol, _ map: Dictionary<TypeParameterSymbol, TypeSymbol>) -> TypeSymbol {
+        if map.isEmpty {
+            return type
+        }
+
+        if let parameter = type as? TypeParameterSymbol {
+            return map[parameter] ?? type
+        }
+
+        if let named = type as? NamedTypeSymbol, !named.typeArguments.isEmpty {
+            var arguments: TypeSymbol[>..] = []
+            for argument in named.typeArguments {
+                arguments.append(Compilation.substitute(argument, map))
+            }
+
+            return TypeSymbol.same(arguments, named.typeArguments) ? named : named.originalDefinition.construct(arguments)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            let element = Compilation.substitute(array.elementType, map)
+            var capacity = array.capacity
+            var capacityParameter = array.capacityParameter
+            if let parameter = capacityParameter, let count = map[parameter] {
+                capacity = none
+                if let value = count as? ValueTypeArgumentSymbol {
+                    capacity = I32.truncating(value.value)
+                }
+
+                capacityParameter = count as? TypeParameterSymbol
+            }
+
+            return ArrayTypeSymbol(element, array.arrayKind, capacity: capacity, capacityParameter: capacityParameter)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return OptionalTypeSymbol(Compilation.substitute(optional.underlyingType, map), isImplicitlyUnwrapped: optional.isImplicitlyUnwrapped)
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            return ReferenceTypeSymbol(Compilation.substitute(reference.referencedType, map), relativeWidth: reference.relativeWidth, pool: reference.pool)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            var elements: TypeSymbol[>..] = []
+            for element in tuple.elementTypes {
+                elements.append(Compilation.substitute(element, map))
+            }
+
+            return TupleTypeSymbol(elements, tuple.elementNames)
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            var parameters: TypeSymbol[>..] = []
+            for parameter in function.parameterTypes {
+                parameters.append(Compilation.substitute(parameter, map))
+            }
+
+            var thrown: TypeSymbol? = none
+            if let written = function.thrownType {
+                thrown = Compilation.substitute(written, map)
+            }
+
+            let made = FunctionTypeSymbol(parameters, Compilation.substitute(function.returnType, map), isAsync: function.isAsync, thrownType: thrown)
+            made.isRethrows = function.isRethrows
+            made.inOutParameters = function.inOutParameters
+            made.escapingParameters = function.escapingParameters
+            return made
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            return MetatypeTypeSymbol(Compilation.substitute(metatype.instanceType, map))
+        }
+
+        return type
+    }
+}

@@ -1,0 +1,664 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/CoreTypes.cs: the built-in types, synthesised into a
+// 'Sable.Core' module that every file sees without importing it.
+
+import Sable.Math
+
+/// The built-in types, synthesised into a 'Sable.Core' module that every
+/// file sees without importing it.
+///
+/// The types are the compiler's, because the binder, SIL lowering and code
+/// generation all know them by sight: a literal's type, an integer's width,
+/// a string's representation. Their members are not: those are Sable, in
+/// lib/Sable.Core (CoreLibrary): every one of them, the array family's
+/// included (Array.sb, through array extensions), with '@builtin' bodies (a
+/// builtin's, or the compiler's) where only the compiler can write one. What
+/// is declared here is the types themselves, and the shells the binder
+/// desugars to.
+public final class CoreTypes {
+    /// The C#'s Module ('module' is a keyword).
+    public let unit: ModuleSymbol
+
+    public let bool: NamedTypeSymbol
+    public let i8: NamedTypeSymbol
+    public let i16: NamedTypeSymbol
+    public let i32: NamedTypeSymbol
+    public let i64: NamedTypeSymbol
+    public let i128: NamedTypeSymbol
+    public let int: NamedTypeSymbol
+    public let u8: NamedTypeSymbol
+    public let u16: NamedTypeSymbol
+    public let u32: NamedTypeSymbol
+    public let u64: NamedTypeSymbol
+    public let u128: NamedTypeSymbol
+    public let uInt: NamedTypeSymbol
+    public let f16: NamedTypeSymbol
+    public let bf16: NamedTypeSymbol
+    public let f32: NamedTypeSymbol
+    public let f64: NamedTypeSymbol
+    public let char: NamedTypeSymbol
+    public let string: NamedTypeSymbol
+
+    /// The C#'s Region ('region' is a keyword).
+    public let regionType: NamedTypeSymbol
+
+    /// 'Type': the existential metatype, a type known only at run time, as
+    /// its metadata.
+    public let type: NamedTypeSymbol
+    public let void: NamedTypeSymbol
+    public let never: NamedTypeSymbol
+    public let sendable: NamedTypeSymbol
+
+    /// 'From<Source>': the conversion a 'try' applies between error types.
+    public let from: NamedTypeSymbol
+
+    public let optional: NamedTypeSymbol
+
+    public let integers: NamedTypeSymbol[>..]
+    public let floats: NamedTypeSymbol[>..]
+    public let numerics: NamedTypeSymbol[>..]
+
+    var errorKnown: NamedTypeSymbol? = none
+    var anyErrorKnown: TypeSymbol? = none
+    var rangeKnown: NamedTypeSymbol? = none
+    var closedRangeKnown: NamedTypeSymbol? = none
+    var upToKnown: NamedTypeSymbol? = none
+    var throughKnown: NamedTypeSymbol? = none
+    var fromKnown: NamedTypeSymbol? = none
+    var strideToKnown: NamedTypeSymbol? = none
+    var strideThroughKnown: NamedTypeSymbol? = none
+    var fromEndKnown: NamedTypeSymbol? = none
+    var relativeRangeKnown: NamedTypeSymbol? = none
+    var rangeExpressionKnown: NamedTypeSymbol? = none
+    var collectionKnown: NamedTypeSymbol? = none
+    var sequenceKnown: NamedTypeSymbol? = none
+    var asyncSequenceKnown: NamedTypeSymbol? = none
+    var dictionaryKnown: NamedTypeSymbol? = none
+    var slabPoolKnown: NamedTypeSymbol? = none
+    var simdKnown: NamedTypeSymbol? = none
+    var simdMaskKnown: NamedTypeSymbol? = none
+
+    init(_ unit: ModuleSymbol) {
+        self.unit = unit
+
+        bool = CoreTypes.primitive(unit, "Bool")
+
+        i8 = CoreTypes.primitive(unit, "I8")
+        i16 = CoreTypes.primitive(unit, "I16")
+        i32 = CoreTypes.primitive(unit, "I32")
+        i64 = CoreTypes.primitive(unit, "I64")
+        i128 = CoreTypes.primitive(unit, "I128")
+        int = CoreTypes.primitive(unit, "Int")
+
+        u8 = CoreTypes.primitive(unit, "U8")
+        u16 = CoreTypes.primitive(unit, "U16")
+        u32 = CoreTypes.primitive(unit, "U32")
+        u64 = CoreTypes.primitive(unit, "U64")
+        u128 = CoreTypes.primitive(unit, "U128")
+        uInt = CoreTypes.primitive(unit, "UInt")
+
+        f16 = CoreTypes.primitive(unit, "F16")
+        bf16 = CoreTypes.primitive(unit, "BF16")
+        f32 = CoreTypes.primitive(unit, "F32")
+        f64 = CoreTypes.primitive(unit, "F64")
+
+        char = CoreTypes.primitive(unit, "Char")
+        string = CoreTypes.primitive(unit, "String")
+
+        // A bump-allocated arena (docs/02 §2.1, Tier 1): what 'region arena { }'
+        // makes and an 'in r: region' parameter borrows.
+        regionType = CoreTypes.primitive(unit, "Region")
+
+        // A type as a value (SYNTAX.md "Metatypes", docs/06 §6.2): what every
+        // 'T.Type' converts to, and what 'type(of: x)' gives — a pointer at
+        // the type's metadata, which says its kind, layout, value witnesses,
+        // fields and conformances.
+        type = CoreTypes.primitive(unit, "Type")
+        void = CoreTypes.primitive(unit, "Void")
+        never = CoreTypes.primitive(unit, "Never")
+
+        // What may cross an isolation boundary (SYNTAX.md §19, docs/02 §2.7):
+        // a marker, which a type meets by what it is made of, not by saying so.
+        if let known = CoreTypes.known(unit, "Sendable") {
+            sendable = known
+        } else {
+            let marker = NamedTypeSymbol("Sendable", .Protocol, unit, none, .Public)
+            unit.addMember(marker)
+            sendable = marker
+        }
+
+        // 'extension AppError: From<IoError>' lets a 'try' in a function that
+        // throws AppError propagate an IoError, converted (docs/03 §3.6).
+        from = CoreTypes.declareGeneric(unit, "From", .Protocol, ["Source"])
+
+        // 'Optional<T>' exists so that 'T?' has a nominal form to desugar to.
+        // Its members, though, are lib/Sable.Core/Optional.sb's, on 'T?' itself.
+        // ('[K: V]' desugars to Dictionary, which is Sable: see dictionary below.)
+        optional = CoreTypes.declareGeneric(unit, "Optional", .Union, ["Wrapped"])
+        if optional.extendedOptional == none {
+            optional.extendedOptional = OptionalTypeSymbol(optional.typeParameters[0])
+        }
+
+        integers = [i8, i16, i32, i64, i128, int, u8, u16, u32, u64, u128, uInt]
+        floats = [f16, bf16, f32, f64]
+        var all: NamedTypeSymbol[>..] = []
+        for integer in integers {
+            all.append(integer)
+        }
+
+        for float in floats {
+            all.append(float)
+        }
+
+        numerics = all
+    }
+
+    // Declared in Sable, in lib/Sable.Core, and known here by name, since
+    // lowering gives their '@builtin' members bodies. None before the core
+    // is declared, or when a Sable.Core read from disk lacks them.
+
+    /// 'Task<Success>': a task and, once it finishes, its result (Task.sb).
+    public var task: NamedTypeSymbol? => declared("Task", .Class)
+
+    /// 'Decoded<Value>': what 'fromBytes' gives (InlineLayout.sb).
+    public var decoded: NamedTypeSymbol? => declared("Decoded", .Union)
+
+    /// 'Bytes': where 'Bytes.of' lives (InlineLayout.sb).
+    public var bytes: NamedTypeSymbol? => declared("Bytes", .Struct)
+
+    /// 'Attribute': what a user-defined attribute's struct conforms to (Attribute.sb).
+    public var attribute: NamedTypeSymbol? => declared("Attribute", .Protocol)
+
+    /// 'KeyPath<Root, Value>': what '\.name' is (KeyPath.sb).
+    public var keyPath: NamedTypeSymbol? => declared("KeyPath", .Struct)
+
+    /// 'InlineLayout': what every '@inline_layout' struct conforms to (InlineLayout.sb).
+    public var inlineLayout: NamedTypeSymbol? => declared("InlineLayout", .Protocol)
+
+    /// 'Formattable': what an interpolation writes a value through (Formattable.sb).
+    public var formattable: NamedTypeSymbol? => declared("Formattable", .Protocol)
+
+    /// 'FormatSpec': what an interpolation's format spec becomes (FormatSpec.sb).
+    public var formatSpec: NamedTypeSymbol? => declared("FormatSpec", .Struct)
+
+    fn declared(_ name: String, _ kind: TypeKind) -> NamedTypeSymbol? {
+        guard let type = unit.type(named: name), type.typeKind == kind else {
+            return none
+        }
+
+        return type
+    }
+
+    /// 'Error', what is thrown: declared in Sable, in
+    /// lib/Sable.Core/Error.sb, with its requirements; bare 'throws' means
+    /// 'throws(any Error)', per SYNTAX.md §18.
+    ///
+    /// Found once the core is declared, as 'sequence' is. A Sable.Core
+    /// brought from disk without one gets a marker protocol in its place, so
+    /// that 'throws' still means something.
+    public var error: NamedTypeSymbol {
+        get {
+            if let known = errorKnown {
+                return known
+            }
+
+            let found = declaredProtocol("Error") ?? markerError()
+            errorKnown = found
+            return found
+        }
+    }
+
+    /// What a bare 'throws' means.
+    public var anyError: TypeSymbol {
+        get {
+            if let known = anyErrorKnown {
+                return known
+            }
+
+            let made = ExistentialTypeSymbol(error)
+            anyErrorKnown = made
+            return made
+        }
+    }
+
+    fn markerError() -> NamedTypeSymbol {
+        let marker = NamedTypeSymbol("Error", .Protocol, unit, none, .Public)
+        unit.addMember(marker)
+        return marker
+    }
+
+    /// 'Range<Bound>', what 'a..<b' makes, and 'ClosedRange<Bound>', what
+    /// 'a...b' makes: declared in lib/Sable.Core/Range.sb and ClosedRange.sb,
+    /// so none only in a compilation that brings a Sable.Core of its own
+    /// without them, or with one not generic over a single bound.
+    public var range: NamedTypeSymbol? {
+        get {
+            if rangeKnown == none {
+                rangeKnown = declaredRange("Range")
+            }
+
+            return rangeKnown
+        }
+    }
+
+    /// See 'range'.
+    public var closedRange: NamedTypeSymbol? {
+        get {
+            if closedRangeKnown == none {
+                closedRangeKnown = declaredRange("ClosedRange")
+            }
+
+            return closedRangeKnown
+        }
+    }
+
+    /// The one-sided ranges: 'PartialRangeUpTo' for '..<b',
+    /// 'PartialRangeThrough' for '...b' and 'PartialRangeFrom' for 'a...',
+    /// declared beside the others.
+    public var partialRangeUpTo: NamedTypeSymbol? {
+        get {
+            if upToKnown == none {
+                upToKnown = declaredRange("PartialRangeUpTo")
+            }
+
+            return upToKnown
+        }
+    }
+
+    /// See 'partialRangeUpTo'.
+    public var partialRangeThrough: NamedTypeSymbol? {
+        get {
+            if throughKnown == none {
+                throughKnown = declaredRange("PartialRangeThrough")
+            }
+
+            return throughKnown
+        }
+    }
+
+    /// See 'partialRangeUpTo'.
+    public var partialRangeFrom: NamedTypeSymbol? {
+        get {
+            if fromKnown == none {
+                fromKnown = declaredRange("PartialRangeFrom")
+            }
+
+            return fromKnown
+        }
+    }
+
+    /// 'StrideTo' and 'StrideThrough', what 'stride(from:to:by:)' and
+    /// 'stride(from:through:by:)' make: declared in lib/Sable.Core/Stride.sb
+    /// as structs of Int fields 'start', 'end' and 'step'. A 'for' over one
+    /// counts, as over a range; none where Sable.Core declares them of some
+    /// other shape.
+    public var strideTo: NamedTypeSymbol? {
+        get {
+            if strideToKnown == none {
+                strideToKnown = declaredStride("StrideTo")
+            }
+
+            return strideToKnown
+        }
+    }
+
+    /// See 'strideTo'.
+    public var strideThrough: NamedTypeSymbol? {
+        get {
+            if strideThroughKnown == none {
+                strideThroughKnown = declaredStride("StrideThrough")
+            }
+
+            return strideThroughKnown
+        }
+    }
+
+    fn declaredStride(_ name: String) -> NamedTypeSymbol? {
+        guard let type = declaredStruct(name), type.typeParameters.isEmpty else {
+            return none
+        }
+
+        for field in ["start", "end", "step"] {
+            var found = false
+            for member in type.members {
+                if let f = member as? FieldSymbol, f.name == field && !f.isStatic && f.type.equals(int) {
+                    found = true
+                    break
+                }
+            }
+
+            if !found {
+                return none
+            }
+        }
+
+        return type
+    }
+
+    /// True for a 'StrideTo' or a 'StrideThrough'.
+    public fn isStride(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol, named.typeArguments.isEmpty else {
+            return false
+        }
+
+        return named.equals(strideTo) || named.equals(strideThrough)
+    }
+
+    /// 'FromEnd', what '^n' makes: a position counted back from a
+    /// collection's end, declared in lib/Sable.Core/FromEnd.sb. None only
+    /// in a compilation that brings a Sable.Core of its own without it, or
+    /// with one not a struct of one 'n: Int'.
+    public var fromEnd: NamedTypeSymbol? {
+        get {
+            if fromEndKnown == none {
+                if let type = declaredStruct("FromEnd"), type.typeParameters.isEmpty {
+                    for member in type.members {
+                        if let f = member as? FieldSymbol, f.name == "n" && !f.isStatic {
+                            fromEndKnown = type
+                            break
+                        }
+                    }
+                }
+            }
+
+            return fromEndKnown
+        }
+    }
+
+    /// 'RelativeRange', what a range makes when a bound is counted from the
+    /// end, '1..<^1': declared in lib/Sable.Core/RelativeRange.sb.
+    public var relativeRange: NamedTypeSymbol? {
+        get {
+            if relativeRangeKnown == none {
+                if let type = declaredStruct("RelativeRange"), type.typeParameters.isEmpty {
+                    relativeRangeKnown = type
+                }
+            }
+
+            return relativeRangeKnown
+        }
+    }
+
+    /// 'RangeExpression', what a collection's one slicing subscript takes:
+    /// every range, and a range counted from the end.
+    public var rangeExpression: NamedTypeSymbol? {
+        get {
+            if rangeExpressionKnown == none {
+                rangeExpressionKnown = declaredProtocol("RangeExpression")
+            }
+
+            return rangeExpressionKnown
+        }
+    }
+
+    /// 'Collection', whose 'Index' a range of indices must be to slice one.
+    public var collection: NamedTypeSymbol? {
+        get {
+            if collectionKnown == none {
+                collectionKnown = declaredProtocol("Collection")
+            }
+
+            return collectionKnown
+        }
+    }
+
+    /// True for 'FromEnd', what '^n' makes.
+    public fn isFromEnd(_ type: TypeSymbol) -> Bool {
+        guard let end = fromEnd else {
+            return false
+        }
+
+        return type.equals(end)
+    }
+
+    /// True for a range a loop can count through: one with a lower bound,
+    /// 'Range', 'ClosedRange' or 'PartialRangeFrom'.
+    public fn isCountableRange(_ type: TypeSymbol) -> Bool {
+        if isRange(type) {
+            return true
+        }
+
+        guard let named = type as? NamedTypeSymbol, named.typeArguments.count == 1 else {
+            return false
+        }
+
+        return named.originalDefinition.equals(partialRangeFrom)
+    }
+
+    /// True for a range of any shape, one-sided ones included.
+    public fn isAnyRange(_ type: TypeSymbol) -> Bool {
+        if isCountableRange(type) {
+            return true
+        }
+
+        guard let named = type as? NamedTypeSymbol, named.typeArguments.count == 1 else {
+            return false
+        }
+
+        return named.originalDefinition.equals(partialRangeUpTo) || named.originalDefinition.equals(partialRangeThrough)
+    }
+
+    /// 'Sequence' and 'AsyncSequence', what 'for' and 'for await' go through
+    /// when the compiler does not know the type by sight: declared in
+    /// lib/Sable.Core/Sequence.sb.
+    public var sequence: NamedTypeSymbol? {
+        get {
+            if sequenceKnown == none {
+                sequenceKnown = declaredProtocol("Sequence")
+            }
+
+            return sequenceKnown
+        }
+    }
+
+    /// See 'sequence'.
+    public var asyncSequence: NamedTypeSymbol? {
+        get {
+            if asyncSequenceKnown == none {
+                asyncSequenceKnown = declaredProtocol("AsyncSequence")
+            }
+
+            return asyncSequenceKnown
+        }
+    }
+
+    fn declaredStruct(_ name: String) -> NamedTypeSymbol? {
+        guard let type = unit.type(named: name), type.typeKind == .Struct else {
+            return none
+        }
+
+        return type
+    }
+
+    /// A range type is a struct of one bound, 'Range<Bound>': a Sable.Core
+    /// that declares a 'Range' of some other shape has no range the
+    /// operators can make, just as one declaring none has not.
+    fn declaredRange(_ name: String) -> NamedTypeSymbol? {
+        guard let type = declaredStruct(name), type.typeParameters.count == 1 else {
+            return none
+        }
+
+        return type
+    }
+
+    fn declaredProtocol(_ name: String) -> NamedTypeSymbol? {
+        guard let type = unit.type(named: name), type.typeKind == .Protocol else {
+            return none
+        }
+
+        return type
+    }
+
+    /// True for a 'Range' or 'ClosedRange' of some bound.
+    public fn isRange(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol, named.typeArguments.count == 1 else {
+            return false
+        }
+
+        return named.originalDefinition.equals(range) || named.originalDefinition.equals(closedRange)
+    }
+
+    /// 'Dictionary<Key, Value>', what '[Key: Value]' names: a hash table
+    /// declared in lib/Sable.Core/Dictionary.sb, none only in a compilation
+    /// that brings a Sable.Core of its own without it.
+    public var dictionary: NamedTypeSymbol? {
+        get {
+            if dictionaryKnown == none {
+                dictionaryKnown = declaredStruct("Dictionary")
+            }
+
+            return dictionaryKnown
+        }
+    }
+
+    /// True for a '[Key: Value]' of some key and value.
+    public fn isDictionary(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol, let table = dictionary else {
+            return false
+        }
+
+        return named.originalDefinition.equals(table)
+    }
+
+    /// 'SlabPool<T>', declared in lib/Sable.Core/SlabPool.sb, whose array of
+    /// values has holes where slots are empty.
+    public var slabPool: NamedTypeSymbol? {
+        get {
+            if slabPoolKnown == none {
+                slabPoolKnown = declaredStruct("SlabPool")
+            }
+
+            return slabPoolKnown
+        }
+    }
+
+    /// True for a 'SlabPool<T>' of some value.
+    public fn isSlabPool(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol, let pool = slabPool else {
+            return false
+        }
+
+        return named.originalDefinition.equals(pool)
+    }
+
+    /// 'SIMD<Scalar, N>' and 'SIMDMask<N>', declared in
+    /// lib/Sable.Core/SIMD.sb and lowered to vectors of N lanes: none in a
+    /// compilation whose Sable.Core has none.
+    public var simd: NamedTypeSymbol? {
+        get {
+            if simdKnown == none {
+                simdKnown = declaredStruct("SIMD")
+            }
+
+            return simdKnown
+        }
+    }
+
+    public var simdMask: NamedTypeSymbol? {
+        get {
+            if simdMaskKnown == none {
+                simdMaskKnown = declaredStruct("SIMDMask")
+            }
+
+            return simdMaskKnown
+        }
+    }
+
+    /// The lane type and the number of lanes of a 'SIMD<T, N>' (a mask's
+    /// lanes are Bools), or none for any other type.
+    public fn simdLanes(_ type: TypeSymbol) -> (lane: TypeSymbol, count: I64)? {
+        guard let named = type as? NamedTypeSymbol, named.isConstructed else {
+            return none
+        }
+
+        if let vector = simd, named.originalDefinition.equals(vector) && named.typeArguments.count == 2 {
+            if let count = named.typeArguments[1] as? ValueTypeArgumentSymbol {
+                return (lane: named.typeArguments[0], count: count.value)
+            }
+        }
+
+        if let mask = simdMask, named.originalDefinition.equals(mask) && named.typeArguments.count == 1 {
+            if let lanes = named.typeArguments[0] as? ValueTypeArgumentSymbol {
+                return (lane: bool, count: lanes.value)
+            }
+        }
+
+        return none
+    }
+
+    public fn isNumeric(_ type: TypeSymbol) -> Bool {
+        return numerics.contains(where: { $0.equals(type) })
+    }
+
+    public fn isInteger(_ type: TypeSymbol) -> Bool {
+        return integers.contains(where: { $0.equals(type) })
+    }
+
+    /// The values an integer type holds, least and greatest; none for a type
+    /// that is not one.
+    public fn integerRange(_ type: TypeSymbol) -> (low: BigInt, high: BigInt)? {
+        var index = -1
+        if let named = type as? NamedTypeSymbol {
+            for i in 0..<integers.count {
+                if integers[i].equals(named) {
+                    index = i
+                    break
+                }
+            }
+        }
+
+        if index < 0 {
+            return none
+        }
+
+        // I8 … I128, Int; then U8 … U128, UInt: 'Int' and 'UInt' are 64 bits.
+        let bits: Int[>..] = [8, 16, 32, 64, 128, 64]
+        let width = bits[index % 6]
+        if index < 6 {
+            if width == 128 {
+                return (low: BigInt(I128.min), high: BigInt(I128.max))
+            }
+
+            let half = I128(1) << (width - 1)
+            return (low: BigInt(-half), high: BigInt(half - 1))
+        }
+
+        if width == 128 {
+            return (low: BigInt(0), high: BigInt(U128.max))
+        }
+
+        return (low: BigInt(0), high: BigInt((U128(1) << width) - 1))
+    }
+
+    /// A type the module has already, its symbols read from its interface.
+    static fn known(_ unit: ModuleSymbol, _ name: String) -> NamedTypeSymbol? {
+        return unit.type(named: name)
+    }
+
+    static fn primitive(_ unit: ModuleSymbol, _ name: String) -> NamedTypeSymbol {
+        if let known = CoreTypes.known(unit, name) {
+            return known
+        }
+
+        let type = NamedTypeSymbol(name, .Builtin, unit, none, .Public)
+        unit.addMember(type)
+        return type
+    }
+
+    static fn declareGeneric(_ unit: ModuleSymbol, _ name: String, _ typeKind: TypeKind, _ typeParameterNames: String[>..]) -> NamedTypeSymbol {
+        if let known = CoreTypes.known(unit, name) {
+            return known
+        }
+
+        let type = NamedTypeSymbol(name, typeKind, unit, none, .Public)
+        var parameters: TypeParameterSymbol[>..] = []
+        for i in 0..<typeParameterNames.count {
+            parameters.append(TypeParameterSymbol(typeParameterNames[i], type, none, i))
+        }
+
+        type.typeParameters = parameters
+        unit.addMember(type)
+        return type
+    }
+}

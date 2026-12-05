@@ -1,0 +1,161 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Compilation.Initializers.cs: the initialisers a class
+// has without declaring any (SYNTAX.md §7). A class with no superclass is
+// made with 'init()'; a subclass inherits its superclass's, each of which
+// initialises the subclass's own fields and then calls the one it inherits,
+// 'super.init(…)'. Either way the class's own stored fields must all start
+// with a value.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// An initialiser a subclass inherits: the superclass's it calls, and the
+/// class declaration it is lowered at (the C#'s
+/// Compilation.InheritedInitializer).
+public struct InheritedInitializer {
+    public let inherited: FunctionSymbol
+    public let superclass: NamedTypeSymbol
+    public let type: NamedTypeSymbol
+    public let tree: SourceFile
+
+    public init(_ inherited: FunctionSymbol, _ superclass: NamedTypeSymbol, _ type: NamedTypeSymbol, _ tree: SourceFile) {
+        self.inherited = inherited
+        self.superclass = superclass
+        self.type = type
+        self.tree = tree
+    }
+
+    /// The class's declaration.
+    public var declaration: SyntaxNode => type.declaringSyntax[0]
+}
+
+extension Compilation {
+    /// Every initialiser a subclass inherits, with what it calls.
+    public var inheritedInitializers: Dictionary<FunctionSymbol, InheritedInitializer> => inheritedInits
+
+    /// For a class or actor that declares no initialiser: 'init()' now, when
+    /// nothing can be its superclass; otherwise once base types are bound,
+    /// when it is known whether one is, and before anything checks what
+    /// initialisers it has.
+    fn declareImplicitInitializers(_ type: NamedTypeSymbol, _ declaration: SyntaxNode) {
+        if !type.members(named: "init").isEmpty || !Compilation.ownFieldsStartWithAValue(type) {
+            return
+        }
+
+        var noBase = false
+        if let classDeclaration = ClassDeclarationSyntax.cast(declaration), classDeclaration.baseTypes == none {
+            noBase = true
+        }
+
+        if type.typeKind == .Actor || noBase {
+            Compilation.addImplicitInit(type)
+            return
+        }
+
+        let tree = currentScope?.tree
+        implicitPending.insert(type)
+        // Once every base list declared so far is bound (a deferral made
+        // while running the deferrals runs after them all) and before
+        // conformances are checked, which may ask for an 'init()'.
+        typeBinder.defer({ self.typeBinder.defer({ self.inheritInitializers(type, declaration, tree) }) })
+    }
+
+    static fn ownFieldsStartWithAValue(_ type: NamedTypeSymbol) -> Bool {
+        for member in type.members {
+            if let field = member as? FieldSymbol, !field.isStatic && !field.isComputed && !field.hasInitializer {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn addImplicitInit(_ type: NamedTypeSymbol) {
+        let implicitInit = FunctionSymbol("init", type, none, type.declaredAccessibility, .Initializer)
+        implicitInit.returnTypeResolver = { type }
+        implicitInit.parameters = []
+        type.addMember(implicitInit)
+    }
+
+    /// A subclass's initialisers, from its superclass's, whose own are
+    /// settled first, as they may be inherited too. One taking type
+    /// parameters of its own, or private to the superclass, is not.
+    fn inheritInitializers(_ type: NamedTypeSymbol, _ declaration: SyntaxNode, _ tree: SourceFile?) {
+        if !implicitPending.contains(type) {
+            return
+        }
+
+        implicitPending.remove(type)
+        var superclass: NamedTypeSymbol? = none
+        for base in type.baseTypes {
+            if let named = base as? NamedTypeSymbol, named.typeKind == .Class {
+                superclass = named
+                break
+            }
+        }
+
+        guard let parent = superclass else {
+            Compilation.addImplicitInit(type)
+            return
+        }
+
+        let definition = parent.originalDefinition
+        if implicitPending.contains(definition) && !definition.declaringSyntax.isEmpty {
+            let superDeclaration = definition.declaringSyntax[0]
+            inheritInitializers(definition, superDeclaration, fileScopeOf(superDeclaration)?.tree)
+        }
+
+        guard let file = tree else {
+            return
+        }
+
+        // TODO(#496): TypeSubstitution.For(superclass), src/Sable.Symbols/Compilation.Initializers.cs:85
+        let substitution = Compilation.substitutionFor(parent)
+        let candidates = definition.members(named: "init")
+        for candidate in candidates {
+            guard let inherited = candidate as? FunctionSymbol else {
+                continue
+            }
+
+            if inherited.declaredAccessibility == .Private || !inherited.typeParameters.isEmpty {
+                continue
+            }
+
+            let initializer = FunctionSymbol("init", type, none, inherited.declaredAccessibility, .Initializer)
+            initializer.isAsync = inherited.isAsync
+            initializer.returnTypeResolver = { type }
+            initializer.thrownTypeResolver = {
+                guard let thrown = inherited.thrownType else {
+                    return none
+                }
+
+                return Compilation.substitute(thrown, substitution)
+            }
+
+            // Each parameter is the inherited one's (its label, and the
+            // default its declaration gives) in the superclass's terms.
+            var parameters: ParameterSymbol[>..] = []
+            for p in inherited.parameters {
+                let declared: SyntaxNode? = p.declaringSyntax.isEmpty ? none : p.declaringSyntax[0]
+                let parameter = ParameterSymbol(p.name, p.label, initializer, declared, p.ordinal)
+                parameter.hasDefaultValue = p.hasDefaultValue
+                parameter.isVariadic = p.isVariadic
+                parameter.modifier = p.modifier
+                parameter.isEscaping = p.isEscaping
+                parameter.isSendable = p.isSendable
+                parameter.isAutoclosure = p.isAutoclosure
+                parameter.typeResolver = { Compilation.substitute(p.type, substitution) }
+                parameters.append(parameter)
+            }
+
+            initializer.parameters = parameters
+            type.addMember(initializer)
+            inheritedInits[initializer] = InheritedInitializer(inherited, parent, type, file)
+        }
+    }
+
+    // TODO(#496): GetInheritedInitializerBody, the bound 'super.init(…)'
+    // (BoundTree), src/Sable.Symbols/Compilation.Initializers.cs:122
+}

@@ -1,0 +1,94 @@
+module Main
+
+// src/Sable.Driver/Library.cs and the loading half of
+// src/Sable.Symbols/CoreLibrary.cs: the standard library's files a program
+// needs, Sable.Core's in every compilation.
+//
+// TODO(#496): the C# carries lib/ as resources; this reads it from disk,
+// from the directory the tools run in (the repository's root), until the
+// compiler carries it with '#embed' (docs/selfhost.md). Not ported either:
+// a file of the library the program brings of its own standing in for the
+// embedded one (CoreLibrary.Brought), the 'sable' workspace the library is
+// parsed in, and parsing a file again only for a profile it tests.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+
+struct Library {
+    /// A module's files in the order the C# resources are, parsed: Sable.Core's
+    /// are 'lib/Sable.Core/*.sb', any other's every file under its directory
+    /// but its generators.
+    static fn module(_ name: String, _ options: ParseOptions) -> SourceFile[>..] {
+        let directory = "lib/" + name
+        if !Directory.exists(directory) {
+            return []
+        }
+
+        var paths: String[>..] = []
+        do {
+            let pattern = name == CoreLibrary.moduleName ? "*.sb" : "**/*.sb"
+            for try entry in try Directory.glob(directory, pattern) {
+                let path = (entry.path.string ?? "").replacing("\\", with: "/")
+                if !path.contains("/generators/") {
+                    paths.append(path)
+                }
+            }
+        } catch {
+            return []
+        }
+
+        paths.sort()
+        var files: SourceFile[>..] = []
+        for path in paths {
+            files.append(SourceFile(path, ParsedFile.parse(source(path), options)))
+        }
+
+        return files
+    }
+
+    /// The library's files a program needs: every module it imports,
+    /// transitively, then Sable.Core's, which every compilation has.
+    static fn forProgram(_ program: SourceFile[>..], _ options: ParseOptions) -> SourceFile[>..] {
+        var needed: SourceFile[>..] = []
+        var seen = Set<String>([CoreLibrary.moduleName])
+        var pending: String[>..] = []
+        for file in program {
+            pending.append(contentsOf: Library.importsOf(file))
+        }
+
+        var next = 0
+        while next < pending.count {
+            let name = pending[next]
+            next += 1
+            if seen.contains(name) {
+                continue
+            }
+
+            seen.insert(name)
+            for file in Library.module(name, options) {
+                needed.append(file)
+                pending.append(contentsOf: Library.importsOf(file))
+            }
+        }
+
+        needed.append(contentsOf: Library.module(CoreLibrary.moduleName, options))
+        return needed
+    }
+
+    /// The modules a file imports, in order.
+    static fn importsOf(_ file: SourceFile) -> String[>..] {
+        guard let unit = CompilationUnitSyntax.cast(file.root) else {
+            return []
+        }
+
+        var names: String[>..] = []
+        for importing in unit.imports {
+            names.append(Compilation.nameOf(importing.name))
+        }
+
+        return names
+    }
+}

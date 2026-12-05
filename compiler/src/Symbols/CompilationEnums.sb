@@ -1,0 +1,210 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Compilation.Enums.cs: an enum's cases as the integers
+// they name (SYNTAX.md §10): each case's value, written or implied, worked
+// out as the case is declared; and a '@flags' enum, whose values are sets of
+// its cases.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Compilation {
+    /// The integer type an enum is: the one its base list names,
+    /// 'enum Status: U8', or 'Int'.
+    public fn enumRawType(_ enumType: NamedTypeSymbol) -> NamedTypeSymbol {
+        for base in enumType.originalDefinition.baseTypes {
+            if let named = base as? NamedTypeSymbol, core.isInteger(named) {
+                return named
+            }
+        }
+
+        return core.int
+    }
+
+    /// The last case declared so far.
+    static fn lastCase(_ enumType: NamedTypeSymbol) -> EnumCaseSymbol? {
+        var last: EnumCaseSymbol? = none
+        for member in enumType.members {
+            if let enumCase = member as? EnumCaseSymbol {
+                last = enumCase
+            }
+        }
+
+        return last
+    }
+
+    /// A case's value: the one it writes, or else the one after the previous
+    /// case's; in a '@flags' enum, the next bit up, so that each case left
+    /// to itself is a flag of its own.
+    fn enumCaseValue(_ declaration: EnumCaseDeclarationSyntax, _ enumType: NamedTypeSymbol) -> I64 {
+        let previous = Compilation.lastCase(enumType)
+        if let written = declaration.value {
+            if let value = evaluateCaseValue(written, enumType) {
+                return value
+            }
+
+            if let last = previous {
+                return last.rawValue.wrappingAdd(1)
+            }
+
+            return 0
+        }
+
+        if !enumType.isFlags {
+            guard let last = previous else {
+                return 0
+            }
+
+            return last.rawValue.wrappingAdd(1)
+        }
+
+        guard let last = previous, last.rawValue > 0 else {
+            return 1
+        }
+
+        // BitOperations.RoundUpToPowerOf2((ulong)previous + 1).
+        let wanted = U64.truncating(last.rawValue) + 1
+        var power: U64 = 1
+        while power < wanted {
+            power = power << 1
+        }
+
+        return I64.truncating(power)
+    }
+
+    /// A constant integer: a literal, an earlier case of the same enum
+    /// ('Read' or '.Read'), or those combined with the integer operators.
+    /// Anything else is reported, and has no value.
+    fn evaluateCaseValue(_ expression: ExpressionSyntax, _ enumType: NamedTypeSymbol) -> I64? {
+        let node = expression.node
+        if let literal = LiteralExpressionSyntax.cast(node), let value = literal.token.green.value {
+            match value {
+                case .Integer(let n) => {
+                    // The C#'s long, int or ulong: one that fits 64 bits, its
+                    // bits a long's.
+                    if n <= U128(U64.max) {
+                        return I64.truncating(n)
+                    }
+                }
+                default => { }
+            }
+        }
+
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
+            return evaluateCaseValue(parenthesized.expression, enumType)
+        }
+
+        var caseName: String? = none
+        if let identifier = IdentifierNameSyntax.cast(node) {
+            caseName = identifier.identifier.text
+        } else if let implicit = ImplicitMemberAccessExpressionSyntax.cast(node) {
+            caseName = implicit.name.node.text.trimmed()
+        }
+
+        if let name = caseName {
+            for member in enumType.members(named: name) {
+                if let earlier = member as? EnumCaseSymbol {
+                    return earlier.rawValue
+                }
+            }
+        }
+
+        if let prefixed = PrefixUnaryExpressionSyntax.cast(node) {
+            guard let operand = evaluateCaseValue(prefixed.operand, enumType) else {
+                // An operand that has no value was reported where it is.
+                return none
+            }
+
+            let kind = prefixed.operatorToken.kind
+            if kind == SableKind.MinusToken.raw {
+                return operand.wrappingNeg()
+            }
+
+            if kind == SableKind.TildeToken.raw {
+                return ~operand
+            }
+
+            if kind == SableKind.PlusToken.raw {
+                return operand
+            }
+        } else if let binary = BinaryExpressionSyntax.cast(node) {
+            guard let left = evaluateCaseValue(binary.left, enumType), let right = evaluateCaseValue(binary.right, enumType) else {
+                return none
+            }
+
+            // C#'s shifts count by the low 6 bits of the int it is given.
+            let kind = binary.operatorToken.kind
+            if kind == SableKind.PipeToken.raw {
+                return left | right
+            }
+
+            if kind == SableKind.AmpersandToken.raw {
+                return left & right
+            }
+
+            if kind == SableKind.CaretToken.raw {
+                return left ^ right
+            }
+
+            if kind == SableKind.PlusToken.raw {
+                return left.wrappingAdd(right)
+            }
+
+            if kind == SableKind.MinusToken.raw {
+                return left.wrappingSub(right)
+            }
+
+            if kind == SableKind.StarToken.raw {
+                return left.wrappingMul(right)
+            }
+
+            if kind == SableKind.LessLessToken.raw {
+                return I64.truncating(U64.truncating(left) << U64.truncating(right & 63))
+            }
+
+            if kind == SableKind.GreaterGreaterToken.raw {
+                return left >> (right & 63)
+            }
+        }
+
+        reportDeclaration(
+            .ERR_EnumCaseValue,
+            node.span,
+            "a case's value is a constant integer: a literal, an earlier case, or those combined with | & ^ + - * << >> ~"
+        )
+        return none
+    }
+
+    /// In an enum that is not '@flags', each case is a different integer, so
+    /// that going from an integer to a case has one answer.
+    fn checkDistinctValue(_ declaration: EnumCaseDeclarationSyntax, _ enumType: NamedTypeSymbol, _ value: I64) {
+        if enumType.isFlags {
+            return
+        }
+
+        for member in enumType.members {
+            guard let same = member as? EnumCaseSymbol, same.rawValue == value else {
+                continue
+            }
+
+            reportDeclaration(
+                .ERR_EnumCaseValue,
+                declaration.identifier.span,
+                "'\(declaration.identifier.text)' is \(value), which '\(same.name)' already is; only a '@flags' enum's cases may share a value"
+            )
+            return
+        }
+    }
+
+    /// A '@flags' enum's own members: 'contains(_:)', true when every flag
+    /// of the argument is set. Lowering writes its body.
+    fn declareFlagsMembers(_ type: NamedTypeSymbol) {
+        let contains = FunctionSymbol("contains", type, none, type.declaredAccessibility, .Ordinary)
+        let member = ParameterSymbol("member", none, contains, none, 0)
+        member.typeResolver = { type }
+        contains.parameters = [member]
+        contains.returnTypeResolver = { self.core.bool }
+        type.addMember(contains)
+    }
+}

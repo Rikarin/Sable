@@ -1,0 +1,99 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Compilation.InlineLayout.cs: '@inline_layout' (docs/02
+// §2.5), a struct whose bytes are its serialised form, conforms to
+// Sable.Core's 'InlineLayout'. The conformance is synthesised, as
+// '@derive''s are: once every type is declared, the struct gets 'fromBytes'
+// (the requirement's signature with Self the struct) and the protocol in its
+// base list. Only the body is the compiler's, written by SIL lowering from
+// the struct's layout.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Compilation {
+    /// Conforms every '@inline_layout' struct declared since the last call.
+    fn declareInlineLayouts() {
+        while inlineLayoutsDeclared < inlineLayouts.count {
+            let (type, attribute) = inlineLayouts[inlineLayoutsDeclared]
+            inlineLayoutsDeclared += 1
+            declareInlineLayout(type, attribute)
+        }
+    }
+
+    fn declareInlineLayout(_ type: NamedTypeSymbol, _ attribute: AttributeSyntax) {
+        var found: (NamedTypeSymbol, TypeParameterSymbol, FunctionSymbol)? = none
+        if let proto = core.inlineLayout, let selfParameter = proto.selfTypeParameter {
+            for member in proto.members(named: "fromBytes") {
+                if let requirement = member as? FunctionSymbol {
+                    found = (proto, selfParameter, requirement)
+                    break
+                }
+            }
+        }
+
+        guard let (proto, selfParameter, requirement) = found else {
+            reportDeclaration(.ERR_TypeNotFound, attribute.node.span, "'@inline_layout' needs Sable.Core's 'InlineLayout', which is not here")
+            return
+        }
+
+        let existing = type.members(named: "fromBytes")
+        if !existing.isEmpty {
+            reportDeclaration(
+                .ERR_DuplicateDeclaration,
+                existing[0].location ?? attribute.node.span,
+                "'\(type.name)' is '@inline_layout', so its 'fromBytes' is the compiler's, written for its layout; drop this one"
+            )
+            return
+        }
+
+        let selfType = Compilation.selfOf(type)
+        // TODO(#496): TypeSubstitution, src/Sable.Symbols/Compilation.InlineLayout.cs:60
+        var substitution: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        substitution[selfParameter] = selfType
+
+        let function = FunctionSymbol(requirement.name, type, none, .Public, .Ordinary)
+        function.isStatic = true
+
+        var parameters: ParameterSymbol[>..] = []
+        var i = 0
+        for parameter in requirement.parameters {
+            let made = ParameterSymbol(parameter.name, parameter.label, function, none, i)
+            made.typeResolver = { Compilation.substitute(parameter.type, substitution) }
+            parameters.append(made)
+            i += 1
+        }
+
+        function.parameters = parameters
+        function.returnTypeResolver = { Compilation.substitute(requirement.returnType, substitution) }
+        type.addMember(function)
+
+        // After the type's own base list is bound, which replaces the list.
+        typeBinder.defer({ Compilation.addBaseType(type, proto) })
+    }
+
+    /// A type as its own members see it: a generic one constructed over its
+    /// own parameters.
+    static fn selfOf(_ type: NamedTypeSymbol) -> NamedTypeSymbol {
+        if !type.isGenericDefinition {
+            return type
+        }
+
+        var arguments: TypeSymbol[>..] = []
+        for parameter in type.typeParameters {
+            arguments.append(parameter)
+        }
+
+        return type.construct(arguments)
+    }
+
+    /// Adds a protocol to a type's base list, unless it is there.
+    static fn addBaseType(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol) {
+        if !type.baseTypes.contains(where: { $0.equals(proto) }) {
+            var bases = type.baseTypes
+            bases.append(proto)
+            type.baseTypes = bases
+        }
+    }
+}

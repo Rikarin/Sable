@@ -3639,6 +3639,9 @@ public static class SilBuiltins {
         var trapHook = new ThickFunctionType(new FunctionType([SilType.String, SilType.String, new ArrayType(SilType.String)], SilType.Unit));
         Add("trap_hook_set", SilType.Unit, trapHook);
         Add("trap_hook_take", trapHook, trapHook);
+        // Task.catchingPanic: the closure run, and a trap in it caught — none
+        // if there was none, its message, place and frames if there was.
+        Add("panic_catch", new ArrayType(SilType.String), new ThickFunctionType(new FunctionType([], SilType.Unit)));
         // That a trap is expected from now on: no crash for the system to report.
         Add("trap_expected", SilType.Unit);
         // Whether a debugger is attached; and stopping for it, if one is.

@@ -278,6 +278,7 @@ public sealed partial class SilInterpreter {
         var previous = _currentTask;
         _currentTask = task;
         bool finished;
+        _panicBarrier++;
         try {
             if (task.Frame is null) {
                 var start = module.Find(task.Start!) ?? throw new SilTrap($"call to undefined @{task.Start}");
@@ -292,6 +293,7 @@ public sealed partial class SilInterpreter {
                 task.Frame = null;
             }
         } finally {
+            _panicBarrier--;
             _currentTask = previous;
         }
 

@@ -225,7 +225,7 @@ SableString *sable_io_environment(const SableString *variable) {
 __attribute__((noinline)) _Noreturn void sable_trap_with(const SableString *message, const SableString *site) {
     char place[512];
     snprintf(place, sizeof place, "%.*s", (int)site->length, site->bytes);
-    trap_report(message->bytes, (int)message->length, site->length == 0 ? NULL : place, 3, 0);
+    trap_report(message->bytes, (int)message->length, site->length == 0 ? NULL : place, 3, 0, true);
 }
 
 // An error main threw, which nothing caught (Sable.Core's uncaughtError):
@@ -234,7 +234,7 @@ __attribute__((noinline)) _Noreturn void sable_trap_with(const SableString *mess
 __attribute__((noinline)) _Noreturn void sable_trap_uncaught(const SableString *message, const SableString *site) {
     char place[512];
     snprintf(place, sizeof place, "%.*s", (int)site->length, site->bytes);
-    trap_report(message->bytes, (int)message->length, site->length == 0 ? NULL : place, 3, 1);
+    trap_report(message->bytes, (int)message->length, site->length == 0 ? NULL : place, 3, 1, false);
 }
 
 // The frames from 'first' on, a line of text each.
@@ -256,6 +256,71 @@ __attribute__((noinline)) SableArray *sable_backtrace_capture(void) {
     void *frames[BACKTRACE_DEPTH];
     int count = capture_frames(frames, BACKTRACE_DEPTH);
     return frame_lines(frames, 1, count);
+}
+
+// ---- Catching a panic ----------------------------------------------------
+
+// Task.catchingPanic (Sable.Diagnostics), through Sable.Core's
+// Runtime.catchPanic: 'code(context)', the closure borrowed, run with a place
+// for a trap in it to go back to (traps.c's catch_trap). None if it
+// returned; if it trapped, the trap's message, its place ('file:line:column',
+// or empty) and the frames of the calls that led to it, a line each.
+//
+// What the frames dropped held is leaked; what the runtime keeps of the
+// thread that they may have changed is put back: the accesses in progress,
+// how deep releases nest, the epoch pinned, the place a trap says. Under
+// WASI the closure is run and nothing caught (trap_report says so).
+SableArray *sable_panic_catch(void (*code)(void *), void *context) {
+    PanicCatch point;
+    point.previous = panic_catches;
+    point.barrier = panic_barrier;
+    point.accesses = sable_access_state.count;
+    point.release_nesting = release_nesting;
+    SableThread *thread = this_thread_get();
+    point.epoch_depth = thread != NULL ? thread->epoch_depth : 0;
+    point.trap_site = sable_trap_site;
+#if SABLE_CAN_JUMP
+    if (PLATFORM_JUMP_SET(point.place) == 0) {
+        platform_jump_ready(point.place);
+        panic_catches = &point;
+        code(context);
+        panic_catches = point.previous;
+        return NULL;
+    }
+
+    // Gone back to: catch_trap has taken the point off the list.
+    if (sable_access_state.count > point.accesses) {
+        sable_access_state.count = point.accesses;
+    }
+
+    release_nesting = point.release_nesting;
+    thread = this_thread_get();
+    if (thread != NULL && thread->epoch_depth > point.epoch_depth) {
+        thread->epoch_depth = point.epoch_depth;
+        if (point.epoch_depth == 0) {
+            __atomic_store_n(&thread->epoch_local, 0, __ATOMIC_RELEASE);
+        }
+    }
+
+    sable_trap_site = point.trap_site;
+    SableArray *caught = NULL;
+    *(SableString **)sable_array_append_slot(&caught, &string_array_metadata) = make_string(point.message, point.message_length);
+    *(SableString **)sable_array_append_slot(&caught, &string_array_metadata) = make_ctext(point.site != NULL ? point.site : "");
+    for (int i = point.first_frame; i < point.frame_count; i++) {
+        char text[600];
+        name_frame(point.frames[i], text, sizeof text);
+        *(SableString **)sable_array_append_slot(&caught, &string_array_metadata) = make_ctext(text);
+    }
+
+    free(point.message);
+    free(point.site);
+    return caught;
+#else
+    panic_catches = &point;
+    code(context);
+    panic_catches = point.previous;
+    return NULL;
+#endif
 }
 
 // ---- The panic hook ------------------------------------------------------

@@ -1027,6 +1027,20 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
     /// <summary>The panic hook the program set (<c>trap_hook_set</c>), or null for the default report.</summary>
     ClosureValue? _trapHook;
 
+    /// <summary>
+    ///     How deep the interpreter is in a task's step, a thread or a
+    ///     parallel loop: a trap is caught (<c>panic_catch</c>) only where
+    ///     it is as deep as it was as the catch began, as the runtime's
+    ///     <c>panic_barrier</c> has it.
+    /// </summary>
+    int _panicBarrier;
+
+    /// <summary>
+    ///     How many panics <c>panic_catch</c> caught: what their calls held
+    ///     is leaked by design, and counted in <see cref="LiveObjects" />.
+    /// </summary>
+    public int PanicsCaught { get; private set; }
+
     static readonly FunctionType TrapHookSignature = new([SilType.String, SilType.String, new ArrayType(SilType.String)], SilType.Unit);
 
     /// <summary>
@@ -2043,6 +2057,25 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                 }
 
                 return taken;
+            }
+
+            // Task.catchingPanic: the closure run, borrowed, and a trap in it
+            // with a place in the source caught, as the runtime's
+            // sable_panic_catch does — none past a task's step, a thread or
+            // a parallel loop it ran (_panicBarrier) — and given as its
+            // message, its place and no frames. What the frames dropped held
+            // is leaked; the accesses they began end.
+            case "panic_catch": {
+                var (accesses, barrier) = (_accesses.Count, _panicBarrier);
+                try {
+                    var (body, passed) = Callee((ClosureValue)operands[0]!, []);
+                    Call(body, passed, depth + 1);
+                    return Allocate(new HeapArray(new ArrayType(SilType.String), []));
+                } catch (SilTrap trap) when (trap is { Located: true, Exits: false, ExitStatus: 134 } && _panicBarrier == barrier) {
+                    _accesses.RemoveRange(accesses, _accesses.Count - accesses);
+                    PanicsCaught++;
+                    return Allocate(new HeapArray(new ArrayType(SilType.String), [Allocate(new HeapString(trap.Message)), Allocate(new HeapString(trap.Site ?? ""))]));
+                }
             }
 
             // Nothing debugs the interpreted program, as a debugger traces a process.

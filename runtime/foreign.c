@@ -236,10 +236,14 @@ int64_t sable_callback_enter(int64_t context) {
         }
     } while (!__atomic_compare_exchange_n(&cell->state, &state, state + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
 
+    // C's frames are between: a trap in the closure goes back to no place
+    // set outside it (Task.catchingPanic), past what C holds.
+    panic_barrier_enter();
     return (int64_t)(intptr_t)cell->closure;
 }
 
 void sable_callback_leave(int64_t context) {
+    panic_barrier_leave();
     uint64_t generation;
     CallbackCell *cell = callback_of(context, &generation);
     if (cell->thread != NULL && cell->state != (generation << 32 | CALLBACK_GONE) + 1) {

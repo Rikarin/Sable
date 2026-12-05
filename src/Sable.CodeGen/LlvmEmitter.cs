@@ -637,6 +637,7 @@ public sealed partial class LlvmEmitter {
                                 declare void @sable_trap_hook_set(ptr, ptr)
                                 declare void @sable_trap_hook_take(ptr, ptr, ptr)
                                 declare void @sable_trap_expected()
+                                declare ptr @sable_panic_catch(ptr, ptr)
                                 declare zeroext i1 @sable_debugger_attached()
                                 declare void @sable_watchdog(i64, i64, ptr)
                                 declare void @llvm.debugtrap()
@@ -7149,6 +7150,15 @@ public sealed partial class LlvmEmitter {
                 case "trap_expected":
                     Line("call void @sable_trap_expected()");
                     return;
+
+                case "panic_catch": {
+                    var code = Fresh();
+                    var context = Fresh();
+                    Line($"{code} = extractvalue {{ ptr, ptr }} {operands[0]}, 0");
+                    Line($"{context} = extractvalue {{ ptr, ptr }} {operands[0]}, 1");
+                    Line($"{Result()} = call ptr @sable_panic_catch(ptr {code}, ptr {context})");
+                    return;
+                }
 
                 case "watchdog":
                     Line($"call void @sable_watchdog(i64 {operands[0]}, i64 {operands[1]}, ptr {operands[2]})");

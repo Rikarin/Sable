@@ -4,8 +4,9 @@
 
 // ---- Leaks -----------------------------------------------------------------
 
-// With SABLE_CHECK_LEAKS set, every live object is kept in a set, so that a
-// program ending with objects alive can say which (docs/02 §2.2): how many
+// With SABLE_CHECK_LEAKS set — to anything but '0', which is as unset: what
+// a test that leaks by design asks, as a caught panic does — every live
+// object is kept in a set, so that a program ending with objects alive can say which (docs/02 §2.2): how many
 // of each type, and the reference cycles among them — under ARC the usual
 // reason an object outlives the program. The walk follows each object's
 // strong references through its metadata's visitor, which the compiler
@@ -151,7 +152,7 @@ static void set_clear(ObjectSet *set) {
 
 static void leaks_start(void) {
     const char *leaks = getenv("SABLE_CHECK_LEAKS");
-    tracking_all = leaks != NULL;
+    tracking_all = leaks != NULL && strcmp(leaks, "0") != 0;
     births_checked = leaks != NULL && strcmp(leaks, "backtraces") == 0;
     tracking = tracking_all;
     checking_shared = getenv("SABLE_CHECK_SHARED") != NULL;
@@ -877,6 +878,11 @@ static void report_leaks(void) {
     spin_unlock(&walk_lock);
     if (out.length > 0) {
         fwrite(out.bytes, 1, out.length, stderr);
+        // What a caught panic's calls held is leaked, as Task.catchingPanic says.
+        int64_t caught = __atomic_load_n(&panics_caught, __ATOMIC_RELAXED);
+        if (caught > 0) {
+            fprintf(stderr, "note: %lld panic(s) caught by Task.catchingPanic leaked what their calls held\n", (long long)caught);
+        }
     }
 
     free(out.bytes);

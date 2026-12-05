@@ -640,6 +640,20 @@ public sealed class SilParser {
             type.EmptyFrom = Count("the first field that may start empty");
         }
 
+        if (Accept("unmanaged")) {
+            Expect("(");
+            do {
+                var field = Count("a field held without being owned");
+                if (field >= type.Fields.Count) {
+                    throw Error($"the class {type.Name} has no field {field}");
+                }
+
+                type.UnmanagedFields.Add(field);
+            } while (Accept(","));
+
+            Expect(")");
+        }
+
         ParseDescribed(type);
     }
 

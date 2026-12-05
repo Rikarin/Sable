@@ -723,8 +723,11 @@ public sealed partial class SilInterpreter(SilModule module, long stepLimit = 10
                     }
                 }
 
+                // A field held without being owned (BorrowCaptures) is not released.
                 for (var i = instance.Fields.Length - 1; i >= 0; i--) {
-                    Release(instance.Type.Fields[i].Type, instance.Fields[i], depth);
+                    if (!instance.Type.UnmanagedFields.Contains(i)) {
+                        Release(instance.Type.Fields[i].Type, instance.Fields[i], depth);
+                    }
                 }
 
                 // Unowned references hold the memory, but not the object, until they go.

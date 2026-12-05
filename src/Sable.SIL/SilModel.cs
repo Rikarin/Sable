@@ -816,6 +816,18 @@ public sealed class ClassType(string name) : NominalType(name) {
     public HashSet<int> LetFields { get; } = [];
 
     /// <summary>
+    ///     A closure context's fields that hold what was captured without
+    ///     owning it (<see cref="BorrowCaptures" />): stored without a copy,
+    ///     only read by the closure's code, and never destroyed with the
+    ///     object — what the frame that made it lends lives longer than it.
+    ///     <c>sil_class … unmanaged(0, 2)</c>.
+    /// </summary>
+    public SortedSet<int> UnmanagedFields { get; } = [];
+
+    /// <summary>Whether a field is destroyed with the object: not trivial, and owned by it.</summary>
+    public bool OwnsField(int field) => !Fields[field].Type.IsTrivial && !UnmanagedFields.Contains(field);
+
+    /// <summary>
     ///     The first field that may be left empty when the object is made —
     ///     all zeros, holding nothing — or null when every field must be
     ///     stored first: a generator's frame, whose slots fill as its body runs.

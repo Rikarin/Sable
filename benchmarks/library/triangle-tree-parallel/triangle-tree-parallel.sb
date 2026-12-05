@@ -1,0 +1,74 @@
+module TriangleTreeParallelBench
+
+import Sable.Concurrency
+import Sable.Math.Geometry
+import Sable.Testing
+
+// One TriangleTree asked by several threads at once (#573): 16,384 rays cast
+// down at triangle-tree-query's terrain of 32,768 triangles, and the points
+// of it nearest 16,384 others, on one thread and on ten that share the tree.
+// The queries only read the tree, so ten threads are quicker than one; they
+// were slower when each query counted the tree's arrays. The work is cut
+// into the same 64 chunks on any number of threads, and their sums added in
+// order, so the result is the same on each. The .NET port is Vixen's
+// TriangleTree, as triangle-tree-query's, under Parallel.For.
+
+fn terrain() -> TriangleTree {
+    let n = 128
+    var vertices: Vector3[>..] = []
+    for y in 0...n {
+        for x in 0...n {
+            vertices.append(Vector3(F32(x), F32(y), F32((x * 7 + y * 13) % 17) * 0.25))
+        }
+    }
+
+    var indices: Int[>..] = []
+    for y in 0..<n {
+        for x in 0..<n {
+            let corner = y * (n + 1) + x
+            indices.append(contentsOf: [corner, corner + 1, corner + n + 2, corner, corner + n + 2, corner + n + 1])
+        }
+    }
+
+    return TriangleTree(vertices: vertices, indices: indices)
+}
+
+fn run(_ tree: TriangleTree, degree: Int) -> String {
+    let sums = (0..<64).parallel.withDegree(degree).map { chunk in
+        var hits = 0
+        var along: F64 = 0
+        var near: F64 = 0
+        for i in (chunk * 256)..<(chunk * 256 + 256) {
+            let x = F32(i % 128) * 0.9937 + 0.311
+            let y = F32(i / 128) * 0.9937 + 0.173
+            let ray = Ray(Vector3(x, y, 10), Vector3(F32(i % 7) * 0.05 - 0.15, F32(i % 5) * 0.05 - 0.1, -1))
+            if let hit = tree.raycast(ray) {
+                hits += 1
+                along += F64(hit.distance)
+            }
+
+            if let nearest = tree.closestPoint(to: Vector3(y, x, F32(i % 9) * 0.5 + 1)) {
+                near += F64(nearest.distanceSquared)
+            }
+        }
+
+        return (hits, along, near)
+    }
+
+    var hits = 0
+    var along: F64 = 0
+    var near: F64 = 0
+    for (h, a, n) in sums {
+        hits += h
+        along += a
+        near += n
+    }
+
+    return "\(hits) \(Int(along / 10)) \(Int(near / 10))"
+}
+
+@bench(arguments: [1, 10], tags: ["wall"])
+fn measure(_ b: Bencher, _ degree: Int) {
+    let tree = terrain()
+    b.check(b.iterate { run(tree, degree: degree) })
+}

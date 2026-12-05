@@ -2542,6 +2542,234 @@ public sealed class PassTests {
     }
 
     /// <summary>
+    ///     A closure made in the frame holds what it captures unowned where
+    ///     something else keeps that alive for longer (#573): <c>self</c> of a
+    ///     struct method, a parameter the caller lends, and a local the
+    ///     function holds until after the closure is gone — no copy as it is
+    ///     made, the context's field <c>unmanaged</c>, so that nothing
+    ///     releases it. A closure kept in a local and called twice, and one
+    ///     that escapes, still copy; so does each in every opt-level, the
+    ///     interpreter's answer the same.
+    /// </summary>
+    [Theory]
+    [InlineData("0")]
+    [InlineData("2")]
+    public void AClosureMadeInTheFrameHoldsWhatItCapturesUnowned(string level) {
+        var module = Lowered(
+            """
+            final class Tag {
+                let n: Int
+                init(_ n: Int) { self.n = n }
+            }
+
+            struct Mesh {
+                let points: Int[>..]
+                let tag: Tag
+
+                @inline(never)
+                fn visit(_ body: (Int) -> Bool) -> Int {
+                    var hits = 0
+                    for i in 0..<points.count {
+                        if body(i) {
+                            hits += 1
+                        }
+                    }
+                    return hits
+                }
+
+                @inline(never)
+                fn above(_ limit: Int) -> Int {
+                    return visit { self.points[$0] > limit && self.tag.n > 0 }
+                }
+            }
+
+            var kept: (() -> Int)? = none
+
+            @inline(never)
+            fn keep(_ body: @escaping () -> Int) {
+                kept = body
+            }
+
+            @inline(never)
+            fn local(_ n: Int) -> Int {
+                let mesh = Mesh(points: [1, 5, n], tag: Tag(n))
+                return mesh.visit { mesh.points[$0] >= n }
+            }
+
+            @inline(never)
+            fn held(_ n: Int) -> Int {
+                let mesh = Mesh(points: [n, n], tag: Tag(n))
+                let count = { mesh.points.count + mesh.tag.n }
+                return count() + count()
+            }
+
+            @inline(never)
+            fn escapes(_ mesh: Mesh) {
+                keep { mesh.points.count + mesh.tag.n }
+            }
+
+            fn probe() -> Int {
+                let mesh = Mesh(points: [3, 9, 4, 12], tag: Tag(1))
+                var total = 0
+                for limit in 0..<10 {
+                    total += mesh.above(limit)
+                }
+                escapes(Mesh(points: [1, 2, 3], tag: Tag(30)))
+                return total * 100000 + local(7) * 10000 + held(20) * 100 + kept!()
+            }
+            """
+        );
+        SilPassManager.Run(module, SilPassManager.ForLevel(level));
+        Assert.Equal(2614433L, new SilInterpreter(module).Run("M.probe"));
+
+        foreach (var name in new[] { "Mesh.above", "local" }) {
+            var context = Assert.IsType<ClassType>(module.FindType($"M.{name}$closure0$context"));
+            Assert.Equal([0], context.UnmanagedFields);
+            var function = module.Find($"M.{name}")!;
+            Assert.DoesNotContain(Instructions(function), static i => i is CopyValueInst or LoadInst { Kind: LoadKind.Copy });
+        }
+
+        // Kept in a local slot, the closure's destroys are not known; escaping, its context is not in the frame.
+        foreach (var name in new[] { "held", "escapes" }) {
+            if (module.FindType($"M.{name}$closure0$context") is ClassType context) {
+                Assert.Empty(context.UnmanagedFields);
+            }
+        }
+
+        // The field is said so in SIL's text, and read back.
+        var printed = SilPrinter.Print(module);
+        Assert.Contains("unmanaged(0)", printed, StringComparison.Ordinal);
+        Assert.Equal([0], ((ClassType)SilParser.Parse(printed).FindType("M.Mesh.above$closure0$context")!).UnmanagedFields);
+    }
+
+    /// <summary>
+    ///     The field is the context class's: it is held unowned only where
+    ///     every context of the class made is in the frame and captures so,
+    ///     and every function that reaches the field only reads it. One
+    ///     taken out by the closure's code, one class also made on the heap,
+    ///     and a value its function lets go before the closure goes keep
+    ///     their copies.
+    /// </summary>
+    [Fact]
+    public void ACaptureIsHeldUnownedOnlyWhereEveryContextOfItsClassMayHoldItSo() {
+        var module = SilParser.Parse(Contexts);
+        new BorrowCaptures().Run(module);
+        Assert.Empty(SilVerifier.Verify(module));
+        Assert.Equal([0], ((ClassType)module.FindType("Read")!).UnmanagedFields);
+        foreach (var name in new[] { "Taken", "Twice", "Gone" }) {
+            Assert.Empty(((ClassType)module.FindType(name)!).UnmanagedFields);
+        }
+
+        // Read's capture stored as it was lent; the others' copies stay.
+        Assert.Equal(4, Instructions(module.Find("f")!).OfType<CopyValueInst>().Count());
+
+        // In a unit, a closure's code another unit may have as well — not one of
+        // this unit's own functions — may be built there without the field unowned.
+        var unit = SilParser.Parse(Contexts);
+        unit.Unit = new SilUnitInfo();
+        unit.Unit.Owned.UnionWith(["f", "take", "twice", "gone", "made"]);
+        new BorrowCaptures().Run(unit);
+        Assert.Empty(((ClassType)unit.FindType("Read")!).UnmanagedFields);
+        Assert.Equal(5, Instructions(unit.Find("f")!).OfType<CopyValueInst>().Count());
+    }
+
+    const string Contexts = """
+            sil_class Read { s: $String }
+            sil_class Taken { s: $String }
+            sil_class Twice { s: $String }
+            sil_class Gone { s: $String }
+
+            sil @read : $(Object) -> Int {
+            bb0(%0 : $Object):
+              %1 = unchecked_ref_cast %0 : $Read
+              %2 = ref_element_addr %1, #s
+              %3 = load_borrow %2
+              end_borrow %3
+              %4 = integer_literal $Int, 1
+              return %4
+            }
+
+            sil @take : $(Object) -> Int {
+            bb0(%0 : $Object):
+              %1 = unchecked_ref_cast %0 : $Taken
+              %2 = ref_element_addr %1, #s
+              %3 = load [take] %2
+              destroy_value %3
+              %4 = integer_literal $Int, 2
+              return %4
+            }
+
+            sil @twice : $(Object) -> Int {
+            bb0(%0 : $Object):
+              %1 = integer_literal $Int, 3
+              return %1
+            }
+
+            sil @gone : $(Object) -> Int {
+            bb0(%0 : $Object):
+              %1 = integer_literal $Int, 4
+              return %1
+            }
+
+            sil @made : $() -> String {
+            bb0:
+              %0 = string_literal "made"
+              return %0
+            }
+
+            sil @f : $(String) -> Int {
+            bb0(%0 : $String):
+              %1 = function_ref @read : $(Object) -> Int
+              %2 = alloc_ref [stack] $Read
+              %3 = copy_value %0
+              %4 = ref_element_addr %2, #s
+              store %3 to [init] %4
+              %5 = partial_apply %1(%2) : $@thick () -> Int
+              %6 = apply %5() : $Int
+              destroy_value [uncounted] %5
+              %7 = function_ref @take : $(Object) -> Int
+              %8 = alloc_ref [stack] $Taken
+              %9 = copy_value %0
+              %10 = ref_element_addr %8, #s
+              store %9 to [init] %10
+              %11 = partial_apply %7(%8) : $@thick () -> Int
+              %12 = apply %11() : $Int
+              destroy_value [uncounted] %11
+              %13 = function_ref @twice : $(Object) -> Int
+              %14 = alloc_ref [stack] $Twice
+              %15 = copy_value %0
+              %16 = ref_element_addr %14, #s
+              store %15 to [init] %16
+              %17 = partial_apply %13(%14) : $@thick () -> Int
+              %18 = apply %17() : $Int
+              destroy_value [uncounted] %17
+              %19 = alloc_ref $Twice
+              %20 = copy_value %0
+              %21 = ref_element_addr %19, #s
+              store %20 to [init] %21
+              %22 = partial_apply %13(%19) : $@thick () -> Int
+              %23 = apply %22() : $Int
+              destroy_value %22
+              %24 = function_ref @made : $() -> String
+              %25 = apply %24() : $String
+              %26 = function_ref @gone : $(Object) -> Int
+              %27 = alloc_ref [stack] $Gone
+              %28 = copy_value %25
+              %29 = ref_element_addr %27, #s
+              store %28 to [init] %29
+              %30 = partial_apply %26(%27) : $@thick () -> Int
+              destroy_value %25
+              %31 = apply %30() : $Int
+              destroy_value [uncounted] %30
+              %32 = builtin "add_Int"(%6, %12) : $Int
+              %33 = builtin "add_Int"(%32, %18) : $Int
+              %34 = builtin "add_Int"(%33, %23) : $Int
+              %35 = builtin "add_Int"(%34, %31) : $Int
+              return %35
+            }
+            """;
+
+    /// <summary>
     ///     A <c>let</c> in a loop that borrows what stays put is held in an
     ///     unmanaged slot, stored each turn and never destroyed: the slot owns
     ///     nothing, so the store of the next turn, <c>[init]</c> as the slot

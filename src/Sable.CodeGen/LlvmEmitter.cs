@@ -1872,7 +1872,7 @@ public sealed partial class LlvmEmitter {
             }
         }
 
-        if (deinits.Count == 0 && type.Fields.TrueForAll(static f => f.Type.IsTrivial)) {
+        if (deinits.Count == 0 && !Enumerable.Range(0, type.Fields.Count).Any(type.OwnsField)) {
             return null;
         }
 
@@ -1888,7 +1888,7 @@ public sealed partial class LlvmEmitter {
         }
 
         for (var i = type.Fields.Count - 1; i >= 0; i--) {
-            if (type.Fields[i].Type.IsTrivial) {
+            if (!type.OwnsField(i)) {
                 continue;
             }
 
@@ -1948,8 +1948,9 @@ public sealed partial class LlvmEmitter {
             body.Append("  br label %fields\nfields:\n");
         }
 
+        // A field held without being owned (BorrowCaptures) is not released.
         for (var i = type.Fields.Count - 1; i >= 0; i--) {
-            if (type.Fields[i].Type.IsTrivial) {
+            if (!type.OwnsField(i)) {
                 continue;
             }
 

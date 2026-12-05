@@ -739,6 +739,106 @@ public sealed class ArcTests {
     }
 
     /// <summary>
+    ///     #573: a closure made in the frame — <c>visit { self.points[$0] &gt; limit }</c>
+    ///     in a struct's method, and one over a local the function holds past
+    ///     it — holds what it captures unowned: a thousand calls retain none
+    ///     of the struct's references, where each retained both. A closure
+    ///     kept in a local, and one that escapes, still copy theirs, and each
+    ///     object's deinit runs when it did, natively, interpreted and built
+    ///     in units.
+    /// </summary>
+    [Fact]
+    public void AClosureMadeInTheFrameRetainsNothingItCaptures() {
+        var source = Program(
+            """
+            final class Tag {
+                let n: Int
+                init(_ n: Int) { self.n = n }
+                deinit { print("gone \(n)") }
+            }
+
+            struct Mesh {
+                let points: Int[>..]
+                let tag: Tag
+
+                @inline(never)
+                fn visit(_ body: (Int) -> Bool) -> Int {
+                    var hits = 0
+                    for i in 0..<points.count {
+                        if body(i) {
+                            hits += 1
+                        }
+                    }
+                    return hits
+                }
+
+                @inline(never)
+                fn above(_ limit: Int) -> Int {
+                    return visit { self.points[$0] > limit && self.tag.n > 0 }
+                }
+            }
+
+            var kept: (() -> Int)? = none
+
+            @inline(never)
+            fn keep(_ body: @escaping () -> Int) {
+                kept = body
+            }
+
+            @inline(never)
+            fn local(_ n: Int) -> Int {
+                let mesh = Mesh(points: [1, 5, n], tag: Tag(n))
+                return mesh.visit { mesh.points[$0] >= n }
+            }
+
+            @inline(never)
+            fn held(_ n: Int) -> Int {
+                let mesh = Mesh(points: [n, n], tag: Tag(n))
+                let count = { mesh.points.count + mesh.tag.n }
+                return count() + count()
+            }
+
+            @inline(never)
+            fn escapes(_ mesh: Mesh) {
+                keep { mesh.points.count + mesh.tag.n }
+            }
+            """,
+            """
+                let mesh = Mesh(points: [3, 9, 4, 12], tag: Tag(1))
+                var total = 0
+                for limit in 0..<1000 {
+                    total += mesh.above(limit % 10)
+                }
+                print(total)
+                print(local(7))
+                print(held(20))
+                escapes(Mesh(points: [1, 2, 3], tag: Tag(30)))
+                print(kept!())
+                kept = none
+                print("end")
+            """
+        );
+        Assert.Equal("2600\ngone 7\n1\ngone 20\n44\n33\ngone 30\nend\ngone 1\n", AssertAgree(source).Stdout);
+
+        var sil = SilPrinter.Print(Pipeline.Compile(new SourceText(source, "test.sb"), optimised: true).Sil!);
+        Assert.Contains("sil_class Test.Mesh.above$closure0$context { self: $Test.Mesh, limit: $Int } unmanaged(0)", sil, StringComparison.Ordinal);
+        Assert.Contains("sil_class Test.local$closure0$context { mesh: $Test.Mesh, n: $Int } unmanaged(0)", sil, StringComparison.Ordinal);
+        string Of(string function) => sil.Split($"sil @Test.{function} ")[1].Split("\n}")[0];
+        Assert.DoesNotContain("copy_value", Of("Mesh.above"), StringComparison.Ordinal);
+        Assert.DoesNotContain("load [copy]", Of("local"), StringComparison.Ordinal);
+        Assert.Contains("load [copy]", Of("held"), StringComparison.Ordinal);
+
+        if (CanBuild) {
+            // Was 1007: 'above' copied the mesh, its array and its tag, into its closure each call.
+            var stats = BuildAndRun(source, environment: new Dictionary<string, string> { ["SABLE_STATS"] = "1" }).Stderr;
+            Assert.Contains("retains 5,", stats, StringComparison.Ordinal);
+
+            // Built in units, each of which may hold its own closures' captures unowned, leak-checked.
+            Assert.Equal("2600\ngone 7\n1\ngone 20\n44\n33\ngone 30\nend\ngone 1\n", BuildSeparatelyAndRun(source).Stdout);
+        }
+    }
+
+    /// <summary>
     ///     Part of an object's array element, read in an optimised build,
     ///     copies nothing whole (#486): an entry of an inline array in the
     ///     element is read where it is, a call between notwithstanding, and an

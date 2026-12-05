@@ -420,23 +420,28 @@ without a shell, asks `shapeanswer.sb` to shape the case with
 `OpenTypeShaper`, in the direction given or the one hb-shape would guess
 from the script, and writes its glyphs as hb-shape does (names from `post`,
 clusters as code point indices, offsets and advances at the font size) to
-compare. What the first two tiers do not shape is skipped with its reason:
-the scripts of tier 3, vertical directions, variations, AAT, cluster levels
-1 to 3, context before or after the text, ranges of features, CFF glyph
-names. A CFF font's case is shaped from a TrueType-flavoured copy, its
+compare. What the shaper does not do is skipped with its reason: scripts of
+no tier (Hangul's jamo, Ethiopic...), vertical directions, variations, AAT,
+cluster levels 1 to 3, context before or after the text, ranges of
+features, CFF glyph names, and the tests HarfBuzz's `DISABLED` files list. A CFF font's case is shaped from a TrueType-flavoured copy, its
 outlines left out (shaping reads none).
 
-Of 5,923 cases, 510 pass, 5 fail and 5,408 are skipped. A case of
-hb-shape's `--font-size` is shaped at that size (`OpenTypeShaper.size`),
-each of the font's values scaled by itself as HarfBuzz scales it. The
-failures are Unicode's SHARAN-1, by a unit, which HarfBuzz's `DISABLED`
-file lists for rounding differences. `Font` keeps a glyph a cmap
+Of 5,923 cases, 1,288 pass, one fails and 4,634 are skipped. The failure:
+Grantha's nukta in Tamil text, which HarfBuzz shapes in the run of the
+letters around it (`indic-script-extensions`). A case
+of hb-shape's `--font-size` is shaped at that size (`OpenTypeShaper.size`),
+each of the font's values scaled by itself as HarfBuzz scales it, and
+`--disabled` runs the tests HarfBuzz's `DISABLED` files list too: Unicode's
+SHARAN-1, SHBALI-1 and -2 and SHKNDA-2 and -3, which HarfBuzz lists for
+rounding differences, then differ by a unit. `Font` keeps a glyph a cmap
 names past the glyph count, as HarfBuzz does (FreeType drops it), reads a
 Mac cmap as Mac Roman or, where its language is Turkish, Mac Turkish, and
 reads `kern` tables of Apple's version and format 2. `shape.py --pick`
 wrote `tests/lib/Sable.Drawing/shaping/cases.txt`, 213 of the AOTS and
-text-rendering-tests cases that pass and 133 of the in-house Arabic, Hebrew,
-Mongolian, Phags-pa, cursive and fraction cases that pass, with their fonts
+text-rendering-tests cases that pass and 537 of the in-house cases that
+pass (Arabic, Hebrew, Mongolian, Phags-pa, cursive and fractions; Thai and
+Lao, Indic, Khmer, Myanmar and the Universal Shaping Engine's, but for those
+of fonts over 90 KB), with their fonts
 (`LICENSE-aots`, `LICENSE-text-rendering-tests`, `LICENSE-harfbuzz`), which
 `ShapingTests` reads.
 

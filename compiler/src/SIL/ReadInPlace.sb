@@ -1,0 +1,104 @@
+module Compiler.SIL
+
+// src/Sable.SIL/ReadInPlace.cs: an array read through a view made only for
+// that, read itself.
+
+/// An array read through a view made only for that, read itself.
+///
+/// A member of 'Element[:]' called on an array — 'bytes.readU32(at: 4)' —
+/// is given a view of the array, which holds its buffer: a retain and a
+/// release a call. Once the member is inlined and what is left of the view
+/// is a few reads in one block, with only arithmetic between them, while
+/// the array is borrowed, the reads are of the array, and there is no view.
+public final class ReadInPlace: SilPass {
+    public init() { }
+
+    public var name: String => "read-in-place"
+
+    public fn run(_ function: SilFunction) {
+        var uses: Uses? = none
+        for block in function.blocks {
+            var i = 0
+            while i < block.instructions.count {
+                if let view = block.instructions[i] as? BuiltinInst, view.name == "slice_of", view.operands.count == 1, let array = view.operands[0] as? LoadBorrowInst {
+                    let known = uses ?? Uses(function)
+                    uses = known
+                    if ReadInPlace.forward(block, i, view, array, known) {
+                        uses = none
+                        i -= 1
+                    }
+                }
+
+                i += 1
+            }
+        }
+    }
+
+    static fn forward(_ block: SilBlock, _ start: Int, _ view: BuiltinInst, _ array: LoadBorrowInst, _ uses: Uses) -> Bool {
+        var reads: BuiltinInst[>..] = []
+        var destroyed: DestroyValueInst? = none
+        for user in uses.of(view) {
+            if let read = user as? BuiltinInst, ReadInPlace.isRead(read) {
+                reads.append(read)
+            } else if let destroy = user as? DestroyValueInst, destroyed == none {
+                destroyed = destroy
+            } else {
+                return false
+            }
+        }
+
+        guard let end = destroyed else {
+            return false
+        }
+
+        // From the view to its end: the reads, and nothing that could change
+        // the array or end its borrow.
+        var i = start + 1
+        while i < block.instructions.count {
+            let instruction = block.instructions[i]
+            if instruction == end {
+                for read in reads {
+                    read.setOperand(0, array)
+                    if read.name.hasPrefix("bytes_load_") {
+                        read.rename("bytes_load_array_" + read.name.slice(from: "bytes_load_".count, to: read.name.count))
+                    }
+                }
+
+                _ = block.instructions.remove(at: i)
+                _ = block.instructions.remove(at: start)
+                return true
+            }
+
+            var isRead = false
+            if let read = instruction as? BuiltinInst {
+                isRead = reads.contains(read)
+            }
+
+            if !isRead && !ReadInPlace.isArithmetic(instruction) {
+                return false
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    static fn isRead(_ read: BuiltinInst) -> Bool => read.name.hasPrefix("bytes_load_U") || read.name == "array_count" || read.name == "array_get" && read.type.isTrivial
+
+    static fn isArithmetic(_ instruction: SilInstruction) -> Bool {
+        if instruction is IntegerLiteralInst {
+            return true
+        }
+
+        guard let builtin = instruction as? BuiltinInst else {
+            return false
+        }
+
+        return builtin.operands.allSatisfy({ $0.type.isTrivial })
+            && builtin.type is ScalarType
+            && (Simplify.pure(builtin.name) || ReadInPlace.arithmetic.contains(where: { builtin.name.hasPrefix($0) }))
+    }
+
+    static let arithmetic: String[>..] = ["add_", "sub_", "mul_", "div_", "rem_", "neg_", "convert_", "byte_swap_"]
+}

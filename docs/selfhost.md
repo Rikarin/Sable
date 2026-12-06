@@ -243,13 +243,87 @@ driver's Debug build, measured once each on a shared machine.
 
 Not ported yet, each marked `TODO(#496)`: debug information
 (`LlvmEmitter.Debug.cs`, which `dump ir` does not emit); a plugin unit's
-imports (`PluginImports`); building and linking (the rest of
-`NativeBuild.cs`) and the targets' sysroots (the rest of `NativeTarget.cs`);
-the rest of `Coverage.cs`; and `-O1` and above, whose passes are not ported.
+imports (`PluginImports`); the rest of `Coverage.cs`; and `-O1` and above,
+whose passes are not ported. Building and linking are Step 5.
 The C# keeps each aggregate's layout in a weak table by the type object;
 the port keeps it by a serial each SilType has, for as long as the
 compiler runs (gaps 3 and 4): worked out each time, a nested type's layout
 cost time exponential in its depth.
+
+### Step 5: building
+
+`NativeBuild.cs`, `NativeObjects.cs`, `BuildCache.cs` (its keys, the
+compiler's identity and the cache), `AtomicDirectory.cs`,
+`RuntimeProfile.cs` and the rest of `NativeTarget.cs` (sysroots, Apple's
+SDKs, Android's NDK) are ported in `compiler/src/CodeGen`; `#embed` is
+bound as `EmbeddedFiles.cs` reads it (`compiler/src/Syntax`), so the port
+carries the runtime's C, `runtime/browser/*.mjs`, `sable_lldb.py` and
+`lib/package.sb` as the C# does. The runtime is compiled once per target
+and options into the build cache (`$SABLE_HOME/cache/<key>/`, shared with
+nothing the C# writes: the keys carry the compiler's identity), and the
+program's IR compiled and linked with it by clang, as on the C#'s
+optimised path. The macOS, Linux, WASI and browser branches are ported
+but have been run only on Windows so far.
+
+`sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj] [-O0]` and
+`sable run <file.sb> [-- <arguments>]` (`compiler/src/Driver`) build a
+file; without one they build the package found from the current
+directory (`Packages/`: the manifest, `package.sb` evaluated by the SIL
+interpreter into its canonical TOML and cached in
+`$SABLE_HOME/manifests`, or `sable.toml`; `-p`, `--bin`, `--`), each
+binary to `target/dev/`.
+
+Where it stands, on Windows x86_64 (`buildcmp.py`, kept beside
+`ircmp.py`: each program built by the C# driver at `-O0` and by the port,
+both run with no arguments and no input, stdout, stderr and exit status
+compared): of the 17 programs of `examples`, `tests/corpus` and
+`tests/programs` with an entry point, 15 give the same output, exit
+status included, the servers among them (each serves loopback and is its
+own client); `examples/04-async-service` gives what the C#-built one does
+but for which worker took which request, which differs between two runs
+of the C#-built one too; `examples/08-traceroute` is built by neither
+(S3004). A package of a library and two binaries builds to the same
+programs as the C# builds, and `sable run --bin` runs one.
+
+The port builds itself: in `compiler/`, the port the C# driver built
+(stage 1, copied aside) runs `sable build`, which wrote stage 2 to
+`target/dev/sable` in 9.6 minutes (a 50 MB executable, against stage 1's
+100 MB with debug information), its memory 3.1 GB when sampled (every four minutes). Stage 2
+gives the same `sable dump ir` and `sable dump sil` as stage 1, byte for
+byte, on `examples/01-hello`, `02-shapes`, `06-shop`,
+`tests/programs/json` and `generators`, and `tests/corpus/19-syntax-coverage`
+and `20-coroutines`, in about two thirds of stage 1's time; it runs
+`sable run examples/01-hello.sb`. A stage 3 was not built. To get there,
+the port's requirement accessors were mended (an abstract class's
+abstract property had no getter: the list of accessors is a node of its
+own here), a package's files are given the library's generators
+(`@syntax`), and the library, its generators and `lib/package.sb` are
+found from anywhere in the repository.
+
+Not ported yet, each marked `TODO(#496)` or refused saying so:
+
+- The C# builds a file at `-O0` separately, against an archive of the
+  library (`BuildSeparately`, `IncrementalBuild`), and a package
+  incrementally, a unit per package with its objects and interfaces kept
+  in `target/<profile>/cache` (`UnitGraph`, `ResultCache`,
+  `InterfaceFile`); the port compiles the whole program, library
+  included, each time. The output is the same; a small program's build
+  takes several seconds more than the C# Debug driver's, and the times of
+  the larger ones were not measured apart from the C#'s warm caches.
+- The default level is `-O0` (the C#'s is `-O2`), and `-O1` and above,
+  `-g` and the dev profile's debug information, `--release` and
+  `--profile`, `--target`, `--min-os`, `--sysroot`, `--runtime`,
+  `--deny-reflection`, `--deny-unsafe`, `--exclusivity`, the other `--emit`
+  kinds, `--shared`, plugins, hot reload, profile-guided builds and
+  coverage are refused.
+- Packages: dependencies of any kind, workspaces of several members, the
+  lock file, features, a package's own generators and generator inputs, build scripts, native
+  libraries, `[lib] kind`, a package of only a library, `--timings`;
+  `sable check`, `test`, `fix` and the other package commands; the cache's
+  pruning (`sable cache`) and the prebuilt entries a release carries.
+- `EmbeddedFiles.Fingerprint` (no unit is kept between builds yet).
+- The library is read from the nearest directory at or above the current
+  one that has `lib/Sable.Core`, not carried with `#embed` yet.
 
 ## The library inside the compiler
 
@@ -269,7 +343,10 @@ in its SIL, and nothing is read at run time. A build is keyed by what each
 file embeds as well as by its text (`EmbeddedFiles.Fingerprint`). Not yet:
 bytes rather than text (no file the compiler carries needs them), and
 `#embed` in a file of the standard library itself, which is no file on disk
-inside the compiler (S3690).
+inside the compiler (S3690). The C# `sable check` of a package reports
+S3690 for every `#embed` in it (its files are parsed with no directory,
+where `sable build` gives them theirs), so `sable check` in `compiler/`
+fails on `NativeBuild.sb` and `LibraryTiers.sb` while the build succeeds.
 
 ## The baseline
 
@@ -296,7 +373,7 @@ LLVM is used as text: IR is written and `clang`/`lld` run as processes.
 | .NET | Where | For | Sable |
 |---|---|---|---|
 | `GetManifestResourceNames/Stream`, `<EmbeddedResource>` | 7 files: `Driver/Library.cs`, `CodeGen/NativeBuild.cs`, `Symbols/CoreLibrary.cs`, `Symbols/LibraryTiers.cs`, `Driver/DiagnosticDocs.cs`, `CodeGen/BuildCache.cs` | the standard library's source, its generators and `package.sb`; the runtime's C, `runtime/browser/*.mjs`, `sable_lldb.py`; `docs/diagnostics/*.md`; all hashed into the compiler's identity | `#embed` (above; was gap 1) |
-| `AssemblyInformationalVersion`, `ModuleVersionId` | 7 files: `CodeGen/BuildCache.cs`, `Driver/Toolchains.cs`, `Driver/Packages/*`, `SIL/LibraryInterface.cs` | the compiler's version and build identity, keying every cache | **Gap 2**: no build identity; hashing the executable (`Environment.executablePath`, Sable.Crypto `Sha256`) would do |
+| `AssemblyInformationalVersion`, `ModuleVersionId` | 7 files: `CodeGen/BuildCache.cs`, `Driver/Toolchains.cs`, `Driver/Packages/*`, `SIL/LibraryInterface.cs` | the compiler's version and build identity, keying every cache | **Gap 2**: no build identity; the port's is its version and its executable's path, size and time (`CompilerIdentity`) |
 | `Assembly.GetTypes`, `Activator.CreateInstance` | `Driver/Commands/Command.cs` | finding the commands | Sable.Core `Type.callableSubtypes()` with `@reflectable(callable)`, or a list |
 | `AssemblyLoadContext` | `Symbols/Lints/Lints.cs` | lint plugins as .NET assemblies | Sable.Interop `PluginContext` |
 | `GetProperty().GetValue`, `Enum.GetValues/Parse` | `Driver/Repl/ReplSession.cs`, `SIL/SilParser.cs`, `Syntax/SyntaxFacts.cs` | a node's identifier; an enum's cases by name | Sable.Core `Reflect`, `Mirror`; listing an enum's cases is a small gap (6) |
@@ -373,7 +450,10 @@ casts: in Sable a `union` of value kinds.
 
 1. **Embedding files in a program**: the library's source, the runtime's C,
    the diagnostics' docs. Closed by `#embed`, above.
-2. **A build identity** for cache keys: hashing the executable would do.
+2. **A build identity** for cache keys: hashing the executable would do,
+   but takes longer than building a small program (a dev build of the port
+   is 100 MB). The port's identity is its version and its executable's
+   path, size and time of writing (`CompilerIdentity`).
 3. **Hashing by identity**: ~170 `ReferenceEqualityComparer` uses key maps
    and sets by object. Nothing in Sable hashes a class reference by address
    (#578).

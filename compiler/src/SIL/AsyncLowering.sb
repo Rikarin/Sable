@@ -1,0 +1,1400 @@
+module Compiler.SIL
+
+// src/Sable.SIL/AsyncLowering.cs.
+//
+// The C#'s Lowering class is AsyncLowerer here, and its Suspension record
+// AsyncSuspension. Its InvalidOperationExceptions, a compiler's bug, are
+// fatalErrors. Where the order of a C# HashSet decides what is written —
+// the owned values live at each suspension, which the drop destroys in
+// that order, and the values kept in the frame, each a field — the sets
+// are NetHashSets, which enumerate as .NET's do; the rest are Sets.
+
+import Sable.Collections
+
+/// Async functions as state machines (#276): the coroutine split, made once
+/// every pass has run, so that the passes see an async function and its
+/// calls as any other — and inline, simplify and borrow through them.
+///
+/// A function that may suspend becomes two. Its *start* function, under its
+/// own name, takes its parameters, makes its frame on the running task's
+/// frame slab — never the heap — and returns it, running nothing. Its
+/// *resume* function runs the body from where the frame's state says it
+/// stopped until it finishes or must wait, and says which: 'true' when it
+/// has finished, its result (or error) in the frame. Every frame begins as
+/// its kind's head does: the resume function, the state, the result, the
+/// error — so a caller that knows only the signature, through a closure or
+/// a vtable, starts and polls any of them alike.
+///
+/// A call to one starts the callee's frame and polls it there and then: an
+/// await that need not wait costs a bump of the slab and a call. When the
+/// callee must wait, so must the caller: it records where it is and returns
+/// 'false', and so on up to the task, which the executor resumes once it
+/// can go on — polling the chain again from its root. The places a task
+/// itself waits are the runtime's: 'async_wait' (a task not yet finished),
+/// 'async_group_wait' (a group's next child to finish), 'async_hop' (an
+/// actor to be free, or the main thread), 'async_yield', 'async_sleep',
+/// 'async_park' (a wait list to be woken), 'async_park_cancellable' (one to
+/// be woken, unless woken since a ticket, or the task cancelled),
+/// 'async_io_wait' (a socket to be ready, which the reactor says) and
+/// 'async_blocking' (work run on the blocking pool), each of which says
+/// whether the task must suspend, having noted what it waits for: the
+/// executor puts it where it will be woken once it has.
+///
+/// A task that can never go on — still waiting as the program ends, on
+/// something no task will give — is dropped: each frame has a *drop*
+/// function too, which destroys what the frame holds where it stopped (the
+/// callee frame it waits in first, then the owned values live there, then
+/// its slots), and the runtime calls the root's.
+///
+/// As a generator's body (CoroutineSplit), every slot the body makes is a
+/// field of its frame. So is every value live across a point where it may
+/// suspend: stored there as it is made and read back where it is used — as
+/// its bits, since its ownership is the body's, as it was. The frame is
+/// given back by its caller once its result is read; nothing in it is
+/// destroyed with it.
+///
+/// An async function that cannot reach a point where it may suspend — it
+/// calls nothing that may — stays an ordinary function, its calls ordinary
+/// calls, where every caller is in view: in a program compiled whole, for a
+/// function that is only called by name.
+public struct AsyncLowering {
+    /// The state a frame is in once its function has returned.
+    public static var finished: Int => -1
+
+    /// The state a frame is in once its function has thrown.
+    public static var threw: Int => -2
+
+    static var resumeField: Int => 0
+    static var dropField: Int => 1
+    static var stateField: Int => 2
+
+    /// What a resume function is: given its frame, it says whether its function has finished.
+    public static var resumeType: FunctionType => FunctionType([SilType.object], SilType.bool)
+
+    /// What a drop function is: given a frame suspended part-way, it destroys what the frame holds.
+    public static var dropType: FunctionType => FunctionType([SilType.object], SilType.unit)
+
+    static fn isAsyncCallee(_ callee: SilValue) -> Bool {
+        if let function = callee.type as? FunctionType {
+            return function.isAsync
+        }
+
+        if let thick = callee.type as? ThickFunctionType {
+            return thick.signature.isAsync
+        }
+
+        return false
+    }
+
+    static fn isWait(_ instruction: SilInstruction) -> Bool {
+        guard let builtin = instruction as? BuiltinInst else {
+            return false
+        }
+
+        let name = builtin.name
+        return name == "task_yield" || name == "task_sleep" || name == "task_wait" || name == "task_group_wait" || name == "task_hop" || name == "task_park" || name == "task_park_cancellable"
+            || name == "task_io_wait" || name == "task_blocking"
+    }
+
+    /// Where an async function may suspend: a call of an async function, or a wait of the task's own.
+    public static fn isSuspension(_ instruction: SilInstruction) -> Bool {
+        if AsyncLowering.isWait(instruction) {
+            return true
+        }
+
+        if let apply = instruction as? ApplyInst {
+            return AsyncLowering.isAsyncCallee(apply.callee)
+        }
+
+        if let tryApply = instruction as? TryApplyInst {
+            return AsyncLowering.isAsyncCallee(tryApply.callee)
+        }
+
+        return false
+    }
+
+    /// Makes the module's async functions coroutines, once.
+    public static fn run(_ silModule: SilModule) {
+        if silModule.asyncLowered {
+            return
+        }
+
+        silModule.asyncLowered = true
+        ShareStores.run(silModule)
+        AsyncLowerer(silModule).run()
+    }
+
+    /// The name of an async function's resume function.
+    public static fn resumeName(_ function: String) -> String => function + "$resume"
+
+    /// The name of an async function's drop function.
+    public static fn dropName(_ function: String) -> String => function + "$drop"
+}
+
+/// A place the body may suspend at: where it records its state, and where it
+/// goes on from when resumed. 'owned': the owned values live where it
+/// suspends, which a drop destroys. 'callee': for a call, the callee's
+/// frame, which a drop drops first.
+struct AsyncSuspension {
+    let suspend: SilBlock
+    let resume: SilBlock
+    let owned: SilValue[>..]
+    let callee: SilValue?
+}
+
+final class AsyncLowerer {
+    let silModule: SilModule
+    var heads: Dictionary<String, ClassType> = [:]
+
+    /// The resume functions made: their calls are already polls.
+    var resumes: Set<SilFunction> = Set<SilFunction>()
+
+    /// For the function being split, the owned values live at each place it may suspend.
+    var ownedAt: Dictionary<SilInstruction, SilValue[>..]> = [:]
+
+    /// For the function being split, its places it may suspend so far (the C#'s list Suspend is given).
+    var suspensions: AsyncSuspension[>..] = []
+
+    init(_ silModule: SilModule) {
+        self.silModule = silModule
+    }
+
+    /// The class every frame of functions with this result and error starts
+    /// as: the resume function, the state, the result and the error.
+    fn head(_ result: SilType, _ thrown: SilType?) -> ClassType {
+        var name = "AsyncHead$of$\(SilGen.sanitise(result.description))"
+        if let error = thrown {
+            name += "$throws$\(SilGen.sanitise(error.description))"
+        }
+
+        if let found = heads[name] {
+            return found
+        }
+
+        let made = ClassType(name)
+        made.isCoroutineFrame = true
+        made.fields.append((name: "$resume", type: AsyncLowering.resumeType as SilType))
+        made.fields.append((name: "$drop", type: AsyncLowering.dropType as SilType))
+        made.fields.append((name: "$state", type: SilType.int))
+        if result != SilType.unit {
+            made.fields.append((name: "$result", type: result))
+        }
+
+        if let error = thrown {
+            made.fields.append((name: "$error", type: error))
+        }
+
+        // In the module's types, so that its printed SIL reads back.
+        let added = silModule.addType(made)
+        heads[name] = added
+        return added
+    }
+
+    /// An async function's start: its parameters in, its frame out.
+    fn startType(_ type: FunctionType) -> FunctionType => FunctionType(type.parameters, head(type.result, type.thrown), owned: type.owned)
+
+    static fn signature(_ callee: SilValue) -> FunctionType {
+        if let function = callee.type as? FunctionType {
+            return function
+        }
+
+        return (callee.type as! ThickFunctionType).signature
+    }
+
+    /// Whether an object promoted to the stack is gone before the function
+    /// can suspend: it, and whatever is made of it (a field's address, a
+    /// closure of it as its context, a copy, a cast), stored nowhere — not
+    /// in a slot, which is the frame's — passed on by no branch, and with no
+    /// suspension on any way from it to a use. Its uses may be in other
+    /// blocks: a closure called by a try_apply is let go where the call goes
+    /// on, and where it throws. PromoteToStack has shown nothing keeps it
+    /// past the call.
+    static fn goneBeforeItSuspends(_ alloc: AllocRefInst) -> Bool {
+        let block = alloc.block!
+        let function = block.function
+        let start = block.instructions.firstIndex(where: { $0 === alloc }) ?? -1
+        var held = Set<SilValue>()
+        _ = held.insert(alloc)
+        var grew = true
+        while grew {
+            grew = false
+            for each in function.blocks {
+                for instruction in each.instructions {
+                    if instruction is RefElementAddrInst || instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst || instruction is PartialApplyInst
+                        || instruction is CopyValueInst || instruction is UncheckedRefCastInst || instruction is UpcastInst || instruction is OwnedUpcastInst || instruction is LoadBorrowInst {
+                        if instruction.operands.contains(where: { held.contains($0) }) && held.insert(instruction) {
+                            grew = true
+                        }
+                    }
+                }
+            }
+        }
+
+        // Where it is used, and in its own block how far.
+        var lastUse: Dictionary<SilBlock, Int> = [:]
+        var usedBlocks: SilBlock[>..] = []
+        for used in function.blocks {
+            for i in 0..<used.instructions.count {
+                let instruction = used.instructions[i]
+                if instruction === alloc || !instruction.operands.contains(where: { held.contains($0) }) {
+                    continue
+                }
+
+                if AsyncLowering.isSuspension(instruction) {
+                    return false
+                }
+
+                if let store = instruction as? StoreInst, held.contains(store.value) {
+                    return false
+                }
+
+                if instruction.isTerminator && !(instruction is TryApplyInst) {
+                    return false
+                }
+
+                if used === block && i < start {
+                    return false
+                }
+
+                if lastUse[used] == none {
+                    usedBlocks.append(used)
+                }
+
+                lastUse[used] = i
+            }
+        }
+
+        // The blocks after it, and the blocks from which a use can be reached.
+        let after = AsyncLowerer.reach(block.successors, { $0.successors })
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for b in function.blocks {
+            for s in b.successors {
+                predecessors[s, default: []].append(b)
+            }
+        }
+
+        let beforeUse = AsyncLowerer.reach(usedBlocks, { predecessors[$0] ?? [] })
+        for at in function.blocks {
+            for i in 0..<at.instructions.count {
+                if !AsyncLowering.isSuspension(at.instructions[i]) || !(at === block && i > start || after.contains(at)) {
+                    continue
+                }
+
+                if let last = lastUse[at], last > i {
+                    return false
+                }
+
+                if at.successors.contains(where: { beforeUse.contains($0) }) {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    static fn reach(_ from: SilBlock[>..], _ next: (SilBlock) -> SilBlock[>..]) -> Set<SilBlock> {
+        var reached = Set<SilBlock>()
+        for b in from {
+            _ = reached.insert(b)
+        }
+
+        var pending = from
+        while !pending.isEmpty {
+            for following in next(pending.removeLast()) {
+                if reached.insert(following) {
+                    pending.append(following)
+                }
+            }
+        }
+
+        return reached
+    }
+
+    fn run() {
+        demote()
+
+        var asyncFunctions: SilFunction[>..] = []
+        for function in silModule.functions {
+            if function.type.isAsync && !function.blocks.isEmpty {
+                asyncFunctions.append(function)
+            }
+        }
+
+        var convention = Set<String>()
+        for function in asyncFunctions {
+            _ = convention.insert(function.name)
+        }
+
+        if let unit = silModule.unit {
+            let external = unit.external
+            for (name, type) in external {
+                if type.isAsync {
+                    _ = convention.insert(name)
+                    unit.external[name] = startType(type)
+                }
+            }
+        }
+
+        // An async entry point: run as the program's first task, by an
+        // entry that polls it, letting the other tasks run while it waits.
+        if let entryName = silModule.entryPoint, let entry = silModule.find(entryName), entry.type.isAsync {
+            enter(entry)
+        }
+
+        for function in asyncFunctions {
+            split(function)
+        }
+
+        // Every call to a function that waits — in an ordinary function,
+        // one that cannot (a generator's frame's deinit leaving its body)
+        // — polls it once, there and then.
+        for function in silModule.functions {
+            if !function.type.isAsync && !resumes.contains(function) {
+                blockOn(function)
+            }
+        }
+
+        // A task is given its body's start and resume functions: the
+        // executor makes the root frame when the task first runs, and
+        // polls it each time the task is resumed.
+        for function in silModule.functions {
+            for block in function.blocks {
+                var i = 0
+                while i < block.instructions.count {
+                    if let spawn = block.instructions[i] as? BuiltinInst, spawn.name == "task_spawn", spawn.operands.count == 4, let run = spawn.operands[0] as? FunctionRefInst {
+                        let context = spawn.operands[1]
+                        let priority = spawn.operands[2]
+                        let detached = spawn.operands[3]
+                        let resume = FunctionRefInst(AsyncLowering.resumeName(run.function), AsyncLowering.resumeType)
+                        resume.block = block
+                        resume.location = spawn.location
+                        block.instructions.insert(resume, at: i)
+                        i += 1
+                        let dropRef = FunctionRefInst(AsyncLowering.dropName(run.function), AsyncLowering.dropType)
+                        dropRef.block = block
+                        dropRef.location = spawn.location
+                        block.instructions.insert(dropRef, at: i)
+                        i += 1
+                        let started = BuiltinInst("task_spawn", SilType.int, [run, resume, dropRef, context, priority, detached])
+                        started.block = block
+                        started.location = spawn.location
+                        block.instructions[i] = started
+                        AsyncLowerer.replaceUses(function, spawn, started)
+                    }
+
+                    i += 1
+                }
+            }
+        }
+
+        // Every reference to such a function is to its start.
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst, convention.contains(reference.function), let type = reference.type as? FunctionType, type.isAsync {
+                        reference.retype(startType(type))
+                    } else if let method = instruction as? ClassMethodInst, let type = method.type as? FunctionType, type.isAsync {
+                        method.retype(startType(type))
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Demotion ------------------------------------------------------
+
+    /// Makes ordinary every async function that cannot suspend and that only
+    /// calls by name reach — where every call is in view, in a program
+    /// compiled whole.
+    fn demote() {
+        if silModule.unit != none || silModule.isLibrary {
+            return
+        }
+
+        var candidates: Dictionary<String, SilFunction> = [:]
+        var candidateList: SilFunction[>..] = []
+        for function in silModule.functions {
+            if function.type.isAsync && !function.blocks.isEmpty {
+                if candidates[function.name] == none {
+                    candidateList.append(function)
+                }
+
+                candidates[function.name] = function
+            }
+        }
+
+        if candidates.isEmpty {
+            return
+        }
+
+        // Reached otherwise than by name: through a value, a vtable, C.
+        var escapes = Set<String>()
+        for (name, _) in silModule.exports {
+            _ = escapes.insert(name)
+        }
+
+        for type in silModule.types {
+            if let classType = type as? ClassType {
+                for m in classType.vTable {
+                    _ = escapes.insert(m.function)
+                }
+            }
+        }
+
+        // A witness, called through its table's entry by code that knows only the entry's type (#299).
+        for table in silModule.witnessTables {
+            for e in table.entries {
+                if let function = e.function {
+                    _ = escapes.insert(function)
+                }
+            }
+
+            for accessor in table.accessors {
+                _ = escapes.insert(accessor)
+            }
+        }
+
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    for i in 0..<instruction.operands.count {
+                        if let reference = instruction.operands[i] as? FunctionRefInst, !(i == 0 && (instruction is ApplyInst || instruction is TryApplyInst)) {
+                            _ = escapes.insert(reference.function)
+                        }
+                    }
+                }
+            }
+        }
+
+        // What may suspend: a wait of its own, a call that may — through a
+        // value, or to a function that may — until nothing more is found.
+        var suspends = Set<String>()
+        var changed = true
+        while changed {
+            changed = false
+            for function in candidateList {
+                if suspends.contains(function.name) {
+                    continue
+                }
+
+                var may = false
+                for block in function.blocks {
+                    for instruction in block.instructions {
+                        if AsyncLowering.isWait(instruction) {
+                            may = true
+                            break
+                        }
+
+                        var callee: SilValue? = none
+                        if let apply = instruction as? ApplyInst {
+                            callee = apply.callee
+                        } else if let tryApply = instruction as? TryApplyInst {
+                            callee = tryApply.callee
+                        }
+
+                        if let called = callee, AsyncLowering.isAsyncCallee(called) {
+                            if let reference = called as? FunctionRefInst {
+                                if candidates[reference.function] == none || escapes.contains(reference.function) || suspends.contains(reference.function) {
+                                    may = true
+                                    break
+                                }
+                            } else {
+                                may = true
+                                break
+                            }
+                        }
+                    }
+
+                    if may {
+                        break
+                    }
+                }
+
+                if may || escapes.contains(function.name) {
+                    if suspends.insert(function.name) {
+                        changed = true
+                    }
+                }
+            }
+        }
+
+        var demoted: Dictionary<String, SilFunction> = [:]
+        for function in candidateList {
+            if !suspends.contains(function.name) {
+                demoted[function.name] = function
+            }
+        }
+
+        for function in candidateList {
+            if demoted[function.name] != none {
+                function.type = function.type.withAsync(false)
+            }
+        }
+
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst, let function = demoted[reference.function] {
+                        reference.retype(function.type)
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- The entry point -------------------------------------------------
+
+    /// An async entry point: an ordinary entry made for it, which starts it,
+    /// polls it while the other tasks run, and, once every task has
+    /// finished, destroys the globals — which the entry point did.
+    fn enter(_ main: SilFunction) {
+        var drained = false
+        var globalsDeinit: String? = none
+        for block in main.blocks {
+            for instruction in block.instructions {
+                if let builtin = instruction as? BuiltinInst, builtin.name == "task_drain" {
+                    drained = true
+                    AsyncLowerer.removeInstruction(block, instruction)
+                } else if let apply = instruction as? ApplyInst, let reference = apply.callee as? FunctionRefInst, reference.function == "$globals.deinit" {
+                    globalsDeinit = reference.function
+                    AsyncLowerer.removeInstruction(block, apply)
+                    if block.instructions.allSatisfy({ i in
+                        !i.operands.contains(where: { $0 === reference })
+                    }) {
+                        AsyncLowerer.removeInstruction(block, reference)
+                    }
+                }
+            }
+        }
+
+        let frameHead = head(main.type.result, main.type.thrown)
+        let entry = SilFunction(main.name + "$entry", FunctionType([], main.type.result))
+        entry.sourceFile = main.sourceFile
+        entry.line = main.line
+        let start = entry.addBlock()
+        let poll = entry.addBlock()
+        let wait = entry.addBlock()
+        let done = entry.addBlock()
+        let frame = start.append(ApplyInst(start.append(FunctionRefInst(main.name, startType(main.type))), frameHead))
+        _ = start.append(BranchInst(poll))
+        let resume = poll.append(LoadInst(poll.append(RefElementAddrInst(frame, AsyncLowering.resumeField)), .Trivial))
+        let finished = poll.append(ApplyInst(resume, SilType.bool, [frame]))
+        _ = poll.append(CondBranchInst(finished, done, [], wait, []))
+        _ = wait.append(BuiltinInst("task_run_until_main", SilType.unit))
+        _ = wait.append(BranchInst(poll))
+        var result: SilValue? = none
+        if main.type.result != SilType.unit {
+            result = done.append(LoadInst(done.append(RefElementAddrInst(frame, frameHead.fieldIndex("$result"))), .Trivial))
+        }
+
+        _ = done.append(BuiltinInst("async_frame_free", SilType.unit, [frame]))
+        if drained {
+            _ = done.append(BuiltinInst("task_drain", SilType.unit))
+        }
+
+        if let deinitName = globalsDeinit {
+            _ = done.append(ApplyInst(done.append(FunctionRefInst(deinitName, FunctionType([], SilType.unit))), SilType.unit))
+        }
+
+        _ = done.append(ReturnInst(result))
+        _ = silModule.add(entry)
+        silModule.entryPoint = entry.name
+        if let unit = silModule.unit {
+            _ = unit.owned.insert(entry.name)
+        }
+    }
+
+    static fn removeInstruction(_ block: SilBlock, _ instruction: SilInstruction) {
+        if let index = block.instructions.firstIndex(where: { $0 === instruction }) {
+            _ = block.instructions.remove(at: index)
+        }
+    }
+
+    // ---- The split -----------------------------------------------------
+
+    fn split(_ function: SilFunction) {
+        let unspecialised = function.isUnspecialised || !function.associatedMetadata.isEmpty
+        AsyncLowerer.reborrow(function)
+
+        ownedAt = AsyncLowerer.ownedAtSuspensions(function)
+        let name = function.name
+        let original = function.type
+        let frameHead = head(original.result, original.thrown)
+        let frameMade = ClassType(name + "$frame")
+        frameMade.superclass = frameHead
+        frameMade.isCoroutineFrame = true
+        let frame = silModule.addType(frameMade)
+        frame.fields.append(contentsOf: frameHead.fields)
+
+        // The body is the resume function's; the start takes the name.
+        silModule.rename(function, AsyncLowering.resumeName(name))
+        _ = resumes.insert(function)
+        function.type = AsyncLowering.resumeType
+        let parameterNames = function.parameterNames
+        function.parameterNames = ["$frame"]
+        if let unit = silModule.unit, unit.owned.contains(name) {
+            _ = unit.owned.insert(function.name)
+        }
+
+        let body = function.entry
+        let at = body.instructions.first?.location
+        let entry = SilBlock(function)
+        function.blocks.insert(entry, at: 0)
+        let frameSelf = entry.append(UncheckedRefCastInst(entry.addArgument(SilType.object), frame))
+
+        fn frameField(_ fieldName: String, _ type: SilType) -> SilInstruction {
+            let index = frame.fields.count
+            frame.fields.append((name: fieldName, type: type))
+            let address = RefElementAddrInst(frameSelf, index)
+            address.location = at
+            return address
+        }
+
+        // The storage of a value of a type parameter's type (#297): a
+        // buffer sized at run time after the frame's fixed part, whose
+        // address the field holds, read in every state.
+        fn frameTail(_ fieldName: String, _ type: SilType) -> SilInstruction {
+            let address = entry.append(frameField(fieldName, SilType.address(type)))
+            frame.tailSlots.append(frame.fields.count - 1)
+            let load = LoadInst(address, .Trivial)
+            load.location = at
+            return entry.append(load)
+        }
+
+        // The parameters, in the frame from the start: read in every state.
+        // One of a type parameter's type is where its caller holds it, for
+        // the whole call: the frame keeps its address. A shorthand one, '$0', is no field's name.
+        let parameters = body.arguments
+        var parameterFields: Int[>..] = []
+        for i in 0..<parameters.count {
+            let indirect = SilType.isIndirect(parameters[i].type)
+            let fieldName = i < parameterNames.count && !AsyncLowerer.isShorthand(parameterNames[i]) ? parameterNames[i] : "$parameter\(i)"
+            let address = entry.append(frameField(fieldName, indirect ? SilType.address(parameters[i].type) : parameters[i].type))
+            parameterFields.append(frame.fields.count - 1)
+            let load = LoadInst(address, .Trivial)
+            load.location = at
+            var value: SilValue = entry.append(load)
+            if indirect {
+                let borrow = LoadBorrowInst(value)
+                borrow.location = at
+                value = entry.append(borrow)
+            }
+
+            AsyncLowerer.replaceUses(function, parameters[i], value)
+        }
+
+        body.arguments = []
+
+        // Every slot, a field. One that holds without owning
+        // (BorrowFields) is written as bits and never destroyed, as the
+        // code generator treats such a slot.
+        var slots: AllocStackInst[>..] = []
+        var unmanaged = Set<AllocStackInst>()
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let slot = instruction as? AllocStackInst {
+                    slots.append(slot)
+                    if slot.unmanaged {
+                        _ = unmanaged.insert(slot)
+                    }
+                }
+            }
+        }
+
+        if !unmanaged.isEmpty {
+            for block in function.blocks {
+                var kept: SilInstruction[>..] = []
+                for instruction in block.instructions {
+                    if let destroy = instruction as? DestroyAddrInst, let slot = destroy.address as? AllocStackInst, unmanaged.contains(slot) {
+                        continue
+                    }
+
+                    kept.append(instruction)
+                }
+
+                block.instructions = kept
+                for i in 0..<block.instructions.count {
+                    if let store = block.instructions[i] as? StoreInst, store.kind == .Assign, let slot = store.address as? AllocStackInst, unmanaged.contains(slot) {
+                        let raw = StoreInst(store.value, store.address, .Init)
+                        raw.location = store.location
+                        raw.block = block
+                        block.instructions[i] = raw
+                    }
+                }
+            }
+        }
+
+        var fields: Dictionary<AllocStackInst, SilInstruction> = [:]
+        var slotFields: Int[>..] = []
+        for slot in slots {
+            if !unmanaged.contains(slot) && !slot.elementType.isTrivial {
+                slotFields.append(frame.fields.count)
+            }
+
+            let slotName = "\(slot.variableName ?? "$slot")$\(frame.fields.count)"
+            fields[slot] = SilType.isIndirect(slot.elementType) ? frameTail(slotName, slot.elementType) : entry.append(frameField(slotName, slot.elementType))
+        }
+
+        CoroutineSplit.slotsToFields(function, fields)
+
+        // An object, an array or a block made in the frame would be gone when it suspends —
+        // but for an object made and gone between two places it may (#343).
+        for block in function.blocks {
+            for inFrame in block.instructions {
+                if let alloc = inFrame as? AllocRefInst, alloc.onStack, !AsyncLowerer.goneBeforeItSuspends(alloc) {
+                    alloc.onStack = false
+                } else if let literal = inFrame as? BuiltinInst, literal.name == "array_literal_stack" {
+                    literal.rename("array_literal")
+                } else if let made = inFrame as? BuiltinInst, made.name == "inline_new_stack" {
+                    made.rename("inline_new")
+                }
+            }
+        }
+
+        // Each place it may suspend, a state.
+        suspensions = []
+        let blocksAfterEntry = function.blocks
+        for k in 1..<blocksAfterEntry.count {
+            let block = blocksAfterEntry[k]
+            for i in 0..<block.instructions.count {
+                if AsyncLowering.isSuspension(block.instructions[i]) {
+                    suspend(function, block, i, frameSelf, inAsync: true)
+                    // The rest of the block has moved on: nothing more here.
+                    break
+                }
+            }
+        }
+
+        // Leaving: the result or the error in the frame, and finished.
+        let resultField = frameHead.fieldIndex("$result")
+        let errorField = frameHead.fieldIndex("$error")
+        for block in function.blocks {
+            if let returned = block.terminator as? ReturnInst {
+                if AsyncLowerer.isSuspendBlock(block, suspensions) {
+                    continue
+                }
+
+                var kept: (value: SilValue, index: Int)? = none
+                if let value = returned.value, resultField >= 0 {
+                    kept = (value: value, index: resultField)
+                }
+
+                AsyncLowerer.leave(block, returned, kept, AsyncLowering.finished, frameSelf)
+            } else if let thrown = block.terminator as? ThrowInst {
+                AsyncLowerer.leave(block, thrown, (value: thrown.error, index: errorField), AsyncLowering.threw, frameSelf)
+            }
+        }
+
+        // The entry: on to where the state says.
+        let stateAddress = RefElementAddrInst(frameSelf, AsyncLowering.stateField)
+        stateAddress.location = at
+        let stateLoad = LoadInst(entry.append(stateAddress), .Trivial)
+        stateLoad.location = at
+        let state = entry.append(stateLoad)
+        var targets: SilBlock[>..] = [body]
+        for s in suspensions {
+            targets.append(s.resume)
+        }
+
+        let otherwise = CoroutineSplit.dispatch(function, entry, state, targets, 0, at)
+        _ = otherwise.append(CondFailInst(otherwise.append(IntegerLiteralInst(SilType.bool, 1)), "a finished async function resumed"))
+        _ = otherwise.append(UnreachableInst())
+
+        // What is live where it goes on, kept in the frame meanwhile.
+        var resumeBlocks: SilBlock[>..] = []
+        for s in suspensions {
+            resumeBlocks.append(s.resume)
+        }
+
+        var spilled = AsyncLowerer.spill(function, entry, resumeBlocks, frameField, frameTail)
+        for i in 0..<parameters.count {
+            spilled[parameters[i]] = parameterFields[i]
+        }
+
+        drop(name, frame, suspensions, spilled, slotFields, unspecialised ? function : none)
+        if unspecialised {
+            function.hiddenFrame = frame
+        }
+
+        // The start: the frame made, the parameters in it, nothing run.
+        let start = SilFunction(name, startType(original))
+        start.sourceFile = function.sourceFile
+        start.line = function.line
+        start.parameterNames.append(contentsOf: parameterNames)
+        let startBlock = start.addBlock()
+        let alloc = AllocRefInst(frame)
+        alloc.location = at
+        let made = startBlock.append(alloc)
+        _ = startBlock.append(StoreInst(startBlock.append(FunctionRefInst(function.name, AsyncLowering.resumeType)), startBlock.append(RefElementAddrInst(made, AsyncLowering.resumeField)), .Init))
+        _ = startBlock.append(StoreInst(startBlock.append(FunctionRefInst(AsyncLowering.dropName(name), AsyncLowering.dropType)), startBlock.append(RefElementAddrInst(made, AsyncLowering.dropField)), .Init))
+        _ = startBlock.append(StoreInst(startBlock.append(IntegerLiteralInst(SilType.int, 0)), startBlock.append(RefElementAddrInst(made, AsyncLowering.stateField)), .Init))
+        for i in 0..<parameters.count {
+            var argument: SilValue = startBlock.addArgument(original.parameters[i])
+            if SilType.isIndirect(argument.type) {
+                argument = startBlock.append(BuiltinInst("opaque_address", SilType.address(argument.type), [argument]))
+            }
+
+            _ = startBlock.append(StoreInst(argument, startBlock.append(RefElementAddrInst(made, parameterFields[i])), .Init))
+        }
+
+        // Its frame's buffers are sized by the metadata it is given, as its body's are.
+        start.associatedMetadata.append(contentsOf: function.associatedMetadata)
+
+        _ = startBlock.append(ReturnInst(startBlock.append(UpcastInst(made, frameHead))))
+        _ = silModule.add(start)
+        if let owner = silModule.unit, owner.owned.contains(function.name) {
+            _ = owner.owned.insert(name)
+            _ = owner.owned.insert(AsyncLowering.dropName(name))
+        }
+    }
+
+    /// Whether a parameter's name is a shorthand one, '$0', which is no field's name.
+    static fn isShorthand(_ name: String) -> Bool {
+        let bytes = name.utf8Bytes()
+        return bytes.count >= 2 && bytes[0] == 0x24 && bytes[1] >= 0x30 && bytes[1] <= 0x39
+    }
+
+    /// The drop function: for a frame suspended part-way, whose task is
+    /// dropped, what it holds where it stopped destroyed — the callee's
+    /// frame it waits in first, dropped and given back, then the owned
+    /// values live there, then every slot. Slots hold a value or nothing
+    /// (all zeros), and destroying nothing does nothing; defers do not run,
+    /// as the task goes no further.
+    fn drop(_ name: String, _ frame: ClassType, _ suspensions: AsyncSuspension[>..], _ spilled: Dictionary<SilValue, Int>, _ slotFields: Int[>..], _ unspecialised: SilFunction?) {
+        let dropFunction = SilFunction(AsyncLowering.dropName(name), AsyncLowering.dropType)
+        dropFunction.parameterNames.append("$frame")
+        if let generic = unspecialised {
+            // What it destroys is sized and destroyed by the metadata in the frame.
+            dropFunction.hiddenFrame = frame
+            dropFunction.associatedMetadata.append(contentsOf: generic.associatedMetadata)
+        }
+
+        let entry = dropFunction.addBlock()
+        let frameSelf = entry.append(UncheckedRefCastInst(entry.addArgument(SilType.object), frame))
+
+        // A field that holds the address of a buffer, or of a caller's
+        // storage: what it holds is destroyed there.
+        fn held(_ block: SilBlock, _ index: Int) -> SilValue {
+            let address = block.append(RefElementAddrInst(frameSelf, index))
+            if let pointer = frame.fields[index].type as? AddressType, SilType.isIndirect(pointer.pointee) {
+                return block.append(LoadInst(address, .Trivial))
+            }
+
+            return address
+        }
+
+        let state = entry.append(LoadInst(entry.append(RefElementAddrInst(frameSelf, AsyncLowering.stateField)), .Trivial))
+        let slots = dropFunction.addBlock()
+        var targets: SilBlock[>..] = []
+        for suspension in suspensions {
+            let block = dropFunction.addBlock()
+            targets.append(block)
+            if let callee = suspension.callee, let calleeField = spilled[callee] {
+                let calleeFrame = block.append(LoadInst(block.append(RefElementAddrInst(frameSelf, calleeField)), .Trivial))
+                let calleeDrop = block.append(LoadInst(block.append(RefElementAddrInst(calleeFrame, AsyncLowering.dropField)), .Trivial))
+                _ = block.append(ApplyInst(calleeDrop, SilType.unit, [calleeFrame]))
+                _ = block.append(BuiltinInst("async_frame_free", SilType.unit, [calleeFrame]))
+            }
+
+            for value in suspension.owned {
+                if let index = spilled[value] {
+                    if SilType.isIndirect(value.type) {
+                        _ = block.append(DestroyAddrInst(held(block, index)))
+                    } else {
+                        _ = block.append(DestroyValueInst(block.append(LoadInst(block.append(RefElementAddrInst(frameSelf, index)), .Trivial))))
+                    }
+                }
+            }
+
+            _ = block.append(BranchInst(slots))
+        }
+
+        let otherwise = CoroutineSplit.dispatch(dropFunction, entry, state, targets, 1)
+        _ = otherwise.append(BranchInst(slots))
+        for slotField in slotFields {
+            _ = slots.append(DestroyAddrInst(held(slots, slotField)))
+        }
+
+        _ = slots.append(ReturnInst(none))
+        _ = silModule.add(dropFunction)
+    }
+
+    /// The owned values live — made and not yet consumed — at each place the
+    /// function may suspend, as the verifier's walk finds them, less what
+    /// that place consumes itself.
+    static fn ownedAtSuspensions(_ function: SilFunction) -> Dictionary<SilInstruction, SilValue[>..]> {
+        var found: Dictionary<SilInstruction, SilValue[>..]> = [:]
+        var liveIn: Dictionary<SilBlock, NetHashSet> = [:]
+        liveIn[function.entry] = NetHashSet()
+
+        fn enter(_ target: SilBlock, _ live: NetHashSet) {
+            let copy = NetHashSet(copying: live)
+            if liveIn[target] == none {
+                liveIn[target] = copy
+            }
+        }
+
+        fn owned(_ value: SilValue) -> Bool => !value.type.isTrivial && SilVerifier.ownershipOf(value) == .Owned
+
+        for block in SilVerifier.reversePostorder(function) {
+            guard let incoming = liveIn[block] else {
+                continue
+            }
+
+            let live = NetHashSet(copying: incoming)
+            var ownedArguments: SilValue[>..] = []
+            for argument in block.arguments {
+                if owned(argument) {
+                    ownedArguments.append(argument)
+                }
+            }
+
+            live.unionWith(ownedArguments)
+            for instruction in block.instructions {
+                if let conditional = instruction as? CondBranchInst {
+                    fn edge(_ passed: SilValue[>..], _ target: SilBlock) -> NetHashSet {
+                        let after = NetHashSet(copying: live)
+                        var i = 0
+                        for value in passed {
+                            if !target.arguments[i].isGuaranteed {
+                                _ = after.remove(value)
+                            }
+
+                            i += 1
+                        }
+
+                        return after
+                    }
+
+                    enter(conditional.whenTrue, edge(conditional.trueArguments, conditional.whenTrue))
+                    enter(conditional.whenFalse, edge(conditional.falseArguments, conditional.whenFalse))
+                    continue
+                }
+
+                var consumed: SilValue[>..] = []
+                for i in SilVerifier.consumed(instruction) {
+                    consumed.append(instruction.operands[i])
+                }
+
+                if AsyncLowering.isSuspension(instruction) {
+                    var at: SilValue[>..] = []
+                    for v in live.values {
+                        if !consumed.contains(where: { $0 === v }) {
+                            at.append(v)
+                        }
+                    }
+
+                    found[instruction] = at
+                }
+
+                live.exceptWith(consumed)
+                if instruction.hasResult && owned(instruction) {
+                    _ = live.add(instruction)
+                }
+
+                if let branch = instruction as? BranchInst {
+                    enter(branch.target, live)
+                } else if let switchEnum = instruction as? SwitchEnumInst {
+                    for c in switchEnum.cases {
+                        enter(c.target, live)
+                    }
+
+                    if let fallback = switchEnum.defaultTarget {
+                        enter(fallback, live)
+                    }
+                } else if let tryApply = instruction as? TryApplyInst {
+                    enter(tryApply.normal, live)
+                    enter(tryApply.error, live)
+                }
+            }
+        }
+
+        return found
+    }
+
+    static fn isSuspendBlock(_ block: SilBlock, _ suspensions: AsyncSuspension[>..]) -> Bool => suspensions.contains(where: { $0.suspend === block })
+
+    /// A return or a throw: what it gives, in the frame, the state finished, and 'true' returned.
+    static fn leave(_ block: SilBlock, _ exit: SilInstruction, _ kept: (value: SilValue, index: Int)?, _ state: Int, _ frameSelf: SilValue) {
+        let location = exit.location
+        AsyncLowerer.removeInstruction(block, exit)
+        if let k = kept {
+            let address = RefElementAddrInst(frameSelf, k.index)
+            address.location = location
+            let store = StoreInst(k.value, block.append(address), .Init)
+            store.location = location
+            _ = block.append(store)
+        }
+
+        AsyncLowerer.setState(block, frameSelf, state, location)
+        let one = IntegerLiteralInst(SilType.bool, 1)
+        one.location = location
+        let returned = ReturnInst(block.append(one))
+        returned.location = location
+        _ = block.append(returned)
+    }
+
+    static fn setState(_ block: SilBlock, _ frameSelf: SilValue, _ state: Int, _ location: SilLocation?) {
+        let value = IntegerLiteralInst(SilType.int, state)
+        value.location = location
+        let address = RefElementAddrInst(frameSelf, AsyncLowering.stateField)
+        address.location = location
+        let store = StoreInst(block.append(value), block.append(address), .Init)
+        store.location = location
+        _ = block.append(store)
+    }
+
+    /// Splits the block at a place the body may suspend: a wait, or a call
+    /// to an async function. In a resume function it becomes a state; in an
+    /// ordinary function ('async' false), a call polled once, which must
+    /// finish.
+    fn suspend(_ function: SilFunction, _ block: SilBlock, _ index: Int, _ frameSelf: SilValue?, inAsync: Bool) {
+        let instruction = block.instructions[index]
+        let location = instruction.location
+        let after = function.addBlock()
+        for i in (index + 1)..<block.instructions.count {
+            after.instructions.append(block.instructions[i])
+        }
+
+        for moved in after.instructions {
+            moved.block = after
+        }
+
+        while block.instructions.count > index {
+            _ = block.instructions.removeLast()
+        }
+
+        // The suspension: the state to resume at, and 'false' returned.
+        fn suspended(_ resume: SilBlock, _ callee: SilValue?) -> SilBlock {
+            let suspendBlock = function.addBlock()
+            if !inAsync {
+                let one = suspendBlock.append(IntegerLiteralInst(SilType.bool, 1))
+                let fail = CondFailInst(one, "an async call suspended where nothing can wait")
+                fail.location = location
+                _ = suspendBlock.append(fail)
+                _ = suspendBlock.append(UnreachableInst())
+                return suspendBlock
+            }
+
+            suspensions.append(AsyncSuspension(suspend: suspendBlock, resume: resume, owned: ownedAt[instruction] ?? [], callee: callee))
+            AsyncLowerer.setState(suspendBlock, frameSelf!, suspensions.count, location)
+            let returned = ReturnInst(suspendBlock.append(IntegerLiteralInst(SilType.bool, 0)))
+            returned.location = location
+            _ = suspendBlock.append(returned)
+            return suspendBlock
+        }
+
+        fn place(_ target: SilBlock, _ made: SilInstruction) -> SilInstruction {
+            made.location = location
+            return target.append(made)
+        }
+
+        let wait = instruction as? BuiltinInst
+        let waitName = wait?.name ?? ""
+        if wait != none && (waitName == "task_wait" || waitName == "task_group_wait" || waitName == "task_hop") {
+            // A task's own waits: the runtime says whether to suspend,
+            // having queued the task where it will be woken.
+            if !inAsync {
+                fatalError("'\(waitName)' outside an async function, in \(function.name)")
+            }
+
+            // Woken, it asks again: the task may not have finished.
+            let check = function.addBlock()
+            _ = place(block, BranchInst(check))
+            let asked = waitName == "task_wait" ? "async_wait" : waitName == "task_hop" ? "async_hop" : "async_group_wait"
+            let must = place(check, BuiltinInst(asked, SilType.bool, [wait.operands[0]]))
+            _ = place(check, CondBranchInst(must, suspended(check, none), [], after, []))
+        } else if wait != none && (waitName == "task_yield" || waitName == "task_sleep" || waitName == "task_park" || waitName == "task_park_cancellable" || waitName == "task_io_wait" || waitName == "task_blocking") {
+            if !inAsync {
+                fatalError("'\(waitName)' outside an async function, in \(function.name)")
+            }
+
+            let asked = waitName == "task_yield" ? "async_yield"
+                : waitName == "task_park" ? "async_park"
+                : waitName == "task_park_cancellable" ? "async_park_cancellable"
+                : waitName == "task_io_wait" ? "async_io_wait"
+                : waitName == "task_blocking" ? "async_blocking"
+                : "async_sleep"
+            let must = place(block, BuiltinInst(asked, SilType.bool, wait.operands))
+            _ = place(block, CondBranchInst(must, suspended(after, none), [], after, []))
+        } else {
+            // A call: the callee's frame started, then polled until it has finished.
+            var callee: SilValue
+            var arguments: SilValue[>..]
+            var result: SilType? = none
+            if let apply = instruction as? ApplyInst {
+                callee = apply.callee
+                arguments = apply.arguments
+                result = apply.type
+            } else if let throwing = instruction as? TryApplyInst {
+                callee = throwing.callee
+                arguments = throwing.arguments
+            } else {
+                fatalError(instruction.opcode)
+            }
+
+            let signature = AsyncLowerer.signature(callee)
+            let calleeHead = head(signature.result, signature.thrown)
+            let frame = place(block, ApplyInst(callee, calleeHead, arguments))
+            let poll = function.addBlock()
+            _ = place(block, BranchInst(poll))
+            let resume = place(poll, LoadInst(place(poll, RefElementAddrInst(frame, AsyncLowering.resumeField)), .Trivial))
+            let finished = place(poll, ApplyInst(resume, SilType.bool, [frame]))
+            let done = function.addBlock()
+            _ = place(poll, CondBranchInst(finished, done, [], suspended(poll, frame), []))
+
+            if let tryApply = instruction as? TryApplyInst {
+                let normal = function.addBlock()
+                let failed = function.addBlock()
+                let state = place(done, LoadInst(place(done, RefElementAddrInst(frame, AsyncLowering.stateField)), .Trivial))
+                let threw = place(done, BuiltinInst("cmp_eq_Int", SilType.bool, [state, place(done, IntegerLiteralInst(SilType.int, AsyncLowering.threw))]))
+                _ = place(done, CondBranchInst(threw, failed, [], normal, []))
+                let error = place(failed, LoadInst(place(failed, RefElementAddrInst(frame, calleeHead.fieldIndex("$error"))), .Trivial))
+                _ = place(failed, BuiltinInst("async_frame_free", SilType.unit, [frame]))
+                _ = place(failed, BranchInst(tryApply.error, [error]))
+                var normalArguments: SilValue[>..] = []
+                if signature.result != SilType.unit && !tryApply.normal.arguments.isEmpty {
+                    normalArguments.append(place(normal, LoadInst(place(normal, RefElementAddrInst(frame, calleeHead.fieldIndex("$result"))), .Trivial)))
+                }
+
+                _ = place(normal, BuiltinInst("async_frame_free", SilType.unit, [frame]))
+                _ = place(normal, BranchInst(tryApply.normal, normalArguments))
+                if let afterIndex = function.blocks.firstIndex(where: { $0 === after }) {
+                    _ = function.blocks.remove(at: afterIndex)
+                }
+
+                return
+            }
+
+            if let type = result, type != SilType.unit {
+                let value = place(done, LoadInst(place(done, RefElementAddrInst(frame, calleeHead.fieldIndex("$result"))), .Trivial))
+                AsyncLowerer.replaceUses(function, instruction, value)
+            }
+
+            _ = place(done, BuiltinInst("async_frame_free", SilType.unit, [frame]))
+            _ = place(done, BranchInst(after))
+        }
+
+        // What follows may suspend again.
+        for i in 0..<after.instructions.count {
+            if AsyncLowering.isSuspension(after.instructions[i]) {
+                suspend(function, after, i, frameSelf, inAsync: inAsync)
+                break
+            }
+        }
+    }
+
+    /// An ordinary function's calls to async functions: each polled once, where it must finish.
+    fn blockOn(_ function: SilFunction) {
+        for block in function.blocks {
+            for i in 0..<block.instructions.count {
+                let instruction = block.instructions[i]
+                if (instruction is ApplyInst || instruction is TryApplyInst) && AsyncLowering.isSuspension(instruction) {
+                    suspend(function, block, i, none, inAsync: false)
+                    break
+                }
+            }
+        }
+    }
+
+    /// In unspecialised code (#297), a value of a type parameter's type
+    /// borrowed from storage is that storage: borrowed again where it is
+    /// used, so what lives across a suspension is the storage's address —
+    /// the frame's, or a caller's — and not a copy of what it holds.
+    static fn reborrow(_ function: SilFunction) {
+        // One seen as a callee's type parameter is seen as it again there, as only the callee has that type's metadata.
+        var seenAs: BuiltinInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let builtin = instruction as? BuiltinInst, builtin.name == "opaque_borrow_as", SilType.isIndirect(builtin.type), SilType.isIndirect(builtin.operands[0].type) {
+                    seenAs.append(builtin)
+                }
+            }
+        }
+
+        for seen in seenAs.reversed() {
+            for user in AsyncLowerer.usersOf(function, seen) {
+                let again = BuiltinInst(seen.name, seen.type, [seen.operands[0]])
+                again.location = user.location
+                AsyncLowerer.insert(user.block!, user.block!.instructions.firstIndex(where: { $0 === user })!, again)
+                AsyncLowerer.substitute(user, seen, again)
+            }
+
+            AsyncLowerer.removeInstruction(seen.block!, seen)
+        }
+
+        var borrows: LoadBorrowInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let borrow = instruction as? LoadBorrowInst, SilType.isIndirect(borrow.type) {
+                    borrows.append(borrow)
+                }
+            }
+        }
+
+        for borrow in borrows {
+            for user in AsyncLowerer.usersOf(function, borrow) {
+                let again = LoadBorrowInst(borrow.address)
+                again.location = user.location
+                AsyncLowerer.insert(user.block!, user.block!.instructions.firstIndex(where: { $0 === user })!, again)
+                AsyncLowerer.substitute(user, borrow, again)
+            }
+
+            AsyncLowerer.removeInstruction(borrow.block!, borrow)
+        }
+    }
+
+    /// The instructions of the function that use the value, in order.
+    static fn usersOf(_ function: SilFunction, _ value: SilValue) -> SilInstruction[>..] {
+        var users: SilInstruction[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if instruction.operands.contains(where: { $0 === value }) {
+                    users.append(instruction)
+                }
+            }
+        }
+
+        return users
+    }
+
+    /// Every value made in one state and used in a later one, kept in the
+    /// frame: stored as it is made, and read back where it is used. A
+    /// constant is made again where it is used instead.
+    static fn spill(_ function: SilFunction, _ entry: SilBlock, _ resumes: SilBlock[>..], _ makeField: (String, SilType) -> SilInstruction, _ makeTail: (String, SilType) -> SilInstruction) -> Dictionary<SilValue, Int> {
+        var kept: Dictionary<SilValue, Int> = [:]
+        let live = CoroutineSplit.liveInOrdered(function)
+        var spilled = Set<SilValue>()
+        var order: SilValue[>..] = []
+        for resume in resumes {
+            for value in live[resume]!.values {
+                if !CoroutineSplit.madeByEntry(value, entry) && spilled.insert(value) {
+                    order.append(value)
+                }
+            }
+        }
+
+        if order.isEmpty {
+            return kept
+        }
+
+        // Each use of each, by the instruction that uses it.
+        var users: Dictionary<SilValue, SilInstruction[>..]> = [:]
+        for block in function.blocks {
+            for instruction in block.instructions {
+                var distinct = Set<SilValue>()
+                for operand in instruction.operands {
+                    if distinct.insert(operand) && spilled.contains(operand) {
+                        users[operand, default: []].append(instruction)
+                    }
+                }
+            }
+        }
+
+        // The entry's last instruction is its dispatch: the fields' addresses go before it.
+        var dispatchAt = entry.instructions.firstIndex(where: { i in
+            if let load = i as? LoadInst, let address = load.address as? RefElementAddrInst, address.fieldIndex == AsyncLowering.stateField {
+                return true
+            }
+
+            return false
+        }) ?? -1
+
+        for value in order {
+            if value.type == SilType.unit {
+                fatalError("a value of type () live across an await in \(function.name)")
+            }
+
+            let uses = users[value] ?? []
+            if value is IntegerLiteralInst || value is FloatLiteralInst || value is StringLiteralInst || value is FunctionRefInst || value is GlobalAddrInst || value is MetadataInst {
+                let made = value as! SilInstruction
+                for user in uses {
+                    let copy = made.clone({ $0 }, { $0 })
+                    AsyncLowerer.insert(user.block!, user.block!.instructions.firstIndex(where: { $0 === user })!, copy)
+                    AsyncLowerer.substitute(user, value, copy)
+                }
+
+                continue
+            }
+
+            // A value of a type parameter's type (#297) is kept in a buffer
+            // of the frame's, its bits moved there as it is made: where it is
+            // used, it is that buffer's.
+            let indirect = SilType.isIndirect(value.type)
+            var address: SilInstruction
+            if indirect {
+                address = makeTail("$live\(entry.instructions.count)", value.type)
+                let fieldAddress = (address as! LoadInst).address as! SilInstruction
+                kept[value] = (fieldAddress as! RefElementAddrInst).fieldIndex
+                for made in [fieldAddress, address] {
+                    AsyncLowerer.removeInstruction(entry, made)
+                    entry.instructions.insert(made, at: dispatchAt)
+                    dispatchAt += 1
+                }
+            } else {
+                address = makeField("$live\(entry.instructions.count)", value.type)
+                kept[value] = (address as! RefElementAddrInst).fieldIndex
+                address.block = entry
+                entry.instructions.insert(address, at: dispatchAt)
+                dispatchAt += 1
+            }
+
+            // Stored as it is made.
+            var block: SilBlock
+            var index: Int
+            if let argument = value as? SilArgument {
+                block = argument.block
+                index = 0
+            } else if let instruction = value as? SilInstruction {
+                block = instruction.block!
+                index = block.instructions.firstIndex(where: { $0 === instruction })! + 1
+            } else {
+                fatalError("a value neither an argument nor an instruction")
+            }
+
+            let store = StoreInst(value, address, .Init)
+            store.location = (value as? SilInstruction)?.location
+            AsyncLowerer.insert(block, index, store)
+
+            // Read back at each use.
+            for user in uses {
+                var load: SilInstruction
+                if indirect {
+                    load = LoadBorrowInst(address)
+                } else {
+                    load = LoadInst(address, .Trivial)
+                }
+
+                load.location = user.location
+                AsyncLowerer.insert(user.block!, user.block!.instructions.firstIndex(where: { $0 === user })!, load)
+                AsyncLowerer.substitute(user, value, load)
+            }
+        }
+
+        return kept
+    }
+
+    static fn insert(_ block: SilBlock, _ index: Int, _ instruction: SilInstruction) {
+        instruction.block = block
+        block.instructions.insert(instruction, at: index)
+    }
+
+    static fn substitute(_ user: SilInstruction, _ value: SilValue, _ replacement: SilValue) {
+        for i in 0..<user.operands.count {
+            if user.operands[i] === value {
+                user.setOperand(i, replacement)
+            }
+        }
+    }
+
+    static fn replaceUses(_ function: SilFunction, _ value: SilValue, _ replacement: SilValue) {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if !(instruction === replacement) {
+                    AsyncLowerer.substitute(instruction, value, replacement)
+                }
+            }
+        }
+    }
+}

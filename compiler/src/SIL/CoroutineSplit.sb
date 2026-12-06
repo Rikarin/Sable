@@ -149,6 +149,65 @@ struct CoroutineSplit {
         return live
     }
 
+    /// 'liveIn', each block's values in the order the C#'s HashSet
+    /// enumerates them (NetHashSet): what AsyncLowering keeps in the frame,
+    /// and in what order, follows it.
+    static fn liveInOrdered(_ function: SilFunction) -> Dictionary<SilBlock, NetHashSet> {
+        var defined: Dictionary<SilBlock, Set<SilValue>> = [:]
+        var used: Dictionary<SilBlock, NetHashSet> = [:]
+        for block in function.blocks {
+            var defs = Set<SilValue>()
+            let uses = NetHashSet()
+            for instruction in block.instructions {
+                for operand in instruction.operands {
+                    if !defs.contains(operand) && (operand is SilInstruction || operand is SilArgument) {
+                        _ = uses.add(operand)
+                    }
+                }
+
+                _ = defs.insert(instruction)
+            }
+
+            // A block's own arguments are made as it is entered: they are
+            // live into it only in that its predecessors send them.
+            var arguments: SilValue[>..] = []
+            for argument in block.arguments {
+                arguments.append(argument)
+                _ = defs.insert(argument)
+            }
+
+            uses.exceptWith(arguments)
+            defined[block] = defs
+            used[block] = uses
+        }
+
+        var live: Dictionary<SilBlock, NetHashSet> = [:]
+        for block in function.blocks {
+            live[block] = NetHashSet(copying: used[block]!)
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            var i = function.blocks.count - 1
+            while i >= 0 {
+                let block = function.blocks[i]
+                let mine = live[block]!
+                for successor in block.successors {
+                    for value in live[successor]!.values {
+                        if !(defined[block]!.contains(value)) && mine.add(value) {
+                            changed = true
+                        }
+                    }
+                }
+
+                i -= 1
+            }
+        }
+
+        return live
+    }
+
     /// True for a value the entry block makes: one there in every state.
     static fn madeByEntry(_ value: SilValue, _ entry: SilBlock) -> Bool {
         if let argument = value as? SilArgument {

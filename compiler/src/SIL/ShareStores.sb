@@ -1,0 +1,465 @@
+module Compiler.SIL
+
+// src/Sable.SIL/ShareStores.cs.
+//
+// The C#'s Function class is ShareStoresFunction here, and its Root record
+// a struct, ShareStoresRoot. Its InvalidOperationExceptions, a compiler's
+// bug, are fatalErrors.
+
+import Sable.Collections
+
+/// Keeps the invariant the counts depend on (docs/02 §2.7): what an object
+/// more than one thread may reach holds is counted atomically too. A
+/// reference put into such an object, or into a global, is shared
+/// (runtime/tasks.c's 'sable_share') as it is put there.
+///
+/// Every address inside an object comes from one of a few instructions: a
+/// class's field ('ref_element_addr'), an element of an array
+/// ('array_element_addr') and the value in an existential's box
+/// ('box_project_unique'); a global's from 'global_addr'. Each names what
+/// the address is inside: its owner. The pass follows each such address,
+/// and looks at what is done through it:
+///
+/// - a store in this function: the value is shared before it, if the owner
+///   is ('share_into');
+/// - anything that may store there out of sight — a call given the address,
+///   or a closure that holds it, or a builtin that replaces an array's
+///   buffer: the storage is looked at once it is done, and what it holds
+///   shared, if the owner is ('share_into_at'). The callee does not know the
+///   owner, and need not: until it returns, the access is its caller's alone
+///   (the law of exclusivity, and the lock or the actor that keeps other
+///   threads from the owner), so no other thread has looked.
+///
+/// Run on the code as it will be built, after the passes: nothing is stored
+/// later, or through an address made later, but into a coroutine's frame,
+/// which its task alone reaches. An instruction the pass does not know is
+/// taken to store.
+struct ShareStores {
+    static fn run(_ silModule: SilModule) {
+        for function in silModule.functions {
+            ShareStoresFunction(function).run()
+        }
+    }
+
+    /// Builtins given an address that store no reference there.
+    static fn storesNothing(_ name: String) -> Bool {
+        return SharedStorage.isMarker(name)
+            || name == "ref_is_unique" || name == "address_to_int" || name == "opaque_free" || name == "array_clear" || name == "share_into" || name == "share_into_at"
+            // In place, in a buffer that is the only reference: an element is
+            // shared into the buffer as it is stored (the code generator), and
+            // an element's address is followed as one.
+            || name == "array_set_unique" || name == "array_element_addr_unique" || name == "simd_store_unique"
+            || name.hasPrefix("bytes_store_unique_") || name.hasPrefix("bytes_store_array_unique_")
+    }
+
+    /// Whether an array builtin works on the place of an inline array, whose elements are where it is.
+    static fn inInlineArray(_ builtin: BuiltinInst) -> Bool {
+        guard let first = builtin.operands.first, let address = first.type as? AddressType else {
+            return false
+        }
+
+        return address.pointee is FixedArrayType
+    }
+
+    /// Whether a value of the type may hold an address, or a closure that does: a closure's context, the closure.
+    static fn mayHold(_ type: SilType) -> Bool {
+        var seen = Set<SilType>()
+        return ShareStores.mayHold(type, &seen)
+    }
+
+    static fn mayHold(_ type: SilType, _ seen: inout Set<SilType>) -> Bool {
+        if type is AddressType || type is FunctionType || type is ThickFunctionType {
+            return true
+        }
+
+        if type is NominalType && !seen.insert(type) {
+            return false
+        }
+
+        if let classType = type as? ClassType {
+            for f in classType.fields {
+                if ShareStores.mayHold(f.type, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if let structType = type as? StructType {
+            for f in structType.fields {
+                if ShareStores.mayHold(f.type, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if let enumType = type as? EnumType {
+            for c in enumType.cases {
+                if let payload = c.payload, ShareStores.mayHold(payload, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if let tuple = type as? TupleType {
+            for e in tuple.elements {
+                if ShareStores.mayHold(e, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        return type == SilType.object || SilType.isIndirect(type)
+    }
+}
+
+/// What owns the storage at an address: the object, the slot that holds the array or the box, or none for a global.
+struct ShareStoresRoot {
+    let address: SilInstruction
+    let owner: SilValue?
+    let isLet: Bool
+}
+
+final class ShareStoresFunction {
+    let function: SilFunction
+    var before: Dictionary<SilInstruction, SilInstruction[>..]> = [:]
+    var after: Dictionary<SilInstruction, SilInstruction[>..]> = [:]
+    var atStart: Dictionary<SilBlock, SilInstruction[>..]> = [:]
+    var uses: Dictionary<SilValue, SilInstruction[>..]>? = none
+    var dominators: Dictionary<SilBlock, Set<SilBlock>>? = none
+    var entered: Dictionary<SilBlock, Int>? = none
+
+    init(_ function: SilFunction) {
+        self.function = function
+    }
+
+    fn run() {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                var root: ShareStoresRoot? = none
+                if let element = instruction as? RefElementAddrInst, let type = element.reference.type as? ClassType, !type.isCoroutineFrame {
+                    root = ShareStoresRoot(address: element, owner: element.reference, isLet: type.letFields.contains(element.fieldIndex))
+                } else if let element = instruction as? BuiltinInst, element.name == "array_element_addr" || element.name == "array_element_addr_unique", ShareStores.inInlineArray(element) {
+                    // An inline array's element is part of where the array is, which is followed as that.
+                    root = none
+                } else if let element = instruction as? BuiltinInst, element.name == "array_element_addr" || element.name == "array_element_addr_unique" || element.name == "box_project_unique" {
+                    root = ShareStoresRoot(address: element, owner: element.operands[0], isLet: false)
+                } else if let global = instruction as? GlobalAddrInst {
+                    root = ShareStoresRoot(address: global, owner: none, isLet: false)
+                }
+
+                if let found = root, let address = instruction.type as? AddressType, !address.pointee.isTrivial {
+                    follow(found)
+                }
+            }
+        }
+
+        if before.count + after.count + atStart.count == 0 {
+            return
+        }
+
+        for block in function.blocks {
+            var made: SilInstruction[>..] = []
+            fn add(_ added: SilInstruction[>..]?, _ location: SilLocation?) {
+                for instruction in added ?? [] {
+                    instruction.block = block
+                    instruction.location = location
+                    made.append(instruction)
+                }
+            }
+
+            add(atStart[block], block.instructions[0].location)
+            for instruction in block.instructions {
+                add(before[instruction], instruction.location)
+                made.append(instruction)
+                add(after[instruction], instruction.location)
+            }
+
+            block.instructions = made
+        }
+    }
+
+    fn usesOf(_ value: SilValue) -> SilInstruction[>..] {
+        if uses == none {
+            var found: Dictionary<SilValue, SilInstruction[>..]> = [:]
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    for operand in instruction.operands {
+                        var list = found[operand] ?? []
+                        if list.isEmpty || !(list[list.count - 1] === instruction) {
+                            list.append(instruction)
+                        }
+
+                        found[operand] = list
+                    }
+                }
+            }
+
+            uses = found
+        }
+
+        return uses![value] ?? []
+    }
+
+    /// Everything done through the root's address: with the address itself,
+    /// or of a part of it (direct), and through what holds it — a closure's
+    /// context, the closure, a slot either is in.
+    fn follow(_ root: ShareStoresRoot) {
+        var pending: (value: SilValue, direct: Bool)[>..] = [(value: root.address, direct: true)]
+        var seen = Set<SilValue>()
+        _ = seen.insert(root.address)
+
+        fn holds(_ value: SilValue) {
+            if ShareStores.mayHold(value.type) && seen.insert(value) {
+                pending.append((value: value, direct: false))
+            }
+        }
+
+        while !pending.isEmpty {
+            let at = pending.removeLast()
+            let value = at.value
+            let direct = at.direct
+
+            fn passed(_ passedValues: SilValue[>..], _ target: SilBlock) {
+                for i in 0..<passedValues.count {
+                    if passedValues[i] === value {
+                        holds(target.arguments[i])
+                    }
+                }
+            }
+
+            for use in usesOf(value) {
+                let builtin = use as? BuiltinInst
+                if direct && (use is LoadInst || use is LoadBorrowInst || use is LoadWeakInst || use is LoadUnownedInst) {
+                    continue
+                }
+
+                // A weak reference shares its object as it is made (sable_weak_entry).
+                if direct && use is StoreWeakInst {
+                    continue
+                }
+
+                if use is DestroyAddrInst || use is DestroyValueInst || use is EndBorrowInst || use is DeallocStackInst || use is ReturnInst || use is ThrowInst || use is ClassMethodInst {
+                    continue
+                }
+
+                if let inPlace = builtin, ShareStores.storesNothing(inPlace.name) && !ShareStores.inInlineArray(inPlace) {
+                    continue
+                }
+
+                // An inline array's element (#304): a part of it, where it is.
+                if let element = builtin, element.name == "array_element_addr" || element.name == "array_element_addr_unique", direct && ShareStores.inInlineArray(element) {
+                    let trivial = (element.type as? AddressType)?.pointee.isTrivial ?? false
+                    if !trivial && seen.insert(element) {
+                        pending.append((value: element as SilValue, direct: true))
+                    }
+
+                    continue
+                }
+
+                if let store = use as? StoreInst, store.value === value {
+                    holds(ShareStoresFunction.base(store.address))
+                    continue
+                }
+
+                if let store = use as? StoreInst, direct {
+                    // Nothing else has an object just made (InitFields).
+                    if !store.value.type.isTrivial && !store.intoFresh {
+                        shareBefore(store, root, store.value)
+                    }
+
+                    continue
+                }
+
+                if let unownedStore = use as? StoreUnownedInst, direct {
+                    shareBefore(unownedStore, root, unownedStore.value)
+                    continue
+                }
+
+                // Into what holds it, as it is made; else through an address it holds.
+                if let store = use as? StoreInst {
+                    let held = ShareStoresFunction.base(store.address)
+                    if held is AllocRefInst || held is AllocStackInst {
+                        continue
+                    }
+                }
+
+                let isOpaque = builtin != none && (builtin.name == "opaque_cast" || builtin.name == "opaque_address" || builtin.name == "opaque_borrow_as")
+                if direct && (use is StructElementAddrInst || use is TupleElementAddrInst || use is EnumPayloadAddrInst || isOpaque) {
+                    let trivial = (use.type as? AddressType)?.pointee.isTrivial ?? false
+                    if !trivial && seen.insert(use) {
+                        pending.append((value: use as SilValue, direct: true))
+                    }
+
+                    continue
+                }
+
+                // A part of what holds it, or what holds that.
+                if use is LoadInst || use is LoadBorrowInst || use is CopyValueInst || use is UncheckedRefCastInst || use is UpcastInst || use is PartialApplyInst || use is StructInst || use is TupleInst || use is EnumInst
+                    || use is StructExtractInst || use is StructTakeInst || use is OwnedUpcastInst || use is TupleExtractInst || use is RefElementAddrInst || use is StructElementAddrInst || use is TupleElementAddrInst || use is EnumPayloadAddrInst
+                    || isOpaque {
+                    holds(use)
+                    continue
+                }
+
+                if let branch = use as? BranchInst {
+                    passed(branch.operands, branch.target)
+                    continue
+                }
+
+                if let branch = use as? CondBranchInst {
+                    passed(branch.trueArguments, branch.whenTrue)
+                    passed(branch.falseArguments, branch.whenFalse)
+                    continue
+                }
+
+                if let switched = use as? SwitchEnumInst {
+                    for c in switched.cases {
+                        for payload in c.target.arguments {
+                            holds(payload)
+                        }
+                    }
+
+                    continue
+                }
+
+                // A call, or a builtin, that may store there. What it
+                // returns does not hold the address: an inout parameter
+                // and a closure that does not escape are not returned.
+                shareAfter(use, root)
+            }
+        }
+    }
+
+    /// What the storage at an address is part of: a slot, or an object.
+    static fn base(_ address: SilValue) -> SilValue {
+        if let element = address as? StructElementAddrInst {
+            return ShareStoresFunction.base(element.address)
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return ShareStoresFunction.base(element.address)
+        }
+
+        if let element = address as? EnumPayloadAddrInst {
+            return ShareStoresFunction.base(element.address)
+        }
+
+        if let element = address as? RefElementAddrInst {
+            return element.reference
+        }
+
+        return address
+    }
+
+    fn shareBefore(_ store: SilInstruction, _ root: ShareStoresRoot, _ value: SilValue) {
+        var list = before[store] ?? []
+        if let owner = root.owner {
+            list.append(BuiltinInst("share_into", SilType.unit, [owner, value]))
+        } else {
+            list.append(BuiltinInst("share_global", SilType.unit, [value]))
+        }
+
+        before[store] = list
+    }
+
+    /// What the root's storage holds, shared once the instruction is done.
+    fn shareAfter(_ instruction: SilInstruction, _ root: ShareStoresRoot) {
+        // Nothing changes a 'let' once another thread can reach the object.
+        if root.isLet {
+            return
+        }
+
+        if !dominates(root.address, instruction) {
+            fatalError("in \(function.name), the address a \(root.address.opcode) gives is used where it may not have been made")
+        }
+
+        if let call = instruction as? TryApplyInst {
+            call.normal = ownEdge(call.normal)
+            call.error = ownEdge(call.error)
+            atStart[call.normal] = ShareStoresFunction.adding(atStart[call.normal] ?? [], root)
+            atStart[call.error] = ShareStoresFunction.adding(atStart[call.error] ?? [], root)
+        } else if instruction.isTerminator {
+            fatalError("in \(function.name), the address a \(root.address.opcode) gives is used by a \(instruction.opcode)")
+        } else {
+            after[instruction] = ShareStoresFunction.adding(after[instruction] ?? [], root)
+        }
+    }
+
+    /// The list of a place, with the root's storage shared there if it is not yet.
+    static fn adding(_ list: SilInstruction[>..], _ root: ShareStoresRoot) -> SilInstruction[>..] {
+        var added = list
+        if !added.contains(where: { i in
+            i.operands.contains(where: { $0 === root.address })
+        }) {
+            if let owner = root.owner {
+                // The type of what a box holds is known there by its metadata.
+                if let box = root.address as? BuiltinInst, box.name == "box_project_unique", box.operands.count == 2 {
+                    added.append(BuiltinInst("share_into_at", SilType.unit, [owner, root.address, box.operands[1]]))
+                } else {
+                    added.append(BuiltinInst("share_into_at", SilType.unit, [owner, root.address]))
+                }
+            } else {
+                added.append(BuiltinInst("share_global_at", SilType.unit, [root.address]))
+            }
+        }
+
+        return added
+    }
+
+    /// Where a call goes, for what is done there of it alone: the block, or,
+    /// when other code goes there too, where the address may not have been
+    /// made, one of its own on the way.
+    fn ownEdge(_ target: SilBlock) -> SilBlock {
+        if entered == none {
+            var counts: Dictionary<SilBlock, Int> = [:]
+            for block in function.blocks {
+                for successor in block.successors {
+                    counts[successor] = (counts[successor] ?? 0) + 1
+                }
+            }
+
+            entered = counts
+        }
+
+        if (entered![target] ?? 0) < 2 {
+            return target
+        }
+
+        let edge = function.addBlock()
+        var passed: SilValue[>..] = []
+        for a in target.arguments {
+            passed.append(edge.addArgument(a.type, guaranteed: a.isGuaranteed))
+        }
+
+        _ = edge.append(BranchInst(target, passed))
+        var counts = entered!
+        counts[edge] = 1
+        entered = counts
+        return edge
+    }
+
+    fn dominates(_ first: SilInstruction, _ then: SilInstruction) -> Bool {
+        if first.block === then.block {
+            return true
+        }
+
+        if dominators == none {
+            dominators = SilVerifier.dominators(function)
+        }
+
+        // Code that nothing reaches is not run.
+        guard let found = dominators![then.block!] else {
+            return true
+        }
+
+        return found.contains(first.block!)
+    }
+}

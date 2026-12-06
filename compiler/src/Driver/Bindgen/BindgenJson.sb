@@ -1,0 +1,214 @@
+module Main
+
+// What 'sable bindgen' reads of clang's JSON (-ast-dump=json): the nodes as
+// Sable.Serialize's JsonValue, and what Bindgen.cs and CppBindgen.cs ask of
+// a JsonNode — a member, a string, a number, the objects of an array — each
+// a function here, so that only this file imports Sable.Serialize (its
+// ParseOptions is not the parser's).
+
+import Sable.Collections
+import Sable.Serialize
+
+/// A node of clang's dump, or any value in it.
+alias ClangNode = JsonValue
+
+struct ClangJson {
+    /// The one value the text is, nesting as deep as clang's dumps do;
+    /// none where it is no JSON.
+    static fn parse(_ text: String) -> ClangNode? {
+        return try? parseWith(text, ParseOptions(maxDepth: 4096))
+    }
+
+    /// Each value of a text of values one after another, as a dump filtered
+    /// by name is: one for each declaration it matched. One that is no JSON
+    /// is left out.
+    static fn parseAll(_ text: String) -> ClangNode[>..] {
+        var values: ClangNode[>..] = []
+        let bytes = text.utf8Bytes()
+        var at = 0
+        while at < bytes.count {
+            let c = bytes[at]
+            if c != 0x7B && c != 0x5B {
+                at += 1
+                continue
+            }
+
+            // To the bracket that closes it, past strings.
+            let start = at
+            var depth = 0
+            var inString = false
+            while at < bytes.count {
+                let b = bytes[at]
+                if inString {
+                    if b == 0x5C {
+                        at += 1
+                    } else if b == 0x22 {
+                        inString = false
+                    }
+                } else if b == 0x22 {
+                    inString = true
+                } else if b == 0x7B || b == 0x5B {
+                    depth += 1
+                } else if b == 0x7D || b == 0x5D {
+                    depth -= 1
+                    if depth == 0 {
+                        at += 1
+                        break
+                    }
+                }
+
+                at += 1
+            }
+
+            if let value = ClangJson.parse(text.slice(from: start, to: at)) {
+                values.append(value)
+            }
+        }
+
+        return values
+    }
+
+    /// The member 'key' of an object, the last where it is written twice
+    /// (clang writes a UsingType's 'type' twice); none for another value.
+    static fn get(_ node: ClangNode?, _ key: String) -> ClangNode? {
+        guard let value = node else {
+            return none
+        }
+
+        match value {
+            case .Object(let members) => {
+                var i = members.count - 1
+                while i >= 0 {
+                    if members[i].key == key {
+                        return members[i].value
+                    }
+
+                    i -= 1
+                }
+            }
+            default => { }
+        }
+
+        return none
+    }
+
+    /// Whether the object has the member, whatever its value.
+    static fn has(_ node: ClangNode?, _ key: String) -> Bool => ClangJson.get(node, key) != none
+
+    /// The member 'key' where it is a string.
+    static fn string(_ node: ClangNode?, _ key: String) -> String? {
+        if let value = ClangJson.get(node, key) {
+            return asText(value)
+        }
+
+        return none
+    }
+
+    /// The member 'key' where it is a number, as an integer.
+    static fn int(_ node: ClangNode?, _ key: String) -> Int? {
+        if let value = ClangJson.get(node, key), let number = asNumber(value) {
+            return number unchecked as Int
+        }
+
+        return none
+    }
+
+    /// The member 'key' where it is a Boolean.
+    static fn bool(_ node: ClangNode?, _ key: String) -> Bool? {
+        if let value = ClangJson.get(node, key) {
+            return asBool(value)
+        }
+
+        return none
+    }
+
+    /// The objects of the array that is the member 'key' ('inner'); none
+    /// where there is no such array.
+    static fn objects(_ node: ClangNode?, _ key: String) -> ClangNode[>..] {
+        var found: ClangNode[>..] = []
+        if let value = ClangJson.get(node, key) {
+            for item in itemsOf(value) {
+                if ClangJson.isObject(item) {
+                    found.append(item)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The objects of an array value.
+    static fn objectsOf(_ value: ClangNode?) -> ClangNode[>..] {
+        var found: ClangNode[>..] = []
+        if let array = value {
+            for item in itemsOf(array) {
+                if ClangJson.isObject(item) {
+                    found.append(item)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The element 'index' of an array value.
+    static fn at(_ node: ClangNode?, _ index: Int) -> ClangNode? {
+        if let value = node {
+            return element(value, index)
+        }
+
+        return none
+    }
+
+    static fn isObject(_ value: ClangNode?) -> Bool {
+        if let node = value {
+            return kindOf(node) == "object"
+        }
+
+        return false
+    }
+
+    static fn isArray(_ value: ClangNode?) -> Bool {
+        if let node = value {
+            return kindOf(node) == "array"
+        }
+
+        return false
+    }
+
+    /// An object's members in the order written: keys and values.
+    static fn members(_ value: ClangNode?) -> (String, ClangNode)[>..] {
+        var found: (String, ClangNode)[>..] = []
+        if let node = value {
+            for m in membersOf(node) {
+                found.append((m.key, m.value))
+            }
+        }
+
+        return found
+    }
+
+    /// An array value's items, whatever they are.
+    static fn items(_ value: ClangNode?) -> ClangNode[>..] {
+        if let node = value {
+            return itemsOf(node)
+        }
+
+        return []
+    }
+
+    /// How many members an object has.
+    static fn count(_ value: ClangNode?) -> Int {
+        if let node = value {
+            return countOf(node)
+        }
+
+        return 0
+    }
+
+    /// The node's 'kind'.
+    static fn kind(_ node: ClangNode?) -> String? => ClangJson.string(node, "kind")
+
+    /// The node's 'id', "" for none.
+    static fn id(_ node: ClangNode?) -> String => ClangJson.string(node, "id") ?? ""
+}

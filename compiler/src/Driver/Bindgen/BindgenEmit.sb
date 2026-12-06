@@ -1,0 +1,867 @@
+module Main
+
+// src/Sable.Driver/Bindgen.cs: what is written of a union, of bit-fields,
+// of a library's table ('--dynamic'), of the dispatch tables of each
+// '…Get<Handle>ProcAddr', of an interface table (JNI's) and of
+// Objective-C's classes and protocols.
+
+import Sable.Collections
+import Sable.Text
+
+extension Bindgen {
+    /// A union: storage as large and as aligned as C's — of floats when
+    /// every member is floats of one kind, as C passes it then — and a
+    /// property and an initialiser for each member.
+    static fn emitUnion(_ body: TextBuilder, _ node: ClangNode, _ name: String, _ context: BindgenContext, _ unbindable: [String: String]) {
+        let layout = Bindgen.recordLayout(node, context, 0)
+        var element = "U64"
+        var size = 8
+        if layout.scalars == "f32" {
+            element = "F32"
+            size = 4
+        } else if layout.scalars == "f64" {
+            element = "F64"
+            size = 8
+        } else if layout.align == 1 {
+            element = "U8"
+            size = 1
+        } else if layout.align == 2 {
+            element = "U16"
+            size = 2
+        } else if layout.align == 4 {
+            element = "U32"
+            size = 4
+        }
+
+        let count = (layout.size / size).max(other: 1)
+        var zeros: String[>..] = []
+        for _ in 0..<count {
+            zeros.append(element == "F32" || element == "F64" ? "0.0" : "0")
+        }
+
+        let zero = "[" + zeros.joined(separator: ", ") + "]"
+        var attribute = ""
+        if let own = context.ownLayouts[ClangJson.id(node)], let given = own.attribute {
+            attribute = given + "\n"
+        }
+
+        body.append("\n/// C's union '\(name)': its storage, and each member's view of it.\n\(attribute)public struct \(name) {\n")
+        body.append("    public var storage: \(element)[\(count)]\n\n    public init() {\n        storage = \(zero)\n    }\n")
+        for field in Bindgen.fields(node) {
+            let member = Bindgen.identifier(Bindgen.nameOf(field))
+            let type = Bindgen.mapField(field, context, unbindable).sable ?? ""
+            body.append("\n    public init(\(member): \(type)) {\n        storage = \(zero)\n        self.\(member) = \(member)\n    }\n")
+            var getter = ""
+            var setter = ""
+            if type.hasSuffix("]") {
+                let openAt = type.lastIndex(of: "[")!.utf8Offset
+                let of = type.slice(from: 0, to: openAt)
+                let n = (try? Int.parse(type.slice(from: openAt + 1, to: type.utf8Count - 1))) ?? 0
+                var loads: String[>..] = []
+                var stores: String[>..] = []
+                for i in 0..<n {
+                    loads.append("p.cast(to: \(of).self).load(at: \(i))")
+                    stores.append("p.cast(to: \(of).self).store(newValue[\(i)], at: \(i))")
+                }
+
+                getter = "[" + loads.joined(separator: ", ") + "]"
+                setter = stores.joined(separator: "; ")
+            } else {
+                getter = "p.cast(to: \(type).self).load()"
+                setter = "p.cast(to: \(type).self).store(newValue)"
+            }
+
+            body.append("""
+
+                    public var \(member): \(type) {
+                        get {
+                            var copy = self
+                            return Memory.withPointer(to: &copy) { (p: RawPtr<\(name)>) -> \(type) in unsafe { return \(getter) } }
+                        }
+                        set {
+                            Memory.withPointer(to: &self) { (p: RawPtr<\(name)>) in unsafe { \(setter) } }
+                        }
+                    }
+
+                """)
+        }
+
+        body.append("}\n")
+    }
+
+    /// A run of bit-fields as the units C packs them in: each unit's type,
+    /// and each field's offset and width in it.
+    static fn bitUnits(_ run: ClangNode[>..], _ context: BindgenContext) -> (String, (ClangNode, Int, Int)[>..])[>..] {
+        var units: (String, (ClangNode, Int, Int)[>..])[>..] = []
+        var used = Int.max
+        var bits = 0
+        for field in run {
+            let width = (try? Int.parse(Bindgen.firstValue(field) ?? "0")) ?? 0
+            let size = Bindgen.layout(Bindgen.strip(Bindgen.qualType(field)), context, 0).size * 8
+            if units.isEmpty || size != bits || used &+ width > bits {
+                bits = size
+                used = 0
+                let empty: (ClangNode, Int, Int)[>..] = []
+                units.append(("U\(size)", empty))
+            }
+
+            units[units.count - 1].1.append((field, used, width))
+            used += width
+        }
+
+        return units
+    }
+
+    /// A bit-field's property: its bits of the unit, as the integer it is declared.
+    static fn bitField(_ accessors: TextBuilder, _ field: ClangNode, _ storage: String, _ unit: String, _ offset: Int, _ width: Int, _ context: BindgenContext, _ unbindable: [String: String]) {
+        let given = Bindgen.nameOf(field)
+        if given.isEmpty {
+            return // padding
+        }
+
+        let name = Bindgen.identifier(given)
+        let declared = Bindgen.map(ClangJson.get(field, "type"), context, unbindable).sable ?? unit
+        let type = context.kinds[declared] != none || context.named[declared] != none ? unit : declared
+        let bits = (try? Int.parse(unit.slice(from: 1, to: unit.utf8Count))) ?? 0
+        let all: U64 = bits == 64 ? U64.max : (1 << (bits as U64)) &- 1
+        let ones: U64 = width == 64 ? U64.max : (1 << (width as U64)) &- 1
+        let mask = "\(ones)"
+        let keep = "\(all & ~(ones << (offset as U64)))"
+        let signed = type == "CInt" || type == "CShort" || type == "CLong" || type == "CLongLong" || type == "CSignedChar" || type == "I8" || type == "I16" || type == "I32" || type == "I64"
+        let get = signed
+            ? "\(type).truncating(I\(bits).truncating(\(storage) << \(bits - offset - width)) >> \(bits - width))"
+            : "\(type).truncating((\(storage) >> \(offset)) & \(mask))"
+        accessors.append("""
+
+                public var \(name): \(type) {
+                    get => \(get)
+                    set {
+                        \(storage) = (\(storage) & \(keep)) | ((\(unit).truncating(newValue) & \(mask)) << \(offset))
+                    }
+                }
+
+            """)
+    }
+
+    /// A library's table ('--dynamic'): each of its functions, looked up
+    /// by name in a 'DynamicLibrary', which it keeps open, as the table is
+    /// made; a method of each calls it.
+    static fn library(_ body: TextBuilder, _ table: String, _ functions: BoundFunction[>..]) {
+        body.append("\n/// The library's functions, as a library opened as the program runs has them, each made a\n/// function value once: none where it has none. A method of each calls it.\npublic struct \(table) {\n")
+        for function in functions {
+            body.append("    public var PFN_\(function.name): (\(Bindgen.functionType(function)))?\n")
+        }
+
+        body.append("\n    /// Each function 'library' has, which keeps it open while the table is.\n    public unsafe init(_ library: DynamicLibrary) {\n")
+        for function in functions {
+            body.append("        PFN_\(function.name) = library.symbol(\"\(function.name)\")\n")
+        }
+
+        body.append("    }\n\n")
+
+        // GL's are found by a context's loader, of a name alone: eglGetProcAddress, SDL_GL_GetProcAddress.
+        body.append("    /// Each function 'loader' gives the address of, by its name alone: a context's\n    /// getProcAddress (eglGetProcAddress, SDL_GL_GetProcAddress).\n")
+        body.append("    public unsafe init(loader: (String) -> RawPtr<Opaque>) {\n")
+        for function in functions {
+            body.append("        PFN_\(function.name) = \(table).find(loader, \"\(function.name)\")\n")
+        }
+
+        body.append("""
+                }
+
+                unsafe static fn find<F: CSignature>(_ loader: (String) -> RawPtr<Opaque>, _ name: String) -> F? {
+                    let found = loader(name)
+                    if found.isNull {
+                        return none
+                    }
+                    unsafe {
+                        return CFunction<F>(pointer: found).function()
+                    }
+                }
+
+            """)
+        Bindgen.methods(body, functions)
+        body.append("}\n")
+    }
+
+    /// A table's method of each function: it calls the function the table found, which must be there.
+    static fn methods(_ body: TextBuilder, _ functions: BoundFunction[>..]) {
+        for function in functions {
+            var parameters: String[>..] = []
+            var arguments: String[>..] = []
+            for (name, type) in function.parameters {
+                parameters.append("_ \(name): \(type)")
+                arguments.append(name)
+            }
+
+            let result = function.result.map { " -> \($0)" } ?? ""
+            body.append("\n    public unsafe fn \(function.sableName)(\(parameters.joined(separator: ", ")))\(result) {\n")
+            body.append("        \(function.result == none ? "" : "return ")PFN_\(function.name)!(\(arguments.joined(separator: ", ")))\n    }\n")
+        }
+    }
+
+    /// The function's pointer type a loader writes, where it gives it through its third parameter.
+    static fn written(_ f: BoundFunction, _ context: BindgenContext) -> String? {
+        if f.parameters.count != 3 {
+            return none
+        }
+
+        let third = f.parameters[2].1
+        if !third.hasPrefix("RawPtr<") {
+            return none
+        }
+
+        let written = third.slice(from: 7, to: third.utf8Count - 1)
+        let pointer = context.named[written]?.pointer ?? false
+        return written.hasPrefix("CFunction<") || (pointer && context.kinds[written] != .Handle) ? written : none
+    }
+
+    /// Whether a name is a loader of a handle's functions, '^\w*Get([A-Z]\w*)ProcAddr$': 'vkGetDeviceProcAddr'.
+    static fn isLoader(_ name: String) -> Bool {
+        let bytes = name.utf8Bytes()
+        let n = bytes.count
+        for b in bytes {
+            if !Bindgen.isWord(b) {
+                return false
+            }
+        }
+
+        if !name.hasSuffix("ProcAddr") {
+            return false
+        }
+
+        var i = 0
+        while i + 3 < n - 8 {
+            if bytes[i] == 0x47 && bytes[i + 1] == 0x65 && bytes[i + 2] == 0x74 && bytes[i + 3] >= 0x41 && bytes[i + 3] <= 0x5A {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    /// The dispatch tables: for each loader '…Get<H>ProcAddr(H, name)', a
+    /// struct '<H>Dispatch' of the functions of H, loaded as it is made. A
+    /// loader may give the function through a pointer, returning a result
+    /// (OpenXR's 'xrGetInstanceProcAddr(instance, name, &function)').
+    static fn dispatch(_ body: TextBuilder, _ functions: BoundFunction[>..], _ handles: String[>..], _ context: BindgenContext) {
+        // The loaders, by the place of their handle (OrderBy, which keeps the order of equals).
+        var loaders: Int[>..] = []
+        for i in 0..<functions.count {
+            let f = functions[i]
+            if Bindgen.isLoader(f.name) && (f.parameters.count == 2 || Bindgen.written(f, context) != none) && f.parameters[1].1 == "RawPtr<CChar>"
+                && handles.contains(f.parameters[0].1) && f.result != none {
+                loaders.append(i)
+            }
+        }
+
+        if loaders.isEmpty {
+            return
+        }
+
+        loaders.sort(by: { a, b in
+            let at = handles.firstIndex(of: functions[a].parameters[0].1)!
+            let bt = handles.firstIndex(of: functions[b].parameters[0].1)!
+            return at != bt ? at < bt : a < b
+        })
+
+        // A handle's functions are its loader's, or the loader's of the handle before it that has one.
+        let loaderOf = { (function: Int) -> Int in
+            // Another handle's loader is found by the one before it: 'vkGetDeviceProcAddr' by the instance's.
+            if let index = loaders.firstIndex(of: function), index > 0 {
+                return loaders[index - 1]
+            }
+
+            let at = functions[function].firstType.map { handles.firstIndex(of: $0) ?? -1 } ?? -1
+            if at < 0 {
+                return loaders[0]
+            }
+
+            var last: Int? = none
+            for l in loaders {
+                if (handles.firstIndex(of: functions[l].parameters[0].1) ?? -1) <= at {
+                    last = l
+                }
+            }
+
+            return last ?? loaders[0]
+        }
+
+        for loaderIndex in loaders {
+            let loader = functions[loaderIndex]
+            let handle = loader.parameters[0].1
+            let table = "\(handle)Dispatch"
+            var members: BoundFunction[>..] = []
+            for i in 0..<functions.count {
+                if i != loaderIndex && loaderOf(i) == loaderIndex {
+                    members.append(functions[i])
+                }
+            }
+
+            let written = Bindgen.written(loader, context)
+            let result = loader.result ?? ""
+            let load = written.map { "(\(handle), RawPtr<CChar>, RawPtr<\($0)>) -> \(result)" } ?? "(\(handle), RawPtr<CChar>) -> \(result)"
+            body.append("\n/// The functions of '\(handle)'\(loaderIndex == loaders[0] ? ", and of no handle," : "") as '\(loader.name)' finds them, each made a\n/// function value once: none where it found none. A method of each calls it.\n")
+            body.append("public struct \(table) {\n")
+            for function in members {
+                body.append("    public var PFN_\(function.name): (\(Bindgen.functionType(function)))?\n")
+            }
+
+            body.append("""
+
+                    /// Each function '\(loader.name)' gives for 'handle'.
+                    public unsafe init(_ handle: \(handle), _ loader: \(load)) {
+
+                """)
+            for function in members {
+                body.append("        PFN_\(function.name) = \(table).find(loader, handle, \"\(function.name)\")\n")
+            }
+
+            let found = written.map { Bindgen.foundThrough($0) } ?? "name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return loader(handle, text.pointer).pointer } }"
+            body.append("""
+                    }
+
+                    unsafe static fn find<F: CSignature>(_ loader: \(load), _ handle: \(handle), _ name: String) -> F? {
+                        let found = \(found)
+                        if found.isNull {
+                            return none
+                        }
+                        unsafe {
+                            return CFunction<F>(pointer: found).function()
+                        }
+                    }
+
+                """)
+            Bindgen.methods(body, members)
+            body.append("}\n")
+        }
+    }
+
+    /// What a loader that gives the function through a pointer of the type
+    /// written found: the result is not needed, a null function says it.
+    static fn foundThrough(_ written: String) -> String {
+        return """
+            name.withCString { (text: CStr) -> RawPtr<Opaque> in
+                        var function = \(written).null
+                        return Memory.withPointer(to: &function) { (place: RawPtr<\(written)>) -> RawPtr<Opaque> in
+                            unsafe {
+                                _ = loader(handle, text.pointer, place)
+                                return place.load().pointer
+                            }
+                        }
+                    }
+            """
+    }
+
+    /// An interface, JNI's 'JNIEnv *': a struct of the pointer to the
+    /// table's pointer, with a method of each function of the table, which
+    /// is given the interface first: 'env.FindClass(name)' is C's
+    /// '(*env)->FindClass(env, name)'. Every field of the table is a
+    /// pointer, so a function is found by its place, and the table is not
+    /// copied to call one.
+    static fn interface(_ body: TextBuilder, _ interfaceName: String, _ record: ClangNode, _ source: BindgenSource?, _ context: BindgenContext, _ unbindable: [String: String], _ skipped: inout String[>..]) {
+        let name = Bindgen.identifier(interfaceName)
+        let table = context.structs[ClangJson.id(record)] ?? interfaceName
+        body.append("""
+
+            /// C's '\(interfaceName) *': where the pointer to the '\(table)' table is, whose
+            /// functions are each given it first. A method of each calls it.
+            public struct \(name): Equatable {
+                public var raw: RawPtr<RawPtr<Opaque>>
+
+                public init(raw: RawPtr<RawPtr<Opaque>>) {
+                    self.raw = raw
+                }
+
+                public static var null: \(name) => \(name)(raw: RawPtr<RawPtr<Opaque>>.null)
+
+                public var isNull: Bool => raw.isNull
+
+                public operator == (lhs: \(name), rhs: \(name)) -> Bool => lhs.raw == rhs.raw
+
+                // The function in the table's place 'index', of the type 'F'.
+                unsafe fn slot<F: CSignature>(_ index: Int) -> F {
+                    unsafe {
+                        return CFunction<F>(pointer: raw.load().cast(to: RawPtr<Opaque>.self).load(at: index)).function()
+                    }
+                }
+
+            """)
+        let fields = Bindgen.fields(record)
+        var members = Set<String>(["raw", "null", "isNull", "slot"])
+        for index in 0..<fields.count {
+            let field = fields[index]
+            let fieldName = Bindgen.nameOf(field)
+            guard let (returnedSpelling, parameterList) = Bindgen.functionSpelling(Bindgen.strip(Bindgen.qualType(field)), pointer: true) else {
+                continue
+            }
+
+            let given = Bindgen.splitParameters(parameterList)
+            if given.isEmpty || Bindgen.strip(given[0]) != interfaceName + " *" {
+                continue
+            }
+
+            var why: String? = given.contains("...") ? "it takes variable arguments (...)" : none
+            var types: String[>..] = []
+            for p in 1..<given.count {
+                if why != none {
+                    break
+                }
+
+                let mapped = Bindgen.mapSpelling(Bindgen.strip(given[p]), context, unbindable, 0)
+                if let sable = mapped.sable {
+                    types.append(sable)
+                } else {
+                    why = "its parameter \(types.count + 2) is \(mapped.reason ?? "")"
+                }
+            }
+
+            let returned = Bindgen.strip(returnedSpelling)
+            var result: String? = none
+            if why == none && returned != "void" {
+                let mapped = Bindgen.mapSpelling(returned, context, unbindable, 0)
+                why = mapped.sable == none ? "it returns \(mapped.reason ?? "")" : none
+                result = mapped.sable
+            }
+
+            let method = Bindgen.identifier(fieldName)
+            if why == none && !members.insert(method) {
+                why = "'\(method)' is the name of another of its members"
+            }
+
+            if let reason = why {
+                skipped.append("\(name).\(fieldName): \(reason)")
+                continue
+            }
+
+            let names = source.flatMap { Bindgen.parameterNames(field, $0, given.count) }
+            var parameters: String[>..] = []
+            var used = Set<String>(["call"])
+            for p in 0..<types.count {
+                var parameter = "p\(p + 1)"
+                if let all = names, let named = all[p + 1] {
+                    parameter = Bindgen.identifier(named)
+                }
+
+                while !used.insert(parameter) {
+                    parameter += "_"
+                }
+
+                parameters.append(parameter)
+            }
+
+            var declared: String[>..] = []
+            for p in 0..<parameters.count {
+                declared.append("_ \(parameters[p]): \(types[p])")
+            }
+
+            var callTypes: String[>..] = [name]
+            callTypes.append(contentsOf: types)
+            var arguments: String[>..] = ["self"]
+            arguments.append(contentsOf: parameters)
+            body.append("\n    public unsafe fn \(method)(\(declared.joined(separator: ", ")))\(result.map { " -> \($0)" } ?? "") {\n")
+            body.append("        unsafe {\n            let call: (\(callTypes.joined(separator: ", "))) -> \(result ?? "()") = slot(\(index))\n")
+            body.append("            \(result == none ? "" : "return ")call(\(arguments.joined(separator: ", ")))\n        }\n    }\n")
+        }
+
+        body.append("}\n")
+    }
+
+    /// The names a function pointer's declaration gives its parameters, as
+    /// the header spells it (clang's type has none); none where its text is
+    /// not one name after each type.
+    static fn parameterNames(_ declaration: ClangNode, _ source: BindgenSource, _ count: Int) -> String?[>..]? {
+        guard let range = ClangJson.get(declaration, "range"), ClangJson.isObject(range), let begin = Bindgen.offset(ClangJson.get(range, "begin")), let end = Bindgen.offset(ClangJson.get(range, "end")) else {
+            return none
+        }
+
+        let last = ClangJson.get(range, "end")
+        var lastAt = last
+        if let expansion = ClangJson.get(last, "expansionLoc"), ClangJson.isObject(expansion) {
+            lastAt = expansion
+        }
+
+        let stop = end + (ClangJson.int(lastAt, "tokLen") ?? 0)
+        if begin < 0 || stop > source.bytes.count || stop <= begin {
+            return none
+        }
+
+        let text = String.fromUtf8Lossy(source.bytes[begin..<stop])
+        guard let closeIndex = text.lastIndex(of: ")") else {
+            return none
+        }
+
+        let close = closeIndex.utf8Offset
+        var depth = 0
+        var openAt = -1
+        var i = close
+        while i >= 0 {
+            let c = text.utf8[i]
+            depth += c == 0x29 ? 1 : c == 0x28 ? -1 : 0
+            if depth == 0 {
+                openAt = i
+                break
+            }
+
+            i -= 1
+        }
+
+        if openAt < 0 {
+            return none
+        }
+
+        let parts = Bindgen.splitParameters(text.slice(from: openAt + 1, to: close))
+        if parts.count != count {
+            return none
+        }
+
+        var names: String?[>..] = []
+        for part in parts {
+            var named: String? = none
+            if let (at, identifier) = Bindgen.parameterName(part) {
+                let type = part.slice(from: 0, to: at).trimmed()
+                let typeOk = !type.isEmpty && type != "struct" && type != "union" && type != "enum" && type != "const"
+                let nameOk = !["int", "char", "short", "long", "float", "double", "void", "signed", "unsigned", "_Bool", "bool", "const"].contains(identifier)
+                if typeOk && nameOk {
+                    named = identifier
+                }
+            }
+
+            names.append(named)
+        }
+
+        return names
+    }
+
+    static fn offset(_ location: ClangNode?) -> Int? {
+        guard let at = location, ClangJson.isObject(at) else {
+            return none
+        }
+
+        if let expansion = ClangJson.get(at, "expansionLoc"), ClangJson.isObject(expansion) {
+            return ClangJson.int(expansion, "offset")
+        }
+
+        return ClangJson.int(at, "offset")
+    }
+
+    /// '([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*$', searched for: where the name
+    /// starts, and the name.
+    static fn parameterName(_ part: String) -> (Int, String)? {
+        let bytes = part.utf8Bytes()
+        var end = bytes.count
+        while end > 0 && Bindgen.isSpace(bytes[end - 1]) {
+            end -= 1
+        }
+
+        if end > 0 && bytes[end - 1] == 0x5D {
+            var at = end - 2
+            while at >= 0 && bytes[at] != 0x5B && bytes[at] != 0x5D {
+                at -= 1
+            }
+
+            if at < 0 || bytes[at] != 0x5B {
+                return none
+            }
+
+            end = at
+            while end > 0 && Bindgen.isSpace(bytes[end - 1]) {
+                end -= 1
+            }
+        }
+
+        var start = end
+        while start > 0 && Bindgen.isWord(bytes[start - 1]) {
+            start -= 1
+        }
+
+        // The name starts at the run's first letter or '_'.
+        while start < end && bytes[start] >= 0x30 && bytes[start] <= 0x39 {
+            start += 1
+        }
+
+        if start >= end {
+            return none
+        }
+
+        return (start, part.slice(from: start, to: end))
+    }
+
+    /// Objective-C's classes and protocols the headers declare: a struct of
+    /// an object's pointer for each, with a method of each message it
+    /// takes — its own, its categories', its protocols' and its
+    /// superclasses' — named by the selector's first part and labelled by
+    /// the rest ('add:to:' is 'add(_:to:)'), a class's own messages
+    /// static. Each sends the message through 'objc_msgSend' declared of
+    /// the method's C type, as C must call it ('objc_msgSend_stret' on
+    /// x86-64 for a struct returned in memory), its selector registered
+    /// once, as the program starts.
+    static fn objc(_ body: TextBuilder, _ all: ClangNode[>..], _ context: BindgenContext, _ unbindable: [String: String], _ skipped: inout String[>..]) {
+        var categories: [String: ClangNode[>..]] = [:]
+        for n in all {
+            if ClangJson.kind(n) == "ObjCCategoryDecl", let named = ClangJson.string(ClangJson.get(n, "interface"), "name") {
+                var list = categories[named] ?? []
+                list.append(n)
+                categories[named] = list
+            }
+        }
+
+        var senders: [String: String] = [:]
+        var selectors: [String: String] = [:]
+        let declarations = TextBuilder()
+        var sorted = context.objcBoundOrder
+        sorted.sort()
+        for name in sorted {
+            let isClass = context.objcClasses[name] != none
+            let node = isClass ? context.objcClasses[name]! : context.objcProtocols[name]!
+            let sable = Bindgen.identifier(name)
+            var members = Set<String>(["raw", "null", "isNull", "objcClass"])
+            let what = isClass ? "class '\(name)' ('\(name) *'): an object of it, or of a class that inherits it" : "protocol '\(name)' ('id<\(name)>'): an object that conforms to it"
+            body.append("""
+
+                /// Objective-C's \(what).
+                public struct \(sable): Equatable {
+                    public var raw: RawPtr<Opaque>
+
+                    public init(raw: RawPtr<Opaque>) {
+                        self.raw = raw
+                    }
+
+                    public static var null: \(sable) => \(sable)(raw: RawPtr<Opaque>.null)
+
+                    public var isNull: Bool => raw.isNull
+
+                    public operator == (lhs: \(sable), rhs: \(sable)) -> Bool => lhs.raw == rhs.raw
+
+                """)
+            if isClass {
+                body.append("\n    /// The class, as the runtime has it: null where no image loaded defines it.\n    public static var objcClass: RawPtr<Opaque> => objcClassNamed(\"\(name)\")\n")
+            }
+
+            // What it is also: its superclasses and protocols that are bound.
+            var also: String[>..] = []
+            var at = isClass ? ClangJson.string(ClangJson.get(node, "super"), "name") : none
+            while let superclass = at, !also.contains(superclass) {
+                also.append(superclass)
+                at = ClangJson.string(ClangJson.get(context.objcClasses[superclass], "super"), "name")
+            }
+
+            for p in ClangJson.objects(node, "protocols") {
+                if let protocolName = ClangJson.string(p, "name") {
+                    also.append(protocolName)
+                }
+            }
+
+            var seen = Set<String>()
+            for other in also {
+                if !context.objcBound.contains(other) || !seen.insert(other) {
+                    continue
+                }
+
+                if members.insert("as" + Bindgen.identifier(other)) {
+                    let kind = context.objcClasses[other] != none ? "its superclass" : "the protocol"
+                    body.append("\n    /// This object, as \(kind) '\(other)'.\n    public var as\(Bindgen.identifier(other)): \(Bindgen.identifier(other)) => \(Bindgen.identifier(other))(raw: raw)\n")
+                }
+            }
+
+            for method in Bindgen.messages(node, isClass, context, categories) {
+                let selector = Bindgen.nameOf(method)
+                let instance = ClangJson.bool(method, "instance") == true
+                let place = "\(instance ? "-" : "+")[\(name) \(selector)]"
+                if !instance && !isClass {
+                    continue
+                }
+
+                var parameters: ClangNode[>..] = []
+                for p in ClangJson.objects(method, "inner") {
+                    if ClangJson.kind(p) == "ParmVarDecl" {
+                        parameters.append(p)
+                    }
+                }
+
+                var why: String? = ClangJson.has(method, "variadic") ? "it takes variable arguments (...)" : none
+                var types: String[>..] = []
+                for parameter in parameters {
+                    if why != none {
+                        break
+                    }
+
+                    let mapped = Bindgen.map(ClangJson.get(parameter, "type"), context, unbindable)
+                    if let type = mapped.sable {
+                        types.append(type)
+                    } else {
+                        why = "its parameter '\(ClangJson.string(parameter, "name") ?? "")' is \(mapped.reason ?? "")"
+                    }
+                }
+
+                let returned = Bindgen.strip(ClangJson.string(ClangJson.get(method, "returnType"), "qualType") ?? "void")
+                var result: String? = none
+                if why == none && returned == "instancetype" {
+                    result = sable
+                } else if why == none && returned != "void" {
+                    let mapped = Bindgen.mapSpelling(returned, context, unbindable, 0)
+                    why = mapped.sable == none ? "it returns \(mapped.reason ?? "")" : none
+                    result = mapped.sable
+                }
+
+                let parts = selector.split(separator: ':')
+                var methodName = Bindgen.identifier(parts[0])
+                if why == none && members.contains(methodName) {
+                    methodName += "_"
+                }
+
+                if let reason = why {
+                    skipped.append("\(place): \(reason)")
+                    continue
+                }
+
+                // The selector, registered as the program starts.
+                var selectorName = selectors[selector] ?? ""
+                if selectors[selector] == none {
+                    selectorName = "objcSelector_" + selector.replacing("_", with: "__").replacing(":", with: "_")
+                    selectors[selector] = selectorName
+                }
+
+                // objc_msgSend, of this method's C type: a struct C returns in memory comes back through
+                // objc_msgSend_stret on x86-64, where objc_msgSend does not write it.
+                var stret = false
+                if let returnedType = result, let kind = context.kinds[returnedType], kind == .Struct || kind == .Union {
+                    stret = Bindgen.layout(returned, context, 0).size > 16
+                }
+
+                var signatureTypes: String[>..] = ["RawPtr<Opaque>", "RawPtr<Opaque>"]
+                signatureTypes.append(contentsOf: types)
+                let signature = "(\(signatureTypes.joined(separator: ", "))) -> \(result ?? "()")\(stret ? " stret" : "")"
+                var sender = senders[signature] ?? ""
+                if senders[signature] == none {
+                    sender = "objcSend\(senders.count)"
+                    senders[signature] = sender
+                    var declaredParameters: String[>..] = ["_ receiver: RawPtr<Opaque>", "_ selector: RawPtr<Opaque>"]
+                    for i in 0..<types.count {
+                        declaredParameters.append("_ p\(i): \(types[i])")
+                    }
+
+                    let declared = "unsafe fn \(sender)(\(declaredParameters.joined(separator: ", ")))\(result.map { " -> \($0)" } ?? "")\n"
+                    declarations.append("\n")
+                    declarations.append(stret ? "#if arch(x86_64)\n@extern(\"c\", \"objc_msgSend_stret\")\n\(declared)#else\n@extern(\"c\", \"objc_msgSend\")\n\(declared)#endif\n" : "@extern(\"c\", \"objc_msgSend\")\n\(declared)")
+                }
+
+                var names: String[>..] = []
+                var used = Set<String>()
+                for p in 0..<parameters.count {
+                    let given = Bindgen.nameOf(parameters[p])
+                    var parameter = given.isEmpty ? "p\(p)" : Bindgen.identifier(given)
+                    while !used.insert(parameter) {
+                        parameter += "_"
+                    }
+
+                    names.append(parameter)
+                }
+
+                var declaration: String[>..] = []
+                for i in 0..<names.count {
+                    let label = i == 0 || i >= parts.count || parts[i].isEmpty ? "_" : Bindgen.identifier(parts[i])
+                    declaration.append("\(label) \(names[i]): \(types[i])")
+                }
+
+                let receiver = instance ? "raw" : "\(sable).objcClass"
+                var arguments: String[>..] = [receiver, selectorName]
+                arguments.append(contentsOf: names)
+                body.append("\n    /// Sends '\(place)'.\n    public unsafe \(instance ? "" : "static ")fn \(methodName)(\(declaration.joined(separator: ", ")))\(result.map { " -> \($0)" } ?? "") {\n")
+                body.append("        unsafe {\n            \(result == none ? "" : "return ")\(sender)(\(arguments.joined(separator: ", ")))\n        }\n    }\n")
+            }
+
+            body.append("}\n")
+        }
+
+        body.append("""
+
+            // Objective-C's runtime, which the messages are sent through.
+            @extern("c", "sel_registerName")
+            unsafe fn objcRegisterSelector(_ name: RawPtr<CChar>) -> RawPtr<Opaque>
+
+            @extern("c", "objc_getClass")
+            unsafe fn objcGetClass(_ name: RawPtr<CChar>) -> RawPtr<Opaque>
+
+            fn objcSelector(_ name: String) -> RawPtr<Opaque> {
+                return name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return objcRegisterSelector(text.pointer) } }
+            }
+
+            fn objcClassNamed(_ name: String) -> RawPtr<Opaque> {
+                return name.withCString { (text: CStr) -> RawPtr<Opaque> in unsafe { return objcGetClass(text.pointer) } }
+            }
+
+            """)
+        var selectorKeys: String[>..] = []
+        for (selector, _) in selectors {
+            selectorKeys.append(selector)
+        }
+
+        selectorKeys.sort()
+        for selector in selectorKeys {
+            body.append("let \(selectors[selector]!): RawPtr<Opaque> = objcSelector(\"\(selector)\")\n")
+        }
+
+        body.append(declarations.build())
+    }
+
+    /// Every message an object of the class or protocol takes, the nearest declaration of each.
+    static fn messages(_ node: ClangNode, _ isClass: Bool, _ context: BindgenContext, _ categories: [String: ClangNode[>..]]) -> ClangNode[>..] {
+        var seen = Set<String>()
+        var messages: ClangNode[>..] = []
+        var visited = Set<String>()
+        var current: ClangNode? = node
+        while let at = current {
+            Bindgen.addMessages(at, &seen, &messages)
+            Bindgen.protocolMessages(at, context, &seen, &messages, &visited)
+            if !isClass {
+                break
+            }
+
+            for category in categories[Bindgen.nameOf(at)] ?? [] {
+                Bindgen.addMessages(category, &seen, &messages)
+                Bindgen.protocolMessages(category, context, &seen, &messages, &visited)
+            }
+
+            current = none
+            if let superclass = ClangJson.string(ClangJson.get(at, "super"), "name"), visited.insert("class " + superclass) {
+                current = context.objcClasses[superclass]
+            }
+        }
+
+        return messages
+    }
+
+    static fn addMessages(_ container: ClangNode, _ seen: inout Set<String>, _ messages: inout ClangNode[>..]) {
+        for method in ClangJson.objects(container, "inner") {
+            if ClangJson.kind(method) != "ObjCMethodDecl" {
+                continue
+            }
+
+            let key = "\(ClangJson.bool(method, "instance") == true ? "-" : "+")\(Bindgen.nameOf(method))"
+            if seen.insert(key) {
+                messages.append(method)
+            }
+        }
+    }
+
+    static fn protocolMessages(_ container: ClangNode, _ context: BindgenContext, _ seen: inout Set<String>, _ messages: inout ClangNode[>..], _ visited: inout Set<String>) {
+        for named in ClangJson.objects(container, "protocols") {
+            if let name = ClangJson.string(named, "name"), visited.insert(name), let found = context.objcProtocols[name] {
+                Bindgen.addMessages(found, &seen, &messages)
+                Bindgen.protocolMessages(found, context, &seen, &messages, &visited)
+            }
+        }
+    }
+
+    static fn functionType(_ function: BoundFunction) -> String {
+        var types: String[>..] = []
+        for (_, type) in function.parameters {
+            types.append(type)
+        }
+
+        return "(\(types.joined(separator: ", "))) -> \(function.result ?? "()")"
+    }
+}

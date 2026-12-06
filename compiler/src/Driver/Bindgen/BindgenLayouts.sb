@@ -1,0 +1,154 @@
+module Main
+
+// src/Sable.Driver/Bindgen.Layouts.cs: the records packed, or aligned,
+// their own way — how clang lays each out, and how Sable can.
+
+import Sable.Collections
+
+extension Bindgen {
+    /// Whether a record is packed, or aligned, its own way: by '#pragma
+    /// pack', '__attribute__((packed))' or an alignment, its own or a field's.
+    static fn ownLayout(_ record: ClangNode) -> Bool {
+        for part in ClangJson.objects(record, "inner") {
+            if Bindgen.layoutAttribute(part) {
+                return true
+            }
+
+            if ClangJson.kind(part) == "FieldDecl" {
+                for inner in ClangJson.objects(part, "inner") {
+                    if Bindgen.layoutAttribute(inner) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    static fn layoutAttribute(_ node: ClangNode) -> Bool {
+        let kind = ClangJson.kind(node)
+        return kind == "PackedAttr" || kind == "MaxFieldAlignmentAttr" || kind == "AlignedAttr"
+    }
+
+    static fn offsetProbe(_ c: String, _ field: String) -> String => "__builtin_offsetof(\(c), \(field))"
+
+    static fn fieldSizeProbe(_ c: String, _ field: String) -> String => "sizeof(((\(c) *)0)->\(field))"
+
+    static fn fieldAlignProbe(_ c: String, _ field: String) -> String => "_Alignof(__typeof__(((\(c) *)0)->\(field)))"
+
+    /// How clang lays out each of the records: its size, its alignment and
+    /// its fields' offsets, which clang's JSON does not give
+    /// ('MaxFieldAlignmentAttr' has no number). One laid out as any struct
+    /// is, as Sable's '@packed' or as its '@align(n)' is bound so; another
+    /// is left out, with how C lays it out.
+    static fn ownLayouts(_ records: ClangNode[>..], _ context: BindgenContext, _ probe: (String[>..]) -> [String: Probed], _ unbindable: inout [String: String]) {
+        var asked: (String, Bool, String, String[>..])[>..] = []
+        for record in records {
+            let id = ClangJson.id(record)
+            let fields = Bindgen.fields(record)
+            var unnamed = false
+            for f in fields {
+                if Bindgen.isBitfield(f) || Bindgen.nameOf(f).isEmpty {
+                    unnamed = true
+                }
+            }
+
+            if let c = context.cSpelling[id] {
+                if unnamed {
+                    unbindable[id] = "it is packed, or aligned, its own way, and has bit-fields or members with no name, whose offsets C does not give"
+                } else {
+                    var names: String[>..] = []
+                    for f in fields {
+                        names.append(Bindgen.nameOf(f))
+                    }
+
+                    asked.append((id, ClangJson.string(record, "tagUsed") == "union", c, names))
+                }
+            } else {
+                unbindable[id] = "it is packed, or aligned, its own way, and C has no name for it to ask its layout by"
+            }
+        }
+
+        if asked.isEmpty {
+            return
+        }
+
+        var expressions: String[>..] = []
+        for (_, _, c, fields) in asked {
+            expressions.append("sizeof(\(c))")
+            expressions.append("_Alignof(\(c))")
+            for f in fields {
+                expressions.append(Bindgen.offsetProbe(c, f))
+                expressions.append(Bindgen.fieldSizeProbe(c, f))
+                expressions.append(Bindgen.fieldAlignProbe(c, f))
+            }
+        }
+
+        let probed = probe(expressions)
+        let value = { (expression: String) -> Int? in
+            probed[expression].flatMap { $0.bits }.map { $0 unchecked as Int }
+        }
+
+        for (id, isUnion, c, fields) in asked {
+            let size = value("sizeof(\(c))")
+            let align = value("_Alignof(\(c))")
+            var laid: (Int?, Int?, Int?)[>..] = []
+            var missing = false
+            for f in fields {
+                let one = (value(Bindgen.offsetProbe(c, f)), value(Bindgen.fieldSizeProbe(c, f)), value(Bindgen.fieldAlignProbe(c, f)))
+                if one.0 == none || one.1 == none || one.2 == none || one.2 == 0 {
+                    missing = true
+                }
+
+                laid.append(one)
+            }
+
+            guard let bytes = size, let alignment = align, !missing else {
+                unbindable[id] = "it is packed, or aligned, its own way, and clang could not say how it lays it out"
+                continue
+            }
+
+            // As any struct is: each field at the next multiple of its type's alignment; '@packed': each
+            // right after the one before. A isUnion's members are all at 0.
+            var end = 0
+            var natural = 1
+            var endPacked = 0
+            var asAny = true
+            var asPacked = true
+            for (o, l, a) in laid {
+                let offset = o!
+                let length = l!
+                let fieldAlign = a!
+                let at = isUnion ? 0 : (end + fieldAlign - 1) / fieldAlign * fieldAlign
+                asAny = asAny && offset == at
+                asPacked = asPacked && offset == (isUnion ? 0 : endPacked)
+                end = isUnion ? end.max(other: length) : at + length
+                endPacked = isUnion ? endPacked.max(other: length) : endPacked + length
+                natural = natural.max(other: fieldAlign)
+            }
+
+            var attribute: String? = none
+            if asAny && alignment == natural && bytes == Bindgen.round(end, natural) {
+                attribute = none
+            } else if asAny && alignment > natural && alignment <= 16 && (alignment & (alignment - 1)) == 0 && bytes == Bindgen.round(end, alignment) {
+                attribute = "@align(\(alignment))"
+            } else if asPacked && alignment == 1 && bytes == endPacked {
+                attribute = "@packed"
+            } else {
+                var offsets: String[>..] = []
+                for (o, _, _) in laid {
+                    offsets.append("\(o!)")
+                }
+
+                unbindable[id] = "C lays it out its own way ('#pragma pack', or an alignment): \(bytes) bytes aligned to \(alignment), its fields at \(offsets.joined(separator: ", ")), "
+                    + "which is neither as a struct is, '@packed' nor '@align(n)'"
+                continue
+            }
+
+            context.ownLayouts[id] = OwnLayout(size: bytes, align: alignment, attribute: attribute)
+        }
+    }
+
+    static fn round(_ n: Int, _ to: Int) -> Int => (n + to - 1) / to * to
+}

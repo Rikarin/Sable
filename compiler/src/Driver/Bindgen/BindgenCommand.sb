@@ -1,0 +1,228 @@
+module Main
+
+// src/Sable.Driver/Commands/BindgenCommand.cs: 'sable bindgen <header.h>',
+// Sable declarations for a C header (Bindgen.sb), and with '--cpp' for C++
+// headers, with the C++ shim they call through (CppBindgen.sb).
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+
+struct BindgenCommand {
+    static var usage: String => """
+        usage: sable bindgen [--objc] <header.h>... [-o <file.sb>] [--module <name>] [--bind-from <dir>]...
+                             [--dynamic <Table>] [--internal] [-- <clang arguments>]
+               sable bindgen --cpp <header>... [-o <file.sb>] [--shim <file.cpp>] [--module <name>]
+                             [--bind <name,...>] [-- <clang arguments>]
+
+          -o <file.sb>       write the declarations there (default: standard output)
+          --module <name>    the module they are in (default: from the last header's name: my_lib.h is MyLib)
+          --objc             the headers are Objective-C's (Metal, AppKit, UIKit): their classes and
+                             protocols are bound too, each message a method that sends it
+          --bind-from <dir>  bind too what the headers include from there: an umbrella header's
+                             (SDL3/SDL.h, with --bind-from <include>/SDL3)
+          --dynamic <Table>  for a library opened as the program runs: no @extern function, but a
+                             struct Table of every function, made from a DynamicLibrary, or from
+                             a loader of a name alone (Table(loader:), GL's eglGetProcAddress)
+          --internal         the declarations are the module's own, not public
+          what follows '--' is passed to clang as it reads the header: -I <dir>, -D <name>=<value>
+
+        C's types are Sable.Interop's: CInt, CLong, RawPtr, CFunction. A function that takes a
+        pointer is 'unsafe'. An array in a struct is an inline array (CFloat[4]); a union is
+        its storage with a property for each member; bit-fields are the units C packs them in,
+        with a property each. A struct under #pragma pack, or aligned its own way, is as clang
+        lays it out: as any struct, @packed or @align(n), else not bound. An enum named ...FlagBits... is a @flags enum, and its ...Flags
+        typedef an alias of it; another enum is a struct of its integer. A typedef of a pointer
+        to a struct the header never defines is a handle of its own. A #define is a constant: of
+        an integer literal, of a string, or of what clang works out of it (SDL_UINT64_C(0x20)),
+        a cast of the type cast to (EGL_CAST(EGLDisplay, 0) is a null RawPtr<Opaque>), a limit
+        Sable's own (UINT32_MAX is U32.max). A static const is a constant of its type. A struct starting with
+        sType and pNext (or OpenXR's type and next) is Chainable. Each
+        ...Get<Handle>ProcAddr(handle, name), or (handle, name, &function), has a
+        <Handle>Dispatch table of the functions it loads. A typedef T of a pointer to a table of
+        functions each given 'T *' first (JNI's JNIEnv) makes 'T *' a type T with a method of
+        each: env.FindClass(name). Several headers are bound together, as one module, their
+        types shared (jni.h and android/native_window_jni.h). What cannot cross is listed in a
+        comment and left out.
+
+        --cpp binds C++ (docs/06, "Calling C++"): a class by handle, its constructors, methods
+        and overloads, enums, std::string and std::vector of numbers, through a C++ shim it
+        writes too (--shim, default <file>.cpp beside the module), which catches what C++
+        throws. A header is a file, or a name on the include path (Jolt/Jolt.h).
+          --bind <name,...>  the namespaces, classes, enums and functions to bind, by qualified
+                             name (default: what the headers themselves declare)
+        """
+
+    static fn run(_ arguments: String[>..]) -> Int {
+        var header: String? = none
+        var output: String? = none
+        var moduleName: String? = none
+        var shim: String? = none
+        var cpp = false
+        var objc = false
+        var internalOnly = false
+        var dynamic: String? = none
+        var bindFrom: String[>..] = []
+        var headers: String[>..] = []
+        var bind: String[>..] = []
+        var clang: String[>..] = []
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            let hasValue = i + 1 < arguments.count
+            if argument == "--" {
+                for j in (i + 1)..<arguments.count {
+                    clang.append(arguments[j])
+                }
+
+                break
+            } else if argument == "-o" && hasValue {
+                i += 1
+                output = arguments[i]
+            } else if argument == "--module" && hasValue {
+                i += 1
+                moduleName = arguments[i]
+            } else if argument == "--cpp" {
+                cpp = true
+            } else if argument == "--objc" {
+                objc = true
+            } else if argument == "--internal" {
+                internalOnly = true
+            } else if argument == "--dynamic" && hasValue {
+                i += 1
+                dynamic = arguments[i]
+            } else if argument == "--bind-from" && hasValue {
+                i += 1
+                bindFrom.append(arguments[i])
+            } else if argument == "--shim" && hasValue {
+                i += 1
+                shim = arguments[i]
+            } else if argument == "--bind" && hasValue {
+                i += 1
+                for part in arguments[i].split(separator: ',') {
+                    let name = part.trimmed()
+                    if !name.isEmpty {
+                        bind.append(name)
+                    }
+                }
+            } else {
+                if argument.hasPrefix("-") {
+                    return BindgenCommand.badUsage()
+                }
+
+                headers.append(argument)
+                if header == none {
+                    header = argument
+                }
+            }
+
+            i += 1
+        }
+
+        if cpp {
+            if headers.isEmpty || objc || internalOnly || dynamic != none || !bindFrom.isEmpty {
+                return BindgenCommand.badUsage()
+            }
+
+            return BindgenCommand.runCpp(headers, output, shim, moduleName, bind, clang)
+        }
+
+        if header == none || shim != none || !bind.isEmpty {
+            return BindgenCommand.badUsage()
+        }
+
+        let options = BindgenOptions(bindFrom: bindFrom, dynamic: dynamic, internalOnly: internalOnly)
+        var text = ""
+        do {
+            text = try Bindgen.generate(headers, moduleName ?? Bindgen.moduleNameFor(headers[headers.count - 1]), clang, objc: objc, options)
+        } catch {
+            BindgenCommand.errorLine("error: \(error.message)")
+            return 1
+        }
+
+        if let path = output {
+            if (try? File.write(path, text)) == none {
+                BindgenCommand.errorLine("error: cannot write '\(path)'")
+                return 1
+            }
+
+            BindgenCommand.errorLine("       Wrote \(path)")
+        } else {
+            var stdout = StandardOutput()
+            stdout.write(text)
+        }
+
+        return 0
+    }
+
+    /// '--cpp': the module and its shim (CppBindgen).
+    static fn runCpp(_ headers: String[>..], _ output: String?, _ given: String?, _ moduleName: String?, _ bind: String[>..], _ clang: String[>..]) -> Int {
+        var shim = given
+        if shim == none, let path = output {
+            shim = BindgenCommand.changeExtension(path, ".cpp")
+        }
+
+        var bindings = CppBindings(sable: "", shim: "")
+        do {
+            bindings = try CppBindgen.generate(headers, moduleName ?? Bindgen.moduleNameFor(headers[headers.count - 1]), bind, shim, clang)
+        } catch {
+            BindgenCommand.errorLine("error: \(error.message)")
+            return 1
+        }
+
+        if let path = output {
+            if (try? File.write(path, bindings.sable)) == none {
+                BindgenCommand.errorLine("error: cannot write '\(path)'")
+                return 1
+            }
+
+            BindgenCommand.errorLine("       Wrote \(path)")
+        } else {
+            var stdout = StandardOutput()
+            stdout.write(bindings.sable)
+        }
+
+        if let path = shim {
+            if (try? File.write(path, bindings.shim)) == none {
+                BindgenCommand.errorLine("error: cannot write '\(path)'")
+                return 1
+            }
+
+            BindgenCommand.errorLine("       Wrote \(path)")
+        }
+
+        return 0
+    }
+
+    /// The path with its extension the one given, as .NET's Path.ChangeExtension makes it.
+    static fn changeExtension(_ path: String, _ newExtension: String) -> String {
+        let bytes = path.utf8Bytes()
+        var i = bytes.count - 1
+        while i >= 0 {
+            let b = bytes[i]
+            if b == 0x2E {
+                return path.slice(from: 0, to: i) + newExtension
+            }
+
+            if b == 0x2F || b == 0x5C || (b == 0x3A && NativeTarget.host.platform == .Windows) {
+                break
+            }
+
+            i -= 1
+        }
+
+        return path + newExtension
+    }
+
+    static fn badUsage() -> Int {
+        BindgenCommand.errorLine(BindgenCommand.usage)
+        return 2
+    }
+
+    /// A line on standard error, as .NET's Console.Error.WriteLine ends it:
+    /// '\r\n' on Windows.
+    static fn errorLine(_ text: String) {
+        var errors = StandardError()
+        errors.write(text + (NativeTarget.host.platform == .Windows ? "\r\n" : "\n"))
+    }
+}

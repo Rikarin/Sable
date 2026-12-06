@@ -368,6 +368,34 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
 - The library is read from the nearest directory at or above the current
   one that has `lib/Sable.Core`, not carried with `#embed` yet.
 
+### `sable bindgen`
+
+`Bindgen.cs`, `Bindgen.Layouts.cs`, `Bindgen.Macros.cs`, `CppBindgen.cs`
+and `Commands/BindgenCommand.cs` are ported in `compiler/src/Driver/Bindgen`,
+C and Objective-C (`--objc`, `--bind-from`, `--dynamic`, `--internal`) and
+C++ (`--cpp`, `--shim`, `--bind`). As the C# does, clang reads the headers
+(`-ast-dump=json`, and a probe unit for what it works out of macros, static
+constants and records' layouts) and the dump is read with Sable.Serialize's
+`JsonValue` (`BindgenJson.sb`; a key written twice is the last's). The C#'s
+regexes of clang's spellings are matched by hand, each as it matches; the
+macro scan and Vulkan's handles use Sable.Text's `Regex`. What the C# keys
+by a node's or a class's reference is keyed by its id or qualified name.
+
+Where it stands, on Windows x86_64 (`bindgencmp.py`: each case run by the
+C# driver and by the port in the same fresh directory, standard output,
+standard error, exit status and every file written compared byte for
+byte): all 54 cases agree but one, the headers the bindgen tests write
+(`BindgenTests.cs`, `CliTests.cs`: SDL's umbrella with `--bind-from` and
+`--dynamic`, GL and EGL, OpenXR, WebGPU, packed records, JNI with a
+window header, Objective-C), `tests/cpp/shelf` with `--cpp` (with and
+without exceptions, `--bind`, `--shim`), the runtime's headers, 13 of the
+UCRT's (`stdio.h`, `stdlib.h`, `math.h`, `corecrt_math.h`, …), and bad
+usage. The one: where `-o` names a directory that does not exist, the C#
+dies of an unhandled exception and the port says `error: cannot write`
+and exits 1. Not run on macOS or Linux, nor with an Objective-C SDK at
+hand (the `--objc` case is clang's arm64-apple-macosx14 target reading the
+test's header alone).
+
 ## The library inside the compiler
 
 The C# driver carries lib/, the runtime's C and the diagnostics' docs as .NET
@@ -426,7 +454,7 @@ LLVM is used as text: IR is written and `clang`/`lld` run as processes.
 
 | .NET | Where | For | Sable |
 |---|---|---|---|
-| System.Text.Json (`JsonNode`, `JsonDocument`, `Utf8JsonWriter`) | 31 files: all of LanguageServer, Driver's bindgen, test events, registry | JSON-RPC, clang's JSON AST, tool output | Sable.Serialize `JsonValue`, `JsonReader` (`maxDepth`), `JsonWriter`, `JsonEncoder`/`JsonDecoder` |
+| System.Text.Json (`JsonNode`, `JsonDocument`, `Utf8JsonWriter`) | 31 files: all of LanguageServer, Driver's bindgen, test events, registry | JSON-RPC, clang's JSON AST, tool output | Sable.Serialize `JsonValue`, `JsonReader` (`maxDepth`), `JsonWriter`, `JsonEncoder`/`JsonDecoder`; the port's bindgen reads clang's AST with `JsonValue` |
 | Regex: 70 `[GeneratedRegex]`, ~18 run-time | 32 files: Driver 17, CodeGen 9 | scanning IR text, clang remarks, C macros in bindgen, TOML, globs | Sable.Text `Regex` (lookaround with `.Backtracking`); compiled at build time is a small gap (6) |
 | `XmlWriter`; `XDocument` (the syntax generator) | `Driver/TestReport.cs`, `Driver/CoberturaReport.cs`; `tools/Sable.Syntax.Generator` | JUnit and Cobertura reports; reading `Syntax.xml` | Sable.Serialize.Xml `XmlWriter`, `XmlDocument` |
 | `StringBuilder` | 74 files | IR, C, messages | Sable.Text `TextBuilder`; Sable.Core `StringWriter` |

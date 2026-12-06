@@ -387,15 +387,19 @@ public sealed class CliTests {
     /// </summary>
     [Fact]
     public void ToolchainsInstallFromARelease() {
-        // No toolchain is released for Windows or Intel Macs yet.
-        if (OperatingSystem.IsWindows() || Toolchains.ReleasePlatform is not { } platform) {
+        // No toolchain is released for Windows on Arm or Intel Macs.
+        if (Toolchains.ReleasePlatform is not { } platform) {
             return;
         }
 
         using var fixture = new PackageFixture();
         var name = $"sable-9.9.8-{platform}";
-        var fake = fixture.Write($"staging/{name}/sable", "#!/bin/sh\necho \"toolchain 9.9.8: $*\"\n");
-        File.SetUnixFileMode(fake, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        // Installing runs nothing: a toolchain is a directory with its sable (sable.exe on Windows) in it.
+        var executable = OperatingSystem.IsWindows() ? "sable.exe" : "sable";
+        var fake = fixture.Write($"staging/{name}/{executable}", "#!/bin/sh\necho \"toolchain 9.9.8: $*\"\n");
+        if (!OperatingSystem.IsWindows()) {
+            File.SetUnixFileMode(fake, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
         var releases = Path.Combine(fixture.Root, "releases");
         var release = Directory.CreateDirectory(Path.Combine(releases, "v9.9.8")).FullName;
         var archive = Path.Combine(release, name + ".tar.gz");
@@ -417,7 +421,7 @@ public sealed class CliTests {
         File.WriteAllText(Path.Combine(release, "SHA256SUMS"), $"{new string('1', 64)}  other.tar.gz\n{sum}  {name}.tar.gz\n");
         var installed = SableProcess.Run(fixture.Root, fixture.Home, environment, "toolchain", "install", "9.9.8");
         Assert.True(installed.ExitCode == 0, installed.Errors);
-        Assert.True(File.Exists(Path.Combine(fixture.Home, "toolchains", "9.9.8", "sable")));
+        Assert.True(File.Exists(Path.Combine(fixture.Home, "toolchains", "9.9.8", executable)));
         Assert.Contains("9.9.8", SableProcess.Run(fixture.Root, fixture.Home, "toolchain", "list").Output, StringComparison.Ordinal);
 
         var again = SableProcess.Run(fixture.Root, fixture.Home, environment, "toolchain", "install", "9.9.8");

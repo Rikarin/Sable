@@ -50,6 +50,7 @@ done
 case "$(uname -s)" in
     Linux) os=linux ;;
     Darwin) os=osx ;;
+    MINGW* | MSYS* | CYGWIN*) fail "on Windows, install with install.ps1 from PowerShell: irm https://github.com/$repository/releases/latest/download/install.ps1 | iex" ;;
     *) fail "there is no release of sable for $(uname -s) yet: build it from source (CONTRIBUTING.md)" ;;
 esac
 case "$(uname -m)" in

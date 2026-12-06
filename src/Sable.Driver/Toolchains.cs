@@ -83,10 +83,11 @@ public static class Toolchains {
     ///     tools/release/package.sh publishes for); null where there is none.
     /// </summary>
     public static string? ReleasePlatform =>
-        (OperatingSystem.IsLinux(), OperatingSystem.IsMacOS(), RuntimeInformation.OSArchitecture) switch {
-            (true, _, Architecture.X64) => "linux-x64",
-            (true, _, Architecture.Arm64) => "linux-arm64",
-            (_, true, Architecture.Arm64) => "osx-arm64",
+        (OperatingSystem.IsLinux(), OperatingSystem.IsMacOS(), OperatingSystem.IsWindows(), RuntimeInformation.OSArchitecture) switch {
+            (true, _, _, Architecture.X64) => "linux-x64",
+            (true, _, _, Architecture.Arm64) => "linux-arm64",
+            (_, true, _, Architecture.Arm64) => "osx-arm64",
+            (_, _, true, Architecture.X64) => "win-x64",
             _ => null,
         };
 

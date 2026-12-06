@@ -3,10 +3,12 @@
 #     - uses: Rikarin/Sable@v0.9.1
 #     - run: sable test
 #
-# Installs a released toolchain with tools/release/install.sh (this ref's
-# copy), puts sable on the path, makes sure there is a clang to compile
-# through, and keeps the build cache between runs. Linux (x64, arm64) and
-# macOS (arm64) runners.
+# Installs a released toolchain with tools/release/install.sh, or
+# install.ps1 on Windows (this ref's copy), puts sable on the path, makes sure
+# there is a clang to compile through, and keeps the build cache between
+# runs. Linux (x64, arm64), macOS (arm64) and Windows (x64) runners; on
+# Windows sable is bin\sable.cmd, which PowerShell (a Windows job's default
+# shell) and cmd find as `sable`.
 name: Set up Sable
 description: Install the Sable toolchain and put sable on the path
 author: Rikarin
@@ -45,7 +47,7 @@ runs:
       env:
         REQUESTED: ${{ inputs.version }}
       run: |
-        if [[ $RUNNER_OS != Linux && $RUNNER_OS != macOS ]]; then
+        if [[ $RUNNER_OS != Linux && $RUNNER_OS != macOS && $RUNNER_OS != Windows ]]; then
           echo "::error::there is no release of sable for $RUNNER_OS runners yet"
           exit 1
         fi
@@ -65,29 +67,46 @@ runs:
         fi
         [[ -n $version ]] || version=latest
         echo "requested=$version" >> "$GITHUB_OUTPUT"
-        echo "home=${SABLE_HOME:-$HOME/.sable}" >> "$GITHUB_OUTPUT"
-        echo "SABLE_HOME=${SABLE_HOME:-$HOME/.sable}" >> "$GITHUB_ENV"
+        # As sable finds it; on Windows a Windows path, which sable.exe reads.
+        if [[ $RUNNER_OS == Windows ]]; then
+          home=${SABLE_HOME:-$USERPROFILE\\.sable}
+        else
+          home=${SABLE_HOME:-$HOME/.sable}
+        fi
+        echo "home=$home" >> "$GITHUB_OUTPUT"
+        echo "SABLE_HOME=$home" >> "$GITHUB_ENV"
 
     - id: install
       shell: bash
       env:
         REQUESTED: ${{ steps.version.outputs.requested }}
       run: |
-        if [[ $REQUESTED == latest ]]; then
-          "$GITHUB_ACTION_PATH/tools/release/install.sh"
+        if [[ $RUNNER_OS == Windows ]]; then
+          if [[ $REQUESTED == latest ]]; then
+            pwsh -NoProfile -File "$GITHUB_ACTION_PATH/tools/release/install.ps1"
+          else
+            pwsh -NoProfile -File "$GITHUB_ACTION_PATH/tools/release/install.ps1" -Version "$REQUESTED"
+          fi
+          echo "$SABLE_HOME\\bin" >> "$GITHUB_PATH"
+          # bin\sable.cmd runs the toolchain default-toolchain names.
+          default=$(tr -d '\r\n' < "$SABLE_HOME/default-toolchain")
+          version=$("$SABLE_HOME/toolchains/$default/sable.exe" --version | tr -d '\r' | awk '{ print $2 }')
         else
-          "$GITHUB_ACTION_PATH/tools/release/install.sh" --version "$REQUESTED"
+          if [[ $REQUESTED == latest ]]; then
+            "$GITHUB_ACTION_PATH/tools/release/install.sh"
+          else
+            "$GITHUB_ACTION_PATH/tools/release/install.sh" --version "$REQUESTED"
+          fi
+          echo "$SABLE_HOME/bin" >> "$GITHUB_PATH"
+          version=$("$SABLE_HOME/bin/sable" --version | awk '{ print $2 }')
         fi
-        echo "$SABLE_HOME/bin" >> "$GITHUB_PATH"
-        version=$("$SABLE_HOME/bin/sable" --version | awk '{ print $2 }')
         echo "version=$version" >> "$GITHUB_OUTPUT"
         if ! command -v "${CC:-clang}" > /dev/null; then
-          if [[ $RUNNER_OS == Linux ]]; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
-          else
-            echo "::error::there is no '${CC:-clang}' to compile through: install Xcode's command line tools"
-            exit 1
-          fi
+          case $RUNNER_OS in
+            Linux) sudo apt-get update -qq && sudo apt-get install -y -qq clang lld ;;
+            macOS) echo "::error::there is no '${CC:-clang}' to compile through: install Xcode's command line tools"; exit 1 ;;
+            *) echo "::error::there is no '${CC:-clang}' to compile through: install LLVM (winget install LLVM.LLVM) and Visual Studio's C++ build tools"; exit 1 ;;
+          esac
         fi
         "${CC:-clang}" --version | head -n 1
 

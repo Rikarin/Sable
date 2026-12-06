@@ -1,0 +1,216 @@
+<#
+.SYNOPSIS
+Installs or updates the Sable toolchain on Windows from a GitHub release.
+
+.DESCRIPTION
+    irm https://github.com/Rikarin/Sable/releases/latest/download/install.ps1 | iex
+
+Run again to update. To install a given version, set SABLE_VERSION first, or
+run the script with -Version:
+
+    $env:SABLE_VERSION = "0.9.1"; irm https://github.com/Rikarin/Sable/releases/latest/download/install.ps1 | iex
+    & ([scriptblock]::Create((irm https://github.com/Rikarin/Sable/releases/latest/download/install.ps1))) -Version 0.9.1
+
+The Windows counterpart of install.sh. The toolchain goes into
+$SABLE_HOME\toolchains\<version> (SABLE_HOME is %USERPROFILE%\.sable by
+default), beside any installed before it, which is where `sable toolchain`
+keeps them. It is then made the default with the installed sable's own
+`sable toolchain default <version>`: $SABLE_HOME\bin\sable.cmd runs the
+toolchain $SABLE_HOME\default-toolchain names. A workspace that pins another
+installed version (`sable toolchain pin`) is still built with that one. The
+download is checked against the release's SHA256SUMS.
+
+sable compiles through clang, which is not part of the toolchain: the script
+says how to install it when there is none.
+
+.PARAMETER Version
+Install that version, not the latest.
+
+.PARAMETER Archive
+Install a release archive already on disk, as release.yml checks one (no
+download, no checksum).
+
+.PARAMETER NoLink
+Install, but leave the default toolchain as it is.
+#>
+[CmdletBinding()]
+param(
+    [string] $Version = $env:SABLE_VERSION,
+    [string] $Archive = "",
+    [switch] $NoLink
+)
+
+# Run through `irm | iex`, the script is in the caller's session: the rest is
+# in a scope of its own, so that its preferences and names go with it, and
+# a failure throws rather than exits, which would close the window.
+& {
+    $ErrorActionPreference = "Stop"
+    $ProgressPreference = "SilentlyContinue"
+
+    function Fail([string] $message) {
+        throw "error: $message"
+    }
+
+    function Say([string] $message) {
+        [Console]::Error.WriteLine($message)
+    }
+
+    $repository = if ($env:SABLE_REPOSITORY) { $env:SABLE_REPOSITORY } else { "Rikarin/Sable" }
+    # As sable finds it: SABLE_HOME, else .sable in the user's profile.
+    $sableHome = if ($env:SABLE_HOME) { $env:SABLE_HOME } else { Join-Path ([Environment]::GetFolderPath("UserProfile")) ".sable" }
+    $Version = $Version -replace "^v", ""
+
+    # Windows PowerShell 5.1 has no $IsWindows, and runs only on Windows.
+    if ($PSVersionTable.PSEdition -eq "Core" -and -not $IsWindows) {
+        Fail "install.ps1 is for Windows: on Linux and macOS, run install.sh"
+    }
+
+    $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    if ($architecture -ne [System.Runtime.InteropServices.Architecture]::X64) {
+        Fail "there is no release of sable for Windows on $architecture yet: build it from source (CONTRIBUTING.md)"
+    }
+
+    $rid = "win-x64"
+
+    # Windows PowerShell 5.1 may not offer TLS 1.2 unless asked.
+    if ($PSVersionTable.PSEdition -ne "Core") {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    }
+
+    $temporary = Join-Path ([IO.Path]::GetTempPath()) ("sable-install-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $temporary | Out-Null
+
+    try {
+        if ($Archive) {
+            if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) {
+                Fail "no archive at '$Archive'"
+            }
+
+            $Archive = (Resolve-Path -LiteralPath $Archive).Path
+            $file = Split-Path -Leaf $Archive
+            if ($file -notmatch "^sable-(.+)-$rid\.tar\.gz$") {
+                Fail "'$Archive' is not named sable-<version>-$rid.tar.gz"
+            }
+
+            $Version = $Matches[1]
+            $name = "sable-$Version-$rid"
+        } else {
+            if (-not $Version) {
+                # The latest release's tag, from where github.com/…/releases/latest
+                # redirects to: no API call, so no rate limit.
+                $response = Invoke-WebRequest -Method Head -UseBasicParsing -Uri "https://github.com/$repository/releases/latest"
+                $final = if ($response.BaseResponse.ResponseUri) { $response.BaseResponse.ResponseUri } else { $response.BaseResponse.RequestMessage.RequestUri }
+                $latest = "$final"
+                if ($latest -notmatch "/tag/v([^/]+)$") {
+                    Fail "cannot find the latest release of $repository"
+                }
+
+                $Version = $Matches[1]
+            }
+
+            $name = "sable-$Version-$rid"
+            $base = "https://github.com/$repository/releases/download/v$Version"
+            Say "Downloading sable $Version for $rid"
+            $Archive = Join-Path $temporary "$name.tar.gz"
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri "$base/$name.tar.gz" -OutFile $Archive
+            } catch {
+                Fail "no $name.tar.gz in release v$Version of $repository"
+            }
+
+            $sums = Join-Path $temporary "SHA256SUMS"
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums
+            } catch {
+                Fail "no SHA256SUMS in release v$Version of $repository"
+            }
+
+            $expected = Get-Content -LiteralPath $sums |
+                ForEach-Object { $fields = -split $_; if ($fields.Count -eq 2 -and $fields[1].TrimStart("*") -eq "$name.tar.gz") { $fields[0] } } |
+                Select-Object -First 1
+            if (-not $expected) {
+                Fail "SHA256SUMS of v$Version does not list $name.tar.gz"
+            }
+
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Archive).Hash
+            if ($actual -ne $expected) {
+                Fail "$name.tar.gz does not match its checksum in SHA256SUMS: not installed"
+            }
+        }
+
+        $toolchains = Join-Path $sableHome "toolchains"
+        $target = Join-Path $toolchains $Version
+        if (Test-Path -LiteralPath (Join-Path $target "sable.exe")) {
+            Say "sable $Version is already installed in $target"
+        } else {
+            New-Item -ItemType Directory -Force -Path $toolchains | Out-Null
+            # Windows' own tar (bsdtar, in System32 since Windows 10 1803) reads .tar.gz.
+            $tar = Join-Path $env:SystemRoot "System32\tar.exe"
+            if (-not (Test-Path -LiteralPath $tar)) {
+                $tar = "tar"
+            }
+
+            & $tar -xzf $Archive -C $temporary
+            if ($LASTEXITCODE -ne 0) {
+                Fail "$(Split-Path -Leaf $Archive) could not be unpacked"
+            }
+
+            $unpacked = Join-Path $temporary $name
+            if (-not (Test-Path -LiteralPath (Join-Path $unpacked "sable.exe"))) {
+                Fail "$(Split-Path -Leaf $Archive) has no $name\sable.exe in it"
+            }
+
+            # Moved in whole, so an interrupted install leaves nothing half there.
+            $staging = "$target.tmp"
+            if (Test-Path -LiteralPath $staging) {
+                Remove-Item -Recurse -Force -LiteralPath $staging
+            }
+
+            Move-Item -LiteralPath $unpacked -Destination $staging
+            Move-Item -LiteralPath $staging -Destination $target
+            Say "Installed sable $Version in $target"
+        }
+
+        if (-not $NoLink) {
+            # The toolchain writes bin\sable.cmd and default-toolchain itself, as
+            # `sable toolchain default` always does: run from here, with the
+            # home this script installed into, so that no pin can hand the
+            # command to another toolchain.
+            $previousHome = $env:SABLE_HOME
+            $previousActive = $env:SABLE_TOOLCHAIN_ACTIVE
+            Push-Location -LiteralPath $temporary
+            try {
+                $env:SABLE_HOME = $sableHome
+                $env:SABLE_TOOLCHAIN_ACTIVE = $Version
+                & (Join-Path $target "sable.exe") toolchain default $Version
+                if ($LASTEXITCODE -ne 0) {
+                    Fail "sable $Version is installed, but could not be made the default"
+                }
+            } finally {
+                Pop-Location
+                $env:SABLE_HOME = $previousHome
+                $env:SABLE_TOOLCHAIN_ACTIVE = $previousActive
+            }
+        }
+    } finally {
+        Remove-Item -Recurse -Force -LiteralPath $temporary -ErrorAction SilentlyContinue
+    }
+
+    $bin = Join-Path $sableHome "bin"
+    $onPath = ($env:Path -split ";") | Where-Object { $_.TrimEnd("\") -eq $bin.TrimEnd("\") }
+    if (-not $NoLink -and -not $onPath) {
+        Say ""
+        Say "$bin is not on your PATH: add it for your user with"
+        Say "    [Environment]::SetEnvironmentVariable('Path', `"$bin;`" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
+        Say "and open a new terminal."
+    }
+
+    $compiler = if ($env:CC) { $env:CC } else { "clang" }
+    if (-not (Get-Command $compiler -ErrorAction SilentlyContinue)) {
+        Say ""
+        Say "warning: sable compiles through clang, and there is no '$compiler' here:"
+        Say "    winget install LLVM.LLVM"
+        Say "and Visual Studio's C++ build tools, for the Windows SDK and C runtime clang links with:"
+        Say "    winget install Microsoft.VisualStudio.2022.BuildTools --override `"--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive`""
+    }
+}

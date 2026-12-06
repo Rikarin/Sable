@@ -108,8 +108,15 @@ or update to it, with:
 curl -fsSL https://github.com/Rikarin/Sable/releases/latest/download/install.sh | sh
 ```
 
-It installs into `~/.sable/toolchains/<version>` (set `SABLE_HOME` to move it),
-points `~/.sable/bin/sable` at it, and checks the download against the release's
+On Windows (x64), from PowerShell:
+
+```powershell
+irm https://github.com/Rikarin/Sable/releases/latest/download/install.ps1 | iex
+```
+
+It installs into `~/.sable/toolchains/<version>` (`%USERPROFILE%\.sable` on
+Windows; set `SABLE_HOME` to move it), points `~/.sable/bin/sable` at it
+(`bin\sable.cmd` on Windows), and checks the download against the release's
 `SHA256SUMS`. Add `~/.sable/bin` to your `PATH`, then:
 
 ```bash
@@ -118,7 +125,8 @@ sable --version
 
 Sable compiles through `clang`, which it does not install: on macOS run
 `xcode-select --install`; on Linux install `clang` and `lld` with your package
-manager. You need `lldb` (or `gdb`, on Linux) only for `sable debug`. `sable
+manager; on Windows install LLVM (`winget install LLVM.LLVM`) and Visual
+Studio's C++ build tools, whose Windows SDK and C runtime clang links with. You need `lldb` (or `gdb`, on Linux) only for `sable debug`. `sable
 toolchain install <version>` installs other versions beside it, `sable
 toolchain default <version>` makes one the default (the one
 `~/.sable/bin/sable` runs), and `sable toolchain pin` picks one for a

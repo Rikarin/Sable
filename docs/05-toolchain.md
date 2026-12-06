@@ -432,7 +432,9 @@ toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded
 from the GitHub release of that version for this platform and checked
 against its `SHA256SUMS` (or from `$SABLE_RELEASES`, a URL or a directory
 laid out the same way), or from a build (`--from <directory or archive>`);
-`tools/release/install.sh` does the same from a shell. `default <version>`
+`tools/release/install.sh` does the same from a shell, and
+`tools/release/install.ps1` from PowerShell on Windows, which has the
+installed `sable` write its default. `default <version>`
 makes an installed toolchain the one `$SABLE_HOME/bin/sable` runs (with no
 version it prints it, and `list` marks it): on macOS and Linux that is a link
 to `../toolchains/<version>/sable`, written beside the old one and moved over

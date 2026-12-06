@@ -22,6 +22,7 @@ import Compiler.CodeGen
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Syntax
 import Sable.Time
@@ -52,8 +53,13 @@ struct PackageBuilder {
     /// The trees of one target: the binary's entry file first (where the
     /// entry point is looked for), then the package's library files, each
     /// parsed with 'DEBUG' or 'RELEASE' as 'optimise' says, named as the
-    /// workspace's root sees it.
-    static fn program(_ workspace: Workspace, _ member: LocalPackage, _ bin: BinTarget?, optimise: Bool = false) -> SourceFile[>..] {
+    /// workspace's root sees it; then what the library's generators the
+    /// files import write for them (PackageGenerators), written under
+    /// 'target/generated/<package>/'. Or what the generators reported.
+    ///
+    /// TODO(#496): the package's own generators, its generator inputs, and
+    /// the runs kept between builds (GeneratorRuns).
+    static fn program(_ workspace: Workspace, _ member: LocalPackage, _ bin: BinTarget?, optimise: Bool = false) -> (SourceFile[>..]?, String[>..]) {
         var files: String[>..] = []
         if let entry = bin {
             files.append(entry.path)
@@ -69,7 +75,37 @@ struct PackageBuilder {
             trees.append(tree)
         }
 
-        return trees
+        let visible = LibraryGenerators.visibleTo(trees)
+        if visible.isEmpty {
+            return (trees, [])
+        }
+
+        let result = SourceGenerators.run(GenerationInput(member.name, visible, trees))
+        let errors = LibraryGenerators.formatted(result.diagnostics, .Error)
+        if !errors.isEmpty {
+            return (none, errors)
+        }
+
+        let generated = Path.join(Path.join(workspace.targetDirectory, "generated"), member.name)
+        for file in result.files {
+            let path = Path.join(Path.join(generated, file.generator), file.fileName)
+            PackageBuilder.write(path, file.text)
+            let tree = SourceFile(workspace.relative(path), ParsedFile.parse(file.text, file.origin.options), packageName: member.name)
+            tree.directory = Path.directory(path)
+            trees.append(tree)
+        }
+
+        return (trees, [])
+    }
+
+    /// A generated file written, unless it is there already as it is.
+    static fn write(_ path: String, _ text: String) {
+        if File.exists(path), let known = try? File.read(path), known == text {
+            return
+        }
+
+        _ = try? Directory.create(Path.directory(path), recursive: true)
+        _ = try? File.write(path, text)
     }
 
     static fn describe(_ member: LocalPackage, _ workspace: Workspace) -> String {
@@ -115,7 +151,12 @@ struct PackageBuilder {
                 _ = try? Directory.create(output, recursive: true)
                 let executable = Path.join(output, bin.name + NativeTarget.host.executableSuffix)
                 let target = NativeTarget.host
-                guard let llvmIr = Pipeline.llvmIr(PackageBuilder.program(workspace, member, bin), target) else {
+                let (program, reported) = PackageBuilder.program(workspace, member, bin)
+                for error in reported {
+                    errors.write("\(error)\n")
+                }
+
+                guard let trees = program, let llvmIr = Pipeline.llvmIr(trees, target) else {
                     errors.write("error: could not compile \(member.name)\n")
                     return none
                 }

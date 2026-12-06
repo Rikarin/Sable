@@ -241,8 +241,13 @@ at 58 MB), and the other 21 give its error. On the three largest the
 port (a dev build) took one and a half to four times as long as the C#
 driver's Debug build, measured once each on a shared machine.
 
-Not ported yet, each marked `TODO(#496)`: debug information
-(`LlvmEmitter.Debug.cs`, which `dump ir` does not emit); a plugin unit's
+Debug information (`LlvmEmitter.Debug.cs`, `LlvmEmitterDebug.sb`) is
+ported: `sable build <file> --emit llvm-ir -g` prints the IR with it, as
+the C# driver does (at `-O0` no SIL pass runs, so every local stays in its
+slot), CodeView on Windows and DWARF 5 elsewhere; `tools/selfhost/compare.py
+ir-debug` holds it to the C#'s.
+
+Not ported yet, each marked `TODO(#496)`: a plugin unit's
 imports (`PluginImports`); the rest of `Coverage.cs`; and `-O1` and above,
 whose passes are not ported. Building and linking are Step 5.
 The C# keeps each aggregate's layout in a weak table by the type object;

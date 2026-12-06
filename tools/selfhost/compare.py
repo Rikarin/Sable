@@ -18,6 +18,8 @@ Layers:
     interface     each standard library module's interface
     sil           each program's SIL after every pass (--each-pass)
     ir            each program's LLVM IR
+    ir-debug      each program's LLVM IR with debug information, as
+                  `sable build <file> --emit llvm-ir -g` prints it
 
 Options:
     --reference <sable>   the compiler held to (default: the C# driver's
@@ -50,7 +52,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CORPUS = ["lib", "tests", "examples", "benchmarks", "tools/fuzz"]
-LAYERS = ["tokens", "tree", "symbols", "bound", "diagnostics", "interface", "sil", "ir"]
+LAYERS = ["tokens", "tree", "symbols", "bound", "diagnostics", "interface", "sil", "ir", "ir-debug"]
 
 
 def default_reference():
@@ -84,18 +86,18 @@ def modules():
     return sorted(name for name in os.listdir(os.path.join(ROOT, "lib")) if os.path.isdir(os.path.join(ROOT, "lib", name)))
 
 
-def run(compiler, arguments, generics):
+def run(compiler, arguments, generics, verb="dump"):
     environment = dict(os.environ)
     if generics and generics != "specialised":
         environment["SABLE_GENERICS"] = generics
     else:
         environment.pop("SABLE_GENERICS", None)
-    done = subprocess.run(command(compiler) + ["dump"] + arguments, cwd=ROOT, env=environment, capture_output=True)
+    done = subprocess.run(command(compiler) + [verb] + arguments, cwd=ROOT, env=environment, capture_output=True)
     # 0 is a dump, 1 a dump of what did not compile; anything else is the
     # compiler not running at all, which must not pass for agreement.
     if done.returncode not in (0, 1):
         sys.stderr.write(done.stderr.decode("utf-8", errors="replace"))
-        sys.exit(f"compare: '{compiler} dump {' '.join(arguments[:3])} ...' failed with exit code {done.returncode}")
+        sys.exit(f"compare: '{compiler} {verb} {' '.join(arguments[:3])} ...' failed with exit code {done.returncode}")
     return done.returncode, done.stdout, done.stderr
 
 
@@ -242,9 +244,13 @@ def main(argv):
 
         def dumped(case):
             mode, level, name = case
-            arguments = [layer, name, f"-O{level}", *target] + (["--each-pass"] if layer == "sil" else [])
-            _, a, err_a = run(reference, arguments, mode)
-            _, b, err_b = run(candidate, arguments, mode)
+            if layer == "ir-debug":
+                # The C# driver's 'build --emit llvm-ir -g': no dump prints it.
+                verb, arguments = "build", [name, "--emit", "llvm-ir", "-g", f"-O{level}", *target]
+            else:
+                verb, arguments = "dump", [layer, name, f"-O{level}", *target] + (["--each-pass"] if layer == "sil" else [])
+            _, a, err_a = run(reference, arguments, mode, verb)
+            _, b, err_b = run(candidate, arguments, mode, verb)
             return a + b"\n--- stderr\n" + err_a, b + b"\n--- stderr\n" + err_b
 
         # Each case is two processes of its own: --jobs of them at once,

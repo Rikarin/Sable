@@ -9,8 +9,8 @@ module Compiler.CodeGen
 // a keyword), and '_out' is 'output'. A field whose name a method has is
 // renamed: '_accessState' is 'accessStateMade', '_opaqueMetadata'
 // 'opaqueMetadataFound', '_threadLocalCache' 'threadLocalCacheMade'; and
-// C#'s Continue is 'continueAt' ('continue' is a keyword). Debug information is not ported
-// (LlvmEmitter.Debug.cs): 'debug' is always none and 'dbg' always "".
+// C#'s Continue is 'continueAt' ('continue' is a keyword). The C#'s
+// '_scope' is 'scope' and its 'Debug' 'debug'.
 
 import Compiler.SIL
 import Sable.Collections
@@ -89,10 +89,10 @@ public final class FunctionEmitter {
     var temporaries: Int = 0
     var extraBlocks: Int = 0
 
-    /// The debug scope the instructions being written are in (debug information is not ported).
+    /// The function's subprogram, when there is debug information.
     var scope: String? = none
 
-    /// The '!dbg' every line ends with: always "" (debug information is not ported).
+    /// The '!dbg' attachment for what is being written now.
     var dbg: String = ""
 
     /// The trap site the runtime is told of before a call that may trap.
@@ -1250,9 +1250,10 @@ extension FunctionEmitter {
         return name
     }
 
-    // TODO(#496): debug info (LlvmEmitter.Debug.cs): ScopeNode, the node for
-    // a lexical scope of the function, and Debug, the module's DebugInfo
-    // (LlvmEmitter.cs:3440, 3445).
+    /// The node for a lexical scope of the function (DebugInfo.scope).
+    fn scopeNode(_ scope: Int) -> String => debug!.scope(function, scope, suffix)
+
+    var debug: DebugInfo? => emitter.debug
 
     /// What a parameter's pointer is known to point to for the whole call:
     /// storage the caller lends, or an object it keeps alive. Read before it
@@ -1275,8 +1276,10 @@ extension FunctionEmitter {
     public fn emit() -> String {
         // Every function has a subprogram; one the compiler made, with no
         // source of its own, is artificial, its code all at line 0.
-        // TODO(#496): debug info (LlvmEmitter.Debug.cs): the subprogram
-        // ('scope') and the entry's location ('dbg'), LlvmEmitter.cs:3467.
+        if let info = debug {
+            scope = info.subprogram(function, suffix)
+            dbg = entryLocation
+        }
 
         for i in 0..<function.blocks.count {
             labels[function.blocks[i]] = "bb\(i)"
@@ -1412,8 +1415,95 @@ extension FunctionEmitter {
         // The parameters, for the debugger: each stored in a slot of its
         // own, as clang does at -O0, so that it can be read anywhere in the
         // function and not only while its register still holds it.
-        // TODO(#496): debug info (LlvmEmitter.Debug.cs): each parameter's
-        // slot and its llvm.dbg.declare (LlvmEmitter.cs:3594-3676).
+        if let subprogram = scope, let info = debug {
+            let file = info.fileOf(function)
+            let line = function.sourceFile == none ? 0 : function.line
+            for i in 0..<function.entry.arguments.count {
+                let argument = function.entry.arguments[i]
+                if argument.type == SilType.unit {
+                    continue
+                }
+
+                let slot = "%p\(i).debug"
+                var declarations: (variable: String, expression: String)[>..] = []
+                let pointee = (argument.type as? AddressType)?.pointee ?? argument.type
+                if argument.type == SilType.object, let frame = contextType(argument), frame.isCoroutineFrame {
+                    // An async function's resume function is given its
+                    // frame, where its parameters and locals live across its
+                    // awaits (AsyncLowering): each shown by its own name — a
+                    // local's field is the name and a number — through the
+                    // box of one a closure captures.
+                    for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(frame) {
+                        if fieldName.hasPrefix("$") && !fieldName.hasPrefix("$metadata.") || fieldType == SilType.unit {
+                            continue
+                        }
+
+                        let shown = FunctionEmitter.shownName(fieldName)
+                        // One whose type only metadata knows: its address is in the frame.
+                        if let address = fieldType as? AddressType, SilType.isIndirect(address.pointee) {
+                            let at = fresh()
+                            let loaded = fresh()
+                            entryAllocas.append("  \(at) = getelementptr inbounds i8, ptr %p\(i), i64 \(offset)\n  \(loaded) = load ptr, ptr \(at)\n")
+                            declareDynamic("%p\(i).\(offset).debug", loaded, address.pointee, shown, subprogram, file, line, 0, entryLocation)
+                            continue
+                        }
+
+                        if let inner = LlvmEmitter.boxedType(fieldType), !SilType.isIndirect(inner) {
+                            declarations.append((variable: info.variable(shown, subprogram, file, line, inner), expression: "DW_OP_deref, DW_OP_plus_uconst, \(offset), DW_OP_deref, DW_OP_plus_uconst, \(LlvmEmitter.objectHeaderSize)"))
+                        } else {
+                            declarations.append((variable: info.variable(shown, subprogram, file, line, fieldType), expression: "DW_OP_deref, DW_OP_plus_uconst, \(offset)"))
+                        }
+                    }
+                } else if i < function.parameterNames.count && SilType.isIndirect(pointee) {
+                    // A value whose type only metadata knows, and an inout
+                    // parameter of one: given by address either way.
+                    if !function.parameterNames[i].hasPrefix("$") {
+                        declareDynamic(slot, names[argument]!, pointee, function.parameterNames[i], subprogram, file, line, i + 1, entryLocation)
+                    }
+                } else if i < function.parameterNames.count, let inoutAddress = argument.type as? AddressType, inoutAddress.pointee is StructType || inoutAddress.pointee is ArrayType || inoutAddress.pointee is SliceType, SilType.mentionsOpaque(inoutAddress) {
+                    // So is an inout parameter whose type's name has a type
+                    // parameter in it, shown as the value.
+                    declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, inoutAddress.pointee, i + 1), expression: "DW_OP_deref"))
+                } else if i < function.parameterNames.count && SilType.isInMemory(argument.type) {
+                    // A value held in memory is given by its address.
+                    declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, argument.type, i + 1), expression: "DW_OP_deref"))
+                } else if i < function.parameterNames.count {
+                    declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, argument.type, i + 1), expression: ""))
+                } else if argument.type == SilType.object, let context = contextType(argument) {
+                    if let boxed = LlvmEmitter.boxedType(context), !SilType.isIndirect(boxed) {
+                        // A protocol witness's context is the box an
+                        // existential keeps its value in: that value is its self.
+                        declarations.append((variable: info.variable("self", subprogram, file, line, boxed, i + 1), expression: "DW_OP_deref, DW_OP_plus_uconst, \(LlvmEmitter.objectHeaderSize)"))
+                    } else if context.name.hasSuffix("$context") {
+                        // A closure's: what it captured, each by its own
+                        // name, as if a local — through the box of one
+                        // captured by reference.
+                        for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(context) {
+                            // One whose type only metadata knows is a local of the closure's own code, read from here.
+                            if let array = fieldType as? ArrayType, SilType.isIndirect(array.element), FunctionEmitter.declaresLocal(function, fieldName, array.element) {
+                                continue
+                            }
+
+                            if let inner = LlvmEmitter.boxedType(fieldType), !SilType.isIndirect(inner) {
+                                declarations.append((variable: info.variable(fieldName, subprogram, file, line, inner), expression: "DW_OP_deref, DW_OP_plus_uconst, \(offset), DW_OP_deref, DW_OP_plus_uconst, \(LlvmEmitter.objectHeaderSize)"))
+                            } else {
+                                declarations.append((variable: info.variable(fieldName, subprogram, file, line, fieldType), expression: "DW_OP_deref, DW_OP_plus_uconst, \(offset)"))
+                            }
+                        }
+                    }
+                }
+
+                if declarations.isEmpty {
+                    continue
+                }
+
+                entryAllocas.append(SilType.isInMemory(argument.type) ? "  \(slot) = alloca ptr\n" : "  \(slot) = alloca \(LlvmEmitter.type(argument.type))\(LlvmEmitter.storageAlign(argument.type))\n")
+                entryAllocas.append("  store \(LlvmEmitter.valueType(argument.type)) \(names[argument]!), ptr \(slot)\n")
+                for (variable, expression) in declarations {
+                    entryAllocas.append("  call void @llvm.dbg.declare(metadata ptr \(slot), metadata \(variable), metadata !DIExpression(\(expression)))\(entryLocation)\n")
+                }
+            }
+        }
 
         let body = TextBuilder()
         for block in function.blocks {
@@ -1508,9 +1598,20 @@ extension FunctionEmitter {
         return both
     }
 
-    // TODO(#496): debug info (LlvmEmitter.Debug.cs): DeclareDynamic, a
-    // variable whose type only metadata knows, declared where the function
-    // starts (LlvmEmitter.cs:3754).
+    /// Declares, where the function starts, a variable whose type only
+    /// metadata knows: a slot holding the value's address and its type's
+    /// metadata, so that a debugger reads both at any place in the
+    /// function. The metadata is null where it is not known without asking
+    /// the registry, which a debugger's slot is no reason to.
+    fn declareDynamic(_ slot: String, _ address: String, _ type: SilType, _ variable: String, _ scope: String, _ file: String, _ line: Int, _ argument: Int, _ location: String) {
+        let metadata = (type is OpaqueType || function.sourceFile != none) && metadataAtHand(type, Set<String>()) ? opaqueMetadata(type) : "null"
+        let node = debug!.dynamicVariable(variable, scope, file, line, type, argument)
+        entryAllocas.append("  \(slot) = alloca { ptr, ptr }, align 8\n")
+        entryAllocas.append("  \(slot).metadata = getelementptr inbounds { ptr, ptr }, ptr \(slot), i32 0, i32 1\n")
+        entryAllocas.append("  store ptr \(address), ptr \(slot)\n")
+        entryAllocas.append("  store ptr \(metadata), ptr \(slot).metadata\n")
+        entryAllocas.append("  call void @llvm.dbg.declare(metadata ptr \(slot), metadata \(node), metadata !DIExpression())\(location)\n")
+    }
 
     /// Whether a type's metadata is had or made from what the function has already, asking nothing of the registry.
     fn metadataAtHand(_ type: SilType, _ inside: Set<String>) -> Bool {
@@ -1581,8 +1682,45 @@ extension FunctionEmitter {
         return false
     }
 
-    // TODO(#496): debug info (LlvmEmitter.Debug.cs): EntryLocation, the
-    // '!dbg' attachment for the function's prologue (LlvmEmitter.cs:3791).
+    /// The '!dbg' attachment for the function's prologue: its own line.
+    var entryLocation: String => function.sourceFile == none
+        ? ", !dbg \(debug!.location(0, 0, scope!))"
+        : ", !dbg \(debug!.location(function.line, 1, scope!))"
+
+    /// The variable a field of an async function's frame is: a local's
+    /// field is its name, '$' and a number.
+    static fn shownName(_ fieldName: String) -> String {
+        let bytes = fieldName.utf8Bytes()
+        var cut = bytes.count - 1
+        while cut >= 0 && bytes[cut] != 0x24 {
+            cut -= 1
+        }
+
+        if cut <= 0 {
+            return fieldName
+        }
+
+        for i in (cut + 1)..<bytes.count {
+            if bytes[i] < 0x30 || bytes[i] > 0x39 {
+                return fieldName
+            }
+        }
+
+        return String.fromUtf8Lossy(bytes[0..<cut])
+    }
+
+    /// Whether the function has a slot of 'element' for its local 'name'.
+    static fn declaresLocal(_ function: SilFunction, _ name: String, _ element: SilType) -> Bool {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let alloc = instruction as? AllocStackInst, alloc.variableName == name, alloc.elementType == element {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
 
     /// The class a closure's context is, from the cast its code starts with; or none.
     fn contextType(_ context: SilArgument) -> ClassType? {

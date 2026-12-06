@@ -196,7 +196,7 @@ public static class PackageBuilder {
     /// <summary>A file parsed with its package's options, for <paramref name="target" /> (this machine when null).</summary>
     static SyntaxTree Parse(SourceFile source, bool optimise, NativeTarget? target = null) {
         var options = target is null ? source.Options : source.Options.ForTarget(target.Os, target.Arch, target.MinimumOs);
-        return SyntaxTree.Parse(new SourceText(File.ReadAllText(source.Path), source.Name), Pipeline.ParseOptionsFor(optimise, options));
+        return SyntaxTree.Parse(new SourceText(File.ReadAllText(source.Path), source.Name) { Directory = Commands.BuildCommand.DirectoryOf(source.Path) }, Pipeline.ParseOptionsFor(optimise, options));
     }
 
     /// <summary>A file, then what the generators wrote for it.</summary>
@@ -206,7 +206,7 @@ public static class PackageBuilder {
     /// <summary>A file parsed as <see cref="Parse(PackageGraph, ResolvedPackage, string, bool)" /> parses it, when something first asks for its nodes.</summary>
     internal static SyntaxTree Deferred(PackageGraph graph, ResolvedPackage package, string file, bool optimise) {
         var source = SourceOf(graph, package, file);
-        return SyntaxTree.Deferred(new SourceText(File.ReadAllText(source.Path), source.Name), Pipeline.ParseOptionsFor(optimise, source.Options));
+        return SyntaxTree.Deferred(new SourceText(File.ReadAllText(source.Path), source.Name) { Directory = Commands.BuildCommand.DirectoryOf(source.Path) }, Pipeline.ParseOptionsFor(optimise, source.Options));
     }
 
     /// <summary>A file of a package, then each file the generators wrote for it, as the package's.</summary>

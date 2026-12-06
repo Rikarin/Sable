@@ -209,6 +209,24 @@ public sealed class CliTests {
     }
 
     [Fact]
+    public void APackagesEmbedsAreFoundWhenItIsCheckedAsWhenItIsBuilt() {
+        // 'sable check' of a package parsed its files with no directory, so
+        // every '#embed' in it was S3690 where 'sable run' read the file (#496).
+        using var fixture = new PackageFixture();
+        var package = fixture.Package("app", "app", "0.1.0", "",
+            ("src/res/a.txt", "embedded"),
+            ("src/main.sb", "module Main\n\nlet text: String = #embed(\"res/a.txt\")\n\nfn main() {\n    print(text)\n}\n"));
+
+        var checkedPackage = SableProcess.Run(package, fixture.Home, "check");
+        Assert.True(checkedPackage.ExitCode == 0, checkedPackage.Errors);
+        Assert.DoesNotContain("S3690", checkedPackage.Errors, StringComparison.Ordinal);
+
+        var ran = SableProcess.Run(package, fixture.Home, "run");
+        Assert.True(ran.ExitCode == 0, ran.Errors);
+        Assert.StartsWith("embedded\n", ran.Output.ReplaceLineEndings("\n"), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void DumpIsTheSameWhateverTheCacheHeld() {
         // The first build in a cache checks and lowers the standard library
         // whole; 'sable dump' is the same from a cold cache as from a warm one (#496).

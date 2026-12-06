@@ -237,8 +237,9 @@ The port answers `sable dump ir <file>` at `-O0`, as the C# driver does.
 Where it stands: of the 37 programs in `tests/corpus`, `tests/programs`
 and `examples`, the 16 that have an entry point give byte for byte the C#
 driver's IR (54,033 functions, the largest examples/10-orders-controllers
-at 58 MB), and the other 21 give its error. The port takes about one and a half times as
-long as the C# Debug build on the largest.
+at 58 MB), and the other 21 give its error. On the three largest the
+port (a dev build) took one and a half to four times as long as the C#
+driver's Debug build, measured once each on a shared machine.
 
 Not ported yet, each marked `TODO(#496)`: debug information
 (`LlvmEmitter.Debug.cs`, which `dump ir` does not emit); a plugin unit's

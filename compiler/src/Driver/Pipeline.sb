@@ -5,11 +5,8 @@ module Main
 //
 // TODO(#496): not ported: the library's own bodies checked where the
 // program reaches into it (Library.CheckFor gives no check: the library's
-// files are taken to check cleanly); '--deny-reflection', exclusivity and overflow
-// checks turned off, ARC checks, call profiles and a library's build (no
-// entry point).
+// files are taken to check cleanly); call profiles.
 
-import Compiler.CodeGen
 import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
@@ -65,6 +62,20 @@ struct Pipeline {
         return texts
     }
 
+    /// Errors, each a line as 'sable dump' writes them; or, for a build, each
+    /// a paragraph and then the hint at 'sable explain' (BuildCommand.Report).
+    static fn report(_ lines: String[>..], _ paragraphs: Bool) {
+        var errors = StandardError()
+        let end = paragraphs ? Platform.newline + Platform.newline : Platform.newline
+        for line in lines {
+            errors.write(line + end)
+        }
+
+        if paragraphs {
+            DiagnosticDocs.writeHint(lines)
+        }
+    }
+
     /// The program lowered to SIL at 'optLevel': the standard library lowered only
     /// where the program reaches it, verified, its unreachable functions
     /// gone, then the passes of its opt-level. The first file is where the entry
@@ -77,7 +88,30 @@ struct Pipeline {
     /// its slot, where the debug information says it is. The files whose
     /// text it carries are left in 'embedded'. 'profile': a profile's pass
     /// (CallProfile.sb), run among the opt-level's (SilPassManager.forLevel).
-    static fn compile(_ given: SourceFile[>..], _ eachPass: Bool, optLevel: String = "0", printing: Bool = true, debug: Bool = false, profile: (any SilPass)? = none) -> (String, SilModule?, Bool) {
+    ///
+    /// The rest are the C#'s: 'checkExclusivity' keeps the dynamic
+    /// exclusivity checks, 'checkOverflow' false makes the arithmetic wrap
+    /// (WrappingArithmetic), 'checkArc' a profile's 'arc-checks',
+    /// 'denyReflection' '--deny-reflection', and 'library' a library C
+    /// links: no entry point, lowered whole from its exports. 'paragraphs':
+    /// the errors as a build reports them (Pipeline.report).
+    static fn compile(
+        _ given: SourceFile[>..],
+        _ eachPass: Bool,
+        optLevel: String = "0",
+        printing: Bool = true,
+        debug: Bool = false,
+        checkExclusivity: Bool = true,
+        checkOverflow: Bool = true,
+        checkArc: Bool = false,
+        denyReflection: Bool = false,
+        library: Bool = false,
+        paragraphs: Bool = false,
+        profile: (any SilPass)? = none
+    ) -> (String, SilModule?, Bool) {
+        // Each error a line, as 'sable dump' writes them; or a paragraph, as
+        // a build reports them (BuildCommand.Report).
+        let end = paragraphs ? Platform.newline + Platform.newline : Platform.newline
         // Lowering for an optimised build ('SilGen.UseOptimised'), until
         // the compile is done.
         let optimisedBefore = SilGen.useOptimised(optLevel != "0")
@@ -92,10 +126,7 @@ struct Pipeline {
         // (Pipeline.Compile).
         let (program, reported, _) = LibraryGenerators.expand(given)
         if !reported.isEmpty {
-            for error in reported {
-                errors.write("\(error)\(Platform.newline)")
-            }
-
+            Pipeline.report(reported, paragraphs)
             return ("", none, true)
         }
 
@@ -106,7 +137,6 @@ struct Pipeline {
             Pipeline.embedded = Pipeline.embeddedSources(files, program)
         }
 
-        var failed = false
         // The program's bodies, and every signature, bound and checked, as
         // the C#'s asking for every diagnostic binds them
         // (GetAllDiagnosticsByFile, the library's bodies left out): what an
@@ -115,50 +145,51 @@ struct Pipeline {
             program.contains(where: { $0 === file })
         })
 
-        for error in Pipeline.formatted(checked, program) {
-            errors.write("\(error)\(Platform.newline)")
-            failed = true
-        }
-
-        if failed {
+        let checkErrors = Pipeline.formatted(checked, program)
+        if !checkErrors.isEmpty {
+            Pipeline.report(checkErrors, paragraphs)
             return ("", none, true)
         }
 
         // A program that reaches into the library (Library.CheckFor gives no
         // check) has it lowered whole, its unreachable functions dropped
         // after; any other only where the program reaches it.
-        let onDemand: ((SourceFile) -> Bool)? = compilation.reachesIntoLibrary(program) ? none : { file in
+        let onDemand: ((SourceFile) -> Bool)? = library || compilation.reachesIntoLibrary(program) ? none : { file in
             !program.contains(where: { $0 === file })
         }
 
-        let (silModule, diagnostics) = SilGen.lowerByFile(compilation, onDemand: onDemand)
-        for error in Pipeline.formatted(diagnostics, program) {
-            errors.write("\(error)\(Platform.newline)")
-            failed = true
+        let (silModule, diagnostics) = library ? SilGen.lowerLibraryByFile(compilation, denyReflection: denyReflection) : SilGen.lowerByFile(compilation, denyReflection: denyReflection, onDemand: onDemand)
+        silModule.checkExclusivity = checkExclusivity
+        silModule.checkArc = checkArc
+        if !checkOverflow {
+            WrappingArithmetic.apply(silModule)
         }
 
-        if failed {
+        let loweringErrors = Pipeline.formatted(diagnostics, program)
+        if !loweringErrors.isEmpty {
+            Pipeline.report(loweringErrors, paragraphs)
             return ("", none, true)
         }
 
         let problems = SilVerifier.verify(silModule)
         if !problems.isEmpty {
             for problem in problems {
-                errors.write("internal error: SIL verification failed: \(problem)\(Platform.newline)")
+                errors.write("internal error: SIL verification failed: \(problem)\(end)")
             }
 
             return ("", none, true)
         }
 
-        if silModule.entryPoint == none {
-            errors.write("error: no entry point: mark a function '@main' or name one 'main'\(Platform.newline)")
+        if silModule.entryPoint == none && !library {
+            Pipeline.report(["error: no entry point: mark a function '@main' or name one 'main'"], paragraphs)
             return ("", none, true)
         }
 
         // The SIL passes the opt-level asks for, over what the program can
         // reach. An unoptimised debug build keeps every local in its slot,
-        // where the debug information says it is.
-        if debug {
+        // where the debug information says it is; an optimised one runs
+        // them as any other, and the debugger sees what they leave.
+        if debug && optLevel == "0" {
             if printing {
                 output.append(SilPrinter.print(silModule))
             }
@@ -178,7 +209,7 @@ struct Pipeline {
                 output.append(SilPrinter.print(passed))
             } : none)
         } catch {
-            errors.write("internal error: \(error)\(Platform.newline)")
+            errors.write("internal error: \(error)\(end)")
             return (output.build(), none, true)
         }
 
@@ -211,20 +242,5 @@ struct Pipeline {
         }
 
         return sources
-    }
-
-    /// The program's LLVM IR at -O0 for 'target', without the target's
-    /// header; none, the errors written, when it does not compile.
-    static fn llvmIr(_ program: SourceFile[>..], _ target: NativeTarget) -> String? {
-        let (_, compiled, failed) = Pipeline.compile(program, false, printing: false)
-        if failed {
-            return none
-        }
-
-        guard let silModule = compiled else {
-            return none
-        }
-
-        return LlvmEmitter.emit(silModule, target: target)
     }
 }

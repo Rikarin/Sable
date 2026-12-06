@@ -20,6 +20,11 @@ Layers:
     ir            each program's LLVM IR
     ir-debug      each program's LLVM IR with debug information, as
                   `sable build <file> --emit llvm-ir -g` prints it
+    build-ir      each program's LLVM IR as `sable build <file> --emit
+                  llvm-ir` prints it: exclusivity checks off above -O0, and
+                  the build's options (--target, --flag)
+    build-sil     each program's SIL as `sable build <file> --emit sil`
+                  prints it
 
 Options:
     --reference <sable>   the compiler held to (default: the C# driver's
@@ -31,6 +36,8 @@ Options:
     --generics <modes>    comma-separated SABLE_GENERICS modes for sil, ir and
                           interface (default specialised,unspecialised)
     --target <triple>     the target files are parsed and built for
+    --flag <option>       ir-debug, build-ir and build-sil: one more option
+                          of 'sable build' (repeatable): --flag=--deny-reflection
     --keep-going          compare everything and count, rather than stopping
                           at the first difference
     --batch <n>           files given to one run of tokens, tree, symbols, bound or diagnostics
@@ -52,7 +59,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CORPUS = ["lib", "tests", "examples", "benchmarks", "tools/fuzz"]
-LAYERS = ["tokens", "tree", "symbols", "bound", "diagnostics", "interface", "sil", "ir", "ir-debug"]
+LAYERS = ["tokens", "tree", "symbols", "bound", "diagnostics", "interface", "sil", "ir", "ir-debug", "build-ir", "build-sil"]
 
 
 def default_reference():
@@ -173,6 +180,7 @@ def main(argv):
     levels = ["0", "2"]
     generics = ["specialised", "unspecialised"]
     target = []
+    flags = []
     keep_going = False
     batch = 200
     jobs = 1
@@ -191,6 +199,10 @@ def main(argv):
             generics, i = value.split(","), i + 1
         elif option == "--target" and value:
             target, i = ["--target", value], i + 1
+        elif option.startswith("--flag="):
+            flags.append(option[len("--flag="):])
+        elif option == "--flag" and value:
+            flags, i = flags + [value], i + 1
         elif option == "--batch" and value:
             batch, i = int(value), i + 1
         elif option == "--jobs" and value:
@@ -246,11 +258,18 @@ def main(argv):
             mode, level, name = case
             if layer == "ir-debug":
                 # The C# driver's 'build --emit llvm-ir -g': no dump prints it.
-                verb, arguments = "build", [name, "--emit", "llvm-ir", "-g", f"-O{level}", *target]
+                verb, arguments = "build", [name, "--emit", "llvm-ir", "-g", f"-O{level}", *target, *flags]
+            elif layer in ("build-ir", "build-sil"):
+                verb, arguments = "build", [name, "--emit", "llvm-ir" if layer == "build-ir" else "sil", f"-O{level}", *target, *flags]
             else:
                 verb, arguments = "dump", [layer, name, f"-O{level}", *target] + (["--each-pass"] if layer == "sil" else [])
             _, a, err_a = run(reference, arguments, mode, verb)
             _, b, err_b = run(candidate, arguments, mode, verb)
+            if verb == "build" and a != b:
+                # The C#'s first build in a cache checks and lowers the
+                # library whole (LibraryCheck), and its output has more of
+                # the library than the next one's: build it again.
+                _, a, err_a = run(reference, arguments, mode, verb)
             return a + b"\n--- stderr\n" + err_a, b + b"\n--- stderr\n" + err_b
 
         # Each case is two processes of its own: --jobs of them at once,

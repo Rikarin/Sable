@@ -215,9 +215,10 @@ are kept there too. `sable test` runs a package's generator snapshot cases
 generators alone nothing else. `tools/selfhost/gencmp.py` builds ten
 packages copied from `SourceGeneratorTests.cs` (and `examples/06-shop`
 twice) with both drivers: nine give the same output, exit status and
-generated files; in the tenth (attributes misplaced) the errors that have no
-place are written without the empty line the C# package build puts after
-each (`Pipeline.compile` writes them as a file's build does).
+generated files, the hint at `sable explain` and `+ debuginfo` included;
+in the tenth (attributes misplaced) the C#'s incremental build writes the
+errors with no excerpt of the source, which the port's whole build
+writes.
 
 Not ported yet, each marked `TODO(#496)` where it goes: the check of the
 library's bodies in `Library.CheckFor` (the port decides as the C# does
@@ -348,14 +349,32 @@ program's IR compiled and linked with it by clang, as on the C#'s
 optimised path. The macOS, Linux, WASI and browser branches are ported
 but have been run only on Windows so far.
 
-`sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj] [-O0]` and
-`sable run <file.sb> [-- <arguments>]` (`compiler/src/Driver`) build a
-file; without one they build the package found from the current
-directory (`Packages/`: the manifest, `package.sb` evaluated by the SIL
-interpreter into its canonical TOML and cached in
-`$SABLE_HOME/manifests`, or `sable.toml`; `-p`, `--bin`, `--features`,
-`--no-default-features`, `--all-features`, `--locked`, `--`), each
-binary to `target/dev/`.
+`sable build <file.sb>` and `sable run <file.sb> [-- <arguments>]`
+(`compiler/src/Driver/BuildCommand.sb`) build a file, with the C#'s
+options and usage text: `-o`, `--emit sil|llvm-ir|obj|staticlib|dylib`,
+`-O0` … `-Oz` (default `-O2`, or `-O0` with `-g` and no level: the
+level's SIL passes run in the build, `Pipeline.compile` taking the C#'s
+exclusivity, overflow, ARC, reflection and library settings), `-g`,
+`--exclusivity=checked|unchecked`, `--target`, `--min-os`
+(`MinimumOs.sb`), `--sysroot`, `--runtime`, `--deny-reflection` and
+`--deny-unsafe` (`PipelineDenied.sb`: S3472, and S3451 under the minimal
+runtime profile), `--profile-generate[=<file>]` and `--profile-use
+<file>` (`CallProfile.sb`'s passes); errors are each followed by an empty line, then the
+hint at `sable explain` (`DiagnosticDocs.writeHint`). Without a file they
+build the package found from the current directory (`Packages/`: the
+manifest, `package.sb` evaluated by the SIL interpreter into its
+canonical TOML and cached in `$SABLE_HOME/manifests`, or `sable.toml`;
+`-p`, `--bin`, `--features`, `--no-default-features`, `--all-features`,
+`--locked`, `--`, `--release`, `--profile`, `--target`, `--min-os`,
+`--sysroot`, `--runtime`, `--deny-reflection`, `--deny-unsafe`), each
+binary to `target/<profile>/` (`target/<triple>/<profile>/` for another
+machine), with the profile's settings (the manifest's `Profile`: the dev
+profile's debug information; opt-level, exclusivity, overflow-checks,
+arc-checks, leak-check, lto, strip, rpath), the root manifest's
+`[targets.<triple>]` (min-os, reflection, runtime) and the packages'
+`[platforms]`. The options every command takes (`GlobalOptions.sb`:
+`-q`, `-v`, `--color`, `--message-format`, `-j`, `--offline`) are taken
+from anywhere before `--`.
 
 The package model's local side is ported (`compiler/src/Driver/Packages`,
 a file to each C# file): TOML whole (multi-line strings, dates and times,
@@ -375,23 +394,47 @@ there is unavailable as the C#'s is, one that is there and a git
 dependency are refused, saying so.
 
 Where it stands, on Windows x86_64 (`buildcmp.py`, kept beside
-`ircmp.py`: each program built by the C# driver at `-O0` and by the port,
-both run with no arguments and no input, stdout, stderr and exit status
-compared): of the 17 programs of `examples`, `tests/corpus` and
-`tests/programs` with an entry point, 15 give the same output, exit
-status included, the servers among them (each serves loopback and is its
-own client); `examples/04-async-service` gives what the C#-built one does
-but for which worker took which request, which differs between two runs
-of the C#-built one too; `examples/08-traceroute` is built by neither
-(S3004). A package of a library and two binaries builds to the same
-programs as the C# builds, and `sable run --bin` runs one.
+`ircmp.py`: each program built by the C# driver and by the port at `-O0`
+and `-O2`, both run with no arguments and no input, stdout, stderr and
+exit status compared, or the build's errors): of the 23 files of
+`examples`, `tests/corpus` and `tests/programs` with an entry point, 36
+of 46 builds give the same, exit status included, the servers among
+them (each serves loopback and is its own client).
+`examples/04-async-service` gives what the C#-built one does but for
+which worker took which request, which differs between two runs of the
+C#-built one too. Four files do not build with either: the port did not
+write the C#'s hint after the errors (`08-traceroute`, S3004, and
+`browser-canvas`, S3223) and gave S2006 after the other errors rather
+than before (`jolt-falling-boxes` and `vulkan-triangle`, built alone),
+both since mended (`build-ir` above); at `-O0`, where the C# builds
+separately, the C# writes the errors with no excerpt of the source. A package of a library and two binaries builds
+to the same programs as the C# builds, and `sable run --bin` runs one.
+
+The options are held to the C#'s by `compare.py build-ir` (`sable build
+<file> --emit llvm-ir` at each level, with `--target` and `--flag`):
+the 50 files of `examples`, `tests/programs` and `tests/corpus` give the
+C#'s IR or its errors byte for byte, hint included, at `-O0` and `-O2`
+(100 of 100); before the hint and the diagnostics' order were mended,
+`-O1`, `-O3`, `-Os` and `-Oz` gave the C#'s on every file that compiles.
+On `examples/01-hello` and `02-shapes`, the IR for
+`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+`arm64-apple-macosx` and `wasm32-wasi` at `-O0` and `-O2` is the C#'s, as
+is the IR with `--min-os`, `--deny-reflection` and `--exclusivity`, the
+SIL of `--emit sil -O3`, and a library's `staticlib` and `dylib`.
+`--profile-generate` and `--profile-use` (on `examples/02-shapes`,
+`06-shop` and `tests/programs/json` at `-O2`) give the C#'s IR, programs
+that write the same profile, and the same IR from the C#'s profile; their
+errors are the C#'s. The usage text and the errors of `--target`,
+`--min-os`, `--runtime`, `--profile` and `--color` are the C#'s, as is a
+package's run under `--release`, `-q`, `-j` and a profile of its own
+(overflow checks off, leak check on).
 
 Packages (`packagecmp.py`: each case's packages written twice, the same
 `sable tree`, `build` and `run` commands run in them by the C# driver and
 by the port, each with its own `$SABLE_HOME` and a registry that is not
 there; stdout, stderr and exit status, the lock files left and the
 canonical TOML of the `package.sb` manifests compared), on Windows
-x86_64: 53 of 54 cases agree: path dependencies, a workspace of members
+x86_64: all 54 cases agree: path dependencies, a workspace of members
 found by glob and `exclude`, run from a member's subdirectory and from
 the root, `-p`, features on, off, from the command line and weak ones, a
 dependency cycle, `--locked` with a lock file that fits and one that is
@@ -400,10 +443,7 @@ PubGrub explanation), manifest warnings, 25 manifests with TOML or
 manifest errors, `package.sb` and `workspace.sb` (their canonical TOML
 too) with and without errors, effects among them, a package of only a
 library, several binaries and `src/bin/`; each program built ran to the
-same output. The one that differs is a dependency's type error in a
-binary's build: the port writes the error as `sable build <file>` does,
-not followed by an empty line and the `sable explain` hint as the C#'s
-incremental build does (the error itself is the same).
+same output.
 
 The port builds itself: in `compiler/`, the port the C# driver built
 (stage 1, copied aside) runs `sable build`, which wrote stage 2 to
@@ -430,25 +470,27 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
   included, each time. The output is the same; a small program's build
   takes several seconds more than the C# Debug driver's, and the times of
   the larger ones were not measured apart from the C#'s warm caches.
-- The default level is `-O0` (the C#'s is `-O2`), and `-O1` and above,
-  `-g` and the dev profile's debug information, `--release` and
-  `--profile`, `--target`, `--min-os`, `--sysroot`, `--runtime`,
-  `--deny-reflection`, `--deny-unsafe`, `--exclusivity`, the other `--emit`
-  kinds, `--shared`, plugins, hot reload, profile-guided builds and
-  coverage are refused.
+- `--shared`, `--plugin-host`, `--hot`, `--emit plugin|patch` and
+  `--vectorize-report` are refused; so are an iOS app bundle and running a program for another
+  machine (`DeviceRun`: a phone, wasmtime, Node), coloured diagnostics
+  and `--message-format json`. `-j` is taken and has no effect. The
+  compiler's warnings are not written.
+- A package is compiled whole in every profile; the C# compiles a
+  profile without `lto = "fat"` or `codegen-units = 1` a package a unit
+  (the library optimised even in a dev build), so its programs behave
+  the same but their code differs.
+- `Toolchains.cs` (a workspace's pinned toolchain, `sable toolchain`)
+  and `Sysroots.cs` (`sable target add`) are not ported.
 - Packages: reading a registry (`Registry`, `HttpRegistry`, the index,
   signatures, archives) and fetching its packages' sources into the cache
   or `vendor/` (`SourceStore`, `PackageCache`), git dependencies
   (`GitSource`), credentials, `--offline`; dependencies' generators (a
   dependency with any is refused), build scripts (a graph with one is
   refused), native libraries (`[lib] kind`, refused), lint plugins
-  (refused), the platforms' oldest versions checked against `--min-os`,
-  `--timings`, the compiler's warnings of a package of only a library; a
-  binary's errors are not yet each followed by an empty line and the
-  `sable explain` hint, as the C#'s incremental build reports them;
-  `sable check`, `test` (but for generator snapshots), `fix`, `add`,
-  `remove`, `update`, `publish`, `install`, `new`, `init`, `clean` and the
-  other package commands; the language server's projects
+  (refused), `--timings`, the compiler's warnings of a package of only a
+  library; `sable check`, `test` (but for generator snapshots), `fix`,
+  `add`, `remove`, `update`, `publish`, `install`, `new`, `init`, `clean`
+  and the other package commands; the language server's projects
   (`LanguageProjects`); the cache's pruning (`sable cache`) and the
   prebuilt entries a release carries.
 - `EmbeddedFiles.Fingerprint` (no unit is kept between builds yet).

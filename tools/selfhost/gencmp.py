@@ -14,10 +14,7 @@ compiler ('sable run', 'sable test', 'sable test --bless'), and compares
 what each wrote to standard output and standard error, its exit status,
 and the files under 'target/generated/' and 'generators/tests/'.
 
-Left out of the comparison, as the port does not write them yet: the
-hint 'sable explain' after diagnostics (DiagnosticDocs.WriteHint), the
-'+ debuginfo' of the dev profile's line, the times, and the separator
-in the path of 'Running' (the port's Workspace.relative writes '/'). The reference
+Left out of the comparison: the times. The reference
 is the C# driver (default src/Sable.Driver/bin/Debug/net11.0/sable, or
 $SABLE_REFERENCE).
 
@@ -128,9 +125,6 @@ COMMANDS = {
 def normalise(text):
     text = text.replace("\r\n", "\n")
     text = re.sub(r"in [0-9]+\.[0-9]+s", "in Xs", text)
-    text = text.replace("[unoptimised + debuginfo]", "[unoptimised]")
-    text = re.sub(r"Running `[^`]*`", lambda m: m.group(0).replace("\\", "/"), text)
-    text = re.sub(r"note: 'sable explain [^\n]*\n\n", "", text)
     return text
 
 

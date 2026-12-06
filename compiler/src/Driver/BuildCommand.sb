@@ -10,18 +10,12 @@ module Main
 // - the C# builds an unoptimised file separately (BuildSeparately: the file
 //   a unit of its own, linked against the standard library's archive in
 //   the build cache, IncrementalBuild); this compiles it whole, the library
-//   with it, as the C# does an optimised build, at -O0;
-// - optimisation levels above -O0 (their SIL passes are not ported): the
-//   C#'s default is -O2, this one's -O0;
-// - '--target' and '--min-os' (the library's
-//   parse options and the targets' sysroots), '--sysroot', '--runtime',
-//   '--deny-reflection', '--deny-unsafe', '--vectorize-report', '--shared',
-//   '--plugin-host', '--hot', '--emit staticlib|dylib|plugin|patch',
-//   '--profile-generate', '--profile-use', '--exclusivity=': each is
-//   parsed and refused with a message;
-// - an iOS app bundle and a program run on a device (DeviceRun); 'sable
-//   run --hot';
-// - diagnostics' hints (DiagnosticDocs.WriteHint).
+//   with it, as the C# does an optimised build;
+// - '--shared', '--plugin-host', '--hot', '--emit plugin|patch' (plugins
+//   and hot reload) and '--vectorize-report': each is refused, saying so;
+// - an iOS app bundle and a program run on a device, by wasmtime or by
+//   Node (DeviceRun): refused, saying so; 'sable run --hot';
+// - the compiler's warnings.
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -43,6 +37,27 @@ struct BuildOptions {
     var exclusivity: Bool?
     var programArguments: String[>..]
 
+    /// What to build for: none for this machine.
+    var target: NativeTarget? = none
+
+    var sysroot: String? = none
+
+    /// '--deny-reflection' (docs/06 §6.1).
+    var denyReflection: Bool = false
+
+    /// '--deny-unsafe' (SYNTAX.md §23).
+    var denyUnsafe: Bool = false
+
+    /// '--runtime': the runtime profile (docs/06 §6.1).
+    var runtime: RuntimeProfile = .Full
+
+    /// '--profile-generate': the file the program writes its counts to, or
+    /// "" for the default.
+    var profileGenerate: String? = none
+
+    /// '--profile-use': the profile to guess calls' callees from.
+    var profileUse: String? = none
+
     var optimise: Bool => optLevel != "0"
 
     /// What clang is asked for.
@@ -51,6 +66,9 @@ struct BuildOptions {
             var options = NativeOptions()
             options.optLevel = optLevel
             options.debugInfo = debug
+            options.target = target
+            options.sysroot = sysroot
+            options.runtime = runtime
             return options
         }
     }
@@ -58,23 +76,86 @@ struct BuildOptions {
 
 struct BuildCommand {
     static var usage: String => """
-        usage: sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj] [-O0] [-g]
+        usage: sable build [--release] [--features <a,b>] [-p <package>] [--bin <name>]
+               sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj|staticlib|dylib|plugin|patch] [-O0|-O1|-O2|-O3|-Os|-Oz] [-g] [--exclusivity=checked|unchecked]
+                                     [--target <triple>] [--min-os <version>] [--sysroot <dir>] [--runtime minimal|standard|full]
+                                     [--deny-reflection] [--deny-unsafe] [--vectorize-report] [--shared <file>] [--plugin-host] [--hot]
+                                     [--profile-generate[=<file>] | --profile-use <file>]
+
+        Without a file, builds the package in this directory or the nearest above it (sable.toml).
+          --release, -r            the release profile (default: dev); output in target/<profile>/
+          --profile <name>         the manifest's profile of that name: dev, release, or one of its own
+          --features <a,b>         turn on these features of the package
+          --no-default-features    leave its default features off
+          --all-features           turn on every feature
+          -p, --package <name>     the workspace member to build (default: the one you are in, else all)
+          --bin <name>             only this binary
+          --locked                 fail rather than change sable.lock
+          --timings                print the time each phase of the build took
+          --target <triple>        build for another machine (aarch64-unknown-linux-gnu, x86_64-apple-darwin,
+                                   ...); output in target/<triple>/<profile>/
+          --min-os <version>       the oldest version of the target's system to build for, "14" (also
+                                   [targets.<triple>] min-os, and the manifest's platforms)
+          --sysroot <dir>          where the target's C library is (default: $SABLE_HOME/sysroots/<triple>,
+                                   or for WASI, wasi-sdk's or wasi-libc's where they are installed)
+          --runtime <profile>      the runtime profile: minimal, standard or full (the default; also
+                                   [targets.<triple>] runtime); what a smaller one leaves out is an
+                                   error where the workspace's own packages use it (S3451)
+          --deny-reflection        carry no reflection (also [targets.<triple>] reflection = false)
+          --deny-unsafe            fail on any 'unsafe' block or 'unsafe fn' in the workspace's own
+                                   packages (S3472); dependencies may use 'unsafe'
+        With a file, builds just that file:
 
           -o <output>        the executable's name (default: the file's)
           --emit sil         print the verified SIL instead of building
           --emit llvm-ir     print the LLVM IR instead of building
           --emit obj         write the program's object file (<output>.o), without the runtime or a link
-          -O0                the optimisation level: -O0 alone is ported (and the default)
-          -g                 build with debug information, for lldb
-
-        Without a file, builds the package in this directory or the nearest above it (package.sb).
+          --emit staticlib   build a static library C links (libname.a, name.lib on Windows): no entry
+                             point; C calls the @export functions, and the globals are set up as it loads
+          --emit dylib       the same as a shared library (libname.dylib, libname.so, name.dll)
+          --emit plugin      a plugin: a shared library a program built with --plugin-host loads as it
+                             runs (PluginContext), on that program's runtime
+          --shared <file>    a file of a module a plugin and its program share, compiled in, its
+                             interface checked as the plugin is loaded; given to both (repeatable)
+          --plugin-host      a program that loads plugins: its runtime's symbols kept, for them
+          --hot              a program whose functions a patch replaces as it runs (HotReload)
+          --emit patch       a patch of such a program: its file built again, only bodies changed
+          --vectorize-report say, for each loop by its place in the source, whether LLVM's loop
+                             vectoriser vectorised it in an optimised build, and if not, why not
+          -O0 ... -O3        the optimisation level, clang's and the SIL passes' (default -O2);
+          -Os, -Oz           -Os and -Oz optimise for size
+          -g                 build with debug information, for lldb: at -O0 unless a level is given,
+                             so that every variable is where the debugger looks
+          --exclusivity=...  keep the dynamic exclusivity checks, or drop them; by default
+                             kept in a debug or -O0 build, dropped in an optimised one
+          --target <triple>  build for another machine: aarch64-unknown-linux-gnu, x86_64-apple-darwin,
+                             x86_64-pc-windows-msvc, wasm32-wasi, wasm32-browser (with sable.mjs, the
+                             page's loader, beside it), arm64-apple-ios-simulator (also written out as
+                             <output>.app, signed ad hoc), aarch64-linux-android, ...
+                             (default: this one)
+          --min-os <v>       the oldest version of the target's system to build for, "14" or
+                             "10.0.19041" (default: macOS 13, Windows 10; or the triple's own,
+                             arm64-apple-macosx14.0): what @available is checked against
+          --sysroot <dir>    where the target's C library is (default: $SABLE_HOME/sysroots/<triple>,
+                             or for WASI, wasi-sdk's or wasi-libc's where they are installed)
+          --runtime <p>      the runtime profile: minimal, standard or full (the default); what a
+                             smaller one leaves out is an error where the file uses it (S3451)
+          --deny-reflection  carry no reflection: Mirror and TypeInfo are errors (S3450), and the
+                             runtime's field descriptors have no names
+          --deny-unsafe      fail on any 'unsafe' block or 'unsafe fn' in the file (S3472)
+          --profile-generate count, as the program runs, which function each call through a vtable,
+                             a witness table or a closure reaches; written as it ends to the file
+                             given, or <output>.sableprof, or where SABLE_PROFILE_FILE says
+          --profile-use <f>  test for, and call directly, the function such a call reached nearly
+                             always in the profile <f>; a call the profile does not know is left
         """
 
-    /// A line on standard error: main.sb's 'printFailure', which the
-    /// entry file keeps to itself.
+    /// A line on standard error, as the C#'s Console.Error.WriteLine
+    /// writes it: main.sb's 'printFailure', which the entry file keeps to
+    /// itself.
     static fn fail(_ message: String) {
         var errors = StandardError()
-        errors.write(message + "\n")
+        errors.write(message + Platform.newline)
     }
 
     /// What the C# takes and this compiler does not build yet: refused,
@@ -84,18 +165,30 @@ struct BuildCommand {
         return 1
     }
 
-    /// The options; none for a command line that is not one, or an error
-    /// code for one asking for what is not ported.
+    /// The options; none for a command line that is not one (having said
+    /// why, where the C# says it), or an error code for one asking for what
+    /// is not ported.
     static fn parse(_ args: String[>..], takesProgramArguments: Bool) -> (BuildOptions?, Int?) {
         var input: String? = none
         var output: String? = none
         var emit: String? = none
         var level: String? = none
         var debug = false
+        var exclusivity: Bool? = none
+        var triple: String? = none
+        var minimumOs: String? = none
+        var sysroot: String? = none
+        var denyReflection = false
+        var denyUnsafe = false
+        var runtime: String? = none
+        var profileGenerate: String? = none
+        var profileUse: String? = none
+        var unportedFlag: String? = none
         var arguments: String[>..] = []
         var i = 0
         while i < args.count {
             let argument = args[i]
+            let hasValue = i + 1 < args.count
             if argument == "--" && takesProgramArguments {
                 // Everything after '--' is the program's.
                 i += 1
@@ -105,20 +198,51 @@ struct BuildCommand {
                 }
 
                 break
-            } else if argument == "-o" && i + 1 < args.count && !takesProgramArguments {
+            } else if argument == "-o" && hasValue && !takesProgramArguments {
                 i += 1
                 output = args[i]
-            } else if argument == "--emit" && i + 1 < args.count && !takesProgramArguments {
+            } else if argument == "--emit" && hasValue && !takesProgramArguments {
                 i += 1
                 emit = args[i]
+            } else if argument == "--target" && hasValue {
+                i += 1
+                triple = args[i]
+            } else if argument == "--min-os" && hasValue {
+                i += 1
+                minimumOs = args[i]
+            } else if argument == "--sysroot" && hasValue {
+                i += 1
+                sysroot = args[i]
+            } else if argument == "--runtime" && hasValue {
+                i += 1
+                runtime = args[i]
+            } else if argument == "--deny-reflection" {
+                denyReflection = true
+            } else if argument == "--deny-unsafe" {
+                denyUnsafe = true
             } else if argument == "-O0" || argument == "-O1" || argument == "-O2" || argument == "-O3" || argument == "-Os" || argument == "-Oz" {
                 level = argument.slice(from: 2, to: argument.count)
             } else if argument == "-g" {
                 debug = true
-            } else if argument == "--target" || argument == "--min-os" || argument == "--sysroot" || argument == "--runtime" || argument == "--shared" || argument == "--profile-use" {
-                return (none, BuildCommand.unported(argument))
-            } else if argument == "--deny-reflection" || argument == "--deny-unsafe" || argument == "--plugin-host" || argument == "--hot" || argument == "--vectorize-report" || argument.hasPrefix("--profile-generate") || argument.hasPrefix("--exclusivity=") {
-                return (none, BuildCommand.unported(argument))
+            } else if argument == "--exclusivity=checked" {
+                exclusivity = true
+            } else if argument == "--exclusivity=unchecked" {
+                exclusivity = false
+            } else if argument == "--profile-generate" {
+                profileGenerate = ""
+            } else if argument.hasPrefix("--profile-generate=") && argument.count > "--profile-generate=".count {
+                profileGenerate = argument.slice(from: "--profile-generate=".count, to: argument.count)
+            } else if argument == "--profile-use" && hasValue {
+                i += 1
+                profileUse = args[i]
+            } else if argument == "--shared" && hasValue {
+                // TODO(#496): plugins (#243).
+                unportedFlag = unportedFlag ?? argument
+                i += 1
+            } else if argument == "--plugin-host" || argument == "--hot" || argument == "--vectorize-report" && !takesProgramArguments {
+                // TODO(#496): plugins, hot reload (#324), and the
+                // vectorisation report (NativeBuild.Remarks).
+                unportedFlag = unportedFlag ?? argument
             } else {
                 if input != none || argument.hasPrefix("-") {
                     return (none, none)
@@ -135,23 +259,62 @@ struct BuildCommand {
         }
 
         if let emitted = emit {
-            if emitted == "staticlib" || emitted == "dylib" || emitted == "plugin" || emitted == "patch" {
-                return (none, BuildCommand.unported("--emit \(emitted)"))
-            }
-
-            if emitted != "sil" && emitted != "llvm-ir" && emitted != "obj" {
+            if emitted != "sil" && emitted != "llvm-ir" && emitted != "obj" && emitted != "vectorize-report" && emitted != "staticlib" && emitted != "dylib" && emitted != "plugin" && emitted != "patch" {
                 return (none, none)
             }
         }
 
-        // TODO(#496): the C#'s default is -O2; the SIL passes above -O0 are
-        // not ported.
-        let optLevel = level ?? "0"
-        if optLevel != "0" {
-            return (none, BuildCommand.unported("-O\(optLevel)"))
+        var target: NativeTarget? = none
+        if let named = triple {
+            let (parsed, error) = NativeTarget.parse(named)
+            guard let found = parsed else {
+                BuildCommand.fail("sable: \(error ?? "")")
+                return (none, none)
+            }
+
+            target = found
         }
 
-        return (BuildOptions(input: file, output: output, emit: emit, optLevel: optLevel, debug: debug, exclusivity: none, programArguments: arguments), none)
+        if let written = minimumOs {
+            let (applied, error) = MinimumOs.apply(target, written, "--min-os")
+            guard let found = applied else {
+                BuildCommand.fail("sable: \(error ?? "")")
+                return (none, none)
+            }
+
+            target = found
+        }
+
+        var profile = RuntimeProfile.Full
+        if let name = runtime {
+            guard let parsed = RuntimeProfiles.parse(name) else {
+                BuildCommand.fail("sable: --runtime is \(RuntimeProfiles.expected), not '\(name)'")
+                return (none, none)
+            }
+
+            profile = parsed
+        }
+
+        if let flag = unportedFlag {
+            return (none, BuildCommand.unported(flag))
+        }
+
+        if let emitted = emit, emitted == "plugin" || emitted == "patch" || emitted == "vectorize-report" {
+            return (none, BuildCommand.unported(emitted == "vectorize-report" ? "--vectorize-report" : "--emit \(emitted)"))
+        }
+
+        // A debug build is unoptimised unless it asks for a level: then the
+        // passes run, and the debugger sees what they leave.
+        let optLevel = level ?? (debug ? "0" : "2")
+        var options = BuildOptions(input: file, output: output, emit: emit, optLevel: optLevel, debug: debug, exclusivity: exclusivity, programArguments: arguments)
+        options.target = target
+        options.sysroot = sysroot
+        options.denyReflection = denyReflection
+        options.denyUnsafe = denyUnsafe
+        options.runtime = profile
+        options.profileGenerate = profileGenerate
+        options.profileUse = profileUse
+        return (options, none)
     }
 
     static fn run(_ arguments: String[>..]) -> Int {
@@ -169,11 +332,25 @@ struct BuildCommand {
             return 2
         }
 
-        let target = NativeTarget.host
+        let target = options.target ?? NativeTarget.host
         let name = Path.withoutExtension(Path.fileName(options.input))
-        let output = options.output ?? name + (options.emit == "obj" ? ".o" : target.executableSuffix)
+        var output = name + (options.emit == "obj" ? ".o" : target.executableSuffix)
+        if let kind = BuildCommand.libraryKindOf(options.emit) {
+            output = NativeBuild.libraryFileName(name, kind, target)
+        }
+
+        if let given = options.output {
+            output = given
+        }
+
         if let failure = BuildCommand.build(options, output) {
             return failure > 0 ? failure : 0
+        }
+
+        // An iOS program is an app: its executable, packaged and signed
+        // beside it. TODO(#496): DeviceRun.AppBundle.
+        if target.platform == .IOS && options.emit == none {
+            return BuildCommand.unported("an iOS app bundle (--target \(target.triple))")
         }
 
         return 0
@@ -181,6 +358,30 @@ struct BuildCommand {
 
     /// The directory a file on disk is in: where its '#embed's are found.
     static fn directoryOf(_ file: String) -> String => Path.directory(NativeBuild.fullPath(file))
+
+    /// The library '--emit' asks for, if it asks for one.
+    static fn libraryKindOf(_ emit: String?) -> LibraryKind? {
+        if emit == "staticlib" {
+            return .Static
+        }
+
+        if emit == "dylib" || emit == "plugin" || emit == "patch" {
+            return .Dynamic
+        }
+
+        return none
+    }
+
+    /// The errors of a check before compiling, each a paragraph, as the
+    /// C#'s Report writes them.
+    static fn report(_ diagnostics: String[>..]) {
+        for diagnostic in diagnostics {
+            BuildCommand.fail(diagnostic)
+            BuildCommand.fail("")
+        }
+
+        DiagnosticDocs.writeHint(diagnostics)
+    }
 
     /// Builds 'executable'; none when built, -1 when --emit printed a stage
     /// instead, else the exit code to fail with.
@@ -190,11 +391,68 @@ struct BuildCommand {
             return 1
         }
 
-        let target = NativeTarget.host
-        let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([options.optimise ? "RELEASE" : "DEBUG"]))
+        let target = options.target ?? NativeTarget.host
+        let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([options.optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
         let tree = SourceFile(Path.fileName(options.input), ParsedFile.parse(Library.source(options.input), parseOptions))
         tree.directory = BuildCommand.directoryOf(options.input)
-        let (sil, compiled, failed) = Pipeline.compile([tree], false, printing: options.emit == "sil", debug: options.debug)
+        if options.denyUnsafe {
+            let denied = Pipeline.unsafeDenied([tree])
+            if !denied.isEmpty {
+                BuildCommand.report(denied)
+                return 1
+            }
+        }
+
+        let excluded = Pipeline.runtimeProfileDenied([tree], options.runtime)
+        if !excluded.isEmpty {
+            BuildCommand.report(excluded)
+            return 1
+        }
+
+        if options.profileGenerate != none && options.runtime != .Full {
+            BuildCommand.fail("sable: --profile-generate counts calls in the full runtime's call profiles, which the \(RuntimeProfiles.name(options.runtime)) runtime profile leaves out")
+            return 1
+        }
+
+        if (options.profileGenerate != none || options.profileUse != none) && !options.optimise {
+            BuildCommand.fail("sable: a profile is of an optimised build: --profile-generate and --profile-use need -O1 or above")
+            return 1
+        }
+
+        // Counting the calls, or guessing from what was counted
+        // (CallProfile.sb).
+        var profile: (any SilPass)? = none
+        if let counts = options.profileGenerate {
+            profile = InstrumentProfile(NativeBuild.fullPath(counts.isEmpty ? executable + ".sableprof" : counts))
+        } else if let profilePath = options.profileUse {
+            if !File.exists(profilePath) {
+                BuildCommand.fail("sable: no such profile '\(profilePath)'")
+                return 1
+            }
+
+            let (data, problem) = ProfileData.parse(Library.source(profilePath))
+            if let parsed = data {
+                profile = UseProfile(parsed)
+            } else {
+                BuildCommand.fail("warning: the profile '\(profilePath)' is not used: \(problem ?? "")")
+            }
+        }
+
+        // Dynamic exclusivity checks: on in a debug build, off in a release
+        // one, unless asked for (docs/02 §2.3).
+        let library = BuildCommand.libraryKindOf(options.emit)
+        let (sil, compiled, failed) = Pipeline.compile(
+            [tree],
+            false,
+            optLevel: options.optLevel,
+            printing: options.emit == "sil",
+            debug: options.debug,
+            checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise),
+            denyReflection: options.denyReflection,
+            library: library != none,
+            paragraphs: true,
+            profile: profile
+        )
 
         // --emit shows a stage's output, even when a later stage could not run.
         if options.emit == "sil" {
@@ -247,7 +505,13 @@ struct BuildCommand {
             return 1
         }
 
-        let build = NativeBuild.build(llvmIr, executable, options.native)
+        var build: NativeBuildResult
+        if let kind = library {
+            build = NativeBuild.buildLibrary(llvmIr, executable, kind, options.native)
+        } else {
+            build = NativeBuild.build(llvmIr, executable, options.native)
+        }
+
         if !build.succeeded {
             BuildCommand.fail((build.setup ? "sable: " : "") + build.report.trimmedEnd())
             return 1
@@ -276,9 +540,19 @@ struct BuildCommand {
 /// with its code.
 struct RunCommand {
     static var usage: String => """
-        usage: sable run <file.sb> [-O0] [-- <arguments>]
+        usage: sable run [--release] [--features <a,b>] [-p <package>] [--bin <name>] [-- <arguments>]
+               sable run <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [-g] [--exclusivity=checked|unchecked] [--target <triple>] [--hot] [-- <arguments>]
+
+        Without a file, builds and runs the package's binary (see 'sable build --help').
 
           what follows '--' is passed to the program
+          --hot              run it built for hot reload, and build a patch of the file each time it is
+                             saved, which the program applies where it calls HotReload.applyPending()
+          --target <triple>  build for a phone and run it there: arm64-apple-ios-simulator on a booted
+                             simulator (SABLE_IOS_SIMULATOR names one), aarch64-linux-android on the
+                             device or emulator adb lists (ANDROID_SERIAL names one); or for WASI
+                             (wasm32-wasi, wasm32-wasip1-threads, wasm32-wasip2), run by wasmtime;
+                             or for the browser (wasm32-browser), run by Node in a page's stead
         """
 
     static fn run(_ arguments: String[>..]) -> Int {
@@ -296,7 +570,7 @@ struct RunCommand {
             return 2
         }
 
-        let target = NativeTarget.host
+        let target = options.target ?? NativeTarget.host
         let unique = "\(UUID.random())".replacing("-", with: "")
         let executable = Path.join("\(Environment.temporaryDirectory)", "sable-run-\(unique)\(target.executableSuffix)")
         defer {
@@ -309,6 +583,12 @@ struct RunCommand {
 
         if let failure = BuildCommand.build(options, executable) {
             return failure > 0 ? failure : 0
+        }
+
+        // TODO(#496): DeviceRun: a program for a phone, for WASI (wasmtime)
+        // or for the browser (Node), run there.
+        if target.runsOnDevice {
+            return BuildCommand.unported("running a program for \(target.triple)")
         }
 
         return BuildCommand.execute(executable, options.programArguments)

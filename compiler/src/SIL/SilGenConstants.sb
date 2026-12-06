@@ -13,10 +13,6 @@ module Compiler.SIL
 // (ConstantTables).
 //
 // Not ported yet, each marked TODO(#496) where the C# has it:
-// - The SIL interpreter (src/Sable.SIL/SilInterpreter.cs) that runs what
-//   evaluation lowers: no constant is computed and no 'comptime' block is
-//   run, so each constant that is not a literal is read from its global.
-//   Run's handling of a trap is here (reportTrap); running is not.
 // - A library's constants listed from its interface
 //   (Compilation.InterfaceDeclarations, IsKnownLiteral): the port takes no
 //   file from an interface.
@@ -121,8 +117,7 @@ final class Evaluation {
     var byName: Dictionary<String, FunctionSymbol> = [:]
     var compileErrors: (site: SyntaxNode, tree: SourceFile)[>..] = []
 
-    // TODO(#496): the interpreter that runs what is lowered
-    // (SilInterpreter, src/Sable.SIL/SilGen.Constants.cs:113) is not ported.
+    var interpreter: SilInterpreter? = none
 
     /// Set when code being lowered reads a constant that could not be
     /// computed: that has been reported, and what reads it is not run, to
@@ -240,10 +235,7 @@ extension SilGen {
             }
         }
 
-        // TODO(#496): the interpreter that runs it,
-        // 'SilInterpreter(silModule, SilGen.constantStepLimit)'
-        // (src/Sable.SIL/SilGen.Constants.cs:183), is not ported: each
-        // constant is lowered, and none is run.
+        evaluation.interpreter = SilInterpreter(silModule, SilGen.constantStepLimit)
 
         for constant in constants {
             ensureEvaluated(constant.field)
@@ -253,10 +245,8 @@ extension SilGen {
         for block in blocks {
             let name = "$comptime.\(count)"
             count += 1
-            if lower(name, block.function, block.body, block.model) {
-                // TODO(#496): run in the interpreter, 'the 'comptime'
-                // block' (src/Sable.SIL/SilGen.Constants.cs:193).
-                _ = block.syntax
+            if lower(name, block.function, block.body, block.model), let interpreter = evaluation.interpreter {
+                _ = run(interpreter, name, block.syntax, block.model.tree, "the 'comptime' block")
             }
         }
 
@@ -367,13 +357,12 @@ extension SilGen {
             return
         }
 
-        // TODO(#496): run in the interpreter, which reports a trap at the
-        // initialiser ('reportTrap'), and the value read from its global
-        // there into 'evaluation.table.values'
-        // (src/Sable.SIL/SilGen.Constants.cs:303-309): with no interpreter,
-        // the constant is not computed.
-        _ = lowered
-        _ = evaluation.failed.insert(field)
+        guard lowered, let interpreter = evaluation.interpreter, run(interpreter, name, declaration.initializer.value.node, model.tree, "the constant '\(field.name)'") else {
+            _ = evaluation.failed.insert(field)
+            return
+        }
+
+        evaluation.table.values[field] = interpreter.globalValue(global.name) ?? .Nothing
     }
 
     fn modelOf(_ syntax: SyntaxNode) -> SemanticModel? {
@@ -384,12 +373,20 @@ extension SilGen {
         return bodyModel(compilation.getSemanticModel(tree), syntax)
     }
 
+    /// Runs the function in the interpreter; false, having said why, when it
+    /// traps.
+    fn run(_ interpreter: SilInterpreter, _ function: String, _ at: SyntaxNode, _ tree: SourceFile, _ what: String) -> Bool {
+        do {
+            _ = try interpreter.run(function)
+            return true
+        } catch {
+            return reportTrap(error.message, at, tree, what)
+        }
+    }
+
     /// What Run does when the interpreter traps
     /// (src/Sable.SIL/SilGen.Constants.cs:326-347): says why, and is false.
     /// A 'compileError("...")' is reported at its call.
-    ///
-    /// TODO(#496): Run itself, which runs the function in the interpreter
-    /// (src/Sable.SIL/SilGen.Constants.cs:322), is not ported.
     fn reportTrap(_ message: String, _ at: SyntaxNode, _ tree: SourceFile, _ what: String) -> Bool {
         let evaluation = self.evaluation!
         let table = evaluation.table

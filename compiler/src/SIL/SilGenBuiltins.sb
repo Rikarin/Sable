@@ -1,0 +1,707 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Builtins.cs, lines 1-487: '@builtin("name")'
+// (Compilation.Builtins.cs), a standard library member whose body is a SIL
+// builtin, lowered where it is used.
+//
+// A call is the builtin, in place: the receiver borrowed first, then each
+// argument in order, the borrows ended once it has run. Nothing is called,
+// so a member written this way costs what the C it once was in 'CoreTypes'
+// cost, and a program that never uses it carries none of it.
+//
+// Each declaration is checked against SilBuiltins before anything is
+// lowered — its parameters, its receiver and its result must lower to the
+// builtin's operands and result exactly — so that one which is wrong is
+// reported where it is written, used or not, rather than as a verifier
+// failure wherever it happens to be called.
+//
+// The C#'s 'Func<TextSpan>' is a '() -> TextSpan'; a 'List<SilValue>' a
+// callee adds to is passed 'inout'. 'throws' and 'mutating', keywords, are
+// 'throwing' and 'isMutating'.
+//
+// Not ported yet, each marked TODO(#496) where the C# has it:
+// - SimdBuiltins.Is (src/Sable.SIL/Simd.cs:48), whose port is
+//   PromoteToStack.isSimd (EscapeAnalysis.sb) until Simd is.
+// - The declarations of a library taken from its interface
+//   (Compilation.InterfaceDeclarations): the port takes no file from one,
+//   so 'checkFromInterface' is never asked.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension SilGen {
+    /// Checks every '@builtin' declaration against the builtin it names.
+    fn checkBuiltins() {
+        for tree in compilation.syntaxTrees {
+            if takesInterface(tree) {
+                // TODO(#496): each of compilation.InterfaceDeclarations(tree)
+                // is checked by 'checkFromInterface'
+                // (src/Sable.SIL/SilGen.Builtins.cs:44-50): the port takes no
+                // file from an interface.
+                continue
+            }
+
+            for declaration in declarations(tree) {
+                if let function = FunctionDeclarationSyntax.cast(declaration) {
+                    guard let symbol = compilation.getDeclaredSymbol(declaration) as? FunctionSymbol, let name = symbol.builtin else {
+                        continue
+                    }
+
+                    if Compilation.isBuiltinFamily(name) {
+                        checkFamily(symbol, name, SilGen.builtinAt(function.attributes), SilGen.operands(symbol), symbol.returnType, symbol.thrownType != none, symbol.isMutating)
+                    } else {
+                        checkBuiltin(symbol, name, SilGen.builtinAt(function.attributes), SilGen.operands(symbol), symbol.returnType, symbol.thrownType != none,
+                            representative(SilGen.owner(symbol)), symbol.isMutating)
+                    }
+                } else if let operatorDeclaration = OperatorDeclarationSyntax.cast(declaration) {
+                    guard let symbol = compilation.getDeclaredSymbol(declaration) as? FunctionSymbol, let name = symbol.builtin else {
+                        continue
+                    }
+
+                    if Compilation.isBuiltinFamily(name) {
+                        checkFamily(symbol, name, SilGen.builtinAt(operatorDeclaration.attributes), SilGen.operands(symbol), symbol.returnType, false, false)
+                    } else {
+                        checkBuiltin(symbol, name, SilGen.builtinAt(operatorDeclaration.attributes), SilGen.operands(symbol), symbol.returnType, false, TypeSubstitution.empty, false)
+                    }
+                } else if let field = FieldDeclarationSyntax.cast(declaration) {
+                    guard let symbol = compilation.getDeclaredSymbol(declaration) as? FieldSymbol, let name = symbol.builtin else {
+                        continue
+                    }
+
+                    var operands: TypeSymbol[>..] = []
+                    if let owner = SilGen.ownerOfField(symbol) {
+                        operands.append(SilGen.selfOf(owner))
+                    }
+
+                    if Compilation.isBuiltinFamily(name) {
+                        checkFamily(symbol, name, SilGen.builtinAt(field.attributes), operands, symbol.type, false, false)
+                    } else {
+                        checkBuiltin(symbol, name, SilGen.builtinAt(field.attributes), operands, symbol.type, false, representative(SilGen.ownerOfField(symbol)), false)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same check, of a declaration of a library taken from its
+    /// interface.
+    fn checkFromInterface(_ declared: Symbol) {
+        let at: () -> TextSpan = { declared.location ?? TextSpan(start: 0, length: 0) }
+        if let symbol = declared as? FunctionSymbol, symbol.functionKind == .Ordinary || symbol.functionKind == .Operator, let name = symbol.builtin {
+            let isOperator = symbol.functionKind == .Operator
+            if Compilation.isBuiltinFamily(name) {
+                checkFamily(symbol, name, at, SilGen.operands(symbol), symbol.returnType, !isOperator && symbol.thrownType != none, symbol.isMutating)
+            } else {
+                checkBuiltin(symbol, name, at, SilGen.operands(symbol), symbol.returnType, !isOperator && symbol.thrownType != none,
+                    isOperator ? TypeSubstitution.empty : representative(SilGen.owner(symbol)), symbol.isMutating)
+            }
+
+            return
+        }
+
+        if let symbol = declared as? FieldSymbol, let name = symbol.builtin {
+            var operands: TypeSymbol[>..] = []
+            if let owner = SilGen.ownerOfField(symbol) {
+                operands.append(SilGen.selfOf(owner))
+            }
+
+            if Compilation.isBuiltinFamily(name) {
+                checkFamily(symbol, name, at, operands, symbol.type, false, false)
+            } else {
+                checkBuiltin(symbol, name, at, operands, symbol.type, false, representative(SilGen.ownerOfField(symbol)), false)
+            }
+        }
+    }
+
+    static fn builtinAt(_ attributes: SyntaxList<AttributeSyntax>) -> () -> TextSpan {
+        return {
+            for attribute in attributes {
+                if attribute.name.node.text.trimmed() == "builtin" {
+                    return attribute.node.span
+                }
+            }
+
+            fatalError("a '@builtin' declaration with no '@builtin'")
+        }
+    }
+
+    /// What a builtin function is applied to: its receiver, if it has one,
+    /// and its parameters.
+    static fn operands(_ function: FunctionSymbol) -> TypeSymbol[>..] {
+        var operands: TypeSymbol[>..] = []
+        if SilGen.hasSelf(function), let owner = SilGen.owner(function) {
+            operands.append(SilGen.selfOf(owner))
+        }
+
+        for parameter in function.parameters {
+            operands.append(parameter.type)
+        }
+
+        return operands
+    }
+
+    /// The receiver of a member of the type: the type, or the array an
+    /// array extension extends.
+    static fn selfOf(_ owner: NamedTypeSymbol) -> TypeSymbol {
+        if let array = owner.extendedArray {
+            return array
+        }
+
+        if let optional = owner.extendedOptional {
+            return optional
+        }
+
+        return owner
+    }
+
+    /// An array extension's parameters, each as Int: the array builtins
+    /// work for any element, so a declaration of one is checked for one
+    /// element type, and agrees for every other.
+    fn representative(_ owner: NamedTypeSymbol?) -> TypeSubstitution {
+        guard let type = owner, type.extendedArray != none, !type.typeParameters.isEmpty else {
+            return TypeSubstitution.empty
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for parameter in type.typeParameters {
+            map[parameter] = core.int
+        }
+
+        return TypeSubstitution(map)
+    }
+
+    /// The type, its parameters replaced: a generic definition, which is
+    /// what 'self' is in its own extension, constructed with them.
+    static fn represent(_ representative: TypeSubstitution, _ type: TypeSymbol) -> TypeSymbol {
+        if let definition = type as? NamedTypeSymbol, definition.isGenericDefinition, definition.typeParameters.allSatisfy({ representative.lookup($0) != none }) {
+            var arguments: TypeSymbol[>..] = []
+            for parameter in definition.typeParameters {
+                arguments.append(representative.lookup(parameter)!)
+            }
+
+            return definition.construct(arguments)
+        }
+
+        return representative.apply(type)
+    }
+
+    static fn ownerOfField(_ field: FieldSymbol) -> NamedTypeSymbol? {
+        if let type = field.containingSymbol as? NamedTypeSymbol {
+            return type
+        }
+
+        if let extended = field.containingSymbol as? ExtensionSymbol {
+            return extended.extendedType
+        }
+
+        return none
+    }
+
+    fn checkBuiltin(_ symbol: Symbol, _ name: String, _ at: () -> TextSpan, _ operands: TypeSymbol[>..], _ result: TypeSymbol, _ throwing: Bool,
+        _ representative: TypeSubstitution, _ isMutating: Bool) {
+        // A SIMD builtin's signature follows the vectors it is given, which
+        // are known only where it is used: checked there ('applyBuiltin').
+        // TODO(#496): SimdBuiltins.Is (src/Sable.SIL/Simd.cs:48).
+        if PromoteToStack.isSimd(name) {
+            _ = soundBuiltins.insert(symbol)
+            return
+        }
+
+        var lowered: SilType?[>..] = []
+        for operand in operands {
+            lowered.append(lower(SilGen.represent(representative, operand)))
+        }
+
+        let loweredResult = lower(SilGen.represent(representative, result))
+
+        // An inline array's members are lowered where its layout is
+        // (SilGenInline.sb), never as the builtin; it has no SIL type of its
+        // own to check.
+        if !operands.isEmpty, let array = operands[0] as? ArrayTypeSymbol, array.arrayKind == .Inline, lowered[0] == none {
+            _ = inlineArrayBuiltins.insert(symbol)
+            return
+        }
+
+        // A mutating member passes its receiver where it is.
+        if isMutating && lowered.count > 0, let receiver = lowered[0] {
+            lowered[0] = SilType.address(receiver)
+        }
+
+        // The array operations' signatures follow the element; the rest are fixed.
+        var signature = SilBuiltins.find(name)
+        if signature == none && SilBuiltins.arrayOperations.contains(name) && name != "array_empty" && name != "region_alloc" {
+            if let present = SilGen.allLowered(lowered), let resultType = loweredResult, present.count > 0 {
+                // When it does not apply, the receiver passed the other way
+                // says what it would be, for the message.
+                var other: SilType = SilType.address(present[0])
+                if let address = present[0] as? AddressType {
+                    other = address.pointee
+                }
+
+                var others: SilType[>..] = [other]
+                for i in 1..<present.count {
+                    others.append(present[i])
+                }
+
+                signature = SilBuiltins.resolve(name, present, resultType) ?? SilBuiltins.resolve(name, others, resultType)
+            }
+
+            if signature == none {
+                signature = SilBuiltins.Signature([], SilType.unit)
+            }
+        }
+
+        // The array of Sable.Core's CallableMember, which only its library says.
+        if name == "callable_members", let resultType = loweredResult {
+            if let present = SilGen.allLowered(lowered) {
+                signature = SilBuiltins.resolve(name, present, resultType)
+            } else {
+                signature = none
+            }
+        }
+
+        // The object a struct holds, whatever its class.
+        if name == "ref_is_unique" && lowered.count == 1, let held = lowered[0] {
+            signature = SilBuiltins.resolve(name, [held]) ?? SilBuiltins.Signature([], SilType.unit)
+        }
+
+        guard let found = signature else {
+            report(.ERR_UnknownBuiltin, at(), "there is no builtin '\(name)' with a fixed signature: '@builtin' names one of SilBuiltins' table")
+            return
+        }
+
+        var modified = false
+        if let function = symbol as? FunctionSymbol {
+            modified = function.parameters.contains(where: { $0.modifier != .None || $0.isVariadic })
+        }
+
+        var agrees = !throwing && !modified
+        if let present = SilGen.allLowered(lowered), let resultType = loweredResult {
+            if present.count != found.operands.count || resultType != found.result {
+                agrees = false
+            } else {
+                for i in 0..<present.count {
+                    if present[i] != found.operands[i] {
+                        agrees = false
+                    }
+                }
+            }
+        } else {
+            agrees = false
+        }
+
+        let takesAddress = !found.operands.isEmpty && found.operands[0] is AddressType
+        if isMutating != takesAddress {
+            agrees = false
+        }
+
+        if !agrees {
+            var declaredOperands: String[>..] = []
+            for operand in operands {
+                declaredOperands.append(operand.toDisplayString())
+            }
+
+            var expectedOperands: String[>..] = []
+            for operand in found.operands {
+                expectedOperands.append(operand.description)
+            }
+
+            let declared = "(\(declaredOperands.joined(separator: ", "))) -> \(result.toDisplayString())"
+            let expected = "(\(expectedOperands.joined(separator: ", "))) -> \(found.result.description)"
+            report(.ERR_BuiltinSignatureMismatch, at(), "'\(name)' is \(expected), receiver first, but this declaration is \(declared)"
+                + (modified ? ", with a parameter passed other than by value" : "")
+                + (throwing ? ", and throws" : ""))
+            return
+        }
+
+        _ = soundBuiltins.insert(symbol)
+    }
+
+    /// The types, each lowered, or none when one is not: the C#'s 'lowered!'
+    /// once it has checked that none is null.
+    static fn allLowered(_ lowered: SilType?[>..]) -> SilType[>..]? {
+        var present: SilType[>..] = []
+        for type in lowered {
+            guard let known = type else {
+                return none
+            }
+
+            present.append(known)
+        }
+
+        return present
+    }
+
+    /// A builtin family, checked for each built-in type that conforms to
+    /// its protocol: Self — and the protocol, which is what 'self' is in its
+    /// extension — made that type, the declaration must agree with that
+    /// type's builtin, as any '@builtin' must with its one. A family is a
+    /// requirement's default, so it must meet one.
+    fn checkFamily(_ symbol: Symbol, _ name: String, _ at: () -> TextSpan, _ operands: TypeSymbol[>..], _ result: TypeSymbol, _ throwing: Bool, _ isMutating: Bool) {
+        var owner: NamedTypeSymbol? = none
+        if let function = symbol as? FunctionSymbol {
+            owner = SilGen.owner(function)
+        } else if let field = symbol as? FieldSymbol {
+            owner = SilGen.ownerOfField(field)
+        }
+
+        guard let protocolType = owner, protocolType.typeKind == .Protocol, let selfParameter = protocolType.selfTypeParameter, !SilGen.isExtensionOnly(symbol) else {
+            report(.ERR_MalformedBuiltin, at(),
+                "a builtin family is the built-in types' default for one of the protocol's requirements, and '\(symbol.name)' meets none: declare the requirement in the protocol")
+            return
+        }
+
+        var verified = Set<SilType>()
+        builtinFamilies[symbol] = verified
+        for type in builtinTypes() {
+            if !Conversions.satisfies(type, protocolType) {
+                continue
+            }
+
+            let loweredType = lower(type)!
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            map[selfParameter] = type
+            let concrete = TypeSubstitution(map)
+            fn asType(_ t: TypeSymbol) -> TypeSymbol {
+                if let named = t as? NamedTypeSymbol, named.originalDefinition === protocolType.originalDefinition {
+                    return type
+                }
+
+                return concrete.apply(t)
+            }
+
+            var familyOperands: TypeSymbol[>..] = []
+            for operand in operands {
+                familyOperands.append(asType(operand))
+            }
+
+            let before = diagnosticBag.count
+            checkBuiltin(symbol, SilGen.familyMember(name, loweredType), at, familyOperands, asType(result), throwing, TypeSubstitution.empty, isMutating)
+            if soundBuiltins.remove(symbol) {
+                _ = verified.insert(loweredType)
+                builtinFamilies[symbol] = verified
+            }
+
+            // One type's disagreement says what is wrong with the
+            // declaration; the rest would repeat it.
+            if diagnosticBag.count > before {
+                return
+            }
+        }
+    }
+
+    /// The types SIL's builtins work on, which a builtin family is for.
+    fn builtinTypes() -> TypeSymbol[>..] {
+        var types: TypeSymbol[>..] = []
+        for numeric in core.numerics {
+            types.append(numeric)
+        }
+
+        types.append(core.bool)
+        types.append(core.char)
+        types.append(core.string)
+        return types
+    }
+
+    /// The builtin of a family for one type: its 'Self' segment made the
+    /// type's name, as 'count_leading_zeros_I8'.
+    static fn familyMember(_ family: String, _ type: SilType) -> String {
+        var segments: String[>..] = []
+        for segment in family.split(separator: '_') {
+            segments.append(segment == Compilation.builtinFamilySelf ? type.description : segment)
+        }
+
+        return segments.joined(separator: "_")
+    }
+}
+
+extension FunctionLowering {
+    /// Whether a SIMD builtin, which is checked where it is used, gives what
+    /// its declaration says — reported where not. Every other builtin was
+    /// checked where it was declared.
+    fn agrees(_ name: String, _ signature: SilBuiltins.Signature?, _ declared: SilType?, _ at: BoundNode) -> Bool {
+        // TODO(#496): SimdBuiltins.Is (src/Sable.SIL/Simd.cs:48).
+        if !PromoteToStack.isSimd(name) {
+            return true
+        }
+
+        if let found = signature {
+            guard let declaredType = declared else {
+                return true
+            }
+
+            if found.result == declaredType || declaredType == SilType.unit && found.result == SilType.unit {
+                return true
+            }
+        }
+
+        failed = true
+        if let found = signature {
+            generator.report(.ERR_BuiltinSignatureMismatch, at.syntax.span, "the SIMD builtin '\(name)' gives \(found.result.description) here, where its declaration says \(declared?.description ?? "")")
+        } else {
+            generator.report(.ERR_BuiltinSignatureMismatch, at.syntax.span, "the SIMD builtin '\(name)' does not apply to what it is given here")
+        }
+
+        return false
+    }
+
+    /// The builtin a family's member is for the type Self stands for at
+    /// this use, or none — reported — when there is none: the type is not
+    /// one of those the family was checked for.
+    fn familyBuiltin(_ member: Symbol, _ family: String, _ selfType: TypeSymbol?, _ at: BoundNode) -> String? {
+        if let given = selfType, let loweredType = generator.lower(sub(given)), let verified = generator.builtinFamilies[member], verified.contains(loweredType) {
+            return SilGen.familyMember(family, loweredType)
+        }
+
+        failed = true
+        var named = "?"
+        if let given = selfType {
+            named = sub(given).toDisplayString()
+        }
+
+        generator.report(.ERR_UnknownBuiltin, at.syntax.span, "'\(member.name)' is a builtin for the built-in types alone, and '\(named)' is not one of them")
+        return none
+    }
+
+    /// What Self is at a call to a family's member: the receiver's type,
+    /// the type a static member is reached through, or the type of what is
+    /// passed for a parameter of type Self — an operator's operands.
+    fn familySelf(_ call: BoundCall, _ callee: FunctionSymbol) -> TypeSymbol? {
+        guard let owner = SilGen.ownerOf(callee), let selfParameter = owner.originalDefinition.selfTypeParameter else {
+            return none
+        }
+
+        if SilGen.hasSelf(callee) {
+            if let receiver = call.receiver {
+                return receiver.type
+            }
+
+            return selfParameter
+        }
+
+        if let on = call.receiver as? BoundTypeExpression {
+            return on.referencedType
+        }
+
+        // 'I8.truncating(…)': the binder says what Self is.
+        if let named = call.substitution.lookup(selfParameter) {
+            return named
+        }
+
+        var i = 0
+        while i < callee.parameters.count && i < call.arguments.count {
+            if callee.parameters[i].type === selfParameter {
+                return call.arguments[i].type
+            }
+
+            i += 1
+        }
+
+        return selfParameter
+    }
+
+    /// A call to a '@builtin' function: the builtin, on the borrowed
+    /// receiver and arguments.
+    fn builtinCall(_ call: BoundCall, _ callee: FunctionSymbol) -> SilValue? {
+        if generator.inlineArrayBuiltins.contains(callee) {
+            return missing(call, "the member '\(callee.name)' of '\(call.receiver?.type.toDisplayString() ?? "")' outside an inline layout")
+        }
+
+        var name = callee.builtin!
+        if Compilation.isBuiltinFamily(name) {
+            guard let member = familyBuiltin(callee, name, familySelf(call, callee), call) else {
+                return none
+            }
+
+            name = member
+        } else if !generator.soundBuiltins.contains(callee) {
+            failed = true
+            return none
+        }
+
+        var operands: BoundExpression[>..] = []
+        if SilGen.hasSelf(callee) {
+            if let receiver = call.receiver {
+                operands.append(receiver)
+            } else {
+                let owner = SilGen.owner(callee)!
+                var selfType: TypeSymbol = SilGen.selfOf(owner)
+                if let selfParameter = owner.selfTypeParameter {
+                    selfType = selfParameter
+                }
+
+                operands.append(BoundSelfAccess(call.syntax, selfType))
+            }
+        }
+
+        for argument in call.arguments {
+            operands.append(argument)
+        }
+
+        let result = lowerType(call.type)
+        return callee.isMutating ? applyMutatingBuiltin(name, operands, result, call) : applyBuiltin(name, operands, result, call)
+    }
+
+    /// A read of a '@builtin' property: the builtin, on the borrowed
+    /// receiver.
+    fn builtinProperty(_ access: BoundFieldAccess) -> SilValue? => builtinProperty(access, access.field)
+
+    /// A read of a property whose getter is a builtin, a family's member or
+    /// not: the builtin, on the borrowed receiver.
+    fn builtinProperty(_ access: BoundFieldAccess, _ property: FieldSymbol) -> SilValue? {
+        let owner = SilGen.ownerOfField(property)!
+        var receiver: BoundExpression
+        if let given = access.receiver {
+            receiver = given
+        } else {
+            var selfType: TypeSymbol = SilGen.selfOf(owner)
+            if let selfParameter = owner.selfTypeParameter {
+                selfType = selfParameter
+            }
+
+            receiver = BoundSelfAccess(access.syntax, selfType)
+        }
+
+        var name = property.builtin!
+        if Compilation.isBuiltinFamily(name) {
+            guard let member = familyBuiltin(property, name, receiver.type, access) else {
+                return none
+            }
+
+            name = member
+        } else if !generator.soundBuiltins.contains(property) {
+            failed = true
+            return none
+        }
+
+        return applyBuiltin(name, [receiver], lowerType(access.type), access)
+    }
+
+    fn applyBuiltin(_ name: String, _ operands: BoundExpression[>..], _ declared: SilType?, _ at: BoundNode) -> SilValue? {
+        var borrowed: SilValue[>..] = []
+        for operand in operands {
+            guard let value = borrow(operand) else {
+                endAll(borrowed)
+                return none
+            }
+
+            borrowed.append(value)
+        }
+
+        // A program that reads a type's fields from its metadata has every
+        // type's metadata carry them.
+        if name.hasPrefix("metadata_field_") {
+            generator.silModule.fieldDescriptors = true
+        }
+
+        // Only a SIMD builtin and a callable type's members take their type
+        // from the declaration; the rest are told by their operands.
+        // TODO(#496): SimdBuiltins.Is (src/Sable.SIL/Simd.cs:48).
+        let simd = PromoteToStack.isSimd(name) || name == "callable_members"
+        var operandTypes: SilType[>..] = []
+        for value in borrowed {
+            operandTypes.append(value.type)
+        }
+
+        let resolved = SilBuiltins.find(name) ?? SilBuiltins.resolve(name, operandTypes, simd ? declared : none)
+        guard agrees(name, resolved, declared, at), let signature = resolved else {
+            failed = true
+            endAll(borrowed)
+            return none
+        }
+
+        let result = signature.result
+
+        // A read the library has checked the index of: an 'array_get' whose
+        // check the emitter leaves out.
+        var applied: BuiltinInst
+        if name == "array_get_in_bounds" {
+            applied = BuiltinInst("array_get", result, borrowed)
+            applied.inBounds = true
+        } else {
+            applied = BuiltinInst(name, result, borrowed)
+        }
+
+        _ = emit(applied)
+        endAll(borrowed)
+        return result == SilType.unit ? UnitValue.instance : applied
+    }
+
+    /// A 'mutating' builtin — an array appended to, emptied, its last
+    /// element taken — on the receiver where it is, and the rest of its
+    /// operands borrowed, or owned where it keeps them.
+    fn applyMutatingBuiltin(_ name: String, _ operands: BoundExpression[>..], _ declared: SilType?, _ at: BoundNode) -> SilValue? {
+        var borrows: SilValue[>..] = []
+        var rest: BoundExpression[>..] = []
+        for i in 1..<operands.count {
+            rest.append(operands[i])
+        }
+
+        guard let address = placeOf(operands[0], &borrows, rest) else {
+            endAll(borrows)
+            return none
+        }
+
+        beginDeferred(borrows)
+
+        // What the builtin keeps is evaluated owned; it can only be known
+        // from the operands, so the consumed positions are the array
+        // operations' own: an appended element.
+        var values: SilValue[>..] = [address]
+        var held: SilValue[>..] = []
+        for i in 1..<operands.count {
+            let consumed = name == "array_append" && i == 1
+            guard let value = consumed ? expression(operands[i]) : borrow(operands[i]) else {
+                endAll(held)
+                endAll(borrows)
+                return none
+            }
+
+            values.append(consumed ? owned(value) : value)
+            if !consumed {
+                held.append(value)
+            }
+        }
+
+        var valueTypes: SilType[>..] = []
+        for value in values {
+            valueTypes.append(value.type)
+        }
+
+        // TODO(#496): SimdBuiltins.Is (src/Sable.SIL/Simd.cs:48).
+        let resolved = SilBuiltins.resolve(name, valueTypes, PromoteToStack.isSimd(name) ? declared : none)
+        guard agrees(name, resolved, declared, at), let signature = resolved else {
+            failed = true
+            endAll(held)
+            endAll(borrows)
+            return none
+        }
+
+        // 'T[..k]' grows within its bound, and no further.
+        if name == "array_append", let array = sub(operands[0].type) as? ArrayTypeSymbol, array.arrayKind == .Inline, let capacity = array.capacity, !SilGen.isFixedArrayAddress(address.type) {
+            let bounded = emit(LoadBorrowInst(address))
+            let count = emit(BuiltinInst("array_count", SilType.int, [bounded]))
+            _ = emit(EndBorrowInst(bounded))
+            let full = emit(BuiltinInst("cmp_ge_Int", SilType.bool, [count, emit(IntegerLiteralInst(SilType.int, Int(capacity)))]))
+            _ = emit(CondFailInst(full, "inline array is full"))
+        }
+
+        let applied = emit(BuiltinInst(name, signature.result, values))
+        endAll(held)
+        endAll(borrows)
+        return signature.result == SilType.unit ? UnitValue.instance : applied
+    }
+}
+
+extension SilGen {
+    /// The C#'s 'address.Type is AddressType { Pointee: FixedArrayType }'.
+    static fn isFixedArrayAddress(_ type: SilType) -> Bool {
+        if let address = type as? AddressType {
+            return address.pointee is FixedArrayType
+        }
+
+        return false
+    }
+}

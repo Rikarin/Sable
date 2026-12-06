@@ -1,0 +1,505 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Metadata.cs, lines 1-408: type metadata and witness
+// tables (docs/06 §6.2, #297): the witness tables of the conformances
+// existentials need, which the conformance registry finds a cast's
+// witnesses in; a type as a value, 'metadata $T', and a value's dynamic
+// type, 'type(of:)'; and 'Type''s '@builtin' members
+// (lib/Sable.Core/Type.sb) — its value witnesses applied to a value, as
+// code that knows a type only by its metadata applies them.
+//
+// The C#'s '_layoutProtocols' is SilGen's 'layoutProtocols', keyed by the
+// layout's name (SilGenTypes.sb). Its '_boxed' is 'boxedTypes', as 'boxed'
+// is the method, and its '_whenFilled' 'waitingForTables', as 'whenFilled'
+// is. The tables being filled, and what waits for them, which
+// the C# keys by reference, are keyed by the table's key in the module
+// (SilModule.witnessKey), which a module has one table of. The C#'s
+// 'TypeSymbol.SupertypesOf' is 'SilGen.supertypesOf' here, until
+// Compiler.Symbols has it.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension SilGen {
+    // -----------------------------------------------------------------------
+    // Witness tables (docs/06 §6.2): one per conformance an existential needs
+    // -----------------------------------------------------------------------
+
+    /// The protocols of a layout the conformance registry is asked about in
+    /// a cast: every protocol of 'any P' or 'any A & B', when none is an
+    /// instance of a generic protocol — whose existential a conformer to
+    /// another instance may fill by variance, so a cast to it tries each
+    /// type of the program instead. None for such a layout.
+    public fn tabledProtocols(_ layout: StructType) -> NamedTypeSymbol[>..]? {
+        guard let protocols = layoutProtocols[layout.name], protocols.allSatisfy({ !$0.isConstructed }) else {
+            return none
+        }
+
+        return protocols
+    }
+
+    /// The witness table of a type's conformance to a protocol (#299), made
+    /// the first time anything needs it: an existential, a cast, a call of
+    /// generic code. Its entries are the protocol's requirements in the
+    /// generic calling convention, each met as code that knows the type
+    /// meets it; then the tables of the protocols it refines, and the type's
+    /// associated types, with what each must conform to. For an instance of
+    /// a generic protocol, the table is of the conformer's own instance
+    /// ('Producer<Dog>', for an 'any Producer<Animal>'), whose entries take
+    /// and give what the existential's do, as a class's upcast is the same
+    /// reference. None when the type does not conform.
+    public fn witnessTable(_ concrete: TypeSymbol, _ value: SilType, _ protocolType: NamedTypeSymbol, _ at: SyntaxNode) -> SilWitnessTable? {
+        let name = tableName(concrete, protocolType)
+
+        // A '@flags' enum's tables are its own, not those of the integer its
+        // values are (#506).
+        let conformer = metadataType(concrete, value)
+        if let existing = silModule.findWitnessTable(conformer, name) {
+            return existing
+        }
+
+        let conformance = SilGen.conformanceTo(concrete, protocolType) ?? protocolType.originalDefinition
+        let table = SilWitnessTable(conformer, name)
+        associatedTypes(table, concrete, conformance)
+        let through = TypeSubstitution.forType(conformance)
+        let refines = SilGen.bases(conformance.originalDefinition)
+        for refined in refines {
+            table.bases.append(tableName(concrete, through.apply(refined) as! NamedTypeSymbol))
+        }
+
+        // Added first: a witness may box a value of the type, and so ask for
+        // this very table.
+        _ = silModule.addWitnessTable(table)
+        let key = SilModule.witnessKey(table.conformer, table.protocolName)
+        _ = filling.insert(key)
+        for refined in refines {
+            _ = witnessTable(concrete, value, through.apply(refined) as! NamedTypeSymbol, at)
+        }
+
+        for requirement in genericRequirements(conformance) {
+            var witness: String? = none
+
+            // There is no value of Never to call one on.
+            var type: FunctionType? = none
+            if !concrete.equals(core.never) {
+                type = genericEntryType(conformance, requirement.member)
+            }
+
+            if let entryType = type {
+                diagnosticBag.suppress()
+                witness = genericWitness(concrete, value, conformance, requirement.key, requirement.member, entryType, at)
+                diagnosticBag.unsuppress()
+            }
+
+            if witness == none, let entryType = type, let generic = requirement.member as? FunctionSymbol,
+                !SilGen.ownParameters(generic).isEmpty || generic.functionKind == .Initializer {
+                witness = trapWitness(table, requirement.key, entryType)
+            }
+
+            table.entries.append((requirement: requirement.key, function: witness, type: witness == none ? none : type))
+        }
+
+        _ = filling.remove(key)
+        if let waiting = waitingForTables.remove(key) {
+            for then in waiting {
+                then()
+            }
+        }
+
+        return table
+    }
+
+    /// Every instance of the definition a type inherits from or conforms
+    /// to: a type may be a 'Provides<Int>' and a 'Provides<String>'
+    /// (TypeSymbol.SupertypesOf, src/Sable.Symbols/TypeSymbol.cs:51).
+    static fn supertypesOf(_ type: TypeSymbol, _ definition: NamedTypeSymbol) -> NamedTypeSymbol[>..] {
+        var found: NamedTypeSymbol[>..] = []
+        for supertype in Conversions.supertypes(type) {
+            if let named = supertype as? NamedTypeSymbol, named.originalDefinition === definition.originalDefinition, !found.contains(where: { $0.equals(named) }) {
+                found.append(named)
+            }
+        }
+
+        return found
+    }
+
+    /// The instance of a generic protocol a type conforms to it by: the one
+    /// given itself, where it conforms to several, or the one whose
+    /// existential that one is by variance. None for a protocol that is not
+    /// generic.
+    public static fn conformanceTo(_ concrete: TypeSymbol, _ protocolType: NamedTypeSymbol) -> NamedTypeSymbol? {
+        if protocolType.originalDefinition.typeParameters.isEmpty {
+            return none
+        }
+
+        let all = SilGen.supertypesOf(concrete, protocolType)
+        if let same = all.first(where: { $0.equals(protocolType) }) {
+            return same
+        }
+
+        if let satisfying = all.first(where: { Conversions.satisfies($0, protocolType) }) {
+            return satisfying
+        }
+
+        return all.first
+    }
+
+    /// What a type's witness table for a protocol is known by: the
+    /// protocol's name, and for a type that conforms to several instances of
+    /// a generic one, which: 'M.Handles$of$Int'.
+    public fn tableName(_ concrete: TypeSymbol, _ protocolType: NamedTypeSymbol) -> String {
+        let name = SilGen.qualifiedName(protocolType)
+        if !protocolType.originalDefinition.typeParameters.isEmpty && SilGen.supertypesOf(concrete, protocolType).count > 1,
+            let instance = SilGen.conformanceTo(concrete, protocolType) {
+            var arguments: String[>..] = []
+            for argument in instance.typeArguments {
+                if let loweredArgument = lower(argument) {
+                    arguments.append(SilGen.sanitise(loweredArgument.description))
+                } else {
+                    arguments.append("Never")
+                }
+            }
+
+            return "\(name)$of$\(arguments.joined(separator: "$"))"
+        }
+
+        return name
+    }
+
+    /// Does this once the table being made has its entries.
+    fn whenFilled(_ table: SilWitnessTable, _ then: @escaping () -> Void) {
+        let key = SilModule.witnessKey(table.conformer, table.protocolName)
+        var waiting = waitingForTables[key] ?? []
+        waiting.append(then)
+        waitingForTables[key] = waiting
+    }
+
+    /// The first requirement of a table a call through an existential can
+    /// reach but that has no witness — one the type cannot meet that way
+    /// yet — or none when every one has. A table being made is taken to
+    /// have them all.
+    public fn missingWitness(_ table: SilWitnessTable, _ protocolType: NamedTypeSymbol) -> String? {
+        if filling.contains(SilModule.witnessKey(table.conformer, table.protocolName)) {
+            return none
+        }
+
+        let requirements = genericRequirements(protocolType)
+        var i = 0
+        while i < table.entries.count && i < requirements.count {
+            if table.entries[i].function == none, let type = genericEntryType(protocolType, requirements[i].member),
+                SilGen.reachableThroughExistential(requirements[i].member, type) {
+                return table.entries[i].requirement
+            }
+
+            i += 1
+        }
+
+        let refines = SilGen.bases(protocolType.originalDefinition)
+        var j = 0
+        for refined in refines {
+            if j >= table.bases.count {
+                break
+            }
+
+            let name = table.bases[j]
+            j += 1
+            let instance = TypeSubstitution.forType(protocolType).apply(refined) as! NamedTypeSymbol
+            if let baseTable = silModule.findWitnessTable(table.conformer, name), let missing = missingWitness(baseTable, instance) {
+                return missing
+            }
+        }
+
+        return none
+    }
+
+    /// A requirement a call through an existential can reach: an instance
+    /// member whose entry takes the value and nothing else of Self's or an
+    /// associated type's, and gives none back.
+    public static fn reachableThroughExistential(_ member: Symbol, _ type: FunctionType) -> Bool {
+        var instance = false
+        if let function = member as? FunctionSymbol {
+            instance = !function.isStatic && function.functionKind != .Operator
+        } else if let field = member as? FieldSymbol {
+            instance = !field.isStatic
+        }
+
+        if !instance || type.parameters.count < 2 {
+            return false
+        }
+
+        for i in 1..<type.parameters.count {
+            if SilType.mentionsOpaque(type.parameters[i]) {
+                return false
+            }
+        }
+
+        return !SilType.mentionsOpaque(type.result) && !(type.thrown is AddressType)
+    }
+
+    /// A type put in an existential: its witness tables for the
+    /// existential's protocols, and for each protocol already cast to that
+    /// it conforms to — so a cast finds them in the registry, whichever of
+    /// the two the program lowered first.
+    public fn boxed(_ concrete: TypeSymbol, _ value: SilType, _ layout: StructType, _ at: SyntaxNode) {
+        for protocolType in layoutProtocolsOf(layout) {
+            _ = witnessTable(concrete, value, protocolType, at)
+        }
+
+        if concrete is NamedTypeSymbol || concrete is ArrayTypeSymbol || concrete is OptionalTypeSymbol, boxedTypes[value] == none {
+            boxedTypes[value] = concrete
+            let targets = castTargets
+            for target in targets {
+                if Conversions.satisfies(concrete, target) {
+                    _ = witnessTable(concrete, value, target, at)
+                }
+            }
+        }
+    }
+
+    /// A type a function declares, given to code compiled once, which may
+    /// box it: as 'boxed'.
+    public fn given(_ concrete: NamedTypeSymbol, _ value: SilType, _ at: SyntaxNode) {
+        if boxedTypes[value] != none {
+            return
+        }
+
+        boxedTypes[value] = concrete
+        let targets = castTargets
+        for target in targets {
+            if Conversions.satisfies(concrete, target) {
+                _ = witnessTable(concrete, value, target, at)
+            }
+        }
+    }
+
+    /// A protocol cast to: the witness tables of every type of the program
+    /// that conforms to it, and of every type boxed so far that does.
+    fn castTarget(_ protocolType: NamedTypeSymbol, _ at: SyntaxNode) {
+        if castTargets.contains(where: { $0.equals(protocolType) }) {
+            return
+        }
+
+        castTargets.append(protocolType)
+        for candidate in conformingTypes(protocolType) {
+            if let value = lower(candidate) {
+                _ = witnessTable(candidate, value, protocolType, at)
+            }
+        }
+
+        var boxedSoFar: (value: SilType, concrete: TypeSymbol)[>..] = []
+        for (value, concrete) in boxedTypes {
+            boxedSoFar.append((value: value, concrete: concrete))
+        }
+
+        for each in boxedSoFar {
+            if Conversions.satisfies(each.concrete, protocolType) {
+                _ = witnessTable(each.concrete, each.value, protocolType, at)
+            }
+        }
+    }
+
+    /// 'e as? any Q' on an existential's box: the conformance registry
+    /// asked, from the metadata of what the box holds — an object's own
+    /// class, for an object — for Q's witness table (each protocol's, for
+    /// 'any A & B'); the existential is the box, shared, with that metadata
+    /// and the tables. None when a table is missing.
+    fn registryCast(_ cast: SilFunction, _ entry: SilBlock, _ box: SilValue, _ joined: SilBlock, _ optional: EnumType, _ layout: StructType, _ protocols: NamedTypeSymbol[>..],
+        _ at: SyntaxNode) {
+        for protocolType in protocols {
+            castTarget(protocolType, at)
+        }
+
+        // Every value is an 'any Any'.
+        var noneBlock: SilBlock? = none
+        if !protocols.isEmpty {
+            let made = cast.addBlock()
+            _ = made.append(BranchInst(joined, [made.append(EnumInst(optional, optional.caseIndex("None"), none))]))
+            noneBlock = made
+        }
+
+        let metadata = entry.append(BuiltinInst("box_metadata", SilType.metadata, [box]))
+        var block = entry
+        var tables: SilValue[>..] = []
+        for protocolType in protocols {
+            let table = block.append(BuiltinInst("witness_table:\(SilGen.qualifiedName(protocolType))", SilType.witnessTable, [metadata]))
+            let found = cast.addBlock()
+            _ = block.append(CondBranchInst(block.append(BuiltinInst("witness_table_exists", SilType.bool, [table])), found, [], noneBlock!, []))
+            tables.append(table)
+            block = found
+        }
+
+        var fields: SilValue[>..] = [block.append(CopyValueInst(box)), metadata]
+        for table in tables {
+            fields.append(table)
+        }
+
+        let existential = block.append(StructInst(layout, fields))
+        _ = block.append(BranchInst(joined, [block.append(EnumInst(optional, optional.caseIndex("Some"), existential))]))
+    }
+}
+
+extension FunctionLowering {
+    /// 'Int.self', 'T.self': the type's metadata, a constant — in generic
+    /// code too, as each instance is generated for its types. A type that
+    /// has no values to describe (a protocol named alone) has the metadata
+    /// of '()''s.
+    fn metatypeValue(_ metatype: BoundMetatype) -> SilValue {
+        let instanceType = sub(metatype.instanceType)
+        if let parameter = instanceType as? TypeParameterSymbol, let given = genericMetadata[parameter] {
+            return given
+        }
+
+        if !genericMetadata.isEmpty {
+            var parameters: TypeParameterSymbol[>..] = []
+            for (parameter, _) in genericMetadata {
+                parameters.append(parameter)
+            }
+
+            if SilGen.mentions(instanceType, parameters), let made = metadataOf(instanceType) {
+                return made
+            }
+        }
+
+        if let lowered = lowerType(instanceType) {
+            return emit(MetadataInst(generator.metadataType(instanceType, lowered)))
+        }
+
+        return emit(MetadataInst(SilType.unit))
+    }
+
+    /// 'type(of: x)': the metadata of the value's dynamic type — an
+    /// object's own class, read from its header, which may be a subclass of
+    /// the static type; what an existential's box holds; and for any other
+    /// value its static type's, a constant.
+    fn dynamicType(_ call: BoundCall) -> SilValue? {
+        if call.arguments.count != 1 {
+            return missing(call, "'type(of:)' without a value")
+        }
+
+        let argument = call.arguments[0]
+        let type = sub(argument.type)
+
+        // A type parameter's value: its metadata, or for an object, its own class's.
+        if isOpaqueHere(type), let typeMetadata = metadataOf(type) {
+            guard let given = borrow(argument) else {
+                return none
+            }
+
+            let held = emit(BuiltinInst("opaque_type", SilType.metadata, [given, typeMetadata]))
+            end(given)
+            return held
+        }
+
+        guard let lowered = lowerType(type) else {
+            return missing(call, "the type of a '\(type.toDisplayString())'")
+        }
+
+        let dynamic = lowered is ClassType || generator.isExistentialLayout(lowered)
+        if !dynamic {
+            discard(argument)
+            return emit(MetadataInst(generator.metadataType(type, lowered)))
+        }
+
+        guard let value = borrow(argument) else {
+            return none
+        }
+
+        var metadata: SilValue
+        if let classType = lowered as? ClassType {
+            // 'any Error' is a box class of its own, holding the error.
+            if classType.name == "any$Error" {
+                metadata = emit(BuiltinInst("box_metadata", SilType.metadata, [value]))
+            } else {
+                metadata = emit(BuiltinInst("object_metadata", SilType.metadata, [value]))
+            }
+        } else {
+            metadata = emit(BuiltinInst("box_metadata", SilType.metadata, [emit(StructExtractInst(value, 0))]))
+        }
+
+        end(value)
+        return metadata
+    }
+
+    fn metadataIntrinsic(_ call: BoundCall) -> SilValue? {
+        guard let receiver = call.receiver else {
+            return missing(call, "'Type.\(call.function.name)' without its metadata")
+        }
+
+        let name = call.function.name
+        if name == "assign" {
+            return assign(call, receiver)
+        }
+
+        if call.arguments.count != 1 || name != "copy" && name != "move" && name != "destroyCopy" {
+            return missing(call, "the builtin 'Type.\(name)'")
+        }
+
+        let operand = call.arguments[0]
+        guard let metadata = borrow(receiver) else {
+            return none
+        }
+
+        guard let value = borrow(operand) else {
+            end(metadata)
+            return none
+        }
+
+        checkDescribes(metadata, generator.metadataType(sub(operand.type), value.type))
+        let copy = emit(BuiltinInst("value_witness_copy", value.type, [metadata, value]))
+        end(value)
+        var result: SilValue = copy
+        if name == "move" {
+            result = emit(BuiltinInst("value_witness_take", copy.type, [metadata, copy]))
+        } else if name == "destroyCopy" {
+            _ = emit(BuiltinInst("value_witness_destroy", SilType.unit, [metadata, copy]))
+            result = UnitValue.instance
+        }
+
+        end(metadata)
+        return result
+    }
+
+    /// 'm.assign(value, to: &target)': the value copied over the target by
+    /// the metadata's assignWithCopy.
+    fn assign(_ call: BoundCall, _ receiver: BoundExpression) -> SilValue? {
+        if call.arguments.count != 2 {
+            return missing(call, "'Type.assign' without a value and a target")
+        }
+
+        let operand = call.arguments[0]
+        let target = call.arguments[1]
+        guard let metadata = borrow(receiver) else {
+            return none
+        }
+
+        guard let value = borrow(operand) else {
+            end(metadata)
+            return none
+        }
+
+        var borrows: SilValue[>..] = []
+        guard let place = address(target, &borrows) else {
+            end(value)
+            end(metadata)
+            endAll(borrows)
+            return none
+        }
+
+        checkDescribes(metadata, generator.metadataType(sub(operand.type), value.type))
+        _ = emit(BuiltinInst("value_witness_assign", SilType.unit, [metadata, place, value]))
+        endAll(borrows)
+        end(value)
+        end(metadata)
+        return UnitValue.instance
+    }
+
+    /// Traps unless the metadata is the type's: a value witness given
+    /// another type's value would misread it.
+    fn checkDescribes(_ metadata: SilValue, _ type: SilType) {
+        let same = emit(BuiltinInst("metadata_equal", SilType.bool, [metadata, emit(MetadataInst(type))]))
+        let other = emit(BuiltinInst("xor_Bool", SilType.bool, [same, emit(IntegerLiteralInst(SilType.bool, 1))]))
+        _ = emit(CondFailInst(other, "the metadata is not of the value's type"))
+    }
+}

@@ -8,8 +8,9 @@ module Compiler.SIL
 // ConversionThunk), SilGenClosures.sb (3428-3984: existential
 // requirements, bound methods, local functions and captures, thunks),
 // SilGenWitnesses.sb (4072-4699: the members that meet requirements,
-// conforming types, existential casts) and SilGenNotLowered.sb
-// (SilGen.NotLowered.cs). The class's fields are all
+// conforming types, existential casts), SilGenNotLowered.sb
+// (SilGen.NotLowered.cs), and one file for each other part of the C#
+// (SilGenConstants.sb, SilGenMetadata.sb, ...). The class's fields are all
 // here, each where the C# has it said beside it: an extension holds none.
 // So are the fields of the C#'s other parts that the entry points set
 // (SilGen.Decisions.cs's _markDecisions) or ported code reads
@@ -32,11 +33,10 @@ module Compiler.SIL
 //   lowering (LowerCallables).
 // - The checks run on SIL (MoveChecker, RootChecker) and the source of
 //   each function they report in (_sources).
-// - What other parts of SilGen give: constants and comptime
-//   (SilGen.Constants.cs: ConstantsOf, ConstantRead, _evaluation), derived,
-//   lazy, inherited and generator functions (SilGen.Derive.cs), the
-//   builtins' check (SilGen.Builtins.cs), unspecialised generics and
-//   hierarchies compiled once (SilGen.Unspecialised.cs, .Hierarchies.cs:
+// - What other parts of SilGen give: running what compile-time
+//   evaluation lowers (SilGenConstants.sb: the interpreter), derived,
+//   lazy, inherited and generator functions (SilGen.Derive.cs),
+//   unspecialised generics and hierarchies compiled once (SilGen.Unspecialised.cs, .Hierarchies.cs:
 //   ProtocolClosure, UnspecialisedShape, _unspecialised, _opaque),
 //   template tables (SilGen.Templates.cs), what reflection writes
 //   (SilGen.Reflection.cs: IsCompilerWritten), the globals' order
@@ -326,6 +326,56 @@ public final class SilGen {
     /// For each iterator's SIL type, where its state is and the functions
     /// that run its body.
     var resumes: Dictionary<StructType, GeneratorFrame> = [:]
+
+    // ---- SilGen.Builtins.cs ----
+
+    /// The '@builtin' declarations that agree with their builtin; a call to
+    /// any other fails quietly, its error already given.
+    var soundBuiltins: Set<Symbol> = Set<Symbol>()
+
+    /// The '@builtin' members of inline arrays, which only an inline layout
+    /// lowers.
+    var inlineArrayBuiltins: Set<Symbol> = Set<Symbol>()
+
+    /// Each builtin family (Compilation.Builtins.cs) and the types its
+    /// builtin was found for, agreeing with the declaration: the built-in
+    /// types that conform to the family's protocol.
+    var builtinFamilies: Dictionary<Symbol, Set<SilType>> = [:]
+
+    // ---- SilGen.Constants.cs ----
+
+    /// In the program's lowering: what compile-time evaluation found.
+    var constants: ConstantTable? = none
+
+    /// In compile-time evaluation's own generator: its state.
+    var evaluation: Evaluation? = none
+
+    /// The file of the code compile-time evaluation lowered last.
+    var lastLowered: SourceFile? = none
+
+    /// Whether the globals' initial values are being lowered: a constant
+    /// kept in one is written there whole.
+    var writingGlobals: Bool = false
+
+    // ---- SilGen.Metadata.cs ----
+
+    /// The types boxed in an existential so far, by what they lower to: each
+    /// may be cast to any protocol it conforms to (the C#'s '_boxed').
+    var boxedTypes: Dictionary<SilType, TypeSymbol> = [:]
+
+    /// The protocols cast to so far ('as? any Q', 'is any Q'): each boxed
+    /// type that conforms has a table for each.
+    var castTargets: NamedTypeSymbol[>..] = []
+
+    /// The tables whose entries are being made, by their key in the module
+    /// (SilModule.witnessKey): one asked for again meanwhile is taken as it
+    /// will be.
+    var filling: Set<String> = Set<String>()
+
+    /// What waits for a table's entries, asked for while they were being
+    /// made, by the table's key: done once they are (#393). The C#'s
+    /// '_whenFilled'.
+    var waitingForTables: Dictionary<String, (() -> Void)[>..]> = [:]
 
     init(_ compilation: Compilation) {
         self.compilation = compilation
@@ -642,11 +692,15 @@ public final class SilGen {
     }
 
     /// Whether a file's bodies are bound only as lowering needs them, one
-    /// member at a time ('bodyModel').
-    ///
-    /// TODO(#496): compile-time evaluation's generator asks 'uncheckedFiles'
-    /// instead (_evaluation, src/Sable.SIL/SilGen.Constants.cs:84).
-    fn isUnchecked(_ tree: SourceFile) -> Bool => !binds(tree)
+    /// member at a time ('bodyModel'). Compile-time evaluation's generator
+    /// asks the lowering that made it ('uncheckedFiles').
+    fn isUnchecked(_ tree: SourceFile) -> Bool {
+        if evaluation != none {
+            return uncheckedFiles?(tree) == true
+        }
+
+        return !binds(tree)
+    }
 
     /// The model to bind 'syntax' with. A file this lowering does not check
     /// — another unit's, or a library's lowered on demand — has only the
@@ -745,9 +799,15 @@ public final class SilGen {
     /// A file's declarations that lowering looks at — and perhaps other
     /// nodes, which each use filters out.
     fn declarations(_ tree: SourceFile) -> SyntaxNode[>..] {
-        // TODO(#496): compile-time evaluation's generator asks what it
-        // owns otherwise (_evaluation, src/Sable.SIL/SilGen.cs:519).
-        if let gathered = program, let listed = gathered.declarations(tree, ownsOrWhole(tree)) {
+        // Compile-time evaluation's generator looks at the gathered
+        // declarations alone of the standard library's files it does not
+        // check.
+        var owned = ownsOrWhole(tree)
+        if evaluation != none {
+            owned = !(isUnchecked(tree) && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)))
+        }
+
+        if let gathered = program, let listed = gathered.declarations(tree, owned) {
             return listed
         }
 
@@ -764,9 +824,26 @@ public final class SilGen {
         // is lowered: lowering writes each constant's value where it is
         // read (SilGen.Constants.cs). Each unit reports what is in its own
         // files.
-        // TODO(#496): ConstantsOf and the constants' diagnostics
-        // (src/Sable.SIL/SilGen.cs:526-535, SilGen.Constants.cs) are not
-        // ported.
+        if evaluation == none {
+            // What this lowering does not check, without this generator.
+            let owner = unit
+            let demanded = onDemand
+            let table = SilGen.constantsOf(compilation, { tree in
+                if let given = owner, !given.owns(tree) {
+                    return true
+                }
+
+                return demanded?(tree) == true
+            }, program)
+
+            constants = table
+            for found in table.diagnostics {
+                let code = found.diagnostic.code
+                if code == .ERR_ConstantEvaluationFailed || code == .ERR_ConstantOverflow || code == .ERR_CompileError, unit == none || unit!.owns(found.tree) {
+                    report(found.diagnostic)
+                }
+            }
+        }
 
         var functions: FunctionSource[>..] = []
 
@@ -900,9 +977,9 @@ public final class SilGen {
         }
 
         // TODO(#496): AddDerived, AddLazy, AddInheritedInitializers and
-        // AddGenerators (src/Sable.SIL/SilGen.Derive.cs:13-122) and
-        // CheckBuiltins (src/Sable.SIL/SilGen.Builtins.cs:42) are not ported:
-        // the functions the compiler writes are not lowered.
+        // AddGenerators (src/Sable.SIL/SilGen.Derive.cs:13-122) are not
+        // ported: the functions the compiler writes are not lowered.
+        checkBuiltins()
 
         // Overloads: functions of one name in one container (counted once
         // per pair, not by a scan per function — a large program has
@@ -1006,7 +1083,7 @@ public final class SilGen {
 
         // Separately, the unit the program starts in sets up every global;
         // another makes storage only for those its code names.
-        var all = unit == none || library
+        var all = unit == none || evaluation != none || library
         if !all, let start = entry, let declared = declarationsBySymbol[start], let owner = unit {
             all = owner.owns(declared.model.tree)
         }
@@ -1014,9 +1091,10 @@ public final class SilGen {
         declareGlobals(all: all)
         entrySymbol = entry
 
-        // TODO(#496): compile-time evaluation lowers what it runs, as it
-        // needs it, and returns here (_evaluation,
-        // src/Sable.SIL/SilGen.cs:703).
+        // Compile-time evaluation lowers what it runs, as it needs it.
+        if evaluation != none {
+            return
+        }
 
         // What is not generic is lowered as it is; what is, once for each
         // set of type arguments something calls it with.

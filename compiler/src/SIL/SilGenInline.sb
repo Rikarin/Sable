@@ -1,0 +1,666 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Inline.cs, lines 1-588: lowering for
+// '@inline_layout' structs (docs/02 §2.5, docs/04 §3.6).
+//
+// A value of one is a block: a counted buffer of the bytes, copied on
+// write. As an SSA value it is the block ('$Order'); inside it, everything
+// is reached through views ('$*inline Order') — read with 'inline_base',
+// written with 'inline_unique', which makes the block the only reference
+// to its bytes first. A change of size moves what follows, so a view is
+// taken afresh from the block after each one; nothing here holds one
+// across a change. A field, an element or a loop's element is a view into
+// its owner, with no copy; it becomes a block of its own only where a
+// value is wanted.
+//
+// A 'List<SilValue>' of what was borrowed, which a callee adds to, is
+// passed 'inout'; one it only reads, by value. The C#'s
+// '(SilValue Root, SilValue Pointer)?' is a tuple 'root', 'pointer'. The
+// C#'s 'params SilValue[]' of 'Builtin' is a variadic parameter.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// The elements of an array literal, put into an inline array one by one
+/// (src/Sable.SIL/SilGen.Inline.cs:336).
+final class ElementList: SilValue {
+    let elements: BoundExpression[>..]
+    let element: TypeSymbol
+
+    init(_ elements: BoundExpression[>..], _ element: TypeSymbol) {
+        self.elements = elements
+        self.element = element
+        super.init()
+    }
+
+    public override var type: SilType => SilType.unit
+}
+
+extension FunctionLowering {
+    fn isInlineType(_ type: TypeSymbol) -> Bool {
+        let seen = sub(type)
+        if let named = seen as? NamedTypeSymbol {
+            return named.originalDefinition.isInlineLayout
+        }
+
+        if let reference = seen as? ReferenceTypeSymbol {
+            return isInlineType(reference.referencedType)
+        }
+
+        return false
+    }
+
+    /// An inline array: a field of an inline struct whose type is an array.
+    fn isInlineArray(_ expression: BoundExpression) -> Bool {
+        guard let access = unwrapped(expression) as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed else {
+            return false
+        }
+
+        return isInlineType(receiver.type) && sub(expression.type) is ArrayTypeSymbol
+    }
+
+    /// A member of an inline struct: what lowers through views.
+    fn isInlineMember(_ expression: BoundExpression) -> Bool {
+        guard let access = unwrapped(expression) as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic else {
+            return false
+        }
+
+        return isInlineType(receiver.type)
+    }
+
+    /// An inline array viewed as a slice is not the array: it is copied
+    /// out (SilGenSlices.sb).
+    fn unwrapped(_ expression: BoundExpression) -> BoundExpression {
+        if let conversion = expression as? BoundConversion,
+            conversion.conversionKind == .Dereference || conversion.conversionKind == .Identity || conversion.conversionKind == .Reference, !isArrayView(conversion) {
+            return unwrapped(conversion.operand)
+        }
+
+        return expression
+    }
+
+    static fn inlineOf(_ type: SilType) -> StructType? {
+        if let inline = type as? StructType, inline.isInline {
+            return inline
+        }
+
+        if let pointer = type as? InlinePointerType, let inline = pointer.pointee as? StructType, inline.isInline {
+            return inline
+        }
+
+        return none
+    }
+
+    fn builtin(_ name: String, _ type: SilType, _ operands: SilValue...) -> SilValue {
+        var list: SilValue[>..] = []
+        for operand in operands {
+            list.append(operand)
+        }
+
+        return emit(BuiltinInst(name, type, list))
+    }
+
+    fn fieldPointer(_ owner: SilValue, _ field: String) -> SilValue {
+        let structType = (owner.type as! InlinePointerType).pointee as! StructType
+        let index = structType.fieldIndex(field)
+        return builtin("inline_field.\(index)", InlinePointerType(structType.fields[index].type), owner)
+    }
+
+    /// Where an inline value, or a part of one, is, to read: a view, with
+    /// what was borrowed to reach it added to 'ends'.
+    fn view(_ given: BoundExpression, _ ends: inout SilValue[>..]) -> SilValue? {
+        let node = unwrapped(given)
+        if let access = node as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic, isInlineType(receiver.type) {
+            guard let owner = view(receiver, &ends) else {
+                return none
+            }
+
+            return fieldPointer(owner, access.field.name)
+        }
+
+        if let indexAccess = node as? BoundIndexAccess, indexAccess.indices.count == 1, isInlineArray(indexAccess.receiver) {
+            guard let array = view(indexAccess.receiver, &ends), let index = expression(indexAccess.indices[0]) else {
+                return none
+            }
+
+            return elementAt(array, index, node)
+        }
+
+        if let local = node as? BoundLocalAccess, views.contains(local.local) {
+            return emit(LoadInst(slots[local.local]!))
+        }
+
+        if let unary = node as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            return view(unary.operand, &ends)
+        }
+
+        guard let value = borrow(node) else {
+            return none
+        }
+
+        ends.append(value)
+        if value.type is InlinePointerType {
+            return value
+        }
+
+        if let inline = value.type as? StructType, inline.isInline {
+            return builtin("inline_base", InlinePointerType(value.type), value)
+        }
+
+        return missing(node, "'\(FunctionLowering.describe(node.syntax))' as inline bytes")
+    }
+
+    fn elementAt(_ array: SilValue, _ index: SilValue, _ at: BoundNode) -> SilValue? {
+        let arrayType = (array.type as! InlinePointerType).pointee as! InlineArrayType
+        if InlineLayout.fixedSizeOf(arrayType.element) == none {
+            return missing(at, "indexing an inline array of '\(arrayType.element.description)', whose elements vary in size — iterate it instead")
+        }
+
+        return builtin("inline_at", InlinePointerType(arrayType.element), array, index)
+    }
+
+    /// Where an inline value, or a part of one, is, to change: the address
+    /// its block is held at, which a change of size needs, and a view into
+    /// the block, made the only reference to its bytes.
+    fn mutable(_ given: BoundExpression, _ ends: inout SilValue[>..]) -> (root: SilValue, pointer: SilValue)? {
+        let node = unwrapped(given)
+        if let access = node as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic, isInlineType(receiver.type) {
+            guard let owner = mutable(receiver, &ends) else {
+                return none
+            }
+
+            return (root: owner.root, pointer: fieldPointer(owner.pointer, access.field.name))
+        }
+
+        if let indexAccess = node as? BoundIndexAccess, indexAccess.indices.count == 1, isInlineArray(indexAccess.receiver) {
+            guard let index = expression(indexAccess.indices[0]), let array = mutable(indexAccess.receiver, &ends) else {
+                return none
+            }
+
+            guard let element = elementAt(array.pointer, index, node) else {
+                return none
+            }
+
+            return (root: array.root, pointer: element)
+        }
+
+        guard let place = address(node, &ends), let addressType = place.type as? AddressType, let inline = addressType.pointee as? StructType, inline.isInline else {
+            _ = missing(node, "changing '\(FunctionLowering.describe(node.syntax))' in place")
+            return none
+        }
+
+        return (root: place, pointer: builtin("inline_unique", InlinePointerType(inline), place))
+    }
+
+    /// A member of an inline struct, read: a scalar loaded, a struct copied
+    /// out, a relative reference followed.
+    fn inlineRead(_ access: BoundExpression) -> SilValue? {
+        var ends: SilValue[>..] = []
+        guard let pointer = view(access, &ends) else {
+            endAll(ends)
+            return none
+        }
+
+        let result = inlineValue(pointer, access)
+        endAll(ends)
+        return result
+    }
+
+    fn inlineValue(_ pointer: SilValue, _ at: BoundExpression) -> SilValue? {
+        let pointee = (pointer.type as! InlinePointerType).pointee
+        if InlineLayout.scalar(pointee) != none {
+            return builtin("inline_load", pointee, pointer)
+        }
+
+        if let inline = pointee as? StructType, inline.isInline {
+            return builtin("inline_copy", inline, pointer)
+        }
+
+        if let reference = pointee as? RelativeReferenceType {
+            let target = builtin("inline_ref_get", InlinePointerType(reference.target), pointer)
+            let isNull = builtin("inline_is_null", SilType.bool, target)
+            if let optional = lowerType(at.type) as? EnumType, optional.cases.count == 2, optional.cases[0].name == "Some", optional.cases[1].name == "None", optional.cases[1].payload == none {
+                let someBlock = function.addBlock()
+                let noneBlock = function.addBlock()
+                let after = function.addBlock()
+                let result = after.addArgument(optional)
+                jump(CondBranchInst(isNull, noneBlock, [], someBlock, []))
+                current = someBlock
+                branch(after, emit(EnumInst(optional, 0, target)))
+                current = noneBlock
+                branch(after, emit(EnumInst(optional, 1, none)))
+                current = after
+                return result
+            }
+
+            _ = emit(CondFailInst(isNull, "a relative reference that may not be null is null"))
+            return target
+        }
+
+        // A bounded array of the block's, read as the inline array it is
+        // outside one (#304): its elements, each read from the view as a
+        // loop over it reads them, appended in order.
+        if let inlineArray = pointee as? InlineArrayType, inlineArray.capacity != none, let bounded = lowerType(at.type) as? FixedArrayType, bounded.isBounded {
+            let element = bounded.element
+            let read = FunctionLowering.inlineOf(element) != none ? "inline_copy" : "inline_load"
+            let elementPointer = InlinePointerType(element)
+            let made = newSlot(bounded)
+            _ = emit(StoreInst(builtin("array_empty", bounded), made, .Init))
+            let count = builtin("inline_count", SilType.int, pointer)
+            let counter = newSlot(SilType.int)
+            _ = emit(StoreInst(emit(IntegerLiteralInst(SilType.int, 0)), counter, .Init))
+            let cursor = newSlot(elementPointer)
+            _ = emit(StoreInst(builtin("inline_first", elementPointer, pointer), cursor, .Init))
+
+            let header = function.addBlock()
+            let body = function.addBlock()
+            let after = function.addBlock()
+            branch(header)
+
+            current = header
+            jump(CondBranchInst(builtin("cmp_lt_Int", SilType.bool, emit(LoadInst(counter)), count), body, [], after, []))
+
+            current = body
+            _ = builtin("array_append", SilType.unit, made, builtin(read, element, emit(LoadInst(cursor))))
+            _ = emit(StoreInst(builtin("inline_next", elementPointer, pointer, emit(LoadInst(cursor))), cursor, .Init))
+            let one = emit(IntegerLiteralInst(SilType.int, 1))
+            _ = emit(StoreInst(builtin("add_Int", SilType.int, emit(LoadInst(counter)), one), counter, .Init))
+            branch(header)
+
+            current = after
+            return emit(LoadInst(made, .Take))
+        }
+
+        return missing(at, "'\(FunctionLowering.describe(at.syntax))' as a value — iterate it, or read its count")
+    }
+
+    /// 'owner.field = value', in place.
+    fn inlineAssign(_ target: BoundExpression, _ valueExpression: BoundExpression) -> SilValue? {
+        var ends: SilValue[>..] = []
+
+        // A reference is to something in the same block: the block is made
+        // unique first, so that what it points at is in it.
+        if let access = unwrapped(target) as? BoundFieldAccess, FunctionLowering.isRelative(sub(access.field.type)) {
+            guard let place = mutable(target, &ends) else {
+                endAll(ends)
+                return none
+            }
+
+            var referenceEnds: SilValue[>..] = []
+            guard let referent = relativeValue(valueExpression, &referenceEnds) else {
+                endAll(referenceEnds)
+                endAll(ends)
+                return none
+            }
+
+            setReference(place.root, place.pointer, referent)
+            endAll(referenceEnds)
+            endAll(ends)
+            return UnitValue.instance
+        }
+
+        guard let value = inlineFieldValue(valueExpression) else {
+            return none
+        }
+
+        _ = hold(value)
+        guard let place = mutable(target, &ends) else {
+            endAll(ends)
+            end(value)
+            return none
+        }
+
+        unhold(value)
+        put(place.root, place.pointer, value, target)
+        endAll(ends)
+        return UnitValue.instance
+    }
+
+    static fn isRelative(_ type: TypeSymbol) -> Bool {
+        if let optional = type as? OptionalTypeSymbol {
+            return FunctionLowering.isRelative(optional.underlyingType)
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            return reference.relativeWidth != none
+        }
+
+        return false
+    }
+
+    /// What a relative reference is set to: a view of its target, or none.
+    fn relativeValue(_ given: BoundExpression, _ ends: inout SilValue[>..]) -> SilValue? {
+        if FunctionLowering.isNone(given) {
+            return UnitValue.instance
+        }
+
+        // '&x', or a reference read from somewhere.
+        var inner = given
+        if let wrap = given as? BoundConversion, wrap.conversionKind == .OptionalWrap {
+            inner = wrap.operand
+        }
+
+        let reached = unwrapped(inner)
+        var isPlace = reached is BoundFieldAccess || reached is BoundIndexAccess
+        if let unary = reached as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            isPlace = true
+        }
+
+        if isPlace {
+            return view(inner, &ends)
+        }
+
+        guard let value = expression(given) else {
+            return none
+        }
+
+        return hold(value)
+    }
+
+    fn setReference(_ root: SilValue, _ field: SilValue, _ referent: SilValue) {
+        let reference = (field.type as! InlinePointerType).pointee as! RelativeReferenceType
+        if referent is UnitValue {
+            _ = builtin("inline_ref_clear", SilType.unit, field)
+            return
+        }
+
+        if referent.type is InlinePointerType {
+            _ = builtin("inline_ref_set", SilType.unit, root, field, referent)
+            return
+        }
+
+        if let optional = referent.type as? EnumType {
+            let someBlock = function.addBlock()
+            let target = someBlock.addArgument(InlinePointerType(reference.target))
+            let noneBlock = function.addBlock()
+            let after = function.addBlock()
+            jump(SwitchEnumInst(referent, [(caseIndex: optional.caseIndex("Some"), target: someBlock)], noneBlock))
+            current = someBlock
+            _ = builtin("inline_ref_set", SilType.unit, root, field, target)
+            branch(after)
+            current = noneBlock
+            _ = builtin("inline_ref_clear", SilType.unit, field)
+            branch(after)
+            current = after
+        }
+    }
+
+    /// A value for a field of an inline struct: a string for inline bytes,
+    /// an array's elements, a struct as its block, a scalar.
+    fn inlineFieldValue(_ given: BoundExpression) -> SilValue? {
+        if let conversion = given as? BoundConversion, conversion.conversionKind == .LiteralTyping, let arrayType = sub(given.type) as? ArrayTypeSymbol {
+            // A string literal as bytes: 'customer: "Ann"'.
+            if let literal = conversion.operand as? BoundLiteral, let value = literal.value, case .Token(let token) = value, case .Text(let text) = token {
+                return emit(StringLiteralInst(text))
+            }
+
+            if let array = conversion.operand as? BoundArray {
+                return ElementList(array.elements, arrayType.elementType)
+            }
+        }
+
+        if let literal = given as? BoundArray, let written = literal.type as? ArrayTypeSymbol {
+            return ElementList(literal.elements, written.elementType)
+        }
+
+        return expression(given)
+    }
+
+    /// Puts a value where a field is: in place, or by changing the block's
+    /// size.
+    fn put(_ root: SilValue, _ pointer: SilValue, _ value: SilValue, _ at: BoundNode) {
+        let pointee = (pointer.type as! InlinePointerType).pointee
+        if InlineLayout.scalar(pointee) != none {
+            _ = builtin("inline_store", SilType.unit, pointer, value)
+            return
+        }
+
+        if pointee is InlineArrayType, let list = value as? ElementList {
+            // Each element at the end of the array, the array found afresh each time.
+            let arrayPath = FunctionLowering.pathOf(root, pointer)
+            for elementExpression in list.elements {
+                guard let element = expression(elementExpression) else {
+                    continue
+                }
+
+                _ = hold(element)
+                let array = rewalk(root, arrayPath)
+                _ = builtin("inline_append", SilType.unit, root, array, element)
+                end(element)
+            }
+
+            return
+        }
+
+        if pointee is InlineArrayType && value.type == SilType.string {
+            _ = builtin("inline_assign_string", SilType.unit, root, pointer, value)
+            destroy(value)
+            return
+        }
+
+        if let inline = pointee as? StructType, inline.isInline, value.type == pointee || value.type == pointer.type {
+            _ = builtin("inline_assign", SilType.unit, root, pointer, value)
+            destroy(value)
+            return
+        }
+
+        destroy(value)
+        _ = missing(at, "putting a \(value.type.description) into '\(pointee.description)'")
+    }
+
+    /// The fields a view was reached by from its block, to take it again
+    /// after a change of size.
+    static fn pathOf(_ _root: SilValue, _ pointer: SilValue) -> String[>..] {
+        var path: String[>..] = []
+        var walked = pointer
+        while true {
+            guard let builtin = walked as? BuiltinInst, builtin.name.hasPrefix("inline_field.") else {
+                break
+            }
+
+            let owner = (builtin.operands[0].type as! InlinePointerType).pointee as! StructType
+            let index = builtin.name.slice(from: 13, to: builtin.name.count).toInt()!
+            path.insert(owner.fields[index].name, at: 0)
+            walked = builtin.operands[0]
+        }
+
+        return path
+    }
+
+    fn rewalk(_ root: SilValue, _ path: String[>..]) -> SilValue {
+        let inline = (root.type as! AddressType).pointee as! StructType
+        var pointer = builtin("inline_unique", InlinePointerType(inline), root)
+        for field in path {
+            pointer = fieldPointer(pointer, field)
+        }
+
+        return pointer
+    }
+
+    /// 'Order { id: 7, customer: "Ann", lines: [], parent: none }': a block
+    /// of the empty value, each field then put in place, in the order
+    /// written.
+    fn inlineRecord(_ record: BoundRecordExpression, _ inline: StructType) -> SilValue? {
+        let slot = newSlot(inline)
+        _ = emit(StoreInst(builtin("inline_new", inline), slot, .Assign))
+        for field in record.fields {
+            if FunctionLowering.isRelative(sub(field.field.type)) {
+                var ends: SilValue[>..] = []
+                if let referent = relativeValue(field.value, &ends) {
+                    setReference(slot, fieldPointer(builtin("inline_unique", InlinePointerType(inline), slot), field.field.name), referent)
+                }
+
+                endAll(ends)
+                continue
+            }
+
+            guard let value = inlineFieldValue(field.value) else {
+                continue
+            }
+
+            _ = hold(value)
+            let pointer = fieldPointer(builtin("inline_unique", InlinePointerType(inline), slot), field.field.name)
+            unhold(value)
+            put(slot, pointer, value, field.value)
+        }
+
+        return emit(LoadInst(slot, .Take))
+    }
+
+    /// 'owner.items.append(x)': the element put at the end of the inline
+    /// array, the block grown.
+    fn inlineAppend(_ call: BoundCall) -> SilValue? {
+        guard let element = expression(call.arguments[0]) else {
+            return none
+        }
+
+        _ = hold(element)
+        var ends: SilValue[>..] = []
+        guard let place = mutable(call.receiver!, &ends) else {
+            endAll(ends)
+            end(element)
+            return none
+        }
+
+        _ = builtin("inline_append", SilType.unit, place.root, place.pointer, element)
+        endAll(ends)
+        end(element)
+        return UnitValue.instance
+    }
+
+    /// A member of an inline array: its count, whether it is empty, its
+    /// bytes as text.
+    fn inlineArrayMember(_ receiver: BoundExpression, _ member: String, _ at: BoundNode) -> SilValue? {
+        var ends: SilValue[>..] = []
+        guard let array = view(receiver, &ends) else {
+            endAll(ends)
+            return none
+        }
+
+        var result: SilValue? = none
+        if member == "count" {
+            result = builtin("inline_count", SilType.int, array)
+        } else if member == "isEmpty" {
+            result = builtin("cmp_eq_Int", SilType.bool, builtin("inline_count", SilType.int, array), emit(IntegerLiteralInst(SilType.int, 0)))
+        } else if member == "toString" {
+            result = builtin("inline_to_string", SilType.string, array)
+        } else {
+            result = missing(at, "the member '\(member)' of an inline array")
+        }
+
+        endAll(ends)
+        return result
+    }
+
+    /// 'for x in owner.items': a cursor walked from element to element —
+    /// each one's size read where it varies. An element that is a struct is
+    /// a view into the owner, for the loop's body.
+    fn forInline(_ loop: BoundForEach) {
+        var ends: SilValue[>..] = []
+        guard let loopElement = loop.element, let array = view(loop.sequence, &ends), let pointer = array.type as? InlinePointerType,
+            let arrayType = pointer.pointee as? InlineArrayType else {
+            endAll(ends)
+            fail(loop.syntax, "this 'for' over an inline array")
+            return
+        }
+
+        let elementPointer = InlinePointerType(arrayType.element)
+        if FunctionLowering.inlineOf(arrayType.element) != none {
+            slots[loopElement] = newSlot(elementPointer, loopElement.name)
+            _ = views.insert(loopElement)
+        }
+
+        let count = builtin("inline_count", SilType.int, array)
+        let counter = newSlot(SilType.int)
+        _ = emit(StoreInst(emit(IntegerLiteralInst(SilType.int, 0)), counter, .Init))
+        let cursor = newSlot(elementPointer)
+        _ = emit(StoreInst(builtin("inline_first", elementPointer, array), cursor, .Init))
+
+        let header = function.addBlock()
+        let body = function.addBlock()
+        let step = function.addBlock()
+        let after = function.addBlock()
+        branch(header)
+
+        current = header
+        jump(CondBranchInst(builtin("cmp_lt_Int", SilType.bool, emit(LoadInst(counter)), count), body, [], after, []))
+
+        current = body
+        let element = emit(LoadInst(cursor))
+        if views.contains(loopElement) {
+            _ = emit(StoreInst(element, slots[loopElement]!, .Init))
+        } else {
+            bindLocal(loopElement, builtin("inline_load", arrayType.element, element), loop.syntax)
+        }
+
+        if let filter = loop.filter {
+            let filtered = function.addBlock()
+            condition(filter, filtered, step)
+            current = filtered
+        }
+
+        inLoop(loop, after, step, { statement(loop.body) })
+        if current != none {
+            branch(step)
+        }
+
+        current = step
+        _ = emit(StoreInst(builtin("inline_next", elementPointer, array, emit(LoadInst(cursor))), cursor, .Init))
+        let one = emit(IntegerLiteralInst(SilType.int, 1))
+        _ = emit(StoreInst(builtin("add_Int", SilType.int, emit(LoadInst(counter)), one), counter, .Init))
+        branch(header)
+
+        current = after
+        endAll(ends)
+    }
+
+    /// 'Bytes.of(value)': the block's bytes, copied out — there is nothing
+    /// to serialise.
+    fn bytesOf(_ call: BoundCall) -> SilValue? {
+        var ends: SilValue[>..] = []
+        guard let pointer = view(call.arguments[0], &ends), let inlinePointer = pointer.type as? InlinePointerType, let inline = inlinePointer.pointee as? StructType, inline.isInline else {
+            endAll(ends)
+            return missing(call, "'Bytes.of' of a value that is not '@inline_layout'")
+        }
+
+        let bytes = builtin("inline_bytes", ArrayType(SilType.u8), pointer)
+        endAll(ends)
+        return bytes
+    }
+
+    /// 'T.fromBytes(bytes)': the bytes in a block, validated — '.Ok' with
+    /// the block, or '.Invalid' with why.
+    fn fromBytes(_ call: BoundCall) -> SilValue? {
+        guard let decoded = lowerType(call.type) as? EnumType, let inline = decoded.cases[0].payload as? StructType, inline.isInline else {
+            return missing(call, "'\(FunctionLowering.describe(call.syntax))'")
+        }
+
+        guard let bytes = expression(call.arguments[0]) else {
+            return none
+        }
+
+        let block = builtin("inline_from", inline, bytes)
+        destroy(bytes)
+        let why = builtin("inline_invalid", SilType.string, block)
+        let valid = builtin("cmp_eq_Int", SilType.bool, builtin("string_count", SilType.int, why), emit(IntegerLiteralInst(SilType.int, 0)))
+
+        let ok = function.addBlock()
+        let invalid = function.addBlock()
+        let after = function.addBlock()
+        let result = after.addArgument(decoded)
+        jump(CondBranchInst(valid, ok, [], invalid, []))
+
+        current = ok
+        _ = emit(DestroyValueInst(why))
+        branch(after, emit(EnumInst(decoded, decoded.caseIndex("Ok"), block)))
+
+        current = invalid
+        _ = emit(DestroyValueInst(block))
+        branch(after, emit(EnumInst(decoded, decoded.caseIndex("Invalid"), why)))
+
+        current = after
+        return result
+    }
+}

@@ -68,11 +68,11 @@ action.yml   the GitHub Action that installs a released toolchain
 A release is a version tag. Set `<Version>` in
 `src/Sable.Driver/Sable.Driver.csproj` (what `sable --version` prints), merge
 it, then tag that commit: either make a release on GitHub with a new tag
-`v0.8.0`, writing its title and notes there, or push the tag, and the release is
+`v0.9.0`, writing its title and notes there, or push the tag, and the release is
 made with notes generated from the commits:
 
 ```bash
-git tag v0.8.0 && git push origin v0.8.0
+git tag v0.9.0 && git push origin v0.9.0
 ```
 
 [release.yml](.github/workflows/release.yml) then packages the toolchain on

@@ -177,13 +177,13 @@ statements, patterns and `match`, literals, closures, effects (`try`,
 `throw`, `await`, `defer`, `yield`), casts, element access, union cases,
 builtins, actors and tasks (`BinderActors.sb`), generators, and the checks
 run once a body is bound (flow, definite assignment, escapes, scopes).
-Over the same 147 files, 144 and 2,105 of 2,107 bodies are identical to the
-C# compiler's at `-O0`. The other three are examples/06-shop and
-10-orders-controllers, which need the library's generators (above), and
-tests/negative/87-fuzz-targets, whose checks (`Compilation.Testing.cs`,
-`Compilation.Fuzzing.cs`) are being ported. What is left in the binder is
-marked `TODO(#496)` in its files' headers: `@logMessage` bodies, quick
-fixes, the comptime blocks lowering runs, and the tooling's questions.
+`CompilationTesting.sb` checks `@test`, `@bench` and `@fuzz` functions, and
+`BinderLogMessage.sb` writes `@logMessage` bodies. Over the same 147 files,
+145 and 2,105 of 2,107 bodies are identical to the C# compiler's at `-O0`.
+The other two are examples/06-shop and 10-orders-controllers, which need
+the library's generators (above). What is left in the binder is marked
+`TODO(#496)` in its files' headers: quick fixes, the comptime blocks
+lowering runs, and the tooling's questions.
 
 TypeEquivalence's union-find is a list searched with `equals`, because types
 hash by identity here.

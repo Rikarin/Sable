@@ -1,0 +1,1026 @@
+module Compiler.SIL
+
+// src/Sable.SIL/EscapeAnalysis.cs: PromoteToStack.
+//
+// The C#'s summaries, Dictionary<string, bool[]>, are a Dictionary<String,
+// Bool[>..]>, written back where the C# changes an array in place. Its
+// ConditionalWeakTable keyed by module, which keeps the summaries per module
+// for the pass, is a list of modules and their summaries. Its 'out
+// HashSet<SilValue> holders' is returned beside the answer.
+//
+// TODO(#496): SimdBuiltins.Is and SimdBuiltins.Op (src/Sable.SIL/Simd.cs:48
+// and 69) are ported here, as PromoteToStack.isSimd and simdOp, until Simd
+// is.
+
+import Sable.Collections
+
+/// docs/04 §3.7: a class instance or an inline block that does not escape
+/// the frame that made it is made on the stack — no allocation, no free.
+///
+/// A value escapes when it, or a copy of it, may be reached once the
+/// function has returned: returned or thrown; stored anywhere but a local
+/// slot; put inside another value; captured; held weakly or unowned; or
+/// passed to a parameter that escapes, or to a callee not known here. Which
+/// parameters escape is a summary per function, computed for the whole
+/// module to a fixed point — the same shape of summary root inference
+/// keeps (docs/04 §3.3), so recursion converges.
+///
+/// One nothing copies is not counted (uncount), and one of those nothing
+/// reads the header of is made without it (StackHeaders); one copied keeps
+/// its count, and its last release runs the deinit and the fields' releases
+/// as before, but frees nothing. Nor is one a weak reference could outlive
+/// promoted.
+///
+/// One stack slot must never hold two live objects, so an allocation inside
+/// a loop is promoted only when the object is gone before the loop can come
+/// round to it again: every value that holds it — each copy, each borrow —
+/// is made in blocks the allocation's dominates, and every local slot it is
+/// stored in is emptied of it (destroyed, taken, or stored over) on every
+/// path back to the allocation, as many blocks as the loop's body has.
+///
+/// A closure's context is promoted as any object is. Making the closure
+/// does not let the context escape when the closure's code keeps the
+/// context it is given no longer than the call, and calling a closure hands
+/// its context only to that code; so the closure is followed as the context
+/// is.
+public final class PromoteToStack: SilPass {
+    var cached: (silModule: SilModule, summaries: Dictionary<String, Bool[>..]>)[>..] = []
+
+    public init() { }
+
+    public var name: String => "promote-to-stack"
+
+    public fn run(_ function: SilFunction) {
+        guard let silModule = function.owningModule else {
+            return
+        }
+
+        let summaries = summariesOf(silModule)
+        PromoteToStack.inlineAllocators(function, silModule)
+
+        let uses = Uses(function)
+        var dominators: Dictionary<SilBlock, Set<SilBlock>>? = none
+        var promoted: (made: SilInstruction, holders: Set<SilValue>)[>..] = []
+        for block in function.blocks {
+            let inLoop = PromoteToStack.inLoop(block)
+            for instruction in block.instructions {
+                if let alloc = instruction as? AllocRefInst, !alloc.onStack, !alloc.classType.isCoroutineFrame, !alloc.classType.isLaidOutAtRunTime {
+                    let found = PromoteToStack.promotable(alloc, inLoop, uses, summaries, function, &dominators)
+                    if found.promotable {
+                        alloc.onStack = true
+                        promoted.append((made: alloc as SilInstruction, holders: found.holders))
+                    }
+                } else if let made = instruction as? BuiltinInst, made.name == "inline_new" {
+                    let found = PromoteToStack.promotable(made, inLoop, uses, summaries, function, &dominators)
+                    if found.promotable {
+                        made.rename("inline_new_stack")
+                        promoted.append((made: made as SilInstruction, holders: found.holders))
+                    }
+                } else if let literal = instruction as? BuiltinInst, literal.name == "array_literal", literal.type is ArrayType, !SilBuiltins.isConstantArray(literal) {
+                    // An array literal: its header and its elements together. A
+                    // slice of it is followed as a copy is: a counted reference
+                    // to the header in the frame, which may not outlive it.
+                    let found = PromoteToStack.promotable(literal, inLoop, uses, summaries, function, &dominators, followViews: true)
+                    if found.promotable {
+                        literal.rename("array_literal_stack")
+                        promoted.append((made: literal as SilInstruction, holders: found.holders))
+                    }
+                }
+            }
+        }
+
+        PromoteToStack.uncount(promoted, uses)
+    }
+
+    /// The summaries of the module, made once for this pass.
+    fn summariesOf(_ silModule: SilModule) -> Dictionary<String, Bool[>..]> {
+        for known in cached {
+            if known.silModule === silModule {
+                return known.summaries
+            }
+        }
+
+        let summaries = PromoteToStack.summarise(silModule)
+        cached.append((silModule: silModule, summaries: summaries))
+        return summaries
+    }
+
+    /// An object made in the frame that nothing copies has one reference all
+    /// its life: no retain, so its count is one from start to end, and
+    /// whatever ends that reference is the last release. Each destroy of it
+    /// — of the value, of a closure made with it as its context, of what was
+    /// taken out of a slot it was put in, or of such a slot — is marked
+    /// '[uncounted]': destroyed in place, the count neither read nor
+    /// written. A slot qualifies when all that is ever stored in it is such
+    /// objects, so that it cannot hold anything counted instead. Nothing
+    /// here may be held weakly or unowned, or kept by a callee: it would have
+    /// escaped.
+    static fn uncount(_ promoted: (made: SilInstruction, holders: Set<SilValue>)[>..], _ uses: Uses) {
+        var holders = Set<SilValue>()
+        var only = Set<SilValue>()
+        for entry in promoted {
+            let copied = entry.holders.contains(where: { h in
+                if h is CopyValueInst || PromoteToStack.isView(h) {
+                    return true
+                }
+
+                if let load = h as? LoadInst {
+                    return load.kind == .Copy
+                }
+
+                return false
+            })
+
+            if !copied {
+                _ = only.insert(entry.made)
+                holders.formUnion(entry.holders)
+            }
+        }
+
+        // A closure made with such an object as its context, never copied
+        // (a copy is one of the object's holders, which it would then not
+        // be among), holds it alone: its destroy is the context's, as it was
+        // made.
+        var closures: SilValue[>..] = []
+        for holder in holders {
+            if let closure = holder as? PartialApplyInst, let context = closure.context, only.contains(context) {
+                closures.append(closure)
+            }
+        }
+
+        for closure in closures {
+            _ = only.insert(closure)
+        }
+
+        // What holds such objects and nothing else: the objects and their
+        // closures; a slot every store into which is of such a value; what is
+        // taken out of one. A value merged with others at a join is not.
+        var slots = Set<AllocStackInst>()
+        var changed = true
+        while changed {
+            changed = false
+            for holder in holders {
+                if let slot = holder as? AllocStackInst, !slot.unmanaged, !slots.contains(slot),
+                    uses.of(slot).allSatisfy({ u in
+                        guard let store = u as? StoreInst else {
+                            return true
+                        }
+
+                        return store.address === slot && (only.contains(store.value) || PromoteToStack.emptying(store))
+                    }) {
+                    _ = slots.insert(slot)
+                    _ = only.insert(slot)
+                    changed = true
+                }
+
+                if let taken = holder as? LoadInst, taken.kind == .Take, let from = taken.address as? AllocStackInst, slots.contains(from), only.insert(taken) {
+                    changed = true
+                }
+            }
+        }
+
+        for holder in only {
+            for user in uses.of(holder) {
+                if let destroy = user as? DestroyAddrInst, holder is AllocStackInst {
+                    destroy.uncounted = true
+                } else if let destroy = user as? DestroyValueInst, !(holder is AllocStackInst) {
+                    destroy.uncounted = true
+                }
+            }
+        }
+    }
+
+    /// A slice of what it is made of: a reference to its buffer, counted apart from it.
+    static fn isView(_ value: SilValue) -> Bool {
+        guard let builtin = value as? BuiltinInst else {
+            return false
+        }
+
+        return builtin.name == "slice_of" || builtin.name == "slice_of_borrowed" || builtin.name == "array_slice" || builtin.name == "slice_reinterpret"
+    }
+
+    /// The empty array stored over a slot's (a loop's array let go as the
+    /// loop ends): no buffer, nothing counted, so the slot still holds
+    /// nothing but the object or nothing at all.
+    static fn emptying(_ store: StoreInst) -> Bool {
+        guard store.kind == .Assign, let empty = store.value as? BuiltinInst else {
+            return false
+        }
+
+        return empty.name == "array_empty" && empty.type is ArrayType
+    }
+
+    /// Whether what an instruction makes may live in the frame: it does not
+    /// escape, and in a loop, it is gone before the loop comes round. The
+    /// function's dominators are worked out once, when first asked for.
+    static fn promotable(_ made: SilInstruction, _ inLoop: Bool, _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>, _ function: SilFunction,
+        _ dominators: inout Dictionary<SilBlock, Set<SilBlock>>?, followViews: Bool = false) -> (promotable: Bool, holders: Set<SilValue>) {
+        var holders = Set<SilValue>()
+        if PromoteToStack.escapes(made, uses, summaries, &holders, true, followViews: followViews) {
+            return (promotable: false, holders: holders)
+        }
+
+        if !inLoop {
+            return (promotable: true, holders: holders)
+        }
+
+        if dominators == none {
+            dominators = SilVerifier.dominators(function)
+        }
+
+        return (promotable: PromoteToStack.goneBeforeItComesRound(made, holders, uses, dominators!), holders: holders)
+    }
+
+    /// True when nothing holds what 'made' made by the time the loop comes
+    /// back round to it, through however many blocks the loop's body has. A
+    /// local slot is followed from the allocation along every path: it must
+    /// be emptied of the object — destroyed, taken, or stored over — before
+    /// any path reaches the allocation's block again. A value holding it is
+    /// defined in a block the allocation's dominates — not at a join the
+    /// loop comes back through, where it could carry this turn's object into
+    /// the next — and, being owned or borrowed, is gone before the
+    /// allocation's block is entered again, as every path into a block must
+    /// bring the same values; or it is made and gone in one block, as a
+    /// slot's borrow often is; or it is read out of a slot at a point the
+    /// slot cannot hold the object, and so holds something else.
+    static fn goneBeforeItComesRound(_ made: SilInstruction, _ holders: Set<SilValue>, _ uses: Uses, _ dominators: Dictionary<SilBlock, Set<SilBlock>>) -> Bool {
+        let home = made.block!
+        var slots = Set<AllocStackInst>()
+        for holder in holders {
+            if let slot = holder as? AllocStackInst {
+                _ = slots.insert(slot)
+            }
+        }
+
+        fn dominated(_ block: SilBlock) -> Bool {
+            if let set = dominators[block] {
+                return set.contains(home)
+            }
+
+            return false
+        }
+
+        // Loads of a slot at a point it may hold the object.
+        var holdingLoads = Set<SilInstruction>()
+
+        // Which slots may hold it at the end of each block reached from it.
+        var holdingOut: Dictionary<SilBlock, Set<AllocStackInst>> = [:]
+        var holdingBlocks: SilBlock[>..] = []
+        var pending: SilBlock[>..] = []
+        var head = 0
+
+        fn walk(_ block: SilBlock, _ from: Int, _ given: Set<AllocStackInst>) -> Set<AllocStackInst>? {
+            var holding = given
+            var i = from
+            while i < block.instructions.count {
+                let instruction = block.instructions[i]
+                i += 1
+                if let store = instruction as? StoreInst, let slot = store.address as? AllocStackInst, slots.contains(slot) {
+                    if holders.contains(store.value) {
+                        _ = holding.insert(slot)
+                    } else {
+                        _ = holding.remove(slot)
+                    }
+
+                    continue
+                }
+
+                if let destroy = instruction as? DestroyAddrInst, let slot = destroy.address as? AllocStackInst {
+                    _ = holding.remove(slot)
+                    continue
+                }
+
+                if let load = instruction as? LoadInst, load.kind == .Take, let slot = load.address as? AllocStackInst {
+                    if holding.remove(slot) {
+                        _ = holdingLoads.insert(load)
+                    }
+
+                    continue
+                }
+
+                if instruction is LoadInst || instruction is LoadBorrowInst, let slot = instruction.operands[0] as? AllocStackInst {
+                    if holding.contains(slot) {
+                        _ = holdingLoads.insert(instruction)
+                    }
+
+                    continue
+                }
+
+                // Anything else given the address of a slot holding it may put it back.
+                let givenSlot = instruction.operands.contains(where: { o in
+                    if let slot = o as? AllocStackInst {
+                        return holding.contains(slot)
+                    }
+
+                    return false
+                })
+
+                if givenSlot && !(instruction is LoadInst || instruction is LoadBorrowInst || instruction is StoreInst || instruction is DeallocStackInst)
+                    && !PromoteToStack.changesArrayInPlace(instruction, instruction.operands[0]) {
+                    return none
+                }
+            }
+
+            return holding
+        }
+
+        fn leave(_ block: SilBlock, _ holding: Set<AllocStackInst>) {
+            if let known = holdingOut[block] {
+                if holding.isSubset(of: known) {
+                    return
+                }
+
+                holdingOut[block] = known.union(holding)
+            } else {
+                holdingOut[block] = holding
+                holdingBlocks.append(block)
+            }
+
+            for successor in block.successors {
+                pending.append(successor)
+            }
+        }
+
+        guard let afterMade = walk(home, SilEdit.indexOf(home.instructions, made) + 1, Set<AllocStackInst>()) else {
+            return false
+        }
+
+        leave(home, afterMade)
+        while head < pending.count {
+            let block = pending[head]
+            head += 1
+            var holding = Set<AllocStackInst>()
+            for other in holdingBlocks {
+                if other.successors.contains(where: { $0 === block }) {
+                    holding.formUnion(holdingOut[other]!)
+                }
+            }
+
+            if block === home {
+                if holding.count > 0 {
+                    return false
+                }
+
+                continue
+            }
+
+            guard let after = walk(block, 0, holding) else {
+                return false
+            }
+
+            leave(block, after)
+        }
+
+        fn readWhenEmpty(_ value: SilInstruction) -> Bool {
+            var at = value
+            var depth = 0
+            while depth < 16 {
+                depth += 1
+                if let load = at as? LoadInst, load.address is AllocStackInst {
+                    return !holdingLoads.contains(at)
+                }
+
+                if let borrow = at as? LoadBorrowInst, borrow.address is AllocStackInst {
+                    return !holdingLoads.contains(at)
+                }
+
+                if (at is CopyValueInst || at is UpcastInst || at is UncheckedRefCastInst), let from = at.operands[0] as? SilInstruction {
+                    at = from
+                    continue
+                }
+
+                return false
+            }
+
+            return false
+        }
+
+        // A value holding it is defined where the allocation's block
+        // dominates, so that it is made anew each turn — but a value read out
+        // of a slot that cannot hold it then does not hold it at all.
+        for holder in holders {
+            if holder is AllocStackInst {
+                continue
+            }
+
+            if let argument = holder as? SilArgument {
+                if argument.block === home || !dominated(argument.block) {
+                    return false
+                }
+
+                continue
+            }
+
+            if let instruction = holder as? SilInstruction {
+                let instructionBlock = instruction.block!
+                if !dominated(instructionBlock) && !readWhenEmpty(instruction) && uses.of(instruction).contains(where: { u in !(u.block! === instructionBlock) }) {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    /// A class's allocating initialiser is an allocation and a call to its
+    /// '$initialize': made where it is called, so that the caller owns the
+    /// allocation from the start and may keep it in its frame.
+    static fn inlineAllocators(_ function: SilFunction, _ silModule: SilModule) {
+        for block in function.blocks {
+            var i = 0
+            while i < block.instructions.count {
+                guard let apply = block.instructions[i] as? ApplyInst, let reference = apply.callee as? FunctionRefInst, let callee = silModule.find(reference.function), !(callee === function),
+                    let allocator = PromoteToStack.allocator(callee) else {
+                    i += 1
+                    continue
+                }
+
+                let alloc = SilEdit.placed(AllocRefInst(allocator.classType), block, apply.location)
+                let target = SilEdit.placed(FunctionRefInst(allocator.initialize.function, allocator.initialize.type as! FunctionType), block, apply.location)
+                var arguments: SilValue[>..] = [alloc]
+                for argument in apply.arguments {
+                    arguments.append(argument)
+                }
+
+                let call = SilEdit.placed(ApplyInst(target, SilType.unit, arguments), block, apply.location)
+                block.instructions[i] = call
+                block.instructions.insert(target, at: i)
+                block.instructions.insert(alloc, at: i)
+                Uses.replace(function, apply, alloc)
+                i += 3
+            }
+        }
+    }
+
+    /// The class and the '$initialize' of a function that is only an allocating initialiser.
+    static fn allocator(_ callee: SilFunction) -> (classType: ClassType, initialize: FunctionRefInst)? {
+        if callee.blocks.count != 1 {
+            return none
+        }
+
+        let body = callee.blocks[0]
+        if body.instructions.count != 4 {
+            return none
+        }
+
+        guard let alloc = body.instructions[0] as? AllocRefInst, let initialize = body.instructions[1] as? FunctionRefInst, let call = body.instructions[2] as? ApplyInst,
+            let returned = body.instructions[3] as? ReturnInst, call.callee === initialize, let value = returned.value, value === alloc,
+            let initializeType = initialize.type as? FunctionType else {
+            return none
+        }
+
+        // One compiled once makes its object from metadata it is given (#297): it stays a call.
+        if callee.isUnspecialised {
+            return none
+        }
+
+        let arguments = call.arguments
+        if arguments.count != body.arguments.count + 1 || !(arguments[0] === alloc) {
+            return none
+        }
+
+        var i = 0
+        while i < body.arguments.count {
+            if !(arguments[i + 1] === body.arguments[i]) || callee.type.isOwned(i) != initializeType.isOwned(i + 1) {
+                return none
+            }
+
+            i += 1
+        }
+
+        return (classType: alloc.classType, initialize: initialize)
+    }
+
+    /// For every function, which of its parameters may escape it.
+    static fn summarise(_ silModule: SilModule) -> Dictionary<String, Bool[>..]> {
+        var summaries: Dictionary<String, Bool[>..]> = [:]
+        var usesOf: Uses[>..] = []
+        for f in silModule.functions {
+            summaries[f.name] = Bool[>..](repeating: false, count: f.type.parameters.count)
+            usesOf.append(Uses(f))
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            var n = 0
+            while n < silModule.functions.count {
+                let function = silModule.functions[n]
+                let uses = usesOf[n]
+                n += 1
+                if function.blocks.count == 0 {
+                    continue
+                }
+
+                var i = 0
+                while i < (summaries[function.name] ?? []).count && i < function.entry.arguments.count {
+                    var discarded = Set<SilValue>()
+                    if !(summaries[function.name] ?? [])[i] && PromoteToStack.escapes(function.entry.arguments[i], uses, summaries, &discarded, false, followViews: true) {
+                        summaries[function.name, default: []][i] = true
+                        changed = true
+                    }
+
+                    i += 1
+                }
+            }
+        }
+
+        return summaries
+    }
+
+    /// True when the value, or a copy of it, may outlive the function. With
+    /// 'followViews', a slice of it is followed as a copy is, rather than
+    /// taken to escape: a parameter is not kept by a callee that only views
+    /// a run of it ('bytes[..<n]' read and let go), which a caller lending an
+    /// inline array relies on (LendInlineArrays, #355). What is made in the
+    /// frame is not promoted on that, as a view of it is a reference counted
+    /// apart from it. With 'collect', each value followed is added to
+    /// 'holders'.
+    static fn escapes(_ value: SilValue, _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>, _ holders: inout Set<SilValue>, _ collect: Bool, followViews: Bool = false) -> Bool {
+        var seen = Set<SilValue>()
+        var pending: SilValue[>..] = [value]
+        while !pending.isEmpty {
+            let current = pending.removeLast()
+            // An address is followed for what it holds: a slot's, an inout parameter's.
+            if !seen.insert(current) {
+                continue
+            }
+
+            if current.type.isTrivial {
+                var heldNonTrivial = false
+                if let pointer = current.type as? AddressType, !pointer.pointee.isTrivial {
+                    heldNonTrivial = true
+                }
+
+                if !heldNonTrivial {
+                    continue
+                }
+            }
+
+            if collect {
+                _ = holders.insert(current)
+            }
+
+            for user in uses.of(current) {
+                if PromoteToStack.escapesThrough(user, current, &pending, uses, summaries, followViews) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// True when this use lets the value escape; values it flows on into are pushed to be followed.
+    static fn escapesThrough(_ user: SilInstruction, _ value: SilValue, _ pending: inout SilValue[>..], _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>, _ followViews: Bool) -> Bool {
+        if user is DestroyValueInst || user is DestroyAddrInst || user is DeallocStackInst || user is EndBorrowInst {
+            return false
+        }
+
+        // Its fields and methods are reached through it; it does not go anywhere.
+        if user is RefElementAddrInst || user is ClassMethodInst {
+            return false
+        }
+
+        if user is CopyValueInst || user is UpcastInst || user is UncheckedRefCastInst || user is LoadBorrowInst {
+            pending.append(user)
+            return false
+        }
+
+        if let builtin = user as? BuiltinInst {
+            // A closure's context, copied for its code called directly (SpecialiseClosures): followed as the
+            // closure is.
+            if builtin.name == "closure_context" || builtin.name == "closure_context_borrowed" {
+                pending.append(user)
+                return false
+            }
+
+            // The same value or place, seen as unspecialised code's (#297).
+            if (builtin.name == "opaque_cast" || builtin.name == "opaque_borrow_as") && builtin.operands[0] === value {
+                pending.append(user)
+                return false
+            }
+
+            // A view of it holds it, as a copy does.
+            if PromoteToStack.isView(builtin) && followViews && builtin.operands[0] === value && !PromoteToStack.heldPast(builtin, value, 1) {
+                pending.append(user)
+                return false
+            }
+        }
+
+        // A local slot: what is loaded from it is followed; anything else
+        // given the slot's address may keep what it holds. An inout
+        // parameter's is the same, in the callee.
+        if user is LoadInst && value.type is AddressType {
+            pending.append(user)
+            return false
+        }
+
+        if (user is StructElementAddrInst || user is TupleElementAddrInst || user is EnumPayloadAddrInst) && value.type is AddressType {
+            pending.append(user)
+            return false
+        }
+
+        if let builtin = user as? BuiltinInst {
+            // What an array's elements hold is not the array.
+            if builtin.name == "array_element_addr" && !(value is AllocStackInst) && value.type is AddressType {
+                return false
+            }
+
+            if SharedStorage.isMarker(builtin.name) {
+                return false
+            }
+        }
+
+        if let store = user as? StoreInst {
+            if store.value === value {
+                if let slot = store.address as? AllocStackInst {
+                    pending.append(slot)
+                    return false
+                }
+
+                // A closure given to a reabstraction to the generic convention (#386): its context holds the
+                // closure and nothing else, and its thunk only borrows it to call it, so the closure goes where
+                // the context does, and is destroyed with it.
+                if let field = store.address as? RefElementAddrInst, field.fieldIndex == 0, let reabstraction = field.reference as? AllocRefInst,
+                    PromoteToStack.isReabstraction(reabstraction.classType) {
+                    pending.append(reabstraction)
+                    return false
+                }
+
+                // A closure captured by another, whose code only calls it (#386): '{ (i, p) in i < limit && accept(p) }'
+                // given on. It goes where the capturing closure's context does, and is destroyed with it.
+                if value.type is ThickFunctionType, let captured = store.address as? RefElementAddrInst, let context = captured.reference as? AllocRefInst,
+                    PromoteToStack.onlyCalledThrough(context, captured.fieldIndex, uses) {
+                    pending.append(context)
+                    return false
+                }
+
+                return true
+            }
+
+            if value.type is AddressType {
+                return false
+            }
+        }
+
+        if let branch = user as? BranchInst {
+            var i = 0
+            while i < branch.operands.count {
+                if branch.operands[i] === value {
+                    pending.append(branch.target.arguments[i])
+                }
+
+                i += 1
+            }
+
+            return false
+        }
+
+        if let condition = user as? CondBranchInst {
+            let trueArguments = condition.trueArguments
+            let falseArguments = condition.falseArguments
+            var i = 0
+            while i < trueArguments.count {
+                if trueArguments[i] === value {
+                    pending.append(condition.whenTrue.arguments[i])
+                }
+
+                i += 1
+            }
+
+            i = 0
+            while i < falseArguments.count {
+                if falseArguments[i] === value {
+                    pending.append(condition.whenFalse.arguments[i])
+                }
+
+                i += 1
+            }
+
+            return false
+        }
+
+        // A closure made with it as its context: followed as it is, when the
+        // closure's code keeps the context no longer than a call.
+        if let closure = user as? PartialApplyInst, let context = closure.context, context === value {
+            guard let code = closure.function as? FunctionRefInst, let codeSummary = summaries[code.function], codeSummary.count > 0, !codeSummary[codeSummary.count - 1] else {
+                return true
+            }
+
+            pending.append(closure)
+            return false
+        }
+
+        if let apply = user as? ApplyInst {
+            return PromoteToStack.argumentEscapes(apply.callee, apply.arguments, value, summaries, apply.lent)
+        }
+
+        if let tryApply = user as? TryApplyInst {
+            return PromoteToStack.argumentEscapes(tryApply.callee, tryApply.arguments, value, summaries, tryApply.lent)
+        }
+
+        if let builtin = user as? BuiltinInst {
+            if PromoteToStack.changesArrayInPlace(builtin, value) {
+                return false
+            }
+
+            return !PromoteToStack.borrowsOnly(builtin, value)
+        }
+
+        return true
+    }
+
+    /// Whether an operand from 'from' on is the value.
+    static fn heldPast(_ instruction: SilInstruction, _ value: SilValue, _ from: Int) -> Bool {
+        var k = from
+        while k < instruction.operands.count {
+            if instruction.operands[k] === value {
+                return true
+            }
+
+            k += 1
+        }
+
+        return false
+    }
+
+    /// Whether a closure context's field is only stored, here, and only
+    /// called, borrowed, by the code of every closure made of the context:
+    /// what the field holds then goes nowhere but where the context does.
+    static fn onlyCalledThrough(_ context: AllocRefInst, _ field: Int, _ uses: Uses) -> Bool {
+        guard let block = context.block, let silModule = block.function.owningModule else {
+            return false
+        }
+
+        var closures = 0
+        for user in uses.of(context) {
+            if let address = user as? RefElementAddrInst {
+                if address.fieldIndex != field {
+                    continue
+                }
+
+                if !uses.of(address).allSatisfy({ u in
+                    guard let store = u as? StoreInst else {
+                        return false
+                    }
+
+                    return store.address === address && !(store.value === address)
+                }) {
+                    return false
+                }
+
+                continue
+            }
+
+            if let closure = user as? PartialApplyInst, let closureContext = closure.context, closureContext === context, let code = closure.function as? FunctionRefInst,
+                let body = silModule.find(code.function), body.blocks.count > 0, PromoteToStack.callsOnly(body, field) {
+                closures += 1
+                continue
+            }
+
+            if user is DestroyValueInst {
+                continue
+            }
+
+            return false
+        }
+
+        return closures > 0
+    }
+
+    /// Whether a closure's code reads its context's field only to call what
+    /// it holds, borrowed: its own code, or the code it gives the context to
+    /// (a generic closure's body, which takes its metadata as arguments).
+    static fn callsOnly(_ body: SilFunction, _ field: Int, _ parameter: Int = -1, _ depth: Int = 0) -> Bool {
+        guard body.entry.arguments.count > 0, depth <= 3, let silModule = body.owningModule else {
+            return false
+        }
+
+        let uses = Uses(body)
+        let given = body.entry.arguments[parameter < 0 ? body.entry.arguments.count - 1 : parameter]
+        for cast in uses.of(given) {
+            if let call = cast as? ApplyInst, let code = call.callee as? FunctionRefInst, let callee = silModule.find(code.function), callee.blocks.count > 0 {
+                let arguments = call.arguments
+                var i = 0
+                while i < arguments.count {
+                    if arguments[i] === given && (i >= callee.entry.arguments.count || !PromoteToStack.callsOnly(callee, field, i, depth + 1)) {
+                        return false
+                    }
+
+                    i += 1
+                }
+
+                continue
+            }
+
+            if !(cast is UncheckedRefCastInst) {
+                return false
+            }
+
+            for user in uses.of(cast) {
+                guard let address = user as? RefElementAddrInst else {
+                    return false
+                }
+
+                if address.fieldIndex != field {
+                    continue
+                }
+
+                for read in uses.of(address) {
+                    if let check = read as? BuiltinInst, check.name == "access_check_read" {
+                        continue
+                    }
+
+                    var loads = read is LoadBorrowInst
+                    if let load = read as? LoadInst, load.kind == .Copy {
+                        loads = true
+                    }
+
+                    if !loads {
+                        return false
+                    }
+
+                    if !uses.of(read).allSatisfy({ u in
+                        if u is EndBorrowInst || u is DestroyValueInst {
+                            return true
+                        }
+
+                        if let apply = u as? ApplyInst {
+                            return apply.callee === read && !apply.arguments.contains(where: { a in a === read })
+                        }
+
+                        if let tryApply = u as? TryApplyInst {
+                            return tryApply.callee === read && !tryApply.arguments.contains(where: { a in a === read })
+                        }
+
+                        return false
+                    }) {
+                        return false
+                    }
+                }
+            }
+        }
+
+        return true
+    }
+
+    /// The context of a thunk that calls a closure in another convention (SilGen's 'Reabstraction'): the closure alone.
+    static fn isReabstraction(_ type: ClassType) -> Bool {
+        return type.name.hasPrefix("$reabstract$") && type.name.hasSuffix("$context") && type.fields.count == 1 && type.fields[0].name == "function"
+            && type.fields[0].type is ThickFunctionType
+    }
+
+    /// A known callee keeps an argument only where its summary says the parameter escapes.
+    ///
+    /// A closure called is not kept by the call: its context goes to its
+    /// code alone, and a context is followed only into code that does not
+    /// keep it (the closure's own arguments are another matter).
+    ///
+    /// A callee whose body is not seen — a function of another unit, a
+    /// method or a requirement dispatched to, a closure — keeps none of the
+    /// closures its type says it only borrows ('lent', its parameters not
+    /// '@escaping'), as the root checker takes it to: so a closure given to
+    /// a library's function compiled apart is made in the frame, as it is
+    /// where the library is compiled with the program (#386).
+    static fn argumentEscapes(_ callee: SilValue, _ arguments: SilValue[>..], _ value: SilValue, _ summaries: Dictionary<String, Bool[>..]>, _ lent: Int[>..] = []) -> Bool {
+        if callee === value && value.type is ThickFunctionType {
+            return arguments.contains(where: { a in a === value })
+        }
+
+        if callee === value {
+            return true
+        }
+
+        guard let reference = callee as? FunctionRefInst, let summary = summaries[reference.function] else {
+            if lent.isEmpty || !(value.type is ThickFunctionType) {
+                return true
+            }
+
+            var i = 0
+            while i < arguments.count {
+                if arguments[i] === value && !lent.contains(i) {
+                    return true
+                }
+
+                i += 1
+            }
+
+            return false
+        }
+
+        var i = 0
+        while i < arguments.count {
+            if arguments[i] === value && (i >= summary.count || summary[i]) {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    /// An array in a local slot, changed where it is — an element appended,
+    /// set or removed, room made — by an operation that keeps neither the
+    /// array nor the slot. The array stays the slot's, unless a copy of a
+    /// shared one takes its place.
+    static fn changesArrayInPlace(_ instruction: SilInstruction, _ value: SilValue) -> Bool {
+        guard let builtin = instruction as? BuiltinInst else {
+            return false
+        }
+
+        var changes = false
+        match builtin.name {
+            case "array_append", "array_set", "array_set_unique", "array_make_unique", "array_remove_last", "array_clear", "array_truncate", "array_reserve", "array_rotate",
+                "array_store_slice", "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_append_all", "bytes_secure_zero", "bytes_random",
+                "bytes_from_raw" => {
+                changes = true
+            }
+            default => {
+                changes = builtin.name.hasPrefix("bytes_store_") || (PromoteToStack.isSimd(builtin.name) && PromoteToStack.storesSimd(builtin.name))
+            }
+        }
+
+        return changes && value.type is AddressType && builtin.operands[0] === value && !PromoteToStack.heldPast(builtin, value, 1)
+    }
+
+    // TODO(#496): src/Sable.SIL/Simd.cs:48, here until Simd is ported.
+    /// Whether a builtin is a 'simd_' one.
+    static fn isSimd(_ name: String) -> Bool => name.hasPrefix("simd_")
+
+    // TODO(#496): src/Sable.SIL/Simd.cs:69, here until Simd is ported.
+    /// The operation of a 'simd_' builtin: 'add' of 'simd_add'.
+    static fn simdOp(_ name: String) -> String => name.slice(from: 5, to: name.count)
+
+    /// A 'simd_' builtin whose operation is 'store' or 'store_unique'.
+    static fn storesSimd(_ name: String) -> Bool {
+        let op = PromoteToStack.simdOp(name)
+        return op == "store" || op == "store_unique"
+    }
+
+    /// The builtins that read a value, or the slot it is in, and keep neither.
+    static fn borrowsOnly(_ builtin: BuiltinInst, _ value: SilValue) -> Bool {
+        if builtin.name.hasPrefix("inline_") {
+            // Every inline operation reads the block or changes it where it is;
+            // only the element and value operands are copied, as bytes.
+            return true
+        }
+
+        // A slice ('array_slice', 'slice_of') keeps the buffer it views, so it
+        // is not one of these. The run a slice views, copied into another
+        // array — appended, or stored over a range — is copied element by
+        // element (arrays.c): the slice's buffer is not kept.
+        if builtin.name == "array_append_all" && builtin.operands[1] === value {
+            return !(builtin.operands[0] === value)
+        }
+
+        if builtin.name == "array_store_slice" && builtin.operands[3] === value {
+            return !(builtin.operands[0] === value || builtin.operands[1] === value || builtin.operands[2] === value)
+        }
+
+        match builtin.name {
+            // A cipher's kernel reads the associated data and the input; it writes the bytes of the place alone.
+            case "crypto_cipher", "crypto_cipher_in_place" => return !(builtin.operands[0] === value)
+            // The runtime keeps the hook it is given, for as long as the program runs.
+            case "trap_hook_set", "trap_hook_take" => return false
+            case "string_count", "string_at", "string_slice", "string_contains", "string_index_of", "string_trimmed", "string_split", "string_concat", "string_concat_many",
+                "array_count", "array_get", "array_get_borrowed", "print_String" => return true
+            default => {
+                if builtin.name.hasPrefix("cmp_") {
+                    return true
+                }
+
+                var types: SilType[>..] = []
+                for operand in builtin.operands {
+                    types.append(operand.type)
+                }
+
+                guard let signature = SilBuiltins.resolve(builtin.name, types, builtin.type) else {
+                    return false
+                }
+
+                return signature.consumed.isEmpty && builtin.type.isTrivial && !builtin.operands.contains(where: { o in o.type is AddressType })
+            }
+        }
+    }
+
+    static fn inLoop(_ block: SilBlock) -> Bool {
+        var seen = Set<SilBlock>()
+        var pending: SilBlock[>..] = block.successors
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            if next === block {
+                return true
+            }
+
+            if seen.insert(next) {
+                for successor in next.successors {
+                    pending.append(successor)
+                }
+            }
+        }
+
+        return false
+    }
+}

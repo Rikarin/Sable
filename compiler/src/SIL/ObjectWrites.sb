@@ -1,0 +1,216 @@
+module Compiler.SIL
+
+// src/Sable.SIL/ObjectWrites.cs.
+//
+// The C#'s Field record is ObjectField here, its Class 'className'. A
+// function that may write anything has no entry in 'fields', where the C#
+// keeps it with null: neither is a set of fields, which is all a reader
+// asks.
+
+import Sable.Collections
+
+/// A field of a class: the class that declares it, and its index there.
+struct ObjectField: Hashable {
+    let className: String
+    let index: Int
+
+    init(_ className: String, _ index: Int) {
+        self.className = className
+        self.index = index
+    }
+
+    operator == (lhs: ObjectField, rhs: ObjectField) -> Bool {
+        return lhs.className == rhs.className && lhs.index == rhs.index
+    }
+
+    fn hash(into hasher: inout Hasher) {
+        hasher.combine(className)
+        hasher.combine(index)
+    }
+}
+
+/// Which fields of objects each function may write: BorrowFields.summarise's
+/// answer, field by field. A function that may write no object's field
+/// writes none; one that may writes the fields it stores to, takes from or
+/// hands a builtin the address of, with those of what it calls — or
+/// anything, where what it writes cannot be named: storage reached other
+/// than through an object's field, a release that could run a deinit, a
+/// call of what is not known.
+///
+/// A field is named by the class that declares it, so that a subclass's
+/// write of an inherited field is the base's. Writing an element of an
+/// array is writing the field the array is in, and so is writing a field of
+/// a struct held there. What is borrowed from one field stays put across a
+/// call that writes others (#526): 'let style = tree.styles[i]' held while
+/// 'measure(tree, i)' writes 'tree.sizes'.
+final class ObjectWrites {
+    let silModule: SilModule
+    let writes: FieldWrites
+
+    // Per function: the fields it may write; none for anything.
+    var fields: Dictionary<String, Set<ObjectField>> = [:]
+
+    init(_ silModule: SilModule, _ writes: FieldWrites) {
+        self.silModule = silModule
+        self.writes = writes
+    }
+
+    /// The fields every function of a module may write, to a fixed point over the calls.
+    static fn summarise(_ silModule: SilModule, _ writes: FieldWrites) -> ObjectWrites {
+        let summary = ObjectWrites(silModule, writes)
+        var writing: SilFunction[>..] = []
+        for function in silModule.functions {
+            if !writes.valueOrDefault(function.name, true) {
+                summary.fields[function.name] = Set<ObjectField>()
+            } else if function.blocks.count == 0 {
+                _ = summary.fields.remove(function.name)
+            } else {
+                summary.fields[function.name] = Set<ObjectField>()
+                writing.append(function)
+            }
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            for function in writing {
+                guard let known = summary.fields[function.name] else {
+                    continue
+                }
+
+                var found = known
+                var unnamed = false
+                for block in function.blocks {
+                    for instruction in block.instructions {
+                        if !summary.add(instruction, &found) {
+                            unnamed = true
+                            break
+                        }
+                    }
+
+                    if unnamed {
+                        break
+                    }
+                }
+
+                if unnamed {
+                    _ = summary.fields.remove(function.name)
+                    changed = true
+                } else if found.count > known.count {
+                    summary.fields[function.name] = found
+                    changed = true
+                }
+            }
+        }
+
+        return summary
+    }
+
+    /// False when the instruction may write the field — or what it writes
+    /// cannot be named — and true when it writes only others.
+    fn spares(_ instruction: SilInstruction, _ field: ObjectField) -> Bool {
+        var found = Set<ObjectField>()
+        return add(instruction, &found) && !found.contains(field)
+    }
+
+    /// Adds the fields an instruction may write to 'found'; false when what
+    /// it may write cannot be named. Of an instruction BorrowFields.mayWrite
+    /// says writes no field, none.
+    fn add(_ instruction: SilInstruction, _ found: inout Set<ObjectField>) -> Bool {
+        if !BorrowFields.mayWrite(silModule, [instruction], writes, ignoring: none) {
+            return true
+        }
+
+        // What it releases runs no deinit; what it writes is a field.
+        if let assigned = instruction as? StoreInst, assigned.kind == .Assign, silModule.mayRunDeinit(assigned.value.type) {
+            return false
+        }
+
+        if let store = instruction as? StoreInst {
+            return ObjectWrites.named(store.address, &found)
+        }
+
+        if let take = instruction as? LoadInst, take.kind == .Take {
+            return ObjectWrites.named(take.address, &found)
+        }
+
+        if let builtin = instruction as? BuiltinInst, !SilBuiltins.runsWork(builtin.name),
+            !SilVerifier.consumed(builtin).contains(where: { i in silModule.mayRunDeinit(builtin.operands[i].type) }) {
+            for operand in builtin.operands {
+                if let pointer = operand.type as? AddressType, !BorrowFields.localSlot(operand) {
+                    if silModule.mayRunDeinit(pointer.pointee) || !ObjectWrites.named(operand, &found) {
+                        return false
+                    }
+                }
+            }
+
+            return true
+        }
+
+        var callee: SilValue? = none
+        if let apply = instruction as? ApplyInst {
+            callee = apply.callee
+        } else if let tryApply = instruction as? TryApplyInst {
+            callee = tryApply.callee
+        }
+
+        if let called = callee, let reference = called as? FunctionRefInst {
+            guard let written = fields[reference.function] else {
+                return false
+            }
+
+            found.formUnion(written)
+            return true
+        }
+
+        return false
+    }
+
+    /// Adds the field an address is in; false when it is in none.
+    static fn named(_ address: SilValue, _ found: inout Set<ObjectField>) -> Bool {
+        guard let field = ObjectWrites.fieldOf(address) else {
+            return false
+        }
+
+        _ = found.insert(field)
+        return true
+    }
+
+    /// The field of an object an address is in — itself, a field of the
+    /// struct it holds, an element of the array it holds — or none when it
+    /// is not one.
+    static fn fieldOf(_ address: SilValue) -> ObjectField? {
+        if let element = address as? RefElementAddrInst {
+            return ObjectWrites.declared(element.reference.type as! ClassType, element.fieldIndex)
+        }
+
+        if let element = address as? StructElementAddrInst {
+            return ObjectWrites.fieldOf(element.address)
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return ObjectWrites.fieldOf(element.address)
+        }
+
+        if let element = address as? EnumPayloadAddrInst {
+            return ObjectWrites.fieldOf(element.address)
+        }
+
+        if let builtin = address as? BuiltinInst, builtin.name == "array_element_addr" || builtin.name == "array_element_addr_unique", builtin.operands.count > 0,
+            builtin.operands[0].type is AddressType {
+            return ObjectWrites.fieldOf(builtin.operands[0])
+        }
+
+        return none
+    }
+
+    /// A field named by the class that declares it: a superclass's, where it is inherited.
+    static fn declared(_ type: ClassType, _ index: Int) -> ObjectField {
+        var at = type
+        while let parent = at.superclass, index < parent.fields.count {
+            at = parent
+        }
+
+        return ObjectField(at.name, index)
+    }
+}

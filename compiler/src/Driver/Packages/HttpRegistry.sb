@@ -1,0 +1,307 @@
+module Main
+
+// src/Sable.Driver/Packages/HttpRegistry.cs: a registry served over HTTP
+// (docs/05 §5.5), the client side of the protocol RegistryServer.sb serves.
+//
+// Reading needs no account: 'GET config.json', 'GET index/<name>.json'
+// (the same index a directory registry keeps) and 'GET blobs/<sha256>.tar',
+// and 'GET api/v1/search?q='. Every index entry is checked here against its
+// owners' signatures and every archive against its checksum, so the server
+// is trusted to keep packages, not to vouch for them.
+//
+// Writing takes a token ('sable login'), sent as 'Authorization: Bearer',
+// and is signed besides with the publisher's key: 'PUT api/v1/packages'
+// with the signed entry and the archive; 'POST api/v1/yank' and
+// 'POST api/v1/owners' with a signature over a text naming the state they
+// change (RegistryRequests). Sable.Net.Http's HttpClient sends them, each
+// request awaited on a thread of its own (Thread.blockOn).
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Net
+import Sable.Net.Http
+import Sable.Text
+import Sable.Time
+
+/// A response as the registry gave it: its status, reason and body; or
+/// why there is none.
+struct RegistryResponse: Sendable {
+    let status: Int
+    let reason: String
+    let body: U8[>..]
+    let failure: String?
+
+    var text: String => String.fromUtf8Lossy(body)
+}
+
+final class HttpRegistry: PackageRegistry {
+    let location: String
+    let token: String?
+    let offline: Bool
+    var indexes: Dictionary<String, PackageIndex> = [:]
+
+    /// The names asked for whose answer is kept in 'indexes', or was that
+    /// there is no such package.
+    var asked = Set<String>()
+    var available: Bool? = none
+
+    /// The registry at 'url', with what 'sable login' stored for it.
+    init(_ url: String, _ token: String?, offline: Bool = false) {
+        location = url.hasSuffix("/") ? url : url + "/"
+        self.token = token
+        self.offline = offline
+    }
+
+    /// Whether 'location' names a network registry rather than a directory.
+    static fn isUrl(_ location: String) -> Bool {
+        let lowered = location.lowercased()
+        return lowered.hasPrefix("http://") || lowered.hasPrefix("https://")
+    }
+
+    var isAvailable: Bool {
+        get {
+            if offline {
+                return false
+            }
+
+            if let known = available {
+                return known
+            }
+
+            var found = false
+            if let response = try? send("GET", "config.json", none, authorise: false) {
+                found = response.status >= 200 && response.status < 300
+            }
+
+            available = found
+            return found
+        }
+    }
+
+    fn index(_ name: String) throws(PackageError) -> PackageIndex? {
+        if asked.contains(name) {
+            return indexes[name]
+        }
+
+        let response = try send("GET", "index/\(HttpRegistry.pathOf(name)).json", none, authorise: false)
+        if response.status == 404 {
+            asked.insert(name)
+            return none
+        }
+
+        let index = try PackageIndex.parse(name, try HttpRegistry.body(response))
+        asked.insert(name)
+        indexes[name] = index
+        return index
+    }
+
+    fn publish(_ unsigned: IndexEntry, _ archive: U8[>..], _ key: EcdsaPrivateKey<P256>) throws(PackageError) -> IndexEntry {
+        let entry = Registry.sign(unsigned, key)
+        let body = RegistryJson.object([
+            ("name", RegistryJson.string(entry.name)),
+            ("entry", entry.write()),
+            ("archive", RegistryJson.string(Base64.encode(archive))),
+        ])
+        _ = try HttpRegistry.body(try send("PUT", "api/v1/packages", body, authorise: true))
+        forget(entry.name)
+        return entry
+    }
+
+    fn yank(_ name: String, _ version: SemVersion, _ key: EcdsaPrivateKey<P256>, _ yanked: Bool) throws(PackageError) {
+        // TODO(#496): a loop where '(try index(name))?.versions.first(where:
+        // { $0.version == version })' belongs: optional chaining through a
+        // parenthesised 'try' into a closure call fails SIL verification
+        // (the chain's unwrapped value is not what 'first(where:)' is
+        // passed). Put the one line back once the compiler is fixed.
+        var found: IndexEntry? = none
+        if let known = try index(name) {
+            for entry in known.versions {
+                if entry.version == version {
+                    found = entry
+                }
+            }
+        }
+
+        guard let current = found else {
+            throw PackageError("\(name) \(version.description) is not published")
+        }
+
+        let body = RegistryJson.object([
+            ("name", RegistryJson.string(name)),
+            ("version", RegistryJson.string(version.description)),
+            ("yanked", RegistryJson.bool(yanked)),
+            ("key", RegistryJson.string(Registry.publicKeyOf(key))),
+            ("signature", RegistryJson.string(Registry.signText(key, RegistryRequests.yank(name, version, yanked, current.yanked)))),
+        ])
+        _ = try HttpRegistry.body(try send("POST", "api/v1/yank", body, authorise: true))
+        forget(name)
+    }
+
+    fn changeOwner(_ name: String, _ owner: String, _ add: Bool, _ key: EcdsaPrivateKey<P256>) throws(PackageError) {
+        guard let index = try index(name) else {
+            throw PackageError("the registry has no package called '\(name)'")
+        }
+
+        let action = add ? "add" : "remove"
+        let body = RegistryJson.object([
+            ("name", RegistryJson.string(name)),
+            ("action", RegistryJson.string(action)),
+            ("owner", RegistryJson.string(owner)),
+            ("key", RegistryJson.string(Registry.publicKeyOf(key))),
+            ("signature", RegistryJson.string(Registry.signText(key, RegistryRequests.ownerChange(name, action, owner, index.owners)))),
+        ])
+        _ = try HttpRegistry.body(try send("POST", "api/v1/owners", body, authorise: true))
+        forget(name)
+    }
+
+    fn download(_ entry: IndexEntry) throws(PackageError) -> U8[>..] {
+        guard let index = try index(entry.name) else {
+            throw PackageError("the registry has no package called '\(entry.name)'")
+        }
+
+        try index.verify(entry)
+        let response = try send("GET", "blobs/\(entry.checksum.replacing("sha256:", with: "")).tar", none, authorise: false)
+        if response.status == 404 {
+            throw PackageError("the registry has no archive for \(entry.name) \(entry.version.description)")
+        }
+
+        try HttpRegistry.check(response)
+        if Registry.checksum(response.body) != entry.checksum {
+            throw PackageError("the archive of \(entry.name) \(entry.version.description) does not match its checksum: the registry has been tampered with")
+        }
+
+        return response.body
+    }
+
+    fn search(_ query: String, _ limit: Int) throws(PackageError) -> SearchHit[>..] {
+        let response = try send("GET", "api/v1/search?q=\(HttpRegistry.escape(query))&limit=\(limit)", none, authorise: false)
+        let (parsed, why) = RegistryJson.parse(try HttpRegistry.body(response))
+        guard let root = parsed else {
+            throw PackageError("the registry's answer is not JSON: \(why)")
+        }
+
+        var hits: SearchHit[>..] = []
+        for p in ClangJson.items(ClangJson.get(root, "packages")) {
+            guard let name = ClangJson.string(p, "name"), let text = ClangJson.string(p, "version"), let version = SemVersion.parse(text).0 else {
+                throw PackageError("the registry's answer to a search is not one")
+            }
+
+            hits.append(SearchHit(name: name, version: version, description: ClangJson.string(p, "description")))
+        }
+
+        return hits
+    }
+
+    /// Who the token is, as the registry knows it: what 'sable login'
+    /// checks before keeping it.
+    fn whoAmI() throws(PackageError) -> String {
+        let (parsed, _) = RegistryJson.parse(try HttpRegistry.body(try send("GET", "api/v1/me", none, authorise: true)))
+        guard let user = ClangJson.string(parsed, "user") else {
+            throw PackageError("the registry's answer to who you are is not one")
+        }
+
+        return user
+    }
+
+    fn send(_ method: String, _ path: String, _ body: ClangNode?, authorise: Bool) throws(PackageError) -> RegistryResponse {
+        if offline {
+            throw PackageError("--offline keeps the registry at '\(location)' from being read")
+        }
+
+        var bearer: String? = none
+        if authorise {
+            guard let given = token else {
+                throw PackageError("you are not logged in to \(location): 'sable login --registry \(location)' takes a token from it")
+            }
+
+            bearer = given
+        }
+
+        var content: String? = none
+        if let json = body {
+            content = RegistryJson.compact(json)
+        }
+
+        let response = HttpRegistry.exchange(method, location + path, bearer, content)
+        if let failure = response.failure {
+            throw PackageError("cannot reach the registry at \(location): \(failure)")
+        }
+
+        return response
+    }
+
+    /// One request, sent and its whole response read.
+    static fn exchange(_ method: String, _ url: String, _ bearer: String?, _ content: String?) -> RegistryResponse {
+        let agent = "sable/\(CompilerIdentity.version)"
+        do {
+            return try Thread.blockOn {
+                let client = HttpClient(timeout: Duration.seconds(60))
+                var headers = HttpHeaders()
+                headers.add("User-Agent", agent)
+                if let token = bearer {
+                    headers.add("Authorization", "Bearer \(token)")
+                }
+
+                var request = HttpRequest(HttpMethod(method), try client.url(url), headers: headers)
+                if let text = content {
+                    request.body = HttpBody(text: text, contentType: "application/json; charset=utf-8")
+                }
+
+                let response = try await client.send(request)
+                let bytes = try await response.body.bytes()
+                return RegistryResponse(status: response.status.code, reason: response.status.reasonPhrase, body: bytes, failure: none)
+            }
+        } catch {
+            return RegistryResponse(status: 0, reason: "", body: [], failure: error.description())
+        }
+    }
+
+    /// What was kept of 'name''s index forgotten, after it changed.
+    fn forget(_ name: String) {
+        _ = indexes.remove(name)
+        _ = asked.remove(name)
+    }
+
+    /// The response's text, once it is known to have succeeded.
+    static fn body(_ response: RegistryResponse) throws(PackageError) -> String {
+        try HttpRegistry.check(response)
+        return response.text
+    }
+
+    /// Turns a refusal into the registry's own reason.
+    static fn check(_ response: RegistryResponse) throws(PackageError) {
+        if response.status >= 200 && response.status < 300 {
+            return
+        }
+
+        let (parsed, _) = RegistryJson.parse(response.text)
+        let reason = ClangJson.string(parsed, "error")
+        if response.status == 401 {
+            throw PackageError("the registry did not accept your token (\(reason ?? "unauthorised")): 'sable login' with a new one")
+        }
+
+        throw PackageError("the registry refused: \(reason ?? "\(response.status) \(response.reason)")")
+    }
+
+    static fn pathOf(_ name: String) -> String => SemVersion.splitAll(name, '/').map { HttpRegistry.escape($0) }.joined(separator: "/")
+
+    /// Uri.EscapeDataString: every byte of the UTF-8 but the unreserved
+    /// characters as '%XX'.
+    static fn escape(_ text: String) -> String {
+        let digits = "0123456789ABCDEF".utf8Bytes()
+        var made: U8[>..] = []
+        for b in text.utf8Bytes() {
+            if (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x5F || b == 0x2E || b == 0x7E {
+                made.append(b)
+            } else {
+                made.append(0x25)
+                made.append(digits[(b >> 4) as Int])
+                made.append(digits[(b & 0xF) as Int])
+            }
+        }
+
+        return String.fromUtf8Lossy(made)
+    }
+}

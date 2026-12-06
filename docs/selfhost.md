@@ -388,10 +388,21 @@ names and expressions as the C#'s `GetSymbolOf` does), workspaces of
 several members, the PubGrub resolver and its explanations, the resolved
 graph with features (weak ones too) and `sable.lock`, the resolution kept
 in `target/resolution.txt`, and `sable tree`. A package of only a library
-is type-checked. A registry or a git dependency resolves through
-`PackageRegistry`, which nothing implements yet: a registry that is not
-there is unavailable as the C#'s is, one that is there and a git
-dependency are refused, saying so.
+is type-checked.
+
+The network side is ported too (`Registry.sb`, `HttpRegistry.sb`,
+`RegistryServer.sb`, `Credentials.sb`, `SourceStore.sb`,
+`PackageOperations.sb`, `Scaffold.sb`, `SableManifestEditor.sb`,
+`NetworkCommands.sb`): a registry in a directory or served over HTTP
+(Sable.Net.Http's client, Sable.Web.Server's server), its index signed
+with P-256 keys (Sable.Crypto) and its archives in .NET's ustar layout
+(Sable.IO.Archives), so the two compilers read each other's registries,
+keys and archives and the same files make the same checksum; registry
+packages fetched into `$SABLE_HOME/cache` or read from `vendor/`,
+`--offline` and `-q`; and `sable new`, `init`, `add`, `remove`, `update`,
+`vendor`, `publish`, `yank`, `search`, `owner`, `login`, `logout` and
+`registry serve|token`, `package.sb` edited through its syntax tree and
+`sable.toml` as text, as the C#'s are.
 
 Where it stands, on Windows x86_64 (`buildcmp.py`, kept beside
 `ircmp.py`: each program built by the C# driver and by the port at `-O0`
@@ -445,6 +456,29 @@ too) with and without errors, effects among them, a package of only a
 library, several binaries and `src/bin/`; each program built ran to the
 same output.
 
+The network side (`netpkgcmp.py`, beside `packagecmp.py`: each case's
+packages written twice, the same commands run in them by the C# driver and
+by the port, each with its own `$SABLE_HOME` and directory registry, and a
+case serving a registry over loopback HTTP with the compiler under test;
+stdout, stderr and exit status compared after each step, then every file
+the case, the registries and `$SABLE_HOME`'s package cache and credentials
+hold, byte for byte, with only the directories, the port, times, keys,
+signatures and tokens normalised), on Windows x86_64: 7 of 8 cases (102
+commands) agree: `sable new` and `init` (the scaffolds byte for byte,
+names made from directories, joining a `workspace.sb` written one member
+to a line or on one line, an empty one, a computed one, a `sable.toml`
+workspace with and without `members`), `publish` (dry run, the archive
+and the signed index the same bytes, already published, `publish = false`,
+a path-only dependency, type errors, a dirty and an untagged tree),
+`search`, `owner`, `yank` and `--undo`, `add` of registry and path
+dependencies into `package.sb` and `sable.toml` laid out several ways and
+`remove`, `update`, `vendor`, builds that fetch, `--offline` from the
+cache and from `vendor/`, `-q`, and over HTTP: tokens, `login`, `logout`,
+namespaces, publishing, searching, yanking and changing owners, the
+server's log the same. The one that differs is a package with files under
+`tests/`, which the port refuses to publish (its `sable check` does not
+check tests yet).
+
 The port builds itself: in `compiler/`, the port the C# driver built
 (stage 1, copied aside) runs `sable build`, which wrote stage 2 to
 `target/dev/sable` in 9.6 minutes (a 50 MB executable, against stage 1's
@@ -481,18 +515,20 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
   the same but their code differs.
 - `Toolchains.cs` (a workspace's pinned toolchain, `sable toolchain`)
   and `Sysroots.cs` (`sable target add`) are not ported.
-- Packages: reading a registry (`Registry`, `HttpRegistry`, the index,
-  signatures, archives) and fetching its packages' sources into the cache
-  or `vendor/` (`SourceStore`, `PackageCache`), git dependencies
-  (`GitSource`), credentials, `--offline`; dependencies' generators (a
-  dependency with any is refused), build scripts (a graph with one is
-  refused), native libraries (`[lib] kind`, refused), lint plugins
-  (refused), `--timings`, the compiler's warnings of a package of only a
-  library; `sable check`, `test` (but for generator snapshots), `fix`,
-  `add`, `remove`, `update`, `publish`, `install`, `new`, `init`, `clean`
-  and the other package commands; the language server's projects
-  (`LanguageProjects`); the cache's pruning (`sable cache`) and the
-  prebuilt entries a release carries.
+- Packages: git dependencies (`GitSource`, refused); dependencies'
+  generators (a dependency with any is refused), build scripts (a graph
+  with one is refused), native libraries (`[lib] kind`, refused), lint
+  plugins (refused), `--timings`, the compiler's warnings of a package of
+  only a library; `sable check` (publishing type-checks the package's
+  library and binaries, without the lints, and refuses a package with
+  tests or benches), `test` (but for generator snapshots; publishing
+  refuses a package with tests unless `--no-verify`), `fix`, `install`
+  and `uninstall` (they build with the release profile), `clean`; `sable
+  login` reads the token without asking for it on a terminal; the
+  registry server does not serialise its writes; the language server's
+  projects (`LanguageProjects`); `ToolBuilder` (a package's `[tools]` are
+  resolved and locked, not built); the cache's pruning (`sable cache`,
+  refused) and the prebuilt entries a release carries.
 - `EmbeddedFiles.Fingerprint` (no unit is kept between builds yet).
 - The library is read from the nearest directory at or above the current
   one that has `lib/Sable.Core`, not carried with `#embed` yet.

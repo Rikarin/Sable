@@ -1,0 +1,483 @@
+module Main
+
+// The package commands of src/Sable.Driver/Commands that are not building:
+// NewCommand, InitCommand, AddCommand, RemoveCommand, UpdateCommand,
+// VendorCommand, PublishCommand, YankCommand, and RegistryCommands.cs's
+// search, login, logout, owner and registry. Each is the C#'s: its options,
+// its usage on a bad command line (exit code 2), its errors reported as
+// PackageCommand.Guard reports them (exit code 1).
+//
+// TODO(#496): not ported:
+// - 'sable install' and 'sable uninstall' (Installer.cs: a registry
+//   package's binaries built with the release profile, which this compiler
+//   does not build) and 'sable cache': each refused, saying so;
+// - 'sable login' asking for the token on a terminal ('token for <url>: '):
+//   the token is read from standard input without the prompt.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+
+struct NetworkCommands {
+    /// The command's exit code; none for a command that is not one of these.
+    static fn dispatch(_ name: String, _ arguments: String[>..]) -> Int? {
+        let refused = ["install", "uninstall", "cache"]
+        if refused.contains(name) {
+            Lines.error("sable \(name): not ported to the compiler in Sable yet (#496)")
+            return 1
+        }
+
+        let ours = ["new", "init", "add", "remove", "update", "vendor", "publish", "yank", "search", "login", "logout", "owner", "registry"]
+        if !ours.contains(name) {
+            return none
+        }
+
+        guard let code = NetworkCommands.parse(name, arguments) else {
+            Lines.error(Commands.find(name)!.usage)
+            return 2
+        }
+
+        return code
+    }
+
+    /// Takes '--registry <location>' out of the arguments; false when it
+    /// has no value.
+    static fn takeRegistry(_ arguments: inout String[>..]) -> (ok: Bool, location: String?) {
+        guard let at = arguments.firstIndex(of: "--registry") else {
+            return (ok: true, location: none)
+        }
+
+        if at + 1 >= arguments.count {
+            return (ok: false, location: none)
+        }
+
+        let location = arguments[at + 1]
+        _ = arguments.remove(at: at)
+        _ = arguments.remove(at: at)
+        return (ok: true, location: location)
+    }
+
+    /// The registry a command talks to: '--registry''s, else the
+    /// workspace's here, else '$SABLE_REGISTRY''s, else '~/.sable/registry'.
+    static fn registryHere(_ location: String?) throws(PackageError) -> any PackageRegistry {
+        if let given = location {
+            return try PackageEnvironment.open(given)
+        }
+
+        return try PackageEnvironment.open(PackageEnvironment.registryLocation(try NetworkCommands.workspaceHere()))
+    }
+
+    static fn workspaceHere() throws(PackageError) -> Workspace? {
+        if Workspace.findManifestDirectory(NativeBuild.fullPath(".")) == none {
+            return none
+        }
+
+        return try PackageCommand.loadWorkspace()
+    }
+
+    /// Runs a command; none for a bad command line.
+    static fn parse(_ name: String, _ given: String[>..]) -> Int? {
+        var rest = given
+        if name == "new" {
+            var named: String? = none
+            var library = false
+            for argument in rest {
+                if argument == "--lib" {
+                    library = true
+                } else if argument == "--bin" {
+                    library = false
+                } else if named != none || argument.hasPrefix("-") {
+                    return none
+                } else {
+                    named = argument
+                }
+            }
+
+            guard let chosen = named else {
+                return none
+            }
+
+            return NetworkCommands.guarded { _ = try Scaffold.create(NativeBuild.fullPath("."), chosen, library) }
+        }
+
+        if name == "init" {
+            var named: String? = none
+            var library = false
+            var i = 0
+            while i < rest.count {
+                if rest[i] == "--lib" {
+                    library = true
+                } else if rest[i] == "--bin" {
+                    library = false
+                } else if rest[i] == "--name" && i + 1 < rest.count {
+                    i += 1
+                    named = rest[i]
+                } else {
+                    return none
+                }
+
+                i += 1
+            }
+
+            return NetworkCommands.guarded { try Scaffold.initialise(".", named, library) }
+        }
+
+        if name == "add" {
+            var specification: String? = none
+            var path: String? = none
+            var member: String? = none
+            var dev = false
+            var i = 0
+            while i < rest.count {
+                let argument = rest[i]
+                if argument == "--dev" {
+                    dev = true
+                } else if argument == "--path" && i + 1 < rest.count {
+                    i += 1
+                    path = rest[i]
+                } else if (argument == "-p" || argument == "--package") && i + 1 < rest.count {
+                    i += 1
+                    member = rest[i]
+                } else if specification != none || argument.hasPrefix("-") {
+                    return none
+                } else {
+                    specification = argument
+                }
+
+                i += 1
+            }
+
+            guard let wanted = specification else {
+                return none
+            }
+
+            return NetworkCommands.guarded {
+                let workspace = try PackageCommand.loadWorkspace()
+                _ = try PackageOperations.add(workspace, try PackageOperations.member(workspace, member), wanted, dev, path)
+            }
+        }
+
+        if name == "remove" {
+            var named: String? = none
+            var member: String? = none
+            var i = 0
+            while i < rest.count {
+                let argument = rest[i]
+                if (argument == "-p" || argument == "--package") && i + 1 < rest.count {
+                    i += 1
+                    member = rest[i]
+                } else if named != none || argument.hasPrefix("-") {
+                    return none
+                } else {
+                    named = argument
+                }
+
+                i += 1
+            }
+
+            guard let removed = named else {
+                return none
+            }
+
+            return NetworkCommands.guarded {
+                let workspace = try PackageCommand.loadWorkspace()
+                try PackageOperations.remove(try PackageOperations.member(workspace, member), removed)
+            }
+        }
+
+        if name == "update" {
+            if rest.contains(where: { $0.hasPrefix("-") }) {
+                return none
+            }
+
+            return NetworkCommands.guarded {
+                if (try PackageOperations.update(try PackageCommand.loadWorkspace(), rest)).isEmpty {
+                    Lines.error("    Nothing to update")
+                }
+            }
+        }
+
+        if name == "vendor" {
+            if !rest.isEmpty {
+                return none
+            }
+
+            return NetworkCommands.guarded {
+                let vendored = try PackageOperations.vendor(try PackageCommand.loadWorkspace())
+                Lines.error("    Vendored \(vendored.count) package(s); builds now read them from vendor/")
+            }
+        }
+
+        var location: String? = none
+        if name != "registry" {
+            let taken = NetworkCommands.takeRegistry(&rest)
+            if !taken.ok {
+                return none
+            }
+
+            location = taken.location
+        }
+
+        if name == "publish" {
+            var dryRun = false
+            var allowDirty = false
+            var allowUntagged = false
+            var verify = true
+            var member: String? = none
+            var i = 0
+            while i < rest.count {
+                let argument = rest[i]
+                if argument == "--dry-run" {
+                    dryRun = true
+                } else if argument == "--allow-dirty" {
+                    allowDirty = true
+                } else if argument == "--allow-untagged" {
+                    allowUntagged = true
+                } else if argument == "--no-verify" {
+                    verify = false
+                } else if (argument == "-p" || argument == "--package") && i + 1 < rest.count {
+                    i += 1
+                    member = rest[i]
+                } else {
+                    return none
+                }
+
+                i += 1
+            }
+
+            return NetworkCommands.guarded {
+                let workspace = try PackageCommand.loadWorkspace()
+                let registry: (any PackageRegistry)? = location == none ? none : try PackageEnvironment.open(location!)
+                _ = try PackageOperations.publish(workspace, try PackageOperations.member(workspace, member), dryRun: dryRun, allowDirty: allowDirty, verify: verify, allowUntagged: allowUntagged, registry: registry)
+            }
+        }
+
+        if name == "yank" {
+            var undo = false
+            if let at = rest.firstIndex(of: "--undo") {
+                _ = rest.remove(at: at)
+                undo = true
+            }
+
+            if rest.count != 1 {
+                return none
+            }
+
+            let (pkg, versionText) = PackageOperations.splitSpecification(rest[0])
+            guard let text = versionText, let version = SemVersion.parse(text).0 else {
+                return none
+            }
+
+            return NetworkCommands.guarded {
+                let registry: (any PackageRegistry)? = location == none ? none : try PackageEnvironment.open(location!)
+                try PackageOperations.yank(try NetworkCommands.workspaceHere(), pkg, version, undo, registry: registry)
+            }
+        }
+
+        if name == "search" {
+            var limit = 20
+            if let at = rest.firstIndex(of: "--limit") {
+                if at + 1 >= rest.count {
+                    return none
+                }
+
+                guard let asked = try? Int.parse(rest[at + 1]), asked >= 1 else {
+                    return none
+                }
+
+                limit = asked
+                _ = rest.remove(at: at)
+                _ = rest.remove(at: at)
+            }
+
+            if rest.isEmpty || rest.contains(where: { $0.hasPrefix("-") }) {
+                return none
+            }
+
+            let query = rest.joined(separator: " ")
+            return NetworkCommands.guarded {
+                let registry = try NetworkCommands.registryHere(location)
+                if !registry.isAvailable {
+                    throw PackageError(registry.whyUnavailable)
+                }
+
+                let hits = try registry.search(query, limit)
+                for hit in hits {
+                    var line = "\(hit.name) = \"\(hit.version.description)\""
+                    if let description = hit.description, !description.isEmpty {
+                        line += "    # \(description)"
+                    }
+
+                    Lines.out(line)
+                }
+
+                if hits.isEmpty {
+                    Lines.error("no packages match '\(query)'")
+                }
+            }
+        }
+
+        if name == "login" {
+            var token: String? = none
+            if rest.count == 2 && rest[0] == "--token" {
+                token = rest[1]
+            } else if !rest.isEmpty {
+                return none
+            }
+
+            return NetworkCommands.guarded {
+                var url = location
+                if url == none, let here = (try NetworkCommands.registryHere(none)) as? HttpRegistry {
+                    url = here.location
+                }
+
+                guard let chosen = url else {
+                    throw PackageError("the registry here is a directory, which takes no login: name a network registry with --registry <url>")
+                }
+
+                if !HttpRegistry.isUrl(chosen) {
+                    throw PackageError("'\(chosen)' is a directory, which takes no login: name a network registry's URL")
+                }
+
+                var entered = token
+                if entered == none {
+                    entered = Console.readLine()?.trimmed()
+                }
+
+                guard let text = entered, !text.isEmpty else {
+                    throw PackageError("no token was given")
+                }
+
+                let registry = HttpRegistry(chosen, text, offline: GlobalOptions.current.offline)
+                let user = try registry.whoAmI()
+                try Credentials.save(PackageEnvironment.home, registry.location, text)
+                GlobalOptions.status("   Logged in to \(registry.location) as \(user)")
+            }
+        }
+
+        if name == "logout" {
+            if !rest.isEmpty {
+                return none
+            }
+
+            return NetworkCommands.guarded {
+                let url = location ?? (try NetworkCommands.registryHere(none)).location
+                GlobalOptions.status(try Credentials.remove(PackageEnvironment.home, url) ? "  Logged out of \(url)" : "  There was no token for \(url)")
+            }
+        }
+
+        if name == "owner" {
+            if rest.count == 1 && rest[0] == "--key" {
+                return NetworkCommands.guarded {
+                    let key = try Registry.loadOrCreateKey(PackageEnvironment.keyPath, log: true)
+                    Lines.out(Registry.publicKeyOf(key))
+                }
+            }
+
+            var pkg: String? = none
+            if !rest.isEmpty && !rest[0].hasPrefix("-") {
+                pkg = rest[0]
+                _ = rest.remove(at: 0)
+            }
+
+            var change: (owner: String, add: Bool)? = none
+            if rest.isEmpty || (rest.count == 1 && rest[0] == "--list") {
+                change = none
+            } else if rest.count == 2 && (rest[0] == "--add" || rest[0] == "--remove") {
+                change = (owner: rest[1], add: rest[0] == "--add")
+            } else {
+                return none
+            }
+
+            return NetworkCommands.guarded {
+                let named = pkg ?? (try PackageOperations.member(try PackageCommand.loadWorkspace(), none)).name
+                let registry = try NetworkCommands.registryHere(location)
+                if let (owner, add) = change {
+                    if !File.exists(PackageEnvironment.keyPath) {
+                        throw PackageError("there is no publishing key at \(PackageEnvironment.keyPath); only an owner may change the owners")
+                    }
+
+                    let key = try Registry.loadOrCreateKey(PackageEnvironment.keyPath)
+                    try registry.changeOwner(named, owner, add, key)
+                    GlobalOptions.status("\(add ? "      Added" : "    Removed") an owner of \(named)")
+                }
+
+                var mine: String? = none
+                if File.exists(PackageEnvironment.keyPath) {
+                    mine = Registry.publicKeyOf(try Registry.loadOrCreateKey(PackageEnvironment.keyPath))
+                }
+
+                for key in try registry.owners(named) {
+                    Lines.out(key == mine ? "\(key) (you)" : key)
+                }
+            }
+        }
+
+        // 'registry'.
+        if rest.isEmpty {
+            return none
+        }
+
+        let action = rest.remove(at: 0)
+        guard let root = NetworkCommands.take(&rest, "--root") else {
+            return none
+        }
+
+        if action == "serve" {
+            let listen = NetworkCommands.take(&rest, "--listen") ?? "http://127.0.0.1:8742/"
+            if !rest.isEmpty {
+                return none
+            }
+
+            return NetworkCommands.guarded {
+                try RegistryServer.serve(NativeBuild.fullPath(root), listen.hasSuffix("/") ? listen : listen + "/")
+            }
+        }
+
+        if action == "token" {
+            let user = NetworkCommands.take(&rest, "--user")
+            var organisations: String[>..] = []
+            while let organisation = NetworkCommands.take(&rest, "--org") {
+                organisations.append(organisation)
+            }
+
+            var reserved = false
+            if let at = rest.firstIndex(of: "--reserved") {
+                _ = rest.remove(at: at)
+                reserved = true
+            }
+
+            guard let named = user, rest.isEmpty else {
+                return none
+            }
+
+            return NetworkCommands.guarded {
+                Lines.out(try RegistryTokens.issue(NativeBuild.fullPath(root), RegistryUser(name: named, organisations: organisations, reserved: reserved)))
+            }
+        }
+
+        return none
+    }
+
+    /// Takes '<option> <value>' out of the arguments: the value, or none.
+    static fn take(_ arguments: inout String[>..], _ option: String) -> String? {
+        guard let at = arguments.firstIndex(of: option), at + 1 < arguments.count else {
+            return none
+        }
+
+        let value = arguments[at + 1]
+        _ = arguments.remove(at: at)
+        _ = arguments.remove(at: at)
+        return value
+    }
+
+    /// Runs the action, reporting a package system's error (Guard): 0, or 1.
+    static fn guarded(_ action: () throws(PackageError) -> ()) -> Int {
+        do {
+            try action()
+            return 0
+        } catch {
+            return PackageCommand.report(error)
+        }
+    }
+}

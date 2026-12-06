@@ -7,8 +7,7 @@ module Main
 // unifies them like anything else.
 //
 // TODO(#496): not ported: git dependencies (GitSource: refused, saying
-// so), registry packages' sources (SourceStore.Fetch and Present: a graph
-// that needs one is refused, see Registry.sb), '--offline'.
+// so).
 
 import Compiler.CodeGen
 import Sable.Collections
@@ -33,17 +32,8 @@ struct PackageEnvironment {
 
     /// The registry a workspace uses: its '[registry] path', else this
     /// environment's.
-    static fn registryFor(_ workspace: Workspace) -> any PackageRegistry {
-        if let path = workspace.rootManifest.registryPath {
-            if path.hasPrefix("http://") || path.hasPrefix("https://") {
-                return UnportedRegistry(location: path)
-            }
-
-            return UnportedRegistry(location: NativeBuild.fullPath(Path.join(workspace.root, path)))
-        }
-
-        return UnportedRegistry(location: PackageEnvironment.registryDirectory)
-    }
+    static fn registryFor(_ workspace: Workspace) throws(PackageError) -> any PackageRegistry =>
+        try PackageEnvironment.open(PackageEnvironment.registryLocation(workspace))
 }
 
 /// Which features to turn on in the packages being built ('--features',
@@ -134,11 +124,24 @@ final class PackageGraph {
     /// What the packages' build scripts left, by package.
     var buildOutputs: Dictionary<String, BuildScriptOutput> = [:]
 
-    init(_ workspace: Workspace, _ packages: Dictionary<String, ResolvedPackage>, _ lock: LockFile, _ target: BuildTargetName?) {
+    let store: SourceStore?
+
+    init(_ workspace: Workspace, _ packages: Dictionary<String, ResolvedPackage>, _ lock: LockFile, _ target: BuildTargetName?, store: SourceStore? = none) {
         self.workspace = workspace
         self.packages = packages
         self.lock = lock
         self.target = target
+        self.store = store
+    }
+
+    /// The source directory of a locked registry package, fetched if it is
+    /// not on disk.
+    fn fetch(_ pkg: LockedPackage) throws(PackageError) -> String {
+        guard let found = store else {
+            throw PackageError("\(pkg.name) \(pkg.version.description): no registry to fetch it from")
+        }
+
+        return try found.fetch(pkg.name, pkg.version, pkg.checksum)
     }
 
     /// The name a resolution gives the workspace when it has several members.
@@ -178,8 +181,9 @@ final class PackageGraph {
         let previous = try LockFile.load(workspace.lockPath)
         let locals = try workspace.localPackages()
         try PackageGraph.refuseGit(workspace, locals)
-        let registry = PackageEnvironment.registryFor(workspace)
-        let source = GraphSource(workspace, locals.packages, registry, previous)
+        let registry = try PackageEnvironment.registryFor(workspace)
+        let store = SourceStore(workspace, registry, previous)
+        let source = GraphSource(workspace, locals.packages, registry, previous, store)
 
         // The lock file holds what every feature of every member could need.
         var preferred: Dictionary<String, SemVersion> = [:]
@@ -254,7 +258,7 @@ final class PackageGraph {
 
         let build = try PackageGraph.resolveWithWeakFeatures(source, root, rootVersion, locked)
         let target = options.target ?? BuildTargetName(os: Library.hostOs(), arch: Library.hostArch())
-        return PackageGraph(workspace, try source.packages(build, target), lockFile, options.target)
+        return PackageGraph(workspace, try source.packages(build, target, lockFile), lockFile, options.target, store: store)
     }
 
     /// A git dependency of any package on disk: refused, saying so.
@@ -403,6 +407,7 @@ final class GraphSource: PackageSource {
     let locals: Dictionary<String, LocalPackage>
     let registry: any PackageRegistry
     let previous: LockFile?
+    let store: SourceStore
     var entryCache: Dictionary<String, IndexEntry[>..]> = [:]
     var members = Set<String>()
     var root: String = ""
@@ -410,11 +415,12 @@ final class GraphSource: PackageSource {
     var rootDependencies: (pkg: String, requirement: VersionReq)[>..] = []
     var weakened: (pkg: String, requirement: VersionReq)[>..] = []
 
-    init(_ workspace: Workspace, _ locals: Dictionary<String, LocalPackage>, _ registry: any PackageRegistry, _ previous: LockFile?) {
+    init(_ workspace: Workspace, _ locals: Dictionary<String, LocalPackage>, _ registry: any PackageRegistry, _ previous: LockFile?, _ store: SourceStore) {
         self.workspace = workspace
         self.locals = locals
         self.registry = registry
         self.previous = previous
+        self.store = store
         for member in workspace.members {
             members.insert(member.name)
         }
@@ -520,7 +526,10 @@ final class GraphSource: PackageSource {
         }
 
         // Offline: what the lock file holds, if its source is on disk.
-        // TODO(#496): SourceStore.Present (vendor/ and the cache).
+        if let pkg = held, store.present(name, pkg.version, pkg.checksum) != none {
+            return [pkg.version]
+        }
+
         return []
     }
 
@@ -707,8 +716,27 @@ final class GraphSource: PackageSource {
             }
         }
 
-        // TODO(#496): a registry package as its manifest on disk says (SourceStore.Present).
-        throw PackageError("nothing is known of \(name) \(version.description)")
+        // A registry package as its manifest on disk says.
+        guard let directory = store.present(name, version, locked(name)?.checksum) else {
+            throw PackageError("nothing is known of \(name) \(version.description)")
+        }
+
+        let manifest = try ManifestFiles.load(directory)
+        return PackageSpec(normal: GraphSource.registryOnly(manifest.dependencies), dev: GraphSource.registryOnly(manifest.devDependencies), features: manifest.features, build: GraphSource.registryOnly(manifest.buildDependencies), tools: GraphSource.registryOnly(manifest.tools))
+    }
+
+    /// Dependencies as the registry has them: without paths or git sources.
+    static fn registryOnly(_ specs: DependencySpec[>..]) -> DependencySpec[>..] {
+        var result: DependencySpec[>..] = []
+        for d in specs {
+            var copy = d
+            copy.path = none
+            copy.git = none
+            copy.reference = none
+            result.append(copy)
+        }
+
+        return result
     }
 
     /// The lock file for a resolution: each real package, its source,
@@ -850,7 +878,7 @@ final class GraphSource: PackageSource {
 
     /// The packages of a build resolution, with their sources found and
     /// their features chosen.
-    fn packages(_ decisions: Dictionary<String, SemVersion>, _ target: BuildTargetName) throws(PackageError) -> Dictionary<String, ResolvedPackage> {
+    fn packages(_ decisions: Dictionary<String, SemVersion>, _ target: BuildTargetName, _ lockFile: LockFile) throws(PackageError) -> Dictionary<String, ResolvedPackage> {
         var result: Dictionary<String, ResolvedPackage> = [:]
         for (name, version) in GraphSource.real(decisions) {
             let normal = try enabledDependencies(name, version, decisions, false, target: target)
@@ -868,8 +896,18 @@ final class GraphSource: PackageSource {
             let tools = GraphSource.hereNames(spec.tools, decisions)
             let features = GraphSource.featuresOf(name, decisions)
             guard let local = locals[name] else {
-                // TODO(#496): a registry package's source, fetched (SourceStore.Fetch).
-                throw PackageError("\(name) \(version.description) comes from the registry, whose packages this compiler does not fetch yet (#496)")
+                let checksum = lockFile.find(name)?.checksum
+                let directory = try store.fetch(name, version, checksum)
+                let fetched = LocalPackage(directory, try ManifestFiles.load(directory))
+                if fetched.name != name || fetched.version != version {
+                    throw PackageError("the archive of \(name) \(version.description) holds \(fetched.name) \(fetched.version.description)")
+                }
+
+                let pkg = ResolvedPackage(fetched, false, checksum, features, normal, dev)
+                pkg.buildDependencies = build
+                pkg.tools = tools
+                result[name] = pkg
+                continue
             }
 
             let pkg = ResolvedPackage(local, true, none, features, normal, dev)

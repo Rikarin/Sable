@@ -1,0 +1,469 @@
+module Main
+
+// src/Sable.Driver/Packages/RegistryServer.cs: a registry served over HTTP
+// (docs/05 §5.5), the protocol HttpRegistry.sb speaks, over a directory
+// registry (Registry) under its root's 'store/'; and its tokens
+// (RegistryTokens), in 'tokens.json' beside it, each token's SHA-256 and
+// whom it stands for. Sable.Web.Server's HttpServer serves it.
+//
+// It checks what it is given as a client would, and more: the token, the
+// namespace, the owner's signature, the checksum, and that the archive's
+// 'sable.toml' is the package and version its entry claims.
+//
+// TODO(#496): not ported: writes serialised against each other (the C#'s
+// lock): requests are answered one after another only as the server takes
+// them; and a '--listen' URL with a path (the server answers at '/').
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Text
+import Sable.Web.Server
+
+/// Someone the registry server lets write: by name, and the namespaces
+/// they may publish under.
+struct RegistryUser {
+    let name: String
+    let organisations: String[>..]
+    let reserved: Bool
+}
+
+struct RegistryTokens {
+    static fn pathIn(_ root: String) -> String => Path.join(root, "tokens.json")
+
+    /// Makes a token for 'user', records its hash, and returns it: the only
+    /// time it is seen.
+    static fn issue(_ root: String, _ user: RegistryUser) throws(PackageError) -> String {
+        if !Manifest.isValidPackageName(user.name) || user.name.contains("/") {
+            throw PackageError("'\(user.name)' is not a user name: lower-case letters, digits, '-' and '_'")
+        }
+
+        let token = "sbl_" + Hex.encode(SecureRandom.bytes(24))
+        var all = RegistryTokens.load(root)
+        all.append(RegistryJson.object([
+            ("sha256", RegistryJson.string(RegistryTokens.hash(token))),
+            ("user", RegistryJson.string(user.name)),
+            ("orgs", RegistryJson.strings(user.organisations)),
+            ("reserved", RegistryJson.bool(user.reserved)),
+        ]))
+        let path = RegistryTokens.pathIn(root)
+        do {
+            try Directory.create(root, recursive: true)
+            try File.write(path, RegistryJson.indented(RegistryJson.object([("tokens", RegistryJson.list(all))])) + "\n")
+            if Library.hostOs() != "windows" {
+                try File.setPermissions(path, FilePermissions(mode: 0o600))
+            }
+        } catch {
+            throw PackageError("\(path): \(error)")
+        }
+
+        return token
+    }
+
+    /// Whom a token stands for; none for one the server never issued.
+    static fn find(_ root: String, _ token: String) -> RegistryUser? {
+        let hash = RegistryTokens.hash(token)
+        for t in RegistryTokens.load(root) {
+            guard let known = ClangJson.string(t, "sha256"), RegistryTokens.same(known, hash) else {
+                continue
+            }
+
+            return RegistryUser(name: ClangJson.string(t, "user") ?? "", organisations: RegistryJson.stringsOf(ClangJson.get(t, "orgs")) ?? [], reserved: ClangJson.bool(t, "reserved") ?? false)
+        }
+
+        return none
+    }
+
+    /// Whether two texts are the same, in a time that does not say where
+    /// they differ.
+    static fn same(_ a: String, _ b: String) -> Bool {
+        let x = a.utf8Bytes()
+        let y = b.utf8Bytes()
+        if x.count != y.count {
+            return false
+        }
+
+        var difference: U8 = 0
+        for i in 0..<x.count {
+            difference |= x[i] ^ y[i]
+        }
+
+        return difference == 0
+    }
+
+    static fn load(_ root: String) -> ClangNode[>..] {
+        let path = RegistryTokens.pathIn(root)
+        if !File.exists(path) {
+            return []
+        }
+
+        let (parsed, _) = RegistryJson.parse((try? File.read(path)) ?? "")
+        return ClangJson.items(ClangJson.get(parsed, "tokens"))
+    }
+
+    static fn hash(_ token: String) -> String => "\(HashAlgorithm.Sha256.digest(of: token.utf8Bytes()))"
+}
+
+/// A refusal: the status to answer with, and why.
+struct RegistryRefusal: Error {
+    let status: Int
+    let message: String
+}
+
+/// What one request is answered with.
+struct RegistryReply: Sendable {
+    let status: Int
+    let body: U8[>..]
+    let type: String
+}
+
+struct RegistryServer {
+    /// The largest archive accepted: a registry is for source.
+    static var maximumArchive: Int => 32 * 1024 * 1024
+
+    /// Serves the registry under 'root' at 'address' until the process is
+    /// stopped, each request logged ('PUT /api/v1/packages 200') to
+    /// standard output.
+    static fn serve(_ root: String, _ address: String) throws(PackageError) {
+        guard let port = RegistryServer.portOf(address) else {
+            throw PackageError("'\(address)' is not an address to listen at: http://127.0.0.1:<port>/")
+        }
+
+        do {
+            try Directory.create(Path.join(Path.join(root, "store"), "index"), recursive: true)
+        } catch {
+            throw PackageError("\(root): \(error)")
+        }
+
+        let host = RegistryServer.hostOf(address)
+        let endpoint = host == "127.0.0.1" || host == "localhost" ? ServerEndpoint.loopback(port: port) : ServerEndpoint.any(port: port)
+        let failure: String? = Thread.blockOn {
+            let server = HttpServer(options: HttpServerOptions(endpoints: [endpoint])) { request in
+                let reply = await RegistryServer.handle(root, request)
+                var headers = HttpHeaders()
+                headers.add("Content-Type", reply.type)
+                return HttpResponse(HttpStatus(code: reply.status), headers: headers, body: HttpBody(bytes: reply.body, contentType: reply.type))
+            }
+
+            do {
+                try await server.start(cancellation: CancellationToken.never)
+            } catch {
+                return "cannot listen at \(address): \(error)"
+            }
+
+            Lines.error("     Serving the registry in \(root) at \(address)")
+            do {
+                try await server.run(cancellation: CancellationToken.never)
+            } catch {
+                return "\(error)"
+            }
+
+            return none
+        }
+
+        if let reason = failure {
+            throw PackageError(reason)
+        }
+    }
+
+    static fn hostOf(_ address: String) -> String {
+        var rest = address
+        if let at = SemVersion.indexOf(rest, ':'), rest.hasPrefix("http") {
+            rest = String(SemVersion.after(rest, at).dropFirst(2))
+        }
+
+        if let slash = SemVersion.indexOf(rest, '/') {
+            rest = SemVersion.before(rest, slash)
+        }
+
+        if let colon = SemVersion.indexOf(rest, ':') {
+            rest = SemVersion.before(rest, colon)
+        }
+
+        return rest
+    }
+
+    static fn portOf(_ address: String) -> Int? {
+        if !address.hasPrefix("http://") {
+            return none
+        }
+
+        var rest = String(address.dropFirst(7))
+        if let slash = SemVersion.indexOf(rest, '/') {
+            rest = SemVersion.before(rest, slash)
+        }
+
+        guard let colon = SemVersion.indexOf(rest, ':') else {
+            return 80
+        }
+
+        return try? Int.parse(SemVersion.after(rest, colon))
+    }
+
+    /// One request answered, and logged.
+    static async fn handle(_ root: String, _ request: HttpServerRequest) -> RegistryReply {
+        var reply: RegistryReply
+        do {
+            let path = RegistryServer.unescape(request.path.hasPrefix("/") ? String(request.path.dropFirst(1)) : request.path)
+            var body: U8[>..] = []
+            if request.method.name == "PUT" || request.method.name == "POST" {
+                body = try await request.body.bytes(limit: RegistryServer.maximumArchive * 2)
+            }
+
+            reply = try RegistryServer.route(root, request.method.name, path, request, body)
+        } catch let refusal as RegistryRefusal {
+            reply = RegistryServer.error(refusal.status, refusal.message)
+        } catch let error as PackageError {
+            reply = RegistryServer.error(400, error.message)
+        } catch {
+            reply = RegistryServer.error(400, "a malformed request: \(error)")
+        }
+
+        Lines.out("\(request.method.name) \(request.target) \(reply.status)")
+        Console.flush()
+        return reply
+    }
+
+    static fn json(_ node: ClangNode) -> RegistryReply => RegistryReply(status: 200, body: RegistryJson.compact(node).utf8Bytes(), type: "application/json")
+
+    static fn error(_ status: Int, _ message: String) -> RegistryReply =>
+        RegistryReply(status: status, body: RegistryJson.compact(RegistryJson.object([("error", RegistryJson.string(message))])).utf8Bytes(), type: "application/json")
+
+    static fn route(_ root: String, _ method: String, _ path: String, _ request: HttpServerRequest, _ given: U8[>..]) throws -> RegistryReply {
+        let store = Registry(Path.join(root, "store"))
+        if method == "GET" && path == "config.json" {
+            return RegistryServer.json(RegistryJson.object([("api", RegistryJson.string("v1")), ("registry", RegistryJson.string("sable"))]))
+        }
+
+        if method == "GET" && path.hasPrefix("index/") && path.hasSuffix(".json") {
+            let name = String(String(path.dropFirst(6)).dropLast(5))
+            if !Manifest.isValidPackageName(name) {
+                throw RegistryRefusal(status: 404, message: "no package called '\(name)'")
+            }
+
+            guard let text = store.indexText(name) else {
+                throw RegistryRefusal(status: 404, message: "no package called '\(name)'")
+            }
+
+            return RegistryReply(status: 200, body: text.utf8Bytes(), type: "application/json")
+        }
+
+        if method == "GET" && path.hasPrefix("blobs/") && path.hasSuffix(".tar") {
+            let hex = String(String(path.dropFirst(6)).dropLast(4))
+            let digits = hex.utf8Bytes()
+            if digits.count != 64 || digits.contains(where: { !(($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66)) }) {
+                throw RegistryRefusal(status: 404, message: "no such archive")
+            }
+
+            guard let bytes = store.blob("sha256:" + hex) else {
+                throw RegistryRefusal(status: 404, message: "no such archive")
+            }
+
+            return RegistryReply(status: 200, body: bytes, type: "application/x-tar")
+        }
+
+        if method == "GET" && path == "api/v1/search" {
+            var limit = 20
+            var query = ""
+            for item in request.queryItems {
+                if item.name == "limit", let asked = try? Int.parse(item.value) {
+                    limit = asked < 1 ? 1 : (asked > 100 ? 100 : asked)
+                } else if item.name == "q" {
+                    query = item.value
+                }
+            }
+
+            var hits: ClangNode[>..] = []
+            for hit in try store.search(query, limit) {
+                hits.append(RegistryJson.object([
+                    ("name", RegistryJson.string(hit.name)),
+                    ("version", RegistryJson.string(hit.version.description)),
+                    ("description", hit.description == none ? RegistryJson.nothing : RegistryJson.string(hit.description!)),
+                ]))
+            }
+
+            return RegistryServer.json(RegistryJson.object([("packages", RegistryJson.list(hits))]))
+        }
+
+        if method == "GET" && path == "api/v1/me" {
+            return RegistryServer.json(RegistryJson.object([("user", RegistryJson.string((try RegistryServer.user(root, request)).name))]))
+        }
+
+        if method == "PUT" && path == "api/v1/packages" {
+            let user = try RegistryServer.user(root, request)
+            let body = try RegistryServer.read(given)
+            let name = try RegistryServer.field(body, "name")
+            try RegistryServer.checkNamespace(user, name)
+            let (read, why) = IndexEntry.read(name, ClangJson.get(body, "entry") ?? RegistryJson.nothing)
+            guard let entry = read else {
+                throw RegistryRefusal(status: 400, message: "a malformed request: \(why)")
+            }
+
+            let encoded = try RegistryServer.field(body, "archive")
+            guard let archive = try? Base64.decode(encoded) else {
+                throw RegistryRefusal(status: 400, message: "a malformed request: the archive is not base64")
+            }
+
+            try RegistryServer.checkArchive(entry, archive)
+            _ = try store.publishSigned(entry, archive)
+            return RegistryServer.json(RegistryJson.object([("published", RegistryJson.string("\(entry.name) \(entry.version.description)"))]))
+        }
+
+        if method == "POST" && path == "api/v1/yank" {
+            _ = try RegistryServer.user(root, request)
+            let body = try RegistryServer.read(given)
+            guard let version = SemVersion.parse(try RegistryServer.field(body, "version")).0, let yanked = ClangJson.bool(body, "yanked") else {
+                throw RegistryRefusal(status: 400, message: "a malformed request: no version or yanked")
+            }
+
+            try store.yankSigned(try RegistryServer.field(body, "name"), version, yanked, try RegistryServer.field(body, "key"), try RegistryServer.field(body, "signature"))
+            return RegistryServer.json(RegistryJson.object([("ok", RegistryJson.bool(true))]))
+        }
+
+        if method == "POST" && path == "api/v1/owners" {
+            _ = try RegistryServer.user(root, request)
+            let body = try RegistryServer.read(given)
+            let action = try RegistryServer.field(body, "action")
+            if action != "add" && action != "remove" {
+                throw RegistryRefusal(status: 400, message: "'\(action)' is not add or remove")
+            }
+
+            try store.changeOwnerSigned(try RegistryServer.field(body, "name"), try RegistryServer.field(body, "owner"), action == "add", try RegistryServer.field(body, "key"), try RegistryServer.field(body, "signature"))
+            return RegistryServer.json(RegistryJson.object([("ok", RegistryJson.bool(true))]))
+        }
+
+        throw RegistryRefusal(status: 404, message: "no such endpoint: \(method) /\(path)")
+    }
+
+    static fn read(_ body: U8[>..]) throws(RegistryRefusal) -> ClangNode {
+        let (parsed, why) = RegistryJson.parse(String.fromUtf8Lossy(body))
+        guard let root = parsed, ClangJson.isObject(root) else {
+            throw RegistryRefusal(status: 400, message: "a malformed request: \(why)")
+        }
+
+        return root
+    }
+
+    static fn field(_ body: ClangNode, _ key: String) throws(RegistryRefusal) -> String {
+        guard let value = ClangJson.string(body, key) else {
+            throw RegistryRefusal(status: 400, message: "a malformed request: no '\(key)'")
+        }
+
+        return value
+    }
+
+    /// Whom the request's token stands for.
+    static fn user(_ root: String, _ request: HttpServerRequest) throws(RegistryRefusal) -> RegistryUser {
+        guard let header = request.headers["Authorization"], header.hasPrefix("Bearer ") else {
+            throw RegistryRefusal(status: 401, message: "this needs a token: 'sable login'")
+        }
+
+        guard let user = RegistryTokens.find(root, String(header.dropFirst(7)).trimmed()) else {
+            throw RegistryRefusal(status: 401, message: "an unknown token")
+        }
+
+        return user
+    }
+
+    /// Namespacing (docs/05 §5.5): 'org/package' is published by the user
+    /// called 'org' or by members of it; an unprefixed name is reserved for
+    /// the standard ecosystem.
+    static fn checkNamespace(_ user: RegistryUser, _ name: String) throws(RegistryRefusal) {
+        if !Manifest.isValidPackageName(name) {
+            throw RegistryRefusal(status: 400, message: "'\(name)' is not a package name")
+        }
+
+        guard let slash = SemVersion.indexOf(name, '/') else {
+            if !user.reserved {
+                throw RegistryRefusal(status: 403, message: "'\(name)' has no namespace, and names without one are reserved for the standard ecosystem (docs/05 §5.5): publish it as '\(user.name)/\(name)'")
+            }
+
+            return
+        }
+
+        let organisation = SemVersion.before(name, slash)
+        if organisation != user.name && !user.organisations.contains(organisation) {
+            let others = user.organisations.isEmpty ? "" : " or under \(user.organisations.map { $0 + "/" }.joined(separator: ", "))"
+            throw RegistryRefusal(status: 403, message: "'\(user.name)' may not publish under '\(organisation)/': only as '\(user.name)/…'\(others)")
+        }
+    }
+
+    /// That the archive is the package its entry says, by the manifest
+    /// inside it.
+    static fn checkArchive(_ entry: IndexEntry, _ archive: U8[>..]) throws {
+        if archive.count > RegistryServer.maximumArchive {
+            throw RegistryRefusal(status: 413, message: "the archive is \(RegistryServer.grouped(archive.count)) bytes; the registry takes at most \(RegistryServer.grouped(RegistryServer.maximumArchive))")
+        }
+
+        let files = try Registry.unpack(archive)
+        guard let toml = files[ManifestFiles.tomlFile] else {
+            throw RegistryRefusal(status: 400, message: "the archive has no \(ManifestFiles.tomlFile): a published package carries its evaluated manifest (docs/05 §5.2.6)")
+        }
+
+        var manifest: Manifest
+        do {
+            manifest = try Manifest.parse(String.fromUtf8Lossy(toml), ManifestFiles.tomlFile, none)
+        } catch {
+            throw RegistryRefusal(status: 400, message: "the archive's \(ManifestFiles.tomlFile) is not valid: \(error.message)")
+        }
+
+        guard let info = manifest.pkg, info.name == entry.name, info.version == entry.version else {
+            let held = manifest.pkg == none ? " " : "\(manifest.pkg!.name) \(manifest.pkg!.version.description)"
+            throw RegistryRefusal(status: 400, message: "the archive holds \(held), not \(entry.name) \(entry.version.description)")
+        }
+    }
+
+    /// A number as 'N0' writes it: thousands separated by ','.
+    static fn grouped(_ value: Int) -> String {
+        let digits = "\(value)"
+        var made = ""
+        var i = 0
+        for c in digits {
+            if i > 0 && (digits.count - i) % 3 == 0 {
+                made += ","
+            }
+
+            made += "\(c)"
+            i += 1
+        }
+
+        return made
+    }
+
+    /// Uri.UnescapeDataString: '%XX' as the byte it names.
+    static fn unescape(_ text: String) -> String {
+        let bytes = text.utf8Bytes()
+        var made: U8[>..] = []
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x25 && i + 2 < bytes.count, let high = RegistryServer.hexValue(bytes[i + 1]), let low = RegistryServer.hexValue(bytes[i + 2]) {
+                made.append(high * 16 + low)
+                i += 3
+            } else {
+                made.append(bytes[i])
+                i += 1
+            }
+        }
+
+        return String.fromUtf8Lossy(made)
+    }
+
+    static fn hexValue(_ b: U8) -> U8? {
+        if b >= 0x30 && b <= 0x39 {
+            return b - 0x30
+        }
+
+        if b >= 0x61 && b <= 0x66 {
+            return b - 0x61 + 10
+        }
+
+        if b >= 0x41 && b <= 0x46 {
+            return b - 0x41 + 10
+        }
+
+        return none
+    }
+}

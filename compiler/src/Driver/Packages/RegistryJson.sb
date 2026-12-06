@@ -1,0 +1,234 @@
+module Main
+
+// The JSON the package registry keeps and speaks (Registry.cs,
+// HttpRegistry.cs, RegistryServer.cs, Credentials.cs, Installer.cs), as
+// System.Text.Json writes it: compact, or indented two spaces a level with
+// the system's line ending between lines (JsonSerializerOptions.WriteIndented),
+// and every string escaped as its default encoder escapes one — whatever is
+// not printable ASCII, and '"', '&', ''', '+', '<', '>' and '`', as '\uXXXX'
+// — so that the files the two compilers write are the same bytes. Values
+// are Sable.Serialize's JsonValue (ClangNode, BindgenJson.sb), read with
+// ClangJson's accessors; only this file and BindgenJson.sb import
+// Sable.Serialize, whose ParseOptions is not the parser's.
+
+import Sable.Collections
+import Sable.Serialize
+import Sable.Text
+
+struct RegistryJson {
+    /// The one value the text is, a key named twice in an object refused
+    /// (JsonDocumentOptions.AllowDuplicateProperties = false); or why it is
+    /// not JSON.
+    static fn parse(_ text: String) -> (ClangNode?, String) {
+        do {
+            var options = ParseOptions()
+            options.rejectDuplicateKeys = true
+            return (try parseWith(text, options), "")
+        } catch {
+            return (none, error.description())
+        }
+    }
+
+    static fn string(_ value: String) -> ClangNode => text(value)
+
+    static fn bool(_ value: Bool) -> ClangNode => boolean(value)
+
+    static var nothing: ClangNode => null()
+
+    static fn strings(_ values: String[>..]) -> ClangNode => array(values.map { text($0) })
+
+    static fn list(_ values: ClangNode[>..]) -> ClangNode => array(values)
+
+    /// An object of these members, in this order.
+    static fn object(_ members: (String, ClangNode)[>..]) -> ClangNode {
+        var made: Member[>..] = []
+        for (key, value) in members {
+            made.append(Member(key: key, value: value))
+        }
+
+        return JsonValue.Object(members: made)
+    }
+
+    /// The object with 'key' set: replaced where it is, else added last.
+    static fn with(_ node: ClangNode, _ key: String, _ value: ClangNode) -> ClangNode {
+        var members = membersOf(node)
+        for i in 0..<members.count {
+            if members[i].key == key {
+                members[i].value = value
+                return JsonValue.Object(members: members)
+            }
+        }
+
+        members.append(Member(key: key, value: value))
+        return JsonValue.Object(members: members)
+    }
+
+    /// The object without 'key'; and whether it had it.
+    static fn without(_ node: ClangNode, _ key: String) -> (ClangNode, Bool) {
+        var members: Member[>..] = []
+        var had = false
+        for m in membersOf(node) {
+            if m.key == key {
+                had = true
+            } else {
+                members.append(m)
+            }
+        }
+
+        return (JsonValue.Object(members: members), had)
+    }
+
+    /// The members 'key' of an array of objects, where each is a string.
+    static fn stringsOf(_ node: ClangNode?) -> String[>..]? {
+        guard let value = node, ClangJson.isArray(value) else {
+            return none
+        }
+
+        var found: String[>..] = []
+        for item in itemsOf(value) {
+            guard let s = asText(item) else {
+                return none
+            }
+
+            found.append(s)
+        }
+
+        return found
+    }
+
+    static fn isString(_ node: ClangNode?) -> Bool {
+        if let value = node {
+            return asText(value) != none
+        }
+
+        return false
+    }
+
+    static fn isNull(_ node: ClangNode?) -> Bool {
+        if let value = node {
+            return kindOf(value) == "null"
+        }
+
+        return false
+    }
+
+    /// JsonNode.ToJsonString(): no white space.
+    static fn compact(_ node: ClangNode) -> String {
+        var text = ""
+        RegistryJson.write(node, &text, indent: none, 0)
+        return text
+    }
+
+    /// JsonNode.ToJsonString(new() { WriteIndented = true }).
+    static fn indented(_ node: ClangNode) -> String {
+        var text = ""
+        RegistryJson.write(node, &text, indent: Platform.newline, 0)
+        return text
+    }
+
+    static fn write(_ node: ClangNode, _ text: inout String, indent newline: String?, _ depth: Int) {
+        match node {
+            case .Null => {
+                text += "null"
+            }
+            case .Bool(let b) => {
+                text += b ? "true" : "false"
+            }
+            case .Number(let n) => {
+                text += "\(n unchecked as Int)"
+            }
+            case .Text(let t) => {
+                text += RegistryJson.quote(t)
+            }
+            case .Array(let items) => {
+                if items.isEmpty {
+                    text += "[]"
+                    return
+                }
+
+                text += "["
+                for i in 0..<items.count {
+                    if i > 0 {
+                        text += ","
+                    }
+
+                    RegistryJson.lineAt(&text, newline, depth + 1)
+                    RegistryJson.write(items[i], &text, indent: newline, depth + 1)
+                }
+
+                RegistryJson.lineAt(&text, newline, depth)
+                text += "]"
+            }
+            case .Object(let members) => {
+                if members.isEmpty {
+                    text += "{}"
+                    return
+                }
+
+                text += "{"
+                for i in 0..<members.count {
+                    if i > 0 {
+                        text += ","
+                    }
+
+                    RegistryJson.lineAt(&text, newline, depth + 1)
+                    text += RegistryJson.quote(members[i].key)
+                    text += newline == none ? ":" : ": "
+                    RegistryJson.write(members[i].value, &text, indent: newline, depth + 1)
+                }
+
+                RegistryJson.lineAt(&text, newline, depth)
+                text += "}"
+            }
+            default => { }
+        }
+    }
+
+    static fn lineAt(_ text: inout String, _ newline: String?, _ depth: Int) {
+        guard let line = newline else {
+            return
+        }
+
+        text += line
+        for _ in 0..<depth {
+            text += "  "
+        }
+    }
+
+    /// A string as System.Text.Json's default encoder writes it.
+    static fn quote(_ value: String) -> String {
+        let builder = TextBuilder("\"")
+        for c in value {
+            let code = c.codePoint
+            if code == 0x5C {
+                builder.append("\\\\")
+            } else if code == 0x0A {
+                builder.append("\\n")
+            } else if code == 0x0D {
+                builder.append("\\r")
+            } else if code == 0x09 {
+                builder.append("\\t")
+            } else if code == 0x08 {
+                builder.append("\\b")
+            } else if code == 0x0C {
+                builder.append("\\f")
+            } else if code < 0x20 || code >= 0x7F || code == 0x22 || code == 0x26 || code == 0x27 || code == 0x2B || code == 0x3C || code == 0x3E || code == 0x60 {
+                if code >= 0x10000 {
+                    let v = code - 0x10000
+                    builder.append("\\u")
+                    builder.append(TomlText.hex4(0xD800 + (v >> 10)))
+                    builder.append("\\u")
+                    builder.append(TomlText.hex4(0xDC00 + (v & 0x3FF)))
+                } else {
+                    builder.append("\\u")
+                    builder.append(TomlText.hex4(code))
+                }
+            } else {
+                builder.append(c)
+            }
+        }
+
+        builder.append("\"")
+        return builder.build()
+    }
+}

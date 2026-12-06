@@ -5,10 +5,13 @@ module Compiler.SIL
 // functions' signatures.
 //
 // Not ported yet, each marked TODO(#496) where the C# has it:
-// - Lowering a body, FunctionLowering's (SilGen.cs:1307-1418, 4979 on):
-//   'lowerBody' lowers nothing; nor does LowerGlobalLifetimes make the
-//   globals' initialisers, which need the globals' order besides
-//   (OrderGlobals, SilGen.Globals.cs:42).
+// - Of lowering a body (SilGen.cs:1307-1418), which is FunctionLowering's
+//   (SilGenLower*.sb): a generator's parts (LowerGeneratorPart,
+//   SilGen.Generators.cs:311), an inherited initialiser's body
+//   (GetInheritedInitializerBody), what is compiled once (_unspecialised)
+//   and the move checker after it (MoveChecker, _sources). Nor does
+//   LowerGlobalLifetimes make the globals' initialisers, which need the
+//   globals' order besides (OrderGlobals, SilGen.Globals.cs:42).
 // - The instances of a generic local function (Instance and the pending
 //   loop reading _localGenerics, which SilGenClosures.sb declares): only
 //   FunctionLowering declares one.
@@ -226,17 +229,47 @@ extension SilGen {
     }
 
     /// The body of a function, lowered as a function of the module named
-    /// 'name' with the type arguments of 'substitution' in force.
-    ///
-    /// TODO(#496): not ported (src/Sable.SIL/SilGen.cs:1307-1418): asking
-    /// for a generator's parts first (lowerGeneratorPart,
-    /// SilGenGenerators.sb), the bodies the compiler
-    /// writes (Compilation.GetDerivedBody, GetWrittenBody,
-    /// GetInheritedInitializerBody), and lowering a bound body, which is
-    /// FunctionLowering (src/Sable.SIL/SilGen.cs:4979 on) and the move
-    /// checker after it: nothing is lowered.
+    /// 'name' with the type arguments of 'substitution' in force
+    /// (src/Sable.SIL/SilGen.cs:1307).
     fn lowerBody(_ symbol: FunctionSymbol, _ syntax: SyntaxNode, _ model: SemanticModel, _ name: String, _ type: FunctionType, _ substitution: TypeSubstitution) {
-        _ = (symbol, syntax, model, name, type, substitution)
+        // A generator's call, its 'makeIterator()' and 'next()': code no source spells.
+        if let _ = compilation.getGenerator(symbol) {
+            let before = diagnosticBag.items.count
+            defer {
+                place(before, model.tree)
+            }
+
+            lowerGeneratorPart(symbol, syntax, textOf(model.tree), name, type, substitution)
+            return
+        }
+
+        // The C#'s Compilation.GetWrittenBody is the model's here.
+        // TODO(#496): Compilation.GetInheritedInitializerBody
+        // (src/Sable.Symbols/Compilation.Initializers.cs) is not in
+        // Compiler.Symbols yet.
+        var bound: BoundNode? = compilation.getDerivedBody(symbol)
+        if bound == none {
+            bound = model.getWrittenBody(symbol)
+        }
+
+        if bound == none {
+            bound = compilation.getInheritedInitializerBody(symbol)
+        }
+
+        if bound == none {
+            bound = bodyModel(model, syntax).getBoundNode(syntax)
+        }
+
+        guard let body = bound as? BoundBlock else {
+            return
+        }
+
+        let reported = diagnosticBag.items.count
+        defer {
+            place(reported, model.tree)
+        }
+
+        lowerBody(symbol, syntax, body, model.tree, name, type, substitution)
     }
 
     /// What the declaration's '@inline(always)' or '@inline(never)' asks, if
@@ -260,6 +293,96 @@ extension SilGen {
         }
 
         return .Default
+    }
+
+    /// A bound body lowered (src/Sable.SIL/SilGen.cs:1348). The C# is given
+    /// the file's SourceText, whose FileName is the file's path; here the
+    /// file itself, whose text is 'textOf(tree)'.
+    fn lowerBody(_ symbol: FunctionSymbol, _ syntax: SyntaxNode, _ body: BoundBlock, _ tree: SourceFile, _ name: String, _ type: FunctionType, _ substitution: TypeSubstitution) {
+        let source = textOf(tree)
+        let function = SilFunction(name, type)
+        function.sourceFile = tree.path
+        // One-based, as the C#'s GetLinePosition gives.
+        function.line = source.linePosition(of: syntax.span.start).line + 1
+        function.inline = SilGen.inlineOf(symbol)
+        if let _ = symbol.attribute("vectorised") {
+            function.vectorised = true
+        }
+
+        if let _ = compilation.getDerivation(symbol) {
+            function.derived = true
+        }
+
+        if SilGen.hasSelf(symbol) {
+            function.parameterNames.append("self")
+        }
+
+        for parameter in symbol.parameters {
+            function.parameterNames.append(parameter.name)
+        }
+
+        // A class's initialiser is two functions: one that allocates the
+        // object and calls the other, which initialises an object it is
+        // given — what a subclass's 'super.init' calls.
+        if symbol.functionKind == .Initializer, let classType = type.result as? ClassType {
+            let initialize = SilFunction(SilGen.initializerName(name), SilGen.initializerType(type))
+            initialize.sourceFile = function.sourceFile
+            initialize.line = function.line
+            initialize.parameterNames.append("self")
+            initialize.parameterNames.append(contentsOf: function.parameterNames)
+
+            // TODO(#496): compiled once (#297), both take the class's
+            // arguments' metadata, after the initialiser's own parameters:
+            // '_unspecialised[initialize.Name] = generic'
+            // (src/Sable.SIL/SilGen.cs:1373), SilGen.Unspecialised.cs's.
+
+            FunctionLowering(self, symbol, initialize, source, substitution).lower(body)
+            initialize.removeUnreachableBlocks()
+            _ = silModule.add(initialize)
+            let allocator = silModule.add(SilGen.allocator(function, classType, initialize))
+            if initialize.isUnspecialised {
+                allocator.parameterNames.removeAll()
+                for i in 1..<initialize.parameterNames.count {
+                    allocator.parameterNames.append(initialize.parameterNames[i])
+                }
+            }
+
+            // Its body is checked as any other is: 'self.h = h' moves a
+            // @noncopy parameter into the object, and is not a copy of it.
+            // TODO(#496): MoveChecker.Check(initialize, source, _diagnostics)
+            // and '_sources[initialize] = source'
+            // (src/Sable.SIL/SilGen.cs:1388): the move checker is not ported.
+            return
+        }
+
+        FunctionLowering(self, symbol, function, source, substitution).lower(body)
+        function.removeUnreachableBlocks()
+        if let _ = symbol.attribute("reassociate") {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let arithmetic = instruction as? BuiltinInst, BuiltinInst.reassociable(arithmetic.name) {
+                        arithmetic.reassociate = true
+                    }
+                }
+            }
+        }
+
+        _ = silModule.add(function)
+
+        // TODO(#496): not for a deinit compiled once
+        // ('!_unspecialised.ContainsKey(name)', src/Sable.SIL/SilGen.cs:1404),
+        // SilGen.Unspecialised.cs's.
+        if symbol.functionKind == .Deinitializer, let owner = lower(SilGen.selfType(symbol, substitution)) {
+            if let classOwner = owner as? ClassType {
+                classOwner.deinitFunction = function.name
+            } else if let structOwner = owner as? StructType {
+                structOwner.deinitFunction = function.name
+            }
+        }
+
+        // TODO(#496): MoveChecker.Check(function, source, _diagnostics) and
+        // '_sources[function] = source' (src/Sable.SIL/SilGen.cs:1416): the
+        // move checker is not ported.
     }
 
     public static fn initializerName(_ allocator: String) -> String => allocator + "$initialize"

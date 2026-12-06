@@ -1,0 +1,947 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs, lines 5571-6357: FunctionLowering's Ownership
+// section — owned and borrowed values, temporaries, borrows of places and
+// fields, scopes' cleanups, returns and the routes errors take.
+//
+// The C#'s 'Return' is self.`return`(…), a keyword. A scope's cleanups are
+// ScopeCleanup (SilGenFunction.sb): an 'async let''s end is
+// '.AsyncLetEnd(slot)', and 'endAsyncLet' (SilGen.Tasks.cs:505) is given
+// its slot. 'ErrorOut(ref error)' and 'IndirectResult(value)' are called
+// 'errorOut(&error)' and 'indirectResult(value)', the C#'s names, though
+// FunctionLowering's fields of those names (SilGenFunction.sb) take them.
+//
+// Not ported, marked TODO(#496) where the C# has it: the order the types
+// lowered so far are looked through for a handler's 'From' (the C#'s
+// '_types' in the order they were added; LoweredTypes keeps them by how
+// each is written).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension FunctionLowering {
+    /// True for an owned value this code may consume. An owned parameter
+    /// is not one: it is the function's to destroy as it leaves, so a use
+    /// of it is a copy.
+    fn isOwned(_ value: SilValue) -> Bool => !(value is UnitValue) && !isParameter(value) && SilVerifier.ownershipOf(value) == .Owned
+
+    fn isParameter(_ value: SilValue) -> Bool {
+        if let argument = value as? SilArgument, let entryBlock = entry {
+            return argument.block === entryBlock
+        }
+
+        return false
+    }
+
+    /// A value something can take ownership of: itself if owned or
+    /// trivial, else a copy.
+    fn owned(_ value: SilValue) -> SilValue {
+        if value is UnitValue || value.type.isTrivial || isOwned(value) {
+            return value
+        }
+
+        return emit(CopyValueInst(value))
+    }
+
+    /// The end of an owned value's life; nothing for a borrowed or trivial
+    /// one.
+    fn destroy(_ value: SilValue) {
+        if isOwned(value) {
+            _ = emit(DestroyValueInst(value))
+        }
+    }
+
+    /// Keeps an owned value on the temporaries while more of the
+    /// expression is evaluated.
+    fn hold(_ value: SilValue) -> SilValue {
+        if isOwned(value) || value is LoadBorrowInst {
+            temporaries.append(value)
+        }
+
+        return value
+    }
+
+    /// Takes a held value back off the temporaries, for whatever consumes
+    /// it next.
+    fn unhold(_ value: SilValue) -> SilValue {
+        if isOwned(value) || value is LoadBorrowInst {
+            if let at = temporaries.lastIndex(where: { $0 === value }) {
+                _ = temporaries.remove(at: at)
+            }
+        }
+
+        // What a borrow is borrowed out of comes off with it.
+        if let inner = value as? LoadBorrowInst, let outer = borrowedOutOf[inner] {
+            _ = unhold(outer)
+        }
+
+        return value
+    }
+
+    /// Ends what a borrow, already ended and off the temporaries, was
+    /// borrowed out of.
+    fn releaseOuter(_ inner: LoadBorrowInst) {
+        guard let outer = borrowedOutOf[inner] else {
+            return
+        }
+
+        if let outerBorrow = outer as? LoadBorrowInst {
+            _ = emit(EndBorrowInst(outerBorrow))
+            releaseOuter(outerBorrow)
+        } else {
+            destroy(outer)
+        }
+    }
+
+    /// A held value made an optional's: owned by the optional, as a copy of
+    /// one that is borrowed — a captured variable read through its context —
+    /// whose borrow then ends.
+    fn wrapped(_ optional: EnumType, _ value: SilValue) -> SilValue {
+        _ = unhold(value)
+        let ownedValue = owned(value)
+        if let borrowed = value as? LoadBorrowInst {
+            _ = emit(EndBorrowInst(borrowed))
+            releaseOuter(borrowed)
+        }
+
+        return emit(EnumInst(optional, 0, ownedValue))
+    }
+
+    /// The end of a borrow: a temporary is taken off the temporaries and
+    /// destroyed, a load_borrow ended.
+    fn end(_ value: SilValue) {
+        if let writeBack = value as? WriteBack {
+            writeBack.run()
+            return
+        }
+
+        if value is DeferredStep || value is OnError {
+            return
+        }
+
+        if let marker = value as? AccessMarker {
+            if marker.begun {
+                _ = emit(BuiltinInst("access_end", SilType.unit, [marker.address]))
+            }
+
+            return
+        }
+
+        if let borrowed = value as? LoadBorrowInst {
+            _ = unhold(borrowed)
+            _ = emit(EndBorrowInst(borrowed))
+            releaseOuter(borrowed)
+            return
+        }
+
+        destroy(unhold(value))
+
+        // A slice of an inline array, which it may be lent: the array's
+        // borrow ends after it (LendInlineArrays).
+        if let lender = lentFrom.remove(value) {
+            end(lender)
+        }
+    }
+
+    /// An inline array, borrowed, viewed as a slice to borrow: the array
+    /// held until the slice is 'end'ed.
+    fn inlineView(_ array: SilValue) -> SilValue {
+        let slice = hold(emit(BuiltinInst("slice_of", SliceType((array.type as! FixedArrayType).element), [array])))
+        lentFrom[slice] = array
+        return slice
+    }
+
+    /// Destroys, on the path being emitted, the temporaries above a depth,
+    /// without forgetting them.
+    fn destroyTemporaries(_ depth: Int) {
+        var i = temporaries.count - 1
+        while i >= depth {
+            if let borrowed = temporaries[i] as? LoadBorrowInst {
+                _ = emit(EndBorrowInst(borrowed))
+            } else {
+                _ = emit(DestroyValueInst(temporaries[i]))
+            }
+
+            i -= 1
+        }
+    }
+
+    /// Whether the function's 'self', where it is at an address, stays as
+    /// it is while the function runs: a method that does not change it,
+    /// and no initialiser.
+    var selfIsUnchanging: Bool => !symbol.isMutating && symbol.functionKind != .Initializer
+
+    /// The self at the address, lent: borrowed until the statement ends,
+    /// or loaded if trivial.
+    fn lendSelf(_ address: SilValue) -> SilValue {
+        if let pointer = address.type as? AddressType, pointer.pointee.isTrivial {
+            return emit(LoadInst(address, LoadKind.Trivial))
+        }
+
+        return hold(emit(LoadBorrowInst(address)))
+    }
+
+    /// An expression's value to use without taking it: a parameter or
+    /// 'self', or a field of one, as it is; anything else evaluated and held
+    /// as a temporary, to be 'end'ed after the use.
+    fn borrow(_ expression: BoundExpression) -> SilValue? {
+        if !evaluated.isEmpty, let once = evaluated[expression] {
+            return once.type.isTrivial ? once : hold(emit(CopyValueInst(once)))
+        }
+
+        if let replacement = standIn(expression) {
+            return borrow(replacement)
+        }
+
+        if usesLent(expression) {
+            return none
+        }
+
+        // A move-only variable is borrowed where it is: a copy, destroyed
+        // after, would run its deinit.
+        if let place = moveOnlyPlace(expression) {
+            return hold(emit(LoadBorrowInst(place)))
+        }
+
+        // So is an element of an array of them, 'handles[0].id' (#345):
+        // where the variable's array holds it, or out of a parameter's lent.
+        if let index = expression as? BoundIndexAccess, index.subscriptFunction == none, index.indices.count == 1, let elementType = lowerType(expression.type), SilGen.isMoveOnly(elementType), sub(index.receiver.type) is ArrayTypeSymbol, !isInlineArray(index.receiver) {
+            let elements = index.receiver
+            let elementIndex = index.indices[0]
+            if let arrayPlace = moveOnlyPlace(elements) {
+                if let at = self.expression(elementIndex) {
+                    return hold(emit(LoadBorrowInst(emit(BuiltinInst("array_element_addr", SilType.address(elementType), [arrayPlace, at])))))
+                }
+
+                return none
+            }
+
+            if elements is BoundParameterAccess, isBorrowable(elements), let lentArray = borrow(elements) {
+                if let at = self.expression(elementIndex) {
+                    return emit(BuiltinInst("array_get_borrowed", elementType, [lentArray, at]))
+                }
+
+                return none
+            }
+        }
+
+        // So is a move-only field of something in memory: a method that
+        // borrows 'self' borrows it in place, where a copy would be a move
+        // out of what holds it.
+        if expression is BoundFieldAccess, let placedType = lowerType(expression.type), SilGen.isMoveOnly(placedType), let inPlace = place(expression) {
+            return hold(emit(LoadBorrowInst(inPlace)))
+        }
+
+        // And one of an object: borrowed in the object, which stays
+        // borrowed, or alive, until the field's borrow ends.
+        if expression is BoundFieldAccess, let held = lowerType(expression.type), SilGen.isMoveOnly(held), objectOf(expression) != none {
+            guard let found = fieldInObject(expression) else {
+                return none
+            }
+
+            let inObject = emit(LoadBorrowInst(found.address))
+            borrowedOutOf[inObject] = found.reference
+            return hold(inObject)
+        }
+
+        // So is one a closure captures, in its box. The box is held by the
+        // variable's slot, or by the closure's context, for longer than this.
+        if let captured = capturedMoveOnly(expression) {
+            var boxes: SilValue[>..] = []
+            guard let boxedAddress = localAddress(captured.local, captured.syntax, &boxes) else {
+                return none
+            }
+
+            let borrowedInBox = emit(LoadBorrowInst(boxedAddress))
+            endAll(boxes)
+            return hold(borrowedInBox)
+        }
+
+        // A property of a type parameter of unspecialised code: its getter's result.
+        if let opaqueProperty = expression as? BoundFieldAccess, genericPropertyOf(opaqueProperty) != none {
+            if let read = self.expression(expression) {
+                return hold(read)
+            }
+
+            return none
+        }
+
+        // A narrowed read is the payload, taken out, or the object cast: a value of its own.
+        var narrowed = false
+        if let _ = narrowedUnion(expression) {
+            narrowed = true
+        } else if narrowedClass(expression) != none || narrowedExistential(expression) != none {
+            narrowed = true
+        }
+
+        if narrowed {
+            if let payload = self.expression(expression) {
+                return hold(payload)
+            }
+
+            return none
+        }
+
+        if let access = expression as? BoundParameterAccess, let parameter = parameters[access.parameter], !(parameter.type is AddressType) {
+            return parameter
+        }
+
+        // A value a closure captured by value, borrowed where its context
+        // holds it: the context outlives the closure's code and nothing
+        // changes it there, so a use needs no copy. A task's captured
+        // object, shared with every other thread, is then not counted up
+        // and down on each use.
+        if let access = expression as? BoundLocalAccess, let closureInfo = closure, let byValue = closureInfo.captures[CaptureKey.Of(access.local)], !byValue.boxed, byValue.kind == .Default || byValue.kind == .ByValue, let accessType = lowerType(access.type), !accessType.isTrivial, !(accessType is AddressType) {
+            return hold(emit(LoadBorrowInst(emit(RefElementAddrInst(context!, byValue.field)))))
+        }
+
+        // A parameter it captured, likewise: a closure several threads
+        // call, above all, which each would count on every call.
+        if let access = expression as? BoundParameterAccess, let closureInfo = closure, let parameterByValue = closureInfo.captures[CaptureKey.Of(access.parameter)], !parameterByValue.boxed, parameterByValue.kind == .Default || parameterByValue.kind == .ByValue, let accessType = lowerType(access.type), !accessType.isTrivial, !(accessType is AddressType) {
+            return hold(emit(LoadBorrowInst(emit(RefElementAddrInst(context!, parameterByValue.field)))))
+        }
+
+        if expression is BoundSelfAccess, let value = selfValue {
+            return value
+        }
+
+        // One at an address that nothing here can change (a witness's,
+        // read where its caller has it): lent where it is, not copied.
+        if expression is BoundSelfAccess, let selfAt = selfAddress, selfIsUnchanging {
+            return lendSelf(selfAt)
+        }
+
+        // 'super': this object, seen as its superclass.
+        if let superAccess = expression as? BoundSuperAccess, let value = selfValue, let superclass = lowerType(superAccess.type) as? ClassType {
+            return emit(UpcastInst(value, superclass))
+        }
+
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity, !isArrayView(conversion) {
+            return borrow(conversion.operand)
+        }
+
+        // A global 'let' or 'const' held in memory — a table of numbers,
+        // 'const powers: F64[16]' — borrowed where it is: nothing writes it
+        // once it is made, and a copy would be every element.
+        if let access = expression as? BoundFieldAccess, !access.field.isMutable, SilGen.isGlobal(access.field), generator.constantRead(access.field) == none, let global = generator.globalOf(access.field), SilType.isInMemory(global.type) {
+            return hold(emit(LoadBorrowInst(emit(GlobalAddrInst(global.name, global.type)))))
+        }
+
+        // A range of an inline array, for a use: lent where it is, when it can be.
+        if let inlineRange = expression as? BoundIndexAccess, let rangeOfInline = slicingRange(inlineRange), !isInlineArray(inlineRange.receiver), let receiverType = lowerType(inlineRange.receiver.type), receiverType is FixedArrayType {
+            guard let viewedArray = borrow(inlineRange.receiver), let viewedType = viewedArray.type as? FixedArrayType else {
+                return none
+            }
+
+            guard let bounds = rangeBounds(rangeOfInline, { self.emit(BuiltinInst("array_count", SilType.int, [viewedArray])) as SilValue }) else {
+                end(viewedArray)
+                return none
+            }
+
+            let ranged = hold(emit(BuiltinInst("array_slice", SliceType(viewedType.element), [viewedArray, bounds.0, bounds.1])))
+            lentFrom[ranged] = viewedArray
+            return ranged
+        }
+
+        // An inline array viewed as a slice, for a use: lent where it is, when it can be.
+        if let arrayView = expression as? BoundConversion, arrayView.conversionKind == .Identity, isArrayView(arrayView), !isInlineArray(arrayView.operand), let operandType = lowerType(arrayView.operand.type), operandType is FixedArrayType {
+            if let viewed = borrow(arrayView.operand) {
+                return inlineView(viewed)
+            }
+
+            return none
+        }
+
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .Open, let metatype = conversion.type as? MetatypeTypeSymbol, let openedType = metatype.instanceType as? TypeParameterSymbol, let openedMetadata = genericMetadata[openedType] {
+            return openedMetadata
+        }
+
+        if let opened = expression as? BoundConversion, opened.conversionKind == .Existential, opened.type is OpaqueTypeSymbol {
+            return borrow(opened.operand)
+        }
+
+        // A stored field of something borrowed is itself borrowed.
+        if let access = expression as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic, sub(receiver.type).typeKind == .Struct, isBorrowable(receiver), !isInlineType(receiver.type) {
+            guard let value = borrow(receiver), let structType = value.type as? StructType else {
+                return none
+            }
+
+            let index = structType.fieldIndex(access.field.name)
+            if index < 0 {
+                return missing(expression, "the member '\(access.field.name)'")
+            }
+
+            // A weak or unowned field is read as the object, held as any owned value borrowed is.
+            let extracted = emit(StructExtractInst(value, index))
+            let read = SilGen.outOfField(extracted, { self.emit($0) as SilValue })
+            if let seen = asRead(read, access), !(seen === read) {
+                return hold(seen)
+            }
+
+            return read === extracted ? read : hold(read)
+        }
+
+        if let ownedValue = self.expression(expression) {
+            return hold(ownedValue)
+        }
+
+        return none
+    }
+
+    /// True for a parameter passed by address — inout or out — whose
+    /// address stands for its value; a parameter of reference type is an
+    /// address that is the value.
+    static fn isByAddress(_ parameter: ParameterSymbol) -> Bool => FunctionLowering.isByAddressModifier(parameter)
+
+    /// The object a stored field is in — 'c.box.value' is in 'c' — reached
+    /// through value fields; none when it is in none.
+    fn objectOf(_ expression: BoundExpression) -> BoundExpression? {
+        guard let access = expression as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic, !SilGen.isGlobal(access.field) else {
+            return none
+        }
+
+        let kind = sub(receiver.type).typeKind
+        if kind == .Class || kind == .Actor {
+            return receiver
+        }
+
+        if kind == .Struct && !isInlineType(receiver.type) {
+            return objectOf(receiver)
+        }
+
+        return none
+    }
+
+    /// A stored field's index in an object: its place in the class that
+    /// declares it, as a subclass may declare a field of the name of one of
+    /// its superclass's that it cannot see (another module's).
+    fn classFieldIndex(_ type: ClassType, _ receiverType: TypeSymbol, _ field: FieldSymbol) -> Int {
+        var classType = type
+        let declaring = (field.containingSymbol as? NamedTypeSymbol)?.originalDefinition
+        var walked = sub(receiverType) as? NamedTypeSymbol
+        while let named = walked, let declared = declaring, !(named.originalDefinition === declared), let superclass = classType.superclass {
+            walked = SilGen.superclassOf(named)
+            classType = superclass
+        }
+
+        return classType.fields.lastIndex(where: { $0.name == field.name }) ?? -1
+    }
+
+    /// The address of a stored field inside an object, and the object,
+    /// borrowed, which must outlive any use of the address.
+    fn fieldInObject(_ expression: BoundExpression) -> (address: SilValue, reference: SilValue)? {
+        let access = expression as! BoundFieldAccess
+        let receiver = access.receiver!
+        let kind = sub(receiver.type).typeKind
+        if kind == .Class || kind == .Actor {
+            guard let reference = borrow(receiver), let classType = reference.type as? ClassType else {
+                return none
+            }
+
+            let index = classFieldIndex(classType, receiver.type, access.field)
+            if index < 0 {
+                end(reference)
+                _ = missing(expression, "the member '\(access.field.name)'")
+                return none
+            }
+
+            let address: SilValue = emit(RefElementAddrInst(reference, index))
+            return (address: address, reference: reference)
+        }
+
+        guard let outer = fieldInObject(receiver) else {
+            return none
+        }
+
+        var fieldIndex = -1
+        if let pointer = outer.address.type as? AddressType, let structType = pointer.pointee as? StructType {
+            fieldIndex = structType.fieldIndex(access.field.name)
+        }
+
+        if fieldIndex < 0 {
+            end(outer.reference)
+            _ = missing(expression, "the member '\(access.field.name)'")
+            return none
+        }
+
+        let address: SilValue = emit(StructElementAddrInst(outer.address, fieldIndex))
+        return (address: address, reference: outer.reference)
+    }
+
+    static fn isByAddressModifier(_ parameter: ParameterSymbol) -> Bool => parameter.modifier == .InOut || parameter.modifier == .Out
+
+    /// The slot of a move-only local or parameter, or none.
+    fn moveOnlyPlace(_ expression: BoundExpression) -> AllocStackInst? {
+        if let local = expression as? BoundLocalAccess {
+            if let slot = slots[local.local], !boxed.contains(local.local), SilGen.isMoveOnly(slot.elementType) {
+                return slot
+            }
+
+            return none
+        }
+
+        if let parameter = expression as? BoundParameterAccess {
+            if let slot = spilled[parameter.parameter], SilGen.isMoveOnly(slot.elementType) {
+                return slot
+            }
+
+            return none
+        }
+
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity {
+            return moveOnlyPlace(conversion.operand)
+        }
+
+        return none
+    }
+
+    /// A move-only local kept in a box, because a closure captures it — here
+    /// or in the closure — or none.
+    fn capturedMoveOnly(_ expression: BoundExpression) -> BoundLocalAccess? {
+        if let local = expression as? BoundLocalAccess {
+            if let boxedType = lowerType(local.type), SilGen.isMoveOnly(boxedType) {
+                if boxed.contains(local.local) {
+                    return local
+                }
+
+                if let closureInfo = closure, let capture = closureInfo.captures[CaptureKey.Of(local.local)], capture.boxed {
+                    return local
+                }
+            }
+
+            return none
+        }
+
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity {
+            return capturedMoveOnly(conversion.operand)
+        }
+
+        return none
+    }
+
+    /// True for an expression 'borrow' reaches without evaluating anything
+    /// owned.
+    fn isBorrowable(_ expression: BoundExpression) -> Bool {
+        if let access = expression as? BoundParameterAccess {
+            if let parameter = parameters[access.parameter] {
+                return !(parameter.type is AddressType)
+            }
+
+            return false
+        }
+
+        if expression is BoundSelfAccess {
+            return selfValue != none
+        }
+
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity {
+            return !isArrayView(conversion) && isBorrowable(conversion.operand)
+        }
+
+        if let access = expression as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic {
+            return sub(receiver.type).typeKind == .Struct && isBorrowable(receiver)
+        }
+
+        return false
+    }
+
+    /// Evaluates expressions in order, holding each while the next is
+    /// evaluated.
+    fn evaluate(_ expressions: BoundExpression[>..]) -> SilValue[>..]? {
+        var values: SilValue[>..] = []
+        for expression in expressions {
+            guard let value = self.expression(expression) else {
+                for held in values {
+                    _ = unhold(held)
+                }
+
+                return none
+            }
+
+            values.append(hold(value))
+        }
+
+        // Whatever consumes them next owns them.
+        var i = values.count - 1
+        while i >= 0 {
+            _ = unhold(values[i])
+            i -= 1
+        }
+
+        return values
+    }
+
+    /// What a 'Some' carries: nothing for a value of no bytes — Void, or
+    /// Never, which a generic 'T' may be — since the optional of one has a
+    /// 'Some' with no payload.
+    static fn carried(_ value: SilValue) -> SilValue? {
+        if value is UnitValue || value.type == SilType.unit {
+            return none
+        }
+
+        return value
+    }
+
+    /// A payload argument for a 'switch_enum' case block: borrowed from the
+    /// enum. A case with nothing to carry — the 'Some' of 'Never?' or
+    /// 'Void?', which a generic 'T?' may be — has no argument, and its
+    /// payload is the unit value.
+    static fn payload(_ block: SilBlock, _ type: SilType?) -> SilValue {
+        guard let given = type else {
+            return UnitValue.instance
+        }
+
+        return block.addArgument(given, guaranteed: !given.isTrivial)
+    }
+
+    /// A block that destroys a value and goes on to another; or the other
+    /// itself, when there is nothing to destroy.
+    fn destroying(_ value: SilValue, _ target: SilBlock) -> SilBlock {
+        if !isOwned(value) {
+            return target
+        }
+
+        let saved = current
+        let block = function.addBlock()
+        current = block
+        destroy(value)
+        branch(target)
+        current = saved
+        return block
+    }
+
+    /// Runs the cleanups of every scope deeper than 'depth', innermost
+    /// first: deferred bodies, and the destruction of the locals each
+    /// declared. A local never bound on this path is empty, and destroying
+    /// it does nothing.
+    fn runDefers(_ depth: Int) {
+        let saved = scopes
+        var i = saved.count - 1
+        while i >= depth {
+            // While a scope's defers run, it and those inside it are closed.
+            scopes.removeLast(scopes.count - i)
+            let cleanups = saved[i]
+            var k = cleanups.count - 1
+            while k >= 0 {
+                let cleanup = cleanups[k]
+                if case .Deferred(let deferred) = cleanup {
+                    self.statement(deferred)
+                } else if case .Slot(let slot) = cleanup {
+                    if !slot.elementType.isTrivial || referred.contains(slot) {
+                        _ = emit(DestroyAddrInst(slot))
+                    }
+                } else if case .AsyncLetEnd(let slot) = cleanup {
+                    endAsyncLet(slot)
+                } else if case .RegionPop(let slot) = cleanup {
+                    let frameRegion = emit(LoadBorrowInst(slot))
+                    _ = emit(BuiltinInst("region_pop", SilType.unit, [frameRegion]))
+                    _ = emit(EndBorrowInst(frameRegion))
+                }
+
+                k -= 1
+            }
+
+            i -= 1
+        }
+
+        scopes = saved
+    }
+
+    /// A use of a region lent to a block's frame: an error, since what it
+    /// allocates would go with the frame.
+    fn usesLent(_ expression: BoundExpression) -> Bool {
+        var lentSymbol: Symbol? = none
+        if let local = expression as? BoundLocalAccess {
+            lentSymbol = local.local
+        } else if let parameter = expression as? BoundParameterAccess {
+            lentSymbol = parameter.parameter
+        }
+
+        guard let named = lentSymbol, let frame = lent[named] else {
+            return false
+        }
+
+        generator.report(.ERR_ReferenceOutlivesRoot, expression.syntax.span, "'\(named.name)' is lent to '\(frame)' for this block: allocate through '\(frame)', whose allocations end with the block")
+        return true
+    }
+
+    /// Gives a local's slot to the innermost scope, to be destroyed as it
+    /// closes. A trivial one has nothing to destroy, but a reference taken
+    /// to it must still not outlive the scope: its end is marked for root
+    /// checking (docs/02 §2.4) when a reference was taken.
+    fn endsWithScope(_ slot: AllocStackInst) {
+        if scopes.isEmpty {
+            return
+        }
+
+        let held = scopes.contains(where: { cleanups in
+            cleanups.contains(where: { cleanup in
+                if case .Slot(let other) = cleanup, other === slot {
+                    return true
+                }
+
+                return false
+            })
+        })
+
+        if held {
+            return
+        }
+
+        scopes[scopes.count - 1].append(.Slot(slot))
+        if !slot.elementType.isTrivial {
+            _ = scoped.insert(slot)
+        }
+    }
+
+    static fn slotUnder(_ address: SilValue) -> AllocStackInst? {
+        if let slot = address as? AllocStackInst {
+            return slot
+        }
+
+        if let element = address as? StructElementAddrInst {
+            return FunctionLowering.slotUnder(element.address)
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return FunctionLowering.slotUnder(element.address)
+        }
+
+        if let element = address as? EnumPayloadAddrInst {
+            return FunctionLowering.slotUnder(element.address)
+        }
+
+        return none
+    }
+
+    fn `return`(_ given: SilValue?) {
+        var value = indirectResult(given)
+
+        // A return from inside an expression leaves its temporaries behind.
+        destroyTemporaries(0)
+        runDefers(0)
+
+        // A generator's ends: no more elements.
+        if generatorState != none && current != none && value == none {
+            value = noMoreElements()
+        }
+
+        if returnBlock == none {
+            let made = function.addBlock()
+            returnBlock = made
+            if function.type.result != SilType.unit {
+                _ = made.addArgument(function.type.result)
+            }
+        }
+
+        let target = returnBlock!
+        if function.type.result == SilType.unit {
+            // 'set => field = newValue': what a function giving nothing is
+            // handed to return is dropped.
+            if let dropped = value {
+                destroy(dropped)
+            }
+
+            branch(target)
+        } else if let returned = value, !(returned is UnitValue) {
+            // A witness's array of Self's values, as its entry gives it.
+            let ownedValue = owned(returned)
+            if bridged != none && ownedValue.type is ArrayType, let result = function.type.result as? ArrayType, result != ownedValue.type, SilType.mentionsOpaque(result) {
+                branch(target, emit(BuiltinInst("opaque_take_as", result, [ownedValue])))
+            } else {
+                branch(target, ownedValue)
+            }
+        }
+    }
+
+    /// Sends an error to the innermost handler, running the defers on the
+    /// way.
+    fn routeError(_ error: SilValue, _ at: SyntaxNode) {
+        if handlers.isEmpty && stopsUncaught(error, at) {
+            return
+        }
+
+        var routed = error
+        if errorOut(&routed), let written = functionHandler(routed.type, at) {
+            destroyTemporaries(written.temporaries)
+            runDefers(written.scopes)
+            branch(written.block, routed)
+            return
+        }
+
+        var handler: LoweringHandler? = none
+        if handlers.isEmpty {
+            handler = functionHandler(routed.type, at)
+        } else {
+            handler = handlers[handlers.count - 1]
+        }
+
+        guard let target = handler else {
+            return
+        }
+
+        guard let converted = convert(owned(routed), target.type, at) else {
+            return
+        }
+
+        destroyTemporaries(target.temporaries)
+        runDefers(target.scopes)
+        branch(target.block, converted)
+    }
+
+    /// An owned error as the type a handler takes: into a union, into or
+    /// out of 'any Error'.
+    fn convert(_ error: SilValue, _ to: SilType, _ at: SyntaxNode) -> SilValue? {
+        if error.type == to {
+            return error
+        }
+
+        if current == none {
+            current = function.addBlock()
+        }
+
+        var block = current!
+        if let converted = generator.convertError(function, &block, error, to) {
+            current = block
+            return converted
+        }
+
+        // Not a union, nor 'any Error': the handler type's own From.
+        if let from = fromConversion(error, to, at) {
+            return from
+        }
+
+        fail(at, "an error of type \(error.type) converted to \(to)")
+        return none
+    }
+
+    /// An error on its way to a handler of another type: converted by the
+    /// handler type's 'From' conformance (docs/03 §3.6), its static 'from'
+    /// called with the error, which is then done with.
+    fn fromConversion(_ error: SilValue, _ wanted: SilType, _ at: SyntaxNode) -> SilValue? {
+        // TODO(#496): the C# looks through '_types' in the order the types
+        // were lowered (src/Sable.SIL/SilGen.cs:6262); LoweredTypes keeps
+        // them by how each is written, which orders types written alike
+        // together.
+        fn symbolOf(_ type: SilType) -> TypeSymbol? {
+            for (_, bucket) in generator.types.buckets {
+                for entry in bucket {
+                    if let lowered = entry.silType, lowered == type {
+                        return entry.type
+                    }
+                }
+            }
+
+            return none
+        }
+
+        guard let target = symbolOf(wanted) as? NamedTypeSymbol, let errorSource = symbolOf(error.type) else {
+            return none
+        }
+
+        let members = TypeSubstitution.forType(target)
+        var fromFunction: FunctionSymbol? = none
+        for member in target.originalDefinition.members(named: "from") {
+            if let candidate = member as? FunctionSymbol, candidate.isStatic, candidate.parameters.count == 1, candidate.typeParameters.isEmpty, members.apply(candidate.parameters[0].type).equals(errorSource), members.apply(candidate.returnType).equals(target) {
+                fromFunction = candidate
+                break
+            }
+        }
+
+        guard let conversion = fromFunction else {
+            return none
+        }
+
+        var name: String
+        var type: FunctionType? = none
+        if SilGen.isGeneric(conversion) {
+            guard let instance = generator.instance(conversion, members, at) else {
+                return none
+            }
+
+            name = instance.name
+            type = instance.type
+        } else {
+            guard let plainName = generator.names[conversion] else {
+                return none
+            }
+
+            name = plainName
+            type = generator.silModule.find(name)?.type ?? generator.signatureOf(conversion, at, TypeSubstitution.empty)
+        }
+
+        guard let found = type, found.result == wanted else {
+            return none
+        }
+
+        let converted = emit(ApplyInst(emit(FunctionRefInst(name, found)), wanted, [error]))
+        destroy(error)
+        return converted
+    }
+
+    /// An error leaving the program's 'main', sync or async, which nothing
+    /// above it would catch: stopped at where it leaves, by Sable.Core's
+    /// 'uncaughtError' — 'fatal error: uncaught error: ' and its
+    /// description, the place of the 'throw' or 'try', through the panic
+    /// hook, and status 1 — rather than thrown to a caller that has nothing
+    /// to do with it. Boxed as 'any Error' on the way, as any type may be.
+    /// False where this is not main, or there is no 'uncaughtError' to call
+    /// (a Sable.Core without it), and the error is thrown.
+    fn stopsUncaught(_ error: SilValue, _ at: SyntaxNode) -> Bool {
+        guard let entrySymbol = generator.entrySymbol, entrySymbol === symbol, !SilGen.isGlobalInit(function.name), generatorState == none else {
+            return false
+        }
+
+        var report: FunctionSymbol? = none
+        for member in core.unit.members(named: "uncaughtError") {
+            if let candidate = member as? FunctionSymbol, candidate.parameters.count == 4 {
+                report = candidate
+                break
+            }
+        }
+
+        guard let reporter = report, let name = generator.names[reporter] else {
+            return false
+        }
+
+        guard let type = generator.silModule.find(name)?.type ?? generator.external(name) ?? generator.signatureOf(reporter, at, TypeSubstitution.empty) else {
+            return false
+        }
+
+        let boxedError = convert(owned(error), generator.anyErrorType(), at)
+        guard let boxedValue = boxedError, current != none else {
+            return true
+        }
+
+        // One-based, as the C#'s GetLinePosition gives.
+        let position = source.linePosition(of: at.span.start)
+        let arguments: SilValue[>..] = [
+            boxedValue,
+            emit(StringLiteralInst(function.sourceFile ?? "")),
+            emit(IntegerLiteralInst(SilType.int, position.line + 1)),
+            emit(IntegerLiteralInst(SilType.int, position.character + 1)),
+        ]
+        _ = emit(ApplyInst(emit(FunctionRefInst(name, type)), type.result, arguments))
+        jump(UnreachableInst())
+        return true
+    }
+
+    /// The function's own throw, as a handler.
+    fn functionHandler(_ errorType: SilType, _ at: SyntaxNode) -> LoweringHandler? {
+        guard let thrown = function.type.thrown else {
+            fail(at, "an error where nothing can handle it")
+            return none
+        }
+
+        if throwBlock == none {
+            let made = function.addBlock()
+            _ = made.addArgument(thrown)
+            throwBlock = made
+        }
+
+        _ = errorType
+        return LoweringHandler(block: throwBlock!, type: thrown, scopes: 0, temporaries: 0)
+    }
+}

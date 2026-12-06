@@ -1,0 +1,695 @@
+module Main
+
+// src/Sable.LanguageServer/Navigation.cs: hover, definition, references,
+// rename, the outline of a file; and Hierarchy.cs's type definition.
+//
+// TODO(#496): not ported: the edit context (EditContextAsync) and body edits
+// (BodyEdit.cs), with which the C# answers hover, references and rename
+// from an older compilation and a speculative model of the member being
+// edited; here every request waits for the compilation of its snapshot,
+// which answers the same, later.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+extension LanguageServer {
+    // Hover
+    // -----------------------------------------------------------------------
+
+    /// 'textDocument/hover': the symbol a name there names, or an
+    /// expression's type.
+    fn hover(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let (document, offset) = try locate(snapshot, parameters)
+        let analysis = analysisOf(snapshot, document)
+        let model = analysis.model(document.file)
+        guard let token = SemanticModel.findToken(document.file.root, offset) else {
+            return null()
+        }
+
+        let markdown = TextBuilder()
+        if let symbol = model.getSymbolOfToken(token) {
+            markdown.append("```sable\n")
+            markdown.append(SymbolDisplay.signature(symbol))
+            markdown.append("\n```")
+            if let container = LanguageServer.containerOf(symbol) {
+                markdown.append("\n\nin `")
+                markdown.append(container)
+                markdown.append("`")
+            }
+
+            if let documentation = SymbolDisplay.documentation(symbol) {
+                markdown.append("\n\n---\n\n")
+                markdown.append(documentation)
+            }
+        } else if let expression = LanguageServer.expressionAt(token), SemanticModel.findMember(document.file.root, offset) != none, let type = model.getTypeOf(expression), !type.isError {
+            markdown.append("```sable\n")
+            markdown.append(SymbolDisplay.type(type))
+            markdown.append("\n```")
+        } else {
+            return null()
+        }
+
+        return object([
+            member("contents", object([member("kind", text("markdown")), member("value", text(markdown.build()))])),
+            member("range", Lsp.range(document.lines.rangeOf(token.span))),
+        ])
+    }
+
+    static fn containerOf(_ symbol: Symbol) -> String? {
+        if symbol is LocalSymbol || symbol is ParameterSymbol || symbol is ModuleSymbol {
+            return none
+        }
+
+        guard let container = symbol.containingSymbol else {
+            return none
+        }
+
+        if let owner = container as? ModuleSymbol {
+            return owner.name.isEmpty ? none : owner.name
+        }
+
+        if let type = container as? NamedTypeSymbol {
+            return type.qualifiedName
+        }
+
+        if let extended = container as? ExtensionSymbol {
+            // An array extension's member: the array, which has no name of its own.
+            let type = extended.extendedType
+            if let array = type.extendedArray {
+                let owner = type.containingSymbol?.name ?? ""
+                return "\(owner).\(array.toDisplayString())"
+            }
+
+            return type.qualifiedName
+        }
+
+        return none
+    }
+
+    static fn expressionAt(_ token: SyntaxToken) -> SyntaxNode? {
+        var at = token.parent
+        while let node = at {
+            if ExpressionSyntax.cast(node) != none {
+                return node
+            }
+
+            if StatementSyntax.cast(node) != none {
+                return none
+            }
+
+            at = node.parent
+        }
+
+        return none
+    }
+
+    // Definition
+    // -----------------------------------------------------------------------
+
+    fn definition(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let (given, offset) = try locate(snapshot, parameters)
+        let analysis = analysisOf(snapshot, given)
+        let document = analysis.snapshot.find(given.uri) ?? given
+        guard let symbol = analysis.model(document.file).getSymbolAt(offset), !symbol.declarations.isEmpty else {
+            return null()
+        }
+
+        return locationOf(analysis, symbol) ?? null()
+    }
+
+    /// Where a symbol is declared: its name in its declaration, in a
+    /// workspace file or a library one.
+    fn locationOf(_ analysis: Analysis, _ symbol: Symbol) -> JsonValue? {
+        if symbol.declarations.isEmpty {
+            return none
+        }
+
+        let declaration = symbol.declarations[0]
+        guard let (uri, lines) = fileOf(analysis, none, declaration) else {
+            return none
+        }
+
+        let span = Symbol.nameTokenOf(symbol, declaration)?.span ?? declaration.span
+        return object([member("uri", text(uri)), member("range", Lsp.range(lines.rangeOf(span)))])
+    }
+
+    /// The file a node of an analysis is in, as the editor can open it: a
+    /// document, or a copy of the library's.
+    fn fileOf(_ analysis: Analysis, _ document: LspDocument?, _ node: SyntaxNode?) -> (uri: String, lines: LineIndex)? {
+        if let given = document {
+            if node == none || node?.root == given.file.root {
+                return (uri: given.uri, lines: given.lines)
+            }
+        }
+
+        guard let known = node else {
+            return none
+        }
+
+        if let owner = analysis.documentOf(known) {
+            return (uri: owner.uri, lines: owner.lines)
+        }
+
+        guard let tree = analysis.treeOf(known) else {
+            return none
+        }
+
+        // A dependency's file is on disk, where the editor can open it.
+        if analysis.isDependencyFile(tree) {
+            return (uri: LspWorkspace.uriOf(tree.path), lines: LineIndex(tree.parsed.text))
+        }
+
+        // A library file lives in the compiler; the editor is shown a copy.
+        let cache = (Environment.temporaryDirectory.string ?? "") + "/sable-lsp/lib/"
+        let path = LspWorkspace.fullPath(cache + tree.path)
+        let content = tree.parsed.text
+        do {
+            var same = false
+            if File.exists(path) {
+                same = try File.read(path) == content
+            }
+
+            if !same {
+                if let directory = LspWorkspace.directoryOf(path) {
+                    try Directory.create(directory, recursive: true)
+                }
+
+                try File.write(path, content)
+            }
+        } catch {
+            log("cannot write \(path): \(error)")
+            return none
+        }
+
+        return (uri: LspWorkspace.uriOf(path), lines: LineIndex(content))
+    }
+
+    // References and rename
+    // -----------------------------------------------------------------------
+
+    fn references(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let (document, offset) = try locate(snapshot, parameters)
+        let analysis = analysisOf(snapshot, document)
+        var includeDeclaration = true
+        if let context = Lsp.get(parameters, "context"), let given = Lsp.get(context, "includeDeclaration"), let on = asBool(given) {
+            includeDeclaration = on
+        }
+
+        guard let symbol = LanguageServer.symbolAt(analysis, document, offset).symbol else {
+            return null()
+        }
+
+        var locations: JsonValue[>..] = []
+        for found in LanguageServer.referencesOf(analysis, symbol, document) {
+            if includeDeclaration || !found.isDeclaration {
+                locations.append(object([member("uri", text(found.document.uri)), member("range", Lsp.range(found.document.lines.rangeOf(found.span)))]))
+            }
+        }
+
+        return array(locations)
+    }
+
+    /// The token at an offset of a document as it is, and the symbol it names.
+    static fn symbolAt(_ analysis: Analysis, _ document: LspDocument, _ offset: Int) -> (token: SyntaxToken?, symbol: Symbol?) {
+        guard let token = SemanticModel.findToken(document.file.root, offset) else {
+            return (token: none, symbol: none)
+        }
+
+        guard let same = analysis.snapshot.find(document.uri), same.file === document.file else {
+            return (token: token, symbol: none)
+        }
+
+        return (token: token, symbol: analysis.model(same.file).getSymbolAt(offset))
+    }
+
+    /// Every reference to a symbol in the workspace's documents, its
+    /// declaration included. A local can only be named in its own file,
+    /// and so can a parameter — but one whose label is its name is also
+    /// named by the label of each argument for it, in any file.
+    static fn referencesOf(_ analysis: Analysis, _ symbol: Symbol, _ given: LspDocument) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[>..] {
+        var labelled: ParameterSymbol? = none
+        if let parameter = symbol as? ParameterSymbol, parameter.label == none, let function = parameter.containingSymbol as? FunctionSymbol, function.functionKind != .Accessor {
+            labelled = parameter
+        }
+
+        let local = symbol is LocalSymbol || symbol is ParameterSymbol && labelled == none
+        let origin = analysis.snapshot.find(given.uri) ?? given
+
+        // Where the symbol is declared, in the documents as they are.
+        var declaration: SyntaxToken? = none
+        var declaredIn: LspDocument? = none
+        if !symbol.declarations.isEmpty {
+            declaration = Symbol.nameTokenOf(symbol, symbol.declarations[0])
+            declaredIn = analysis.documentOf(symbol.declarations[0])
+        }
+
+        let documents: LspDocument[>..] = local ? [origin] : analysis.documents
+        var found: (document: LspDocument, span: TextSpan, isDeclaration: Bool)[>..] = []
+        for document in documents {
+            if !document.file.parsed.text.contains(symbol.name) {
+                continue
+            }
+
+            var spans = analysis.model(document.file).findReferences(symbol)
+            if let parameter = labelled {
+                spans.append(contentsOf: LanguageServer.argumentLabels(analysis.model(document.file), document.file.root, parameter))
+            }
+
+            for span in spans {
+                var isDeclaration = false
+                if let at = declaredIn, at === document, let name = declaration, name.span == span {
+                    isDeclaration = true
+                }
+
+                found.append((document: document, span: span, isDeclaration: isDeclaration))
+            }
+        }
+
+        return found
+    }
+
+    /// The node a node is a part of, past the lists between them.
+    static fn ownerOf(_ node: SyntaxNode) -> SyntaxNode? {
+        var at = node.parent
+        while let parent = at, parent.isList {
+            at = parent.parent
+        }
+
+        return at
+    }
+
+    /// The labels of the arguments for a parameter in calls to its
+    /// function — 'x' in 'f(x: 1)' — under a node.
+    static fn argumentLabels(_ model: SemanticModel, _ root: SyntaxNode, _ parameter: ParameterSymbol) -> TextSpan[>..] {
+        let function = parameter.containingSymbol as! FunctionSymbol
+        var found: TextSpan[>..] = []
+        for node in root.descendantNodes() {
+            guard let argument = ArgumentSyntax.cast(node), let label = argument.nameToken, label.text == parameter.name else {
+                continue
+            }
+
+            guard let list = LanguageServer.ownerOf(node), let call = LanguageServer.ownerOf(list), InvocationExpressionSyntax.cast(call) != none else {
+                continue
+            }
+
+            if SemanticModel.findMember(root, call.span.start) == none {
+                continue
+            }
+
+            if let bound = model.getBoundNode(call), let made = SemanticModel.unconverted(bound) as? BoundCall, SemanticModel.sameSymbol(made.function, function) {
+                found.append(label.span)
+            }
+        }
+
+        return found
+    }
+
+    fn prepareRename(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let (document, offset) = try locate(snapshot, parameters)
+        let analysis = analysisOf(snapshot, document)
+        let (token, symbol) = LanguageServer.symbolAt(analysis, document, offset)
+        try LanguageServer.checkRenamable(analysis, symbol)
+        return object([member("range", Lsp.range(document.lines.rangeOf(token!.span))), member("placeholder", text(token!.text))])
+    }
+
+    /// Refuses what cannot be renamed: nothing, what the compiler made up,
+    /// and anything the library declares.
+    static fn checkRenamable(_ analysis: Analysis, _ found: Symbol?) throws(LspError) {
+        guard let symbol = found else {
+            throw LspError(LspError.requestFailed, "there is nothing here to rename")
+        }
+
+        if symbol.declarations.isEmpty || analysis.treeOf(symbol.declarations[0]) == none {
+            throw LspError(LspError.requestFailed, "'\(symbol.name)' is built into the compiler and cannot be renamed")
+        }
+
+        if analysis.isLibrary(analysis.treeOf(symbol.declarations[0])!) || analysis.documentOf(symbol.declarations[0]) == none {
+            throw LspError(LspError.requestFailed, "'\(symbol.name)' is declared in the standard library and cannot be renamed")
+        }
+
+        if Symbol.nameTokenOf(symbol, symbol.declarations[0]) == none {
+            throw LspError(LspError.requestFailed, "'\(symbol.name)' cannot be renamed")
+        }
+    }
+
+    static fn isNameCharacter(_ c: Char) -> Bool => c.isLetter || c.isDigit || c == '_'
+
+    static fn isIdentifier(_ name: String) -> Bool {
+        if name.isEmpty {
+            return false
+        }
+
+        var first = true
+        for c in name {
+            if first && !(c.isLetter || c == '_') {
+                return false
+            }
+
+            if !LanguageServer.isNameCharacter(c) {
+                return false
+            }
+
+            first = false
+        }
+
+        return true
+    }
+
+    fn rename(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let (document, offset) = try locate(snapshot, parameters)
+        let newName = Lsp.string(parameters, "newName") ?? ""
+        if !LanguageServer.isIdentifier(newName) || SyntaxFacts.keywordKind(newName) != .IdentifierToken {
+            throw LspError(LspError.invalidParams, "'\(newName)' is not a name")
+        }
+
+        let analysis = analysisOf(snapshot, document)
+        let symbol = LanguageServer.symbolAt(analysis, document, offset).symbol
+        try LanguageServer.checkRenamable(analysis, symbol)
+
+        // Grouped by document, in the order each is first met, as LINQ's
+        // GroupBy keeps them.
+        var uris: String[>..] = []
+        var edits: Dictionary<String, JsonValue[>..]> = [:]
+        for found in LanguageServer.referencesOf(analysis, symbol!, document) {
+            let uri = found.document.uri
+            if edits[uri] == none {
+                uris.append(uri)
+                edits[uri] = []
+            }
+
+            edits[uri]!.append(object([member("range", Lsp.range(found.document.lines.rangeOf(found.span))), member("newText", text(newName))]))
+        }
+
+        var changes: Member[>..] = []
+        for uri in uris {
+            changes.append(member(uri, array(edits[uri]!)))
+        }
+
+        return object([member("changes", object(changes))])
+    }
+
+    // Document symbols
+    // -----------------------------------------------------------------------
+
+    /// The file's declarations as an outline: syntax alone, so it needs no
+    /// compilation.
+    fn documentSymbols(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let document = try documentOf(snapshot, parameters)
+        return array(LanguageServer.outline(document, LanguageServer.membersOfFile(document.file.root)))
+    }
+
+    /// A file's own declarations.
+    static fn membersOfFile(_ root: SyntaxNode) -> SyntaxNode[>..] {
+        guard let unit = CompilationUnitSyntax.cast(root) else {
+            return []
+        }
+
+        var members: SyntaxNode[>..] = []
+        for member in unit.members {
+            members.append(member)
+        }
+
+        return members
+    }
+
+    static fn outline(_ document: LspDocument, _ members: SyntaxNode[>..]) -> JsonValue[>..] {
+        var symbols: JsonValue[>..] = []
+        for declaration in members {
+            let (name, children) = LanguageServer.outlineOf(declaration)
+            if name.isEmpty {
+                continue
+            }
+
+            var node: Member[>..] = [
+                member("name", text(name)),
+                member("detail", text(LanguageServer.detailOf(declaration))),
+                member("kind", integer(SymbolDisplay.symbolKindOf(declaration))),
+                member("range", Lsp.range(document.lines.rangeOf(declaration.span))),
+                member("selectionRange", Lsp.range(document.lines.rangeOf(LanguageServer.selectionOf(declaration, name)))),
+            ]
+
+            let nested = LanguageServer.outline(document, children)
+            if !nested.isEmpty {
+                node.append(member("children", array(nested)))
+            }
+
+            symbols.append(object(node))
+        }
+
+        return symbols
+    }
+
+    static fn nodesOf(_ list: SyntaxList<SyntaxNode>) -> SyntaxNode[>..] {
+        var nodes: SyntaxNode[>..] = []
+        for node in list {
+            nodes.append(node)
+        }
+
+        return nodes
+    }
+
+    /// The text of a node, as the C#'s ToString writes it — without the
+    /// trivia at either end — trimmed.
+    static fn written(_ node: SyntaxNode) -> String => node.text.trimmed()
+
+    /// The first name a declarator binds, before its type or value
+    /// (Completion.cs's NameOf).
+    static fn nameOf(_ declarator: VariableDeclaratorSyntax) -> String {
+        for token in declarator.node.descendantTokens() {
+            let kind = token.kind as SableKind
+            if kind == .IdentifierToken {
+                return token.text
+            }
+
+            if kind == .OpenBraceToken || kind == .OpenParenToken || kind == .EqualsToken {
+                break
+            }
+        }
+
+        return ""
+    }
+
+    /// What a declaration is called in an outline, and the declarations
+    /// inside it; no name for what is not one.
+    static fn outlineOf(_ member: SyntaxNode) -> (name: String, children: SyntaxNode[>..]) {
+        if let type = StructDeclarationSyntax.cast(member) {
+            return (name: type.identifier.text, children: LanguageServer.nodesOf(type.members))
+        }
+
+        if let type = ClassDeclarationSyntax.cast(member) {
+            return (name: type.identifier.text, children: LanguageServer.nodesOf(type.members))
+        }
+
+        if let type = ActorDeclarationSyntax.cast(member) {
+            return (name: type.identifier.text, children: LanguageServer.nodesOf(type.members))
+        }
+
+        if let type = ProtocolDeclarationSyntax.cast(member) {
+            return (name: type.identifier.text, children: LanguageServer.nodesOf(type.members))
+        }
+
+        if let type = UnionDeclarationSyntax.cast(member) {
+            return (name: type.identifier.text, children: LanguageServer.nodesOf(type.members))
+        }
+
+        if let type = EnumDeclarationSyntax.cast(member) {
+            return (name: type.identifier.text, children: LanguageServer.nodesOf(type.members))
+        }
+
+        if let extended = ExtensionDeclarationSyntax.cast(member) {
+            return (name: "extension " + LanguageServer.written(extended.type.node), children: LanguageServer.nodesOf(extended.members))
+        }
+
+        if let function = FunctionDeclarationSyntax.cast(member) {
+            return (name: function.identifier.text, children: [])
+        }
+
+        if InitDeclarationSyntax.cast(member) != none {
+            return (name: "init", children: [])
+        }
+
+        if DeinitDeclarationSyntax.cast(member) != none {
+            return (name: "deinit", children: [])
+        }
+
+        if SubscriptDeclarationSyntax.cast(member) != none {
+            return (name: "subscript", children: [])
+        }
+
+        if let op = OperatorDeclarationSyntax.cast(member) {
+            return (name: "operator " + op.operatorToken.text, children: [])
+        }
+
+        if let field = FieldDeclarationSyntax.cast(member) {
+            return (name: LanguageServer.nameOf(field.declarator), children: [])
+        }
+
+        if let constant = ConstDeclarationSyntax.cast(member) {
+            return (name: constant.identifier.text, children: [])
+        }
+
+        if let declared = AliasDeclarationSyntax.cast(member) {
+            return (name: declared.identifier.text, children: [])
+        }
+
+        if let unionCase = UnionCaseDeclarationSyntax.cast(member) {
+            return (name: unionCase.identifier.text, children: [])
+        }
+
+        if let enumCase = EnumCaseDeclarationSyntax.cast(member) {
+            return (name: enumCase.identifier.text, children: [])
+        }
+
+        return (name: "", children: [])
+    }
+
+    /// What of a declaration an outline selects: its name, taken from the
+    /// syntax, not by text (#536).
+    static fn selectionOf(_ member: SyntaxNode, _ name: String) -> TextSpan {
+        if let extended = ExtensionDeclarationSyntax.cast(member) {
+            return extended.type.node.span
+        }
+
+        var token: SyntaxToken? = none
+        if let type = StructDeclarationSyntax.cast(member) {
+            token = type.identifier
+        } else if let type = ClassDeclarationSyntax.cast(member) {
+            token = type.identifier
+        } else if let type = ActorDeclarationSyntax.cast(member) {
+            token = type.identifier
+        } else if let type = ProtocolDeclarationSyntax.cast(member) {
+            token = type.identifier
+        } else if let type = UnionDeclarationSyntax.cast(member) {
+            token = type.identifier
+        } else if let type = EnumDeclarationSyntax.cast(member) {
+            token = type.identifier
+        } else if let function = FunctionDeclarationSyntax.cast(member) {
+            token = function.identifier
+        } else if let op = OperatorDeclarationSyntax.cast(member) {
+            token = op.operatorToken
+        } else if let field = FieldDeclarationSyntax.cast(member) {
+            for each in field.declarator.pattern.node.descendantTokens() {
+                if each.kind == SableKind.IdentifierToken.raw && each.text == name {
+                    token = each
+                    break
+                }
+            }
+        } else if let constant = ConstDeclarationSyntax.cast(member) {
+            token = constant.identifier
+        } else if let declared = AliasDeclarationSyntax.cast(member) {
+            token = declared.identifier
+        } else if let unionCase = UnionCaseDeclarationSyntax.cast(member) {
+            token = unionCase.identifier
+        } else if let enumCase = EnumCaseDeclarationSyntax.cast(member) {
+            token = enumCase.identifier
+        } else {
+            // init, deinit, subscript: the keyword is the name.
+            for each in member.descendantTokens() {
+                if each.text == name {
+                    token = each
+                    break
+                }
+            }
+        }
+
+        if let found = token, found.span.length > 0 {
+            return found.span
+        }
+
+        return member.span
+    }
+
+    static fn detailOf(_ member: SyntaxNode) -> String {
+        if let function = FunctionDeclarationSyntax.cast(member) {
+            var detail = LanguageServer.written(function.parameters.node)
+            if let result = function.returnClause {
+                detail = detail + " " + LanguageServer.written(result.node)
+            }
+
+            return detail
+        }
+
+        if let initializer = InitDeclarationSyntax.cast(member) {
+            return LanguageServer.written(initializer.parameters.node)
+        }
+
+        if let field = FieldDeclarationSyntax.cast(member) {
+            if let annotation = field.declarator.typeAnnotation {
+                return LanguageServer.written(annotation.type.node)
+            }
+        }
+
+        return ""
+    }
+
+    // Type definition (Hierarchy.cs)
+    // -----------------------------------------------------------------------
+
+    /// 'textDocument/typeDefinition': where the type of what is at the
+    /// position is declared.
+    fn typeDefinition(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let (document, offset) = try locate(snapshot, parameters)
+        let analysis = analysisOf(snapshot, document)
+        let model = analysis.model(document.file)
+        guard let token = SemanticModel.findToken(document.file.root, offset) else {
+            return null()
+        }
+
+        var type: TypeSymbol? = none
+        if let symbol = model.getSymbolOfToken(token) {
+            if let named = symbol as? TypeSymbol {
+                type = named
+            } else if symbol is AliasSymbol {
+                type = none
+            } else if let typed = symbol as? TypedSymbol {
+                type = typed.type
+            } else if let function = symbol as? FunctionSymbol {
+                type = function.returnType
+            } else if symbol is UnionCaseSymbol || symbol is EnumCaseSymbol {
+                type = symbol.containingSymbol as? TypeSymbol
+            }
+        }
+
+        if type == none, let expression = LanguageServer.expressionAt(token), SemanticModel.findMember(document.file.root, offset) != none {
+            type = model.getTypeOf(expression)
+        }
+
+        guard let named = LanguageServer.namedTypeIn(type) else {
+            return null()
+        }
+
+        return locationOf(analysis, named.originalDefinition) ?? null()
+    }
+
+    /// The declared type a type is about: through optionals, references
+    /// and arrays.
+    static fn namedTypeIn(_ given: TypeSymbol?) -> NamedTypeSymbol? {
+        var type = given
+        for _ in 0..<16 {
+            guard let at = type else {
+                return none
+            }
+
+            if let named = at as? NamedTypeSymbol {
+                return !named.isError && !named.declarations.isEmpty ? named : none
+            }
+
+            if let optional = at as? OptionalTypeSymbol {
+                type = optional.underlyingType
+            } else if let reference = at as? ReferenceTypeSymbol {
+                type = reference.referencedType
+            } else if let array = at as? ArrayTypeSymbol {
+                type = array.elementType
+            } else {
+                return none
+            }
+        }
+
+        return none
+    }
+}

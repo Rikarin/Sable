@@ -1,0 +1,129 @@
+module Main
+
+// src/Sable.LanguageServer/SemanticTokens.cs: 'textDocument/semanticTokens',
+// each name classified by what it names — a type, a parameter, a field, a
+// method — which the grammar alone cannot tell.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+extension LanguageServer {
+    /// The token types, by index, as the legend tells the client.
+    static var tokenTypes: String[>..] => [
+        "namespace", "type", "struct", "class", "enum", "interface", "typeParameter",
+        "parameter", "variable", "property", "enumMember", "function", "method",
+    ]
+
+    /// The token modifiers, by bit, as the legend tells the client.
+    static var tokenModifiers: String[>..] => ["declaration", "readonly", "static", "defaultLibrary"]
+
+    static fn semanticTokensLegend() -> JsonValue {
+        var types: JsonValue[>..] = []
+        for t in LanguageServer.tokenTypes {
+            types.append(text(t))
+        }
+
+        var modifiers: JsonValue[>..] = []
+        for m in LanguageServer.tokenModifiers {
+            modifiers.append(text(m))
+        }
+
+        return object([member("tokenTypes", array(types)), member("tokenModifiers", array(modifiers))])
+    }
+
+    fn semanticTokens(_ snapshot: LspSnapshot, _ parameters: JsonValue?, _ range: LspRange?) throws(LspError) -> JsonValue {
+        let document = try documentOf(snapshot, parameters)
+        let analysis = analysisOf(snapshot, document)
+        let start = range != none ? document.lines.offsetOf(range!.start) : 0
+        let end = range != none ? document.lines.offsetOf(range!.end) : document.file.length
+
+        var data: JsonValue[>..] = []
+        var line = 0
+        var character = 0
+        let model = analysis.model(document.file)
+        for token in document.file.root.descendantTokens() {
+            if token.span.end < start || token.span.start > end || token.kind != SableKind.IdentifierToken.raw || token.span.length == 0 {
+                continue
+            }
+
+            guard let symbol = model.getSymbolOfToken(token), let (type, modifiers) = LanguageServer.classify(analysis, symbol, token) else {
+                continue
+            }
+
+            // Each token is placed relative to the one before it.
+            let position = document.lines.positionOf(token.span.start)
+            let deltaLine = position.line - line
+            let deltaCharacter = deltaLine == 0 ? position.character - character : position.character
+            data.append(integer(deltaLine))
+            data.append(integer(deltaCharacter))
+            data.append(integer(token.span.length))
+            data.append(integer(type))
+            data.append(integer(modifiers))
+            line = position.line
+            character = position.character
+        }
+
+        return object([member("data", array(data))])
+    }
+
+    /// A symbol's token type and modifiers, where the token is a use of it
+    /// or its declaration.
+    static fn classify(_ analysis: Analysis, _ symbol: Symbol, _ token: SyntaxToken) -> (type: Int, modifiers: Int)? {
+        var type = -1
+        if symbol is ModuleSymbol {
+            type = 0
+        } else if let named = symbol as? NamedTypeSymbol {
+            let kind = named.typeKind
+            type = kind == .Protocol ? 5 : kind == .Struct ? 2 : kind == .Class || kind == .Actor ? 3 : kind == .Enum || kind == .Union ? 4 : 1
+        } else if symbol is AliasSymbol {
+            type = 1
+        } else if symbol is TypeParameterSymbol {
+            type = 6
+        } else if symbol is ParameterSymbol {
+            type = 7
+        } else if symbol is LocalSymbol {
+            type = 8
+        } else if symbol is FieldSymbol {
+            type = 9
+        } else if symbol is UnionCaseSymbol || symbol is EnumCaseSymbol {
+            type = 10
+        } else if symbol is FunctionSymbol {
+            let container = symbol.containingSymbol
+            type = container is NamedTypeSymbol || container is ExtensionSymbol ? 12 : 11
+        }
+
+        if type < 0 {
+            return none
+        }
+
+        // declaration 1, readonly 2, static 4, defaultLibrary 8
+        var modifiers = 0
+        if let local = symbol as? LocalSymbol {
+            modifiers = local.isMutable ? 0 : 2
+        } else if let field = symbol as? FieldSymbol {
+            modifiers = (field.isMutable ? 0 : 2) | (field.isStatic ? 4 : 0)
+        } else if let function = symbol as? FunctionSymbol, function.isStatic {
+            modifiers = 4
+        }
+
+        if symbol.declarations.isEmpty {
+            modifiers |= 8
+        } else {
+            let declaration = symbol.declarations[0]
+            if let tree = analysis.treeOf(declaration), analysis.isLibrary(tree) {
+                modifiers |= 8
+            }
+
+            if Symbol.nameTokenOf(symbol, declaration) == token {
+                modifiers |= 1
+            }
+        }
+
+        return (type: type, modifiers: modifiers)
+    }
+}

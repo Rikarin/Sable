@@ -1,0 +1,343 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/SemanticModel.Tooling.cs: what an editor asks of the
+// semantic model and a compiler does not: the token and the member at a
+// position, the symbol a name names, and every reference to a symbol in a
+// file — what the language server and the lints ask. And SemanticModel.cs's
+// GetTypeOf and GetDeclaredTypeOf; its SymbolOf, CalleeOf and Unconverted
+// are SemanticModel.sb's.
+//
+// TODO(#496): not ported: member models (GetMemberModel) and speculative
+// models (GetSpeculativeModel), which bind one member alone, and
+// LookupSymbols and GetMembersOf, which completion asks; the Binder's
+// CapturePosition, which LookupSymbols reads. A request here binds the
+// whole file's model, which answers as the member's would.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension SemanticModel {
+    /// True for a declaration a member model can bind: one with a body or
+    /// an initial value.
+    public static fn isBindableMember(_ node: SyntaxNode) -> Bool {
+        return FunctionDeclarationSyntax.cast(node) != none
+            || InitDeclarationSyntax.cast(node) != none
+            || DeinitDeclarationSyntax.cast(node) != none
+            || OperatorDeclarationSyntax.cast(node) != none
+            || SubscriptDeclarationSyntax.cast(node) != none
+            || FieldDeclarationSyntax.cast(node) != none
+            || ConstDeclarationSyntax.cast(node) != none
+    }
+
+    /// The member declaration a position sits in: the outermost bindable
+    /// declaration around it, so that a local function or a method of a
+    /// local type answers with the function whose body declares it.
+    public static fn findMember(_ root: SyntaxNode, _ position: Int) -> SyntaxNode? {
+        var member: SyntaxNode? = none
+        var node = SemanticModel.findToken(root, position)?.parent
+        while let at = node {
+            if SemanticModel.isBindableMember(at) {
+                member = at
+            }
+
+            node = at.parent
+        }
+
+        return member
+    }
+
+    /// The token at a position: the one whose span holds it, or the word
+    /// ending there — the caret just after a name finds the name.
+    public static fn findToken(_ root: SyntaxNode, _ position: Int) -> SyntaxToken? {
+        let at = SemanticModel.findTokenAt(root, position)
+        if let token = at, token.span.start <= position && position < token.span.end && SemanticModel.isWord(token) {
+            return token
+        }
+
+        if position > 0, let before = SemanticModel.findTokenAt(root, position - 1), before.span.end == position && SemanticModel.isWord(before) {
+            return before
+        }
+
+        return at
+    }
+
+    static fn isWord(_ token: SyntaxToken) -> Bool {
+        let kind = token.kind as SableKind
+        return kind == .IdentifierToken || SyntaxFacts.isKeyword(kind) || SyntaxFacts.isLiteral(kind)
+    }
+
+    /// The token whose full span, trivia included, holds a position; the
+    /// last one for the end of the text.
+    public static fn findTokenAt(_ root: SyntaxNode, _ position: Int) -> SyntaxToken? {
+        var node = root
+        while true {
+            var last: SyntaxElement? = none
+            var holder: SyntaxElement? = none
+            for child in node.children {
+                let full = child.fullSpan
+                if full.length == 0 {
+                    continue
+                }
+
+                last = child
+                if full.start <= position && position < full.end {
+                    holder = child
+                    break
+                }
+            }
+
+            guard let chosen = holder ?? last else {
+                return none
+            }
+
+            if let token = chosen.token {
+                return token
+            }
+
+            node = chosen.node!
+        }
+    }
+
+    /// The type an expression was bound to, or none if it was not bound.
+    public fn getTypeOf(_ expression: SyntaxNode) -> TypeSymbol? {
+        return (getBoundNode(expression) as? BoundExpression)?.type
+    }
+
+    /// The type an expression has before the surrounding context converts it.
+    public fn getDeclaredTypeOf(_ expression: SyntaxNode) -> TypeSymbol? {
+        guard let node = getBoundNode(expression) else {
+            return none
+        }
+
+        if let conversion = node as? BoundConversion {
+            return conversion.operand.type
+        }
+
+        return (node as? BoundExpression)?.type
+    }
+
+    /// The symbol a name at a position refers to or declares.
+    public fn getSymbolAt(_ position: Int) -> Symbol? {
+        guard let token = SemanticModel.findToken(tree.root, position) else {
+            return none
+        }
+
+        return getSymbolOfToken(token)
+    }
+
+    /// The symbol an identifier token names, as a declaration or as a use.
+    public fn getSymbolOfToken(_ token: SyntaxToken) -> Symbol? {
+        if token.kind != SableKind.IdentifierToken.raw {
+            guard let kind = SableKind.of(token.kind), SyntaxFacts.isContextualKeyword(kind) else {
+                return none
+            }
+        }
+
+        // A declaration's own name, or one of its parameters'.
+        var at = token.parent
+        while let node = at {
+            if StatementSyntax.cast(node) != none || ExpressionSyntax.cast(node) != none {
+                break
+            }
+
+            guard let declared = compilation.getDeclaredSymbol(node) else {
+                at = node.parent
+                continue
+            }
+
+            if let name = Symbol.nameTokenOf(declared, node), name == token {
+                return declared
+            }
+
+            for parameter in SemanticModel.parametersOf(declared) {
+                let declarations = parameter.declarations
+                if !declarations.isEmpty, let name = Symbol.nameTokenOf(parameter, declarations[0]), name == token {
+                    return parameter
+                }
+            }
+
+            break
+        }
+
+        // 'Point { x: 1 }': the label names the field it initialises.
+        if let parent = token.parent, let initializer = FieldInitializerSyntax.cast(parent), initializer.colonToken != none, initializer.nameToken == token {
+            var outer = parent.parent
+            while let node = outer {
+                if RecordExpressionSyntax.cast(node) != none {
+                    guard let bound = getBoundNode(node), let built = SemanticModel.unconverted(bound) as? BoundRecordExpression else {
+                        return none
+                    }
+
+                    for field in built.fields {
+                        if field.field.name == token.text {
+                            return field.field
+                        }
+                    }
+
+                    return none
+                }
+
+                outer = node.parent
+            }
+        }
+
+        for candidate in SemanticModel.usesOf(token) {
+            if let symbol = getSymbolOf(candidate) {
+                return symbol
+            }
+        }
+
+        // A local or a pattern's binding at its declaration.
+        return localDeclaredBy(token)
+    }
+
+    static fn parametersOf(_ symbol: Symbol) -> Symbol[>..] {
+        var found: Symbol[>..] = []
+        if let function = symbol as? FunctionSymbol {
+            for parameter in function.typeParameters {
+                found.append(parameter)
+            }
+
+            for parameter in function.parameters {
+                found.append(parameter)
+            }
+        } else if let type = symbol as? NamedTypeSymbol {
+            for parameter in type.typeParameters {
+                found.append(parameter)
+            }
+        } else if let unionCase = symbol as? UnionCaseSymbol {
+            for parameter in unionCase.payload {
+                found.append(parameter)
+            }
+        } else if let aliased = symbol as? AliasSymbol {
+            for parameter in aliased.typeParameters {
+                found.append(parameter)
+            }
+        }
+
+        return found
+    }
+
+    /// The nodes a use of a name may have been bound on, innermost first.
+    static fn usesOf(_ token: SyntaxToken) -> SyntaxNode[>..] {
+        guard let name = token.parent else {
+            return []
+        }
+
+        var uses: SyntaxNode[>..] = [name]
+        guard let parent = name.parent else {
+            return uses
+        }
+
+        // 'a.b' is bound on the access, not on 'b'; '.b' on itself.
+        if let access = MemberAccessExpressionSyntax.cast(parent), access.name.node == name {
+            uses.append(parent)
+        }
+
+        if let implicitMember = ImplicitMemberAccessExpressionSyntax.cast(parent), implicitMember.name.node == name {
+            uses.append(parent)
+        }
+
+        if let qualified = QualifiedNameSyntax.cast(parent), qualified.right.node == name {
+            uses.append(parent)
+        }
+
+        return uses
+    }
+
+    /// The local whose declaration this token names, if binding the member
+    /// declared one there.
+    fn localDeclaredBy(_ token: SyntaxToken) -> Symbol? {
+        ensureBound()
+        for (_, node) in bound {
+            var locals: LocalSymbol[>..] = []
+            if let block = node as? BoundBlock {
+                locals = block.locals
+            } else if let access = node as? BoundLocalAccess {
+                locals = [access.local]
+            }
+
+            for local in locals {
+                let declarations = local.declarations
+                if !declarations.isEmpty, let name = Symbol.nameTokenOf(local, declarations[0]), name == token {
+                    return local
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// True when two symbols are the same declaration: the same object,
+    /// or — for a constructed generic type, or a local bound twice — the
+    /// same declaring syntax.
+    public static fn sameSymbol(_ a: Symbol?, _ b: Symbol?) -> Bool {
+        guard let x = a, let y = b else {
+            return false
+        }
+
+        if x === y {
+            return true
+        }
+
+        if let first = x as? NamedTypeSymbol, let second = y as? NamedTypeSymbol {
+            return first.originalDefinition === second.originalDefinition
+        }
+
+        let first = x.declarations
+        let second = y.declarations
+        return x.kind == y.kind && !first.isEmpty && !second.isEmpty && first[0] == second[0] && x.name == y.name
+    }
+
+    /// Every place in this file that names the symbol: its declaration, if
+    /// it is here, and each use.
+    public fn findReferences(_ symbol: Symbol) -> TextSpan[>..] {
+        let name = symbol.name
+        let root = tree.root
+        if name.isEmpty || !root.fullText.contains(name) {
+            return []
+        }
+
+        var found: TextSpan[>..] = []
+        for token in root.descendantTokens() {
+            if token.kind != SableKind.IdentifierToken.raw || token.text != name {
+                continue
+            }
+
+            if SemanticModel.sameSymbol(getSymbolOfToken(token), symbol) {
+                found.append(token.span)
+            }
+        }
+
+        return found
+    }
+}
+
+extension Compilation {
+    /// The declarations' and signatures' diagnostics, each with the file it
+    /// is in where that is known (Compilation.cs FileOf): those found while
+    /// a file was declared, and those a signature bound lazily reported
+    /// with a node of its file. What the editor places by looking
+    /// otherwise.
+    public fn getDeclarationDiagnosticsByFile() -> (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] {
+        typeBinder.forceAll()
+        var all: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
+        for (diagnostic, written) in declarationDiagnostics {
+            all.append((diagnostic: diagnostic, tree: written))
+        }
+
+        let anchors = typeBinder.diagnosticAnchors
+        let found = typeBinder.diagnostics
+        for i in 0..<found.count {
+            var file: SourceFile? = none
+            if i < anchors.count, let anchor = anchors[i], let tree = treeOf(anchor), found[i].span.end <= tree.length {
+                file = tree
+            }
+
+            all.append((diagnostic: found[i], tree: file))
+        }
+
+        return all
+    }
+}

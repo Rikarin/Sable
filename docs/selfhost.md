@@ -699,6 +699,63 @@ toolchain a workspace pins. `sable --version` gives the start of the
 compiler's identity where the C# gives the commit it was built from.
 `ConsoleOutput.cs` (colours) goes with `--color`.
 
+### The language server
+
+`src/Sable.LanguageServer` and `LspCommand.cs` are ported in
+`compiler/src/LanguageServer` (`sable lsp [--stdio]`), with what they ask
+of the semantic model (`SemanticModel.Tooling.cs`: the token and member at
+a position, the symbol a token names, the references to a symbol) in
+`compiler/src/Symbols/SemanticModelTooling.sb`. JSON-RPC over standard
+input and output, written as System.Text.Json writes it (its escaping
+included, so a diagnostics report's result id, a hash of its JSON, is the
+same); positions in UTF-16 units over the port's UTF-8 offsets; document
+sync, incremental changes reparsed with `ParsedFile.withChange`;
+diagnostics pushed or pulled (`textDocument/diagnostic`,
+`workspace/diagnostic`), a round once the workspace is quiet for 250 ms,
+given way to any message, with the SIL checks; hover, definition and
+declaration (a library file shown as a copy under the temporary
+directory), type definition, references, document highlights, prepare
+rename and rename, the outline, workspace symbols, folding and selection
+ranges and semantic tokens. One thread reads the frames, the loop handles
+them; the C#'s tasks and cancellation tokens are not needed for that.
+
+Where it stands (`tools/selfhost/lspcmp.py`: both servers started from the
+repository root with no folder and the lints off, each file opened alone,
+asked the file's requests and, at names spread over it, the position's,
+then edited and asked again, each answer compared as the JSON text sent):
+over the 50 files of `examples` and `tests/corpus` and four of `lib/`
+(`Int.sb`, `Optional.sb`, `TextBuilder.sb`, `Deque.sb`), twelve names a
+file and four after the edit, 6,198 answers are the same and 2 differ,
+both `examples/vulkan/src/vulkan.sb`'s semantic tokens, which the C#
+server did not answer within 20 minutes and the port did. Each method the port serves had an answer compared; none was
+refused. The port is slower: a file's first diagnostics lower it to SIL
+with the debug build of the port, 17 seconds for `examples/01-hello.sb`
+and 7 minutes for `examples/10-orders-controllers.sb`, whose library is
+lowered whole (the C#'s times were not measured).
+
+Not ported yet, each marked `TODO(#496)` or refused saying so (the
+capabilities announced are the C#'s, so an editor sees one server):
+
+- Completion and its resolve, signature help, code actions and the
+  fix-all command, code lenses, document links, inlay hints, formatting,
+  implementation and the call and type hierarchies (they need the
+  formatter, the lints, `LookupSymbols` and `GetMembersOf`, not ported):
+  answered RequestFailed, "'<method>' is not ported to the compiler in
+  Sable yet (#496)".
+- Packages: a folder's files are all loose files, as if it had no
+  manifest; the server says so once for a folder that has one. The lints:
+  none is reported, which the server logs once.
+- The member and speculative models: a request binds the whole file's
+  model and waits for its snapshot's compilation, where the C# answers a
+  hover or a search from an older compilation and the member being edited
+  (`BodyEdit.cs`); the answers are the same, later.
+- Surviving a crash (gap 5): where the C# catches an exception of a
+  handler, a round, an analysis or a folder to stay alive, a
+  `TODO(#496)` names `Task.catchingPanic`, which is on master and not yet
+  on the branch this port was made on; a panic ends the server.
+- Related locations of a diagnostic are taken to be in its own file; the
+  work done progress of loading; the warm-up compilation.
+
 ## The library inside the compiler
 
 The C# driver carries lib/, the runtime's C and the diagnostics' docs as .NET
@@ -834,7 +891,8 @@ casts: in Sable a `union` of value kinds.
 4. **Weak-keyed caches** (`ConditionalWeakTable`, 15 files; #578).
 5. **Surviving a crash**: 88 `catch (Exception)`, 16 in the language server,
    keep it alive after a bug in analysis. A Sable panic cannot be caught, and
-   `Task.catchingPanic` (spec/SYNTAX.md §18) is not in lib/ (#579).
+   `Task.catchingPanic` (spec/SYNTAX.md §18) is not in lib/ (#579). The
+   port's language server marks each place it goes with `TODO(#496)`.
 6. Smaller: regexes compiled at build time, an enum's cases listed,
    redirecting the console, socket readiness (the interpreter polls), a
    dynamic library's symbol as an address (`DynamicLibrary` calls it but

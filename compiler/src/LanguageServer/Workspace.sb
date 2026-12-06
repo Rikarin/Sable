@@ -1,0 +1,500 @@
+module Main
+
+// src/Sable.LanguageServer/Workspace.cs: the documents the server knows,
+// open in the editor or read from the workspace's folders, and the
+// snapshots of them a request works on.
+//
+// The C#'s snapshot is an ImmutableDictionary; a Sable dictionary is a
+// value, copied on write, so a snapshot here is a struct holding one. The
+// loop alone changes the workspace (LanguageServer.sb), so no lock.
+//
+// TODO(#496): packages (Projects.cs: ProjectLayout, LanguageProjects.For in
+// the driver): every file is a loose file here, parsed with no features and
+// compiled with the others like it. The server says so once for a folder
+// that holds a package (Folders.sb).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+/// A file the server knows: open in the editor, or read from the
+/// workspace folder.
+final class LspDocument {
+    /// The URI the client calls it by, which is what every reply uses.
+    let uri: String
+    let file: SourceFile
+
+    /// The editor's version, for an open document.
+    let version: Int?
+    let isOpen: Bool
+    var linesKnown: LineIndex? = none
+
+    init(_ uri: String, _ file: SourceFile, _ version: Int?, _ isOpen: Bool) {
+        self.uri = uri
+        self.file = file
+        self.version = version
+        self.isOpen = isOpen
+    }
+
+    var text: String => file.parsed.text
+
+    var lines: LineIndex {
+        get {
+            if let known = linesKnown {
+                return known
+            }
+
+            let made = LineIndex(file.parsed.text)
+            linesKnown = made
+            return made
+        }
+    }
+
+    /// The same document with another tree or version.
+    fn with(file: SourceFile, version: Int?) -> LspDocument => LspDocument(uri, file, version, isOpen)
+}
+
+/// The workspace at one moment: every document, by its key (LspWorkspace.keyOf).
+struct LspSnapshot {
+    var documents: Dictionary<String, LspDocument> = [:]
+
+    /// Counts changes: a later snapshot has a larger one.
+    var generation: Int = 0
+
+    init() { }
+
+    init(documents: Dictionary<String, LspDocument>, generation: Int) {
+        self.documents = documents
+        self.generation = generation
+    }
+
+    fn find(_ uri: String) -> LspDocument? => documents[LspWorkspace.keyOf(uri)]
+
+    /// Which compilation a document is in: the loose files' (ProjectLayout.Loose).
+    fn keyOf(_ _document: LspDocument) -> String => ""
+
+    /// The documents ordered by URI, as the C# orders them.
+    var byUri: LspDocument[>..] {
+        get {
+            var all: LspDocument[>..] = []
+            for (_, document) in documents {
+                all.append(document)
+            }
+
+            all.sort(by: { compareText($0.uri, $1.uri) < 0 })
+            return all
+        }
+    }
+}
+
+/// Ordinal order of two strings: by their UTF-16 code units, as .NET's
+/// StringComparer.Ordinal compares, which differs from the bytes' order
+/// only past U+FFFF.
+fn compareText(_ a: String, _ b: String) -> Int {
+    var left = a.utf16.makeIterator()
+    var right = b.utf16.makeIterator()
+    while true {
+        let x = left.next()
+        let y = right.next()
+        guard let p = x else {
+            return y == none ? 0 : -1
+        }
+
+        guard let q = y else {
+            return 1
+        }
+
+        if p != q {
+            return p < q ? -1 : 1
+        }
+    }
+}
+
+/// The documents the server knows, changed only by the loop, one change at
+/// a time, in the order the client sent them.
+final class LspWorkspace {
+    var current: LspSnapshot = LspSnapshot()
+
+    /// What a URI is known by: a file URI by its full path, so that two
+    /// spellings of one file (an escaped colon, say) are one document.
+    static fn keyOf(_ uri: String) -> String {
+        if let path = LspWorkspace.pathOf(uri) {
+            return LspWorkspace.fullPath(path)
+        }
+
+        return uri
+    }
+
+    /// What a loose file is parsed with: the C#'s ParseOptions.Default,
+    /// for the machine the server runs on.
+    static let options: Compiler.Syntax.ParseOptions = Compiler.Syntax.ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch())
+
+    static var isWindows: Bool => PathStyle.native == .Windows
+
+    /// The path as .NET's Path.GetFullPath makes it: absolute, '.' and '..'
+    /// taken out, the system's separators.
+    static fn fullPath(_ path: String) -> String {
+        return FilePath(path).absolute().lexicallyNormalized().string ?? path
+    }
+
+    /// The file a URI names, when it names one: System.Uri's LocalPath.
+    static fn pathOf(_ uri: String) -> String? {
+        if !uri.lowercased().hasPrefix("file:") {
+            return none
+        }
+
+        var rest = uri.slice(from: 5, to: uri.count)
+        var host = ""
+        if rest.hasPrefix("//") {
+            rest = rest.slice(from: 2, to: rest.count)
+            if let slash = rest.indexOf(character: '/') {
+                host = rest.slice(from: 0, to: slash)
+                rest = rest.slice(from: slash, to: rest.count)
+            } else {
+                host = rest
+                rest = "/"
+            }
+        }
+
+        let decoded = LspWorkspace.percentDecoded(rest)
+        if !LspWorkspace.isWindows {
+            return decoded
+        }
+
+        // '/C:/x' is 'C:\x'; a host other than this machine is a share.
+        var path = decoded
+        if path.count >= 3 && path.at(index: 0) == '/' && path.at(index: 2) == ':' {
+            path = path.slice(from: 1, to: path.count)
+        }
+
+        path = path.replacing("/", with: "\\")
+        if !host.isEmpty && host.lowercased() != "localhost" {
+            return "\\\\" + host + path
+        }
+
+        return path
+    }
+
+    /// '%XX' as the byte it stands for, the bytes read as UTF-8.
+    static fn percentDecoded(_ text: String) -> String {
+        if !text.contains("%") {
+            return text
+        }
+
+        let bytes = text.utf8Bytes()
+        var decoded: U8[>..] = []
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x25 && i + 2 < bytes.count, let high = LspWorkspace.hexValue(bytes[i + 1]), let low = LspWorkspace.hexValue(bytes[i + 2]) {
+                decoded.append(U8(high * 16 + low))
+                i += 3
+            } else {
+                decoded.append(bytes[i])
+                i += 1
+            }
+        }
+
+        return String.fromUtf8Lossy(decoded)
+    }
+
+    static fn hexValue(_ b: U8) -> Int? {
+        if b >= 0x30 && b <= 0x39 {
+            return Int(b - 0x30)
+        }
+
+        if b >= 0x41 && b <= 0x46 {
+            return Int(b - 0x41) + 10
+        }
+
+        if b >= 0x61 && b <= 0x66 {
+            return Int(b - 0x61) + 10
+        }
+
+        return none
+    }
+
+    /// A path's file URI, as System.Uri's AbsoluteUri writes it.
+    static fn uriOf(_ given: String) -> String {
+        var path = LspWorkspace.fullPath(given)
+        if LspWorkspace.isWindows {
+            path = path.replacing("\\", with: "/")
+            if path.hasPrefix("//") {
+                return "file:" + LspWorkspace.escaped(path)
+            }
+
+            path = "/" + path
+        }
+
+        return "file://" + LspWorkspace.escaped(path)
+    }
+
+    static fn escaped(_ path: String) -> String {
+        let hex: U8[>..] = "0123456789ABCDEF".utf8Bytes()
+        var escaped: U8[>..] = []
+        for b in path.utf8 {
+            let plain = b >= 0x61 && b <= 0x7A || b >= 0x41 && b <= 0x5A || b >= 0x30 && b <= 0x39
+                || b == 0x2F || b == 0x3A || b == 0x2D || b == 0x2E || b == 0x5F || b == 0x7E
+                || b == 0x21 || b == 0x24 || b == 0x26 || b == 0x27 || b == 0x28 || b == 0x29
+                || b == 0x2A || b == 0x2B || b == 0x2C || b == 0x3B || b == 0x3D || b == 0x40
+            if plain {
+                escaped.append(b)
+            } else {
+                escaped.append(0x25)
+                escaped.append(hex[Int(b >> 4)])
+                escaped.append(hex[Int(b & 15)])
+            }
+        }
+
+        return String.fromUtf8Lossy(escaped)
+    }
+
+    /// A file's text parsed as a loose file: no features.
+    static fn parse(_ path: String, _ text: String) -> SourceFile {
+        let file = SourceFile(path, ParsedFile.parse(text, LspWorkspace.options))
+        file.directory = LspWorkspace.directoryOf(path)
+        return file
+    }
+
+    static fn directoryOf(_ path: String) -> String? {
+        let directory = Path.directory(path)
+        return directory.isEmpty ? none : directory
+    }
+
+    /// Applies a change, counting it.
+    fn update(_ change: (inout Dictionary<String, LspDocument>) -> Void) {
+        var documents = current.documents
+        change(&documents)
+        current = LspSnapshot(documents: documents, generation: current.generation + 1)
+    }
+
+    /// Adds files read from disk, leaving any that are open as the editor
+    /// has them.
+    fn addFromDisk(_ files: (path: String, file: SourceFile)[>..]) {
+        update({ documents in
+            for (path, file) in files {
+                let uri = LspWorkspace.uriOf(path)
+                let key = LspWorkspace.keyOf(uri)
+                if let existing = documents[key], existing.isOpen {
+                    continue
+                }
+
+                documents[key] = LspDocument(uri, file, none, false)
+            }
+        })
+    }
+
+    fn open(_ uri: String, _ text: String, _ version: Int?) {
+        let file = LspWorkspace.parse(LspWorkspace.pathOf(uri) ?? uri, text)
+        update({ documents in
+            documents[LspWorkspace.keyOf(uri)] = LspDocument(uri, file, version, true)
+        })
+    }
+
+    /// Applies the editor's edits in order, each by the incremental parser:
+    /// tokens and whole members outside the edit are reused.
+    fn change(_ uri: String, _ version: Int?, _ changes: (range: LspRange?, text: String)[>..]) throws(LspError) {
+        let key = LspWorkspace.keyOf(uri)
+        // A file read from disk and never opened is refused too, as LSP has
+        // it: kept closed, its edit would be lost on the next reload.
+        guard let document = current.documents[key], document.isOpen else {
+            throw LspError(LspError.invalidParams, "'\(uri)' is not open")
+        }
+
+        var parsed = document.file.parsed
+        for (range, text) in changes {
+            guard let r = range else {
+                parsed = ParsedFile.parse(text, parsed.options)
+                continue
+            }
+
+            let lines = LineIndex(parsed.text)
+            let start = lines.offsetOf(r.start)
+            let end = lines.offsetOf(r.end)
+            parsed = parsed.withChange(TextChange(TextSpan(start: start, length: (end > start ? end : start) - start), text))
+        }
+
+        let file = SourceFile(document.file.path, parsed)
+        file.directory = document.file.directory
+        let changed = document.with(file: file, version: version ?? document.version)
+        update({ documents in
+            documents[key] = changed
+        })
+    }
+
+    /// Closes a document: it goes back to what is on disk, if it is a file
+    /// of the workspace, and away otherwise.
+    fn close(_ uri: String, _ folders: String[>..]) {
+        let key = LspWorkspace.keyOf(uri)
+        if let path = LspWorkspace.pathOf(uri), File.exists(path), LspWorkspace.isSource(path, folders) {
+            let file = LspWorkspace.parse(path, Library.source(path))
+            update({ documents in
+                documents[key] = LspDocument(uri, file, none, false)
+            })
+
+            return
+        }
+
+        update({ documents in
+            documents[key] = none
+        })
+    }
+
+    /// A folder was removed from the workspace: its files go, but for those
+    /// the editor has open and those under a folder still there.
+    fn forget(_ folder: String, _ remaining: String[>..]) {
+        update({ documents in
+            var gone: String[>..] = []
+            for (key, document) in documents {
+                if document.isOpen {
+                    continue
+                }
+
+                guard let path = LspWorkspace.pathOf(document.uri), LspWorkspace.isUnder(path, folder) else {
+                    continue
+                }
+
+                if !remaining.contains(where: { LspWorkspace.isUnder(path, $0) }) {
+                    gone.append(key)
+                }
+            }
+
+            for key in gone {
+                documents[key] = none
+            }
+        })
+    }
+
+    /// A file changed on disk: read again, unless the editor has it open. A
+    /// file that is not one of the workspace's sources is not taken in.
+    /// False when nothing the workspace holds changed.
+    fn reload(_ uri: String, _ folders: String[>..]) -> Bool {
+        let key = LspWorkspace.keyOf(uri)
+        let existing = current.documents[key]
+        if let known = existing, known.isOpen {
+            return false
+        }
+
+        guard let path = LspWorkspace.pathOf(uri), File.exists(path), LspWorkspace.isSource(path, folders) else {
+            if existing == none {
+                return false
+            }
+
+            update({ documents in
+                documents[key] = none
+            })
+
+            return true
+        }
+
+        let file = LspWorkspace.parse(path, Library.source(path))
+        update({ documents in
+            documents[key] = LspDocument(uri, file, none, false)
+        })
+
+        return true
+    }
+
+    /// Whether a file is one 'sourceFilesUnder' finds under one of the folders.
+    static fn isSource(_ path: String, _ folders: String[>..]) -> Bool {
+        for folder in folders {
+            if !LspWorkspace.isUnder(path, folder) {
+                continue
+            }
+
+            let root = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(folder))
+            var directory = Path.directory(LspWorkspace.fullPath(path))
+            var skipped = false
+            while !directory.isEmpty && directory.utf8Count > root.utf8Count {
+                if LspWorkspace.isSkipped(directory) {
+                    skipped = true
+                    break
+                }
+
+                let up = Path.directory(directory)
+                if up == directory {
+                    break
+                }
+
+                directory = up
+            }
+
+            if !skipped {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static var separator: String => LspWorkspace.isWindows ? "\\" : "/"
+
+    static fn trimmedSeparator(_ path: String) -> String {
+        var trimmed = path
+        while trimmed.hasSuffix(LspWorkspace.separator) {
+            trimmed = trimmed.slice(from: 0, to: trimmed.count - 1)
+        }
+
+        return trimmed
+    }
+
+    static fn isUnder(_ path: String, _ root: String) -> Bool {
+        let full = LspWorkspace.fullPath(path)
+        let folder = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(root)) + LspWorkspace.separator
+        return full.hasPrefix(folder)
+    }
+
+    /// A generator snapshot case's 'expected/' (docs/08 §8.8): what a
+    /// generator should write, kept to compare with, not compiled.
+    static fn isGeneratorSnapshot(_ directory: String) -> Bool {
+        let testCase = Path.directory(directory)
+        let tests = Path.directory(testCase)
+        return Path.fileName(directory) == "expected" && Path.fileName(tests) == "tests" && Path.fileName(Path.directory(tests)) == "generators"
+    }
+
+    /// A folder whose files are not the workspace's: hidden, build output,
+    /// or dependencies.
+    static fn isSkipped(_ directory: String) -> Bool {
+        let name = Path.fileName(directory)
+        // vendor/ holds copies of dependencies, which their packages compile.
+        return name.hasPrefix(".") || name == "bin" || name == "obj" || name == "target" || name == "vendor" || name == "node_modules"
+            || LspWorkspace.isGeneratorSnapshot(directory)
+    }
+
+    /// The source files under a folder, skipping build output, dependencies
+    /// and hidden folders, in the order the C#'s walk finds them.
+    static fn sourceFilesUnder(_ root: String) -> String[>..] {
+        var found: String[>..] = []
+        var pending: String[>..] = [root]
+        while !pending.isEmpty {
+            let folder = pending.removeLast()
+            var names: String[>..] = []
+            do {
+                names = try Directory.list(folder)
+            } catch {
+                continue
+            }
+
+            var folders: String[>..] = []
+            for name in names {
+                let path = Path.join(folder, name)
+                if Directory.exists(path) {
+                    folders.append(path)
+                } else if name.hasSuffix(".sb") {
+                    found.append(path)
+                }
+            }
+
+            for child in folders {
+                if !LspWorkspace.isSkipped(child) {
+                    pending.append(child)
+                }
+            }
+        }
+
+        return found
+    }
+}

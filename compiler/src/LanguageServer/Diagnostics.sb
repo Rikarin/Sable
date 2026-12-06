@@ -1,0 +1,316 @@
+module Main
+
+// src/Sable.LanguageServer/Diagnostics.cs: the rounds of diagnostics, kept
+// per document, published to the client or pulled by it.
+//
+// TODO(#496): the lints (Symbols/Lints in the C#) are not ported: a round
+// reports a document's type errors and what the SIL checks found, no lint;
+// the server says so once, unless the client turned lints off.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Crypto
+import Sable.IO
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+/// Where a diagnostic code's long-form page is, for the editor to link to
+/// (the driver's DiagnosticDocs.Link): the C# carries docs/diagnostics as
+/// resources, the port reads it where Library finds lib/.
+struct DiagnosticPages {
+    static var known: Dictionary<String, Bool> = [:]
+
+    static let published: String = "https://github.com/Rikarin/Sable/blob/master/docs/diagnostics/"
+
+    static fn link(_ code: String) -> String? {
+        if let has = DiagnosticPages.known[code] {
+            return has ? DiagnosticPages.published + code + ".md" : none
+        }
+
+        let has = File.exists(Library.root + "docs/diagnostics/" + code + ".md")
+        DiagnosticPages.known[code] = has
+        return has ? DiagnosticPages.published + code + ".md" : none
+    }
+}
+
+extension LanguageServer {
+    /// The workspace changed: diagnostics are due once it is quiet.
+    fn changed() {
+        due = true
+        lastChange = Runtime.monotonicNanoseconds()
+    }
+
+    /// One round, over every document of the workspace — open ones first,
+    /// then those only on disk — the type errors first, then, per
+    /// document, what the checks on SIL say. A message that arrives
+    /// meanwhile ends it; the loop handles the message and starts it again.
+    fn diagnose() {
+        if lints && !lintsSaid {
+            lintsSaid = true
+            log("the lints are not ported to the compiler in Sable yet (#496): none is reported")
+        }
+
+        let snapshot = workspace.current
+        var documents: LspDocument[>..] = []
+        for (_, document) in snapshot.documents {
+            if document.isOpen || diagnoseClosed {
+                documents.append(document)
+            }
+        }
+
+        documents.sort(by: { a, b in
+            if a.isOpen != b.isOpen {
+                return a.isOpen
+            }
+
+            let order = compareText(snapshot.keyOf(a), snapshot.keyOf(b))
+            if order != 0 {
+                return order < 0
+            }
+
+            return compareText(a.uri, b.uri) < 0
+        })
+
+        var diagnosed: (document: LspDocument, analysis: Analysis)[>..] = []
+        var changedAny = false
+        for document in documents {
+            if interrupted {
+                return
+            }
+
+            let analysis = analysisOf(snapshot, document)
+            diagnosed.append((document: document, analysis: analysis))
+
+            // A file whose text is as it was keeps its whole report until the
+            // whole one is ready.
+            if let previous = reports[LspWorkspace.keyOf(document.uri)], previous.complete && previous.file === document.file {
+                continue
+            }
+
+            if report(document, analysis, analysis.diagnosticsOf(document.file), false) {
+                changedAny = true
+            }
+        }
+
+        forgetRemoved(snapshot)
+        if pull && refresh && changedAny {
+            sendRequest("workspace/diagnostic/refresh", null())
+        }
+
+        changedAny = false
+        for (document, analysis) in diagnosed {
+            if interrupted {
+                return
+            }
+
+            let all = allDiagnostics(analysis, document)
+            if report(document, analysis, all, true) {
+                changedAny = true
+            }
+        }
+
+        if pull && refresh && changedAny {
+            sendRequest("workspace/diagnostic/refresh", null())
+        }
+
+        due = false
+    }
+
+    /// Everything wrong with a document: its type errors, then what the
+    /// checks on SIL found in its package.
+    fn allDiagnostics(_ analysis: Analysis, _ document: LspDocument) -> SableDiagnostic[>..] {
+        var found = analysis.diagnosticsOf(document.file)
+        found.append(contentsOf: rootSummaries(analysis).checksOf(document.file))
+        return byStart(distinctDiagnostics(found))
+    }
+
+    /// The root summaries of an analysis, computed once per analysis asked
+    /// about, and kept — the latest — for each package.
+    fn rootSummaries(_ analysis: Analysis) -> RootSummaries {
+        if let known = roots[analysis.key], known.analysis === analysis {
+            return known.summaries
+        }
+
+        let summaries = RootSummaries.compute(analysis, { self.log($0) })
+        roots[analysis.key] = (analysis: analysis, summaries: summaries)
+        return summaries
+    }
+
+    /// Keeps a document's report; publishes it if it changed and the client
+    /// is sent diagnostics. True if it changed.
+    fn report(_ document: LspDocument, _ analysis: Analysis, _ diagnostics: SableDiagnostic[>..], _ complete: Bool) -> Bool {
+        let made = reportOf(document, analysis, diagnostics, complete)
+        let key = LspWorkspace.keyOf(document.uri)
+        var same = false
+        if let previous = reports[key] {
+            same = previous.resultId == made.resultId && previous.version == made.version && previous.isOpen == made.isOpen
+        }
+
+        reports[key] = made
+        if same {
+            return false
+        }
+
+        if !pull {
+            publish(document.uri, document.version, made.items)
+        }
+
+        return true
+    }
+
+    fn reportOf(_ document: LspDocument, _ analysis: Analysis, _ diagnostics: SableDiagnostic[>..], _ complete: Bool) -> DiagnosticReport {
+        var items: JsonValue[>..] = []
+        for diagnostic in diagnostics {
+            items.append(diagnosticNode(document, analysis, diagnostic))
+        }
+
+        return DiagnosticReport(document.uri, document.version, document.isOpen, LanguageServer.resultIdOf(items), items, document.file, complete)
+    }
+
+    /// What a report is known by: its content, so a pull of what the client
+    /// has is answered "unchanged". Twelve bytes of the SHA-256 of its JSON.
+    static fn resultIdOf(_ items: JsonValue[>..]) -> String {
+        let digest = HashAlgorithm.Sha256.digest(of: NetJson.render(array(items)).utf8Bytes())
+        var hex: U8[>..] = []
+        for i in 0..<12 {
+            let b = Int(digest.bytes[i])
+            hex.append(NetJson.hex[b >> 4])
+            hex.append(NetJson.hex[b & 15])
+        }
+
+        return String.fromUtf8Lossy(hex)
+    }
+
+    /// A document gone from the workspace — closed, deleted, its folder
+    /// removed — has its diagnostics cleared; so has one nobody opened,
+    /// when those are not diagnosed.
+    fn forgetRemoved(_ snapshot: LspSnapshot) {
+        var gone: (key: String, uri: String)[>..] = []
+        for (key, made) in reports {
+            var document = workspace.current.documents[key]
+            if document == none {
+                document = snapshot.documents[key]
+            }
+
+            if let still = document, still.isOpen || diagnoseClosed {
+                continue
+            }
+
+            gone.append((key: key, uri: made.uri))
+        }
+
+        gone.sort(by: { compareText($0.key, $1.key) < 0 })
+        for (key, uri) in gone {
+            reports[key] = none
+            if !pull {
+                publish(uri, none, [])
+            }
+        }
+    }
+
+    fn diagnosticNode(_ document: LspDocument, _ _analysis: Analysis, _ diagnostic: SableDiagnostic) -> JsonValue {
+        let severity = diagnostic.severity == .Error ? 1 : diagnostic.severity == .Warning ? 2 : 3
+        var members: Member[>..] = [
+            member("range", Lsp.range(document.lines.rangeOf(diagnostic.span))),
+            member("severity", integer(severity)),
+            member("code", text(diagnostic.id)),
+            member("source", text("sable")),
+            member("message", text(diagnostic.message)),
+        ]
+
+        // The long-form page, which 'sable explain' prints, as a link.
+        if let link = DiagnosticPages.link(diagnostic.id) {
+            members.append(member("codeDescription", object([member("href", text(link))])))
+        }
+
+        // The other places it is about. TODO(#496): the port's related
+        // locations carry no anchor, so each is taken to be in the
+        // diagnostic's own file, where the C# finds the file of its anchor.
+        var related: JsonValue[>..] = []
+        for location in diagnostic.related {
+            related.append(object([
+                member("location", object([member("uri", text(document.uri)), member("range", Lsp.range(document.lines.rangeOf(location.span)))])),
+                member("message", text(location.message)),
+            ]))
+        }
+
+        if !related.isEmpty {
+            members.append(member("relatedInformation", array(related)))
+        }
+
+        // What nobody uses is shown faded, as editors show unused code.
+        if diagnostic.code == .LNT_UnusedLocal || diagnostic.code == .LNT_UnusedParameter || diagnostic.code == .LNT_UnusedImport {
+            members.append(member("tags", array([integer(1)])))
+        }
+
+        return object(members)
+    }
+
+    fn publish(_ uri: String, _ version: Int?, _ diagnostics: JsonValue[>..]) {
+        var parameters: Member[>..] = [member("uri", text(uri)), member("diagnostics", array(diagnostics))]
+        if let v = version {
+            parameters.append(member("version", integer(v)))
+        }
+
+        notify("textDocument/publishDiagnostics", object(parameters))
+    }
+
+    /// 'textDocument/diagnostic': a document's diagnostics, as of the
+    /// request, the SIL checks included.
+    fn documentDiagnostics(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let uri = Lsp.string(Lsp.get(parameters, "textDocument"), "uri") ?? ""
+        guard let document = snapshot.find(uri) else {
+            throw LspError(LspError.invalidParams, "'\(uri)' is not open")
+        }
+
+        let analysis = analysisOf(snapshot, document)
+        let made = reportOf(document, analysis, allDiagnostics(analysis, document), true)
+        if Lsp.string(parameters, "previousResultId") == made.resultId {
+            return object([member("kind", text("unchanged")), member("resultId", text(made.resultId))])
+        }
+
+        return object([member("kind", text("full")), member("resultId", text(made.resultId)), member("items", array(made.items))])
+    }
+
+    /// 'workspace/diagnostic': the latest round's reports of the documents
+    /// not open — the client pulls the open ones itself.
+    fn workspaceDiagnostics(_ _snapshot: LspSnapshot, _ parameters: JsonValue?) -> JsonValue {
+        var previous: Dictionary<String, String> = [:]
+        for known in Lsp.items(Lsp.get(parameters, "previousResultIds")) {
+            if let uri = Lsp.string(known, "uri"), let value = Lsp.string(known, "value") {
+                previous[LspWorkspace.keyOf(uri)] = value
+            }
+        }
+
+        var keys: String[>..] = []
+        for (key, _) in reports {
+            keys.append(key)
+        }
+
+        keys.sort(by: { compareText($0, $1) < 0 })
+        var items: JsonValue[>..] = []
+        for key in keys {
+            let made = reports[key]!
+            if made.isOpen {
+                continue
+            }
+
+            if let document = workspace.current.documents[key], document.isOpen {
+                continue
+            }
+
+            if previous[key] == made.resultId {
+                items.append(object([member("uri", text(made.uri)), member("version", null()), member("kind", text("unchanged")), member("resultId", text(made.resultId))]))
+            } else {
+                items.append(object([
+                    member("uri", text(made.uri)), member("version", null()), member("kind", text("full")), member("resultId", text(made.resultId)),
+                    member("items", array(made.items)),
+                ]))
+            }
+        }
+
+        return object([member("items", array(items))])
+    }
+}

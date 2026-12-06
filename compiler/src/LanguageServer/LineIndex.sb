@@ -1,0 +1,162 @@
+module Main
+
+// src/Sable.LanguageServer/LineIndex.cs: between offsets into a text and
+// the protocol's positions.
+//
+// The protocol counts columns in UTF-16 code units, and this server says
+// so ('positionEncoding: "utf-16"'). The C#'s strings are UTF-16, so a
+// column there is an offset from the line's start; Sable's are UTF-8, so
+// here offsets are bytes and a column is counted by decoding the line: a
+// scalar of four bytes is two units, one of one to three bytes is one.
+// Lines end at '\n', '\r\n' or a lone '\r', as the protocol says.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+/// A protocol position: a zero-based line, and a zero-based column in
+/// UTF-16 code units.
+struct LspPosition: Equatable {
+    var line: Int
+    var character: Int
+
+    init(_ line: Int, _ character: Int) {
+        self.line = line
+        self.character = character
+    }
+
+    operator == (lhs: LspPosition, rhs: LspPosition) -> Bool {
+        return lhs.line == rhs.line && lhs.character == rhs.character
+    }
+}
+
+/// A protocol range: start inclusive, end exclusive.
+struct LspRange {
+    var start: LspPosition
+    var end: LspPosition
+
+    init(_ start: LspPosition, _ end: LspPosition) {
+        self.start = start
+        self.end = end
+    }
+}
+
+/// Maps between byte offsets into a text and protocol positions. One per
+/// text, made on first use and kept with its document.
+final class LineIndex {
+    let bytes: U8[>..]
+    var starts: Int[>..] = [0]
+
+    init(_ text: String) {
+        bytes = text.utf8Bytes()
+        var i = 0
+        while i < bytes.count {
+            let b = bytes[i]
+            if b == 0x0D {
+                if i + 1 < bytes.count && bytes[i + 1] == 0x0A {
+                    i += 1
+                }
+
+                starts.append(i + 1)
+            } else if b == 0x0A {
+                starts.append(i + 1)
+            }
+
+            i += 1
+        }
+    }
+
+    var lineCount: Int => starts.count
+
+    /// How many bytes the UTF-8 sequence led by this byte has: a byte that
+    /// leads none is one of its own.
+    static fn sequenceLength(_ lead: U8) -> Int {
+        if lead < 0xC0 {
+            return 1
+        }
+
+        if lead < 0xE0 {
+            return 2
+        }
+
+        if lead < 0xF0 {
+            return 3
+        }
+
+        return lead < 0xF8 ? 4 : 1
+    }
+
+    /// The offset of a position; a column past its line's end is the
+    /// line's end, a line past the last is the text's end.
+    fn offsetOf(_ position: LspPosition) -> Int {
+        if position.line < 0 {
+            return 0
+        }
+
+        if position.line >= starts.count {
+            return bytes.count
+        }
+
+        let end = lineEnd(position.line)
+        var at = starts[position.line]
+        var units = position.character > 0 ? position.character : 0
+        while units > 0 && at < end {
+            let length = LineIndex.sequenceLength(bytes[at])
+            let width = length == 4 ? 2 : 1
+            if width > units {
+                // Between a pair of surrogates: the C#'s offset is inside
+                // the scalar, which a byte offset cannot be.
+                break
+            }
+
+            units -= width
+            at += length
+        }
+
+        return at < end ? at : end
+    }
+
+    /// The position of an offset.
+    fn positionOf(_ given: Int) -> LspPosition {
+        let offset = given < 0 ? 0 : given > bytes.count ? bytes.count : given
+        var low = 0
+        var high = starts.count - 1
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if starts[middle] <= offset {
+                low = middle
+            } else {
+                high = middle - 1
+            }
+        }
+
+        var units = 0
+        var at = starts[low]
+        while at < offset {
+            let length = LineIndex.sequenceLength(bytes[at])
+            units += length == 4 ? 2 : 1
+            at += length
+        }
+
+        return LspPosition(low, units)
+    }
+
+    fn rangeOf(_ span: TextSpan) -> LspRange => LspRange(positionOf(span.start), positionOf(span.end))
+
+    /// Where a line's text ends, before its line break.
+    fn lineEnd(_ line: Int) -> Int {
+        var end = line + 1 < starts.count ? starts[line + 1] : bytes.count
+        if end > starts[line] && line + 1 < starts.count {
+            end -= 1
+            if bytes[end] == 0x0A && end > starts[line] && bytes[end - 1] == 0x0D {
+                end -= 1
+            }
+        }
+
+        return end
+    }
+}

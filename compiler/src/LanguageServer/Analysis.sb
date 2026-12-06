@@ -1,0 +1,633 @@
+module Main
+
+// src/Sable.LanguageServer/Analysis.cs: one compilation over the loose files
+// of one workspace snapshot, with the library modules they import, as
+// 'sable check' compiles it, and the analyses kept between requests
+// (AnalysisCache). And the part of src/Sable.Driver/Library.cs and
+// CoreLibrary.cs the server needs: a program's library trees, a file of the
+// library the program has of its own standing in for the embedded one
+// (CoreLibrary.Brought), the library's trees parsed once.
+//
+// TODO(#496): not ported:
+// - member models: a file's diagnostics come from its whole model, bound at
+//   once, where the C# binds member by member, letting a completion in
+//   between (one thread here, so nothing waits on it);
+// - packages and their dependencies (Workspace.sb), the lints
+//   (Symbols.Lints is not ported: none are reported, which the server logs
+//   once), and what failed in a build kept until a file changes (the C#'s
+//   _failed: a build here cannot fail but by a panic).
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+/// The library's trees, parsed once for the life of the server, by module:
+/// what the C# embeds and parses once.
+struct LspLibrary {
+    static var modules: Dictionary<String, SourceFile[>..]> = [:]
+
+    static fn module(_ name: String) -> SourceFile[>..] {
+        if let known = LspLibrary.modules[name] {
+            return known
+        }
+
+        let files = Library.module(name, LspWorkspace.options)
+        LspLibrary.modules[name] = files
+        return files
+    }
+
+    static var core: SourceFile[>..] => LspLibrary.module(CoreLibrary.moduleName)
+
+    /// Whether a tree is one of the embedded Sable.Core's (CoreLibrary.Contains).
+    static fn isCore(_ tree: SourceFile) -> Bool => LspLibrary.core.contains(where: { $0 === tree })
+
+    /// A file's name without its directories.
+    static fn fileName(_ tree: SourceFile) -> String => tree.fileName
+
+    /// The files of the standard library a program brings of its own, by
+    /// module and file name (CoreLibrary.Brought): each stands in for the
+    /// embedded file of its module and name; a module none of whose files
+    /// the program has under an embedded file's name stands in for the
+    /// embedded module whole ('*').
+    static fn brought(_ program: SourceFile[>..], _ embedded: (String) -> SourceFile[>..]) -> Set<String> {
+        var brought = Set<String>()
+        var modules: String[>..] = []
+        for tree in program {
+            guard let name = CoreLibrary.moduleOf(tree), CoreLibrary.isStandardLibrary(name) else {
+                continue
+            }
+
+            brought.insert(name + "\n" + LspLibrary.fileName(tree))
+            if !modules.contains(name) {
+                modules.append(name)
+            }
+        }
+
+        for name in modules {
+            var matched = false
+            for file in embedded(name) {
+                if brought.contains(name + "\n" + LspLibrary.fileName(file)) {
+                    matched = true
+                    break
+                }
+            }
+
+            if !matched {
+                brought.insert(name + "\n*")
+            }
+        }
+
+        return brought
+    }
+
+    /// True for an embedded file of the library the program brings its own of.
+    static fn isBrought(_ embedded: SourceFile, _ brought: Set<String>) -> Bool {
+        guard !brought.isEmpty, let name = CoreLibrary.moduleOf(embedded) else {
+            return false
+        }
+
+        return brought.contains(name + "\n" + LspLibrary.fileName(embedded)) || brought.contains(name + "\n*")
+    }
+
+    /// The library's trees a program needs, transitively, Sable.Core's not
+    /// among them (Library.For): a file of the library the program has of
+    /// its own stands in for the embedded file of its name.
+    static fn forProgram(_ program: SourceFile[>..]) -> SourceFile[>..] {
+        let brought = LspLibrary.brought(program, { LspLibrary.module($0) })
+        var needed: SourceFile[>..] = []
+        var seen = Set<String>([CoreLibrary.moduleName])
+        var pending: String[>..] = []
+        for file in program {
+            pending.append(contentsOf: Library.importsOf(file))
+        }
+
+        for entry in brought {
+            if let parts = entry.splitOnce("\n") {
+                pending.append(parts.0)
+            }
+        }
+
+        var next = 0
+        while next < pending.count {
+            let name = pending[next]
+            next += 1
+            if seen.contains(name) {
+                continue
+            }
+
+            seen.insert(name)
+            for file in LspLibrary.module(name) {
+                if LspLibrary.isBrought(file, brought) {
+                    continue
+                }
+
+                needed.append(file)
+                pending.append(contentsOf: Library.importsOf(file))
+            }
+        }
+
+        return needed
+    }
+}
+
+/// A diagnostic as the C#'s record compares it: by code, severity, span
+/// and message.
+fn sameDiagnostic(_ a: SableDiagnostic, _ b: SableDiagnostic) -> Bool {
+    return a.code == b.code && a.severity == b.severity && a.span.start == b.span.start && a.span.length == b.span.length && a.message == b.message
+}
+
+/// The diagnostics with each repeat left out, in their order (LINQ's Distinct).
+fn distinctDiagnostics(_ all: SableDiagnostic[>..]) -> SableDiagnostic[>..] {
+    var kept: SableDiagnostic[>..] = []
+    var seen = Set<String>()
+    for diagnostic in all {
+        let key = "\(diagnostic.id)\n\(diagnostic.severity == .Error ? 0 : diagnostic.severity == .Warning ? 1 : 2)\n\(diagnostic.span.start)\n\(diagnostic.span.length)\n\(diagnostic.message)"
+        if seen.insert(key) {
+            kept.append(diagnostic)
+        }
+    }
+
+    return kept
+}
+
+/// The diagnostics ordered by where they start, the order of those that
+/// start together kept (LINQ's OrderBy).
+fn byStart(_ all: SableDiagnostic[>..]) -> SableDiagnostic[>..] {
+    var indexed: (index: Int, diagnostic: SableDiagnostic)[>..] = []
+    for (i, diagnostic) in all.enumerated() {
+        indexed.append((index: i, diagnostic: diagnostic))
+    }
+
+    indexed.sort(by: { a, b in
+        if a.diagnostic.span.start != b.diagnostic.span.start {
+            return a.diagnostic.span.start < b.diagnostic.span.start
+        }
+
+        return a.index < b.index
+    })
+
+    return indexed.map({ $0.diagnostic })
+}
+
+/// One compilation over one package of one workspace snapshot: its
+/// documents, and the library modules they import.
+final class Analysis {
+    let snapshot: LspSnapshot
+    let key: String
+    let compilation: Compilation
+
+    /// The snapshot's documents in this compilation, by URI.
+    var documents: LspDocument[>..] = []
+    var documentsByRoot: Dictionary<SyntaxNode, LspDocument> = [:]
+    var library: SourceFile[>..] = []
+    var generatedTrees: SourceFile[>..] = []
+    var generatorDiagnostics: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
+    var diagnostics: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
+    var unplaced: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
+    var boundTrees = Set<SourceFile>()
+
+    /// Whether its package's generators wrote some of its trees: an edit
+    /// anywhere may change what they write.
+    var generated: Bool = false
+
+    /// The files compiled with the package that are not the workspace's to
+    /// show and do not compile: each one's first error (#284).
+    var failures: (tree: SourceFile, error: SableDiagnostic)[>..] = []
+
+    init(_ snapshot: LspSnapshot, _ key: String, _ compilation: Compilation) {
+        self.snapshot = snapshot
+        self.key = key
+        self.compilation = compilation
+    }
+
+    /// Builds the compilation of the loose files — their documents, what
+    /// the library's generators write for them, and the library they
+    /// import — and binds every signature.
+    static fn build(_ snapshot: LspSnapshot, _ key: String) -> Analysis {
+        var trees: SourceFile[>..] = []
+        for (_, document) in snapshot.documents {
+            if snapshot.keyOf(document) == key {
+                trees.append(document.file)
+            }
+        }
+
+        trees.sort(by: { compareText($0.path, $1.path) < 0 })
+
+        // What the library's generators write for the documents, as they
+        // are now (docs/08 §8.7): compiled with them, as a dependency's
+        // files are.
+        let (generatedFiles, generatedDiagnostics) = LibraryGenerators.forEditor(trees)
+        var own = trees
+        for file in generatedFiles {
+            own.append(file)
+        }
+
+        // A library file the workspace has its own of — the compiler's
+        // repository, its lib/ read from disk — is that file: the embedded
+        // copy would declare everything in it a second time.
+        // As the C# does, a module's embedded files are those some tree
+        // needs (Library.For, which leaves out the ones brought), and the
+        // core's: a module none of whose needed files the workspace has
+        // under their names is brought whole.
+        var neededBy: SourceFile[>..][>..] = []
+        var embedded: SourceFile[>..] = []
+        for tree in own {
+            let needed = LspLibrary.forProgram([tree])
+            neededBy.append(needed)
+            for file in needed {
+                if !embedded.contains(where: { $0 === file }) {
+                    embedded.append(file)
+                }
+            }
+        }
+
+        for file in LspLibrary.core {
+            if !embedded.contains(where: { $0 === file }) {
+                embedded.append(file)
+            }
+        }
+
+        let brought = LspLibrary.brought(own.filter({ !LspLibrary.isCore($0) }), { name in
+            embedded.filter({ CoreLibrary.moduleOf($0) == name })
+        })
+
+        var library: SourceFile[>..] = []
+        for needs in neededBy {
+            for needed in needs {
+                if LspLibrary.isBrought(needed, brought) {
+                    continue
+                }
+
+                if !library.contains(where: { $0 === needed }) {
+                    library.append(needed)
+                }
+            }
+        }
+
+        // Sable.Core comes with every compilation, after the files given; a
+        // file that declares Sable.Core itself stands in for the embedded
+        // file of its name (Compilation.cs).
+        var files = own
+        files.append(contentsOf: library)
+        let coreBrought = LspLibrary.brought(files.filter({ !LspLibrary.isCore($0) }), { $0 == CoreLibrary.moduleName ? LspLibrary.core : [] })
+        for tree in LspLibrary.core {
+            if !LspLibrary.isBrought(tree, coreBrought) {
+                files.append(tree)
+            }
+        }
+
+        let compilation = Compilation(files, LspWorkspace.options)
+        let analysis = Analysis(snapshot, key, compilation)
+        analysis.generated = true
+        analysis.generatedTrees = generatedFiles
+        for (diagnostic, tree) in generatedDiagnostics {
+            analysis.generatorDiagnostics[tree, default: []].append(diagnostic)
+        }
+
+        for tree in library {
+            analysis.library.append(tree)
+        }
+
+        for tree in LspLibrary.core {
+            analysis.library.append(tree)
+        }
+
+        for (_, document) in snapshot.documents {
+            if compilation.treeOf(document.file.root) === document.file {
+                analysis.documentsByRoot[document.file.root] = document
+            }
+        }
+
+        var documents: LspDocument[>..] = []
+        for (_, document) in analysis.documentsByRoot {
+            documents.append(document)
+        }
+
+        documents.sort(by: { compareText($0.uri, $1.uri) < 0 })
+        analysis.documents = documents
+
+        // Binding every signature reports the declarations' problems too.
+        analysis.unplaced = compilation.getDeclarationDiagnosticsByFile()
+        analysis.failures = analysis.findFailures()
+        return analysis
+    }
+
+    fn findFailures() -> (tree: SourceFile, error: SableDiagnostic)[>..] {
+        var failures: (tree: SourceFile, error: SableDiagnostic)[>..] = []
+        for tree in compilation.syntaxTrees {
+            if documentsByRoot[tree.root] != none || !isLibrary(tree) && !isDependencyFile(tree) {
+                continue
+            }
+
+            var error: SableDiagnostic? = tree.diagnostics.first(where: { $0.severity == .Error })
+            if error == none {
+                for placed in unplaced {
+                    if placed.diagnostic.severity == .Error, let file = placed.tree, file === tree {
+                        error = placed.diagnostic
+                        break
+                    }
+                }
+            }
+
+            if let found = error {
+                failures.append((tree: tree, error: found))
+            }
+        }
+
+        return failures
+    }
+
+    /// The workspace document a node belongs to, or none for the library's.
+    fn documentOf(_ node: SyntaxNode) -> LspDocument? => documentsByRoot[node.root]
+
+    /// The tree a node belongs to, the library's included.
+    fn treeOf(_ node: SyntaxNode) -> SourceFile? => compilation.treeOf(node)
+
+    fn isLibrary(_ tree: SourceFile) -> Bool => library.contains(where: { $0 === tree })
+
+    /// Whether the tree is a dependency's file: with no packages, only what
+    /// the generators wrote, which the C# counts among the dependencies.
+    fn isDependencyFile(_ tree: SourceFile) -> Bool => generatedTrees.contains(where: { $0 === tree })
+
+    /// Whether the tree is the package's own: a document, or what its
+    /// generators wrote.
+    fn isOwn(_ tree: SourceFile) -> Bool => !isLibrary(tree)
+
+    /// Whether this analysis is the one a later snapshot would build: the
+    /// same text for every file it compiles.
+    fn isCurrentIn(_ later: LspSnapshot) -> Bool {
+        // What generators write depends on their programs too, which are
+        // other files: such a package is built again.
+        if generated {
+            return false
+        }
+
+        for document in documents {
+            guard let now = later.find(document.uri), now.file === document.file else {
+                return false
+            }
+        }
+
+        // Nothing added to the package: as many files as it compiles.
+        var own = 0
+        for (_, document) in later.documents {
+            if later.keyOf(document) == key {
+                own += 1
+            }
+        }
+
+        return own == documents.count
+    }
+
+    /// The semantic model of a tree of this compilation.
+    fn model(_ tree: SourceFile) -> SemanticModel => compilation.getSemanticModel(tree)
+
+    /// A document's diagnostics: the parser's, the generators', binding
+    /// its bodies', and those of declarations and signatures that fall in
+    /// this file.
+    fn diagnosticsOf(_ tree: SourceFile) -> SableDiagnostic[>..] {
+        if let known = diagnostics[tree] {
+            return known
+        }
+
+        var all = tree.diagnostics
+        if let generated = generatorDiagnostics[tree] {
+            all.append(contentsOf: generated)
+        }
+
+        all.append(contentsOf: model(tree).getDiagnostics())
+
+        // A signature bound lazily while binding a body reports into the
+        // compilation's bag too: read it again.
+        let now = compilation.getDeclarationDiagnosticsByFile()
+        if now.count != unplaced.count {
+            unplaced = now
+        }
+
+        // Where the compilation knows the file, that is the answer; only
+        // the rest is placed by looking.
+        for placed in unplaced {
+            if let file = placed.tree {
+                if file === tree {
+                    all.append(placed.diagnostic)
+                }
+            } else if Analysis.belongsTo(placed.diagnostic, tree) {
+                all.append(placed.diagnostic)
+            }
+        }
+
+        let result = byStart(distinctDiagnostics(all))
+        diagnostics[tree] = result
+        boundTrees.insert(tree)
+        return result
+    }
+
+    /// Whether a diagnostic that came without a file is this file's: a
+    /// guess, for those the compilation could not place itself. A span
+    /// that ends past the text cannot be this file's; one that starts
+    /// mid-token cannot either; and a message that quotes a name must find
+    /// it under the span.
+    static fn belongsTo(_ diagnostic: SableDiagnostic, _ tree: SourceFile) -> Bool {
+        let span = diagnostic.span
+        if span.end > tree.length {
+            return false
+        }
+
+        guard let token = SemanticModel.findToken(tree.root, span.start), token.span.start == span.start else {
+            return false
+        }
+
+        if let name = Analysis.quotedName(diagnostic.message), span.length > 0 {
+            // The whole name: 'n' is not under '@escaping'.
+            return Analysis.containsWord(span.of(tree.parsed.text), name)
+        }
+
+        return true
+    }
+
+    static fn isWordByte(_ b: U8) -> Bool {
+        return b >= 0x30 && b <= 0x39 || b >= 0x41 && b <= 0x5A || b >= 0x61 && b <= 0x7A || b == 0x5F || b >= 0x80
+    }
+
+    /// The first name in quotes in a message: "'([A-Za-z_][A-Za-z0-9_]*)'".
+    static fn quotedName(_ message: String) -> String? {
+        let bytes = message.utf8Bytes()
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x27 {
+                var j = i + 1
+                if j < bytes.count && (bytes[j] >= 0x41 && bytes[j] <= 0x5A || bytes[j] >= 0x61 && bytes[j] <= 0x7A || bytes[j] == 0x5F) {
+                    j += 1
+                    while j < bytes.count && (bytes[j] >= 0x30 && bytes[j] <= 0x39 || bytes[j] >= 0x41 && bytes[j] <= 0x5A || bytes[j] >= 0x61 && bytes[j] <= 0x7A || bytes[j] == 0x5F) {
+                        j += 1
+                    }
+
+                    if j < bytes.count && bytes[j] == 0x27 {
+                        var name: U8[>..] = []
+                        for k in i + 1..<j {
+                            name.append(bytes[k])
+                        }
+
+                        return String.fromUtf8Lossy(name)
+                    }
+                }
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    /// Whether the text has the name as a whole word: Regex '\bname\b'.
+    static fn containsWord(_ text: String, _ name: String) -> Bool {
+        let bytes = text.utf8Bytes()
+        let wanted = name.utf8Bytes()
+        if wanted.isEmpty || wanted.count > bytes.count {
+            return false
+        }
+
+        for start in 0...bytes.count - wanted.count {
+            var same = true
+            for k in 0..<wanted.count {
+                if bytes[start + k] != wanted[k] {
+                    same = false
+                    break
+                }
+            }
+
+            if !same {
+                continue
+            }
+
+            let before = start == 0 || !Analysis.isWordByte(bytes[start - 1])
+            let after = start + wanted.count == bytes.count || !Analysis.isWordByte(bytes[start + wanted.count])
+            if before && after {
+                return true
+            }
+        }
+
+        return false
+    }
+}
+
+/// The analyses the server has built, for each package: the latest.
+final class AnalysisCache {
+    var latest: Dictionary<String, Analysis> = [:]
+    var built: Int = 0
+
+    /// The newest analysis of a package built, of whatever snapshot.
+    fn latestOf(_ key: String) -> Analysis? => latest[key]
+
+    /// The analysis of a package in exactly this snapshot, building it if
+    /// no one has.
+    /// TODO(#496): Task.catchingPanic around the build (Analysis.cs 509 catches a
+    /// failed compilation, logs it and answers from none).
+    fn get(_ snapshot: LspSnapshot, _ key: String, _ log: (String) -> Void) -> Analysis {
+        if let known = latest[key], known.snapshot.generation == snapshot.generation || known.isCurrentIn(snapshot) {
+            return known
+        }
+
+        built += 1
+        let started = Runtime.monotonicNanoseconds()
+        let analysis = Analysis.build(snapshot, key)
+        log("compiled \(key.isEmpty ? "the loose files" : key) in \((Runtime.monotonicNanoseconds() - started) / 1000000) ms")
+        if let known = latest[key], known.snapshot.generation > snapshot.generation {
+            return analysis
+        }
+
+        latest[key] = analysis
+        return analysis
+    }
+}
+
+/// What the checks that run on SIL said of each file — moves,
+/// exclusivity, roots — for its diagnostics (InlayHints.cs RootSummaries).
+///
+/// TODO(#496): the roots root inference recorded on each function, which
+/// the inlay hints show, are not kept: the inlay hints are not ported.
+final class RootSummaries {
+    let generation: Int
+    let key: String
+    var checks: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
+
+    init(_ generation: Int, _ key: String) {
+        self.generation = generation
+        self.key = key
+    }
+
+    /// What the SIL checks reported in a file: none for a workspace with
+    /// type errors, which is not lowered for them.
+    fn checksOf(_ tree: SourceFile) -> SableDiagnostic[>..] => checks[tree] ?? []
+
+    /// Lowers a separate compilation of the same trees to SIL — the
+    /// library's lowered only where the program reaches, its bodies taken
+    /// to check cleanly, as the port's Pipeline takes them (Library.CheckFor
+    /// is not ported) — and keeps what the checks said, when the program
+    /// has no type errors.
+    static fn compute(_ analysis: Analysis, _ log: (String) -> Void) -> RootSummaries {
+        let started = Runtime.monotonicNanoseconds()
+        let summaries = RootSummaries(analysis.snapshot.generation, analysis.key)
+        let compilation = Compilation(analysis.compilation.syntaxTrees, LspWorkspace.options)
+        var own: SourceFile[>..] = []
+        for tree in compilation.syntaxTrees {
+            if analysis.isOwn(tree) {
+                own.append(tree)
+            }
+        }
+
+        // A program that can change how the library binds or lowers has
+        // the library lowered and checked whole.
+        let known = !compilation.reachesIntoLibrary(own)
+        let clean: ((SourceFile) -> Bool)? = known ? { tree in
+            !own.contains(where: { $0 === tree })
+        } : none
+
+        // The SIL checks are only the program's problems once its types
+        // are right: a broken tree lowers to whatever it can.
+        var errors = false
+        for tree in compilation.syntaxTrees {
+            if tree.diagnostics.contains(where: { $0.severity == .Error }) {
+                errors = true
+            }
+        }
+
+        for (diagnostic, _) in compilation.getDeclarationDiagnosticsByFile() {
+            if diagnostic.severity == .Error {
+                errors = true
+            }
+        }
+
+        if !errors {
+            for tree in compilation.syntaxTrees {
+                if let isClean = clean, isClean(tree) {
+                    continue
+                }
+
+                if compilation.getSemanticModel(tree).getDiagnostics().contains(where: { $0.severity == .Error }) {
+                    errors = true
+                    break
+                }
+            }
+        }
+
+        if !errors {
+            let (_, lowering) = SilGen.lowerByFile(compilation, onDemand: clean)
+            for placed in lowering {
+                guard let tree = placed.tree, placed.diagnostic.code != .ERR_NotLoweredYet else {
+                    continue
+                }
+
+                summaries.checks[tree, default: []].append(placed.diagnostic)
+            }
+        }
+
+        log("lowered \(analysis.key.isEmpty ? "the loose files" : analysis.key) for its checks in \((Runtime.monotonicNanoseconds() - started) / 1000000) ms\(known ? ", the library known to check cleanly" : "")")
+        return summaries
+    }
+}

@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Drives the C# language server and the one in Sable through the same
+scripted sessions and compares their answers, byte for byte (#496).
+
+    python -I tools/selfhost/lspcmp.py --reference <sable.exe> --port <sable.exe>
+        [--positions N] [--files N] [--jobs N] [path...]
+
+Run from the repository root. Each path (a .sb file or a directory; by
+default examples/ and a few of lib/'s files) is opened alone in both servers,
+started with no workspace folder and the lints off, and asked the same
+requests: the outline, folding, selection ranges, semantic tokens and the
+pulled diagnostics of the file; and, at N names spread over it, hover,
+definition, declaration, type definition, references, highlights and
+prepare-rename. Then the file is edited — a line added at its top, sent as
+an incremental change — and the file's requests are asked again, against
+the reparsed text. A workspace/symbol query ends the session.
+
+Each answer is compared as the JSON text it was sent as: the result, or
+the error's code and message. A method the port refuses as not ported is
+counted apart, not as a difference. What differs is printed, the first
+few in full.
+"""
+
+import argparse
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class Server:
+    """One language server, spoken to over its standard input and output."""
+
+    def __init__(self, exe, root):
+        self.process = subprocess.Popen(
+            [exe, "lsp", "--stdio"], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.messages = queue.Queue()
+        self.log = []
+        self.next = 1
+        threading.Thread(target=self.read, daemon=True).start()
+        threading.Thread(target=self.drain, daemon=True).start()
+
+    def drain(self):
+        for line in self.process.stderr:
+            self.log.append(line.decode("utf-8", "replace").rstrip())
+
+    def read(self):
+        stream = self.process.stdout
+        while True:
+            length = -1
+            while True:
+                line = stream.readline()
+                if not line:
+                    self.messages.put(None)
+                    return
+                line = line.strip()
+                if not line:
+                    if length >= 0:
+                        break
+                    continue
+                name, _, value = line.partition(b":")
+                if name.strip().lower() == b"content-length":
+                    length = int(value.strip())
+            body = stream.read(length)
+            self.messages.put(body.decode("utf-8"))
+
+    def send(self, message):
+        body = json.dumps(message, ensure_ascii=False).encode("utf-8")
+        self.process.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        self.process.stdin.flush()
+
+    def notify(self, method, params):
+        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    timeout = 300
+
+    def request(self, method, params, timeout=None):
+        """The response's text as the server wrote it, or None if none came."""
+        id = self.next
+        self.next += 1
+        self.send({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+        deadline = time.monotonic() + (timeout or Server.timeout)
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            try:
+                text = self.messages.get(timeout=left)
+            except queue.Empty:
+                return None
+            if text is None:
+                return None
+            message = json.loads(text)
+            if message.get("id") == id and "method" not in message:
+                return text
+            if "method" in message and "id" in message:
+                # A request of the server's: answered with nothing.
+                self.send({"jsonrpc": "2.0", "id": message["id"], "result": None})
+
+    def close(self):
+        try:
+            self.request("shutdown", None, timeout=30)
+            self.notify("exit", None)
+            self.process.wait(timeout=30)
+        except Exception:
+            self.process.kill()
+
+
+def answer(text):
+    """What a response says, its id left out: the result's or the error's JSON text."""
+    if text is None:
+        return "<no response>"
+    # The id is the first member either server writes: cut it out as text,
+    # so the rest is compared as it was written.
+    message = json.loads(text)
+    if "error" in message:
+        return "error " + json.dumps(message["error"], ensure_ascii=False)
+    start = text.find('"result":')
+    return text[start + len('"result":'):-1] if start >= 0 else text
+
+
+def utf16_position(text, offset):
+    """The LSP position of a character offset of text."""
+    line = text.count("\n", 0, offset)
+    start = text.rfind("\n", 0, offset) + 1
+    character = sum(2 if ord(c) > 0xFFFF else 1 for c in text[start:offset])
+    return {"line": line, "character": character}
+
+
+def uri_of(path):
+    full = os.path.abspath(path).replace("\\", "/")
+    if not full.startswith("/"):
+        full = "/" + full
+    return "file://" + full
+
+
+def sources(paths):
+    for path in paths:
+        if os.path.isdir(path):
+            for directory, names, files in os.walk(path):
+                names[:] = sorted(n for n in names if n not in ("generators", "expected", "target", "bin", "obj"))
+                for name in sorted(files):
+                    if name.endswith(".sb") and name not in ("package.sb", "workspace.sb"):
+                        yield os.path.join(directory, name)
+        elif path.endswith(".sb") and os.path.isfile(path):
+            yield path
+        else:
+            print(f"lspcmp: no file {path}", file=sys.stderr)
+
+
+class Comparison:
+    def __init__(self, shown):
+        self.same = {}
+        self.different = {}
+        self.refused = {}
+        self.shown = shown
+        self.printed = 0
+        self.lock = threading.Lock()
+
+    def check(self, where, method, reference, port):
+        with self.lock:
+            self.record(where, method, reference, port)
+
+    def record(self, where, method, reference, port):
+        a, b = answer(reference), answer(port)
+        if a == b:
+            self.same[method] = self.same.get(method, 0) + 1
+            return
+        if b.startswith("error ") and "is not ported to the compiler in Sable yet" in b:
+            self.refused[method] = self.refused.get(method, 0) + 1
+            return
+        self.different[method] = self.different.get(method, 0) + 1
+        if self.printed < self.shown:
+            self.printed += 1
+            print(f"DIFF {where} {method}\n  C#:   {a[:600]}\n  port: {b[:600]}", flush=True)
+
+
+def file_requests(servers, comparison, path, uri, text, positions):
+    document = {"textDocument": {"uri": uri}}
+    asked = [
+        ("textDocument/documentSymbol", document),
+        ("textDocument/foldingRange", document),
+        ("textDocument/semanticTokens/full", document),
+        ("textDocument/diagnostic", document),
+    ]
+
+    names = [m.start() for m in NAME.finditer(text)]
+    step = max(1, len(names) // positions) if names else 1
+    chosen = names[::step][:positions]
+    asked.append(("textDocument/selectionRange", {"textDocument": {"uri": uri}, "positions": [utf16_position(text, o) for o in chosen[:8]]}))
+    for offset in chosen:
+        at = {"textDocument": {"uri": uri}, "position": utf16_position(text, offset)}
+        for method in ("textDocument/hover", "textDocument/definition", "textDocument/declaration", "textDocument/typeDefinition",
+                       "textDocument/documentHighlight", "textDocument/prepareRename"):
+            asked.append((method, at))
+        asked.append(("textDocument/references", dict(at, context={"includeDeclaration": True})))
+
+    for method, params in asked:
+        where = f"{path}"
+        if "position" in params:
+            p = params["position"]
+            where += f":{p['line'] + 1}:{p['character'] + 1}"
+        answers = [server.request(method, params) for server in servers]
+        comparison.check(where, method, answers[0], answers[1])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--reference", required=True, help="the C# driver")
+    parser.add_argument("--port", required=True, help="the compiler in Sable")
+    parser.add_argument("--positions", type=int, default=12, help="names asked about per file")
+    parser.add_argument("--files", type=int, default=0, help="at most this many files (0: all)")
+    parser.add_argument("--timeout", type=int, default=900, help="seconds a request may take (the first diagnostics of a file lower it to SIL)")
+    parser.add_argument("--jobs", type=int, default=1, help="sessions run at once, two servers each")
+    parser.add_argument("--shown", type=int, default=20, help="differences printed in full")
+    parser.add_argument("paths", nargs="*")
+    arguments = parser.parse_args()
+
+    root = os.getcwd()
+    Server.timeout = arguments.timeout
+    arguments.reference = os.path.abspath(arguments.reference)
+    arguments.port = os.path.abspath(arguments.port)
+    paths = arguments.paths or ["examples", "lib/Sable.Core/Int.sb", "lib/Sable.Core/Optional.sb", "lib/Sable.Text/TextBuilder.sb"]
+    files = list(sources(paths))
+    if arguments.files:
+        files = files[:arguments.files]
+
+    comparison = Comparison(arguments.shown)
+    started = time.monotonic()
+    done = [0]
+
+    def session(path):
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+        uri = uri_of(path)
+        servers = [Server(arguments.reference, root), Server(arguments.port, root)]
+        try:
+            initialize = {"processId": None, "rootUri": None, "capabilities": {}, "initializationOptions": {"lints": False}}
+            replies = [server.request("initialize", initialize, timeout=60) for server in servers]
+            comparison.check(path, "initialize", replies[0], replies[1])
+            for server in servers:
+                server.notify("initialized", {})
+                server.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sable", "version": 1, "text": text}})
+
+            file_requests(servers, comparison, path, uri, text, arguments.positions)
+
+            # An edit: a line added at the top, as an incremental change.
+            added = "// edited\n"
+            change = {"textDocument": {"uri": uri, "version": 2},
+                      "contentChanges": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "text": added}]}
+            for server in servers:
+                server.notify("textDocument/didChange", change)
+            file_requests(servers, comparison, path + " (edited)", uri, added + text, max(1, arguments.positions // 3))
+
+            replies = [server.request("workspace/symbol", {"query": os.path.basename(path)[:2]}) for server in servers]
+            comparison.check(path, "workspace/symbol", replies[0], replies[1])
+        finally:
+            for server in servers:
+                server.close()
+        with comparison.lock:
+            done[0] += 1
+            print(f"[{done[0]}/{len(files)}] {path}", flush=True)
+
+    with ThreadPoolExecutor(max_workers=max(1, arguments.jobs)) as pool:
+        for _ in pool.map(session, files):
+            pass
+
+    print()
+    methods = sorted(set(comparison.same) | set(comparison.different) | set(comparison.refused))
+    print(f"{'method':40} {'same':>6} {'diff':>6} {'refused':>8}")
+    for method in methods:
+        print(f"{method:40} {comparison.same.get(method, 0):6} {comparison.different.get(method, 0):6} {comparison.refused.get(method, 0):8}")
+    total_same = sum(comparison.same.values())
+    total_different = sum(comparison.different.values())
+    print(f"\n{len(files)} file(s), {total_same} answer(s) the same, {total_different} different, "
+          f"{sum(comparison.refused.values())} refused as not ported, in {time.monotonic() - started:.0f} s")
+    return 1 if total_different else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

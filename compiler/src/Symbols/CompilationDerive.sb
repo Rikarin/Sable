@@ -201,8 +201,49 @@ extension Compilation {
         return getModule("Sable.Validation")?.type(named: name)
     }
 
-    // TODO(#496): BindValidationRules, BindBitPacking, ValidationRulesOf
-    // and BitsOf bind (Binder), src/Sable.Symbols/Compilation.Derive.cs:174
+    /// Binds a derived 'Validatable''s rules, reporting what is wrong with
+    /// the attributes that are rules where each is written.
+    fn bindValidationRules(_ derivation: Derivation, _ scope: FileScope) {
+        let type = derivation.type
+        let selfType = type.isGenericDefinition ? type.construct(type.typeParameters.map({ $0 as TypeSymbol })) : type
+        var fields: (field: FieldSymbol, rules: AttributeSyntax[>..])[>..] = []
+        for field in DerivedConformance.storedFields(type) {
+            let rules = validationRulesOf(field)
+            if !rules.isEmpty {
+                fields.append((field: field, rules: rules))
+            }
+        }
+
+        let binder = Binder(self, scope, derivation.function)
+        let body = binder.bindValidationRules(derivation, selfType, fields)
+        for diagnostic in binder.diagnostics {
+            reportDeclaration(diagnostic, derivation.tree)
+        }
+
+        derivedBodies[derivation.function] = body
+        derivedBodiesBuilt.insert(derivation.function)
+    }
+
+    // TODO(#496): BindBitPacking and BitsOf bind a derived BitPackable's
+    // members (Binder.BitPackable.cs), src/Sable.Symbols/Compilation.Derive.cs:194
+
+    /// The attributes of a field that are rules: those that are nothing
+    /// else.
+    fn validationRulesOf(_ field: FieldSymbol) -> AttributeSyntax[>..] {
+        guard field.declaringSyntax.count == 1, let declaration = FieldDeclarationSyntax.cast(field.declaringSyntax[0]), let scope = fileScopeOf(declaration.node) else {
+            return []
+        }
+
+        var rules: AttributeSyntax[>..] = []
+        for attribute in Compilation.attributesOf(declaration.node) {
+            let name = Compilation.attributeName(attribute)
+            if !name.isEmpty && Compilation.knownAttribute(name) == none && !Compilation.isGeneratorAttribute(scope.tree, attribute, name).0 && userAttributeType(attribute, scope) == none {
+                rules.append(attribute)
+            }
+        }
+
+        return rules
+    }
 
     /// A field's initial value, bound as a memberwise initialiser would put
     /// it in: what a derived decoding uses for a field that is skipped, or
@@ -540,10 +581,13 @@ extension Compilation {
             typeBinder.defer({ Compilation.addBaseType(type, proto) })
 
             // TODO(#496): a field's '@bits' is bound where it is written, as
-            // part of the body (BindBitPacking, deferred late), and a derived
-            // Validatable's rules are its body (BindValidationRules),
+            // part of the body (BindBitPacking, deferred late),
             // src/Sable.Symbols/Compilation.Derive.cs:504
+
+            // Its fields conform to nothing; its attributes are its body.
             if member == .Rules {
+                let scope = getFileScope(tree)
+                typeBinder.deferLate({ self.bindValidationRules(derivation, scope) })
                 continue
             }
 

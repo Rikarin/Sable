@@ -1,0 +1,109 @@
+module Compiler.Symbols
+
+// The body '@derive(Validatable)' makes (docs/06 §6.5): for each field with
+// attributes that are rules, what 'r.field(\.email).notEmpty().email()' would
+// bind to.
+//
+// An attribute's arguments are bound where they are written, against the
+// method of Sable.Validation's 'FieldRules' the attribute names — an
+// extension's among them — so what is wrong with them is reported there.
+//
+// Ported from src/Sable.Symbols/Binder.Validatable.cs.
+
+import Compiler.Syntax
+import Sable.Syntax
+
+extension Binder {
+    fn bindValidationRules(_ derivation: Derivation, _ selfType: NamedTypeSymbol, _ fields: (field: FieldSymbol, rules: AttributeSyntax[>..])[>..]) -> BoundBlock {
+        pushScope()
+        let rules = derivation.function.parameters[0]
+        var statements: BoundStatement[>..] = []
+        for (field, attributes) in fields {
+            let type = TypeSubstitution.forType(selfType).apply(field.type)
+            let first = attributes[0]
+            var chain: BoundExpression = BoundParameterAccess(first.node, rules)
+            chain = bindRule(first, chain, "field", [fieldKeyPath(first.node, selfType, field, type)], [none], [], takesOptional: type is OptionalTypeSymbol)
+            for attribute in attributes {
+                if chain.hasError {
+                    break
+                }
+
+                var syntaxes: ExpressionSyntax[>..] = []
+                var labels: String?[>..] = []
+                if let list = attribute.argumentList {
+                    for argument in list.arguments {
+                        syntaxes.append(argument.expression)
+                        labels.append(argument.nameToken?.text)
+                    }
+                }
+
+                var arguments: BoundExpression[>..] = []
+                for syntax in syntaxes {
+                    arguments.append(Binder.isClosure(syntax) ? BoundUnboundClosure(syntax.node) : bindExpression(syntax))
+                }
+
+                chain = bindRule(attribute, chain, Compilation.attributeName(attribute), arguments, labels, syntaxes, takesOptional: none)
+            }
+
+            statements.append(BoundExpressionStatement(first.node, chain))
+        }
+
+        popScope()
+        return BoundBlock(derivation.attribute.node, [], statements)
+    }
+
+    /// A call of a rules method by name: of its 'field' overloads, the one
+    /// for an optional field or for any other.
+    fn bindRule(
+        _ at: AttributeSyntax,
+        _ receiver: BoundExpression,
+        _ name: String,
+        _ arguments: BoundExpression[>..],
+        _ labels: String?[>..],
+        _ syntaxes: ExpressionSyntax[>..],
+        takesOptional: Bool?
+    ) -> BoundExpression {
+        unmetRequirement = none
+        var candidates: FunctionSymbol[>..] = []
+        var substitution = TypeSubstitution.empty
+        if let found = lookupMemberOfKind(receiver.type, name, instance: true) {
+            substitution = found.substitution
+            for member in found.members {
+                guard let function = member as? FunctionSymbol, !function.isStatic, isAccessible(function) else {
+                    continue
+                }
+
+                if let optional = takesOptional, (keyPathArguments(function.parameters[0].type)?.value is OptionalTypeSymbol) != optional {
+                    continue
+                }
+
+                candidates.append(function)
+            }
+        }
+
+        if candidates.isEmpty {
+            var message = "there is no attribute '@\(name)', nor a rule of that name in '\(receiver.type.toDisplayString())'"
+            if let unmet = unmetRequirement {
+                message = "'@\(name)' is a rule only where \(unmet)"
+            }
+
+            error(.ERR_UnknownAttribute, at.name.node.span, message)
+            return BoundError(at.node)
+        }
+
+        let group = BoundFunctionGroup(at.node, receiver, candidates)
+        group.substitution = substitution
+        return bindCallToGroup(at.node, group, arguments, labels, syntaxes, none)
+    }
+
+    /// '\.email', of a field the compiler names.
+    fn fieldKeyPath(_ at: SyntaxNode, _ selfType: NamedTypeSymbol, _ field: FieldSymbol, _ type: TypeSymbol) -> BoundExpression {
+        let symbol = FunctionSymbol("", containingSymbol, at, .Private, .Ordinary)
+        let root = ParameterSymbol(Binder.keyPathRootName, none, symbol, none, 0)
+        root.typeResolver = { selfType }
+        symbol.parameters = [root]
+        symbol.returnTypeResolver = { type }
+        let body = BoundBlock(at, [], [BoundReturn(at, BoundFieldAccess(at, BoundParameterAccess(at, root), field, type: type))])
+        return makeKeyPath(at, selfType, type, field.name, BoundClosure(at, FunctionTypeSymbol([selfType], type), symbol, [], body))
+    }
+}

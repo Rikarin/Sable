@@ -1,0 +1,89 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/AtomicDirectory.cs: a directory of build products that
+// is there whole or not at all. The C#'s Guid in a temporary name is a
+// UUID here.
+
+import Sable.IO
+import Sable.Process
+
+/// The runtime compiled for one set of options: its objects (the runtime's,
+/// and the stubs of what a smaller profile leaves out), the archive of
+/// them, and how compiling them went.
+public struct RuntimeBuild {
+    public let objects: String[>..]
+    public let archive: String
+    public let result: NativeBuildResult
+
+    public init(_ objects: String[>..], _ archive: String, _ result: NativeBuildResult) {
+        self.objects = objects
+        self.archive = archive
+        self.result = result
+    }
+}
+
+/// A directory of build products that is there whole or not at all, so that
+/// builds running at once — and the language server — can share it: it is
+/// made under a temporary name beside where it goes, then renamed into
+/// place in one step.
+public struct AtomicDirectory {
+    /// What every temporary directory's name has in it, so that one an
+    /// interrupted build left behind can be told apart and collected.
+    public static var temporaryMarker: String => ".tmp-"
+
+    /// 'directory' as it is when it is there; otherwise made by 'make' in a
+    /// new, empty temporary directory and renamed into place when it
+    /// succeeds. When another build put the same directory there first, its
+    /// is kept and this one thrown away: what names the directory is
+    /// everything it is made from, so theirs is as good.
+    public static fn getOrCreate(_ directory: String, _ make: (String) -> NativeBuildResult) -> NativeBuildResult {
+        if Directory.exists(directory) {
+            return NativeBuildResult(true, "")
+        }
+
+        let temporary = AtomicDirectory.temporaryFor(directory)
+        do {
+            try Directory.create(temporary, recursive: true)
+        } catch {
+            return NativeBuildResult(false, "could not make '\(temporary)': \(error)")
+        }
+
+        let made = make(temporary)
+        if made.succeeded {
+            _ = AtomicDirectory.publish(temporary, directory)
+        }
+
+        if Directory.exists(temporary) {
+            _ = try? Directory.remove(temporary, recursive: true)
+        }
+
+        return made
+    }
+
+    /// A temporary directory's name beside 'directory': this process's, and
+    /// no other build's.
+    public static fn temporaryFor(_ directory: String) -> String {
+        var trimmed = directory
+        while trimmed.count > 1 && (trimmed.hasSuffix("/") || trimmed.hasSuffix("\\")) {
+            trimmed = trimmed.slice(from: 0, to: trimmed.count - 1)
+        }
+
+        let unique = "\(UUID.random())".replacing("-", with: "")
+        return trimmed + "\(AtomicDirectory.temporaryMarker)\(Process.id())-\(unique)"
+    }
+
+    /// Renames 'temporary' to 'directory' — one step, which a reader sees
+    /// before or after and never during — unless another build put it there
+    /// first. True when this one did.
+    public static fn publish(_ temporary: String, _ directory: String) -> Bool {
+        _ = try? Directory.create(Path.directory(NativeBuild.fullPath(directory)), recursive: true)
+        do {
+            try File.rename(from: temporary, to: directory, overwrite: false)
+            return true
+        } catch {
+            // Another build's got there first (on Windows, theirs may be in
+            // use); or the rename failed, and the build is made again next time.
+            return false
+        }
+    }
+}

@@ -1,17 +1,260 @@
 module Compiler.CodeGen
 
-// src/Sable.CodeGen/NativeBuild.cs: what dump ir needs of it — the C
-// compiler's path and the IR's target header.
+// src/Sable.CodeGen/NativeBuild.cs: what clang is asked for, the runtime's
+// C carried inside the compiler ('#embed') and compiled once into the build
+// cache, and a program's IR compiled and linked with it.
 //
-// TODO(#496): not ported: building and linking a program (compiling the
-// runtime, clang's and the linker's flags, sysroots, archives, the build's
-// options and caches).
+// The C#'s Lazy values are statics set on first use: the compiler asks on
+// one thread. A process that cannot be started is none from 'run', where
+// the C# catches the Win32Exception. Its regular expressions are scanned
+// for by hand.
+//
+// TODO(#496): not ported: a program that loads plugins
+// (NativeBuild.Plugins.cs, PluginHostObject: such a build fails saying
+// so); Remarks, CompileToAssembly and FunctionsOf (--vectorize-report,
+// sable asm).
 
+import Sable.Collections
 import Sable.IO
+import Sable.Process
+import Sable.Text
 
-/// Builds a program from its LLVM IR and the runtime: clang compiles and
-/// links (docs/04 §2.3).
+/// What a library is built as (docs/05 §5.2): an archive of objects that
+/// another program's link takes in whole, or a shared library it loads.
+public enum LibraryKind {
+    Static
+    Dynamic
+}
+
+/// Link-time optimisation: none, ThinLTO, or the whole program as one module.
+public enum LtoMode {
+    Off
+    Thin
+    Fat
+}
+
+/// What the link leaves out of the executable. ('Nothing' is the C#'s
+/// 'None'.)
+public enum StripMode {
+    Nothing
+    DebugInfo
+
+    /// The local symbols (#300): every one of the program's own, which
+    /// nothing looks up by name; the debug information stays, and names its
+    /// functions to a backtrace and the debugger.
+    Local
+    Symbols
+}
+
+/// What clang is asked for: the settings of a build profile that reach the
+/// native build (docs/05 §5.2). The C# record's 'with' is a copy here.
+public struct NativeOptions {
+    public init() { }
+
+    /// clang's optimisation level: '0' to '3', 's' or 'z'.
+    public var optLevel: String = "2"
+
+    /// Compile with '-g'. At '-O0' every variable stays where the debug
+    /// information says it is; optimised, the debugger sees what is left.
+    public var debugInfo: Bool = false
+
+    /// Link-time optimisation, in an optimised build where the platform's
+    /// linker takes LLVM bitcode.
+    public var lto: LtoMode = .Fat
+
+    public var strip: StripMode = .Nothing
+
+    /// Look for shared libraries beside the executable.
+    public var rpath: Bool = false
+
+    /// More for the link, after everything else: the native libraries a
+    /// package's build script found ('-lfoo', '-L dir').
+    public var linkArguments: String[>..] = []
+
+    /// A hash of what 'linkArguments' bring in: a library rebuilt under the
+    /// same name is a different link.
+    public var linkInputs: String = ""
+
+    /// The runtime profile (docs/06 §6.1): which parts of the runtime the
+    /// program links. The full runtime unless asked.
+    public var runtime: RuntimeProfile = .Full
+
+    /// A program that loads plugins (#243, '--plugin-host'): its manifest,
+    /// which a plugin's is checked against. None for any other program.
+    public var pluginHostManifest: String? = none
+
+    /// Compile the program and the runtime as position-independent code,
+    /// which a shared library — or a static one linked into one — must be.
+    /// Only ELF needs asking: Mach-O and COFF code is so already.
+    public var positionIndependent: Bool = false
+
+    /// What the program is built for: none for the machine building it.
+    public var target: NativeTarget? = none
+
+    /// Where the target's C library and headers are, for a target that is
+    /// not this machine: clang's '--sysroot'. None to look for one
+    /// ('NativeTarget.findSysroot'), or else leave it to clang.
+    public var sysroot: String? = none
+
+    /// The settings as text, every one of them: what a cache of builds made
+    /// with them is keyed by.
+    public var key: String {
+        get {
+            let runtimeKey = runtime == .Full ? "" : "|runtime=" + RuntimeProfiles.name(runtime)
+            let hostKey = pluginHostManifest.map { "|plugin-host=" + CacheKey.checksum($0) } ?? ""
+            return "\(optLevel)|\(NativeOptions.capital(debugInfo))|\(NativeOptions.ltoName(lto))|\(NativeOptions.stripName(strip))|\(NativeOptions.capital(rpath))|\(target?.triple ?? "")|\(NativeBuild.sysrootFor(self) ?? "")|\(linkArguments.joined(separator: " "))|\(linkInputs)|\(NativeOptions.capital(positionIndependent))\(runtimeKey)\(hostKey)"
+        }
+    }
+
+    /// A Bool as .NET writes it.
+    static fn capital(_ value: Bool) -> String => value ? "True" : "False"
+
+    static fn ltoName(_ mode: LtoMode) -> String {
+        return match mode {
+            case .Off  => "Off"
+            case .Thin => "Thin"
+            default    => "Fat"
+        }
+    }
+
+    static fn stripName(_ mode: StripMode) -> String {
+        return match mode {
+            case .Nothing   => "None"
+            case .DebugInfo => "DebugInfo"
+            case .Local     => "Local"
+            default         => "Symbols"
+        }
+    }
+
+    public var optimise: Bool => optLevel != "0"
+
+    /// The target, the host when none is given.
+    public var targetOrHost: NativeTarget => target ?? NativeTarget.host
+
+    /// The two builds a single file's 'sable build' knows: '-O2' or '-O0',
+    /// and a debug build, which is '-g' at '-O0'.
+    public static fn of(_ optimise: Bool, _ debug: Bool) -> NativeOptions {
+        var options = NativeOptions()
+        options.optLevel = optimise && !debug ? "2" : "0"
+        options.debugInfo = debug
+        return options
+    }
+}
+
+/// The outcome of turning LLVM IR into an executable. 'setup': the build
+/// failed for what this machine lacks — the target's C library, or the
+/// linker for it — not for anything the compiler did: the output says what
+/// is missing and where it is looked for.
+public struct NativeBuildResult {
+    public let succeeded: Bool
+    public let output: String
+    public let setup: Bool
+
+    public init(_ succeeded: Bool, _ output: String, setup: Bool = false) {
+        self.succeeded = succeeded
+        self.output = output
+        self.setup = setup
+    }
+
+    /// The failure as the command line reports it.
+    public var report: String => setup ? output : "internal error: the native build failed:\n\(output)"
+}
+
+/// The runtime's C source, carried inside the compiler: each file of
+/// 'runtime/' by its name.
+let runtimeC: (path: String, text: String)[>..] = #embed(directory: "../../../runtime", matching: "*.c")
+let runtimeHeaders: (path: String, text: String)[>..] = #embed(directory: "../../../runtime", matching: "*.h")
+
+/// The page's side of a browser module, and what runs one under Node.
+let browserFiles: (path: String, text: String)[>..] = #embed(directory: "../../../runtime/browser", matching: "*.mjs")
+
+/// The lldb formatter plugin, shipped beside a debug build.
+let lldbPlugin: String = #embed("../../../tools/lldb/sable_lldb.py")
+
+/// Compiles LLVM IR and links it with the runtime into an executable, by
+/// running 'clang' — the tool that already knows the platform's linker, its
+/// C library and its startup code.
+///
+/// The compiler is '$CC' when it is set, otherwise 'clang' on the path.
+/// Optimisation is '-O2' unless a profile says otherwise: the IR is written
+/// for clarity, every slot an 'alloca', and LLVM's own passes make it fast.
 public struct NativeBuild {
+    static var runtimeFileList: (name: String, text: String)[>..]? = none
+
+    /// The runtime's C source, carried inside the compiler: each file of
+    /// 'runtime/' by its name, in ordinal order. 'sable_runtime.c' is the
+    /// one compiled; it includes the rest.
+    public static var runtimeFiles: (name: String, text: String)[>..] {
+        get {
+            if let known = NativeBuild.runtimeFileList {
+                return known
+            }
+
+            var files: (name: String, text: String)[>..] = []
+            for file in runtimeC {
+                files.append((name: file.path, text: file.text))
+            }
+
+            for file in runtimeHeaders {
+                files.append((name: file.path, text: file.text))
+            }
+
+            files.sort(by: { a, b in a.name < b.name })
+            if !files.contains(where: { $0.name == NativeBuild.runtimeMain }) {
+                fatalError("the runtime source is missing from the compiler")
+            }
+
+            NativeBuild.runtimeFileList = files
+            return files
+        }
+    }
+
+    /// The runtime's file that is compiled, which includes the others.
+    public static var runtimeMain: String => "sable_runtime.c"
+
+    static var runtimeSourceText: String? = none
+
+    /// The whole of the runtime's source, every file named and in order:
+    /// what a compiled runtime is keyed by.
+    public static var runtimeSource: String {
+        get {
+            if let known = NativeBuild.runtimeSourceText {
+                return known
+            }
+
+            let text = TextBuilder()
+            for file in NativeBuild.runtimeFiles {
+                text.append("--- \(file.name)\n")
+                text.append(file.text)
+                text.append("\n")
+            }
+
+            let made = text.build()
+            NativeBuild.runtimeSourceText = made
+            return made
+        }
+    }
+
+    /// Writes the runtime's files into 'directory', and gives the path of
+    /// the one to compile.
+    public static fn writeRuntime(_ directory: String) throws(IoError) -> String {
+        try Directory.create(directory, recursive: true)
+        for file in NativeBuild.runtimeFiles {
+            try File.write(Path.join(directory, file.name), file.text)
+        }
+
+        return Path.join(directory, NativeBuild.runtimeMain)
+    }
+
+    /// The lldb formatter plugin ('tools/lldb/sable_lldb.py'), carried
+    /// inside the compiler so that a debug build can ship it beside the
+    /// program and 'sable debug' can load it.
+    public static var lldbPluginSource: String => lldbPlugin
+
+    /// The platform this process runs on, which is the one built for unless
+    /// a target says otherwise.
+    public static var host: NativePlatform => NativeTarget.host.platform
+
     /// The C compiler: '$CC', or 'clang'.
     public static var compilerPath: String {
         get {
@@ -21,6 +264,449 @@ public struct NativeBuild {
 
             return "clang"
         }
+    }
+
+    static var versionAsked: Bool = false
+    static var versionFound: (major: Int, apple: Bool)? = none
+
+    /// The C compiler's LLVM major version, and whether it is Apple's (whose
+    /// numbers are its own); none when there is none, or it does not say.
+    public static var compilerVersion: (major: Int, apple: Bool)? {
+        get {
+            if !NativeBuild.versionAsked {
+                NativeBuild.versionAsked = true
+                if let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, ["--version"]), exitCode == 0 {
+                    NativeBuild.versionFound = NativeBuild.parseVersion(output)
+                }
+            }
+
+            return NativeBuild.versionFound
+        }
+    }
+
+    /// From 'clang --version': "Ubuntu clang version 18.1.3 (1ubuntu1)",
+    /// "Apple clang version 16.0.0 (…)".
+    public static fn parseVersion(_ output: String) -> (major: Int, apple: Bool)? {
+        let at = RuntimeProfiles.find(output, "clang version ", 0)
+        if at < 0 {
+            return none
+        }
+
+        let bytes = output.utf8
+        var i = at + "clang version ".utf8Count
+        let start = i
+        while i < bytes.count && RuntimeProfiles.isDigit(bytes[i]) {
+            i += 1
+        }
+
+        if i == start || i >= bytes.count || bytes[i] != 0x2E {
+            return none
+        }
+
+        guard let major = try? Int.parse(RuntimeProfiles.piece(output, start, i)) else {
+            return none
+        }
+
+        let apple = at >= "Apple ".utf8Count && RuntimeProfiles.piece(output, at - "Apple ".utf8Count, at) == "Apple "
+        return (major: major, apple: apple)
+    }
+
+    /// What to say when 'compilerPath' cannot be run: the C compiler is not
+    /// part of the toolchain, so the message says how to get one here, or
+    /// how to point at one that is installed elsewhere.
+    public static var missingCompilerMessage: String {
+        get {
+            let install = match NativeBuild.host {
+                case .MacOS   => "install Apple's with 'xcode-select --install', or LLVM's with 'brew install llvm'"
+                case .Windows => "install LLVM's with 'winget install LLVM.LLVM' (it needs Visual Studio's C++ build tools for the C runtime and the Windows SDK)"
+                default       => "install clang and lld with your package manager, such as 'apt-get install clang lld' or 'dnf install clang lld'"
+            }
+
+            return "cannot run '\(NativeBuild.compilerPath)': sable compiles through clang, which is not installed with it; \(install), or set CC to a clang that can link for this platform"
+        }
+    }
+
+    /// True when a C compiler can be run here.
+    public static fn isAvailable() -> Bool {
+        if let (exitCode, _) = NativeBuild.run(NativeBuild.compilerPath, ["--version"]) {
+            return exitCode == 0
+        }
+
+        return false
+    }
+
+    /// Builds with a profile's settings: any optimisation level, with or
+    /// without debug information, link-time optimisation where the
+    /// platform's linker can do it, and what the link strips — for the
+    /// machine building it, or the target the options name. 'cache' is the
+    /// build cache the compiled runtime is kept in between builds
+    /// ('runtime'); the user's when not given.
+    public static fn build(_ llvmIr: String, _ outputPath: String, _ options: NativeOptions, cache: BuildCache? = none) -> NativeBuildResult {
+        return NativeBuild.build(llvmIr, outputPath, options, cache, [])
+    }
+
+    /// 'linkKind': what the link is asked to make other than an executable:
+    /// '-shared', with its name.
+    static fn build(_ llvmIr: String, _ outputPath: String, _ options: NativeOptions, _ cache: BuildCache?, _ linkKind: String[>..]) -> NativeBuildResult {
+        let target = options.targetOrHost
+        if !target.hasRuntime {
+            return NativeBuildResult(false, NativeBuild.noRuntime(target))
+        }
+
+        // The runtime is the same for every program built with these
+        // options: compiled once and kept, it no longer costs most of a
+        // small program's build.
+        let lto = NativeBuild.ltoFlags(options, target.family, NativeBuild.linksBitcodeFor(target))
+        let runtime = NativeBuild.runtime(options, lto, cache ?? BuildCache.standard)
+        if !runtime.result.succeeded {
+            return NativeBuild.explained(runtime.result, options)
+        }
+
+        guard let made = try? Temp.directory(startingWith: "sable-build-") else {
+            return NativeBuildResult(false, "could not make a temporary directory")
+        }
+
+        defer {
+            _ = try? made.remove()
+        }
+
+        let directory = "\(made.path)"
+        let irPath = Path.join(directory, "program.ll")
+        do {
+            try File.write(irPath, NativeBuild.forTarget(llvmIr, target, inlinesRuntime: lto.count > 0, namesFrames: !options.optimise))
+        } catch {
+            return NativeBuildResult(false, "could not write '\(irPath)': \(error)")
+        }
+
+        var arguments: String[>..] = []
+        arguments.append(contentsOf: target.clangFlags)
+        arguments.append(contentsOf: NativeBuild.sysrootFlags(options))
+        arguments.append(contentsOf: NativeBuild.compileFlags(options))
+        arguments.append(contentsOf: NativeBuild.positionIndependentFlags(options))
+        arguments.append(contentsOf: lto)
+        arguments.append(contentsOf: linkKind)
+
+        // Apple's linker deletes the object link-time optimisation makes,
+        // and dsymutil, which clang runs next, reads the debug information
+        // from it: keep it until the build is done.
+        if options.debugInfo && lto.count > 0 && target.family == .MacOS {
+            let kept = Path.join(directory, "lto")
+            if options.lto == .Thin {
+                _ = try? Directory.create(kept, recursive: true)
+            }
+
+            arguments.append("-Wl,-object_path_lto," + kept)
+        }
+
+        if options.pluginHostManifest != none {
+            // TODO(#496): NativeBuild.Plugins.cs, PluginHostObject.
+            return NativeBuildResult(false, "a program that loads plugins (--plugin-host) is not built by this compiler yet")
+        }
+
+        arguments.append(contentsOf: target.irFlags)
+        arguments.append(irPath)
+        arguments.append(runtime.archive)
+        arguments.append(contentsOf: ["-o", outputPath])
+        arguments.append(contentsOf: NativeBuild.linkFlags(options, target.family))
+        arguments.append(contentsOf: NativeBuild.crossLinkFlags(target, options))
+
+        guard let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) else {
+            return NativeBuildResult(false, NativeBuild.missingCompilerMessage)
+        }
+
+        if exitCode == 0 && options.debugInfo {
+            NativeBuild.shipLldbPlugin(outputPath)
+        }
+
+        if exitCode == 0 {
+            NativeBuild.shipBrowserLoader(outputPath, target)
+        }
+
+        return NativeBuild.explained(NativeBuildResult(exitCode == 0, output), options)
+    }
+
+    /// The file a library called 'name' is, as the target's linkers look for
+    /// it: 'libname.a' and 'libname.so' ('.dylib' on macOS) for '-lname';
+    /// 'name.lib' and 'name.dll' on Windows.
+    public static fn libraryFileName(_ name: String, _ kind: LibraryKind, _ target: NativeTarget) -> String {
+        if kind == .Static {
+            return target.platform == .Windows ? name + ".lib" : "lib\(name).a"
+        }
+
+        if target.platform == .Windows {
+            return name + ".dll"
+        }
+
+        if target.platform == .MacOS || target.platform == .IOS {
+            return "lib\(name).dylib"
+        }
+
+        return "lib\(name).so"
+    }
+
+    /// Builds a library: the program's IR — compiled with no entry point,
+    /// its '@export' functions what C calls — with the runtime, so that the
+    /// library is all a C program needs beside its own objects.
+    ///
+    /// A static library is an archive of two native objects, the program's
+    /// and the runtime's: not LLVM bitcode, which only a linker doing
+    /// link-time optimisation reads. A shared library is linked as an
+    /// executable is, with link-time optimisation where the profile asks
+    /// for it; on macOS it is found through the rpath, and on Linux it is
+    /// named by its file.
+    public static fn buildLibrary(_ llvmIr: String, _ outputPath: String, _ kind: LibraryKind, _ given: NativeOptions, cache: BuildCache? = none) -> NativeBuildResult {
+        let target = given.targetOrHost
+        if !target.hasRuntime {
+            return NativeBuildResult(false, NativeBuild.noRuntime(target))
+        }
+
+        var options = given
+        options.positionIndependent = true
+        if kind == .Dynamic {
+            return NativeBuild.build(llvmIr, outputPath, options, cache, NativeBuild.sharedFlags(Path.fileName(outputPath), target))
+        }
+
+        options.lto = .Off
+        let runtime = NativeBuild.runtime(options, [], cache ?? BuildCache.standard)
+        if !runtime.result.succeeded {
+            return NativeBuild.explained(runtime.result, options)
+        }
+
+        guard let made = try? Temp.directory(startingWith: "sable-library-") else {
+            return NativeBuildResult(false, "could not make a temporary directory")
+        }
+
+        defer {
+            _ = try? made.remove()
+        }
+
+        let program = Path.join("\(made.path)", "program" + (target.platform == .Windows ? ".obj" : ".o"))
+        let built = NativeObjects.compileIr(llvmIr, program, options)
+        if !built.succeeded {
+            return built
+        }
+
+        // The runtime's object, not its archive: an archive in an archive
+        // is no member a linker reads.
+        var objects: String[>..] = [program]
+        objects.append(contentsOf: runtime.objects)
+        return NativeBuild.archive(objects, outputPath, target)
+    }
+
+    /// What links a shared library called 'name': '-shared', and the name it
+    /// is found by.
+    public static fn sharedFlags(_ name: String, _ target: NativeTarget) -> String[>..] {
+        if target.family == .MacOS {
+            return ["-shared", "-Wl,-install_name,@rpath/" + name]
+        }
+
+        if target.family == .Linux {
+            return ["-shared", "-Wl,-soname," + name]
+        }
+
+        return ["-shared"]
+    }
+
+    /// Archives 'objects' as the static library 'outputPath', written whole
+    /// or not at all.
+    public static fn archive(_ objects: String[>..], _ outputPath: String, _ target: NativeTarget) -> NativeBuildResult {
+        // The archive is made beside the library and moved over it: an
+        // archiver adds to an archive that is there.
+        guard let made = try? Temp.directory(startingWith: "sable-archive-") else {
+            return NativeBuildResult(false, "could not make a temporary directory")
+        }
+
+        defer {
+            _ = try? made.remove()
+        }
+
+        let temporary = Path.join("\(made.path)", Path.fileName(outputPath))
+        let (archiver, arguments) = NativeBuild.archiver(target, temporary, objects)
+        guard let (exitCode, output) = NativeBuild.run(archiver, arguments) else {
+            return NativeBuildResult(false, "could not run the archiver: '\(archiver)' cannot be started; set AR to one that can write archives for \(target.triple)")
+        }
+
+        if exitCode != 0 {
+            return NativeBuildResult(false, output)
+        }
+
+        // An archiver that cannot read an object can leave it out and still
+        // succeed: Apple's ar, given the bitcode of a newer LLVM than its
+        // own, warns and writes only the symbol table. An archive holds its
+        // members whole, so one smaller than they are lacks one.
+        if NativeBuild.isShort(temporary, objects) {
+            let said = output.isEmpty ? "" : ": " + output.trimmed()
+            return NativeBuildResult(false, "\(archiver) left an object out of \(Path.fileName(outputPath))\(said)")
+        }
+
+        do {
+            try File.move(from: temporary, to: outputPath, overwrite: true)
+        } catch {
+            return NativeBuildResult(false, "could not move the archive to '\(outputPath)': \(error)")
+        }
+
+        return NativeBuildResult(true, output)
+    }
+
+    /// What makes a static library of 'objects': '$AR' when it is set; for
+    /// Windows, LLVM's 'llvm-lib', which writes the archives Microsoft's
+    /// linker reads; elsewhere the system's 'ar'.
+    ///
+    /// On Windows the archive takes in compiler-rt's builtins too, as
+    /// 'llvm-lib' merges a library it is given: the program and the runtime
+    /// call them (F16, 128-bit division), and neither Microsoft's C runtime
+    /// nor its linker has them, where on macOS and Linux every C compiler
+    /// links them in. So the library is still all a C program needs beside
+    /// its own objects.
+    static fn archiver(_ target: NativeTarget, _ output: String, _ objects: String[>..]) -> (String, String[>..]) {
+        var archived: String[>..] = ["rcs", output]
+        archived.append(contentsOf: objects)
+        if let ar = Environment.variable("AR"), !ar.isEmpty {
+            return (ar, archived)
+        }
+
+        // Android's objects are ELF, which Apple's ar does not index: the NDK's llvm-ar does.
+        if target.platform == .Android, let sysroot = target.findSysroot(), let ndk = NativeTarget.androidToolchain(sysroot) {
+            #if os(windows)
+            let ndkAr = Path.join(Path.directory(ndk.linker), "llvm-ar.exe")
+            #else
+            let ndkAr = Path.join(Path.directory(ndk.linker), "llvm-ar")
+            #endif
+            if File.exists(ndkAr) {
+                return (ndkAr, archived)
+            }
+        }
+
+        if target.platform != .Windows {
+            return (NativeBuild.llvmArchiver ?? "ar", archived)
+        }
+
+        var arguments: String[>..] = ["/out:" + output]
+        arguments.append(contentsOf: objects)
+        if NativeTarget.host.platform == .Windows, let found = NativeBuild.compilerRtBuiltins {
+            arguments.append(found)
+        }
+
+        return (NativeBuild.llvmLib ?? "llvm-lib", arguments)
+    }
+
+    static var programsOfCompiler: Dictionary<String, String?> = [:]
+
+    /// The 'llvm-ar' of the C compiler's own installation, when it has one
+    /// ('clang -print-prog-name'): it reads the bitcode that compiler writes
+    /// for link-time optimisation, where the system's 'ar' reads only its
+    /// own LLVM's — on macOS, a Homebrew clang's bitcode is newer than
+    /// Apple's ar can read. Asked once.
+    static var llvmArchiver: String? => NativeBuild.programOfCompiler("llvm-ar")
+
+    /// The 'llvm-lib' of the C compiler's own installation, which writes
+    /// Windows's archives: from macOS or Linux, LLVM's 'bin/' is not always
+    /// on the path (Homebrew's is not). Asked once.
+    static var llvmLib: String? => NativeBuild.programOfCompiler("llvm-lib")
+
+    /// A program of the C compiler's installation, as 'clang
+    /// -print-prog-name' finds it; none when it has none there.
+    static fn programOfCompiler(_ name: String) -> String? {
+        if let known = NativeBuild.programsOfCompiler[name] {
+            return known
+        }
+
+        var found: String? = none
+        if let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, ["-print-prog-name=" + name]), exitCode == 0 {
+            found = NativeBuild.archiverIn(output)
+        }
+
+        NativeBuild.programsOfCompiler[name] = found
+        return found
+    }
+
+    /// The archiver 'clang -print-prog-name=llvm-ar' answered with, 'answer':
+    /// a path to one that is there, or none (clang names the program alone
+    /// when its installation has none). On Windows clang names it without
+    /// its '.exe'.
+    public static fn archiverIn(_ answer: String) -> String? {
+        let path = answer.trimmed()
+        if !Path.isAbsolute(path) {
+            return none
+        }
+
+        if File.exists(path) {
+            return path
+        }
+
+        #if os(windows)
+        if File.exists(path + ".exe") {
+            return path + ".exe"
+        }
+        #endif
+        return none
+    }
+
+    /// Whether the archive at 'archive' is smaller than 'objects' together:
+    /// one is not in it.
+    public static fn isShort(_ archive: String, _ objects: String[>..]) -> Bool {
+        var total = 0
+        for object in objects {
+            total += NativeBuild.sizeOf(object)
+        }
+
+        return NativeBuild.sizeOf(archive) < total
+    }
+
+    static fn sizeOf(_ path: String) -> Int {
+        if let metadata = try? File.metadata(path) {
+            return metadata.size
+        }
+
+        return 0
+    }
+
+    /// Why an executable cannot be linked for 'target'.
+    public static fn noRuntime(_ target: NativeTarget) -> String {
+        return "the runtime has no platform layer for \(target.triple) yet: it is built for macOS, Linux, Windows and WASI only (docs/06); "
+            + "the program can still be compiled to an object file (--emit obj) or to LLVM IR (--emit llvm-ir)"
+    }
+
+    /// The program's IR as clang is given it for 'target': with the target's
+    /// data layout and triple — the ones clang compiles the runtime with, so
+    /// that both agree on every size and offset — and the attributes every
+    /// function needs there.
+    ///
+    /// 'inlinesRuntime': link-time optimisation is on: LLVM inlines the
+    /// runtime's small functions into the program only into functions built
+    /// for at least the runtime's CPU features, so the program's get them
+    /// too.
+    ///
+    /// 'namesFrames': an unoptimised build, whose trap's backtrace names
+    /// every frame. A whole program's functions are internal, which the
+    /// symbol table a backtrace reads on Windows (a PDB's public symbols)
+    /// leaves out: there they are kept external. Nothing else links with
+    /// the program, so no name can clash. On Linux a backtrace reads the
+    /// .symtab, local symbols and all, so they stay internal — and a
+    /// profile's 'strip = "local"' discards them (#300), as on macOS.
+    ///
+    /// 'extraAttributes': more attributes for every function.
+    public static fn forTarget(_ given: String, _ target: NativeTarget, inlinesRuntime: Bool = false, namesFrames: Bool = false, extraAttributes: String? = none) -> String {
+        var llvmIr = given
+        if namesFrames && target.platform == .Windows {
+            llvmIr = llvmIr.replacing("\ndefine internal ", with: "\ndefine ")
+        }
+
+        var attributes: String[>..] = []
+        if inlinesRuntime, let description = target.describe(), let features = description.functionAttributes {
+            attributes.append(features)
+        }
+
+        if let platform = NativeBuild.platformAttributesFor(target) {
+            attributes.append(platform)
+        }
+
+        if let extra = extraAttributes {
+            attributes.append(extra)
+        }
+
+        let ir = attributes.count > 0 ? NativeBuild.withHostAttributes(llvmIr, attributes.joined(separator: " ")) : llvmIr
+        return NativeBuild.withTargetHeader(ir, target)
     }
 
     /// The IR with 'target datalayout' and 'target triple' at its top, as
@@ -36,5 +722,916 @@ public struct NativeBuild {
         }
 
         return description.header + llvmIr
+    }
+
+    /// The sysroot a build with these options uses: theirs, or one found for
+    /// the target; none for clang's own.
+    public static fn sysrootFor(_ options: NativeOptions) -> String? {
+        return options.sysroot ?? options.targetOrHost.findSysroot()
+    }
+
+    /// clang's '--sysroot', when the options give one or one is found
+    /// ('sysrootFor'). iOS's SDK is '-isysroot', which Apple's clang takes
+    /// headers from as well as libraries; Android's brings the NDK's clang
+    /// resource directory, whose builtins and libunwind the link takes, and
+    /// whose headers agree with them. Windows's is Microsoft's C runtime and
+    /// Windows SDK laid out as clang's '/winsysroot' takes them
+    /// ('VC/Tools/MSVC/<version>', 'Windows Kits/10'), as 'xwin splat
+    /// --use-winsysroot-style --preserve-ms-arch-notation' makes one: clang
+    /// takes its headers and its libraries from there.
+    public static fn sysrootFlags(_ options: NativeOptions) -> String[>..] {
+        guard let sysroot = NativeBuild.sysrootFor(options) else {
+            return []
+        }
+
+        let platform = options.targetOrHost.platform
+        if platform == .IOS {
+            return ["-isysroot", sysroot]
+        }
+
+        if platform == .Android, let ndk = NativeTarget.androidToolchain(sysroot), let resources = ndk.resourceDirectory {
+            return ["--sysroot=" + sysroot, "-resource-dir=" + resources]
+        }
+
+        if platform == .Windows {
+            return ["-Xmicrosoft-windows-sys-root", sysroot]
+        }
+
+        return ["--sysroot=" + sysroot]
+    }
+
+    /// '$SABLE_HOME', by default '~/.sable': where the compiled runtime and
+    /// the targets' sysroots are kept.
+    public static var sableHome: String {
+        get {
+            if let home = Environment.variable("SABLE_HOME"), !home.isEmpty {
+                return home
+            }
+
+            return Path.join(Environment.homeDirectory.map { "\($0)" } ?? ".", ".sable")
+        }
+    }
+
+    /// A path from the root, '.' and '..' taken out: .NET's
+    /// Path.GetFullPath.
+    public static fn fullPath(_ path: String) -> String {
+        return Path.normalized("\(FilePath(path).absolute())")
+    }
+
+    /// What clang says when the target's C library is not where it looks —
+    /// a header, a library or the start-up object.
+    static fn missingLibrary(_ output: String) -> Bool {
+        if NativeBuild.quotedAfter(output, "fatal error: '", "' file not found") {
+            return true
+        }
+
+        for said in ["unable to find library -l", "cannot find -l", "library not found for -l", "could not open 'msvcrt.lib'", "could not open 'ucrt.lib'", "could not open 'vcruntime.lib'", "could not open 'kernel32.lib'", "could not open 'oldnames.lib'"] {
+            if output.contains(said) {
+                return true
+            }
+        }
+
+        // 'cannot (open|find) [^\s:]*crt[^\s:]*\.o', 'could not open '[^']*crt'.
+        for line in output.split(separator: '\n') {
+            for start in ["cannot open ", "cannot find ", "could not open '"] {
+                var at = RuntimeProfiles.find(line, start, 0)
+                while at >= 0 {
+                    let word = NativeBuild.wordAt(line, at + start.utf8Count, start.hasSuffix("'"))
+                    if word.contains("crt") && (start.hasSuffix("'") || NativeBuild.crtObject(word)) {
+                        return true
+                    }
+
+                    at = RuntimeProfiles.find(line, start, at + 1)
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// What clang says when it has no linker for the target.
+    static fn missingLinker(_ output: String) -> Bool {
+        if output.contains("invalid linker name in argument") {
+            return true
+        }
+
+        for line in output.split(separator: '\n') {
+            let executable = RuntimeProfiles.find(line, "Executable \"", 0)
+            if executable >= 0 && line.contains("\" doesn't exist") {
+                let named = line.slice(from: 0, to: line.count)
+                if named.contains("lld") || named.contains("wasm-ld") {
+                    return true
+                }
+            }
+
+            let unable = RuntimeProfiles.find(line, "unable to execute command: ", 0)
+            if unable >= 0 {
+                let rest = RuntimeProfiles.piece(line, unable, line.utf8Count)
+                if rest.contains("lld") || rest.contains("wasm-ld") {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether 'text' has 'before', something without a quote, then 'after'.
+    static fn quotedAfter(_ text: String, _ before: String, _ after: String) -> Bool {
+        var at = RuntimeProfiles.find(text, before, 0)
+        while at >= 0 {
+            let start = at + before.utf8Count
+            let end = RuntimeProfiles.find(text, "'", start)
+            if end > start && RuntimeProfiles.piece(text, end, text.utf8Count).hasPrefix(after) {
+                return true
+            }
+
+            at = RuntimeProfiles.find(text, before, at + 1)
+        }
+
+        return false
+    }
+
+    /// The word at 'start': up to white space or ':', or to a quote.
+    static fn wordAt(_ line: String, _ start: Int, _ quoted: Bool) -> String {
+        let bytes = line.utf8
+        var i = start
+        while i < bytes.count {
+            let c = bytes[i]
+            if quoted ? c == 0x27 : (c == 0x20 || c == 0x09 || c == 0x3A || c == 0x0D) {
+                break
+            }
+
+            i += 1
+        }
+
+        return RuntimeProfiles.piece(line, start, i)
+    }
+
+    /// '[^\s:]*crt[^\s:]*\.o', the word given.
+    static fn crtObject(_ word: String) -> Bool {
+        let at = RuntimeProfiles.find(word, "crt", 0)
+        return at >= 0 && RuntimeProfiles.lastFind(word, ".o") > at
+    }
+
+    /// A failed build for another machine, or with a sysroot given, said as
+    /// what this machine lacks when clang's output shows that is why: the
+    /// target's C library ('noSysroot'), or its linker. Any other failure is
+    /// left as it is.
+    public static fn explained(_ result: NativeBuildResult, _ options: NativeOptions) -> NativeBuildResult {
+        let target = options.targetOrHost
+        if result.succeeded || result.setup || (target.isHost && options.sysroot == none) {
+            return result
+        }
+
+        var why: String? = none
+        if NativeBuild.missingLinker(result.output) {
+            why = NativeBuild.noLinker(target)
+        } else if NativeBuild.missingLibrary(result.output) {
+            why = NativeBuild.noSysroot(target, NativeBuild.sysrootFor(options))
+        }
+
+        guard let said = why else {
+            return result
+        }
+
+        return NativeBuildResult(false, "\(said)\n\nclang said:\n\(result.output)", setup: true)
+    }
+
+    /// Why a build for 'target' found no C library, and where one is looked
+    /// for.
+    public static fn noSysroot(_ target: NativeTarget, _ sysroot: String?) -> String {
+        let place = sysroot.map { "in the sysroot \($0)" } ?? "on this machine"
+        let kind = match target.family {
+            case .Wasi    => " For WASI it is wasi-libc's sysroot, such as wasi-sdk's share/wasi-sysroot, which is also found through WASI_SYSROOT or WASI_SDK_PATH."
+            case .Linux   => " For Linux it is a root of the target system with its /usr/include and /usr/lib, such as one debootstrap makes, or a cross toolchain's; 'sable target add <triple>' provides one for x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu."
+            case .MacOS   => " For macOS it is an SDK, such as Xcode's MacOSX.sdk."
+            case .IOS     => " For iOS it is Xcode's iPhoneSimulator.sdk (iPhoneOS.sdk for a device), found through xcrun."
+            case .Android => " For Android it is the NDK's toolchains/llvm/prebuilt/<host>/sysroot, found through ANDROID_NDK_HOME, ANDROID_NDK_ROOT or the SDK's ndk/ (ANDROID_HOME)."
+            case .Windows => " For Windows it is Microsoft's C runtime and the Windows SDK laid out as clang's /winsysroot takes them (VC/Tools/MSVC/<version>, Windows Kits/10), as 'xwin --accept-license splat --use-winsysroot-style --preserve-ms-arch-notation --output <dir>' makes one; on Windows, clang finds Visual Studio's by itself."
+            default       => ""
+        }
+
+        return "the C library for \(target.triple) is not \(place): the runtime is compiled with its headers, and the program linked with it. "
+            + "Give its root with --sysroot <dir>, or put it at \(target.sysrootHome), where it is found by itself.\(kind)"
+    }
+
+    /// Why a build for 'target' could not be linked: clang has no linker for
+    /// it.
+    public static fn noLinker(_ target: NativeTarget) -> String {
+        let linker = match target.family {
+            case .Wasi    => "wasm-ld"
+            case .Windows => "lld-link"
+            case .MacOS   => "ld64.lld"
+            default       => "ld.lld"
+        }
+
+        return "linking for \(target.triple) needs LLVM's linker, \(linker), which clang cannot find: install lld beside it"
+    }
+
+    /// What linking for another machine's Linux needs: lld, since the
+    /// system's own linker links only for the system (Apple's takes no ELF,
+    /// GNU ld one architecture).
+    ///
+    /// Android's is the NDK's lld, which this machine's clang is pointed at
+    /// ('--ld-path'). Windows's is lld-link, which 'platformLinkFlags' asks
+    /// for already; from another machine the link takes the target's
+    /// compiler-rt builtins ('windowsBuiltins'), not this machine's. WASI
+    /// with threads: the module's memory, shared (as '-pthread' links it),
+    /// imported, so that the engine gives each thread's instance the same
+    /// one (wasi-threads), and exported; 4 GiB, as far as wasm32 addresses
+    /// go, the most a shared memory, which must say, may grow to. The
+    /// browser's: a reactor ('browserLinkFlags').
+    public static fn crossLinkFlags(_ target: NativeTarget, _ options: NativeOptions) -> String[>..] {
+        if target.platform == .Android, let sysroot = NativeBuild.sysrootFor(options), let ndk = NativeTarget.androidToolchain(sysroot) {
+            return ["-fuse-ld=lld", "--ld-path=" + ndk.linker]
+        }
+
+        if target.platform == .Wasi && target.hasThreads {
+            return NativeBuild.wasiThreadsLinkFlags
+        }
+
+        if target.platform == .Browser {
+            return NativeBuild.browserLinkFlags
+        }
+
+        if !target.isHost && target.family == .Linux {
+            return ["-fuse-ld=lld"]
+        }
+
+        if target.platform == .Windows && NativeBuild.host != .Windows, let builtins = NativeBuild.windowsBuiltins(target, NativeBuild.sysrootFor(options)) {
+            return [builtins]
+        }
+
+        return []
+    }
+
+    /// compiler-rt's builtins for Windows on 'target''s architecture, for a
+    /// link from another machine: the sysroot's
+    /// 'clang_rt/clang_rt.builtins-<arch>.lib' (from LLVM's release for
+    /// Windows, its 'lib/clang/<version>/lib/windows/'), or the one clang
+    /// has for the target. None when neither is there: the link then fails
+    /// only where the program calls one.
+    public static fn windowsBuiltins(_ target: NativeTarget, _ sysroot: String?) -> String? {
+        let name = "clang_rt.builtins-\(target.arch == "arm64" ? "aarch64" : target.arch).lib"
+        if let root = sysroot {
+            let inSysroot = Path.join(Path.join(root, "clang_rt"), name)
+            if File.exists(inSysroot) {
+                return inSysroot
+            }
+        }
+
+        var arguments = target.clangFlags
+        arguments.append(contentsOf: ["--rtlib=compiler-rt", "-print-libgcc-file-name"])
+        if let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) {
+            let path = output.trimmed()
+            if exitCode == 0 && !path.isEmpty && File.exists(path) {
+                return path
+            }
+        }
+
+        return none
+    }
+
+    static var wasiThreadsLinkFlags: String[>..] => ["-Wl,--import-memory", "-Wl,--export-memory", "-Wl,--max-memory=4294967296"]
+
+    /// The browser's module is a reactor, not a command: wasi-libc's
+    /// 'crt1-reactor.o', whose '_initialize' runs the constructors (the
+    /// runtime's start among them) and returns, where a command's '_start'
+    /// would run 'main' and exit. The page calls 'main' (LlvmEmitter's
+    /// MainShim) and then the module's exports, as long as it likes: nothing
+    /// ends the instance. Its memory is exported, as wasm-ld does by
+    /// default, so that the page reads what the program gives it.
+    static var browserLinkFlags: String[>..] => ["-mexec-model=reactor"]
+
+    /// The page's side of a browser module (docs/05 §5.2.16): an ES module
+    /// that instantiates it, answers its WASI imports — the standard
+    /// streams to the console, the clocks, random bytes, and no files —
+    /// with the page's own imports beside them, and starts it. Carried
+    /// inside the compiler and written beside every module built for the
+    /// browser, as 'browserLoaderName'.
+    public static var browserLoader: String => NativeBuild.browserFile("sable.mjs")
+
+    /// What runs a browser module under Node, which stands in for the page
+    /// in 'sable run' and 'sable test' (DeviceRun): it loads it with
+    /// 'browserLoader', gives it its arguments and the variables, and exits
+    /// with what 'main' returns.
+    public static var browserRunner: String => NativeBuild.browserFile("run.mjs")
+
+    static fn browserFile(_ name: String) -> String {
+        for file in browserFiles {
+            if file.path == name {
+                return file.text
+            }
+        }
+
+        fatalError("\(name) is missing from the compiler")
+    }
+
+    /// The loader's file name, beside the module.
+    public static var browserLoaderName: String => "sable.mjs"
+
+    /// For a browser module, its loader written beside it ('browserLoader').
+    public static fn shipBrowserLoader(_ program: String, _ target: NativeTarget) {
+        if target.platform == .Browser {
+            let directory = Path.directory(NativeBuild.fullPath(program))
+            _ = try? File.write(Path.join(directory, NativeBuild.browserLoaderName), NativeBuild.browserLoader)
+        }
+    }
+
+    /// Whether the link for 'target' takes LLVM bitcode: this machine's
+    /// answer, or lld's for another's Linux.
+    public static fn linksBitcodeFor(_ target: NativeTarget) -> Bool {
+        if target.isHost {
+            return NativeBuild.linksBitcode
+        }
+
+        let family = target.family
+        return family == .MacOS || family == .Linux || family == .Wasi || family == .Windows
+    }
+
+    // =======================================================================
+    // The runtime, compiled once
+    // =======================================================================
+
+    /// The runtime compiled as 'options' ask, from the build cache when it
+    /// was compiled before: its object, and the archive of it programs link
+    /// against ('libsable_runtime.a', 'sable_runtime.lib' on Windows). The
+    /// entry's key is all that makes them — the compiler's identity, the
+    /// runtime's source, the C compiler, the flags and the target — so a
+    /// cached one is only ever the one this build would make.
+    ///
+    /// 'lto': link-time optimisation's flags: with them the runtime is LLVM
+    /// bitcode, which the link optimises with the program, inlining the
+    /// runtime's small functions into it. 'profile': the profile the build
+    /// is for, which the entry records.
+    public static fn runtime(_ options: NativeOptions, _ lto: String[>..], _ cache: BuildCache, profile: String = "") -> RuntimeBuild {
+        let target = options.targetOrHost
+        let flags = NativeBuild.runtimeFlags(options, lto)
+        let key = cache.key("runtime", "sable-runtime", CompilerIdentity.version, CacheKey.checksum(NativeBuild.runtimeSource), target.triple, [
+            "flags=" + flags.joined(separator: " "),
+            "cc=" + CacheKey.checksum(NativeObjects.compilerIdentity),
+        ])
+        let objectSuffix = target.platform == .Windows ? ".obj" : ".o"
+        let objectName = "sable_runtime" + objectSuffix
+        // What a smaller profile leaves out, as stubs that trap.
+        let absentName: String? = options.runtime == .Full ? none : "sable_runtime_absent" + objectSuffix
+        let archiveName = NativeBuild.libraryFileName("sable_runtime", .Static, target)
+        let (directory, built) = cache.getOrCreate(key, profile, { temporary in
+            let sources = Path.join(temporary, "src")
+            let objectPath = Path.join(temporary, objectName)
+            guard let main = try? NativeBuild.writeRuntime(sources) else {
+                return NativeBuildResult(false, "could not write the runtime's source")
+            }
+
+            var arguments = flags
+            arguments.append(contentsOf: [main, "-o", objectPath])
+            var compiled = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
+            if compiled.0 == 0, let absent = absentName {
+                compiled = NativeBuild.compileAbsent(options, lto, main, Path.join(temporary, absent))
+            }
+
+            let (exitCode, output) = compiled
+
+            _ = try? Directory.remove(sources, recursive: true)
+            if exitCode != 0 {
+                return NativeBuildResult(false, output)
+            }
+
+            var objects: String[>..] = [objectPath]
+            if let absent = absentName {
+                objects.append(Path.join(temporary, absent))
+            }
+
+            let archived = NativeBuild.archive(objects, Path.join(temporary, archiveName), target)
+            return archived.succeeded ? NativeBuildResult(true, output) : archived
+        })
+
+        var objects: String[>..] = [Path.join(directory, objectName)]
+        if let absent = absentName {
+            objects.append(Path.join(directory, absent))
+        }
+
+        return RuntimeBuild(objects, Path.join(directory, archiveName), built)
+    }
+
+    /// The stubs of what 'options'' runtime profile leaves out
+    /// ('RuntimeProfiles.absentStubs'), compiled to 'objectPath' as the
+    /// runtime is. What is left out is what the full runtime compiled for
+    /// the target defines and the profile's does not: both are compiled to
+    /// IR, unoptimised, to list them.
+    static fn compileAbsent(_ options: NativeOptions, _ lto: String[>..], _ main: String, _ objectPath: String) -> (Int, String) {
+        let target = options.targetOrHost
+        let directory = Path.directory(objectPath)
+        var listing = target.clangFlags
+        listing.append(contentsOf: NativeBuild.sysrootFlags(options))
+        listing.append(contentsOf: NativeBuild.positionIndependentFlags(options))
+        listing.append(contentsOf: ["-S", "-emit-llvm", "-O0"])
+        let fullPath = Path.join(directory, "full.ll")
+        let profilePath = Path.join(directory, "profile.ll")
+        let listed: (path: String, defines: String[>..])[>..] = [(path: fullPath, defines: []), (path: profilePath, defines: RuntimeProfiles.flags(options.runtime))]
+        for each in listed {
+            var arguments = listing
+            arguments.append(contentsOf: each.defines)
+            arguments.append(contentsOf: [main, "-o", each.path])
+            let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
+            if exitCode != 0 {
+                return (exitCode, output)
+            }
+        }
+
+        let stubsPath = Path.join(directory, "absent.ll")
+        do {
+            try File.write(stubsPath, RuntimeProfiles.absentStubs(try File.read(fullPath), try File.read(profilePath)))
+        } catch {
+            return (-1, "could not write the runtime's stubs: \(error)")
+        }
+
+        _ = try? File.remove(fullPath)
+        _ = try? File.remove(profilePath)
+        var full = options
+        full.runtime = .Full
+        var arguments = NativeBuild.runtimeFlags(full, lto)
+        arguments.append(contentsOf: target.irFlags)
+        arguments.append(contentsOf: [stubsPath, "-o", objectPath])
+        let done = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
+        _ = try? File.remove(stubsPath)
+        return done
+    }
+
+    /// What the runtime is compiled with for 'options': without debug
+    /// information as the program is; with it, optimised and without debug
+    /// information — it is not the program's code, and stepping goes over
+    /// it as over a system library. Its functions are hidden, as the
+    /// program's are (#300): only the program calls them, and C reaches a
+    /// library through the functions it exports.
+    public static fn runtimeFlags(_ options: NativeOptions, _ lto: String[>..]) -> String[>..] {
+        let level = options.debugInfo && !options.optimise ? "-O2" : "-O\(options.optLevel)"
+        var flags = options.targetOrHost.clangFlags
+        flags.append(contentsOf: NativeBuild.sysrootFlags(options))
+        flags.append(contentsOf: ["-c", level, "-fvisibility=hidden"])
+        flags.append(contentsOf: NativeBuild.sectionFlags(options.targetOrHost))
+        flags.append(contentsOf: NativeBuild.positionIndependentFlags(options))
+        for flag in lto {
+            if flag.hasPrefix("-flto") {
+                flags.append(flag)
+            }
+        }
+
+        flags.append(contentsOf: RuntimeProfiles.flags(options.runtime))
+        return flags
+    }
+
+    /// '-fPIC', for a library on a target whose code is not
+    /// position-independent unless asked: ELF's
+    /// ('NativeOptions.positionIndependent').
+    public static fn positionIndependentFlags(_ options: NativeOptions) -> String[>..] {
+        return options.positionIndependent && options.targetOrHost.family == .Linux ? ["-fPIC"] : []
+    }
+
+    /// The IR marked position-independent in itself, as clang marks a C file
+    /// compiled '-fPIC'. '-fPIC' on IR reaches only the code clang generates
+    /// from it; IR compiled to bitcode for link-time optimisation is
+    /// generated as it links, and a relocatable link ('-r', a static
+    /// library's) takes the model from the module's 'PIC Level' — without
+    /// it, absolute addresses, which no PIE program can link. (A second
+    /// '!llvm.module.flags' adds to the first; its node's number is past any
+    /// the emitter gives.)
+    public static fn withPicLevel(_ llvmIr: String) -> String {
+        return llvmIr + "\n!llvm.module.flags = !{!4000000000}\n!4000000000 = !{i32 8, !\"PIC Level\", i32 2}\n"
+    }
+
+    /// The flags the program's IR is compiled with: its optimisation level,
+    /// '-g' for debug information, and a section per function and datum
+    /// where the target's linker needs that to leave any out
+    /// ('sectionFlags').
+    public static fn compileFlags(_ options: NativeOptions) -> String[>..] {
+        var flags: String[>..] = options.debugInfo ? ["-g", "-O\(options.optLevel)"] : ["-O\(options.optLevel)"]
+        flags.append(contentsOf: NativeBuild.sectionFlags(options.targetOrHost))
+        return flags
+    }
+
+    /// A section per function and per datum, on ELF and COFF: their linkers
+    /// leave out only whole sections that nothing reaches ('--gc-sections',
+    /// '/OPT:REF': 'platformLinkFlags'), so an object whose code is all one
+    /// '.text' — the standard library's, which holds every generic function
+    /// of it compiled once (#297 stage 7) — is otherwise taken whole.
+    /// Apple's linker strips by symbol already, and LLVM gives WebAssembly a
+    /// section per function and datum always.
+    public static fn sectionFlags(_ target: NativeTarget) -> String[>..] {
+        return target.family == .Linux || target.family == .Windows ? ["-ffunction-sections", "-fdata-sections"] : []
+    }
+
+    /// Link-time optimisation's flags, which let LLVM inline the runtime's
+    /// small functions into the program: in an optimised build that asks for
+    /// it, where the linker takes LLVM bitcode — Apple's does; on Linux and
+    /// Windows it is lld, as the GNU linkers need a plugin few installations
+    /// have, and Microsoft's takes none.
+    public static fn ltoFlags(_ options: NativeOptions, _ platform: NativePlatform, _ linksBitcode: Bool) -> String[>..] {
+        if !options.optimise || options.lto == .Off || !linksBitcode {
+            return []
+        }
+
+        var flags: String[>..] = [options.lto == .Thin ? "-flto=thin" : "-flto"]
+        if platform == .Linux || platform == .Windows {
+            flags.append("-fuse-ld=lld")
+        }
+
+        return flags
+    }
+
+    /// What the link takes after the objects: what the platform needs, then
+    /// what the profile strips, and where it looks for shared libraries.
+    public static fn linkFlags(_ options: NativeOptions, _ given: NativePlatform) -> String[>..] {
+        let platform = NativeTarget.familyOf(given)
+        var flags = NativeBuild.platformLinkFlags(platform)
+
+        // GNU ld leaves the debug information of a function it drops, its
+        // addresses from 0: lldb takes whatever of the program lies there,
+        // from just past 0, for that function. A debug build keeps them all.
+        if options.debugInfo && platform == .Linux {
+            flags.append("-Wl,--no-gc-sections")
+        }
+
+        // GNU ld's and lld's -S and -s; Apple's linker has -S for the debug
+        // map, and -x for local symbols — a program's exported ones it keeps.
+        let strip = options.strip
+        if platform == .Linux {
+            if strip == .DebugInfo {
+                flags.append("-Wl,--strip-debug")
+            } else if strip == .Local {
+                flags.append("-Wl,--discard-all")
+            } else if strip == .Symbols {
+                flags.append("-Wl,--strip-all")
+            }
+        } else if platform == .MacOS {
+            if strip == .DebugInfo {
+                flags.append("-Wl,-S")
+            } else if strip == .Local {
+                flags.append("-Wl,-x")
+            } else if strip == .Symbols {
+                flags.append(contentsOf: ["-Wl,-S", "-Wl,-x"])
+            }
+        }
+
+        if options.rpath {
+            if platform == .Linux {
+                flags.append("-Wl,-rpath,$ORIGIN")
+            } else if platform == .MacOS {
+                flags.append("-Wl,-rpath,@executable_path")
+            }
+        }
+
+        flags.append(contentsOf: options.linkArguments)
+        return flags
+    }
+
+    static var lldLinks: Bool? = none
+
+    /// Whether this machine's link takes LLVM bitcode: always on macOS, and
+    /// on Windows, where the link is always lld's; on Linux when clang can
+    /// link through lld, which is asked once per process.
+    public static var linksBitcode: Bool {
+        get {
+            let host = NativeBuild.host
+            if host == .MacOS || host == .Windows {
+                return true
+            }
+
+            if host != .Linux {
+                return false
+            }
+
+            if let known = NativeBuild.lldLinks {
+                return known
+            }
+
+            var links = false
+            if let made = try? Temp.directory(startingWith: "sable-probe-") {
+                let probe = Path.join("\(made.path)", "probe.c")
+                if (try? File.write(probe, "int main(void) { return 0; }\n")) != none {
+                    if let (exitCode, _) = NativeBuild.run(NativeBuild.compilerPath, ["-O2", "-flto", "-fuse-ld=lld", probe, "-o", Path.join("\(made.path)", "probe")]) {
+                        links = exitCode == 0
+                    }
+                }
+            }
+
+            NativeBuild.lldLinks = links
+            return links
+        }
+    }
+
+    /// What linking a Sable program needs on 'platform', after its objects.
+    /// The whole program's build and separate compilation's link both take
+    /// them from here, so that the two cannot drift apart.
+    public static fn platformLinkFlags(_ platform: NativePlatform) -> String[>..] {
+        return match NativeTarget.familyOf(platform) {
+            // The sections nothing reaches left out: the standard library's
+            // archive is one object, which holds every generic function of
+            // the library compiled once (#297 stage 7), each in a section of
+            // its own (sectionFlags). What a constructor reaches stays
+            // (.init_array is a root): the witness tables, describers and
+            // error erasers a unit registers. So does what llvm.used marks,
+            // SHF_GNU_RETAIN: the debugger's table of classes. Not
+            // -rdynamic, whose every exported symbol would be a root too: a
+            // trap's backtrace names the program's frames from its .symtab
+            // where dladdr cannot. And 'frem' becomes a call to fmod, which
+            // glibc keeps in libm, not libc. The executor's pool is threads:
+            // pthread, which older glibc keeps apart.
+            case .Linux => ["-Wl,--gc-sections", "-lm", "-ldl", "-pthread"]
+
+            // lld, which takes LLVM bitcode as Microsoft's linker does not;
+            // the main thread's stack the size a POSIX one's is, 8 MiB, not
+            // 1; a PDB, with the program's symbols at least, from which a
+            // trap's backtrace names frames; and compiler-rt's builtins,
+            // which LLVM calls for what the machine has no instruction for
+            // (F16, 128-bit division) and which Microsoft's C runtime does
+            // not have. And the sections nothing reaches left out, as on
+            // Linux, which /DEBUG keeps unless asked (/OPT:REF): a
+            // constructor's .CRT$XCU entry is in no COMDAT, so it and what
+            // it registers stay. Not /OPT:ICF, which would fold identical
+            // read-only data — two witness tables, or two types' metadata,
+            // whose address is the type's identity — and identical
+            // functions, which a backtrace would name as one. (This
+            // machine's builtins only where it is Windows: from another,
+            // crossLinkFlags gives the target's.)
+            case .Windows => NativeBuild.windowsLinkFlags
+
+            // wasm-ld gives the stack 64 KiB unless asked: 8 MiB, as POSIX's
+            // main thread has. And the stack first in linear memory, below
+            // the data, so that running off its end is an access below
+            // address 0, which the engine traps, not a write over the
+            // program's globals. (What nothing reaches wasm-ld leaves out
+            // unless asked not to.)
+            case .Wasi => ["-Wl,-z,stack-size=8388608", "-Wl,--stack-first"]
+
+            // Apple's linker takes an archive's object whole: the standard
+            // library's is one object, which holds every generic function of
+            // the library compiled once (#297 stage 7). What nothing reaches
+            // — a constructor, an export or the entry point — it leaves out.
+            case .MacOS => ["-Wl,-dead_strip"]
+            default     => []
+        }
+    }
+
+    static var windowsLinkFlags: String[>..] {
+        get {
+            var flags: String[>..] = ["-fuse-ld=lld", "-Wl,/STACK:8388608", "-Wl,/DEBUG", "-Wl,/OPT:REF"]
+            if NativeBuild.host == .Windows, let builtins = NativeBuild.compilerRtBuiltins {
+                flags.append(builtins)
+            }
+
+            return flags
+        }
+    }
+
+    static var builtinsAsked: Bool = false
+    static var builtinsFound: String? = none
+
+    /// compiler-rt's builtins library, as clang names it; none when it has
+    /// none.
+    static var compilerRtBuiltins: String? {
+        get {
+            if !NativeBuild.builtinsAsked {
+                NativeBuild.builtinsAsked = true
+                if let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, ["--rtlib=compiler-rt", "-print-libgcc-file-name"]) {
+                    let path = output.trimmed()
+                    if exitCode == 0 && !path.isEmpty && File.exists(path) {
+                        NativeBuild.builtinsFound = path
+                    }
+                }
+            }
+
+            return NativeBuild.builtinsFound
+        }
+    }
+
+    /// A Linux executable's local symbols left out ('strip = "local"'); its
+    /// DWARF stays.
+    public static fn discardLocalSymbols(_ executable: String, _ target: NativeTarget) {
+        if target.family != .Linux {
+            return
+        }
+
+        // The program's symbols are hidden in its objects and made local by
+        // the link (#300), which GNU ld's --discard-all leaves be — it
+        // discards the symbols local in what it is given, and lld those it
+        // writes — so they are discarded from the executable, by LLVM's
+        // objcopy or binutils'. Not every hidden one is made local: CI's GNU
+        // ld left a closure (the message of a precondition) GLOBAL HIDDEN in
+        // the executable, so every hidden symbol is made local here first,
+        // then the local ones go. LLVM's --discard-all also drops every
+        // debug section, from which a stripped frame is named: they are kept
+        // by name (both objcopys take this).
+        for tool in [Path.join(Path.directory(NativeBuild.compilerPath), "llvm-objcopy"), "llvm-objcopy", "objcopy"] {
+            // Two runs: in one, --discard-all judges a symbol by its binding
+            // as read, before --localize-hidden has made it local (CI's
+            // objcopy left the closure LOCAL HIDDEN that way).
+            if let (localized, _) = NativeBuild.run(tool, ["--localize-hidden", executable]), localized == 0 {
+                if let (discarded, _) = NativeBuild.run(tool, ["--discard-all", "-w", "--keep-section=.debug*", executable]), discarded == 0 {
+                    return
+                }
+            }
+        }
+    }
+
+    /// Gathers a macOS executable's debug information, which its link left
+    /// in the objects it was made from, into its '.dSYM', as clang does for
+    /// a program it compiles and links in one step: for objects that are
+    /// about to be deleted. Nothing to do for any other target, whose
+    /// executable holds it.
+    public static fn gatherDebugInfo(_ executable: String, _ target: NativeTarget) {
+        if target.family != .MacOS {
+            return
+        }
+
+        if NativeBuild.run("dsymutil", [executable]) == none {
+            // Built elsewhere, without the Xcode tools: no .dSYM, as clang
+            // would leave none.
+            return
+        }
+
+        NativeBuild.shipLldbPlugin(executable)
+    }
+
+    /// Puts the formatter plugin where lldb looks for a program's scripts:
+    /// in its '.dSYM', as 'Contents/Resources/Python/<name>.py', the name the
+    /// executable's with what Python cannot import made '_'. There is no
+    /// such place on Linux — lldb does not read a '.debug_gdb_scripts'
+    /// section — so there it is loaded by hand.
+    static fn shipLldbPlugin(_ executable: String) {
+        let dsym = executable + ".dSYM"
+        if !Directory.exists(dsym) {
+            return
+        }
+
+        let python = Path.join(Path.join(Path.join(dsym, "Contents"), "Resources"), "Python")
+        _ = try? Directory.create(python, recursive: true)
+        var name = ""
+        for c in Path.fileName(executable) {
+            name += c.isAsciiAlphanumeric ? String.fromChar(character: c) : "_"
+        }
+
+        if name.isEmpty || name.utf8[0] >= 0x30 && name.utf8[0] <= 0x39 {
+            name = "_" + name
+        }
+
+        _ = try? File.write(Path.join(python, name + ".py"), NativeBuild.lldbPluginSource)
+    }
+
+    /// What every function needs on the target's platform, whatever the
+    /// build, for a trap's backtrace (and the system's crash reports) to see
+    /// past it. macOS's backtrace() walks the frame-pointer chain: keep it
+    /// in every function that calls, as clang does for C there. glibc's,
+    /// and Windows' CaptureStackBackTrace, walk the unwind tables, which
+    /// LLVM writes for a function that cannot throw — all of Sable's — only
+    /// when asked to, as clang asks for C there.
+    public static fn platformAttributesFor(_ target: NativeTarget) -> String? {
+        return match target.family {
+            case .MacOS           => "\"frame-pointer\"=\"non-leaf\""
+            case .Linux, .Windows => "uwtable"
+            default               => none
+        }
+    }
+
+    /// Every function the IR defines, given the host's attributes through
+    /// one attribute group.
+    public static fn withHostAttributes(_ llvmIr: String, _ attributes: String) -> String {
+        let group = "#9000"
+        let wideGroup = "#9001"
+        let widestGroup = "#9002"
+        var wide = false
+        var widest = false
+        let text = TextBuilder()
+        var first = true
+        for line in llvmIr.split(separator: '\n') {
+            if !first {
+                text.append("\n")
+            }
+
+            first = false
+            let end = line.hasPrefix("define ") ? NativeBuild.parametersEnd(line) : -1
+            if end <= 0 {
+                text.append(line)
+                continue
+            }
+
+            let head = RuntimeProfiles.piece(line, 0, end + 1)
+            let tail = RuntimeProfiles.piece(line, end + 1, line.utf8Count)
+
+            // A function for wider vectors has features of its own, added to
+            // the target's: one 'target-features' would be in place of the
+            // other. (A build's own copy of a function it calls has them too.)
+            if line.contains(LlvmEmitter.wideTarget) {
+                text.append(head + " " + wideGroup + tail.replacing(" " + LlvmEmitter.wideTarget, with: ""))
+                wide = true
+                continue
+            }
+
+            if line.contains(LlvmEmitter.widestTarget) {
+                text.append(head + " " + widestGroup + tail.replacing(" " + LlvmEmitter.widestTarget, with: ""))
+                widest = true
+                continue
+            }
+
+            text.append(head + " " + group + tail)
+        }
+
+        text.append("\nattributes \(group) = { \(attributes) }\n")
+        if wide {
+            text.append(NativeBuild.group(wideGroup, LlvmEmitter.wideFeatures, attributes))
+        }
+
+        if widest {
+            text.append(NativeBuild.group(widestGroup, LlvmEmitter.widestFeatures, attributes))
+        }
+
+        return text.build()
+    }
+
+    static fn group(_ name: String, _ more: String, _ attributes: String) -> String {
+        let features = "\"target-features\"=\""
+        let body = attributes.contains(features) ? attributes.replacing(features, with: features + more + ",") : "\(attributes) \(features)\(more)\""
+        return "attributes \(name) = { " + body + " }\n"
+    }
+
+    /// The ')' closing the parameter list: after the name, which may be
+    /// quoted; a byte offset, or -1.
+    static fn parametersEnd(_ line: String) -> Int {
+        let bytes = line.utf8
+        let at = RuntimeProfiles.find(line, "@", 0)
+        if at < 0 {
+            return -1
+        }
+
+        var i = at + 1
+        if i < bytes.count && bytes[i] == 0x22 {
+            i = RuntimeProfiles.find(line, "\"", i + 1) + 1
+            if i <= 0 {
+                return -1
+            }
+        }
+
+        i = RuntimeProfiles.find(line, "(", i)
+        if i < 0 {
+            return -1
+        }
+
+        var depth = 0
+        while i < bytes.count {
+            if bytes[i] == 0x28 {
+                depth += 1
+            } else if bytes[i] == 0x29 {
+                depth -= 1
+                if depth == 0 {
+                    return i
+                }
+            }
+
+            i += 1
+        }
+
+        return -1
+    }
+
+    /// Where each command run to build is written before it runs, for
+    /// 'sable -v'; none to write nothing.
+    public static var commandLog: ((String) -> Void)? = none
+
+    /// Writes a command to 'commandLog', quoted as a shell would need it.
+    public static fn logCommand(_ program: String, _ arguments: String[>..]) {
+        guard let log = NativeBuild.commandLog else {
+            return
+        }
+
+        var words: String[>..] = [NativeBuild.quote(program)]
+        for argument in arguments {
+            words.append(NativeBuild.quote(argument))
+        }
+
+        log("     Running `\(words.joined(separator: " "))`")
+    }
+
+    static fn quote(_ text: String) -> String {
+        var plain = !text.isEmpty
+        for c in text {
+            if !(c.isAsciiAlphanumeric) && c != '-' && c != '_' && c != '.' && c != '/' && c != '=' && c != ',' && c != ':' && c != '+' {
+                plain = false
+            }
+        }
+
+        return plain ? text : "'" + text.replacing("'", with: "'\\''") + "'"
+    }
+
+    /// A program run to its end: its exit code, and its output then its
+    /// errors; none when it cannot be started.
+    static fn run(_ program: String, _ arguments: String[>..]) -> (Int, String)? {
+        NativeBuild.logCommand(program, arguments)
+        do {
+            let done = try Process.run(program, arguments)
+            return (done.status.code ?? -1, done.output + done.errors)
+        } catch {
+            return none
+        }
     }
 }

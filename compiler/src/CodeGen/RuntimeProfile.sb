@@ -1,0 +1,357 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/RuntimeProfile.cs: which parts of the runtime a program
+// links, and the stubs of what a smaller profile leaves out. The C#'s
+// regular expressions are scanned for by hand.
+
+import Sable.Collections
+import Sable.Text
+
+/// Which parts of the runtime a program links (docs/06 §6.1): 'runtime =
+/// "minimal"' in a manifest's '[targets.<triple>]', or '--runtime minimal'.
+/// Each includes the one before it. The runtime's source decides what each
+/// holds ('runtime/sable_runtime.c', 'SABLE_RUNTIME_PROFILE').
+public enum RuntimeProfile {
+    /// The core: objects, memory, references, traps, numbers, strings,
+    /// hashing, arrays, metadata, inline layout, the leak check and the
+    /// standard streams. One thread and no task.
+    Minimal
+
+    /// The core, the executor and threads, the system (files, sockets,
+    /// processes, the terminal, IPC, trust) and the processor's kernels.
+    Standard
+
+    /// Everything: the standard runtime and the tools — backtraces named by
+    /// line, coverage, call profiles.
+    Full
+}
+
+/// What is said of a 'RuntimeProfile', and the stubs of what it leaves out.
+public struct RuntimeProfiles {
+    /// The profile's name as a manifest and '--runtime' write it.
+    public static fn name(_ profile: RuntimeProfile) -> String {
+        return match profile {
+            case .Minimal  => "minimal"
+            case .Standard => "standard"
+            default        => "full"
+        }
+    }
+
+    /// The profile 'name' names; none for any other text.
+    public static fn parse(_ name: String) -> RuntimeProfile? {
+        if name == "minimal" {
+            return .Minimal
+        }
+
+        if name == "standard" {
+            return .Standard
+        }
+
+        if name == "full" {
+            return .Full
+        }
+
+        return none
+    }
+
+    /// What a manifest or the command line is told when a profile's name is
+    /// none of them.
+    public static var expected: String => "one of \"minimal\", \"standard\" and \"full\""
+
+    /// The number the runtime's source knows the profile by.
+    static fn number(_ profile: RuntimeProfile) -> Int {
+        return match profile {
+            case .Minimal  => 1
+            case .Standard => 2
+            default        => 3
+        }
+    }
+
+    /// The C compiler's flag that picks the profile's parts; none for the
+    /// full runtime, which is compiled as it always was.
+    public static fn flags(_ profile: RuntimeProfile) -> String[>..] {
+        if profile == .Full {
+            return []
+        }
+
+        return ["-DSABLE_RUNTIME_PROFILE=\(RuntimeProfiles.number(profile))"]
+    }
+
+    /// LLVM IR defining a stub for each function the full runtime exports
+    /// and the profile's does not — each traps, naming itself, through
+    /// 'sable_runtime_absent' — and a zeroed variable for each such
+    /// variable: what a program, and the standard library compiled whole
+    /// into an archive, may refer to without reaching it, so that every link
+    /// of a smaller runtime succeeds wherever the full one's does. Both are
+    /// the runtime compiled to IR for the same target.
+    public static fn absentStubs(_ fullIr: String, _ profileIr: String) -> String {
+        var defined = Set<String>()
+        for exported in RuntimeProfiles.exported(profileIr) {
+            defined.insert(exported.name)
+        }
+
+        let stubs = TextBuilder()
+        for line in fullIr.split(separator: '\n') {
+            // The module's own: its target, and the types a signature names.
+            if line.hasPrefix("target ") || RuntimeProfiles.isTypeDefinition(line) {
+                stubs.append(line)
+                stubs.append("\n")
+            }
+        }
+
+        stubs.append("declare void @sable_runtime_absent(ptr) noreturn\n")
+        var index = 0
+        for exported in RuntimeProfiles.exported(fullIr) {
+            if defined.contains(exported.name) {
+                continue
+            }
+
+            if exported.function {
+                let header = RuntimeProfiles.withoutAttributeGroups(exported.line).trimmedEnd()
+                let length = exported.name.utf8Count
+                stubs.append("@.absent.\(index) = private unnamed_addr constant [\(length + 1) x i8] c\"\(exported.name)\\00\"\n")
+                stubs.append(header)
+                stubs.append("\n")
+                stubs.append("  call void @sable_runtime_absent(ptr @.absent.\(index))\n  unreachable\n}\n")
+                index += 1
+            } else {
+                stubs.append(RuntimeProfiles.zeroedVariable(exported.line))
+                stubs.append("\n")
+            }
+        }
+
+        return stubs.build()
+    }
+
+    /// Each function and variable a module of IR defines that another can
+    /// link to: its name, its line, and whether it is a function.
+    static fn exported(_ ir: String) -> (name: String, line: String, function: Bool)[>..] {
+        var found: (name: String, line: String, function: Bool)[>..] = []
+        for raw in ir.split(separator: '\n') {
+            let line = raw.hasSuffix("\r") ? RuntimeProfiles.piece(raw, 0, raw.utf8Count - 1) : raw
+            if line.hasPrefix("define ") {
+                let at = RuntimeProfiles.find(line, "@", 0)
+                if at >= 0 && !RuntimeProfiles.isLocal(RuntimeProfiles.piece(line, 0, at)) {
+                    if let name = RuntimeProfiles.functionName(line) {
+                        found.append((name: name, line: line, function: true))
+                    }
+                }
+            } else if let (name, linkage) = RuntimeProfiles.variableDefinition(line) {
+                if !RuntimeProfiles.isLocal(linkage) {
+                    found.append((name: name, line: line, function: false))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Whether linkage words say a definition is the module's own, or
+    /// someone else's.
+    static fn isLocal(_ words: String) -> Bool {
+        for word in words.split(separator: ' ') {
+            if word == "internal" || word == "private" || word == "available_externally" || word == "external" || word == "extern_weak" || word == "linkonce_odr" || word == "linkonce" {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// A variable's definition, its value zero: what the runtime's parts are
+    /// given of one whose part is left out.
+    static fn zeroedVariable(_ line: String) -> String {
+        var keyword = RuntimeProfiles.find(line, " global ", 0)
+        var length = " global ".utf8Count
+        let constant = RuntimeProfiles.find(line, " constant ", 0)
+        if constant >= 0 && (keyword < 0 || constant < keyword) {
+            keyword = constant
+            length = " constant ".utf8Count
+        }
+
+        let start = keyword + length
+        let end = RuntimeProfiles.typeEnd(line, start)
+        var align = ""
+        let at = RuntimeProfiles.lastFind(line, ", align ")
+        if at >= 0 && RuntimeProfiles.allDigits(RuntimeProfiles.piece(line, at + ", align ".utf8Count, line.utf8Count)) {
+            align = RuntimeProfiles.piece(line, at, line.utf8Count)
+        }
+
+        return RuntimeProfiles.piece(line, 0, end) + " zeroinitializer" + align
+    }
+
+    /// Where the type that starts at 'start' ends: brackets balanced, or the
+    /// first space.
+    static fn typeEnd(_ line: String, _ start: Int) -> Int {
+        let bytes = line.utf8
+        var depth = 0
+        var i = start
+        while i < bytes.count {
+            let c = bytes[i]
+            if c == 0x7B || c == 0x5B || c == 0x3C || c == 0x28 {
+                depth += 1
+            } else if c == 0x7D || c == 0x5D || c == 0x3E || c == 0x29 {
+                depth -= 1
+            } else if c == 0x20 && depth == 0 {
+                return i
+            }
+
+            i += 1
+        }
+
+        return bytes.count
+    }
+
+    /// '^%[\w.$"]+ = type '.
+    static fn isTypeDefinition(_ line: String) -> Bool {
+        let bytes = line.utf8
+        if bytes.count == 0 || bytes[0] != 0x25 {
+            return false
+        }
+
+        var i = 1
+        while i < bytes.count && (RuntimeProfiles.isWord(bytes[i]) || bytes[i] == 0x2E || bytes[i] == 0x24 || bytes[i] == 0x22) {
+            i += 1
+        }
+
+        return i > 1 && RuntimeProfiles.piece(line, i, line.utf8Count).hasPrefix(" = type ")
+    }
+
+    /// '@([A-Za-z_$][\w.$]*)\(': the first such name in the line.
+    static fn functionName(_ line: String) -> String? {
+        let bytes = line.utf8
+        var at = 0
+        while at < bytes.count {
+            if bytes[at] == 0x40 && at + 1 < bytes.count && (RuntimeProfiles.isLetter(bytes[at + 1]) || bytes[at + 1] == 0x5F || bytes[at + 1] == 0x24) {
+                var i = at + 2
+                while i < bytes.count && (RuntimeProfiles.isWord(bytes[i]) || bytes[i] == 0x2E || bytes[i] == 0x24) {
+                    i += 1
+                }
+
+                if i < bytes.count && bytes[i] == 0x28 {
+                    return RuntimeProfiles.piece(line, at + 1, i)
+                }
+            }
+
+            at += 1
+        }
+
+        return none
+    }
+
+    /// '^@([A-Za-z_$][\w.$]*) = ([^"=]*?)\b(global|constant) ': the name and
+    /// the words between it and the keyword.
+    static fn variableDefinition(_ line: String) -> (String, String)? {
+        let bytes = line.utf8
+        if bytes.count < 2 || bytes[0] != 0x40 || !(RuntimeProfiles.isLetter(bytes[1]) || bytes[1] == 0x5F || bytes[1] == 0x24) {
+            return none
+        }
+
+        var i = 2
+        while i < bytes.count && (RuntimeProfiles.isWord(bytes[i]) || bytes[i] == 0x2E || bytes[i] == 0x24) {
+            i += 1
+        }
+
+        let name = RuntimeProfiles.piece(line, 1, i)
+        if !RuntimeProfiles.piece(line, i, line.utf8Count).hasPrefix(" = ") {
+            return none
+        }
+
+        let start = i + 3
+        var j = start
+        while j < bytes.count && bytes[j] != 0x22 && bytes[j] != 0x3D {
+            let atBoundary = j == start || !RuntimeProfiles.isWord(bytes[j - 1])
+            let rest = RuntimeProfiles.piece(line, j, line.utf8Count)
+            if atBoundary && (rest.hasPrefix("global ") || rest.hasPrefix("constant ")) {
+                return (name, RuntimeProfiles.piece(line, start, j))
+            }
+
+            j += 1
+        }
+
+        return none
+    }
+
+    /// The line without its attribute groups (' #\d+').
+    static fn withoutAttributeGroups(_ line: String) -> String {
+        let bytes = line.utf8
+        let kept = TextBuilder()
+        var from = 0
+        var i = 0
+        while i + 2 < bytes.count + 1 {
+            if i + 1 < bytes.count && bytes[i] == 0x20 && bytes[i + 1] == 0x23 && i + 2 < bytes.count && RuntimeProfiles.isDigit(bytes[i + 2]) {
+                var end = i + 2
+                while end < bytes.count && RuntimeProfiles.isDigit(bytes[end]) {
+                    end += 1
+                }
+
+                kept.append(RuntimeProfiles.piece(line, from, i))
+                from = end
+                i = end
+                continue
+            }
+
+            i += 1
+        }
+
+        kept.append(RuntimeProfiles.piece(line, from, bytes.count))
+        return kept.build()
+    }
+
+    static fn isDigit(_ c: U8) -> Bool => c >= 0x30 && c <= 0x39
+
+    static fn isLetter(_ c: U8) -> Bool => (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+
+    static fn isWord(_ c: U8) -> Bool => RuntimeProfiles.isLetter(c) || RuntimeProfiles.isDigit(c) || c == 0x5F
+
+    static fn allDigits(_ text: String) -> Bool {
+        if text.isEmpty {
+            return false
+        }
+
+        for c in text.utf8 {
+            if !RuntimeProfiles.isDigit(c) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The text from byte 'start' to byte 'end'.
+    static fn piece(_ text: String, _ start: Int, _ end: Int) -> String =>
+        String(text[String.Index(utf8Offset: start)..<String.Index(utf8Offset: end)])
+
+    /// The first byte offset of 'pattern' at or after 'from', or -1.
+    static fn find(_ text: String, _ pattern: String, _ from: Int) -> Int {
+        let bytes = text.utf8
+        let wanted = pattern.utf8
+        var i = from
+        while i + wanted.count <= bytes.count {
+            var j = 0
+            while j < wanted.count && bytes[i + j] == wanted[j] {
+                j += 1
+            }
+
+            if j == wanted.count {
+                return i
+            }
+
+            i += 1
+        }
+
+        return -1
+    }
+
+    /// The last byte offset of 'pattern', or -1.
+    static fn lastFind(_ text: String, _ pattern: String) -> Int {
+        var found = -1
+        var at = RuntimeProfiles.find(text, pattern, 0)
+        while at >= 0 {
+            found = at
+            at = RuntimeProfiles.find(text, pattern, at + 1)
+        }
+
+        return found
+    }
+}

@@ -1,19 +1,16 @@
 module Compiler.CodeGen
 
-// src/Sable.CodeGen/NativeTarget.cs: what dump ir needs of it — the
-// triple, the architecture and the platform, the host, a triple parsed,
-// the oldest version built for, clang's flags and what clang says of the
-// target (its data layout and triple).
+// src/Sable.CodeGen/NativeTarget.cs: the triple, the architecture and
+// the platform, the host, a triple parsed, the oldest version built for,
+// clang's flags and what clang says of the target (its data layout and
+// triple); the sysroots of other targets (Apple's SDKs, Android's NDK) and
+// what a build and a run need to know of a target.
 //
 // The C# record, copied with 'with', is a struct here. Its per-triple
 // cache of descriptions is a static Dictionary: the compiler asks on one
 // thread. The host's architecture is the one the compiler was built for
 // (#if arch), as .NET's RuntimeInformation.OSArchitecture says it for a
 // native process.
-//
-// TODO(#496): not ported: sysroots (SysrootHome, FindSysroot,
-// SysrootCandidates, AppleSdk, AndroidNdks, NdkHostTag, AndroidToolchain),
-// RunsOnDevice, HasRuntime, ExecutableSuffix: what a build and a run need.
 
 import Compiler.Syntax
 import Sable.Collections
@@ -193,6 +190,266 @@ public struct NativeTarget {
     public let arch: String
 
     public let platform: NativePlatform
+
+    /// Whether a program for it is run by something else than this
+    /// machine's system (DeviceRun): iOS's (installed in a booted simulator
+    /// with 'simctl'), Android's (pushed to a device or an emulator with
+    /// 'adb'), WASI's (a module wasmtime runs) and the browser's (a module
+    /// Node runs, standing in for the page).
+    public var runsOnDevice: Bool => platform == .IOS || platform == .Android || platform == .Wasi || platform == .Browser
+
+    /// Whether the runtime can be built for it, and so an executable
+    /// linked: the runtime's platform layer (threads, a trap's backtrace,
+    /// files, processes) is POSIX on macOS and Linux, Win32 on Windows, and
+    /// WASI's on WebAssembly, with one thread unless it has 'hasThreads', no
+    /// processes, and sockets only for 'wasm32-wasip2', a component, whose
+    /// wasi-libc has wasi:sockets' TCP (runtime/platform_wasi.c). The
+    /// browser's is WASI's too, with what the page's loader answers.
+    ///
+    /// iOS's and Android's are POSIX's, with what their systems keep from
+    /// an app — another program started, POSIX shared memory on Android —
+    /// reported unsupported, as WASI reports what it has not.
+    public var hasRuntime: Bool {
+        get {
+            return match platform {
+                case .MacOS, .Linux, .Windows, .Wasi, .IOS, .Android, .Browser => true
+                default                                                        => false
+            }
+        }
+    }
+
+    /// Where a sysroot for this target is kept for Sable to find:
+    /// '$SABLE_HOME/sysroots/<triple>', the triple as written.
+    public var sysrootHome: String => Path.join(Path.join(NativeBuild.sableHome, "sysroots"), given)
+
+    /// The sysroot a build for this target uses when none is given: the
+    /// first of 'sysrootCandidates' that is there. None for the host, whose
+    /// C library clang knows, and when there is none — clang may still know
+    /// of one (a Linux system's cross libraries under '/usr/<triple>',
+    /// wasi-sdk's clang its own).
+    public fn findSysroot() -> String? {
+        if isHost {
+            return none
+        }
+
+        for candidate in sysrootCandidates() {
+            if Directory.exists(candidate) {
+                return candidate
+            }
+        }
+
+        return none
+    }
+
+    /// Where a sysroot for this target is looked for, in order:
+    /// 'sysrootHome'; and for WASI, '$WASI_SYSROOT', wasi-sdk's
+    /// ('$WASI_SDK_PATH', '/opt/wasi-sdk'), and wasi-libc's as Homebrew and
+    /// Debian install it.
+    public fn sysrootCandidates() -> String[>..] {
+        var candidates: String[>..] = [sysrootHome]
+        if platform == .IOS {
+            // The SDK Xcode has for it: iPhoneSimulator.sdk, or iPhoneOS.sdk for a device.
+            if let appleSdk = NativeTarget.appleSdk(isSimulator ? "iphonesimulator" : "iphoneos") {
+                candidates.append(appleSdk)
+            }
+
+            return candidates
+        }
+
+        if platform == .Android {
+            for ndk in NativeTarget.androidNdks() {
+                candidates.append(Path.join(Path.join(Path.join(Path.join(Path.join(ndk, "toolchains"), "llvm"), "prebuilt"), NativeTarget.ndkHostTag), "sysroot"))
+            }
+
+            return candidates
+        }
+
+        if family != .Wasi {
+            return candidates
+        }
+
+        if let sysroot = Environment.variable("WASI_SYSROOT"), !sysroot.isEmpty {
+            candidates.append(sysroot)
+        }
+
+        if let sdk = Environment.variable("WASI_SDK_PATH"), !sdk.isEmpty {
+            candidates.append(Path.join(Path.join(sdk, "share"), "wasi-sysroot"))
+        }
+
+        candidates.append(contentsOf: ["/opt/wasi-sdk/share/wasi-sysroot", "/opt/homebrew/share/wasi-sysroot", "/usr/local/share/wasi-sysroot", "/usr/share/wasi-sysroot"])
+        return candidates
+    }
+
+    static var appleSdks: Dictionary<String, String?> = [:]
+
+    /// The path of an Apple SDK, as 'xcrun --sdk <name> --show-sdk-path'
+    /// says it; none without Xcode's tools.
+    static fn appleSdk(_ name: String) -> String? {
+        if let known = NativeTarget.appleSdks[name] {
+            return known
+        }
+
+        var found: String? = none
+        #if os(macos)
+        if let (exitCode, output) = NativeTarget.run("xcrun", ["--sdk", name, "--show-sdk-path"]) {
+            let path = output.trimmed()
+            if exitCode == 0 && !path.isEmpty && Directory.exists(path) {
+                found = path
+            }
+        }
+        #endif
+        NativeTarget.appleSdks[name] = found
+        return found
+    }
+
+    /// The Android NDKs on this machine, the newest of each place first:
+    /// '$ANDROID_NDK_HOME', '$ANDROID_NDK_ROOT', then those in an SDK's
+    /// 'ndk/' ('$ANDROID_HOME', '$ANDROID_SDK_ROOT', and where Android
+    /// Studio puts the SDK: '~/Library/Android/sdk', '~/Android/Sdk',
+    /// '%LOCALAPPDATA%\Android\Sdk').
+    public static fn androidNdks() -> String[>..] {
+        var ndks: String[>..] = []
+        for name in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"] {
+            if let ndk = Environment.variable(name), !ndk.isEmpty {
+                ndks.append(ndk)
+            }
+        }
+
+        let home = Environment.homeDirectory.map { "\($0)" } ?? ""
+        let local = Environment.variable("LOCALAPPDATA") ?? Path.join(Path.join(home, "AppData"), "Local")
+        let sdks: String?[>..] = [
+            Environment.variable("ANDROID_HOME"), Environment.variable("ANDROID_SDK_ROOT"),
+            Path.join(Path.join(Path.join(home, "Library"), "Android"), "sdk"), Path.join(Path.join(home, "Android"), "Sdk"),
+            Path.join(Path.join(local, "Android"), "Sdk"),
+        ]
+        for given in sdks {
+            guard let sdk = given, !sdk.isEmpty else {
+                continue
+            }
+
+            let under = Path.join(sdk, "ndk")
+            if !Directory.exists(under) {
+                continue
+            }
+
+            var found: (version: Int[>..], path: String)[>..] = []
+            do {
+                for entry in try Directory.list(under) {
+                    let path = Path.join(under, entry)
+                    if Directory.exists(path) {
+                        found.append((version: NativeTarget.versionOf(entry), path: path))
+                    }
+                }
+            } catch {
+                continue
+            }
+
+            // Newest first; a name that is no version, as 0.0.
+            found.sort(by: { a, b in NativeTarget.isNewer(a.version, b.version) })
+            for ndk in found {
+                ndks.append(ndk.path)
+            }
+        }
+
+        return ndks
+    }
+
+    /// A directory's name read as a version ('26.1.10909125'), as .NET's
+    /// Version.TryParse reads one; '0.0' when it is none.
+    static fn versionOf(_ name: String) -> Int[>..] {
+        let parts = name.split(separator: '.')
+        if parts.count < 2 || parts.count > 4 {
+            return [0, 0]
+        }
+
+        var version: Int[>..] = []
+        for part in parts {
+            guard let number = try? Int.parse(String(part)), number >= 0 else {
+                return [0, 0]
+            }
+
+            version.append(number)
+        }
+
+        return version
+    }
+
+    static fn isNewer(_ a: Int[>..], _ b: Int[>..]) -> Bool {
+        var i = 0
+        while i < a.count || i < b.count {
+            let x = i < a.count ? a[i] : -1
+            let y = i < b.count ? b[i] : -1
+            if x != y {
+                return x > y
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    /// The NDK's name for this machine's prebuilt toolchain:
+    /// 'darwin-x86_64' on every Mac, whose binaries are universal.
+    static var ndkHostTag: String {
+        get {
+            #if os(macos)
+            return "darwin-x86_64"
+            #elseif os(windows)
+            return "windows-x86_64"
+            #else
+            return "linux-x86_64"
+            #endif
+        }
+    }
+
+    /// For Android, the NDK's toolchain a sysroot is part of: its 'ld.lld',
+    /// which links for Android as this machine's linker cannot, and its
+    /// clang's resource directory, whose compiler-rt builtins and libunwind
+    /// the link takes (as the NDK's clang links them). None for another
+    /// target, or a sysroot not in an NDK.
+    public static fn androidToolchain(_ sysroot: String) -> (linker: String, resourceDirectory: String?)? {
+        let toolchain = Path.directory(NativeBuild.fullPath(sysroot))
+        #if os(windows)
+        let linker = Path.join(Path.join(toolchain, "bin"), "ld.lld.exe")
+        #else
+        let linker = Path.join(Path.join(toolchain, "bin"), "ld.lld")
+        #endif
+        if !File.exists(linker) {
+            return none
+        }
+
+        let clang = Path.join(Path.join(toolchain, "lib"), "clang")
+        var resource: String? = none
+        if Directory.exists(clang) {
+            do {
+                var names = try Directory.list(clang)
+                names.sort()
+                for name in names.reversed() {
+                    let path = Path.join(clang, name)
+                    if Directory.exists(path) {
+                        resource = path
+                        break
+                    }
+                }
+            } catch {
+                resource = none
+            }
+        }
+
+        return (linker: linker, resourceDirectory: resource)
+    }
+
+    /// What an executable's file name ends with on the target.
+    public var executableSuffix: String {
+        get {
+            return match platform {
+                case .Windows        => ".exe"
+                case .Wasi, .Browser => ".wasm"
+                default              => ""
+            }
+        }
+    }
 
     /// The machine running the compiler, for which clang needs no '--target'.
     public let isHost: Bool

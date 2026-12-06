@@ -1,0 +1,228 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/BuildCache.cs: which compiler this is, what a cache
+// entry is keyed by, and the build cache under '$SABLE_HOME/cache'.
+//
+// The compiler's identity (gap 2 in docs/selfhost.md) is its version and
+// its executable's path, size and time of writing, not a hash of its
+// bytes: hashing the executable, a hundred megabytes in a dev build, took
+// longer than the build of a small program. A compiler rebuilt is written
+// anew, and so is another compiler still.
+//
+// TODO(#496): not ported: 'sable cache' (Entries, Prune, Clean and the
+// interrupted entries they collect); the prebuilt entries a release carries
+// beside the compiler.
+
+import Sable.Collections
+import Sable.Crypto
+import Sable.IO
+import Sable.Text
+import Sable.Time
+
+/// Which compiler this is: a hash of its version and its executable, so
+/// that a compiler rebuilt with any change, even under the same version
+/// number, is another compiler, and uses nothing an earlier build of it put
+/// in the 'BuildCache'.
+public struct CompilerIdentity {
+    static var computed: String? = none
+
+    /// This compiler's identity, worked out once per process.
+    public static var current: String {
+        get {
+            if let known = CompilerIdentity.computed {
+                return known
+            }
+
+            let made = CompilerIdentity.of(CompilerIdentity.parts())
+            CompilerIdentity.computed = made
+            return made
+        }
+    }
+
+    /// The compiler's version: the C# driver's, which this one ports.
+    public static var version: String => "0.8.0"
+
+    /// The identity of a compiler made of 'parts', each a name and its
+    /// content, in order.
+    public static fn of(_ parts: (name: String, content: String)[>..]) -> String {
+        let text = TextBuilder()
+        text.append("sable-compiler-identity-1\n")
+        for part in parts {
+            text.append("\(part.name)\n\(part.content.utf8Count)\n")
+            text.append(part.content)
+        }
+
+        return CacheKey.checksum(text.build())
+    }
+
+    /// What the identity is a hash of: the version, then the executable's
+    /// path, size and time of writing.
+    static fn parts() -> (name: String, content: String)[>..] {
+        var parts: (name: String, content: String)[>..] = [(name: "version", content: CompilerIdentity.version)]
+        if let executable = Environment.executablePath {
+            var content = "\(executable)"
+            if let metadata = try? File.metadata(executable) {
+                content += "\n\(metadata.size)\n\(metadata.modified)"
+            }
+
+            parts.append((name: "sable", content: content))
+        }
+
+        return parts
+    }
+}
+
+/// What a 'BuildCache' entry is keyed by (#182): everything that decides
+/// what is built. The entry's directory is named by a hash of all of it, so
+/// a cached entry is only ever the one this build would make.
+///
+/// 'kind' is 'library' for a library's unit, 'runtime' for the C runtime;
+/// 'packageName' (the C#'s 'Package', a keyword here) 'sable-std' for the
+/// standard library, 'sable-runtime' for the runtime; 'sourceChecksum' a
+/// hash of the source compiled; 'options' the
+/// settings of the build profile that change code, each 'name=value', and
+/// the C compiler's identity; 'dependencies' the keys ('hash') of the
+/// entries it was compiled against.
+public struct CacheKey {
+    public let kind: String
+    public let packageName: String
+    public let version: String
+    public let sourceChecksum: String
+    public let compilerIdentity: String
+    public let target: String
+    public let options: String[>..]
+    public let features: String[>..]
+    public let dependencies: String[>..]
+
+    public init(_ kind: String, _ packageName: String, _ version: String, _ sourceChecksum: String, _ compilerIdentity: String, _ target: String, _ options: String[>..], _ features: String[>..], _ dependencies: String[>..]) {
+        self.kind = kind
+        self.packageName = packageName
+        self.version = version
+        self.sourceChecksum = sourceChecksum
+        self.compilerIdentity = compilerIdentity
+        self.target = target
+        self.options = options
+        self.features = features
+        self.dependencies = dependencies
+    }
+
+    /// The format of the key and of an entry: bump when either changes
+    /// meaning.
+    public static var format: String => "sable-cache-1"
+
+    /// The key as text, one field a line: what is hashed, and what the entry
+    /// records.
+    public var text: String {
+        get {
+            var lines: String[>..] = [
+                CacheKey.format,
+                "kind=\(kind)",
+                "package=\(packageName)",
+                "version=\(version)",
+                "source=\(sourceChecksum)",
+                "compiler=\(compilerIdentity)",
+                "target=\(target)",
+            ]
+            for option in options {
+                lines.append("option " + option)
+            }
+
+            var sorted = features
+            sorted.sort()
+            lines.append("features=\(sorted.joined(separator: ","))")
+            for dependency in dependencies {
+                lines.append("dependency " + dependency)
+            }
+
+            return lines.joined(separator: "\n")
+        }
+    }
+
+    /// The entry's directory name: 32 hex digits of the SHA-256 of 'text'.
+    public var hash: String => CacheKey.checksum(text).slice(from: 0, to: 32)
+
+    /// A hash of text, for a key's 'sourceChecksum' and options.
+    public static fn checksum(_ text: String) -> String {
+        return "\(HashAlgorithm.Sha256.digest(of: text.utf8Bytes()))"
+    }
+}
+
+/// The build cache (#182): what a build makes that does not depend on the
+/// program — the C runtime's archive, the standard library's archive and
+/// its records — kept under '$SABLE_HOME/cache/<key>/' for every build of
+/// every project to share, each entry built lazily the first time a target
+/// and profile needs it.
+///
+/// An entry is a directory named by its 'CacheKey''s hash, with an
+/// 'entry.txt' recording the key and what built it. It is made under a
+/// temporary name and renamed into place ('AtomicDirectory'), so builds
+/// running at once see it whole or not at all; two that build the same
+/// entry at once each make it, and the first to rename keeps it.
+public final class BuildCache {
+    /// The file in every entry that records its key and makes it an entry.
+    public static var entryFile: String => "entry.txt"
+
+    /// Touched whenever a build uses an entry: what pruning goes by.
+    static var usedFile: String => ".used"
+
+    public let root: String
+    public let identity: String
+
+    /// 'root' is where entries are written: by default '$SABLE_HOME/cache'.
+    public init(_ root: String, identity: String? = none) {
+        self.root = NativeBuild.fullPath(root)
+        self.identity = identity ?? CompilerIdentity.current
+    }
+
+    /// The user's cache, '$SABLE_HOME/cache'.
+    public static var standard: BuildCache => BuildCache(Path.join(NativeBuild.sableHome, "cache"))
+
+    /// A key whose compiler is this cache's.
+    public fn key(_ kind: String, _ packageName: String, _ version: String, _ sourceChecksum: String, _ target: String, _ options: String[>..], features: String[>..] = [], dependencies: String[>..] = []) -> CacheKey {
+        return CacheKey(kind, packageName, version, sourceChecksum, identity, target, options, features, dependencies)
+    }
+
+    /// Where the entry for 'key' is.
+    public fn directoryFor(_ key: CacheKey) -> String {
+        return Path.join(root, key.hash)
+    }
+
+    /// The entry for 'key', made by 'make' in an empty directory when it is
+    /// not there, and published whole; its directory, and how making it
+    /// went. A build that uses it marks it used. 'profile' is the name of
+    /// the profile the build that makes it was for: recorded, not keyed.
+    public fn getOrCreate(_ key: CacheKey, _ profile: String, _ make: (String) -> NativeBuildResult) -> (directory: String, result: NativeBuildResult) {
+        if key.compilerIdentity != identity {
+            fatalError("the key is for another compiler")
+        }
+
+        let directory = directoryFor(key)
+        let result = AtomicDirectory.getOrCreate(directory, { temporary in
+            let made = make(temporary)
+            if made.succeeded {
+                _ = try? File.write(Path.join(temporary, BuildCache.entryFile), "\(key.text)\nprofile=\(profile)\ncreated=\(SystemClock().now())\n")
+            }
+
+            return made
+        })
+
+        if result.succeeded {
+            BuildCache.markUsed(directory)
+        }
+
+        return (directory: directory, result: result)
+    }
+
+    /// Notes that a build used the entry in 'directory'.
+    ///
+    /// TODO(#496): the C# touches it at most once a day; this writes it
+    /// only when it is not there.
+    public static fn markUsed(_ directory: String) {
+        let stamp = Path.join(directory, BuildCache.usedFile)
+        if !File.exists(stamp) {
+            // A cache that cannot be marked is pruned sooner, and built
+            // again when it is next needed.
+            _ = try? File.write(stamp, "")
+        }
+    }
+}

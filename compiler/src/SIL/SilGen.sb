@@ -14,8 +14,11 @@ module Compiler.SIL
 // here, each where the C# has it said beside it: an extension holds none.
 // So are the fields of the C#'s other parts that the entry points set
 // (SilGen.Decisions.cs's _markDecisions) or ported code reads
-// (SilGen.NotLowered.cs's, SilGen.Unspecialised.cs's _generics); 'unionConformer'
-// is SilGen.Templates.cs:259, which the SIL model needs.
+// (SilGen.NotLowered.cs's, SilGen.Unspecialised.cs's); 'unionConformer'
+// is SilGen.Templates.cs:259, which the SIL model needs. SilGen.Unspecialised.cs
+// up to its witness tables (lines 1-2355) is SilGenUnspecialised.sb,
+// SilGenShapes.sb, SilGenSignatures.sb, SilGenShapeChecker.sb and
+// SilGenShapeCheckerUses.sb.
 //
 // The C#'s DiagnosticBag is Compiler.Symbols's, and its Diagnostic's own
 // anchor is the bag's anchor while the diagnostic is added. The file each
@@ -458,6 +461,60 @@ public final class SilGen {
     /// The types whose debug describer has been asked for.
     var debugDescribed: Set<SilType> = Set<SilType>()
 
+    // ---- SilGen.Unspecialised.cs ----------------------------------------
+
+    /// The mode a code path has set ('useGenerics'), over the
+    /// environment's (the C#'s AsyncLocal AmbientGenerics).
+    static var ambientGenerics: GenericsMode? = none
+
+    /// Whether lowering is for an optimised build ('useOptimised').
+    static var ambientOptimised: Bool = false
+
+    /// Whether a call has opened a 'Type' (SYNTAX.md "Opening a type"):
+    /// from then on, in a specialised build too, generic functions are
+    /// compiled once where code that knows a type only by its metadata
+    /// calls them, and the tables made have their generic entries.
+    var opening: Bool = false
+
+    /// The type parameters of the unspecialised code being lowered: each
+    /// lowers to an OpaqueType.
+    var opaque: TypeParameterSymbol[>..] = []
+
+    /// The function whose unspecialised body is being lowered: the
+    /// same-type requirements its associated types are read with.
+    var associatedContext: Symbol? = none
+
+    var shapes: Dictionary<FunctionSymbol, GenericShape?> = [:]
+
+    /// Why each generic function that is not compiled once is not: what a
+    /// call that opens a Type says of it (S3164).
+    var refusals: Dictionary<FunctionSymbol, String> = [:]
+
+    /// For each unspecialised function, whether it, or unspecialised code
+    /// it calls, writes a value of a type it is given out.
+    var describes: Dictionary<FunctionSymbol, Bool> = [:]
+
+    /// For each unspecialised function, whether it, or unspecialised code
+    /// it calls, writes a value of a type it is given out with '?'
+    /// ('generic_debug_describe'), and so needs that type's debug describer
+    /// — which writes a value as 'Debug' or 'Formattable' say, and so
+    /// reaches code a describer does not. A library's interface records it
+    /// (SilUnitInfo.debugDescribing).
+    var debugDescribes: Dictionary<FunctionSymbol, Bool> = [:]
+
+    var shapeOrder: FunctionSymbol[>..] = []
+    var shaping: Set<FunctionSymbol> = Set<FunctionSymbol>()
+
+    /// The unspecialised instances asked for, by name: the function and
+    /// what it takes.
+    var unspecialised: Dictionary<String, (symbol: FunctionSymbol, shape: GenericShape)> = [:]
+
+    /// The classes 'isPlainGenericClass' is asking about, on the way to
+    /// one its fields refer to (the C#'s [ThreadStatic] field).
+    static var plainClassesAsked: Set<NamedTypeSymbol>? = none
+
+    var storedFunctions: Dictionary<FieldSymbol, SilType?> = [:]
+
     init(_ compilation: Compilation) {
         self.compilation = compilation
         silModule.unspecialisedGenerics = generics == .Unspecialised
@@ -475,13 +532,30 @@ public final class SilGen {
         }
 
         // And what every array, slice, optional and structural union does.
-        // TODO(#496): the arrays' and slices' (ArrayProtocols,
-        // src/Sable.SIL/SilGen.cs:83-89 and 111-125) and the structural
-        // unions' (src/Sable.SIL/SilGen.cs:95-97) are the protocols
-        // ProtocolClosure gives (src/Sable.SIL/SilGen.Unspecialised.cs:599),
-        // not ported: none of theirs is recorded.
+        for arrayProtocol in arrayProtocols() {
+            var requirements: String[>..] = []
+            for constraint in arrayProtocol.carrier.typeParameters[0].constraints {
+                for part in CompositionTypeSymbol.partsOf(constraint) {
+                    if let named = part as? NamedTypeSymbol {
+                        requirements.append(SilGen.qualifiedName(named))
+                    }
+                }
+            }
+
+            addStructural(.Array, SilGen.qualifiedName(arrayProtocol.proto), requirements)
+            if arrayProtocol.carrier.extendedArray!.arrayKind == .Slice {
+                addStructural(.Slice, SilGen.qualifiedName(arrayProtocol.proto), requirements)
+            }
+        }
+
         for protocolName in SilGen.declaredProtocols(compilation.core.optional) {
             addStructural(.Optional, protocolName, [])
+        }
+
+        for errorProtocol in SilGen.protocolClosure([compilation.core.error]) {
+            if errorProtocol.associatedTypes.isEmpty {
+                addStructural(.Union, SilGen.qualifiedName(errorProtocol), [SilGen.qualifiedName(errorProtocol)])
+            }
         }
 
         for conditional in SilGen.conditionalProtocols(compilation.core.optional) {
@@ -506,6 +580,57 @@ public final class SilGen {
     }
 
     var core: CoreTypes => compilation.core
+
+    /// The protocols array extensions make arrays conform to, with the
+    /// extension: those of every array whose element meets what the
+    /// extension asks, 'extension<E: Hashable> E[:]: Hashable'.
+    fn arrayProtocols() -> (proto: NamedTypeSymbol, carrier: NamedTypeSymbol)[>..] {
+        var found: (proto: NamedTypeSymbol, carrier: NamedTypeSymbol)[>..] = []
+        for carrier in compilation.arrayCarriers {
+            guard let extended = carrier.extendedArray, let element = extended.elementType as? TypeParameterSymbol, carrier.typeParameters.count == 1,
+                element === carrier.typeParameters[0] else {
+                continue
+            }
+
+            let only = carrier.typeParameters[0]
+            var plain = true
+            for constraint in only.constraints {
+                for part in CompositionTypeSymbol.partsOf(constraint) {
+                    guard let named = part as? NamedTypeSymbol, named.typeKind == .Protocol, !named.isConstructed else {
+                        plain = false
+                        break
+                    }
+                }
+            }
+
+            if !plain {
+                continue
+            }
+
+            var given: TypeSymbol[>..] = []
+            for extended in carrier.extensions {
+                if !extended.isConstrained {
+                    given.append(contentsOf: extended.conformances)
+                }
+            }
+
+            given.append(contentsOf: carrier.baseTypes)
+            var roots: NamedTypeSymbol[>..] = []
+            for type in given {
+                if let named = type as? NamedTypeSymbol, named.typeKind == .Protocol {
+                    roots.append(named)
+                }
+            }
+
+            for proto in SilGen.protocolClosure(roots) {
+                if proto.typeParameters.isEmpty {
+                    found.append((proto: proto, carrier: carrier))
+                }
+            }
+        }
+
+        return found
+    }
 
     /// The SIL module lowering makes.
     public var output: SilModule => silModule
@@ -552,13 +677,10 @@ public final class SilGen {
         diagnosticBag.restore(previous)
     }
 
-    /// How lowering compiles generics: 'SABLE_GENERICS' ('unspecialised'
-    /// or 'specialised'), else specialised.
-    ///
-    /// TODO(#496): what a code path has set (UseGenerics,
-    /// src/Sable.SIL/SilGen.Unspecialised.cs:76): the port has no ambient
-    /// value, so the environment's is the mode.
-    public static var genericsMode: GenericsMode => SilGen.parseGenerics(Environment.variable("SABLE_GENERICS")) ?? .Specialised
+    /// How lowering compiles generics: what this code path has set
+    /// ('useGenerics', SilGenUnspecialised.sb), else 'SABLE_GENERICS'
+    /// ('unspecialised' or 'specialised'), else specialised.
+    public static var genericsMode: GenericsMode => SilGen.ambientGenerics ?? SilGen.parseGenerics(Environment.variable("SABLE_GENERICS")) ?? .Specialised
 
     /// The mode a '-generics=' flag or 'SABLE_GENERICS' names, or none for
     /// neither.
@@ -1258,10 +1380,22 @@ public final class SilGen {
         // A library kept as an archive compiles each of its generic
         // functions that can be compiled once, for the units linked with
         // it to call rather than lower again (#297 stage 7).
-        // TODO(#496): that asks UnspecialisedShape, UnspecialisedInstance
-        // (src/Sable.SIL/SilGen.Unspecialised.cs:481, 2295) and
-        // HierarchiesOnce (src/Sable.SIL/SilGen.Hierarchies.cs:25), not
-        // ported (src/Sable.SIL/SilGen.cs:776-792).
+        if let owner = unit, owner.compilesGenerics, generics == .Unspecialised {
+            for source in functions {
+                let symbol = source.symbol
+                if !SilGen.isGeneric(symbol) || SilGen.isCompilerWritten(symbol) || symbol.foreignName != none || !owner.owns(source.model.tree)
+                    || declarationsBySymbol[symbol] == none || SilGen.insideBody(source.syntax) {
+                    continue
+                }
+
+                let syntax = source.syntax
+                if let shape = unspecialisedShape(symbol) {
+                    _ = unspecialisedInstance(symbol, shape, syntax)
+                } else if SilGen.hierarchiesOnce {
+                    prepare(symbol, syntax)
+                }
+            }
+        }
 
         lowerReached()
 
@@ -1314,9 +1448,23 @@ public final class SilGen {
             return
         }
 
-        // TODO(#496): the functions compiled once are those of _unspecialised
-        // (src/Sable.SIL/SilGen.cs:853-865, SilGen.Unspecialised.cs:473), not
-        // ported: none is recorded.
+        for (name, generic) in unspecialised {
+            let symbol = generic.symbol
+            guard let baseName = names[symbol], name == baseName + "$generic", let declared = declarationsBySymbol[symbol], owner.owns(declared.model.tree),
+                let function = silModule.find(name) else {
+                continue
+            }
+
+            _ = info.owned.insert(name)
+            info.generics[baseName] = describesValues(symbol)
+            if debugDescribesValues(symbol) {
+                _ = info.debugDescribing.insert(baseName)
+            }
+
+            if SilGen.isInlinable(symbol, function) {
+                _ = info.inlinable.insert(baseName)
+            }
+        }
 
         // A copy is made whole or not at all: what an inlinable function
         // calls of the generic code compiled once — directly, or through a

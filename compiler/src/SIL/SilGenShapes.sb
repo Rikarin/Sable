@@ -1,0 +1,771 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Unspecialised.cs, lines 616-1058: what
+// unspecialised code can hold (IsArrayOf, IsHeld, IsGenericFunction, the
+// generic types laid out at run time), a generic class's deinit compiled
+// once, and the functions a generic type stores. What a signature and a
+// body let a function take compiled once is SilGenSignatures.sb.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension SilGen {
+    /// True for an array — 'T[]', 'T[>..]' or 'T[>..<]', a buffer whatever
+    /// its elements — of one of the type parameters, or of such arrays:
+    /// what unspecialised code holds as an array of opaque values, with the
+    /// array's metadata made at run time from its element's.
+    ///
+    /// Not an inline array, 'T[k]' or 'T[..k]' (#304): its elements are
+    /// where it is, laid out for their type, so code that holds one is
+    /// copied for each, as code generic over a value is.
+    static fn isArrayOf(_ type: TypeSymbol, _ parameters: TypeParameterSymbol[>..]) -> Bool {
+        guard let array = type as? ArrayTypeSymbol else {
+            return false
+        }
+
+        let kind = array.arrayKind
+        if kind != .Grow && kind != .GrowShrink && kind != .Fixed && kind != .Slice {
+            return false
+        }
+
+        if kind == .Fixed && array.capacity != none || array.capacityParameter != none {
+            return false
+        }
+
+        return !(array.elementType is MetatypeTypeSymbol) && SilGen.isHeld(array.elementType, parameters)
+    }
+
+    /// A type a part of a held type may have: one that mentions none of the
+    /// type parameters, or one held that is no metatype.
+    static fn heldOrUnmentioned(_ type: TypeSymbol, _ parameters: TypeParameterSymbol[>..]) -> Bool =>
+        !SilGen.mentions(type, parameters) || SilGen.isHeld(type, parameters) && !(type is MetatypeTypeSymbol)
+
+    /// True for a type unspecialised code over 'parameters' can hold a value
+    /// of: one of them, its metatype, an array of them, or an optional or a
+    /// tuple made of such types (and of types that mention none), laid out
+    /// at run time from its parts' metadata.
+    static fn isHeld(_ type: TypeSymbol, _ parameters: TypeParameterSymbol[>..]) -> Bool {
+        if let parameter = type as? TypeParameterSymbol {
+            return parameters.contains(where: { $0 === parameter }) || SilGen.isAssociatedOf(parameter, parameters)
+        }
+
+        if type is DependentMemberTypeSymbol {
+            return SilGen.isAssociatedOf(type, parameters)
+        }
+
+        // A union of them: what one of them it is, and how it is laid out,
+        // its metadata's.
+        if let unionType = type as? StructuralUnionTypeSymbol {
+            return unionType.cases.allSatisfy({ ($0 is TypeParameterSymbol || $0 is DependentMemberTypeSymbol) && SilGen.isHeld($0, parameters) })
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            let instance = metatype.instanceType
+            if let p = instance as? TypeParameterSymbol, parameters.contains(where: { $0 === p }) {
+                return true
+            }
+
+            return SilGen.isAssociatedOf(instance, parameters)
+        }
+
+        if type is ArrayTypeSymbol {
+            return SilGen.isArrayOf(type, parameters)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return SilGen.isHeld(optional.underlyingType, parameters) && !(optional.underlyingType is MetatypeTypeSymbol)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { SilGen.mentions($0, parameters) }) && tuple.elementTypes.allSatisfy({ SilGen.heldOrUnmentioned($0, parameters) })
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            // Named without its arguments, inside it: with its own.
+            if named.isGenericDefinition {
+                return SilGen.isPlainGeneric(named) && named.typeParameters.allSatisfy({ p in
+                    parameters.contains(where: { $0 === p })
+                })
+            }
+
+            if named.isConstructed {
+                return SilGen.isPlainGeneric(named.originalDefinition) && named.typeArguments.contains(where: { SilGen.mentions($0, parameters) })
+                    && named.typeArguments.allSatisfy({ SilGen.heldOrUnmentioned($0, parameters) })
+            }
+        }
+
+        return false
+    }
+
+    /// True for a function type of values unspecialised code over
+    /// 'parameters' holds — '(T) -> U', '(Element, Element) -> Bool',
+    /// '(inout Value) -> Void' — called in the generic convention: each
+    /// parameter of a type held indirectly borrowed where its caller has
+    /// it, a result of one written where its caller says. A closure of a
+    /// type known where it is made is given to such code through a thunk
+    /// that converts.
+    static fn isGenericFunction(_ type: TypeSymbol, _ parameters: TypeParameterSymbol[>..]) -> Bool {
+        guard let function = type as? FunctionTypeSymbol, !function.isRethrows, SilGen.mentions(function, parameters) else {
+            return false
+        }
+
+        if !function.parameterTypes.allSatisfy({ SilGen.heldOrUnmentioned($0, parameters) }) || !SilGen.heldOrUnmentioned(function.returnType, parameters) {
+            return false
+        }
+
+        guard let thrown = function.thrownType, SilGen.mentions(thrown, parameters) else {
+            return true
+        }
+
+        // An error of one is written where the caller says, after a
+        // result, and thrown as that address.
+        return SilGen.isHeld(thrown, parameters) && (thrown is TypeParameterSymbol || thrown is DependentMemberTypeSymbol)
+    }
+
+    /// A generic struct or union whose instance unspecialised code can lay
+    /// out at run time as TypeLayout lays out one it knows: its fields or
+    /// cases one after another — no deinit's live byte, no packing or
+    /// alignment of its own, nothing move-only, no case in a box of its
+    /// own.
+    static fn isPlainGeneric(_ definition: NamedTypeSymbol) -> Bool {
+        if definition.isNoncopyable || definition.typeParameters.isEmpty {
+            return false
+        }
+
+        switch definition.typeKind {
+            case .Struct:
+                if definition.isInlineLayout || definition.isPacked || definition.alignment != 0 || SilGen.deinitOf(definition) != none {
+                    return false
+                }
+
+                return SilGen.storedFields(definition).allSatisfy({ $0.referenceKind == .Strong && SilGen.layable($0.type, definition) })
+            case .Union:
+                for member in definition.members {
+                    guard let unionCase = member as? UnionCaseSymbol else {
+                        continue
+                    }
+
+                    if unionCase.hasAttribute("indirect") || !unionCase.payload.allSatisfy({ SilGen.layable($0.type, definition) }) {
+                        return false
+                    }
+                }
+
+                return true
+            case .Class, .Actor:
+                return SilGen.isPlainGenericClass(definition)
+            default:
+                return false
+        }
+    }
+
+    /// A generic class whose instance is laid out alike whatever its type
+    /// arguments: no superclass, and no stored field that holds a value of
+    /// a type parameter by value — one of them only through a reference, an
+    /// array or a slice of them ('T[>..]', 'T?[]'), or another such class —
+    /// so that unspecialised code reaches its fields where code that knows
+    /// the type does, and holds the reference as it is.
+    static fn isPlainGenericClass(_ definition: NamedTypeSymbol) -> Bool {
+        // A class asked about already, from one its fields refer to:
+        // 'Log<Repo<T>>', in Repo<T>.
+        var asked = SilGen.plainClassesAsked ?? Set<NamedTypeSymbol>()
+        if !asked.insert(definition) {
+            return true
+        }
+
+        SilGen.plainClassesAsked = asked
+        let plain = SilGen.hasPlainFields(definition)
+        var after = SilGen.plainClassesAsked ?? Set<NamedTypeSymbol>()
+        _ = after.remove(definition)
+        SilGen.plainClassesAsked = after
+
+        return plain
+    }
+
+    static fn hasPlainFields(_ definition: NamedTypeSymbol) -> Bool {
+        guard definition.typeKind == .Class || definition.typeKind == .Actor, !definition.isNoncopyable, !definition.typeParameters.isEmpty else {
+            return false
+        }
+
+        // A task is the runtime's, laid out for its result (TaskClass), where
+        // its code is not compiled once.
+        if !SilGen.tasksCompiledOnce && definition.name == "Task", let moduleSymbol = definition.containingSymbol as? ModuleSymbol, moduleSymbol.name == "Sable.Core" {
+            return false
+        }
+
+        if definition.typeParameters.contains(where: { $0.isValue || $0.allowsNoncopyable }) || !SilGen.hasPlainSuperclass(definition) {
+            return false
+        }
+
+        let own = definition.typeParameters
+        for field in SilGen.storedFields(definition) {
+            if field.referenceKind != .Strong {
+                return false
+            }
+
+            if SilGen.mentionsDefinition(field.type, definition) {
+                guard let other = field.type as? NamedTypeSymbol, other.isConstructed, other.typeKind == .Class || other.typeKind == .Actor, other.originalDefinition !== definition else {
+                    return false
+                }
+            }
+
+            // One held by value: the object laid out at run time, from its
+            // arguments' metadata.
+            if !(SilGen.isStoredFunction(field.type, definition) || !SilGen.mentions(field.type, own) || SilGen.byReference(field.type, own)
+                || SilGen.isHeld(field.type, own) && !(field.type is MetatypeTypeSymbol)) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// A generic class's own initialiser, compiled once: its object made
+    /// from its class's metadata for the arguments, made at run time
+    /// ('sable_class_type'); that of a class with a deinit, which is
+    /// compiled once too, finds it by the class's name
+    /// ('genericDeinitThunk').
+    fn isClassInitializer(_ symbol: FunctionSymbol) -> Bool {
+        if symbol.functionKind != .Initializer || symbol.isSynthesized && compilation.inheritedInitializers[symbol] == none {
+            return false
+        }
+
+        guard let owner = SilGen.owner(symbol)?.originalDefinition, owner.typeKind == .Class || owner.typeKind == .Actor else {
+            return false
+        }
+
+        if owner.typeParameters.isEmpty {
+            return true
+        }
+
+        if !SilGen.isPlainGenericClass(owner) || !hasSlotsOnce(owner) {
+            return false
+        }
+
+        guard let deinitSymbol = SilGen.deinitOf(owner) else {
+            return true
+        }
+
+        return unspecialisedShape(deinitSymbol) != none
+    }
+
+    /// A generic class's deinit: compiled once as a method is.
+    static fn isClassDeinit(_ symbol: FunctionSymbol) -> Bool {
+        guard symbol.functionKind == .Deinitializer, let owner = SilGen.owner(symbol)?.originalDefinition, owner.typeKind == .Class || owner.typeKind == .Actor else {
+            return false
+        }
+
+        return SilGen.isPlainGenericClass(owner)
+    }
+
+    /// What runs the deinit of a generic class's object whose class the
+    /// runtime made, when its arguments are known only there
+    /// (SilModule.genericDeinits): a function given the object that reads
+    /// the type arguments from its class's metadata, as a template table's
+    /// entry does, and calls the deinit compiled once. Made with the
+    /// class's initialiser, which makes such objects.
+    fn genericDeinitThunk(_ owner: NamedTypeSymbol, _ at: SyntaxNode) {
+        let ownerName = SilGen.qualifiedName(owner)
+        if silModule.genericDeinits[ownerName] != none {
+            return
+        }
+
+        // Its own, then what it inherits has.
+        var levels: (name: String, type: FunctionType, shape: GenericShape?, level: NamedTypeSymbol)[>..] = []
+        var walked: NamedTypeSymbol? = owner
+        while let level = walked {
+            walked = SilGen.superclassOf(level)?.originalDefinition
+            guard let deinitSymbol = SilGen.deinitOf(level) else {
+                continue
+            }
+
+            if !SilGen.isGeneric(deinitSymbol) {
+                guard let plain = names[deinitSymbol], let plainType = silModule.find(plain)?.type ?? signatureOf(deinitSymbol, at, TypeSubstitution.empty) else {
+                    return
+                }
+
+                levels.append((name: plain, type: plainType, shape: none, level: level))
+            } else if let shape = unspecialisedShape(deinitSymbol), let instance = unspecialisedInstance(deinitSymbol, shape, at) {
+                let compiledOnce: GenericShape? = shape
+                levels.append((name: instance.name, type: instance.type, shape: compiledOnce, level: level))
+            } else {
+                return
+            }
+        }
+
+        let mark = enterOpaque(GenericShape(owner.typeParameters, []))
+        var arguments: TypeSymbol[>..] = []
+        for parameter in owner.typeParameters {
+            arguments.append(parameter)
+        }
+
+        let selfType = lower(owner.construct(arguments))
+        leaveOpaque(mark)
+
+        guard !levels.isEmpty, let selfClass = selfType as? ClassType else {
+            return
+        }
+
+        let stem = "$template$deinit$\(SilGen.sanitise(ownerName))"
+        silModule.genericDeinits[ownerName] = stem
+        let thunk = SilFunction(stem, FunctionType([selfClass], SilType.unit))
+        let entry = thunk.addBlock()
+        let selfValue = entry.addArgument(selfClass)
+        for level in levels {
+            var seen: SilValue = selfValue
+            if let wanted = level.type.parameters[0] as? ClassType, wanted != selfClass {
+                var ancestor: ClassType? = selfClass
+                while let step = ancestor {
+                    if step == wanted || SilType.sameErasingOpaque(step, wanted, opaqueOnly: true) {
+                        break
+                    }
+
+                    ancestor = step.superclass
+                }
+
+                guard let found = ancestor else {
+                    continue
+                }
+
+                if found != selfClass {
+                    seen = entry.append(UpcastInst(seen, found))
+                }
+
+                if found != wanted {
+                    seen = entry.append(BuiltinInst("opaque_borrow_as", wanted, [seen]))
+                }
+            }
+
+            var hidden: SilValue[>..] = []
+            if let shape = level.shape {
+                let metadata = entry.append(BuiltinInst("object_metadata_as:\(SilGen.qualifiedName(level.level))", SilType.metadata, [selfValue]))
+                hidden = SilGen.templateArguments(entry, metadata, shape)
+            }
+
+            var given: SilValue[>..] = [seen]
+            given.append(contentsOf: hidden)
+            _ = entry.append(ApplyInst(entry.append(FunctionRefInst(level.name, level.type)), SilType.unit, given))
+        }
+
+        _ = entry.append(ReturnInst(none))
+        _ = silModule.add(thunk)
+    }
+
+    /// A generic class's deinit for an instance whose arguments are known,
+    /// in an unoptimised build that compiles generics once: a call of the
+    /// one compiled once, with their metadata and tables. False when there
+    /// is none.
+    fn deinitThunk(_ symbol: FunctionSymbol, _ name: String, _ type: FunctionType, _ substitution: TypeSubstitution) -> Bool {
+        guard generics == .Unspecialised, !SilGen.ambientOptimised, SilGen.isClassDeinit(symbol), let shape = unspecialisedShape(symbol), let at = symbol.declarations.first else {
+            return false
+        }
+
+        var hidden: SilType[>..] = []
+        for parameter in shape.parameters {
+            guard let given = substitution.lookup(parameter), let lowered = lower(given) else {
+                return false
+            }
+
+            if let nominal = lowered as? NominalType, nominal.isNoncopyable {
+                return false
+            }
+
+            for proto in shape.protocolsOf(parameter) {
+                if !genericTable(given, proto, at, describe: describesValues(symbol), debugDescribe: debugDescribesValues(symbol)) {
+                    return false
+                }
+            }
+
+            if describesValues(symbol) {
+                describer(given, metadataType(given, lowered), at, debug: debugDescribesValues(symbol))
+            }
+
+            hidden.append(metadataType(given, lowered))
+        }
+
+        guard let instance = unspecialisedInstance(symbol, shape, at) else {
+            return false
+        }
+
+        let genericType = instance.type
+        let thunk = SilFunction(name, type)
+        let entry = thunk.addBlock()
+        var selfValue: SilValue = entry.addArgument(type.parameters[0])
+        if selfValue.type != genericType.parameters[0] {
+            selfValue = entry.append(BuiltinInst("opaque_borrow_as", genericType.parameters[0], [selfValue]))
+        }
+
+        var arguments: SilValue[>..] = [selfValue]
+        for described in hidden {
+            arguments.append(entry.append(MetadataInst(described)))
+        }
+
+        for requirement in shape.requirements {
+            let index = shape.parameters.firstIndex(where: { $0 === requirement.parameter })!
+            let metadata = entry.append(MetadataInst(hidden[index]))
+            arguments.append(entry.append(BuiltinInst("witness_table_known:\(SilGen.qualifiedName(requirement.proto))", SilType.witnessTable, [metadata])))
+        }
+
+        _ = entry.append(ApplyInst(entry.append(FunctionRefInst(instance.name, genericType)), SilType.unit, arguments))
+        _ = entry.append(ReturnInst(none))
+        _ = silModule.add(thunk)
+        return true
+    }
+
+    /// A type that mentions type parameters only behind a reference: an
+    /// array or a slice of held values, or a plain generic class of them.
+    static fn byReference(_ type: TypeSymbol, _ parameters: TypeParameterSymbol[>..]) -> Bool {
+        if SilGen.isArrayOf(type, parameters) {
+            return true
+        }
+
+        guard let named = type as? NamedTypeSymbol, named.isConstructed else {
+            return false
+        }
+
+        if named.typeKind == .Class || named.typeKind == .Actor {
+            return SilGen.isPlainGenericClass(named.originalDefinition) && named.typeArguments.allSatisfy({ SilGen.heldOrUnmentioned($0, parameters) })
+        }
+
+        // A plain generic struct that holds its own type parameters only
+        // behind references: '[Key: Int]'.
+        if named.typeKind == .Struct {
+            let definition = named.originalDefinition
+            return SilGen.isPlainGeneric(definition)
+                && SilGen.storedFields(definition).allSatisfy({ f in
+                    !SilGen.mentions(f.type, definition.typeParameters) || SilGen.isStoredFunction(f.type, definition) || SilGen.byReference(f.type, definition.typeParameters)
+                })
+                && named.typeArguments.allSatisfy({ SilGen.heldOrUnmentioned($0, parameters) })
+        }
+
+        return false
+    }
+
+    /// A field's or a payload's type: one of the definition's type
+    /// parameters held, or one that mentions none, and no instance of the
+    /// definition itself.
+    static fn layable(_ type: TypeSymbol, _ definition: NamedTypeSymbol) -> Bool {
+        if SilGen.mentionsDefinition(type, definition) {
+            return false
+        }
+
+        return SilGen.heldOrUnmentioned(type, definition.typeParameters) || SilGen.isStoredFunction(type, definition)
+    }
+
+    /// A function type of a generic type's type parameters' values that a
+    /// field of it has: in an unoptimised build that compiles generics
+    /// once, every instance keeps it in the generic convention, of the
+    /// type's own parameters ('storedFunctionType'), as code that knows the
+    /// instance's arguments and code that does not both use it.
+    static fn isStoredFunction(_ type: TypeSymbol, _ definition: NamedTypeSymbol) -> Bool {
+        guard let function = SilGen.function(type) else {
+            return false
+        }
+
+        return SilGen.genericsMode == .Unspecialised && !SilGen.ambientOptimised && SilGen.mentions(function, definition.typeParameters)
+            && SilGen.isGenericFunction(function, definition.typeParameters)
+    }
+
+    /// A function type, or the one an optional wraps.
+    static fn function(_ type: TypeSymbol) -> FunctionTypeSymbol? {
+        if let function = type as? FunctionTypeSymbol {
+            return function
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return optional.underlyingType as? FunctionTypeSymbol
+        }
+
+        return none
+    }
+
+    /// The type parameters of a definition standing for themselves in what
+    /// it stores ('TypeParameterSymbol.stored'), and the substitution that
+    /// reads its own as them.
+    static fn storedParameters(_ definition: NamedTypeSymbol) -> (parameters: TypeParameterSymbol[>..], map: TypeSubstitution) {
+        var parameters: TypeParameterSymbol[>..] = []
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for parameter in definition.typeParameters {
+            let stored = TypeParameterSymbol.stored(parameter)
+            parameters.append(stored)
+            map[parameter] = stored
+        }
+
+        return (parameters: parameters, map: TypeSubstitution(map))
+    }
+
+    /// The type a union's case keeps a function of its type parameters'
+    /// values in, whatever the instance's arguments, as a field does
+    /// ('storedFunctionType'); none for any other payload.
+    fn storedPayloadType(_ definition: NamedTypeSymbol, _ payload: TypeSymbol) -> SilType? {
+        if generics != .Unspecialised || definition.typeParameters.isEmpty || SilGen.function(payload) == none || !SilGen.isStoredFunction(payload, definition) || !SilGen.isPlainGeneric(definition) {
+            return none
+        }
+
+        let own = SilGen.storedParameters(definition)
+        let mark = enterOpaque(GenericShape(own.parameters, []))
+        var read: TypeSymbol = compilation.canonicalType(definition, payload)
+        if let optional = payload as? OptionalTypeSymbol {
+            read = OptionalTypeSymbol(compilation.canonicalType(definition, optional.underlyingType))
+        }
+
+        let stored = lower(own.map.apply(read))
+        leaveOpaque(mark)
+        return stored
+    }
+
+    /// The type a field of a generic type keeps a function in, whatever the
+    /// instance's arguments ('isStoredFunction'): what reads the field
+    /// converts it to the type the function has there, and what writes it
+    /// converts one to this. None for any other field, and of a type no
+    /// code compiled once holds.
+    fn storedFunctionType(_ field: FieldSymbol) -> SilType? {
+        if let known = storedFunctions[field] {
+            return known
+        }
+
+        var stored: SilType? = none
+        if generics == .Unspecialised && !field.isStatic && !field.isComputed && field.referenceKind == .Strong && SilGen.function(field.type) != none,
+            let owner = field.containingSymbol as? NamedTypeSymbol, !owner.typeParameters.isEmpty {
+            let definition = owner.originalDefinition
+            if SilGen.isStoredFunction(field.type, definition) && SilGen.isPlainGeneric(definition) {
+                let own = SilGen.storedParameters(definition)
+                let mark = enterOpaque(GenericShape(own.parameters, []))
+                var read: TypeSymbol = compilation.canonicalType(definition, field.type)
+                if let optional = field.type as? OptionalTypeSymbol {
+                    read = OptionalTypeSymbol(compilation.canonicalType(definition, optional.underlyingType))
+                }
+
+                stored = lower(own.map.apply(read))
+                leaveOpaque(mark)
+            }
+        }
+
+        _ = storedFunctions.updateValue(stored, forKey: field)
+        return stored
+    }
+
+    /// What a member of a generic type, an optional or an array called on a
+    /// receiver of this type binds the type's type parameters to; none for
+    /// a receiver of another type.
+    static fn ownerBindings(_ owner: NamedTypeSymbol, _ receiver: TypeSymbol?) -> Dictionary<TypeParameterSymbol, TypeSymbol>? {
+        guard let given = receiver, !owner.typeParameters.isEmpty else {
+            return none
+        }
+
+        if owner.extendedOptional != none {
+            if let optional = given as? OptionalTypeSymbol {
+                return [owner.typeParameters[0]: optional.underlyingType]
+            }
+
+            return none
+        }
+
+        if owner.extendedArray != none {
+            if let array = given as? ArrayTypeSymbol, owner.typeParameters.count == 1 {
+                return [owner.typeParameters[0]: array.elementType]
+            }
+
+            return none
+        }
+
+        // Its own, or one a superclass of its class declares.
+        guard let receiverNamed = given as? NamedTypeSymbol else {
+            return none
+        }
+
+        var named: NamedTypeSymbol? = receiverNamed
+        if receiverNamed.typeKind == .Class {
+            var instance = receiverNamed
+            if receiverNamed.isGenericDefinition {
+                var arguments: TypeSymbol[>..] = []
+                for parameter in receiverNamed.typeParameters {
+                    arguments.append(parameter)
+                }
+
+                instance = receiverNamed.construct(arguments)
+            }
+
+            named = SilGen.instanceOf(instance, owner)
+        }
+
+        guard let found = named, found.originalDefinition === owner, found.typeArguments.count == owner.typeParameters.count else {
+            return none
+        }
+
+        var bindings: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for i in 0..<owner.typeParameters.count {
+            bindings[owner.typeParameters[i]] = found.typeArguments[i]
+        }
+
+        return bindings
+    }
+
+    /// True when a type is, or is made of, an instance of the definition.
+    static fn mentionsDefinition(_ type: TypeSymbol, _ definition: NamedTypeSymbol) -> Bool {
+        if let named = type as? NamedTypeSymbol {
+            return named.originalDefinition === definition || named.typeArguments.contains(where: { SilGen.mentionsDefinition($0, definition) })
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return SilGen.mentionsDefinition(array.elementType, definition)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return SilGen.mentionsDefinition(optional.underlyingType, definition)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { SilGen.mentionsDefinition($0, definition) })
+        }
+
+        return false
+    }
+
+    /// A requirement's type made of Self as the generic calling convention
+    /// passes it — Self, an optional or a tuple of it — with Self opaque;
+    /// none for any other.
+    fn heldOfSelf(_ type: TypeSymbol, _ selfParameter: TypeParameterSymbol, _ own: TypeParameterSymbol[>..] = []) -> SilType? {
+        var all: TypeParameterSymbol[>..] = [selfParameter]
+        all.append(contentsOf: own)
+        if type is MetatypeTypeSymbol || type is ArrayTypeSymbol || !SilGen.isHeld(type, all) {
+            return none
+        }
+
+        let mark = enterOpaque(GenericShape(all, []))
+        let context = enterAssociatedContext(selfParameter.containingSymbol)
+        var held: SilType? = none
+        if let lowered = lower(type), SilType.isIndirect(lowered) {
+            held = lowered
+        }
+
+        leaveAssociatedContext(context)
+        leaveOpaque(mark)
+        return held
+    }
+
+    /// An array of Self's values, or of its associated types', as a
+    /// requirement gives one back: the array, whatever they are.
+    fn arrayOfSelf(_ type: TypeSymbol, _ selfParameter: TypeParameterSymbol, _ own: TypeParameterSymbol[>..] = []) -> SilType? {
+        var all: TypeParameterSymbol[>..] = [selfParameter]
+        all.append(contentsOf: own)
+        guard let array = type as? ArrayTypeSymbol, array.arrayKind != .Slice, SilGen.isArrayOf(type, all) else {
+            return none
+        }
+
+        let mark = enterOpaque(GenericShape(all, []))
+        let context = enterAssociatedContext(selfParameter.containingSymbol)
+        let lowered = lower(type)
+        leaveAssociatedContext(context)
+        leaveOpaque(mark)
+        return lowered
+    }
+
+    /// A requirement's type read through the type it is called on: its
+    /// protocol's Self that type, and each associated type the one read
+    /// through it — bare, when that type is a Self whose protocol has it.
+    static fn through(_ declared: TypeSymbol, _ given: NamedTypeSymbol, _ on: TypeSymbol) -> TypeSymbol {
+        let proto = given.originalDefinition
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        if let selfParameter = proto.selfTypeParameter {
+            map[selfParameter] = on
+        }
+
+        for refined in SilGen.protocolClosure([proto]) {
+            for associated in refined.associatedTypes {
+                if let parameter = on as? TypeParameterSymbol, SilGen.associatedSelf(associated, [parameter]) != none {
+                    map[associated] = associated
+                } else {
+                    map[associated] = DependentMemberTypeSymbol(on, associated)
+                }
+            }
+        }
+
+        return TypeSubstitution(map).apply(declared)
+    }
+
+    /// Sable.Core's Equatable.
+    fn equatableProtocol() -> NamedTypeSymbol? {
+        for member in core.unit.members(named: "Equatable") {
+            if let proto = member as? NamedTypeSymbol, proto.typeKind == .Protocol {
+                return proto
+            }
+        }
+
+        return none
+    }
+
+    /// Whether a requirement's type made of Self is the type given, with
+    /// Self the type parameter it is called on.
+    static fn sameHeld(_ declared: TypeSymbol, _ selfParameter: TypeParameterSymbol, _ given: TypeSymbol, _ parameter: TypeParameterSymbol) -> Bool =>
+        TypeSubstitution([selfParameter: parameter as TypeSymbol]).apply(declared).equals(given)
+
+    /// True when the type is one of 'parameters', or is made of one.
+    static fn mentions(_ type: TypeSymbol, _ parameters: TypeParameterSymbol[>..]) -> Bool {
+        if parameters.isEmpty {
+            return false
+        }
+
+        if let parameter = type as? TypeParameterSymbol {
+            return parameters.contains(where: { $0 === parameter }) || SilGen.associatedSelf(parameter, parameters) != none
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeArguments.contains(where: { SilGen.mentions($0, parameters) })
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return SilGen.mentions(array.elementType, parameters)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return SilGen.mentions(optional.underlyingType, parameters)
+        }
+
+        if let metatype = type as? MetatypeTypeSymbol {
+            return SilGen.mentions(metatype.instanceType, parameters)
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            return SilGen.mentions(reference.referencedType, parameters)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { SilGen.mentions($0, parameters) })
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            if function.parameterTypes.contains(where: { SilGen.mentions($0, parameters) }) || SilGen.mentions(function.returnType, parameters) {
+                return true
+            }
+
+            if let thrown = function.thrownType {
+                return SilGen.mentions(thrown, parameters)
+            }
+
+            return false
+        }
+
+        if let unionType = type as? StructuralUnionTypeSymbol {
+            return unionType.cases.contains(where: { SilGen.mentions($0, parameters) })
+        }
+
+        if let dependent = type as? DependentMemberTypeSymbol {
+            return SilGen.mentions(dependent.baseType, parameters)
+        }
+
+        if let existential = type as? ExistentialTypeSymbol {
+            return SilGen.mentions(existential.constraint, parameters)
+        }
+
+        if let composition = type as? CompositionTypeSymbol {
+            return CompositionTypeSymbol.partsOf(composition).contains(where: { SilGen.mentions($0, parameters) })
+        }
+
+        return type is OpaqueTypeSymbol
+    }
+}

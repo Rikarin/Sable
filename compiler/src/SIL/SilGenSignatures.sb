@@ -1,0 +1,744 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Unspecialised.cs, lines 1060-1401 and 2290-2354:
+// what a generic function's signature lets it take compiled once
+// (SignatureShape), whether its body does (BodyAllows, with the
+// ShapeChecker of SilGenShapeChecker.sb), and the instance that serves
+// every type (UnspecialisedInstance). What unspecialised code can hold is
+// SilGenShapes.sb.
+//
+// Not ported yet, each marked TODO(#496) where the C# has it:
+// - A local generic function is refused (_localGenerics, SilGen.cs): the
+//   port lowers none (SilGenGlobals.sb).
+// - SABLE_GENERICS_TRACE=2's detail of the node that refused a body: the
+//   line of the condition, and the node's type, are written as the C#'s
+//   are, but not the bound conversion's own kind.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension SilGen {
+    /// 'a' or 'an', and a function's kind, as a refusal names it.
+    static fn kindPhrase(_ kind: FunctionKind) -> String {
+        switch kind {
+            case .Ordinary:
+                return "an ordinary"
+            case .Initializer:
+                return "an initializer"
+            case .Deinitializer:
+                return "a deinitializer"
+            case .Operator:
+                return "an operator"
+            case .Subscript:
+                return "a subscript"
+            case .Accessor:
+                break
+        }
+
+        return "an accessor"
+    }
+
+    /// Whether two lists of type parameters are the same, in order.
+    static fn sameParameters(_ left: TypeParameterSymbol[>..], _ right: TypeParameterSymbol[>..]) -> Bool {
+        if left.count != right.count {
+            return false
+        }
+
+        for i in 0..<left.count {
+            if left[i] !== right[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Adds a table to a shape's requirements, once.
+    static fn require(_ requirements: inout (parameter: TypeParameterSymbol, proto: NamedTypeSymbol)[>..], _ parameter: TypeParameterSymbol, _ proto: NamedTypeSymbol) {
+        if !requirements.contains(where: { $0.parameter === parameter && $0.proto === proto }) {
+            requirements.append((parameter: parameter, proto: proto))
+        }
+    }
+
+    /// What a generic function's signature lets it take compiled once: none
+    /// for one it does not, with why, for SABLE_GENERICS_TRACE (none for a
+    /// function that is not generic or has no body here). The C#'s 'out'
+    /// refusal is the second of the pair.
+    ///
+    /// A protocol extension's member is generic over 'Self', which conforms
+    /// to the protocol: its shape is 'Self' and the protocol's table, then
+    /// its own type parameters.
+    fn signatureShape(_ symbol: FunctionSymbol) -> (shape: GenericShape?, refused: String?) {
+        let all = SilGen.typeParametersOf(symbol)
+        guard !all.isEmpty, let declaration = declarationsBySymbol[symbol] else {
+            return (shape: none, refused: none)
+        }
+
+        // A requirement or a builtin, which has no body to compile either
+        // way.
+        if !symbol.hasBody && !SilGen.isAbstractMethod(symbol) && compilation.getDerivedBody(symbol) == none && declaration.model.getWrittenBody(symbol) == none
+            && compilation.getInheritedInitializerBody(symbol) == none {
+            return (shape: none, refused: none)
+        }
+
+        // A task's is never called: the compiler makes one, queued.
+        if symbol.functionKind == .Initializer, let task = core.task, let container = symbol.containingSymbol, container === task {
+            return (shape: none, refused: none)
+        }
+
+        // TODO(#496): a local generic function is refused ("a local generic
+        // function", _localGenerics, src/Sable.SIL/SilGen.Unspecialised.cs:1081):
+        // the port lowers none.
+        var refusal: String? = none
+        if symbol.isPolymorphic {
+            refusal = "polymorphic recursion"
+        } else if symbol.functionKind != .Ordinary && !SilGen.isOwnOperator(symbol) && !isGetter(symbol) && !isSetter(symbol) && !isSubscriptAccessor(symbol)
+            && !SilGen.isValueInitializer(symbol) && !isClassInitializer(symbol) && !SilGen.isClassDeinit(symbol) {
+            refusal = SilGen.kindPhrase(symbol.functionKind)
+        } else if symbol.foreignName != none {
+            refusal = "foreign"
+        } else if symbol.opaqueTypeParameters.contains(where: { !($0.opaqueParameter?.arguments.isEmpty ?? true) }) {
+            refusal = "a 'some P<…>' parameter"
+        } else if compilation.getGenerator(symbol) != none {
+            refusal = "a generator"
+        }
+
+        if refusal != none {
+            return (shape: none, refused: refusal)
+        }
+
+        var requirements: (parameter: TypeParameterSymbol, proto: NamedTypeSymbol)[>..] = []
+        var own: TypeParameterSymbol[>..] = []
+        let owner = SilGen.owner(symbol)?.originalDefinition
+
+        // One whose body names them ('static fn kind() => "box of
+        // \(T.kind())"') is generic over them, given their metadata by its
+        // callers.
+        var independent = false
+        if let staticOwner = owner, SilGen.isIndependentStatic(symbol, staticOwner) {
+            independent = true
+            if let declaredStatic = declarationsBySymbol[symbol], let staticBody = bodyOf(symbol, declaredStatic.syntax, declaredStatic.model),
+                SilGen.namesOwnerParameters(staticBody, staticOwner) || SilGen.namesOwnerParameterAsType(staticBody, staticOwner) {
+                independent = false
+            }
+        }
+
+        if independent {
+            // A static member of a generic type that names none of its type
+            // parameters — 'Task.sleep', 'Task.isCancelled' — is generic
+            // over its own alone, whatever its type's are (its body is
+            // checked to name none either).
+        } else if let protocolOwner = owner, protocolOwner.typeKind == .Protocol, let selfParameter = protocolOwner.selfTypeParameter {
+            if !SilGen.isTabledProtocol(protocolOwner) {
+                return (shape: none, refused: "a member of a generic protocol")
+            }
+
+            own.append(selfParameter)
+            requirements.append((parameter: selfParameter, proto: protocolOwner))
+        } else if let typeOwner = owner, !typeOwner.typeParameters.isEmpty || typeOwner.extendedArray != none || typeOwner.extendedOptional != none {
+            // A member of an optional's or an array's extension, or of a
+            // generic struct or union laid out at run time: generic over its
+            // type's type parameters, then its own.
+            if let extended = typeOwner.extendedArray {
+                let kind = extended.arrayKind
+                if kind != .Grow && kind != .GrowShrink && kind != .Fixed && kind != .Slice {
+                    return (shape: none, refused: "a member of a generic type")
+                }
+            } else if typeOwner.extendedOptional == none && !SilGen.isPlainGeneric(typeOwner) {
+                return (shape: none, refused: "a member of a generic type")
+            }
+
+            // A class's method a subclass may override is called through the
+            // vtable, which holds its instances for each class's arguments.
+            // In an optimised build, or one generic over its own.
+            if typeOwner.typeKind == .Class && (isInherited(typeOwner) || typeOwner.isOpen || SilGen.superclassOf(typeOwner) != none)
+                && (!SilGen.hierarchiesOnce || SilGen.isVirtual(symbol) && !symbol.typeParameters.isEmpty) {
+                return (shape: none, refused: "a member of a generic class a subclass may override")
+            }
+
+            own.append(contentsOf: typeOwner.typeParameters)
+            let selfType = SilGen.selfType(symbol, SilGen.opaqueParametersAsThemselves(symbol))
+            var heldOver = own
+            heldOver.append(contentsOf: symbol.typeParameters)
+            if SilGen.mentions(selfType, own) && !SilGen.isHeld(selfType, heldOver) {
+                return (shape: none, refused: "a member of a generic type its code cannot hold")
+            }
+        }
+
+        // A 'some P' parameter is an anonymous type parameter, after the
+        // named ones.
+        own.append(contentsOf: symbol.typeParameters)
+        own.append(contentsOf: symbol.opaqueTypeParameters)
+        var expected = all
+        if independent {
+            expected = []
+            var i = owner!.typeParameters.count
+            while i < all.count {
+                expected.append(all[i])
+                i += 1
+            }
+        }
+
+        if !SilGen.sameParameters(expected, own) {
+            return (shape: none, refused: "type parameters from around it")
+        }
+
+        // One a 'where' clause says is another type is that type.
+        let fixedParameters = SilGen.fixedParameters(symbol)
+        own = own.filter({ fixedParameters[$0] == none })
+
+        for parameter in own {
+            if let protocolOwner = owner, protocolOwner.typeKind == .Protocol, let ownSelf = protocolOwner.selfTypeParameter, ownSelf === parameter {
+                continue
+            }
+
+            if parameter.isValue || parameter.allowsNoncopyable {
+                return (shape: none, refused: "the type parameter '\(parameter.name)'")
+            }
+
+            // A 'some P''s protocols are what it says.
+            var constraints: TypeSymbol[>..] = parameter.constraints
+            if let opaqueParameter = parameter.opaqueParameter {
+                constraints = [opaqueParameter.constraint]
+            }
+
+            for constraint in constraints {
+                for part in CompositionTypeSymbol.partsOf(constraint) {
+                    guard let proto = part as? NamedTypeSymbol, SilGen.isTabledProtocol(proto) else {
+                        return (shape: none, refused: "the constraint '\(part.toDisplayString())'")
+                    }
+
+                    SilGen.require(&requirements, parameter, proto.originalDefinition)
+                }
+            }
+        }
+
+        // A derived member's conformance requires of its type's arguments
+        // what it reads of them.
+        if let typeOwner = owner, !typeOwner.typeParameters.isEmpty, let derivation = compilation.getDerivation(symbol), derivation.isConditional, SilGen.isTabledProtocol(derivation.proto) {
+            for parameter in typeOwner.typeParameters {
+                SilGen.require(&requirements, parameter, derivation.proto.originalDefinition)
+            }
+        }
+
+        // 'where' clauses, the function's and its extension's: 'T: P' is a
+        // table more; 'S.Element: P' is found in the registry, as the caller
+        // makes sure it can be; 'S.Element == T' reads one as the other.
+        let extended = SilGen.extensionOf(symbol)
+        var conformances: ConformanceRequirement[>..] = symbol.conformanceRequirements
+        if let declared = extended {
+            conformances.append(contentsOf: declared.conformanceRequirements)
+        }
+
+        for requirement in conformances {
+            let subject = requirement.subject
+            for part in CompositionTypeSymbol.partsOf(requirement.constraint) {
+                if let settled = subject as? TypeParameterSymbol, fixedParameters[settled] != none {
+                    continue
+                }
+
+                var direct = false
+                if let parameter = subject as? TypeParameterSymbol, own.contains(where: { $0 === parameter }) {
+                    direct = true
+                }
+
+                guard let proto = part as? NamedTypeSymbol, SilGen.isTabledProtocol(proto), direct || SilGen.isAssociatedOf(subject, own) else {
+                    return (shape: none, refused: "a 'where' clause")
+                }
+
+                if direct, let parameter = subject as? TypeParameterSymbol {
+                    SilGen.require(&requirements, parameter, proto.originalDefinition)
+                }
+            }
+        }
+
+        var sameTypes: SameTypeRequirement[>..] = symbol.sameTypeRequirements
+        if let declared = extended {
+            sameTypes.append(contentsOf: declared.sameTypeRequirements)
+        }
+
+        for requirement in sameTypes {
+            if !SilGen.sameTypeSide(requirement.left, own) || !SilGen.sameTypeSide(requirement.right, own) {
+                return (shape: none, refused: "a 'where' clause")
+            }
+        }
+
+        let asThemselves = SilGen.opaqueParametersAsThemselves(symbol)
+        let passable = { (type: TypeSymbol) -> Bool in
+            let read = asThemselves.isEmpty ? type : SilGen.substitute(asThemselves, type)
+            return !SilGen.mentions(read, own) || SilGen.isHeld(read, own)
+        }
+
+        for parameter in symbol.parameters {
+            let parameterType = asThemselves.isEmpty ? parameter.type : SilGen.substitute(asThemselves, parameter.type)
+
+            // 'using generator: inout G' is the address of the caller's
+            // storage, as any inout parameter is. So is an array of them:
+            // the buffer's reference, the same whatever they are.
+            let inoutOwn = (parameter.modifier == .InOut || parameter.modifier == .Out) && SilGen.isHeld(parameterType, own) && !(parameterType is MetatypeTypeSymbol)
+            var takenGeneric = false
+            if let taken = SilGen.function(parameterType) {
+                takenGeneric = SilGen.isGenericFunction(taken, own)
+            }
+
+            let plainModifier = parameter.modifier == .None || parameter.modifier == .In || parameter.modifier == .Consuming
+            if !passable(parameterType) && !takenGeneric || SilGen.mentions(parameterType, own) && !inoutOwn && (parameter.isByReference || !plainModifier) {
+                return (shape: none, refused: "the parameter '\(parameter.name): \(parameter.type.toDisplayString())'")
+            }
+        }
+
+        // An error of a type parameter's type, or an associated type's,
+        // 'throws(S.Failure)', is written where the caller says.
+        var givenGeneric = false
+        if let given = SilGen.function(SilGen.substitute(asThemselves, symbol.returnType)) {
+            givenGeneric = SilGen.isGenericFunction(given, own)
+        }
+
+        var thrownRefused = false
+        if let thrown = symbol.thrownType {
+            let canonicalThrown = compilation.canonicalType(symbol, thrown)
+            thrownRefused = SilGen.mentions(canonicalThrown, own)
+                && (!SilGen.isHeld(canonicalThrown, own) || canonicalThrown is MetatypeTypeSymbol || canonicalThrown is ArrayTypeSymbol)
+        }
+
+        if !passable(symbol.returnType) && !givenGeneric || thrownRefused {
+            return (shape: none, refused: "the result '\(symbol.returnType.toDisplayString())'")
+        }
+
+        return (shape: GenericShape(own, requirements), refused: none)
+    }
+
+    /// An abstract class's method, which a stub stands for.
+    static fn isAbstractMethod(_ symbol: FunctionSymbol) -> Bool {
+        guard symbol.isAbstract, let owner = SilGen.owner(symbol) else {
+            return false
+        }
+
+        return owner.typeKind == .Class
+    }
+
+    /// A static member of a generic class, struct or union — a method or a
+    /// property's accessor — whose signature names none of its type's type
+    /// parameters: compiled once without their metadata, which nothing it
+    /// does needs ('bodyAllows' checks its body).
+    static fn isIndependentStatic(_ symbol: FunctionSymbol, _ owner: NamedTypeSymbol) -> Bool {
+        if owner.typeKind != .Class && owner.typeKind != .Struct && owner.typeKind != .Union || owner.typeParameters.isEmpty || owner.extendedArray != none
+            || owner.extendedOptional != none {
+            return false
+        }
+
+        var isStaticMember = symbol.isStatic && symbol.functionKind == .Ordinary
+        if symbol.functionKind == .Accessor, let property = symbol.containingSymbol as? FieldSymbol, property.isStatic {
+            isStaticMember = true
+        }
+
+        if !isStaticMember {
+            return false
+        }
+
+        if symbol.parameters.contains(where: { SilGen.mentions($0.type, owner.typeParameters) }) || SilGen.mentions(symbol.returnType, owner.typeParameters) {
+            return false
+        }
+
+        guard let thrown = symbol.thrownType else {
+            return true
+        }
+
+        return !SilGen.mentions(thrown, owner.typeParameters)
+    }
+
+    /// Whether a body names any of its type's type parameters but as the
+    /// type a static member is called on ('Task.yield()').
+    static fn namesOwnerParameters(_ node: BoundNode, _ owner: NamedTypeSymbol) -> Bool {
+        if node is BoundTypeExpression {
+            return false
+        }
+
+        if let expression = node as? BoundExpression, SilGen.mentions(expression.type, owner.typeParameters) {
+            return true
+        }
+
+        if let declaration = node as? BoundLocalDeclaration, SilGen.mentions(declaration.local.type, owner.typeParameters) {
+            return true
+        }
+
+        return node.children.contains(where: { SilGen.namesOwnerParameters($0, owner) })
+    }
+
+    /// Whether a body names one of its type's type parameters itself as a
+    /// type — 'T.kind()', 'T.self' — or in the type a static property is
+    /// read on — 'MemoryLayout<T>.stride' (#472) — which only its metadata
+    /// can answer. A property of its own type read bare, its parameters
+    /// standing for themselves, is not one.
+    static fn namesOwnerParameterAsType(_ node: BoundNode, _ owner: NamedTypeSymbol) -> Bool {
+        if let typeExpression = node as? BoundTypeExpression, let parameter = typeExpression.referencedType as? TypeParameterSymbol,
+            owner.typeParameters.contains(where: { $0 === parameter }) {
+            return true
+        }
+
+        if let access = node as? BoundFieldAccess, access.receiver == none {
+            let read = access.substitution
+            if read.parameters.contains(where: { (p: TypeParameterSymbol) -> Bool in
+                let given = read.apply(p)
+                return given !== p && SilGen.mentions(given, owner.typeParameters)
+            }) {
+                return true
+            }
+        }
+
+        if let call = node as? BoundCall, call.receiver == none {
+            let substitution = call.substitution
+            if substitution.parameters.contains(where: { (p: TypeParameterSymbol) -> Bool in
+                guard let bound = substitution.apply(p) as? TypeParameterSymbol else {
+                    return false
+                }
+
+                return owner.typeParameters.contains(where: { $0 === bound })
+            }) {
+                return true
+            }
+        }
+
+        return node.children.contains(where: { SilGen.namesOwnerParameterAsType($0, owner) })
+    }
+
+    /// A function as SABLE_GENERICS_TRACE names it: an accessor by its type
+    /// and property, 'Sable.Core.FloatingPoint.isNaN.get'.
+    fn traceName(_ symbol: FunctionSymbol) -> String {
+        if symbol.functionKind == .Accessor, let property = symbol.containingSymbol as? FieldSymbol, let owner = SilGen.owner(symbol) {
+            return "\(SilGen.qualifiedName(owner.originalDefinition)).\(property.name).\(isGetter(symbol) ? "get" : "set")"
+        }
+
+        if symbol.functionKind == .Accessor || symbol.functionKind == .Subscript, let subscripted = SilGen.owner(symbol) {
+            return "\(SilGen.qualifiedName(subscripted.originalDefinition)).subscript.\(symbol.functionKind == .Subscript ? "get" : symbol.name)"
+        }
+
+        return SilGen.qualifiedName(symbol)
+    }
+
+    /// A value type's initialiser — a generic struct's or union's, an
+    /// array's or an optional's, one generic over type parameters of its
+    /// own, a protocol extension's: it builds self in a slot of its own and
+    /// returns it, as a static member that returns Self does.
+    static fn isValueInitializer(_ symbol: FunctionSymbol) -> Bool {
+        guard symbol.functionKind == .Initializer, !symbol.isSynthesized, let owner = SilGen.owner(symbol)?.originalDefinition else {
+            return false
+        }
+
+        return owner.typeKind != .Class && owner.typeKind != .Actor
+    }
+
+    /// An operator a generic type, or an extension of an optional or an
+    /// array, declares with a body: a static member of it.
+    static fn isOwnOperator(_ symbol: FunctionSymbol) -> Bool {
+        guard symbol.functionKind == .Operator, let owner = SilGen.owner(symbol)?.originalDefinition, owner.typeKind != .Protocol else {
+            return false
+        }
+
+        return !owner.typeParameters.isEmpty || owner.extendedArray != none || owner.extendedOptional != none
+    }
+
+    /// What a call of a function gives: its result, or what an initialiser
+    /// makes; none for one of no type.
+    static fn resultOf(_ symbol: FunctionSymbol) -> TypeSymbol? => symbol.functionKind == .Initializer ? SilGen.selfType(symbol, TypeSubstitution.empty) : symbol.returnType
+
+    /// The extension a member is in: itself, or the property or subscript
+    /// it is an accessor of.
+    static fn extensionOf(_ symbol: FunctionSymbol) -> ExtensionSymbol? {
+        if let extended = symbol.containingSymbol as? ExtensionSymbol {
+            return extended
+        }
+
+        if let property = symbol.containingSymbol as? FieldSymbol {
+            return property.containingSymbol as? ExtensionSymbol
+        }
+
+        if let subscriptSymbol = symbol.containingSymbol as? FunctionSymbol, subscriptSymbol.functionKind == .Subscript {
+            return subscriptSymbol.containingSymbol as? ExtensionSymbol
+        }
+
+        return none
+    }
+
+    /// A subscript's getter — the subscript itself, when it has only a body
+    /// — or its setter: compiled once as a method is, its indices its
+    /// parameters (and the value stored, the setter's last).
+    fn isSubscriptAccessor(_ symbol: FunctionSymbol) -> Bool {
+        if symbol.functionKind == .Subscript, let getter = subscriptGetter(symbol), getter === symbol {
+            return true
+        }
+
+        guard symbol.functionKind == .Accessor, let subscriptSymbol = symbol.containingSymbol as? FunctionSymbol, subscriptSymbol.functionKind == .Subscript else {
+            return false
+        }
+
+        if let getter = subscriptGetter(subscriptSymbol), getter === symbol {
+            return true
+        }
+
+        if let setter = subscriptSetter(subscriptSymbol), setter === symbol {
+            return true
+        }
+
+        return false
+    }
+
+    /// A computed property's getter: compiled once as a method of no
+    /// parameters is.
+    fn isGetter(_ symbol: FunctionSymbol) -> Bool {
+        guard symbol.functionKind == .Accessor, let property = symbol.containingSymbol as? FieldSymbol, let getter = getterOf(property) else {
+            return false
+        }
+
+        return getter === symbol
+    }
+
+    /// Its setter: compiled once as a method of the new value is, which
+    /// changes self.
+    fn isSetter(_ symbol: FunctionSymbol) -> Bool {
+        guard symbol.functionKind == .Accessor, let property = symbol.containingSymbol as? FieldSymbol else {
+            return false
+        }
+
+        if let setter = setterOf(property), setter === symbol {
+            return true
+        }
+
+        return symbol.name == "willSet" || symbol.name == "didSet"
+    }
+
+    /// A side of a same-type requirement unspecialised code can read: a
+    /// type parameter, an associated type read through one, or a type that
+    /// mentions none.
+    static fn sameTypeSide(_ type: TypeSymbol, _ own: TypeParameterSymbol[>..]) -> Bool {
+        if !SilGen.mentions(type, own) {
+            return true
+        }
+
+        if let parameter = type as? TypeParameterSymbol, own.contains(where: { $0 === parameter }) {
+            return true
+        }
+
+        return SilGen.isAssociatedOf(type, own) || SilGen.isHeld(type, own) && !(type is MetatypeTypeSymbol)
+    }
+
+    /// A body that is one call of a protocol's requirement, given the
+    /// function's parameters as they are.
+    static fn isForwarder(_ body: BoundBlock) -> Bool {
+        guard body.statements.count == 1 else {
+            return false
+        }
+
+        let statement = body.statements[0]
+        var value: BoundExpression? = none
+        if let returned = statement as? BoundReturn {
+            value = returned.value
+        } else if let expressionStatement = statement as? BoundExpressionStatement {
+            value = expressionStatement.expression
+        }
+
+        guard let call = value as? BoundCall, let proto = call.function.containingSymbol as? NamedTypeSymbol, proto.typeKind == .Protocol else {
+            return false
+        }
+
+        if let receiver = call.receiver, !(receiver is BoundTypeExpression) {
+            return false
+        }
+
+        return call.arguments.count > 0 && call.arguments.allSatisfy({ $0 is BoundParameterAccess })
+    }
+
+    /// A function's body, bound: as it is written, or the one '@derive'
+    /// made. The C# asks the compilation for the body the compiler wrote
+    /// (GetWrittenBody): here the file's model has it.
+    fn bodyOf(_ symbol: FunctionSymbol, _ syntax: SyntaxNode, _ model: SemanticModel) -> BoundBlock? {
+        if let derived = compilation.getDerivedBody(symbol) {
+            return derived
+        }
+
+        if let written = model.getWrittenBody(symbol) {
+            return written
+        }
+
+        if let inherited = compilation.getInheritedInitializerBody(symbol) {
+            return inherited
+        }
+
+        return bodyModel(model, syntax).getBoundNode(syntax) as? BoundBlock
+    }
+
+    /// The syntax of a node as a trace or a refusal quotes it: on one line.
+    static fn quoted(_ node: BoundNode) -> String => node.syntax.text.trimmed().replacing("\r\n", with: " ").replacing("\n", with: " ").replacing("\r", with: " ")
+
+    fn bodyAllows(_ symbol: FunctionSymbol, _ shape: GenericShape) -> Bool {
+        let declaration = declarationsBySymbol[symbol]!
+        if SilGen.isAbstractMethod(symbol) {
+            describes[symbol] = false
+            debugDescribes[symbol] = false
+            return true
+        }
+
+        guard let body = bodyOf(symbol, declaration.syntax, declaration.model) else {
+            return false
+        }
+
+        // A function that only hands its parameters to a requirement —
+        // 'sin(x) => T.sin(x)' — stays specialised: each copy is the
+        // requirement's witness called directly, which becomes an intrinsic
+        // or a library call where the type is known, and costs nothing.
+        if !opening && SilGen.isForwarder(body) {
+            refusals[symbol] = "it only hands its parameters to a requirement, so it is copied for each type"
+            if SilGen.tracesGenerics {
+                SilGen.trace("specialised \(traceName(symbol)): a forwarder to a requirement")
+            }
+
+            return false
+        }
+
+        // One that names its type's type parameters is given their metadata
+        // after all: it stays specialised.
+        if let independentOwner = SilGen.owner(symbol)?.originalDefinition, SilGen.isIndependentStatic(symbol, independentOwner), SilGen.namesOwnerParameters(body, independentOwner),
+            !shape.parameters.contains(where: { p in
+                independentOwner.typeParameters.contains(where: { $0 === p })
+            }) {
+            if SilGen.tracesGenerics {
+                SilGen.trace("specialised \(traceName(symbol)): a static member naming its type's type parameters")
+            }
+
+            return false
+        }
+
+        let checker = ShapeChecker(self, shape, symbol)
+        var initialValues: BoundExpression[>..] = []
+        if SilGen.isValueInitializer(symbol) || isClassInitializer(symbol), let built = SilGen.owner(symbol) {
+            for member in built.originalDefinition.members {
+                if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, field.hasInitializer, let value = fieldInitializer(field) {
+                    initialValues.append(value)
+                }
+            }
+        }
+
+        if initialValues.allSatisfy({ checker.allows($0, false) }) && checker.allows(body, false) {
+            describes[symbol] = checker.describes
+            debugDescribes[symbol] = checker.debugDescribes
+            if SilGen.tracesGenerics {
+                SilGen.trace("unspecialised \(traceName(symbol))")
+            }
+
+            return true
+        }
+
+        if let why = checker.refused {
+            refusals[symbol] = "'\(SilGen.quoted(why))' in its body"
+        }
+
+        // Why each function that could be is not, for whoever is widening
+        // what can be.
+        if SilGen.tracesGenerics, let refused = checker.refused {
+            let detailed = Environment.variable("SABLE_GENERICS_TRACE") == "2"
+            var detail = ""
+            if detailed, let expression = refused as? BoundExpression {
+                detail = " : \(expression.type.toDisplayString()) (\(type(of: expression.type).name))"
+                if let conversion = expression as? BoundConversion {
+                    // TODO(#496): the C# writes the conversion's kind here
+                    // (src/Sable.SIL/SilGen.Unspecialised.cs:1397).
+                    detail += " of \(type(of: conversion.operand).name) \(conversion.operand.type.toDisplayString())"
+                }
+            }
+
+            SilGen.trace("specialised \(traceName(symbol)): \(type(of: refused).name) \(detailed ? "\(checker.refusedAt)" : "") '\(SilGen.quoted(refused))'\(detail)")
+        }
+
+        return false
+    }
+
+    /// The instance of a generic function that serves every type: its own
+    /// parameters, a type parameter's opaque, then where a result of one
+    /// goes, each type parameter's metadata and each of their witness
+    /// tables.
+    fn unspecialisedInstance(_ symbol: FunctionSymbol, _ shape: GenericShape, _ at: SyntaxNode) -> (name: String, type: FunctionType)? {
+        let name = "\(names[symbol]!)$generic"
+        if let existing = instances[name] {
+            return (name: name, type: existing)
+        }
+
+        let mark = enterOpaque(shape)
+        let context = enterAssociatedContext(symbol)
+        let made = signatureOf(symbol, at, SilGen.opaqueParametersAsThemselves(symbol))
+        leaveAssociatedContext(context)
+        leaveOpaque(mark)
+        guard let signature = made else {
+            return none
+        }
+
+        // A result of a type parameter's type is written where the caller
+        // says, before the hidden parameters.
+        var hidden: SilType[>..] = []
+        for _ in 0..<shape.parameters.count {
+            hidden.append(SilType.metadata)
+        }
+
+        for _ in 0..<shape.requirements.count {
+            hidden.append(SilType.witnessTable)
+        }
+
+        var result = signature.result
+        if SilType.isIndirect(result) {
+            hidden.insert(SilType.address(result), at: 0)
+            result = SilType.unit
+        }
+
+        // So is an error of one, which is thrown as that address.
+        var thrown = signature.thrown
+        if let error = thrown, SilType.isIndirect(error) {
+            let address = SilType.address(error)
+            thrown = address
+            hidden.insert(address, at: SilType.isIndirect(signature.result) ? 1 : 0)
+        }
+
+        // An initialiser borrows what it is given, as any function compiled
+        // once does; a 'consuming' parameter is the callee's, as it is
+        // specialised (#342).
+        let selfCount = SilGen.hasSelf(symbol) ? 1 : 0
+        var owned: Bool[>..] = []
+        if !signature.owned.isEmpty && !SilGen.isValueInitializer(symbol) && !isClassInitializer(symbol) && symbol.parameters.contains(where: { $0.modifier == .Consuming }) {
+            for i in 0..<signature.owned.count {
+                owned.append(signature.owned[i] && i >= selfCount && symbol.parameters[i - selfCount].modifier == .Consuming)
+            }
+
+            for _ in 0..<hidden.count {
+                owned.append(false)
+            }
+        }
+
+        var parameters = signature.parameters
+        parameters.append(contentsOf: hidden)
+        let type = FunctionType(parameters, result, thrown: thrown, owned: owned, isAsync: signature.isAsync)
+        instances[name] = type
+        instanceOrigins[name] = (symbol: symbol, substitution: SilGen.opaqueParametersAsThemselves(symbol), requester: loweringInstance)
+        unspecialised[name] = (symbol: symbol, shape: shape)
+
+        // A library's, compiled in its archive: called there, its body not
+        // bound. An optimised build copies in the inlinable ones from the
+        // library's interface, to specialise (LibraryInterface.linkInlinable).
+        // A specialised build's archive has what its own code called, if
+        // any.
+        if generics == .Unspecialised, let library = compiledBy(symbol), library.functions[names[symbol]!] != none {
+            externalSignatures[name] = { type }
+            return (name: name, type: type)
+        }
+
+        pending.enqueue((symbol: symbol, name: name, type: type, substitution: SilGen.opaqueParametersAsThemselves(symbol)))
+        if isClassInitializer(symbol), let madeClass = SilGen.owner(symbol), !madeClass.typeParameters.isEmpty {
+            genericDeinitThunk(madeClass.originalDefinition, at)
+            superclassAccessor(madeClass.originalDefinition)
+        }
+
+        return (name: name, type: type)
+    }
+}

@@ -1,0 +1,789 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Unspecialised.cs, lines 1-614: unspecialised
+// generic code (#297, docs/06 §6.2), its modes, its opaque types and their
+// associated types' metadata, what a generic function takes compiled once
+// (GenericShape, UnspecialisedShape) and the protocols a witness table
+// serves. Lines 616-1058 are SilGenShapes.sb, 1060-1401 and 2290-2354
+// SilGenSignatures.sb, 1403-2288 (the ShapeChecker) SilGenShapeChecker.sb
+// and SilGenShapeCheckerUses.sb. GenericsMode, ParseGenerics and
+// '_generics' are in SilGen.sb; the fields of this part are in SilGen.sb's
+// 'SilGen.Unspecialised.cs' section.
+//
+// A generic function compiled once for every type, as Swift compiles one.
+// A value of a type parameter's type is an OpaqueType, held indirectly in
+// storage the type's metadata sizes at run time: a parameter is borrowed
+// where its caller holds it, a result written where its caller says; the
+// function takes each type parameter's metadata, and a witness table for
+// each protocol it is constrained to, after its own parameters. A
+// requirement is called through the table's entries in the generic calling
+// convention (SilWitnessTable.genericEntries), which take the value where
+// it is and Self's metadata.
+//
+// A function is compiled this way when the build asks for it
+// (GenericsMode.Unspecialised) and every use it makes of a type parameter
+// is one it can serve (ShapeChecker): values of the type parameter itself,
+// passed, stored, returned, compared by metatype, written out, given to a
+// requirement of its protocols or to another such function, a closure over
+// them among them, an async function's awaits among them (its frame keeps
+// the metadata, AsyncLowering). Anything else — a slice of 'T', a method of
+// a generic class — is still specialised for its type arguments, so a
+// program builds either way.
+//
+// Where the types are known, a call stores each argument of a type
+// parameter's type in a slot of its frame and passes its address, and gives
+// a slot for the result; inside unspecialised code, values are passed on
+// where they are.
+//
+// The C#'s 'using (Opaque(shape))' and 'using (AssociatedContext(symbol))'
+// are 'enterOpaque' / 'leaveOpaque' and 'enterAssociatedContext' /
+// 'leaveAssociatedContext' ('opaque' and 'associatedContext' are the
+// fields); 'UseGenerics' and 'UseOptimised' give back what was in force,
+// which the caller sets again.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+
+/// What an unspecialised function takes besides its own parameters: a
+/// metadata for each type parameter, then a witness table for each
+/// protocol one is constrained to, in this order.
+public final class GenericShape {
+    public let parameters: TypeParameterSymbol[>..]
+
+    /// The tables, in order. Not one of Sendable's, which asks nothing of a
+    /// type at run time, and is met by what one is made of: no record says
+    /// which types do.
+    public let requirements: (parameter: TypeParameterSymbol, proto: NamedTypeSymbol)[>..]
+
+    public init(_ parameters: TypeParameterSymbol[>..], _ requirements: (parameter: TypeParameterSymbol, proto: NamedTypeSymbol)[>..]) {
+        self.parameters = parameters
+        var tabled: (parameter: TypeParameterSymbol, proto: NamedTypeSymbol)[>..] = []
+        for requirement in requirements {
+            if !SilGen.isMarker(requirement.proto) {
+                tabled.append(requirement)
+            }
+        }
+
+        self.requirements = tabled
+    }
+
+    public fn protocolsOf(_ parameter: TypeParameterSymbol) -> NamedTypeSymbol[>..] {
+        var found: NamedTypeSymbol[>..] = []
+        for requirement in requirements {
+            if requirement.parameter === parameter {
+                found.append(requirement.proto)
+            }
+        }
+
+        return found
+    }
+}
+
+extension SilGen {
+    /// Lowers with this mode, on this code path and what it calls, until
+    /// the mode given back is set again.
+    public static fn useGenerics(_ mode: GenericsMode?) -> GenericsMode? {
+        let before = SilGen.ambientGenerics
+        SilGen.ambientGenerics = mode
+        return before
+    }
+
+    /// 'SABLE_GENERICS_TRACE': says of each generic function which way it
+    /// was compiled and why, and each instance made for known types.
+    static var tracesGenerics: Bool => (Environment.variable("SABLE_GENERICS_TRACE") ?? "").count > 0
+
+    /// Writes a line of 'SABLE_GENERICS_TRACE' to standard error.
+    static fn trace(_ line: String) {
+        var standardError = StandardError()
+        standardError.write(line + "\n")
+    }
+
+    /// Lowers for an optimised build, or not, until what is given back is
+    /// set again: one keeps the functions its generic types store in the
+    /// convention of their types (StoredFunctionType), as the
+    /// specialisation pass would otherwise convert them at each use.
+    public static fn useOptimised(_ optimised: Bool) -> Bool {
+        let before = SilGen.ambientOptimised
+        SilGen.ambientOptimised = optimised
+        return before
+    }
+
+    /// Whether generic code compiled once is made: in an unspecialised
+    /// build, or once a call has opened a Type.
+    var compilesOnce: Bool => generics == .Unspecialised || opening
+
+    /// Notes that a call opens a Type: from now on, generic code is compiled
+    /// once where it is called so.
+    fn noteOpening() {
+        opening = true
+    }
+
+    /// Makes the type parameters of a shape opaque, until 'leaveOpaque' is
+    /// given what this gives back (the C#'s 'Opaque', a 'using' handle).
+    fn enterOpaque(_ shape: GenericShape) -> Int {
+        let count = opaque.count
+        opaque.append(contentsOf: shape.parameters)
+        return count
+    }
+
+    fn leaveOpaque(_ count: Int) {
+        while opaque.count > count {
+            _ = opaque.removeLast()
+        }
+    }
+
+    /// True for a type parameter of the unspecialised code being lowered,
+    /// or an associated type read through one.
+    fn isOpaque(_ type: TypeSymbol) -> Bool {
+        if let parameter = type as? TypeParameterSymbol, opaque.contains(where: { $0 === parameter }) {
+            return true
+        }
+
+        if SilGen.isAssociatedOf(type, opaque) {
+            return true
+        }
+
+        if let unionType = type as? StructuralUnionTypeSymbol {
+            return unionType.cases.allSatisfy({ self.isOpaque($0) })
+        }
+
+        return false
+    }
+
+    /// Between the names of the members of a union of opaque types, in its
+    /// own.
+    public static var unionName: String => "__or__"
+
+    /// True for an associated type read through one of the type parameters
+    /// — 'S.Element', 'C.Iter.Element' — or, inside a protocol extension
+    /// generic over its 'Self', named bare ('Element', Self's): what
+    /// unspecialised code knows only by the metadata the table of its
+    /// base's conformance binds it to.
+    static fn isAssociatedOf(_ type: TypeSymbol, _ parameters: TypeParameterSymbol[>..]) -> Bool {
+        if parameters.isEmpty {
+            return false
+        }
+
+        if let member = type as? DependentMemberTypeSymbol {
+            if let root = member.baseType as? TypeParameterSymbol, parameters.contains(where: { $0 === root }) {
+                return true
+            }
+
+            return SilGen.isAssociatedOf(member.baseType, parameters)
+        }
+
+        if let associated = type as? TypeParameterSymbol {
+            return SilGen.associatedSelf(associated, parameters) != none
+        }
+
+        return false
+    }
+
+    /// The Self among the type parameters, of a protocol that has this
+    /// associated type, for one named bare; none for any other type
+    /// parameter.
+    static fn associatedSelf(_ associated: TypeParameterSymbol, _ parameters: TypeParameterSymbol[>..]) -> TypeParameterSymbol? {
+        guard let declaring = associated.containingSymbol as? NamedTypeSymbol, declaring.typeKind == .Protocol else {
+            return none
+        }
+
+        let definition = declaring.originalDefinition
+        if let selfParameter = definition.selfTypeParameter, selfParameter === associated {
+            return none
+        }
+
+        if !definition.associatedTypes.contains(where: { $0 === associated }) {
+            return none
+        }
+
+        var i = parameters.count - 1
+        while i >= 0 {
+            let p = parameters[i]
+            if let owner = p.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol, let ownerSelf = owner.originalDefinition.selfTypeParameter, ownerSelf === p,
+                SilGen.protocolClosure([owner]).contains(where: { $0 === definition }) {
+                return p
+            }
+
+            i -= 1
+        }
+
+        return none
+    }
+
+    /// The name an opaque type has in SIL: a type parameter's own, an
+    /// associated type's its base's and its own, 'S.Element', and a
+    /// protocol extension's bare one Self's, 'Self.Element'.
+    fn opaqueName(_ type: TypeSymbol) -> String {
+        if let member = type as? DependentMemberTypeSymbol {
+            return "\(opaqueName(member.baseType)).\(member.associated.name)"
+        }
+
+        if let parameter = type as? TypeParameterSymbol {
+            if !opaque.contains(where: { $0 === parameter }), let selfParameter = SilGen.associatedSelf(parameter, opaque) {
+                return "\(selfParameter.name).\(parameter.name)"
+            }
+
+            return SilGen.parameterName(parameter)
+        }
+
+        if let unionType = type as? StructuralUnionTypeSymbol {
+            var names: String[>..] = []
+            for member in unionType.cases {
+                names.append(opaqueName(member))
+            }
+
+            return SilGen.sortedOrdinal(names).joined(separator: SilGen.unionName)
+        }
+
+        return type.name
+    }
+
+    /// Strings in ordinal order, as the C#'s StringComparer.Ordinal sorts.
+    static fn sortedOrdinal(_ strings: String[>..]) -> String[>..] {
+        var sorted = SortedSet<String>()
+        var repeated: Dictionary<String, Int> = [:]
+        for text in strings {
+            if !sorted.insert(text) {
+                repeated[text] = (repeated[text] ?? 0) + 1
+            }
+        }
+
+        var ordered: String[>..] = []
+        for text in sorted {
+            ordered.append(text)
+            for _ in 0..<(repeated[text] ?? 0) {
+                ordered.append(text)
+            }
+        }
+
+        return ordered
+    }
+
+    /// A type parameter's name in SIL: its own, or, for the one a 'some P'
+    /// parameter stands for, 'some1', 'some2', … in the order the
+    /// function's parameters have them.
+    static fn parameterName(_ parameter: TypeParameterSymbol) -> String => parameter.opaqueParameter == none ? parameter.name : "some\(-parameter.ordinal)"
+
+    /// A function's types as its code compiled once reads them: each 'some
+    /// P' parameter's as the type parameter standing for it
+    /// (FunctionSymbol.opaqueTypeParameters), which the substitution it is
+    /// lowered with maps to itself; and a type parameter a 'where' clause
+    /// says is another type ('extension Dictionary where Key == String') as
+    /// that type ('fixedParameters').
+    static fn opaqueParametersAsThemselves(_ symbol: FunctionSymbol) -> TypeSubstitution {
+        let known = SilGen.fixedParameters(symbol)
+        if symbol.opaqueTypeParameters.isEmpty && known.isEmpty {
+            return TypeSubstitution.empty
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for parameter in symbol.opaqueTypeParameters {
+            map[parameter] = parameter
+        }
+
+        for (key, value) in known {
+            map[key] = value
+        }
+
+        return TypeSubstitution(map)
+    }
+
+    /// The type parameters of a function, or of the type it is a member of,
+    /// that its 'where' clause, or its extension's, says are another type:
+    /// no parameter of its code compiled once, which reads each as the type
+    /// it is.
+    static fn fixedParameters(_ symbol: FunctionSymbol) -> Dictionary<TypeParameterSymbol, TypeSymbol> {
+        var requirements: SameTypeRequirement[>..] = symbol.sameTypeRequirements
+        if let extended = SilGen.extensionOf(symbol) {
+            requirements.append(contentsOf: extended.sameTypeRequirements)
+        }
+
+        if requirements.isEmpty {
+            return [:]
+        }
+
+        var all: TypeParameterSymbol[>..] = []
+        for parameter in SilGen.typeParametersOf(symbol) {
+            if let owner = parameter.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
+                continue
+            }
+
+            all.append(parameter)
+        }
+
+        var known: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        var order: TypeParameterSymbol[>..] = []
+        for requirement in requirements {
+            let left = requirement.left
+            let right = requirement.right
+
+            // 'S.Element == Element' makes the associated type the parameter
+            // (CanonicalType), not the parameter it.
+            if (left is TypeParameterSymbol || left is DependentMemberTypeSymbol) && (right is TypeParameterSymbol || right is DependentMemberTypeSymbol) {
+                continue
+            }
+
+            if let named = left as? TypeParameterSymbol, all.contains(where: { $0 === named }), known[named] == none {
+                var mentioned: TypeParameterSymbol[>..] = [named]
+                mentioned.append(contentsOf: order)
+                if !SilGen.mentions(right, mentioned) {
+                    known[named] = right
+                    order.append(named)
+                }
+
+                continue
+            }
+
+            if let other = right as? TypeParameterSymbol, all.contains(where: { $0 === other }), known[other] == none {
+                var mentioned: TypeParameterSymbol[>..] = [other]
+                mentioned.append(contentsOf: order)
+                if !SilGen.mentions(left, mentioned) {
+                    known[other] = left
+                    order.append(other)
+                }
+            }
+        }
+
+        return known
+    }
+
+    /// Reads associated types with the requirements in force inside a
+    /// declaration until 'leaveAssociatedContext' is given what this gives
+    /// back (the C#'s 'AssociatedContext', a 'using' handle).
+    fn enterAssociatedContext(_ context: Symbol?) -> Symbol? {
+        let before = associatedContext
+        associatedContext = context
+        return before
+    }
+
+    fn leaveAssociatedContext(_ before: Symbol?) {
+        associatedContext = before
+    }
+
+    /// How an unspecialised function finds the metadata of each associated
+    /// type its values have (SilFunction.associatedMetadata): each opaque
+    /// name it uses, 'S.Iter.Element', read one step at a time from its
+    /// root type parameter — each step an associated type of a protocol the
+    /// step before conforms to, found in the table of that conformance: one
+    /// the function is given, or the registry's.
+    fn associatedRecipes(_ function: SilFunction, _ symbol: Symbol, _ shape: GenericShape) {
+        var names = SortedSet<String>()
+
+        // A union may hold itself, in an array or a box of a case: each
+        // nominal type is looked through once (by name: a module has one
+        // type of a name).
+        var seen = Set<String>()
+        fn collect(_ given: SilType?) {
+            guard let type = given else {
+                return
+            }
+
+            if let nominal = type as? NominalType, !seen.insert(nominal.name) {
+                return
+            }
+
+            if let opaqueType = type as? OpaqueType {
+                if opaqueType.name.contains(character: '.') {
+                    _ = names.insert(opaqueType.name)
+                }
+            } else if let address = type as? AddressType {
+                collect(address.pointee)
+            } else if let array = type as? ArrayType {
+                collect(array.element)
+            } else if let slice = type as? SliceType {
+                collect(slice.element)
+            } else if let tuple = type as? TupleType {
+                for element in tuple.elements {
+                    collect(element)
+                }
+            } else if let enumType = type as? EnumType {
+                for enumCase in enumType.cases {
+                    collect(enumCase.payload)
+                }
+
+                for argument in enumType.typeArguments {
+                    collect(argument)
+                }
+            } else if let classType = type as? ClassType {
+                // A class's, whose metadata is made from its fields'.
+                for field in classType.fields {
+                    collect(field.type)
+                }
+
+                for argument in classType.typeArguments {
+                    collect(argument)
+                }
+            } else if let structType = type as? StructType {
+                for field in structType.fields {
+                    collect(field.type)
+                }
+
+                for argument in structType.typeArguments {
+                    collect(argument)
+                }
+            }
+        }
+
+        let opaqueMetadata = "opaque_metadata:"
+        for block in function.blocks {
+            for argument in block.arguments {
+                collect(argument.type)
+            }
+
+            for instruction in block.instructions {
+                if let builtin = instruction as? BuiltinInst, builtin.name.hasPrefix(opaqueMetadata) {
+                    _ = names.insert(String(builtin.name.dropFirst(opaqueMetadata.count)))
+                }
+
+                if instruction.hasResult {
+                    collect(instruction.type)
+                }
+
+                if let metadata = instruction as? MetadataInst {
+                    collect(metadata.described)
+                }
+            }
+        }
+
+        // A union's are its members'.
+        var unions: String[>..] = []
+        for name in names {
+            if name.contains(SilGen.unionName) {
+                unions.append(name)
+            }
+        }
+
+        for unionType in unions {
+            _ = names.remove(unionType)
+            for member in unionType.split(SilGen.unionName) {
+                if member.contains(character: '.') {
+                    _ = names.insert(member)
+                }
+            }
+        }
+
+        var made = Set<String>()
+        for name in names {
+            let steps = name.split(separator: '.')
+            guard let root = shape.parameters.first(where: { SilGen.parameterName($0) == steps[0] }) else {
+                continue
+            }
+
+            var current: TypeSymbol = root
+            var currentName = steps[0]
+            var i = 1
+            while i < steps.count {
+                let protocols = SilGen.protocolClosure(protocolsKnown(symbol, shape, current))
+                var associated: TypeParameterSymbol? = none
+                for proto in protocols {
+                    if let found = proto.associatedTypes.first(where: { $0.name == steps[i] }) {
+                        associated = found
+                        break
+                    }
+                }
+
+                guard let step = associated, let declaring = step.containingSymbol as? NamedTypeSymbol else {
+                    break
+                }
+
+                let stepName = "\(currentName).\(steps[i])"
+                if made.insert(stepName) {
+                    var table: String? = none
+                    var path: Int[>..] = []
+                    if current === root {
+                        for requirement in shape.requirements {
+                            if requirement.parameter === root, let found = FunctionLowering.basePathOf(requirement.proto, declaring.originalDefinition) {
+                                table = "$witnesses.\(SilGen.parameterName(requirement.parameter)).\(requirement.proto.name)"
+                                path = found
+                                break
+                            }
+                        }
+                    }
+
+                    let index = declaring.originalDefinition.associatedTypes.firstIndex(where: { $0 === step }) ?? -1
+                    function.associatedMetadata.append(SilAssociatedMetadata(stepName, currentName, SilGen.qualifiedName(declaring), index, table, path))
+                }
+
+                current = SilGen.associatedMember(current, step)
+                currentName = stepName
+                i += 1
+            }
+        }
+    }
+
+    /// 'Base.Associated' as the binder names it: bare inside its protocol,
+    /// else a dependent member.
+    static fn associatedMember(_ baseType: TypeSymbol, _ associated: TypeParameterSymbol) -> TypeSymbol {
+        if let selfParameter = baseType as? TypeParameterSymbol, let owner = selfParameter.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol,
+            let ownSelf = owner.originalDefinition.selfTypeParameter, ownSelf === selfParameter {
+            return associated
+        }
+
+        return DependentMemberTypeSymbol(baseType, associated)
+    }
+
+    /// The protocols a type of unspecialised code is known to conform to: a
+    /// type parameter's tables, and what its declaration's constraints and
+    /// 'where' clauses say.
+    fn protocolsKnown(_ context: Symbol, _ shape: GenericShape, _ type: TypeSymbol) -> NamedTypeSymbol[>..] {
+        var known: NamedTypeSymbol[>..] = []
+        if let parameter = type as? TypeParameterSymbol {
+            known.append(contentsOf: shape.protocolsOf(parameter))
+            if let owner = parameter.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol, let ownSelf = owner.originalDefinition.selfTypeParameter, ownSelf === parameter {
+                known.append(owner.originalDefinition)
+            }
+        }
+
+        for constraint in compilation.constraintsIn(context, type) {
+            for part in CompositionTypeSymbol.partsOf(constraint) {
+                if let proto = part as? NamedTypeSymbol, proto.typeKind == .Protocol, !known.contains(where: { $0 === proto.originalDefinition }) {
+                    known.append(proto.originalDefinition)
+                }
+            }
+        }
+
+        return known
+    }
+
+    /// A type as the same-type requirements in force where it is lowered
+    /// make it: 'S.Iter.Element' as 'S.Element'.
+    fn canonical(_ type: TypeSymbol) -> TypeSymbol {
+        if let unionType = type as? StructuralUnionTypeSymbol {
+            var cases: TypeSymbol[>..] = []
+            for member in unionType.cases {
+                cases.append(canonical(member))
+            }
+
+            return StructuralUnionTypeSymbol.create(cases)
+        }
+
+        if let context = associatedContext {
+            return compilation.canonicalType(context, SilGen.bare(type))
+        }
+
+        return type
+    }
+
+    /// An associated type of a protocol's own Self as the protocol's code
+    /// names it: 'Failure' for 'Self.Failure'.
+    static fn bare(_ type: TypeSymbol) -> TypeSymbol {
+        guard let member = type as? DependentMemberTypeSymbol else {
+            return type
+        }
+
+        let on = member.baseType
+        if let selfParameter = on as? TypeParameterSymbol, let owner = selfParameter.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol,
+            let ownSelf = owner.originalDefinition.selfTypeParameter, ownSelf === selfParameter {
+            return member.associated
+        }
+
+        let bareBase = SilGen.bare(on)
+        if bareBase !== on {
+            return DependentMemberTypeSymbol(bareBase, member.associated)
+        }
+
+        return type
+    }
+
+    /// Whether an unspecialised callee may write out a value of a type it
+    /// is given ('generic_describe'), and so needs that type's describer:
+    /// as its body says, or, for one still being decided — a recursion —
+    /// yes.
+    fn describesValues(_ callee: FunctionSymbol) -> Bool => (describes[callee] ?? true) || mayDescribe(callee)
+
+    /// A method a subclass may override, whatever its own body does; and an
+    /// initialiser of a class in a hierarchy or with a deinit, whose methods
+    /// are later given what they describe by the object's class.
+    fn mayDescribe(_ callee: FunctionSymbol) -> Bool {
+        guard SilGen.hierarchiesOnce, let owner = SilGen.owner(callee)?.originalDefinition, owner.typeKind == .Class || owner.typeKind == .Actor, !owner.typeParameters.isEmpty else {
+            return false
+        }
+
+        return SilGen.isVirtual(callee) && isInherited(owner)
+            || callee.functionKind == .Initializer && (isInherited(owner) || SilGen.superclassOf(owner) != none || SilGen.deinitOf(owner) != none)
+    }
+
+    fn debugDescribesValues(_ callee: FunctionSymbol) -> Bool => (debugDescribes[callee] ?? false) || mayDescribe(callee)
+
+    /// What a generic function takes compiled once for every type, or none
+    /// when it is specialised: when lowering is not unspecialised, or when
+    /// its signature or its body uses a type parameter in a way
+    /// unspecialised code cannot serve yet.
+    fn unspecialisedShape(_ symbol: FunctionSymbol) -> GenericShape? {
+        if !compilesOnce {
+            return none
+        }
+
+        if let known = shapes[symbol] {
+            return known
+        }
+
+        // A library's generic function: as the library compiled it, without
+        // binding its body — compiled once in its archive, or not at all. A
+        // specialised archive has none: what an opened call needs is made
+        // here.
+        if generics == .Unspecialised, let library = compiledBy(symbol) {
+            let name = names[symbol]!
+            var compiled: GenericShape? = none
+            if let describing = library.functions[name] {
+                compiled = signatureShape(symbol).shape
+                if compiled != none {
+                    describes[symbol] = describing
+                    debugDescribes[symbol] = library.debugDescribing?.contains(name) ?? false
+                }
+            }
+
+            _ = shapes.updateValue(compiled, forKey: symbol)
+            shapeOrder.append(symbol)
+            return compiled
+        }
+
+        let signature = signatureShape(symbol)
+        guard let shape = signature.shape else {
+            if let refused = signature.refused {
+                refusals[symbol] = refused
+                if SilGen.tracesGenerics {
+                    SilGen.trace("specialised \(traceName(symbol)): \(refused)")
+                }
+            }
+
+            _ = shapes.updateValue(none, forKey: symbol)
+            shapeOrder.append(symbol)
+            return none
+        }
+
+        // A function its own body reaches is taken to be one until its body
+        // says otherwise.
+        if !shaping.insert(symbol) {
+            return shape
+        }
+
+        let before = shapeOrder.count
+        let allowed = bodyAllows(symbol, shape)
+        _ = shaping.remove(symbol)
+
+        // What was decided while this one was taken to be unspecialised is
+        // decided again.
+        if !allowed {
+            var i = before
+            while i < shapeOrder.count {
+                _ = shapes.remove(shapeOrder[i])
+                i += 1
+            }
+
+            while shapeOrder.count > before {
+                _ = shapeOrder.removeLast()
+            }
+        }
+
+        let decided: GenericShape? = allowed ? shape : none
+        _ = shapes.updateValue(decided, forKey: symbol)
+        shapeOrder.append(symbol)
+        return allowed ? shape : none
+    }
+
+    /// The library whose archive compiled the generic functions of the file
+    /// declaring 'symbol', when that is not this unit's (SilUnit.libraries);
+    /// none otherwise.
+    fn compiledBy(_ symbol: FunctionSymbol) -> CompiledGenerics? {
+        guard let owner = unit, !owner.libraries.isEmpty, let declared = declarationsBySymbol[symbol], !owner.owns(declared.model.tree), names[symbol] != none else {
+            return none
+        }
+
+        for library in owner.libraries {
+            if library.covers(declared.model.tree) {
+                return library
+            }
+        }
+
+        return none
+    }
+
+    /// The largest unspecialised function, in SIL instructions, whose body
+    /// a library's interface offers other units to copy and specialise
+    /// without its being marked '@inline' or '@inlinable' (#297 stage 7).
+    public static var inlinableSize: Int => 120
+
+    /// Whether other units may copy a library's generic function compiled
+    /// once, to specialise it for the types they know: it says so
+    /// ('@inlinable', '@inline(always)'), or it is small and not
+    /// '@inline(never)'.
+    static fn isInlinable(_ symbol: FunctionSymbol, _ function: SilFunction) -> Bool {
+        if symbol.attribute("inlinable") != none {
+            return true
+        }
+
+        if let inline = symbol.attribute("inline") {
+            return inline.arguments.contains("always")
+        }
+
+        var size = 0
+        for block in function.blocks {
+            size += block.instructions.count
+        }
+
+        return size <= SilGen.inlinableSize
+    }
+
+    /// A protocol generic code reaches through a witness table: neither it
+    /// nor one it refines generic.
+    static fn isTabledProtocol(_ proto: NamedTypeSymbol) -> Bool {
+        if proto.typeKind != .Protocol || proto.isConstructed || proto.name == "AnyObject" {
+            return false
+        }
+
+        return SilGen.protocolClosure([proto]).allSatisfy({ $0.typeParameters.isEmpty }) && SilGen.bases(proto).allSatisfy({ !$0.isConstructed })
+    }
+
+    /// Sendable and PlainData, which have no witnesses: what a type is made
+    /// of meets them.
+    static fn isMarker(_ proto: NamedTypeSymbol) -> Bool {
+        guard proto.name == "Sendable" || proto.name == "PlainData", let moduleSymbol = proto.containingSymbol as? ModuleSymbol else {
+            return false
+        }
+
+        return moduleSymbol.name == "Sable.Core"
+    }
+
+    static fn bases(_ proto: NamedTypeSymbol) -> NamedTypeSymbol[>..] {
+        var found: NamedTypeSymbol[>..] = []
+        for base in proto.originalDefinition.baseTypes {
+            if let named = base as? NamedTypeSymbol, named.typeKind == .Protocol {
+                found.append(named)
+            }
+        }
+
+        return found
+    }
+
+    /// The protocols given, and every one they refine, each once.
+    static fn protocolClosure(_ roots: NamedTypeSymbol[>..]) -> NamedTypeSymbol[>..] {
+        var found: NamedTypeSymbol[>..] = []
+        var pendingProtocols: NamedTypeSymbol[>..] = []
+        var i = roots.count - 1
+        while i >= 0 {
+            pendingProtocols.append(roots[i].originalDefinition)
+            i -= 1
+        }
+
+        while !pendingProtocols.isEmpty {
+            let proto = pendingProtocols.removeLast()
+            if found.contains(where: { $0 === proto }) {
+                continue
+            }
+
+            found.append(proto)
+            let refined = SilGen.bases(proto)
+            var j = refined.count - 1
+            while j >= 0 {
+                pendingProtocols.append(refined[j].originalDefinition)
+                j -= 1
+            }
+        }
+
+        return found
+    }
+}

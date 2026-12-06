@@ -6,10 +6,6 @@ module Compiler.SIL
 // type a language type lowers to.
 //
 // Not ported yet, each marked TODO(#496) where the C# has it:
-// - Unspecialised code's types (SilGen.cs:2265-2303, 2318-2363;
-//   SilGen.Unspecialised.cs): type parameters held opaque, the payloads
-//   and fields a generic type keeps a function in (StoredFunctionType,
-//   StoredPayloadType), which give none in a specialised build.
 // - 'SIMD<T, n>' and 'SIMDMask<n>', which lower to a VectorType (Simd.cs),
 //   not in the SIL model yet: they have no SIL type.
 // - The size of an inline array (TypeLayout.InlineBytes), which refuses one
@@ -101,14 +97,59 @@ extension SilGen {
     /// size and no SIL type; nor has one with a member that has none, and
     /// every type begun while lowering it is taken back with it.
     public fn lower(_ type: TypeSymbol) -> SilType? {
-        // TODO(#496): in unspecialised code, a type parameter's type, an
-        // associated type read through one, and an array, optional, tuple,
-        // union or generic type of them (SilGen.cs:2265-2303,
-        // SilGen.Unspecialised.cs:127) are opaque. A specialised build has
-        // none, which is all the port makes.
-        let cached = types.lookup(type)
-        if cached.found {
-            return cached.silType
+        // In unspecialised code, a value of a type parameter's type is held
+        // indirectly (#297), and an array of them is a buffer of such
+        // values: neither kept, as the type parameter is one only while its
+        // code is lowered. An associated type read through one is too, by
+        // the name its class of same-type requirements reads it as — or the
+        // type they make it.
+        if !opaque.isEmpty && SilGen.isAssociatedOf(type, opaque) {
+            let canonicalType = canonical(type)
+            if !canonicalType.equals(type) {
+                return lower(canonicalType)
+            }
+        }
+
+        // A union of them, with what the requirements in force make one
+        // type collapsed.
+        if !opaque.isEmpty && type is StructuralUnionTypeSymbol {
+            let canonicalUnion = canonical(type)
+            if !canonicalUnion.equals(type) {
+                return lower(canonicalUnion)
+            }
+        }
+
+        if isOpaque(type) {
+            return OpaqueType(opaqueName(type))
+        }
+
+        if !opaque.isEmpty && SilGen.isArrayOf(type, opaque), let opaqueArray = type as? ArrayTypeSymbol {
+            guard let opaqueElement = lower(opaqueArray.elementType) else {
+                return none
+            }
+
+            return opaqueArray.arrayKind == .Slice ? SliceType(opaqueElement) : ArrayType(opaqueElement)
+        }
+
+        // An optional or a tuple of them: laid out at run time from its
+        // parts' metadata.
+        if !opaque.isEmpty && (type is OptionalTypeSymbol || type is TupleTypeSymbol) && SilGen.mentions(type, opaque) {
+            return lowerOpaqueAggregate(type)
+        }
+
+        // A generic type of them is laid out at run time, and found again by
+        // its name: not kept for the type, whose type parameters are opaque
+        // only while their code is lowered.
+        let mentionsOpaque = !opaque.isEmpty && SilGen.mentions(type, opaque)
+        if mentionsOpaque, let heldType = type as? NamedTypeSymbol, heldType.isConstructed, let named = silModule.findType(typeName(heldType)) {
+            return named
+        }
+
+        if !mentionsOpaque {
+            let cached = types.lookup(type)
+            if cached.found {
+                return cached.silType
+            }
         }
 
         if let constructed = type as? NamedTypeSymbol, constructed.isConstructed, let endless = endlessType(constructed) {
@@ -153,8 +194,54 @@ extension SilGen {
         }
 
         types.set(type, result)
+        if mentionsOpaque {
+            types.remove(type)
+        }
+
         lowered.append(type)
         return result
+    }
+
+    /// An optional or a tuple with a type parameter of unspecialised code
+    /// among its parts (#297), as it is held there: an
+    /// 'Optional$$opaque$T$' whose payload is opaque, laid out at run time
+    /// from its metadata; not kept for the type, which mentions a type
+    /// parameter that is opaque only while its code is lowered.
+    fn lowerOpaqueAggregate(_ type: TypeSymbol) -> SilType? {
+        if let tuple = type as? TupleTypeSymbol {
+            var elements: SilType[>..] = []
+            for element in tuple.elementTypes {
+                guard let loweredElement = lower(element) else {
+                    return none
+                }
+
+                elements.append(loweredElement)
+            }
+
+            return SilType.tuple(elements)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            guard let wrapped = lower(optional.underlyingType), wrapped != SilType.unit else {
+                return none
+            }
+
+            let name = "Optional$\(SilGen.sanitise(wrapped.description))"
+            if let existing = silModule.findType(name) as? EnumType {
+                return existing
+            }
+
+            // An optional move-only value is move-only too: a copy of it,
+            // destroyed, would run the value's deinit.
+            let enumType = EnumType(name)
+            enumType.isNoncopyable = SilGen.isMoveOnly(wrapped)
+            let payload: SilType? = wrapped
+            enumType.cases.append((name: "Some", payload: payload))
+            enumType.cases.append((name: "None", payload: none))
+            return silModule.addType(enumType)
+        }
+
+        return none
     }
 
     /// Why a copy of a generic type would be one of an endless series, or
@@ -586,10 +673,7 @@ extension SilGen {
             let structType = begin(named, made)
             let members = TypeSubstitution.forType(named)
             for field in SilGen.storedFields(named.originalDefinition) {
-                // TODO(#496): StoredFunctionType
-                // (src/Sable.SIL/SilGen.Unspecialised.cs:935) gives none but
-                // for unspecialised generics.
-                guard let fieldType = lower(members.apply(field.type)) else {
+                guard let fieldType = storedFunctionType(field) ?? lower(members.apply(field.type)) else {
                     return none
                 }
 
@@ -683,10 +767,7 @@ extension SilGen {
 
         let members = TypeSubstitution.forType(named)
         for field in SilGen.storedFields(named.originalDefinition) {
-            // TODO(#496): StoredFunctionType
-            // (src/Sable.SIL/SilGen.Unspecialised.cs:935) gives none but for
-            // unspecialised generics.
-            guard let fieldType = lower(members.apply(field.type)) else {
+            guard let fieldType = storedFunctionType(field) ?? lower(members.apply(field.type)) else {
                 return none
             }
 
@@ -734,10 +815,7 @@ extension SilGen {
             if unionCase.payload.count > 0 {
                 var parts: SilType[>..] = []
                 for field in unionCase.payload {
-                    // TODO(#496): StoredPayloadType
-                    // (src/Sable.SIL/SilGen.Unspecialised.cs:914) gives none
-                    // but for unspecialised generics.
-                    guard let part = lower(members.apply(field.type)) else {
+                    guard let part = storedPayloadType(named.originalDefinition, field.type) ?? lower(members.apply(field.type)) else {
                         return none
                     }
 

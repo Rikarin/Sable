@@ -126,18 +126,43 @@ extension SilGen {
                     isAbstract = true
                 }
 
+                // TODO(#496): a generic local function's instance
+                // (_localGenerics, LowerLocalFunction,
+                // src/Sable.SIL/SilGen.cs:1108) is not ported.
+                let generic = unspecialised[name]
                 if isAbstract {
                     abstractStub(symbol, name, next.type)
+                } else if generic == none && deinitThunk(symbol, name, next.type, next.substitution) {
+                    // An instance's deinit is the one compiled once.
                 } else if let declared = declarationsBySymbol[symbol] {
-                    // TODO(#496): a generic local function's instance
-                    // (LowerLocalFunction), an unspecialised instance's deinit
-                    // thunk (DeinitThunk, src/Sable.SIL/SilGen.Unspecialised.cs:838),
-                    // the trace of generic code copied (TracesGenerics), and
-                    // the opaque context and associated recipes of an
-                    // instance compiled once (src/Sable.SIL/SilGen.cs:1110-1134)
-                    // are not ported.
                     loweringInstance = name
-                    lowerBody(symbol, declared.syntax, declared.model, name, next.type, next.substitution)
+
+                    // Generic code this unit copies for types it knows: what
+                    // compiling generics once leaves.
+                    if SilGen.tracesGenerics && generics == .Unspecialised && generic == none {
+                        SilGen.trace("instance \(name) of \(traceName(symbol))")
+                    }
+
+                    if let compiledOnce = generic {
+                        let opaqueCount = enterOpaque(compiledOnce.shape)
+                        let context = enterAssociatedContext(symbol)
+                        lowerBody(symbol, declared.syntax, declared.model, name, next.type, next.substitution)
+                        if let made = silModule.find(name) {
+                            associatedRecipes(made, symbol, compiledOnce.shape)
+
+                            // A class's initialiser's other half, which
+                            // initialises the object.
+                            if let initialize = silModule.find(SilGen.initializerName(name)) {
+                                associatedRecipes(initialize, symbol, compiledOnce.shape)
+                            }
+                        }
+
+                        leaveAssociatedContext(context)
+                        leaveOpaque(opaqueCount)
+                    } else {
+                        lowerBody(symbol, declared.syntax, declared.model, name, next.type, next.substitution)
+                    }
+
                     loweringInstance = none
                 }
 
@@ -672,9 +697,11 @@ extension SilGen {
         instanceOrigins[name] = (symbol: symbol, substitution: substitution, requester: loweringInstance)
         requests[name] = at
 
-        // TODO(#496): an instance the library has in its archive is called
-        // there (CompiledBy, src/Sable.SIL/SilGen.cs:1651,
-        // SilGen.Unspecialised.cs:551).
+        // One the library has in its archive: called there.
+        if generics == .Unspecialised, let library = compiledBy(symbol), let prepared = library.prepared, prepared.contains(name) {
+            externalSignatures[name] = { type }
+            return (name: name, type: type)
+        }
 
         pending.enqueue((symbol: symbol, name: name, type: type, substitution: substitution))
         return (name: name, type: type)

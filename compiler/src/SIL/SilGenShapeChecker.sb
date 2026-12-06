@@ -1,0 +1,949 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Unspecialised.cs, lines 1403-1809: the
+// ShapeChecker, which says whether a generic function's body uses its type
+// parameters only as unspecialised code can serve (SilGenSignatures.sb's
+// 'bodyAllows' asks it). A nested class in the C#; a type of its own here,
+// whose second half (lines 1810-2288) is SilGenShapeCheckerUses.sb.
+//
+// The C#'s 'No()' records the caller's line ([CallerLineNumber]) for
+// SABLE_GENERICS_TRACE=2: here it is this file's line ('#line').
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// Whether a body uses its type parameters only as unspecialised code can
+/// serve: each expression of a type parameter's type (or its metatype's)
+/// is a parameter, a local, a call, a metatype or a choice between two;
+/// and what takes one is a declaration, an assignment to a local, a return,
+/// a statement, an interpolation, a metatype comparison, a requirement of
+/// the parameter's protocols, or a generic function that is unspecialised
+/// too, given the parameter itself.
+final class ShapeChecker {
+    let generator: SilGen
+    let shape: GenericShape
+    let checkedSymbol: FunctionSymbol
+    let own: TypeParameterSymbol[>..]
+
+    /// Maps each 'some P' parameter's type to the type parameter standing
+    /// for it.
+    let asThemselves: TypeSubstitution
+
+    /// The innermost node that kept the body from being unspecialised, for
+    /// SABLE_GENERICS_TRACE.
+    var refused: BoundNode? = none
+
+    /// Whether the body, or unspecialised code it calls, writes a value of a
+    /// type parameter's type out: its callers make describers.
+    var describes: Bool = false
+
+    /// Whether it writes one out with '?': its callers make debug
+    /// describers too.
+    var debugDescribes: Bool = false
+
+    /// How many closures compiled with the function the node being checked
+    /// is inside.
+    var closureDepth: Int = 0
+
+    /// The handlers of errors the node being checked is inside, a 'do' with
+    /// catches or a 'try?', and how many closures each is in.
+    var handlers: (node: BoundNode, depth: Int)[>..] = []
+
+    /// Which condition kept a call out, by its line, for
+    /// SABLE_GENERICS_TRACE=2.
+    var refusedAt: Int = 0
+
+    init(_ generator: SilGen, _ shape: GenericShape, _ checkedSymbol: FunctionSymbol) {
+        self.generator = generator
+        self.shape = shape
+        self.checkedSymbol = checkedSymbol
+        own = shape.parameters
+        asThemselves = SilGen.opaqueParametersAsThemselves(checkedSymbol)
+    }
+
+    var core: CoreTypes => generator.core
+
+    /// A type as the body's code compiled once reads it: a 'some P'
+    /// parameter's as its type parameter.
+    fn v(_ type: TypeSymbol) -> TypeSymbol => asThemselves.isEmpty ? type : SilGen.substitute(asThemselves, type)
+
+    fn mentions(_ type: TypeSymbol) -> Bool => SilGen.mentions(v(type), own)
+
+    fn isOwn(_ type: TypeSymbol) -> Bool {
+        let seen = v(type)
+        if let parameter = seen as? TypeParameterSymbol, own.contains(where: { $0 === parameter }) {
+            return true
+        }
+
+        if SilGen.isAssociatedOf(seen, own) {
+            return true
+        }
+
+        if let unionType = seen as? StructuralUnionTypeSymbol {
+            return unionType.cases.allSatisfy({ self.isOwn($0) })
+        }
+
+        return false
+    }
+
+    /// The protocols, with those they refine, a type parameter or an
+    /// associated type is known here to conform to.
+    fn known(_ type: TypeSymbol) -> NamedTypeSymbol[>..] => SilGen.protocolClosure(generator.protocolsKnown(checkedSymbol, shape, v(type)))
+
+    fn canonical(_ type: TypeSymbol) -> TypeSymbol {
+        if let unionType = v(type) as? StructuralUnionTypeSymbol {
+            var cases: TypeSymbol[>..] = []
+            for member in unionType.cases {
+                cases.append(canonical(member))
+            }
+
+            return StructuralUnionTypeSymbol.create(cases)
+        }
+
+        return generator.compilation.canonicalType(checkedSymbol, SilGen.bare(v(type)))
+    }
+
+    /// The members of a union, or the type itself.
+    static fn members(_ type: TypeSymbol) -> TypeSymbol[>..] {
+        if let unionType = type as? StructuralUnionTypeSymbol {
+            return unionType.cases
+        }
+
+        return [type]
+    }
+
+    /// Whether a requirement's type, read through the type it is called on,
+    /// is the type given, as the requirements in force here read both.
+    fn sameThrough(_ declared: TypeSymbol, _ proto: NamedTypeSymbol, _ on: TypeSymbol, _ given: TypeSymbol) -> Bool {
+        let throughType = SilGen.through(declared, proto, v(on))
+        return throughType.equals(v(given)) || canonical(throughType).equals(canonical(given))
+    }
+
+    /// Whether a call of a requirement whose type mentions Self or its
+    /// associated types gives or takes a value this function holds: each
+    /// part one of its type parameters, an associated type, or a type that
+    /// mentions neither.
+    fn heldThrough(_ declared: TypeSymbol, _ proto: NamedTypeSymbol, _ on: TypeSymbol) -> Bool => simple(canonical(SilGen.through(declared, proto, v(on))))
+
+    /// A type a value may have here: a type parameter, its metatype, or one
+    /// that mentions none.
+    fn simple(_ type: TypeSymbol) -> Bool {
+        if !mentions(type) || SilGen.isHeld(v(type), own) {
+            return true
+        }
+
+        guard let function = SilGen.function(v(type)) else {
+            return false
+        }
+
+        return SilGen.isGenericFunction(function, own)
+    }
+
+    fn isOwnArray(_ type: TypeSymbol) -> Bool => SilGen.isArrayOf(v(type), own)
+
+    fn allows(_ node: BoundNode, _ inClosure: Bool) -> Bool {
+        let allowed = allowsHere(node, inClosure)
+        if !allowed && refused == none {
+            refused = node
+        }
+
+        return allowed
+    }
+
+    /// Whether the code being checked may change the function's own self:
+    /// a closure may too, through the box they share.
+    var ownMutating: Bool => checkedSymbol.isMutating || SilGen.isValueInitializer(checkedSymbol)
+
+    /// A value of an expression's type, standing for whatever is stored
+    /// there.
+    fn standing(_ of: BoundExpression) -> BoundExpression => BoundParameterAccess(of.syntax, ParameterSymbol.synthetic("$stored", core.unit, of.type))
+
+    /// Whether a type is a class's or an actor's.
+    static fn isObject(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol else {
+            return false
+        }
+
+        return named.typeKind == .Class || named.typeKind == .Actor
+    }
+
+    /// Whether an expression is a place this code may change: a 'var', an
+    /// inout parameter, its own self, a stored field of one or of an object
+    /// it holds.
+    fn isPlace(_ given: BoundExpression?) -> Bool {
+        // Implicitly, its own self.
+        guard let place = given else {
+            return ownMutating
+        }
+
+        if let local = place as? BoundLocalAccess {
+            return local.local.isMutable
+        }
+
+        if let parameter = place as? BoundParameterAccess {
+            return parameter.parameter.modifier == .InOut
+        }
+
+        if place is BoundSelfAccess {
+            return ownMutating
+        }
+
+        // A subscript's element, and a computed property's value: read,
+        // changed and set.
+        if let element = place as? BoundIndexAccess, element.subscriptFunction != none {
+            return isPlace(element.receiver) && subscriptAllowed(element, none) && subscriptAllowed(element, standing(element))
+        }
+
+        if let property = place as? BoundFieldAccess {
+            let field = property.field
+            if !field.isStatic && field.isComputed && field.builtin == none, let setter = generator.setterOf(field) {
+                let of = property.receiver
+                var heldObject = false
+                if let receiver = of {
+                    heldObject = ShapeChecker.isObject(receiver.type)
+                }
+
+                return (heldObject || isPlace(of)) && propertyAllowed(property)
+                    && callAllowed(BoundCall(property.syntax, of, setter, [standing(property)], type: core.void))
+            }
+
+            if let on = property.receiver, !field.isStatic, !field.isComputed, field.builtin == none {
+                return propertyAllowed(property) && (ShapeChecker.isObject(on.type) ? produces(on) : isPlace(on))
+            }
+
+            return false
+        }
+
+        // What an optional holds, where it is: 'entries[i]!.value = v'.
+        if let unwrap = place as? BoundConversion, unwrap.isForceUnwrap {
+            if let index = unwrap.operand as? BoundIndexAccess, index.subscriptFunction == none, index.indices.count == 1, isOwnArray(index.receiver.type) {
+                return isPlace(index.receiver)
+            }
+
+            return isPlace(unwrap.operand)
+        }
+
+        return false
+    }
+
+    /// Whether a closure can be compiled with this function, in the generic
+    /// convention, over its metadata and tables (#297): one that captures
+    /// what it captures of a type parameter's type by value — a 'let', a
+    /// parameter, not a 'var' it shares, nor self — and is not inside
+    /// another.
+    fn closureAllowed(_ closure: BoundClosure) -> Bool {
+        if generator.compilation.getGenerator(closure.symbol) != none || mentions(closure.type) && !SilGen.isGenericFunction(v(closure.type), own) {
+            return false
+        }
+
+        if let function = closure.type as? FunctionTypeSymbol, let closureThrown = function.thrownType, mentions(canonical(closureThrown)) {
+            return false
+        }
+
+        // What it captures by value is what lowering finds held by value,
+        // its type parameters opaque.
+        let mark = generator.enterOpaque(shape)
+        let context = generator.enterAssociatedContext(checkedSymbol)
+        let captures = generator.capturesOf(closure)
+        generator.leaveAssociatedContext(context)
+        generator.leaveOpaque(mark)
+        return captures.allSatisfy({ self.captureAllowed($0) })
+    }
+
+    fn captureAllowed(_ capture: Capture) -> Bool {
+        if !mentions(capture.type) {
+            return true
+        }
+
+        var isSelf = false
+        var isValue = false
+        if case .SelfKey = capture.key {
+            isSelf = true
+        } else if case .Of(let symbol) = capture.key {
+            isValue = symbol is LocalSymbol || symbol is ParameterSymbol
+        }
+
+        let byValue = capture.kind == .Default || capture.kind == .ByValue
+        let held = SilGen.isHeld(v(capture.type), own)
+        var genericFunction = false
+        if let captured = SilGen.function(v(capture.type)) {
+            genericFunction = SilGen.isGenericFunction(captured, own)
+        }
+
+        if !capture.boxed && byValue && isValue && (held || genericFunction) {
+            return true
+        }
+
+        // A 'var' it shares, in a box laid out at run time, or an inout
+        // parameter or a 'self' it changes, kept in one for the call.
+        if capture.boxed && capture.kind == .Default && (isValue || isSelf) && held && !(capture.type is MetatypeTypeSymbol) {
+            return true
+        }
+
+        // Its self: an object, or a copy of a value.
+        return !capture.boxed && byValue && isSelf && held
+    }
+
+    /// Whether a member reached through a receiver of an optional's type is
+    /// reached through the optional, not as one of the optional's own.
+    fn reached(_ receiver: BoundExpression, _ member: Symbol) -> Bool {
+        if !(receiver.type is OptionalTypeSymbol) {
+            return false
+        }
+
+        if let owner = member.containingSymbol as? NamedTypeSymbol, owner.originalDefinition === core.optional {
+            return false
+        }
+
+        if let extended = member.containingSymbol as? ExtensionSymbol, extended.extendedType.extendedOptional != none {
+            return false
+        }
+
+        return true
+    }
+
+    /// The value an optional wraps, standing for it.
+    fn wrapped(_ receiver: BoundExpression) -> BoundExpression {
+        let type = (receiver.type as! OptionalTypeSymbol).underlyingType
+        return BoundParameterAccess(receiver.syntax, ParameterSymbol.synthetic("$chained", core.unit, type))
+    }
+
+    /// Whether a call's syntax reaches its callee through '?.'.
+    static fn isOptionalChain(_ syntax: SyntaxNode) -> Bool {
+        guard let invocation = InvocationExpressionSyntax.cast(syntax), let member = MemberAccessExpressionSyntax.cast(invocation.expression.node) else {
+            return false
+        }
+
+        return member.operatorToken.kind == SableKind.QuestionDotToken.raw
+    }
+
+    /// What a node reached through an optional, 'x?.member', is reached
+    /// from, and what it is of the value the optional wraps: as lowering
+    /// takes it apart (FunctionLowering.optionalChain). None for any other
+    /// node.
+    fn chained(_ node: BoundNode) -> (from: BoundExpression, through: BoundExpression)? {
+        if let access = node as? BoundFieldAccess, let from = access.receiver, let reachedType = access.type as? OptionalTypeSymbol, reached(from, access.field) {
+            let made = BoundFieldAccess(access.syntax, wrapped(from), access.field, type: access.flattensChain ? reachedType : reachedType.underlyingType)
+            return (from: from, through: made)
+        }
+
+        if let conversion = node as? BoundConversion, conversion.conversionKind == .OptionalWrap, let call = conversion.operand as? BoundCall, let from = call.receiver, reached(from, call.function) {
+            let made = BoundCall(call.syntax, wrapped(from), call.function, call.arguments, type: call.type)
+            made.substitution = call.substitution
+            return (from: from, through: made)
+        }
+
+        if let call = node as? BoundCall, let from = call.receiver, call.type is OptionalTypeSymbol, reached(from, call.function), ShapeChecker.isOptionalChain(call.syntax) {
+            let made = BoundCall(call.syntax, wrapped(from), call.function, call.arguments, type: call.type)
+            made.substitution = call.substitution
+            return (from: from, through: made)
+        }
+
+        return none
+    }
+
+    fn mentionsBinding(_ local: LocalSymbol, _ inClosure: Bool) -> Bool => mentions(local.type) && (inClosure || !simple(local.type))
+
+    fn allowsHere(_ node: BoundNode, _ givenInClosure: Bool) -> Bool {
+        var inClosure = givenInClosure
+        if let chain = chained(node) {
+            let nodeType = (node as! BoundExpression).type
+            if mentions(chain.from.type) || mentions(nodeType) {
+                return !inClosure && simple(chain.from.type) && simple(nodeType) && (!mentions(chain.from.type) || produces(chain.from)) && allows(chain.from, false)
+                    && allows(chain.through, false)
+            }
+        }
+
+        if let compiled = node as? BoundClosure, !inClosure, closureAllowed(compiled) {
+            closureDepth += 1
+            var allowed = true
+            for child in compiled.children {
+                if !allows(child, false) {
+                    allowed = false
+                    break
+                }
+            }
+
+            closureDepth -= 1
+            return allowed
+        }
+
+        if node is BoundClosure || node is BoundLocalFunction || node is BoundUnboundClosure {
+            inClosure = true
+        }
+
+        // A value given a callee's 'some P' parameter is the value, of the
+        // type it is: the call says what that type is.
+        if let opened = node as? BoundConversion, opened.conversionKind == .Existential, let opaqueType = opened.type as? OpaqueTypeSymbol, opaqueType.origin == none {
+            return !inClosure && simple(opened.operand.type) && allows(opened.operand, false)
+        }
+
+        // A type made of them as a value, 'T[].self', 'T?.self',
+        // 'Box<T>.self': its metadata, made at run time from theirs.
+        if let metatype = node as? BoundMetatype, mentions(metatype.instanceType), !(metatype.instanceType is MetatypeTypeSymbol), SilGen.isHeld(v(metatype.instanceType), own) {
+            return !inClosure
+        }
+
+        if let expression = node as? BoundExpression, mentions(expression.type), inClosure || !simple(expression.type) || !produces(expression) {
+            return false
+        }
+
+        if let declaration = node as? BoundLocalDeclaration, mentionsBinding(declaration.local, inClosure) {
+            return false
+        }
+
+        if let pattern = node as? BoundPatternDeclaration,
+            ShapeChecker.descendants(pattern).contains(where: { (n: BoundNode) -> Bool in
+                guard let binding = n as? BoundBindingPattern else {
+                    return false
+                }
+
+                return self.mentionsBinding(binding.local, inClosure)
+            }) {
+            return false
+        }
+
+        if let binding = node as? BoundBindingPattern, mentionsBinding(binding.local, inClosure) {
+            return false
+        }
+
+        if let condition = node as? BoundConditionBinding, let bound = condition.local, mentionsBinding(bound, inClosure) {
+            return false
+        }
+
+        if let tested = node as? BoundTypeTestPattern {
+            var openedExistential = false
+            if let existential = tested.inputType as? ExistentialTypeSymbol, existential.metatypeOf == none {
+                openedExistential = true
+            }
+
+            if mentions(tested.inputType) || mentions(tested.testedType) && (inClosure || !openedExistential || !SilGen.isHeld(v(tested.testedType), own)) {
+                return false
+            }
+        }
+
+        if let test = node as? BoundTypeTest, mentions(test.testedType) || mentions(test.operand.type) && (inClosure || !isTestable(test.testedType) || !isOwn(test.operand.type)) {
+            return false
+        }
+
+        if let loop = node as? BoundForEach, let element = loop.element, mentions(element.type) && (inClosure || !isOwnArray(loop.sequence.type) || !simple(element.type)) {
+            return false
+        }
+
+        if let call = node as? BoundCall, callMentions(call) && (inClosure || !callAllowed(call)) {
+            return false
+        }
+
+        if let indirect = node as? BoundIndirectCall, let called = v(indirect.callee.type) as? FunctionTypeSymbol, let thrownThere = called.thrownType, mentions(thrownThere), !throwsAllowed(thrownThere) {
+            return false
+        }
+
+        // A protocol's property set on a type parameter's value: a call of
+        // its setter's entry.
+        if let setting = node as? BoundAssignment, let target = setting.target as? BoundFieldAccess, let setOn = target.receiver, let declaring = target.field.containingSymbol as? NamedTypeSymbol,
+            declaring.typeKind == .Protocol, mentions(setOn.type) {
+            guard !inClosure, let fieldSetter = generator.setterOf(target.field) else {
+                return false
+            }
+
+            return requirementAllowed(BoundCall(setting.syntax, setOn, fieldSetter, [setting.value], type: core.void)) && allows(setOn, false) && allows(setting.value, false)
+        }
+
+        if let binary = node as? BoundBinaryOperator, mentions(binary.left.type) || mentions(binary.right.type) {
+            // 'x == none' tests x's case, borrowed where it is: the 'none',
+            // and x's view as the type the comparison reads it as, are
+            // nothing more.
+            if (binary.operatorKind == .Equal || binary.operatorKind == .NotEqual) && binary.method == none {
+                var tested: BoundExpression? = none
+                if ShapeChecker.isNone(binary.right) {
+                    tested = binary.left
+                } else if ShapeChecker.isNone(binary.left) {
+                    tested = binary.right
+                }
+
+                if let found = tested {
+                    let viewedValue = viewed(found)
+                    return !inClosure && simple(viewedValue.type) && produces(viewedValue) && allows(viewedValue, false)
+                }
+            }
+
+            if inClosure || !binaryAllowed(binary) {
+                return false
+            }
+        }
+
+        if let unary = node as? BoundUnaryOperator, unary.operatorKind != .Await && unary.operatorKind != .Move, mentions(unary.operand.type) {
+            guard !inClosure, let method = unary.method, operatorAllowed(method, unary.operand, [unary.operand], unary) else {
+                return false
+            }
+        }
+
+        if let access = node as? BoundFieldAccess, let receiver = access.receiver, mentions(receiver.type) && (inClosure || !propertyAllowed(access)) {
+            return false
+        }
+
+        if let indexed = node as? BoundIndexAccess, indexed.subscriptFunction != none, indexMentions(indexed) && (inClosure || !subscriptAllowed(indexed, none)) {
+            return false
+        }
+
+        if let dictionary = node as? BoundDictionary, mentions(dictionary.type) && (inClosure || !dictionaryAllowed(dictionary)) {
+            return false
+        }
+
+        for child in node.children {
+            if let value = child as? BoundExpression, mentions(value.type), !consumes(node, value) {
+                return false
+            }
+
+            // What a 'do' with catches or a 'try?' runs, it handles the
+            // errors of.
+            var handles = false
+            if let loop = node as? BoundDo, !loop.catches.isEmpty, child === loop.body {
+                handles = true
+            } else if let handled = node as? BoundTry, handled.tryKind != .Propagate, child === handled.expression {
+                handles = true
+            }
+
+            if handles {
+                handlers.append((node: node, depth: closureDepth))
+            }
+
+            let allowed = allows(child, inClosure)
+            if handles {
+                _ = handlers.removeLast()
+            }
+
+            if !allowed {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether the innermost handler takes an error of this type as it is:
+    /// its catches', or any, for a 'try?'.
+    fn handled(_ thrown: TypeSymbol) -> Bool {
+        guard let top = handlers.last, top.depth == closureDepth, isOwn(canonical(thrown)) else {
+            return false
+        }
+
+        if let doing = top.node as? BoundDo {
+            guard let first = doing.catches.first else {
+                return false
+            }
+
+            guard let taken = first.errorLocal?.type ?? first.pattern?.inputType else {
+                return false
+            }
+
+            return canonical(taken).equals(canonical(thrown)) && doing.catches.allSatisfy({ $0.pattern == none })
+        }
+
+        if let trying = top.node as? BoundTry {
+            return trying.errorLocal == none
+        }
+
+        return false
+    }
+
+    /// Whether a call may throw what it throws here: nothing, an error of a
+    /// type known here, or one of a type only its metadata knows that goes
+    /// straight out of this function, which throws the same — written where
+    /// this function's caller says, as the call is told to.
+    fn throwsAllowed(_ given: TypeSymbol?) -> Bool {
+        guard let thrown = given, mentions(canonical(thrown)) else {
+            return true
+        }
+
+        if !handlers.isEmpty {
+            return handled(thrown)
+        }
+
+        guard closureDepth == 0, let ownThrown = checkedSymbol.thrownType else {
+            return false
+        }
+
+        // Thrown on as it is, written where this function's caller says;
+        // or, of a type parameter's or an associated type's, boxed as the
+        // 'any Error' this function throws, by its type's eraser. One of
+        // the union this function throws, or some of it: put in it there.
+        if canonical(ownThrown).equals(canonical(thrown)) {
+            return true
+        }
+
+        if !isOwn(canonical(thrown)) {
+            return false
+        }
+
+        let ownMembers = ShapeChecker.members(canonical(ownThrown))
+        if ShapeChecker.members(canonical(thrown)).allSatisfy({ m in
+            ownMembers.contains(where: { $0.equals(m) })
+        }) {
+            return true
+        }
+
+        guard let erased = ownThrown as? ExistentialTypeSymbol else {
+            return false
+        }
+
+        return erased.constraint.equals(core.error)
+    }
+
+    static fn isNone(_ expression: BoundExpression) -> Bool {
+        if let literal = expression as? BoundLiteral {
+            return literal.value == none
+        }
+
+        if let conversion = expression as? BoundConversion {
+            return ShapeChecker.isNone(conversion.operand)
+        }
+
+        return false
+    }
+
+    /// A value seen as a type that is the same as its own — an associated
+    /// type named through another path, 'S.Iter.Element' as 'S.Element':
+    /// the value.
+    fn viewed(_ expression: BoundExpression) -> BoundExpression {
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity, canonical(conversion.type).equals(canonical(conversion.operand.type)) {
+            return viewed(conversion.operand)
+        }
+
+        return expression
+    }
+
+    static fn descendants(_ node: BoundNode) -> BoundNode[>..] {
+        var all: BoundNode[>..] = []
+        for child in node.children {
+            all.append(child)
+            all.append(contentsOf: ShapeChecker.descendants(child))
+        }
+
+        return all
+    }
+
+    fn produces(_ expression: BoundExpression) -> Bool {
+        if let parameter = expression as? BoundParameterAccess, !parameter.isNarrowed {
+            return true
+        }
+
+        if let local = expression as? BoundLocalAccess, !local.isNarrowed {
+            return true
+        }
+
+        if expression is BoundSelfAccess || expression is BoundSuperAccess {
+            return true
+        }
+
+        // A 'for' loop's iterator, named with the type it has; an optional
+        // narrowed to what it wraps.
+        if let local = expression as? BoundLocalAccess {
+            return local.type.equals(local.local.type) || isUnwrapped(local.type, local.local.type)
+        }
+
+        if let parameter = expression as? BoundParameterAccess {
+            return v(parameter.type).equals(v(parameter.parameter.type)) || isUnwrapped(parameter.type, parameter.parameter.type)
+        }
+
+        if expression is BoundCall || expression is BoundMetatype || expression is BoundTypeExpression || expression is BoundConditional || expression is BoundAssignment
+            || expression is BoundDiscard || expression is BoundTry {
+            return true
+        }
+
+        // A call of a function of them, in the generic convention.
+        if let indirect = expression as? BoundIndirectCall {
+            return SilGen.isGenericFunction(v(indirect.callee.type), own)
+        }
+
+        if let binary = expression as? BoundBinaryOperator, binary.method != none {
+            return true
+        }
+
+        if let unary = expression as? BoundUnaryOperator {
+            if unary.method != none {
+                return true
+            }
+
+            // 'move x': a local's value, taken.
+            if unary.operatorKind == .Move && (unary.operand is BoundLocalAccess || unary.operand is BoundParameterAccess) {
+                return true
+            }
+
+            // An await of a call: the call, which the task may suspend in.
+            if unary.operatorKind == .Await {
+                return produces(unary.operand)
+            }
+        }
+
+        if let access = expression as? BoundFieldAccess {
+            return propertyAllowed(access)
+        }
+
+        if let conversion = expression as? BoundConversion {
+            switch conversion.conversionKind {
+                case .Identity:
+                    if conversion.type.equals(conversion.operand.type) || canonical(conversion.type).equals(canonical(conversion.operand.type)) {
+                        return true
+                    }
+
+                    // An array or a slice of them, seen as another kind of
+                    // array of them.
+                    if isOwnArray(conversion.type) && isOwnArray(conversion.operand.type) {
+                        return produces(conversion.operand)
+                    }
+
+                    return false
+                case .Upcast:
+                    // A closure that throws nothing where one that may throw is
+                    // taken; an object as one of its superclasses.
+                    if SilGen.isGenericFunction(v(conversion.type), own) && SilGen.isGenericFunction(v(conversion.operand.type), own) {
+                        return true
+                    }
+
+                    guard let to = conversion.type as? NamedTypeSymbol, to.typeKind == .Class, let from = conversion.operand.type as? NamedTypeSymbol, from.typeKind == .Class else {
+                        return false
+                    }
+
+                    return simple(conversion.type) && simple(conversion.operand.type)
+                case .OptionalWrap:
+                    // An optional or a tuple of them, made, unwrapped, taken
+                    // apart and chosen between.
+                    return simple(conversion.operand.type)
+                case .Explicit:
+                    if let optional = conversion.operand.type as? OptionalTypeSymbol {
+                        return optional.underlyingType.equals(conversion.type)
+                    }
+
+                    // 'lowerBound as! C.Index': the value, when its metadata is
+                    // the other's.
+                    return isOpaqueCast(conversion) || isOpenedCast(conversion) || isHeldCast(conversion)
+                default:
+                    return false
+            }
+        }
+
+        if let array = expression as? BoundArray {
+            return isOwnArray(array.type)
+        }
+
+        if let index = expression as? BoundIndexAccess {
+            if index.subscriptFunction == none {
+                return index.indices.count == 1 && isOwnArray(index.receiver.type)
+            }
+
+            return subscriptAllowed(index, none)
+        }
+
+        // A range of them, a generic struct.
+        if let range = expression as? BoundRange {
+            return simple(range.type)
+        }
+
+        if let literal = expression as? BoundLiteral {
+            return literal.value == none && literal.type is OptionalTypeSymbol
+        }
+
+        if let binary = expression as? BoundBinaryOperator {
+            return binary.operatorKind == .Coalesce
+        }
+
+        if expression is BoundTuple || expression is BoundTupleElementAccess || expression is BoundMatch || expression is BoundIfExpression {
+            return true
+        }
+
+        // A generic struct or union of them, made where the metadata says.
+        if expression is BoundRecordExpression || expression is BoundUnionCaseConstruction || expression is BoundUnionCaseGroup {
+            return true
+        }
+
+        return expression is BoundDictionary
+    }
+
+    /// A read of an optional that a test has said is not none, as the value
+    /// it wraps.
+    fn isUnwrapped(_ read: TypeSymbol, _ declared: TypeSymbol) -> Bool {
+        guard let optional = v(declared) as? OptionalTypeSymbol else {
+            return false
+        }
+
+        return canonical(optional.underlyingType).equals(canonical(read)) && simple(declared)
+    }
+
+    fn consumes(_ parent: BoundNode, _ child: BoundExpression) -> Bool {
+        if parent is BoundLocalDeclaration || parent is BoundPatternDeclaration || parent is BoundExpressionStatement || parent is BoundDiscard || parent is BoundReturn {
+            return true
+        }
+
+        if let assignment = parent as? BoundAssignment {
+            let target = assignment.target
+            if child === assignment.value {
+                return true
+            }
+
+            if (target is BoundLocalAccess || target is BoundParameterAccess) && child === target {
+                return true
+            }
+
+            if target is BoundFieldAccess && child === target && isPlace(target) {
+                return true
+            }
+
+            // A part of an element, 'nodes[i].value = v': read out, changed
+            // and written back.
+            if let part = target as? BoundFieldAccess, let parts = part.receiver as? BoundIndexAccess, parts.subscriptFunction == none, parts.indices.count == 1, !part.field.isComputed,
+                !part.field.isStatic, child === part, isOwnArray(parts.receiver.type), propertyAllowed(part), isPlace(parts.receiver) {
+                return true
+            }
+
+            if target is BoundSelfAccess && ownMutating && child === target {
+                return true
+            }
+
+            if let stores = target as? BoundIndexAccess, stores.subscriptFunction != none, child === target, subscriptAllowed(stores, assignment.value) {
+                return true
+            }
+
+            if let index = target as? BoundIndexAccess, index.subscriptFunction == none, index.indices.count == 1, isOwnArray(index.receiver.type), child === target, isPlace(index.receiver) {
+                return true
+            }
+
+            return false
+        }
+
+        if parent is BoundCall || parent is BoundBinaryOperator || parent is BoundUnaryOperator || parent is BoundTry {
+            return true
+        }
+
+        if let indirect = parent as? BoundIndirectCall {
+            return SilGen.isGenericFunction(v(indirect.callee.type), own) && (child !== indirect.callee || produces(indirect.callee))
+        }
+
+        if let access = parent as? BoundFieldAccess {
+            guard let receiver = access.receiver, child === receiver else {
+                return false
+            }
+
+            return propertyAllowed(access)
+        }
+
+        if let conditional = parent as? BoundConditional {
+            return child !== conditional.condition
+        }
+
+        if let conversion = parent as? BoundConversion {
+            switch conversion.conversionKind {
+                case .Identity:
+                    return true
+                case .Upcast:
+                    if SilGen.isGenericFunction(v(conversion.type), own) {
+                        return true
+                    }
+
+                    guard let to = conversion.type as? NamedTypeSymbol, to.typeKind == .Class else {
+                        return false
+                    }
+
+                    return simple(conversion.type)
+                case .OptionalWrap:
+                    return true
+                case .Explicit:
+                    if conversion.operand.type is OptionalTypeSymbol {
+                        return !FunctionLowering.isOptionalCast(conversion)
+                    }
+
+                    return isOpaqueCast(conversion) || isErasure(conversion) || isHeldCast(conversion)
+                case .Existential:
+                    return isErasure(conversion)
+                default:
+                    return false
+            }
+        }
+
+        if parent is BoundArray || parent is BoundTuple || parent is BoundMatchArm || parent is BoundIf || parent is BoundRecordExpression || parent is BoundUnionCaseConstruction
+            || parent is BoundDictionary {
+            return true
+        }
+
+        if let element = parent as? BoundTupleElementAccess {
+            return child === element.receiver
+        }
+
+        if let matched = parent as? BoundMatch {
+            return child === matched.subject
+        }
+
+        if let binding = parent as? BoundConditionBinding {
+            return child === binding.source
+        }
+
+        if let test = parent as? BoundTypeTest {
+            return isOwn(test.operand.type) && isTestable(test.testedType)
+        }
+
+        if parent is BoundRange {
+            return true
+        }
+
+        if let index = parent as? BoundIndexAccess {
+            return index.subscriptFunction != none || child === index.receiver
+        }
+
+        if let loop = parent as? BoundForEach {
+            return child === loop.sequence
+        }
+
+        // An error of the type this function throws, out of it: written
+        // where its caller says.
+        if parent is BoundThrow {
+            guard handlers.isEmpty, closureDepth == 0, let ownThrown = checkedSymbol.thrownType else {
+                return false
+            }
+
+            return canonical(ownThrown).equals(canonical(child.type))
+        }
+
+        // Not inside a protocol's own 'debugDescription' (Error's
+        // '"\(self)"'): a describer would call it back. One made of them, an
+        // array or an optional, is written by code made for each type.
+        if let interpolated = parent as? BoundInterpolatedString {
+            guard let at = interpolated.parts.firstIndex(where: { $0 === child }), isOwn(child.type) || child.type is MetatypeTypeSymbol else {
+                return false
+            }
+
+            if let format = interpolated.formats[at] {
+                if !ShapeChecker.sameFormat(format.specifier, SilGen.debugFormat) {
+                    return false
+                }
+
+                debugDescribes = true
+            }
+
+            if describesSelf {
+                return false
+            }
+
+            describes = true
+            return true
+        }
+
+        return false
+    }
+
+    /// Whether two format specs are the same (the C#'s record equality).
+    static fn sameFormat(_ a: FormatSpecifier, _ b: FormatSpecifier) -> Bool =>
+        a.fill == b.fill && a.alignment == b.alignment && a.sign == b.sign && a.alternate == b.alternate && a.zeroPadded == b.zeroPadded && a.width == b.width
+        && a.separator == b.separator && a.precision == b.precision && a.kind == b.kind && a.kindLetter == b.kindLetter
+
+    var describesSelf: Bool {
+        get {
+            guard checkedSymbol.name == "debugDescription", let owner = SilGen.ownerOf(checkedSymbol) else {
+                return false
+            }
+
+            return owner.typeKind == .Protocol
+        }
+    }
+}

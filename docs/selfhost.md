@@ -637,8 +637,6 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
   them at once too.
 - Coloured diagnostics and `--message-format json` are refused. The
   compiler's warnings are not written.
-- `Toolchains.cs` (a workspace's pinned toolchain, `sable toolchain`)
-  and `Sysroots.cs` (`sable target add`) are not ported.
 - Packages: git dependencies (`GitSource`, refused); dependencies'
   generators (a dependency with any is refused), build scripts (a graph
   with one is refused), native libraries (`[lib] kind`, refused), lint
@@ -727,8 +725,7 @@ and the lints of Sable.Symbols), `sable diag` (`DiagCommand.cs`,
 interface` and `dump diagnostics` (`LibraryInterface.cs`,
 `SymbolInterface.cs`), a package's documentation (`sable doc` in a
 package, `-p`) and `sable doc --open`, the global options (`-q`, `-v`,
-`--color`, `--message-format`, `-j`, `--offline`), and the redirect to a
-toolchain a workspace pins. `sable --version` gives the start of the
+`--color`, `--message-format`, `-j`, `--offline`). `sable --version` gives the start of the
 compiler's identity where the C# gives the commit it was built from.
 `ConsoleOutput.cs` (colours) goes with `--color`.
 
@@ -834,6 +831,62 @@ A `tests/` directory has `lib/Sable.Core` (the tests'), so the port, which
 looks for the library from the current directory up, takes it for the
 library when run in `tests/` or below it; the comparisons ran from the
 repository's root and `examples/`.
+
+### The other commands
+
+`sable repl` (`Commands/ReplCommand.cs`, `Repl/ReplSession.cs`,
+`Repl/LineEditor.cs`), `sable debug` (`Commands/DebugCommand.cs`),
+`sable toolchain` (`Commands/ToolchainCommand.cs`, `Toolchains.cs`, with
+the redirect to the toolchain a directory pins that `Program.cs` makes
+before every other command), `sable target` (`Commands/TargetCommand.cs`,
+`Sysroots.cs`: the Debian packages read as `ar` archives, their data
+through Sable.IO.Compression's zstd and gzip and Sable.IO.Archives' tar),
+`sable tool` (`Commands/ToolCommand.cs`) and `Browser.cs` are ported in
+`compiler/src/Driver`. The REPL runs each entry with the ported SIL
+interpreter's session, as the C#'s does; its line editor reads keys with
+Sable.Process's `Console.readKey` in raw mode.
+
+Where it stands, on Windows x86_64 (`tools/selfhost/cmdcmp.py`: each
+scenario's commands run by the C# driver and by the port in the same fresh
+directory, with `SABLE_HOME` a fresh directory too, standard output,
+standard error, exit status and the files left compared, temporary names
+normalised): 18 scenarios of 90 commands — `--help`, `help` and `-h` of
+each command; the REPL given entries on standard input (values,
+declarations, entries over several lines, `:type`, `:reset`, `:help`,
+imports, errors, traps, the depth limit), the end of input, bad usages,
+and in a package (importing its library, `-p`, a package that does not
+compile); `toolchain list`, `install` from a directory, a `.tar` and a
+`.tar.gz`, bad sources and versions, a release that is not there,
+`uninstall`, `pin` and the redirect to a pinned toolchain (installed, not
+installed, already active); `target list`, `add` (bad triples, one with no
+pin, a mirror whose packages fail their checksums) and `remove`; `tool`
+in a package and outside one; `debug` of a file up to lldb's command line
+(with `--batch`, `-o` and arguments, lldb missing, a file with errors,
+`--write-plugin`). 76 of the 90 give the same; 13 others are what is
+not ported (below): `sable debug` of a package (4), and the lock file and
+`target/resolution.txt` that `sable repl` (5) and `sable tool` (4) leave in
+a package. In the last, `sable debug` of a file with errors, the errors are
+the C#'s but in another order: the C# places a declaration's diagnostic by
+the node it was reported at, when it has one, and sorts it among the
+file's; the port's compile places none of them (`Pipeline.compile`, the
+`TODO(#496)` there), so it comes last. Placing all of them, as
+`getAllDiagnosticsByFile` does, puts this one right and the generator
+misuses of `gencmp.py` wrong, which the C# leaves unplaced. The comparison runs under `target/cmdcmp/` in the repository,
+where the port finds the library.
+
+Not ported yet, each marked `TODO(#496)` or refused saying so: `sable
+debug` of a package (the package build has no debug information yet), and
+the warnings of its compile; `sable repl --features` and a package's
+dependencies in the session; `sable tool run` (the manifest's `[tools]`
+is refused, so a package has none); the lock file and `resolution.txt`
+that resolving writes for `sable repl` and `sable tool` in a package (the
+C#'s resolve writes them; the port does not resolve). The browser target's
+run path (`DeviceRun.cs`) needs `--target`, which the port refuses, so
+`Browser.sb` is reached by nothing yet. Not tried: the line editor, Tab
+and the history on a terminal, and Ctrl-C stopping an entry (the
+comparison feeds standard input from a pipe); a download of a toolchain
+or a sysroot from the network (only directories and files on disk, and
+missing releases).
 
 ## The library inside the compiler
 

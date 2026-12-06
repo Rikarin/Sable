@@ -1,0 +1,488 @@
+module Main
+
+// src/Sable.Driver/Toolchains.cs: 'sable toolchain' (docs/05 §5.1),
+// toolchains installed side by side under '$SABLE_HOME/toolchains/<version>/',
+// and a workspace's pin on one in a 'sable-toolchain' file at its root — so
+// that the toolchain version, which with the manifest and the lock file
+// determines the artifact, is written down and used.
+//
+// A pinned workspace is built by the pinned toolchain: the 'sable' on the
+// path hands the command to it, as rustup's proxies do ('redirect'). A pin
+// on a toolchain that is not installed is an error naming the command that
+// installs it, never a silent build with another.
+//
+// 'install' downloads a released toolchain — the archive a GitHub release
+// carries for this platform (.github/workflows/release.yml), checked
+// against the release's SHA256SUMS — or takes one from a build of it: a
+// directory with 'sable' (or 'sable.dll') in it, or a '.tar' or '.tar.gz'
+// of one.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.IO
+import Sable.IO.Archives
+import Sable.Net.Http
+import Sable.Process
+import Sable.Time
+
+/// An installed toolchain: its version and the directory holding its 'sable'.
+struct InstalledToolchain {
+    let version: String
+    let directory: String
+}
+
+struct Toolchains {
+    /// The file at a workspace's root naming the toolchain it is built with.
+    static let pinFile: String = "sable-toolchain"
+
+    /// Set in the environment of a toolchain this one hands a command to,
+    /// so that it does not hand it on again.
+    static let activeVariable: String = "SABLE_TOOLCHAIN_ACTIVE"
+
+    /// The running toolchain's version: the driver's, without its build
+    /// metadata.
+    static var runningVersion: String => CompilerIdentity.version
+
+    /// '$SABLE_HOME', by default '~/.sable' (PackageEnvironment.HomeFromProcess).
+    static var home: String => NativeBuild.sableHome
+
+    static fn directory(_ home: String) -> String => Path.join(home, "toolchains")
+
+    /// Where released toolchains are downloaded from, when set: a URL, or a
+    /// directory laid out as a release server is,
+    /// 'v<version>/sable-<version>-<platform>.tar.gz' beside
+    /// 'v<version>/SHA256SUMS'.
+    static let releasesVariable: String = "SABLE_RELEASES"
+
+    /// The release server when 'releasesVariable' is not set: the
+    /// repository's GitHub releases.
+    static let defaultReleases: String = "https://github.com/Rikarin/Sable/releases/download"
+
+    /// The release server in effect.
+    static var releases: String {
+        get {
+            if let releases = Environment.variable(Toolchains.releasesVariable), !releases.isEmpty {
+                return releases
+            }
+
+            return Toolchains.defaultReleases
+        }
+    }
+
+    /// The platform a release is packaged for that runs here, as its
+    /// archive names it (.NET's runtime identifier, which
+    /// tools/release/package.sh publishes for); none where there is none.
+    static var releasePlatform: String? {
+        get {
+            #if os(linux)
+            #if arch(x86_64)
+            return "linux-x64"
+            #elseif arch(arm64)
+            return "linux-arm64"
+            #else
+            return none
+            #endif
+            #elseif os(macos)
+            #if arch(arm64)
+            return "osx-arm64"
+            #else
+            return none
+            #endif
+            #else
+            return none
+            #endif
+        }
+    }
+
+    /// .NET's RuntimeInformation.OSDescription and OSArchitecture, as the
+    /// error for a platform with no release names them.
+    static var systemDescription: String {
+        get {
+            let version = Platform.osVersion
+            #if os(windows)
+            let system = "Microsoft Windows \(version.text)"
+            #elseif os(macos)
+            let system = "Darwin \(version.text)"
+            #else
+            let system = "Linux \(version.text)"
+            #endif
+            #if arch(arm64)
+            return "\(system) on Arm64"
+            #elseif arch(wasm32)
+            return "\(system) on Wasm"
+            #else
+            return "\(system) on X64"
+            #endif
+        }
+    }
+
+    /// Downloads the released toolchain 'version' for this platform from
+    /// 'releases', checks it against the release's checksums and installs
+    /// it; returns where.
+    static fn download(_ home: String, _ version: String, _ releases: String) throws(PackageError) -> String {
+        try Toolchains.checkVersion(version)
+        let target = Path.join(Toolchains.directory(home), version)
+        if Directory.exists(target) {
+            throw PackageError("toolchain \(version) is already installed at \(target)")
+        }
+
+        guard let platform = Toolchains.releasePlatform else {
+            throw PackageError("no toolchain is released for \(Toolchains.systemDescription): build one from source and install it with 'sable toolchain install \(version) --from <build>'")
+        }
+
+        let name = "sable-\(version)-\(platform).tar.gz"
+        let temporary = try Toolchains.temporaryDirectory("sable-toolchain-")
+        defer {
+            _ = try? temporary.remove()
+        }
+
+        let scratch = "\(temporary.path)"
+        let archive = Path.join(scratch, name)
+        try Toolchains.fetch(releases, "v\(version)/\(name)", archive, "there is no toolchain \(version) for \(platform) at \(releases)")
+        let sums = Path.join(scratch, "SHA256SUMS")
+        try Toolchains.fetch(releases, "v\(version)/SHA256SUMS", sums, "the release of \(version) at \(releases) has no SHA256SUMS to check \(name) against")
+        var expected: String? = none
+        for line in (try? File.readLines(sums)) ?? [] {
+            let parts = line.trimmed().split(maxSplits: 1, omittingEmpty: true, where: { $0 == ' ' })
+            if parts.count == 2 && "\(parts[1])".trimmed().trimmingPrefix("*") == name {
+                expected = "\(parts[0])"
+                break
+            }
+        }
+
+        guard let wanted = expected else {
+            throw PackageError("the SHA256SUMS of \(version) does not list \(name)")
+        }
+
+        if Toolchains.sha256(archive) != wanted.lowercased() {
+            throw PackageError("\(name) does not match its checksum in the release's SHA256SUMS, so it was not installed")
+        }
+
+        return try Toolchains.install(home, version, archive)
+    }
+
+    /// The SHA-256 of a file, in lowercase hexadecimal.
+    static fn sha256(_ path: String) -> String {
+        let bytes = (try? File.readBytes(path)) ?? []
+        return "\(HashAlgorithm.Sha256.digest(of: bytes))"
+    }
+
+    /// A temporary directory of its own, or the error of not having one.
+    static fn temporaryDirectory(_ start: String) throws(PackageError) -> TempDirectory {
+        do {
+            return try Temp.directory(startingWith: start)
+        } catch {
+            throw PackageError("\(error)")
+        }
+    }
+
+    /// Copies 'path' under 'releases', a URL or a directory, to
+    /// 'destination'; 'missing' is the error when it is not there. Sysroots
+    /// are fetched the same way.
+    static fn fetch(_ releases: String, _ path: String, _ destination: String, _ missing: String) throws(PackageError) {
+        if !releases.contains("://") {
+            let source = Path.join(releases, path)
+            if !File.exists(source) {
+                throw PackageError(missing)
+            }
+
+            do {
+                try File.copy(from: source, to: destination, overwrite: false)
+            } catch {
+                throw PackageError("\(error)")
+            }
+
+            return
+        }
+
+        let url = releases.trimmed(where: { $0 == '/' }) + "/" + path
+        let fetched: Outcome<U8[>..], String> = Thread.blockOn {
+            do {
+                let client = HttpClient(timeout: Duration.seconds(600))
+                let response = try await client.get(url)
+                if response.status.code == 404 {
+                    return .Err("")
+                }
+
+                if !response.isSuccess {
+                    return .Err("Response status code does not indicate success: \(response.status.code) (\(response.status.reasonPhrase)).")
+                }
+
+                return .Ok(try await response.body.bytes())
+            } catch {
+                return .Err("\(error)")
+            }
+        }
+
+        match fetched {
+            case .Ok(let bytes) => {
+                do {
+                    try File.writeBytes(destination, bytes)
+                } catch {
+                    throw PackageError("cannot download \(url): \(error)")
+                }
+            }
+            case .Err(let message) => {
+                if message.isEmpty {
+                    throw PackageError(missing)
+                }
+
+                throw PackageError("cannot download \(url): \(message)")
+            }
+            default => {
+                throw PackageError("cannot download \(url)")
+            }
+        }
+    }
+
+    /// The directories in 'path', each its full path, in ordinal order.
+    static fn subdirectories(_ path: String) -> String[>..] {
+        var found: String[>..] = []
+        for name in (try? Directory.list(path)) ?? [] {
+            let full = Path.join(path, name)
+            if Directory.exists(full) {
+                found.append(full)
+            }
+        }
+
+        found.sort()
+        return found
+    }
+
+    /// Every toolchain installed under 'home', by version.
+    static fn installed(_ home: String) -> InstalledToolchain[>..] {
+        let root = Toolchains.directory(home)
+        if !Directory.exists(root) {
+            return []
+        }
+
+        var found: InstalledToolchain[>..] = []
+        for directory in Toolchains.subdirectories(root) {
+            if Toolchains.entry(directory) != none {
+                found.append(InstalledToolchain(version: Path.fileName(directory), directory: directory))
+            }
+        }
+
+        // By version, one that is none first, then as written.
+        found.sort(by: { a, b in
+            let first = try? Version.parse(a.version)
+            let second = try? Version.parse(b.version)
+            if let x = first, let y = second {
+                if x != y {
+                    return x < y
+                }
+            } else if first == none && second != none {
+                return true
+            } else if first != none && second == none {
+                return false
+            }
+
+            return a.version < b.version
+        })
+
+        return found
+    }
+
+    /// The pin in effect in 'directory': the nearest 'sable-toolchain' at or
+    /// above it, with where it is.
+    static fn pin(_ directory: String) -> (version: String, file: String)? {
+        var current = NativeBuild.fullPath(directory)
+        while true {
+            let file = Path.join(current, Toolchains.pinFile)
+            if File.exists(file) {
+                for line in (try? File.readLines(file)) ?? [] {
+                    let text = line.trimmed()
+                    if !text.isEmpty && !text.hasPrefix("#") {
+                        return (version: text, file: file)
+                    }
+                }
+
+                return none
+            }
+
+            let parent = Path.directory(current)
+            if parent == current || parent.isEmpty {
+                return none
+            }
+
+            current = parent
+        }
+    }
+
+    /// Pins the workspace in 'directory' (or the directory itself, outside
+    /// one) to 'version'; returns the file written.
+    static fn writePin(_ directory: String, _ version: String) throws(PackageError) -> String {
+        try Toolchains.checkVersion(version)
+        var root = NativeBuild.fullPath(directory)
+        if Workspace.findManifestDirectory(directory) != none {
+            root = try Workspace.load(directory).root
+        }
+
+        let file = Path.join(root, Toolchains.pinFile)
+        do {
+            try File.write(file, version + "\n")
+        } catch {
+            throw PackageError("\(error)")
+        }
+
+        return file
+    }
+
+    /// Installs the toolchain at 'source' — a build's directory, or a
+    /// '.tar' / '.tar.gz' of one — as 'version'; returns where.
+    static fn install(_ home: String, _ version: String, _ source: String) throws(PackageError) -> String {
+        try Toolchains.checkVersion(version)
+        let target = Path.join(Toolchains.directory(home), version)
+        if Directory.exists(target) {
+            throw PackageError("toolchain \(version) is already installed at \(target); 'sable toolchain uninstall \(version)' first to replace it")
+        }
+
+        let temporary = target + ".tmp-" + "\(UUID.random())".replacing("-", with: "")
+        defer {
+            if Directory.exists(temporary) {
+                _ = try? Directory.remove(temporary, recursive: true)
+            }
+        }
+
+        // The C# makes the temporary directory, and so its parents, first;
+        // Directory.copy makes the directory it copies to, so here only
+        // the parents are made before it.
+        do {
+            try Directory.create(Toolchains.directory(home), recursive: true)
+        } catch {
+            throw PackageError("\(error)")
+        }
+
+        let isDirectory = Directory.exists(source)
+        if !isDirectory && !(File.exists(source) && (source.hasSuffix(".tar") || source.hasSuffix(".tar.gz") || source.hasSuffix(".tgz"))) {
+            throw PackageError("'\(source)' is not a toolchain: give the directory of a build of sable, or a .tar or .tar.gz of one")
+        }
+
+        do {
+            if isDirectory {
+                // Copied to where nothing is yet.
+                try Directory.copy(from: source, to: temporary)
+            } else {
+                try Directory.create(temporary, recursive: true)
+                try Tar.extract(source, to: temporary)
+            }
+        } catch {
+            throw PackageError("\(error)")
+        }
+
+        // An archive may hold the toolchain one directory down.
+        var root = temporary
+        if Toolchains.entry(temporary) == none {
+            let inside = Toolchains.subdirectories(temporary)
+            guard inside.count == 1, Toolchains.entry(inside[0]) != none else {
+                throw PackageError("'\(source)' has no sable or sable.dll in it, so it is not a toolchain")
+            }
+
+            root = inside[0]
+        }
+
+        do {
+            try Directory.create(Toolchains.directory(home), recursive: true)
+            try File.move(from: root, to: target, overwrite: false)
+        } catch {
+            throw PackageError("\(error)")
+        }
+
+        return target
+    }
+
+    /// Removes an installed toolchain.
+    static fn uninstall(_ home: String, _ version: String) throws(PackageError) {
+        let target = Path.join(Toolchains.directory(home), version)
+        if !Directory.exists(target) {
+            throw PackageError("toolchain \(version) is not installed")
+        }
+
+        do {
+            try Directory.remove(target, recursive: true)
+        } catch {
+            throw PackageError("\(error)")
+        }
+    }
+
+    /// When the current directory is pinned to another toolchain: runs the
+    /// command with it and returns its exit code. None when this toolchain
+    /// is the one to use.
+    static fn redirect(_ arguments: String[>..]) -> Int? {
+        if let active = Environment.variable(Toolchains.activeVariable), !active.isEmpty {
+            return none
+        }
+
+        guard let pinned = Toolchains.pin(".") else {
+            return none
+        }
+
+        let version = pinned.version
+        let file = pinned.file
+
+        if version == Toolchains.runningVersion {
+            return none
+        }
+
+        var entry: String? = none
+        for toolchain in Toolchains.installed(Toolchains.home) {
+            if toolchain.version == version {
+                entry = Toolchains.entry(toolchain.directory)
+            }
+        }
+
+        var errors = StandardError()
+        guard let program = entry else {
+            errors.write("error: \(file) pins toolchain \(version), which is not installed (this is \(Toolchains.runningVersion)); install it with 'sable toolchain install \(version)', or change the pin with 'sable toolchain pin \(Toolchains.runningVersion)'\(Platform.newline)")
+            return 1
+        }
+
+        var command = program.hasSuffix(".dll") ? Command("dotnet").argument(program) : Command(program)
+        command = command.arguments(arguments).environment(Toolchains.activeVariable, version)
+        let ran = command
+        do {
+            let status = try Thread.blockOn {
+                try await ran.status()
+            }
+
+            return status.shellStatus
+        } catch {
+            errors.write("sable: could not run \(program): \(error)\(Platform.newline)")
+            return 1
+        }
+    }
+
+    /// The program that runs a toolchain in 'directory': its native
+    /// 'sable', else its 'sable.dll'.
+    static fn entry(_ directory: String) -> String? {
+        #if os(windows)
+        let native = "sable.exe"
+        #else
+        let native = "sable"
+        #endif
+        for name in [native, "sable.dll"] {
+            let path = Path.join(directory, name)
+            if File.exists(path) {
+                return path
+            }
+        }
+
+        return none
+    }
+
+    static fn checkVersion(_ version: String) throws(PackageError) {
+        var bad = version.isEmpty || version.hasPrefix(".")
+        for c in version {
+            let ascii = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            if !ascii && c != '.' && c != '-' && c != '+' && c != '_' {
+                bad = true
+            }
+        }
+
+        if bad {
+            throw PackageError("'\(version)' is not a toolchain version: write it as 'sable --version' prints it, such as 0.5.0")
+        }
+    }
+}

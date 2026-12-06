@@ -1,0 +1,248 @@
+module Main
+
+// src/Sable.Driver/Commands/DebugCommand.cs: 'sable debug', build with
+// debug information and start lldb on the program, with the Sable
+// formatters loaded (docs/04 Phase 5), so that a 'String' shows its text,
+// a list its elements, a union its case. Given a file, just that file with
+// '-g'.
+//
+// lldb is '$LLDB' when it is set, otherwise 'lldb' on the path. '--batch'
+// and '-o' are handed to it, for scripts and tests:
+// 'sable debug x.sb --batch -o "b x.sb:3" -o run -o "frame variable"'.
+//
+// TODO(#496): not ported: the warnings of a file's compile, which the
+// port's compile does not keep.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Syntax
+
+struct DebugCommand {
+    static var lldbPath: String {
+        get {
+            if let lldb = Environment.variable("LLDB"), !lldb.isEmpty {
+                return lldb
+            }
+
+            return "lldb"
+        }
+    }
+
+    static fn run(_ arguments: String[>..]) -> Int {
+        if arguments.count == 2 && arguments[0] == "--write-plugin" {
+            let pluginPath = arguments[1]
+            _ = try? Directory.create(Path.directory(NativeBuild.fullPath(pluginPath)), recursive: true)
+            do {
+                try File.write(pluginPath, NativeBuild.lldbPluginSource)
+            } catch {
+                Lines.error("sable: cannot write \(pluginPath): \(error)")
+                return 1
+            }
+
+            return 0
+        }
+
+        var input: String? = none
+        var batch = false
+        var commands: String[>..] = []
+        var programArguments: String[>..] = []
+        var packageOptions: String[>..] = []
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            if argument == "--" {
+                i += 1
+                while i < arguments.count {
+                    programArguments.append(arguments[i])
+                    i += 1
+                }
+
+                break
+            }
+
+            if argument == "--batch" {
+                batch = true
+            } else if argument == "-o" && i + 1 < arguments.count {
+                i += 1
+                commands.append(arguments[i])
+            } else if (argument == "-p" || argument == "--package" || argument == "--bin" || argument == "--features" || argument == "-F") && i + 1 < arguments.count {
+                packageOptions.append(argument)
+                i += 1
+                packageOptions.append(arguments[i])
+            } else if argument == "--no-default-features" || argument == "--all-features" || argument == "--locked" {
+                packageOptions.append(argument)
+            } else {
+                if input != none || argument.hasPrefix("-") {
+                    return ToolCommands.badUsage("debug")
+                }
+
+                input = argument
+            }
+
+            i += 1
+        }
+
+        guard let file = input else {
+            // A package's binary, built with its profile (dev by default):
+            // its options are 'sable run''s.
+            var ignored: String[>..] = []
+            let (parsed, refused) = PackageCommand.parseBuildRequest(packageOptions, &ignored, takesProgramArguments: false)
+            if let code = refused {
+                return code
+            }
+
+            guard let request = parsed, Workspace.findManifestDirectory(".") != none else {
+                return ToolCommands.badUsage("debug")
+            }
+
+            var executable: String? = none
+            let built = PackageCommand.guard {
+                executable = try DebugCommand.buildPackage(request)
+                return executable == none ? 1 : 0
+            }
+
+            guard built == 0, let program = executable else {
+                return built
+            }
+
+            return DebugCommand.launch(program, batch, commands, programArguments)
+        }
+
+        if !packageOptions.isEmpty {
+            return ToolCommands.badUsage("debug")
+        }
+
+        if !File.exists(file) {
+            Lines.error("sable: no such file '\(file)'")
+            return 1
+        }
+
+        let target = NativeTarget.host
+        let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>(["DEBUG"]))
+        let tree = SourceFile(Path.fileName(file), ParsedFile.parse(Library.source(file), parseOptions))
+        tree.directory = BuildCommand.directoryOf(file)
+        let (_, compiled, failed) = Pipeline.compile([tree], false, printing: false, debug: true, paragraphs: true)
+        guard !failed, let silModule = compiled else {
+            return 1
+        }
+
+        let llvmIr = LlvmEmitter.emitWithDebugInfo(silModule, BuildCommand.directoryOf(file), target: target, optimised: false, sources: Pipeline.embedded)
+        if !NativeBuild.isAvailable() {
+            Lines.error("sable: \(NativeBuild.missingCompilerMessage)")
+            return 1
+        }
+
+        guard let directory = try? Temp.directory(startingWith: "sable-debug-") else {
+            Lines.error("sable: cannot make a temporary directory")
+            return 1
+        }
+
+        defer {
+            _ = try? directory.remove()
+        }
+
+        let executable = Path.join("\(directory.path)", Path.withoutExtension(Path.fileName(file)) + target.executableSuffix)
+        let build = NativeBuild.build(llvmIr, executable, NativeOptions.of(false, true))
+        if !build.succeeded {
+            Lines.error("internal error: the native build failed:")
+            var errors = StandardError()
+            errors.write(build.output)
+            return 1
+        }
+
+        return DebugCommand.launch(executable, batch, commands, programArguments)
+    }
+
+    /// The one binary the request names, built: none when the build
+    /// failed, having said why.
+    static fn buildPackage(_ request: BuildRequest) throws(PackageError) -> String? {
+        let workspace = try PackageCommand.loadWorkspace()
+        var candidates: (member: LocalPackage, bin: BinTarget)[>..] = []
+        for member in try PackageBuilder.selected(workspace, request.packageName) {
+            for bin in member.bins {
+                if request.bin == none || bin.name == request.bin {
+                    candidates.append((member: member, bin: bin))
+                }
+            }
+        }
+
+        if candidates.isEmpty {
+            throw PackageError(request.bin == none ? "there is no binary to debug: a package needs src/main.sb or a [[bin]]" : "no binary called '\(request.bin ?? "")'")
+        }
+
+        if candidates.count > 1 {
+            throw PackageError("there are several binaries; say which with --bin: \(candidates.map { $0.bin.name }.joined(separator: ", "))")
+        }
+
+        if !(try workspace.rootManifest.profileNamed(request.profile)).debug {
+            Lines.error("warning: the \(request.profile) profile has 'debug = false', so lldb will see no source lines or variables")
+        }
+
+        var only = request
+        only.packageName = candidates[0].member.name
+        only.bin = candidates[0].bin.name
+        guard let built = try PackageBuilder.build(workspace, only), built.count == 1 else {
+            return none
+        }
+
+        return built[0].path
+    }
+
+    /// The arguments lldb is started with: the formatters registered before
+    /// the program is loaded, the commands, then the program and its
+    /// arguments. The copy of the plugin in a macOS .dSYM would be the
+    /// same, so lldb is told not to load it — and not to warn that it did
+    /// not.
+    static fn lldbArguments(_ plugin: String, _ executable: String, _ batch: Bool, _ commands: String[>..], _ programArguments: String[>..]) -> String[>..] {
+        var arguments: String[>..] = []
+        if batch {
+            arguments.append("--batch")
+        }
+
+        arguments.append("--one-line-before-file")
+        arguments.append("settings set target.load-script-from-symbol-file false")
+        arguments.append("--one-line-before-file")
+        arguments.append("command script import \"\(plugin)\"")
+        for command in commands {
+            arguments.append("-o")
+            arguments.append(command)
+        }
+
+        arguments.append("--")
+        arguments.append(executable)
+        arguments.append(contentsOf: programArguments)
+        return arguments
+    }
+
+    /// Starts lldb on 'executable' with the formatters, and waits for it.
+    static fn launch(_ executable: String, _ batch: Bool, _ commands: String[>..], _ programArguments: String[>..]) -> Int {
+        guard let directory = try? Temp.directory(startingWith: "sable-debug-plugin-") else {
+            Lines.error("sable: cannot make a temporary directory")
+            return 1
+        }
+
+        defer {
+            _ = try? directory.remove()
+        }
+
+        let plugin = Path.join("\(directory.path)", "sable_lldb.py")
+        _ = try? File.write(plugin, NativeBuild.lldbPluginSource)
+        let lldb = DebugCommand.lldbPath
+        let command = Command(lldb).arguments(DebugCommand.lldbArguments(plugin, executable, batch, commands, programArguments))
+        do {
+            let status = try Thread.blockOn {
+                try await command.status()
+            }
+
+            return status.shellStatus
+        } catch {
+            Lines.error("sable: cannot run '\(lldb)'; install lldb or set LLDB to it")
+            return 1
+        }
+    }
+}

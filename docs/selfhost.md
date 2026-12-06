@@ -210,9 +210,7 @@ library's source generators (`compiler/src/Driver`) run on it.
 Not ported yet, each marked `TODO(#496)` where it goes: the check of the
 library's bodies in `Library.CheckFor` (the port decides as the C# does
 whether the library is lowered whole or on demand, but takes the library
-to check cleanly); a package's own generators and their caches on disk;
-the optimising passes (Specialise, Devirtualise, the inliner and the loop
-passes).
+to check cleanly); and a package's own generators and their caches on disk.
 
 The interpreter is ported whole: its tasks, threads, files, file system,
 processes, signals and network (`SilInterpreter*.sb`, one file to each C#
@@ -234,6 +232,27 @@ pipe the interpreter copies to the program's; `library_symbol` finds a
 symbol but has no address to give for it (Sable.Interop `DynamicLibrary`
 gives none), so calling one traps; `net_send_file` and `net_adopt` say
 unsupported.
+
+-O1 and above: the optimising passes are ported, each from its C# file
+(`Specialise.sb`, `Devirtualise.sb` with SpeculativeDevirtualise,
+`Inliner.sb`, `InlineClosures.sb`, `Simplify.sb`, `SpecialiseClosures.sb`,
+`SplitSlots.sb`, `ExpandViews.sb`, `ExplodeArguments.sb`,
+`CanonicalLoops.sb`, `VersionLoops.sb`, `ProveNoOverflow.sb`), and
+`SilPassManager.forLevel` gives the C#'s list for each opt-level; `dump
+sil` and `dump ir` take `-O<level>`, and lower for an optimised build
+above `-O0`. At `-O1` and `-O2`, in the specialised generics mode, every
+program of `tests/corpus`, `tests/programs` and `examples` gives the C#'s
+SIL after each pass and its IR, but `examples/08-traceroute.sb`, whose
+error the port writes as `id: message` rather than as the C#'s report (as
+at `-O0`). `examples/10-chat.sb` and `10-orders-controllers.sb` are held
+to the C#'s IR only: the C# driver runs out of memory writing their SIL
+after every pass, and without `--each-pass` its SIL carries more of the
+library's functions than the port's (1,876 more at `-O1` for 10-chat),
+at `-O0` too, where the two agree with `--each-pass`. Specialise does its work only in the unspecialised
+mode, where `tests/programs/json.sb` gives the C#'s SIL at `-O2`; that mode
+is not held to the C# whole yet (`examples/02-shapes.sb` orders its
+globals otherwise, at `-O0` too). `CallProfile.cs` (a build's profile) is
+not ported.
 
 ### Step 4: LLVM IR
 
@@ -268,8 +287,8 @@ slot), CodeView on Windows and DWARF 5 elsewhere; `tools/selfhost/compare.py
 ir-debug` holds it to the C#'s.
 
 Not ported yet, each marked `TODO(#496)`: a plugin unit's
-imports (`PluginImports`); the rest of `Coverage.cs`; and `-O1` and above,
-whose passes are not ported. Building and linking are Step 5.
+imports (`PluginImports`); and the rest of `Coverage.cs`. `-O1` and above
+are as Step 3 says. Building and linking are Step 5.
 The C# keeps each aggregate's layout in a weak table by the type object;
 the port keeps it by a serial each SilType has, for as long as the
 compiler runs (gaps 3 and 4): worked out each time, a nested type's layout

@@ -9,9 +9,6 @@ module Compiler.SIL
 //   (SilGenLower*.sb): a generator's parts (LowerGeneratorPart,
 //   SilGen.Generators.cs:311), an inherited initialiser's body
 //   (GetInheritedInitializerBody).
-// - The instances of a generic local function (Instance and the pending
-//   loop reading _localGenerics, which SilGenClosures.sb declares): only
-//   FunctionLowering declares one.
 // - Unspecialised generic code and hierarchies compiled once
 //   (SilGen.Unspecialised.cs, SilGen.Hierarchies.cs): an unspecialised
 //   instance's deinit thunk, its opaque context and associated recipes, the
@@ -123,12 +120,11 @@ extension SilGen {
                     isAbstract = true
                 }
 
-                // TODO(#496): a generic local function's instance
-                // (_localGenerics, LowerLocalFunction,
-                // src/Sable.SIL/SilGen.cs:1108) is not ported.
                 let generic = unspecialised[name]
                 if isAbstract {
                     abstractStub(symbol, name, next.type)
+                } else if let local = localGenerics[symbol] {
+                    lowerLocalFunction(symbol, local.body, name, next.type, local.source, next.substitution, localGenericClosures[name])
                 } else if generic == none && deinitThunk(symbol, name, next.type, next.substitution) {
                     // An instance's deinit is the one compiled once.
                 } else if let declared = declarationsBySymbol[symbol] {
@@ -751,10 +747,7 @@ extension SilGen {
     /// endless series ('polymorphicInstance'); it then passes its arguments
     /// as that instance takes them.
     public fn instance(_ symbol: FunctionSymbol, _ given: TypeSubstitution, _ at: SyntaxNode, polymorphic: Bool = false) -> (name: String, type: FunctionType)? {
-        // TODO(#496): a generic local function (_localGenerics,
-        // src/Sable.SIL/SilGen.cs:3680) is not ported: only declared ones
-        // have instances.
-        guard let baseName = names[symbol], declarationsBySymbol[symbol] != none else {
+        guard let baseName = names[symbol], declarationsBySymbol[symbol] != none || localGenerics[symbol] != none else {
             return none
         }
 
@@ -826,8 +819,21 @@ extension SilGen {
             return none
         }
 
-        guard let type = signatureOf(symbol, at, substitution) else {
+        guard var type = signatureOf(symbol, at, substitution) else {
             return none
+        }
+
+        // A generic local function that captures takes its context last.
+        if let local = localGenerics[symbol], let closure = local.closure, let context = closure.context {
+            var parameters = type.parameters
+            parameters.append(context)
+            var owned = type.owned
+            if !owned.isEmpty {
+                owned.append(false)
+            }
+
+            type = FunctionType(parameters, type.result, thrown: type.thrown, owned: owned)
+            localGenericClosures[name] = closure
         }
 
         instances[name] = type
@@ -947,7 +953,7 @@ extension SilGen {
         }
 
         let all = SilGen.typeParametersOf(symbol)
-        if all.count != symbol.typeParameters.count {
+        if all.count != symbol.typeParameters.count || localGenerics[symbol] != none {
             return none
         }
 

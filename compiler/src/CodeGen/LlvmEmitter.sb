@@ -1,0 +1,1438 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.cs, lines 1-1245: the emitter's fields (of
+// every partial: a Sable extension cannot add stored properties, so the
+// C#'s partial files' fields are all here), the module's text, the runtime's
+// declarations, the entry point's shim and the globals.
+//
+// The C#'s static readonly strings are computed statics. Its alias-scope
+// lists, keyed by (function, scope), are keyed here by the function's
+// serial and the scope. Debug information (LlvmEmitter.Debug.cs) is not
+// ported: 'debug' is always none.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Text
+
+/// Writes a SIL module as LLVM IR text (docs/04 §2.3).
+///
+/// The plan's backend emits object files through LLVM's C API; text is
+/// where it starts, because it needs nothing but a 'clang' to turn into a
+/// binary and it is what '--emit=llvm-ir' shows anyway. Moving to LLVMSharp
+/// later changes how the module is built, not what is in it.
+///
+/// The mapping: 'Int' is 'i64', 'Bool' 'i1', 'F64' 'double', 'Char' 'i32';
+/// a string, an object and an array are each a 'ptr' to a counted object
+/// (docs/06 §6.2), a string literal an immortal one in read-only memory; an
+/// address is a 'ptr'. Copying and destroying a value retain and release
+/// the references in it, through a function per aggregate type — its value
+/// witnesses. Block arguments become 'phi's; a 'cond_br' that passes
+/// arguments gets an edge block per target, so each 'phi' sees one value
+/// per predecessor. Integer arithmetic checks for overflow with LLVM's
+/// intrinsics and branches to a trap, as do division by zero and
+/// out-of-range shifts — the language's promise, kept in the code.
+public final class LlvmEmitter {
+    var globals: TextBuilder = TextBuilder()
+    var helpers: TextBuilder = TextBuilder()
+    var strings: Dictionary<String, String> = [:]
+
+    /// The arrays of constants written so far, by their type and elements:
+    /// the same array shares one.
+    var constantArrays: Dictionary<String, String> = [:]
+    var emitted: Set<String> = Set<String>()
+    var trapMessages: Dictionary<String, String> = [:]
+
+    var debug: DebugInfo? = none
+
+    /// What the program is built for.
+    var target: NativeTarget = NativeTarget.host
+
+    /// The target's architecture, as NativeTarget.arch names it.
+    var arch: String = "arm64"
+
+    /// The target is Windows: its C calling convention is Microsoft's
+    /// (LlvmEmitterCAbi.sb), and a definition the linker keeps one copy of
+    /// ('linkonce_odr') goes in a COMDAT of its own name — COFF's linker
+    /// keeps one of several only when each is in one, and reports the rest
+    /// as duplicates. ELF and Mach-O need none.
+    var windows: Bool = false
+
+    var comdatNames: String[>..] = []
+
+    var checkExclusivity: Bool = true
+
+    /// The scoped-noalias metadata of the arrays loops write that nothing
+    /// else in them reads (BuiltinInst.aliasScope): a scope for each such
+    /// array of each function, in one domain.
+    var aliasScopes: TextBuilder = TextBuilder()
+
+    /// By the function's serial and the scope.
+    var aliasScopeLists: Dictionary<String, String> = [:]
+
+    // Numbered clear of the alias types' and the debug information's nodes.
+    var nextAliasNode: Int = 9100000
+
+    var silModule: SilModule? = none
+    var reachable: Set<String>? = none
+    var inherited: Set<ClassType>? = none
+
+    /// Which parameters' headers each function may read (StackHeaders),
+    /// once a function makes an object in its frame.
+    var headerReadersMade: Dictionary<String, Bool[>..]>? = none
+
+    var countedReferences: Dictionary<SilType, Int[>..][>..]?> = [:]
+
+    /// The C entries written (LlvmEmitterCAbi.sb).
+    var cEntries: SortedSet<String> = SortedSet<String>()
+
+    /// Whether metadata refers to metadata by relative offsets
+    /// (LlvmEmitterMetadata.sb).
+    var relative: Bool = false
+    var witnessCaches: Int = 0
+    var genericClasses: ClassType[>..] = []
+
+    /// The SIMD intrinsics declared (LlvmEmitterSimd.sb).
+    var simdDeclarations: SortedSet<String> = SortedSet<String>()
+
+    /// LlvmEmitterVectorised.sb.
+    var buildCopied: Set<String> = Set<String>()
+
+    init() { }
+
+    // Fields other parts added.
+}
+
+extension LlvmEmitter {
+    /// 'target': what the program is built for, whose C calling convention
+    /// it follows; the host when none.
+    public static fn emit(_ silModule: SilModule, target: NativeTarget? = none) -> String {
+        let chosen = target ?? NativeTarget.host
+        let emitter = LlvmEmitter()
+        emitter.target = chosen
+        emitter.arch = chosen.arch
+        emitter.windows = chosen.platform == .Windows
+        return emitter.emitModule(silModule)
+    }
+
+    // TODO(#496): EmitWithDebugInfo, the same with debug information
+    // (LlvmEmitter.Debug.cs): not ported.
+
+    /// What a 'linkonce_odr' definition of 'name' (as '@"..."') adds after
+    /// its value: its COMDAT, where the target needs one.
+    fn comdat(_ name: String, _ linkage: String) -> String {
+        if !windows || !linkage.hasPrefix("linkonce_odr") {
+            return ""
+        }
+
+        comdatNames.append(name)
+        return ", comdat"
+    }
+
+    // Numbered high, clear of the debug information's nodes.
+    static var unpredictable: String => "!9000011"
+    static var tbaaRoot: String => "!9000000"
+    static var tbaaHeaderType: String => "!9000001"
+    static var tbaaCountType: String => "!9000002"
+    static var tbaaValueType: String => "!9000003"
+    static var tbaaScalarType: String => "!9000004"
+    static var tbaaReferenceType: String => "!9000005"
+    static var tbaaHeader: String => "!9000006"
+    static var tbaaCount: String => "!9000007"
+    static var tbaaValue: String => "!9000008"
+    static var tbaaScalar: String => "!9000009"
+    static var tbaaReference: String => "!9000010"
+
+    /// What an access of a value of the type says of what it may alias: a
+    /// number is never where a reference is, and an aggregate may hold
+    /// either. Storage has one type for as long as it lasts.
+    static fn tbaaOf(_ type: String) -> String {
+        if type == "ptr" {
+            return LlvmEmitter.tbaaReference
+        }
+
+        if type == "half" || type == "bfloat" || type == "float" || type == "double" {
+            return LlvmEmitter.tbaaScalar
+        }
+
+        if type.hasPrefix("i") {
+            var digits = true
+            var first = true
+            for c in type.scalars {
+                if first {
+                    first = false
+                    continue
+                }
+
+                if c < '0' || c > '9' {
+                    digits = false
+                    break
+                }
+            }
+
+            if digits {
+                return LlvmEmitter.tbaaScalar
+            }
+        }
+
+        return LlvmEmitter.tbaaValue
+    }
+
+    /// The same, after an access's alignment: for storage that is a value's
+    /// own — a local's, a field's, an element's, a caller's — and nothing for
+    /// what may be anything's bits.
+    static fn tbaaAt(_ address: SilValue, _ type: SilType) -> String => LlvmEmitter.isTyped(address) ? ", !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(type)))" : ""
+
+    static fn isTyped(_ address: SilValue) -> Bool {
+        if address is AllocStackInst {
+            return true
+        }
+
+        if let argument = address as? SilArgument {
+            return argument.block === argument.block.function.entry
+        }
+
+        if let element = address as? RefElementAddrInst {
+            if let classType = element.reference.type as? ClassType {
+                return !classType.isCoroutineFrame
+            }
+
+            return false
+        }
+
+        if let element = address as? StructElementAddrInst {
+            if let pointer = element.address.type as? AddressType, let structType = pointer.pointee as? StructType, !structType.isInline {
+                return LlvmEmitter.isTyped(element.address)
+            }
+
+            return false
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return LlvmEmitter.isTyped(element.address)
+        }
+
+        // A tagged enum's payload area is read whole, as the area's type, or as any case's payload: no type of its own.
+        if let builtin = address as? BuiltinInst {
+            return builtin.name == "array_element_addr" || builtin.name == "array_element_addr_unique"
+        }
+
+        return false
+    }
+
+    /// The list of one scope, a written array's in a function, for
+    /// '!alias.scope' and '!noalias' alike.
+    fn aliasScopeList(_ function: SilFunction, _ scope: Int) -> String {
+        let key = "\(function.serial) \(scope)"
+        if let list = aliasScopeLists[key] {
+            return list
+        }
+
+        if aliasScopes.isEmpty {
+            aliasScopes.append("!\(nextAliasNode) = distinct !{!\(nextAliasNode), !\"Sable arrays\"}\n")
+            nextAliasNode += 1
+        }
+
+        let node = nextAliasNode
+        nextAliasNode += 1
+        aliasScopes.append("!\(node) = distinct !{!\(node), !9100000}\n")
+        let list = "!\(nextAliasNode)"
+        nextAliasNode += 1
+        aliasScopes.append("\(list) = !{!\(node)}\n")
+        aliasScopeLists[key] = list
+        return list
+    }
+
+    /// Which parameters' headers each function may read (StackHeaders), once
+    /// a function makes an object in its frame.
+    var headerReaders: Dictionary<String, Bool[>..]> {
+        get {
+            if let made = headerReadersMade {
+                return made
+            }
+
+            let made = StackHeaders.summarise(silModule!)
+            headerReadersMade = made
+            return made
+        }
+    }
+
+    /// True for a class no other class inherits from, in a whole program;
+    /// one unit of a program compiled separately cannot know the others'.
+    fn isLeaf(_ type: ClassType) -> Bool {
+        guard let whole = silModule, whole.unit == none else {
+            return false
+        }
+
+        if inherited == none {
+            var found = Set<ClassType>()
+            for declared in whole.types {
+                if let classType = declared as? ClassType, let superclass = classType.superclass {
+                    found.insert(superclass)
+                }
+            }
+
+            inherited = found
+        }
+
+        return !inherited!.contains(type)
+    }
+
+    fn emitModule(_ silModule: SilModule) -> String {
+        AsyncLowering.run(silModule)
+        self.silModule = silModule
+
+        // A specialised build that opens a Type has code compiled once too, which may make a generic class's object.
+        if !silModule.unspecialisedGenerics {
+            silModule.unspecialisedGenerics = silModule.functions.contains(where: { $0.isUnspecialised })
+        }
+
+        inherited = none
+        headerReadersMade = none
+        TypeLayout.pointerBytes = arch == "wasm32" ? 4 : 8
+        relative = !windows && arch != "wasm32"
+        checkExclusivity = silModule.checkExclusivity
+        // TODO(#496): debug info (LlvmEmitter.Debug.cs): _debug?.Begin(module).
+
+        // Only what the program reaches is built: the library's other functions
+        // are not. One unit of a separately compiled program cannot know what
+        // the rest reaches, so it builds everything it has.
+        reachable = silModule.unit == none ? SilPassManager.reachable(silModule) : none
+        let functions = TextBuilder()
+        var emittedFunctions: SilFunction[>..] = []
+        for function in silModule.functions {
+            if let reached = reachable, !reached.contains(function.name) {
+                continue
+            }
+
+            self.function(function, functions)
+            emittedFunctions.append(function)
+        }
+
+        if let sites = silModule.profileSites {
+            var bodied: SilFunction[>..] = []
+            for function in emittedFunctions {
+                if !function.blocks.isEmpty {
+                    bodied.append(function)
+                }
+            }
+
+            functions.append(profileTables(sites, silModule.profileFile ?? "", bodied))
+        }
+
+        if let entry = silModule.entryPoint, let main = silModule.find(entry) {
+            functions.append(LlvmEmitter.mainShim(main, keepEntry: debug != none, wasm: arch == "wasm32", browser: target.platform == .Browser))
+        }
+
+        // What runs as the image is loaded: a library's start, and the witness tables a unit registers.
+        var constructors: String[>..] = []
+        if let registration = witnessRegistration(silModule) {
+            constructors.append(registration)
+        }
+
+        if let globalsRegistered = globalsRegistration(silModule) {
+            constructors.append(globalsRegistered)
+        }
+
+        if let templates = templateRegistration(silModule) {
+            constructors.append(templates)
+        }
+
+        if let structural = structuralRegistration(silModule) {
+            constructors.append(structural)
+        }
+
+        if let genericDeinits = genericDeinitRegistration(silModule) {
+            constructors.append(genericDeinits)
+        }
+
+        if let describers = describerRegistration(silModule) {
+            constructors.append(describers)
+        }
+
+        if let erasers = errorEraserRegistration(silModule) {
+            constructors.append(erasers)
+        }
+
+        if let classes = genericClassRegistration(silModule) {
+            constructors.append(classes)
+        }
+
+        // A patch's types are the program's, which registered them already.
+        if !silModule.hotPatch {
+            if let callables = callableRegistration(silModule) {
+                constructors.append(callables)
+            }
+        }
+
+        if let boxers = boxerRegistration(silModule) {
+            constructors.append(boxers)
+        }
+
+        if let casters = casterRegistration(silModule) {
+            constructors.append(casters)
+        }
+
+        if silModule.isLibrary {
+            functions.append(libraryLifetime(silModule))
+            constructors.append("@\"sable.library.start\"")
+        }
+
+        // A hot program's unit gives the runtime its table (LlvmEmitterHot.sb).
+        if silModule.hotManifest != none {
+            functions.append(LlvmEmitter.hotRegistration)
+            constructors.append("@\"sable.hot.register\"")
+        }
+
+        // A plugin's unit is started by the plugin's start, not as it is loaded.
+        if let pluginUnit = silModule.pluginUnit {
+            functions.append(LlvmEmitter.pluginStart(pluginUnit, constructors))
+        } else if !constructors.isEmpty {
+            var entries: String[>..] = []
+            for constructor in constructors {
+                entries.append("{ i32, ptr, ptr } { i32 65535, ptr \(constructor), ptr null }")
+            }
+
+            functions.append("@llvm.global_ctors = appending global [\(constructors.count) x { i32, ptr, ptr }] [")
+            functions.append(entries.joined(separator: ", "))
+            functions.append("]\n\n")
+        }
+
+        let output = TextBuilder()
+        output.append("; Generated by the Sable compiler from SIL.\n\n")
+        output.append("%SableMetadata = type { ptr, ptr, i64, ptr, ptr, i64, i64, ptr, ptr }\n")
+        output.append("%SableTypeMetadata = type \(typeMetadataRecord)\n")
+        output.append("%SableInlineSlot = type { i32, i32, i32, i32, i32, i32, i32, ptr }\n")
+        // The runtime's headers (docs/06 §6.2), whose fields the code reads in
+        // place: laid out by the target's data layout, as clang lays out the
+        // runtime's structs — not at offsets that hold for 64-bit pointers only.
+        output.append("%SableObjectHeader = type { ptr, i32, i32 }\n")
+        output.append("%SableStringHeader = type { %SableObjectHeader, i64, i64 }\n")
+        output.append("%SableArrayHeader = type { %SableObjectHeader, i64, i64, ptr }\n\n")
+        // Globals: zero until the entry point's start initialises them.
+        // Separately compiled, every unit has the globals, and the linker keeps one of each.
+        // One C sees ('@export var') is named for C, and visible to it.
+        for (globalName, globalType) in silModule.globals {
+            let exported = isExportedGlobal(globalName)
+            let linkage = silModule.unit != none ? exported ? "linkonce_odr" : "linkonce_odr hidden" : exported ? "dso_local" : "internal"
+            output.append(globalStorage(globalName))
+            output.append(" = \(linkage) global ")
+            output.append(LlvmEmitter.type(globalType))
+            output.append(" zeroinitializer")
+            output.append(comdat(globalStorage(globalName), linkage))
+            output.append(LlvmEmitter.storageAlign(globalType))
+            // TODO(#496): debug info (LlvmEmitter.Debug.cs): the global's
+            // '!dbg' variable.
+            output.append("\n")
+        }
+
+        output.append(globals.build())
+        if !globals.isEmpty {
+            output.append("\n")
+        }
+
+        // The checked I128 multiply helper is linkonce_odr like the rest:
+        // on COFF that needs a COMDAT, or every unit's copy is a duplicate.
+        if windows {
+            output.append(LlvmEmitter.declarations.replacing(LlvmEmitter.smulOverflowHeader, with: LlvmEmitter.smulOverflowComdatHeader))
+            comdatNames.append("@sable_smul_overflow_i128")
+        } else {
+            output.append(LlvmEmitter.declarations)
+        }
+
+        output.append(LlvmEmitter.metadataDeclarations)
+        output.append(LlvmEmitter.intrinsicDeclarations)
+        output.append(LlvmEmitter.mathDeclarations)
+        output.append(LlvmEmitter.runtimeCallDeclarations)
+        for declaration in simdDeclarations {
+            output.append(declaration)
+            output.append("\n")
+        }
+
+        output.append("\n")
+        output.append(LlvmEmitter.retainAndRelease(silModule.checkArc))
+        output.append("\n")
+        output.append(functions.build())
+        output.append(aliasScopes.build())
+        output.append(foreignFunctions(silModule))
+        output.append(exportedFunctions(silModule))
+        output.append(helpers.build())
+        if let unit = silModule.unit {
+            output.append(LlvmEmitter.externalDeclarations(unit, output))
+        }
+
+        var written = Set<String>()
+        for name in comdatNames {
+            if written.contains(name) {
+                continue
+            }
+
+            written.insert(name)
+            output.append("$")
+            output.append(LlvmEmitter.withoutFirst(name))
+            output.append(" = comdat any\n")
+        }
+
+        // TODO(#496): debug info (LlvmEmitter.Debug.cs): the debug
+        // information's metadata.
+
+        // Every symbol shortened as the last step, so that what is written above
+        // names each by its SIL name, and only the object file sees the symbol.
+        var ir = output.build()
+        if silModule.hotManifest != none {
+            ir = hotStubs(ir, silModule)
+        }
+
+        if silModule.pluginUnit != none {
+            ir = pluginImports(ir, patch: silModule.hotPatch ? silModule : none)
+        }
+
+        if silModule.hotPatch {
+            ir += hotExports(silModule)
+        }
+
+        return SymbolNames.mangleIr(ir)
+    }
+
+    /// The text without its first character ('name[1..]').
+    static fn withoutFirst(_ text: String) -> String {
+        let builder = TextBuilder()
+        var first = true
+        for c in text.scalars {
+            if first {
+                first = false
+                continue
+            }
+
+            builder.append(c)
+        }
+
+        return builder.build()
+    }
+
+    /// Retain and release, inline: the runtime's 'sable_retain' and
+    /// 'sable_release', which only a link-time optimised build could
+    /// otherwise inline — a call for every count, on Linux and Windows
+    /// without lld, or with LTO off. The object header is { metadata, strong
+    /// count, flags }; an immortal object (a string literal) is not counted,
+    /// nor is null. An object more than one thread can reach (the flags'
+    /// shared bit, 512) is counted atomically, the rest with a plain load and
+    /// store (docs/02 §2.7). Only a last release calls the runtime, to run
+    /// the deinit and free the memory. Under SABLE_STATS ('sable_counting')
+    /// the runtime's counts of retains and releases are kept here as there.
+    /// With 'checkArc' (a profile's 'arc-checks') a retain or release of an
+    /// object whose count is already zero — whose deinit has run, so that the
+    /// reference outlived it — calls the runtime's 'sable_arc_dead', which
+    /// traps, rather than counting what may be freed memory. (The runtime's
+    /// own retains and releases, compiled once for every program, do not
+    /// check.)
+    public static fn retainAndRelease(_ checkArc: Bool) -> String => checkArc ? LlvmEmitter.checkedCounting : LlvmEmitter.counting
+
+    /// Type-based alias information (docs/04 §3.8): an array's header — its
+    /// count, its buffer — is never a value, and an object's count of
+    /// references and its flags (the "reference count" words of its header)
+    /// are neither, so a store to an element or a field, or a retain, leaves
+    /// them where LLVM last read them; and a number is never a reference, so
+    /// a store of one leaves the array or the object a variable holds. With
+    /// the counting, which every module has.
+    static fn aliasTypes() -> String {
+        let text = TextBuilder()
+        text.append("\n\(LlvmEmitter.unpredictable) = !{}\n\(LlvmEmitter.tbaaRoot) = !{!\"Sable TBAA\"}\n")
+        text.append("\(LlvmEmitter.tbaaHeaderType) = !{!\"array header\", \(LlvmEmitter.tbaaRoot), i64 0}\n")
+        text.append("\(LlvmEmitter.tbaaCountType) = !{!\"reference count\", \(LlvmEmitter.tbaaRoot), i64 0}\n")
+        text.append("\(LlvmEmitter.tbaaValueType) = !{!\"value\", \(LlvmEmitter.tbaaRoot), i64 0}\n")
+        text.append("\(LlvmEmitter.tbaaScalarType) = !{!\"number\", \(LlvmEmitter.tbaaValueType), i64 0}\n")
+        text.append("\(LlvmEmitter.tbaaReferenceType) = !{!\"reference\", \(LlvmEmitter.tbaaValueType), i64 0}\n")
+        let tags: (tag: String, type: String)[>..] = [
+            (tag: LlvmEmitter.tbaaHeader, type: LlvmEmitter.tbaaHeaderType),
+            (tag: LlvmEmitter.tbaaCount, type: LlvmEmitter.tbaaCountType),
+            (tag: LlvmEmitter.tbaaValue, type: LlvmEmitter.tbaaValueType),
+            (tag: LlvmEmitter.tbaaScalar, type: LlvmEmitter.tbaaScalarType),
+            (tag: LlvmEmitter.tbaaReference, type: LlvmEmitter.tbaaReferenceType),
+        ]
+        for (tag, type) in tags {
+            text.append("\(tag) = !{\(type), \(type), i64 0}\n")
+        }
+
+        return text.build()
+    }
+
+    static var counting: String => LlvmEmitter.buildCounting(false) + LlvmEmitter.aliasTypes()
+    static var checkedCounting: String => LlvmEmitter.buildCounting(true) + LlvmEmitter.aliasTypes()
+
+    static fn dead(_ check: Bool, _ operation: Int) -> String {
+        if !check {
+            return ""
+        }
+
+        return """
+          %dead = icmp eq i32 %strong, 0
+          br i1 %dead, label %deinited, label %plain, !prof !{!"branch_weights", i32 1, i32 1000}
+        deinited:
+          call void @sable_arc_dead(ptr %object, i32 \(operation))
+          unreachable
+        plain:
+
+        """
+    }
+
+    // The shared path reads the count first only to check it is not zero.
+    static fn sharedDead(_ check: Bool, _ operation: Int) -> String {
+        if !check {
+            return ""
+        }
+
+        return """
+          %sharedStrong = load atomic i32, ptr %strongField monotonic, align 4
+          %sharedDead = icmp eq i32 %sharedStrong, 0
+          br i1 %sharedDead, label %sharedDeinited, label %sharedLive, !prof !{!"branch_weights", i32 1, i32 1000}
+        sharedDeinited:
+          call void @sable_arc_dead(ptr %object, i32 \(operation))
+          unreachable
+        sharedLive:
+
+        """
+    }
+
+    static fn buildCounting(_ check: Bool) -> String {
+        let declareDead = check ? "declare void @sable_arc_dead(ptr, i32) cold noreturn" : ""
+        return """
+        @sable_retains = external global i64
+        @sable_releases = external global i64
+        @sable_counting = external global i8
+        @sable_threaded = external global i8
+        declare void @sable_release_last(ptr) cold
+        \(declareDead)
+
+        define internal void @sable.retain(ptr %object) alwaysinline nounwind {
+        entry:
+          %none = icmp eq ptr %object, null
+          br i1 %none, label %done, label %present
+        present:
+          %flagsField = getelementptr inbounds { ptr, i32, i32 }, ptr %object, i32 0, i32 2
+          %flags = load atomic i32, ptr %flagsField unordered, align 4, !tbaa \(LlvmEmitter.tbaaCount)
+          %special = and i32 %flags, 513
+          %ordinary = icmp eq i32 %special, 0
+          %strongField = getelementptr inbounds { ptr, i32, i32 }, ptr %object, i32 0, i32 1
+          br i1 %ordinary, label %local, label %unusual, !prof !{!"branch_weights", i32 1000, i32 1}
+        local:
+          %strong = load i32, ptr %strongField, !tbaa \(LlvmEmitter.tbaaCount)
+        \(LlvmEmitter.dead(check, 0))  %more = add i32 %strong, 1
+          store i32 %more, ptr %strongField, !tbaa \(LlvmEmitter.tbaaCount)
+          br label %counted
+        unusual:
+          %immortalBit = and i32 %flags, 1
+          %immortal = icmp ne i32 %immortalBit, 0
+          br i1 %immortal, label %done, label %shared
+        shared:
+        \(LlvmEmitter.sharedDead(check, 0))  %old = atomicrmw add ptr %strongField, i32 1 monotonic, align 4
+          br label %counted
+        counted:
+          %counting = load i8, ptr @sable_counting
+          %counts = icmp ne i8 %counting, 0
+          br i1 %counts, label %count, label %done, !prof !{!"branch_weights", i32 1, i32 1000}
+        count:
+          %retains = atomicrmw add ptr @sable_retains, i64 1 monotonic, align 8
+          br label %done
+        done:
+          ret void
+        }
+
+        define internal i1 @sable.quiet(ptr %object) alwaysinline nounwind {
+        entry:
+          %none = icmp eq ptr %object, null
+          br i1 %none, label %quiet, label %present
+        present:
+          %flagsField = getelementptr inbounds { ptr, i32, i32 }, ptr %object, i32 0, i32 2
+          %flags = load atomic i32, ptr %flagsField unordered, align 4, !tbaa \(LlvmEmitter.tbaaCount)
+          %immortalBit = and i32 %flags, 1
+          %immortal = icmp ne i32 %immortalBit, 0
+          ret i1 %immortal
+        quiet:
+          ret i1 true
+        }
+
+        define internal void @sable.share(ptr %object) alwaysinline nounwind {
+        entry:
+          %none = icmp eq ptr %object, null
+          br i1 %none, label %done, label %present
+        present:
+          %flagsField = getelementptr inbounds { ptr, i32, i32 }, ptr %object, i32 0, i32 2
+          %flags = load atomic i32, ptr %flagsField monotonic, align 4, !tbaa \(LlvmEmitter.tbaaCount)
+          %special = and i32 %flags, 513
+          %ordinary = icmp eq i32 %special, 0
+          br i1 %ordinary, label %local, label %done
+        local:
+          call void @sable_share(ptr %object)
+          br label %done
+        done:
+          ret void
+        }
+
+        define internal void @sable.release(ptr %object) alwaysinline nounwind {
+        entry:
+          %none = icmp eq ptr %object, null
+          br i1 %none, label %done, label %present
+        present:
+          %flagsField = getelementptr inbounds { ptr, i32, i32 }, ptr %object, i32 0, i32 2
+          %flags = load atomic i32, ptr %flagsField unordered, align 4, !tbaa \(LlvmEmitter.tbaaCount)
+          %special = and i32 %flags, 513
+          %ordinary = icmp eq i32 %special, 0
+          %strongField = getelementptr inbounds { ptr, i32, i32 }, ptr %object, i32 0, i32 1
+          %counting = load i8, ptr @sable_counting
+          %counts = icmp ne i8 %counting, 0
+          br i1 %ordinary, label %local, label %unusual, !prof !{!"branch_weights", i32 1000, i32 1}
+        local:
+          %strong = load i32, ptr %strongField, !tbaa \(LlvmEmitter.tbaaCount)
+        \(LlvmEmitter.dead(check, 1))  %less = sub i32 %strong, 1
+          store i32 %less, ptr %strongField, !tbaa \(LlvmEmitter.tbaaCount)
+          %gone = icmp eq i32 %less, 0
+          br i1 %gone, label %last, label %counted, !prof !{!"branch_weights", i32 1, i32 1000}
+        unusual:
+          %immortalBit = and i32 %flags, 1
+          %immortal = icmp ne i32 %immortalBit, 0
+          br i1 %immortal, label %done, label %shared
+        shared:
+        \(LlvmEmitter.sharedDead(check, 1))  %old = atomicrmw sub ptr %strongField, i32 1 acq_rel, align 4
+          %sharedGone = icmp eq i32 %old, 1
+          br i1 %sharedGone, label %last, label %counted, !prof !{!"branch_weights", i32 1, i32 1000}
+        last:
+          br i1 %counts, label %countLast, label %free
+        countLast:
+          %releasesLast = atomicrmw add ptr @sable_releases, i64 1 monotonic, align 8
+          br label %free
+        free:
+          call void @sable_release_last(ptr %object)
+          br label %done
+        counted:
+          br i1 %counts, label %count, label %done, !prof !{!"branch_weights", i32 1, i32 1000}
+        count:
+          %releases = atomicrmw add ptr @sable_releases, i64 1 monotonic, align 8
+          br label %done
+        done:
+          ret void
+        }
+        """
+    }
+
+    /// The LLVM intrinsics (and the two libm functions) the numeric
+    /// protocols' builtins call, at each width: bit counts and swaps, funnel
+    /// shifts for rotation, saturating and overflow-reporting arithmetic, and
+    /// the floats' IEEE operations.
+    static var intrinsicDeclarations: String => LlvmEmitter.buildIntrinsicDeclarations()
+
+    /// The runtime's C function behind each of SilBuiltins.runtimeCall,
+    /// declared as C has it.
+    static var runtimeCallDeclarations: String {
+        get {
+            let text = TextBuilder()
+            let declared = LlvmEmitter.declarations
+            for n in SilBuiltins.runtimeCalls {
+                if declared.contains("@sable_\(n)(") {
+                    continue
+                }
+
+                let (result, parameters) = SilBuiltins.runtimeCall(n)!
+                var types: String[>..] = []
+                for k in parameters.scalars {
+                    types.append(LlvmEmitter.runtimeCallType(k, parameter: true))
+                }
+
+                let resultType = result == 'v' ? "void" : LlvmEmitter.runtimeCallType(result)
+                text.append("declare \(resultType) @sable_\(n)(\(types.joined(separator: ", ")))\n")
+            }
+
+            return text.build()
+        }
+    }
+
+    /// The LLVM type a runtime call passes (its attribute after it) or gives
+    /// (before it) a value of the kind as.
+    static fn runtimeCallType(_ kind: Char, parameter: Bool = false) -> String {
+        return match kind {
+            case 'b' => parameter ? "i1 zeroext" : "zeroext i1"
+            case 'w' => "i32"
+            case 'p' => "ptr"
+            default  => "i64"
+        }
+    }
+
+    static fn buildIntrinsicDeclarations() -> String {
+        let text = TextBuilder()
+        for bits in [8, 16, 32, 64, 128] {
+            let t = "i\(bits)"
+            text.append("declare \(t) @llvm.ctlz.\(t)(\(t), i1)\n")
+            text.append("declare \(t) @llvm.cttz.\(t)(\(t), i1)\n")
+            text.append("declare \(t) @llvm.ctpop.\(t)(\(t))\n")
+            text.append("declare \(t) @llvm.bitreverse.\(t)(\(t))\n")
+            text.append("declare \(t) @llvm.fshl.\(t)(\(t), \(t), \(t))\n")
+            text.append("declare \(t) @llvm.fshr.\(t)(\(t), \(t), \(t))\n")
+            if bits > 8 {
+                text.append("declare \(t) @llvm.bswap.\(t)(\(t))\n")
+            }
+
+            for op in ["sadd", "ssub", "uadd", "usub"] {
+                text.append("declare \(t) @llvm.\(op).sat.\(t)(\(t), \(t))\n")
+            }
+        }
+
+        text.append("declare i64 @llvm.smax.i64(i64, i64)\n")
+        text.append("declare i1 @llvm.expect.i1(i1, i1)\n")
+
+        for t in ["half", "float", "double"] {
+            let suffix = t == "half" ? "f16" : t == "float" ? "f32" : "f64"
+            for op in ["sqrt", "floor", "ceil", "trunc", "round", "nearbyint"] {
+                text.append("declare \(t) @llvm.\(op).\(suffix)(\(t))\n")
+            }
+
+            for op in ["copysign", "minimum", "maximum"] {
+                text.append("declare \(t) @llvm.\(op).\(suffix)(\(t), \(t))\n")
+            }
+
+            text.append("declare \(t) @llvm.fma.\(suffix)(\(t), \(t), \(t))\n")
+            text.append("declare \(t) @llvm.ldexp.\(suffix).i32(\(t), i32)\n")
+            text.append("declare { \(t), i32 } @llvm.frexp.\(suffix).i32(\(t))\n")
+        }
+
+        // IEEE remainder has no intrinsic: C's, from libm.
+        text.append("declare double @remainder(double, double)\n")
+        text.append("declare float @remainderf(float, float)\n\n")
+        return text.build()
+    }
+
+    static var smulOverflowHeader: String => "@sable_smul_overflow_i128(i128 %a, i128 %b) {"
+
+    /// The header with its COMDAT ('SmulOverflowHeader[..^1] + "comdat {"').
+    static var smulOverflowComdatHeader: String => "@sable_smul_overflow_i128(i128 %a, i128 %b) comdat {"
+
+    static var declarations: String => """
+        @sable_string_metadata = external constant %SableMetadata
+
+        declare void @sable_print_string(ptr)
+        declare void @sable_print_int(i64)
+        declare void @sable_print_f64(double)
+        declare void @sable_print_bool(i1 zeroext)
+        declare void @sable_trap(ptr) noreturn cold
+        declare void @sable_trap_at(ptr, ptr) noreturn cold
+        declare void @sable_trap_with(ptr, ptr) noreturn cold
+        declare ptr @sable_backtrace_capture()
+        declare void @sable_trap_uncaught(ptr, ptr) noreturn cold
+        declare void @sable_trap_hook_set(ptr, ptr)
+        declare void @sable_trap_hook_take(ptr, ptr, ptr)
+        declare void @sable_trap_expected()
+        declare zeroext i1 @sable_debugger_attached()
+        declare void @sable_watchdog(i64, i64, ptr)
+        declare void @llvm.debugtrap()
+        @sable_trap_site = external thread_local global ptr
+        declare ptr @sable_alloc(ptr, i64)
+        declare ptr @sable_alloc_uninitialised(ptr, i64)
+        declare void @sable_retain(ptr)
+        declare void @sable_release(ptr)
+        declare void @sable_destroy_uncounted(ptr)
+        declare void @sable_heap_visit(ptr)
+        declare void @sable_heap_visit_unowned(ptr)
+        declare void @sable_make_immortal(ptr)
+        declare void @sable_array_destroy(ptr)
+        declare void @sable_unowned_retain(ptr)
+        declare void @sable_unowned_release(ptr)
+        declare void @sable_unowned_load(ptr)
+        declare ptr @sable_weak_entry(ptr)
+        declare void @sable_weak_retain(ptr)
+        declare void @sable_weak_release(ptr)
+        declare ptr @sable_weak_load(ptr)
+        declare zeroext i1 @sable_string_equal(ptr, ptr)
+        declare ptr @sable_string_concat(ptr, ptr)
+        declare ptr @sable_string_concat_many(i64, ptr)
+        declare i64 @sable_string_count(ptr)
+        declare i32 @sable_string_at(ptr, i64)
+        declare ptr @sable_string_slice(ptr, i64, i64)
+        declare zeroext i1 @sable_string_contains(ptr, i32)
+        declare i64 @sable_string_index_of(ptr, i32)
+        declare ptr @sable_string_trimmed(ptr)
+        declare void @sable_io_write(ptr)
+        declare void @sable_io_write_error(ptr)
+        declare ptr @sable_io_read_line()
+        declare ptr @sable_io_read_file(ptr)
+        declare zeroext i1 @sable_io_write_file(ptr, ptr, i1 zeroext)
+        declare i64 @sable_file_error()
+        declare i64 @sable_file_error_code()
+        declare i64 @sable_file_open(ptr, i64, i64)
+        declare ptr @sable_file_read(i64, i64, i64, ptr)
+        declare i64 @sable_file_write(i64, ptr, i64, i64, i64)
+        declare i64 @sable_file_seek(i64, i64, i64)
+        declare zeroext i1 @sable_file_sync(i64)
+        declare zeroext i1 @sable_file_set_length(i64, i64)
+        declare ptr @sable_file_metadata(i64, ptr)
+        declare zeroext i1 @sable_file_close(i64)
+        declare i64 @sable_file_standard(i64)
+        declare void @sable_file_flush_standard(i64)
+        declare zeroext i1 @sable_file_copy(ptr, ptr, i1 zeroext)
+        declare ptr @sable_fs_metadata(ptr, i1 zeroext, ptr)
+        declare zeroext i1 @sable_fs_set_permissions(ptr, i64)
+        declare zeroext i1 @sable_fs_set_time(ptr, i64, i64, i64)
+        declare zeroext i1 @sable_fs_make_directory(ptr, i64)
+        declare zeroext i1 @sable_fs_remove(ptr, i1 zeroext)
+        declare zeroext i1 @sable_fs_remove_tree(ptr)
+        declare zeroext i1 @sable_fs_rename(ptr, ptr, i1 zeroext)
+        declare zeroext i1 @sable_fs_link(ptr, ptr, i64)
+        declare ptr @sable_fs_read_link(ptr, ptr)
+        declare i64 @sable_fs_open_directory(ptr)
+        declare ptr @sable_fs_next_entry(i64, ptr)
+        declare void @sable_fs_close_directory(i64)
+        declare i64 @sable_fs_watch(ptr, i1 zeroext)
+        declare i64 @sable_fs_watch_event(i64)
+        declare ptr @sable_fs_watch_take(i64, ptr)
+        declare void @sable_fs_unwatch(i64)
+        declare ptr @sable_file_canonical(ptr)
+        declare ptr @sable_file_map(i64, i64, i64)
+        declare zeroext i1 @sable_file_map_store(ptr, i64, ptr, i64, i64)
+        declare zeroext i1 @sable_file_map_flush(ptr, i64, i64)
+        declare void @sable_file_map_advise(ptr, i64)
+        declare zeroext i1 @sable_io_file_exists(ptr)
+        declare zeroext i1 @sable_io_is_directory(ptr)
+        declare zeroext i1 @sable_io_remove_file(ptr)
+        declare zeroext i1 @sable_io_make_directory(ptr)
+        declare ptr @sable_io_list_directory(ptr)
+        declare ptr @sable_io_environment(ptr)
+        declare i64 @sable_io_argument_count()
+        declare ptr @sable_io_argument(i64)
+        declare ptr @sable_io_argument_bytes(i64, ptr)
+        declare zeroext i1 @sable_env_set(ptr, ptr)
+        declare zeroext i1 @sable_env_remove(ptr)
+        declare ptr @sable_env_all()
+        declare ptr @sable_env_bytes(ptr)
+        declare ptr @sable_system_text(i64)
+        declare i64 @sable_system_number(i64)
+        declare i64 @sable_memory_statistic(i64)
+        declare void @sable_memory_counting(i1 zeroext)
+        declare ptr @sable_heap_report(i64)
+        declare void @sable_diagnostics_event(ptr)
+        declare i64 @sable_measurement(i64)
+        declare zeroext i1 @sable_io_succeeded()
+        declare void @sable_set_arguments(i32, ptr)
+        declare i64 @sable_time_monotonic()
+        declare i64 @sable_time_suspending()
+        declare i64 @sable_time_wall_clock()
+        declare void @sable_time_sleep(i64)
+        declare ptr @sable_process_run(ptr, ptr, ptr)
+        declare i64 @sable_process_status()
+        declare ptr @sable_process_error_output()
+        declare i64 @sable_process_status_signal()
+        declare i64 @sable_process_error()
+        declare i64 @sable_process_error_code()
+        declare i64 @sable_process_spawn(ptr, ptr, ptr, i64, ptr, ptr)
+        declare i64 @sable_process_pipe(i64, i64)
+        declare i64 @sable_process_child_id(i64)
+        declare zeroext i1 @sable_process_ended(i64)
+        declare i64 @sable_process_exit_code(i64, i1 zeroext)
+        declare i64 @sable_process_exit_event(i64)
+        declare i64 @sable_process_signal(i64, i64)
+        declare void @sable_process_release(i64)
+        declare void @sable_process_exit(i64)
+        declare void @sable_process_abort()
+        declare i64 @sable_signal_watch(i64)
+        declare i64 @sable_signal_event(i64)
+        declare i64 @sable_signal_take(i64)
+        declare void @sable_signal_unwatch(i64)
+        declare zeroext i1 @sable_signal_raise(i64)
+        declare zeroext i1 @sable_terminal_is(i64)
+        declare zeroext i1 @sable_terminal_styles(i64)
+        declare i64 @sable_terminal_size(i64)
+        declare i64 @sable_terminal_mode(i64)
+        declare void @sable_terminal_show(i64)
+        declare i64 @sable_terminal_read(i64)
+        declare i64 @sable_pty_open()
+        declare ptr @sable_pty_name(i64)
+        declare i64 @sable_pty_call(i64, i64, i64)
+        declare zeroext i1 @sable_pty_attach(ptr, i1 zeroext)
+        declare ptr @sable_process_current_directory()
+        declare ptr @sable_process_executable_path()
+        declare zeroext i1 @sable_process_change_directory(ptr)
+        declare i64 @sable_process_id()
+        declare i64 @sable_process_notify(ptr, ptr)
+        declare i64 @sable_process_service(i64)
+        declare i64 @sable_memory_allocations()
+        declare ptr @sable_string_split(ptr, i32)
+        declare i64 @sable_string_hash(ptr, i64)
+        declare i64 @sable_string_hash_range(ptr, i64, i64, i64)
+        declare i64 @sable_string_count_range(ptr, i64, i64)
+        declare i64 @sable_string_compare_range(ptr, i64, i64, ptr, i64, i64)
+        declare i64 @sable_string_utf8_find_range(ptr, i64, i64, ptr, i64, i64)
+        declare i64 @sable_string_utf8_find_any(ptr, i64, i64, ptr)
+        declare i64 @sable_string_utf8_find_last_range(ptr, i64, i64, ptr, i64, i64)
+        @sable_hash_seed = external global i64
+        declare i64 @sable_random_bits()
+        declare void @sable_random_fill(ptr, i64)
+        declare void @sable_secure_zero(ptr, i64)
+        declare zeroext i1 @sable_crypto_blocks(i64, ptr, ptr, i64, i64)
+        declare zeroext i1 @sable_crypto_blocks_raw(i64, ptr, ptr, i64)
+        declare zeroext i1 @sable_crypto_cipher(i64, ptr, ptr, ptr, i64, i64, ptr, i64, i64, ptr)
+        declare zeroext i1 @sable_cipher(i64, ptr, ptr, ptr, i64, ptr, ptr, i64)
+        declare i64 @sable_trust_load()
+        declare void @sable_trust_free(i64)
+        declare zeroext i1 @sable_vector_available()
+        @sable_processor_known = external global i32
+        declare float @sable_vector_reduce_F32(i64, ptr, i64, i64, ptr, i64)
+        declare double @sable_vector_reduce_F64(i64, ptr, i64, i64, ptr, i64)
+        declare void @sable_vector_map_F32(ptr, i64, ptr, i64, i64, ptr, i64)
+        declare void @sable_vector_map_F64(ptr, i64, ptr, i64, i64, ptr, i64)
+        declare i64 @sable_crc_update(i64, i64, ptr, i64)
+        declare zeroext i1 @sable_crc_available()
+        declare i64 @sable_codec_bytes(i64, ptr, i64, i64, ptr, i64)
+        declare i64 @sable_codec_string(i64, ptr, i64, i64, ptr, i64)
+        declare i64 @sable_utf8_to_utf16(ptr, i64, i64, ptr, i64)
+        declare i64 @sable_utf16_to_utf8(ptr, i64, i64, ptr, i64)
+        declare ptr @sable_string_join(ptr, ptr)
+        declare i64 @sable_string_compare(ptr, ptr)
+        declare i64 @sable_string_find(ptr, ptr, i64)
+        declare ptr @sable_string_from_char(i32)
+        declare ptr @sable_string_from_int(i64)
+        declare ptr @sable_string_from_f64(double)
+        declare ptr @sable_string_from_bool(i1 zeroext)
+        declare zeroext i1 @sable_string_to_int(ptr, ptr)
+        declare zeroext i1 @sable_string_to_f64(ptr, i64, i64, ptr)
+        declare zeroext i1 @sable_string_to_f32(ptr, i64, i64, ptr)
+        declare zeroext i1 @sable_char_is_digit(i32)
+        declare zeroext i1 @sable_char_from_int(i64, ptr)
+        declare i64 @sable_array_count(ptr)
+        declare ptr @sable_array_element(ptr, i64)
+        declare ptr @sable_array_append_slot(ptr nocapture, ptr) cold
+        declare ptr @sable_array_mutable_element(ptr nocapture, ptr, i64) cold
+        declare ptr @sable_array_remove_last(ptr nocapture, ptr) cold
+        declare i64 @sable_array_capacity(ptr)
+        declare void @sable_array_reserve(ptr nocapture, ptr, i64)
+        declare void @sable_array_truncate(ptr nocapture, ptr, i64)
+        declare void @sable_array_append_utf8(ptr nocapture, ptr, ptr, i64, i64)
+        declare void @sable_array_append_all(ptr nocapture, ptr, ptr, i64, i64)
+        declare void @sable_array_append_holes(ptr nocapture, ptr, i64)
+        declare void @sable_array_append_raw(ptr nocapture, ptr, ptr nocapture readonly, i64)
+        declare void @sable_array_append_repeating(ptr nocapture, ptr, ptr nocapture readonly, i64)
+        declare void @sable_array_rotate(ptr nocapture, ptr, i64, i64, i64)
+        declare void @sable_slice_rotate(ptr nocapture, ptr, i64, i64, i64)
+        @sable_lent_array_metadata = external constant [80 x i8]
+        declare ptr @sable_array_from_elements(ptr nocapture readonly, i64, ptr)
+        declare void @sable_inline_rotate(ptr nocapture, i64, ptr, i64, i64, i64)
+        declare void @sable_inline_truncate(ptr nocapture, ptr nocapture, ptr, i64)
+        declare void @sable_inline_store_slice(ptr nocapture, i64, ptr, i64, i64, ptr, i64, i64)
+        declare void @sable_inline_restore(ptr nocapture, i64, ptr, ptr, i64, i64)
+        declare void @sable_array_store_slice(ptr nocapture, ptr, i64, i64, ptr, i64, i64)
+        declare void @sable_array_lend_range(ptr nocapture, ptr, i64, i64)
+        declare void @sable_array_return_range(ptr nocapture, ptr, i64, i64, ptr, i64, i64)
+        declare void @sable_slice_lend_range(ptr nocapture, ptr, i64, i64, ptr nocapture)
+        declare void @sable_slice_return_range(ptr nocapture, ptr, i64, i64, i64, ptr, i64, i64)
+        declare void @sable_slice_store_slice(ptr nocapture, ptr, i64, i64, ptr, i64, i64)
+        declare ptr @sable_slice_mutable_element(ptr nocapture, ptr, i64)
+        declare void @sable_slice_make_unique(ptr nocapture, ptr)
+        declare ptr @sable_array_of_slice(ptr, i64, i64, ptr)
+        declare ptr @sable_region_create()
+        declare void @sable_region_reset(ptr)
+        declare void @sable_region_push(ptr)
+        declare void @sable_region_pop(ptr)
+        declare ptr @sable_region_alloc(ptr, i64, ptr)
+        declare void @sable_region_array(ptr, ptr nocapture, ptr) cold
+        declare double @llvm.fabs.f64(double)
+        declare double @llvm.minnum.f64(double, double)
+        declare double @llvm.maxnum.f64(double, double)
+
+        declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
+        declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)
+        declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
+        declare i64 @llvm.smin.i64(i64, i64)
+        declare { i8, i1 } @llvm.sadd.with.overflow.i8(i8, i8)
+        declare { i8, i1 } @llvm.ssub.with.overflow.i8(i8, i8)
+        declare { i8, i1 } @llvm.smul.with.overflow.i8(i8, i8)
+        declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)
+        declare { i8, i1 } @llvm.usub.with.overflow.i8(i8, i8)
+        declare { i8, i1 } @llvm.umul.with.overflow.i8(i8, i8)
+        declare { i16, i1 } @llvm.sadd.with.overflow.i16(i16, i16)
+        declare { i16, i1 } @llvm.ssub.with.overflow.i16(i16, i16)
+        declare { i16, i1 } @llvm.smul.with.overflow.i16(i16, i16)
+        declare { i16, i1 } @llvm.uadd.with.overflow.i16(i16, i16)
+        declare { i16, i1 } @llvm.usub.with.overflow.i16(i16, i16)
+        declare { i16, i1 } @llvm.umul.with.overflow.i16(i16, i16)
+        declare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)
+        declare { i32, i1 } @llvm.ssub.with.overflow.i32(i32, i32)
+        declare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)
+        declare { i32, i1 } @llvm.uadd.with.overflow.i32(i32, i32)
+        declare { i32, i1 } @llvm.usub.with.overflow.i32(i32, i32)
+        declare { i32, i1 } @llvm.umul.with.overflow.i32(i32, i32)
+        declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)
+        declare { i64, i1 } @llvm.usub.with.overflow.i64(i64, i64)
+        declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
+        declare ptr @sable_inline_new(ptr)
+        declare zeroext i1 @sable_class_is(ptr, ptr)
+        declare zeroext i1 @sable_conforms(ptr, ptr)
+        declare ptr @sable_task_spawn(ptr, ptr, ptr, ptr, i64, i1 zeroext)
+        declare i64 @sable_task_priority()
+        declare void @sable_task_handler_push(ptr, ptr)
+        declare void @sable_task_handler_pop()
+        declare i64 @sable_thread_new(ptr, i64, i64)
+        declare void @sable_thread_release(i64)
+        declare i64 @sable_thread_current()
+        declare i64 @sable_thread_id(i64)
+        declare i64 @sable_thread_index()
+        declare ptr @sable_thread_name(i64)
+        declare zeroext i1 @sable_thread_join(i64, i64)
+        declare zeroext i1 @sable_thread_ended(i64)
+        declare zeroext i1 @sable_thread_park(i64)
+        declare void @sable_thread_unpark(i64)
+        declare void @sable_thread_yield()
+        declare i64 @sable_thread_workers()
+        declare ptr @sable_thread_topology(ptr)
+        declare zeroext i1 @sable_thread_priority_set(i64)
+        declare i64 @sable_thread_priority_get()
+        declare zeroext i1 @sable_thread_affinity_set(ptr)
+        declare ptr @sable_thread_affinity_get(ptr)
+        declare zeroext i1 @sable_thread_pool_place(i64, i64, ptr)
+        declare void @sable_thread_loop_more()
+        declare i64 @sable_thread_block_new()
+        declare void @sable_thread_block_done(i64)
+        declare void @sable_thread_block_wait(i64)
+        declare i64 @sable_thread_local_key()
+        declare void @sable_thread_local_free(i64)
+        declare i64 @sable_thread_local_find(i64)
+        declare i64 @sable_task_local_key()
+        declare void @sable_task_local_pop()
+        declare i64 @sable_task_local_find(i64)
+        declare void @sable_thread_start(ptr, ptr, i64)
+        declare void @sable_thread_loop(ptr, ptr, i64)
+        declare void @sable_thread_local_set(ptr, ptr, i64, i64)
+        declare void @sable_task_local_push(ptr, ptr, i64, i64)
+        declare ptr @sable_group_new()
+        declare void @sable_group_add(ptr, ptr)
+        declare zeroext i1 @sable_group_wait(ptr)
+        declare ptr @sable_group_take(ptr)
+        declare void @sable_group_free(ptr)
+        declare zeroext i1 @sable_task_wait(ptr)
+        declare void @sable_task_release(ptr)
+        declare void @sable_task_cancel(ptr)
+        declare zeroext i1 @sable_task_is_cancelled()
+        declare zeroext i1 @sable_task_yield()
+        declare zeroext i1 @sable_task_sleep(i64)
+        declare void @sable_share(ptr) cold
+        declare void @sable_register_globals(ptr)
+        declare void @sable_threads_begin()
+        declare void @sable_foreign_enter()
+        declare ptr @sable_buffer_elements(ptr)
+        declare void @sable_object_unmade(ptr)
+        declare void @sable_task_spawn_cancelled()
+        declare void @sable_task_timed_begin()
+        declare zeroext i1 @sable_task_timed_woken()
+        declare void @sable_task_timed_end()
+        declare zeroext i1 @sable_actor_hop(ptr)
+        declare ptr @sable_actor_current()
+        declare ptr @sable_waitlist_new()
+        declare ptr @sable_lock_new()
+        declare void @sable_lock_free(ptr)
+        declare void @sable_lock_acquire(ptr)
+        declare void @sable_lock_acquire_later(ptr)
+        declare zeroext i1 @sable_lock_try_acquire(ptr)
+        declare void @sable_lock_release(ptr)
+        declare ptr @sable_rwlock_new()
+        declare void @sable_rwlock_free(ptr)
+        declare ptr @sable_rwlock_read(ptr)
+        declare void @sable_rwlock_read_done(ptr, ptr)
+        declare void @sable_rwlock_write(ptr)
+        declare void @sable_rwlock_write_done(ptr)
+        declare ptr @sable_condition_new()
+        declare void @sable_condition_free(ptr)
+        declare void @sable_condition_wait(ptr, ptr, i64)
+        declare void @sable_condition_signal(ptr)
+        declare void @sable_condition_broadcast(ptr)
+        declare void @sable_epoch_pin()
+        declare void @sable_epoch_unpin()
+        declare void @sable_epoch_retire(ptr)
+        declare i64 @sable_epoch_advance()
+        declare void @sable_waitlist_free(ptr)
+        declare void @sable_waitlist_wake(ptr)
+        declare void @sable_waitlist_wake_one(ptr)
+        declare void @sable_waitlist_grant(ptr)
+        declare zeroext i1 @sable_task_park(ptr)
+        declare zeroext i1 @sable_task_park_cancellable(ptr, i64)
+        declare i64 @sable_waitlist_ticket(ptr)
+        declare zeroext i1 @sable_task_io_wait(i64, i1 zeroext)
+        declare zeroext i1 @sable_task_blocking(ptr, ptr)
+        declare i64 @sable_net_status()
+        declare i64 @sable_net_error()
+        declare i64 @sable_net_error_code()
+        declare i64 @sable_net_address(i64)
+        declare ptr @sable_net_path()
+        declare i64 @sable_net_accept(i64)
+        declare zeroext i1 @sable_net_connected(i64)
+        declare ptr @sable_net_read(i64, i64, ptr)
+        declare i64 @sable_net_write(i64, ptr, i64, i64)
+        declare i64 @sable_net_read_into(i64, ptr, i64)
+        declare ptr @sable_net_receive(i64, i64, ptr)
+        declare i64 @sable_net_receive_into(i64, ptr, i64)
+        declare i64 @sable_net_receive_many(i64, ptr, i64, i64)
+        declare zeroext i1 @sable_net_name(i64, i1 zeroext)
+        declare zeroext i1 @sable_net_set_option(i64, i64, i64)
+        declare i64 @sable_net_option(i64, i64)
+        declare zeroext i1 @sable_net_membership(i64, i1 zeroext, i64, i64, i64, i64)
+        declare void @sable_net_shutdown(i64, i1 zeroext)
+        declare i64 @sable_net_send_file(i64, i64, i64, i64)
+        declare i64 @sable_net_adopt(i64)
+        declare void @sable_net_close(i64)
+        declare i64 @sable_net_listen(i64, i64, i64, i64, i64, ptr, i64, i64)
+        declare i64 @sable_net_connect(i64, i64, i64, i64, i64, ptr)
+        declare i64 @sable_net_datagram(i64, i64, i64, i64, i64, ptr, i64)
+        declare zeroext i1 @sable_net_connect_datagram(i64, i64, i64, i64, i64, i64, ptr)
+        declare i64 @sable_net_send(i64, ptr, i64, i64, i64, i64, i64, i64, i64, ptr, i64)
+        declare i64 @sable_net_send_many(i64, ptr, i64, i64, ptr, i64, i64, i64, i64, i64, i64, i64, ptr)
+        declare i64 @sable_net_received(i64)
+        declare i64 @sable_net_resolve(ptr, i64)
+        declare i64 @sable_net_resolve_event(i64)
+        declare i64 @sable_net_resolved(i64)
+        declare void @sable_net_resolved_take(i64, i64)
+        declare void @sable_net_resolve_end(i64)
+        declare i64 @sable_net_interfaces(i1 zeroext)
+        declare ptr @sable_net_interface_name(i64)
+        declare i64 @sable_net_interface(i64, i64)
+        declare i64 @sable_net_interface_index(ptr)
+        declare void @sable_tasks_drain()
+        declare void @sable_task_run_until_main()
+        declare ptr @sable_frame_alloc(i64)
+        declare void @sable_frame_free(ptr)
+        declare void @sable_coverage_hit(i64)
+        declare void @sable_profile_count(ptr, i64, ptr)
+        declare void @sable_array_make_unique(ptr nocapture, ptr) cold
+        @sable_empty_array_count = internal constant %SableArrayHeader zeroinitializer
+        declare void @sable_access_begin(ptr, ptr, i64, i32, ptr)
+        declare void @sable_access_check(ptr, ptr, i64, i32, ptr)
+        declare ptr @sable_access_state_here() nounwind
+        declare void @sable_access_end(ptr, ptr)
+        declare ptr @sable_inline_new_stack(ptr, ptr, i64)
+        @sable_frame_block_metadata = external constant [80 x i8]
+        declare ptr @sable_stack_object(ptr, ptr, i64)
+        declare ptr @sable_stack_array(ptr, ptr, i64)
+        declare ptr @sable_inline_unique(ptr)
+        declare ptr @sable_inline_copy(ptr, ptr)
+        declare ptr @sable_inline_field(ptr, ptr, i32)
+        declare i64 @sable_inline_count(ptr, ptr)
+        declare ptr @sable_inline_first(ptr, ptr)
+        declare ptr @sable_inline_next(ptr, ptr)
+        declare ptr @sable_inline_at(ptr, ptr, i64)
+        declare void @sable_inline_append(ptr, ptr, ptr, ptr, ptr, i64)
+        declare void @sable_inline_append_at(ptr, ptr, ptr, ptr, ptr, ptr, i64)
+        declare void @sable_inline_assign_string(ptr, ptr, ptr, ptr, ptr)
+        declare void @sable_inline_assign(ptr, ptr, ptr, ptr, ptr)
+        declare ptr @sable_inline_ref_get(ptr, i32)
+        declare void @sable_inline_ref_set(ptr, ptr, i32, ptr)
+        declare ptr @sable_inline_to_string(ptr, ptr)
+        declare ptr @sable_inline_bytes(ptr, ptr, ptr)
+        declare ptr @sable_inline_from(ptr)
+        declare ptr @sable_inline_invalid(ptr, ptr)
+        declare float @llvm.fabs.f32(float)
+        declare float @llvm.minnum.f32(float, float)
+        declare float @llvm.maxnum.f32(float, float)
+        declare void @sable_print_uint(i64)
+        declare void @sable_print_f32(float)
+        declare ptr @sable_string_from_uint(i64)
+        declare ptr @sable_string_from_f32(float)
+        declare { i128, i1 } @llvm.sadd.with.overflow.i128(i128, i128)
+        declare { i128, i1 } @llvm.ssub.with.overflow.i128(i128, i128)
+        define linkonce_odr hidden { i128, i1 } @sable_smul_overflow_i128(i128 %a, i128 %b) {
+        entry:
+          %different = xor i128 %a, %b
+          %negative = icmp slt i128 %different, 0
+          %aNegative = icmp slt i128 %a, 0
+          %aNegated = sub i128 0, %a
+          %aSize = select i1 %aNegative, i128 %aNegated, i128 %a
+          %bNegative = icmp slt i128 %b, 0
+          %bNegated = sub i128 0, %b
+          %bSize = select i1 %bNegative, i128 %bNegated, i128 %b
+          %sizes = call { i128, i1 } @llvm.umul.with.overflow.i128(i128 %aSize, i128 %bSize)
+          %size = extractvalue { i128, i1 } %sizes, 0
+          %past = extractvalue { i128, i1 } %sizes, 1
+          %most = select i1 %negative, i128 170141183460469231731687303715884105728, i128 170141183460469231731687303715884105727
+          %tooBig = icmp ugt i128 %size, %most
+          %overflowed = or i1 %past, %tooBig
+          %sizeNegated = sub i128 0, %size
+          %product = select i1 %negative, i128 %sizeNegated, i128 %size
+          %pair = insertvalue { i128, i1 } undef, i128 %product, 0
+          %result = insertvalue { i128, i1 } %pair, i1 %overflowed, 1
+          ret { i128, i1 } %result
+        }
+        declare { i128, i1 } @llvm.uadd.with.overflow.i128(i128, i128)
+        declare { i128, i1 } @llvm.usub.with.overflow.i128(i128, i128)
+        declare { i128, i1 } @llvm.umul.with.overflow.i128(i128, i128)
+        declare half @llvm.fabs.f16(half)
+        declare half @llvm.minnum.f16(half, half)
+        declare half @llvm.maxnum.f16(half, half)
+        declare void @sable_print_i128(i64, i64)
+        declare void @sable_print_u128(i64, i64)
+        declare void @sable_print_f16(float)
+        declare void @sable_print_bf16(float)
+        declare void @sable_print_char(i32)
+        declare ptr @sable_string_from_i128(i64, i64)
+        declare ptr @sable_string_from_u128(i64, i64)
+        declare ptr @sable_string_from_f16(float)
+        declare ptr @sable_string_from_bf16(float)
+        declare i64 @sable_string_cursor_end(ptr)
+        declare i32 @sable_string_cursor_scalar(ptr, i64)
+        declare i64 @sable_string_cursor_next(ptr, i64)
+        declare i64 @sable_string_cursor_previous(ptr, i64)
+        declare i32 @sable_string_index_scalar(ptr, i64)
+        declare i64 @sable_string_index_after(ptr, i64)
+        declare i64 @sable_string_index_before(ptr, i64)
+        declare ptr @sable_string_utf8_slice(ptr, i64, i64)
+        declare i64 @sable_string_utf8_find(ptr, ptr, i64)
+        declare i64 @sable_string_utf8_find_last(ptr, ptr, i64)
+        declare i64 @sable_utf8_validate(ptr, i64, i64)
+        declare i64 @sable_array_mismatch(ptr, i64, i64, ptr, i64, i64, i64)
+        declare i64 @sable_opaque_mismatch(ptr, i64, i64, ptr, i64, i64, ptr)
+        declare i64 @sable_bytes_find(ptr, i64, i64, i8)
+        declare i64 @sable_bytes_find_any(ptr, i64, i64, ptr, i64, i64)
+        declare i64 @sable_bytes_count(ptr, i64, i64, i8)
+        declare ptr @sable_string_from_utf8_unchecked(ptr, i64, i64)
+        declare ptr @sable_string_from_ascii_words(i64, i64, i64, i64, i64, i64)
+        declare ptr @sable_string_buffer_make(i64)
+        declare ptr @sable_string_buffer_grow(ptr, i64, i64)
+        declare ptr @sable_string_buffer_take(ptr, i64, i64)
+        declare zeroext i1 @sable_string_buffer_valid(ptr, i64)
+        declare void @llvm.dbg.declare(metadata, metadata, metadata)
+        declare void @llvm.dbg.value(metadata, metadata, metadata)
+        declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+        declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+
+        """
+
+    /// The C 'main': calls the program's entry point and returns its result,
+    /// if it has one.
+    ///
+    /// 'keepEntry': never inline the entry point into the shim: with debug
+    /// information, as the shim has none, and what LLVM inlines into a
+    /// function without any loses its own — in an optimised build, often the
+    /// whole program.
+    ///
+    /// 'wasm': for WebAssembly, where wasi-libc's start code calls a
+    /// 'main(argc, argv)' by the name clang gives it when compiling C,
+    /// '__main_argc_argv'; from IR nothing renames it, and a 'main' of that
+    /// shape is left undefined.
+    ///
+    /// 'browser': for the browser, whose module is a reactor (NativeBuild's
+    /// BrowserLinkFlags): nothing calls 'main' as it starts, so it is
+    /// exported as 'main' too, which takes the arguments the loader gives
+    /// (wasi-libc's '__main_void', as a command's start does) and returns the
+    /// program's status. The instance stays: the page calls its exports
+    /// after.
+    static fn mainShim(_ entry: SilFunction, keepEntry: Bool = false, wasm: Bool = false, browser: Bool = false) -> String {
+        let call = "@\(LlvmEmitter.global(entry.name))()" + (keepEntry ? " noinline" : "")
+        let name = wasm ? "__main_argc_argv" : "main"
+        // By the type the function has: a throwing one's pair comes back, where
+        // the ABI has it so, through a pointer its caller passes. Nothing is
+        // thrown here: an error that would leave main ends the program in it.
+        let type = LlvmEmitter.returnType(entry.type)
+        let returnsInt = entry.type.result == SilType.int
+        let throwing = entry.type.thrown != none
+        var body = ""
+        if returnsInt && !throwing {
+            body = "  %r = call \(type) \(call)\n  %c = trunc i64 %r to i32\n  ret i32 %c\n"
+        } else if returnsInt {
+            body = "  %p = call \(type) \(call)\n  %r = extractvalue \(type) %p, 1\n  %c = trunc i64 %r to i32\n  ret i32 %c\n"
+        } else if !throwing {
+            body = "  call \(type) \(call)\n  ret i32 0\n"
+        } else {
+            body = "  %p = call \(type) \(call)\n  ret i32 0\n"
+        }
+
+        let shim = "define i32 @\(name)(i32 %argc, ptr %argv) {\n  call void @sable_set_arguments(i32 %argc, ptr %argv)\n\(body)}\n"
+        return browser
+            ? shim + "\ndeclare i32 @__main_void()\n\ndefine i32 @\"sable.browser.main\"() \"wasm-export-name\"=\"main\" {\n  %r = call i32 @__main_void()\n  ret i32 %r\n}\n"
+            : shim
+    }
+
+    /// What a library does where a program's 'main' would: as it is loaded
+    /// — before the program that links it calls into it — it takes the
+    /// process's arguments and gives its globals their initial values; as
+    /// the process exits, it destroys them. It is a constructor of the
+    /// object file ('llvm.global_ctors'), as the runtime's own start-up is,
+    /// so a static library starts as a dynamic one does. Which of one
+    /// image's constructors and destructors runs first is the linker's
+    /// choice, so the library starts the runtime itself
+    /// ('sable_runtime_start', which runs once) before its globals are made,
+    /// and has the runtime destroy them as the process exits
+    /// ('sable_runtime_at_exit'), before the leak check counts what is left.
+    ///
+    /// Apple's dyld and glibc call a constructor with 'main''s 'argc' and
+    /// 'argv'; Windows' runtime calls it with nothing, and the runtime asks
+    /// Windows for the command line itself; any other C library may not pass
+    /// them, so there the library sees none.
+    fn libraryLifetime(_ silModule: SilModule) -> String {
+        let initName = "$globals.init"
+        let deinitName = "$globals.deinit"
+        let takesArguments = target.family == .MacOS || target.family == .Linux && !target.triple.contains("musl")
+        let text = TextBuilder()
+        if silModule.pluginUnit != none {
+            // A plugin's (#243): the program's runtime is started, its
+            // threads are its own, and so are its arguments.
+            text.append("declare void @sable_runtime_at_exit(ptr)\n\ndefine internal void @\"sable.library.start\"() {\nentry:\n")
+        } else {
+            text.append("declare void @sable_runtime_start()\ndeclare void @sable_runtime_at_exit(ptr)\n\n")
+            text.append("define internal void @\"sable.library.start\"(i32 %argc, ptr %argv) {\nentry:\n  call void @sable_runtime_start()\n  call void @sable_threads_begin()\n")
+            text.append(takesArguments ? "  call void @sable_set_arguments(i32 %argc, ptr %argv)\n" : "  call void @sable_set_arguments(i32 0, ptr null)\n")
+        }
+
+        if silModule.find(initName) != none && (reachable?.contains(initName) ?? true) {
+            text.append("  call void @\(LlvmEmitter.global(initName))()\n")
+        }
+
+        if silModule.find(deinitName) != none && (reachable?.contains(deinitName) ?? true) {
+            text.append("  call void @sable_runtime_at_exit(ptr @\(LlvmEmitter.global(deinitName)))\n")
+        }
+
+        text.append("  ret void\n}\n\n")
+        return text.build()
+    }
+
+    /// A constructor that gives the runtime a function which shares what the
+    /// module's globals hold, as the first thread is started
+    /// ('sable_threads_begin'): every thread reaches them. A program C may
+    /// call into is called on threads it did not start. None when no global
+    /// holds a reference.
+    fn globalsRegistration(_ silModule: SilModule) -> String? {
+        var held: (name: String, type: SilType)[>..] = []
+        for global in silModule.globals {
+            if !global.type.isTrivial {
+                held.append(global)
+            }
+        }
+
+        if held.isEmpty {
+            return none
+        }
+
+        let body = TextBuilder("define internal void @\"sable.globals.share\"() {\nentry:\n")
+        for (name, type) in held {
+            var index = 0
+            while held[index].name != name {
+                index += 1
+            }
+
+            ownershipAt(body, Witnessing.Share, type, globalStorage(name), "%v\(index)")
+        }
+
+        body.append("  ret void\n}\n\ndefine internal void @\"sable.globals.register\"() {\nentry:\n")
+        body.append("  call void @sable_register_globals(ptr @\"sable.globals.share\")\n")
+        if !silModule.exports.isEmpty && !silModule.isLibrary {
+            body.append("  call void @sable_threads_begin()\n")
+        }
+
+        body.append("  ret void\n}\n\n")
+        helpers.append(body.build())
+        return "@\"sable.globals.register\""
+    }
+
+    /// The LLVM symbol for a SIL function: its name behind a 'sable.' prefix,
+    /// so that no Sable name can collide with a C one — 'main' above all, or
+    /// the runtime's own. Not Swift's '$s': debuggers read that as a Swift
+    /// symbol and try to demangle it.
+    static fn global(_ name: String) -> String => "\"\(LlvmEmitter.symbolPrefix)\(name)\""
+
+    /// An '@export' variable: in the module's exports, and no function.
+    fn isExportedGlobal(_ name: String) -> Bool => silModule!.exports[name] != none && silModule!.find(name) == none
+
+    /// A global's storage, as an LLVM value: by its C name when C sees it.
+    fn globalStorage(_ name: String) -> String => isExportedGlobal(name) ? "@\"\(silModule!.exports[name]!)\"" : "@" + LlvmEmitter.global("global." + name)
+
+    public static var symbolPrefix: String => "sable."
+}

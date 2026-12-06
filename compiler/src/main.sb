@@ -24,7 +24,13 @@ module Main
 //
 // the SIL the program lowers to at -O0, as the C# compiler's 'sable dump
 // sil' writes it: after the passes, or after lowering and after each pass.
+//
+//     sable dump ir <file.sb>
+//
+// the LLVM IR the program compiles to at -O0 for this machine, as the C#
+// compiler's 'sable dump ir' writes it.
 
+import Compiler.CodeGen
 import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
@@ -135,12 +141,25 @@ fn main() -> Int {
             output.append(bound(input, options))
         }
     } else if layer == "sil" && inputs.count == 1 && !optimise {
-        let (text, failed) = sil(inputs[0], options, eachPass)
+        let (text, _, failed) = sil(inputs[0], options, eachPass)
         output.append(text)
         if failed {
             var stdout = StandardOutput()
             stdout.write(output.build())
             return 1
+        }
+    } else if layer == "ir" && inputs.count == 1 && !optimise {
+        // The program's IR at -O0, after the passes, as 'sable build --emit
+        // llvm-ir' writes it: no debug information, the target's header
+        // first (DumpCommand).
+        let (_, compiled, failed) = sil(inputs[0], options, false, printing: false)
+        if failed {
+            return 1
+        }
+
+        if let silModule = compiled {
+            let target = NativeTarget.host
+            output.append(NativeBuild.withTargetHeader(LlvmEmitter.emit(silModule, target: target), target))
         }
     } else {
         return usage()
@@ -260,12 +279,13 @@ fn bound(_ path: String, _ options: ParseOptions) -> String {
 /// CompileChecked): the standard library lowered only where the program
 /// reaches it, verified, its unreachable functions gone, then the passes
 /// -O0 runs. With 'eachPass', the module after lowering and after each
-/// pass; else after the last. The errors go to standard error.
+/// pass; else after the last, unless not 'printing'. The module too, when
+/// it compiled. The errors go to standard error.
 ///
 /// TODO(#496): the library's own bodies checked where the program reaches
 /// into it (Library.CheckFor gives no check): the library's files are taken
 /// to check cleanly.
-fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool) -> (String, Bool) {
+fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool, printing: Bool = true) -> (String, SilModule?, Bool) {
     let text = Library.source(path)
     let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options))
     let output = TextBuilder()
@@ -278,7 +298,7 @@ fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool) -> (String, Bo
             errors.write("\(error)\n")
         }
 
-        return ("", true)
+        return ("", none, true)
     }
 
     var files = program
@@ -303,7 +323,7 @@ fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool) -> (String, Bo
     }
 
     if failed {
-        return ("", true)
+        return ("", none, true)
     }
 
     // A program that reaches into the library (Library.CheckFor gives no
@@ -323,7 +343,7 @@ fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool) -> (String, Bo
     }
 
     if failed {
-        return ("", true)
+        return ("", none, true)
     }
 
     let problems = SilVerifier.verify(silModule)
@@ -332,12 +352,12 @@ fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool) -> (String, Bo
             errors.write("internal error: SIL verification failed: \(problem)\n")
         }
 
-        return ("", true)
+        return ("", none, true)
     }
 
     if silModule.entryPoint == none {
         errors.write("error: no entry point: mark a function '@main' or name one 'main'\n")
-        return ("", true)
+        return ("", none, true)
     }
 
     SilPassManager.removeUnreachable(silModule)
@@ -353,14 +373,14 @@ fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool) -> (String, Bo
         } : none)
     } catch {
         errors.write("internal error: \(error)\n")
-        return (output.build(), true)
+        return (output.build(), none, true)
     }
 
-    if !eachPass {
+    if !eachPass && printing {
         output.append(SilPrinter.print(silModule))
     }
 
-    return (output.build(), false)
+    return (output.build(), silModule, false)
 }
 
 /// The diagnostics in the order 'sable dump' writes them: by place, then
@@ -396,7 +416,7 @@ fn writeDiagnostics(_ output: TextBuilder, _ found: SableDiagnostic[>..], _ text
 }
 
 fn usage() -> Int {
-    printFailure("usage: sable dump tokens|tree|symbols|bound|reparse <file.sb|directory>... [-O] | sable dump sil <file.sb> [--each-pass]")
+    printFailure("usage: sable dump tokens|tree|symbols|bound|reparse <file.sb|directory>... [-O] | sable dump sil <file.sb> [--each-pass] | sable dump ir <file.sb>")
     return 2
 }
 

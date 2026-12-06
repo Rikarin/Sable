@@ -1,0 +1,162 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.Layout.cs: where the parts of a struct, a
+// tuple and an object are in memory, as LLVM is given them.
+//
+// The C# keeps each aggregate's layout in a ConditionalWeakTable; with no
+// weak table here (docs/selfhost.md, gap 4) a layout is worked out each
+// time it is asked for, as compiler/src/SIL/TypeLayout.sb does, which gives
+// the same text. (A cache would also have to be keyed by the pointer width,
+// which a wasm32 module changes.)
+//
+// Most aggregates are laid out as LLVM lays out a literal struct,
+// '{ i8, i64 }': each part at the next offset its alignment allows, the
+// whole rounded up to the largest alignment. That is also C's rule, so a
+// struct passed to C is the struct C declares.
+//
+// '@packed' and '@align(n)' (SYNTAX.md §22) change the rule, which LLVM's
+// literal structs cannot say: a packed struct's parts follow one another
+// with no padding, and an over-aligned struct starts at a multiple of its
+// alignment, wherever it is held. Such an aggregate, and one that holds such
+// a part, is written as a packed LLVM struct, '<{ i8, [7 x i8], i64 }>',
+// with the padding as byte arrays at the offsets computed here; its parts'
+// indices in the LLVM type are then not their own, which
+// AggregateLayout.slots maps. LLVM thinks a packed struct aligned to a
+// byte, so storage for one is given its alignment explicitly, and an access
+// through a part of a packed struct that may be misaligned says how aligned
+// it is.
+//
+// Heap blocks are aligned to 16 bytes, so '@align' is at most 16 (S3510):
+// every place a value can be — a frame, a global, a field, an element, an
+// object, a payload — is then aligned as it says.
+
+import Compiler.SIL
+import Sable.Text
+
+/// How an aggregate is laid out: its LLVM type ('llvm'); for each part, its
+/// index in the LLVM type ('slots') and its offset in bytes ('offsets'); its
+/// size, a multiple of its alignment; its alignment; and whether it is
+/// written as a packed LLVM struct, padding and all ('explicit').
+public struct AggregateLayout {
+    public let llvm: String
+    public let slots: Int[>..]
+    public let offsets: Int[>..]
+    public let size: Int
+    public let align: Int
+    public let explicit: Bool
+
+    public init(_ llvm: String, _ slots: Int[>..], _ offsets: Int[>..], _ size: Int, _ align: Int, _ explicit: Bool) {
+        self.llvm = llvm
+        self.slots = slots
+        self.offsets = offsets
+        self.size = size
+        self.align = align
+        self.explicit = explicit
+    }
+}
+
+extension LlvmEmitter {
+    /// The bytes of a pointer on the target: 4 on WebAssembly, 8 elsewhere
+    /// (TypeLayout.pointerBytes).
+    static var pointerBytes: Int => TypeLayout.pointerBytes
+
+    /// A struct's layout: its parts, a live byte first for one with a deinit.
+    static fn layoutOf(_ type: StructType) -> AggregateLayout => LlvmEmitter.written(LlvmEmitter.structParts(type), TypeLayout.of(type))
+
+    static fn layoutOf(_ type: TupleType) -> AggregateLayout => LlvmEmitter.written(type.elements, TypeLayout.of(type))
+
+    /// An object's layout: the header — its type, its count, its flags —
+    /// then its fields.
+    static fn objectLayout(_ type: ClassType) -> AggregateLayout => LlvmEmitter.written(TypeLayout.objectParts(type), TypeLayout.object(type))
+
+    /// The alignment LLVM gives the type it writes for this one: less than
+    /// 'align' for an aggregate written as a packed LLVM struct, which LLVM
+    /// aligns to a byte.
+    static fn llvmAlign(_ type: SilType) -> Int => TypeLayout.writtenAlign(type)
+
+    /// An aggregate as LLVM is given it: a literal struct of its parts, when
+    /// LLVM lays it out as TypeLayout does; otherwise a packed one, with the
+    /// padding written out as byte arrays.
+    static fn written(_ parts: SilType[>..], _ layout: TypeLayout.Aggregate) -> AggregateLayout {
+        var slots: Int[>..] = []
+        if !layout.isExplicit {
+            var types: String[>..] = []
+            for i in 0..<parts.count {
+                slots.append(i)
+                types.append(LlvmEmitter.partType(parts[i]))
+            }
+
+            return AggregateLayout("{ \(types.joined(separator: ", ")) }", slots, layout.offsets, layout.size, layout.align, false)
+        }
+
+        var elements: String[>..] = []
+        var end = 0
+        for i in 0..<parts.count {
+            let at = layout.offsets[i]
+            if at > end {
+                elements.append("[\(at - end) x i8]")
+            }
+
+            slots.append(elements.count)
+            elements.append(LlvmEmitter.partType(parts[i]))
+            end = at + LlvmEmitter.size(parts[i])
+        }
+
+        if layout.size > end {
+            elements.append("[\(layout.size - end) x i8]")
+        }
+
+        return AggregateLayout("<{ \(elements.joined(separator: ", ")) }>", slots, layout.offsets, layout.size, layout.align, true)
+    }
+
+    /// How the runtime aligns every block it allocates.
+    static var heapAlign: Int => TypeLayout.heapAlign
+
+    static fn roundUp(_ offset: Int, _ align: Int) -> Int => TypeLayout.roundUp(offset, align)
+
+    /// The largest power of two an offset is a multiple of, up to a limit;
+    /// the limit for 0.
+    static fn alignmentAt(_ offset: Int, _ limit: Int) -> Int => offset == 0 ? limit : limit.min(other: offset & -offset)
+
+    /// How aligned the storage an address points to is known to be: its
+    /// type's alignment, unless it is a part of a packed struct, which may
+    /// be at any offset.
+    static fn addressAlign(_ address: SilValue) -> Int {
+        if let element = address as? StructElementAddrInst, let pointer = element.address.type as? AddressType, let structType = pointer.pointee as? StructType, !structType.isInline {
+            return LlvmEmitter.alignmentAt(LlvmEmitter.layoutOf(structType).offsets[LlvmEmitter.partIndex(structType, element.fieldIndex)], LlvmEmitter.addressAlign(element.address))
+        }
+
+        if let element = address as? RefElementAddrInst, let classType = element.reference.type as? ClassType {
+            return LlvmEmitter.alignmentAt(LlvmEmitter.objectLayout(classType).offsets[element.fieldIndex + 3], LlvmEmitter.heapAlign)
+        }
+
+        if let element = address as? TupleElementAddrInst, let pointer = element.address.type as? AddressType, let tuple = pointer.pointee as? TupleType {
+            return LlvmEmitter.alignmentAt(LlvmEmitter.layoutOf(tuple).offsets[element.element], LlvmEmitter.addressAlign(element.address))
+        }
+
+        if let payload = address as? EnumPayloadAddrInst, let pointer = payload.address.type as? AddressType, let enumType = pointer.pointee as? EnumType, !SilType.isIndirect(enumType) {
+            return LlvmEmitter.alignmentAt(TypeLayout.payloadOffset(enumType), LlvmEmitter.addressAlign(payload.address))
+        }
+
+        if let pointer = address.type as? AddressType {
+            return LlvmEmitter.align(pointer.pointee)
+        }
+
+        return 1
+    }
+
+    /// What an access of a value of the type through the address says of
+    /// its alignment: nothing, when LLVM's assumption for the type holds;
+    /// otherwise the alignment the address is known to have.
+    static fn accessAlign(_ address: SilValue, _ type: SilType) -> String {
+        // A vector wider than a heap block's alignment may be in one (an
+        // array's element, an object's field) at no more than that: said
+        // so, so that the target uses loads that do not need more.
+        let known = type is VectorType ? LlvmEmitter.addressAlign(address).min(other: LlvmEmitter.heapAlign) : LlvmEmitter.addressAlign(address)
+        return known < LlvmEmitter.llvmAlign(type) ? ", align \(known)" : ""
+    }
+
+    /// The alignment storage for a value of the type is given, when LLVM
+    /// would give it less.
+    static fn storageAlign(_ type: SilType) -> String => LlvmEmitter.llvmAlign(type) < LlvmEmitter.align(type) ? ", align \(LlvmEmitter.align(type))" : ""
+}

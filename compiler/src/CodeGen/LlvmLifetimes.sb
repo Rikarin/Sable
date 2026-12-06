@@ -1,0 +1,653 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.Lifetimes.cs: lifetime markers for a
+// function's stack slots.
+//
+// The C#'s six [GeneratedRegex]es are scanned for by hand here, over each
+// line's UTF-8 bytes, matching as .NET's matches them (leftmost, the
+// quoted name tried before the bare one, a lazy match the shortest):
+// 'labelLine', 'targetNames', 'valueNames', 'definition', 'callResult' and
+// 'isPhiLine'. Offsets are in bytes, which compare as the C#'s UTF-16
+// indexes do within a line. The SortedDictionaries of lines to insert are
+// Dictionaries, read in line order.
+
+import Sable.Collections
+import Sable.Text
+
+/// Lifetime markers for a function's stack slots (#516): where each is
+/// live, said with 'llvm.lifetime.start' and 'llvm.lifetime.end', so that
+/// LLVM's stack colouring gives slots never live at once the same memory.
+/// Every slot is allocated where the function starts, and without markers
+/// each is live for the whole function: the frame was the sum of every
+/// local's, inlined callees' included, rather than the most live at once.
+///
+/// Worked out from the function as written, so that what is folded into a
+/// later instruction or written in an edge block of its own is where it is
+/// used. A slot's uses are the lines naming it or an address made from it
+/// (a 'getelementptr', or what a call that was given it returns). One whose
+/// address goes anywhere else — is stored, passed through a 'phi', made an
+/// integer — gets no markers: it stays live throughout, as before.
+///
+/// Over the blocks, a slot is live into a block reachable from a use that
+/// can reach a use. It starts before the first use of a block it is not
+/// live into, and at the end of a block it was never touched in that leads
+/// to one it is live into; it ends after the last use of a block it is not
+/// live out of, and where a block it is live out of goes to one it is dead
+/// in. What a slot holds where it starts is undefined, so a slot that is to
+/// start empty (one that holds references) is cleared there, rather than
+/// where the function starts: wherever it starts it has never been touched,
+/// so is still empty.
+public struct LlvmLifetimes {
+    /// The function's blocks, as written, with markers for the slots named:
+    /// each the name of an 'alloca' in the entry block. A slot in 'cleared'
+    /// is cleared where it starts, by the line given (without its indent).
+    public static fn mark(_ body: String, _ slots: String[>..], _ cleared: Dictionary<String, String>) -> String {
+        if slots.count == 0 {
+            return body
+        }
+
+        let lines = body.split("\n")
+        let count = lines.count > 0 && lines[lines.count - 1].utf8Count == 0 ? lines.count - 1 : lines.count
+
+        // The blocks: where each starts (its label) and ends, and where it goes.
+        var starts: Int[>..] = []
+        var labels: Dictionary<String, Int> = [:]
+        for i in 0..<count {
+            if lines[i].utf8Count > 0 && lines[i].utf8[0] != 0x20 {
+                if let label = LlvmLifetimes.labelLine(lines[i]) {
+                    labels[label] = starts.count
+                    starts.append(i)
+                }
+            }
+        }
+
+        if starts.count == 0 || starts[0] != 0 {
+            return body
+        }
+
+        let blocks = starts.count
+        var blockOf: Int[>..] = []
+        for _ in 0..<count {
+            blockOf.append(0)
+        }
+
+        var successors: Int[>..][>..] = []
+        var predecessors: Int[>..][>..] = []
+        for _ in 0..<blocks {
+            successors.append([])
+            predecessors.append([])
+        }
+
+        for b in 0..<blocks {
+            let end = b + 1 < blocks ? starts[b + 1] : count
+            for i in starts[b]..<end {
+                blockOf[i] = b
+                if i == starts[b] || !lines[i].contains("label %") {
+                    continue
+                }
+
+                for target in LlvmLifetimes.targetNames(lines[i]) {
+                    if let s = labels[target], !successors[b].contains(s) {
+                        successors[b].append(s)
+                        predecessors[s].append(b)
+                    }
+                }
+            }
+        }
+
+        // Where each value is named, and which line defines it.
+        var users: Dictionary<String, Int[>..]> = [:]
+        var defined: String?[>..] = []
+        for _ in 0..<count {
+            defined.append(none)
+        }
+
+        for i in 0..<count {
+            let line = lines[i]
+            if line.utf8Count == 0 || line.utf8[0] != 0x20 || line.contains("@llvm.dbg.") {
+                continue
+            }
+
+            if let definition = LlvmLifetimes.definition(line) {
+                defined[i] = definition
+            }
+
+            let equals = LlvmLifetimes.indexOf(line, 0x3D)
+            for (value, index) in LlvmLifetimes.valueNames(line) {
+                if value == defined[i] && index < equals {
+                    continue
+                }
+
+                var list = users[value] ?? []
+                if list.count == 0 || list[list.count - 1] != i {
+                    list.append(i)
+                }
+
+                users[value] = list
+            }
+        }
+
+        var before: Dictionary<Int, String> = [:]
+        var after: Dictionary<Int, String> = [:]
+        for slot in slots {
+            let bare = slot.trimmingPrefix("%")
+            let found = LlvmLifetimes.uses(String(bare), lines, users, defined)
+            guard let uses = found, uses.count > 0 else {
+                // Escaped, or never used: live throughout, cleared where the function starts.
+                if let clear = cleared[slot], let at = LlvmLifetimes.allocaLine(lines, blocks > 1 ? starts[1] : count, count, slot) {
+                    LlvmLifetimes.add(&after, at, "  \(clear)\n")
+                }
+
+                continue
+            }
+
+            // The first and last use in each block that has one.
+            var first: Int[>..] = []
+            var last: Int[>..] = []
+            for _ in 0..<blocks {
+                first.append(-1)
+                last.append(0)
+            }
+
+            for use in uses {
+                let b = blockOf[use]
+                if first[b] < 0 || use < first[b] {
+                    first[b] = use
+                }
+
+                last[b] = (last[b]).max(other: use)
+            }
+
+            // Reachable from a use (by at least one edge), and reaching a use (or holding one).
+            var fromUse: Bool[>..] = []
+            var toUse: Bool[>..] = []
+            var seen: Bool[>..] = []
+            for _ in 0..<blocks {
+                fromUse.append(false)
+                toUse.append(false)
+                seen.append(false)
+            }
+
+            var pending: Int[>..] = []
+            for b in 0..<blocks {
+                if first[b] >= 0 {
+                    pending.append(b)
+                    toUse[b] = true
+                }
+            }
+
+            while !pending.isEmpty {
+                let b = pending.removeLast()
+                for p in predecessors[b] {
+                    if !toUse[p] {
+                        toUse[p] = true
+                        pending.append(p)
+                    }
+                }
+            }
+
+            for b in 0..<blocks {
+                if first[b] >= 0 {
+                    pending.append(b)
+                }
+            }
+
+            while !pending.isEmpty {
+                let b = pending.removeLast()
+                if seen[b] {
+                    continue
+                }
+
+                seen[b] = true
+                for s in successors[b] {
+                    if !fromUse[s] {
+                        fromUse[s] = true
+                        pending.append(s)
+                    }
+                }
+            }
+
+            var start = "  call void @llvm.lifetime.start.p0(i64 -1, ptr \(slot))\n"
+            if let empty = cleared[slot] {
+                start += "  \(empty)\n"
+            }
+
+            let finish = "  call void @llvm.lifetime.end.p0(i64 -1, ptr \(slot))\n"
+            for b in 0..<blocks {
+                let liveIn = fromUse[b] && toUse[b]
+                let touched = first[b] >= 0 || fromUse[b]
+                let liveOut = touched && successors[b].contains(where: { toUse[$0] })
+                if first[b] >= 0 && !liveIn {
+                    LlvmLifetimes.add(&before, first[b], start)
+                }
+
+                if !touched && successors[b].contains(where: { fromUse[$0] && toUse[$0] }) {
+                    LlvmLifetimes.add(&before, LlvmLifetimes.terminator(lines, starts[b], blockOf, count), start)
+                }
+
+                if first[b] >= 0 && !liveOut && successors[b].count > 0 {
+                    LlvmLifetimes.add(&after, last[b], finish)
+                }
+
+                if liveOut {
+                    for s in successors[b] {
+                        if !toUse[s] {
+                            LlvmLifetimes.add(&before, LlvmLifetimes.firstAfterPhis(lines, starts[s], blockOf, count), finish)
+                        }
+                    }
+                }
+            }
+        }
+
+        if before.count == 0 && after.count == 0 {
+            return body
+        }
+
+        let text = TextBuilder()
+        for i in 0..<count {
+            if let ahead = before[i] {
+                text.append(ahead)
+            }
+
+            text.append(lines[i])
+            text.append("\n")
+            if let behind = after[i] {
+                text.append(behind)
+            }
+        }
+
+        return text.build()
+    }
+
+    static fn add(_ at: inout Dictionary<Int, String>, _ line: Int, _ text: String) {
+        let builder = at[line] ?? ""
+
+        // A block that two edges end the slot at needs saying so once.
+        if !builder.contains(text) {
+            at[line] = builder + text
+        } else {
+            at[line] = builder
+        }
+    }
+
+    /// The lines that use a slot — its own, and those of addresses made
+    /// from it — or none when its address goes somewhere it cannot be
+    /// followed.
+    static fn uses(_ slot: String, _ lines: String[>..], _ users: Dictionary<String, Int[>..]>, _ defined: String?[>..]) -> Int[>..]? {
+        var uses: Int[>..] = []
+        var followed = Set<String>([slot])
+        var pending: String[>..] = [slot]
+        while !pending.isEmpty {
+            let value = pending.removeLast()
+            guard let lineNumbers = users[value] else {
+                continue
+            }
+
+            for i in lineNumbers {
+                let line = lines[i]
+                let operation = LlvmLifetimes.operation(line)
+                if operation == "alloca" && defined[i] == value {
+                    continue
+                }
+
+                if operation == "load" || operation == "icmp" {
+                    // Read: a use.
+                } else if operation == "store" || operation == "atomicrmw" || operation == "cmpxchg" {
+                    // Only as where it is written: the address itself written is escaping.
+                    if !LlvmLifetimes.onlyAsPointer(line, value, operation) {
+                        return none
+                    }
+                } else if operation == "getelementptr" {
+                    guard let element = defined[i] else {
+                        return none
+                    }
+
+                    if followed.insert(element) {
+                        pending.append(element)
+                    }
+                } else if operation == "call" {
+                    // A call is given it for as long as it runs; an address it
+                    // gives back may be inside it, and an aggregate may hold one.
+                    if let result = defined[i] {
+                        guard let called = LlvmLifetimes.callResult(line) else {
+                            return none
+                        }
+
+                        let type = called.trimmed()
+                        let word = LlvmLifetimes.afterLastSpace(type)
+                        if word == "ptr" {
+                            if followed.insert(result) {
+                                pending.append(result)
+                            }
+                        } else if word.hasPrefix("%") || type.contains("{") || type.contains("[") || type.contains("<") {
+                            return none
+                        }
+                    }
+                } else {
+                    return none
+                }
+
+                uses.append(i)
+            }
+        }
+
+        uses.sort()
+        return uses
+    }
+
+    /// The instruction's operation, past a name it defines and words that qualify it.
+    static fn operation(_ line: String) -> String {
+        var text = line.trimmed()
+        if text.utf8Count > 0 && text.utf8[0] == 0x25 {
+            if let equals = LlvmLifetimes.find(text, " = ", 0), equals > 0 {
+                text = LlvmLifetimes.piece(text, equals + 3, text.utf8Count)
+            }
+        }
+
+        for qualifier in ["tail ", "musttail ", "notail "] {
+            if text.hasPrefix(qualifier) {
+                text = LlvmLifetimes.piece(text, qualifier.utf8Count, text.utf8Count)
+            }
+        }
+
+        let space = LlvmLifetimes.indexOf(text, 0x20)
+        return space < 0 ? text : LlvmLifetimes.piece(text, 0, space)
+    }
+
+    /// True when the value is named once in a write, as the address written to.
+    static fn onlyAsPointer(_ line: String, _ value: String, _ operation: String) -> Bool {
+        let named = "%\(value)"
+        let bytes = line.utf8
+        var at = -1
+        var times = 0
+        var i = LlvmLifetimes.find(line, named, 0)
+        while let found = i {
+            let next = found + named.utf8Count
+            if !(next < bytes.count && LlvmLifetimes.namePart(bytes[next])) {
+                at = found
+                times += 1
+            }
+
+            i = LlvmLifetimes.find(line, named, found + 1)
+        }
+
+        // A store's address follows the value; an atomic operation's comes first.
+        let comma = LlvmLifetimes.indexOf(line, 0x2C)
+        if times != 1 {
+            return false
+        }
+
+        let ahead = LlvmLifetimes.piece(line, 0, at)
+        return ahead.hasSuffix(" ptr ") && (operation == "store" ? ahead.hasSuffix(", ptr ") : comma < 0 || at < comma)
+    }
+
+    static fn namePart(_ c: U8) -> Bool =>
+        c >= 0x30 && c <= 0x39 || c >= 0x41 && c <= 0x5A || c >= 0x61 && c <= 0x7A || c == 0x5F || c == 0x2E || c == 0x24 || c == 0x2D
+
+    /// The line a block's terminator starts on.
+    static fn terminator(_ lines: String[>..], _ start: Int, _ blockOf: Int[>..], _ count: Int) -> Int {
+        var found = start + 1
+        var i = start + 1
+        while i < count && blockOf[i] == blockOf[start] {
+            let text = lines[i].trimmedStart()
+            if text.hasPrefix("br ") || text.hasPrefix("switch ") || text.hasPrefix("ret") || text.hasPrefix("unreachable") || text.hasPrefix("indirectbr ") {
+                found = i
+            }
+
+            i += 1
+        }
+
+        return found
+    }
+
+    /// The first line of a block after its label and its phis.
+    static fn firstAfterPhis(_ lines: String[>..], _ start: Int, _ blockOf: Int[>..], _ count: Int) -> Int {
+        var i = start + 1
+        while i < count && blockOf[i] == blockOf[start] && LlvmLifetimes.isPhiLine(lines[i]) {
+            i += 1
+        }
+
+        return i
+    }
+
+    /// The line that makes the slot, in the entry block.
+    static fn allocaLine(_ lines: String[>..], _ end: Int, _ count: Int, _ slot: String) -> Int? {
+        let made = "  \(slot) = alloca "
+        var i = 0
+        while i < end && i < count {
+            if lines[i].hasPrefix(made) {
+                return i
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    // The C#'s regular expressions, scanned for by hand.
+
+    /// The text from byte 'start' to byte 'end'.
+    static fn piece(_ text: String, _ start: Int, _ end: Int) -> String =>
+        String(text[String.Index(utf8Offset: start)..<String.Index(utf8Offset: end)])
+
+    /// The first byte offset of 'byte' in the text, or -1.
+    static fn indexOf(_ text: String, _ byte: U8) -> Int {
+        let bytes = text.utf8
+        for i in 0..<bytes.count {
+            if bytes[i] == byte {
+                return i
+            }
+        }
+
+        return -1
+    }
+
+    /// The first byte offset of 'pattern' at or after 'from', or none.
+    static fn find(_ text: String, _ pattern: String, _ from: Int) -> Int? {
+        let bytes = text.utf8
+        let wanted = pattern.utf8
+        let n = wanted.count
+        var i = from
+        while i + n <= bytes.count {
+            var j = 0
+            while j < n && bytes[i + j] == wanted[j] {
+                j += 1
+            }
+
+            if j == n {
+                return i
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    /// What follows the last space of the text, or all of it.
+    static fn afterLastSpace(_ text: String) -> String {
+        let bytes = text.utf8
+        var i = bytes.count - 1
+        while i >= 0 && bytes[i] != 0x20 {
+            i -= 1
+        }
+
+        return LlvmLifetimes.piece(text, i + 1, bytes.count)
+    }
+
+    /// '[-a-zA-Z$._0-9]'.
+    static fn isNameByte(_ c: U8) -> Bool =>
+        c >= 0x30 && c <= 0x39 || c >= 0x41 && c <= 0x5A || c >= 0x61 && c <= 0x7A || c == 0x5F || c == 0x2E || c == 0x24 || c == 0x2D
+
+    /// '\s'.
+    static fn isSpace(_ c: U8) -> Bool => c == 0x20 || c >= 0x09 && c <= 0x0D
+
+    /// '("[^"]*"|[-a-zA-Z$._0-9]+)' at the offset: the end of what it
+    /// matches, or none.
+    static fn nameEnd(_ bytes: Utf8View, _ at: Int) -> Int? {
+        if at < bytes.count && bytes[at] == 0x22 {
+            var i = at + 1
+            while i < bytes.count && bytes[i] != 0x22 {
+                i += 1
+            }
+
+            if i < bytes.count {
+                return i + 1
+            }
+        }
+
+        var i = at
+        while i < bytes.count && LlvmLifetimes.isNameByte(bytes[i]) {
+            i += 1
+        }
+
+        return i > at ? i : none
+    }
+
+    /// '^("[^"]*"|[-a-zA-Z$._0-9]+):', its group.
+    static fn labelLine(_ line: String) -> String? {
+        let bytes = line.utf8
+        if let end = LlvmLifetimes.nameEnd(bytes, 0), end < bytes.count && bytes[end] == 0x3A {
+            return LlvmLifetimes.piece(line, 0, end)
+        }
+
+        return none
+    }
+
+    /// Every match of 'label %("[^"]*"|[-a-zA-Z$._0-9]+)', its group.
+    static fn targetNames(_ line: String) -> String[>..] {
+        var names: String[>..] = []
+        let bytes = line.utf8
+        var from = 0
+        while let at = LlvmLifetimes.find(line, "label %", from) {
+            if let end = LlvmLifetimes.nameEnd(bytes, at + 7) {
+                names.append(LlvmLifetimes.piece(line, at + 7, end))
+                from = end
+            } else {
+                from = at + 1
+            }
+        }
+
+        return names
+    }
+
+    /// Every match of '%("[^"]*"|[-a-zA-Z$._0-9]+)': its group, and where the match starts.
+    static fn valueNames(_ line: String) -> (String, Int)[>..] {
+        var names: (String, Int)[>..] = []
+        let bytes = line.utf8
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x25 {
+                if let end = LlvmLifetimes.nameEnd(bytes, i + 1) {
+                    names.append((LlvmLifetimes.piece(line, i + 1, end), i))
+                    i = end
+                    continue
+                }
+            }
+
+            i += 1
+        }
+
+        return names
+    }
+
+    /// '^\s+%("[^"]*"|[-a-zA-Z$._0-9]+) = ', its group.
+    static fn definition(_ line: String) -> String? {
+        let bytes = line.utf8
+        var i = 0
+        while i < bytes.count && LlvmLifetimes.isSpace(bytes[i]) {
+            i += 1
+        }
+
+        if i == 0 || i >= bytes.count || bytes[i] != 0x25 {
+            return none
+        }
+
+        guard let end = LlvmLifetimes.nameEnd(bytes, i + 1) else {
+            return none
+        }
+
+        if end + 3 <= bytes.count && bytes[end] == 0x20 && bytes[end + 1] == 0x3D && bytes[end + 2] == 0x20 {
+            return LlvmLifetimes.piece(line, i + 1, end)
+        }
+
+        return none
+    }
+
+    /// The first match of '\bcall\s+(.+?)\s+[@%](?:"[^"]*"|[-a-zA-Z$._0-9]+)\(', its group.
+    static fn callResult(_ line: String) -> String? {
+        let bytes = line.utf8
+        var from = 0
+        while let at = LlvmLifetimes.find(line, "call", from) {
+            from = at + 1
+            // '\b': no word character before.
+            if at > 0 {
+                let c = bytes[at - 1]
+                if c >= 0x30 && c <= 0x39 || c >= 0x41 && c <= 0x5A || c >= 0x61 && c <= 0x7A || c == 0x5F {
+                    continue
+                }
+            }
+
+            var start = at + 4
+            if start >= bytes.count || !LlvmLifetimes.isSpace(bytes[start]) {
+                continue
+            }
+
+            while start < bytes.count && LlvmLifetimes.isSpace(bytes[start]) {
+                start += 1
+            }
+
+            // The shortest group, at least a character, that the rest follows.
+            var end = start + 1
+            while end <= bytes.count {
+                if LlvmLifetimes.calleeFollows(bytes, end) {
+                    return LlvmLifetimes.piece(line, start, end)
+                }
+
+                end += 1
+            }
+        }
+
+        return none
+    }
+
+    /// '\s+[@%](?:"[^"]*"|[-a-zA-Z$._0-9]+)\(' at the offset.
+    static fn calleeFollows(_ bytes: Utf8View, _ at: Int) -> Bool {
+        var i = at
+        while i < bytes.count && LlvmLifetimes.isSpace(bytes[i]) {
+            i += 1
+        }
+
+        if i == at || i >= bytes.count || bytes[i] != 0x40 && bytes[i] != 0x25 {
+            return false
+        }
+
+        guard let end = LlvmLifetimes.nameEnd(bytes, i + 1) else {
+            return false
+        }
+
+        // The bare name may give back characters before a '(' it holds none of.
+        return end < bytes.count && bytes[end] == 0x28
+    }
+
+    /// '^\s+%\S+ = phi '.
+    static fn isPhiLine(_ line: String) -> Bool {
+        let bytes = line.utf8
+        var i = 0
+        while i < bytes.count && LlvmLifetimes.isSpace(bytes[i]) {
+            i += 1
+        }
+
+        if i == 0 || i >= bytes.count || bytes[i] != 0x25 {
+            return false
+        }
+
+        var end = i + 1
+        while end < bytes.count && !LlvmLifetimes.isSpace(bytes[end]) {
+            end += 1
+        }
+
+        return end > i + 1 && LlvmLifetimes.find(line, " = phi ", end) == end
+    }
+}

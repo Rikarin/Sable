@@ -1,0 +1,246 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.Hot.cs: hot reload (#324, docs/05 §5.4
+// "Hot reload"), a debug program whose functions' bodies a rebuilt unit
+// replaces as it runs.
+//
+// A program built so (SilModule.hotManifest) calls each function its unit
+// owns through a stub of the function's name and type, which jumps to what
+// a slot holds — the body, at first. Every call, every closure, vtable and
+// witness table reaches the function through the stub, so writing another
+// body's address into the slot is all a reload does: a data write, which
+// no platform forbids, as code patched in place would be on macOS. The unit
+// also registers a table, by name, of its slots, of the globals and of the
+// functions of other units it calls, with its manifest
+// ('sable_hot_register').
+//
+// A patch (SilModule.hotPatch) is the unit compiled again, as a plugin is
+// (LlvmEmitter.Plugins.cs), but bound to the program rather than given its
+// own world: the functions of other units it calls, and every global, are
+// the program's, found in that table; its own functions are exported by
+// name for the program to put in its slots ('sable_hot_functions'). Its
+// types' records are its own, known by name as any image's are; an object a
+// new body makes is of them, and one made before keeps its own, whose
+// methods are the program's stubs.
+//
+// A line is searched as its scalars ('Char[>..]'), where the C# indexes a
+// string. The external functions are taken in the order the port's
+// Dictionary gives them, where the C#'s keeps insertion order: dump ir
+// never builds a hot program (TODO(#496): check the table's order against
+// the C#'s once hot builds are ported).
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Text
+
+extension LlvmEmitter {
+    /// The words before a function's result that say how it is linked, not
+    /// what it gives.
+    static var linkageWords: Set<String> => Set<String>([
+        "internal", "hidden", "private", "dso_local", "linkonce_odr", "linkonce", "weak_odr", "weak", "protected", "default", "unnamed_addr", "local_unnamed_addr", "dllexport",
+    ])
+
+    static fn hotSlot(_ name: String) -> String => "@\"sablehot.slot.\(SymbolNames.mangle(name))\""
+
+    /// The scalars of a text.
+    static fn scalarsOf(_ text: String) -> Char[>..] {
+        var scalars: Char[>..] = []
+        for c in text {
+            scalars.append(c)
+        }
+
+        return scalars
+    }
+
+    /// Where 'pattern' first is in 'text' at or after 'from', or -1.
+    static fn indexOf(_ text: Char[>..], _ pattern: Char[>..], _ from: Int) -> Int {
+        var i = from
+        while i + pattern.count <= text.count {
+            var j = 0
+            while j < pattern.count && text[i + j] == pattern[j] {
+                j += 1
+            }
+
+            if j == pattern.count {
+                return i
+            }
+
+            i += 1
+        }
+
+        return -1
+    }
+
+    /// A definition line: what comes before the name, the name, and the
+    /// parameters as written.
+    static fn definition(_ line: String) -> (before: String, name: String, parameters: String)? {
+        let text = LlvmEmitter.scalarsOf(line)
+        let start = LlvmEmitter.scalarsOf("@\"sable.")
+        let at = line.hasPrefix("define ") ? LlvmEmitter.indexOf(text, start, 0) : -1
+        if at < 0 {
+            return none
+        }
+
+        let close = LlvmEmitter.indexOf(text, ['"'], at + 2)
+        let openAt = close + 1
+        if close < 0 || openAt >= text.count || text[openAt] != '(' {
+            return none
+        }
+
+        var depth = 0
+        for i in openAt..<text.count {
+            if text[i] == '(' {
+                depth += 1
+            } else if text[i] == ')' {
+                depth -= 1
+            }
+
+            if depth == 0 {
+                return (before: line.slice(from: 0, to: at), name: line.slice(from: at + start.count, to: close), parameters: line.slice(from: openAt + 1, to: i))
+            }
+        }
+
+        return none
+    }
+
+    /// A hot program's unit: each function it owns renamed '$hot', and in
+    /// its place a stub through its slot; and the table it registers as it
+    /// starts.
+    fn hotStubs(_ ir: String, _ silModule: SilModule) -> String {
+        let owned = silModule.unit?.owned ?? Set<String>()
+        let output = TextBuilder()
+        let stubs = TextBuilder()
+        var slots: String[>..] = []
+        for line in ir.split(separator: '\n') {
+            guard let found = LlvmEmitter.definition(line), owned.contains(found.name) else {
+                output.append(line)
+                output.append('\n')
+                continue
+            }
+
+            let before = found.before
+            let name = found.name
+            let parameters = found.parameters
+            output.append(line.replacing("@\"sable.\(name)\"(", with: "@\"sable.\(name)$hot\"("))
+            output.append('\n')
+            let words = before.slice(from: "define ".count, to: before.count).split(separator: ' ')
+            var resultWords: String[>..] = []
+            var skipping = true
+            for word in words {
+                if word.isEmpty {
+                    continue
+                }
+
+                if skipping && LlvmEmitter.linkageWords.contains(word) {
+                    continue
+                }
+
+                skipping = false
+                resultWords.append(word)
+            }
+
+            let result = resultWords.joined(separator: " ")
+            var typeWords: String[>..] = []
+            skipping = true
+            for word in resultWords {
+                if skipping && LlvmEmitter.returnAttributes.contains(word) {
+                    continue
+                }
+
+                skipping = false
+                typeWords.append(word)
+            }
+
+            let type = typeWords.joined(separator: " ")
+            let arguments = LlvmEmitter.splitParameters(parameters).joined(separator: ", ")
+            slots.append(name)
+            stubs.append("\(LlvmEmitter.hotSlot(name)) = hidden global ptr @\"sable.\(name)$hot\", align 8\n")
+            stubs.append("define hidden \(result) @\"sable.\(name)\"(\(parameters)) {\nentry:\n  %body = load ptr, ptr \(LlvmEmitter.hotSlot(name)), align 8\n")
+            let call = "tail call \(result) %body(\(arguments))"
+            stubs.append(type == "void" ? "  \(call)\n  ret void\n}\n" : "  %r = \(call)\n  ret \(type) %r\n}\n")
+        }
+
+        // The table: its slots, the globals, and what of other units it calls, by name.
+        var entries: (name: String, address: String, slot: Bool)[>..] = []
+        for s in slots {
+            entries.append((name: "sable.\(s)", address: LlvmEmitter.hotSlot(s), slot: true))
+        }
+
+        for g in silModule.globals {
+            entries.append((name: "sable.global.\(g.name)", address: globalStorage(g.name), slot: false))
+        }
+
+        if let unit = silModule.unit {
+            for (name, _) in unit.external {
+                if ir.contains("@\"sable.\(name)\"") {
+                    entries.append((name: "sable.\(name)", address: "@\"sable.\(name)\"", slot: false))
+                }
+            }
+        }
+
+        let table = TextBuilder()
+        var index = 0
+        for entry in entries {
+            table.append("@\"sablehot.name.\(index)\" = private unnamed_addr constant [\(entry.name.utf8Count + 1) x i8] c\"\(entry.name)\\00\"\n")
+            index += 1
+        }
+
+        var rows: String[>..] = []
+        for i in 0..<entries.count {
+            rows.append("{ ptr, ptr, i64 } { ptr @\"sablehot.name.\(i)\", ptr \(entries[i].address), i64 \(entries[i].slot ? 1 : 0) }")
+        }
+
+        table.append("@\"sablehot.table\" = private constant [\(entries.count) x { ptr, ptr, i64 }] [")
+        table.append(rows.joined(separator: ", "))
+        table.append("]\n")
+        let manifest = (silModule.hotManifest ?? "").utf8Bytes()
+        table.append("@\"sablehot.manifest\" = private unnamed_addr constant [\(manifest.count + 1) x i8] c\"\(LlvmEmitter.escape(manifest))\\00\"\n")
+        table.append("@\"sablehot.count\" = private constant i64 \(entries.count)\n")
+        output.append(stubs.build())
+        output.append(table.build())
+        return output.build()
+    }
+
+    /// The constructor that gives the runtime the table, written before the
+    /// constructors' list names it; the table itself is written last
+    /// (hotStubs).
+    static var hotRegistration: String =>
+        "declare void @sable_hot_register(ptr, i64, ptr)\n"
+        + "\n"
+        + "define internal void @\"sable.hot.register\"() {\n"
+        + "entry:\n"
+        + "  %count = load i64, ptr @\"sablehot.count\", align 8\n"
+        + "  call void @sable_hot_register(ptr @\"sablehot.table\", i64 %count, ptr @\"sablehot.manifest\")\n"
+        + "  ret void\n"
+        + "}\n"
+        + "\n"
+
+    /// A patch's own functions, by name, exported for the program to put in
+    /// its slots: 'sable_hot_functions', and how many.
+    fn hotExports(_ silModule: SilModule) -> String {
+        var owned: String[>..] = []
+        for name in silModule.unit?.owned ?? Set<String>() {
+            if let function = silModule.find(name), !function.blocks.isEmpty, reachable?.contains(name) ?? true {
+                owned.append(name)
+            }
+        }
+
+        owned.sort()
+        let export = windows ? "dllexport " : ""
+        let text = TextBuilder()
+        for i in 0..<owned.count {
+            text.append("@\"sable.hot.export.\(i)\" = private unnamed_addr constant [\(owned[i].utf8Count + "sable.".count + 1) x i8] c\"sable.\(owned[i])\\00\"\n")
+        }
+
+        var rows: String[>..] = []
+        for i in 0..<owned.count {
+            rows.append("{ ptr, ptr } { ptr @\"sable.hot.export.\(i)\", ptr @\(LlvmEmitter.global(owned[i])) }")
+        }
+
+        text.append("@sable_hot_functions = \(export)constant [\(owned.count) x { ptr, ptr }] [")
+        text.append(rows.joined(separator: ", "))
+        text.append("]\n")
+        text.append("@sable_hot_function_count = \(export)constant i64 \(owned.count)\n")
+        return text.build()
+    }
+}

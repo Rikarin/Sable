@@ -1,0 +1,1384 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.cs, lines 1246-2390: LLVM's types for SIL's,
+// string and array constants, the value witnesses (copy, destroy, visit),
+// a class's and an array's metadata, the inline layouts' walkers, the
+// profile's tables and the traps' messages.
+//
+// The C#'s local functions that append to a builder they capture are given
+// the builder here (PlaceWitness's 'Part' writes each enum case's payload
+// into a builder of its own, as the C#'s swapping of 'body' does). The
+// regexes of ExternalDeclarations are made where they are used.
+//
+// TODO(#496): debug info (LlvmEmitter.Debug.cs): ArrayMetadata's
+// '_debug?.Keep(type, name)'.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Text
+
+/// What a value witness does to every reference a value holds.
+public enum Witnessing {
+    Copy
+    Destroy
+
+    /// Hands each strong reference to 'sable_heap_visit': how the runtime
+    /// walks the heap, to say what a leak's objects keep alive.
+    Visit
+
+    /// Hands each strong reference to 'sable_make_immortal': an '@immortal'
+    /// global's objects.
+    Immortal
+
+    /// Hands each strong reference to 'sable_share': a value crossing from
+    /// one task to another, whose objects are counted atomically from then
+    /// on.
+    Share
+}
+
+extension LlvmEmitter {
+    static fn type(_ type: SilType) -> String {
+        if type == SilType.int {
+            return "i64"
+        }
+
+        if type == SilType.bool {
+            return "i1"
+        }
+
+        if type == SilType.f64 {
+            return "double"
+        }
+
+        if type == SilType.f32 {
+            return "float"
+        }
+
+        if type == SilType.f16 {
+            return "half"
+        }
+
+        if type == SilType.bf16 {
+            return "i16"
+        }
+
+        if let info = SilType.integerInfo(type) {
+            return "i\(info.bits)"
+        }
+
+        if type == SilType.char {
+            return "i32"
+        }
+
+        if type == SilType.string {
+            return "ptr"
+        }
+
+        if type == SilType.unit {
+            return "void"
+        }
+
+        if type is AddressType || type is FunctionType || type is ClassType || type is ArrayType {
+            return "ptr"
+        }
+
+        if let inline = type as? StructType, inline.isInline {
+            return "ptr"
+        }
+
+        if type is InlinePointerType {
+            return "ptr"
+        }
+
+        if type == SilType.object || type == SilType.regionType {
+            return "ptr"
+        }
+
+        if SilType.isIndirect(type) {
+            return "ptr"
+        }
+
+        if type == SilType.metadata || type == SilType.witnessTable {
+            return "ptr"
+        }
+
+        if type is ThickFunctionType {
+            return "{ ptr, ptr }"
+        }
+
+        if let vector = type as? VectorType {
+            return "<\(vector.count) x \(LlvmEmitter.type(vector.element))>"
+        }
+
+        if type is WeakStorageType || type is UnownedStorageType {
+            return "ptr"
+        }
+
+        if let structType = type as? StructType {
+            return LlvmEmitter.layoutOf(structType).llvm
+        }
+
+        if let tuple = type as? TupleType {
+            return LlvmEmitter.layoutOf(tuple).llvm
+        }
+
+        if let slice = type as? SliceType {
+            return LlvmEmitter.type(slice.parts)
+        }
+
+        if let fixedArray = type as? FixedArrayType {
+            if fixedArray.isBounded {
+                return "{ i64, [\(fixedArray.count) x \(LlvmEmitter.partType(fixedArray.element))] }"
+            }
+
+            return "[\(fixedArray.count) x \(LlvmEmitter.partType(fixedArray.element))]"
+        }
+
+        if let enumType = type as? EnumType {
+            if LlvmEmitter.isNullable(enumType) {
+                return "ptr"
+            }
+
+            if let niche = LlvmEmitter.niche(enumType) {
+                return LlvmEmitter.nicheType(niche)
+            }
+
+            let area = LlvmEmitter.area(enumType)
+            return area.count > 0
+                ? "{ \(LlvmEmitter.tagType(enumType)), [\(area.count) x i\(area.unit * 8)] }"
+                : "{ \(LlvmEmitter.tagType(enumType)) }"
+        }
+
+        fatalError("no LLVM type for \(type.description)")
+    }
+
+    /// A value's LLVM type as a part of an aggregate: a unit part is the
+    /// empty struct, which takes no storage, where LLVM allows no 'void'.
+    static fn partType(_ type: SilType) -> String => type == SilType.unit ? "{}" : LlvmEmitter.type(type)
+
+    /// True for a type whose values are held in memory, a value being the
+    /// address of storage that holds it: one laid out at run time
+    /// (SilType.isIndirect), and one holding an inline array
+    /// (SilType.isInMemory), whose layout is known here but which is never
+    /// an SSA value. 'type' is what its storage is; a value of it is a
+    /// 'ptr'.
+    static fn held(_ type: SilType) -> Bool => SilType.isIndirect(type) || SilType.isInMemory(type)
+
+    /// What a value of the type is in LLVM: the address of its storage for
+    /// one held in memory.
+    static fn valueType(_ type: SilType) -> String => LlvmEmitter.held(type) ? "ptr" : LlvmEmitter.type(type)
+
+    /// A parameter's type, in every signature a Sable function is defined,
+    /// declared or called by: Unit — a generic function's T where T is
+    /// Void, or Never — as the empty struct, since LLVM has no parameters
+    /// of type void; a mask of more than 32 lanes as the integer of its
+    /// bits (maskBits); anything else as its value.
+    static fn parameterType(_ type: SilType) -> String {
+        if type == SilType.unit {
+            return "{}"
+        }
+
+        if let bits = LlvmEmitter.maskBits(type) {
+            return "i\(bits)"
+        }
+
+        return LlvmEmitter.valueType(type)
+    }
+
+    /// The lanes of a mask passed as an integer: one of more than 32
+    /// ('SIMDMask<64>'). AArch64's SelectionDAG, which Apple arm64 builds
+    /// use at -O0 (NativeTarget.IrFlags), crashes lowering a function with
+    /// a '<64 x i1>' parameter — one returned, or passed to a call, it
+    /// lowers. The callee takes the bits and casts them back where it
+    /// starts; a caller casts the mask to its bits. Optimised, both casts
+    /// go.
+    static fn maskBits(_ type: SilType) -> Int? {
+        if let vector = type as? VectorType, vector.count > 32, vector.element == SilType.bool {
+            return vector.count
+        }
+
+        return none
+    }
+
+    /// A function whose result is held in memory (held): given where to
+    /// write it, first.
+    static fn returnsInMemory(_ type: FunctionType) -> Bool => type.result != SilType.unit && SilType.isInMemory(type.result)
+
+    /// A throwing function whose error is held in memory: given where to
+    /// write it, after the result's place.
+    static fn throwsInMemory(_ type: FunctionType) -> Bool {
+        if let thrown = type.thrown {
+            return SilType.isInMemory(thrown)
+        }
+
+        return false
+    }
+
+    /// The places a function is given before its parameters, for what it
+    /// gives back held in memory: its result's, then its error's.
+    static fn resultPlaces(_ type: FunctionType) -> String[>..] {
+        var places: String[>..] = []
+        if LlvmEmitter.returnsInMemory(type) {
+            places.append("ptr noalias")
+        }
+
+        if LlvmEmitter.throwsInMemory(type) {
+            places.append("ptr noalias")
+        }
+
+        return places
+    }
+
+    /// What a struct is laid out as: its fields, after a hidden byte for one
+    /// with a deinit — set when a value is made, so that storage left empty
+    /// by a move, all zeros, is not mistaken for a value to deinit.
+    static fn structParts(_ type: StructType) -> SilType[>..] => TypeLayout.structParts(type)
+
+    /// Where a struct's field is in its LLVM type: one further along when
+    /// there is a live byte.
+    static fn fieldSlot(_ type: StructType, _ field: Int) -> Int => LlvmEmitter.layoutOf(type).slots[LlvmEmitter.partIndex(type, field)]
+
+    /// Where a struct's field is among its parts: one further along when
+    /// there is a live byte.
+    static fn partIndex(_ type: StructType, _ field: Int) -> Int => TypeLayout.partIndex(type, field)
+
+    /// What a function returns at the LLVM level. A throwing one returns
+    /// '{ i1 thrown, result, error }' — the discriminated return of docs/04
+    /// §2.2 — and the caller branches on the flag.
+    static fn returnType(_ type: FunctionType) -> String {
+        // One held in memory is written where the caller says, and is no part of what is returned.
+        let result: String? = type.result == SilType.unit || LlvmEmitter.returnsInMemory(type) ? none : LlvmEmitter.type(type.result)
+        guard let thrown = type.thrown else {
+            return result ?? "void"
+        }
+
+        let error: String? = LlvmEmitter.throwsInMemory(type) ? none : LlvmEmitter.type(thrown)
+        var parts: String[>..] = ["i1"]
+        if let result = result {
+            parts.append(result)
+        }
+
+        if let error = error {
+            parts.append(error)
+        }
+
+        return "{ \(parts.joined(separator: ", ")) }"
+    }
+
+    // ---- Enum layout: TypeLayout's (a nullable reference, a niche, or a tag and a payload area) ----
+
+    static fn isNullable(_ type: EnumType) -> Bool => TypeLayout.isNullable(type)
+
+    static fn someCase(_ type: EnumType) -> Int => TypeLayout.someCase(type)
+
+    static fn niche(_ type: EnumType) -> TypeLayout.NicheLayout? => TypeLayout.niche(type)
+
+    /// The integer type a niche-held enum is.
+    static fn nicheType(_ niche: TypeLayout.NicheLayout) -> String => "i\(niche.bytes * 8)"
+
+    /// A tagged enum's tag: a byte, or four for more than 256 cases.
+    static fn tagType(_ type: EnumType) -> String => type.cases.count <= 256 ? "i8" : "i32"
+
+    static fn tagBytes(_ type: EnumType) -> Int => TypeLayout.tagBytes(type)
+
+    /// A tagged enum's payload area: so many units of the most aligned
+    /// payload's alignment, room for the largest.
+    static fn area(_ type: EnumType) -> (count: Int, unit: Int) => TypeLayout.area(type)
+
+    /// Where a tagged enum's payload area starts: after the tag, aligned for
+    /// the area.
+    static fn areaOffset(_ type: EnumType) -> Int => TypeLayout.areaOffset(type)
+
+    /// Bytes a value of the type occupies in memory, as LLVM lays it out.
+    static fn size(_ type: SilType) -> Int => TypeLayout.size(type)
+
+    static fn align(_ type: SilType) -> Int => TypeLayout.align(type)
+
+    /// A string literal: an immortal string object in read-only memory —
+    /// header, length, scalar count, bytes. The same text shares one.
+    fn stringConstant(_ value: String) -> String {
+        if let known = strings[value] {
+            return known
+        }
+
+        let name = "@.str.\(strings.count)"
+        let bytes = value.utf8Bytes()
+        let scalars = value.count
+        globals.append(name)
+        globals.append(" = private unnamed_addr constant { ptr, i32, i32, i64, i64, [\(bytes.count) x i8] } { ptr @sable_string_metadata, i32 1, i32 1, i64 \(bytes.count)")
+        globals.append(", i64 \(scalars), [\(bytes.count) x i8] c\"\(LlvmEmitter.escape(bytes))\" }, align 8\n")
+        strings[value] = name
+        return name
+    }
+
+    /// An array literal of constants (#265): an immortal array in read-only
+    /// memory, as a string literal is — header, count, capacity, and its
+    /// elements beside it. Its strong count is 2 and never changes, retains
+    /// and releases passing an immortal object by, so copy on write always
+    /// finds it shared: a change copies it first.
+    fn arrayConstant(_ type: ArrayType, _ elements: String[>..]) -> String {
+        let element = LlvmEmitter.type(type.element)
+        var typed: String[>..] = []
+        for e in elements {
+            typed.append("\(element) \(e)")
+        }
+
+        let body = typed.joined(separator: ", ")
+        let key = "\(type.description)|\(body)"
+        if let known = constantArrays[key] {
+            return known
+        }
+
+        // Its metadata first, which may write globals of its own.
+        let metadata = arrayMetadata(type)
+        let name = "@.array.\(constantArrays.count)"
+        globals.append("\(name).elements = private unnamed_addr constant [\(elements.count) x \(element)] [\(body)], align \(LlvmEmitter.align(type.element))\n")
+        globals.append("\(name) = private unnamed_addr constant %SableArrayHeader { %SableObjectHeader { ptr \(metadata), i32 2, i32 1 }, i64 \(elements.count), i64 \(elements.count), ptr \(name).elements }, align 8\n")
+        constantArrays[key] = name
+        return name
+    }
+
+    // =======================================================================
+    // Value witnesses and metadata
+    // =======================================================================
+
+    /// The bytes of the header every counted object starts with (docs/06
+    /// §6.2), '%SableObjectHeader': its metadata's pointer and two 32-bit
+    /// words — 16 bytes, but 12 where a pointer is 4 (wasm32), as the
+    /// runtime's 'sizeof(SableObject)' is there (#483).
+    static var objectHeaderSize: Int => LlvmEmitter.pointerBytes + 8
+
+    /// A class's fields and where each is in an object, past the header — as
+    /// objectType lays them out.
+    static fn objectFields(_ type: ClassType) -> (name: String, type: SilType, offset: Int)[>..] {
+        let layout = LlvmEmitter.objectLayout(type)
+        var fields: (name: String, type: SilType, offset: Int)[>..] = []
+        for i in 0..<type.fields.count {
+            fields.append((name: type.fields[i].name, type: type.fields[i].type, offset: layout.offsets[i + 3]))
+        }
+
+        return fields
+    }
+
+    /// Where an object's field is in its LLVM type: past the header's three
+    /// parts, and any padding.
+    static fn objectSlot(_ type: ClassType, _ field: Int) -> Int => LlvmEmitter.objectLayout(type).slots[field + 3]
+
+    /// What a box holds — the class a local captured by reference lives in —
+    /// or none for any other type.
+    static fn boxedType(_ type: SilType) -> SilType? {
+        if let classType = type as? ClassType {
+            return classType.boxed
+        }
+
+        return none
+    }
+
+    /// The LLVM struct an object of a class is: the header, then the fields.
+    static fn objectType(_ type: ClassType) -> String => LlvmEmitter.objectLayout(type).llvm
+
+    /// An object's fields alone, as one made in the frame with no header is
+    /// (StackHeaders): the parts after the header, which LLVM lays out from
+    /// the first field's offset as it does the whole.
+    static fn fieldsType(_ type: ClassType) -> String {
+        let parts = TypeLayout.objectParts(type)
+        var written: String[>..] = []
+        for i in 3..<parts.count {
+            written.append(LlvmEmitter.partType(parts[i]))
+        }
+
+        return "{ \(written.joined(separator: ", ")) }"
+    }
+
+    /// Whether an object can be its fields alone: laid out as LLVM lays out
+    /// its parts, no field aligned beyond the heap's alignment, and the
+    /// header's bytes all before a field so aligned — on wasm32, not when
+    /// the first field is at 12, right after the header.
+    static fn canBeFieldsAlone(_ type: ClassType) -> Bool {
+        let layout = LlvmEmitter.objectLayout(type)
+        return !layout.explicit && type.fields.allSatisfy({ TypeLayout.align($0.type) <= LlvmEmitter.heapAlign })
+            && TypeLayout.headerlessDropped(type) == (type.fields.count > 0 ? layout.offsets[3] : layout.size)
+    }
+
+    /// A name for a type inside a symbol: quoted, so anything but quotes and
+    /// backslashes may appear.
+    static fn mangled(_ type: SilType) -> String => type.description.replacing("\"", with: "").replacing("\\", with: "")
+
+    /// Writes the code that copies ('retain') or destroys ('release') a
+    /// non-trivial value: a call to the runtime for a reference, to the
+    /// type's witness function for an aggregate.
+    fn ownership(_ output: TextBuilder, _ indent: String, _ copy: Bool, _ type: SilType, _ value: String, dbg: String = "") {
+        ownership(output, indent, copy ? Witnessing.Copy : Witnessing.Destroy, type, value, dbg: dbg)
+    }
+
+    /// The witness's name in a symbol, as the C#'s enum's name lower-cased.
+    static fn witnessingName(_ what: Witnessing) -> String {
+        match what {
+            case .Copy     => return "copy"
+            case .Destroy  => return "destroy"
+            case .Visit    => return "visit"
+            case .Immortal => return "immortal"
+            case .Share    => return "share"
+        }
+    }
+
+    /// Whether a value of the type is counted as one reference, by a retain
+    /// or a release: a string, an object, an array, an inline struct, or a
+    /// nullable reference.
+    static fn isCountedReference(_ type: SilType) -> Bool {
+        if type is ScalarType || type is ClassType || type is ArrayType {
+            return true
+        }
+
+        if let inline = type as? StructType, inline.isInline {
+            return true
+        }
+
+        if let nullable = type as? EnumType, LlvmEmitter.isNullable(nullable) {
+            return true
+        }
+
+        return false
+    }
+
+    fn ownership(_ output: TextBuilder, _ indent: String, _ what: Witnessing, _ type: SilType, _ value: String, dbg: String = "") {
+        // Nothing to count in a value known to be null: the empty array, a none.
+        if type.isTrivial || value == "null" || SilType.isBitwise(type) {
+            return
+        }
+
+        // One held in memory (an inline array, or what holds one): the value
+        // is where it is, and what it holds is copied or destroyed there.
+        if SilType.isInMemory(type) {
+            output.append("\(indent)call void \(placeWitness(type, what))(ptr \(value))\(dbg)\n")
+            return
+        }
+
+        let copy = what == Witnessing.Copy
+        if LlvmEmitter.isCountedReference(type) {
+            var call = "sable_heap_visit"
+            match what {
+                case .Copy     => call = "sable.retain"
+                case .Destroy  => call = "sable.release"
+                case .Immortal => call = "sable_make_immortal"
+                case .Share    => call = "sable.share"
+                case .Visit    => call = "sable_heap_visit"
+            }
+
+            output.append("\(indent)call void @\(call)(ptr \(value))\(dbg)\n")
+            return
+        }
+
+        // An unsafe unowned reference is an address: nothing to count, copy or visit.
+        if let unownedType = type as? UnownedStorageType, unownedType.isUnsafe {
+            return
+        }
+
+        // A weak or unowned reference keeps nothing alive.
+        if type is WeakStorageType || type is UnownedStorageType {
+            // But another thread may read it, and retain the object: an unowned
+            // one's object is shared with what holds the reference (a weak
+            // one's is as the reference is made, sable_weak_entry).
+            if what == Witnessing.Visit || what == Witnessing.Immortal || what == Witnessing.Share {
+                if type is UnownedStorageType {
+                    output.append("\(indent)call void @\(what == Witnessing.Visit ? "sable_heap_visit_unowned" : "sable_share")(ptr \(value))\(dbg)\n")
+                }
+
+                return
+            }
+
+            let kind = type is WeakStorageType ? "weak" : "unowned"
+            output.append("\(indent)call void @sable_\(kind)_\(copy ? "retain" : "release")(ptr \(value))\(dbg)\n")
+            return
+        }
+
+        output.append("\(indent)call void \(witness(type, what))(\(LlvmEmitter.type(type)) \(value))\(dbg)\n")
+    }
+
+    /// Where the references a value holds are, when each is one a retain or
+    /// release counts (ownership's 'sable.retain') and there are no more
+    /// than a few: the indices of each, part within part, as
+    /// 'extractvalue' and 'getelementptr' take them. None for a value that
+    /// holds another kind — a weak reference, an enum's payload, an inline
+    /// array of references, a struct with a deinit — or too many.
+    fn countedReferences(_ type: SilType) -> Int[>..][>..]? {
+        if let known = countedReferences[type] {
+            return known
+        }
+
+        var found: Int[>..][>..] = []
+        var path: Int[>..] = []
+        fn walk(_ part: SilType) -> Bool {
+            if SilType.isBitwise(part) {
+                return true
+            }
+
+            if LlvmEmitter.isCountedReference(part) {
+                found.append(path)
+                return found.count <= 16
+            }
+
+            var elements: SilType[>..] = []
+            var slots: Int[>..] = []
+            if let structType = part as? StructType, structType.deinitFunction == none, !structType.isNoncopyable {
+                elements = LlvmEmitter.structParts(structType)
+                slots = LlvmEmitter.layoutOf(structType).slots
+            } else if let tuple = part as? TupleType {
+                elements = tuple.elements
+                slots = LlvmEmitter.layoutOf(tuple).slots
+            } else {
+                return false
+            }
+
+            for i in 0..<elements.count {
+                path.append(slots[i])
+                let fits = walk(elements[i])
+                path.removeLast()
+                if !fits {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        var walkable = false
+        if let structType = type as? StructType, !structType.isInline {
+            walkable = true
+        } else if type is TupleType {
+            walkable = true
+        }
+
+        let result: Int[>..][>..]? = walkable && walk(type) ? found : none
+        _ = countedReferences.updateValue(result, forKey: type)
+        return result
+    }
+
+    /// The function that copies, destroys or visits what a value held in
+    /// memory holds, where it is (SilType.isInMemory): each element of an
+    /// inline array — a bounded one's first count — each field of a struct
+    /// or element of a tuple, the payload of an enum's case. Its copy is of
+    /// what the bits already copied there refer to.
+    fn placeWitness(_ type: SilType, _ what: Witnessing) -> String {
+        let name = "@\"sable.\(LlvmEmitter.witnessingName(what)).place.\(LlvmEmitter.mangled(type))\""
+        if !emitted.insert(name) {
+            return name
+        }
+
+        let body = TextBuilder()
+        var temporaries = 0
+        fn fresh() -> String {
+            let made = "%w\(temporaries)"
+            temporaries += 1
+            return made
+        }
+
+        let llvmType = LlvmEmitter.type(type)
+        body.append("define internal void \(name)(ptr %v) {\nentry:\n")
+
+        fn part(_ into: TextBuilder, _ part: SilType, _ at: String) {
+            if SilType.isBitwise(part) {
+                return
+            }
+
+            if SilType.isInMemory(part) {
+                into.append("  call void \(placeWitness(part, what))(ptr \(at))\n")
+                return
+            }
+
+            let loaded = fresh()
+            into.append("  \(loaded) = load \(LlvmEmitter.type(part)), ptr \(at)\n")
+            ownership(into, "  ", what, part, loaded)
+        }
+
+        if let array = type as? FixedArrayType {
+            // A loop over the elements: a bounded one's count is its first word.
+            var count = "\(array.count)"
+            var elements = "%v"
+            if array.isBounded {
+                body.append("  %count = load i64, ptr %v\n  %elements = getelementptr inbounds \(llvmType), ptr %v, i32 0, i32 1\n")
+                count = "%count"
+                elements = "%elements"
+            }
+
+            body.append("  %none = icmp sle i64 \(count), 0\n  br i1 %none, label %done, label %loop\n")
+            body.append("loop:\n  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n")
+            body.append("  %at = getelementptr inbounds \(LlvmEmitter.partType(array.element)), ptr \(elements), i64 %i\n")
+            part(body, array.element, "%at")
+            body.append("  %next = add nuw nsw i64 %i, 1\n  %more = icmp slt i64 %next, \(count)\n  br i1 %more, label %loop, label %done\n")
+            body.append("done:\n  ret void\n")
+        } else if let structType = type as? StructType {
+            // A move-only struct's deinit runs first, seeing it whole — if
+            // it is a value at all, and not storage a move emptied.
+            if what == Witnessing.Destroy, let deinitName = structType.deinitFunction {
+                body.append("  %liveAt = getelementptr inbounds \(llvmType), ptr %v, i32 0, i32 0\n  %live = load i1, ptr %liveAt\n")
+                body.append("  br i1 %live, label %value, label %empty\n")
+                body.append("empty:\n  ret void\n")
+                body.append("value:\n")
+                body.append("  call void @\(LlvmEmitter.global(deinitName))(ptr %v)\n")
+            }
+
+            let parts = LlvmEmitter.structParts(structType)
+            let slots = LlvmEmitter.layoutOf(structType).slots
+            for i in 0..<parts.count {
+                if parts[i].isTrivial {
+                    continue
+                }
+
+                let at = fresh()
+                body.append("  \(at) = getelementptr inbounds \(llvmType), ptr %v, i32 0, i32 \(slots[i])\n")
+                part(body, parts[i], at)
+            }
+
+            body.append("  ret void\n")
+        } else if let tuple = type as? TupleType {
+            let slots = LlvmEmitter.layoutOf(tuple).slots
+            for i in 0..<tuple.elements.count {
+                if tuple.elements[i].isTrivial {
+                    continue
+                }
+
+                let at = fresh()
+                body.append("  \(at) = getelementptr inbounds \(llvmType), ptr %v, i32 0, i32 \(slots[i])\n")
+                part(body, tuple.elements[i], at)
+            }
+
+            body.append("  ret void\n")
+        } else if let enumType = type as? EnumType {
+            // By case: the payload of each that holds references, where it is.
+            let tagType = LlvmEmitter.tagType(enumType)
+            body.append("  %tag = load \(tagType), ptr %v\n  %area = getelementptr inbounds \(llvmType), ptr %v, i32 0, i32 1\n")
+            let arms = TextBuilder()
+            let cases = TextBuilder()
+            for i in 0..<enumType.cases.count {
+                guard let payload = enumType.cases[i].payload, !payload.isTrivial else {
+                    continue
+                }
+
+                arms.append(" \(tagType) \(i), label %case\(i)")
+                let caseBody = TextBuilder()
+                part(caseBody, payload, "%area")
+                cases.append("case\(i):\n")
+                cases.append(caseBody.build())
+                cases.append("  ret void\n")
+            }
+
+            body.append("  switch \(tagType) %tag, label %done [\(arms.build()) ]\n")
+            body.append(cases.build())
+            body.append("done:\n  ret void\n")
+        } else {
+            fatalError("no value witness in place for \(type.description)")
+        }
+
+        body.append("}\n\n")
+        helpers.append(body.build())
+        return name
+    }
+
+    /// What a value at an address holds, copied, destroyed or visited: where
+    /// it is for one held in memory, else loaded first (as 'loaded').
+    fn ownershipAt(_ body: TextBuilder, _ what: Witnessing, _ type: SilType, _ address: String, _ loaded: String) {
+        if SilType.isInMemory(type) {
+            ownership(body, "  ", what, type, address)
+            return
+        }
+
+        body.append("  \(loaded) = load \(LlvmEmitter.type(type)), ptr \(address)\(LlvmEmitter.storageAlign(type))\n")
+        ownership(body, "  ", what, type, loaded)
+    }
+
+    /// The function that copies, destroys or visits a value of an aggregate
+    /// type, written the first time it is needed.
+    fn witness(_ type: SilType, _ what: Witnessing) -> String {
+        let name = "@\"sable.\(LlvmEmitter.witnessingName(what)).\(LlvmEmitter.mangled(type))\""
+        if !emitted.insert(name) {
+            return name
+        }
+
+        let body = TextBuilder()
+        var temporaries = 0
+        fn fresh() -> String {
+            let made = "%w\(temporaries)"
+            temporaries += 1
+            return made
+        }
+
+        let llvmType = LlvmEmitter.type(type)
+        body.append("define internal void \(name)(\(llvmType) %v) {\nentry:\n")
+
+        fn parts(_ parts: SilType[>..], _ slots: Int[>..]) {
+            for i in 0..<parts.count {
+                if parts[i].isTrivial {
+                    continue
+                }
+
+                let part = fresh()
+                body.append("  \(part) = extractvalue \(llvmType) %v, \(slots[i])\n")
+                ownership(body, "  ", what, parts[i], part)
+            }
+        }
+
+        if let structType = type as? StructType {
+            // A move-only struct's deinit runs first, seeing it whole — if it
+            // is a value at all, and not storage a move emptied.
+            if what == Witnessing.Destroy, let deinitName = structType.deinitFunction {
+                body.append("  %live = extractvalue \(llvmType) %v, 0\n")
+                body.append("  br i1 %live, label %value, label %empty\n")
+                body.append("empty:\n  ret void\n")
+                body.append("value:\n")
+                body.append("  call void @\(LlvmEmitter.global(deinitName))(\(llvmType) %v)\n")
+            }
+
+            parts(LlvmEmitter.structParts(structType), LlvmEmitter.layoutOf(structType).slots)
+            body.append("  ret void\n")
+        } else if let tuple = type as? TupleType {
+            parts(tuple.elements, LlvmEmitter.layoutOf(tuple).slots)
+            body.append("  ret void\n")
+        } else if let slice = type as? SliceType {
+            // A slice: the buffer it shares.
+            parts(slice.parts.elements, LlvmEmitter.layoutOf(slice.parts).slots)
+            body.append("  ret void\n")
+        } else if let enumType = type as? EnumType {
+            // By case: each payload that holds references is unpacked and handled.
+            let slot = fresh()
+            let tag = fresh()
+            let tagType = LlvmEmitter.tagType(enumType)
+            body.append("  \(slot) = alloca \(llvmType)\n  store \(llvmType) %v, ptr \(slot)\n  \(tag) = extractvalue \(llvmType) %v, 0\n")
+            let arms = TextBuilder()
+            let cases = TextBuilder()
+            for i in 0..<enumType.cases.count {
+                guard let payload = enumType.cases[i].payload, !payload.isTrivial else {
+                    continue
+                }
+
+                arms.append(" \(tagType) \(i), label %case\(i)")
+                let area = fresh()
+                let loaded = fresh()
+                cases.append("case\(i):\n  \(area) = getelementptr inbounds \(llvmType), ptr \(slot), i32 0, i32 1\n")
+                cases.append("  \(loaded) = load \(LlvmEmitter.type(payload)), ptr \(area)\n")
+                ownership(cases, "  ", what, payload, loaded)
+                cases.append("  ret void\n")
+            }
+
+            body.append("  switch \(tagType) \(tag), label %done [\(arms.build()) ]\n")
+            body.append(cases.build())
+            body.append("done:\n  ret void\n")
+        } else if type is ThickFunctionType {
+            // A closure: its context.
+            let context = fresh()
+            body.append("  \(context) = extractvalue { ptr, ptr } %v, 1\n")
+            ownership(body, "  ", what, SilType.object, context)
+            body.append("  ret void\n")
+        } else {
+            fatalError("no value witness for \(type.description)")
+        }
+
+        body.append("}\n\n")
+        helpers.append(body.build())
+        return name
+    }
+
+    /// What destroys an object made in the frame with no header
+    /// (StackHeaders) — its fields alone (fieldsType), or the object whole —
+    /// as the class's destroy does, its deinits and then its fields, last
+    /// first: its initialiser finished, as only one that cannot throw makes
+    /// an object in the frame. A slot it was taken out of holds nothing,
+    /// which is nothing to destroy. None when that is nothing.
+    fn headerlessDestroy(_ type: ClassType, _ fieldsAlone: Bool) -> String? {
+        var deinits: String[>..] = []
+        var level: ClassType? = type
+        while let current = level {
+            if let deinitName = current.deinitFunction {
+                deinits.append(deinitName)
+            }
+
+            level = current.superclass
+        }
+
+        if deinits.isEmpty && type.fields.allSatisfy({ $0.type.isTrivial }) {
+            return none
+        }
+
+        let name = "@\"sable.headerless.\(type.name).\(fieldsAlone ? "fields" : "whole")\""
+        if !emitted.insert(name) {
+            return name
+        }
+
+        let body = TextBuilder("define internal void \(name)(ptr %o) {\nentry:\n")
+        body.append("  %none = icmp eq ptr %o, null\n  br i1 %none, label %done, label %held\nheld:\n")
+        for deinitName in deinits {
+            body.append("  call void @\(LlvmEmitter.global(deinitName))(ptr %o)\n")
+        }
+
+        var i = type.fields.count - 1
+        while i >= 0 {
+            if !type.fields[i].type.isTrivial {
+                body.append(fieldsAlone
+                    ? "  %a\(i) = getelementptr inbounds \(LlvmEmitter.fieldsType(type)), ptr %o, i32 0, i32 \(i)\n"
+                    : "  %a\(i) = getelementptr inbounds \(LlvmEmitter.objectType(type)), ptr %o, i32 0, i32 \(LlvmEmitter.objectSlot(type, i))\n")
+                ownershipAt(body, Witnessing.Destroy, type.fields[i].type, "%a\(i)", "%f\(i)")
+            }
+
+            i -= 1
+        }
+
+        body.append("  br label %done\ndone:\n  ret void\n}\n\n")
+        helpers.append(body.build())
+        return name
+    }
+
+    /// A class's metadata: the function that destroys an object — its
+    /// 'deinit', then its fields, last first (docs/02 §2.2).
+    fn classMetadata(_ type: ClassType) -> String {
+        let name = "@\"sable.meta.\(type.name)\""
+        if !emitted.insert(name) {
+            return name
+        }
+
+        // A generic class's, which metadata made at run time for the same
+        // type arguments must be (GenericClassRegistration).
+        if let known = silModule, known.unspecialisedGenerics && type.isGenericInstance {
+            genericClasses.append(type)
+        }
+
+        let destroy = "@\"sable.deinitName.\(type.name)\""
+        let objectType = LlvmEmitter.objectType(type)
+        let body = TextBuilder("define internal void \(destroy)(ptr %o) {\nentry:\n")
+
+        // One whose initialiser threw was never made (SABLE_UNMADE, 1024, in
+        // its header's flag word, at 12): no deinit sees it.
+        var deinits = false
+        // A deinit nothing reached is of a class the program never makes.
+        var level: ClassType? = type
+        while let current = level {
+            level = current.superclass
+            guard let deinitName = current.deinitFunction else {
+                continue
+            }
+
+            if let reached = reachable, !reached.contains(deinitName) {
+                continue
+            }
+
+            if !deinits {
+                deinits = true
+                body.append("  %flagsField = getelementptr inbounds { ptr, i32, i32 }, ptr %o, i32 0, i32 2\n")
+                body.append("  %flags = load atomic i32, ptr %flagsField unordered, align 4\n")
+                body.append("  %unmadeBit = and i32 %flags, 1024\n")
+                body.append("  %made = icmp eq i32 %unmadeBit, 0\n")
+                body.append("  br i1 %made, label %deinitName, label %fields\n")
+                body.append("deinitName:\n")
+            }
+
+            body.append("  call void @\(LlvmEmitter.global(deinitName))(ptr %o)\n")
+        }
+
+        if deinits {
+            body.append("  br label %fields\nfields:\n")
+        }
+
+        var i = type.fields.count - 1
+        while i >= 0 {
+            if !type.fields[i].type.isTrivial {
+                body.append("  %a\(i) = getelementptr inbounds \(objectType), ptr %o, i32 0, i32 \(LlvmEmitter.objectSlot(type, i))\n")
+                ownershipAt(body, Witnessing.Destroy, type.fields[i].type, "%a\(i)", "%f\(i)")
+            }
+
+            i -= 1
+        }
+
+        body.append("  ret void\n}\n\n")
+
+        // What the object keeps alive: each field's strong references, for the runtime's walk of the heap.
+        let visit = "@\"sable.visit.\(type.name)\""
+        body.append("define internal void \(visit)(ptr %o) {\nentry:\n")
+        for j in 0..<type.fields.count {
+            if type.fields[j].type.isTrivial {
+                continue
+            }
+
+            body.append("  %a\(j) = getelementptr inbounds \(objectType), ptr %o, i32 0, i32 \(LlvmEmitter.objectSlot(type, j))\n")
+            ownershipAt(body, Witnessing.Visit, type.fields[j].type, "%a\(j)", "%f\(j)")
+        }
+
+        body.append("  ret void\n}\n\n")
+        helpers.append(body.build())
+
+        // The runtime reads the first nine fields — the last four an
+        // object's size and alignment, its visitor and its type's metadata
+        // — and the vtable follows them.
+        // A class has no elements to copy: that slot holds its superclass's
+        // metadata, which 'is' and 'as?' walk.
+        let typeName = trapMessage(type.name)
+        var superclass = "null"
+        if let parent = type.superclass {
+            superclass = classMetadata(parent)
+        }
+
+        let info = typeMetadataGlobal(type)
+        // A method no reachable code can call was not built: its slot is empty.
+        var methods: String[>..] = []
+        for m in type.vTable {
+            if let reached = reachable, !reached.contains(m.function) {
+                methods.append("ptr null")
+            } else {
+                methods.append("ptr @\(LlvmEmitter.global(m.function))")
+            }
+        }
+
+        let vtable = methods.joined(separator: ", ")
+        let layout = LlvmEmitter.objectLayout(type)
+        let alignment = layout.explicit ? "\(layout.align)" : LlvmEmitter.alignmentOf(objectType)
+        globals.append("\(name) = \(sharedLinkage) constant \(LlvmEmitter.metadataType(type)) { ptr \(destroy), ptr \(typeName), i64 0, ptr \(superclass), ptr null, ")
+        globals.append("i64 \(LlvmEmitter.sizeOf(objectType)), i64 \(alignment), ptr \(visit), ptr \(info), [\(type.vTable.count) x ptr] [\(vtable)] }\(comdat(name, sharedLinkage))\n")
+        return name
+    }
+
+    /// How metadata is linked: kept to the module, or — when the module is
+    /// one unit of several — one copy for the program, since a class's
+    /// metadata is its identity to 'is' and 'as?'.
+    var sharedLinkage: String => silModule?.unit == none ? "internal" : "linkonce_odr hidden"
+
+    /// How a function is linked. A whole program's are its own: nothing
+    /// outside calls them by name — C reaches the exported ones through
+    /// wrappers of their own — so they are internal, which lets LLVM inline
+    /// one with a single caller and drop one it no longer calls. From a unit
+    /// of several, one only it defines is the program's; one another unit
+    /// may define as well — a generic instance, a thunk — is kept once by
+    /// the linker.
+    fn linkage(_ function: String) -> String {
+        guard let unit = silModule?.unit else {
+            return "internal "
+        }
+
+        return unit.owned.contains(function) ? LlvmEmitter.ownedLinkage : "linkonce_odr hidden "
+    }
+
+    /// How a function only its own unit defines is linked: seen by the
+    /// program's other units, and by nothing outside it (#300). A Sable
+    /// symbol is never looked up by name as the program runs — C reaches
+    /// the exported functions through wrappers named for C, and a Sable
+    /// shared library has records of its own — so it is hidden: the static
+    /// linker binds every reference to it, it is no export, and in the
+    /// executable it is a local symbol. A 'linkonce_odr' one is hidden too,
+    /// so that the linker keeps one copy and the loader binds nothing to it.
+    static var ownedLinkage: String => "hidden "
+
+    /// A 'declare' for every function the unit refers to and does not
+    /// define: the program's other functions, with the signatures their own
+    /// units give them.
+    static fn externalDeclarations(_ unit: SilUnitInfo, _ output: TextBuilder) -> String {
+        let text = output.build()
+        var defined = Set<String>()
+        for found in LlvmEmitter.definedSymbol.allCaptures(in: text) {
+            _ = defined.insert(found[1]!.toString())
+        }
+
+        let declarations = TextBuilder("\n")
+        var declared = Set<String>()
+        for found in LlvmEmitter.referencedSymbol.allCaptures(in: text) {
+            let symbol = found[1]!.toString()
+            if defined.contains(symbol) || !declared.insert(symbol) {
+                continue
+            }
+
+            let name = symbol.slice(from: LlvmEmitter.symbolPrefix.count, to: symbol.count)
+            if let type = unit.external[name] {
+                var parameters = LlvmEmitter.resultPlaces(type)
+                for p in type.parameters {
+                    parameters.append(p is AddressType ? "ptr noalias" : LlvmEmitter.parameterType(p))
+                }
+
+                declarations.append("declare hidden \(LlvmEmitter.returnType(type)) @\(LlvmEmitter.global(name))(\(parameters.joined(separator: ", ")))\n")
+            } else {
+                declarations.append("declare hidden void @\(LlvmEmitter.global(name))()\n")
+            }
+        }
+
+        return declarations.build()
+    }
+
+    static var definedSymbol: Regex => try! Regex(#"^(?:define [^@\n]*@|@)"(sable\.[^"]+)"(?: = |\()"#, options: .Multiline)
+
+    static var referencedSymbol: Regex => try! Regex(#"@"(sable\.[^"]+)""#)
+
+    /// Where a class's vtable is in its metadata: after the runtime's record.
+    static var vTableField: Int => 9
+
+    /// A class's metadata: the runtime's record, then its vtable.
+    static fn metadataType(_ type: ClassType) -> String => "{ ptr, ptr, i64, ptr, ptr, i64, i64, ptr, ptr, [\(type.vTable.count) x ptr] }"
+
+    /// The bytes a value of the LLVM type takes, as a constant.
+    static fn sizeOf(_ llvmType: String) -> String => "ptrtoint (ptr getelementptr (\(llvmType), ptr null, i32 1) to i64)"
+
+    /// The alignment of the LLVM type, as a constant: where it lands after a
+    /// byte.
+    static fn alignmentOf(_ llvmType: String) -> String => "ptrtoint (ptr getelementptr ({ i8, \(llvmType) }, ptr null, i32 0, i32 1) to i64)"
+
+    /// The function that destroys a value of the type in memory, given its
+    /// address; or null for a trivial one.
+    fn elementDestroyer(_ type: SilType) -> String {
+        if type.isTrivial {
+            return "null"
+        }
+
+        let name = "@\"sable.elementdestroy.\(LlvmEmitter.mangled(type))\""
+        if emitted.insert(name + "#region") {
+            _ = arrayMetadata(ArrayType(type))
+        }
+
+        return name
+    }
+
+    /// An array's metadata, per element type: the element's size, and how
+    /// one is copied and destroyed.
+    fn arrayMetadata(_ type: ArrayType) -> String {
+        let name = "@\"sable.meta.\(LlvmEmitter.mangled(type))\""
+        if !emitted.insert(name) {
+            return name
+        }
+
+        let element = type.element
+        let llvmElement = LlvmEmitter.type(element)
+        var copy = "null"
+        var destroy = "null"
+        var visit = "null"
+        if SilType.isInMemory(element) && !SilType.isBitwise(element) {
+            // Held in memory: copied, destroyed and visited where it is.
+            copy = "@\"sable.elementcopy.\(LlvmEmitter.mangled(element))\""
+            destroy = "@\"sable.elementdestroy.\(LlvmEmitter.mangled(element))\""
+            visit = "@\"sable.elementvisit.\(LlvmEmitter.mangled(element))\""
+            let held = TextBuilder()
+            held.append("define internal void \(copy)(ptr %d, ptr %s) {\nentry:\n  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 \(LlvmEmitter.sizeOf(llvmElement)), i1 false)\n")
+            ownership(held, "  ", true, element, "%d")
+            held.append("  ret void\n}\n\n")
+            held.append("define internal void \(destroy)(ptr %e) {\nentry:\n")
+            ownership(held, "  ", false, element, "%e")
+            held.append("  ret void\n}\n\n")
+            held.append("define internal void \(visit)(ptr %e) {\nentry:\n")
+            ownership(held, "  ", Witnessing.Visit, element, "%e")
+            held.append("  ret void\n}\n\n")
+            helpers.append(held.build())
+        } else if !SilType.isBitwise(element) {
+            copy = "@\"sable.elementcopy.\(LlvmEmitter.mangled(element))\""
+            destroy = "@\"sable.elementdestroy.\(LlvmEmitter.mangled(element))\""
+            visit = "@\"sable.elementvisit.\(LlvmEmitter.mangled(element))\""
+            let body = TextBuilder()
+            body.append("define internal void \(copy)(ptr %d, ptr %s) {\nentry:\n  %v = load \(llvmElement), ptr %s\n  store \(llvmElement) %v, ptr %d\n")
+            ownership(body, "  ", true, element, "%v")
+            body.append("  ret void\n}\n\n")
+            body.append("define internal void \(destroy)(ptr %e) {\nentry:\n  %v = load \(llvmElement), ptr %e\n")
+            ownership(body, "  ", false, element, "%v")
+            body.append("  ret void\n}\n\n")
+            body.append("define internal void \(visit)(ptr %e) {\nentry:\n  %v = load \(llvmElement), ptr %e\n")
+            ownership(body, "  ", Witnessing.Visit, element, "%v")
+            body.append("  ret void\n}\n\n")
+            helpers.append(body.build())
+        }
+
+        let size = LlvmEmitter.sizeOf(llvmElement)
+        let typeName = trapMessage(type.description)
+        // TODO(#496): debug info (LlvmEmitter.Debug.cs): '_debug?.Keep(type, type.ToString())'.
+        // An array object is the runtime's: its header, count, capacity and buffer.
+        globals.append("\(name) = \(sharedLinkage) constant %SableMetadata { ptr @sable_array_destroy, ptr \(typeName), i64 \(size), ptr \(copy), ptr \(destroy), ")
+        globals.append("i64 \(LlvmEmitter.sizeOf("%SableArrayHeader")), i64 \(LlvmEmitter.alignmentOf("%SableArrayHeader")), ptr \(visit), ptr null }\(comdat(name, sharedLinkage))\n")
+        return name
+    }
+
+    /// An inline struct's layout, as the runtime walks it: the prefix, and a
+    /// slot per field in the order stored — docs/02 §2.5.
+    fn inlineLayoutGlobal(_ type: StructType) -> String {
+        let name = "@\"sable.inline.\(LlvmEmitter.mangled(type))\""
+        if !emitted.insert(name) {
+            return name
+        }
+
+        // Everything it refers to is written first, so that no other global lands inside this one.
+        let layout = InlineLayout.of(type)
+        var constants: String[>..] = []
+        for slot in layout.slots {
+            constants.append(slotConstant(slot))
+        }
+
+        let slots = constants.joined(separator: ", ")
+        let count = layout.slots.count
+        let typeName = trapMessage(type.name)
+        globals.append("\(name) = internal constant { ptr, i32, i32, i32, i32, i32, [\(count) x %SableInlineSlot] } ")
+        globals.append("{ ptr \(typeName), i32 \(layout.prefixSize), i32 \(layout.fixedSize ?? -1), i32 \(layout.emptySize), i32 \(layout.hasReferences ? 1 : 0), ")
+        globals.append("i32 \(count), [\(count) x %SableInlineSlot] [\(slots)] }\n")
+        return name
+    }
+
+    fn slotConstant(_ slot: InlineLayout.Slot) -> String {
+        var nested = "null"
+        if let layout = slot.layout {
+            nested = inlineLayoutGlobal(layout)
+        }
+
+        return "%SableInlineSlot { i32 \(slot.offset), i32 \(slot.kind), i32 \(slot.width), i32 \(slot.optional ? 1 : 0), i32 \(slot.capacity), "
+            + "i32 \(slot.elementKind), i32 \(slot.elementWidth), ptr \(nested) }"
+    }
+
+    /// An inline array's description on its own: how its count and its
+    /// elements are read.
+    fn inlineArrayGlobal(_ type: InlineArrayType) -> String {
+        let name = "@\"sable.inlinearray.\(LlvmEmitter.mangled(type))\""
+        if emitted.insert(name) {
+            let constant = slotConstant(InlineLayout.describeArray(type))
+            globals.append("\(name) = internal constant \(constant)\n")
+        }
+
+        return name
+    }
+
+    // ---- Inline layout walkers, specialised per layout ---------------------
+
+    /// A LEB128 count: its value, and where what follows it starts.
+    fn varintFunction() -> String {
+        let name = "@\"sable.inline.varint\""
+        if emitted.insert(name) {
+            helpers.append("define internal { i64, ptr } \(name)(ptr %p) {\n")
+            helpers.append("entry:\n")
+            helpers.append("  br label %loop\n")
+            helpers.append("loop:\n")
+            helpers.append("  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n")
+            helpers.append("  %v = phi i64 [ 0, %entry ], [ %value, %loop ]\n")
+            helpers.append("  %at = getelementptr inbounds i8, ptr %p, i64 %i\n")
+            helpers.append("  %b = load i8, ptr %at, align 1\n")
+            helpers.append("  %low = and i8 %b, 127\n")
+            helpers.append("  %wide = zext i8 %low to i64\n")
+            helpers.append("  %shift = mul i64 %i, 7\n")
+            helpers.append("  %part = shl i64 %wide, %shift\n")
+            helpers.append("  %value = or i64 %v, %part\n")
+            helpers.append("  %next = add i64 %i, 1\n")
+            helpers.append("  %more = icmp uge i8 %b, -128\n")
+            helpers.append("  br i1 %more, label %loop, label %done\n")
+            helpers.append("done:\n")
+            helpers.append("  %end = getelementptr inbounds i8, ptr %p, i64 %next\n")
+            helpers.append("  %r0 = insertvalue { i64, ptr } poison, i64 %value, 0\n")
+            helpers.append("  %r1 = insertvalue { i64, ptr } %r0, ptr %end, 1\n")
+            helpers.append("  ret { i64, ptr } %r1\n")
+            helpers.append("}\n\n")
+        }
+
+        return name
+    }
+
+    /// Where a value of the layout ends.
+    fn skipFunction(_ type: StructType) -> String {
+        let name = "@\"sable.inline.skip.\(LlvmEmitter.mangled(type))\""
+        if !emitted.insert(name) {
+            return name
+        }
+
+        let layout = InlineLayout.of(type)
+        let body = TextBuilder("define internal ptr \(name)(ptr %p) {\nentry:\n")
+        if let size = layout.fixedSize {
+            body.append("  %end = getelementptr inbounds i8, ptr %p, i64 \(size)\n  ret ptr %end\n}\n\n")
+        } else {
+            body.append("  %q0 = getelementptr inbounds i8, ptr %p, i64 \(layout.prefixSize)\n")
+            var q = "%q0"
+            var n = 1
+            for slot in layout.slots {
+                if slot.isFixed {
+                    continue
+                }
+
+                let next = "%q\(n)"
+                n += 1
+                body.append("  \(next) = call ptr \(slotSkip(slot))(ptr \(q))\n")
+                q = next
+            }
+
+            body.append("  ret ptr \(q)\n}\n\n")
+        }
+
+        helpers.append(body.build())
+        return name
+    }
+
+    /// The function that skips a variable-size field: an inline array, or a
+    /// nested struct.
+    fn slotSkip(_ slot: InlineLayout.Slot) -> String =>
+        slot.kind == InlineLayout.structKind ? skipFunction(slot.layout!) : arraySkip(slot.type as! InlineArrayType)
+
+    /// An inline array's count and the start of its elements.
+    fn arrayHead(_ array: InlineArrayType) -> String {
+        let name = "@\"sable.inline.head.\(LlvmEmitter.mangled(array))\""
+        if !emitted.insert(name) {
+            return name
+        }
+
+        let slot = InlineLayout.describeArray(array)
+        let body = TextBuilder("define internal { i64, ptr } \(name)(ptr %a) {\nentry:\n")
+        if slot.kind == InlineLayout.boundedKind {
+            body.append("  %raw = load i\(slot.width * 8), ptr %a, align 1\n")
+            body.append("  %count = zext i\(slot.width * 8) %raw to i64\n")
+            body.append("  %elements = getelementptr inbounds i8, ptr %a, i64 \(slot.width)\n")
+            body.append("  %r0 = insertvalue { i64, ptr } poison, i64 %count, 0\n")
+            body.append("  %r1 = insertvalue { i64, ptr } %r0, ptr %elements, 1\n")
+            body.append("  ret { i64, ptr } %r1\n}\n\n")
+        } else {
+            body.append("  %r = call { i64, ptr } \(varintFunction())(ptr %a)\n  ret { i64, ptr } %r\n}\n\n")
+        }
+
+        helpers.append(body.build())
+        return name
+    }
+
+    /// The size of an element that does not vary, or none.
+    static fn elementSize(_ array: InlineArrayType) -> Int? {
+        if let element = array.element as? StructType, element.isInline {
+            return InlineLayout.of(element).fixedSize
+        }
+
+        return InlineLayout.scalar(array.element)!.width
+    }
+
+    /// Where an inline array ends: past its count and every element.
+    fn arraySkip(_ array: InlineArrayType) -> String {
+        let name = "@\"sable.inline.skiparray.\(LlvmEmitter.mangled(array))\""
+        if !emitted.insert(name) {
+            return name
+        }
+
+        let head = arrayHead(array)
+        let body = TextBuilder("define internal ptr \(name)(ptr %a) {\nentry:\n")
+        body.append("  %h = call { i64, ptr } \(head)(ptr %a)\n")
+        body.append("  %count = extractvalue { i64, ptr } %h, 0\n")
+        body.append("  %elements = extractvalue { i64, ptr } %h, 1\n")
+        if let size = LlvmEmitter.elementSize(array) {
+            body.append("  %bytes = mul i64 %count, \(size)\n")
+            body.append("  %end = getelementptr inbounds i8, ptr %elements, i64 %bytes\n  ret ptr %end\n}\n\n")
+        } else {
+            let skip = skipFunction(array.element as! StructType)
+            body.append("  br label %loop\nloop:\n")
+            body.append("  %i = phi i64 [ 0, %entry ], [ %i1, %step ]\n")
+            body.append("  %at = phi ptr [ %elements, %entry ], [ %after, %step ]\n")
+            body.append("  %more = icmp ult i64 %i, %count\n")
+            body.append("  br i1 %more, label %step, label %done\nstep:\n")
+            body.append("  %after = call ptr \(skip)(ptr %at)\n")
+            body.append("  %i1 = add i64 %i, 1\n  br label %loop\ndone:\n  ret ptr %at\n}\n\n")
+        }
+
+        helpers.append(body.build())
+        return name
+    }
+
+    /// Where a variable-size field is: past the prefix and the variable
+    /// fields before it.
+    fn fieldFunction(_ type: StructType, _ slotIndex: Int) -> String {
+        let name = "@\"sable.inline.field.\(LlvmEmitter.mangled(type)).\(slotIndex)\""
+        if !emitted.insert(name) {
+            return name
+        }
+
+        let layout = InlineLayout.of(type)
+        let body = TextBuilder("define internal ptr \(name)(ptr %p) {\nentry:\n")
+        body.append("  %q0 = getelementptr inbounds i8, ptr %p, i64 \(layout.prefixSize)\n")
+        var q = "%q0"
+        var n = 1
+        for i in 0..<slotIndex {
+            if !layout.slots[i].isFixed {
+                let next = "%q\(n)"
+                n += 1
+                body.append("  \(next) = call ptr \(slotSkip(layout.slots[i]))(ptr \(q))\n")
+                q = next
+            }
+        }
+
+        body.append("  ret ptr \(q)\n}\n\n")
+        helpers.append(body.build())
+        return name
+    }
+
+    fn inlineHead(_ array: InlineArrayType) -> String => arrayHead(array)
+
+    fn arraySkipFunction(_ array: InlineArrayType) -> String => arraySkip(array)
+
+    fn inlineNext(_ array: InlineArrayType, _ element: String, _ fresh: () -> String, _ line: (String) -> ()) -> String {
+        if let size = LlvmEmitter.elementSize(array) {
+            let next = fresh()
+            line("\(next) = getelementptr inbounds i8, ptr \(element), i64 \(size)")
+            return next
+        }
+
+        let after = fresh()
+        line("\(after) = call ptr \(skipFunction(array.element as! StructType))(ptr \(element))")
+        return after
+    }
+
+    /// What a build that profiles its calls gives the runtime
+    /// (runtime/profile.c's SableProfile): where to write, each site's key
+    /// and its counts, zero to start, and each function's address and name,
+    /// which the counts are written by.
+    fn profileTables(_ sites: String[>..], _ file: String, _ functions: SilFunction[>..]) -> String {
+        fn array(_ pointers: String[>..]) -> String {
+            if pointers.isEmpty {
+                return "zeroinitializer"
+            }
+
+            var typed: String[>..] = []
+            for p in pointers {
+                typed.append("ptr " + p)
+            }
+
+            return "[" + typed.joined(separator: ", ") + "]"
+        }
+
+        var keys: String[>..] = []
+        for site in sites {
+            keys.append(trapMessage(site))
+        }
+
+        var code: String[>..] = []
+        var names: String[>..] = []
+        for f in functions {
+            code.append("@" + LlvmEmitter.global(f.name))
+        }
+
+        for f in functions {
+            names.append(trapMessage(f.name))
+        }
+
+        let text = TextBuilder()
+        text.append("@sable_profile_table_counts = internal global [\(sites.count) x { [4 x ptr], [4 x i64], i64 }] zeroinitializer\n")
+        text.append("@sable_profile_table_keys = private constant [\(sites.count) x ptr] \(array(keys))\n")
+        text.append("@sable_profile_table_code = private constant [\(functions.count) x ptr] \(array(code))\n")
+        text.append("@sable_profile_table_names = private constant [\(functions.count) x ptr] \(array(names))\n")
+        text.append("@sable_profile_table = internal global { ptr, ptr, i64, ptr, ptr, i64, ptr, ptr, i32 } { ptr null, ptr \(trapMessage(file)), i64 \(sites.count), ")
+        text.append("ptr @sable_profile_table_keys, ptr @sable_profile_table_counts, i64 \(functions.count), ptr @sable_profile_table_code, ptr @sable_profile_table_names, i32 0 }\n\n")
+        return text.build()
+    }
+
+    /// A NUL-terminated message for 'sable_trap'.
+    fn trapMessage(_ message: String) -> String {
+        if let known = trapMessages[message] {
+            return known
+        }
+
+        let name = "@.trap.\(trapMessages.count)"
+        var bytes = message.utf8Bytes()
+        bytes.append(0)
+        globals.append(name)
+        globals.append(" = private unnamed_addr constant [\(bytes.count) x i8] c\"\(LlvmEmitter.escape(bytes))\", align 1\n")
+        trapMessages[message] = name
+        return name
+    }
+
+    static fn escape(_ bytes: U8[>..]) -> String {
+        let builder = TextBuilder()
+        let digits = "0123456789ABCDEF".utf8Bytes()
+        for b in bytes {
+            if b >= 0x20 && b < 0x7F && b != 0x22 && b != 0x5C {
+                builder.append(Char.fromCodePoint(value: Int(b))!)
+            } else {
+                builder.append('\\')
+                builder.append(Char.fromCodePoint(value: Int(digits[Int(b >> 4)]))!)
+                builder.append(Char.fromCodePoint(value: Int(digits[Int(b & 0xF)]))!)
+            }
+        }
+
+        return builder.build()
+    }
+}

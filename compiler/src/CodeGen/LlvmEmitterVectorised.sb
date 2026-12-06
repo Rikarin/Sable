@@ -1,0 +1,276 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/LlvmEmitter.Vectorised.cs: '@vectorised' functions
+// (docs/04 §3.8), compiled once for the target's baseline and, on x86-64,
+// once more for a processor with AVX2 and once for one with AVX-512, with a
+// function of the plain name that calls the one the processor the program
+// runs on can run. They do exactly the same: what LLVM makes of the same IR
+// with more instructions to choose from, and nothing fused or reassociated,
+// as nothing says it may be. The one thing that differs is the builtin
+// 'vector_bytes', each build's registers' size (16, 32 or 64), with which
+// the library takes steps of a register where the build has wider ones
+// (vectorBytes).
+//
+// Also 'function(_:_:)', which writes each function EmitModule emits.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Text
+
+extension LlvmEmitter {
+    static var baselineSuffix: String => "$baseline"
+
+    static var wideSuffix: String => "$avx2"
+
+    static var widestSuffix: String => "$avx512"
+
+    /// What the runtime's 'PROCESSOR_AVX2' (processor.c) promises.
+    static var wideFeatures: String => "+avx2,+bmi,+bmi2,+popcnt"
+
+    /// What its 'PROCESSOR_AVX512' promises: those, and AVX-512's F, VL, BW
+    /// and DQ.
+    static var widestFeatures: String => LlvmEmitter.wideFeatures + ",+avx512f,+avx512vl,+avx512bw,+avx512dq"
+
+    /// The features of the AVX2 build and of the functions it has copies of
+    /// (buildCopies).
+    static var wideTarget: String => "\"target-features\"=\"\(LlvmEmitter.wideFeatures)\""
+
+    /// The same for AVX-512.
+    static var widestTarget: String => "\"target-features\"=\"\(LlvmEmitter.widestFeatures)\""
+
+    static var wideAttributes: String => "noinline \(LlvmEmitter.wideTarget)"
+
+    static var widestAttributes: String => "noinline \(LlvmEmitter.widestTarget)"
+
+    /// The size of the vector registers a build of a function has: what
+    /// 'vector_bytes' is in it.
+    static fn vectorBytes(_ suffix: String) -> Int {
+        if suffix == LlvmEmitter.wideSuffix {
+            return 32
+        }
+
+        if suffix == LlvmEmitter.widestSuffix {
+            return 64
+        }
+
+        return 16
+    }
+
+    fn function(_ function: SilFunction, _ output: TextBuilder) {
+        guard dispatched(function), let copies = buildCopies(function) else {
+            output.append(FunctionEmitter(self, function).emit())
+            output.append('\n')
+            return
+        }
+
+        // Every copy is known before any build that calls it is written.
+        var fresh: SilFunction[>..] = []
+        for c in copies {
+            if buildCopied.insert(c.name) {
+                fresh.append(c)
+            }
+        }
+
+        output.append(FunctionEmitter(self, function, suffix: LlvmEmitter.baselineSuffix).emit())
+        output.append('\n')
+        output.append(FunctionEmitter(self, function, suffix: LlvmEmitter.wideSuffix).emit())
+        output.append('\n')
+        output.append(FunctionEmitter(self, function, suffix: LlvmEmitter.widestSuffix).emit())
+        output.append('\n')
+        for copy in fresh {
+            output.append(FunctionEmitter(self, copy, suffix: LlvmEmitter.wideSuffix, copy: true).emit())
+            output.append('\n')
+            output.append(FunctionEmitter(self, copy, suffix: LlvmEmitter.widestSuffix, copy: true).emit())
+            output.append('\n')
+        }
+
+        let type = LlvmEmitter.returnType(function.type)
+        var parameters: String[>..] = []
+        var passed: String[>..] = []
+        let entryArguments = function.entry.arguments
+        for i in 0..<entryArguments.count {
+            let a = entryArguments[i]
+            parameters.append(a.type is AddressType ? "ptr noalias %p\(i)" : "\(LlvmEmitter.parameterType(a.type)) %p\(i)")
+            passed.append(a.type is AddressType ? "ptr %p\(i)" : "\(LlvmEmitter.parameterType(a.type)) %p\(i)")
+        }
+
+        let arguments = passed.joined(separator: ", ")
+        fn call(_ suffix: String) -> String {
+            let callee = LlvmEmitter.global(function.name + suffix)
+            if type == "void" {
+                return "  tail call void @\(callee)(\(arguments))\n  ret void\n"
+            }
+
+            let label = suffix.slice(from: 1, to: suffix.count)
+            return "  %\(label).result = tail call \(type) @\(callee)(\(arguments))\n  ret \(type) %\(label).result\n"
+        }
+
+        let linked = linkage(function.name)
+        let inComdat = comdat("@" + LlvmEmitter.global(function.name), linked).isEmpty ? "" : " comdat"
+        let inline = function.inline == SilInline.Never ? " noinline" : ""
+        // Asked once for the program, and kept in the runtime's word (1 is
+        // AVX2, 2 AVX-512 and never without 1). sable_vector_available asks;
+        // the word is read again after it, for the AVX-512 bit.
+        output.append("define \(linked)\(type) @\(LlvmEmitter.global(function.name))(\(parameters.joined(separator: ", "))) nounwind\(inline)\(inComdat) {\n")
+        output.append("entry:\n  %known = load atomic i32, ptr @sable_processor_known monotonic, align 4\n")
+        output.append("  %asked = icmp ne i32 %known, 0\n")
+        output.append("  br i1 %asked, label %choose, label %ask, !prof !{!\"branch_weights\", i32 1000, i32 1}\n")
+        output.append("ask:\n  %answer = call zeroext i1 @sable_vector_available()\n  %found = load atomic i32, ptr @sable_processor_known monotonic, align 4\n  br label %choose\n")
+        output.append("choose:\n  %features = phi i32 [ %known, %entry ], [ %found, %ask ]\n")
+        output.append("  %widest.bit = and i32 %features, 2\n  %widest = icmp ne i32 %widest.bit, 0\n")
+        output.append("  br i1 %widest, label %avx512, label %narrower\n")
+        output.append("narrower:\n  %wide.bit = and i32 %features, 1\n  %wide = icmp ne i32 %wide.bit, 0\n")
+        output.append("  br i1 %wide, label %avx2, label %baseline\n")
+        output.append("avx512:\n")
+        output.append(call(LlvmEmitter.widestSuffix))
+        output.append("avx2:\n")
+        output.append(call(LlvmEmitter.wideSuffix))
+        output.append("baseline:\n")
+        output.append(call(LlvmEmitter.baselineSuffix))
+        output.append("}\n\n")
+    }
+
+    /// Whether the function is compiled for each width, with a function of
+    /// the plain name choosing: '@vectorised', on x86-64, taking and giving
+    /// no vector. One that passes a value held in memory keeps its own
+    /// signature: it is written once.
+    fn dispatched(_ function: SilFunction) -> Bool =>
+        function.vectorised && target.triple.hasPrefix("x86_64") && !LlvmEmitter.passesVectors(function)
+        && !LlvmEmitter.returnsInMemory(function.type) && !LlvmEmitter.throwsInMemory(function.type) && !function.type.parameters.contains(where: { SilType.isInMemory($0) })
+
+    /// The functions a build of 'function' for AVX2 or AVX-512 must have its
+    /// own copies of, or none where one has no body here to copy and a
+    /// vector crosses the call: then the function is compiled once, for the
+    /// baseline.
+    ///
+    /// Two kinds. One whose call passes or gives a vector: a vector is in
+    /// registers that are not the same with AVX2 as without (a 32-byte one
+    /// in a ymm register, or in two xmm ones or memory; a mask in a k
+    /// register with AVX-512), so the two sides of the call must be compiled
+    /// for the same features. And one that is 'alwaysinline': LLVM inlines
+    /// it into the build at any optimisation level, so it is part of the
+    /// build, and its own calls must be the build's; and 'vector_bytes' in
+    /// it is the build's, as it is where the optimiser inlined it in SIL.
+    /// Without this, a debug build inlined an unfeatured 'alwaysinline'
+    /// function into the AVX2 one, whose calls then passed 32-byte vectors
+    /// from AVX2 code to code without it: what clang 23 read one way and
+    /// LLVM 18 and 19 another (Adler-32's sums were wrong).
+    ///
+    /// Copies rather than marking those functions 'alwaysinline': one may
+    /// be recursive or large, and inlining changes nothing of what the
+    /// program does but its size. Rather than compiling them unfeatured with
+    /// vectors passed in memory: the build would then be slower than the
+    /// baseline. Only what each build reaches is copied, once for the
+    /// program.
+    fn buildCopies(_ function: SilFunction) -> SilFunction[>..]? {
+        var found: SilFunction[>..] = []
+        var seen = Set<String>([function.name])
+        var work: SilFunction[>..] = [function]
+        while !work.isEmpty {
+            let caller = work.removeLast()
+            for block in caller.blocks {
+                for instruction in block.instructions {
+                    if !(instruction is ApplyInst) && !(instruction is TryApplyInst) {
+                        continue
+                    }
+
+                    var vectors = false
+                    if let tried = instruction as? TryApplyInst {
+                        vectors = LlvmEmitter.holdsVector(tried.resultType)
+                    } else {
+                        vectors = LlvmEmitter.holdsVector(instruction.type)
+                    }
+
+                    if !vectors {
+                        for i in 1..<instruction.operands.count {
+                            if LlvmEmitter.holdsVector(instruction.operands[i].type) {
+                                vectors = true
+                                break
+                            }
+                        }
+                    }
+
+                    var callee: SilFunction? = none
+                    if let reference = instruction.operands[0] as? FunctionRefInst {
+                        callee = silModule!.find(reference.function)
+                    }
+
+                    if let called = callee, !called.blocks.isEmpty, !called.type.isAsync, !dispatched(called), vectors || called.inline == SilInline.Always {
+                        if seen.insert(called.name) {
+                            found.append(called)
+                            work.append(called)
+                        }
+                    } else if vectors {
+                        return none
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The name a build with 'suffix' calls 'callee' by: its own copy, if it
+    /// has one.
+    fn buildCallee(_ callee: String, _ suffix: String) -> String =>
+        (suffix == LlvmEmitter.wideSuffix || suffix == LlvmEmitter.widestSuffix) && buildCopied.contains(callee) ? callee + suffix : callee
+
+    /// Whether the function gives a vector to another function, or takes
+    /// one: in registers, which are not the same ones with AVX2 as without,
+    /// so that the two sides of a call would not agree.
+    static fn passesVectors(_ function: SilFunction) -> Bool {
+        if LlvmEmitter.holdsVector(function.type.result) || function.entry.arguments.contains(where: { LlvmEmitter.holdsVector($0.type) }) {
+            return true
+        }
+
+        for block in function.blocks {
+            for i in block.instructions {
+                if !(i is ApplyInst) && !(i is TryApplyInst) {
+                    continue
+                }
+
+                if let tried = i as? TryApplyInst {
+                    if LlvmEmitter.holdsVector(tried.resultType) {
+                        return true
+                    }
+                } else if LlvmEmitter.holdsVector(i.type) {
+                    return true
+                }
+
+                if i.operands.contains(where: { LlvmEmitter.holdsVector($0.type) }) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a value of the type is, or has in it, a vector — not behind a
+    /// reference.
+    static fn holdsVector(_ type: SilType) -> Bool {
+        if type is VectorType {
+            return true
+        }
+
+        if let tuple = type as? TupleType {
+            return tuple.elements.contains(where: { LlvmEmitter.holdsVector($0) })
+        }
+
+        if let structType = type as? StructType {
+            return structType.fields.contains(where: { LlvmEmitter.holdsVector($0.type) })
+        }
+
+        if let enumType = type as? EnumType {
+            return enumType.cases.contains(where: { c in
+                if let payload = c.payload {
+                    return LlvmEmitter.holdsVector(payload)
+                }
+
+                return false
+            })
+        }
+
+        return false
+    }
+}

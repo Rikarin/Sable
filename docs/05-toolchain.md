@@ -14,6 +14,7 @@ sable init                         scaffold in the current directory
 sable build [--release] [--target] compile
 sable run [-- args...]             build and execute
 sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  run @test functions and doc examples
+sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json f]  run @bench functions; compare with a baseline, a commit or another build
 sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimise
 sable check [--deny-warnings]      type-check and lint, no codegen (fast)
@@ -1261,6 +1262,100 @@ compiler's (SableLang/Platform#13, #14, #16); a `wasm32-unknown-unknown`
 module without wasi-libc, whose runtime would need a C library of its own;
 and a JavaScript string or object crossing, which would need the
 component model or a loader that copies.
+
+### 5.2.17 Tests a change reaches: `sable test --affected`
+
+`sable test --affected <base>` runs only the tests that a change since
+`<base>` can reach (#629). Its use is a pull request's CI, whose runners
+start empty, so that a cache of results would not help: the tests are chosen
+from the change against the base branch, as Nx's `nx affected` chooses
+projects. Master and the nightly jobs still run everything, and catch what a
+selection misses.
+
+*The change* is what differs from the merge base of `HEAD` and `<base>`: the
+commits since, staged and unstaged edits, and new files git does not ignore.
+A rename is both of its paths, and a file deleted is the module it declared
+at the base. With no merge base (a shallow checkout: CI fetches with
+`fetch-depth: 0`) every test is selected, and the command says why.
+
+*Units.* Each changed file maps to the unit it is part of:
+
+- a module of a package's library, by the module its files under `src/`
+  declare; in a package of many (`modules:`, the standard library's), every
+  file under the module's directory, its generators' among them, so that a
+  change to a generator reaches every unit that uses its module;
+- an executable, which a package's tests may run, so its change selects
+  every test module of the package;
+- a test module: the files under `tests/` that declare it, all built into
+  the package's harness;
+- a test program of its own, a directory `[tests] programs` names: built and
+  run apart (`sable test <directory>`), every file under it its own.
+
+A unit depends on those declaring a module it imports or names in full
+(`UnitGraph.Direct`, as an incremental build finds them, §5.4), across a
+workspace's members too. Every library module is seen by every unit; a test
+module by the other test modules of its package; a program by nothing but
+itself. The units a change touches, and every unit that depends on one of
+them, directly or through others, are affected, by the whole of what they
+depend on and not by its interface: a change to a body changes behaviour,
+and inlining and specialisation carry bodies from one unit into another.
+
+*What runs.* The test modules and programs affected, and the library modules
+affected that declare `@test`s; with `--doc`, the doc examples of the
+library modules affected too. A package's are run in its harness, under a
+`--filter` of their files' names (put together with one given); a program,
+or a module of a package of many, by its directory. Nothing else is built.
+
+*What imports do not show* is declared in the manifest:
+
+```sable
+let manifest = Package {
+    name: "parser",
+    version: "0.1.0",
+    tests: TestSelection {
+        // A change to these selects every test.
+        inputs: [".github/workflows/", "../shared/schema.json"],
+        // Each a test program of its own.
+        programs: ["examples/*"],
+        // What a test module reads as it runs: a change selects it alone.
+        data: ["GrammarTests": ["tests/grammars/"]],
+    },
+}
+```
+
+Each is a pattern as `include` takes, relative to the package, which may go
+up out of it first (`../`). The global inputs are, besides those declared,
+the package's manifest, the workspace's, the lock file and the toolchain's
+pin (`sable-toolchain`): the toolchain, the standard library with it, is one
+input of a user's package. A file under a package that maps to no unit and
+no declared input is listed as *unmapped*: never selected, never passed over
+in silence.
+
+*Systems.* A file whose whole body, after its module and imports, is one
+`#if os(a) || os(b)` without an `#else` is built for those systems alone, and
+what it reaches is selected on them alone.
+
+*Output.* With `--list`, the selection and, for each test, the changed file
+that reached it; with `--list --json`, one object for CI: `count`, the
+`platforms` the whole needs (`["all"]`, or the systems named), the `tests`
+(each `name`, `package`, `kind` — `tests`, `program` or `library` —
+`directory`, `reason` and `platforms`), the `changed` files, the `unmapped`
+ones, and `everything`, why every test was selected, or null. An empty
+selection succeeds and says so.
+
+*In this repository* `lib/package.sb` declares the standard library's
+selection, run in `lib/`: each directory of `tests/lib/` is a program, and
+the compiler and the runtime (`../src/`, `../runtime/`) are inputs of every
+test, until the compiler is written in Sable and is units of the graph
+(#496). `tools/affected-tests.py` takes the library's part of its plan from
+`sable test --affected --list --json`, and CI's doc-examples job runs only
+the doc examples a pull request reaches.
+
+*Not done yet* (#629): CI's test and CodeGen jobs, whose shards and systems
+are not yet built from the selection — the library's tests are run by C#
+test classes there; the lock file diffed by package rather than as a whole;
+the self-hosted compiler's units (#496), with the end-to-end set run only
+for a change code generation depends on.
 
 ### Deliberate departures from Cargo
 

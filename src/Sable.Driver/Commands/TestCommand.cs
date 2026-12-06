@@ -10,12 +10,13 @@ namespace Sable.Driver.Commands;
 ///     <c>sable test</c>: build the <c>@test</c> functions into a harness and
 ///     run them, each in a process of its own; exits 0 when all pass.
 /// </summary>
-public sealed class TestCommand : HarnessCommand {
+public sealed partial class TestCommand : HarnessCommand {
     public override string Name => "test";
     public override string Summary => "run the @test functions (and, with --doc, the doc examples)";
 
     public override string Usage => """
         usage: sable test [<file.sb>|<directory>...] [filter...] [--filter <expression>] [--doc] [--bless] [--list] [--exact] [--show-output] [--release] [-g] [--deny-warnings] [-- <harness options>]
+               sable test --affected <base> [--list [--json]] [--doc] [-p <package>] [filter...] [options]
 
         Without a file, tests the package in this directory or the nearest above it: its
         library with the files under tests/, and its dependencies. Its executables are built
@@ -25,6 +26,10 @@ public sealed class TestCommand : HarnessCommand {
         every .sb file under it, built as one program.
 
           -p, --package <n>  test this workspace member only
+          --affected <base>  run only the tests a change since the merge base of HEAD and <base> can
+                             reach (docs/05 §5.2.17): the test modules, programs ([tests] programs) and,
+                             with --doc, doc examples of the units changed and of those depending on them;
+                             with --list, say which and why instead, and with --list --json, as JSON
 
           filter             run the tests whose names (Module.function) contain it; a case of a
                              @test(arguments:) test is named Module.function(arguments)
@@ -112,6 +117,7 @@ public sealed class TestCommand : HarnessCommand {
         _members = null;
         _lines = new(StringComparer.Ordinal);
         _branches = new(StringComparer.Ordinal);
+        arguments = AffectedListing(arguments);
         var rest = new List<string>();
         for (var i = 0; i < arguments.Count; i++) {
             switch (arguments[i]) {
@@ -170,7 +176,9 @@ public sealed class TestCommand : HarnessCommand {
             }
         }
 
-        return base.Run(rest);
+        // '--affected' before any '--' (after it, the harness's own).
+        var affected = rest.IndexOf("--affected");
+        return affected >= 0 && (rest.IndexOf("--") is var end && (end < 0 || affected < end)) ? Affected(rest) : base.Run(rest);
     }
 
     /// <summary>

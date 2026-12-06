@@ -201,6 +201,32 @@ public sealed record TargetSettings(NativeTarget Target, bool Reflection, Runtim
 }
 
 /// <summary><c>[build]</c>: a build script and what it may touch (docs/05 §5.6), run by <see cref="BuildScripts" />.</summary>
+/// <summary>
+///     <c>[tests]</c> (docs/05 §5.2.17): what <c>sable test --affected</c>
+///     cannot see through imports. Each pattern is a <see cref="FileGlob" />
+///     relative to the package, which may start with <c>../</c>.
+/// </summary>
+/// <param name="Inputs">Files a change to which selects every test of the package: CI scripts, data every test reads.</param>
+/// <param name="Programs">
+///     Directories each of which is a test program of its own, built and
+///     run apart (<c>sable test &lt;directory&gt;</c>); a trailing <c>/*</c>
+///     takes every directory there.
+/// </param>
+/// <param name="Data">For a test module (or a program, by its directory's name), the files it reads as it runs: fixtures, test vectors.</param>
+public sealed record TestSettings(IReadOnlyList<string> Inputs, IReadOnlyList<string> Programs, IReadOnlyDictionary<string, IReadOnlyList<string>> Data) {
+    public static TestSettings None { get; } = new([], [], new Dictionary<string, IReadOnlyList<string>>());
+
+    /// <summary>Why <paramref name="pattern" /> is not one; null when it is. It may go up out of the package first, as <c>../tests/lib/*</c>.</summary>
+    public static string? Problem(string pattern) {
+        var rest = pattern;
+        while (rest.StartsWith("../", StringComparison.Ordinal)) {
+            rest = rest["../".Length..];
+        }
+
+        return rest.Length == 0 ? "a pattern names files, not only the directories above the package" : FileGlob.Problem(rest);
+    }
+}
+
 public sealed record BuildSpec(string Script, bool AllowNet, IReadOnlyList<string> AllowExec, IReadOnlyList<string> AllowRead, IReadOnlyList<string> AllowWrite);
 
 /// <summary>
@@ -259,6 +285,9 @@ public sealed partial class Manifest {
     ///     relative to the package, whose files its package generators are given.
     /// </summary>
     public IReadOnlyList<string> GeneratorInputs { get; init; } = [];
+
+    /// <summary><c>[tests]</c>: what <c>sable test --affected</c> cannot see through imports (<see cref="TestSettings" />).</summary>
+    public TestSettings Tests { get; init; } = TestSettings.None;
 
     /// <summary>
     ///     <c>[modules]</c>: each module of a package of many and its tier,
@@ -330,6 +359,7 @@ public sealed partial class Manifest {
         RegistryPath = RegistryPath,
         Lints = Lints,
         GeneratorInputs = GeneratorInputs,
+        Tests = Tests,
         Modules = Modules,
         Targets = Targets,
         Platforms = Platforms,
@@ -433,7 +463,7 @@ public sealed partial class Manifest {
         }
 
         public Manifest Read(TomlTable root) {
-            string[] known = ["package", "lib", "bin", "dependencies", "dev-dependencies", "build-dependencies", "tools", "features", "profile", "workspace", "targets", "build", "registry", "lints", "generators", "modules", "platforms"];
+            string[] known = ["package", "lib", "bin", "dependencies", "dev-dependencies", "build-dependencies", "tools", "features", "profile", "workspace", "targets", "build", "registry", "lints", "generators", "tests", "modules", "platforms"];
             foreach (var key in root.Keys.Where(k => !known.Contains(k))) {
                 switch (key) {
                     case "target":
@@ -613,6 +643,8 @@ public sealed partial class Manifest {
                 generatorInputs = Strings(g, "inputs", "generators.inputs") ?? [];
             }
 
+            var tests = Table(root, "tests", "tests") is { } testTable ? ReadTests(testTable) : TestSettings.None;
+
             List<KeyValuePair<string, string>> modules = [];
             if (Table(root, "modules", "modules") is { } m) {
                 foreach (var key in m.Keys) {
@@ -668,6 +700,7 @@ public sealed partial class Manifest {
                 RegistryPath = registry,
                 Lints = lints,
                 GeneratorInputs = generatorInputs,
+                Tests = tests,
                 Modules = modules,
                 Warnings = _warnings,
                 InheritsFromWorkspace = _inherits,
@@ -705,6 +738,30 @@ public sealed partial class Manifest {
 
         /// <summary>A value written <c>{ workspace = true }</c>, or <c>key.workspace = true</c>.</summary>
         static bool IsInherited(TomlValue value) => value is TomlTable { Count: 1 } table && table["workspace"] is TomlBoolean { Value: true };
+
+        /// <summary><c>[tests]</c>: its inputs, programs and each module's data, every pattern checked.</summary>
+        TestSettings ReadTests(TomlTable table) {
+            WarnUnknown(table, "tests", "inputs", "programs", "data");
+            List<string> Patterns(TomlTable owner, string key, string path) {
+                var patterns = Strings(owner, key, path) ?? [];
+                foreach (var pattern in patterns) {
+                    if (TestSettings.Problem(pattern) is { } problem) {
+                        Error(owner, key, path, $"'{pattern}': {problem}");
+                    }
+                }
+
+                return patterns;
+            }
+
+            var data = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+            if (Table(table, "data", "tests.data") is { } modules) {
+                foreach (var module in modules.Keys) {
+                    data[module] = Patterns(modules, module, $"tests.data.{module}");
+                }
+            }
+
+            return new(Patterns(table, "inputs", "tests.inputs"), Patterns(table, "programs", "tests.programs"), data);
+        }
 
         TomlTable? Table(TomlTable parent, string key, string path) {
             if (parent[key] is not { } value) {

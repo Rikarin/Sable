@@ -160,13 +160,21 @@ jobs:
   # its tests (sable test --doc). Once, on Linux x64: the library's code is
   # the same everywhere. Every module, whichever fail. A job of its own, beside
   # the test job: after it, the two took 76 to over 90 minutes, and the test
-  # job was stopped at its limit inside them.
+  # job was stopped at its limit inside them. On a pull request, only the
+  # modules its change reaches (sable test --affected, docs/05 §5.2.17), which
+  # is every one when the compiler or the runtime changed; a push to master,
+  # a run by hand, or a pull request labelled 'full-ci' runs every module.
   doc-examples:
     name: Standard library doc examples
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      SELECT: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The selection is measured from the merge base with the base branch.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -181,11 +189,26 @@ jobs:
         run: dotnet build src/Sable.Driver -c Release
 
       - name: Doc examples
+        env:
+          BASE: origin/${{ github.base_ref }}
         run: |
+          sable="$PWD/src/Sable.Driver/bin/Release/net11.0/sable"
+          modules=(lib/*/)
+          if [ "$SELECT" = true ]; then
+            (cd lib && "$sable" test --affected "$BASE" --doc --list --json) > "$RUNNER_TEMP/affected.json"
+            mapfile -t modules < <(jq -r '.tests[] | select(.docExamples) | .directory + "/"' "$RUNNER_TEMP/affected.json")
+            {
+              echo "### Doc examples a change since $BASE reaches"
+              jq -r 'if .everything then "Every module: \(.everything)" else (.tests[] | select(.docExamples) | "- \(.name) <- \(.reason)") end' "$RUNNER_TEMP/affected.json"
+              echo
+              echo "${#modules[@]} of $(ls -d lib/*/ | wc -l) modules run; the others run on master. Label the pull request 'full-ci' to run them all."
+              jq -r 'if (.unmapped | length) > 0 then "\nUnmapped: \(.unmapped | join("; "))" else empty end' "$RUNNER_TEMP/affected.json"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
           failed=()
-          for module in lib/*/; do
+          for module in "${modules[@]}"; do
             echo "== $module"
-            src/Sable.Driver/bin/Release/net11.0/sable test --doc "$module" || failed+=("$module")
+            "$sable" test --doc "$module" || failed+=("$module")
           done
           if [[ ${#failed[@]} -gt 0 ]]; then
             echo "doc examples failed: ${failed[*]}" >&2

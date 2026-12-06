@@ -38,6 +38,37 @@ public sealed record UnitFacts(IReadOnlySet<string> Modules, IReadOnlyCollection
 public static class UnitGraph {
     /// <summary>For each unit, the others it depends on, directly or not, in order; the first unit is the program's entry.</summary>
     public static IReadOnlyList<IReadOnlyList<int>> Dependencies(IReadOnlyList<UnitFacts> units) {
+        var direct = Direct(units);
+        if (units.Count > 0) {
+            direct[0].UnionWith(Enumerable.Range(1, units.Count - 1));
+        }
+
+        // What each depends on, directly or through another.
+        var closure = new List<IReadOnlyList<int>>();
+        for (var i = 0; i < units.Count; i++) {
+            var seen = new HashSet<int>();
+            var pending = new Stack<int>(direct[i]);
+            while (pending.TryPop(out var next)) {
+                if (next != i && seen.Add(next)) {
+                    foreach (var further in direct[next]) {
+                        pending.Push(further);
+                    }
+                }
+            }
+
+            closure.Add([..seen.Order()]);
+        }
+
+        return closure;
+    }
+
+    /// <summary>
+    ///     For each unit, the units it depends on directly: those declaring a
+    ///     module it declares, imports or names in full. With
+    ///     <paramref name="sees" />, only the units <c>sees(unit, other)</c>
+    ///     allows: a program's unit does not see another program's.
+    /// </summary>
+    public static HashSet<int>[] Direct(IReadOnlyList<UnitFacts> units, Func<int, int, bool>? sees = null) {
         var declaring = new Dictionary<string, List<int>>(StringComparer.Ordinal);
         for (var i = 0; i < units.Count; i++) {
             foreach (var module in units[i].Modules) {
@@ -52,9 +83,10 @@ public static class UnitGraph {
         var direct = new HashSet<int>[units.Count];
         for (var i = 0; i < units.Count; i++) {
             var found = direct[i] = [];
+            var unit = i;
             void Add(string module) {
                 if (declaring.TryGetValue(module, out var list)) {
-                    found.UnionWith(list);
+                    found.UnionWith(sees is null ? list : list.Where(other => sees(unit, other)));
                 }
             }
 
@@ -85,26 +117,6 @@ public static class UnitGraph {
             found.Remove(i);
         }
 
-        if (units.Count > 0) {
-            direct[0].UnionWith(Enumerable.Range(1, units.Count - 1));
-        }
-
-        // What each depends on, directly or through another.
-        var closure = new List<IReadOnlyList<int>>();
-        for (var i = 0; i < units.Count; i++) {
-            var seen = new HashSet<int>();
-            var pending = new Stack<int>(direct[i]);
-            while (pending.TryPop(out var next)) {
-                if (next != i && seen.Add(next)) {
-                    foreach (var further in direct[next]) {
-                        pending.Push(further);
-                    }
-                }
-            }
-
-            closure.Add([..seen.Order()]);
-        }
-
-        return closure;
+        return direct;
     }
 }

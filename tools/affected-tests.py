@@ -24,10 +24,13 @@ and new files. Each changed file is mapped to what tests it:
 - a runtime file to the CodeGen classes that build native code, those its
   name matches, and the library modules it serves;
 - a library module's file (lib/Sable.<M>/...) to that module's tests in each
-  mode, the tests of the modules that import it (default mode), its doc
+  mode, the tests of the modules that depend on it (default mode), its doc
   examples, its coverage and the
   CodeGen classes that hold the library's interface; Sable.Core is imported
-  by every module, so a change there runs Sable.Core alone;
+  by every module, so a change there runs Sable.Core alone. Which tests
+  depend on it is `sable test --affected <base> --list --json`'s selection,
+  run in lib/ (docs/05 §5.2.17), when the driver is built and the change is
+  a branch's; else this script's own scan of the library's imports;
 - docs, the spec, examples, benchmarks and CI scripts to the classes that
   check them.
 
@@ -40,6 +43,7 @@ Runs under `nice`, one after another; exits 1 if anything fails.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -142,14 +146,18 @@ def git(*args: str) -> str:
     return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout
 
 
+def default_base() -> str | None:
+    for candidate in ("origin/master", "master"):
+        try:
+            return git("merge-base", "HEAD", candidate).strip()
+        except subprocess.CalledProcessError:
+            continue
+    return None
+
+
 def changed_files(base: str | None) -> list[str]:
     if base is None:
-        for candidate in ("origin/master", "master"):
-            try:
-                base = git("merge-base", "HEAD", candidate).strip()
-                break
-            except subprocess.CalledProcessError:
-                continue
+        base = default_base()
     files = set(git("diff", "--name-only", f"{base}...HEAD").split()) if base else set()
     files |= set(git("diff", "--name-only", "HEAD").split())
     files |= set(git("ls-files", "--others", "--exclude-standard").split())
@@ -210,6 +218,32 @@ class Index:
         return out, central
 
 
+def library_selection(base: str | None) -> dict[str, set[str]] | None:
+    """The test programs of tests/lib that `sable test --affected` selects
+    for the change since `base` (docs/05 §5.2.17), each with the changed files
+    of lib/ and tests/lib/ that reached it; the compiler's and the runtime's
+    files, inputs of every test there, are left to this script's own rules.
+    None when the driver is not built or the command fails."""
+    base = base or default_base()
+    sable = next((p for p in (SABLE, SABLE.with_suffix(".exe")) if p.exists()), None)
+    if base is None or sable is None:
+        return None
+    result = subprocess.run([str(sable), "test", "--affected", base, "--list", "--json"],
+                            cwd=ROOT / "lib", capture_output=True, text=True, encoding="utf-8")
+    if result.returncode != 0:
+        print(f"sable test --affected failed; using the library's imports instead:\n{result.stderr}", file=sys.stderr)
+        return None
+    selection = json.loads(result.stdout)
+    if selection["everything"] is not None:
+        return None
+    reached: dict[str, set[str]] = defaultdict(set)
+    for test in selection["tests"]:
+        reason = test["reason"]
+        if test["kind"] == "program" and reason.startswith(("lib/", "tests/lib/")):
+            reached[test["name"].rsplit("/", 1)[-1]].add(reason)
+    return reached
+
+
 class Plan:
     def __init__(self) -> None:
         self.classes: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -233,8 +267,14 @@ class Plan:
             self.importers[module].add(why)
 
 
-def plan_for(files: list[str], index: Index) -> Plan:
+def plan_for(files: list[str], index: Index, selection: dict[str, set[str]] | None = None) -> Plan:
     plan = Plan()
+    # What depends on a changed library module, from the command's selection.
+    for module, reasons in (selection or {}).items():
+        for reason in sorted(reasons):
+            changed = re.match(r"(?:tests/)?lib/(Sable\.[A-Za-z0-9.]+?)/", reason)
+            if changed and changed.group(1) not in (module, "Sable.Core"):
+                plan.add_importer(module, f"{reason} (it depends on {changed.group(1)})")
     for f in files:
         path = Path(f)
         mapped = False
@@ -302,7 +342,7 @@ def plan_for(files: list[str], index: Index) -> Plan:
             plan.add_module(module, f)
             plan.docs.add(module)
             plan.coverage.add(module)
-            if module != "Sable.Core":
+            if module != "Sable.Core" and selection is None:
                 for other in index.importers(module):
                     plan.add_importer(other, f"{f} (it imports {module})")
             for cls in LIBRARY_INTERFACE:
@@ -437,7 +477,10 @@ def main() -> int:
     if not files:
         print("Nothing has changed.")
         return 0
-    plan = plan_for(files, Index())
+    selection = None if args.files else library_selection(args.base)
+    if selection is None and not args.files:
+        print("(the library's dependents from its imports: sable test --affected was not used)")
+    plan = plan_for(files, Index(), selection)
     print(f"{len(files)} changed file(s).", end="")
     show(plan, modes)
     return run(plan, modes, args.native) if args.run else 0

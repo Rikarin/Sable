@@ -1,0 +1,750 @@
+module Main
+
+// src/Sable.Driver/Packages/Semver.cs: semantic versions, sets of them as
+// unions of intervals (the algebra PubGrub needs), and Cargo's version
+// requirements.
+
+import Sable.Collections
+import Sable.Text
+
+/// A semantic version, 'major.minor.patch[-pre][+build]', ordered as semver
+/// 2.0 orders them.
+final class SemVersion: Hashable {
+    let major: Int
+    let minor: Int
+    let patch: Int
+
+    /// The dot-separated pre-release identifiers; empty for a release.
+    let prerelease: String[>..]
+
+    /// Build metadata: kept, but ignored by ordering and equality.
+    let build: String
+
+    init(_ major: Int, _ minor: Int, _ patch: Int, _ prerelease: String[>..] = [], _ build: String = "") {
+        self.major = major
+        self.minor = minor
+        self.patch = patch
+        self.prerelease = prerelease
+        self.build = build
+    }
+
+    var isPrerelease: Bool => !prerelease.isEmpty
+
+    /// The lowest version there is with these numbers: 'x.y.z-0', below
+    /// every pre-release of it.
+    var firstPrerelease: SemVersion => SemVersion(major, minor, patch, ["0"])
+
+    var nextMajor: SemVersion => SemVersion(major + 1, 0, 0)
+    var nextMinor: SemVersion => SemVersion(major, minor + 1, 0)
+    var nextPatch: SemVersion => SemVersion(major, minor, patch + 1)
+
+    /// The release without pre-release or build parts.
+    var release: SemVersion => SemVersion(major, minor, patch)
+
+    /// The version 'text' writes; or why it is not one.
+    static fn parse(_ given: String) -> (SemVersion?, String) {
+        var text = given
+        var build = ""
+        if let plus = SemVersion.indexOf(text, '+') {
+            build = SemVersion.after(text, plus)
+            text = SemVersion.before(text, plus)
+            if build.isEmpty || build.split(separator: '.').contains(where: { !SemVersion.isIdentifier($0) }) {
+                return (none, "'\(build)' is not valid build metadata")
+            }
+        }
+
+        var pre: String[>..] = []
+        if let dash = SemVersion.indexOf(text, '-') {
+            pre = SemVersion.splitAll(SemVersion.after(text, dash), '.')
+            text = SemVersion.before(text, dash)
+            for identifier in pre {
+                if !SemVersion.isIdentifier(identifier) {
+                    return (none, "'\(identifier)' is not a valid pre-release identifier")
+                }
+
+                if SemVersion.allDigits(identifier) && identifier.count > 1 && identifier.hasPrefix("0") {
+                    return (none, "the pre-release identifier '\(identifier)' has a leading zero")
+                }
+            }
+        }
+
+        let parts = SemVersion.splitAll(text, '.')
+        if parts.count != 3 {
+            return (none, "'\(text)' is not a version: it needs major.minor.patch")
+        }
+
+        var numbers: Int[>..] = []
+        for part in parts {
+            guard let number = SemVersion.number(part) else {
+                return (none, "'\(part)' in '\(text)' is not a version number")
+            }
+
+            numbers.append(number)
+        }
+
+        return (SemVersion(numbers[0], numbers[1], numbers[2], pre, build), "")
+    }
+
+    /// Splits at every separator, keeping empty parts, as .NET's Split does.
+    static fn splitAll(_ text: String, _ separator: Char) -> String[>..] {
+        var parts: String[>..] = []
+        let builder = TextBuilder()
+        for c in text {
+            if c == separator {
+                parts.append(builder.build())
+                builder.clear()
+            } else {
+                builder.append(c)
+            }
+        }
+
+        parts.append(builder.build())
+        return parts
+    }
+
+    static fn indexOf(_ text: String, _ wanted: Char) -> Int? {
+        var i = 0
+        for c in text {
+            if c == wanted {
+                return i
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    static fn before(_ text: String, _ index: Int) -> String => String(text.prefix(index))
+
+    static fn after(_ text: String, _ index: Int) -> String => String(text.dropFirst(index + 1))
+
+    static fn isIdentifier(_ text: String) -> Bool {
+        if text.isEmpty {
+            return false
+        }
+
+        for c in text {
+            if !(c.isAsciiLetter || c.isAsciiDigit || c == '-') {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn allDigits(_ text: String) -> Bool {
+        for c in text {
+            if !c.isAsciiDigit {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// A version number: digits, no leading zero, within a 64-bit integer.
+    static fn number(_ part: String) -> Int? {
+        if part.isEmpty || !SemVersion.allDigits(part) || (part.count > 1 && part.hasPrefix("0")) {
+            return none
+        }
+
+        var value = 0
+        for c in part {
+            let digit = c.codePoint - 48
+            if value > (Int.max - digit) / 10 {
+                return none
+            }
+
+            value = value * 10 + digit
+        }
+
+        return value
+    }
+
+    fn compare(_ other: SemVersion) -> Int {
+        var c = SemVersion.sign(major, other.major)
+        if c == 0 {
+            c = SemVersion.sign(minor, other.minor)
+        }
+
+        if c == 0 {
+            c = SemVersion.sign(patch, other.patch)
+        }
+
+        if c != 0 {
+            return c
+        }
+
+        // A release is above every pre-release of it.
+        if !isPrerelease || !other.isPrerelease {
+            return SemVersion.sign(other.isPrerelease ? 1 : 0, isPrerelease ? 1 : 0)
+        }
+
+        var i = 0
+        while i < prerelease.count && i < other.prerelease.count {
+            let a = prerelease[i]
+            let b = other.prerelease[i]
+            // Without leading zeros, the longer number is the larger, however long.
+            let aNumeric = SemVersion.allDigits(a)
+            let bNumeric = SemVersion.allDigits(b)
+            if aNumeric && bNumeric {
+                c = a.count != b.count ? SemVersion.sign(a.count, b.count) : SemVersion.ordinal(a, b)
+            } else if aNumeric {
+                c = -1
+            } else if bNumeric {
+                c = 1
+            } else {
+                c = SemVersion.ordinal(a, b)
+            }
+
+            if c != 0 {
+                return c
+            }
+
+            i += 1
+        }
+
+        return SemVersion.sign(prerelease.count, other.prerelease.count)
+    }
+
+    static fn sign(_ a: Int, _ b: Int) -> Int => a < b ? -1 : a > b ? 1 : 0
+
+    /// Ordinal order of two ASCII strings, as -1, 0 or 1.
+    static fn ordinal(_ a: String, _ b: String) -> Int => a < b ? -1 : a > b ? 1 : 0
+
+    public operator == (lhs: SemVersion, rhs: SemVersion) -> Bool {
+        return lhs.compare(rhs) == 0
+    }
+
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(major)
+        hasher.combine(minor)
+        hasher.combine(patch)
+        hasher.combine(prerelease.joined(separator: "."))
+    }
+
+    static fn less(_ a: SemVersion, _ b: SemVersion) -> Bool => a.compare(b) < 0
+
+    var description: String {
+        get {
+            var text = "\(major).\(minor).\(patch)"
+            if isPrerelease {
+                text += "-" + prerelease.joined(separator: ".")
+            }
+
+            if !build.isEmpty {
+                text += "+" + build
+            }
+
+            return text
+        }
+    }
+
+    /// Whether two versions, either of them missing, are the same.
+    static fn same(_ a: SemVersion?, _ b: SemVersion?) -> Bool {
+        guard let x = a else {
+            return b == none
+        }
+
+        guard let y = b else {
+            return false
+        }
+
+        return x == y
+    }
+}
+
+/// An interval of versions: either end may be open (none) and either may
+/// include its bound.
+struct VersionInterval {
+    let lower: SemVersion?
+    let lowerInclusive: Bool
+    let upper: SemVersion?
+    let upperInclusive: Bool
+
+    fn contains(_ v: SemVersion) -> Bool {
+        if let low = lower {
+            let c = v.compare(low)
+            if lowerInclusive ? c < 0 : c <= 0 {
+                return false
+            }
+        }
+
+        if let high = upper {
+            let c = v.compare(high)
+            if upperInclusive ? c > 0 : c >= 0 {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    var isEmpty: Bool {
+        get {
+            guard let low = lower, let high = upper else {
+                return false
+            }
+
+            let c = low.compare(high)
+            return c > 0 || (c == 0 && !(lowerInclusive && upperInclusive))
+        }
+    }
+}
+
+/// A set of versions as a union of disjoint intervals, closed under union,
+/// intersection and complement — the algebra PubGrub needs.
+final class VersionSet {
+    let intervals: VersionInterval[>..]
+
+    init(_ intervals: VersionInterval[>..]) {
+        self.intervals = intervals
+    }
+
+    static var anything: VersionSet => VersionSet([VersionInterval(lower: none, lowerInclusive: false, upper: none, upperInclusive: false)])
+
+    static var empty: VersionSet => VersionSet([])
+
+    static fn exactly(_ v: SemVersion) -> VersionSet => VersionSet([VersionInterval(lower: v, lowerInclusive: true, upper: v, upperInclusive: true)])
+
+    static fn between(_ lower: SemVersion?, _ lowerInclusive: Bool, _ upper: SemVersion?, _ upperInclusive: Bool) -> VersionSet =>
+        VersionSet.normalise([VersionInterval(lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive)])
+
+    static fn atLeast(_ v: SemVersion) -> VersionSet => VersionSet.between(v, true, none, false)
+
+    static fn below(_ v: SemVersion) -> VersionSet => VersionSet.between(none, false, v, false)
+
+    var isEmpty: Bool => intervals.isEmpty
+
+    var isAny: Bool => intervals.count == 1 && intervals[0].lower == none && intervals[0].upper == none
+
+    /// The single version this set holds, if it holds exactly one.
+    var single: SemVersion? {
+        get {
+            if intervals.count == 1, let low = intervals[0].lower, let high = intervals[0].upper, intervals[0].lowerInclusive && intervals[0].upperInclusive && low == high {
+                return low
+            }
+
+            return none
+        }
+    }
+
+    fn contains(_ v: SemVersion) -> Bool => intervals.contains(where: { $0.contains(v) })
+
+    fn union(_ other: VersionSet) -> VersionSet {
+        var all = intervals
+        all.append(contentsOf: other.intervals)
+        return VersionSet.normalise(all)
+    }
+
+    fn complement() -> VersionSet {
+        var result: VersionInterval[>..] = []
+        var lower: SemVersion? = none
+        var lowerInclusive = false
+        for interval in intervals {
+            if interval.lower != none {
+                result.append(VersionInterval(lower: lower, lowerInclusive: lowerInclusive, upper: interval.lower, upperInclusive: !interval.lowerInclusive))
+            }
+
+            guard let upper = interval.upper else {
+                return VersionSet.normalise(result)
+            }
+
+            lower = upper
+            lowerInclusive = !interval.upperInclusive
+        }
+
+        result.append(VersionInterval(lower: lower, lowerInclusive: lowerInclusive, upper: none, upperInclusive: false))
+        return VersionSet.normalise(result)
+    }
+
+    fn intersect(_ other: VersionSet) -> VersionSet => complement().union(other.complement()).complement()
+
+    fn difference(_ other: VersionSet) -> VersionSet => intersect(other.complement())
+
+    fn isSubset(of other: VersionSet) -> Bool => difference(other).isEmpty
+
+    fn isDisjoint(from other: VersionSet) -> Bool => intersect(other).isEmpty
+
+    static fn normalise(_ given: VersionInterval[>..]) -> VersionSet {
+        var sorted: VersionInterval[>..] = []
+        for interval in given {
+            if !interval.isEmpty {
+                sorted.append(interval)
+            }
+        }
+
+        // Stable, as LINQ's OrderBy is.
+        sorted = VersionSet.stableSorted(sorted)
+        var merged: VersionInterval[>..] = []
+        for interval in sorted {
+            if !merged.isEmpty && VersionSet.touches(merged[merged.count - 1], interval) {
+                let last = merged[merged.count - 1]
+                let (upper, upperInclusive) = VersionSet.maxUpper(last, interval)
+                merged[merged.count - 1] = VersionInterval(lower: last.lower, lowerInclusive: last.lowerInclusive, upper: upper, upperInclusive: upperInclusive)
+            } else {
+                merged.append(interval)
+            }
+        }
+
+        return VersionSet(merged)
+    }
+
+    /// An insertion sort by lower bound: the lists are a handful long.
+    static fn stableSorted(_ given: VersionInterval[>..]) -> VersionInterval[>..] {
+        var result: VersionInterval[>..] = []
+        for interval in given {
+            var at = result.count
+            while at > 0 && VersionSet.compareLower(result[at - 1], interval) > 0 {
+                at -= 1
+            }
+
+            result.insert(interval, at: at)
+        }
+
+        return result
+    }
+
+    static fn compareLower(_ x: VersionInterval, _ y: VersionInterval) -> Int {
+        guard let xl = x.lower, let yl = y.lower else {
+            return (x.lower == none ? 0 : 1) - (y.lower == none ? 0 : 1)
+        }
+
+        let c = xl.compare(yl)
+        if c != 0 {
+            return c
+        }
+
+        return SemVersion.sign(y.lowerInclusive ? 1 : 0, x.lowerInclusive ? 1 : 0)
+    }
+
+    /// Whether 'b', starting no earlier than 'a', overlaps or abuts it.
+    static fn touches(_ a: VersionInterval, _ b: VersionInterval) -> Bool {
+        guard let upper = a.upper, let lower = b.lower else {
+            return true
+        }
+
+        let c = lower.compare(upper)
+        return c < 0 || (c == 0 && (a.upperInclusive || b.lowerInclusive))
+    }
+
+    static fn maxUpper(_ a: VersionInterval, _ b: VersionInterval) -> (SemVersion?, Bool) {
+        guard let au = a.upper, let bu = b.upper else {
+            return (none, false)
+        }
+
+        let c = au.compare(bu)
+        return c > 0 ? (au, a.upperInclusive) : c < 0 ? (bu, b.upperInclusive) : (au, a.upperInclusive || b.upperInclusive)
+    }
+
+    fn equals(_ other: VersionSet) -> Bool {
+        if other.intervals.count != intervals.count {
+            return false
+        }
+
+        for i in 0..<intervals.count {
+            let p = intervals[i]
+            let q = other.intervals[i]
+            if !SemVersion.same(p.lower, q.lower) || !SemVersion.same(p.upper, q.upper) || p.lowerInclusive != q.lowerInclusive || p.upperInclusive != q.upperInclusive {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Written the way a requirement would be: '^1.2.0', '1.4.0', '>=1.0.0, <1.5.0'.
+    var description: String {
+        get {
+            if isEmpty {
+                return "no version"
+            }
+
+            if isAny {
+                return "any version"
+            }
+
+            return intervals.map { VersionSet.describe($0) }.joined(separator: " or ")
+        }
+    }
+
+    static fn isFirstPrerelease(_ v: SemVersion) -> Bool => v.prerelease.count == 1 && v.prerelease[0] == "0"
+
+    static fn describe(_ i: VersionInterval) -> String {
+        if let l = i.lower, let u = i.upper, l == u {
+            return l.description
+        }
+
+        if let low = i.lower, let high = i.upper, i.lowerInclusive && !i.upperInclusive {
+            let top = VersionSet.isFirstPrerelease(high) ? high.release : high
+            if !high.isPrerelease || VersionSet.isFirstPrerelease(high) {
+                if low.major > 0 && top == low.release.nextMajor {
+                    return "^\(low.description)"
+                }
+
+                if low.major == 0 && low.minor > 0 && top == low.release.nextMinor {
+                    return "^\(low.description)"
+                }
+
+                if low.major == 0 && low.minor == 0 && top == low.release.nextPatch {
+                    return "^\(low.description)"
+                }
+
+                if top == low.release.nextMinor {
+                    return "~\(low.description)"
+                }
+            }
+        }
+
+        var parts: String[>..] = []
+        if let lower = i.lower {
+            parts.append("\(i.lowerInclusive ? ">=" : ">")\(lower.description)")
+        }
+
+        if let upper = i.upper {
+            // The upper bound x.y.z-0 is 'below x.y.z and its pre-releases': written as <x.y.z.
+            let written = VersionSet.isFirstPrerelease(upper) ? upper.release.description : upper.description
+            parts.append("\(i.upperInclusive ? "<=" : "<")\(written)")
+        }
+
+        return parts.joined(separator: ", ")
+    }
+}
+
+/// A version requirement, Cargo's syntax: '1.2' (meaning '^1.2'), '^1.2.3',
+/// '~1.2', '=1.2.3', '>=1.0', '<2', '1.*', '*', comma-joined for all of them
+/// at once. A requirement's upper bound excludes the pre-releases of the
+/// bound, and a pre-release is only chosen when a requirement names one.
+final class VersionReq {
+    let text: String
+    let set: VersionSet
+
+    /// A comparator names a pre-release, so pre-releases may be chosen.
+    let mentionsPrerelease: Bool
+
+    init(_ text: String, _ set: VersionSet, _ mentionsPrerelease: Bool) {
+        self.text = text
+        self.set = set
+        self.mentionsPrerelease = mentionsPrerelease
+    }
+
+    static var anything: VersionReq => VersionReq("*", VersionSet.anything, false)
+
+    fn matches(_ v: SemVersion) -> Bool => set.contains(v) && (!v.isPrerelease || mentionsPrerelease)
+
+    static fn exactly(_ v: SemVersion) -> VersionReq => VersionReq("=\(v.description)", VersionSet.exactly(v), v.isPrerelease)
+
+    /// The requirement 'text' writes; or why it is not one.
+    static fn parse(_ text: String) -> (VersionReq?, String) {
+        var set = VersionSet.anything
+        var prerelease = false
+        for raw in SemVersion.splitAll(text, ',') {
+            let comparator = raw.trimmed()
+            if comparator.isEmpty {
+                return (none, text.trimmed().isEmpty ? "a version requirement cannot be empty" : "'\(text)' has an empty comparator")
+            }
+
+            let (part, mentions, error) = VersionReq.comparator(comparator)
+            guard let found = part else {
+                return (none, error)
+            }
+
+            set = set.intersect(found)
+            prerelease = prerelease || mentions
+        }
+
+        return (VersionReq(text.trimmed(), set, prerelease), "")
+    }
+
+    static fn isWildcard(_ part: String) -> Bool => part == "*" || part == "x" || part == "X"
+
+    static fn range(_ low: SemVersion, _ high: SemVersion) -> VersionSet => VersionSet.between(low, true, high.firstPrerelease, false)
+
+    static fn comparator(_ text: String) -> (VersionSet?, Bool, String) {
+        var op = ""
+        for candidate in [">=", "<=", ">", "<", "=", "^", "~"] {
+            if text.hasPrefix(candidate) {
+                op = candidate
+                break
+            }
+        }
+
+        var rest = String(text.dropFirst(op.count)).trimmed()
+        if rest == "*" && op.isEmpty {
+            return (VersionSet.anything, false, "")
+        }
+
+        // A partial version: major[.minor[.patch[-pre]]], with '*' or 'x' for
+        // what is left out. Build metadata goes first: a '-' in it
+        // ('1.0.0+b-2') starts no pre-release.
+        var pre: String[>..] = []
+        if let plus = SemVersion.indexOf(rest, '+') {
+            // Ignored, as a version's is in comparing; but checked, so that
+            // junk after a '+' is not taken.
+            let build = SemVersion.after(rest, plus)
+            if SemVersion.splitAll(build, '.').contains(where: { !SemVersion.isIdentifier($0) }) {
+                return (none, false, "'\(text)' is not a version requirement: '\(build)' is not valid build metadata")
+            }
+
+            rest = SemVersion.before(rest, plus)
+        }
+
+        if let dash = SemVersion.indexOf(rest, '-') {
+            pre = SemVersion.splitAll(SemVersion.after(rest, dash), '.')
+            rest = SemVersion.before(rest, dash)
+        }
+
+        let parts = SemVersion.splitAll(rest, '.')
+        if parts.count > 3 {
+            return (none, false, "'\(text)' is not a version requirement")
+        }
+
+        var numbers: Int[>..] = []
+        for part in parts {
+            if VersionReq.isWildcard(part) {
+                break
+            }
+
+            guard let n = SemVersion.number(part) else {
+                return (none, false, "'\(text)' is not a version requirement: '\(part)' is not a number")
+            }
+
+            numbers.append(n)
+        }
+
+        if numbers.count < parts.count {
+            for i in numbers.count..<parts.count {
+                if !VersionReq.isWildcard(parts[i]) {
+                    return (none, false, "'\(text)' is not a version requirement: nothing may follow a wildcard")
+                }
+            }
+        }
+
+        if !pre.isEmpty && numbers.count < 3 {
+            return (none, false, "'\(text)' is not a version requirement: a pre-release needs major.minor.patch")
+        }
+
+        if numbers.isEmpty {
+            if !op.isEmpty {
+                return (none, false, "'\(text)' is not a version requirement")
+            }
+
+            return (VersionSet.anything, false, "")
+        }
+
+        let wildcard = numbers.count < parts.count
+        if wildcard && !op.isEmpty {
+            return (none, false, "'\(text)' is not a version requirement: a wildcard cannot follow '\(op)'")
+        }
+
+        let prerelease = !pre.isEmpty
+        if prerelease {
+            let (_, problem) = SemVersion.parse("\(numbers[0]).\(numbers[1]).\(numbers[2])-\(pre.joined(separator: "."))")
+            if !problem.isEmpty {
+                return (none, false, problem)
+            }
+        }
+
+        let major = numbers[0]
+        let minor = numbers.count > 1 ? numbers[1] : 0
+        let patch = numbers.count > 2 ? numbers[2] : 0
+        let low = SemVersion(major, minor, patch, pre)
+
+        // A range's end is the next major, minor or patch; past the largest
+        // number there is none, and wrapping round to a negative one would
+        // make '^9223372036854775807' match nothing, silently.
+        let overflow = "'\(text)' is not a version requirement: its numbers are too large to have a next version"
+
+        // The first version past what a partial version names.
+        var pastPartial: SemVersion? = none
+        if numbers.count == 1 {
+            pastPartial = major == Int.max ? none : SemVersion(major + 1, 0, 0)
+        } else if numbers.count == 2 {
+            pastPartial = minor == Int.max ? none : SemVersion(major, minor + 1, 0)
+        } else {
+            pastPartial = patch == Int.max ? none : SemVersion(major, minor, patch + 1)
+        }
+
+        if wildcard {
+            guard let past = pastPartial else {
+                return (none, false, overflow)
+            }
+
+            return (VersionReq.range(low, past), prerelease, "")
+        }
+
+        if op.isEmpty || op == "^" {
+            var high: SemVersion? = none
+            if major > 0 {
+                high = major == Int.max ? none : SemVersion(major + 1, 0, 0)
+            } else if numbers.count == 1 {
+                high = SemVersion(1, 0, 0)
+            } else if numbers.count == 2 {
+                high = minor > 0 ? (minor == Int.max ? none : SemVersion(0, minor + 1, 0)) : SemVersion(0, 1, 0)
+            } else if minor > 0 {
+                high = minor == Int.max ? none : SemVersion(0, minor + 1, 0)
+            } else {
+                high = patch == Int.max ? none : SemVersion(0, 0, patch + 1)
+            }
+
+            guard let top = high else {
+                return (none, false, overflow)
+            }
+
+            return (VersionReq.range(low, top), prerelease, "")
+        }
+
+        if op == "~" {
+            let high: SemVersion? = numbers.count == 1 ? (major == Int.max ? none : SemVersion(major + 1, 0, 0)) : (minor == Int.max ? none : SemVersion(major, minor + 1, 0))
+            guard let top = high else {
+                return (none, false, overflow)
+            }
+
+            return (VersionReq.range(low, top), prerelease, "")
+        }
+
+        if op == "=" {
+            if numbers.count == 3 {
+                return (VersionSet.exactly(low), prerelease, "")
+            }
+
+            guard let past = pastPartial else {
+                return (none, false, overflow)
+            }
+
+            return (VersionReq.range(low, past), prerelease, "")
+        }
+
+        if op == ">=" {
+            return (VersionSet.atLeast(low), prerelease, "")
+        }
+
+        if op == ">" {
+            if numbers.count == 3 {
+                return (VersionSet.between(low, false, none, false), prerelease, "")
+            }
+
+            guard let past = pastPartial else {
+                return (none, false, overflow)
+            }
+
+            return (VersionSet.atLeast(past), prerelease, "")
+        }
+
+        if op == "<" {
+            return (VersionSet.below(numbers.count == 3 && prerelease ? low : low.firstPrerelease), prerelease, "")
+        }
+
+        // "<="
+        if numbers.count == 3 {
+            return (VersionSet.between(none, false, low, true), prerelease, "")
+        }
+
+        guard let past = pastPartial else {
+            return (none, false, overflow)
+        }
+
+        return (VersionSet.below(past.firstPrerelease), prerelease, "")
+    }
+}

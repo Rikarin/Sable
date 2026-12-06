@@ -4,8 +4,7 @@ module Compiler.Symbols
 // binding them reports. What 'sable dump bound' reads (GetBoundRoots).
 //
 // TODO(#496): what is not here yet, each where the C# has it:
-// the questions the tooling asks (GetSymbolOf of an expression, data
-// and control flow).
+// the questions the tooling asks (data and control flow).
 
 import Compiler.Syntax
 import Sable.Collections
@@ -115,11 +114,134 @@ public final class SemanticModel {
         return none
     }
 
-    /// The symbol a declaration introduced.
-    ///
-    /// TODO(#496): the rest of GetSymbolOf, for names and expressions.
+    /// The symbol a declaration introduced, or the one a name or an
+    /// expression refers to (GetSymbolOf).
     public fn getSymbolOf(_ syntax: SyntaxNode) -> Symbol? {
-        return compilation.getDeclaredSymbol(syntax)
+        if let declared = compilation.getDeclaredSymbol(syntax) {
+            return declared
+        }
+
+        ensureBound()
+        if let named = compilation.typeBinder.resolvedName(syntax) {
+            return named
+        }
+
+        guard let node = bound[syntax] else {
+            return none
+        }
+
+        return symbolOf(node, syntax)
+    }
+
+    fn symbolOf(_ node: BoundNode, _ syntax: SyntaxNode) -> Symbol? {
+        if let local = node as? BoundLocalAccess {
+            return local.local
+        }
+
+        if let parameter = node as? BoundParameterAccess {
+            return parameter.parameter
+        }
+
+        if let field = node as? BoundFieldAccess {
+            return field.field
+        }
+
+        if let call = node as? BoundCall {
+            return call.function
+        }
+
+        if let construction = node as? BoundUnionCaseConstruction {
+            return construction.unionCase
+        }
+
+        if let group = node as? BoundUnionCaseGroup {
+            return group.unionCase
+        }
+
+        if let pattern = node as? BoundEnumCasePattern {
+            return pattern.enumCase
+        }
+
+        if let literal = node as? BoundLiteral, let type = literal.type as? NamedTypeSymbol, let value = literal.value {
+            if case .Token(let token) = value, case .Text(let name) = token {
+                return SemanticModel.enumCaseOf(type, name)
+            }
+
+            return none
+        }
+
+        if let binary = node as? BoundBinaryOperator, let method = binary.method {
+            return method
+        }
+
+        if let type = node as? BoundTypeExpression {
+            if let named = type.referencedType as? NamedTypeSymbol {
+                return named.originalDefinition
+            }
+
+            return type.referencedType
+        }
+
+        if let conversion = node as? BoundConversion, conversion.operand.syntax == syntax {
+            return symbolOf(conversion.operand, syntax)
+        }
+
+        if let group = node as? BoundFunctionGroup {
+            if let callee = calleeOf(group, syntax) {
+                return callee
+            }
+
+            return group.candidates.isEmpty ? none : group.candidates[0]
+        }
+
+        return none
+    }
+
+    /// An enum's case, which binds as a literal of the enum holding the
+    /// case's name.
+    static fn enumCaseOf(_ type: NamedTypeSymbol, _ name: String) -> EnumCaseSymbol? {
+        for member in type.originalDefinition.members(named: name) {
+            if let found = member as? EnumCaseSymbol {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// The overload a call through a function group chose, when the group
+    /// is a call's callee: 'f(x)' and 'a.f(x)' are bound on the invocation,
+    /// with the group's syntax as its callee.
+    fn calleeOf(_ group: BoundFunctionGroup, _ syntax: SyntaxNode) -> FunctionSymbol? {
+        var callee = syntax
+        if let parent = Compilation.syntaxParent(syntax), let access = MemberAccessExpressionSyntax.cast(parent), access.name.node == syntax {
+            callee = parent
+        }
+
+        guard let above = Compilation.syntaxParent(callee), let invocation = InvocationExpressionSyntax.cast(above), invocation.expression.node == callee,
+            let call = bound[above] else {
+            return none
+        }
+
+        guard let function = (SemanticModel.unconverted(call) as? BoundCall)?.function else {
+            return none
+        }
+
+        return group.candidates.contains(where: { $0 === function }) ? function : none
+    }
+
+    /// What was written, without the conversions around it, nor what binds
+    /// a call given '#expression' (Unconverted).
+    public static fn unconverted(_ node: BoundNode) -> BoundNode {
+        if let conversion = node as? BoundConversion {
+            return SemanticModel.unconverted(conversion.operand)
+        }
+
+        if let matched = node as? BoundMatch, let call = matched.capturedCall {
+            return call
+        }
+
+        return node
     }
 
     /// A stored property's initial value, bound and converted to its type.

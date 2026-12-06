@@ -4,12 +4,12 @@ module Main
 // 'sable run' do without a file — the package in this directory or the
 // nearest above it — and the options they take there.
 //
-// TODO(#496): not ported: '--release' and '--profile', '--features',
-// '--no-default-features', '--all-features', '--locked', '--timings',
+// TODO(#496): not ported: '--release' and '--profile', '--timings',
 // '--target', '--min-os', '--sysroot', '--runtime', '--deny-reflection'
-// and '--deny-unsafe' (each refused, saying so); the other package
-// commands.
+// and '--deny-unsafe' (each refused, saying so); the package commands but
+// 'build', 'run' and 'tree' (PackageTree.sb).
 
+import Compiler.CodeGen
 import Sable.Collections
 import Sable.IO
 
@@ -19,6 +19,9 @@ struct PackageCommand {
     /// program's, when it takes arguments.
     static fn parseBuildRequest(_ args: String[>..], _ programArguments: inout String[>..], takesProgramArguments: Bool) -> (BuildRequest?, Int?) {
         var request = BuildRequest()
+        var features: String[>..] = []
+        var noDefault = false
+        var all = false
         var i = 0
         while i < args.count {
             let argument = args[i]
@@ -32,7 +35,7 @@ struct PackageCommand {
                 break
             }
 
-            if argument == "-p" || argument == "--package" || argument == "--bin" {
+            if argument == "-p" || argument == "--package" || argument == "--bin" || argument == "--features" || argument == "-F" {
                 if i + 1 >= args.count {
                     return (none, none)
                 }
@@ -40,10 +43,20 @@ struct PackageCommand {
                 i += 1
                 if argument == "--bin" {
                     request.bin = args[i]
+                } else if argument == "--features" || argument == "-F" {
+                    features.append(contentsOf: PackageCommand.featureList(args[i]))
                 } else {
                     request.packageName = args[i]
                 }
-            } else if argument == "--release" || argument == "-r" || argument == "--profile" || argument == "--locked" || argument == "--timings" || argument == "--no-default-features" || argument == "--all-features" || argument == "--features" || argument == "-F" || argument.hasPrefix("--features=") || argument == "--target" || argument == "--min-os" || argument == "--sysroot" || argument == "--runtime" || argument == "--deny-reflection" || argument == "--deny-unsafe" {
+            } else if argument.hasPrefix("--features=") {
+                features.append(contentsOf: PackageCommand.featureList(String(argument.dropFirst(11))))
+            } else if argument == "--locked" {
+                request.locked = true
+            } else if argument == "--no-default-features" {
+                noDefault = true
+            } else if argument == "--all-features" {
+                all = true
+            } else if argument == "--release" || argument == "-r" || argument == "--profile" || argument == "--timings" || argument == "--target" || argument == "--min-os" || argument == "--sysroot" || argument == "--runtime" || argument == "--deny-reflection" || argument == "--deny-unsafe" {
                 return (none, BuildCommand.unported(argument))
             } else {
                 return (none, none)
@@ -52,7 +65,20 @@ struct PackageCommand {
             i += 1
         }
 
+        request.features = FeatureRequest(features: features, noDefaultFeatures: noDefault, allFeatures: all)
         return (request, none)
+    }
+
+    /// The features '--features' names: split at ',' and ' ', empty ones dropped.
+    static fn featureList(_ text: String) -> String[>..] {
+        var names: String[>..] = []
+        for part in SemVersion.splitAll(text.replacing(" ", with: ","), ',') {
+            if !part.isEmpty {
+                names.append(part)
+            }
+        }
+
+        return names
     }
 
     /// Whether 'build' or 'run' should work on a package: no '.sb' file is
@@ -71,15 +97,15 @@ struct PackageCommand {
         return true
     }
 
-    /// The workspace of this directory; none, having said why, when there
-    /// is none.
-    static fn loadWorkspace() -> Workspace? {
-        let (workspace, problem) = Workspace.load(".")
-        if workspace == none {
-            BuildCommand.fail("error: \(problem ?? "no package here")")
-        }
+    /// The workspace of this directory (PackageCommand.LoadWorkspace).
+    static fn loadWorkspace() throws(PackageError) -> Workspace => try Workspace.load(NativeBuild.fullPath("."))
 
-        return workspace
+    /// A package system's error on standard error, as the C#'s Report
+    /// writes it; the exit code, 1.
+    static fn report(_ error: PackageError) -> Int {
+        var errors = StandardError()
+        errors.write(error.reported)
+        return 1
     }
 
     /// 'sable build' on a package.
@@ -95,11 +121,11 @@ struct PackageCommand {
             return 2
         }
 
-        guard let workspace = PackageCommand.loadWorkspace() else {
-            return 1
+        do {
+            return try PackageBuilder.build(try PackageCommand.loadWorkspace(), request) == none ? 1 : 0
+        } catch {
+            return PackageCommand.report(error)
         }
-
-        return PackageBuilder.build(workspace, request) == none ? 1 : 0
     }
 
     /// 'sable run' on a package.
@@ -115,10 +141,10 @@ struct PackageCommand {
             return 2
         }
 
-        guard let workspace = PackageCommand.loadWorkspace() else {
-            return 1
+        do {
+            return try PackageBuilder.run(try PackageCommand.loadWorkspace(), request, programArguments)
+        } catch {
+            return PackageCommand.report(error)
         }
-
-        return PackageBuilder.run(workspace, request, programArguments)
     }
 }

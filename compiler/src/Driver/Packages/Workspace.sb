@@ -1,11 +1,13 @@
 module Main
 
 // src/Sable.Driver/Packages/Workspace.cs: a package on disk, and the
-// workspace a build is of — found from the directory the command runs in.
+// workspace a command works on — the package in a directory, or the
+// workspace it belongs to (docs/05 §5.2 '[workspace]'). Members share one
+// 'sable.lock' and one 'target/', at the workspace's root.
 //
-// TODO(#496): not ported: workspaces of several members (a manifest above
-// whose [workspace] lists this package is refused, saying so), members'
-// globs and exclusions, and the lock file.
+// TODO(#496): not ported: git dependencies (LocalPackages with a
+// GitSource, GitPackageDirectory); without one, as the C# does without
+// one, they are left out here, and the graph refuses them.
 
 import Compiler.CodeGen
 import Sable.Collections
@@ -22,9 +24,21 @@ final class LocalPackage {
         self.manifest = manifest
     }
 
-    var name: String => manifest.packageName ?? ""
+    /// The package in 'directory'; or that its manifest is a virtual
+    /// workspace's, not a package's.
+    static fn of(_ directory: String, _ manifest: Manifest) throws(PackageError) -> LocalPackage {
+        if manifest.pkg == none {
+            throw PackageError.manifest([ManifestError(file: manifest.file, line: 1, key: "package", message: "this is a virtual workspace manifest, not a package")])
+        }
 
-    var version: String => manifest.packageVersion
+        return LocalPackage(directory, manifest)
+    }
+
+    var name: String => manifest.pkg!.name
+
+    var version: SemVersion => manifest.pkg!.version
+
+    var manifestPath: String => ManifestFiles.pathIn(directory)
 
     /// The library's root file: '[lib] path', else 'src/lib.sb' when there
     /// is one.
@@ -44,12 +58,7 @@ final class LocalPackage {
     var bins: BinTarget[>..] {
         get {
             if !manifest.bins.isEmpty {
-                var given: BinTarget[>..] = []
-                for bin in manifest.bins {
-                    given.append(BinTarget(name: bin.name, path: NativeBuild.fullPath(Path.join(directory, bin.path))))
-                }
-
-                return given
+                return manifest.bins.map { BinTarget(name: $0.name, path: NativeBuild.fullPath(Path.join(directory, $0.path))) }
             }
 
             var bins: BinTarget[>..] = []
@@ -60,10 +69,17 @@ final class LocalPackage {
 
             let binDirectory = Path.join(Path.join(directory, "src"), "bin")
             if Directory.exists(binDirectory), let names = try? Directory.list(binDirectory) {
+                var files: String[>..] = []
                 for file in names {
-                    if file.hasSuffix(".sb") {
-                        bins.append(BinTarget(name: Path.withoutExtension(file), path: Path.join(binDirectory, file)))
+                    let path = Path.join(binDirectory, file)
+                    if file.hasSuffix(".sb") && File.exists(path) {
+                        files.append(path)
                     }
+                }
+
+                files.sort()
+                for file in files {
+                    bins.append(BinTarget(name: Path.withoutExtension(Path.fileName(file)), path: file))
                 }
             }
 
@@ -73,7 +89,7 @@ final class LocalPackage {
 
     /// A package name as a file name: 'org/name' becomes 'name'.
     static fn binaryName(_ name: String) -> String {
-        let parts = name.split(separator: '/')
+        let parts = SemVersion.splitAll(name, '/')
         return parts[parts.count - 1]
     }
 
@@ -102,10 +118,10 @@ final class LocalPackage {
             binPaths.insert(bin.path)
         }
 
-        let binDirectory = Path.join(source, "bin")
+        let binDirectory = Path.join(source, "bin") + Workspace.separator
         var kept: String[>..] = []
         for file in files {
-            if !binPaths.contains(file) && !file.hasPrefix(binDirectory + "/") && !file.hasPrefix(binDirectory + "\\") {
+            if !binPaths.contains(file) && !file.hasPrefix(binDirectory) {
                 kept.append(file)
             }
         }
@@ -113,59 +129,47 @@ final class LocalPackage {
         kept.sort()
         return kept
     }
+
+    var description: String => "\(name) \(version.description)"
 }
 
-/// The packages a build is of: the one found from where it runs.
+/// What a command works on: the package in a directory, or the workspace it
+/// belongs to.
 final class Workspace {
-    let root: String
-    var members: LocalPackage[>..] = []
+    /// The manifest a person writes (docs/05 §5.2).
+    static var manifestName: String => ManifestFiles.packageFile
+    static var lockName: String => "sable.lock"
 
-    init(_ root: String) {
+    /// The directory of the root manifest.
+    let root: String
+    let rootManifest: Manifest
+
+    /// The packages of the workspace; for a lone package, just it.
+    let members: LocalPackage[>..]
+
+    /// The member the command was run in, if any: what 'build' builds by default.
+    let current: LocalPackage?
+
+    init(_ root: String, _ rootManifest: Manifest, _ members: LocalPackage[>..], _ current: LocalPackage?) {
         self.root = root
+        self.rootManifest = rootManifest
+        self.members = members
+        self.current = current
     }
+
+    var isWorkspace: Bool => rootManifest.workspace != none
+
+    var lockPath: String => Path.join(root, Workspace.lockName)
 
     /// Where builds go: 'target/' at the root.
     var targetDirectory: String => Path.join(root, "target")
 
-    /// The workspace of the nearest package at or above 'start'; or why
-    /// there is none.
-    static fn load(_ start: String) -> (Workspace?, String?) {
-        guard let nearest = Workspace.findManifestDirectory(start) else {
-            return (none, "could not find \(ManifestFiles.packageFile) in '\(NativeBuild.fullPath(start))' or any directory above it; 'sable new' or 'sable init' makes one")
-        }
+    var vendorDirectory: String => Path.join(root, "vendor")
 
-        var parent = Path.directory(nearest)
-        while parent != Path.directory(parent) {
-            if ManifestFiles.exists(parent) {
-                let (above, _) = ManifestFiles.load(parent)
-                if let workspace = above, workspace.workspaceMembers != none {
-                    // TODO(#496): a workspace of several members.
-                    return (none, "\(ManifestFiles.pathIn(parent)): a workspace of several packages is not built by this compiler yet (#496)")
-                }
-            }
+    /// The separator of directories that full paths are written with here.
+    static var separator: String => Library.hostOs() == "windows" ? "\\" : "/"
 
-            parent = Path.directory(parent)
-        }
-
-        let (manifest, problem) = ManifestFiles.load(nearest)
-        guard let found = manifest else {
-            return (none, problem)
-        }
-
-        if found.workspaceMembers != none {
-            return (none, "\(ManifestFiles.pathIn(nearest)): a workspace of several packages is not built by this compiler yet (#496)")
-        }
-
-        if found.packageName == none {
-            return (none, "\(found.file): this is a virtual workspace manifest, not a package")
-        }
-
-        let workspace = Workspace(nearest)
-        workspace.members.append(LocalPackage(nearest, found))
-        return (workspace, none)
-    }
-
-    /// The nearest directory at or above 'start' with a manifest.
+    /// The nearest directory, from 'start' up, with a manifest.
     static fn findManifestDirectory(_ start: String) -> String? {
         var directory = NativeBuild.fullPath(start)
         while true {
@@ -182,9 +186,246 @@ final class Workspace {
         }
     }
 
-    /// A path as the workspace's root sees it, with '/' between its parts.
-    fn relative(_ path: String) -> String {
-        let made = Path.relative(path, to: root) ?? path
+    /// The workspace 'start' is in: the nearest manifest, or the workspace
+    /// above it that lists it as a member.
+    static fn load(_ start: String) throws(PackageError) -> Workspace {
+        guard let nearest = Workspace.findManifestDirectory(start) else {
+            throw PackageError("could not find \(ManifestFiles.packageFile) in '\(NativeBuild.fullPath(start))' or any directory above it; 'sable new' or 'sable init' makes one")
+        }
+
+        var root = nearest
+        var previous = nearest
+        var directory = Path.directory(nearest)
+        while directory != previous {
+            if ManifestFiles.exists(directory) {
+                let manifest = try ManifestFiles.load(directory)
+                if let workspace = manifest.workspace, Workspace.memberDirectories(directory, workspace).contains(nearest) {
+                    root = directory
+                    break
+                }
+            }
+
+            previous = directory
+            directory = Path.directory(directory)
+        }
+
+        return try Workspace.openAt(root, nearest)
+    }
+
+    static fn openAt(_ root: String, _ current: String) throws(PackageError) -> Workspace {
+        let manifest = try ManifestFiles.load(root)
+        var members: LocalPackage[>..] = []
+        if manifest.pkg != none {
+            members.append(try LocalPackage.of(root, manifest))
+        }
+
+        if let workspace = manifest.workspace {
+            for directory in Workspace.memberDirectories(root, workspace) {
+                if directory == root {
+                    continue
+                }
+
+                let member = try ManifestFiles.load(directory)
+                if member.pkg == none {
+                    throw PackageError("\(ManifestFiles.pathIn(directory)): a workspace member needs a package manifest")
+                }
+
+                if member.workspace != none {
+                    throw PackageError("\(ManifestFiles.pathIn(directory)): a workspace member cannot be a workspace itself")
+                }
+
+                members.append(try LocalPackage.of(directory, member))
+            }
+        }
+
+        // The first name two members share, in the order they were found.
+        for member in members {
+            let same = members.filter { $0.name == member.name }
+            if same.count > 1 {
+                throw PackageError("two workspace members are called '\(member.name)': \(same.map { $0.directory }.joined(separator: " and "))")
+            }
+        }
+
+        return Workspace(root, manifest, members, members.first(where: { $0.directory == current }))
+    }
+
+    /// The member directories a '[workspace]' names: globs with '*' in any
+    /// segment, less the exclusions, in the order the C#'s set holds them.
+    static fn memberDirectories(_ root: String, _ workspace: WorkspaceSpec) -> String[>..] {
+        var directories: String[>..] = []
+        for member in workspace.members {
+            for directory in Workspace.expand(root, member) {
+                if !Workspace.isExcluded(root, workspace, directory) && ManifestFiles.exists(directory) && !directories.contains(directory) {
+                    directories.append(directory)
+                }
+            }
+        }
+
+        return directories
+    }
+
+    /// Whether the directory is, or is inside, one the workspace's
+    /// 'exclude' names.
+    static fn isExcluded(_ root: String, _ workspace: WorkspaceSpec, _ directory: String) -> Bool {
+        for pattern in workspace.exclude {
+            for excluded in Workspace.expand(root, pattern) {
+                if directory == excluded || directory.hasPrefix(excluded + Workspace.separator) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    static fn expand(_ root: String, _ pattern: String) -> String[>..] {
+        var current: String[>..] = [NativeBuild.fullPath(root)]
+        for segment in SemVersion.splitAll(pattern, '/') {
+            if segment.isEmpty {
+                continue
+            }
+
+            var next: String[>..] = []
+            if segment.contains("*") {
+                for directory in current {
+                    if !Directory.exists(directory) {
+                        continue
+                    }
+
+                    var found: String[>..] = []
+                    if let names = try? Directory.list(directory) {
+                        for name in names {
+                            let path = Path.join(directory, name)
+                            if Directory.exists(path) && Workspace.wildcard(segment, name) {
+                                found.append(path)
+                            }
+                        }
+                    }
+
+                    next.append(contentsOf: found)
+                }
+
+                next.sort()
+            } else {
+                for directory in current {
+                    next.append(NativeBuild.fullPath(Path.join(directory, segment)))
+                }
+            }
+
+            current = next
+        }
+
+        return current
+    }
+
+    /// Whether a name matches a pattern of '*' (any run) and '?' (one), as
+    /// Directory.GetDirectories matches one.
+    static fn wildcard(_ pattern: String, _ name: String) -> Bool {
+        return Workspace.wildcardAt(Toml.charsOf(pattern), 0, Toml.charsOf(name), 0)
+    }
+
+    static fn wildcardAt(_ pattern: Char[>..], _ p: Int, _ name: Char[>..], _ n: Int) -> Bool {
+        if p == pattern.count {
+            return n == name.count
+        }
+
+        if pattern[p] == '*' {
+            var i = n
+            while i <= name.count {
+                if Workspace.wildcardAt(pattern, p + 1, name, i) {
+                    return true
+                }
+
+                i += 1
+            }
+
+            return false
+        }
+
+        if n < name.count && (pattern[p] == '?' || pattern[p] == name[n]) {
+            return Workspace.wildcardAt(pattern, p + 1, name, n + 1)
+        }
+
+        return false
+    }
+
+    /// Every package on disk the workspace uses: its members and,
+    /// transitively, their path dependencies — by name, in the order found.
+    fn localPackages() throws(PackageError) -> (names: String[>..], packages: Dictionary<String, LocalPackage>) {
+        var locals: Dictionary<String, LocalPackage> = [:]
+        var order: String[>..] = []
+        var pending: (pkg: LocalPackage, member: Bool)[>..] = []
+        for member in members {
+            pending.append((pkg: member, member: true))
+            if locals[member.name] == none {
+                order.append(member.name)
+            }
+
+            locals[member.name] = member
+        }
+
+        var next = 0
+        while next < pending.count {
+            let item = pending[next]
+            next += 1
+            let pkg = item.pkg
+            let manifest = pkg.manifest
+            var dependencies: DependencySpec[>..] = manifest.dependencies
+            if item.member {
+                dependencies.append(contentsOf: manifest.devDependencies)
+            }
+
+            dependencies.append(contentsOf: manifest.buildDependencies)
+            dependencies.append(contentsOf: manifest.tools)
+            for dependency in dependencies {
+                guard let dependencyPath = dependency.path else {
+                    continue
+                }
+
+                let directory = NativeBuild.fullPath(Path.join(pkg.directory, dependencyPath))
+                if !ManifestFiles.exists(directory) {
+                    throw PackageError("\(pkg.manifestPath):\(dependency.line): dependency '\(dependency.name)': there is no \(ManifestFiles.packageFile) in '\(directory)'")
+                }
+
+                if let known = locals[dependency.name] {
+                    if known.directory != directory {
+                        throw PackageError("\(pkg.manifestPath):\(dependency.line): dependency '\(dependency.name)': two packages called '\(dependency.name)', at \(known.directory) and \(directory)")
+                    }
+
+                    continue
+                }
+
+                let local = try LocalPackage.of(directory, try ManifestFiles.load(directory))
+                if local.name != dependency.name {
+                    throw PackageError("\(pkg.manifestPath):\(dependency.line): dependency '\(dependency.name)': the package at '\(dependencyPath)' is called '\(local.name)'")
+                }
+
+                locals[local.name] = local
+                order.append(local.name)
+                pending.append((pkg: local, member: false))
+            }
+        }
+
+        return (names: order, packages: locals)
+    }
+
+    /// The member called 'name'.
+    fn member(_ name: String) throws(PackageError) -> LocalPackage {
+        guard let found = members.first(where: { $0.name == name }) else {
+            throw PackageError("the workspace has no member called '\(name)'")
+        }
+
+        return found
+    }
+
+    /// A path relative to the workspace root, with '/' between its parts:
+    /// how the lock file writes one.
+    fn relative(_ path: String) -> String => Workspace.relativePath(path, root)
+
+    /// 'path' relative to 'base', with '/' between its parts, '.' for the
+    /// same directory: Path.GetRelativePath's, made portable.
+    static fn relativePath(_ path: String, _ base: String) -> String {
+        let made = Path.relative(path, to: base) ?? path
         return made.isEmpty ? "." : made.replacing("\\", with: "/")
     }
 }

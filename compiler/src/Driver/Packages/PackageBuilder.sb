@@ -5,7 +5,7 @@ module Main
 //
 // TODO(#496): not ported:
 // - the build itself is the whole program's, at -O0, every file of the
-//   package and the library it reaches compiled together and linked with
+//   packages and the library they reach compiled together and linked with
 //   the runtime from the build cache; the C# builds each package a unit
 //   of its own, incrementally, its units' objects and interfaces kept in
 //   'target/<profile>/cache' (IncrementalBuild, UnitGraph, ResultCache,
@@ -13,12 +13,22 @@ module Main
 //   is the same;
 // - the dev profile's debug information (LlvmEmitter.Debug.cs); other
 //   profiles ('--release', '--profile');
-// - its dependencies' generators (PackageGenerators), build scripts, native
-//   libraries ('[lib] kind'), features, '--deny-unsafe' and the runtime
-//   profiles' checks, 'sable check', 'sable fix' and the test programs;
-// - the timings ('--timings') and diagnostics' hints.
+// - its dependencies' generators (PackageGenerators: a dependency with
+//   any is refused), build scripts (BuildScripts: a graph with one is
+//   refused), native libraries ('[lib] kind': refused), registry and git
+//   dependencies (refused when resolving, PackageGraph.sb), '--deny-unsafe'
+//   and the runtime profiles' checks, the platforms' oldest versions,
+//   'sable check', 'sable fix' and the test programs;
+// - a package of only a library is checked as the C#'s Pipeline.Diagnose
+//   checks one, but for the compiler's warnings, which no command of this
+//   compiler reports yet;
+// - the timings ('--timings'); a binary's errors are written as
+//   Pipeline.compile writes them, not as the C#'s incremental build
+//   reports them (each followed by an empty line, then the hint at
+//   'sable explain').
 
 import Compiler.CodeGen
+import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
@@ -31,6 +41,8 @@ import Sable.Time
 struct BuildRequest {
     var packageName: String? = none
     var bin: String? = none
+    var features: FeatureRequest? = none
+    var locked: Bool = false
 }
 
 /// A binary built: its package's name and its own, and its path.
@@ -41,61 +53,187 @@ struct BuiltBinary {
 }
 
 struct PackageBuilder {
-    /// The members a command works on: the one named, or all.
-    static fn selected(_ workspace: Workspace, _ packageName: String?) -> LocalPackage[>..] {
-        guard let name = packageName else {
-            return workspace.members
+    /// The members a request is about: the one named, the one the command
+    /// ran in, or all of them.
+    static fn selected(_ workspace: Workspace, _ packageName: String?) throws(PackageError) -> LocalPackage[>..] {
+        if let name = packageName {
+            return [try workspace.member(name)]
         }
 
-        return workspace.members.filter { $0.name == name }
+        if let current = workspace.current {
+            return [current]
+        }
+
+        return workspace.members
+    }
+
+    /// What a request builds, resolved (PackageBuilder.Resolve): the
+    /// manifests' warnings said first.
+    ///
+    /// TODO(#496): the platforms' oldest versions checked against the
+    /// target's, and the build scripts run (BuildScripts.Run): a graph with
+    /// a build script is refused.
+    static fn resolve(_ workspace: Workspace, _ request: BuildRequest) throws(PackageError) -> PackageGraph {
+        try PackageBuilder.reportManifestWarnings(workspace)
+        var names: String[>..] = []
+        for member in try PackageBuilder.selected(workspace, request.packageName) {
+            names.append(member.name)
+        }
+
+        let graph = try PackageGraph.resolveCached(workspace, ResolveOptions(features: request.features, update: none, locked: request.locked, packages: names, target: none))
+        for (name, pkg) in graph.packages {
+            if pkg.pkg.manifest.build != none {
+                throw PackageError("\(name) has a build script, which this compiler does not run yet (#496)")
+            }
+        }
+
+        return graph
+    }
+
+    /// What the workspace's manifests say that this toolchain accepts but
+    /// does not act on, each once.
+    static fn reportManifestWarnings(_ workspace: Workspace) throws(PackageError) {
+        var manifests: Manifest[>..] = [workspace.rootManifest]
+        let locals = try workspace.localPackages()
+        for name in locals.names {
+            manifests.append(locals.packages[name]!.manifest)
+        }
+
+        var files = Set<String>()
+        var said: ManifestError[>..] = []
+        var errors = StandardError()
+        for manifest in manifests {
+            if files.contains(manifest.file) {
+                continue
+            }
+
+            files.insert(manifest.file)
+            for warning in manifest.warnings {
+                if !said.contains(warning) {
+                    said.append(warning)
+                    errors.write("warning: \(warning.description)\n")
+                }
+            }
+        }
     }
 
     /// The trees of one target: the binary's entry file first (where the
-    /// entry point is looked for), then the package's library files, each
-    /// parsed with 'DEBUG' or 'RELEASE' as 'optimise' says and the
-    /// attributes of the generators the package can see, named as the
-    /// workspace's root sees it. Each file is followed by what the
-    /// generators wrote for it (docs/08), under 'target/generated/'.
-    static fn program(_ workspace: Workspace, _ member: LocalPackage, _ bin: BinTarget?, _ generated: GeneratedSources, optimise: Bool = false) -> SourceFile[>..] {
-        var files: String[>..] = []
+    /// entry point is looked for), then the package's library files, then
+    /// its dependencies', each parsed with its own package's features, the
+    /// attributes of the generators it can see and 'DEBUG' or 'RELEASE' as
+    /// 'optimise' says, named as the workspace's root sees it. Each file is
+    /// followed by what the generators wrote for it (docs/08), under
+    /// 'target/generated/'.
+    static fn program(_ graph: PackageGraph, _ memberName: String, _ bin: BinTarget?, _ generated: GeneratedSources, optimise: Bool = false) throws(PackageError) -> SourceFile[>..] {
+        var trees: SourceFile[>..] = []
+        let own = graph.packages[memberName]!
         if let entry = bin {
-            files.append(entry.path)
+            trees.append(try PackageBuilder.parse(graph, own, entry.path, optimise))
+            for path in generated.forOrigin(entry.path) {
+                trees.append(try PackageBuilder.parse(graph, own, path, optimise))
+            }
         }
 
-        files.append(contentsOf: member.librarySources())
-        var trees: SourceFile[>..] = []
-        for file in files {
-            trees.append(PackageGenerators.parse(workspace, member, file, optimise))
-            for path in generated.forOrigin(file) {
-                trees.append(PackageGenerators.parse(workspace, member, path, optimise))
+        for pkg in graph.closure(memberName) {
+            for file in graph.librarySources(pkg) {
+                trees.append(try PackageBuilder.parse(graph, pkg, file, optimise))
+                for path in generated.forOrigin(file) {
+                    trees.append(try PackageBuilder.parse(graph, pkg, path, optimise))
+                }
             }
         }
 
         return trees
     }
 
-    /// Diagnostics as a package build reports them: each, then an empty line.
-    static fn report(_ texts: String[>..]) {
+    /// A file of a package, parsed as PackageGenerators parses it; one that
+    /// is not there is said.
+    static fn parse(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ file: String, _ optimise: Bool) throws(PackageError) -> SourceFile {
+        if !File.exists(file) {
+            throw PackageError("\(pkg.name): no such file '\(file)'")
+        }
+
+        return PackageGenerators.parse(graph.workspace, pkg, file, optimise)
+    }
+
+    /// A package as 'Compiling' names it.
+    ///
+    /// TODO(#496): a registry package's 'name vX' and a git one's
+    /// '(<url>#<commit>)', when they are fetched.
+    static fn describe(_ pkg: ResolvedPackage, _ workspace: Workspace) -> String =>
+        "\(pkg.name) v\(pkg.version.description) (\(workspace.relative(pkg.pkg.directory)))"
+
+    /// Errors or warnings, each followed by an empty line (Report).
+    static fn report(_ lines: String[>..]) {
         var errors = StandardError()
-        for text in texts {
-            errors.write("\(text)\n\n")
+        for line in lines {
+            errors.write("\(line)\n\n")
         }
     }
 
-    static fn describe(_ member: LocalPackage, _ workspace: Workspace) -> String {
-        return "\(member.name) v\(member.version) (\(workspace.relative(member.directory)))"
+    /// A program with no entry point type-checked (Pipeline.Diagnose): its
+    /// errors, and what computing its constants reports when there are
+    /// none.
+    ///
+    /// TODO(#496): the compiler's warnings about the program's own files.
+    static fn diagnose(_ given: SourceFile[>..]) -> String[>..] {
+        let (program, reported, _) = LibraryGenerators.expand(given)
+        if !reported.isEmpty {
+            return reported
+        }
+
+        var files = program
+        files.append(contentsOf: Library.forProgram(program, given[0].options))
+        let compilation = Compilation(files, given[0].options)
+        var checked: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
+        for file in program {
+            for diagnostic in compilation.getSemanticModel(file).getDiagnostics() {
+                let placed: SourceFile? = file
+                checked.append((diagnostic: diagnostic, tree: placed))
+            }
+        }
+
+        for diagnostic in compilation.getDiagnostics() {
+            checked.append((diagnostic: diagnostic, tree: none))
+        }
+
+        let errors = Pipeline.formatted(checked, program)
+        if !errors.isEmpty {
+            return errors
+        }
+
+        // The constants, as lowering computes them (ConstantErrors).
+        let (_, lowered) = SilGen.lowerByFile(compilation, onDemand: { file in
+            !program.contains(where: { $0 === file })
+        })
+
+        return Pipeline.formatted(lowered, program)
     }
 
     /// 'sable build': every binary of the selected members (or the one
     /// 'request.bin' names), to 'target/<profile>/'; a member with only a
     /// library is type-checked. None means it failed.
-    static fn build(_ workspace: Workspace, _ request: BuildRequest) -> BuiltBinary[>..]? {
+    static fn build(_ workspace: Workspace, _ request: BuildRequest) throws(PackageError) -> BuiltBinary[>..]? {
         let clock = Stopwatch(clock: MonotonicClock())
         var errors = StandardError()
+        let graph = try PackageBuilder.resolve(workspace, request)
         let profile = "dev"
         let output = Path.join(workspace.targetDirectory, profile)
         var built: BuiltBinary[>..] = []
-        for member in PackageBuilder.selected(workspace, request.packageName) {
+
+        // What the profile in use asks for and does not get is said, not
+        // taken silently.
+        for warning in workspace.rootManifest.warnings {
+            if warning.key.hasPrefix("profile.\(profile).") {
+                errors.write("warning: \(warning.description)\n")
+            }
+        }
+
+        for unmet in (try workspace.rootManifest.profileNamed(profile)).unmetFor(NativeTarget.host) {
+            errors.write("warning: \(unmet)\n")
+        }
+
+        for member in try PackageBuilder.selected(workspace, request.packageName) {
             var bins: BinTarget[>..] = []
             for bin in member.bins {
                 if request.bin == none || bin.name == request.bin {
@@ -107,24 +245,47 @@ struct PackageBuilder {
                 continue
             }
 
-            errors.write("   Compiling \(PackageBuilder.describe(member, workspace))\n")
+            let closure = graph.closure(member.name)
+            for i in 1..<closure.count {
+                errors.write("   Compiling \(PackageBuilder.describe(closure[i], workspace))\n")
+            }
+
+            errors.write("   Compiling \(PackageBuilder.describe(graph.packages[member.name]!, workspace))\n")
+
+            // '[lib] kind': the library, as one C links, beside the binaries.
+            // TODO(#496): NativeLibrary, not ported.
+            if request.bin == none && member.manifest.libKind != none && member.libraryFile != none {
+                throw PackageError("\(member.name): '[lib] kind' (a library C links) is not built by this compiler yet (#496)")
+            }
+
             // The generators, run once for the member's targets
             // (PackageBuilder.Generate).
-            let generated = PackageGenerators.run(workspace, member, optimise: false)
+            let generated = PackageGenerators.run(graph, member.name, optimise: false)
             PackageBuilder.report(generated.warnings)
             if !generated.errors.isEmpty {
                 PackageBuilder.report(generated.errors)
-                // TODO(#496): DiagnosticDocs.WriteHint.
+                DiagnosticDocs.writeHint(generated.errors)
                 errors.write("error: could not compile \(member.name)\n")
                 return none
             }
 
             if bins.isEmpty {
-                // Type-checked: the library's files, compiled as a program
-                // with no entry point would be.
-                // TODO(#496): Pipeline.Diagnose, which needs no entry point.
-                errors.write("error: a package with no binary is not built by this compiler yet (#496)\n")
-                return none
+                // Type-checked: the library's files, as a program with no
+                // entry point.
+                let trees = try PackageBuilder.program(graph, member.name, none, generated)
+                if trees.isEmpty {
+                    continue
+                }
+
+                let diagnosed = PackageBuilder.diagnose(trees)
+                if !diagnosed.isEmpty {
+                    PackageBuilder.report(diagnosed)
+                    DiagnosticDocs.writeHint(diagnosed)
+                    errors.write("error: could not compile \(member.name)\n")
+                    return none
+                }
+
+                continue
             }
 
             for bin in bins {
@@ -136,7 +297,7 @@ struct PackageBuilder {
                 _ = try? Directory.create(output, recursive: true)
                 let executable = Path.join(output, bin.name + NativeTarget.host.executableSuffix)
                 let target = NativeTarget.host
-                let trees = PackageBuilder.program(workspace, member, bin, generated)
+                let trees = try PackageBuilder.program(graph, member.name, bin, generated)
                 guard let llvmIr = Pipeline.llvmIr(trees, target) else {
                     errors.write("error: could not compile \(member.name)\n")
                     return none
@@ -155,8 +316,7 @@ struct PackageBuilder {
         }
 
         if let wanted = request.bin, built.isEmpty {
-            errors.write("error: no binary called '\(wanted)'\n")
-            return none
+            throw PackageError("no binary called '\(wanted)'")
         }
 
         errors.write("    Finished `\(profile)` profile [unoptimised] target(s) in \(PackageBuilder.twoPlaces(clock.elapsed.totalMilliseconds))s\n")
@@ -172,9 +332,9 @@ struct PackageBuilder {
 
     /// 'sable run': builds the one binary there is (or the one asked for),
     /// runs it, and returns its exit code.
-    static fn run(_ workspace: Workspace, _ request: BuildRequest, _ arguments: String[>..]) -> Int {
+    static fn run(_ workspace: Workspace, _ request: BuildRequest, _ arguments: String[>..]) throws(PackageError) -> Int {
         var candidates: (member: LocalPackage, bin: BinTarget)[>..] = []
-        for member in PackageBuilder.selected(workspace, request.packageName) {
+        for member in try PackageBuilder.selected(workspace, request.packageName) {
             for bin in member.bins {
                 if request.bin == none || bin.name == request.bin {
                     candidates.append((member: member, bin: bin))
@@ -184,23 +344,22 @@ struct PackageBuilder {
 
         var errors = StandardError()
         if candidates.isEmpty {
-            errors.write(request.bin == none ? "error: there is no binary to run: a package needs src/main.sb or a [[bin]]\n" : "error: no binary called '\(request.bin ?? "")'\n")
-            return 1
+            throw PackageError(request.bin == none ? "there is no binary to run: a package needs src/main.sb or a [[bin]]" : "no binary called '\(request.bin ?? "")'")
         }
 
         if candidates.count > 1 {
-            errors.write("error: there are several binaries; say which with --bin: \(candidates.map { $0.bin.name }.joined(separator: ", "))\n")
-            return 1
+            throw PackageError("there are several binaries; say which with --bin: \(candidates.map { $0.bin.name }.joined(separator: ", "))")
         }
 
         var only = request
         only.packageName = candidates[0].member.name
         only.bin = candidates[0].bin.name
-        guard let built = PackageBuilder.build(workspace, only), !built.isEmpty else {
+        guard let built = try PackageBuilder.build(workspace, only), built.count == 1 else {
             return 1
         }
 
-        errors.write("     Running `\(workspace.relative(built[0].path))`\n")
+        // Path.GetRelativePath: with this machine's separator.
+        errors.write("     Running `\(workspace.relative(built[0].path).replacing("/", with: Workspace.separator))`\n")
         return BuildCommand.execute(built[0].path, arguments)
     }
 }

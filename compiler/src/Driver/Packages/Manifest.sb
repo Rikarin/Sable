@@ -1,109 +1,1556 @@
 module Main
 
-// src/Sable.Driver/Packages/Manifest.cs, what a build of one package of
-// the workspace's own needs of it: '[package]' (its name and version),
-// '[[bin]]', '[lib]', '[workspace]' and '[generators]', read from the
-// canonical TOML.
+// src/Sable.Driver/Packages/Manifest.cs: 'sable.toml' (docs/05 §5.2), read
+// and validated. Every error names the file, the line and the key; a
+// manifest with any error is refused whole, with all of them.
 //
-// TODO(#496): not ported: dependencies of every kind (a manifest with any
-// is refused, saying so), features, profiles (the dev profile's settings
-// are taken), '[targets.<triple>]', build scripts, tools, lints, modules'
-// tiers, inheritance from a workspace, and the checks of every value with
-// their messages.
+// '[lints]' is read for its levels against the built-in lints' names, as
+// LintConfiguration.FromTable reads it (the lints themselves are not
+// ported); 'plugins', .NET assemblies of more lints, cannot be loaded here
+// and are refused, saying so.
 
 import Compiler.CodeGen
+import Compiler.Syntax
 import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+/// One thing wrong with a manifest: where, which key, and why.
+struct ManifestError: Equatable {
+    var file: String
+    var line: Int
+    let key: String
+    let message: String
+
+    var description: String => "\(file):\(line): \(key): \(message)"
+
+    operator == (lhs: ManifestError, rhs: ManifestError) -> Bool =>
+        lhs.file == rhs.file && lhs.line == rhs.line && lhs.key == rhs.key && lhs.message == rhs.message
+}
+
+/// What a package command cannot do, and why: the C#'s ManifestException
+/// (a manifest's errors, each 'error: <file>:<line>: <key>: <message>'),
+/// ResolutionException (an explanation that says 'error:' itself and ends
+/// in a newline) and PackageException ('error: <message>').
+final class PackageError {
+    let message: String
+    let errors: ManifestError[>..]
+    let isResolution: Bool
+
+    init(_ message: String, errors: ManifestError[>..] = [], isResolution: Bool = false) {
+        self.message = message
+        self.errors = errors
+        self.isResolution = isResolution
+    }
+
+    static fn manifest(_ errors: ManifestError[>..]) -> PackageError =>
+        PackageError(errors.map { "error: \($0.description)" }.joined(separator: "\n"), errors: errors)
+
+    static fn resolution(_ explanation: String) -> PackageError => PackageError(explanation, isResolution: true)
+
+    var isManifest: Bool => !errors.isEmpty
+
+    /// As the command line writes it (PackageCommand.Report).
+    var reported: String {
+        get {
+            if isManifest {
+                return message + "\n"
+            }
+
+            if isResolution {
+                return message
+            }
+
+            return "error: \(message)\n"
+        }
+    }
+}
+
+/// Which commit of a git dependency to use: a 'tag', a 'branch''s tip, or a
+/// 'rev'; with none, the repository's default branch.
+struct GitReference {
+    let kind: String
+    let value: String
+
+    /// As the lock file writes it after a git URL: 'tag=v1.0'.
+    var description: String => "\(kind)=\(value)"
+}
+
+/// A dependency as a manifest declares it.
+struct DependencySpec {
+    var name: String
+    var version: VersionReq?
+    var path: String?
+    var git: String?
+    var optional: Bool
+    var defaultFeatures: Bool
+    var features: String[>..]
+    var line: Int
+    var when: String? = none
+    var reference: GitReference? = none
+    var executables: String[>..]? = none
+
+    /// What a resolver holds it to: the version written, or any version of a
+    /// path dependency.
+    var requirement: VersionReq => version ?? VersionReq.anything
+
+    /// Whether it applies to a build for this machine: always, unless its
+    /// 'when' names another operating system or architecture.
+    var appliesHere: Bool => appliesTo(Library.hostOs(), Library.hostArch())
+
+    /// Whether it applies to a build for the target, its operating system
+    /// and architecture as '#if' names them.
+    fn appliesTo(_ os: String, _ arch: String) -> Bool {
+        guard let condition = when else {
+            return true
+        }
+
+        return DependencyCondition.holds(condition, os, arch)
+    }
+}
+
+/// A dependency's 'when' (docs/05 §5.2.4): 'os(macos|linux|windows)' or
+/// 'arch(arm64|x64)', applied to the target being built.
+struct DependencyCondition {
+    static fn isValid(_ text: String) -> Bool => DependencyCondition.parse(text) != none
+
+    /// Whether the condition holds for a target, its operating system and
+    /// architecture as '#if' names them: the manifest's 'x64' is '#if''s
+    /// 'x86_64'.
+    static fn holds(_ text: String, _ os: String, _ arch: String) -> Bool {
+        guard let (kind, value) = DependencyCondition.parse(text) else {
+            return false
+        }
+
+        if kind == "os" {
+            return value == os
+        }
+
+        return value == "x64" ? arch == "x86_64" : value == arch
+    }
+
+    static fn parse(_ text: String) -> (String, String)? {
+        guard let opening = SemVersion.indexOf(text, '('), opening > 0, text.hasSuffix(")") else {
+            return none
+        }
+
+        let kind = SemVersion.before(text, opening)
+        let inside = SemVersion.after(text, opening)
+        let value = String(inside.prefix(inside.count - 1))
+        if kind == "os" && ["macos", "linux", "windows", "wasi", "browser", "ios", "android"].contains(value) {
+            return (kind, value)
+        }
+
+        if kind == "arch" && ["arm64", "x64", "wasm32"].contains(value) {
+            return (kind, value)
+        }
+
+        return none
+    }
+}
 
 /// A binary target: its name, and its entry file.
 struct BinTarget {
     let name: String
-    let path: String
+    var path: String
 }
 
-/// What a manifest says, as far as it is read.
+/// A build profile ('[profile.dev]', '[profile.release]', or one of the
+/// package's own that inherits one of them). The settings the compiler acts
+/// on are fields; the flags and the settings it cannot act on yet are also
+/// recorded in 'recorded', as written.
+struct Profile {
+    var name: String
+
+    /// clang's level: '0' to '3', 's' or 'z'.
+    var optLevel: String
+    var debug: Bool
+    var exclusivity: Bool
+    var overflowChecks: Bool
+    var arcChecks: Bool
+    var leakCheck: Bool
+    var recorded: Dictionary<String, String> = [:]
+    var lto: LtoMode = .Thin
+    var codegenUnits: Int? = none
+    var strip: StripMode = .Nothing
+    var rpath: Bool = false
+    var incremental: Bool = true
+
+    /// 'debug-assertions' as written; none when the profile leaves it to
+    /// the opt-level.
+    var debugAssertionsSetting: Bool? = none
+
+    var optimise: Bool => optLevel != "0"
+
+    /// Whether the build defines 'DEBUG' rather than 'RELEASE': as
+    /// 'debug-assertions' says, or else in an unoptimised build.
+    var debugAssertions: Bool => debugAssertionsSetting ?? !optimise
+
+    static var dev: Profile => Profile(name: "dev", optLevel: "0", debug: true, exclusivity: true, overflowChecks: true, arcChecks: true, leakCheck: false)
+
+    static var release: Profile => Profile(name: "release", optLevel: "3", debug: false, exclusivity: false, overflowChecks: true, arcChecks: false, leakCheck: false)
+
+    /// What the profile asks for that a build for 'target' cannot do, each
+    /// a warning: said rather than taken silently. Only what the manifest
+    /// wrote is warned about, not a default.
+    fn unmetFor(_ target: NativeTarget) -> String[>..] {
+        var unmet: String[>..] = []
+        if optimise && lto != .Off && recorded["lto"] != none && !NativeBuild.linksBitcodeFor(target) {
+            unmet.append("profile.\(name).lto: the link for \(target.triple) cannot take LLVM bitcode (it needs lld, which clang cannot use here); built without link-time optimisation")
+        }
+
+        let stripping = target.family == .MacOS || target.family == .Linux
+        if strip != .Nothing && !stripping {
+            unmet.append("profile.\(name).strip: has no effect for \(target.triple): only macOS and Linux links strip")
+        }
+
+        if rpath && !stripping {
+            unmet.append("profile.\(name).rpath: has no effect for \(target.triple), which looks for a shared library beside the executable already")
+        }
+
+        return unmet
+    }
+}
+
+/// '[workspace]': its members, exclusions, and what members may take from it.
+final class WorkspaceSpec {
+    let members: String[>..]
+    let exclude: String[>..]
+
+    /// '[workspace.package]': settings a member's '[package]' takes with
+    /// 'key.workspace = true'.
+    var pkg: TomlValue? = none
+
+    /// '[workspace.dependencies]': dependencies a member takes with
+    /// 'name = { workspace = true }'; a path in one is relative to the
+    /// workspace's directory.
+    var dependencies: DependencySpec[>..] = []
+
+    init(_ members: String[>..], _ exclude: String[>..]) {
+        self.members = members
+        self.exclude = exclude
+    }
+}
+
+/// What a member's manifest inherits from: its workspace's settings, and
+/// the directory a workspace dependency's path is relative to.
+struct WorkspaceInheritance {
+    let directory: String
+    let file: String
+    let workspace: WorkspaceSpec
+}
+
+/// '[targets.<triple>]' (docs/05 §5.2.10): what a build for that target is,
+/// beyond what '--target' says.
+struct TargetSettings {
+    let target: NativeTarget
+    let reflection: Bool
+    let runtime: RuntimeProfile?
+
+    /// 'min-os': the oldest version of the target's system to build for, as
+    /// written; none for the manifest's '[platforms]'.
+    let minimumOs: String?
+}
+
+/// '[build]': a build script and what it may touch (docs/05 §5.6).
+struct BuildSpec {
+    let script: String
+    let allowNet: Bool
+    let allowExec: String[>..]
+    let allowRead: String[>..]
+    let allowWrite: String[>..]
+}
+
+/// '[package]'.
+struct PackageInfo {
+    let name: String
+    let version: SemVersion
+    let edition: String
+    let authors: String[>..]
+    let license: String?
+    let description: String?
+    let repository: String?
+    var readme: String? = none
+    var keywords: String[>..] = []
+    var include: String[>..] = []
+    var exclude: String[>..] = []
+    var publish: Bool = true
+}
+
+/// '[lints]' as read: each lint's level over its default. The C#'s
+/// LintConfiguration, as far as a manifest says it.
+struct ManifestLints {
+    var levels: (name: String, level: String)[>..] = []
+
+    /// The built-in lints, in the order Lints.All has them.
+    static var names: String[>..] => ["unused_local", "unused_parameter", "unused_import", "var_never_mutated", "shadowed_parameter", "unused_result", "let_discard", "shadowed_local", "self_assignment", "unused_private", "constant_arithmetic"]
+
+    static fn level(_ text: String) -> String? {
+        if text == "allow" || text == "warn" {
+            return text
+        }
+
+        if text == "error" || text == "deny" {
+            return "error"
+        }
+
+        return none
+    }
+}
+
+/// 'sable.toml', read and validated.
 final class Manifest {
-    /// The file it was read from: the one a person edits.
     let file: String
 
-    /// '[package]' name and version; none for a virtual workspace.
-    var packageName: String? = none
-    var packageVersion: String = "0.0.0"
+    /// The '[package]' table; none for a virtual workspace root.
+    var pkg: PackageInfo? = none
 
-    /// '[[bin]]'.
-    var bins: BinTarget[>..] = []
-
-    /// '[lib] path' and 'kind'.
+    /// '[lib] path', when given.
     var libPath: String? = none
+
+    /// '[lib] kind': builds the library as a native one C links, as well as
+    /// Sable's; none for Sable's only.
     var libKind: LibraryKind? = none
 
-    /// '[workspace] members', when it is a workspace's.
-    var workspaceMembers: String[>..]? = none
+    var bins: BinTarget[>..] = []
+    var dependencies: DependencySpec[>..] = []
+    var devDependencies: DependencySpec[>..] = []
+    var buildDependencies: DependencySpec[>..] = []
 
-    /// '[generators] inputs' (docs/08 §8.3): the files and directories,
-    /// relative to the package, whose files its package generators are given.
+    /// '[tools]': packages whose executables the build runs.
+    var tools: DependencySpec[>..] = []
+
+    /// Each feature and what it turns on, as written.
+    var features: Dictionary<String, String[>..]> = [:]
+
+    var dev: Profile = Profile.dev
+    var release: Profile = Profile.release
+
+    /// The package's own profiles, by name.
+    var profiles: Dictionary<String, Profile> = [:]
+
+    var workspace: WorkspaceSpec? = none
+    var build: BuildSpec? = none
+
+    /// '[registry] path'.
+    var registryPath: String? = none
+
+    var lints: ManifestLints = ManifestLints()
+
+    /// '[generators] inputs' (docs/08 §8.3).
     var generatorInputs: String[>..] = []
+
+    /// '[modules]': each module of a package of many and its tier.
+    var modules: (name: String, tier: String)[>..] = []
+
+    /// '[targets.*]': each target's settings, in the order written.
+    var targets: TargetSettings[>..] = []
+
+    /// '[platforms]': the oldest version of each system the package is for.
+    var platforms: Dictionary<String, OsVersion> = [:]
+
+    /// What was accepted but means nothing to this toolchain.
+    var warnings: ManifestError[>..] = []
+
+    /// Whether a setting or dependency is taken from the workspace.
+    var inheritsFromWorkspace: Bool = false
 
     init(_ file: String) {
         self.file = file
     }
 
-    /// The manifest the TOML text says; or what is wrong with it.
-    static fn parse(_ text: String, _ file: String) -> (Manifest?, String?) {
-        let (read, problem) = Toml.parse(text)
-        guard let root = read else {
-            return (none, "\(file): \(problem ?? "not TOML")")
+    var packageName: String? => pkg?.name
+
+    /// The settings for a build for 'target', if the manifest has any.
+    fn targetSettingsFor(_ target: NativeTarget) -> TargetSettings? {
+        for settings in targets {
+            if settings.target.platform == target.platform && settings.target.arch == target.arch {
+                return settings
+            }
+        }
+
+        return none
+    }
+
+    /// Whether a manifest's text takes anything from its workspace:
+    /// '(^|[\s{,.])workspace\s*=\s*true', matched by hand.
+    static fn usesInheritance(_ text: String) -> Bool {
+        let chars = Toml.charsOf(text)
+        let word = Toml.charsOf("workspace")
+        var i = 0
+        while i + word.count <= chars.count {
+            var matched = true
+            for j in 0..<word.count {
+                if chars[i + j] != word[j] {
+                    matched = false
+                    break
+                }
+            }
+
+            if matched && (i == 0 || chars[i - 1].isWhitespace || chars[i - 1] == '{' || chars[i - 1] == ',' || chars[i - 1] == '.' || chars[i - 1] == '\n') {
+                var k = i + word.count
+                while k < chars.count && chars[k].isWhitespace {
+                    k += 1
+                }
+
+                if k < chars.count && chars[k] == '=' {
+                    k += 1
+                    while k < chars.count && chars[k].isWhitespace {
+                        k += 1
+                    }
+
+                    if k + 4 <= chars.count && chars[k] == 't' && chars[k + 1] == 'r' && chars[k + 2] == 'u' && chars[k + 3] == 'e' {
+                        return true
+                    }
+                }
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    /// The profile a build asks for by name.
+    fn profileNamed(_ name: String) throws(PackageError) -> Profile {
+        if name == "dev" {
+            return dev
+        }
+
+        if name == "release" {
+            return release
+        }
+
+        if let profile = profiles[name] {
+            return profile
+        }
+
+        var names: String[>..] = ["dev", "release"]
+        var own: String[>..] = []
+        for (key, _) in profiles {
+            own.append(key)
+        }
+
+        own.sort()
+        names.append(contentsOf: own)
+        throw PackageError("there is no profile '\(name)': \(file) has \(names.joined(separator: ", ")) (a profile of its own is [profile.\(name)] with inherits = \"dev\" or \"release\")")
+    }
+
+    /// This manifest, read from the canonical TOML a 'package.sb' evaluated
+    /// to, as the file it came from: its warnings name that file.
+    fn relocated(_ to: String) -> Manifest {
+        let made = Manifest(to)
+        made.pkg = pkg
+        made.libPath = libPath
+        made.libKind = libKind
+        made.bins = bins
+        made.dependencies = dependencies
+        made.devDependencies = devDependencies
+        made.buildDependencies = buildDependencies
+        made.tools = tools
+        made.features = features
+        made.dev = dev
+        made.release = release
+        made.profiles = profiles
+        made.workspace = workspace
+        made.build = build
+        made.registryPath = registryPath
+        made.lints = lints
+        made.generatorInputs = generatorInputs
+        made.modules = modules
+        made.targets = targets
+        made.platforms = platforms
+        made.warnings = warnings.map { ManifestError(file: to, line: 1, key: $0.key, message: $0.message) }
+        made.inheritsFromWorkspace = inheritsFromWorkspace
+        return made
+    }
+
+    /// The '[package]' settings besides its name, which are also what a
+    /// member may take from '[workspace.package]'.
+    static var packageSettings: String[>..] => ["version", "edition", "authors", "license", "description", "repository", "readme", "keywords", "include", "exclude", "publish"]
+
+    /// The edition a new package is written in.
+    static var defaultEdition: String => "2027"
+
+    /// '^([a-z][a-z0-9_-]*/)?[a-z][a-z0-9_-]*$'.
+    static fn isValidPackageName(_ name: String) -> Bool {
+        let parts = SemVersion.splitAll(name, '/')
+        if parts.count > 2 {
+            return false
+        }
+
+        for part in parts {
+            if !Manifest.isLowerName(part, maximum: Int.max) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// '[a-z][a-z0-9_-]*', at most 'maximum' long.
+    static fn isLowerName(_ text: String, maximum: Int) -> Bool {
+        let chars = Toml.charsOf(text)
+        if chars.isEmpty || chars.count > maximum || !chars[0].isAsciiLowercase {
+            return false
+        }
+
+        for c in chars {
+            if !(c.isAsciiLowercase || c.isAsciiDigit || c == '_' || c == '-') {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// '^[A-Za-z0-9_][A-Za-z0-9_+.-]*$'.
+    static fn isFeatureName(_ text: String) -> Bool {
+        let chars = Toml.charsOf(text)
+        if chars.isEmpty || !(chars[0].isAsciiLetter || chars[0].isAsciiDigit || chars[0] == '_') {
+            return false
+        }
+
+        for c in chars {
+            if !(c.isAsciiLetter || c.isAsciiDigit || c == '_' || c == '+' || c == '.' || c == '-') {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Reads the manifest TOML 'text', from 'file'.
+    static fn parse(_ text: String, _ file: String = "sable.toml", _ inheritance: WorkspaceInheritance? = none) throws(PackageError) -> Manifest {
+        var root = TomlValue.table(TomlPosition(line: 1, column: 1))
+        do {
+            root = try Toml.parse(text, file)
+        } catch {
+            throw PackageError.manifest([ManifestError(file: file, line: error.position.line, key: "(syntax)", message: error.reason)])
+        }
+
+        let reader = ManifestReader(file, inheritance)
+        return try reader.read(root)
+    }
+}
+
+/// Turns a TOML table into a manifest, collecting every error on the way.
+final class ManifestReader {
+    let file: String
+    var errors: ManifestError[>..] = []
+    var warnings: ManifestError[>..] = []
+
+    /// Where 'workspace = true' settings come from, once known: given, or
+    /// this manifest's own '[workspace]'.
+    var inheritance: WorkspaceInheritance?
+    var inherits: Bool = false
+
+    init(_ file: String, _ inheritance: WorkspaceInheritance?) {
+        self.file = file
+        self.inheritance = inheritance
+    }
+
+    fn error(_ table: TomlValue, _ key: String, _ path: String, _ message: String) {
+        errors.append(ManifestError(file: file, line: table.keyPosition(key).line, key: path, message: message))
+    }
+
+    fn errorAt(_ value: TomlValue, _ path: String, _ message: String) {
+        errors.append(ManifestError(file: file, line: value.position.line, key: path, message: message))
+    }
+
+    fn warn(_ table: TomlValue, _ key: String, _ path: String, _ message: String) {
+        warnings.append(ManifestError(file: file, line: table.keyPosition(key).line, key: path, message: message))
+    }
+
+    /// Warns about each key of 'table' that is not one of 'known'.
+    fn warnUnknown(_ table: TomlValue, _ path: String, _ known: String[>..]) {
+        for key in table.keys {
+            if !known.contains(key) {
+                warn(table, key, "\(path).\(key)", "unknown key, ignored")
+            }
+        }
+    }
+
+    fn read(_ root: TomlValue) throws(PackageError) -> Manifest {
+        let known = ["package", "lib", "bin", "dependencies", "dev-dependencies", "build-dependencies", "tools", "features", "profile", "workspace", "targets", "build", "registry", "lints", "generators", "modules", "platforms"]
+        for key in root.keys {
+            if known.contains(key) {
+                continue
+            }
+
+            if key == "target" {
+                // Cargo's [target.'cfg(...)'.dependencies]: ignoring it would build without them.
+                error(root, key, key, "there are no platform-specific dependency tables: give the dependency `when = \"os(linux)\"` (or `when: .os(.linux)` in package.sb)")
+            } else if key == "reflect" {
+                error(root, key, key, "there is no [reflect] table: a type is made reflectable in code, with @reflectable or `extension T: Reflectable {}`, which works for another package's type too (docs/06 §6.3)")
+            } else {
+                warn(root, key, key, "unknown manifest key, ignored")
+            }
+        }
+
+        var targets: TargetSettings[>..] = []
+        if let targetTable = table(root, "targets", "targets") {
+            for triple in targetTable.keys {
+                guard let settings = table(targetTable, triple, "targets.\(triple)") else {
+                    continue
+                }
+
+                let (parsedTarget, tripleError) = NativeTarget.parse(triple)
+                guard let parsed = parsedTarget else {
+                    error(targetTable, triple, "targets.\(triple)", tripleError ?? "not a target triple")
+                    continue
+                }
+
+                var reflection = true
+                var runtime: RuntimeProfile? = none
+                var minimumOs: String? = none
+                for key in settings.keys {
+                    let value = settings.get(key)!
+                    if key == "min-os" {
+                        if value.isString {
+                            let (problem, _) = MinimumOs.check(parsed.os, value.text, "targets.\(triple).min-os")
+                            if let minimumError = problem {
+                                error(settings, key, "targets.\(triple).min-os", minimumError)
+                            } else {
+                                minimumOs = value.text
+                            }
+                        } else {
+                            error(settings, key, "targets.\(triple).min-os", "must be a version, as a string: \"14\"")
+                        }
+                    } else if key == "reflection" {
+                        if value.isBoolean {
+                            reflection = value.boolean
+                        } else {
+                            error(settings, key, "targets.\(triple).reflection", "must be true or false")
+                        }
+                    } else if key == "runtime" {
+                        if value.isString, let profile = RuntimeProfiles.parse(value.text) {
+                            runtime = profile
+                        } else {
+                            error(settings, key, "targets.\(triple).runtime", "must be \(RuntimeProfiles.expected) (docs/06 §6.1)")
+                        }
+                    } else {
+                        warn(settings, key, "targets.\(triple).\(key)", "unknown key, ignored")
+                    }
+                }
+
+                targets.append(TargetSettings(target: parsed, reflection: reflection, runtime: runtime, minimumOs: minimumOs))
+            }
+        }
+
+        // The workspace first: a package that is its own workspace's root
+        // may take its settings from it.
+        var workspace: WorkspaceSpec? = none
+        if let w = table(root, "workspace", "workspace") {
+            let read = readWorkspace(w)
+            workspace = read
+            if inheritance == none {
+                inheritance = WorkspaceInheritance(directory: Path.directory(NativeBuild.fullPath(file)), file: file, workspace: read)
+            }
+        }
+
+        var pkg: PackageInfo? = none
+        if let p = table(root, "package", "package") {
+            pkg = readPackage(inherited(p))
+        }
+
+        if pkg == none && workspace == none && errors.isEmpty {
+            errors.append(ManifestError(file: file, line: 1, key: "package", message: "a manifest needs a [package] table, or a [workspace] one"))
+        }
+
+        var libPath: String? = none
+        var libKind: LibraryKind? = none
+        if let lib = table(root, "lib", "lib") {
+            libPath = string(lib, "path", "lib.path")
+            if let kind = string(lib, "kind", "lib.kind") {
+                if kind == "static" {
+                    libKind = .Static
+                } else if kind == "dynamic" {
+                    libKind = .Dynamic
+                } else {
+                    error(lib, "kind", "lib.kind", "must be \"static\" or \"dynamic\"")
+                }
+            }
+
+            for key in lib.keys {
+                if key != "path" && key != "kind" {
+                    warn(lib, key, "lib.\(key)", "unknown key, ignored")
+                }
+            }
+        }
+
+        var bins: BinTarget[>..] = []
+        if let binValue = root.get("bin") {
+            if !(binValue.isArray && binValue.isArrayOfTables) {
+                errorAt(binValue, "bin", "must be an array of tables: [[bin]]")
+            } else {
+                for element in binValue.items {
+                    let name = string(element, "name", "bin.name")
+                    let path = string(element, "path", "bin.path")
+                    guard let binName = name else {
+                        if element.get("name") == none {
+                            errorAt(element, "bin", "a [[bin]] needs a name")
+                        }
+
+                        continue
+                    }
+
+                    if bins.contains(where: { $0.name == binName }) {
+                        error(element, "name", "bin.name", "two binaries are called '\(binName)'")
+                    }
+
+                    let defaultPath = bins.isEmpty && pkg?.name == binName ? "src/main.sb" : "src/bin/\(binName).sb"
+                    bins.append(BinTarget(name: binName, path: path ?? defaultPath))
+                }
+            }
+        }
+
+        let dependencies = readDependencies(root, "dependencies")
+        let devDependencies = readDependencies(root, "dev-dependencies")
+        let buildDependencies = readDependencies(root, "build-dependencies")
+        if !buildDependencies.isEmpty && root.get("build") == none {
+            warn(root, "build-dependencies", "build-dependencies", "are for a build script, and there is no [build] script to use them (docs/05 §5.6)")
+        }
+
+        let tools = readDependencies(root, "tools", tools: true)
+        let features = readFeatures(root, dependencies)
+        let (dev, release, customProfiles) = readProfiles(root)
+        var build: BuildSpec? = none
+        if let b = table(root, "build", "build") {
+            build = readBuild(b)
+        }
+
+        var registry: String? = none
+        if let r = table(root, "registry", "registry") {
+            warnUnknown(r, "registry", ["path"])
+            registry = string(r, "path", "registry.path")
+        }
+
+        var lints = ManifestLints()
+        if let lintTable = table(root, "lints", "lints") {
+            // 'plugins' names .NET assemblies of more lints (docs/05 §5.7).
+            // TODO(#496): lint plugins; this compiler cannot load them.
+            if let plugins = strings(lintTable, "plugins", "lints.plugins"), !plugins.isEmpty {
+                error(lintTable, "plugins", "lints.plugins", "lint plugins are .NET assemblies, which this compiler cannot load (#496)")
+            }
+
+            for key in lintTable.keys {
+                if key == "plugins" {
+                    continue
+                }
+
+                guard let level = string(lintTable, key, "lints.\(key)") else {
+                    continue
+                }
+
+                if !ManifestLints.names.contains(key) {
+                    errors.append(ManifestError(file: file, line: lintTable.position.line, key: "lints", message: "no lint named '\(key)'; the lints are \(ManifestLints.names.joined(separator: ", "))"))
+                } else if let parsed = ManifestLints.level(level) {
+                    lints.levels.append((name: key, level: parsed))
+                } else {
+                    errors.append(ManifestError(file: file, line: lintTable.position.line, key: "lints", message: "lint '\(key)': '\(level)' is not a level; use \"allow\", \"warn\" or \"error\""))
+                }
+            }
+        }
+
+        var generatorInputs: String[>..] = []
+        if let g = table(root, "generators", "generators") {
+            warnUnknown(g, "generators", ["inputs"])
+            generatorInputs = strings(g, "inputs", "generators.inputs") ?? []
+        }
+
+        var modules: (name: String, tier: String)[>..] = []
+        if let m = table(root, "modules", "modules") {
+            for key in m.keys {
+                if let tier = string(m, key, "modules.\(key)") {
+                    if tier == "core" || tier == "extension" {
+                        modules.append((name: key, tier: tier))
+                    } else {
+                        error(m, key, "modules.\(key)", "a module's tier is \"core\" or \"extension\", not \"\(tier)\"")
+                    }
+                }
+            }
+        }
+
+        var platforms: Dictionary<String, OsVersion> = [:]
+        if let platformTable = table(root, "platforms", "platforms") {
+            for key in platformTable.keys {
+                guard let written = string(platformTable, key, "platforms.\(key)") else {
+                    continue
+                }
+
+                if !OsVersions.hasVersions(key) {
+                    error(platformTable, key, "platforms.\(key)", "a package names the oldest version of macos, ios, windows or android it is for: the other systems have no versions")
+                } else {
+                    let (problem, version) = MinimumOs.check(key, written, "platforms.\(key)")
+                    if let platformError = problem {
+                        error(platformTable, key, "platforms.\(key)", platformError)
+                    } else {
+                        platforms[key] = version!
+                    }
+                }
+            }
+        }
+
+        if !errors.isEmpty {
+            throw PackageError.manifest(errors)
         }
 
         let manifest = Manifest(file)
-        if let packageTable = root.get("package")?.table {
-            guard let name = packageTable.string("name") else {
-                return (none, "\(file): [package] has no name")
-            }
-
-            manifest.packageName = name
-            manifest.packageVersion = packageTable.string("version") ?? "0.0.0"
-        }
-
-        if let bins = root.get("bin"), bins.kind == "array" {
-            for item in bins.items {
-                guard let table = item.table, let name = table.string("name"), let path = table.string("path") else {
-                    return (none, "\(file): a [[bin]] has a name and a path")
-                }
-
-                manifest.bins.append(BinTarget(name: name, path: path))
-            }
-        }
-
-        if let library = root.get("lib")?.table {
-            manifest.libPath = library.string("path")
-            if let kind = library.string("kind") {
-                manifest.libKind = kind == "static" ? .Static : .Dynamic
-            }
-        }
-
-        if let workspace = root.get("workspace")?.table {
-            var members: String[>..] = []
-            if let listed = workspace.get("members"), listed.kind == "array" {
-                for member in listed.items {
-                    members.append(member.text)
-                }
-            }
-
-            manifest.workspaceMembers = members
-        }
-
-        if let generators = root.get("generators")?.table, let inputs = generators.get("inputs"), inputs.kind == "array" {
-            for input in inputs.items {
-                manifest.generatorInputs.append(input.text)
-            }
-        }
-
-        for section in ["dependencies", "dev-dependencies", "build-dependencies", "tools", "build"] {
-            if let table = root.get(section)?.table, !table.keys.isEmpty {
-                return (none, "\(file): [\(section)] is not read by this compiler yet (#496)")
-            }
-        }
-
-        return (manifest, none)
+        manifest.pkg = pkg
+        manifest.platforms = platforms
+        manifest.libPath = libPath
+        manifest.libKind = libKind
+        manifest.bins = bins
+        manifest.targets = targets
+        manifest.dependencies = dependencies
+        manifest.devDependencies = devDependencies
+        manifest.buildDependencies = buildDependencies
+        manifest.tools = tools
+        manifest.features = features
+        manifest.dev = dev
+        manifest.release = release
+        manifest.profiles = customProfiles
+        manifest.workspace = workspace
+        manifest.build = build
+        manifest.registryPath = registry
+        manifest.lints = lints
+        manifest.generatorInputs = generatorInputs
+        manifest.modules = modules
+        manifest.warnings = warnings
+        manifest.inheritsFromWorkspace = inherits
+        return manifest
     }
+
+    /// A value written '{ workspace = true }', or 'key.workspace = true'.
+    static fn isInherited(_ value: TomlValue) -> Bool {
+        if value.isTable && value.count == 1, let flag = value.get("workspace"), flag.isBoolean && flag.boolean {
+            return true
+        }
+
+        return false
+    }
+
+    /// '[package]' with each 'key.workspace = true' replaced by the
+    /// workspace's '[workspace.package]' value for the key.
+    fn inherited(_ table: TomlValue) -> TomlValue {
+        if !table.keys.contains(where: { ManifestReader.isInherited(table.get($0)!) }) {
+            return table
+        }
+
+        let resolved = TomlValue.table(table.position)
+        for key in table.keys {
+            let value = table.get(key)!
+            if !ManifestReader.isInherited(value) {
+                resolved.add(key, value, table.keyPosition(key))
+                continue
+            }
+
+            inherits = true
+            if let from = inheritance, let shared = from.workspace.pkg?.get(key) {
+                resolved.add(key, shared, table.keyPosition(key))
+            } else if let from = inheritance {
+                error(table, key, "package.\(key)", "takes its value from the workspace, and \(from.file) has no '\(key)' under [workspace.package]")
+            } else {
+                error(table, key, "package.\(key)", "takes its value from the workspace, but no workspace above lists this package as a member")
+            }
+        }
+
+        return resolved
+    }
+
+    fn table(_ parent: TomlValue, _ key: String, _ path: String) -> TomlValue? {
+        guard let value = parent.get(key) else {
+            return none
+        }
+
+        if value.isTable {
+            return value
+        }
+
+        error(parent, key, path, "must be a table, not \(value.kindName)")
+        return none
+    }
+
+    fn string(_ table: TomlValue, _ key: String, _ path: String) -> String? {
+        guard let value = table.get(key) else {
+            return none
+        }
+
+        if value.isString {
+            return value.text
+        }
+
+        error(table, key, path, "must be a string, not \(value.kindName)")
+        return none
+    }
+
+    fn bool(_ table: TomlValue, _ key: String, _ path: String) -> Bool? {
+        guard let value = table.get(key) else {
+            return none
+        }
+
+        if value.isBoolean {
+            return value.boolean
+        }
+
+        error(table, key, path, "must be true or false, not \(value.kindName)")
+        return none
+    }
+
+    fn strings(_ table: TomlValue, _ key: String, _ path: String) -> String[>..]? {
+        guard let value = table.get(key) else {
+            return none
+        }
+
+        if value.isArray && !value.items.contains(where: { !$0.isString }) {
+            return value.items.map { $0.text }
+        }
+
+        error(table, key, path, "must be an array of strings")
+        return none
+    }
+
+    fn readPackage(_ table: TomlValue) -> PackageInfo? {
+        for key in table.keys {
+            if key == "name" || Manifest.packageSettings.contains(key) {
+                continue
+            }
+
+            if key == "categories" {
+                warn(table, key, "package.\(key)", "there are no registry categories: say what the package is about with 'keywords'; ignored")
+            } else if key == "homepage" || key == "documentation" {
+                warn(table, key, "package.\(key)", "the registry records a package's 'repository' and nothing else to link to; ignored")
+            } else {
+                warn(table, key, "package.\(key)", "unknown key, ignored")
+            }
+        }
+
+        let name = string(table, "name", "package.name")
+        if name == none && table.get("name") == none {
+            error(table, "package", "package.name", "a package needs a name")
+        } else if let written = name, !Manifest.isValidPackageName(written) {
+            error(table, "name", "package.name", "'\(written)' is not a package name: lower-case letters, digits, '-' and '_', starting with a letter, optionally 'org/name'")
+        }
+
+        let versionText = string(table, "version", "package.version")
+        var version: SemVersion? = none
+        if versionText == none && table.get("version") == none {
+            error(table, "package", "package.version", "a package needs a version")
+        } else if let text = versionText {
+            let (parsed, problem) = SemVersion.parse(text)
+            if let v = parsed {
+                version = v
+            } else {
+                error(table, "version", "package.version", "'\(text)' is not a semantic version: \(problem)")
+            }
+        }
+
+        let edition = string(table, "edition", "package.edition") ?? Manifest.defaultEdition
+        if edition.count != 4 || !SemVersion.allDigits(edition) {
+            error(table, "edition", "package.edition", "'\(edition)' is not an edition: an edition is a year, like \"\(Manifest.defaultEdition)\"")
+        }
+
+        let authors = strings(table, "authors", "package.authors") ?? []
+        let license = string(table, "license", "package.license")
+        let description = string(table, "description", "package.description")
+        let repository = string(table, "repository", "package.repository")
+        let readme = string(table, "readme", "package.readme")
+        if let readmePath = readme, !ManifestReader.isRelativeWithin(readmePath) {
+            error(table, "readme", "package.readme", "'\(readmePath)' is not a path inside the package")
+        }
+
+        let keywords = strings(table, "keywords", "package.keywords") ?? []
+        for keyword in keywords {
+            if !Manifest.isLowerName(keyword, maximum: 24) {
+                error(table, "keywords", "package.keywords", "'\(keyword)' is not a keyword: lower-case letters, digits, '-' and '_', starting with a letter, at most 24 characters")
+            }
+        }
+
+        if keywords.count > 5 {
+            error(table, "keywords", "package.keywords", "a package has at most 5 keywords, and this one has \(keywords.count)")
+        }
+
+        let include = patterns(table, "include")
+        let exclude = patterns(table, "exclude")
+        let publish = bool(table, "publish", "package.publish") ?? true
+        guard let packageName = name, let packageVersion = version else {
+            return none
+        }
+
+        var info = PackageInfo(name: packageName, version: packageVersion, edition: edition, authors: authors, license: license, description: description, repository: repository)
+        info.readme = readme
+        info.keywords = keywords
+        info.include = include
+        info.exclude = exclude
+        info.publish = publish
+        return info
+    }
+
+    /// 'include' or 'exclude': globs of the package's files, each checked to be one.
+    fn patterns(_ table: TomlValue, _ key: String) -> String[>..] {
+        let patterns = strings(table, key, "package.\(key)") ?? []
+        for pattern in patterns {
+            if let problem = FileGlob.problem(pattern) {
+                error(table, key, "package.\(key)", "'\(pattern)': \(problem)")
+            }
+        }
+
+        return patterns
+    }
+
+    static fn isRelativeWithin(_ path: String) -> Bool =>
+        !path.isEmpty && !FileGlob.isRooted(path) && !SemVersion.splitAll(path.replacing("\\", with: "/"), '/').contains("..")
+
+    fn readWorkspace(_ table: TomlValue) -> WorkspaceSpec {
+        for key in table.keys {
+            if key == "members" || key == "exclude" || key == "package" || key == "dependencies" {
+                continue
+            }
+
+            if key == "metadata" {
+                warn(table, key, "workspace.\(key)", "nothing reads workspace metadata; ignored")
+            } else if key == "resolver" {
+                // Cargo's resolver = "2": there is one way to resolve.
+                warn(table, key, "workspace.\(key)", "there is one resolver, PubGrub with features unified across the graph (docs/05 §5.3); ignored")
+            } else {
+                warn(table, key, "workspace.\(key)", "unknown key, ignored")
+            }
+        }
+
+        // What members may take: the [package] keys, each as its own
+        // [package] would have it, and dependencies as a member writes them.
+        let pkg = self.table(table, "package", "workspace.package")
+        if let shared = pkg {
+            for key in shared.keys {
+                if !Manifest.packageSettings.contains(key) {
+                    error(shared, key, "workspace.package.\(key)", key == "name" ? "each member names itself; a name cannot be shared" : "is not a setting members can take from the workspace")
+                }
+            }
+
+            if let version = shared.get("version"), version.isString {
+                let (_, problem) = SemVersion.parse(version.text)
+                if !problem.isEmpty {
+                    error(shared, "version", "workspace.package.version", "'\(version.text)' is not a semantic version: \(problem)")
+                }
+            }
+        }
+
+        let dependencies = readDependencies(table, "dependencies", fullName: "workspace.dependencies")
+        for dependency in dependencies {
+            if dependency.optional {
+                error(table, "dependencies", "workspace.dependencies.\(dependency.name)", "whether a dependency is optional is the member's to say")
+            }
+        }
+
+        let spec = WorkspaceSpec(strings(table, "members", "workspace.members") ?? [], strings(table, "exclude", "workspace.exclude") ?? [])
+        spec.pkg = pkg
+        spec.dependencies = dependencies
+        return spec
+    }
+
+    static var conditionMessage: String => "is not a condition: os(macos), os(linux), os(windows), os(wasi), os(browser), arch(arm64), arch(x64) or arch(wasm32)"
+
+    fn readDependencies(_ root: TomlValue, _ section: String, fullName given: String? = none, tools: Bool = false) -> DependencySpec[>..] {
+        var result: DependencySpec[>..] = []
+        let fullName = given ?? section
+        guard let dependencyTable = table(root, section, fullName) else {
+            return result
+        }
+
+        for name in dependencyTable.keys {
+            let value = dependencyTable.get(name)!
+            let path = "\(fullName).\(name)"
+            let line = dependencyTable.keyPosition(name).line
+            if !Manifest.isValidPackageName(name) {
+                error(dependencyTable, name, path, "'\(name)' is not a package name")
+                continue
+            }
+
+            if value.isString {
+                if let requirement = self.requirement(value.text, value, path) {
+                    result.append(DependencySpec(name: name, version: requirement, path: none, git: none, optional: false, defaultFeatures: true, features: [], line: line, executables: tools ? [] : none))
+                }
+
+                continue
+            }
+
+            if !value.isTable {
+                error(dependencyTable, name, path, "must be a version requirement or a table, not \(value.kindName)")
+                continue
+            }
+
+            let detail = value
+            if let flag = detail.get("workspace"), flag.isBoolean && flag.boolean && fullName != "workspace.dependencies" {
+                if let inherited = inherit(dependencyTable, name, path, detail, line) {
+                    result.append(inherited)
+                }
+
+                continue
+            }
+
+            var known: String[>..] = ["version", "path", "git", "tag", "branch", "rev", "optional", "default-features", "features", "when"]
+            if tools {
+                known.append("executables")
+            }
+
+            for key in detail.keys {
+                if known.contains(key) {
+                    continue
+                }
+
+                var message = "unknown key in a dependency"
+                if key == "package" {
+                    // Code imports a package's modules and never names the
+                    // package, so a second name for it would mean nothing.
+                    message = "a dependency cannot be renamed: code imports its modules, not its name, so the key must be the package's name"
+                } else if key == "registry" {
+                    message = "every dependency comes from the workspace's registry ([registry] path, else $SABLE_REGISTRY); naming another one is not supported"
+                } else if key == "workspace" {
+                    message = fullName == "workspace.dependencies" ? "a workspace's own dependency cannot take itself from the workspace" : "takes the dependency from the workspace only as 'workspace = true'"
+                }
+
+                error(detail, key, "\(path).\(key)", message)
+            }
+
+            let versionText = string(detail, "version", "\(path).version")
+            var version: VersionReq? = none
+            if let text = versionText {
+                version = requirement(text, detail.get("version")!, "\(path).version")
+            }
+
+            let dependencyPath = string(detail, "path", "\(path).path")
+            let git = string(detail, "git", "\(path).git")
+            if versionText == none && dependencyPath == none && git == none && !detail.keys.contains(where: { $0 == "version" || $0 == "path" || $0 == "git" }) {
+                error(dependencyTable, name, path, "a dependency needs a version, a path or a git repository")
+            }
+
+            var reference: GitReference? = none
+            for kind in ["tag", "branch", "rev"] {
+                guard let referenced = string(detail, kind, "\(path).\(kind)") else {
+                    continue
+                }
+
+                if git == none {
+                    error(detail, kind, "\(path).\(kind)", "'\(kind)' says which commit of a git dependency to use, and this one has no 'git'")
+                } else if let already = reference {
+                    error(detail, kind, "\(path).\(kind)", "a git dependency takes one of 'tag', 'branch' and 'rev', and this one already has '\(already.kind)'")
+                } else if referenced.isEmpty {
+                    error(detail, kind, "\(path).\(kind)", "'\(kind)' cannot be empty")
+                } else {
+                    reference = GitReference(kind: kind, value: referenced)
+                }
+            }
+
+            if let url = git {
+                if dependencyPath != none {
+                    error(detail, "git", "\(path).git", "a dependency comes from a path or from git, not both")
+                } else if !GitSource.isUrl(url) {
+                    error(detail, "git", "\(path).git", "'\(url)' is not a git repository: a URL (https://, ssh://, git://, file://) or user@host:path")
+                }
+            }
+
+            let when = string(detail, "when", "\(path).when")
+            if let condition = when, !DependencyCondition.isValid(condition) {
+                error(detail, "when", "\(path).when", "'\(condition)' \(ManifestReader.conditionMessage)")
+            }
+
+            let optional = bool(detail, "optional", "\(path).optional") ?? false
+            let defaultFeatures = bool(detail, "default-features", "\(path).default-features") ?? true
+            let features = strings(detail, "features", "\(path).features") ?? []
+            let executables: String[>..]? = tools ? strings(detail, "executables", "\(path).executables") ?? [] : none
+            result.append(DependencySpec(name: name, version: version, path: dependencyPath, git: git, optional: optional, defaultFeatures: defaultFeatures, features: features, line: line, when: when, reference: reference, executables: executables))
+        }
+
+        return result
+    }
+
+    /// 'name = { workspace = true }': the workspace's dependency of that
+    /// name, its path made relative to this manifest. The member may add
+    /// features, say it is optional, and say when it applies.
+    fn inherit(_ table: TomlValue, _ name: String, _ path: String, _ detail: TomlValue, _ line: Int) -> DependencySpec? {
+        inherits = true
+        for key in detail.keys {
+            if key != "workspace" && key != "features" && key != "optional" && key != "when" {
+                error(detail, key, "\(path).\(key)", "comes from the workspace, which says '\(key)' for it")
+            }
+        }
+
+        guard let from = inheritance else {
+            error(table, name, path, "takes the dependency from the workspace, but no workspace above lists this package as a member")
+            return none
+        }
+
+        guard let shared = from.workspace.dependencies.first(where: { $0.name == name }) else {
+            error(table, name, path, "takes the dependency from the workspace, and \(from.file) has no '\(name)' under [workspace.dependencies]")
+            return none
+        }
+
+        let directory = Path.directory(NativeBuild.fullPath(file))
+        var relocated: String? = none
+        if let sharedPath = shared.path {
+            let target = NativeBuild.fullPath(Path.join(from.directory, sharedPath))
+            relocated = Workspace.relativePath(target, directory)
+        }
+
+        let when = string(detail, "when", "\(path).when") ?? shared.when
+        if let condition = when, !DependencyCondition.isValid(condition) {
+            error(detail, "when", "\(path).when", "'\(condition)' \(ManifestReader.conditionMessage)")
+        }
+
+        var made = shared
+        made.path = relocated
+        made.optional = bool(detail, "optional", "\(path).optional") ?? false
+        var features = shared.features
+        for feature in strings(detail, "features", "\(path).features") ?? [] {
+            if !features.contains(feature) {
+                features.append(feature)
+            }
+        }
+
+        made.features = features
+        made.line = line
+        made.when = when
+        return made
+    }
+
+    fn requirement(_ text: String, _ value: TomlValue, _ path: String) -> VersionReq? {
+        let (requirement, problem) = VersionReq.parse(text)
+        if let found = requirement {
+            return found
+        }
+
+        errorAt(value, path, problem)
+        return none
+    }
+
+    fn readFeatures(_ root: TomlValue, _ dependencies: DependencySpec[>..]) -> Dictionary<String, String[>..]> {
+        var features: Dictionary<String, String[>..]> = [:]
+        guard let featureTable = table(root, "features", "features") else {
+            return features
+        }
+
+        for name in featureTable.keys {
+            let path = "features.\(name)"
+            if !Manifest.isFeatureName(name) {
+                error(featureTable, name, path, "'\(name)' is not a feature name")
+                continue
+            }
+
+            if let values = strings(featureTable, name, path) {
+                features[name] = values
+            }
+        }
+
+        // What each feature turns on must exist.
+        var optional = Set<String>()
+        var all = Set<String>()
+        for dependency in dependencies {
+            all.insert(dependency.name)
+            if dependency.optional {
+                optional.insert(dependency.name)
+            }
+        }
+
+        for (name, values) in features {
+            for value in values {
+                let path = "features.\(name)"
+                if value.hasPrefix("dep:") {
+                    let named = String(value.dropFirst(4))
+                    if !optional.contains(named) {
+                        error(featureTable, name, path, all.contains(named) ? "'\(value)' names a dependency that is not optional: mark it 'optional = true'" : "'\(value)' names no dependency")
+                    }
+                } else if let slash = SemVersion.indexOf(value, '/'), slash > 0 {
+                    var dependency = SemVersion.before(value, slash)
+                    while dependency.hasSuffix("?") {
+                        dependency = String(dependency.prefix(dependency.count - 1))
+                    }
+
+                    if !all.contains(dependency) {
+                        error(featureTable, name, path, "'\(value)' names no dependency '\(dependency)'")
+                    }
+                } else if features[value] == none && !optional.contains(value) {
+                    error(featureTable, name, path, "'\(value)' is neither a feature nor an optional dependency")
+                } else if value == name {
+                    error(featureTable, name, path, "the feature '\(name)' turns on itself")
+                }
+            }
+        }
+
+        return features
+    }
+
+    /// '[profile.dev]', '[profile.release]', and profiles of the package's
+    /// own, each of which 'inherits' dev's or release's settings.
+    fn readProfiles(_ root: TomlValue) -> (Profile, Profile, Dictionary<String, Profile>) {
+        var dev = Profile.dev
+        var release = Profile.release
+        var custom: Dictionary<String, Profile> = [:]
+        guard let profiles = table(root, "profile", "profile") else {
+            return (dev, release, custom)
+        }
+
+        var tables: (name: String, table: TomlValue)[>..] = []
+        for name in profiles.keys {
+            let value = profiles.get(name)!
+            if !value.isTable {
+                error(profiles, name, "profile.\(name)", "must be a table, not \(value.kindName)")
+            } else if name != "dev" && name != "release", let problem = ManifestReader.profileNameProblem(name) {
+                error(profiles, name, "profile.\(name)", problem)
+            } else {
+                tables.append((name: name, table: value))
+            }
+        }
+
+        // Dev and release first: the others start from them as written.
+        for entry in tables {
+            if entry.name != "dev" && entry.name != "release" {
+                continue
+            }
+
+            if entry.table.get("inherits") != none {
+                error(entry.table, "inherits", "profile.\(entry.name).inherits", "'\(entry.name)' is a profile of its own, and inherits nothing")
+            }
+
+            if entry.name == "dev" {
+                dev = readProfile(entry.table, dev)
+            } else {
+                release = readProfile(entry.table, release)
+            }
+        }
+
+        for entry in tables {
+            if entry.name == "dev" || entry.name == "release" {
+                continue
+            }
+
+            let name = entry.name
+            let profileTable = entry.table
+            var basis: Profile? = none
+            let written = string(profileTable, "inherits", "profile.\(name).inherits")
+            if written == "dev" {
+                basis = dev
+            } else if written == "release" {
+                basis = release
+            } else if written == none {
+                if profileTable.get("inherits") == none {
+                    errorAt(profileTable, "profile.\(name)", "a profile of the package's own says which it starts from: inherits = \"dev\" or \"release\"")
+                }
+            } else {
+                errorAt(profileTable.get("inherits")!, "profile.\(name).inherits", "a profile inherits \"dev\" or \"release\", not \"\(written)\"")
+            }
+
+            if var start = basis {
+                start.name = name
+                custom[name] = readProfile(profileTable, start)
+            }
+        }
+
+        return (dev, release, custom)
+    }
+
+    /// Why a profile of the package's own cannot be called 'name'; none
+    /// when it can.
+    static fn profileNameProblem(_ name: String) -> String? {
+        if !Manifest.isLowerName(name, maximum: Int.max) {
+            return "'\(name)' is not a profile name: lower-case letters, digits, '-' and '_', starting with a letter"
+        }
+
+        // Its output goes to target/<name>/, beside what these are.
+        if ["check", "doc", "harness", "coverage", "bench", "fuzz", "generated"].contains(name) {
+            return "'\(name)' is a directory of target/ already; call the profile something else"
+        }
+
+        return none
+    }
+
+    static fn written(_ value: TomlValue) -> String {
+        if value.isString {
+            return value.text
+        }
+
+        if value.isBoolean {
+            return value.boolean ? "true" : "false"
+        }
+
+        if value.isInteger {
+            return "\(value.integer)"
+        }
+
+        return value.kindName
+    }
+
+    fn readProfile(_ table: TomlValue, _ defaults: Profile) -> Profile {
+        var profile = defaults
+
+        // What the profile inherits was written too, for what it says it cannot do.
+        var recorded = defaults.recorded
+        for key in table.keys {
+            let value = table.get(key)!
+            let path = "profile.\(defaults.name).\(key)"
+            if key == "inherits" {
+                // Read by readProfiles.
+                continue
+            }
+
+            if key == "opt-level" {
+                if value.isInteger && value.integer >= 0 && value.integer <= 3 {
+                    profile.optLevel = ManifestReader.written(value)
+                } else if value.isString && (value.text == "s" || value.text == "z") {
+                    profile.optLevel = value.text
+                } else {
+                    errorAt(value, path, "must be 0, 1, 2, 3, \"s\" or \"z\"")
+                }
+            } else if key == "debug" {
+                if value.isBoolean {
+                    profile.debug = value.boolean
+                } else if value.isInteger && value.integer >= 0 && value.integer <= 2 {
+                    profile.debug = value.integer > 0
+                } else if value.isString && ["none", "line-tables-only", "limited", "full"].contains(value.text) {
+                    profile.debug = value.text != "none"
+                } else {
+                    errorAt(value, path, "must be true, false, 0, 1 or 2")
+                }
+
+                // DWARF is emitted whole or not at all: a part of it asked
+                // for is more than was asked for, said so.
+                if (value.isInteger && value.integer == 1) || (value.isString && (value.text == "line-tables-only" || value.text == "limited")) {
+                    warn(table, key, path, "debug information is emitted in full or not at all; built with all of it")
+                }
+            } else if key == "exclusivity" {
+                if value.isString && value.text == "checked" {
+                    profile.exclusivity = true
+                } else if value.isString && value.text == "unchecked" {
+                    profile.exclusivity = false
+                } else {
+                    errorAt(value, path, "must be \"checked\" or \"unchecked\"")
+                }
+            } else if ["overflow-checks", "arc-checks", "leak-check", "debug-assertions", "incremental", "rpath"].contains(key) {
+                if !value.isBoolean {
+                    errorAt(value, path, "must be true or false, not \(value.kindName)")
+                    continue
+                }
+
+                let flag = value.boolean
+                if key == "overflow-checks" {
+                    profile.overflowChecks = flag
+                } else if key == "arc-checks" {
+                    profile.arcChecks = flag
+                } else if key == "leak-check" {
+                    profile.leakCheck = flag
+                } else if key == "rpath" {
+                    profile.rpath = flag
+                } else if key == "debug-assertions" {
+                    profile.debugAssertionsSetting = flag
+                } else {
+                    profile.incremental = flag
+                }
+
+                recorded[key] = flag ? "true" : "false"
+            } else if key == "lto" {
+                if (value.isBoolean && !value.boolean) || (value.isString && value.text == "off") {
+                    profile.lto = .Off
+                } else if (value.isBoolean && value.boolean) || (value.isString && value.text == "fat") {
+                    profile.lto = .Fat
+                } else if value.isString && value.text == "thin" {
+                    profile.lto = .Thin
+                } else {
+                    errorAt(value, path, "must be true, false, \"fat\", \"thin\" or \"off\"")
+                }
+
+                recorded[key] = ManifestReader.written(value)
+            } else if key == "codegen-units" {
+                if value.isInteger && value.integer >= 1 && value.integer <= 256 {
+                    profile.codegenUnits = value.integer
+                } else {
+                    errorAt(value, path, "must be a whole number from 1 to 256")
+                }
+
+                recorded[key] = ManifestReader.written(value)
+
+                // The units a build compiles are its packages, however many
+                // there are (docs/05 §5.4): a count is not something it can
+                // follow, only 1, compile it whole.
+                if value.isInteger && value.integer > 1 && value.integer <= 256 {
+                    warn(table, key, path, "a build compiles one unit per package, or the program whole with codegen-units = 1; any other count has no effect")
+                }
+            } else if key == "panic" {
+                // A trap ends the program, as 'abort' says: there is no
+                // unwinding to ask for.
+                if value.isString && value.text == "unwind" {
+                    warn(table, key, path, "a trap always aborts the program; 'unwind' has no effect")
+                } else if !(value.isString && value.text == "abort") {
+                    errorAt(value, path, "must be \"abort\" or \"unwind\"")
+                }
+
+                recorded[key] = ManifestReader.written(value)
+            } else if key == "strip" {
+                if (value.isBoolean && !value.boolean) || (value.isString && value.text == "none") {
+                    profile.strip = .Nothing
+                } else if (value.isBoolean && value.boolean) || (value.isString && value.text == "symbols") {
+                    profile.strip = .Symbols
+                } else if value.isString && value.text == "debuginfo" {
+                    profile.strip = .DebugInfo
+                } else if value.isString && value.text == "local" {
+                    profile.strip = .Local
+                } else {
+                    errorAt(value, path, "must be true, false, \"none\", \"debuginfo\", \"local\" or \"symbols\"")
+                }
+
+                recorded[key] = ManifestReader.written(value)
+            } else {
+                warn(table, key, path, "unknown profile setting, ignored")
+            }
+        }
+
+        profile.recorded = recorded
+        return profile
+    }
+
+    fn readBuild(_ table: TomlValue) -> BuildSpec? {
+        warnUnknown(table, "build", ["script", "allow-net", "allow-exec", "allow-read", "allow-write"])
+        guard let script = string(table, "script", "build.script") else {
+            if table.get("script") == none {
+                error(table, "build", "build.script", "[build] needs a script")
+            }
+
+            return none
+        }
+
+        return BuildSpec(script: script, allowNet: bool(table, "allow-net", "build.allow-net") ?? false, allowExec: strings(table, "allow-exec", "build.allow-exec") ?? [], allowRead: strings(table, "allow-read", "build.allow-read") ?? [], allowWrite: strings(table, "allow-write", "build.allow-write") ?? [])
+    }
+}
+
+/// src/Sable.Driver/MinimumOs.cs: the oldest version of the target's system
+/// a build is for (docs/05 §5.2.12).
+struct MinimumOs {
+    /// Why 'written' is no minimum for 'os', and the version when it is one.
+    /// 'from' names where it was written, for the error.
+    static fn check(_ os: String, _ written: String, _ from: String) -> (String?, OsVersion?) {
+        guard let version = OsVersions.parse(written) else {
+            return ("\(from) is a version of one to three numbers, as \"14\" or \"10.0.19041\", not '\(written)'", none)
+        }
+
+        if !OsVersions.hasVersions(os) {
+            return ("\(from) is for a system with versions, macOS, iOS, Windows or Android, and this builds for \(os)", version)
+        }
+
+        if let oldest = OsVersions.defaultMinimum(os), version < oldest {
+            return ("\(from) is \(OsVersions.display(version)), and the standard library is for \(os) \(OsVersions.display(oldest)) and later", version)
+        }
+
+        return (none, version)
+    }
+}
+
+/// src/Sable.Driver/Packages/GitSource.cs, what a manifest needs of it:
+/// whether text is a git repository's URL.
+///
+/// TODO(#496): not ported: fetching and checking out git dependencies
+/// (GitSource, GitCheckout); a git dependency is refused when the graph is
+/// resolved.
+struct GitSource {
+    static var urlPattern: Regex => try! Regex(#"^((https?|ssh|git|file)://\S+|[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:\S+)$"#)
+
+    static fn isUrl(_ text: String) -> Bool => GitSource.urlPattern.isMatch(text)
 }

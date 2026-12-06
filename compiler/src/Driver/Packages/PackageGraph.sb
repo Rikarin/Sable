@@ -1,0 +1,897 @@
+module Main
+
+// src/Sable.Driver/Packages/PackageGraph.cs: a workspace with its
+// dependencies resolved, the lock file brought up to date, and every
+// package's source on disk — what a build compiles. Features are packages
+// of their own to the resolver ('name[feature]'), so PubGrub resolves and
+// unifies them like anything else.
+//
+// TODO(#496): not ported: git dependencies (GitSource: refused, saying
+// so), registry packages' sources (SourceStore.Fetch and Present: a graph
+// that needs one is refused, see Registry.sb), '--offline'.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+/// Where package commands find the registry and the cache.
+struct PackageEnvironment {
+    /// '$SABLE_HOME': the directory the cache, the key and the credentials are in.
+    static var home: String => NativeBuild.sableHome
+
+    /// '$SABLE_REGISTRY', else '$SABLE_HOME/registry'.
+    static var registryDirectory: String {
+        get {
+            if let registry = Environment.variable("SABLE_REGISTRY"), !registry.isEmpty {
+                return registry
+            }
+
+            return Path.join(PackageEnvironment.home, "registry")
+        }
+    }
+
+    /// The registry a workspace uses: its '[registry] path', else this
+    /// environment's.
+    static fn registryFor(_ workspace: Workspace) -> any PackageRegistry {
+        if let path = workspace.rootManifest.registryPath {
+            if path.hasPrefix("http://") || path.hasPrefix("https://") {
+                return UnportedRegistry(location: path)
+            }
+
+            return UnportedRegistry(location: NativeBuild.fullPath(Path.join(workspace.root, path)))
+        }
+
+        return UnportedRegistry(location: PackageEnvironment.registryDirectory)
+    }
+}
+
+/// Which features to turn on in the packages being built ('--features',
+/// '--no-default-features', '--all-features').
+struct FeatureRequest {
+    var features: String[>..] = []
+    var noDefaultFeatures: Bool = false
+    var allFeatures: Bool = false
+}
+
+/// What a build is for, as '#if' names it.
+struct BuildTargetName {
+    let os: String
+    let arch: String
+}
+
+/// How to resolve.
+struct ResolveOptions {
+    var features: FeatureRequest? = none
+
+    /// None to keep the lock file's versions where they fit; empty to
+    /// re-resolve everything; else the packages to re-resolve.
+    var update: Set<String>? = none
+
+    /// Fail rather than change the lock file.
+    var locked: Bool = false
+
+    /// The members being built, whose features 'features' selects; none for all.
+    var packages: String[>..]? = none
+
+    /// What is built for; none for this machine.
+    var target: BuildTargetName? = none
+}
+
+/// A package a build uses, at the version chosen, with the features turned
+/// on and where its source is.
+final class ResolvedPackage {
+    let pkg: LocalPackage
+    let isLocal: Bool
+    let checksum: String?
+
+    /// The features turned on, sorted.
+    let features: String[>..]
+    let dependencies: String[>..]
+    let devDependencies: String[>..]
+
+    /// What its build script is compiled with (docs/05 §5.6).
+    var buildDependencies: String[>..] = []
+
+    /// The packages whose executables it runs as tools.
+    var tools: String[>..] = []
+
+    init(_ pkg: LocalPackage, _ isLocal: Bool, _ checksum: String?, _ features: String[>..], _ dependencies: String[>..], _ devDependencies: String[>..]) {
+        self.pkg = pkg
+        self.isLocal = isLocal
+        self.checksum = checksum
+        var sorted = features
+        sorted.sort()
+        self.features = sorted
+        self.dependencies = dependencies
+        self.devDependencies = devDependencies
+    }
+
+    var name: String => pkg.name
+    var version: SemVersion => pkg.version
+}
+
+/// What a package's build script left for its build: the Sable it wrote,
+/// and what the link needs (BuildScripts.cs).
+struct BuildScriptOutput {
+    let outDirectory: String
+    let sources: String[>..]
+    let linkArguments: String[>..]
+    let fingerprint: String
+}
+
+final class PackageGraph {
+    let workspace: Workspace
+
+    /// What the packages are built for; none for this machine.
+    let target: BuildTargetName?
+
+    /// The packages, by name: members, path dependencies and registry packages.
+    let packages: Dictionary<String, ResolvedPackage>
+
+    let lock: LockFile
+
+    /// What the packages' build scripts left, by package.
+    var buildOutputs: Dictionary<String, BuildScriptOutput> = [:]
+
+    init(_ workspace: Workspace, _ packages: Dictionary<String, ResolvedPackage>, _ lock: LockFile, _ target: BuildTargetName?) {
+        self.workspace = workspace
+        self.packages = packages
+        self.lock = lock
+        self.target = target
+    }
+
+    /// The name a resolution gives the workspace when it has several members.
+    static var workspaceRoot: String => "(workspace)"
+
+    /// A package's library files: its own, then what its build script wrote.
+    fn librarySources(_ pkg: ResolvedPackage) -> String[>..] {
+        var files = pkg.pkg.librarySources()
+        if let output = buildOutputs[pkg.name] {
+            files.append(contentsOf: output.sources)
+        }
+
+        return files
+    }
+
+    /// What linking 'member''s binaries needs from the build scripts of it
+    /// and its dependencies.
+    fn linkArguments(_ member: String) -> String[>..] {
+        var arguments: String[>..] = []
+        for pkg in closure(member) {
+            if let output = buildOutputs[pkg.name] {
+                for argument in output.linkArguments {
+                    if !arguments.contains(argument) {
+                        arguments.append(argument)
+                    }
+                }
+            }
+        }
+
+        return arguments
+    }
+
+    /// Resolves a workspace: brings 'sable.lock' up to date (writing it when
+    /// it changed), chooses the features to build with, and finds each
+    /// package's source.
+    static fn resolve(_ workspace: Workspace, _ options: ResolveOptions = ResolveOptions()) throws(PackageError) -> PackageGraph {
+        let previous = try LockFile.load(workspace.lockPath)
+        let locals = try workspace.localPackages()
+        try PackageGraph.refuseGit(workspace, locals)
+        let registry = PackageEnvironment.registryFor(workspace)
+        let source = GraphSource(workspace, locals.packages, registry, previous)
+
+        // The lock file holds what every feature of every member could need.
+        var preferred: Dictionary<String, SemVersion> = [:]
+        if let held = previous {
+            for pkg in held.packages {
+                if let update = options.update {
+                    if !update.isEmpty && !update.contains(pkg.name) {
+                        preferred[pkg.name] = pkg.version
+                    }
+                } else {
+                    preferred[pkg.name] = pkg.version
+                }
+            }
+        }
+
+        var everything: (member: LocalPackage, features: String[>..])[>..] = []
+        for member in workspace.members {
+            everything.append((member: member, features: PackageGraph.allFeatures(member)))
+        }
+
+        let first = source.setRoot(everything)
+        var root = first.0
+        var rootVersion = first.1
+        var full: Dictionary<String, SemVersion> = [:]
+        do {
+            full = try PackageGraph.resolveWithWeakFeatures(source, root, rootVersion, preferred)
+        } catch {
+            if error.isResolution && !registry.isAvailable {
+                throw PackageError.resolution("\(error.message)\nnote: \(registry.whyUnavailable), so only versions in the cache and vendor/ were considered\n")
+            }
+
+            throw error
+        }
+
+        let lockFile = try source.lockFor(full)
+        let text = lockFile.write()
+        if previous == none || previous.write() != text {
+            if options.locked {
+                throw PackageError("\(Workspace.lockName) needs to change, and --locked forbids it: run 'sable update' or build without --locked")
+            }
+
+            do {
+                try File.write(workspace.lockPath, text)
+            } catch {
+                throw PackageError("\(workspace.lockPath): \(error)")
+            }
+        }
+
+        // The build itself: the features asked for, at the versions locked.
+        var selected: String[>..] = []
+        if let names = options.packages {
+            for name in names {
+                selected.append((try workspace.member(name)).name)
+            }
+        } else {
+            selected = workspace.members.map { $0.name }
+        }
+
+        let request = options.features ?? FeatureRequest()
+        var requests: (member: LocalPackage, features: String[>..])[>..] = []
+        for member in workspace.members {
+            requests.append((member: member, features: try PackageGraph.requested(member, selected.contains(member.name) ? request : FeatureRequest())))
+        }
+
+        let second = source.setRoot(requests)
+        root = second.0
+        rootVersion = second.1
+        var locked: Dictionary<String, SemVersion> = [:]
+        for pkg in lockFile.packages {
+            locked[pkg.name] = pkg.version
+        }
+
+        let build = try PackageGraph.resolveWithWeakFeatures(source, root, rootVersion, locked)
+        let target = options.target ?? BuildTargetName(os: Library.hostOs(), arch: Library.hostArch())
+        return PackageGraph(workspace, try source.packages(build, target), lockFile, options.target)
+    }
+
+    /// A git dependency of any package on disk: refused, saying so.
+    static fn refuseGit(_ workspace: Workspace, _ locals: (names: String[>..], packages: Dictionary<String, LocalPackage>)) throws(PackageError) {
+        for name in locals.names {
+            let pkg = locals.packages[name]!
+            let manifest = pkg.manifest
+            var dependencies = manifest.dependencies
+            if workspace.members.contains(where: { $0.name == name }) {
+                dependencies.append(contentsOf: manifest.devDependencies)
+            }
+
+            dependencies.append(contentsOf: manifest.buildDependencies)
+            dependencies.append(contentsOf: manifest.tools)
+            for dependency in dependencies {
+                if let url = dependency.git {
+                    throw PackageError("\(pkg.manifestPath):\(dependency.line): dependency '\(dependency.name)': git dependencies (\(url)) are not fetched by this compiler yet (#496)")
+                }
+            }
+        }
+    }
+
+    /// Resolves, then turns on what weak features ('dep?/feature') ask of
+    /// the dependencies that ended up on, and resolves again, until there
+    /// are none left to turn on.
+    static fn resolveWithWeakFeatures(_ source: GraphSource, _ root: String, _ rootVersion: SemVersion, _ preferred: Dictionary<String, SemVersion>) throws(PackageError) -> Dictionary<String, SemVersion> {
+        while true {
+            let decisions = try Resolver.resolve(source, root, rootVersion, preferred)
+            let weakened = try source.weakFeatures(decisions)
+            if weakened.isEmpty {
+                return decisions
+            }
+
+            source.weakened.append(contentsOf: weakened)
+        }
+    }
+
+    /// Every feature a package has: those it declares, and its optional
+    /// dependencies' implicit ones.
+    static fn allFeatures(_ pkg: LocalPackage) -> String[>..] {
+        let manifest = pkg.manifest
+        var features: String[>..] = []
+        for (name, _) in manifest.features {
+            features.append(name)
+        }
+
+        for dependency in manifest.dependencies {
+            if !dependency.optional || manifest.features[dependency.name] != none {
+                continue
+            }
+
+            var named = false
+            for (_, values) in manifest.features {
+                if values.contains("dep:\(dependency.name)") {
+                    named = true
+                }
+            }
+
+            if !named {
+                features.append(dependency.name)
+            }
+        }
+
+        return features
+    }
+
+    static fn requested(_ pkg: LocalPackage, _ request: FeatureRequest) throws(PackageError) -> String[>..] {
+        if request.allFeatures {
+            return PackageGraph.allFeatures(pkg)
+        }
+
+        for feature in request.features {
+            if pkg.manifest.features[feature] == none && !pkg.manifest.dependencies.contains(where: { $0.optional && $0.name == feature }) {
+                throw PackageError("\(pkg.name) has no feature '\(feature)'")
+            }
+        }
+
+        var features = request.features
+        if !request.noDefaultFeatures {
+            features.append("default")
+        }
+
+        return features
+    }
+
+    /// The packages a member needs to build, itself first, then each
+    /// dependency after everything that depends on it.
+    fn closure(_ member: String, dev: Bool = false) -> ResolvedPackage[>..] {
+        var order: ResolvedPackage[>..] = []
+        var seen = Set<String>()
+        visit(member, member, dev, &order, &seen)
+        order.reverse()
+        return order
+    }
+
+    fn visit(_ name: String, _ member: String, _ dev: Bool, _ order: inout ResolvedPackage[>..], _ seen: inout Set<String>) {
+        if seen.contains(name) {
+            return
+        }
+
+        seen.insert(name)
+        let pkg = packages[name]!
+        var dependencies = pkg.dependencies
+        if dev && name == member {
+            dependencies.append(contentsOf: pkg.devDependencies)
+        }
+
+        for dependency in dependencies {
+            visit(dependency, member, dev, &order, &seen)
+        }
+
+        order.append(pkg)
+    }
+
+    /// The libraries 'package''s build script is compiled with: its
+    /// build-dependencies and theirs.
+    fn buildClosure(_ pkg: String) -> ResolvedPackage[>..] {
+        var result: ResolvedPackage[>..] = []
+        for dependency in packages[pkg]!.buildDependencies {
+            for found in closure(dependency) {
+                if !result.contains(where: { $0.name == found.name }) {
+                    result.append(found)
+                }
+            }
+        }
+
+        return result
+    }
+}
+
+/// A version's dependencies and features, from whichever place knows them.
+struct PackageSpec {
+    let normal: DependencySpec[>..]
+    let dev: DependencySpec[>..]
+    let features: Dictionary<String, String[>..]>
+    var build: DependencySpec[>..] = []
+    var tools: DependencySpec[>..] = []
+}
+
+/// What the resolver sees: the workspace's own packages, and the
+/// registry's. A feature is a package of its own, 'name[feature]', which
+/// depends on its package at the same version and on whatever the feature
+/// turns on.
+final class GraphSource: PackageSource {
+    let workspace: Workspace
+    let locals: Dictionary<String, LocalPackage>
+    let registry: any PackageRegistry
+    let previous: LockFile?
+    var entryCache: Dictionary<String, IndexEntry[>..]> = [:]
+    var members = Set<String>()
+    var root: String = ""
+    var rootVersion: SemVersion = SemVersion(0, 0, 0)
+    var rootDependencies: (pkg: String, requirement: VersionReq)[>..] = []
+    var weakened: (pkg: String, requirement: VersionReq)[>..] = []
+
+    init(_ workspace: Workspace, _ locals: Dictionary<String, LocalPackage>, _ registry: any PackageRegistry, _ previous: LockFile?) {
+        self.workspace = workspace
+        self.locals = locals
+        self.registry = registry
+        self.previous = previous
+        for member in workspace.members {
+            members.insert(member.name)
+        }
+    }
+
+    /// Makes the resolution's root: the lone member itself, or a workspace
+    /// root depending on every member.
+    fn setRoot(_ given: (member: LocalPackage, features: String[>..])[>..]) -> (String, SemVersion) {
+        weakened = []
+        if given.count == 1 && !workspace.isWorkspace {
+            let single = given[0].member
+            root = single.name
+            rootVersion = single.version
+            let spec = GraphSource.specOf(single)
+            var all = spec.normal
+            all.append(contentsOf: spec.dev)
+            all.append(contentsOf: spec.build)
+            all.append(contentsOf: spec.tools)
+            rootDependencies = GraphSource.expand(all.filter { !$0.optional })
+            for feature in given[0].features {
+                rootDependencies.append((pkg: GraphSource.featureId(single.name, feature), requirement: VersionReq.exactly(single.version)))
+            }
+        } else {
+            root = PackageGraph.workspaceRoot
+            rootVersion = SemVersion(0, 0, 0)
+            rootDependencies = []
+            for entry in given {
+                rootDependencies.append((pkg: entry.member.name, requirement: VersionReq.exactly(entry.member.version)))
+                for feature in entry.features {
+                    rootDependencies.append((pkg: GraphSource.featureId(entry.member.name, feature), requirement: VersionReq.exactly(entry.member.version)))
+                }
+            }
+        }
+
+        return (root, rootVersion)
+    }
+
+    static fn featureId(_ pkg: String, _ feature: String) -> String => "\(pkg)[\(feature)]"
+
+    static fn split(_ id: String) -> (name: String, feature: String?) {
+        guard let opening = SemVersion.indexOf(id, '[') else {
+            return (name: id, feature: none)
+        }
+
+        let rest = SemVersion.after(id, opening)
+        return (name: SemVersion.before(id, opening), feature: String(rest.prefix(rest.count - 1)))
+    }
+
+    /// A package as an explanation names it. Depending on 'x[default]' at
+    /// some versions is depending on 'x' at them, so it is called 'x'.
+    fn display(_ pkg: String) -> String {
+        if pkg == PackageGraph.workspaceRoot {
+            return "the workspace"
+        }
+
+        if pkg.hasSuffix("[default]") {
+            return String(pkg.prefix(pkg.count - "[default]".count))
+        }
+
+        return pkg
+    }
+
+    fn entries(_ name: String) throws(PackageError) -> IndexEntry[>..] {
+        if let known = entryCache[name] {
+            return known
+        }
+
+        let entries = registry.isAvailable ? try registry.entries(name) : []
+        entryCache[name] = entries
+        return entries
+    }
+
+    fn locked(_ name: String) -> LockedPackage? {
+        if let held = previous?.find(name), held.isRegistry {
+            return held
+        }
+
+        return none
+    }
+
+    fn exists(_ pkg: String) throws(PackageError) -> Bool {
+        let name = GraphSource.split(pkg).name
+        return pkg == root || locals[name] != none || !(try entries(name)).isEmpty || locked(name) != none
+    }
+
+    fn baseVersions(_ name: String) throws(PackageError) -> SemVersion[>..] {
+        if let local = locals[name] {
+            return [local.version]
+        }
+
+        let entries = try self.entries(name)
+        let held = locked(name)
+        if !entries.isEmpty {
+            // A yanked version stays usable by a lock file that already has it.
+            var versions: SemVersion[>..] = []
+            for entry in entries {
+                if !entry.yanked || (held != none && entry.version == held.version) {
+                    versions.append(entry.version)
+                }
+            }
+
+            return versions
+        }
+
+        // Offline: what the lock file holds, if its source is on disk.
+        // TODO(#496): SourceStore.Present (vendor/ and the cache).
+        return []
+    }
+
+    fn versions(_ pkg: String) throws(PackageError) -> SemVersion[>..] {
+        if pkg == root {
+            return [rootVersion]
+        }
+
+        let (name, feature) = GraphSource.split(pkg)
+        let versions = try baseVersions(name)
+        guard let wanted = feature, wanted != "default" else {
+            return versions
+        }
+
+        var having: SemVersion[>..] = []
+        for version in versions {
+            if GraphSource.hasFeature(try specOf(name, version), wanted) {
+                having.append(version)
+            }
+        }
+
+        return having
+    }
+
+    static fn hasFeature(_ spec: PackageSpec, _ feature: String) -> Bool {
+        if spec.features[feature] != none {
+            return true
+        }
+
+        if !spec.normal.contains(where: { $0.optional && $0.name == feature }) {
+            return false
+        }
+
+        for (_, values) in spec.features {
+            if values.contains("dep:\(feature)") {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    fn dependencies(_ pkg: String, _ version: SemVersion) throws(PackageError) -> (pkg: String, requirement: VersionReq)[>..] {
+        if pkg == root {
+            var all = rootDependencies
+            all.append(contentsOf: weakened)
+            return all
+        }
+
+        let (name, feature) = GraphSource.split(pkg)
+        let spec = try specOf(name, version)
+        guard let wanted = feature else {
+            var dependencies = spec.normal
+            dependencies.append(contentsOf: spec.build)
+            dependencies.append(contentsOf: spec.tools)
+            if members.contains(name) {
+                dependencies.append(contentsOf: spec.dev)
+            }
+
+            return GraphSource.expand(dependencies.filter { !$0.optional })
+        }
+
+        var result: (pkg: String, requirement: VersionReq)[>..] = [(pkg: name, requirement: VersionReq.exactly(version))]
+
+        // "default" when there is none, or an optional dependency's implicit feature.
+        let values = spec.features[wanted] ?? (wanted == "default" ? [] : ["dep:\(wanted)"])
+        for value in values {
+            result.append(contentsOf: GraphSource.featureDependencies(name, version, spec, value))
+        }
+
+        return result
+    }
+
+    static fn featureDependencies(_ name: String, _ version: SemVersion, _ spec: PackageSpec, _ value: String) -> (pkg: String, requirement: VersionReq)[>..] {
+        if value.hasPrefix("dep:") {
+            let wanted = String(value.dropFirst(4))
+            if let d = spec.normal.first(where: { $0.name == wanted }) {
+                return GraphSource.expand([d])
+            }
+
+            return []
+        }
+
+        if let slash = SemVersion.indexOf(value, '/'), slash > 0 {
+            let dependencyName = SemVersion.before(value, slash)
+            let subfeature = SemVersion.after(value, slash)
+
+            // "dep?/feature" is weak: it does not turn the dependency on, and
+            // turns the feature on only if something else does (weakFeatures).
+            if dependencyName.hasSuffix("?") {
+                return []
+            }
+
+            guard let dependency = spec.normal.first(where: { $0.name == dependencyName }) else {
+                return []
+            }
+
+            var result: (pkg: String, requirement: VersionReq)[>..] = dependency.optional ? GraphSource.expand([dependency]) : []
+            result.append((pkg: GraphSource.featureId(dependency.name, subfeature), requirement: dependency.requirement))
+            return result
+        }
+
+        if spec.features[value] != none {
+            return [(pkg: GraphSource.featureId(name, value), requirement: VersionReq.exactly(version))]
+        }
+
+        if let optional = spec.normal.first(where: { $0.name == value }), optional.optional {
+            return GraphSource.expand([optional])
+        }
+
+        return []
+    }
+
+    /// The features weak values ('dep?/feature') of the features on ask for,
+    /// of dependencies that are on, and that are not on yet.
+    fn weakFeatures(_ decisions: Dictionary<String, SemVersion>) throws(PackageError) -> (pkg: String, requirement: VersionReq)[>..] {
+        var needed: (pkg: String, requirement: VersionReq)[>..] = []
+        for (name, version) in GraphSource.real(decisions) {
+            let spec = try specOf(name, version)
+            var enabled: String[>..]? = none
+            for feature in GraphSource.featuresOf(name, decisions) {
+                guard let values = spec.features[feature] else {
+                    continue
+                }
+
+                for value in values {
+                    guard let slash = SemVersion.indexOf(value, '/'), slash >= 2 else {
+                        continue
+                    }
+
+                    let before = SemVersion.before(value, slash)
+                    if !before.hasSuffix("?") {
+                        continue
+                    }
+
+                    let dependency = String(before.prefix(before.count - 1))
+                    let id = GraphSource.featureId(dependency, SemVersion.after(value, slash))
+                    if enabled == none {
+                        enabled = try enabledDependencies(name, version, decisions, true)
+                    }
+
+                    if enabled!.contains(dependency) && decisions[id] == none && !needed.contains(where: { $0.pkg == id }) {
+                        needed.append((pkg: id, requirement: VersionReq.exactly(decisions[dependency]!)))
+                    }
+                }
+            }
+        }
+
+        return needed
+    }
+
+    /// A dependency as the resolver sees it: the package, its default
+    /// features, and the features asked of it.
+    static fn expand(_ dependencies: DependencySpec[>..]) -> (pkg: String, requirement: VersionReq)[>..] {
+        var result: (pkg: String, requirement: VersionReq)[>..] = []
+        for d in dependencies {
+            result.append((pkg: d.name, requirement: d.requirement))
+            if d.defaultFeatures {
+                result.append((pkg: GraphSource.featureId(d.name, "default"), requirement: d.requirement))
+            }
+
+            for feature in d.features {
+                result.append((pkg: GraphSource.featureId(d.name, feature), requirement: d.requirement))
+            }
+        }
+
+        return result
+    }
+
+    static fn specOf(_ pkg: LocalPackage) -> PackageSpec {
+        let manifest = pkg.manifest
+        return PackageSpec(normal: manifest.dependencies, dev: manifest.devDependencies, features: manifest.features, build: manifest.buildDependencies, tools: manifest.tools)
+    }
+
+    fn specOf(_ name: String, _ version: SemVersion) throws(PackageError) -> PackageSpec {
+        if let local = locals[name] {
+            return GraphSource.specOf(local)
+        }
+
+        // A registry package as the index says.
+        for entry in try entries(name) {
+            if entry.version == version {
+                return PackageSpec(normal: entry.specs("normal"), dev: entry.specs("dev"), features: entry.features, build: entry.specs("build"), tools: entry.specs("tool"))
+            }
+        }
+
+        // TODO(#496): a registry package as its manifest on disk says (SourceStore.Present).
+        throw PackageError("nothing is known of \(name) \(version.description)")
+    }
+
+    /// The lock file for a resolution: each real package, its source,
+    /// checksum and dependencies.
+    fn lockFor(_ decisions: Dictionary<String, SemVersion>) throws(PackageError) -> LockFile {
+        var packages: LockedPackage[>..] = []
+        for (name, version) in GraphSource.real(decisions) {
+            var dependencies: String[>..] = []
+            for dependency in try enabledDependencies(name, version, decisions, true, includeBuild: true) {
+                dependencies.append("\(dependency) \(decisions[dependency]!.description)")
+            }
+
+            if let local = locals[name] {
+                packages.append(LockedPackage(name: name, version: version, source: "path+\(workspace.relative(local.directory))", checksum: none, dependencies: dependencies))
+            } else {
+                var lockedChecksum: String? = none
+                if let held = locked(name), held.version == version {
+                    lockedChecksum = held.checksum
+                }
+
+                var checksum = lockedChecksum
+                for entry in try entries(name) {
+                    if entry.version == version {
+                        checksum = entry.checksum
+                        break
+                    }
+                }
+
+                if let expected = lockedChecksum, checksum != expected {
+                    throw PackageError("\(name) \(version.description) in the registry has checksum \(checksum ?? ""), but \(Workspace.lockName) has \(expected): the registry has been tampered with, or the lock file has")
+                }
+
+                packages.append(LockedPackage(name: name, version: version, source: "registry", checksum: checksum, dependencies: dependencies))
+            }
+        }
+
+        return LockFile(packages)
+    }
+
+    /// The real packages of a resolution, without features and the
+    /// workspace's root, in the order decided.
+    static fn real(_ decisions: Dictionary<String, SemVersion>) -> (String, SemVersion)[>..] {
+        var result: (String, SemVersion)[>..] = []
+        for (name, version) in decisions {
+            if !name.contains("[") && name != PackageGraph.workspaceRoot {
+                result.append((name, version))
+            }
+        }
+
+        return result
+    }
+
+    /// The features of 'name' a resolution turned on, in the order decided.
+    static fn featuresOf(_ name: String, _ decisions: Dictionary<String, SemVersion>) -> String[>..] {
+        var features: String[>..] = []
+        for (id, _) in decisions {
+            let (pkg, feature) = GraphSource.split(id)
+            if pkg == name, let on = feature, !features.contains(on) {
+                features.append(on)
+            }
+        }
+
+        return features
+    }
+
+    /// The dependencies a package has with the features chosen: its
+    /// required ones, and the optional ones its features turn on.
+    fn enabledDependencies(_ name: String, _ version: SemVersion, _ decisions: Dictionary<String, SemVersion>, _ includeDev: Bool, target: BuildTargetName? = none, includeBuild: Bool = false) throws(PackageError) -> String[>..] {
+        let spec = try specOf(name, version)
+
+        // A dependency whose 'when' names another platform is resolved and
+        // locked, so the lock is the same on every machine, but not built.
+        let applies = { (d: DependencySpec) -> Bool in
+            guard let built = target else {
+                return true
+            }
+
+            return d.appliesTo(built.os, built.arch)
+        }
+
+        var dependencies: String[>..] = []
+        for d in spec.normal {
+            if (!d.optional || decisions[d.name] != none) && applies(d) {
+                dependencies.append(d.name)
+            }
+        }
+
+        if includeDev && members.contains(name) {
+            for d in spec.dev {
+                if applies(d) {
+                    dependencies.append(d.name)
+                }
+            }
+        }
+
+        if includeBuild {
+            var others = spec.build
+            others.append(contentsOf: spec.tools)
+            for d in others {
+                if !d.optional && applies(d) {
+                    dependencies.append(d.name)
+                }
+            }
+        }
+
+        // An optional dependency counts only if one of this package's
+        // features turned it on.
+        var turnedOn = Set<String>()
+        for feature in GraphSource.featuresOf(name, decisions) {
+            let values = spec.features[feature] ?? ["dep:\(feature)"]
+            for value in values {
+                if value.hasPrefix("dep:") {
+                    turnedOn.insert(String(value.dropFirst(4)))
+                } else {
+                    turnedOn.insert(SemVersion.splitAll(value, '/')[0])
+                }
+            }
+        }
+
+        var all = spec.normal
+        all.append(contentsOf: spec.dev)
+        all.append(contentsOf: spec.build)
+        all.append(contentsOf: spec.tools)
+        var result: String[>..] = []
+        for d in dependencies {
+            if result.contains(d) || decisions[d] == none {
+                continue
+            }
+
+            let first = all.first(where: { $0.name == d })!
+            if !first.optional || turnedOn.contains(d) {
+                result.append(d)
+            }
+        }
+
+        result.sort()
+        return result
+    }
+
+    /// The packages of a build resolution, with their sources found and
+    /// their features chosen.
+    fn packages(_ decisions: Dictionary<String, SemVersion>, _ target: BuildTargetName) throws(PackageError) -> Dictionary<String, ResolvedPackage> {
+        var result: Dictionary<String, ResolvedPackage> = [:]
+        for (name, version) in GraphSource.real(decisions) {
+            let normal = try enabledDependencies(name, version, decisions, false, target: target)
+            var dev: String[>..] = []
+            for d in try enabledDependencies(name, version, decisions, true, target: target) {
+                if !normal.contains(d) {
+                    dev.append(d)
+                }
+            }
+
+            let spec = try specOf(name, version)
+
+            // A build script runs on this machine, whatever the target. So does a tool.
+            let build = GraphSource.hereNames(spec.build, decisions)
+            let tools = GraphSource.hereNames(spec.tools, decisions)
+            let features = GraphSource.featuresOf(name, decisions)
+            guard let local = locals[name] else {
+                // TODO(#496): a registry package's source, fetched (SourceStore.Fetch).
+                throw PackageError("\(name) \(version.description) comes from the registry, whose packages this compiler does not fetch yet (#496)")
+            }
+
+            let pkg = ResolvedPackage(local, true, none, features, normal, dev)
+            pkg.buildDependencies = build
+            pkg.tools = tools
+            result[name] = pkg
+        }
+
+        return result
+    }
+
+    /// The names of the dependencies that apply on this machine and were
+    /// decided, sorted.
+    static fn hereNames(_ specs: DependencySpec[>..], _ decisions: Dictionary<String, SemVersion>) -> String[>..] {
+        var names: String[>..] = []
+        for d in specs {
+            if !d.optional && d.appliesHere && decisions[d.name] != none && !names.contains(d.name) {
+                names.append(d.name)
+            }
+        }
+
+        names.sort()
+        return names
+    }
+}

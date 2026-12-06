@@ -4,15 +4,15 @@ module Main
 // package can see over its files (docs/08 §8.2), and writes what they
 // produce under 'target/generated/', where the build compiles it from.
 //
-// A workspace here is one package with no dependencies (Workspace.sb), so
-// the generators a package can see are its own and the library's, and
-// its run is the only one: the C#'s Engine, which runs each package's
-// after its dependencies', is that one run.
+// The member's generators are its own and the library's, and its run is
+// the only one: the C#'s Engine, which runs each package's after its
+// dependencies', is that one run. A dependency with generators of its own,
+// or whose files may import the library's, is refused, saying so.
 //
-// TODO(#496): not ported: dependencies' generators and files (the graph's
-// closure, 'references', 'dependencies' and dev-dependencies), the dev
-// target's tests and benches ('dev'), ForEditor and ForTestCase (the
-// language server's) and the timings.
+// TODO(#496): not ported: dependencies' generators and files (the Engine's
+// runs of the graph's closure, 'references', 'dependencies' and
+// dev-dependencies), the dev target's tests and benches ('dev'), ForEditor
+// and ForTestCase (the language server's) and the timings.
 
 import Compiler.CodeGen
 import Compiler.Symbols
@@ -58,7 +58,25 @@ struct PackageGenerators {
     /// The generators' output for a member's target, its library and its
     /// binaries. 'optimise' says how its files are parsed (DEBUG or
     /// RELEASE), and so what its runs are kept by.
-    static fn run(_ workspace: Workspace, _ member: LocalPackage, optimise: Bool) -> GeneratedSources {
+    static fn run(_ graph: PackageGraph, _ memberName: String, optimise: Bool) -> GeneratedSources {
+        let workspace = graph.workspace
+        let pkg = graph.packages[memberName]!
+        let member = pkg.pkg
+        let closure = graph.closure(memberName)
+        for i in 1..<closure.count {
+            let dependency = closure[i]
+            var imports = false
+            for path in dependency.pkg.librarySources() {
+                if File.exists(path) && LibraryGenerators.mayImport(Library.source(path)) {
+                    imports = true
+                }
+            }
+
+            if imports || PackageGenerators.setOf(workspace, dependency.pkg) != none {
+                return GeneratedSources([:], ["error: \(dependency.name): a dependency's generators are not run by this compiler yet (#496)"], [])
+            }
+        }
+
         let library = member.librarySources()
         var paths = library
         for bin in member.bins {
@@ -81,7 +99,7 @@ struct PackageGenerators {
 
         var files: GeneratorPackageFile[>..] = []
         for path in paths {
-            files.append(GeneratorPackageFile(tree: PackageGenerators.parse(workspace, member, path, optimise), path: path, isLibrary: library.contains(path)))
+            files.append(GeneratorPackageFile(tree: PackageGenerators.parse(workspace, pkg, path, optimise), path: path, isLibrary: library.contains(path)))
         }
 
         var trees: SourceFile[>..] = []
@@ -190,20 +208,22 @@ struct PackageGenerators {
         return GeneratedSources(byOrigin, errors, warnings)
     }
 
-    /// A file of the package, parsed as the build parses it: named as the
-    /// workspace's root sees it, with the attributes its generators answer to.
-    static fn parse(_ workspace: Workspace, _ member: LocalPackage, _ path: String, _ optimise: Bool) -> SourceFile {
-        let tree = SourceFile(workspace.relative(path), ParsedFile.parse(Library.source(path), PackageGenerators.optionsFor(workspace, member, optimise)), packageName: member.name)
+    /// A file of a package, parsed as the build parses it (SourceOf): named
+    /// as the workspace's root sees it, with the package's features and the
+    /// attributes its generators answer to.
+    static fn parse(_ workspace: Workspace, _ pkg: ResolvedPackage, _ path: String, _ optimise: Bool) -> SourceFile {
+        let tree = SourceFile(workspace.relative(path), ParsedFile.parse(Library.source(path), PackageGenerators.optionsFor(workspace, pkg, optimise)), packageName: pkg.name)
         tree.directory = Path.directory(path)
         return tree
     }
 
     /// How a package's files are parsed: for this machine, 'DEBUG' or
-    /// 'RELEASE', and the attributes of the generators it can see.
-    static fn optionsFor(_ workspace: Workspace, _ member: LocalPackage, _ optimise: Bool) -> ParseOptions {
+    /// 'RELEASE', its features, and the attributes of the generators it can
+    /// see.
+    static fn optionsFor(_ workspace: Workspace, _ pkg: ResolvedPackage, _ optimise: Bool) -> ParseOptions {
         let target = NativeTarget.host
-        var options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([optimise ? "RELEASE" : "DEBUG"]))
-        let (types, members) = PackageGenerators.attributesFor(workspace, member)
+        var options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([optimise ? "RELEASE" : "DEBUG"]), features: Set<String>(pkg.features))
+        let (types, members) = PackageGenerators.attributesFor(workspace, pkg.pkg)
         options.generatorAttributes = Set<String>(types)
         options.generatorMemberAttributes = Set<String>(members)
         return options

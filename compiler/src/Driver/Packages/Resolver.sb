@@ -1,0 +1,1045 @@
+module Main
+
+// src/Sable.Driver/Packages/Resolver.cs: PubGrub (docs/05 §5.3), version
+// solving by unit propagation and conflict-driven clause learning over
+// incompatibilities, after Natalie Weizenbaum's design for pub. When no
+// solution exists, the learned incompatibilities form a derivation tree,
+// written out as the explanation of why.
+//
+// The C# tells incompatibilities and terms apart by reference; here each
+// incompatibility has a serial for that (Sable has no hashing by identity),
+// and terms are compared with '==='.
+
+import Sable.Collections
+import Sable.Text
+
+/// Where a resolver learns what versions a package has and what each
+/// depends on.
+protocol PackageSource {
+    /// The versions of 'package' there are to choose from; empty when there
+    /// is no such package.
+    fn versions(_ pkg: String) throws(PackageError) -> SemVersion[>..]
+
+    /// What 'package' at 'version' depends on.
+    fn dependencies(_ pkg: String, _ version: SemVersion) throws(PackageError) -> (pkg: String, requirement: VersionReq)[>..]
+
+    /// Whether 'package' exists at all (it may have no usable version).
+    fn exists(_ pkg: String) throws(PackageError) -> Bool
+
+    /// How to name a package in an explanation.
+    fn display(_ pkg: String) -> String
+}
+
+/// A statement about a package: it is (or is not) selected at a version in
+/// the set.
+final class Term {
+    let pkg: String
+    let set: VersionSet
+    let positive: Bool
+
+    init(_ pkg: String, _ set: VersionSet, _ positive: Bool) {
+        self.pkg = pkg
+        self.set = set
+        self.positive = positive
+    }
+
+    var inverse: Term => Term(pkg, set, !positive)
+
+    /// Both at once: the versions that satisfy both terms.
+    fn intersect(_ other: Term) -> Term {
+        if positive && other.positive {
+            return Term(pkg, set.intersect(other.set), true)
+        }
+
+        if positive {
+            return Term(pkg, set.difference(other.set), true)
+        }
+
+        if other.positive {
+            return Term(other.pkg, other.set.difference(set), true)
+        }
+
+        return Term(pkg, set.union(other.set), false)
+    }
+
+    /// This, but not 'other'; none when nothing is left.
+    fn difference(_ other: Term) -> Term? {
+        let result = intersect(other.inverse)
+        return result.positive && result.set.isEmpty ? none : result
+    }
+
+    /// How this term (what is known) relates to 'other' (what an
+    /// incompatibility says).
+    fn relation(_ other: Term) -> SetRelation {
+        if other.positive {
+            if positive {
+                return set.isDisjoint(from: other.set) ? .Disjoint : set.isSubset(of: other.set) ? .Subset : .Overlapping
+            }
+
+            return other.set.isSubset(of: set) ? .Disjoint : .Overlapping
+        }
+
+        if positive {
+            return set.isDisjoint(from: other.set) ? .Subset : set.isSubset(of: other.set) ? .Disjoint : .Overlapping
+        }
+
+        return other.set.isSubset(of: set) ? .Subset : .Overlapping
+    }
+
+    fn satisfies(_ other: Term) -> Bool => relation(other) == .Subset
+}
+
+enum SetRelation {
+    Subset
+    Disjoint
+    Overlapping
+}
+
+enum IncompatibilityKind {
+    Root
+    Dependency
+    NoVersions
+    UnknownPackage
+    Conflict
+}
+
+/// A set of terms that cannot all be true, and why.
+final class Incompatibility {
+    static var made: Int = 0
+
+    let serial: Int
+    let terms: Term[>..]
+    let kind: IncompatibilityKind
+
+    /// For a derived incompatibility: the two it was derived from.
+    let cause: Incompatibility?
+    let otherCause: Incompatibility?
+
+    init(_ given: Term[>..], _ kind: IncompatibilityKind, _ conflict: Incompatibility? = none, _ other: Incompatibility? = none, root: String? = none) {
+        Incompatibility.made += 1
+        serial = Incompatibility.made
+        var list = given
+
+        // The root is always selected, so a derived incompatibility need not say so.
+        if kind == .Conflict && list.count != 1, let rootName = root, list.contains(where: { $0.positive && $0.pkg == rootName }) {
+            list = list.filter { !($0.positive && $0.pkg == rootName) }
+        }
+
+        // One term per package.
+        var merged: Term[>..] = []
+        for term in list {
+            if let index = merged.firstIndex(where: { $0.pkg == term.pkg }) {
+                merged[index] = merged[index].intersect(term)
+            } else {
+                merged.append(term)
+            }
+        }
+
+        terms = merged
+        self.kind = kind
+        cause = conflict
+        otherCause = other
+    }
+
+    var isDerived: Bool => kind == .Conflict
+}
+
+/// One step of the partial solution: a decision (no cause) or a derivation
+/// (with its cause).
+final class Assignment {
+    let term: Term
+    let decisionLevel: Int
+    let index: Int
+    let cause: Incompatibility?
+
+    init(_ term: Term, _ decisionLevel: Int, _ index: Int, _ cause: Incompatibility?) {
+        self.term = term
+        self.decisionLevel = decisionLevel
+        self.index = index
+        self.cause = cause
+    }
+}
+
+final class PartialSolution {
+    var assignments: Assignment[>..] = []
+    var decisions: Dictionary<String, SemVersion> = [:]
+    var positiveTerms: Dictionary<String, Term> = [:]
+    var negativeTerms: Dictionary<String, Term> = [:]
+
+    init() { }
+
+    var decisionLevel: Int => decisions.count
+
+    fn decide(_ pkg: String, _ version: SemVersion) {
+        decisions[pkg] = version
+        assign(Assignment(Term(pkg, VersionSet.exactly(version), true), decisionLevel, assignments.count, none))
+    }
+
+    fn derive(_ term: Term, _ cause: Incompatibility) {
+        assign(Assignment(term, decisionLevel, assignments.count, cause))
+    }
+
+    fn assign(_ assignment: Assignment) {
+        assignments.append(assignment)
+        register(assignment.term)
+    }
+
+    fn register(_ term: Term) {
+        let pkg = term.pkg
+        if let positive = positiveTerms[pkg] {
+            positiveTerms[pkg] = positive.intersect(term)
+            return
+        }
+
+        var combined = term
+        if let negative = negativeTerms[pkg] {
+            combined = negative.intersect(term)
+        }
+
+        if combined.positive {
+            _ = negativeTerms.remove(pkg)
+            positiveTerms[pkg] = combined
+        } else {
+            negativeTerms[pkg] = combined
+        }
+    }
+
+    fn backtrack(_ level: Int) {
+        var removed: String[>..] = []
+        while !assignments.isEmpty && assignments[assignments.count - 1].decisionLevel > level {
+            let assignment = assignments.removeLast()
+            if !removed.contains(assignment.term.pkg) {
+                removed.append(assignment.term.pkg)
+            }
+
+            if assignment.cause == none {
+                _ = decisions.remove(assignment.term.pkg)
+            }
+        }
+
+        for pkg in removed {
+            _ = positiveTerms.remove(pkg)
+            _ = negativeTerms.remove(pkg)
+        }
+
+        for assignment in assignments {
+            if removed.contains(assignment.term.pkg) {
+                register(assignment.term)
+            }
+        }
+    }
+
+    fn relation(_ term: Term) -> SetRelation {
+        if let positive = positiveTerms[term.pkg] {
+            return positive.relation(term)
+        }
+
+        if let negative = negativeTerms[term.pkg] {
+            return negative.relation(term)
+        }
+
+        return .Overlapping
+    }
+
+    fn satisfies(_ term: Term) -> Bool => relation(term) == .Subset
+
+    /// The earliest assignment after which 'term' is satisfied.
+    fn satisfier(_ term: Term) -> Assignment {
+        var accumulated: Term? = none
+        for assignment in assignments {
+            if assignment.term.pkg != term.pkg {
+                continue
+            }
+
+            let now = accumulated == none ? assignment.term : accumulated!.intersect(assignment.term)
+            accumulated = now
+            if now.satisfies(term) {
+                return assignment
+            }
+        }
+
+        fatalError("internal error: nothing satisfies \(term.pkg)")
+    }
+
+    /// Packages that must be selected but have no version decided yet.
+    fn undecided() -> Term[>..] {
+        var terms: Term[>..] = []
+        for (pkg, term) in positiveTerms {
+            if decisions[pkg] == none {
+                terms.append(term)
+            }
+        }
+
+        return terms
+    }
+}
+
+enum Propagation {
+    Nothing
+    Derived
+    Conflict
+}
+
+final class Resolver {
+    let source: any PackageSource
+    let root: String
+    let rootVersion: SemVersion
+    let preferred: Dictionary<String, SemVersion>
+    var incompatibilities: Dictionary<String, Incompatibility[>..]> = [:]
+    var dependencyCache: Dictionary<String, (pkg: String, requirement: VersionReq)[>..]> = [:]
+
+    /// A package's versions, asked of the source once.
+    var versionCache: Dictionary<String, SemVersion[>..]> = [:]
+    var prereleasesAllowed = Set<String>()
+    let solution = PartialSolution()
+
+    init(_ source: any PackageSource, _ root: String, _ rootVersion: SemVersion, _ preferred: Dictionary<String, SemVersion>) {
+        self.source = source
+        self.root = root
+        self.rootVersion = rootVersion
+        self.preferred = preferred
+    }
+
+    /// Chooses a version of every package 'root' needs. A version in
+    /// 'preferred' (the lock file's) is chosen when it still fits. Or why no
+    /// choice satisfies every requirement.
+    static fn resolve(_ source: any PackageSource, _ root: String, _ rootVersion: SemVersion, _ preferred: Dictionary<String, SemVersion> = [:]) throws(PackageError) -> Dictionary<String, SemVersion> {
+        let resolver = Resolver(source, root, rootVersion, preferred)
+        return try resolver.solve()
+    }
+
+    fn solve() throws(PackageError) -> Dictionary<String, SemVersion> {
+        addIncompatibility(Incompatibility([Term(root, VersionSet.exactly(rootVersion), false)], .Root))
+        var next: String? = root
+        while next != none {
+            try propagate(next!)
+            next = try choose()
+        }
+
+        return solution.decisions
+    }
+
+    fn versionsOf(_ pkg: String) throws(PackageError) -> SemVersion[>..] {
+        if let known = versionCache[pkg] {
+            return known
+        }
+
+        let versions = try source.versions(pkg)
+        versionCache[pkg] = versions
+        return versions
+    }
+
+    fn addIncompatibility(_ incompatibility: Incompatibility) {
+        for term in incompatibility.terms {
+            var list = incompatibilities[term.pkg] ?? []
+            list.append(incompatibility)
+            incompatibilities[term.pkg] = list
+        }
+    }
+
+    fn propagate(_ pkg: String) throws(PackageError) {
+        var changed: String[>..] = [pkg]
+        while !changed.isEmpty {
+            let current = changed.removeLast()
+            guard let list = incompatibilities[current] else {
+                continue
+            }
+
+            var i = list.count - 1
+            while i >= 0 {
+                let incompatibility = list[i]
+                let (result, derived) = propagateOne(incompatibility)
+                if result == .Conflict {
+                    let learned = try resolveConflict(incompatibility)
+                    changed = []
+                    let (again, fromRoot) = propagateOne(learned)
+                    if again == .Derived {
+                        changed.append(fromRoot!)
+                    }
+
+                    break
+                }
+
+                if result == .Derived {
+                    changed.append(derived!)
+                }
+
+                i -= 1
+            }
+        }
+    }
+
+    fn propagateOne(_ incompatibility: Incompatibility) -> (Propagation, String?) {
+        var unsatisfied: Term? = none
+        for term in incompatibility.terms {
+            let relation = solution.relation(term)
+            if relation == .Disjoint {
+                return (.Nothing, none)
+            }
+
+            if relation == .Overlapping {
+                if unsatisfied != none {
+                    return (.Nothing, none)
+                }
+
+                unsatisfied = term
+            }
+        }
+
+        guard let opening = unsatisfied else {
+            return (.Conflict, none)
+        }
+
+        solution.derive(opening.inverse, incompatibility)
+        return (.Derived, opening.pkg)
+    }
+
+    fn isFailure(_ incompatibility: Incompatibility) -> Bool {
+        if incompatibility.terms.isEmpty {
+            return true
+        }
+
+        return incompatibility.terms.count == 1 && incompatibility.terms[0].positive && incompatibility.terms[0].pkg == root
+    }
+
+    fn resolveConflict(_ given: Incompatibility) throws(PackageError) -> Incompatibility {
+        var incompatibility = given
+        var created = false
+        while !isFailure(incompatibility) {
+            var mostRecentTerm: Term? = none
+            var mostRecentSatisfier: Assignment? = none
+            var difference: Term? = none
+            var previousSatisfierLevel = 1
+            for term in incompatibility.terms {
+                let satisfier = solution.satisfier(term)
+                if let recent = mostRecentSatisfier {
+                    if recent.index < satisfier.index {
+                        previousSatisfierLevel = previousSatisfierLevel.max(other: recent.decisionLevel)
+                        mostRecentTerm = term
+                        mostRecentSatisfier = satisfier
+                        difference = none
+                    } else {
+                        previousSatisfierLevel = previousSatisfierLevel.max(other: satisfier.decisionLevel)
+                    }
+                } else {
+                    mostRecentTerm = term
+                    mostRecentSatisfier = satisfier
+                }
+
+                if mostRecentTerm! === term {
+                    // The satisfier may say more than the term needs; what it
+                    // says beyond is itself satisfied by something earlier.
+                    difference = mostRecentSatisfier!.term.difference(mostRecentTerm!)
+                    if let beyond = difference {
+                        previousSatisfierLevel = previousSatisfierLevel.max(other: solution.satisfier(beyond.inverse).decisionLevel)
+                    }
+                }
+            }
+
+            let satisfier = mostRecentSatisfier!
+            if previousSatisfierLevel < satisfier.decisionLevel || satisfier.cause == none {
+                solution.backtrack(previousSatisfierLevel)
+                if created {
+                    addIncompatibility(incompatibility)
+                }
+
+                return incompatibility
+            }
+
+            let satisfierCause = satisfier.cause!
+            var terms: Term[>..] = []
+            for term in incompatibility.terms {
+                if !(term === mostRecentTerm!) {
+                    terms.append(term)
+                }
+            }
+
+            for term in satisfierCause.terms {
+                if term.pkg != satisfier.term.pkg {
+                    terms.append(term)
+                }
+            }
+
+            if let beyond = difference {
+                terms.append(beyond.inverse)
+            }
+
+            incompatibility = Incompatibility(terms, .Conflict, incompatibility, satisfierCause, root: root)
+            created = true
+        }
+
+        throw PackageError.resolution(explain(incompatibility))
+    }
+
+    /// The next package to decide, deciding it; none when every package is
+    /// decided.
+    fn choose() throws(PackageError) -> String? {
+        let undecided = solution.undecided()
+        if undecided.isEmpty {
+            return none
+        }
+
+        // The package with the fewest versions left: its conflicts show soonest.
+        var best: Term? = none
+        var bestCount = 0
+        for term in undecided {
+            let count = try candidateCount(term.pkg, term.set)
+            if let chosen = best {
+                if count < bestCount || (count == bestCount && term.pkg < chosen.pkg) {
+                    best = term
+                    bestCount = count
+                }
+            } else {
+                best = term
+                bestCount = count
+            }
+        }
+
+        let pkg = best!.pkg
+        let set = best!.set
+        let candidates = try self.candidates(pkg, set)
+        if candidates.isEmpty {
+            addIncompatibility(Incompatibility([Term(pkg, set, true)], try source.exists(pkg) ? IncompatibilityKind.NoVersions : IncompatibilityKind.UnknownPackage))
+            return pkg
+        }
+
+        var version = candidates[0]
+        if let wanted = preferred[pkg], candidates.contains(where: { $0 == wanted }) {
+            version = wanted
+        }
+
+        var conflict = false
+        for incompatibility in try dependencyIncompatibilities(pkg, version) {
+            addIncompatibility(incompatibility)
+
+            // The package's own term holds of the version being chosen — but
+            // not always: a package depending on itself merges its two terms
+            // into one, the versions outside its own requirement, which a
+            // version within the requirement does not satisfy.
+            var all = true
+            for term in incompatibility.terms {
+                let holds = term.pkg == pkg ? term.set.contains(version) == term.positive : solution.satisfies(term)
+                if !holds {
+                    all = false
+                }
+            }
+
+            conflict = conflict || all
+        }
+
+        if !conflict {
+            solution.decide(pkg, version)
+        }
+
+        return pkg
+    }
+
+    fn prereleaseAllowed(_ pkg: String, _ version: SemVersion) -> Bool {
+        if prereleasesAllowed.contains(pkg) {
+            return true
+        }
+
+        if let wanted = preferred[pkg] {
+            return wanted == version
+        }
+
+        return false
+    }
+
+    /// The versions of a package in a set that may be chosen, best first:
+    /// newest release, then newest pre-release if allowed.
+    fn candidates(_ pkg: String, _ set: VersionSet) throws(PackageError) -> SemVersion[>..] {
+        if pkg == root {
+            return set.contains(rootVersion) ? [rootVersion] : []
+        }
+
+        var releases: SemVersion[>..] = []
+        var prereleases: SemVersion[>..] = []
+        for version in try versionsOf(pkg) {
+            if !set.contains(version) {
+                continue
+            }
+
+            if !version.isPrerelease {
+                releases.append(version)
+            } else if prereleaseAllowed(pkg, version) {
+                prereleases.append(version)
+            }
+        }
+
+        var result = Resolver.descending(releases)
+        result.append(contentsOf: Resolver.descending(prereleases))
+        return result
+    }
+
+    /// Newest first, stably.
+    static fn descending(_ given: SemVersion[>..]) -> SemVersion[>..] {
+        var sorted: SemVersion[>..] = []
+        for version in given {
+            var at = sorted.count
+            while at > 0 && sorted[at - 1].compare(version) < 0 {
+                at -= 1
+            }
+
+            sorted.insert(version, at: at)
+        }
+
+        return sorted
+    }
+
+    /// Oldest first, stably.
+    static fn ascending(_ given: SemVersion[>..]) -> SemVersion[>..] {
+        var sorted: SemVersion[>..] = []
+        for version in given {
+            var at = sorted.count
+            while at > 0 && sorted[at - 1].compare(version) > 0 {
+                at -= 1
+            }
+
+            sorted.insert(version, at: at)
+        }
+
+        return sorted
+    }
+
+    /// How many candidates there are.
+    fn candidateCount(_ pkg: String, _ set: VersionSet) throws(PackageError) -> Int {
+        if pkg == root {
+            return set.contains(rootVersion) ? 1 : 0
+        }
+
+        var count = 0
+        for version in try versionsOf(pkg) {
+            if set.contains(version) && (!version.isPrerelease || prereleaseAllowed(pkg, version)) {
+                count += 1
+            }
+        }
+
+        return count
+    }
+
+    static fn versionKey(_ pkg: String, _ version: SemVersion) -> String =>
+        "\(pkg) \(version.major).\(version.minor).\(version.patch)-\(version.prerelease.joined(separator: "."))"
+
+    fn dependenciesOf(_ pkg: String, _ version: SemVersion) throws(PackageError) -> (pkg: String, requirement: VersionReq)[>..] {
+        let key = Resolver.versionKey(pkg, version)
+        if let known = dependencyCache[key] {
+            return known
+        }
+
+        let dependencies = try source.dependencies(pkg, version)
+        dependencyCache[key] = dependencies
+        return dependencies
+    }
+
+    /// One incompatibility per dependency, each covering the run of
+    /// neighbouring versions that depend on the same thing in the same way,
+    /// so an explanation can say "image 0.6.x depends on …".
+    fn dependencyIncompatibilities(_ pkg: String, _ version: SemVersion) throws(PackageError) -> Incompatibility[>..] {
+        let all = pkg == root ? [rootVersion] : Resolver.ascending(try versionsOf(pkg))
+        let index = all.firstIndex(where: { $0 == version }) ?? -1
+        var result: Incompatibility[>..] = []
+        for dependency in try dependenciesOf(pkg, version) {
+            if dependency.requirement.mentionsPrerelease {
+                prereleasesAllowed.insert(dependency.pkg)
+            }
+
+            var low = index
+            while low > 0 && (try same(pkg, all[low - 1], dependency.pkg, dependency.requirement)) {
+                low -= 1
+            }
+
+            var high = index
+            while high < all.count - 1 && (try same(pkg, all[high + 1], dependency.pkg, dependency.requirement)) {
+                high += 1
+            }
+
+            let range = pkg == root ? VersionSet.exactly(version) : VersionSet.between(low == 0 ? none : all[low], low != 0, high == all.count - 1 ? none : all[high + 1], false)
+            result.append(Incompatibility([Term(pkg, range, true), Term(dependency.pkg, dependency.requirement.set, false)], .Dependency))
+        }
+
+        return result
+    }
+
+    fn same(_ pkg: String, _ other: SemVersion, _ dependency: String, _ requirement: VersionReq) throws(PackageError) -> Bool {
+        return (try dependenciesOf(pkg, other)).contains(where: { $0.pkg == dependency && $0.requirement.text == requirement.text })
+    }
+
+    // ---- The explanation of a failure ----
+
+    fn explain(_ failure: Incompatibility) -> String {
+        let writer = FailureWriter(self, failure)
+        return writer.write()
+    }
+
+    fn display(_ pkg: String) -> String => source.display(pkg)
+
+    fn terse(_ term: Term) -> String {
+        if term.pkg == root || term.set.isAny {
+            return display(term.pkg)
+        }
+
+        return "\(display(term.pkg)) \(term.set.description)"
+    }
+
+    fn describe(_ incompatibility: Incompatibility) -> String {
+        let terms = incompatibility.terms
+        let kind = incompatibility.kind
+        if kind == .Dependency {
+            // A package depending on itself: its two terms are one
+            // package's, so they merged into one.
+            if terms.count == 1 {
+                return "\(terse(terms[0])) depends on a version of \(display(terms[0].pkg)) other than itself"
+            }
+
+            return "\(terse(terms[0])) depends on \(terse(terms[1]))"
+        }
+
+        if kind == .NoVersions {
+            return terms[0].set.isAny ? "no versions of \(display(terms[0].pkg)) are available" : "no versions of \(display(terms[0].pkg)) match \(terms[0].set.description)"
+        }
+
+        if kind == .UnknownPackage {
+            return "\(display(terms[0].pkg)) doesn't exist"
+        }
+
+        if kind == .Root {
+            return "\(display(root)) is the root"
+        }
+
+        if isFailure(incompatibility) {
+            return "resolution failed"
+        }
+
+        if terms.count == 1 {
+            return terms[0].positive ? "\(terse(terms[0])) is forbidden" : "\(terse(terms[0])) is required"
+        }
+
+        var positive: String[>..] = []
+        var negative: String[>..] = []
+        for term in terms {
+            if term.positive {
+                positive.append(terse(term))
+            } else {
+                negative.append(terse(term))
+            }
+        }
+
+        if !positive.isEmpty && !negative.isEmpty {
+            return positive.count == 1 ? "\(positive[0]) requires \(negative.joined(separator: " or "))" : "if \(positive.joined(separator: " and ")) then \(negative.joined(separator: " or "))"
+        }
+
+        if positive.count == 2 {
+            return "\(positive[0]) is incompatible with \(positive[1])"
+        }
+
+        return !positive.isEmpty ? "one of \(positive.joined(separator: " or ")) must be false" : "one of \(negative.joined(separator: " or ")) must be true"
+    }
+
+    fn andToString(_ a: Incompatibility, _ b: Incompatibility, _ aLine: Int?, _ bLine: Int?) -> String {
+        if let both = tryRequiresBoth(a, b, aLine, bLine) {
+            return both
+        }
+
+        if let through = tryRequiresThrough(a, b, aLine, bLine) {
+            return through
+        }
+
+        if let forbidden = tryRequiresForbidden(a, b, aLine, bLine) {
+            return forbidden
+        }
+
+        return "\(describe(a))\(Resolver.line(aLine)) and \(describe(b))\(Resolver.line(bLine))"
+    }
+
+    static fn line(_ line: Int?) -> String {
+        if let n = line {
+            return " (\(n))"
+        }
+
+        return ""
+    }
+
+    static fn positives(_ incompatibility: Incompatibility) -> Term[>..] => incompatibility.terms.filter { $0.positive }
+
+    static fn negatives(_ incompatibility: Incompatibility) -> Term[>..] => incompatibility.terms.filter { !$0.positive }
+
+    fn tryRequiresBoth(_ a: Incompatibility, _ b: Incompatibility, _ aLine: Int?, _ bLine: Int?) -> String? {
+        if a.terms.count == 1 || b.terms.count == 1 {
+            return none
+        }
+
+        let aPositives = Resolver.positives(a)
+        let bPositives = Resolver.positives(b)
+        if aPositives.count != 1 || bPositives.count != 1 || aPositives[0].pkg != bPositives[0].pkg || !aPositives[0].set.equals(bPositives[0].set) {
+            return none
+        }
+
+        let verb = a.kind == .Dependency && b.kind == .Dependency ? "depends on" : "requires"
+        let aNegative = Resolver.negatives(a).map { terse($0) }.joined(separator: " or ")
+        let bNegative = Resolver.negatives(b).map { terse($0) }.joined(separator: " or ")
+        return "\(terse(aPositives[0])) \(verb) both \(aNegative)\(Resolver.line(aLine)) and \(bNegative)\(Resolver.line(bLine))"
+    }
+
+    fn tryRequiresThrough(_ a: Incompatibility, _ b: Incompatibility, _ aLine: Int?, _ bLine: Int?) -> String? {
+        if a.terms.count == 1 || b.terms.count == 1 {
+            return none
+        }
+
+        for (prior, latter, priorLine, latterLine) in [(a, b, aLine, bLine), (b, a, bLine, aLine)] {
+            let priorNegatives = Resolver.negatives(prior)
+            let priorPositives = Resolver.positives(prior)
+            let latterPositives = Resolver.positives(latter)
+            if priorNegatives.count != 1 || priorPositives.count != 1 || latterPositives.count != 1 || latterPositives[0].pkg != priorNegatives[0].pkg || !priorNegatives[0].set.isSubset(of: latterPositives[0].set) {
+                continue
+            }
+
+            let latterNegative = Resolver.negatives(latter)
+            if latterNegative.isEmpty {
+                continue
+            }
+
+            let priorVerb = prior.kind == .Dependency ? "depends on" : "requires"
+            let latterVerb = latter.kind == .Dependency ? "depends on" : "requires"
+            return "\(terse(priorPositives[0])) \(priorVerb) \(terse(priorNegatives[0]))\(Resolver.line(priorLine)) which \(latterVerb) \(latterNegative.map { terse($0) }.joined(separator: " or "))\(Resolver.line(latterLine))"
+        }
+
+        return none
+    }
+
+    fn tryRequiresForbidden(_ a: Incompatibility, _ b: Incompatibility, _ aLine: Int?, _ bLine: Int?) -> String? {
+        if a.terms.count != 1 && b.terms.count != 1 {
+            return none
+        }
+
+        let prior = a.terms.count == 1 ? b : a
+        let latter = a.terms.count == 1 ? a : b
+        let priorLine = a.terms.count == 1 ? bLine : aLine
+        let latterLine = a.terms.count == 1 ? aLine : bLine
+        let priorNegatives = Resolver.negatives(prior)
+        let priorPositives = Resolver.positives(prior)
+        let latterTerm = latter.terms[0]
+        if priorNegatives.count != 1 || priorPositives.count != 1 || !latterTerm.positive || latterTerm.pkg != priorNegatives[0].pkg || (!priorNegatives[0].set.isSubset(of: latterTerm.set) && !latterTerm.set.isSubset(of: priorNegatives[0].set)) {
+            return none
+        }
+
+        let verb = prior.kind == .Dependency ? "depends on" : "requires"
+        var why = "which is forbidden\(Resolver.line(latterLine))"
+        if latter.kind == .NoVersions {
+            why = "which doesn't match any versions"
+        } else if latter.kind == .UnknownPackage {
+            why = "which doesn't exist"
+        } else if latter.kind == .Dependency {
+            why = "which depends on a version of \(display(latterTerm.pkg)) other than itself"
+        }
+
+        return "\(terse(priorPositives[0])) \(verb) \(terse(priorNegatives[0]))\(Resolver.line(priorLine)) \(why)"
+    }
+}
+
+/// Writes a derivation tree as numbered paragraphs, after pub's failure writer.
+final class FailureWriter {
+    let resolver: Resolver
+    let root: Incompatibility
+
+    /// How often each incompatibility is reached, by serial, and the order
+    /// they were first reached in.
+    var derivations: Dictionary<Int, Int> = [:]
+    var reached: Incompatibility[>..] = []
+    var lines: (message: String, number: Int?)[>..] = []
+    var lineNumbers: Dictionary<Int, Int> = [:]
+
+    init(_ resolver: Resolver, _ root: Incompatibility) {
+        self.resolver = resolver
+        self.root = root
+    }
+
+    fn write() -> String {
+        if root.isDerived {
+            count(root)
+            visit(root, conclusion: true)
+        } else {
+            add(root, "Because \(resolver.describe(root)), resolution failed.", false)
+        }
+
+        // A number only where a later line refers back to it.
+        var shown: (message: String, number: Int?)[>..] = []
+        var largest = 0
+        var anything = false
+        for line in lines {
+            var number: Int? = none
+            if let n = line.number, lines.contains(where: { $0.message.contains("(\(n))") }) {
+                number = n
+                largest = anything ? largest.max(other: n) : n
+                anything = true
+            }
+
+            shown.append((message: line.message, number: number))
+        }
+
+        let padding = anything ? "(\(largest)) ".count : 0
+        let builder = TextBuilder("error: cannot resolve dependencies\n\n")
+        for line in shown {
+            if line.message.isEmpty {
+                builder.append("\n")
+                continue
+            }
+
+            var lead = ""
+            if let n = line.number {
+                lead = "(\(n)) "
+                while lead.count < padding {
+                    lead += " "
+                }
+            } else {
+                for _ in 0..<padding {
+                    lead += " "
+                }
+            }
+
+            builder.append("  ")
+            builder.append(lead)
+            builder.append(line.message)
+            builder.append("\n")
+        }
+
+        if let note = majorVersionNote() {
+            builder.append("\n")
+            builder.append(note)
+            builder.append("\n")
+        }
+
+        return builder.build().trimmedEnd() + "\n"
+    }
+
+    /// When two dependencies ask for different major versions of one
+    /// package: a graph holds one major version of each package, which Cargo
+    /// users will not expect (docs/05 §5.3).
+    fn majorVersionNote() -> String? {
+        // Not a self-dependency, whose one term names no dependency.
+        var groups: (key: String, sets: VersionSet[>..])[>..] = []
+        for incompatibility in reached {
+            if incompatibility.kind != .Dependency || incompatibility.terms.count != 2 {
+                continue
+            }
+
+            let key = resolver.display(incompatibility.terms[1].pkg)
+            if let at = groups.firstIndex(where: { $0.key == key }) {
+                groups[at].sets.append(incompatibility.terms[1].set)
+            } else {
+                groups.append((key: key, sets: [incompatibility.terms[1].set]))
+            }
+        }
+
+        for group in groups {
+            for a in group.sets {
+                for b in group.sets {
+                    if a.isDisjoint(from: b) && !a.intervals.isEmpty && !b.intervals.isEmpty, let x = a.intervals[0].lower, let y = b.intervals[0].lower, x.major < y.major {
+                        return "note: a dependency graph holds one major version of each package, so \(group.key) \(a.description) and \(group.key) \(b.description) cannot both be used (docs/05 §5.3)"
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    fn count(_ incompatibility: Incompatibility) {
+        let times = (derivations[incompatibility.serial] ?? 0) + 1
+        if times == 1 {
+            reached.append(incompatibility)
+        }
+
+        derivations[incompatibility.serial] = times
+        if times == 1 && incompatibility.isDerived {
+            count(incompatibility.cause!)
+            count(incompatibility.otherCause!)
+        }
+    }
+
+    fn add(_ incompatibility: Incompatibility, _ message: String, _ numbered: Bool) {
+        if numbered {
+            let number = lineNumbers.count + 1
+            lineNumbers[incompatibility.serial] = number
+            // TODO(#644): a workaround: '(message: message, number: number)'
+            // is not taken for the optional element (S3007). Append it
+            // directly, and drop 'placed', once #644 is fixed.
+            let placed: Int? = number
+            lines.append((message: message, number: placed))
+        } else {
+            lines.append((message: message, number: none))
+        }
+    }
+
+    static fn isSingleLine(_ incompatibility: Incompatibility) -> Bool => !incompatibility.cause!.isDerived && !incompatibility.otherCause!.isDerived
+
+    fn isCollapsible(_ incompatibility: Incompatibility) -> Bool {
+        if (derivations[incompatibility.serial] ?? 0) > 1 {
+            return false
+        }
+
+        let conflict = incompatibility.cause!
+        let other = incompatibility.otherCause!
+        if conflict.isDerived == other.isDerived {
+            return false
+        }
+
+        return lineNumbers[(conflict.isDerived ? conflict : other).serial] == none
+    }
+
+    fn describe(_ incompatibility: Incompatibility) -> String => resolver.describe(incompatibility)
+
+    fn visit(_ incompatibility: Incompatibility, conclusion: Bool = false) {
+        let numbered = conclusion || (derivations[incompatibility.serial] ?? 0) > 1
+        let conjunction = conclusion || numbered ? "So," : "And"
+        let conflict = incompatibility.cause!
+        let other = incompatibility.otherCause!
+        let said = describe(incompatibility)
+        if conflict.isDerived && other.isDerived {
+            let conflictLine = lineNumbers[conflict.serial]
+            let otherLine = lineNumbers[other.serial]
+            if conflictLine != none && otherLine != none {
+                add(incompatibility, "Because \(resolver.andToString(conflict, other, conflictLine, otherLine)), \(said).", numbered)
+            } else if conflictLine != none || otherLine != none {
+                let withLine = conflictLine != none ? conflict : other
+                let withoutLine = conflictLine != none ? other : conflict
+                let line = conflictLine ?? otherLine!
+                visit(withoutLine)
+                add(incompatibility, "\(conjunction) because \(describe(withLine)) (\(line)), \(said).", numbered)
+            } else {
+                let singleConflict = FailureWriter.isSingleLine(conflict)
+                let singleOther = FailureWriter.isSingleLine(other)
+                if singleConflict || singleOther {
+                    let first = singleOther ? conflict : other
+                    let second = singleOther ? other : conflict
+                    visit(first)
+                    visit(second)
+                    add(incompatibility, "Thus, \(said).", numbered)
+                } else {
+                    visit(conflict, conclusion: true)
+                    lines.append((message: "", number: none))
+                    visit(other)
+                    add(incompatibility, "\(conjunction) because \(describe(conflict)) (\(lineNumbers[conflict.serial]!)), \(said).", numbered)
+                }
+            }
+        } else if conflict.isDerived || other.isDerived {
+            let derived = conflict.isDerived ? conflict : other
+            let external = conflict.isDerived ? other : conflict
+            if let derivedLine = lineNumbers[derived.serial] {
+                add(incompatibility, "Because \(resolver.andToString(external, derived, none, derivedLine)), \(said).", numbered)
+            } else if isCollapsible(derived) {
+                let derivedConflict = derived.cause!
+                let derivedOther = derived.otherCause!
+                let collapsedDerived = derivedConflict.isDerived ? derivedConflict : derivedOther
+                let collapsedExternal = derivedConflict.isDerived ? derivedOther : derivedConflict
+                visit(collapsedDerived)
+                add(incompatibility, "\(conjunction) because \(resolver.andToString(collapsedExternal, external, none, none)), \(said).", numbered)
+            } else {
+                visit(derived)
+                add(incompatibility, "\(conjunction) because \(describe(external)), \(said).", numbered)
+            }
+        } else {
+            add(incompatibility, "Because \(resolver.andToString(conflict, other, none, none)), \(said).", numbered)
+        }
+    }
+}

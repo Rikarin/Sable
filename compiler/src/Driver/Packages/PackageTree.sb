@@ -1,0 +1,96 @@
+module Main
+
+// src/Sable.Driver/Commands/TreeCommand.cs and PackageOperations.Tree:
+// 'sable tree', the resolved dependency graph of each selected member, as
+// a tree.
+
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+struct PackageTree {
+    static var usage: String => "usage: sable tree [-p <member>]"
+
+    /// 'sable tree [-p <member>]': the exit code.
+    static fn run(_ arguments: String[>..]) -> Int {
+        var member: String? = none
+        if arguments.count == 2 && (arguments[0] == "-p" || arguments[0] == "--package") {
+            member = arguments[1]
+        } else if !arguments.isEmpty {
+            BuildCommand.fail(PackageTree.usage)
+            return 2
+        }
+
+        do {
+            let text = try PackageTree.tree(try PackageCommand.loadWorkspace(), member)
+            var output = StandardOutput()
+            output.write(text)
+            return 0
+        } catch {
+            return PackageCommand.report(error)
+        }
+    }
+
+    /// The tree of each selected member: its dependencies, then its
+    /// dev-dependencies and tools under headings of their own.
+    static fn tree(_ workspace: Workspace, _ pkg: String?) throws(PackageError) -> String {
+        let graph = try PackageGraph.resolve(workspace)
+        let builder = TextBuilder()
+        for member in try PackageBuilder.selected(workspace, pkg) {
+            let root = graph.packages[member.name]!
+            builder.append(PackageTree.label(root, workspace, true))
+            builder.append("\n")
+            var expanded = Set<String>()
+            PackageTree.writeChildren(builder, graph, workspace, root.dependencies, "", &expanded)
+            if !root.devDependencies.isEmpty {
+                builder.append("[dev-dependencies]\n")
+                PackageTree.writeChildren(builder, graph, workspace, root.devDependencies, "", &expanded)
+            }
+
+            if !root.tools.isEmpty {
+                builder.append("[tools]\n")
+                PackageTree.writeChildren(builder, graph, workspace, root.tools, "", &expanded)
+            }
+        }
+
+        return builder.build()
+    }
+
+    /// A package as the tree shows it: name and version, where it is, and
+    /// the features turned on but 'default'.
+    ///
+    /// TODO(#496): a git dependency's '(<url>#<commit>)', when git
+    /// dependencies are fetched.
+    static fn label(_ pkg: ResolvedPackage, _ workspace: Workspace, _ root: Bool) -> String {
+        var label = "\(pkg.name) v\(pkg.version.description)"
+        if pkg.isLocal {
+            label += root ? " (\(pkg.pkg.directory))" : " (path \(workspace.relative(pkg.pkg.directory)))"
+        }
+
+        let features = pkg.features.filter { $0 != "default" }
+        return features.isEmpty ? label : "\(label) [features: \(features.joined(separator: ", "))]"
+    }
+
+    static fn writeChildren(_ builder: TextBuilder, _ graph: PackageGraph, _ workspace: Workspace, _ children: String[>..], _ indent: String, _ expanded: inout Set<String>) {
+        for i in 0..<children.count {
+            let last = i == children.count - 1
+            let child = graph.packages[children[i]]!
+            var repeated = false
+            if !child.dependencies.isEmpty {
+                if expanded.contains(child.name) {
+                    repeated = true
+                } else {
+                    expanded.insert(child.name)
+                }
+            }
+
+            builder.append(indent)
+            builder.append(last ? "└── " : "├── ")
+            builder.append(PackageTree.label(child, workspace, false))
+            builder.append(repeated ? " (*)\n" : "\n")
+            if !repeated {
+                PackageTree.writeChildren(builder, graph, workspace, child.dependencies, indent + (last ? "    " : "│   "), &expanded)
+            }
+        }
+    }
+}

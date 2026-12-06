@@ -1,0 +1,189 @@
+module Main
+
+// src/Sable.Driver/Packages/FileGlob.cs: a manifest's 'include' and
+// 'exclude' patterns, matched against a package's files by their path
+// relative to it, with '/'. '*' is any run of characters within a name,
+// '?' one character, and '**' any number of directories. A pattern with no
+// '/' matches a name at any depth ('*.png'); one with a '/' is relative to
+// the package ('docs/*.md', a leading '/' allowed). A pattern that matches
+// a directory matches everything under it.
+//
+// The C# turns a pattern into a regular expression; this matches the same
+// pieces by hand.
+
+import Sable.Collections
+
+/// A piece of a pattern.
+union GlobPiece {
+    /// A character as it is.
+    Character(Char)
+
+    /// '*': any run of characters but '/'.
+    Name
+
+    /// '?': one character but '/'.
+    One
+
+    /// '**/': any number of whole directories, none included.
+    Directories
+
+    /// '**' at the end: anything.
+    Anything
+}
+
+struct FileGlob {
+    /// Why 'pattern' is not one; none when it is.
+    static fn problem(_ pattern: String) -> String? {
+        if FileGlob.trimmed(pattern, start: true).isEmpty {
+            return "a pattern cannot be empty"
+        }
+
+        if pattern.contains("\\") {
+            return "a pattern separates directories with '/'"
+        }
+
+        if SemVersion.splitAll(pattern, '/').contains("..") {
+            return "a pattern names files inside the package, and cannot go up with '..'"
+        }
+
+        if FileGlob.isRooted(pattern) && !pattern.hasPrefix("/") {
+            return "a pattern is relative to the package"
+        }
+
+        return none
+    }
+
+    /// Whether a path names one place whatever the directory, as
+    /// Path.IsPathRooted says on this machine.
+    static fn isRooted(_ path: String) -> Bool {
+        let chars = Toml.charsOf(path)
+        if chars.isEmpty {
+            return false
+        }
+
+        if chars[0] == '/' {
+            return true
+        }
+
+        if Library.hostOs() == "windows" {
+            return chars[0] == '\\' || (chars.count >= 2 && chars[1] == ':' && chars[0].isAsciiLetter)
+        }
+
+        return false
+    }
+
+    /// The pattern without '/' at its end, and at its start too when 'start'.
+    static fn trimmed(_ pattern: String, start: Bool) -> String {
+        var chars = Toml.charsOf(pattern)
+        while !chars.isEmpty && chars[chars.count - 1] == '/' {
+            _ = chars.removeLast()
+        }
+
+        if start {
+            while !chars.isEmpty && chars[0] == '/' {
+                chars = chars.dropFirst(1)
+            }
+        }
+
+        return String(chars)
+    }
+
+    /// Whether any of 'patterns' matches 'path' or a directory it is in.
+    static fn matchesAny(_ patterns: String[>..], _ path: String) -> Bool => patterns.contains(where: { FileGlob.matches($0, path) })
+
+    /// Whether 'pattern' matches 'path' or a directory it is in.
+    static fn matches(_ pattern: String, _ path: String) -> Bool {
+        let anchored = FileGlob.trimmed(pattern, start: false).contains("/")
+        var pieces = FileGlob.pieces(FileGlob.trimmed(pattern, start: true))
+        if !anchored {
+            pieces.insert(.Directories, at: 0)
+        }
+
+        let segments = SemVersion.splitAll(path, '/')
+        for count in 1...segments.count {
+            let leading = Toml.charsOf(segments.prefix(count).joined(separator: "/"))
+            if FileGlob.matchFrom(pieces, 0, leading, 0) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn pieces(_ text: String) -> GlobPiece[>..] {
+        let chars = Toml.charsOf(text)
+        var pieces: GlobPiece[>..] = []
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            if c == '*' && i + 1 < chars.count && chars[i + 1] == '*' {
+                if i + 2 < chars.count && chars[i + 2] == '/' {
+                    pieces.append(.Directories)
+                    i += 3
+                } else {
+                    pieces.append(.Anything)
+                    i += 2
+                }
+            } else if c == '*' {
+                pieces.append(.Name)
+                i += 1
+            } else if c == '?' {
+                pieces.append(.One)
+                i += 1
+            } else {
+                pieces.append(.Character(c))
+                i += 1
+            }
+        }
+
+        return pieces
+    }
+
+    static fn matchFrom(_ pieces: GlobPiece[>..], _ p: Int, _ text: Char[>..], _ t: Int) -> Bool {
+        if p == pieces.count {
+            return t == text.count
+        }
+
+        return match pieces[p] {
+            case .Character(let c) => t < text.count && text[t] == c && FileGlob.matchFrom(pieces, p + 1, text, t + 1)
+            case .One              => t < text.count && text[t] != '/' && FileGlob.matchFrom(pieces, p + 1, text, t + 1)
+            case .Name             => FileGlob.matchRun(pieces, p, text, t, stopAtSlash: true)
+            case .Anything         => FileGlob.matchRun(pieces, p, text, t, stopAtSlash: false)
+            case .Directories      => FileGlob.matchDirectories(pieces, p, text, t)
+        }
+    }
+
+    /// Any run from 't', within a name or not, then the rest.
+    static fn matchRun(_ pieces: GlobPiece[>..], _ p: Int, _ text: Char[>..], _ t: Int, stopAtSlash: Bool) -> Bool {
+        var end = t
+        while true {
+            if FileGlob.matchFrom(pieces, p + 1, text, end) {
+                return true
+            }
+
+            if end >= text.count || (stopAtSlash && text[end] == '/') {
+                return false
+            }
+
+            end += 1
+        }
+    }
+
+    /// Nothing, or any run ending in '/', then the rest.
+    static fn matchDirectories(_ pieces: GlobPiece[>..], _ p: Int, _ text: Char[>..], _ t: Int) -> Bool {
+        if FileGlob.matchFrom(pieces, p + 1, text, t) {
+            return true
+        }
+
+        var end = t
+        while end < text.count {
+            if text[end] == '/' && FileGlob.matchFrom(pieces, p + 1, text, end + 1) {
+                return true
+            }
+
+            end += 1
+        }
+
+        return false
+    }
+}

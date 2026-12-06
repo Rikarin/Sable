@@ -1,445 +1,1195 @@
 module Main
 
-// src/Sable.Driver/Packages/Toml.cs, the reading half, for what a manifest
-// is: tables ('[a.b]'), arrays of tables ('[[a]]'), keys bare, quoted or
-// dotted, and values that are strings (basic and literal), integers,
-// floats, booleans, arrays and inline tables. Comments are left out.
+// src/Sable.Driver/Packages/Toml.cs: a reader for TOML 1.0 — the parts a
+// manifest and a lock file use, which is nearly all of it: tables, arrays
+// of tables, inline tables, dotted and quoted keys, basic, literal and
+// multi-line strings, integers in every base, floats, booleans, arrays and
+// comments. Dates and times are read and kept as text. Every error names
+// the file, line and column. And TomlText, which writes strings and keys
+// the way the reader reads them back.
 //
-// TODO(#496): not ported: multi-line strings, dates and times, the
-// writer, and the C#'s checks (a key defined twice, a table reopened) and
-// its messages with the line and column.
+// The C# reads UTF-16 code units; this reads scalars, and counts a column
+// as the C# does, a scalar past the Basic Multilingual Plane as two.
 
 import Sable.Collections
 import Sable.Text
 
-/// A TOML value: a string, an integer, a float or a boolean as its text, an
-/// array, or a table.
-final class TomlValue {
-    /// "string", "integer", "float", "boolean", "array" or "table".
-    let kind: String
-
-    /// A string's text, decoded; a number's or a boolean's as written.
-    let text: String
-
-    var items: TomlValue[>..] = []
-    let table: TomlTable?
-
-    init(_ kind: String, _ text: String, table: TomlTable? = none) {
-        self.kind = kind
-        self.text = text
-        self.table = table
-    }
-
-    static fn of(_ table: TomlTable) -> TomlValue => TomlValue("table", "", table: table)
+/// Where something is in a TOML file: 1-based line and column.
+struct TomlPosition {
+    let line: Int
+    let column: Int
 }
 
-/// A table: its keys in the order written, and their values.
-final class TomlTable {
-    var keys: String[>..] = []
-    var values: Dictionary<String, TomlValue> = [:]
+/// A TOML file that does not parse, with the place it went wrong.
+final class TomlError {
+    let file: String
+    let position: TomlPosition
+    let reason: String
 
-    init() { }
-
-    fn get(_ key: String) -> TomlValue? => values[key]
-
-    fn set(_ key: String, _ value: TomlValue) {
-        if values[key] == none {
-            keys.append(key)
-        }
-
-        values[key] = value
+    init(_ file: String, _ position: TomlPosition, _ reason: String) {
+        self.file = file
+        self.position = position
+        self.reason = reason
     }
 
-    /// The table at 'key', made when it is not there.
-    fn tableAt(_ key: String) -> TomlTable {
-        if let value = values[key] {
-            if let table = value.table {
-                return table
-            }
+    var message: String => "\(file):\(position.line):\(position.column): \(reason)"
+}
 
-            // An array of tables: its last.
-            if value.kind == "array", !value.items.isEmpty, let last = value.items[value.items.count - 1].table {
-                return last
-            }
-        }
+/// What kind a TOML value is.
+enum TomlKind {
+    String
+    Integer
+    Float
+    Boolean
+    DateTime
+    Array
+    Table
+}
 
-        let made = TomlTable()
-        set(key, TomlValue.of(made))
+/// A TOML value, with where it was written: the C#'s TomlValue and its
+/// subclasses as one class, its kind saying which.
+final class TomlValue {
+    let kind: TomlKind
+    var position: TomlPosition = TomlPosition(line: 0, column: 0)
+
+    /// A string's value; a date-time's text as written.
+    var text: String = ""
+    var integer: Int = 0
+    var float: F64 = 0.0
+    var boolean: Bool = false
+
+    /// An array's items.
+    var items: TomlValue[>..] = []
+
+    /// Made by '[[header]]' lines rather than written as a value.
+    var isArrayOfTables: Bool = false
+
+    /// A table's keys in the order written, their values, and where each key was.
+    var keys: String[>..] = []
+    var values: Dictionary<String, TomlValue> = [:]
+    var keyPositions: Dictionary<String, TomlPosition> = [:]
+
+    /// Written as '{ … }': closed once written.
+    var isInline: Bool = false
+
+    /// Created by a '[header]' line, so another may not create it again.
+    var definedByHeader: Bool = false
+
+    /// Created by a dotted key's prefix, so a header may not open it later.
+    var definedByDottedKey: Bool = false
+
+    init(_ kind: TomlKind) {
+        self.kind = kind
+    }
+
+    static fn string(_ text: String, _ position: TomlPosition) -> TomlValue {
+        let made = TomlValue(.String)
+        made.text = text
+        made.position = position
         return made
     }
 
-    /// A string at 'key'.
+    static fn table(_ position: TomlPosition) -> TomlValue {
+        let made = TomlValue(.Table)
+        made.position = position
+        return made
+    }
+
+    /// What kind of value this is, as an error message names it.
+    var kindName: String {
+        get {
+            return match kind {
+                case .String   => "a string"
+                case .Integer  => "an integer"
+                case .Float    => "a float"
+                case .Boolean  => "a boolean"
+                case .DateTime => "a date-time"
+                case .Array    => isArrayOfTables ? "an array of tables" : "an array"
+                case .Table    => "a table"
+            }
+        }
+    }
+
+    var isTable: Bool => kind == .Table
+    var isString: Bool => kind == .String
+    var isBoolean: Bool => kind == .Boolean
+    var isInteger: Bool => kind == .Integer
+    var isArray: Bool => kind == .Array
+
+    var count: Int => keys.count
+
+    /// The value at 'key' of a table.
+    fn get(_ key: String) -> TomlValue? => values[key]
+
+    /// A string at 'key' of a table.
     fn string(_ key: String) -> String? {
-        if let value = values[key], value.kind == "string" {
+        if let value = values[key], value.kind == .String {
             return value.text
         }
 
         return none
     }
+
+    /// Where 'key' was written, or where its value is.
+    fn keyPosition(_ key: String) -> TomlPosition {
+        if let at = keyPositions[key] {
+            return at
+        }
+
+        if let value = values[key] {
+            return value.position
+        }
+
+        return position
+    }
+
+    fn add(_ key: String, _ value: TomlValue, _ keyPosition: TomlPosition) {
+        values[key] = value
+        keys.append(key)
+        keyPositions[key] = keyPosition
+    }
 }
 
-/// A TOML document read; or why it is not one.
+/// A key's part and where it was written.
+struct TomlKeyPart {
+    let key: String
+    let position: TomlPosition
+}
+
+/// The reader.
 struct Toml {
-    let bytes: U8[>..]
-    let text: String
+    var text: Char[>..] = []
+    let file: String
     var at: Int = 0
     var line: Int = 1
+    var column: Int = 1
+    var depth: Int = 0
 
-    init(_ text: String) {
-        self.text = text
-        bytes = text.utf8Bytes()
+    /// How deep a value's brackets may go: what a hostile one would overflow
+    /// the stack with.
+    static var maximumDepth: Int => 128
+
+    static let nul: Char = Char.fromCodePoint(value: 0)!
+
+    init(_ given: String, _ file: String) {
+        var source = given.replacing("\r\n", with: "\n")
+        if source.hasPrefix("\u{FEFF}") {
+            source = String(source.dropFirst(1))
+        }
+
+        for c in source {
+            text.append(c)
+        }
+
+        self.file = file
     }
 
-    /// The document's root table; or the line and the message of what is
-    /// wrong.
-    static fn parse(_ text: String) -> (TomlTable?, String?) {
-        var reader = Toml(text)
-        let root = TomlTable()
-        var current = root
-        while reader.at < reader.bytes.count {
-            reader.skipBlank()
-            if reader.at >= reader.bytes.count {
-                break
-            }
-
-            let c = reader.bytes[reader.at]
-            if c == 0x0A {
-                reader.at += 1
-                reader.line += 1
-                continue
-            }
-
-            if c == 0x23 {
-                reader.skipComment()
-                continue
-            }
-
-            if c == 0x5B {
-                // '[table]' or '[[array of tables]]'.
-                let isArray = reader.at + 1 < reader.bytes.count && reader.bytes[reader.at + 1] == 0x5B
-                reader.at += isArray ? 2 : 1
-                guard let path = reader.key() else {
-                    return (none, reader.failure("a table's name"))
-                }
-
-                reader.skipBlank()
-                let closing = isArray ? 2 : 1
-                var i = 0
-                while i < closing {
-                    if reader.at >= reader.bytes.count || reader.bytes[reader.at] != 0x5D {
-                        return (none, reader.failure("']' closing a table's name"))
-                    }
-
-                    reader.at += 1
-                    i += 1
-                }
-
-                var table = root
-                for j in 0..<(path.count - 1) {
-                    table = table.tableAt(path[j])
-                }
-
-                let last = path[path.count - 1]
-                if isArray {
-                    let made = TomlTable()
-                    if let existing = table.get(last), existing.kind == "array" {
-                        existing.items.append(TomlValue.of(made))
-                    } else {
-                        let array = TomlValue("array", "")
-                        array.items.append(TomlValue.of(made))
-                        table.set(last, array)
-                    }
-
-                    current = made
-                } else {
-                    current = table.tableAt(last)
-                }
-
-                if let problem = reader.endOfLine() {
-                    return (none, problem)
-                }
-
-                continue
-            }
-
-            if let problem = reader.keyValue(into: current) {
-                return (none, problem)
-            }
-
-            if let problem = reader.endOfLine() {
-                return (none, problem)
-            }
-        }
-
-        return (root, none)
+    /// The document's root table, read from 'file'; or where and why it is
+    /// not TOML.
+    static fn parse(_ text: String, _ file: String = "<toml>") throws(TomlError) -> TomlValue {
+        var reader = Toml(text, file)
+        return try reader.parseDocument()
     }
 
-    fn failure(_ wanted: String) -> String => "line \(line): expected \(wanted)"
+    var here: TomlPosition => TomlPosition(line: line, column: column)
 
-    mutating fn skipBlank() {
-        while at < bytes.count && (bytes[at] == 0x20 || bytes[at] == 0x09 || bytes[at] == 0x0D) {
-            at += 1
-        }
-    }
+    fn error(_ reason: String, _ position: TomlPosition? = none) -> TomlError => TomlError(file, position ?? here, reason)
 
-    mutating fn skipComment() {
-        while at < bytes.count && bytes[at] != 0x0A {
-            at += 1
-        }
-    }
+    var atEnd: Bool => at >= text.count
 
-    /// Nothing more on the line but a comment.
-    mutating fn endOfLine() -> String? {
-        skipBlank()
-        if at < bytes.count && bytes[at] == 0x23 {
-            skipComment()
-        }
+    var current: Char => atEnd ? Toml.nul : text[at]
 
-        if at < bytes.count && bytes[at] != 0x0A {
-            return failure("the end of the line")
-        }
+    fn peek(_ offset: Int) -> Char => at + offset < text.count ? text[at + offset] : Toml.nul
 
-        return none
-    }
-
-    /// 'key = value', the key dotted or not.
-    mutating fn keyValue(into table: TomlTable) -> String? {
-        guard let path = key() else {
-            return failure("a key")
-        }
-
-        skipBlank()
-        if at >= bytes.count || bytes[at] != 0x3D {
-            return failure("'=' after a key")
+    mutating fn advance() {
+        if current == '\n' {
+            line += 1
+            column = 1
+        } else {
+            column += current.utf16Length
         }
 
         at += 1
-        skipBlank()
-        guard let found = value() else {
-            return failure("a value")
-        }
-
-        var place = table
-        for j in 0..<(path.count - 1) {
-            place = place.tableAt(path[j])
-        }
-
-        place.set(path[path.count - 1], found)
-        return none
     }
 
-    /// A key: its parts, bare or quoted, between dots.
-    mutating fn key() -> String[>..]? {
-        var parts: String[>..] = []
-        while true {
-            skipBlank()
-            if at >= bytes.count {
-                return none
+    mutating fn skipSpaces() {
+        while current == ' ' || current == '\t' {
+            advance()
+        }
+    }
+
+    mutating fn skipComment() throws(TomlError) {
+        if current != '#' {
+            return
+        }
+
+        while !atEnd && current != '\n' {
+            if Toml.isControl(current) {
+                throw error("a control character is not allowed in a comment")
             }
 
-            let c = bytes[at]
-            if c == 0x22 || c == 0x27 {
-                guard let part = string() else {
-                    return none
-                }
+            advance()
+        }
+    }
 
-                parts.append(part)
+    /// After a key-value pair or header: only a comment may follow on the line.
+    mutating fn expectEndOfLine() throws(TomlError) {
+        skipSpaces()
+        try skipComment()
+        if atEnd {
+            return
+        }
+
+        if current != '\n' {
+            throw error("expected the end of the line, found '\(current)'")
+        }
+
+        advance()
+    }
+
+    /// Spaces, newlines and comments, as inside an array.
+    mutating fn skipWhitespaceAndComments() throws(TomlError) {
+        while true {
+            skipSpaces()
+            try skipComment()
+            if current == '\n' {
+                advance()
+                continue
+            }
+
+            return
+        }
+    }
+
+    mutating fn parseDocument() throws(TomlError) -> TomlValue {
+        let root = TomlValue.table(TomlPosition(line: 1, column: 1))
+        var currentTable = root
+        while true {
+            try skipWhitespaceAndComments()
+            if atEnd {
+                return root
+            }
+
+            if current == '[' {
+                currentTable = try parseHeader(root)
+            } else {
+                try parseKeyValue(currentTable)
+            }
+
+            try expectEndOfLine()
+        }
+    }
+
+    mutating fn parseHeader(_ root: TomlValue) throws(TomlError) -> TomlValue {
+        let start = here
+        advance()
+        let arrayOfTables = current == '['
+        if arrayOfTables {
+            advance()
+        }
+
+        skipSpaces()
+        let keys = try parseKey()
+        skipSpaces()
+        if current != ']' || (arrayOfTables && peek(1) != ']') {
+            throw error(arrayOfTables ? "expected ']]' to close the table header" : "expected ']' to close the table header")
+        }
+
+        advance()
+        if arrayOfTables {
+            advance()
+        }
+
+        // Every key but the last names a table on the way, made if missing.
+        var table = root
+        for i in 0..<(keys.count - 1) {
+            let part = keys[i]
+            if let next = table.get(part.key) {
+                if next.kind == .Table {
+                    if next.isInline {
+                        throw error("'\(Toml.dotted(keys, i))' is an inline table, closed once written", part.position)
+                    }
+
+                    table = next
+                } else if next.kind == .Array && next.isArrayOfTables {
+                    table = next.items[next.items.count - 1]
+                } else {
+                    throw error("'\(Toml.dotted(keys, i))' is already \(next.kindName), not a table", part.position)
+                }
+            } else {
+                let made = TomlValue.table(part.position)
+                table.add(part.key, made, part.position)
+                table = made
+            }
+        }
+
+        let last = keys[keys.count - 1]
+        let name = Toml.dotted(keys, keys.count - 1)
+        if arrayOfTables {
+            let element = TomlValue.table(start)
+            element.definedByHeader = true
+            if let existing = table.get(last.key) {
+                if existing.kind == .Array && existing.isArrayOfTables {
+                    existing.items.append(element)
+                } else {
+                    throw error("'\(name)' is already \(existing.kindName), so '[[\(name)]]' cannot add to it", last.position)
+                }
+            } else {
+                let array = TomlValue(.Array)
+                array.position = start
+                array.isArrayOfTables = true
+                array.items.append(element)
+                table.add(last.key, array, last.position)
+            }
+
+            return element
+        }
+
+        if let defined = table.get(last.key) {
+            if defined.kind == .Table && !defined.isInline && !defined.definedByHeader && !defined.definedByDottedKey {
+                defined.definedByHeader = true
+                return defined
+            }
+
+            throw error(defined.kind == .Table ? "the table '\(name)' is defined twice" : "'\(name)' is already \(defined.kindName), not a table", last.position)
+        }
+
+        let created = TomlValue.table(start)
+        created.definedByHeader = true
+        table.add(last.key, created, last.position)
+        return created
+    }
+
+    static fn isBareKey(_ key: String) -> Bool {
+        if key.isEmpty {
+            return false
+        }
+
+        for c in key {
+            if !Toml.isBareChar(c) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn dotted(_ keys: TomlKeyPart[>..], _ through: Int) -> String {
+        var parts: String[>..] = []
+        for i in 0...through {
+            let key = keys[i].key
+            parts.append(Toml.isBareKey(key) ? key : "\"\(key)\"")
+        }
+
+        return parts.joined(separator: ".")
+    }
+
+    mutating fn parseKeyValue(_ into: TomlValue) throws(TomlError) {
+        var table = into
+        let keys = try parseKey()
+        skipSpaces()
+        if current != '=' {
+            throw error(atEnd || current == '\n' ? "expected '=' after the key '\(Toml.dotted(keys, keys.count - 1))'" : "expected '=' after the key, found '\(current)'")
+        }
+
+        advance()
+        skipSpaces()
+        let value = try parseValue()
+
+        // A dotted key makes (or extends) the tables named on the way.
+        for i in 0..<(keys.count - 1) {
+            let part = keys[i]
+            if let next = table.get(part.key) {
+                if next.kind == .Table && !next.isInline && !next.definedByHeader {
+                    next.definedByDottedKey = true
+                    table = next
+                } else {
+                    throw error("'\(Toml.dotted(keys, i))' is already \(next.kindName), so a dotted key cannot add to it", part.position)
+                }
+            } else {
+                let made = TomlValue.table(part.position)
+                made.definedByDottedKey = true
+                table.add(part.key, made, part.position)
+                table = made
+            }
+        }
+
+        let last = keys[keys.count - 1]
+        if table.get(last.key) != none {
+            throw error("the key '\(Toml.dotted(keys, keys.count - 1))' is defined twice", last.position)
+        }
+
+        table.add(last.key, value, last.position)
+    }
+
+    mutating fn parseKey() throws(TomlError) -> TomlKeyPart[>..] {
+        var keys: TomlKeyPart[>..] = []
+        while true {
+            skipSpaces()
+            let position = here
+            var key = ""
+            if current == '"' {
+                key = try parseBasicString()
+            } else if current == '\'' {
+                key = try parseLiteralString()
             } else {
                 let start = at
-                while at < bytes.count && Toml.isBare(bytes[at]) {
-                    at += 1
+                while Toml.isBareChar(current) {
+                    advance()
                 }
 
                 if at == start {
-                    return none
+                    throw error(atEnd || current == '\n' ? "expected a key" : "'\(current)' cannot start a key")
                 }
 
-                parts.append(Toml.piece(text, start, at))
+                key = slice(start, at)
             }
 
-            skipBlank()
-            if at < bytes.count && bytes[at] == 0x2E {
-                at += 1
-                continue
+            keys.append(TomlKeyPart(key: key, position: position))
+            if keys.count > Toml.maximumDepth {
+                throw error("nested more than \(Toml.maximumDepth) deep", position)
             }
 
-            return parts
+            skipSpaces()
+            if current != '.' {
+                return keys
+            }
+
+            advance()
         }
     }
 
-    static fn isBare(_ c: U8) -> Bool {
-        return (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F || c == 0x2D
+    fn slice(_ start: Int, _ end: Int) -> String {
+        let builder = TextBuilder()
+        var i = start
+        while i < end {
+            builder.append(text[i])
+            i += 1
+        }
+
+        return builder.build()
     }
 
-    mutating fn value() -> TomlValue? {
-        if at >= bytes.count {
+    mutating fn parseValue() throws(TomlError) -> TomlValue {
+        let position = here
+        if depth >= Toml.maximumDepth {
+            throw error("nested more than \(Toml.maximumDepth) deep")
+        }
+
+        depth += 1
+        var value = TomlValue(.Boolean)
+        let c = current
+        if c == '"' && peek(1) == '"' && peek(2) == '"' {
+            value = TomlValue.string(try parseMultilineBasicString(), position)
+        } else if c == '"' {
+            value = TomlValue.string(try parseBasicString(), position)
+        } else if c == '\'' && peek(1) == '\'' && peek(2) == '\'' {
+            value = TomlValue.string(try parseMultilineLiteralString(), position)
+        } else if c == '\'' {
+            value = TomlValue.string(try parseLiteralString(), position)
+        } else if c == '[' {
+            value = try parseArray()
+        } else if c == '{' {
+            value = try parseInlineTable()
+        } else if c == 't' || c == 'f' {
+            value = try parseBoolean()
+            value.position = position
+        } else if c == '\n' || c == Toml.nul || c == '#' {
+            throw error("expected a value after '='")
+        } else {
+            value = try parseNumberOrDate()
+        }
+
+        depth -= 1
+        return value
+    }
+
+    mutating fn parseBoolean() throws(TomlError) -> TomlValue {
+        for (word, truth) in [("true", true), ("false", false)] {
+            if matchesWord(word) && !Toml.isBareChar(peek(word.count)) {
+                for _ in 0..<word.count {
+                    advance()
+                }
+
+                let made = TomlValue(.Boolean)
+                made.boolean = truth
+                return made
+            }
+        }
+
+        throw error("'\(word())' is not a value: a string needs quotes")
+    }
+
+    fn matchesWord(_ word: String) -> Bool {
+        var i = 0
+        for c in word {
+            if at + i >= text.count || text[at + i] != c {
+                return false
+            }
+
+            i += 1
+        }
+
+        return true
+    }
+
+    static fn isBareChar(_ c: Char) -> Bool => c.isAsciiLetter || c.isAsciiDigit || c == '-' || c == '_'
+
+    fn word() -> String {
+        var end = at
+        while end < text.count && !text[end].isWhitespace && text[end] != ',' && text[end] != ']' && text[end] != '}' && text[end] != '#' {
+            end += 1
+        }
+
+        return slice(at, end)
+    }
+
+    mutating fn parseNumberOrDate() throws(TomlError) -> TomlValue {
+        let position = here
+        let written = word()
+        let chars = Toml.charsOf(written)
+        if chars.isEmpty {
+            throw error("'\(current)' cannot start a value")
+        }
+
+        // A date or time: digits with '-' at index 4, or ':' at index 2.
+        if chars.count >= 5 && chars[0].isAsciiDigit && (chars[4] == '-' || chars[2] == ':') {
+            var dateText = written
+            for _ in 0..<chars.count {
+                advance()
+            }
+
+            // A date and a time may be separated by a space.
+            if chars.count == 10 && current == ' ' && peek(1).isAsciiDigit {
+                advance()
+                let time = word()
+                for _ in 0..<Toml.charsOf(time).count {
+                    advance()
+                }
+
+                dateText += " " + time
+            }
+
+            if !Toml.isDateOrTime(dateText) {
+                throw error("'\(dateText)' is not a date or a time", position)
+            }
+
+            let made = TomlValue(.DateTime)
+            made.text = dateText
+            made.position = position
+            return made
+        }
+
+        for _ in 0..<chars.count {
+            advance()
+        }
+
+        if let integer = Toml.parseInteger(written) {
+            let made = TomlValue(.Integer)
+            made.integer = integer
+            made.position = position
+            return made
+        }
+
+        if let number = Toml.parseFloat(written) {
+            let made = TomlValue(.Float)
+            made.float = number
+            made.position = position
+            return made
+        }
+
+        throw error("'\(written)' is not a value: a string needs quotes", position)
+    }
+
+    static fn charsOf(_ text: String) -> Char[>..] {
+        var chars: Char[>..] = []
+        for c in text {
+            chars.append(c)
+        }
+
+        return chars
+    }
+
+    /// Two ASCII digits from 'i', as a number; none when they are not.
+    static fn twoDigits(_ chars: Char[>..], _ i: Int) -> Int? {
+        if i + 1 >= chars.count || !chars[i].isAsciiDigit || !chars[i + 1].isAsciiDigit {
             return none
         }
 
-        let c = bytes[at]
-        if c == 0x22 || c == 0x27 {
-            guard let decoded = string() else {
-                return none
-            }
-
-            return TomlValue("string", decoded)
-        }
-
-        if c == 0x5B {
-            at += 1
-            let array = TomlValue("array", "")
-            while true {
-                skipSpaceAndComments()
-                if at >= bytes.count {
-                    return none
-                }
-
-                if bytes[at] == 0x5D {
-                    at += 1
-                    return array
-                }
-
-                guard let item = value() else {
-                    return none
-                }
-
-                array.items.append(item)
-                skipSpaceAndComments()
-                if at < bytes.count && bytes[at] == 0x2C {
-                    at += 1
-                }
-            }
-        }
-
-        if c == 0x7B {
-            at += 1
-            let table = TomlTable()
-            while true {
-                skipBlank()
-                if at >= bytes.count {
-                    return none
-                }
-
-                if bytes[at] == 0x7D {
-                    at += 1
-                    return TomlValue.of(table)
-                }
-
-                if keyValue(into: table) != none {
-                    return none
-                }
-
-                skipBlank()
-                if at < bytes.count && bytes[at] == 0x2C {
-                    at += 1
-                }
-            }
-        }
-
-        // A number or a boolean: up to what ends it.
-        let start = at
-        while at < bytes.count && bytes[at] != 0x2C && bytes[at] != 0x5D && bytes[at] != 0x7D && bytes[at] != 0x0A && bytes[at] != 0x23 && bytes[at] != 0x20 && bytes[at] != 0x09 && bytes[at] != 0x0D {
-            at += 1
-        }
-
-        let word = Toml.piece(text, start, at)
-        if word == "true" || word == "false" {
-            return TomlValue("boolean", word)
-        }
-
-        if word.isEmpty {
-            return none
-        }
-
-        let digits = word.replacing("_", with: "")
-        if (try? Int.parse(digits)) != none {
-            return TomlValue("integer", digits)
-        }
-
-        return TomlValue("float", digits)
+        return (chars[i].codePoint - 48) * 10 + chars[i + 1].codePoint - 48
     }
 
-    mutating fn skipSpaceAndComments() {
-        while at < bytes.count {
-            let c = bytes[at]
-            if c == 0x20 || c == 0x09 || c == 0x0D {
-                at += 1
-            } else if c == 0x0A {
-                at += 1
-                line += 1
-            } else if c == 0x23 {
-                skipComment()
+    static fn daysInMonth(_ year: Int, _ month: Int) -> Int {
+        if month == 2 {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+            return leap ? 29 : 28
+        }
+
+        return month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31
+    }
+
+    /// A date, a time, or both with an offset or without: RFC 3339's, each
+    /// part in its range. The C#'s regular expression
+    /// '^(?:(\d{4})-(\d\d)-(\d\d)(?:[Tt ](?=\d)|$))?(?:(\d\d):(\d\d):(\d\d)(?:\.\d+)?([Zz]|[+-](\d\d):(\d\d))?)?$',
+    /// matched by hand.
+    static fn isDateOrTime(_ text: String) -> Bool {
+        let chars = Toml.charsOf(text)
+        if chars.isEmpty {
+            return false
+        }
+
+        var i = 0
+        var hasDate = false
+        if chars.count >= 10 && chars[4] == '-' && chars[7] == '-' {
+            if let century = Toml.twoDigits(chars, 0), let years = Toml.twoDigits(chars, 2), let month = Toml.twoDigits(chars, 5), let day = Toml.twoDigits(chars, 8) {
+                if chars.count == 10 {
+                    i = 10
+                    hasDate = true
+                } else if (chars[10] == 'T' || chars[10] == 't' || chars[10] == ' ') && chars.count > 11 && chars[11].isAsciiDigit {
+                    i = 11
+                    hasDate = true
+                }
+
+                if hasDate {
+                    // The year 0 is a leap year, as 2000 is.
+                    let written = century * 100 + years
+                    let year = written == 0 ? 2000 : written
+                    if month < 1 || month > 12 || day < 1 || day > Toml.daysInMonth(year, month) {
+                        return false
+                    }
+                }
+            }
+        }
+
+        if i == chars.count {
+            return hasDate
+        }
+
+        // The time.
+        guard let hour = Toml.twoDigits(chars, i), i + 2 < chars.count, chars[i + 2] == ':', let minute = Toml.twoDigits(chars, i + 3), i + 5 < chars.count, chars[i + 5] == ':', let second = Toml.twoDigits(chars, i + 6) else {
+            return false
+        }
+
+        i += 8
+        if i < chars.count && chars[i] == '.' {
+            i += 1
+            let start = i
+            while i < chars.count && chars[i].isAsciiDigit {
+                i += 1
+            }
+
+            if i == start {
+                return false
+            }
+        }
+
+        var offsetHour: Int? = none
+        var offsetMinute: Int? = none
+        if i < chars.count {
+            if chars[i] == 'Z' || chars[i] == 'z' {
+                i += 1
+            } else if chars[i] == '+' || chars[i] == '-' {
+                guard let h = Toml.twoDigits(chars, i + 1), i + 3 < chars.count, chars[i + 3] == ':', let m = Toml.twoDigits(chars, i + 4) else {
+                    return false
+                }
+
+                offsetHour = h
+                offsetMinute = m
+                i += 6
             } else {
-                return
+                return false
+            }
+
+            if !hasDate {
+                // An offset needs a date.
+                return false
             }
         }
+
+        if i != chars.count {
+            return false
+        }
+
+        // A leap second may be the sixtieth.
+        if !(hour < 24 && minute < 60 && second <= 60) {
+            return false
+        }
+
+        if let h = offsetHour, let m = offsetMinute {
+            return h < 24 && m < 60
+        }
+
+        return true
     }
 
-    /// A basic ('"…"', with escapes) or literal ('\'…\'') string.
-    mutating fn string() -> String? {
-        let quote = bytes[at]
-        at += 1
-        var decoded: U8[>..] = []
-        while at < bytes.count {
-            let c = bytes[at]
-            if c == quote {
-                at += 1
-                return String.fromUtf8Lossy(decoded)
-            }
+    static fn parseInteger(_ word: String) -> Int? {
+        var chars = Toml.charsOf(word)
+        var radix = 10
+        var negative = false
+        if chars.count >= 2 && chars[0] == '0' && (chars[1] == 'x' || chars[1] == 'o' || chars[1] == 'b') {
+            radix = chars[1] == 'x' ? 16 : chars[1] == 'o' ? 8 : 2
+            chars = chars.dropFirst(2)
+        } else if !chars.isEmpty && (chars[0] == '+' || chars[0] == '-') {
+            negative = chars[0] == '-'
+            chars = chars.dropFirst(1)
+        }
 
-            if c == 0x0A {
+        if chars.isEmpty || chars[0] == '_' || chars[chars.count - 1] == '_' {
+            return none
+        }
+
+        for i in 1..<chars.count {
+            if chars[i] == '_' && chars[i - 1] == '_' {
                 return none
             }
+        }
 
-            if c == 0x5C && quote == 0x22 && at + 1 < bytes.count {
-                let escaped = bytes[at + 1]
-                at += 2
-                if escaped == 0x6E {
-                    decoded.append(0x0A)
-                } else if escaped == 0x74 {
-                    decoded.append(0x09)
-                } else if escaped == 0x72 {
-                    decoded.append(0x0D)
-                } else if escaped == 0x62 {
-                    decoded.append(0x08)
-                } else if escaped == 0x66 {
-                    decoded.append(0x0C)
-                } else if escaped == 0x75 || escaped == 0x55 {
-                    let length = escaped == 0x75 ? 4 : 8
-                    if at + length > bytes.count {
-                        return none
-                    }
+        // No leading zeros in a decimal integer.
+        if radix == 10 && chars.count > 1 && chars[0] == '0' {
+            return none
+        }
 
-                    var scalar = 0
-                    for digit in Toml.piece(text, at, at + length) {
-                        guard let value = digit.digitValue(radix: 16) else {
-                            return none
-                        }
-
-                        scalar = scalar * 16 + value
-                    }
-
-                    guard let character = Char.fromCodePoint(value: scalar) else {
-                        return none
-                    }
-
-                    decoded.append(contentsOf: String.fromChar(character: character).utf8Bytes())
-                    at += length
-                } else {
-                    decoded.append(escaped)
-                }
-
+        var value = 0
+        for c in chars {
+            if c == '_' {
                 continue
             }
 
-            decoded.append(c)
-            at += 1
+            guard let digit = c.digitValue(radix: radix), c.isAscii else {
+                return none
+            }
+
+            // Negated as it is read, so the most negative number reads too.
+            if negative {
+                if value < (Int.min + digit) / radix {
+                    return none
+                }
+
+                value = value * radix - digit
+            } else {
+                if value > (Int.max - digit) / radix {
+                    return none
+                }
+
+                value = value * radix + digit
+            }
         }
 
-        return none
+        return value
     }
 
-    /// The text from byte 'start' to byte 'end'.
-    static fn piece(_ text: String, _ start: Int, _ end: Int) -> String =>
-        String(text[String.Index(utf8Offset: start)..<String.Index(utf8Offset: end)])
+    /// Digits with an underscore only between them: '[0-9](?:_?[0-9])*'
+    /// from 'i'; where it ends, or none.
+    static fn digitRun(_ chars: Char[>..], _ from: Int) -> Int? {
+        var i = from
+        if i >= chars.count || !chars[i].isAsciiDigit {
+            return none
+        }
+
+        i += 1
+        while i < chars.count {
+            if chars[i].isAsciiDigit {
+                i += 1
+            } else if chars[i] == '_' && i + 1 < chars.count && chars[i + 1].isAsciiDigit {
+                i += 2
+            } else {
+                break
+            }
+        }
+
+        return i
+    }
+
+    /// The C#'s '^[+-]?(?:0|[1-9](?:_?[0-9])*)(?=[.eE])(?:\.[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?\z',
+    /// matched by hand.
+    static fn isFloat(_ word: String) -> Bool {
+        let chars = Toml.charsOf(word)
+        var i = 0
+        if i < chars.count && (chars[i] == '+' || chars[i] == '-') {
+            i += 1
+        }
+
+        if i >= chars.count {
+            return false
+        }
+
+        if chars[i] == '0' {
+            i += 1
+        } else if chars[i].isAsciiDigit {
+            guard let end = Toml.digitRun(chars, i) else {
+                return false
+            }
+
+            i = end
+        } else {
+            return false
+        }
+
+        if i >= chars.count || (chars[i] != '.' && chars[i] != 'e' && chars[i] != 'E') {
+            return false
+        }
+
+        if chars[i] == '.' {
+            guard let end = Toml.digitRun(chars, i + 1) else {
+                return false
+            }
+
+            i = end
+        }
+
+        if i < chars.count && (chars[i] == 'e' || chars[i] == 'E') {
+            i += 1
+            if i < chars.count && (chars[i] == '+' || chars[i] == '-') {
+                i += 1
+            }
+
+            guard let end = Toml.digitRun(chars, i) else {
+                return false
+            }
+
+            i = end
+        }
+
+        return i == chars.count
+    }
+
+    static fn parseFloat(_ word: String) -> F64? {
+        if word == "inf" || word == "+inf" {
+            return F64.infinity
+        }
+
+        if word == "-inf" {
+            return -F64.infinity
+        }
+
+        if word == "nan" || word == "+nan" || word == "-nan" {
+            return F64.nan
+        }
+
+        // Digits with an underscore only between them, and no zero before
+        // others of a whole number.
+        if !Toml.isFloat(word) {
+            return none
+        }
+
+        var clean = word.replacing("_", with: "")
+        if clean.hasPrefix("+") {
+            clean = String(clean.dropFirst(1))
+        }
+
+        return try? F64.parse(clean)
+    }
+
+    mutating fn parseArray() throws(TomlError) -> TomlValue {
+        let array = TomlValue(.Array)
+        array.position = here
+        advance()
+        while true {
+            try skipWhitespaceAndComments()
+            if current == ']' {
+                advance()
+                return array
+            }
+
+            if atEnd {
+                throw error("the array is not closed with ']'", array.position)
+            }
+
+            array.items.append(try parseValue())
+            try skipWhitespaceAndComments()
+            if current == ',' {
+                advance()
+            } else if current != ']' {
+                throw error(atEnd ? "the array is not closed with ']'" : "expected ',' or ']' in the array, found '\(current)'", atEnd ? array.position : none)
+            }
+        }
+    }
+
+    mutating fn parseInlineTable() throws(TomlError) -> TomlValue {
+        let table = TomlValue.table(here)
+        table.isInline = true
+        advance()
+        skipSpaces()
+        if current == '}' {
+            advance()
+            return table
+        }
+
+        while true {
+            skipSpaces()
+            if current == '\n' || atEnd {
+                throw error("an inline table must be written on one line")
+            }
+
+            try parseKeyValue(table)
+            skipSpaces()
+            if current == '}' {
+                advance()
+                return table
+            }
+
+            if current != ',' {
+                throw error(current == '\n' || atEnd ? "an inline table must be written on one line" : "expected ',' or '}' in the inline table, found '\(current)'")
+            }
+
+            advance()
+            skipSpaces()
+            if current == '}' {
+                throw error("a trailing comma is not allowed in an inline table")
+            }
+        }
+    }
+
+    mutating fn parseLiteralString() throws(TomlError) -> String {
+        let start = here
+        advance()
+        let builder = TextBuilder()
+        while current != '\'' {
+            if atEnd || current == '\n' {
+                throw error("the string is not closed on its line", start)
+            }
+
+            try refuseControl()
+            builder.append(current)
+            advance()
+        }
+
+        advance()
+        return builder.build()
+    }
+
+    /// A control character TOML has nowhere: any but the tab.
+    static fn isControl(_ c: Char) -> Bool => (c.codePoint < 0x20 && c != '\t') || c.codePoint == 0x7F
+
+    fn refuseControl(multiLine: Bool = false) throws(TomlError) {
+        if Toml.isControl(current) && !(multiLine && current == '\n') {
+            throw error("a control character must be escaped in a string")
+        }
+    }
+
+    /// The closing quotes of a multi-line string: up to two quotes may sit
+    /// just before the closing three.
+    mutating fn closeMultiline(_ quote: Char, _ builder: TextBuilder) {
+        var run = 0
+        while peek(run) == quote {
+            run += 1
+        }
+
+        for _ in 0..<(run - 3).min(other: 2) {
+            builder.append(quote)
+        }
+
+        for _ in 0..<run.min(other: 5) {
+            advance()
+        }
+    }
+
+    mutating fn parseMultilineLiteralString() throws(TomlError) -> String {
+        let start = here
+        advance()
+        advance()
+        advance()
+        if current == '\n' {
+            advance()
+        }
+
+        let builder = TextBuilder()
+        while true {
+            if atEnd {
+                throw error("the multi-line string is not closed with '''", start)
+            }
+
+            if current == '\'' && peek(1) == '\'' && peek(2) == '\'' {
+                closeMultiline('\'', builder)
+                return builder.build()
+            }
+
+            try refuseControl(multiLine: true)
+            builder.append(current)
+            advance()
+        }
+    }
+
+    mutating fn parseBasicString() throws(TomlError) -> String {
+        let start = here
+        advance()
+        let builder = TextBuilder()
+        while current != '"' {
+            if atEnd || current == '\n' {
+                throw error("the string is not closed on its line", start)
+            }
+
+            if current == '\\' {
+                builder.append(try parseEscape())
+                continue
+            }
+
+            try refuseControl()
+            builder.append(current)
+            advance()
+        }
+
+        advance()
+        return builder.build()
+    }
+
+    mutating fn parseMultilineBasicString() throws(TomlError) -> String {
+        let start = here
+        advance()
+        advance()
+        advance()
+        if current == '\n' {
+            advance()
+        }
+
+        let builder = TextBuilder()
+        while true {
+            if atEnd {
+                throw error("the multi-line string is not closed with \"\"\"", start)
+            }
+
+            if current == '"' && peek(1) == '"' && peek(2) == '"' {
+                closeMultiline('"', builder)
+                return builder.build()
+            }
+
+            if current == '\\' {
+                // A backslash at the end of a line trims the line break and
+                // the whitespace after it.
+                var look = 1
+                while peek(look) == ' ' || peek(look) == '\t' {
+                    look += 1
+                }
+
+                if peek(look) == '\n' {
+                    advance()
+                    while current == ' ' || current == '\t' || current == '\n' {
+                        advance()
+                    }
+
+                    continue
+                }
+
+                builder.append(try parseEscape())
+                continue
+            }
+
+            try refuseControl(multiLine: true)
+            builder.append(current)
+            advance()
+        }
+    }
+
+    mutating fn parseEscape() throws(TomlError) -> String {
+        let position = here
+        advance()
+        if atEnd || current == '\n' {
+            throw error("'\\' must be followed by an escape on the same line", position)
+        }
+
+        let c = current
+        advance()
+        if c == 'b' {
+            return "\u{8}"
+        }
+
+        if c == 't' {
+            return "\t"
+        }
+
+        if c == 'n' {
+            return "\n"
+        }
+
+        if c == 'f' {
+            return "\u{C}"
+        }
+
+        if c == 'r' {
+            return "\r"
+        }
+
+        if c == '"' {
+            return "\""
+        }
+
+        if c == '\\' {
+            return "\\"
+        }
+
+        if c == 'u' || c == 'U' {
+            let length = c == 'u' ? 4 : 8
+            let hex = at + length <= text.count ? slice(at, at + length) : ""
+            var code = 0
+            var valid = Toml.charsOf(hex).count == length
+            for digit in hex {
+                if let value = digit.digitValue(radix: 16), digit.isAscii {
+                    code = code * 16 + value
+                } else {
+                    valid = false
+                }
+            }
+
+            if !valid {
+                throw error("'\\\(c)' needs \(length) hexadecimal digits", position)
+            }
+
+            guard code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF), let scalar = Char.fromCodePoint(value: code) else {
+                throw error("'\\\(c)\(hex)' is not a Unicode scalar value", position)
+            }
+
+            for _ in 0..<length {
+                advance()
+            }
+
+            return String.fromChar(character: scalar)
+        }
+
+        throw error("'\\\(c)' is not an escape TOML knows", position)
+    }
+}
+
+/// Writes TOML strings and keys the way the reader reads them back.
+struct TomlText {
+    static fn quote(_ value: String) -> String {
+        let builder = TextBuilder("\"")
+        for c in value {
+            if c == '"' {
+                builder.append("\\\"")
+            } else if c == '\\' {
+                builder.append("\\\\")
+            } else if c == '\n' {
+                builder.append("\\n")
+            } else if c == '\t' {
+                builder.append("\\t")
+            } else if c == '\r' {
+                builder.append("\\r")
+            } else if c.codePoint < 0x20 {
+                builder.append("\\u")
+                builder.append(TomlText.hex4(c.codePoint))
+            } else {
+                builder.append(c)
+            }
+        }
+
+        builder.append("\"")
+        return builder.build()
+    }
+
+    static fn hex4(_ value: Int) -> String {
+        let digits: Char[>..] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+        var text = ""
+        var shift = 12
+        while shift >= 0 {
+            text += String.fromChar(character: digits[(value >> shift) & 0xF])
+            shift -= 4
+        }
+
+        return text
+    }
+
+    /// A key, bare when it can be.
+    static fn key(_ key: String) -> String => Toml.isBareKey(key) ? key : TomlText.quote(key)
+
+    static fn array(_ values: String[>..]) -> String => "[" + values.map { TomlText.quote($0) }.joined(separator: ", ") + "]"
 }

@@ -222,10 +222,11 @@ each (`Pipeline.compile` writes them as a file's build does).
 Not ported yet, each marked `TODO(#496)` where it goes: the check of the
 library's bodies in `Library.CheckFor` (the port decides as the C# does
 whether the library is lowered whole or on demand, but takes the library
-to check cleanly); a generator's effects checked (`CheckEffects`, which
-needs `SemanticModel.getSymbolOf` for expressions); a generator's
-diagnostics kept by file; dependencies' generators; the editor's and test
-cases' generator runs (`ForEditor`, `ForTestCase`).
+to check cleanly); a generator's effects checked (`CheckEffects`, whose
+`SemanticModel.getSymbolOf` and `ManifestEvaluator.effectOf` are ported
+with the package model); a generator's diagnostics kept by file;
+dependencies' generators (a dependency with any is refused, saying so);
+the editor's and test cases' generator runs (`ForEditor`, `ForTestCase`).
 
 The interpreter is ported whole: its tasks, threads, files, file system,
 processes, signals and network (`SilInterpreter*.sb`, one file to each C#
@@ -335,8 +336,26 @@ but have been run only on Windows so far.
 file; without one they build the package found from the current
 directory (`Packages/`: the manifest, `package.sb` evaluated by the SIL
 interpreter into its canonical TOML and cached in
-`$SABLE_HOME/manifests`, or `sable.toml`; `-p`, `--bin`, `--`), each
+`$SABLE_HOME/manifests`, or `sable.toml`; `-p`, `--bin`, `--features`,
+`--no-default-features`, `--all-features`, `--locked`, `--`), each
 binary to `target/dev/`.
+
+The package model's local side is ported (`compiler/src/Driver/Packages`,
+a file to each C# file): TOML whole (multi-line strings, dates and times,
+every integer and float form, the C#'s messages), semantic versions and
+requirements, manifests of every kind of dependency (path, registry, git,
+dev, build, tools, `when`), features, `[lib]`, profiles, lints,
+workspaces and workspace inheritance, the checks of `package.sb` (no
+module, no import but `Sable.Build`, no `#if` in its trivia, no effects:
+`CheckEffects`, for which `SemanticModel.getSymbolOf` now answers for
+names and expressions as the C#'s `GetSymbolOf` does), workspaces of
+several members, the PubGrub resolver and its explanations, the resolved
+graph with features (weak ones too) and `sable.lock`, the resolution kept
+in `target/resolution.txt`, and `sable tree`. A package of only a library
+is type-checked. A registry or a git dependency resolves through
+`PackageRegistry`, which nothing implements yet: a registry that is not
+there is unavailable as the C#'s is, one that is there and a git
+dependency are refused, saying so.
 
 Where it stands, on Windows x86_64 (`buildcmp.py`, kept beside
 `ircmp.py`: each program built by the C# driver at `-O0` and by the port,
@@ -349,6 +368,25 @@ but for which worker took which request, which differs between two runs
 of the C#-built one too; `examples/08-traceroute` is built by neither
 (S3004). A package of a library and two binaries builds to the same
 programs as the C# builds, and `sable run --bin` runs one.
+
+Packages (`packagecmp.py`: each case's packages written twice, the same
+`sable tree`, `build` and `run` commands run in them by the C# driver and
+by the port, each with its own `$SABLE_HOME` and a registry that is not
+there; stdout, stderr and exit status, the lock files left and the
+canonical TOML of the `package.sb` manifests compared), on Windows
+x86_64: 53 of 54 cases agree: path dependencies, a workspace of members
+found by glob and `exclude`, run from a member's subdirectory and from
+the root, `-p`, features on, off, from the command line and weak ones, a
+dependency cycle, `--locked` with a lock file that fits and one that is
+missing, version conflicts and a registry that is not there (the same
+PubGrub explanation), manifest warnings, 25 manifests with TOML or
+manifest errors, `package.sb` and `workspace.sb` (their canonical TOML
+too) with and without errors, effects among them, a package of only a
+library, several binaries and `src/bin/`; each program built ran to the
+same output. The one that differs is a dependency's type error in a
+binary's build: the port writes the error as `sable build <file>` does,
+not followed by an empty line and the `sable explain` hint as the C#'s
+incremental build does (the error itself is the same).
 
 The port builds itself: in `compiler/`, the port the C# driver built
 (stage 1, copied aside) runs `sable build`, which wrote stage 2 to
@@ -381,12 +419,21 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
   `--deny-reflection`, `--deny-unsafe`, `--exclusivity`, the other `--emit`
   kinds, `--shared`, plugins, hot reload, profile-guided builds and
   coverage are refused.
-- Packages: dependencies of any kind, workspaces of several members, the
-  lock file, features, dependencies' generators, build scripts, native
-  libraries, `[lib] kind`, a package of only a library, `--timings`;
-  `sable check`, `test` (but for generator snapshots), `fix` and the
-  other package commands; the hint `sable explain` after diagnostics; the cache's
-  pruning (`sable cache`) and the prebuilt entries a release carries.
+- Packages: reading a registry (`Registry`, `HttpRegistry`, the index,
+  signatures, archives) and fetching its packages' sources into the cache
+  or `vendor/` (`SourceStore`, `PackageCache`), git dependencies
+  (`GitSource`), credentials, `--offline`; dependencies' generators (a
+  dependency with any is refused), build scripts (a graph with one is
+  refused), native libraries (`[lib] kind`, refused), lint plugins
+  (refused), the platforms' oldest versions checked against `--min-os`,
+  `--timings`, the compiler's warnings of a package of only a library; a
+  binary's errors are not yet each followed by an empty line and the
+  `sable explain` hint, as the C#'s incremental build reports them;
+  `sable check`, `test` (but for generator snapshots), `fix`, `add`,
+  `remove`, `update`, `publish`, `install`, `new`, `init`, `clean` and the
+  other package commands; the language server's projects
+  (`LanguageProjects`); the cache's pruning (`sable cache`) and the
+  prebuilt entries a release carries.
 - `EmbeddedFiles.Fingerprint` (no unit is kept between builds yet).
 - The library is read from the nearest directory at or above the current
   one that has `lib/Sable.Core`, not carried with `#embed` yet.
@@ -461,7 +508,7 @@ file written. Where it stands, on Windows x86_64:
 Not ported yet, each marked `TODO(#496)` and refused saying so: `sable
 lint` and `sable fix` (`LintCommand.cs`, `FixCommand.cs`, `LintFixer.cs`
 and the lints of Sable.Symbols), `sable diag` (`DiagCommand.cs`,
-`DiagnosticsClient.cs`), `sable tree` (the package graph), `sable dump
+`DiagnosticsClient.cs`), `sable dump
 interface` and `dump diagnostics` (`LibraryInterface.cs`,
 `SymbolInterface.cs`), a package's documentation (`sable doc` in a
 package, `-p`) and `sable doc --open`, the global options (`-q`, `-v`,

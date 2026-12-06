@@ -1,0 +1,575 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs, lines 2920-3210 and 3272-3427 (the Errors
+// section): 'any Error', the boxes an error of each type is thrown in, the
+// slots of its vtable, converting an error from one type to another and a
+// function value to a type that throws another error. The structural unions
+// between them (3211-3271) are in SilGenTypes.sb.
+//
+// What it calls of the C#'s other parts, ported with them: the hand-written
+// function (Synthesis), the describe slot (ErrorDescribeSlot,
+// ErrorDescriber, ErrorDescriberType, SilGen.Reflection.cs:258-356), the
+// witness tables (WitnessTable, WhenFilled, _filling,
+// ReachableThroughExistential, SilGen.Metadata.cs), a protocol's
+// requirements in the generic calling convention (GenericRequirements,
+// GenericEntryType, Bases, SilGen.Unspecialised.cs) and the eraser of an
+// error known only by its metadata (ErrorEraser, SilGen.Unspecialised.cs:3293).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension SilGen {
+    // ---- Errors (SilGen.cs:2920-3210) --------------------------------------
+
+    /// 'any Error', as bare 'throws' throws it: an object, of a class with
+    /// no fields that each error type has a box subclass of — so the error
+    /// stays what it was, and 'catch let e as IoError' asks the object's
+    /// class, as a downcast does. A typed error is thrown as itself; this is
+    /// what one becomes where 'any Error' is wanted.
+    ///
+    /// Its one vtable slot writes the error out, as 'Reflect.describe'
+    /// writes the error's own type: that is how '"\(error)"' in a 'catch'
+    /// says which error it caught.
+    public fn anyErrorType() -> ClassType {
+        if let existing = silModule.findType("any$Error") as? ClassType {
+            return existing
+        }
+
+        let anyError = silModule.addType(ClassType("any$Error"))
+        anyError.vTable.append((method: SilGen.errorDescribeSlot, function: errorDescriber(anyError, none, none)))
+        for slot in errorSlots(anyError) {
+            anyError.vTable.append((method: slot.slot, function: errorSlotDefault(anyError, slot.slot, slot.type)))
+        }
+
+        return anyError
+    }
+
+    /// The subclass of 'any Error''s class that holds an error of one type.
+    ///
+    /// Its slots for Error's requirements are the error type's own, or its
+    /// defaults, where the type conforms; one thrown that does not keeps the
+    /// base class's, which describe it by what it is.
+    public fn errorBox(_ error: SilType) -> ClassType {
+        let name = "any$Error$of$\(SilGen.sanitise(error.description))"
+        if let existing = silModule.findType(name) as? ClassType {
+            return existing
+        }
+
+        let anyError = anyErrorType()
+        // The error's type is the box's type argument, as an existential's
+        // box's is: what 'type(of: error)' reads (sable_box_value_metadata).
+        let made = ClassType(name)
+        made.superclass = anyError
+        made.typeArguments = [error]
+        let box = silModule.addType(made)
+        box.fields.append((name: "value", type: error))
+        box.vTable.append((method: SilGen.errorDescribeSlot, function: errorDescriber(anyError, box, error)))
+
+        var concrete: NamedTypeSymbol? = none
+        if let key = types.firstType(loweredTo: error) {
+            if let named = key as? NamedTypeSymbol {
+                concrete = named
+            } else if let optional = key as? OptionalTypeSymbol {
+                concrete = core.optional.construct([optional.underlyingType])
+            }
+        }
+
+        var conforms = false
+        if let known = concrete {
+            conforms = Conversions.satisfies(known, core.error)
+        }
+
+        var inherited: (method: String, function: String)[>..] = []
+        var i = 1
+        while i < anyError.vTable.count {
+            inherited.append(anyError.vTable[i])
+            i += 1
+        }
+
+        let slots = errorSlots(anyError)
+        for j in 0..<slots.count {
+            var own: String? = none
+            if conforms, let known = concrete {
+                own = errorSlotWitness(anyError, box, known, error, slots[j], inherited[j].function)
+            }
+
+            box.vTable.append((method: slots[j].slot, function: own ?? inherited[j].function))
+        }
+
+        return box
+    }
+
+    /// The requirements of Error, and of the protocols it refines, that 'any
+    /// Error' answers: each a slot of its class's vtable, called with the
+    /// object first, as a method is.
+    public fn errorSlots(_ anyError: ClassType) -> (slot: String, member: Symbol, type: FunctionType)[>..] {
+        if let known = errorSlotsMade {
+            return known
+        }
+
+        errorSlotsMade = []
+        var seen = Set<String>()
+        var visited = Set<NamedTypeSymbol>()
+        var slots: (slot: String, member: Symbol, type: FunctionType)[>..] = []
+
+        fn collect(_ protocolType: NamedTypeSymbol) {
+            if !visited.insert(protocolType.originalDefinition) {
+                return
+            }
+
+            let selfParameter = protocolType.selfTypeParameter
+            for member in protocolType.originalDefinition.members {
+                if !(member.containingSymbol is NamedTypeSymbol) {
+                    continue
+                }
+
+                if let method = member as? FunctionSymbol {
+                    if method.isStatic || method.functionKind != .Ordinary || !method.typeParameters.isEmpty || method.isMutating || method.thrownType != none {
+                        continue
+                    }
+
+                    if method.parameters.contains(where: { $0.modifier != .None || $0.type.equals(selfParameter) }) || method.returnType.equals(selfParameter) {
+                        continue
+                    }
+
+                    if !seen.insert(SilGen.slotName(method)) {
+                        continue
+                    }
+
+                    var parameters: SilType[>..] = [anyError]
+                    var all = true
+                    for parameter in method.parameters {
+                        if let loweredParameter = lower(parameter.type) {
+                            parameters.append(loweredParameter)
+                        } else {
+                            all = false
+                        }
+                    }
+
+                    if all, let result = lower(method.returnType) {
+                        slots.append((slot: SilGen.slotName(method), member: method as Symbol, type: FunctionType(parameters, result)))
+                    }
+                } else if let fieldSymbol = member as? FieldSymbol {
+                    if fieldSymbol.isStatic || fieldSymbol.type.equals(selfParameter) || !seen.insert(SilGen.getterSlot(fieldSymbol)) {
+                        continue
+                    }
+
+                    if let type = lower(fieldSymbol.type) {
+                        slots.append((slot: SilGen.getterSlot(fieldSymbol), member: fieldSymbol as Symbol, type: FunctionType([anyError], type)))
+                    }
+                }
+            }
+
+            for base in protocolType.originalDefinition.baseTypes {
+                if let inherited = base as? NamedTypeSymbol, inherited.typeKind == .Protocol {
+                    collect(inherited)
+                }
+            }
+        }
+
+        collect(core.error)
+        errorSlotsMade = slots
+        return slots
+    }
+
+    /// What a slot of 'any Error' does for the base class, and for an error
+    /// whose type does not conform: a description is the error written out,
+    /// as the describe slot writes it; a source is none.
+    fn errorSlotDefault(_ anyError: ClassType, _ slot: String, _ type: FunctionType) -> String {
+        let name = "$error.\(slot)"
+        if silModule.find(name) != none {
+            return name
+        }
+
+        let function = SilFunction(name, type)
+        _ = silModule.add(function)
+        let s = Synthesis(function)
+        let selfValue = s.block.addArgument(anyError)
+        var i = 1
+        while i < type.parameters.count {
+            _ = s.block.addArgument(type.parameters[i])
+            i += 1
+        }
+
+        if type.result == SilType.string {
+            let describer = s.emit(ClassMethodInst(selfValue, SilGen.errorDescribeSlot, SilGen.errorDescriberType(anyError)))
+            _ = s.emit(ReturnInst(s.emit(ApplyInst(describer, SilType.string, [selfValue, s.int(0)]))))
+        } else if let optional = type.result as? EnumType, optional.caseIndex("None") >= 0 {
+            _ = s.emit(ReturnInst(s.emit(EnumInst(optional, optional.caseIndex("None"), none))))
+        } else {
+            _ = s.emit(CondFailInst(s.emit(IntegerLiteralInst(SilType.bool, 1)), "'\(slot)' of an error that is not an Error"))
+            _ = s.emit(UnreachableInst())
+        }
+
+        return name
+    }
+
+    /// A slot of 'any Error' for an error of a type that conforms: the
+    /// entry of the type's witness table for the requirement (#299), given
+    /// the error where its object holds it, and the type's metadata. None
+    /// when there is none.
+    ///
+    /// A box asked for while the table is still being made (a witness's
+    /// body boxes the error) has the slot all the same, made once the table
+    /// is: its entry is not there yet, and the box is the type's for the
+    /// whole program, so it may not depend on which file was compiled first
+    /// (#393). Where the table has no such entry after all, the slot does
+    /// what the base class's does.
+    fn errorSlotWitness(_ anyError: ClassType, _ box: ClassType, _ concrete: NamedTypeSymbol, _ value: SilType, _ slot: (slot: String, member: Symbol, type: FunctionType), _ inherited: String) -> String? {
+        let name = "$error.\(slot.slot)$\(SilGen.sanitise(value.description))"
+        if silModule.find(name) != none {
+            return name
+        }
+
+        guard let at = core.error.declarations.first, let protocolType = slot.member.containingSymbol as? NamedTypeSymbol,
+            let table = witnessTable(concrete, value, protocolType, at) else {
+            return none
+        }
+
+        if filling.contains(table) {
+            let later = SilFunction(name, slot.type)
+            _ = silModule.add(later)
+            whenFilled(table, {
+                if let entry = SilGen.errorSlotEntry(table, slot) {
+                    self.errorSlotBody(later, anyError, box, value, slot, entry, forwards: false)
+                } else {
+                    self.errorSlotBody(later, anyError, box, value, slot, (witness: inherited, type: slot.type), forwards: true)
+                }
+            })
+
+            return name
+        }
+
+        guard let entry = SilGen.errorSlotEntry(table, slot) else {
+            return none
+        }
+
+        let function = SilFunction(name, slot.type)
+        _ = silModule.add(function)
+        errorSlotBody(function, anyError, box, value, slot, entry, forwards: false)
+        return name
+    }
+
+    /// The entry of a table that meets a slot of 'any Error': its witness,
+    /// and the witness's type. None when there is none that can.
+    static fn errorSlotEntry(_ table: SilWitnessTable, _ slot: (slot: String, member: Symbol, type: FunctionType)) -> (witness: String, type: FunctionType)? {
+        guard let found = table.entries.first(where: { $0.requirement == slot.slot }), let witness = found.function, let type = found.type else {
+            return none
+        }
+
+        if type.parameters.count == slot.type.parameters.count + 1 && type.thrown == none && type.result == slot.type.result {
+            return (witness: witness, type: type)
+        }
+
+        return none
+    }
+
+    /// A slot's body: the witness applied to the error where its object
+    /// holds it, seen as the witness's Self, and the type's metadata; or,
+    /// 'forwards', the base class's slot applied to the object.
+    fn errorSlotBody(_ function: SilFunction, _ anyError: ClassType, _ box: ClassType, _ value: SilType, _ slot: (slot: String, member: Symbol, type: FunctionType), _ entry: (witness: String, type: FunctionType), forwards: Bool) {
+        let s = Synthesis(function)
+        let selfValue = s.block.addArgument(anyError)
+        var arguments: SilValue[>..] = []
+        var i = 1
+        while i < slot.type.parameters.count {
+            arguments.append(s.block.addArgument(slot.type.parameters[i]))
+            i += 1
+        }
+
+        if forwards {
+            var all: SilValue[>..] = [selfValue]
+            all.append(contentsOf: arguments)
+            let given = s.emit(ApplyInst(s.emit(FunctionRefInst(entry.witness, entry.type)), entry.type.result, all))
+            _ = s.emit(ReturnInst(slot.type.result == SilType.unit ? none : given))
+            return
+        }
+
+        let held = s.emit(RefElementAddrInst(s.emit(UncheckedRefCastInst(selfValue, box)), 0))
+        let opened = s.emit(LoadBorrowInst(s.emit(BuiltinInst("opaque_cast", SilType.address(entry.type.parameters[0]), [held]))))
+        var all: SilValue[>..] = [opened]
+        all.append(contentsOf: arguments)
+        all.append(s.emit(MetadataInst(value)))
+        let result = s.emit(ApplyInst(s.emit(FunctionRefInst(entry.witness, entry.type)), entry.type.result, all))
+        _ = s.emit(EndBorrowInst(opened))
+        _ = s.emit(ReturnInst(slot.type.result == SilType.unit ? none : result))
+    }
+
+    /// The witness table of 'any Error''s conformance to a protocol Error
+    /// refines ('any Debug'), for an 'any Error' put in an existential of
+    /// it: each entry takes the error object where the box holds it, and
+    /// calls the slot of its vtable by the same name. None when a
+    /// requirement the existential can call has no such slot.
+    public fn errorTable(_ anyError: ClassType, _ protocolType: NamedTypeSymbol) -> SilWitnessTable? {
+        let name = SilGen.qualifiedName(protocolType)
+        if let existing = silModule.findWitnessTable(anyError, name) {
+            return existing
+        }
+
+        let table = SilWitnessTable(anyError, name)
+        for refined in SilGen.bases(protocolType.originalDefinition) {
+            table.bases.append(SilGen.qualifiedName(refined))
+            if errorTable(anyError, refined) == none {
+                return none
+            }
+        }
+
+        for requirement in genericRequirements(protocolType) {
+            let key: String = requirement.key
+            let entryType = genericEntryType(protocolType, requirement.member)
+            var slotType: FunctionType? = none
+            if let slot = errorSlots(anyError).first(where: { $0.slot == key }) {
+                slotType = slot.type
+            }
+
+            guard let type = entryType, let wanted = slotType, type.thrown == none, type.result == wanted.result,
+                type.parameters.count == wanted.parameters.count + 1 else {
+                if let type = entryType, SilGen.reachableThroughExistential(requirement.member, type) {
+                    return none
+                }
+
+                table.entries.append((requirement: key, function: none, type: none))
+                continue
+            }
+
+            let witness = "$witness$any$Error$\(key)"
+            if silModule.find(witness) == none {
+                let function = SilFunction(witness, type)
+                _ = silModule.add(function)
+                let s = Synthesis(function)
+                let selfValue = s.block.addArgument(type.parameters[0])
+                var arguments: SilValue[>..] = []
+                var i = 1
+                while i < type.parameters.count - 1 {
+                    arguments.append(s.block.addArgument(type.parameters[i]))
+                    i += 1
+                }
+
+                _ = s.block.addArgument(SilType.metadata)
+                let error = s.emit(LoadInst(s.emit(BuiltinInst("opaque_address", SilType.address(anyError), [selfValue]))))
+                let method = s.emit(ClassMethodInst(error, key, wanted))
+                var all: SilValue[>..] = [error]
+                all.append(contentsOf: arguments)
+                let result = s.emit(ApplyInst(method, wanted.result, all))
+                _ = s.emit(DestroyValueInst(error))
+                _ = s.emit(ReturnInst(wanted.result == SilType.unit ? none : result))
+            }
+
+            table.entries.append((requirement: key, function: witness, type: type))
+        }
+
+        _ = silModule.addWitnessTable(table)
+        return table
+    }
+
+    // ---- Converting errors (SilGen.cs:3272-3427) ---------------------------
+
+    /// An owned error, as the error type wanted where it goes: put in a
+    /// union that has a case for it, boxed as 'any Error', or — where the
+    /// binder knows only that type can arrive, as a 'rethrows' call that
+    /// throws less than its signature does — taken back out, with a trap
+    /// should anything else turn up. Each case of a union is converted on its
+    /// own. The instructions go into 'block', which ends as the block the
+    /// converted error is in; none when there is no conversion between the
+    /// two.
+    public fn convertError(_ function: SilFunction, _ block: inout SilBlock, _ error: SilValue, _ to: SilType) -> SilValue? {
+        let from = error.type
+        if from == to {
+            return error
+        }
+
+        // A union, case by case, each converted and the results joined.
+        if isUnion(from), let unionType = from as? EnumType {
+            let joined = function.addBlock()
+            let result = joined.addArgument(to)
+            var targets: (caseIndex: Int, target: SilBlock)[>..] = []
+            for i in 0..<unionType.cases.count {
+                let target = function.addBlock()
+                let payloadType = unionType.cases[i].payload!
+                let payload = target.addArgument(payloadType, guaranteed: !payloadType.isTrivial)
+                targets.append((caseIndex: i, target: target))
+
+                let owned: SilValue = payload.type.isTrivial ? payload : target.append(CopyValueInst(payload))
+                if !from.isTrivial {
+                    _ = target.append(DestroyValueInst(error))
+                }
+
+                var current = target
+                guard let converted = convertError(function, &current, owned, to) else {
+                    return none
+                }
+
+                _ = current.append(BranchInst(joined, [converted]))
+            }
+
+            _ = block.append(SwitchEnumInst(error, targets, none))
+            block = joined
+            return result
+        }
+
+        // Into a union with a case for it.
+        if isUnion(to), let into = to as? EnumType {
+            let index = into.cases.firstIndex(where: { c in
+                if let payload = c.payload {
+                    return payload == from
+                }
+
+                return false
+            }) ?? -1
+
+            if index >= 0 {
+                return block.append(EnumInst(into, index, error))
+            }
+        }
+
+        let anyError = anyErrorType()
+
+        // One unspecialised code knows only by its metadata: boxed by its
+        // type's eraser, made where the type is known (#297).
+        if to == anyError && from is OpaqueType {
+            // One that is an 'any Error' already is itself.
+            errorEraser(anyError)
+            return block.append(BuiltinInst("opaque_erase_error", anyError, [error]))
+        }
+
+        if to == anyError {
+            let box = errorBox(from)
+            let boxed = block.append(AllocRefInst(box))
+            _ = block.append(StoreInst(error, block.append(RefElementAddrInst(boxed, 0)), .Init))
+            let upcast = block.append(CopyValueInst(block.append(UpcastInst(boxed, anyError))))
+            _ = block.append(DestroyValueInst(boxed))
+            return upcast
+        }
+
+        // Out of 'any Error': into a union, trying each case's box in turn;
+        // or as the one type it must be.
+        if from == anyError {
+            var cases: SilType[>..] = []
+            if isUnion(to) {
+                for each in (to as! EnumType).cases {
+                    cases.append(each.payload!)
+                }
+            } else {
+                cases.append(to)
+            }
+
+            let joined = function.addBlock()
+            let result = joined.addArgument(to)
+            for wanted in cases {
+                let box = errorBox(wanted)
+                let isA = block.append(BuiltinInst("class_is:\(box.name)", SilType.bool, [error]))
+                let yes = function.addBlock()
+                let no = function.addBlock()
+                _ = block.append(CondBranchInst(isA, yes, [], no, []))
+
+                let unboxed = yes.append(LoadInst(yes.append(RefElementAddrInst(yes.append(UncheckedRefCastInst(error, box)), 0))))
+                _ = yes.append(DestroyValueInst(error))
+                var current = yes
+                guard let converted = convertError(function, &current, unboxed, to) else {
+                    return none
+                }
+
+                _ = current.append(BranchInst(joined, [converted]))
+                block = no
+            }
+
+            _ = block.append(CondFailInst(block.append(IntegerLiteralInst(SilType.bool, 1)), "an error that is not \(to.description)"))
+            _ = block.append(UnreachableInst())
+            block = joined
+            return result
+        }
+
+        return none
+    }
+
+    /// A function value as a function type that throws where it does not,
+    /// or throws another error, or is async where it is not: code that calls
+    /// it, converting what it throws — async, a frame that never suspends.
+    /// Its context is a box holding the function converted.
+    public fn conversionThunk(_ from: ThickFunctionType, _ to: ThickFunctionType) -> (name: String, type: FunctionType)? {
+        let name = "$convert$\(SilGen.sanitise(from.description))$to$\(SilGen.sanitise(to.description))"
+        let code = to.implementation
+        if silModule.find(name) != none {
+            return (name: name, type: code)
+        }
+
+        let source = from.signature
+        if !SilGen.sameTypes(source.parameters, to.signature.parameters) || source.result != to.signature.result
+            || source.thrown != none && to.signature.thrown == none || source.isAsync && !to.signature.isAsync {
+            return none
+        }
+
+        let thunk = SilFunction(name, code)
+        let entry = thunk.addBlock()
+        var arguments: SilValue[>..] = []
+        for parameter in to.signature.parameters {
+            arguments.append(entry.addArgument(parameter))
+        }
+
+        let context = entry.addArgument(SilType.object)
+        let box = boxType(from)
+        // Borrowed from the box, which outlives the call: no retain and
+        // release of the function's own context on every call through it.
+        let callee = entry.append(LoadBorrowInst(entry.append(RefElementAddrInst(entry.append(UncheckedRefCastInst(context, box)), 0))))
+        if let thrown = source.thrown {
+            let normal = thunk.addBlock()
+            let result: SilValue? = source.result == SilType.unit ? none : normal.addArgument(source.result)
+            let failed = thunk.addBlock()
+            let error = failed.addArgument(thrown)
+            _ = entry.append(TryApplyInst(callee, source.result, arguments, normal, failed))
+            _ = normal.append(EndBorrowInst(callee))
+            _ = normal.append(ReturnInst(result))
+            _ = failed.append(EndBorrowInst(callee))
+            var current = failed
+            guard let converted = convertError(thunk, &current, error, to.signature.thrown!) else {
+                return none
+            }
+
+            _ = current.append(ThrowInst(converted))
+        } else {
+            let result = entry.append(ApplyInst(callee, source.result, arguments))
+            _ = entry.append(EndBorrowInst(callee))
+            _ = entry.append(ReturnInst(source.result == SilType.unit ? none : result))
+        }
+
+        thunk.removeUnreachableBlocks()
+        _ = silModule.add(thunk)
+        return (name: name, type: code)
+    }
+
+    /// Two lists of types alike, element by element: the C#'s SequenceEqual.
+    static fn sameTypes(_ a: SilType[>..], _ b: SilType[>..]) -> Bool {
+        if a.count != b.count {
+            return false
+        }
+
+        for i in 0..<a.count {
+            if a[i] != b[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+extension LoweredTypes {
+    /// The first language type lowered to this SIL type, by equality: the
+    /// C#'s '_types.FirstOrDefault(pair => error.Equals(pair.Value)).Key'.
+    /// The buckets keep the order their first types were lowered in: the
+    /// C#'s order, but that a type written like an earlier one is met with
+    /// it.
+    fn firstType(loweredTo silType: SilType) -> TypeSymbol? {
+        for (_, bucket) in buckets {
+            for entry in bucket {
+                if let lowered = entry.silType, lowered == silType {
+                    return entry.type
+                }
+            }
+        }
+
+        return none
+    }
+}

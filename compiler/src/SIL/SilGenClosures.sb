@@ -1,0 +1,705 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs, lines 3428-3984: a requirement called on an
+// existential and the closure that binds one, a method bound to its
+// receiver, local functions (generic ones among them) and what closures
+// capture, a builtin as a function of its own, and the thunk that makes a
+// named function a closure's code. A capture (Capture, CaptureKey) is in
+// SilGenFunction.sb.
+//
+// What it calls of the C#'s other parts, ported with them: a protocol's
+// requirements in the generic calling convention (GenericRequirements,
+// GenericEntryType, Bases, SourceOf, SilGen.Unspecialised.cs), hierarchies
+// compiled once (HierarchiesOnce, DynamicRoot, IsSlotOnce, SlotRoot,
+// DispatchShim, SilGen.Hierarchies.cs), a type's static builtins (SelfOf,
+// SilGen.Builtins.cs) and FunctionLowering's 'lower'.
+//
+// Not ported yet, each marked TODO(#496) where the C# has it: the move
+// checker (MoveChecker.Check) and the source each function is reported in
+// (_sources), which LowerLocalFunction gives a function it has lowered.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// Where a requirement called on an existential is met (#299): which of
+/// its tables holds it ('part'), the bases from that protocol to the one
+/// that declares it, that protocol as the existential sees it — an
+/// instance of a generic one with the existential's arguments — its entry
+/// there, and the entry's type. The type is none for a requirement the
+/// generic calling convention cannot pass yet. The C#'s 'Protocol' is
+/// 'protocolType': 'protocol' is a keyword.
+public final class ExistentialRequirement {
+    public let part: Int
+    public let path: Int[>..]
+    public let protocolType: NamedTypeSymbol
+    public let entry: Int
+    public let member: Symbol
+    public let type: FunctionType?
+
+    public init(_ part: Int, _ path: Int[>..], _ protocolType: NamedTypeSymbol, _ entry: Int, _ member: Symbol, _ type: FunctionType?) {
+        self.part = part
+        self.path = path
+        self.protocolType = protocolType
+        self.entry = entry
+        self.member = member
+        self.type = type
+    }
+}
+
+extension SilGen {
+    /// The requirement of an existential's protocols by its key ('area',
+    /// 'get$name'), or none when none of them, nor what they refine, has it.
+    public fn requirementOf(_ layout: StructType, _ key: String) -> ExistentialRequirement? {
+        let parts = layoutProtocolsOf(layout)
+        fn search(_ part: Int, _ protocolType: NamedTypeSymbol, _ path: Int[>..], _ depth: Int) -> ExistentialRequirement? {
+            let requirements = genericRequirements(protocolType)
+            if let entry = requirements.firstIndex(where: { $0.key == key }) {
+                return ExistentialRequirement(part, path, protocolType, entry, requirements[entry].member, genericEntryType(protocolType, requirements[entry].member))
+            }
+
+            if depth > 32 {
+                return none
+            }
+
+            let through = TypeSubstitution.forType(protocolType)
+            var index = 0
+            for refined in SilGen.bases(protocolType.originalDefinition) {
+                if let instance = through.apply(refined) as? NamedTypeSymbol {
+                    var deeper = path
+                    deeper.append(index)
+                    if let found = search(part, instance, deeper, depth + 1) {
+                        return found
+                    }
+                }
+
+                index += 1
+            }
+
+            return none
+        }
+
+        for i in 0..<parts.count {
+            if let found = search(i, parts[i], [], 0) {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// Where an existential of some protocols holds the table of another
+    /// ('any Sub' as 'any Base'): which of its tables, then the bases from
+    /// there. None when none of its protocols is or refines it.
+    public fn tablePath(_ parts: NamedTypeSymbol[>..], _ wanted: NamedTypeSymbol) -> (part: Int, path: Int[>..])? {
+        fn search(_ protocolType: NamedTypeSymbol, _ path: Int[>..], _ depth: Int) -> Int[>..]? {
+            if protocolType.originalDefinition === wanted.originalDefinition {
+                return path
+            }
+
+            if depth > 32 {
+                return none
+            }
+
+            let through = TypeSubstitution.forType(protocolType)
+            var index = 0
+            for refined in SilGen.bases(protocolType.originalDefinition) {
+                if let instance = through.apply(refined) as? NamedTypeSymbol {
+                    var deeper = path
+                    deeper.append(index)
+                    if let found = search(instance, deeper, depth + 1) {
+                        return found
+                    }
+                }
+
+                index += 1
+            }
+
+            return none
+        }
+
+        for i in 0..<parts.count {
+            if let path = search(parts[i], [], 0) {
+                return (part: i, path: path)
+            }
+        }
+
+        return none
+    }
+
+    /// The table that holds a requirement, from the existential's table of
+    /// its protocol: through that one's bases.
+    public static fn requirementTable(_ emit: (SilInstruction) -> SilValue, _ table: SilValue, _ requirement: ExistentialRequirement) -> SilValue {
+        var current = table
+        for step in requirement.path {
+            current = emit(BuiltinInst("witness_base:\(step)", SilType.witnessTable, [current]))
+        }
+
+        return current
+    }
+
+    /// What 'd.shout' calls with 'd: any Shout': a closure whose context is
+    /// a box holding the existential, which calls the requirement's entry of
+    /// the existential's table with the value where the box holds it, its
+    /// arguments, and the metadata.
+    public fn existentialRequirementThunk(_ layout: StructType, _ key: String, _ requirement: ExistentialRequirement, _ closure: ThickFunctionType) -> String {
+        let thunkName = "\(layout.name)$\(SilGen.sanitise(key))$bound"
+        if silModule.find(thunkName) != none {
+            return thunkName
+        }
+
+        let type = requirement.type!
+        let thunk = SilFunction(thunkName, closure.implementation)
+        let entry = thunk.addBlock()
+        var arguments: SilValue[>..] = []
+        for parameter in closure.signature.parameters {
+            arguments.append(entry.addArgument(parameter))
+        }
+
+        let context = entry.addArgument(SilType.object)
+        let holder = entry.append(UncheckedRefCastInst(context, boxType(layout)))
+        let existential = entry.append(LoadBorrowInst(entry.append(RefElementAddrInst(holder, 0))))
+        let box = entry.append(StructExtractInst(existential, 0))
+        let metadata = entry.append(StructExtractInst(existential, 1))
+        let table = SilGen.requirementTable({ entry.append($0) }, entry.append(StructExtractInst(existential, SilGen.existentialTables + requirement.part)), requirement)
+        let callee = entry.append(BuiltinInst("witness_generic:\(requirement.entry)", type, [table]))
+        let selfValue = entry.append(BuiltinInst("box_project", type.parameters[0], [box, metadata]))
+        var all: SilValue[>..] = [selfValue]
+        all.append(contentsOf: arguments)
+        all.append(metadata)
+
+        if let thrown = type.thrown {
+            let normal = thunk.addBlock()
+            let result: SilValue? = type.result == SilType.unit ? none : normal.addArgument(type.result)
+            let failed = thunk.addBlock()
+            let error = failed.addArgument(thrown)
+            _ = entry.append(TryApplyInst(callee, type.result, all, normal, failed))
+            _ = normal.append(EndBorrowInst(existential))
+            _ = normal.append(ReturnInst(result))
+            _ = failed.append(EndBorrowInst(existential))
+            _ = failed.append(ThrowInst(error))
+        } else {
+            let result = entry.append(ApplyInst(callee, type.result, all))
+            _ = entry.append(EndBorrowInst(existential))
+            _ = entry.append(ReturnInst(type.result == SilType.unit ? none : result))
+        }
+
+        _ = silModule.add(thunk)
+        return thunkName
+    }
+
+    /// What 's.get' calls: a closure whose context is a box holding the
+    /// receiver, which it passes as 'self' to the method, through the
+    /// vtable when a subclass may override it.
+    public fn boundMethodThunk(_ method: FunctionSymbol, _ name: String, _ type: FunctionType, _ owner: TypeSubstitution? = none) -> (name: String, type: FunctionType) {
+        var target = name
+        var dynamic = isDynamic(method)
+        // Through a slot in another convention: a function of this one that calls it.
+        if dynamic, let substitution = owner, SilGen.hierarchiesOnce && (dynamicRoot(method) != none || isSlotOnce(slotRoot(method))) {
+            target = dispatchShim(method, target, type, substitution)
+            dynamic = false
+        }
+
+        let thunkName = "\(target)$bound\(dynamic ? "$dynamic" : "")"
+        var closureParameters: SilType[>..] = []
+        var i = 1
+        while i < type.parameters.count {
+            closureParameters.append(type.parameters[i])
+            i += 1
+        }
+
+        let closure = ThickFunctionType(FunctionType(closureParameters, type.result, thrown: type.thrown))
+        let code = closure.implementation
+        if silModule.find(thunkName) != none {
+            return (name: thunkName, type: code)
+        }
+
+        let thunk = SilFunction(thunkName, code)
+        let entry = thunk.addBlock()
+        var arguments: SilValue[>..] = []
+        for parameter in closure.signature.parameters {
+            arguments.append(entry.addArgument(parameter))
+        }
+
+        let context = entry.addArgument(SilType.object)
+        let box = entry.append(UncheckedRefCastInst(context, boxType(type.parameters[0])))
+        let held = entry.append(RefElementAddrInst(box, 0))
+        // The caller keeps the context, which nothing writes, until this
+        // returns: the method borrows the receiver from it. An async one is
+        // awaited in a frame of its own.
+        let borrows = !type.parameters[0].isTrivial && !method.isAsync
+        var selfValue: SilInstruction = LoadInst(held)
+        if borrows {
+            selfValue = LoadBorrowInst(held)
+        }
+
+        _ = entry.append(selfValue)
+        let callee: SilValue = dynamic
+            ? entry.append(ClassMethodInst(selfValue, SilGen.vTableSlot(method), type)) as SilValue
+            : entry.append(FunctionRefInst(target, type)) as SilValue
+
+        var all: SilValue[>..] = [selfValue]
+        all.append(contentsOf: arguments)
+
+        fn release(_ block: SilBlock) {
+            if borrows {
+                _ = block.append(EndBorrowInst(selfValue))
+            } else if !selfValue.type.isTrivial {
+                _ = block.append(DestroyValueInst(selfValue))
+            }
+        }
+
+        if let thrown = type.thrown {
+            let normal = thunk.addBlock()
+            let result: SilValue? = type.result == SilType.unit ? none : normal.addArgument(type.result)
+            let failed = thunk.addBlock()
+            let error = failed.addArgument(thrown)
+            _ = entry.append(TryApplyInst(callee, type.result, all, normal, failed))
+            release(normal)
+            _ = normal.append(ReturnInst(result))
+            release(failed)
+            _ = failed.append(ThrowInst(error))
+        } else {
+            let result = entry.append(ApplyInst(callee, type.result, all))
+            release(entry)
+            _ = entry.append(ReturnInst(type.result == SilType.unit ? none : result))
+        }
+
+        _ = silModule.add(thunk)
+        return (name: thunkName, type: code)
+    }
+
+    /// A function declared in another's body.
+    public static fn isLocalFunction(_ function: FunctionSymbol) -> Bool {
+        return function.functionKind == .Ordinary && !function.name.isEmpty && function.containingSymbol is FunctionSymbol
+    }
+
+    /// A function as a value of function type: what a local function that
+    /// captures is.
+    public static fn typeOf(_ function: FunctionSymbol) -> FunctionTypeSymbol {
+        var parameters: TypeSymbol[>..] = []
+        for parameter in function.parameters {
+            parameters.append(parameter.type)
+        }
+
+        return FunctionTypeSymbol(parameters, function.returnType, isAsync: function.isAsync, thrownType: function.thrownType)
+    }
+
+    /// Whether a local function captures anything — a local, a parameter or
+    /// 'self' of a function around it, or another local function that does.
+    /// One that captures nothing is a plain function.
+    public fn captures(_ local: FunctionSymbol) -> Bool {
+        if let known = localCaptures[local] {
+            return known
+        }
+
+        guard let node = localFunctionNodes[local], let body = node.body else {
+            return false
+        }
+
+        localCaptures[local] = false
+        let captures = !capturesOf(local, body, []).isEmpty
+        localCaptures[local] = captures
+        return captures
+    }
+
+    /// 'M.outer$helper', and a count after it for a second 'helper' in the
+    /// same function.
+    public fn localFunctionName(_ function: String, _ local: String) -> String {
+        var name = "\(function)$\(local)"
+        var i = 1
+        while silModule.find(name) != none {
+            name = "\(function)$\(local)\(i)"
+            i += 1
+        }
+
+        return name
+    }
+
+    /// A generic local function, met in the body of an instance of the
+    /// function around it: its name is for that instance, so the instances
+    /// its calls ask for are that instance's own. One that captures has its
+    /// captures built into a context there, once, which every instance takes
+    /// as a last argument, as a closure's code does.
+    public fn declareLocalGeneric(_ symbol: FunctionSymbol, _ body: BoundBlock, _ name: String, _ source: SourceText, _ closure: ClosureInfo? = none) {
+        names[symbol] = name
+        localGenerics[symbol] = (body: body, source: source, closure: closure)
+    }
+
+    /// The context class of a generic local function that captures, as the
+    /// instance of the function around it being lowered made it.
+    public fn localGenericContext(_ symbol: FunctionSymbol) -> ClassType? {
+        if let local = localGenerics[symbol], let closure = local.closure {
+            return closure.context
+        }
+
+        return none
+    }
+
+    /// A function declared in a body. Named, and in the module, before its
+    /// body is lowered — a call to it, its own among them, finds it there.
+    public fn lowerLocalFunction(_ symbol: FunctionSymbol, _ body: BoundBlock, _ name: String, _ type: FunctionType, _ source: SourceText, _ substitution: TypeSubstitution, _ closure: ClosureInfo? = none) {
+        let syntax = symbol.declarations.first
+        let function = SilFunction(name, type)
+        function.sourceFile = treeOf(source)?.fileName
+        if let declared = syntax {
+            function.line = source.linePosition(of: declared.span.start).line
+        }
+
+        function.inline = SilGen.inlineOf(symbol)
+        for parameter in symbol.parameters {
+            function.parameterNames.append(parameter.name)
+        }
+
+        // A generic one's instance does not rename it: a call in the
+        // instance still asks for an instance of the declaration's, where a
+        // recursive call would otherwise name an instance of this instance,
+        // and so on without end.
+        if localGenerics[symbol] == none {
+            names[symbol] = name
+        }
+
+        _ = silModule.add(function)
+
+        let reported = diagnosticBag.items.count
+        FunctionLowering(self, symbol, function, source, substitution, closure).lower(body)
+        function.removeUnreachableBlocks()
+        // TODO(#496): the move checker (MoveChecker.Check,
+        // src/Sable.SIL/MoveChecker.cs) checks the function here, and
+        // '_sources' records its source (src/Sable.SIL/SilGen.cs:3727-3728):
+        // neither is ported.
+        if let tree = treeOf(source) {
+            place(reported, tree)
+        }
+    }
+
+    /// The file whose text this is: the C#'s TreeOf (src/Sable.SIL/SilGen.cs:147),
+    /// which compares the text by reference — as the text 'textOf' made
+    /// for it.
+    fn treeOf(_ source: SourceText) -> SourceFile? {
+        for tree in compilation.syntaxTrees {
+            if let text = texts[tree], text === source {
+                return tree
+            }
+        }
+
+        return none
+    }
+
+    public fn closureName(_ function: String) -> String {
+        let count = closureCounts[function] ?? 0
+        closureCounts[function] = count + 1
+        return "\(function)$closure\(count)"
+    }
+
+    /// True for an initialiser that hands its work to another of its type's
+    /// own, 'self.init(…)': that one initialises the fields.
+    static fn delegates(_ body: BoundBlock) -> Bool {
+        return SilGen.descendants(body).contains(where: { n in
+            if let call = n as? BoundCall, call.function.functionKind == .Initializer, call.receiver is BoundSelfAccess {
+                return true
+            }
+
+            return false
+        })
+    }
+
+    /// A node and every node below it, each before its children, in order.
+    /// The C# yields them one by one; here they are made into a list.
+    static fn descendants(_ node: BoundNode) -> BoundNode[>..] {
+        var found: BoundNode[>..] = []
+        var pending: BoundNode[>..] = [node]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            found.append(next)
+            let children = next.children
+            var i = children.count - 1
+            while i >= 0 {
+                pending.append(children[i])
+                i -= 1
+            }
+        }
+
+        return found
+    }
+
+    /// What a closure captures, in order of first use: the locals of the
+    /// functions around it by reference, through boxes; their parameters,
+    /// 'self', and what its capture list names, by value.
+    public fn capturesOf(_ closure: BoundClosure) -> Capture[>..] => capturesOf(closure.symbol, closure.body, closure.captures, closure: true)
+
+    /// What a closure, or a local function, captures. A local function that
+    /// captures is itself captured, as its closure, by what calls it. A
+    /// closure captures a local that cannot change — a 'let', a loop's
+    /// element — by value, as '[x]' would: there is nothing a box could
+    /// share, and a context that holds no box is one allocation, not two.
+    /// So does a local function, of a 'let' that has its value where the
+    /// function is declared, and so made; one declared before a 'let' it
+    /// reads has its value reads it through a box.
+    public fn capturesOf(_ symbol: FunctionSymbol, _ body: BoundBlock, _ listedCaptures: BoundCapture[>..], closure: Bool = false) -> Capture[>..] {
+        let nodes = SilGen.descendants(body)
+        var inner = Set<Symbol>()
+        for node in nodes {
+            if let nested = node as? BoundClosure {
+                _ = inner.insert(nested.symbol)
+            } else if let local = node as? BoundLocalFunction {
+                _ = inner.insert(local.symbol)
+            }
+        }
+
+        _ = inner.insert(symbol)
+
+        var listed: Dictionary<Symbol, BoundCapture> = [:]
+        for capture in listedCaptures {
+            if capture.initializer != none {
+                listed[capture.symbol] = capture
+            }
+        }
+
+        var captures: Capture[>..] = []
+        var seen = Set<CaptureKey>()
+
+        fn add(_ key: CaptureKey, _ type: TypeSymbol, _ boxed: Bool, _ initializer: BoundExpression?, _ kind: CaptureKind) {
+            if seen.insert(key) {
+                captures.append(Capture(key, type, captures.count, boxed, initializer, kind))
+            }
+        }
+
+        for node in nodes {
+            if let call = node as? BoundCall {
+                let called = call.function
+                if SilGen.isLocalFunction(called) && !inner.contains(called) && self.captures(called) {
+                    add(.Of(called), SilGen.typeOf(called), false, none, .Default)
+                }
+            } else if let reference = node as? BoundFunctionReference {
+                let referenced = reference.function
+                if SilGen.isLocalFunction(referenced) && !inner.contains(referenced) && self.captures(referenced) {
+                    add(.Of(referenced), SilGen.typeOf(referenced), false, none, .Default)
+                }
+            } else if let access = node as? BoundLocalAccess {
+                let local = access.local
+                if inner.contains(local.containingSymbol!) {
+                    continue
+                }
+
+                if let listedCapture = listed[local] {
+                    add(.Of(local), local.type, false, listedCapture.initializer, listedCapture.captureKind)
+                } else if (closure || SilGen.hasValueBefore(local, symbol)) && !local.isMutable && !local.isAsyncLet && isCapturedByValue(local.type) {
+                    add(.Of(local), local.type, false, BoundLocalAccess(access.syntax, local, narrowed: local.type), .Default)
+                } else {
+                    add(.Of(local), local.type, true, none, .Default)
+                }
+            } else if let access = node as? BoundParameterAccess {
+                // An inout parameter is captured as a local is, by its box:
+                // the function it belongs to keeps the parameter's value in
+                // one for the length of the call, and writes it back to the
+                // caller's storage on the way out.
+                let parameter = access.parameter
+                if !inner.contains(parameter.containingSymbol!) {
+                    add(.Of(parameter), parameter.type, parameter.modifier == .InOut, none, .Default)
+                }
+            } else if let selfAccess = node as? BoundSelfAccess {
+                // A mutating member's self, which some closure changes, is
+                // shared in a box with those that cannot outlive the call;
+                // any other closure, which only reads it, holds a copy.
+                let shared = symbol.isContainedClosure && selfAccess.isMutable && !selfAccess.type.isReferenceType && SilGen.outermostFunction(symbol).selfChangedInClosure
+                add(.SelfKey, selfAccess.type, shared, none, .Default)
+            }
+        }
+
+        return captures
+    }
+
+    /// Whether a local's type lowers, to one that is not move-only: what a
+    /// capture by value needs (the C#'s 'Lower(type) is { } held &&
+    /// !IsMoveOnly(held)').
+    fn isCapturedByValue(_ type: TypeSymbol) -> Bool {
+        if let held = lower(type) {
+            return !SilGen.isMoveOnly(held)
+        }
+
+        return false
+    }
+
+    /// The function a closure or local function is written in, through any
+    /// around it.
+    static fn outermostFunction(_ function: FunctionSymbol) -> FunctionSymbol {
+        var current = function
+        while let outer = current.containingSymbol as? FunctionSymbol {
+            current = outer
+        }
+
+        return current
+    }
+
+    /// True when a local has its value by the time a local function is
+    /// declared: its declaration, with its initialiser — or a binding, which
+    /// always has one — comes first in the source, around it.
+    static fn hasValueBefore(_ local: LocalSymbol, _ function: Symbol) -> Bool {
+        if local.declarations.count != 1 || function.declarations.count != 1 {
+            return false
+        }
+
+        let declaration = local.declarations[0]
+        let declared = function.declarations[0]
+        if declaration.span.end > declared.span.start {
+            return false
+        }
+
+        if let statement = LocalDeclarationStatementSyntax.cast(declaration) {
+            return statement.declarator.initializer != none
+        }
+
+        return true
+    }
+
+    /// The inout parameters of a function that some closure inside it
+    /// captures: each is copied into a box when the call begins, and the
+    /// box's value back into the caller's storage at every exit.
+    public fn boxedInoutParameters(_ function: FunctionSymbol, _ body: BoundNode) -> ParameterSymbol[>..] {
+        var boxed: ParameterSymbol[>..] = []
+        for node in SilGen.descendants(body) {
+            var found: Capture[>..] = []
+            if let closure = node as? BoundClosure {
+                found = capturesOf(closure)
+            } else if let local = node as? BoundLocalFunction, let localBody = local.body, captures(local.symbol) {
+                found = capturesOf(local.symbol, localBody, [])
+            }
+
+            for capture in found {
+                guard capture.boxed, case .Of(let key) = capture.key, let parameter = key as? ParameterSymbol else {
+                    continue
+                }
+
+                if let owner = parameter.containingSymbol, owner === function, !boxed.contains(where: { $0 === parameter }) {
+                    boxed.append(parameter)
+                }
+            }
+        }
+
+        return boxed
+    }
+
+    /// The locals of a function that some closure inside it captures by
+    /// reference: they live in boxes.
+    public fn boxedLocals(_ function: Symbol, _ body: BoundNode) -> Set<LocalSymbol> {
+        var nested: BoundNode[>..] = []
+        for node in SilGen.descendants(body) {
+            if node is BoundClosure {
+                nested.append(node)
+            } else if let local = node as? BoundLocalFunction, local.body != none {
+                nested.append(node)
+            }
+        }
+
+        for node in nested {
+            if let local = node as? BoundLocalFunction {
+                localFunctionNodes[local.symbol] = local
+            }
+        }
+
+        var boxed = Set<LocalSymbol>()
+        for node in nested {
+            var found: Capture[>..] = []
+            if let closure = node as? BoundClosure {
+                found = capturesOf(closure)
+            } else if let local = node as? BoundLocalFunction, captures(local.symbol) {
+                found = capturesOf(local.symbol, local.body!, [])
+            }
+
+            for capture in found {
+                guard capture.boxed, case .Of(let key) = capture.key, let local = key as? LocalSymbol else {
+                    continue
+                }
+
+                if let owner = local.containingSymbol, owner === function {
+                    _ = boxed.insert(local)
+                }
+            }
+        }
+
+        return boxed
+    }
+
+    /// A '@builtin' function, or a type's static one, as a function of its
+    /// own: a body that applies the builtin to its parameters, so that it
+    /// can be named as a value. None when it cannot be lowered.
+    public fn builtinShim(_ builtin: FunctionSymbol, _ name: String, _ type: FunctionType, _ at: SyntaxNode) -> String? {
+        let shim = "\(name)$builtin"
+        if silModule.find(shim) != none {
+            return shim
+        }
+
+        let syntax = builtin.declarations.first ?? at
+        guard let source = sourceOf(syntax) else {
+            return none
+        }
+
+        let function = SilFunction(shim, type)
+        function.sourceFile = treeOf(source)?.fileName
+        var receiver: BoundExpression? = none
+        if let owner = SilGen.owner(builtin), builtin.isStatic {
+            receiver = BoundTypeExpression(syntax, SilGen.selfOf(owner))
+        }
+
+        var arguments: BoundExpression[>..] = []
+        for parameter in builtin.parameters {
+            arguments.append(BoundParameterAccess(syntax, parameter))
+        }
+
+        let call = BoundCall(syntax, receiver, builtin, arguments, type: builtin.returnType)
+        var statements: BoundStatement[>..] = []
+        if builtin.returnType.equals(core.void) {
+            statements.append(BoundExpressionStatement(syntax, call))
+            statements.append(BoundReturn(syntax, none))
+        } else {
+            statements.append(BoundReturn(syntax, call))
+        }
+
+        FunctionLowering(self, builtin, function, source, TypeSubstitution.empty).lower(BoundBlock(syntax, [], statements))
+        function.removeUnreachableBlocks()
+        _ = silModule.add(function)
+        return shim
+    }
+
+    /// A named function as a closure's code: a thunk that takes the context
+    /// it does not need, and calls the function.
+    public fn thunk(_ name: String, _ type: FunctionType) -> String {
+        let thunkName = name + "$thunk"
+        if silModule.find(thunkName) != none {
+            return thunkName
+        }
+
+        let thunk = SilFunction(thunkName, ThickFunctionType(type).implementation)
+        let entry = thunk.addBlock()
+        var arguments: SilValue[>..] = []
+        for parameter in type.parameters {
+            arguments.append(entry.addArgument(parameter))
+        }
+
+        _ = entry.addArgument(SilType.object)
+        let reference = entry.append(FunctionRefInst(name, type))
+        if let thrown = type.thrown {
+            let normal = thunk.addBlock()
+            let result: SilValue? = type.result == SilType.unit ? none : normal.addArgument(type.result)
+            let failed = thunk.addBlock()
+            let error = failed.addArgument(thrown)
+            _ = entry.append(TryApplyInst(reference, type.result, arguments, normal, failed))
+            _ = normal.append(ReturnInst(result))
+            _ = failed.append(ThrowInst(error))
+        } else {
+            let result = entry.append(ApplyInst(reference, type.result, arguments))
+            _ = entry.append(ReturnInst(type.result == SilType.unit ? none : result))
+        }
+
+        _ = silModule.add(thunk)
+        return thunkName
+    }
+
+    /// A property's getter's requirement key, in a witness table.
+    public static fn getterSlot(_ property: FieldSymbol) -> String => "get$" + property.name
+
+    /// A property's setter's requirement key, in a witness table.
+    public static fn setterSlot(_ property: FieldSymbol) -> String => "set$" + property.name
+}

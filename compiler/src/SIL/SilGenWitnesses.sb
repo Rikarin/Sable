@@ -1,0 +1,895 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs, lines 4072-4699: which member of a type meets a
+// protocol's requirement — its own, a superclass's, an array extension's or
+// a protocol's default — the types of the program that conform to a
+// constraint, and what 'e as? T' does with the box of an existential.
+//
+// What it calls of the C#'s other parts, ported with them: the witness
+// tables and the conformance registry (WitnessTable, MissingWitness,
+// ConformanceTo, TableName, TabledProtocols, RegistryCast,
+// SilGen.Metadata.cs).
+//
+// The C#'s LINQ orderings ('OrderBy(…).ThenBy(…).FirstOrDefault()') are
+// 'firstBest': the first of the candidates that ranks lowest, each key a
+// bool, false before true.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension SilGen {
+    /// A type's field by name: its own, or a superclass's.
+    static fn findField(_ concrete: NamedTypeSymbol, _ name: String) -> FieldSymbol? {
+        var type: NamedTypeSymbol? = concrete.originalDefinition
+        while let at = type {
+            for member in at.members {
+                if let found = member as? FieldSymbol, found.name == name && !found.isStatic {
+                    return found
+                }
+            }
+
+            type = SilGen.superclassOf(at)?.originalDefinition
+        }
+
+        return none
+    }
+
+    /// A method or property a protocol extension adds that meets none of
+    /// the protocol's requirements, nor those of a protocol it refines: it
+    /// has no witness, only its own body.
+    static fn isExtensionOnly(_ member: Symbol) -> Bool {
+        if let accessor = member as? FunctionSymbol, accessor.functionKind == .Accessor {
+            // A property's getter is its property's: 'hashValue''s 'get' is
+            // no requirement, and not a conformer's 'get()' either.
+            if let property = accessor.containingSymbol as? FieldSymbol {
+                return SilGen.isExtensionOnly(property)
+            }
+
+            // ... and a subscript's its subscript's: 'xs[^1]''s 'get' is not
+            // a conformer's 'get(_ key:)'.
+            if let subscriptSymbol = accessor.containingSymbol as? FunctionSymbol, subscriptSymbol.functionKind == .Subscript {
+                return SilGen.isExtensionOnly(subscriptSymbol)
+            }
+        }
+
+        guard let extensionSymbol = member.containingSymbol as? ExtensionSymbol, extensionSymbol.extendedType.typeKind == .Protocol else {
+            return false
+        }
+
+        let protocolType = extensionSymbol.extendedType
+
+        fn meets(_ requirement: Symbol) -> Bool {
+            if !(requirement.containingSymbol is NamedTypeSymbol) || requirement.name != member.name {
+                return false
+            }
+
+            if let r = requirement as? FunctionSymbol, let m = member as? FunctionSymbol {
+                return (r.isStatic == m.isStatic || r.functionKind == .Operator) && r.parameters.count == m.parameters.count
+                    // 'append(contentsOf:)' is not 'append(element:)'.
+                    && (r.functionKind == .Operator || SilGen.sameLabels(r, m))
+                    // Nor is 'make(_: String)' the 'make(_: FilePath)' it overloads.
+                    && SilGen.parametersFit(m, r)
+            }
+
+            if let r = requirement as? FieldSymbol, let m = member as? FieldSymbol {
+                return r.isStatic == m.isStatic
+            }
+
+            return false
+        }
+
+        var visited = Set<NamedTypeSymbol>()
+        fn requires(_ current: NamedTypeSymbol) -> Bool {
+            if !visited.insert(current.originalDefinition) {
+                return false
+            }
+
+            if current.originalDefinition.members.contains(where: { meets($0) }) {
+                return true
+            }
+
+            for base in current.originalDefinition.baseTypes {
+                if let refined = base as? NamedTypeSymbol, refined.typeKind == .Protocol, requires(refined) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        return !requires(protocolType)
+    }
+
+    /// Whether the candidate takes the type itself wherever the requirement
+    /// takes 'Self': of overloads with one name and the same labels —
+    /// BigInt's '>>' by a BigInt, which BinaryInteger requires, and by an
+    /// Int — the one that meets the requirement.
+    static fn selfParametersMatch(_ candidate: FunctionSymbol, _ requirement: FunctionSymbol, _ conformer: NamedTypeSymbol) -> Bool {
+        guard let protocolType = SilGen.owner(requirement), protocolType.typeKind == .Protocol else {
+            return true
+        }
+
+        for i in 0..<requirement.parameters.count {
+            let wanted = requirement.parameters[i].type
+            var isSelf = wanted.equals(protocolType)
+            if let selfParameter = protocolType.originalDefinition.selfTypeParameter, wanted === selfParameter {
+                isSelf = true
+            }
+
+            if !isSelf {
+                continue
+            }
+
+            guard let given = candidate.parameters[i].type as? NamedTypeSymbol, given.originalDefinition === conformer.originalDefinition else {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether the candidate's parameters could be the requirement's, as far
+    /// as the types both name go: of overloads with one name and the same
+    /// labels — 'random(in: Range<Self>)' and 'random(in: ClosedRange<Self>)'
+    /// — the one that meets the requirement. A type parameter, or Self, may
+    /// be any type.
+    static fn parametersFit(_ candidate: FunctionSymbol, _ requirement: FunctionSymbol) -> Bool {
+        if candidate.parameters.count != requirement.parameters.count {
+            return false
+        }
+
+        for i in 0..<candidate.parameters.count {
+            if !SilGen.parameterFits(candidate.parameters[i].type, requirement.parameters[i].type) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// One parameter's type of 'parametersFit' (the C#'s local 'Fits').
+    ///
+    /// An array is not a type with a name: 'init(_ bytes: U8[:])' is not the
+    /// 'init(_ key: PublicKey)' it is declared beside. Nor is an array of one
+    /// type an array of another: 'export(_ spans: [SpanRecord])' is not the
+    /// 'export(_ metrics: [MetricData])' of another protocol beside it.
+    static fn parameterFits(_ given: TypeSymbol, _ wanted: TypeSymbol) -> Bool {
+        if let a = given as? ArrayTypeSymbol, let b = wanted as? ArrayTypeSymbol {
+            return SilGen.parameterFits(a.elementType, b.elementType)
+        }
+
+        if given is ArrayTypeSymbol, let w = wanted as? NamedTypeSymbol, w.typeKind != .Protocol {
+            return false
+        }
+
+        if let g = given as? NamedTypeSymbol, g.typeKind != .Protocol, wanted is ArrayTypeSymbol {
+            return false
+        }
+
+        return SilGen.parameterFitsNamed(given, wanted)
+    }
+
+    /// The C#'s local 'FitsNamed' of 'parametersFit'.
+    static fn parameterFitsNamed(_ given: TypeSymbol, _ wanted: TypeSymbol) -> Bool {
+        guard let g = given as? NamedTypeSymbol, g.typeKind != .Protocol, let w = wanted as? NamedTypeSymbol, w.typeKind != .Protocol else {
+            return true
+        }
+
+        if g.originalDefinition !== w.originalDefinition || g.typeArguments.count != w.typeArguments.count {
+            return false
+        }
+
+        for i in 0..<g.typeArguments.count {
+            if !SilGen.parameterFits(g.typeArguments[i], w.typeArguments[i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// True when two functions' parameters have the same argument labels.
+    static fn sameLabels(_ a: FunctionSymbol, _ b: FunctionSymbol) -> Bool {
+        if a.parameters.count != b.parameters.count {
+            return false
+        }
+
+        for i in 0..<a.parameters.count {
+            let first = a.parameters[i]
+            let second = b.parameters[i]
+            if (first.label ?? first.name) != (second.label ?? second.name) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The first of the candidates whose keys rank lowest, false before
+    /// true, the first key the most significant: LINQ's 'OrderBy(…)
+    /// .ThenBy(…).FirstOrDefault()', which keeps the candidates' order
+    /// among equals.
+    static fn firstBest(_ candidates: FunctionSymbol[>..], _ keys: (FunctionSymbol) -> Bool[>..]) -> FunctionSymbol? {
+        var best: FunctionSymbol? = none
+        var bestRank = 0
+        for candidate in candidates {
+            var rank = 0
+            for key in keys(candidate) {
+                rank = rank * 2 + (key ? 1 : 0)
+            }
+
+            if best == none || rank < bestRank {
+                best = candidate
+                bestRank = rank
+            }
+        }
+
+        return best
+    }
+
+    /// The member of an array that implements a protocol's method: one an
+    /// array extension declares (those of the array's own kind first, then
+    /// the slice's), or else the protocol's default.
+    public fn arrayImplementation(_ array: ArrayTypeSymbol, _ requirement: FunctionSymbol) -> FunctionSymbol? {
+        if SilGen.isExtensionOnly(requirement) {
+            return requirement
+        }
+
+        // An operator is static wherever it is written; a requirement's says nothing.
+        var own: FunctionSymbol[>..] = []
+        for member in compilation.arrayMembersNamed(array, requirement.name) {
+            if let f = member as? FunctionSymbol, f.isStatic == requirement.isStatic || requirement.functionKind == .Operator, SilGen.sameLabels(f, requirement) {
+                own.append(f)
+            }
+        }
+
+        if let found = SilGen.firstBest(own, { f in [!SilGen.parametersFit(f, requirement)] }) {
+            return found
+        }
+
+        if let protocolType = SilGen.owner(requirement), protocolType.typeKind == .Protocol {
+            var defaults: FunctionSymbol[>..] = []
+            for member in protocolType.originalDefinition.members {
+                if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic,
+                    f.parameters.count == requirement.parameters.count {
+                    defaults.append(f)
+                }
+            }
+
+            return SilGen.firstBest(defaults, { f in [!SilGen.parametersFit(f, requirement)] })
+        }
+
+        return none
+    }
+
+    /// The instance property an array extension gives arrays of this kind by
+    /// this name.
+    public fn arrayProperty(_ array: ArrayTypeSymbol, _ name: String) -> FieldSymbol? {
+        for member in compilation.arrayMembersNamed(array, name) {
+            if let f = member as? FieldSymbol, !f.isStatic {
+                return f
+            }
+        }
+
+        return none
+    }
+
+    /// Whether the method is another requirement's, told apart from this
+    /// one by its labels or, where the labels are alike, by its parameters'
+    /// types: a type's 'sleep(until:)' does not implement 'sleep(for:)', nor
+    /// its 'visit(_ b: B)' 'visit(_ a: A)', for which it takes the
+    /// protocol's default.
+    static fn implementsOverload(_ method: FunctionSymbol, _ requirement: FunctionSymbol, _ protocolType: NamedTypeSymbol?) -> Bool {
+        guard let declared = protocolType, declared.typeKind == .Protocol else {
+            return false
+        }
+
+        fn another(_ other: FunctionSymbol) -> Bool {
+            return other !== requirement && other.containingSymbol is NamedTypeSymbol && other.name == requirement.name && other.isStatic == requirement.isStatic
+                && SilGen.sameLabels(other, method)
+        }
+
+        if !SilGen.sameLabels(method, requirement) {
+            return declared.members.contains(where: { m in
+                if let other = m as? FunctionSymbol {
+                    return another(other)
+                }
+
+                return false
+            })
+        }
+
+        // Or by its parameters' types, the labels alike: a visitor's
+        // 'visit(_ b: B)' does not implement 'visit(_ a: A)', for which it
+        // takes the protocol's default.
+        return !SilGen.parametersFit(method, requirement) && declared.members.contains(where: { m in
+            if let other = m as? FunctionSymbol {
+                return another(other) && SilGen.parametersFit(method, other)
+            }
+
+            return false
+        })
+    }
+
+    /// Whether an extension of the protocol has a default for the
+    /// requirement with its labels.
+    static fn hasLabelledDefault(_ protocolType: NamedTypeSymbol?, _ requirement: FunctionSymbol) -> Bool {
+        guard let declared = protocolType, declared.typeKind == .Protocol else {
+            return false
+        }
+
+        return declared.members.contains(where: { m in
+            if let f = m as? FunctionSymbol {
+                return f.containingSymbol is ExtensionSymbol && f.name == requirement.name && f.isStatic == requirement.isStatic && SilGen.sameLabels(f, requirement)
+            }
+
+            return false
+        })
+    }
+
+    /// The member of a concrete type that implements a protocol's method:
+    /// its own, or a superclass's.
+    public static fn implementation(_ concrete: NamedTypeSymbol, _ requirement: FunctionSymbol) -> FunctionSymbol? {
+        // docs/03 §3.2: a protocol extension's member that is not a
+        // requirement is chosen by the static type, not looked up on the
+        // concrete one — a 'g' the type declares itself does not replace it.
+        if SilGen.isExtensionOnly(requirement) {
+            return requirement
+        }
+
+        let requiredProtocol = SilGen.owner(requirement)?.originalDefinition
+        var type: NamedTypeSymbol? = concrete.originalDefinition
+        while let at = type {
+            // An operator is static wherever it is written; a requirement's
+            // says nothing. 'fn Printable.render()' implements Printable's
+            // requirement and no other's, and is the one for it even beside
+            // an ordinary 'render'. Overloads told apart by their labels are
+            // told apart here the same way.
+            var candidates: FunctionSymbol[>..] = []
+            for member in at.members {
+                guard let f = member as? FunctionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic || requirement.functionKind == .Operator,
+                    f.parameters.count == requirement.parameters.count else {
+                    continue
+                }
+
+                guard let owner = SilGen.owner(f), owner.typeKind != .Protocol else {
+                    continue
+                }
+
+                if let explicit = f.explicitProtocol {
+                    let explicitDefinition = (explicit as? NamedTypeSymbol)?.originalDefinition
+                    if !SilGen.sameDefinition(explicitDefinition, requiredProtocol) {
+                        continue
+                    }
+                }
+
+                if SilGen.implementsOverload(f, requirement, requiredProtocol) {
+                    continue
+                }
+
+                candidates.append(f)
+            }
+
+            let found = SilGen.firstBest(candidates, { f in
+                [f.explicitProtocol == none, !SilGen.sameLabels(f, requirement), !SilGen.selfParametersMatch(f, requirement, at), !SilGen.parametersFit(f, requirement)]
+            })
+
+            // One of other labels is another method where the protocol has a
+            // default of the requirement's own: F64's 'scaled(places:)' is not
+            // FloatingPoint's 'scaled(byPowerOfTwo:)'. (An operator's operands have no labels.)
+            if let chosen = found, chosen.functionKind == .Operator || SilGen.sameLabels(chosen, requirement) || !SilGen.hasLabelledDefault(requiredProtocol, requirement) {
+                return chosen
+            }
+
+            type = SilGen.superclassOf(at)?.originalDefinition
+        }
+
+        // None of its own: the default of a protocol refining the
+        // requirement's that the type conforms to, the most specific, as a
+        // call on the type itself finds; else the default an extension of the
+        // protocol gives — the one with the requirement's labels and type
+        // parameters, where the extension overloads the name
+        // ('clamping(wideValue:)' beside the generic 'clamping(_:)').
+        if let protocolType = SilGen.owner(requirement), protocolType.typeKind == .Protocol {
+            if let refined = SilGen.refinedDefault(concrete, protocolType.originalDefinition, requirement, relatedOnly: true) {
+                return refined
+            }
+
+            var defaults: FunctionSymbol[>..] = []
+            for member in protocolType.originalDefinition.members {
+                if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic,
+                    f.parameters.count == requirement.parameters.count {
+                    defaults.append(f)
+                }
+            }
+
+            let found = SilGen.firstBest(defaults, { f in
+                [!SilGen.sameLabels(f, requirement), f.typeParameters.count != requirement.typeParameters.count, !SilGen.parametersFit(f, requirement)]
+            })
+
+            return found ?? SilGen.refinedDefault(concrete, protocolType.originalDefinition, requirement)
+        }
+
+        return none
+    }
+
+    /// Whether two optional definitions are one, by reference: the C#'s
+    /// ReferenceEquals, which holds for two nulls.
+    static fn sameDefinition(_ a: NamedTypeSymbol?, _ b: NamedTypeSymbol?) -> Bool {
+        if let first = a, let second = b {
+            return first === second
+        }
+
+        return a == none && b == none
+    }
+
+    /// A property an extension of the requirement's protocol gives by
+    /// default — 'extension Error { var source: (any Error)? => none }' — or
+    /// of a protocol refining it that the type conforms to, or failing that
+    /// of any protocol it conforms to, as the conformance checker finds it.
+    static fn defaultProperty(_ concrete: NamedTypeSymbol, _ requirement: FieldSymbol) -> FieldSymbol? {
+        var unrelated: FieldSymbol? = none
+        guard let requiredProtocol = requirement.containingSymbol as? NamedTypeSymbol else {
+            return none
+        }
+
+        // The nearest protocol's, as for a method (refinedDefault): one
+        // refining the requirement's is reached before the requirement's own.
+        var seen = Set<NamedTypeSymbol>()
+        var pending: NamedTypeSymbol[>..] = []
+        var head = 0
+        var type: NamedTypeSymbol? = concrete.originalDefinition
+        while let at = type {
+            for conformed in at.baseTypes {
+                if let named = conformed as? NamedTypeSymbol {
+                    pending.append(named.originalDefinition)
+                }
+            }
+
+            type = SilGen.superclassOf(at)?.originalDefinition
+        }
+
+        while head < pending.count {
+            let protocolType = pending[head]
+            head += 1
+            if protocolType.typeKind != .Protocol || !seen.insert(protocolType) {
+                continue
+            }
+
+            if let found = SilGen.defaultPropertyIn(protocolType, requirement) {
+                if Conversions.satisfies(protocolType, requiredProtocol.originalDefinition) {
+                    return found
+                }
+
+                if unrelated == none {
+                    unrelated = found
+                }
+            }
+
+            for inherited in protocolType.baseTypes {
+                if let named = inherited as? NamedTypeSymbol {
+                    pending.append(named.originalDefinition)
+                }
+            }
+        }
+
+        return SilGen.defaultPropertyIn(requiredProtocol, requirement) ?? unrelated
+    }
+
+    /// The property an extension of the protocol gives for the requirement:
+    /// the C#'s local 'In' of 'defaultProperty'.
+    static fn defaultPropertyIn(_ protocolType: NamedTypeSymbol, _ requirement: FieldSymbol) -> FieldSymbol? {
+        for member in protocolType.originalDefinition.members {
+            if let f = member as? FieldSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic, f.isComputed {
+                return f
+            }
+        }
+
+        return none
+    }
+
+    /// The default a protocol that refines the requirement's gives, among
+    /// those the type conforms to: 'extension Error { fn debugDescription()
+    /// }' meets Debug's requirement for every Error. Failing that (unless
+    /// 'relatedOnly'), one any protocol the type conforms to gives, as the
+    /// conformance checker finds it: 'extension Int: Summable {}' has its
+    /// '+' from AdditiveArithmetic's extension, the built-in one.
+    static fn refinedDefault(_ concrete: NamedTypeSymbol, _ requiredProtocol: NamedTypeSymbol, _ requirement: FunctionSymbol, relatedOnly: Bool = false) -> FunctionSymbol? {
+        var unrelated: FunctionSymbol? = none
+        var seen = Set<NamedTypeSymbol>()
+        var pending: NamedTypeSymbol[>..] = []
+        var head = 0
+        var type: NamedTypeSymbol? = concrete.originalDefinition
+        while let at = type {
+            for conformed in at.baseTypes {
+                if let named = conformed as? NamedTypeSymbol {
+                    pending.append(named.originalDefinition)
+                }
+            }
+
+            type = SilGen.superclassOf(at)?.originalDefinition
+        }
+
+        while head < pending.count {
+            let protocolType = pending[head]
+            head += 1
+            if protocolType.typeKind != .Protocol || !seen.insert(protocolType) {
+                continue
+            }
+
+            if protocolType !== requiredProtocol {
+                var defaults: FunctionSymbol[>..] = []
+                for member in protocolType.members {
+                    if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name,
+                        f.isStatic == requirement.isStatic || requirement.functionKind == .Operator, f.parameters.count == requirement.parameters.count,
+                        SilGen.sameLabels(f, requirement) {
+                        defaults.append(f)
+                    }
+                }
+
+                if let found = SilGen.firstBest(defaults, { f in [!SilGen.parametersFit(f, requirement)] }) {
+                    if Conversions.satisfies(protocolType, requiredProtocol) {
+                        return found
+                    }
+
+                    if unrelated == none {
+                        unrelated = found
+                    }
+                }
+            }
+
+            for inherited in protocolType.baseTypes {
+                if let named = inherited as? NamedTypeSymbol {
+                    pending.append(named.originalDefinition)
+                }
+            }
+        }
+
+        return relatedOnly ? none : unrelated
+    }
+
+    /// The concrete types of the program that meet a constraint, in the
+    /// order the declarations are in, but each class before the classes it
+    /// derives from: the most specific witnesses are found first. Generic
+    /// types are not among them; only their instances are concrete.
+    fn conformingTypes(_ constraint: TypeSymbol) -> NamedTypeSymbol[>..] {
+        var found: NamedTypeSymbol[>..] = []
+
+        fn visit(_ members: Symbol[>..]) {
+            for member in members {
+                guard let type = member as? NamedTypeSymbol else {
+                    continue
+                }
+
+                if !type.typeParameters.isEmpty {
+                    continue
+                }
+
+                let kind = type.typeKind
+                if (kind == .Struct || kind == .Class || kind == .Actor || kind == .Enum || kind == .Union || kind == .Builtin) && Conversions.satisfies(type, constraint) {
+                    found.append(type)
+                }
+
+                visit(type.members)
+            }
+        }
+
+        for declared in compilation.modules {
+            visit(declared.members)
+        }
+
+        // Deepest first, then in the order found (the C#'s
+        // OrderByDescending(Depth).ThenBy(index)).
+        var ranked: (type: NamedTypeSymbol, depth: Int, index: Int)[>..] = []
+        for i in 0..<found.count {
+            var depth = 0
+            var ancestor = SilGen.superclassOf(found[i])
+            while let at = ancestor {
+                depth += 1
+                ancestor = SilGen.superclassOf(at)
+            }
+
+            ranked.append((type: found[i], depth: depth, index: i))
+        }
+
+        ranked.sort(by: { a, b in a.depth != b.depth ? a.depth > b.depth : a.index < b.index })
+        var ordered: NamedTypeSymbol[>..] = []
+        for entry in ranked {
+            ordered.append(entry.type)
+        }
+
+        return ordered
+    }
+
+    /// The instances of the program's generic types that meet a constraint
+    /// one of whose protocols is an instance of a generic one, where that
+    /// says what each of their type arguments is: 'Sql<Order>', for an 'any
+    /// Repo<Order>' and 'Sql<T>: Repo<T>'. The declarations alone say which,
+    /// so every unit finds the same.
+    fn conformingInstances(_ constraint: TypeSymbol) -> NamedTypeSymbol[>..] {
+        var found: NamedTypeSymbol[>..] = []
+        var instances: NamedTypeSymbol[>..] = []
+        for part in CompositionTypeSymbol.partsOf(constraint) {
+            if let p = part as? NamedTypeSymbol, p.typeKind == .Protocol && p.isConstructed {
+                instances.append(p)
+            }
+        }
+
+        fn instanceFor(_ type: NamedTypeSymbol) -> NamedTypeSymbol? {
+            var parameters: TypeSymbol[>..] = []
+            for parameter in type.typeParameters {
+                parameters.append(parameter)
+            }
+
+            let selfInstance = type.construct(parameters)
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for protocolType in instances {
+                guard let declared = SilGen.supertypeOf(selfInstance, protocolType), TypeSubstitution.unify(declared, protocolType, type.typeParameters, &map) else {
+                    return none
+                }
+            }
+
+            if !type.typeParameters.allSatisfy({ map[$0] != none }) {
+                return none
+            }
+
+            let substitution = TypeSubstitution(map)
+            for parameter in type.typeParameters {
+                for constraintType in parameter.constraints {
+                    if !Conversions.satisfies(map[parameter]!, substitution.apply(constraintType)) {
+                        return none
+                    }
+                }
+            }
+
+            var arguments: TypeSymbol[>..] = []
+            for parameter in type.typeParameters {
+                arguments.append(map[parameter]!)
+            }
+
+            let instance = type.construct(arguments)
+            return Conversions.satisfies(instance, constraint) ? instance : none
+        }
+
+        fn visit(_ members: Symbol[>..]) {
+            for member in members {
+                guard let type = member as? NamedTypeSymbol else {
+                    continue
+                }
+
+                let kind = type.typeKind
+                if type.typeParameters.isEmpty {
+                    visit(type.members)
+                } else if kind == .Struct || kind == .Class || kind == .Actor || kind == .Union, let instance = instanceFor(type) {
+                    found.append(instance)
+                }
+            }
+        }
+
+        // A protocol declared in a function is conformed to by what is declared beside it.
+        for protocolType in instances {
+            if let function = protocolType.originalDefinition.containingSymbol as? FunctionSymbol {
+                visit(function.localTypes)
+            }
+        }
+
+        for declared in compilation.modules {
+            visit(declared.members)
+        }
+
+        return found
+    }
+
+    /// The instance of a generic protocol (or class) a type inherits from or
+    /// conforms to, its arguments as the type gives them: the C#'s
+    /// TypeSymbol.SupertypeOf (src/Sable.Symbols/TypeSymbol.cs:44).
+    static fn supertypeOf(_ type: TypeSymbol, _ definition: NamedTypeSymbol) -> NamedTypeSymbol? {
+        for supertype in Conversions.supertypes(type) {
+            if let named = supertype as? NamedTypeSymbol, named.originalDefinition === definition.originalDefinition {
+                return named
+            }
+        }
+
+        return none
+    }
+
+    /// What 'e as? T' does with the box of an existential: the value as 'T',
+    /// or none. To a concrete type, the box is asked whether its class is
+    /// that type's box — or, for an object, the box of a class it derives
+    /// from, and the object then whether it is one. To another existential,
+    /// 'any Q', the conformance registry is asked for the witness table of
+    /// what the box holds ('registryCast'); an instance of a generic
+    /// protocol, whose slots may be variant, has each type of the program
+    /// that conforms tried in turn instead, the first the box holds given
+    /// Q's witnesses for it. Made once per type, the same in every unit of a
+    /// program, since every unit sees every declaration.
+    public fn existentialCast(_ target: TypeSymbol, _ at: SyntaxNode) -> (name: String, type: FunctionType)? {
+        guard let wanted = lower(target), let optional = lower(OptionalTypeSymbol(target)) as? EnumType else {
+            return none
+        }
+
+        let root = existentialBoxRoot()
+        let name = "$cast$to$\(SilGen.sanitise(wanted.description))"
+        let type = FunctionType([root], optional)
+        if silModule.find(name) != none {
+            return (name: name, type: type)
+        }
+
+        let cast = SilFunction(name, type)
+        let entry = cast.addBlock()
+        let box = entry.addArgument(root)
+        let joined = cast.addBlock()
+        _ = joined.append(ReturnInst(joined.addArgument(optional)))
+        let someIndex = optional.caseIndex("Some")
+        let noneIndex = optional.caseIndex("None")
+
+        let layout: StructType? = target is ExistentialTypeSymbol ? wanted as? StructType : none
+        if let known = layout, let tabled = tabledProtocols(known) {
+            registryCast(cast, entry, box, joined, optional, known, tabled, at)
+            _ = silModule.add(cast)
+            return (name: name, type: type)
+        }
+
+        // A class that others derive from: whatever object the box holds, of
+        // whichever class, is asked whether it is one.
+        if layout == none && wanted is ClassType, let openClass = target as? NamedTypeSymbol, openClass.typeKind == .Class && isInherited(openClass.originalDefinition) {
+            let held = entry.append(BuiltinInst("box_metadata", SilType.metadata, [box]))
+            let derives = entry.append(BuiltinInst("metadata_is_subtype", SilType.bool, [held, entry.append(MetadataInst(wanted))]))
+            let one = cast.addBlock()
+            let other = cast.addBlock()
+            _ = entry.append(CondBranchInst(derives, one, [], other, []))
+            let reference = one.append(LoadInst(one.append(RefElementAddrInst(one.append(UncheckedRefCastInst(box, existentialBox(wanted))), 0))))
+            _ = one.append(BranchInst(joined, [one.append(EnumInst(optional, someIndex, reference))]))
+            _ = other.append(BranchInst(joined, [other.append(EnumInst(optional, noneIndex, none))]))
+            _ = silModule.add(cast)
+            return (name: name, type: type)
+        }
+
+        var candidates: TypeSymbol[>..] = []
+        if let existential = target as? ExistentialTypeSymbol {
+            if layout != none {
+                for each in conformingTypes(existential.constraint) {
+                    candidates.append(each)
+                }
+
+                for each in conformingInstances(existential.constraint) {
+                    candidates.append(each)
+                }
+            }
+        } else {
+            candidates.append(target)
+        }
+
+        var block = entry
+        for candidate in candidates {
+            guard let value = lower(candidate) else {
+                continue
+            }
+
+            // Q's witness tables for the type, made first: a type whose
+            // witnesses cannot all be made yet is passed over, and says
+            // nothing about it.
+            let candidateBox = existentialBox(value)
+            if let known = layout {
+                var complete = true
+                for protocolType in layoutProtocolsOf(known) {
+                    var made = false
+                    if let table = witnessTable(candidate, value, protocolType, at) {
+                        made = missingWitness(table, SilGen.conformanceTo(candidate, protocolType) ?? protocolType) == none
+                    }
+
+                    complete = complete && made
+                }
+
+                if !complete {
+                    continue
+                }
+            }
+
+            // The existential of Q a box of the type is: the box, the type's
+            // metadata, and its tables — constants where the type is known.
+            fn witnessed(_ into: SilBlock, _ own: SilValue) -> SilValue {
+                let metadata = into.append(MetadataInst(metadataType(candidate, value)))
+                var fields: SilValue[>..] = [own, metadata]
+                for protocolType in layoutProtocolsOf(layout!) {
+                    fields.append(into.append(BuiltinInst("witness_table_known:\(tableName(candidate, protocolType))", SilType.witnessTable, [metadata])))
+                }
+
+                return into.append(StructInst(layout!, fields))
+            }
+
+            // Where a box may hold it: its own; and an object, the box of
+            // any class it derives from, holding it as that class.
+            var holders: TypeSymbol[>..] = [candidate]
+            if value is ClassType, let named = candidate as? NamedTypeSymbol {
+                var ancestor = SilGen.superclassOf(named)
+                while let above = ancestor {
+                    holders.append(above)
+                    ancestor = SilGen.superclassOf(above)
+                }
+            }
+
+            for holderType in holders {
+                guard let heldAs = lower(holderType) else {
+                    continue
+                }
+
+                let holder = existentialBox(heldAs)
+                let isA = block.append(BuiltinInst("class_is:\(holder.name)", SilType.bool, [box]))
+                let yes = cast.addBlock()
+                let no = cast.addBlock()
+                _ = block.append(CondBranchInst(isA, yes, [], no, []))
+                block = no
+
+                var current = yes
+                var produced: SilValue
+                if heldAs == value && layout != none {
+                    // Its own box, shared, with Q's tables.
+                    produced = witnessed(current, current.append(CopyValueInst(box)))
+                } else {
+                    let held = current.append(LoadInst(current.append(RefElementAddrInst(current.append(UncheckedRefCastInst(box, holder)), 0))))
+                    var item: SilValue = held
+                    if heldAs != value {
+                        // An object held as a class it derives from: one of the candidate's class?
+                        let valueClass = value as! ClassType
+                        let isOne = current.append(BuiltinInst("class_is:\(valueClass.name)", SilType.bool, [held]))
+                        let matched = cast.addBlock()
+                        let other = cast.addBlock()
+                        _ = current.append(CondBranchInst(isOne, matched, [], other, []))
+                        _ = other.append(DestroyValueInst(held))
+                        _ = other.append(BranchInst(no, []))
+                        current = matched
+                        item = current.append(CopyValueInst(current.append(UncheckedRefCastInst(held, valueClass))))
+                        _ = current.append(DestroyValueInst(held))
+                    }
+
+                    if layout == none {
+                        produced = item
+                    } else {
+                        // Put in a box of its own type, which Q's witnesses for it are given.
+                        let fresh = current.append(AllocRefInst(candidateBox))
+                        _ = current.append(StoreInst(item, current.append(RefElementAddrInst(fresh, 0)), .Init))
+                        let own = current.append(CopyValueInst(current.append(UpcastInst(fresh, root))))
+                        _ = current.append(DestroyValueInst(fresh))
+                        produced = witnessed(current, own)
+                    }
+                }
+
+                // 'Void?' carries nothing: what the box held is not given to it.
+                var carried: SilValue? = produced
+                if optional.cases[someIndex].payload == none {
+                    carried = none
+                }
+
+                _ = current.append(BranchInst(joined, [current.append(EnumInst(optional, someIndex, carried))]))
+            }
+        }
+
+        // To an optional, 'x as! Int?': a box holding no Int? but an Int
+        // gives that Int, as some (#509). The optional itself is asked first.
+        if let optionalTarget = target as? OptionalTypeSymbol, wanted is EnumType, let heldCast = existentialCast(optionalTarget.underlyingType, at),
+            let heldOptional = heldCast.type.result as? EnumType, heldOptional == wanted {
+            let held = block.append(ApplyInst(block.append(FunctionRefInst(heldCast.name, heldCast.type)), heldOptional, [box]))
+            let one = cast.addBlock()
+            let other = cast.addBlock()
+            let heldSome = heldOptional.caseIndex("Some")
+            if let payload = heldOptional.cases[heldSome].payload {
+                _ = one.addArgument(payload, guaranteed: !payload.isTrivial)
+            }
+
+            _ = block.append(SwitchEnumInst(held, [(caseIndex: heldSome, target: one)], other))
+            _ = one.append(BranchInst(joined, [one.append(EnumInst(optional, someIndex, held))]))
+            if !held.type.isTrivial {
+                _ = other.append(DestroyValueInst(held))
+            }
+
+            block = other
+        }
+
+        _ = block.append(BranchInst(joined, [block.append(EnumInst(optional, noneIndex, none))]))
+        _ = silModule.add(cast)
+        return (name: name, type: type)
+    }
+}

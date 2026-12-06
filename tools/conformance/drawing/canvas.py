@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The golden images of Sable.Drawing's canvas, made from
-tests/lib/Sable.Drawing/golden/scenes.txt and golden/text.txt.
+tests/lib/Sable.Drawing/golden/scenes.txt, golden/text.txt and
+golden/colour.txt (colour glyphs, by colour.py).
 
     python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check] [<scene>...]
 
@@ -609,7 +610,10 @@ def at_stops(stops, t):
 
 def paint(text, device):
     """The paint of the scene's text, its coordinates moved to the device by
-    `device`: a function of a device point; or a solid colour, 8-bit."""
+    `device`: a function of a device point; or a solid colour, 8-bit. A
+    paint colour.py makes is a function of `device` already."""
+    if callable(text):
+        return text(device)
     if text.startswith("#"):
         return colour(text)
     parts = text.split("|")
@@ -736,9 +740,44 @@ SEPARABLE = {
 }
 
 
+def lum(c):
+    return 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+
+
+def set_lum(c, l):
+    d = l - lum(c)
+    c = [v + d for v in c]
+    l, n, x = lum(c), min(c), max(c)
+    if n < 0:
+        c = [l + (v - l) * l / (l - n) for v in c]
+    if x > 1:
+        c = [l + (v - l) * (1 - l) / (x - l) for v in c]
+    return c
+
+
+def sat(c):
+    return max(c) - min(c)
+
+
+def set_sat(c, s):
+    n, x = min(c), max(c)
+    return [(v - n) * s / (x - n) for v in c] if x > n else [0.0, 0.0, 0.0]
+
+
+NON_SEPARABLE = {
+    "hue": lambda cb, cs: set_lum(set_sat(cs, sat(cb)), lum(cb)),
+    "saturation": lambda cb, cs: set_lum(set_sat(cb, sat(cs)), lum(cb)),
+    "color": lambda cb, cs: set_lum(cs, lum(cb)),
+    "luminosity": lambda cb, cs: set_lum(cb, lum(cs)),
+}
+
+
 def blend(mode, s, d):
     """The source onto the destination, both premultiplied from 0 to 1."""
     sa, da = s[3], d[3]
+    if mode in NON_SEPARABLE:
+        b = NON_SEPARABLE[mode]([d[k] / da for k in range(3)], [s[k] / sa for k in range(3)]) if sa > 0 and da > 0 else [0, 0, 0]
+        return [s[k] * (1 - da) + d[k] * (1 - sa) + sa * da * b[k] for k in range(3)] + [sa + da * (1 - sa)]
     if mode in SEPARABLE:
         f = SEPARABLE[mode]
         out = [s[k] * (1 - da) + d[k] * (1 - sa) + (sa * da * f(d[k] / da, s[k] / sa) if sa > 0 and da > 0 else 0) for k in range(3)]
@@ -1130,6 +1169,20 @@ def text_scenes():
     return found
 
 
+def colour_scenes():
+    """golden/colour.txt's colour glyphs as scenes, by colour.py."""
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import colour as colourlib
+    import font
+
+    def outlines(data):
+        try:
+            return font.Font(data)
+        except font.Bad:
+            return None
+    return colourlib.scenes(colour, outlines)
+
+
 def worst(a, b, width):
     best = (0, 0, 0, None, None)
     for i, (p, q) in enumerate(zip(a, b)):
@@ -1145,7 +1198,7 @@ def main(args):
     names = [a for a in args if not a.startswith("--")]
     failed = 0
     with tempfile.TemporaryDirectory(prefix="sable-canvas-") as scratch:
-        for scene in scenes() + text_scenes():
+        for scene in scenes() + text_scenes() + ([] if use_resvg else colour_scenes()):
             if names and scene["name"] not in names:
                 continue
             target = GOLDEN / (scene["name"] + ".png")

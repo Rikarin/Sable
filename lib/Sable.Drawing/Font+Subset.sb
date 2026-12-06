@@ -1,0 +1,609 @@
+module Sable.Drawing
+
+// Subsetting: a font program of the glyphs a document uses, as a PDF embeds
+// it (ISO 32000-2 9.9). The glyphs are closed over what they are drawn with
+// (a composite's components, glyph 0 always), and the tables they need are
+// written anew: of TrueType, glyf and loca of the kept glyphs, hmtx, hhea,
+// maxp, head and post; of CFF, a CID-keyed CFF (Font+CffSubset.sb). What
+// layout, variations, vertical text, colour and bitmaps need is dropped:
+// shaping is done before a font is embedded. The tables are written into an
+// sfnt by `SfntWriter`, sorted by tag, each 4-byte aligned with its
+// checksum, and head's checkSumAdjustment set: the same font and glyphs give
+// the same bytes.
+
+extension Font {
+    /// A font program of the glyphs (glyph 0, and the components of a
+    /// composite, are kept too; a glyph past `glyphCount` is not, having
+    /// no outline), as `options` says: each kept glyph's outline, advance
+    /// and side bearing are the font's. A TrueType font gives TrueType; a
+    /// CFF font a CID-keyed CFF, bare or in an OpenType font, a name-keyed
+    /// one converted (its CIDs its glyph ids, of the registry "Adobe" and
+    /// ordering "Identity"), its subroutines inlined into the charstrings
+    /// that call them, and a `seac` (an accented glyph of two others) drawn
+    /// out, as a CID-keyed font cannot have one. What is malformed in a
+    /// glyph kept throws, as outlining it would.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestCff.otf")
+    /// let glyphs = "Sable".scalars.map { font.glyph(for: $0)! }
+    /// var options = FontSubsetOptions()
+    /// options.retainGlyphIds = false
+    /// options.cffFormat = .OpenTypeCff
+    /// let subset = try! font.subset(glyphs, options: options)
+    /// let again = try! Font(subset.data)
+    /// assert(again.glyphCount == 6 && subset.glyphMap![0] == GlyphID.notdef)
+    /// assert(again.cidSystemInfo!.ordering == "Identity")
+    /// let s = try! again.outline(of: GlyphID(1))
+    /// assert(s == (try! font.outline(of: subset.glyphMap![1])))
+    /// ```
+    public fn subset(_ glyphs: GlyphID[:], options: FontSubsetOptions = FontSubsetOptions()) throws(FontError) -> FontSubset {
+        var keep = Bool[>..](repeating: false, count: glyphCount)
+        keep[0] = true
+        var pending: Int[>..] = [0]
+        for g in glyphs {
+            let k = Int(g.value)
+            if k < glyphCount && !keep[k] {
+                keep[k] = true
+                pending.append(k)
+            }
+        }
+
+        if cff == none {
+            // The components of each composite kept, and theirs.
+            while !pending.isEmpty {
+                let g = pending.removeLast()
+                for child in try components(g) {
+                    if child >= glyphCount {
+                        throw .Corrupt("a component of glyph \(g), of \(glyphCount)")
+                    }
+
+                    if !keep[child] {
+                        keep[child] = true
+                        pending.append(child)
+                    }
+                }
+            }
+        }
+
+        // Of each new glyph, the old one, or -1 for one left empty.
+        var order: Int[>..] = []
+        var largest = 0
+        for g in 0..<glyphCount {
+            if keep[g] {
+                largest = g
+            }
+        }
+
+        for g in 0...largest {
+            if keep[g] {
+                order.append(g)
+            } else if options.retainGlyphIds {
+                order.append(-1)
+            }
+        }
+
+        var glyphMap: GlyphID[>..]? = none
+        var newIds = Int[>..](repeating: -1, count: glyphCount)
+        if !options.retainGlyphIds {
+            var map: GlyphID[>..] = []
+            for (k, g) in order.enumerated() {
+                map.append(GlyphID(U16(g)))
+                newIds[g] = k
+            }
+
+            glyphMap = map
+        }
+
+        if let c = cff {
+            if options.cffFormat == .TrueType {
+                throw .Unsupported("TrueType outlines from CFF ones")
+            }
+
+            let table = try cffSubset(c, order, retained: options.retainGlyphIds)
+            if options.cffFormat == .Cff {
+                return FontSubset(data: table, format: .Cff, glyphMap: glyphMap)
+            }
+
+            var writer = SfntWriter()
+            writer.add("CFF ", table)
+            var maxp: U8[>..] = []
+            fontPut32(&maxp, 0x5000)
+            fontPut16(&maxp, order.count)
+            writer.add("maxp", maxp)
+            try addCommonTables(&writer, order, newIds, options)
+            return FontSubset(data: writer.finish(0x4F54544F), format: .OpenTypeCff, glyphMap: glyphMap)
+        }
+
+        var writer = SfntWriter()
+        var glyf: U8[>..] = []
+        var offsets: Int[>..] = [0]
+        for g in order {
+            if g >= 0 {
+                let (start, end) = glyphRange(g)
+                var data = U8[>..](bytes[start..<end])
+                if !data.isEmpty && fontI16(data, 0) < 0 {
+                    try rewriteComposite(&data, g, newIds, options)
+                } else if !data.isEmpty && !options.keepHinting {
+                    data = try withoutInstructions(data, g)
+                }
+
+                glyf.append(contentsOf: data)
+                if glyf.count % 2 != 0 {
+                    glyf.append(0)
+                }
+            }
+
+            offsets.append(glyf.count)
+        }
+
+        let long = glyf.count >= 131072
+        var loca: U8[>..] = []
+        for offset in offsets {
+            if long {
+                fontPut32(&loca, offset)
+            } else {
+                fontPut16(&loca, offset / 2)
+            }
+        }
+
+        writer.add("glyf", glyf)
+        writer.add("loca", loca)
+        var maxp = U8[>..](table("maxp")!)
+        maxp.writeU16(U16(order.count), at: 4, endian: .Big)
+        writer.add("maxp", maxp)
+        if options.keepHinting {
+            for tag in ["cvt ", "fpgm", "prep", "gasp"] {
+                if let t = table(tag) {
+                    writer.add(tag, U8[>..](t))
+                }
+            }
+        }
+
+        try addCommonTables(&writer, order, newIds, options)
+        writer.setLocaFormat(long)
+        return FontSubset(data: writer.finish(0x00010000), format: .TrueType, glyphMap: glyphMap)
+    }
+
+    /// The face as a font of its own, with every table it has: the bytes it
+    /// was read from for a font of one face, and for a face of a collection
+    /// its tables written into an sfnt of their own (as SfntWriter writes
+    /// one, its checksums made anew).
+    ///
+    /// ```sable
+    /// let face = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestPair.ttc", index: 1)
+    /// let alone = try! Font(face.sfntData)
+    /// assert(alone.family == face.family && alone.tableTags == face.tableTags)
+    /// ```
+    public var sfntData: U8[>..] {
+        get {
+            if fontU32(bytes, 0) != 0x74746366 {
+                return bytes
+            }
+
+            var writer = SfntWriter()
+            for t in tables {
+                writer.add(t.tag, U8[>..](bytes[t.offset..<(t.offset + t.length)]))
+            }
+
+            return writer.finish(cff == none ? 0x00010000 : 0x4F54544F)
+        }
+    }
+
+    /// Where the glyph's data is in `glyf`.
+    fn glyphRange(_ g: Int) -> (Int, Int) {
+        let start = longLoca ? fontU32(bytes, locaOffset + 4 * g) : 2 * fontU16(bytes, locaOffset + 2 * g)
+        let end = longLoca ? fontU32(bytes, locaOffset + 4 * g + 4) : 2 * fontU16(bytes, locaOffset + 2 * g + 2)
+        return (glyfOffset + start, glyfOffset + end)
+    }
+
+    /// The glyphs a composite glyph is made of; none of a simple one.
+    fn components(_ g: Int) throws(FontError) -> Int[>..] {
+        var result: Int[>..] = []
+        let (start, end) = glyphRange(g)
+        if end - start < 10 || fontI16(bytes, start) >= 0 {
+            return result
+        }
+
+        var at = start + 10
+        while true {
+            let (flags, next) = try componentEnd(bytes, at, end)
+            result.append(fontU16(bytes, at + 2))
+            at = next
+            if (flags & 0x20) == 0 {
+                return result
+            }
+        }
+    }
+
+    /// A composite's bytes with each component's glyph its new id (where
+    /// ids are not retained), and its instructions taken out where hinting
+    /// is not kept.
+    fn rewriteComposite(_ data: inout U8[>..], _ g: Int, _ newIds: Int[:], _ options: FontSubsetOptions) throws(FontError) {
+        var at = 10
+        while true {
+            let (flags, next) = try componentEnd(data, at, data.count)
+            if !options.retainGlyphIds {
+                data.writeU16(U16(newIds[fontU16(data, at + 2)]), at: at + 2, endian: .Big)
+            }
+
+            if (flags & 0x20) == 0 {
+                if !options.keepHinting && (flags & 0x100) != 0 {
+                    data.writeU16(U16(flags & ~0x100), at: at, endian: .Big)
+                    data.removeLast(data.count - next)
+                }
+
+                return
+            }
+
+            at = next
+        }
+    }
+
+    /// A simple glyph's bytes without its instructions.
+    fn withoutInstructions(_ data: U8[>..], _ g: Int) throws(FontError) -> U8[>..] {
+        let contours = fontI16(data, 0)
+        let at = 10 + 2 * contours
+        if at + 2 > data.count {
+            throw .Truncated
+        }
+
+        let length = fontU16(data, at)
+        if at + 2 + length > data.count {
+            throw .Corrupt("glyph \(g)'s instructions past its end")
+        }
+
+        var result = U8[>..](data[0..<at])
+        result.append(0)
+        result.append(0)
+        result.append(contentsOf: data[(at + 2 + length)..<data.count])
+        return result
+    }
+
+    /// What a subset has of either outlines: hmtx and hhea of the glyphs'
+    /// metrics, head, post (version 3, no names), OS/2, name, and cmap where
+    /// asked for.
+    fn addCommonTables(_ writer: inout SfntWriter, _ order: Int[:], _ newIds: Int[:], _ options: FontSubsetOptions) throws(FontError) {
+        // The advances, the trailing run of equal ones written once.
+        var advances: Int[>..] = []
+        var bearings: Int[>..] = []
+        for g in order {
+            advances.append(g >= 0 ? advance(of: GlyphID(U16(g))) : 0)
+            bearings.append(g >= 0 ? leftSideBearing(of: GlyphID(U16(g))) : 0)
+        }
+
+        var metrics = advances.count
+        while metrics > 1 && advances[metrics - 1] == advances[metrics - 2] {
+            metrics -= 1
+        }
+
+        var hmtx: U8[>..] = []
+        for k in 0..<advances.count {
+            if k < metrics {
+                fontPut16(&hmtx, advances[k])
+            }
+
+            fontPut16(&hmtx, bearings[k])
+        }
+
+        // A font without hhea (each glyph half an em) keeps none.
+        if let source = table("hhea") {
+            writer.add("hmtx", hmtx)
+            var hhea = U8[>..](source)
+            hhea.writeU16(U16(metrics), at: 34, endian: .Big)
+            writer.add("hhea", hhea)
+        }
+
+        var head = U8[>..](table("head")!)
+        head.writeU32(0, at: 8, endian: .Big)
+        writer.add("head", head)
+
+        var post = U8[>..](repeating: 0, count: 32)
+        if let p = table("post") {
+            if p.count >= 32 {
+                post = U8[>..](p[0..<32])
+            }
+        }
+
+        post.writeU32(0x00030000, at: 0, endian: .Big)
+        writer.add("post", post)
+        if let os2 = table("OS/2") {
+            writer.add("OS/2", U8[>..](os2))
+        }
+
+        if options.minimalNames {
+            writer.add("name", minimalNameTable())
+        } else if let name = table("name") {
+            writer.add("name", U8[>..](name))
+        }
+
+        if options.cmap {
+            var pairs: (Int, Int)[>..] = []
+            for (c, g) in characters {
+                let old = Int(g.value)
+                if old < glyphCount {
+                    // The new id of a kept glyph; -1 of one not kept.
+                    let kept = options.retainGlyphIds ? (old < order.count && order[old] == old ? old : -1) : newIds[old]
+                    if kept > 0 {
+                        pairs.append((c.codePoint, kept))
+                    }
+                }
+            }
+
+            writer.add("cmap", subsetCmap(pairs))
+        }
+    }
+
+    /// A name table of the family (1), style (2), full name (4) and
+    /// PostScript name (6), Windows' Unicode in US English.
+    fn minimalNameTable() -> U8[>..] {
+        var names: (Int, String)[>..] = [(1, family), (2, style)]
+        if let full = fullName {
+            names.append((4, full))
+        }
+
+        if let postScript = postScriptName {
+            names.append((6, postScript))
+        }
+
+        var table: U8[>..] = []
+        fontPut16(&table, 0)
+        fontPut16(&table, names.count)
+        fontPut16(&table, 6 + 12 * names.count)
+        var strings: U8[>..] = []
+        for (id, text) in names {
+            let start = strings.count
+            for unit in text.utf16 {
+                fontPut16(&strings, Int(unit))
+            }
+
+            for v in [3, 1, 0x409, id, strings.count - start, start] {
+                fontPut16(&table, v)
+            }
+        }
+
+        table.append(contentsOf: strings)
+        return table
+    }
+}
+
+/// Where a composite's component at `at` ends, in data ending at `end`,
+/// and its flags.
+fn componentEnd(_ data: U8[:], _ at: Int, _ end: Int) throws(FontError) -> (Int, Int) {
+    if at + 4 > end {
+        throw .Truncated
+    }
+
+    let flags = fontU16(data, at)
+    var size = 4 + ((flags & 1) != 0 ? 4 : 2)
+    if (flags & 0x08) != 0 {
+        size += 2
+    } else if (flags & 0x40) != 0 {
+        size += 4
+    } else if (flags & 0x80) != 0 {
+        size += 8
+    }
+
+    if at + size > end {
+        throw .Truncated
+    }
+
+    return (flags, at + size)
+}
+
+/// A cmap of the code points and glyphs, sorted by code point: Windows'
+/// BMP (format 4) of those below U+10000, and where there are others,
+/// Windows' full repertoire (format 12) of all.
+fn subsetCmap(_ pairs: (Int, Int)[:]) -> U8[>..] {
+    // Runs of code points one after another whose glyphs are too.
+    var runs: (Int, Int, Int)[>..] = []
+    for (c, g) in pairs {
+        if !runs.isEmpty {
+            let (first, last, glyph) = runs[runs.count - 1]
+            if c == last + 1 && g == glyph + (c - first) {
+                runs[runs.count - 1] = (first, c, glyph)
+                continue
+            }
+        }
+
+        runs.append((c, c, g))
+    }
+
+    // Format 4: the runs of the BMP, each split where the BMP ends, and the
+    // segment of U+FFFF last.
+    var segments: (Int, Int, Int)[>..] = []
+    var wide = false
+    for (first, last, glyph) in runs {
+        if first > 0xFFFF {
+            wide = true
+            continue
+        }
+
+        if last > 0xFFFF {
+            wide = true
+        }
+
+        let end = last > 0xFFFE ? 0xFFFE : last
+        if first <= end {
+            segments.append((first, end, glyph))
+        }
+    }
+
+    segments.append((0xFFFF, 0xFFFF, 0))
+    let n = segments.count
+    var power = 1
+    var log = 0
+    while power * 2 <= n {
+        power *= 2
+        log += 1
+    }
+
+    var four: U8[>..] = []
+    fontPut16(&four, 4)
+    fontPut16(&four, 16 + 8 * n)
+    fontPut16(&four, 0)
+    fontPut16(&four, 2 * n)
+    fontPut16(&four, 2 * power)
+    fontPut16(&four, log)
+    fontPut16(&four, 2 * n - 2 * power)
+    for (_, last, _) in segments {
+        fontPut16(&four, last)
+    }
+
+    fontPut16(&four, 0)
+    for (first, _, _) in segments {
+        fontPut16(&four, first)
+    }
+
+    for (first, _, glyph) in segments {
+        fontPut16(&four, first == 0xFFFF ? 1 : (glyph - first) & 0xFFFF)
+    }
+
+    for _ in 0..<n {
+        fontPut16(&four, 0)
+    }
+
+    var table: U8[>..] = []
+    fontPut16(&table, 0)
+    fontPut16(&table, wide ? 2 : 1)
+    let records = 4 + 8 * (wide ? 2 : 1)
+    fontPut16(&table, 3)
+    fontPut16(&table, 1)
+    fontPut32(&table, records)
+    if wide {
+        fontPut16(&table, 3)
+        fontPut16(&table, 10)
+        fontPut32(&table, records + four.count)
+    }
+
+    table.append(contentsOf: four)
+    if wide {
+        fontPut16(&table, 12)
+        fontPut16(&table, 0)
+        fontPut32(&table, 16 + 12 * runs.count)
+        fontPut32(&table, 0)
+        fontPut32(&table, runs.count)
+        for (first, last, glyph) in runs {
+            fontPut32(&table, first)
+            fontPut32(&table, last)
+            fontPut32(&table, glyph)
+        }
+    }
+
+    return table
+}
+
+/// An sfnt's tables, written (`finish`) sorted by tag after the table
+/// directory, each 4-byte aligned and zero-padded with its checksum, and
+/// head's checkSumAdjustment made 0xB1B0AFBA less the whole font's sum.
+struct SfntWriter {
+    var tags: U32[>..] = []
+    var datas: U8[>..][>..] = []
+
+    init() { }
+
+    /// Adds the table of the tag, its four characters.
+    mutating fn add(_ tag: String, _ data: U8[>..]) {
+        var key: U32 = 0
+        for b in tag.utf8 {
+            key = key << 8 | U32(b)
+        }
+
+        add(key, data)
+    }
+
+    mutating fn add(_ tag: U32, _ data: U8[>..]) {
+        tags.append(tag)
+        datas.append(data)
+    }
+
+    /// Sets head's indexToLocFormat: 1 for loca's long offsets.
+    mutating fn setLocaFormat(_ long: Bool) {
+        for k in 0..<tags.count {
+            if tags[k] == 0x68656164 && datas[k].count >= 54 {
+                datas[k].writeU16(long ? 1 : 0, at: 50, endian: .Big)
+            }
+        }
+    }
+
+    /// The sfnt of the version (0x00010000 for TrueType, 'OTTO' for CFF).
+    fn finish(_ version: U32) -> U8[>..] {
+        var order: Int[>..] = []
+        for k in 0..<tags.count {
+            order.append(k)
+        }
+
+        order.sort { tags[$0] < tags[$1] }
+        let n = order.count
+        var power = 1
+        var log = 0
+        while power * 2 <= n {
+            power *= 2
+            log += 1
+        }
+
+        var buffer: U8[>..] = []
+        fontPut32(&buffer, Int(version))
+        fontPut16(&buffer, n)
+        fontPut16(&buffer, 16 * power)
+        fontPut16(&buffer, log)
+        fontPut16(&buffer, 16 * n - 16 * power)
+        var at = 12 + 16 * n
+        var head = -1
+        for k in order {
+            if tags[k] == 0x68656164 {
+                head = at + 8
+            }
+
+            fontPut32(&buffer, Int(tags[k]))
+            fontPut32(&buffer, Int(sfntChecksum(datas[k][0..<datas[k].count])))
+            fontPut32(&buffer, at)
+            fontPut32(&buffer, datas[k].count)
+            at += (datas[k].count + 3) / 4 * 4
+        }
+
+        for k in order {
+            buffer.append(contentsOf: datas[k])
+            while buffer.count % 4 != 0 {
+                buffer.append(0)
+            }
+        }
+
+        if head >= 0 {
+            buffer.writeU32(0, at: head, endian: .Big)
+            let sum = sfntChecksum(buffer[0..<buffer.count])
+            buffer.writeU32(0xB1B0AFBA &- sum, at: head, endian: .Big)
+        }
+
+        return buffer
+    }
+}
+
+/// The sum of the bytes as big-endian 32-bit words, the last zero-padded,
+/// modulo 2^32: a table's checksum.
+fn sfntChecksum(_ data: U8[:]) -> U32 {
+    var sum: U32 = 0
+    var at = 0
+    while at + 4 <= data.count {
+        sum = sum &+ U32(fontU32(data, at))
+        at += 4
+    }
+
+    var last: U32 = 0
+    for k in 0..<4 {
+        last = last << 8 | (at + k < data.count ? U32(data[at + k]) : 0)
+    }
+
+    return at < data.count ? sum &+ last : sum
+}
+
+@inline(always)
+fn fontPut16(_ buffer: inout U8[>..], _ v: Int) {
+    buffer.append(U8((v >> 8) & 0xFF))
+    buffer.append(U8(v & 0xFF))
+}
+
+@inline(always)
+fn fontPut32(_ buffer: inout U8[>..], _ v: Int) {
+    fontPut16(&buffer, (v >> 16) & 0xFFFF)
+    fontPut16(&buffer, v & 0xFFFF)
+}

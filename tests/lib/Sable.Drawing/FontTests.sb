@@ -175,6 +175,16 @@ fn everyKernPairIsTheReaders() {
     expect(font.kerning(a, a) == 0 && font.kerning(GlyphID(9999), a) == 0)
 }
 
+@test
+fn aFontWithoutHheaAdvancesHalfAnEmAndTakesHeadsBounds() {
+    // HarfBuzz's indic-decompose font (with the empty glyf and loca the
+    // conformance runner gives it): no hhea, hmtx or OS/2.
+    let font = try! Font.load(drawingData("shaping/932ad5132c2761297c74e9976fe25b08e5ffa10b.ttf"))
+    let g = font.glyph(for: '\u{9A1}')!
+    expect(font.advance(of: g) == 512 && font.leftSideBearing(of: g) == 0)
+    expect(font.metrics.ascender == 1064 && font.metrics.descender == -283 && font.metrics.lineGap == 0)
+}
+
 /// The font with each cmap encoding record of the platform and encoding
 /// renamed (to platform 9, which no reader reads), so that another
 /// subtable is read.
@@ -228,12 +238,40 @@ fn eachCmapFormatMapsAscii(_ formats: Int) {
         expect(font.glyph(for: c) == full.glyph(for: c), "U+\(code) in cmap \(formats)")
     }
 
+    expect(charactersAgree(font))
+
     if formats >= 2 {
         // The font's Mac Roman subtable maps only ASCII.
         expect(font.glyph(for: 'é') == none)
     } else {
         expect(font.glyph(for: 'é') == full.glyph(for: 'é') && font.glyph(for: 'é') != none)
     }
+}
+
+/// Whether `characters` is the cmap read the other way: in code-point
+/// order, each character mapped to the glyph `glyph(for:)` finds, and every
+/// character of the BMP that has a glyph there.
+fn charactersAgree(_ font: Font) -> Bool {
+    let mappings = font.characters
+    var last = -1
+    var bmp = 0
+    for (c, g) in mappings {
+        if c.codePoint <= last || font.glyph(for: c) != g {
+            return false
+        }
+
+        last = c.codePoint
+        bmp += c.codePoint < 0x10000 ? 1 : 0
+    }
+
+    var count = 0
+    for code in 0..<0x10000 {
+        if let c = Char.fromCodePoint(value: code) {
+            count += font.glyph(for: c) != none ? 1 : 0
+        }
+    }
+
+    return count == bmp
 }
 
 /// Where the cmap's record of the platform and encoding is.
@@ -300,13 +338,16 @@ fn theMacsCmapIsReadInItsLanguagesEncoding() {
     expect(roman.glyph(for: 'é') == GlyphID(U16(e)) && roman.glyph(for: '\u{2044}') == GlyphID(U16(a)))
     expect(roman.glyph(for: 'ı') == GlyphID(U16(a)) && roman.glyph(for: 'Ğ') == none && roman.glyph(for: '\u{1F600}') == none)
     expect(roman.glyph(for: 'Ж') == none && roman.glyph(for: 'A') == full.glyph(for: 'A'))
+    expect(charactersAgree(roman))
     writeWords(&bytes, at + 4, [18])
     let turkish = try! Font(bytes)
     expect(turkish.glyph(for: 'é') == GlyphID(U16(e)) && turkish.glyph(for: 'Ğ') == GlyphID(U16(a)))
     expect(turkish.glyph(for: '\u{2044}') == none && turkish.glyph(for: 'ı') == none)
+    expect(charactersAgree(turkish))
     writeWords(&bytes, at + 4, [5])
     let other = try! Font(bytes)
     expect(other.glyph(for: 'é') == none && other.glyph(for: 'A') == full.glyph(for: 'A'))
+    expect(charactersAgree(other))
 }
 
 @test(arguments: [0, 0xB2, 0xB3, 0xB4])
@@ -332,6 +373,7 @@ fn aSymbolCmapIsReadFirstAndThroughItsCodePage(_ page: Int) {
     bytes[os2 + 62] = U8(page)
     let font = try! Font(bytes)
     let moved = Char.fromCodePoint(value: base + 0x5E)!
+    expect(charactersAgree(font))
     expect(font.glyph(for: moved) == full.glyph(for: '^') && font.glyph(for: 'Ж') == none)
     if page == 0 {
         expect(font.glyph(for: 'A') == full.glyph(for: 'A') && font.glyph(for: '\u{2044}') == none)
@@ -345,6 +387,7 @@ fn aSymbolCmapIsReadFirstAndThroughItsCodePage(_ page: Int) {
     // Of OS/2 version 1 on, the page is not read: none.
     writeWords(&bytes, os2, [1])
     let later = try! Font(bytes)
+    expect(charactersAgree(later))
     expect(page == 0 ? later.glyph(for: 'A') == full.glyph(for: 'A') : later.glyph(for: ',') == none)
 }
 
@@ -366,6 +409,7 @@ fn aGlyphPastTheCountIsKeptWithoutAdvanceOrOutline() {
     expect(Int(g.value) == 400 && font.glyphCount == full.glyphCount && font.glyphCount < 400)
     expect(font.advance(of: g) == 0 && (try! font.outline(of: g)).isEmpty)
     expect(font.glyph(for: 'B') == full.glyph(for: 'B'))
+    expect(charactersAgree(font))
 }
 
 /// The font with its kern table's bytes replaced by the words (the table
@@ -626,7 +670,7 @@ fn byteFlipsNeverTrap() {
 @test
 fn otherFormatsAndMissingTablesAreTyped() {
     expectThrows(FontError.UnknownFormat) { _ = try Font([0x89, 0x50, 0x4E, 0x47, 0, 0, 0, 0, 0, 0, 0, 0]) }
-    expectThrows(FontError.Unsupported("font collections")) { _ = try Font([0x74, 0x74, 0x63, 0x66, 0, 1, 0, 0, 0, 0, 0, 0]) }
+    expectThrows(FontError.Corrupt("a collection of no face")) { _ = try Font([0x74, 0x74, 0x63, 0x66, 0, 1, 0, 0, 0, 0, 0, 0]) }
     // An OpenType font of CFF outlines without its CFF table: the
     // directory of this one, its version made 'OTTO'.
     var cff = fontBytes()
@@ -692,4 +736,92 @@ fn aDamagedSubtableOfVariationSequencesNamesNoGlyph(_ damage: Int) {
     let sequence = damage == 1 ? font.glyph(for: '\u{2269}', variation: '\u{FE00}') : font.glyph(for: '\u{82A6}', variation: '\u{E0100}')
     expect(sequence == none)
     expect(damage == 0 || font.glyph(for: '\u{82A6}', variation: '\u{E0101}') == GlyphID(2))
+}
+
+// ---- Variable fonts: fonts/SableTestVar.ttf, made by font.py ---------------------
+//
+// Axes wght (100, 400, 900) and wdth (50, 100, 200); avar maps wght's 0.5
+// to 0.25. `I` is a bar from x 100 to 200 and y 0 to 700, advance 300; `L`
+// is `I` moved 50 right, advance 400. At wght 1 (900) gvar moves the bar's
+// sides 30 out and HVAR adds 300 to both advances; at wght 0.5 an
+// intermediate tuple raises the bar 50; at wdth 1 (200) points 2 and 5
+// alone move (the others interpolated) and HVAR adds 20; at wght 1 `L`'s
+// component moves 20 more.
+
+fn variableFont() -> Font => try! Font.load(fontDirectory + "SableTestVar.ttf")
+
+fn bar(_ font: Font, _ c: Char) -> RectF => try! font.outline(of: font.glyph(for: c)!).bounds
+
+@test
+fn aVariableFontListsItsAxes() {
+    let axes = variableFont().axes
+    require(axes.count == 2)
+    expect(axes[0].tag == "wght" && axes[0].minimum == 100 && axes[0].defaultValue == 400 && axes[0].maximum == 900)
+    expect(axes[1].tag == "wdth" && axes[1].minimum == 50 && axes[1].defaultValue == 100 && axes[1].maximum == 200)
+    expect(testFont().axes.isEmpty)
+}
+
+@test(arguments: [("wght", 400, 300, 400), ("wght", 900, 600, 700), ("wght", 2000, 600, 700), ("wght", 650, 375, 475), ("wdth", 200, 320, 420), ("wdth", 50, 300, 400), ("XXXX", 900, 300, 400)])
+fn advancesFollowHvarThroughAvar(_ tag: String, _ value: F32, _ advanceI: Int, _ advanceL: Int) {
+    let font = variableFont().varied([(tag, value)])
+    expect(font.advance(of: font.glyph(for: 'I')!) == advanceI, "\(tag) \(value)")
+    expect(font.advance(of: font.glyph(for: 'L')!) == advanceL, "\(tag) \(value)")
+}
+
+@test
+fn outlinesFollowGvarSharedPrivateAndIntermediateTuples() {
+    let font = variableFont()
+    let plain = bar(font, 'I')
+    expect(plain.width == 100 && plain.height == 700)
+    let bold = bar(font.varied([("wght", 900)]), 'I')
+    expect(bold.width == 160 && bold.height == 700)
+    // wght 650: 0.5, 0.25 through avar: the sides 7.5 out, the bar halfway
+    // up the intermediate tuple, 25.
+    let between = bar(font.varied([("wght", 650)]), 'I')
+    expect((between.width - 115).abs() < 0.01 && between.height == 700)
+    // wdth 200: point 2 up 40 and point 5 right 100; the right side follows
+    // point 5, the top point 2.
+    let wide = bar(font.varied([("wdth", 200)]), 'I')
+    expect(wide.width == 200 && wide.height == 740)
+}
+
+@test
+fn aLaterSettingOfATagWinsAndTheDefaultIsTheFontItself() {
+    let font = variableFont()
+    expect(bar(font.varied([("wght", 900), ("wght", 400)]), 'I') == bar(font, 'I'))
+    expect(bar(font.varied([]), 'I') == bar(font, 'I'))
+    expect(testFont().varied([("wght", 900)]).advance(of: testFont().glyph(for: 'S')!) == testFont().advance(of: testFont().glyph(for: 'S')!))
+}
+
+@test
+fn aCompositesComponentsMoveByTheirDeltas() {
+    let font = variableFont()
+    let plain = bar(font, 'L')
+    let bold = bar(font.varied([("wght", 900)]), 'L')
+    // The component at 50 + 20, its own sides 30 out.
+    expect(bold.width == 160 && (bold.minX - plain.minX - (20 - 30)).abs() < 0.01)
+}
+
+@test
+fn aDamagedVariableFontReadsWithoutFailing() {
+    // Each byte of the font set to 0xFF in turn: what reads, varies
+    // without failing.
+    let bytes = try! File.readBytes(fontDirectory + "SableTestVar.ttf")
+    var read = 0
+    for k in 0..<bytes.count {
+        var damaged = bytes
+        damaged[k] = 0xFF
+        guard let font = try? Font(damaged) else { continue }
+        let varied = font.varied([("wght", 650), ("wdth", 200)])
+        for c in ['I', 'L'] {
+            if let g = varied.glyph(for: c) {
+                _ = varied.advance(of: g)
+                _ = try? varied.outline(of: g)
+            }
+        }
+
+        read += 1
+    }
+
+    expect(read > 0)
 }

@@ -2,6 +2,7 @@
 """Writes Sable.Globalization's tables from CLDR, as ICU carries it.
 
     python3 -I tools/locale-tables.py [--icu <prefix>] [--all]
+    python3 -I tools/locale-tables.py --cldr <directory>
 
 The data is the Unicode CLDR's, read through the C API of an ICU that is
 already on the machine: an unmodified ICU4C with its data, as Homebrew's and
@@ -59,10 +60,33 @@ sort as unassigned.
   their order, where a locale puts its own script first. collationSettings:
   'shifted', 'backwards', 'upper'.
 
+--cldr writes lib/Sable.Globalization/CalendarTables.sb alone, from the
+CLDR's own JSON rather than ICU: <directory> is the cldr-json release of the
+CLDR that ICU carries ("cldr-49.0.0-json-full.zip" from
+github.com/unicode-org/cldr-json, unpacked), which is read as data and never
+run. It holds, for LocaleTables.sb's locales (its localeTags):
+
+- calendar<Tag> records, indexed as LocaleTables.sb's are by calendarRecord,
+  of lines '<calendar>.<field>=items': the eras', months' and cyclic years'
+  names, the leap months' patterns, date and time patterns and their joins
+  (with U+001F and the numbering the CLDR gives a pattern), appendItems
+  ('append'), and the skeletons ('skeletons=skeleton:pattern|...', an empty
+  pattern where a calendar has a skeleton its fallback has not); 'fields',
+  the names of the sixteen fields an append item says. A field is written
+  only where Sable.Globalization's lookup (CalendarData.sb: the locale, its
+  parents, the root; the calendar, the one it varies, the generic, the
+  Gregorian; a Gregorian field of the locale record from that record) would
+  not find it the same, and every field is checked after.
+- calendarPreferences (a region's calendar where it is not the
+  Gregorian), regionHours (the hours a region writes first, where they are
+  not 'H'), japaneseEraStarts and calendarCldrVersion.
+
+LunarCalendarTables.sb is tools/calendar-tables.mjs's.
+
 What is left out: Han orders other than the root's (pinyin, stroke, JIS,
 Hanja), whose tailorings are tens of thousands of characters; search
-collations; calendars other than the Gregorian; time zone names; the names of
-languages, regions and currencies.
+collations; time zone names; the names of languages, regions and currencies;
+the calendars' quarters, weeks and relative and interval formats.
 """
 
 import ctypes as C
@@ -92,6 +116,357 @@ COLLATIONS = """
 """.split()
 
 FULL = "--all" in sys.argv
+
+
+# ---- Writing -----------------------------------------------------------------
+
+def literal(text):
+    out = []
+    for c in text:
+        if c == "\\":
+            out.append("\\\\")
+        elif c == '"':
+            out.append('\\"')
+        elif c != " " and c != "\n" and (not c.isprintable() or 0x300 <= ord(c) < 0x370):
+            out.append(f"\\u{{{ord(c):X}}}")
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def matched(cases, subject="tag", otherwise="none"):
+    """A 'match' of tags, its arrows aligned as 'sable fmt' aligns them; of
+    indices where the cases' keys are numbers."""
+    keys = [str(key) if isinstance(key, int) else chr(34) + key + chr(34) for key, _ in cases]
+    width = max(len(key) for key in keys)
+    arms = [f'        case {key:<{width}} => {value}\n' for key, (_, value) in zip(keys, cases)]
+    return (f"    return match {subject} {{\n" + "".join(arms)
+            + f'        case {"_":<{width}} => {otherwise}\n    }}\n}}\n\n')
+
+
+def block(name, lines, prefix="const "):
+    body = "\n".join("    " + literal(l) if l else "" for l in lines)
+    return f'{prefix}{name} = """\n{body}\n    """\n'
+
+
+# ---- Calendars, from the CLDR's JSON ---------------------------------------
+
+# The calendars, each after those it falls back to.
+CALENDARS = """gregorian generic chinese dangi ethiopic ethiopic-amete-alem islamic islamic-civil
+    islamic-rgsa islamic-tbla islamic-umalqura buddhist coptic hebrew indian japanese persian roc""".split()
+CALENDAR_PARENT = {"dangi": "chinese", "ethiopic-amete-alem": "ethiopic", "islamic-civil": "islamic",
+                   "islamic-rgsa": "islamic", "islamic-tbla": "islamic", "islamic-umalqura": "islamic"}
+NAME_KEYS = """era era.wide era.narrow months months.short months.narrow months.alone months.alone.short
+    months.alone.narrow leap years years.wide years.narrow""".split()
+DAY_KEYS = "days.narrow days.shorter days.alone.shorter".split()
+PATTERN_KEYS = "dates times joins append".split()
+# A Gregorian field the record in LocaleTables.sb has: its value, for the
+# library writes those by the record.
+RECORD_OWN = {"era": "era", "months": "months", "months.short": "months.short", "months.alone": "months.alone",
+              "months.alone.short": "months.alone.short", "months.alone.narrow": "months.narrow",
+              "dates": "dates", "times": "times", "joins": "joins"}
+# And where one it has not falls back to in the record: the narrow names
+# stand alone there, and are mostly the same.
+RECORD_FALLBACK = dict(RECORD_OWN, **{"months.narrow": "months.narrow", "days.narrow": "days.narrow"})
+# Where a field a calendar has not falls back to in the same calendar,
+# before it falls back to another calendar's.
+ALTERNATIVE = {"months.alone": "months", "months.alone.short": "months.short", "months.alone.narrow": "months.narrow",
+               "months.short": "months", "era.wide": "era", "era.narrow": "era", "years.wide": "years", "years.narrow": "years"}
+
+
+def alternatives(key):
+    """The key, then those it falls back to."""
+    while key:
+        yield key
+        key = ALTERNATIVE.get(key)
+STYLES = ("full", "long", "medium", "short")
+WEEK = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+APPEND_KEYS = ["Era", "Year", "Quarter", "Month", "Week", "*", "Day-Of-Week", "*", "*", "Day", "*",
+               "Hour", "Minute", "Second", "*", "Timezone"]
+APPEND_DEFAULT = "{0} \u251C{2}: {1}\u2524"
+FIELD_KEYS = ["era", "year", "quarter", "month", "week", "weekOfMonth", "weekday", "dayOfYear",
+              "weekdayOfMonth", "day", "dayperiod", "hour", "minute", "second", "*", "zone"]
+PATTERN_LETTERS = set("GyuUrMLEecdDabBhHKkmsSzZOxXvV")
+
+
+def pattern_fields(pattern):
+    """The letters of a pattern outside its quotes, each run as (letter, count)."""
+    runs, quoted, i = [], False, 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "'":
+            quoted = not quoted
+        elif not quoted and c.isascii() and c.isalpha():
+            n = 1
+            while i + n < len(pattern) and pattern[i + n] == c:
+                n += 1
+            runs.append((c, n))
+            i += n
+            continue
+        i += 1
+    return runs
+
+
+def usable(skeleton, pattern):
+    """Whether the library writes every field of the skeleton's pattern: not
+    quarters, weeks or the days' names CLDR 49 has begun ('ddd')."""
+    if "-alt-" in skeleton or "-count-" in skeleton:
+        return False
+    fields = pattern_fields(skeleton) + pattern_fields(pattern.split("\x1f")[0])
+    return all(c in PATTERN_LETTERS and not (c == "d" and n > 2) for c, n in fields)
+
+
+def cldr_package(calendar):
+    if calendar in ("gregorian", "generic"):
+        return "cldr-dates-full"
+    return "cldr-cal-%s-full" % calendar.split("-")[0]
+
+
+def read_json(*parts):
+    import json
+    with open(os.path.join(*parts), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def pattern_text(p):
+    """A pattern, and after U+001F the numbering systems it says, "y=jpanyear"."""
+    if isinstance(p, dict):
+        return p["_value"] + ("\x1f" + p["_numbers"] if "_numbers" in p else "")
+    return p
+
+
+def calendar_values(base, locale, calendar):
+    d = read_json(base, cldr_package(calendar), "main", locale, f"ca-{calendar}.json")["main"][locale]["dates"]["calendars"][calendar]
+    v = {}
+    if "eras" in d and calendar != "generic":
+        for key, width in (("era", "eraAbbr"), ("era.wide", "eraNames"), ("era.narrow", "eraNarrow")):
+            names = {int(k): n for k, n in d["eras"][width].items() if "-alt-" not in k}
+            first = 232 if calendar == "japanese" else 0
+            v[key] = [names.get(i, "") for i in range(first, max(names) + 1)]
+    if "months" in d and calendar != "generic":
+        for key, (context, width) in {"months": ("format", "wide"), "months.short": ("format", "abbreviated"),
+                                      "months.narrow": ("format", "narrow"), "months.alone": ("stand-alone", "wide"),
+                                      "months.alone.short": ("stand-alone", "abbreviated"),
+                                      "months.alone.narrow": ("stand-alone", "narrow")}.items():
+            names = d["months"][context][width]
+            items = [names[str(i)] for i in range(1, sum(k.isdigit() for k in names) + 1)]
+            if "7-yeartype-leap" in names:
+                items.append(names["7-yeartype-leap"])
+            v[key] = items
+    if "monthPatterns" in d:
+        p = d["monthPatterns"]
+        v["leap"] = [p[c][w]["leap"] for c, w in (("format", "wide"), ("format", "abbreviated"), ("format", "narrow"),
+                                                  ("stand-alone", "wide"), ("stand-alone", "abbreviated"),
+                                                  ("stand-alone", "narrow"), ("numeric", "all"))]
+    if "cyclicNameSets" in d:
+        years = d["cyclicNameSets"]["years"]["format"]
+        for key, width in (("years", "abbreviated"), ("years.wide", "wide"), ("years.narrow", "narrow")):
+            v[key] = [years[width][str(i)] for i in range(1, 61)]
+    days = d["days"]
+    v["days"] = [days[c][w][day] for c in ("format", "stand-alone") for w in ("abbreviated", "narrow", "short", "wide") for day in WEEK]
+    if calendar == "gregorian":
+        v["days.narrow"] = [days["format"]["narrow"][day] for day in WEEK]
+        v["days.shorter"] = [days["format"]["short"][day] for day in WEEK]
+        v["days.alone.shorter"] = [days["stand-alone"]["short"][day] for day in WEEK]
+    v["dates"] = [pattern_text(d["dateFormats"][s]) for s in STYLES]
+    v["times"] = [pattern_text(d["timeFormats"][s]) for s in STYLES]
+    formats = d["dateTimeFormats"]
+    at_time = d.get("dateTimeFormats-atTime", {}).get("standard", formats)
+    v["joins"] = [pattern_text(at_time[s]) for s in STYLES]
+    items = formats.get("appendItems", {})
+    # Empty where it is the default.
+    v["append"] = ["" if k == "*" else items.get(k, APPEND_DEFAULT).replace(APPEND_DEFAULT, "") for k in APPEND_KEYS]
+    v["skeletons"] = {k: pattern_text(p) for k, p in formats["availableFormats"].items() if usable(k, pattern_text(p))}
+    return v
+
+
+def field_names(base, locale):
+    fields = read_json(base, "cldr-dates-full", "main", locale, "dateFields.json")["main"][locale]["dates"]["fields"]
+    return [fields[k]["displayName"] if k in fields else f"F{i}" for i, k in enumerate(FIELD_KEYS)]
+
+
+def sable_records(path, prefix):
+    """The records of a generated file: their name and their fields."""
+    text = open(path, encoding="utf-8").read()
+    found = {}
+    for name, body in re.findall(r'const (' + prefix + r'\w*) = """\n(.*?)"""', text, re.S):
+        found[name] = dict(line.strip().split("=", 1) for line in body.split("\n") if "=" in line)
+    return text, found
+
+
+def unescape(text):
+    return re.sub(r"\\u\{([0-9A-F]+)\}", lambda m: chr(int(m.group(1), 16)), text).replace('\\"', '"').replace("\\\\", "\\")
+
+
+def write_calendars(base):
+    """CalendarTables.sb, from the CLDR's JSON at base (its release's
+    cldr-<version>-json-full.zip, unpacked)."""
+    lib = os.path.join(ROOT, "lib/Sable.Globalization")
+    tables, records = sable_records(os.path.join(lib, "LocaleTables.sb"), "record")
+    tags = re.search(r'const localeTags = """\n([^"]*)"""', tables).group(1).split()
+    _, invariant = sable_records(os.path.join(lib, "LocaleData.sb"), "invariantRecord")
+    record = {t: {k: unescape(v) for k, v in records["record" + "".join(p.capitalize() for p in t.split("-"))].items()} for t in tags}
+    record["und"] = invariant["invariantRecord"]
+    parents_text = open(os.path.join(lib, "ParentLocaleTables.sb"), encoding="utf-8").read()
+    parents = dict(re.findall(r"^    (\S+)=(\S+)$", re.search(r'const parentLocales = """\n(.*?)"""', parents_text, re.S).group(1), re.M))
+    known = set(tags) | {"und"}
+
+    def locale_chain(tag):
+        chain, at = [], tag
+        while at != "und":
+            if at in known:
+                chain.append(at)
+            at = parents.get(at) or (at.rsplit("-", 1)[0] if "-" in at else "und")
+        return chain + ["und"]
+
+    def calendar_chain(calendar, key):
+        chain = [calendar]
+        while chain[-1] in CALENDAR_PARENT:
+            chain.append(CALENDAR_PARENT[chain[-1]])
+        if (key in PATTERN_KEYS or key == "@") and calendar not in ("gregorian", "generic"):
+            chain.append("generic")
+        return chain if chain[-1] == "gregorian" else chain + ["gregorian"]
+
+    cldr = {(t, c): calendar_values(base, "und" if t == "und" else t, c) for t in known for c in CALENDARS}
+    names = {t: field_names(base, t) for t in known}
+
+    # What the library has its records say, against what the CLDR says.
+    for t in known:
+        g = cldr[(t, "gregorian")]
+        for key, field in RECORD_OWN.items():
+            if t != "und" and g[key] != record[t][field].split("|"):
+                print(f"warning: {t} {key}: LocaleTables.sb has {record[t][field]!r}, the CLDR {'|'.join(g[key])!r}")
+        for c in CALENDARS:
+            if cldr[(t, c)]["days"] != g["days"]:
+                print(f"warning: {t} {c} has days of its own, which the library does not write")
+
+    def target(tag, calendar, key):
+        """What the library is to give: the CLDR's, the record's where the
+        record has it, and what a calendar falls back to where the CLDR has
+        it say the same (an alias)."""
+        if calendar == "gregorian" and key in RECORD_OWN:
+            return record[tag][RECORD_OWN[key]].split("|")
+        value = cldr[(tag, calendar)].get(key)
+        chain = calendar_chain(calendar, key)
+        if len(chain) > 1 and (value is None or value == cldr[(tag, chain[1])].get(key)):
+            return target(tag, chain[1], key)
+        return value
+
+    emitted = {}
+
+    def runtime(tag, calendar, key):
+        """What the library gives: Sable.Globalization's calendarItems."""
+        for c in calendar_chain(calendar, key):
+            for k in alternatives(key):
+                for t in locale_chain(tag):
+                    if (t, f"{c}.{k}") in emitted:
+                        return emitted[(t, f"{c}.{k}")]
+            if c == "gregorian" and key in RECORD_FALLBACK:
+                return record[tag][RECORD_FALLBACK[key]].split("|")
+        return None
+
+    def target_skeletons(tag, calendar):
+        chain = calendar_chain(calendar, "@")
+        value = cldr[(tag, calendar)]["skeletons"]
+        if len(chain) > 1 and value == cldr[(tag, chain[1])]["skeletons"]:
+            return target_skeletons(tag, chain[1])
+        return value
+
+    def runtime_skeletons(tag, calendar):
+        found = {}
+        for c in calendar_chain(calendar, "@"):
+            for t in locale_chain(tag):
+                for (u, key), value in emitted.items():
+                    if u == t and key.startswith(c + ".@"):
+                        found.setdefault(key[len(c) + 2:], value)
+        return {k: v for k, v in found.items() if v}
+
+    def runtime_names(tag):
+        for t in locale_chain(tag):
+            if (t, "fields") in emitted:
+                return emitted[(t, "fields")]
+        return None
+
+    ordered = sorted(known, key=lambda t: len(locale_chain(t)))
+    for t in ordered:
+        if runtime_names(t) != names[t]:
+            emitted[(t, "fields")] = names[t]
+        for c in CALENDARS:
+            keys = PATTERN_KEYS if c == "generic" else NAME_KEYS + PATTERN_KEYS + (DAY_KEYS if c == "gregorian" else [])
+            for key in keys:
+                want = target(t, c, key)
+                if want is not None and runtime(t, c, key) != want:
+                    emitted[(t, f"{c}.{key}")] = want
+            want, have = target_skeletons(t, c), runtime_skeletons(t, c)
+            for k in sorted(set(want) | set(have)):
+                if want.get(k) != have.get(k):
+                    emitted[(t, f"{c}.@{k}")] = want.get(k, "")
+
+    # Every field of every calendar, as the library will find it.
+    for t in known:
+        assert runtime_names(t) == names[t], t
+        for c in CALENDARS:
+            for key in NAME_KEYS + PATTERN_KEYS + DAY_KEYS:
+                want = target(t, c, key)
+                assert want is None or runtime(t, c, key) == want, (t, c, key, runtime(t, c, key), want)
+            assert runtime_skeletons(t, c) == target_skeletons(t, c), (t, c)
+
+    supplemental = os.path.join(base, "cldr-core", "supplemental")
+    data = read_json(supplemental, "calendarData.json")["supplemental"]["calendarData"]
+    eras = sorted((int(k), e["_start"]) for k, e in data["japanese"]["eras"].items())
+    assert [k for k, _ in eras] == list(range(232, 232 + len(eras))), eras
+    import datetime
+    starts = [datetime.date(*map(int, s.split("-"))).toordinal() - 719163 for _, s in eras]
+    preferences = read_json(supplemental, "calendarPreferenceData.json")["supplemental"]["calendarPreferenceData"]
+    world = preferences.pop("001")[0]
+    assert world == "gregorian"
+    preferred = [f"{r}={c[0]}" for r, c in sorted(preferences.items()) if c[0] != world]
+    hours = read_json(supplemental, "timeData.json")["supplemental"]["timeData"]
+    default_hour = hours["001"]["_allowed"].split()[0]
+    allowed = [f"{r}={h['_allowed'].split()[0]}" for r, h in sorted(hours.items()) if h["_allowed"].split()[0] != default_hour]
+    version = read_json(base, "cldr-core", "package.json")["version"]
+
+    notice = open(os.path.join(base, "LICENSE"), encoding="utf-8").read()
+    out = [f"module Sable.Globalization\n\n// Generated by tools/locale-tables.py --cldr from CLDR {version}'s JSON; do\n"
+           "// not edit. The script says how these tables are laid out, and how to\n"
+           "// regenerate them. The data is under the Unicode License, whose notice goes\n// with it:\n//\n"
+           + "".join(("// " + l).rstrip() + "\n" for l in notice.strip().split("\n")) + "\n"]
+    out.append(f"/// The version of the Unicode CLDR the calendars' data is from.\nconst calendarCldrVersion = \"{version}\"\n\n")
+    out.append("// A region's calendar, where it is not the Gregorian.\n" + block("calendarPreferences", preferred) + "\n")
+    out.append(f"// The hours a region writes first ('C'), where they are not '{default_hour}'.\n" + block("regionHours", allowed) + "\n")
+    out.append(f"// The days the Japanese eras from Meiji (232) begin on, since 1970-01-01.\n"
+               f"const japaneseEraStarts: Int[{len(starts)}] = [{', '.join(map(str, starts))}]\n\n")
+    var = lambda tag: "calendars" + "".join(p.capitalize() for p in tag.split("-"))
+    out.append("/// The calendars' record of the locale record at a place: the root's at\n"
+               "/// `localeRecordCount`.\nfn calendarRecord(at index: Int) -> String {\n")
+    out.append(matched([(i, var(t)) for i, t in enumerate(tags)], "index", var("und")))
+    size = 0
+    for t in tags + ["und"]:
+        lines, skeletons = [], {}
+        for (u, key), value in emitted.items():
+            if u != t:
+                continue
+            if ".@" in key:
+                # A calendar's skeletons on a line: skeleton ':' pattern, '|'
+                # between them; nothing after the ':' where it has none.
+                calendar, skeleton = key.split(".@")
+                assert "|" not in value and "\n" not in value, (t, key, value)
+                skeletons.setdefault(calendar, []).append(f"{skeleton}:{value}")
+            else:
+                assert not any("|" in v or "\n" in v for v in value), (t, key, value)
+                lines.append(f"{key}=" + "|".join(value))
+        lines += [f"{c}.skeletons=" + "|".join(s) for c, s in skeletons.items()]
+        size += len(lines)
+        out.append(block(var(t), lines or [""]) + "\n")
+    path = os.path.join(lib, "CalendarTables.sb")
+    open(path, "w", encoding="utf-8", newline="\n").write("".join(out).rstrip() + "\n")
+    print(path, os.path.getsize(path), "fields", size)
+
+
+if "--cldr" in sys.argv:
+    write_calendars(sys.argv[sys.argv.index("--cldr") + 1])
+    sys.exit(0)
+
 
 
 def icu_prefix():
@@ -436,35 +811,6 @@ def locale_record(tag):
 
 
 # ---- Writing -----------------------------------------------------------------
-
-def literal(text):
-    out = []
-    for c in text:
-        if c == "\\":
-            out.append("\\\\")
-        elif c == '"':
-            out.append('\\"')
-        elif c != " " and c != "\n" and (not c.isprintable() or 0x300 <= ord(c) < 0x370):
-            out.append(f"\\u{{{ord(c):X}}}")
-        else:
-            out.append(c)
-    return "".join(out)
-
-
-def matched(cases, subject="tag", otherwise="none"):
-    """A 'match' of tags, its arrows aligned as 'sable fmt' aligns them; of
-    indices where the cases' keys are numbers."""
-    keys = [str(key) if isinstance(key, int) else chr(34) + key + chr(34) for key, _ in cases]
-    width = max(len(key) for key in keys)
-    arms = [f'        case {key:<{width}} => {value}\n' for key, (_, value) in zip(keys, cases)]
-    return (f"    return match {subject} {{\n" + "".join(arms)
-            + f'        case {"_":<{width}} => {otherwise}\n    }}\n}}\n\n')
-
-
-def block(name, lines, prefix="const "):
-    body = "\n".join("    " + literal(l) if l else "" for l in lines)
-    return f'{prefix}{name} = """\n{body}\n    """\n'
-
 
 def notice():
     text = open(f"{PREFIX}/LICENSE", encoding="utf-8").read().split("-----")[0]

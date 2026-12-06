@@ -13,16 +13,35 @@ import Sable.Text
 let defaultShaper = 0
 let arabicShaper = 1
 let hebrewShaper = 2
+let thaiShaper = 3
 
 /// The shaper of the script of the OpenType tag.
 fn shaperOf(_ script: U32) -> Int {
     return match script {
         case 0x61726162, 0x73797263, 0x6E6B6F20, 0x6D616E64, 0x6D6F6E67, 0x70686167, 0x6D616E69, 0x70686C70, 0x726F6867,
             0x736F6764, 0x6F756772, 0x63687273, 0x61646C6D => arabicShaper
-        case 0x68656272 => hebrewShaper
-        case _          => defaultShaper
+        case 0x68656272             => hebrewShaper
+        case 0x74686169, 0x6C616F20 => thaiShaper
+        case 0x6B686D72             => khmerShaper
+        case 0x6D796D32             => myanmarShaper
+        case 0x64657632, 0x626E6732, 0x67757232, 0x676A7232, 0x6F727932, 0x746D6C32, 0x74656C32, 0x6B6E6432,
+            0x6D6C6D32 => indicShaper
+        case 0x61686F6D, 0x62616C69, 0x6261746B, 0x62686B73, 0x62726168, 0x62756769, 0x62756864, 0x63616B6D, 0x6368616D, 0x63706D6E,
+            0x6469616B, 0x646F6772, 0x6475706C, 0x65677970, 0x656C796D, 0x67617261, 0x676F6E67, 0x676F6E6D, 0x6772616E, 0x67756B68,
+            0x68616E6F, 0x686D6E67, 0x686D6E70, 0x6A617661, 0x6B616C69, 0x6B617769, 0x6B686172, 0x6B686F6A, 0x6B697473, 0x6B726169,
+            0x6B746869, 0x6C616E61, 0x6C657063, 0x6C696D62, 0x6D61686A, 0x6D616B61, 0x6D617263, 0x6D656466, 0x6D6F6469, 0x6D746569,
+            0x6D756C74, 0x6E61676D, 0x6E616E64, 0x6E657761, 0x6F6E616F, 0x706C7264, 0x726A6E67, 0x73617572, 0x73687264, 0x73696464,
+            0x73696E64, 0x73696E68, 0x736F676F, 0x736F796F, 0x73756E64, 0x73756E75, 0x73796C6F, 0x74616762, 0x74616B72, 0x74616C65,
+            0x74617674, 0x74666E67, 0x74676C67, 0x74696274, 0x74697268, 0x746E7361, 0x746F6472, 0x746F746F, 0x74757467, 0x76697468,
+            0x7763686F, 0x79657A69, 0x7A616E62 => universalShaper
+        case _ => defaultShaper
     }
 }
+
+/// Whether the shaper places marks by their glyphs' extents in a font
+/// without GPOS, as HarfBuzz's shapers with fallback positioning do: those
+/// of the third tier leave them where zeroing their advances put them.
+fn placesMarks(_ shaper: Int) -> Bool => shaper != thaiShaper && !isSyllabic(shaper)
 
 /// Whether the script is one the Arabic shaper joins that HarfBuzz shapes
 /// with its Universal Shaping Engine (all but Arabic and Syriac): the
@@ -36,7 +55,8 @@ fn nativeDirection(_ script: U32) -> Int {
     return match script {
         case 0, 0x44464C54 => 0
         case 0x61726162, 0x68656272, 0x73797263, 0x74686161, 0x6E6B6F20, 0x73616D72, 0x6D616E64, 0x6D616E69, 0x70686C70,
-            0x726F6867, 0x736F6764, 0x6F756772, 0x63687273, 0x61646C6D => 2
+            0x726F6867, 0x736F6764, 0x6F756772, 0x63687273, 0x61646C6D, 0x6B686172, 0x736F676F, 0x656C796D, 0x79657A69,
+            0x67617261 => 2
         case _ => 1
     }
 }
@@ -66,6 +86,58 @@ fn reverseClusters(_ glyphs: inout LayoutGlyph[>..]) {
         start = end
     }
 }
+
+// ---- What the shaper knows of a scalar --------------------------------
+
+/// The scalar's value in ShapingTables.sb (tools/shaping-tables.py says
+/// what it is): its general category in the low five bits. One load from
+/// each of the table's two stages, where `Char.generalCategory` searches.
+@inline(always)
+fn shapingProperties(_ code: Int) -> Int => stagedValue(shapingIndex, shapingBlocks, shapingShift, shapingLimit, shapingWidth, code, 29)
+
+/// The scalar's properties for the third tier's shapers in
+/// ShapingTables.sb: the Indic, Khmer and Myanmar shapers' category (bits 0
+/// to 5), the Indic shapers' position plus one (6 to 9, 0 for the end) and
+/// the Universal Shaping Engine's category (10 to 15); 0 for a scalar of
+/// none.
+@inline(always)
+fn syllabicProperties(_ code: Int) -> Int => stagedValue(syllabicIndex, syllabicBlocks, syllabicShift, syllabicLimit, syllabicWidth, code, 0)
+
+/// The value of the code in a table of two stages as ShapingTables.sb's
+/// are (tools/shaping-tables.py), `past` past its limit.
+@inline(always)
+fn stagedValue(_ index: String, _ blocks: String, _ shift: Int, _ limit: Int, _ width: Int, _ code: Int, _ past: Int) -> Int {
+    let block = code >> shift
+    if block >= limit {
+        return past
+    }
+
+    let names = index.utf8
+    let at = block * 2 + (block >> 6)
+    let line = Int(names[at]) + Int(names[at + 1]) * 64 - 48 * 65
+    let start = line * ((width << shift) + 1) + (code & ((1 << shift) - 1)) * width
+    if width == 1 {
+        return Int(blocks.utf8[start]) - 48
+    }
+
+    // A digit's byte less '0' is its six bits: those bits of each byte, put
+    // side by side.
+    let digits = blocks.utf8.readU64(at: start, endian: .Little) &- 0x3030_3030_3030_3030
+    var value = digits & 0x3F | digits >> 2 & 0xFC0
+    if width > 2 {
+        value |= digits >> 4 & 0x3_F000
+    }
+
+    if width > 3 {
+        value |= digits >> 6 & 0xFC_0000
+    }
+
+    return Int(value) & ((1 << (6 * width)) - 1)
+}
+
+/// The scalar's general category, from ShapingTables.sb.
+@inline(always)
+fn shapingCategory(_ code: Int) -> GeneralCategory => U8(shapingProperties(code) & 0x1F) as GeneralCategory
 
 // ---- Arabic joining ----------------------------------------------------
 
@@ -159,8 +231,36 @@ fn setForm(_ glyph: inout LayoutGlyph, _ form: Int) {
 }
 
 /// The mask of the glyphs a feature applies to (`featureIsolated` to
-/// `featureDenominator`), 0 for a feature that applies to every glyph.
-fn featureMask(_ tag: U32) -> U16 {
+/// `featureDenominator`, the Khmer shaper's `khmerPref` to
+/// `khmerConjunct`, the Universal Shaping Engine's `featureRepha`), 0 for a
+/// feature that applies to every glyph.
+fn featureMask(_ tag: U32, _ shaper: Int) -> U16 {
+    if (shaper == universalShaper || shaper == indicShaper) && tag == 0x72706866 {
+        return featureRepha
+    }
+
+    if shaper == indicShaper {
+        match tag {
+            case 0x70726566 => return indicPref
+            case 0x626C7766 => return indicBelow
+            case 0x61627666 => return indicAbove
+            case 0x70737466 => return indicPost
+            case 0x68616C66 => return indicHalf
+            case _          => ()
+        }
+    }
+
+    if shaper == khmerShaper {
+        match tag {
+            case 0x70726566 => return khmerPref
+            case 0x626C7766 => return khmerBelow
+            case 0x61627666 => return khmerAbove
+            case 0x70737466 => return khmerPost
+            case 0x63666172 => return khmerConjunct
+            case _          => ()
+        }
+    }
+
     return match tag {
         case 0x69736F6C => featureIsolated
         case 0x66696E61 => featureFinal
@@ -187,8 +287,8 @@ let modifiedClasses: Int[>..] = [
 ]
 
 /// The scalar's combining class as HarfBuzz orders marks by it (0 for a
-/// scalar that is not a mark).
-fn modifiedCombiningClass(_ code: Int) -> Int {
+/// scalar that is not a mark); `mark` where it is known to be one.
+fn modifiedCombiningClass(_ code: Int, mark: Bool = false) -> Int {
     if code < 0x300 {
         return 0
     }
@@ -203,7 +303,7 @@ fn modifiedCombiningClass(_ code: Int) -> Int {
 
     guard let c = Char.fromCodePoint(value: code) else { return 0 }
     let ccc = c.canonicalCombiningClass
-    if ccc == 0 || !c.generalCategory.isMark {
+    if ccc == 0 || (!mark && !shapingCategory(code).isMark) {
         return 0
     }
 
@@ -219,16 +319,6 @@ fn modifiedCombiningClass(_ code: Int) -> Int {
         case 132 => 131
         case _   => ccc
     }
-}
-
-/// Whether the scalar is a mark (Mn, Mc or Me).
-fn isMarkScalar(_ code: Int) -> Bool {
-    if code < 0x300 {
-        return false
-    }
-
-    guard let c = Char.fromCodePoint(value: code) else { return false }
-    return c.generalCategory.isMark
 }
 
 /// Arabic's modifier combining marks (UTR #53): hamza above and below and
@@ -388,6 +478,17 @@ fn hebrewComposition(_ a: Int, _ b: Int) -> Int {
 
 /// The composite of the two scalars as the shaper composes them, or -1.
 fn composeForShaping(_ a: Int, _ b: Int, _ shaper: Int, _ gposMarks: Bool) -> Int {
+    if (shaper == khmerShaper || shaper == universalShaper || shaper == indicShaper) && shapingCategory(a).isMark {
+        // The parts of a vowel split are not put together again.
+        return -1
+    }
+
+    if shaper == indicShaper && a == 0x9AF && b == 0x9BC {
+        // Bengali's YYA, excluded from composition, is composed for the
+        // Indic shaper.
+        return 0x9DF
+    }
+
     if let first = Char.fromCodePoint(value: a), let second = Char.fromCodePoint(value: b) {
         if let c = first.composed(with: second) {
             return c.codePoint
@@ -403,8 +504,7 @@ fn isDecimalDigit(_ code: Int) -> Bool {
         return code >= 0x30 && code <= 0x39
     }
 
-    guard let c = Char.fromCodePoint(value: code) else { return false }
-    return c.generalCategory == .DecimalNumber
+    return shapingCategory(code) == .DecimalNumber
 }
 
 // ---- stch -----------------------------------------------------------------
@@ -413,8 +513,7 @@ fn isDecimalDigit(_ code: Int) -> Bool {
 /// the word an `stch` sign is stretched over: a letter other than a cased
 /// one, a mark, a number, a symbol, or one unassigned or for private use.
 fn isStretchedOver(_ code: Int) -> Bool {
-    guard let c = Char.fromCodePoint(value: code) else { return false }
-    return match c.generalCategory {
+    return match shapingCategory(code) {
         case .Unassigned, .PrivateUse, .ModifierLetter, .OtherLetter, .SpacingMark, .EnclosingMark, .NonspacingMark   => true
         case .DecimalNumber, .LetterNumber, .OtherNumber, .CurrencySymbol, .ModifierSymbol, .MathSymbol, .OtherSymbol => true
         case _                                                                                                        => false
@@ -474,7 +573,7 @@ extension LayoutEngine {
             let end = i
             while i > 0 && glyphs[i - 1].stretch != 0 {
                 i -= 1
-                let width = font.advance(of: GlyphID(U16(glyphs[i].glyph)))
+                let width = scale.scaled(font.advance(of: GlyphID(U16(glyphs[i].glyph))))
                 if glyphs[i].stretch == 1 {
                     fixed += width
                 } else {
@@ -513,7 +612,7 @@ extension LayoutEngine {
             var x = remaining / 2
             var k = end
             while k > start {
-                let width = font.advance(of: GlyphID(U16(glyphs[k - 1].glyph)))
+                let width = scale.scaled(font.advance(of: GlyphID(U16(glyphs[k - 1].glyph))))
                 let times = glyphs[k - 1].stretch == 2 ? 1 + copies : 1
                 positions[k - 1].xAdvance = 0
                 for n in 0..<times {

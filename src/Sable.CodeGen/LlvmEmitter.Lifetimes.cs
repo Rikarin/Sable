@@ -18,9 +18,15 @@ namespace Sable.CodeGen;
 ///         into a later instruction or written in an edge block of its own is
 ///         where it is used. A slot's uses are the lines naming it or an
 ///         address made from it (a <c>getelementptr</c>, or what a call that
-///         was given it returns). One whose address goes anywhere else — is
-///         stored, passed through a <c>phi</c>, made an integer — gets no
-///         markers: it stays live throughout, as before.
+///         was given it returns, or what is loaded from a slot it is written
+///         to whole when that slot is only loaded from and written to: an
+///         object in the frame that a variable holds). One whose address goes
+///         anywhere else — is stored elsewhere, passed through a <c>phi</c>,
+///         made an integer — gets no markers: it stays live throughout, as
+///         before. The slots marked are the SIL stack slots, the frame's
+///         scratch (objects, arrays and blocks in the frame) and the storage
+///         of values in memory (a struct a call returns, or one passed by
+///         value).
 ///     </para>
 ///     <para>
 ///         Over the blocks, a slot is live into a block reachable from a use
@@ -251,6 +257,7 @@ static partial class LlvmLifetimes {
     static List<int>? Uses(string slot, string[] lines, Dictionary<string, List<int>> users, string?[] defined) {
         var uses = new List<int>();
         var followed = new HashSet<string>(StringComparer.Ordinal) { slot };
+        var holders = new HashSet<string>(StringComparer.Ordinal);
         var pending = new Stack<string>();
         pending.Push(slot);
         while (pending.TryPop(out var value)) {
@@ -265,16 +272,37 @@ static partial class LlvmLifetimes {
                     case "alloca" when defined[i] == value:
                         continue;
 
+                    // What a slot that holds the address gives back is the address.
+                    case "load" when holders.Contains(value):
+                        if (defined[i] is { } loaded && followed.Add(loaded)) {
+                            pending.Push(loaded);
+                        }
+
+                        break;
+
                     case "load":
                     case "icmp":
                         break;
 
-                    // Only as where it is written: the address itself written is escaping.
+                    // Only as where it is written, or written whole to a slot
+                    // that is only loaded from and written to (a variable that
+                    // holds an object in the frame): the address goes where it
+                    // is loaded from there.
                     case "store":
                     case "atomicrmw":
                     case "cmpxchg":
-                        if (!OnlyAsPointer(line, value, operation)) {
+                        if (OnlyAsPointer(line, value, operation)) {
+                            break;
+                        }
+
+                        if (operation != "store" || holders.Contains(value) || StoredInto(line, value) is not { } holder
+                            || !OnlyLoadedAndWritten(holder, lines, users)) {
                             return null;
+                        }
+
+                        if (followed.Add(holder)) {
+                            holders.Add(holder);
+                            pending.Push(holder);
                         }
 
                         break;
@@ -321,6 +349,30 @@ static partial class LlvmLifetimes {
 
         uses.Sort();
         return uses;
+    }
+
+    /// <summary>The slot a store writes the value to, whole, as a pointer: <c>store ptr %value, ptr %slot</c>.</summary>
+    static string? StoredInto(string line, string value) =>
+        StoreOfPointer().Match(line) is { Success: true } store && store.Groups[1].Value == value ? store.Groups[2].Value : null;
+
+    /// <summary>
+    ///     True when a slot made where the function starts is only loaded
+    ///     from and written to, so what is written to it goes nowhere but
+    ///     where it is loaded.
+    /// </summary>
+    static bool OnlyLoadedAndWritten(string holder, string[] lines, Dictionary<string, List<int>> users) {
+        if (!users.TryGetValue(holder, out var lineNumbers)) {
+            return false;
+        }
+
+        foreach (var i in lineNumbers) {
+            var operation = Operation(lines[i]);
+            if (!(operation == "load" || (operation == "store" && OnlyAsPointer(lines[i], holder, operation)))) {
+                return false;
+            }
+        }
+
+        return Array.Exists(lines, l => l.StartsWith($"  %{holder} = alloca ", StringComparison.Ordinal));
     }
 
     /// <summary>The instruction's operation, past a name it defines and words that qualify it.</summary>
@@ -413,6 +465,9 @@ static partial class LlvmLifetimes {
 
     [GeneratedRegex("""\bcall\s+(.+?)\s+[@%](?:"[^"]*"|[-a-zA-Z$._0-9]+)\(""")]
     private static partial Regex CallResult();
+
+    [GeneratedRegex("""^\s+store ptr %("[^"]*"|[-a-zA-Z$._0-9]+), ptr %("[^"]*"|[-a-zA-Z$._0-9]+)(?:,|$)""")]
+    private static partial Regex StoreOfPointer();
 
     [GeneratedRegex("""^\s+%\S+ = phi """)]
     private static partial Regex PhiLine();

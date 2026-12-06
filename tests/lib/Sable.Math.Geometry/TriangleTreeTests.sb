@@ -5,6 +5,7 @@ module TriangleTreeTests
 // area, all in one place); rays through shared edges and vertices never slip
 // through; and the winding number tells inside from out.
 
+import Sable.Concurrency
 import Sable.Math.Geometry
 import Sable.Testing
 
@@ -74,11 +75,6 @@ fn grid(_ n: Int) -> TriangleTree {
 // The same mesh as one leaf: every query asks every triangle.
 fn brute(_ mesh: TriangleTree) -> TriangleTree => TriangleTree(vertices: mesh.vertices, indices: mesh.indices, leafSize: Int.max)
 
-// The corners' weights at the point of the triangle nearest the point.
-fn closestOnTriangle(_ point: Vector3, _ a: Vector3, _ b: Vector3, _ c: Vector3) -> Vector3 {
-    return TriangleTree(vertices: [a, b, c], indices: [0, 1, 2]).closestPoint(to: point)!.barycentric
-}
-
 @test
 fn aRayFindsTheNearestTriangleItMeets() {
     forAll(soups, points, directions) { (mesh, origin, direction) in
@@ -107,8 +103,7 @@ fn theClosestPointIsNoFurtherThanAnyTriangles() {
         var best = F32.infinity
         for i in 0..<mesh.triangleCount {
             let (a, b, c) = mesh.triangle(i)
-            let w = closestOnTriangle(point, a, b, c)
-            best = best.minimum(point.distanceSquared(to: a * w.x + b * w.y + c * w.z))
+            best = best.minimum(point.distanceSquared(to: point.closestPoint(onTriangle: a, b, c).point))
         }
 
         expect(brute(mesh).closestPoint(to: point)?.distanceSquared == (mesh.triangleCount == 0 ? none : best))
@@ -116,6 +111,10 @@ fn theClosestPointIsNoFurtherThanAnyTriangles() {
             expect(nearEqual(nearest.distanceSquared, best, tolerance: tolerance))
             expect(nearEqual(nearest.barycentric.sum, 1, tolerance: tolerance))
             expect(nearEqual(nearest.point.distanceSquared(to: point), best, tolerance: 0.001))
+            // The tree answers with the triangle's own query, bit for bit.
+            let (a, b, c) = mesh.triangle(nearest.triangle)
+            let own = point.closestPoint(onTriangle: a, b, c)
+            expect(own.point == nearest.point && own.barycentric == nearest.barycentric)
         } else {
             expect(mesh.triangleCount == 0)
         }
@@ -151,8 +150,7 @@ fn overlapsAgreeWithAskingEachTriangle() {
         var sphereExpected: Int[>..] = []
         for i in 0..<mesh.triangleCount {
             let (a, b, c) = mesh.triangle(i)
-            let w = closestOnTriangle(center, a, b, c)
-            if center.distanceSquared(to: a * w.x + b * w.y + c * w.z) <= reach * reach {
+            if center.distanceSquared(to: center.closestPoint(onTriangle: a, b, c).point) <= reach * reach {
                 sphereExpected.append(i)
             }
         }
@@ -251,32 +249,6 @@ fn theWindingNumberIsOneInsideAClosedMeshAndNoneOutside() {
 }
 
 @test
-fn theClosestPointOfEachRegionOfATriangle() {
-    let (a, b, c) = (Vector3(0, 0, 0), Vector3(4, 0, 0), Vector3(0, 4, 0))
-    expect(closestOnTriangle(Vector3(-1, -1, 3), a, b, c) == Vector3(1, 0, 0))
-    expect(closestOnTriangle(Vector3(5, -1, 3), a, b, c) == Vector3(0, 1, 0))
-    expect(closestOnTriangle(Vector3(-1, 5, 3), a, b, c) == Vector3(0, 0, 1))
-    expect(closestOnTriangle(Vector3(1, -1, 3), a, b, c).nearEqual(Vector3(0.75, 0.25, 0)))
-    expect(closestOnTriangle(Vector3(-1, 1, 3), a, b, c).nearEqual(Vector3(0.75, 0, 0.25)))
-    expect(closestOnTriangle(Vector3(3, 3, 3), a, b, c).nearEqual(Vector3(0, 0.5, 0.5)))
-    expect(closestOnTriangle(Vector3(1, 1, 3), a, b, c).nearEqual(Vector3(0.5, 0.25, 0.25)))
-    // A sliver, of an area nothing beside its size: the nearest of its edges.
-    let sliver = closestOnTriangle(Vector3(2, -1, 0), a, b, Vector3(2, 0.00001, 0))
-    expect(sliver.nearEqual(Vector3(0.5, 0.5, 0), tolerance: tolerance))
-    expect(closestOnTriangle(Vector3(1.5, 0.5, 0), b, Vector3(2, 0.00001, 0), a).nearEqual(Vector3(0, 0.75, 0.25), tolerance: 0.01))
-    expect(closestOnTriangle(Vector3(3, 0.5, 0), Vector3(2, 0.00001, 0), a, b).nearEqual(Vector3(0.5, 0, 0.5), tolerance: 0.01))
-    // Of no area: the weights still sum to 1.
-    for point in [Vector3(1, 1, 1), Vector3(-3, 0, 0), Vector3(9, 0, 0), Vector3(2, 0, 0)] as Vector3[4] {
-        let still = closestOnTriangle(point, a, a, a)
-        expect(still.sum == 1)
-        let line = closestOnTriangle(point, a, b, b * 2)
-        expect(nearEqual(line.sum, 1, tolerance: tolerance) && line.isFinite)
-        let doubled = closestOnTriangle(point, a, b, a)
-        expect(nearEqual(doubled.sum, 1, tolerance: tolerance) && doubled.isFinite)
-    }
-}
-
-@test
 fn aMovedMeshIsAskedWhereItIsNow() {
     var mesh = grid(4)
     var raised: Vector3[>..] = []
@@ -314,6 +286,25 @@ fn aMeshBuiltOnSeveralThreadsAnswersAsOnOne() {
         let ray = Ray(origin + Vector3(24, 24, 0), direction)
         expect(parallel.raycast(ray)?.triangle == serial.raycast(ray)?.triangle)
         expect(parallel.closestPoint(to: origin + Vector3(24, 24, 0))?.distanceSquared == serial.closestPoint(to: origin + Vector3(24, 24, 0))?.distanceSquared)
+    }
+}
+
+// One tree asked by several threads at once, which only read it (#573):
+// each answer is the one a thread alone gets.
+@test
+fn aMeshSharedByThreadsAnswersAsOnOne() {
+    let mesh = grid(32)
+    fn ask(_ i: Int) -> (Int?, F32?) {
+        let x = F32(i % 32) + 0.37
+        let y = F32(i / 32) + 0.61
+        let ray = Ray(Vector3(x, y, 5), Vector3(F32(i % 5) * 0.1 - 0.2, F32(i % 3) * 0.1 - 0.1, -1))
+        return (mesh.raycast(ray)?.triangle, mesh.closestPoint(to: Vector3(y, x, F32(i % 7)))?.distanceSquared)
+    }
+
+    let shared = (0..<1024).parallel.withDegree(8).map { ask($0) }
+    for i in 0..<1024 {
+        let (triangle, distance) = ask(i)
+        expect(shared[i].0 == triangle && shared[i].1 == distance)
     }
 }
 

@@ -238,12 +238,13 @@ public sealed class InlineClosures : ISilPass {
             }
         }
 
-        // The context's destroy was its fields' release: now the values'.
+        // The context's destroy was its fields' release: now the values' —
+        // but for a field that held its value without owning it (BorrowCaptures).
         foreach (var destroy in destroys) {
             var block = destroy.Block;
             var at = block.Instructions.IndexOf(destroy);
             block.Instructions.RemoveAt(at);
-            foreach (var store in stores.Values.Where(static s => !s.Value.Type.IsTrivial)) {
+            foreach (var store in stores.Where(s => type.OwnsField(s.Key)).Select(static s => s.Value)) {
                 block.Instructions.Insert(at++, new DestroyValueInst(store.Value) { Block = block, Location = destroy.Location });
             }
         }

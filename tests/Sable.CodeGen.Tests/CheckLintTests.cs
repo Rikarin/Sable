@@ -88,6 +88,67 @@ public sealed class CheckLintTests {
         }
     }
 
+    /// <summary>
+    ///     <c>--deny-warnings</c> (#580): a package with a lint's warning
+    ///     (S3300) and the compiler's (S0030, '#warning') is checked, built
+    ///     and tested, each with exit status 0 without the option and 1 with
+    ///     it, the tests not run. A build that reuses what it compiled, whole
+    ///     or a unit, says the kept warnings again and fails on them. A lint
+    ///     alone fails <c>check</c>, which runs the lints, not <c>build</c>.
+    /// </summary>
+    [Fact]
+    public void DenyWarningsMakesAnyWarningFail() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        const string library = "module Shapes\n\npublic fn area(_ side: Int) -> Int {\n    let unused = 3\n#warning(\"look here\")\n    return side * side\n}\n";
+        using var fixture = new PackageFixture();
+        var directory = fixture.Package("shapes", "shapes", "0.1.0", "",
+            ("src/lib.sb", library),
+            ("src/main.sb", "module Main\n\nimport Shapes\n\nfn main() {\n#warning(\"in main\")\n    print(area(2))\n}\n"),
+            ("tests/ShapesTests.sb", "module ShapesTests\n\nimport Shapes\nimport Sable.Testing\n\n@test\nfn areas() {\n    print(\"the test ran\")\n    assert(area(2) == 4)\n}\n"));
+        SableProcess.Result Sable(params string[] arguments) => SableProcess.Run(directory, fixture.Home, arguments);
+
+        foreach (var command in new[] { "check", "build", "test" }) {
+            // A passing test's output is shown, to see whether it ran.
+            string[] options = command == "test" ? ["--show-output"] : [];
+            var allowed = Sable([command, ..options]);
+            Assert.True(allowed.ExitCode == 0, $"{command}: {allowed.Output}{allowed.Errors}");
+            Assert.Contains("warning[S0030]: look here", allowed.Errors, StringComparison.Ordinal);
+            Assert.DoesNotContain("--deny-warnings", allowed.Errors, StringComparison.Ordinal);
+            Assert.Equal(command == "test", allowed.Output.Contains("the test ran", StringComparison.Ordinal));
+
+            var denied = Sable([command, ..options, "--deny-warnings"]);
+            Assert.True(denied.ExitCode == 1, $"{command} --deny-warnings: {denied.Output}{denied.Errors}");
+            Assert.Contains("warning[S0030]: look here", denied.Errors, StringComparison.Ordinal);
+            Assert.Contains("--deny-warnings makes any warning an error", denied.Errors, StringComparison.Ordinal);
+            Assert.Equal(command == "check", denied.Errors.Contains("warning[S3300]", StringComparison.Ordinal));
+            Assert.DoesNotContain("the test ran", denied.Output, StringComparison.Ordinal);
+        }
+
+        // The binary's unit is reused, the library's compiled again: both
+        // warnings are said, the kept one and the new.
+        File.WriteAllText(Path.Combine(directory, "src", "lib.sb"), library.Replace("side * side", "side * side + 0", StringComparison.Ordinal));
+        var rebuilt = Sable("build", "--deny-warnings");
+        Assert.Equal(1, rebuilt.ExitCode);
+        Assert.Contains("warning[S0030]: in main", rebuilt.Errors, StringComparison.Ordinal);
+        Assert.Contains("warning[S0030]: look here", rebuilt.Errors, StringComparison.Ordinal);
+
+        // A lint alone: check runs the lints and fails; build does not run them.
+        File.WriteAllText(Path.Combine(directory, "src", "lib.sb"), library.Replace("#warning(\"look here\")\n", "", StringComparison.Ordinal));
+        File.WriteAllText(Path.Combine(directory, "src", "main.sb"), "module Main\n\nimport Shapes\n\nfn main() {\n    print(area(2))\n}\n");
+        var linted = Sable("check", "--deny-warnings");
+        Assert.True(linted.ExitCode == 1, linted.Errors);
+        Assert.Contains("warning[S3300]", linted.Errors, StringComparison.Ordinal);
+        Assert.Equal(0, Sable("check").ExitCode);
+        var built = Sable("build", "--deny-warnings");
+        Assert.True(built.ExitCode == 0, built.Errors);
+
+        // 'sable run' takes no such option: what follows is its program's.
+        Assert.Equal(2, Sable("run", "--deny-warnings").ExitCode);
+    }
+
     [Fact]
     public void ADependencysLintsAreNotReported() {
         using var fixture = new PackageFixture();

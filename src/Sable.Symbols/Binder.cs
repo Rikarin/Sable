@@ -1843,6 +1843,21 @@ public sealed partial class Binder {
         return new BoundIfExpression(syntax, type ?? Core.Never, body);
     }
 
+    /// <summary>
+    ///     <c>unsafe { … }</c> where a value is wanted: the block's last line is
+    ///     its value, of the type the context asks for or else its own, and
+    ///     what the block calls is vouched for as in the statement.
+    /// </summary>
+    BoundExpression BindUnsafeExpression(UnsafeExpressionSyntax syntax, TypeSymbol? expectedType) {
+        var type = expectedType;
+        _unsafeDepth++;
+        var block = BindValueBlock(syntax.Statement.Body, ref type, "an 'unsafe' block");
+        _unsafeDepth--;
+
+        var body = Record(syntax.Statement, new BoundScopedBlock(syntax.Statement, ScopeKind.Unsafe, null, null, block));
+        return new BoundUnsafeExpression(syntax, type ?? Core.Never, body);
+    }
+
     BoundIf BindIfValue(IfStatementSyntax statement, ref TypeSymbol? type) {
         PushScope();
         var condition = BindConditionList(statement.Conditions, statement);
@@ -1880,11 +1895,12 @@ public sealed partial class Binder {
     }
 
     /// <summary>
-    ///     A branch of an <c>if</c> that gives a value: its statements, the last
+    ///     A branch of an <c>if</c> that gives a value, or an <c>unsafe</c>
+    ///     block that does (<paramref name="what" />): its statements, the last
     ///     of which is the value, converted to <paramref name="type" /> — or, if
     ///     no type is known yet, setting it.
     /// </summary>
-    BoundBlock BindValueBlock(BlockSyntax block, ref TypeSymbol? type) {
+    BoundBlock BindValueBlock(BlockSyntax block, ref TypeSymbol? type, string what = "an 'if'") {
         PushScope();
 
         var statements = ImmutableArray.CreateBuilder<BoundStatement>();
@@ -1934,7 +1950,9 @@ public sealed partial class Binder {
             _diagnostics.Error(
                 ErrorCode.ERR_BranchTypesDiffer,
                 block.Statements.Count > 0 ? block.Statements[^1].Span : block.Span,
-                "this branch gives no value: an 'if' that gives one ends each branch with it"
+                what == "an 'if'"
+                    ? "this branch gives no value: an 'if' that gives one ends each branch with it"
+                    : $"this block gives no value: {what} that gives one ends with it"
             );
         }
 
@@ -2852,6 +2870,7 @@ public sealed partial class Binder {
             TypeTestExpressionSyntax test => BindTypeTest(test),
             MatchExpressionSyntax match => BindMatch(match, expectedType),
             IfExpressionSyntax ifExpression => BindIfExpression(ifExpression, expectedType),
+            UnsafeExpressionSyntax unsafeExpression => BindUnsafeExpression(unsafeExpression, expectedType),
             ThrowExpressionSyntax throwExpression => BindThrowExpression(throwExpression),
             RangeExpressionSyntax range => BindRange(range, expectedType),
             DictionaryExpressionSyntax dictionary => BindDictionary(dictionary, expectedType),
@@ -5909,12 +5928,94 @@ public sealed partial class Binder {
             : InitializerOwnerTypeParameters(group, outer);
 
         try {
+            // 'count<Int>()': the type arguments written are the function's
+            // own type parameters, given rather than inferred.
+            if (ExplicitTypeArguments(group) is { } written) {
+                if (GiveTypeArguments(group, written, outer) is not var (given, withGiven)) {
+                    foreach (var argumentSyntax in syntaxes.Where(IsClosure)) {
+                        BindExpression(argumentSyntax);
+                    }
+
+                    return new BoundError(syntax, arguments.ToArray());
+                }
+
+                group = given;
+                outer = withGiven;
+            }
+
             var call = BindResolvedCall(syntax, group, arguments, labels, syntaxes, expectedType, outer);
             CheckLogTemplate(call);
             return call;
         } finally {
             _ownerTypeParameters = savedOwner;
         }
+    }
+
+    /// <summary>
+    ///     The type arguments written on the function a group names,
+    ///     <c>count&lt;Int&gt;</c> or <c>s.get&lt;Int&gt;</c>; null where none
+    ///     are, or where they are a generic type's, whose initialisers the
+    ///     group holds: <c>Stack&lt;Int&gt;()</c>.
+    /// </summary>
+    static TypeArgumentListSyntax? ExplicitTypeArguments(BoundFunctionGroup group) {
+        var written = group.Syntax switch {
+            GenericNameSyntax generic => generic.TypeArgumentList,
+            MemberAccessExpressionSyntax { Name: GenericNameSyntax generic } => generic.TypeArgumentList,
+            ImplicitMemberAccessExpressionSyntax { Name: GenericNameSyntax generic } => generic.TypeArgumentList,
+            _ => null,
+        };
+
+        return written is not null && group.Candidates.All(static c => c.FunctionKind != FunctionKind.Initializer)
+            ? written
+            : null;
+    }
+
+    /// <summary>
+    ///     The candidates of a group that take as many type parameters as
+    ///     were written, and the substitution that binds each of theirs to
+    ///     what was written, on top of the receiver's. What a type argument
+    ///     must meet is checked with the arguments, as an inferred one's is
+    ///     (Score). Null, and reported, where no candidate takes that many.
+    /// </summary>
+    (BoundFunctionGroup Group, TypeSubstitution Substitution)? GiveTypeArguments(
+        BoundFunctionGroup group,
+        TypeArgumentListSyntax written,
+        TypeSubstitution outer
+    ) {
+        var types = written.Arguments.Select(a => Sub(_compilation.TypeBinder.BindType(a, _containingSymbol, _scope))).ToImmutableArray();
+        var fitting = group.Candidates.Where(c => c.TypeParameters.Length == types.Length).ToImmutableArray();
+        if (fitting.IsEmpty) {
+            var name = group.Candidates[0].Name;
+            var takes = group.Candidates.Select(static c => c.TypeParameters.Length).Distinct().Order().ToList();
+            var counts = takes.Count == 1
+                ? Plural(takes[0], "type argument")
+                : $"{string.Join(", ", takes.Take(takes.Count - 1))} or {Plural(takes[^1], "type argument")}";
+            _diagnostics.Error(
+                takes is [0] ? ErrorCode.ERR_TypeArgumentsOnNonGeneric : ErrorCode.ERR_WrongTypeArgumentCount,
+                written.Span,
+                takes is [0]
+                    ? $"'{name}' is not generic and takes no type arguments"
+                    : $"'{name}' takes {counts}, and {types.Length} {(types.Length == 1 ? "is" : "are")} given"
+            );
+            return null;
+        }
+
+        if (types.Any(TypeSubstitution.ContainsError)) {
+            return null;
+        }
+
+        var map = new Dictionary<TypeParameterSymbol, TypeSymbol>();
+        foreach (var candidate in fitting) {
+            for (var i = 0; i < types.Length; i++) {
+                map[candidate.TypeParameters[i]] = types[i];
+            }
+        }
+
+        var given = new BoundFunctionGroup(group.Syntax, group.Receiver, fitting) {
+            Substitution = group.Substitution,
+            IsOptionalChain = group.IsOptionalChain,
+        };
+        return (given, Combine(outer, new(map)));
     }
 
     /// <summary>
@@ -7828,13 +7929,18 @@ public sealed partial class Binder {
     /// <summary>An array literal's element typed by the others where nothing else types it: an expression of literals alone, a member of the element type named alone, as <c>.High</c> or <c>.some(1)</c>, or a tuple with such a member, as <c>(.Fragment, "b")</c>.</summary>
     static bool TakesOthersType(ExpressionSyntax syntax) => IsLiteralOnly(syntax) || NamesImplicitMember(syntax);
 
-    /// <summary>An implicit member, <c>.High</c> or <c>.some(1)</c>, alone or in a tuple literal: what no type is known for without the context's.</summary>
+    /// <summary>
+    ///     An implicit member, <c>.High</c> or <c>.some(1)</c>, alone or in a
+    ///     tuple literal, or a <c>none</c> in one: what no type is known for
+    ///     without the context's. A <c>none</c> alone is an optional of the
+    ///     others' type already.
+    /// </summary>
     static bool NamesImplicitMember(ExpressionSyntax syntax) =>
         syntax switch {
             ParenthesizedExpressionSyntax parenthesized => NamesImplicitMember(parenthesized.Expression),
             ImplicitMemberAccessExpressionSyntax => true,
             InvocationExpressionSyntax invocation => invocation.Expression is ImplicitMemberAccessExpressionSyntax,
-            TupleExpressionSyntax tuple => tuple.Elements.Any(static e => NamesImplicitMember(e.Expression)),
+            TupleExpressionSyntax tuple => tuple.Elements.Any(static e => NamesImplicitMember(e.Expression) || IsNoneSyntax(e.Expression)),
             _ => false,
         };
 
@@ -9074,7 +9180,7 @@ public sealed partial class Binder {
 
         var weak = kind == CaptureKind.Weak;
         var objectType = weak && value.Type is OptionalTypeSymbol optional ? optional.UnderlyingType : value.Type;
-        if (objectType.TypeKind is not (TypeKind.Class or TypeKind.Actor)) {
+        if (!ClassBound.Is(objectType)) {
             _diagnostics.Error(
                 weak ? ErrorCode.ERR_WeakNeedsOptionalClass : ErrorCode.ERR_UnownedNeedsClass,
                 item.Span,
@@ -10977,9 +11083,14 @@ public sealed partial class Binder {
         && union.Members.OfType<UnionCaseSymbol>().All(static c => !c.HasPayload)
         || type is TupleTypeSymbol tuple && tuple.ElementTypes.All(HasBuiltinEquality);
 
-    /// <summary>What <c>===</c> compares: a class reference, or an optional one.</summary>
+    /// <summary>
+    ///     What <c>===</c> compares: a class reference, or an optional one,
+    ///     and a value of a type parameter bounded by a class, which is one
+    ///     whatever the parameter is made (#563).
+    /// </summary>
     static bool IsIdentityOperand(TypeSymbol type) =>
-        (type is OptionalTypeSymbol optional ? optional.UnderlyingType : type).IsReferenceType;
+        (type is OptionalTypeSymbol optional ? optional.UnderlyingType : type) is var held
+        && ClassBound.Is(held);
 
     bool IsBuiltinOperand(TypeSymbol type) =>
         Core.IsNumeric(type) || type.Equals(Core.String) || type.Equals(Core.Bool) || type.Equals(Core.Char)

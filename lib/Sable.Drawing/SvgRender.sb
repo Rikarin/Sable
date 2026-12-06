@@ -1,0 +1,1985 @@
+module Sable.Drawing
+
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Text
+
+/// Elements that are drawn only where something refers to them.
+fn isNeverRendered(_ name: String) -> Bool => neverRendered.contains(name) || name.hasPrefix("fe")
+
+let neverRendered = ["defs", "clipPath", "mask", "pattern", "linearGradient", "radialGradient", "filter", "marker", "symbol", "style", "title", "desc", "metadata", "stop", "font", "font-face", "glyph", "missing-glyph", "script", "view", "cursor"]
+
+/// A gradient's geometry, which `href` takes only from a gradient of
+/// the same kind.
+let gradientGeometry = ["x1", "y1", "x2", "y2", "cx", "cy", "r", "fx", "fy", "fr"]
+
+/// The state of a render of a document: where it is in the sink's space,
+/// what is nested, how much is drawn.
+struct SvgRender {
+    let doc: SvgDocument
+    let options: SvgRenderOptions
+
+    /// The transforms from user space to the sink's, innermost last.
+    var ctms: Matrix3x2[>..] = [Matrix3x2.identity]
+
+    /// The viewports' sizes percentages are of, innermost last.
+    var viewports: SizeF[>..] = []
+
+    /// The `<use>` elements being drawn, and how deep SVG images nest.
+    var uses: Int[>..] = []
+    var nesting: Int
+
+    /// How many elements are drawn.
+    var drawn: Int = 0
+
+    /// How deep clips, masks and filters refer to others.
+    var references: Int = 0
+
+    /// The clip paths, masks, patterns and markers being applied: a
+    /// reference back to one is ignored, as resvg ignores it.
+    var applying: Int[>..] = []
+
+    /// The context elements' paints (SVG 2's `context-fill` and
+    /// `context-stroke`), innermost last.
+    var contexts: SvgPaintContext[>..] = []
+
+    /// The references resvg ignores as circular (`findCycles`), and how
+    /// many `<use>` elements were being drawn as each resource being drawn
+    /// was entered.
+    var cycles: [String: Bool] = [:]
+    var bases: Int[>..] = []
+
+    /// The element whose paint is being drawn.
+    var painting: Int = -1
+
+    /// The glyph runs a text's fill draws (as the path it is given is
+    /// filled) with a colour or a gradient.
+    var glyphRuns: SvgPlacedRun[>..] = []
+
+    /// The area drawn into, in the sink's pixels: a filter's layer is at
+    /// most five times it a side (as resvg bounds it).
+    var deviceBox: RectF? = none
+
+    init(_ doc: SvgDocument, _ options: SvgRenderOptions, nesting: Int) {
+        self.doc = doc
+        self.options = options
+        self.nesting = nesting
+        cycles = findCycles()
+    }
+
+    var ctm: Matrix3x2 => ctms[ctms.count - 1]
+
+    var viewport: SizeF => viewports.isEmpty ? SizeF(width: 100, height: 100) : viewports[viewports.count - 1]
+
+    var diagonal: F32 {
+        get {
+            let v = viewport
+            return ((v.width * v.width + v.height * v.height) / 2).squareRoot()
+        }
+    }
+
+    fn initialStyle() -> SvgStyle {
+        var s = SvgStyle()
+        s.color = options.color
+        s.fontSize = options.fontSize
+        return s
+    }
+
+    /// The style of the element, from those of its ancestors.
+    fn styleOf(_ index: Int) -> SvgStyle {
+        if index < 0 {
+            return initialStyle()
+        }
+
+        var chain: Int[>..] = []
+        var at = index
+        while at >= 0 && chain.count < 512 {
+            chain.append(at)
+            at = doc.nodes[at].parent
+        }
+
+        var style = initialStyle()
+        var k = chain.count - 1
+        while k >= 0 {
+            style = style.child(doc.nodes[chain[k]].props, diagonal)
+            k -= 1
+        }
+
+        return style
+    }
+
+    fn prop(_ index: Int, _ name: String) -> String? => doc.nodes[index].props[name]
+
+    /// A length of an attribute across (`X`), down (`Y`) or neither (`D`),
+    /// in user units.
+    fn lengthX(_ index: Int, _ name: String, _ fallback: F32, _ fontSize: F32) -> F32 {
+        guard let text = prop(index, name) else { return fallback }
+        guard let l = SvgLength.parse(text) else { return fallback }
+        return l.resolved(relativeTo: viewport.width, fontSize: fontSize)
+    }
+
+    fn lengthY(_ index: Int, _ name: String, _ fallback: F32, _ fontSize: F32) -> F32 {
+        guard let text = prop(index, name) else { return fallback }
+        guard let l = SvgLength.parse(text) else { return fallback }
+        return l.resolved(relativeTo: viewport.height, fontSize: fontSize)
+    }
+
+    fn lengthD(_ index: Int, _ name: String, _ fallback: F32, _ fontSize: F32) -> F32 {
+        guard let text = prop(index, name) else { return fallback }
+        guard let l = SvgLength.parse(text) else { return fallback }
+        return l.resolved(relativeTo: diagonal, fontSize: fontSize)
+    }
+
+    fn optionalLength(_ index: Int, _ name: String, _ reference: F32, _ fontSize: F32) -> F32? {
+        guard let text = prop(index, name) else { return none }
+        guard let l = SvgLength.parse(text) else { return none }
+        return l.resolved(relativeTo: reference, fontSize: fontSize)
+    }
+
+    /// The element's `transform`, identity where it has none or a list in
+    /// error; none where it squashes what is drawn to nothing.
+    fn transformOf(_ index: Int) -> Matrix3x2? {
+        var name = "transform"
+        let element = doc.nodes[index].name
+        if element == "linearGradient" || element == "radialGradient" {
+            name = "gradientTransform"
+        } else if element == "pattern" {
+            name = "patternTransform"
+        }
+
+        guard let text = prop(index, name) else { return Matrix3x2.identity }
+        guard var m = parseTransform(text) else { return Matrix3x2.identity }
+        m = withOrigin(index, m)
+
+        if m.determinant == 0 || m.determinant.isNaN {
+            return none
+        }
+
+        return m
+    }
+
+    /// The transform about the element's `transform-origin`.
+    fn withOrigin(_ index: Int, _ m: Matrix3x2) -> Matrix3x2 {
+        guard let origin = prop(index, "transform-origin") else { return m }
+        guard let (ox, oy) = transformOrigin(origin, styleOf(index).fontSize) else { return m }
+        return Matrix3x2(translation: Vector2(-ox, -oy)) * m * Matrix3x2(translation: Vector2(ox, oy))
+    }
+
+    /// A `transform-origin`'s point: keywords (`left`, `center`, `right`,
+    /// `top`, `bottom`) and lengths, percentages of the viewport, x first
+    /// unless a keyword says otherwise; none where it is in error.
+    fn transformOrigin(_ text: String, _ fontSize: F32) -> (F32, F32)? {
+        let box = viewport
+        var x: F32? = none
+        var y: F32? = none
+        var pending: F32[>..] = []
+        for word in text.splitWhitespace() {
+            let token = String(word).lowercased()
+            match token {
+                case "left"   => { x = 0 }
+                case "right"  => { x = box.width }
+                case "top"    => { y = 0 }
+                case "bottom" => { y = box.height }
+                case "center" => { pending.append(-1) }
+                case _ => {
+                    guard let length = SvgLength.parse(token) else { return none }
+                    if x == none && pending.isEmpty {
+                        x = length.resolved(relativeTo: box.width, fontSize: fontSize)
+                    } else {
+                        y = length.resolved(relativeTo: box.height, fontSize: fontSize)
+                    }
+                }
+            }
+        }
+
+        for _ in pending {
+            if x == none {
+                x = box.width / 2
+            } else if y == none {
+                y = box.height / 2
+            }
+        }
+
+        return (x ?? box.width / 2, y ?? box.height / 2)
+    }
+
+    /// Whether `requiredExtensions` and `systemLanguage` allow the element.
+    fn passesConditions(_ index: Int) -> Bool {
+        if let ext = prop(index, "requiredExtensions") {
+            _ = ext
+            return false
+        }
+
+        if let languages = prop(index, "systemLanguage") {
+            for part in languages.split(",") {
+                let tag = String(part).trimmed()
+                if tag == "" {
+                    continue
+                }
+
+                for wanted in options.languages {
+                    if tag == wanted || tag.hasPrefix(wanted + "-") || wanted.hasPrefix(tag + "-") {
+                        return true
+                    }
+                }
+            }
+
+            return false
+        }
+
+        return true
+    }
+
+    // ---- Pushes ---------------------------------------------------------
+
+    mutating fn pushTransform<S: DrawingSink>(_ sink: inout S, _ t: Matrix3x2) {
+        sink.pushTransform(t)
+        ctms.append(t * ctm)
+    }
+
+    mutating fn popTransform<S: DrawingSink>(_ sink: inout S) {
+        sink.popTransform()
+        ctms.removeLast()
+    }
+
+    /// Undoes what was pushed, innermost first: 1 a transform, 2 a clip, 3
+    /// a layer, 4 a mask.
+    mutating fn popAll<S: DrawingSink>(_ sink: inout S, _ pushed: U8[>..]) {
+        var k = pushed.count - 1
+        while k >= 0 {
+            match pushed[k] {
+                case 1 => popTransform(&sink)
+                case 2 => sink.popClip()
+                case 3 => sink.popLayer()
+                case _ => sink.popMask()
+            }
+
+            k -= 1
+        }
+    }
+
+    // ---- The root -------------------------------------------------------
+
+    mutating fn root<S: DrawingSink>(_ sink: inout S, _ rect: RectF) {
+        if deviceBox == none {
+            let rs = options.rasterScale
+            deviceBox = (ctm * Matrix3x2(scale: Vector2(rs, rs))).transform(rect)
+        }
+
+        let px = doc.size.pixels
+        let box = doc.size.viewBox ?? RectF(x: 0, y: 0, width: px.width, height: px.height)
+        var pushed: U8[>..] = []
+        // The root's transform is of its box, as CSS's: about its centre
+        // unless its `transform-origin` says otherwise.
+        if let text = prop(0, "transform") {
+            if let m = parseTransform(text) {
+                viewports.append(SizeF(width: rect.width, height: rect.height))
+                var ox = rect.width / 2
+                var oy = rect.height / 2
+                if let origin = prop(0, "transform-origin") {
+                    if let (x, y) = transformOrigin(origin, initialStyle().fontSize) {
+                        ox = x
+                        oy = y
+                    }
+                }
+
+                _ = viewports.removeLast()
+                ox += rect.x
+                oy += rect.y
+                if m.determinant == 0 || m.determinant.isNaN {
+                    return
+                }
+
+                pushTransform(&sink, Matrix3x2(translation: Vector2(-ox, -oy)) * m * Matrix3x2(translation: Vector2(ox, oy)))
+                pushed.append(1)
+            }
+        }
+
+        viewports.append(SizeF(width: box.width, height: box.height))
+        if box.width > 0 && box.height > 0 {
+            let fit = doc.size.preserveAspectRatio.transform(from: box, to: rect)
+            if !fit.isIdentity {
+                pushTransform(&sink, fit)
+                pushed.append(1)
+            }
+        }
+
+        // The root's `background-color` fills its view box, under what it
+        // draws, as resvg's does (SVG 2 leaves it to the host).
+        if let text = prop(0, "background-color") {
+            if let color = Color.parse(text.trimmed()) {
+                if prop(0, "display")?.trimmed() != "none" {
+                    sink.fill(Path2D.rect(box), with: .Solid(color), rule: .NonZero)
+                }
+            }
+        }
+
+        element(&sink, 0, initialStyle())
+        popAll(&sink, pushed)
+    }
+
+    // ---- Elements -------------------------------------------------------
+
+    /// Draws the element, of a parent of the style.
+    mutating fn element<S: DrawingSink>(_ sink: inout S, _ index: Int, _ parent: SvgStyle) {
+        let node = doc.nodes[index]
+        if node.name == "" || (index != 0 && isNeverRendered(node.name)) {
+            return
+        }
+
+        if drawn >= options.maxElementsDrawn {
+            return
+        }
+
+        drawn += 1
+        if let display = node.props["display"] {
+            if display.trimmed() == "none" {
+                return
+            }
+        }
+
+        if !passesConditions(index) {
+            return
+        }
+
+        let style = parent.child(node.props, diagonal)
+        // The root's transform is the root's (`root`); a symbol has none.
+        let own = index == 0 || node.name == "symbol" ? Matrix3x2.identity : transformOf(index)
+        guard let transform = own else { return }
+        var pushed: U8[>..] = []
+        if !transform.isIdentity {
+            pushTransform(&sink, transform)
+            pushed.append(1)
+        }
+
+        if !effects(&sink, index, style, &pushed) {
+            popAll(&sink, pushed)
+            return
+        }
+
+        content(&sink, index, style)
+        popAll(&sink, pushed)
+    }
+
+    /// Draws what the element is, within its effects.
+    mutating fn content<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle) {
+        let name = doc.nodes[index].name
+        match name {
+            case "g", "a" => children(&sink, index, style)
+            case "svg"    => nestedSvg(&sink, index, style)
+            case "switch" => {
+                for c in doc.nodes[index].children {
+                    let child = doc.nodes[c]
+                    if child.name == "" || isNeverRendered(child.name) || !isGraphic(child.name) {
+                        continue
+                    }
+
+                    if passesConditions(c) {
+                        element(&sink, c, style)
+                        break
+                    }
+                }
+            }
+            case "use"   => use(&sink, index, style)
+            case "image" => image(&sink, index, style)
+            case "text"  => text(&sink, index, style)
+            case _ => {
+                if let path = shapePath(index, style) {
+                    painting = index
+                    drawShape(&sink, path, style, markers: true)
+                }
+            }
+        }
+    }
+
+    mutating fn children<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle) {
+        for c in doc.nodes[index].children {
+            element(&sink, c, style)
+        }
+    }
+
+    /// Pushes the element's filter, clip, mask, opacity and blend mode, or
+    /// draws it filtered; false where it is not to be drawn (any more).
+    mutating fn effects<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle, _ pushed: inout U8[>..]) -> Bool {
+        let props = doc.nodes[index].props
+        var opacity: F32 = 1
+        if let v = props["opacity"] {
+            opacity = clampUnit(parseUnit(v) ?? 1)
+        }
+
+        var blend = BlendMode.SourceOver
+        if let v = props["mix-blend-mode"] {
+            blend = blendModeOf(v.trimmed())
+        }
+
+        let isolate = (props["isolation"] ?? "") == "isolate"
+        let clip = isCircular(index, "clip-path") ? none : props["clip-path"].flatMap { parseUrl($0) }
+        let mask = isCircular(index, "mask") ? none : props["mask"].flatMap { parseUrl($0) }
+        let filter = isCircular(index, "filter") ? none : props["filter"].flatMap { $0.trimmed() == "none" ? none : $0 }
+        if clip == none && mask == none && filter == none && opacity >= 1 && blend == .SourceOver && !isolate {
+            return true
+        }
+
+        if opacity <= 0 {
+            return false
+        }
+
+        var bbox: RectF? = none
+        if clip != none || mask != none || filter != none {
+            bbox = boundingBox(index, style)
+        }
+
+        if let (id, _) = clip {
+            if let target = doc.ids[id] {
+                if !applying.contains(target) {
+                    if doc.nodes[target].name != "clipPath" || !pushClipPath(&sink, target, bbox, &pushed) {
+                        return false
+                    }
+                }
+            }
+        }
+
+        if opacity < 1 || blend != .SourceOver || isolate {
+            sink.pushLayer(opacity: opacity, blend: blend)
+            pushed.append(3)
+        }
+
+        if let (id, _) = mask {
+            if let target = doc.ids[id] {
+                if !applying.contains(target) {
+                    if doc.nodes[target].name != "mask" || !pushMask(&sink, target, bbox, &pushed) {
+                        return false
+                    }
+                }
+            }
+        }
+
+        if let f = filter {
+            return filtered(&sink, index, style, f, bbox) == 0
+        }
+
+        return true
+    }
+
+    // ---- Structure -------------------------------------------------------
+
+    /// A nested `<svg>`: a viewport of its own, clipped unless its
+    /// `overflow` is visible.
+    mutating fn nestedSvg<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle) {
+        if index == 0 {
+            children(&sink, index, style)
+            return
+        }
+
+        let x = lengthX(index, "x", 0, style.fontSize)
+        let y = lengthY(index, "y", 0, style.fontSize)
+        let w = lengthX(index, "width", viewport.width, style.fontSize)
+        let h = lengthY(index, "height", viewport.height, style.fontSize)
+        viewportContent(&sink, index, index, style, RectF(x: x, y: y, width: w, height: h), "visible" != (prop(index, "overflow") ?? "hidden") && "auto" != (prop(index, "overflow") ?? "hidden"))
+    }
+
+    /// Draws the children of `holder` (an `<svg>` or a `<symbol>`) in the
+    /// viewport, its view box fitted to it.
+    mutating fn viewportContent<S: DrawingSink>(_ sink: inout S, _ holder: Int, _ owner: Int, _ style: SvgStyle, _ rect: RectF, _ clips: Bool) {
+        if !(rect.width > 0) || !(rect.height > 0) {
+            return
+        }
+
+        var pushed: U8[>..] = []
+        if clips {
+            sink.pushClip(Path2D.rect(rect), rule: .NonZero)
+            pushed.append(2)
+        }
+
+        var size = SizeF(width: rect.width, height: rect.height)
+        if let text = prop(holder, "viewBox") {
+            if let box = parseViewBox(text) {
+                let aspect = parseAspect(prop(holder, "preserveAspectRatio"))
+                pushTransform(&sink, aspect.transform(from: box, to: rect))
+                pushed.append(1)
+                size = SizeF(width: box.width, height: box.height)
+            } else {
+                pushTransform(&sink, Matrix3x2(translation: Vector2(rect.x, rect.y)))
+                pushed.append(1)
+            }
+        } else {
+            pushTransform(&sink, Matrix3x2(translation: Vector2(rect.x, rect.y)))
+            pushed.append(1)
+        }
+
+        viewports.append(size)
+        children(&sink, holder, style)
+        viewports.removeLast()
+        popAll(&sink, pushed)
+    }
+
+    /// The element `href` names, a fragment of this document.
+    fn referenced(_ index: Int) -> Int? {
+        guard let href = prop(index, "href") else { return none }
+        guard let (id, _) = parseUrl(href) else { return none }
+        return doc.ids[id]
+    }
+
+    /// A `<use>`: the element it refers to, moved by `x` and `y`, as a child
+    /// of it; not where it refers to itself, to an element it is in, or to
+    /// a `<use>` being drawn, nor deeper than `maxNesting`.
+    mutating fn use<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle) {
+        guard let target = referenced(index) else { return }
+        if uses.count >= options.maxNesting || uses.contains(index) {
+            return
+        }
+
+        var at = index
+        while at >= 0 {
+            if at == target {
+                return
+            }
+
+            at = doc.nodes[at].parent
+        }
+
+        let x = lengthX(index, "x", 0, style.fontSize)
+        let y = lengthY(index, "y", 0, style.fontSize)
+        uses.append(index)
+        // The `<use>` is the context element of what it draws (SVG 2): its
+        // paint is of its user space, moved by `x` and `y`, and of the box
+        // of what it draws.
+        let saved = ctms
+        ctms.append(Matrix3x2(translation: Vector2(x, y)) * ctm)
+        var box: RectF? = none
+        if isServer(style.fill) || isServer(style.stroke) {
+            if let b = boundingBox(target, style.child(doc.nodes[target].props, diagonal)) {
+                box = (transformOf(target) ?? Matrix3x2.identity).transform(b)
+            }
+        }
+
+        contexts.append(SvgPaintContext(fill: contextPaint(style.fill, true, style, box), stroke: contextPaint(style.stroke, false, style, box)))
+        ctms = saved
+        defer {
+            _ = contexts.removeLast()
+        }
+
+        let name = doc.nodes[target].name
+        if name == "symbol" || name == "svg" {
+            if let display = prop(target, "display") {
+                if display.trimmed() == "none" {
+                    _ = uses.removeLast()
+                    return
+                }
+            }
+
+            let symbolStyle = style.child(doc.nodes[target].props, diagonal)
+            var w = optionalLength(index, "width", viewport.width, style.fontSize) ?? optionalLength(target, "width", viewport.width, style.fontSize) ?? viewport.width
+            var h = optionalLength(index, "height", viewport.height, style.fontSize) ?? optionalLength(target, "height", viewport.height, style.fontSize) ?? viewport.height
+            var ox: F32 = 0
+            var oy: F32 = 0
+            if name == "svg" {
+                ox = lengthX(target, "x", 0, style.fontSize)
+                oy = lengthY(target, "y", 0, style.fontSize)
+            }
+
+            w = w.maximum(0)
+            h = h.maximum(0)
+            var pushed: U8[>..] = []
+            pushTransform(&sink, Matrix3x2(translation: Vector2(x, y)))
+            pushed.append(1)
+            // A symbol's transform is SVG 2's, which resvg's suite (SVG
+            // 1.1's) ignores; its opacity, clip, mask and filter are drawn.
+            if name == "symbol" && !effects(&sink, target, symbolStyle, &pushed) {
+                popAll(&sink, pushed)
+                _ = uses.removeLast()
+                return
+            }
+
+            let overflow = prop(target, "overflow") ?? "hidden"
+            viewportContent(&sink, target, target, symbolStyle, RectF(x: ox, y: oy, width: w, height: h), overflow != "visible" && overflow != "auto")
+            popAll(&sink, pushed)
+        } else {
+            var pushed: U8[>..] = []
+            if x != 0 || y != 0 {
+                pushTransform(&sink, Matrix3x2(translation: Vector2(x, y)))
+                pushed.append(1)
+            }
+
+            element(&sink, target, style)
+            popAll(&sink, pushed)
+        }
+
+        _ = uses.removeLast()
+    }
+
+    // ---- Shapes ----------------------------------------------------------
+
+    /// The outline of a shape element; none for one that draws nothing.
+    fn shapePath(_ index: Int, _ style: SvgStyle) -> Path2D? {
+        let fs = style.fontSize
+        match doc.nodes[index].name {
+            case "path" => {
+                guard let d = prop(index, "d") else { return none }
+                var reader = PathDataReader(bytes: d.utf8Bytes())
+                reader.lenient = true
+                guard let path = reader.read() else { return none }
+                return path.isEmpty ? none : path
+            }
+            case "rect" => {
+                let w = lengthX(index, "width", 0, fs)
+                let h = lengthY(index, "height", 0, fs)
+                if !(w > 0) || !(h > 0) {
+                    return none
+                }
+
+                let x = lengthX(index, "x", 0, fs)
+                let y = lengthY(index, "y", 0, fs)
+                var rx = optionalLength(index, "rx", viewport.width, fs)
+                var ry = optionalLength(index, "ry", viewport.height, fs)
+                if let v = rx {
+                    if v < 0 {
+                        rx = none
+                    }
+                }
+
+                if let v = ry {
+                    if v < 0 {
+                        ry = none
+                    }
+                }
+
+                var radiusX = rx ?? ry ?? 0
+                var radiusY = ry ?? rx ?? 0
+                radiusX = radiusX.minimum(w / 2)
+                radiusY = radiusY.minimum(h / 2)
+                let rect = RectF(x: x, y: y, width: w, height: h)
+                if radiusX > 0 && radiusY > 0 {
+                    return Path2D.roundedRect(rect, radiusX: radiusX, radiusY: radiusY)
+                }
+
+                return Path2D.rect(rect)
+            }
+            case "circle" => {
+                let r = lengthD(index, "r", 0, fs)
+                if !(r > 0) {
+                    return none
+                }
+
+                return Path2D.circle(center: PointF(x: lengthX(index, "cx", 0, fs), y: lengthY(index, "cy", 0, fs)), radius: r)
+            }
+            case "ellipse" => {
+                // A negative radius is `auto` (SVG 2): the other's.
+                var rx = optionalLength(index, "rx", viewport.width, fs).flatMap { $0 < 0 ? none : $0 }
+                var ry = optionalLength(index, "ry", viewport.height, fs).flatMap { $0 < 0 ? none : $0 }
+                if rx == none {
+                    rx = ry
+                }
+
+                if ry == none {
+                    ry = rx
+                }
+
+                guard let a = rx, let b = ry else { return none }
+                if !(a > 0) || !(b > 0) {
+                    return none
+                }
+
+                let cx = lengthX(index, "cx", 0, fs)
+                let cy = lengthY(index, "cy", 0, fs)
+                return Path2D.ellipse(in: RectF(x: cx - a, y: cy - b, width: 2 * a, height: 2 * b))
+            }
+            case "line" => {
+                var path = Path2D()
+                path.moveTo(PointF(x: lengthX(index, "x1", 0, fs), y: lengthY(index, "y1", 0, fs)))
+                path.lineTo(PointF(x: lengthX(index, "x2", 0, fs), y: lengthY(index, "y2", 0, fs)))
+                return path
+            }
+            case "polyline", "polygon" => {
+                guard let points = prop(index, "points") else { return none }
+                let n = parseNumbers(points)
+                if n.count < 4 {
+                    return none
+                }
+
+                var path = Path2D()
+                path.moveTo(PointF(x: n[0], y: n[1]))
+                var k = 2
+                while k + 1 < n.count {
+                    path.lineTo(PointF(x: n[k], y: n[k + 1]))
+                    k += 2
+                }
+
+                if doc.nodes[index].name == "polygon" {
+                    path.close()
+                }
+
+                return path
+            }
+            case _ => return none
+        }
+    }
+
+    /// Fills and strokes the shape, and draws its markers where it may
+    /// have them, in the order its style says.
+    mutating fn drawShape<S: DrawingSink>(_ sink: inout S, _ path: Path2D, _ style: SvgStyle, markers: Bool) {
+        if !style.visible {
+            return
+        }
+
+        let hasMarkers = markers && (style.markerStart != none || style.markerMid != none || style.markerEnd != none)
+        for k in 0..<3 {
+            let what = style.paintOrder[k]
+            if what == 0 {
+                fillPath(&sink, path, style, path.bounds)
+            } else if what == 1 {
+                strokePath(&sink, path, style, path.bounds)
+            } else if hasMarkers {
+                drawMarkers(&sink, path, style)
+            }
+        }
+    }
+
+    // ---- Markers ------------------------------------------------------------
+
+    /// The markers of the shape's path, its fill and stroke their context.
+    mutating fn drawMarkers<S: DrawingSink>(_ sink: inout S, _ path: Path2D, _ style: SvgStyle) {
+        let segments = markerSegments(path)
+        if segments.count < 2 {
+            return
+        }
+
+        let box = path.bounds
+        contexts.append(SvgPaintContext(fill: contextPaint(style.fill, true, style, box), stroke: contextPaint(style.stroke, false, style, box)))
+        let ids: String?[3] = [style.markerStart, style.markerMid, style.markerEnd]
+        let names = ["marker-start", "marker-mid", "marker-end"]
+        let shape = painting
+        for kind in 0..<3 {
+            if isCircular(shape, names[kind]) {
+                continue
+            }
+
+            if let id = ids[kind] {
+                if let marker = doc.ids[id] {
+                    if doc.nodes[marker].name == "marker" {
+                        drawMarker(&sink, marker, kind, segments, style)
+                    }
+                }
+            }
+        }
+
+        _ = contexts.removeLast()
+    }
+
+    /// The paint a context element of the style gives its content, in its
+    /// user space here, a context paint of its own that of the context it
+    /// is in.
+    fn contextPaint(_ spec: SvgPaintSpec, _ fill: Bool, _ style: SvgStyle, _ box: RectF?) -> SvgContextPaint {
+        match spec {
+            case .ContextFill   => return contexts.isEmpty ? SvgContextPaint(spec: .Nothing, color: style.color, ctm: ctm, box: none) : contexts[contexts.count - 1].fill
+            case .ContextStroke => return contexts.isEmpty ? SvgContextPaint(spec: .Nothing, color: style.color, ctm: ctm, box: none) : contexts[contexts.count - 1].stroke
+            case _ => {
+                let valid = box.flatMap { $0.width > 0 && $0.height > 0 ? $0 : none }
+                // A stroke of no width paints nothing.
+                if !fill && strokeOf(style) == none {
+                    return SvgContextPaint(spec: .Nothing, color: style.color, ctm: ctm, box: valid)
+                }
+
+                return SvgContextPaint(spec: spec, color: style.color, ctm: ctm, box: valid)
+            }
+        }
+    }
+
+    /// The marker at the vertices of its kind (0 the start, 1 the middle
+    /// ones, 2 the end), as resvg places it: at each, its `refX` and `refY`
+    /// on the vertex, scaled by its view box and the stroke's width, turned
+    /// as `orient` says, clipped to its box unless its overflow shows.
+    mutating fn drawMarker<S: DrawingSink>(_ sink: inout S, _ marker: Int, _ kind: Int, _ segments: SvgSegment[>..], _ style: SvgStyle) {
+        if applying.contains(marker) || references >= options.maxNesting {
+            return
+        }
+
+        let markerStyle = styleOf(marker)
+        var scale: F32 = 1
+        if (prop(marker, "markerUnits") ?? "").trimmed() != "userSpaceOnUse" {
+            let w = style.strokeWidth.resolved(relativeTo: diagonal, fontSize: style.fontSize)
+            if !(w > 0) {
+                return
+            }
+
+            scale = w
+        }
+
+        let fs = markerStyle.fontSize
+        let refX = lengthX(marker, "refX", 0, fs)
+        let refY = lengthY(marker, "refY", 0, fs)
+        let w = optionalLength(marker, "markerWidth", viewport.width, fs) ?? 3
+        let h = optionalLength(marker, "markerHeight", viewport.height, fs) ?? 3
+        if !(w > 0) || !(h > 0) {
+            return
+        }
+
+        var box = Matrix3x2.identity
+        if let text = prop(marker, "viewBox") {
+            if let vb = parseViewBox(text) {
+                box = parseAspect(prop(marker, "preserveAspectRatio")).transform(from: vb, to: RectF(x: 0, y: 0, width: w, height: h))
+            }
+        }
+
+        let overflow = (prop(marker, "overflow") ?? "hidden").trimmed()
+        var clip: RectF? = none
+        if overflow == "hidden" || overflow == "scroll" {
+            guard let back = box.inverted() else { return }
+            clip = back.transform(RectF(x: 0, y: 0, width: w, height: h))
+        }
+
+        let sx = (box.m11 * box.m11 + box.m21 * box.m21).squareRoot() * scale
+        let sy = (box.m12 * box.m12 + box.m22 * box.m22).squareRoot() * scale
+        let orient = (prop(marker, "orient") ?? "").trimmed()
+        var fixed: F32 = 0
+        if orient != "auto" && orient != "auto-start-reverse" {
+            fixed = parseAngle(orient) ?? 0
+        }
+
+        var vertices: Int[>..] = []
+        let last = segments.count - 1
+        if kind == 0 {
+            if segments[0].kind == 0 {
+                vertices.append(0)
+            }
+        } else if kind == 1 {
+            var i = 1
+            while i < last {
+                if segments[i].kind != 3 {
+                    vertices.append(i)
+                }
+
+                i += 1
+            }
+        } else if segments[last].kind != 0 {
+            vertices.append(last)
+        }
+
+        for i in vertices {
+            let p = segments[i].kind == 3 ? subpathStart(segments, i) : segments[i].p
+            var angle = fixed
+            if orient == "auto" || orient == "auto-start-reverse" {
+                angle = vertexAngle(segments, i)
+                if orient == "auto-start-reverse" && i == 0 {
+                    angle = (angle + 180).remainder(dividingBy: 360)
+                    if angle < 0 {
+                        angle += 360
+                    }
+                }
+            }
+
+            var t = Matrix3x2(translation: Vector2(-refX, -refY)) * Matrix3x2(scale: Vector2(sx, sy))
+            if angle.abs() > 1e-6 {
+                t = t * Matrix3x2(rotation: angle * F32.pi / 180)
+            }
+
+            t = t * Matrix3x2(translation: Vector2(p.x, p.y))
+            var pushed: U8[>..] = []
+            pushTransform(&sink, t)
+            pushed.append(1)
+            if let r = clip {
+                sink.pushClip(Path2D.rect(r), rule: .NonZero)
+                pushed.append(2)
+            }
+
+            references += 1
+            applying.append(marker)
+            bases.append(uses.count)
+            children(&sink, marker, markerStyle)
+            _ = bases.removeLast()
+            _ = applying.removeLast()
+            references -= 1
+            popAll(&sink, pushed)
+        }
+    }
+
+    mutating fn fillPath<S: DrawingSink>(_ sink: inout S, _ path: Path2D, _ style: SvgStyle, _ bbox: RectF) {
+        paintArea(&sink, path, style.fill, style.fillOpacity, style, bbox, none)
+    }
+
+    /// The stroke of the style, none where it draws nothing.
+    fn strokeOf(_ style: SvgStyle) -> Stroke? {
+        let width = style.strokeWidth.resolved(relativeTo: diagonal, fontSize: style.fontSize)
+        if !(width > 0) {
+            return none
+        }
+
+        var dash: F32[>..] = []
+        var sum: F32 = 0
+        var valid = true
+        for l in style.dashArray {
+            let v = l.resolved(relativeTo: diagonal, fontSize: style.fontSize)
+            if v < 0 {
+                valid = false
+            }
+
+            dash.append(v)
+            sum += v
+        }
+
+        if !valid || !(sum > 0) {
+            dash = []
+        } else if dash.count % 2 == 1 {
+            dash.append(contentsOf: dash)
+        }
+
+        return Stroke(width: width, cap: style.lineCap, join: style.lineJoin, miterLimit: style.miterLimit, dash: dash, dashOffset: style.dashOffset.resolved(relativeTo: diagonal, fontSize: style.fontSize))
+    }
+
+    mutating fn strokePath<S: DrawingSink>(_ sink: inout S, _ path: Path2D, _ style: SvgStyle, _ bbox: RectF) {
+        if style.stroke == .Nothing {
+            return
+        }
+
+        guard let stroke = strokeOf(style) else { return }
+        paintArea(&sink, path, style.stroke, style.strokeOpacity, style, bbox, stroke)
+    }
+
+    /// Paints the path's inside, or its stroke where one is given, with
+    /// the paint, its alpha scaled by the opacity.
+    mutating fn paintArea<S: DrawingSink>(_ sink: inout S, _ path: Path2D, _ spec: SvgPaintSpec, _ opacity: F32, _ style: SvgStyle, _ bbox: RectF, _ stroke: Stroke?) {
+        let runs = stroke == none ? glyphRuns : []
+        glyphRuns = []
+        var color: Color? = none
+        match spec {
+            case .Nothing      => return
+            case .Solid(let c) => { color = c }
+            case .CurrentColor => { color = style.color }
+            case .Server(let id, let fallback, let current) => {
+                if let target = doc.ids[id] {
+                    let name = doc.nodes[target].name
+                    if name == "linearGradient" || name == "radialGradient" {
+                        if let paint = gradientPaint(target, bbox, opacity) {
+                            if runs.isEmpty {
+                                emit(&sink, path, paint, style, stroke)
+                            } else {
+                                emitGlyphs(&sink, runs, paint, style)
+                            }
+
+                            return
+                        }
+                    }
+
+                    if name == "pattern" && !patternFallsBack(target, bbox) {
+                        if !isCircular(painting, stroke == none ? "fill" : "stroke") {
+                            patternFill(&sink, target, path, style, bbox, opacity, stroke)
+                        }
+
+                        return
+                    }
+                }
+
+                color = current ? style.color : fallback
+            }
+            case .ContextFill => {
+                if let c = contexts.last {
+                    paintFromContext(&sink, path, c.fill, opacity, style, stroke)
+                }
+
+                return
+            }
+            case .ContextStroke => {
+                if let c = contexts.last {
+                    paintFromContext(&sink, path, c.stroke, opacity, style, stroke)
+                }
+
+                return
+            }
+        }
+
+        guard let c = color else { return }
+        if runs.isEmpty {
+            emit(&sink, path, .Solid(c.withAlpha(c.a * opacity)), style, stroke)
+        } else {
+            emitGlyphs(&sink, runs, .Solid(c.withAlpha(c.a * opacity)), style)
+        }
+    }
+
+    /// Paints with the context element's paint, as in its user space and
+    /// of its bounding box; its colour's alpha left out, as resvg leaves it.
+    mutating fn paintFromContext<S: DrawingSink>(_ sink: inout S, _ path: Path2D, _ context: SvgContextPaint, _ opacity: F32, _ style: SvgStyle, _ stroke: Stroke?) {
+        let here = ctm.inverted() ?? Matrix3x2.identity
+        let toHere = context.ctm * here
+        var color: Color? = none
+        match context.spec {
+            case .Solid(let c) => { color = c }
+            case .CurrentColor => { color = context.color }
+            case .Server(let id, let fallback, let current) => {
+                if let target = doc.ids[id] {
+                    let name = doc.nodes[target].name
+                    let box = context.box ?? RectF(x: 0, y: 0, width: 0, height: 0)
+                    if name == "linearGradient" || name == "radialGradient" {
+                        if let paint = gradientPaint(target, box, opacity) {
+                            emit(&sink, path, movedPaint(paint, toHere), style, stroke)
+                            return
+                        }
+                    }
+
+                    if name == "pattern" && context.box != none && !patternFallsBack(target, box) {
+                        patternFill(&sink, target, path, style, box, opacity, stroke, toHere)
+                        return
+                    }
+                }
+
+                color = current ? context.color : fallback
+            }
+            case _ => return
+        }
+
+        guard let c = color else { return }
+        emit(&sink, path, .Solid(c.withAlpha(opacity)), style, stroke)
+    }
+
+    mutating fn emit<S: DrawingSink>(_ sink: inout S, _ path: Path2D, _ paint: Paint, _ style: SvgStyle, _ stroke: Stroke?) {
+        if !style.antialias {
+            sink.setAntialias(false)
+        }
+
+        if let s = stroke {
+            sink.stroke(path, s, with: paint)
+        } else {
+            sink.fill(path, with: paint, rule: style.fillRule)
+        }
+
+        if !style.antialias {
+            sink.setAntialias(true)
+        }
+    }
+
+    // ---- Paint servers ----------------------------------------------------
+
+    /// The attribute of a gradient or a pattern, or of the one its `href`
+    /// names where it has none, and so on.
+    fn serverAttribute(_ index: Int, _ name: String) -> String? {
+        var at = index
+        var hops = 0
+        while hops < 16 {
+            if let v = prop(at, name) {
+                return v
+            }
+
+            guard let next = referenced(at) else { return none }
+            let kind = doc.nodes[next].name
+            let mine = doc.nodes[index].name
+            if mine == "pattern" ? kind != "pattern" : (kind != "linearGradient" && kind != "radialGradient") {
+                return none
+            }
+
+            // A gradient's geometry comes only from one of its own kind.
+            if kind != mine && gradientGeometry.contains(name) {
+                return none
+            }
+
+            at = next
+            hops += 1
+        }
+
+        return none
+    }
+
+    /// The element of the server or of one it refers to whose children are
+    /// those wanted (`stop`s, or a pattern's content).
+    fn serverChildren(_ index: Int, _ wanted: String?) -> Int {
+        var at = index
+        var hops = 0
+        while hops < 16 {
+            for c in doc.nodes[at].children {
+                let name = doc.nodes[c].name
+                if name != "" && (wanted == none || wanted == name) {
+                    return at
+                }
+            }
+
+            guard let next = referenced(at) else { return at }
+            if doc.nodes[next].name != doc.nodes[index].name && (wanted == none || (doc.nodes[next].name != "linearGradient" && doc.nodes[next].name != "radialGradient")) {
+                return at
+            }
+
+            at = next
+            hops += 1
+        }
+
+        return at
+    }
+
+    /// A coordinate of a server: a fraction of the box where its units are
+    /// the bounding box's, else a length of the viewport.
+    fn serverCoordinate(_ index: Int, _ name: String, _ fallback: String, _ boxUnits: Bool, _ axis: Int) -> F32 {
+        let text = serverAttribute(index, name) ?? fallback
+        if boxUnits {
+            return parseUnit(text) ?? (parseUnit(fallback) ?? 0)
+        }
+
+        guard let l = SvgLength.parse(text) ?? SvgLength.parse(fallback) else { return 0 }
+        let reference = axis == 0 ? viewport.width : (axis == 1 ? viewport.height : diagonal)
+        return l.resolved(relativeTo: reference)
+    }
+
+    /// The gradient's paint for a shape of the bounding box: none where it
+    /// paints nothing (no stops, or a box of no area in its units).
+    fn gradientPaint(_ index: Int, _ bbox: RectF, _ opacity: F32) -> Paint? {
+        let holder = serverChildren(index, "stop")
+        var stops: GradientStop[>..] = []
+        var last: F32 = 0
+        for c in doc.nodes[holder].children {
+            if doc.nodes[c].name != "stop" {
+                continue
+            }
+
+            var offset = clampUnit(parseUnit(prop(c, "offset") ?? "0") ?? 0)
+            if offset < last {
+                offset = last
+            }
+
+            last = offset
+            let style = styleOf(c)
+            var color = Color.black
+            if let v = prop(c, "stop-color") {
+                let t = v.trimmed()
+                if t == "currentColor" || t == "currentcolor" {
+                    color = style.color
+                } else if let parsed = Color.parse(t) {
+                    color = parsed
+                }
+            }
+
+            var alpha: F32 = 1
+            if let v = prop(c, "stop-opacity") {
+                alpha = clampUnit(parseUnit(v) ?? 1)
+            }
+
+            stops.append(GradientStop(offset, color.withAlpha(color.a * alpha * opacity)))
+        }
+
+        if stops.isEmpty {
+            return none
+        }
+
+        if stops.count == 1 {
+            return .Solid(stops[0].color)
+        }
+
+        let boxUnits = (serverAttribute(index, "gradientUnits") ?? "objectBoundingBox").trimmed() != "userSpaceOnUse"
+        var transform = Matrix3x2.identity
+        if let text = serverAttribute(index, "gradientTransform") {
+            if let m = parseTransform(text) {
+                if m.determinant != 0 && !m.determinant.isNaN {
+                    transform = withOrigin(index, m)
+                }
+            }
+        }
+
+        if boxUnits {
+            if !(bbox.width > 0) || !(bbox.height > 0) {
+                return none
+            }
+
+            transform = transform * Matrix3x2(bbox.width, 0, 0, bbox.height, bbox.x, bbox.y)
+        }
+
+        var spread = Spread.Pad
+        match (serverAttribute(index, "spreadMethod") ?? "pad").trimmed() {
+            case "reflect" => { spread = .Reflect }
+            case "repeat"  => { spread = .Repeat }
+            case _         => { }
+        }
+
+        if doc.nodes[index].name == "linearGradient" {
+            let x1 = serverCoordinate(index, "x1", "0%", boxUnits, 0)
+            let y1 = serverCoordinate(index, "y1", "0%", boxUnits, 1)
+            let x2 = serverCoordinate(index, "x2", "100%", boxUnits, 0)
+            let y2 = serverCoordinate(index, "y2", "0%", boxUnits, 1)
+            if x1 == x2 && y1 == y2 {
+                return .Solid(stops[stops.count - 1].color)
+            }
+
+            return .Linear(LinearGradient(from: PointF(x: x1, y: y1), to: PointF(x: x2, y: y2), stops: stops, spread: spread, transform: transform, interpolation: .Straight))
+        }
+
+        let cx = serverCoordinate(index, "cx", "50%", boxUnits, 0)
+        let cy = serverCoordinate(index, "cy", "50%", boxUnits, 1)
+        let r = serverCoordinate(index, "r", "50%", boxUnits, 2)
+        let fx = serverAttribute(index, "fx") != none ? serverCoordinate(index, "fx", "50%", boxUnits, 0) : cx
+        let fy = serverAttribute(index, "fy") != none ? serverCoordinate(index, "fy", "50%", boxUnits, 1) : cy
+        let fr = serverCoordinate(index, "fr", "0%", boxUnits, 2)
+        if !(r > 0) {
+            return .Solid(stops[stops.count - 1].color)
+        }
+
+        return .Radial(RadialGradient(center: PointF(x: cx, y: cy), radius: r, focus: PointF(x: fx, y: fy), focalRadius: fr.maximum(0), stops: stops, spread: spread, transform: transform, interpolation: .Straight))
+    }
+
+    /// Whether a paint naming the pattern takes its fallback colour, as
+    /// resvg has it: the pattern has no content, no area in its own units,
+    /// or is in the units of a bounding box the shape has none of.
+    fn patternFallsBack(_ index: Int, _ bbox: RectF) -> Bool {
+        let holder = serverChildren(index, none)
+        if !doc.nodes[holder].children.contains(where: { doc.nodes[$0].name != "" }) {
+            return true
+        }
+
+        let boxUnits = (serverAttribute(index, "patternUnits") ?? "objectBoundingBox").trimmed() != "userSpaceOnUse"
+        let w = serverCoordinate(index, "width", "0", boxUnits, 0)
+        let h = serverCoordinate(index, "height", "0", boxUnits, 1)
+        if !(w > 0) || !(h > 0) {
+            return true
+        }
+
+        return boxUnits && (!(bbox.width > 0) || !(bbox.height > 0))
+    }
+
+    /// Paints the path (or its stroke) with the pattern: its tiles, drawn
+    /// as they are, clipped to it, over all the path covers.
+    mutating fn patternFill<S: DrawingSink>(_ sink: inout S, _ index: Int, _ path: Path2D, _ style: SvgStyle, _ bbox: RectF, _ opacity: F32, _ stroke: Stroke?, _ outer: Matrix3x2 = Matrix3x2.identity) {
+        // A pattern drawn within itself paints nothing there.
+        if references >= options.maxNesting || applying.contains(index) {
+            return
+        }
+
+        let boxUnits = (serverAttribute(index, "patternUnits") ?? "objectBoundingBox").trimmed() != "userSpaceOnUse"
+        let contentBox = (serverAttribute(index, "patternContentUnits") ?? "userSpaceOnUse").trimmed() == "objectBoundingBox"
+        var x = serverCoordinate(index, "x", "0", boxUnits, 0)
+        var y = serverCoordinate(index, "y", "0", boxUnits, 1)
+        var w = serverCoordinate(index, "width", "0", boxUnits, 0)
+        var h = serverCoordinate(index, "height", "0", boxUnits, 1)
+        if boxUnits {
+            if !(bbox.width > 0) || !(bbox.height > 0) {
+                return
+            }
+
+            x = bbox.x + x * bbox.width
+            y = bbox.y + y * bbox.height
+            w *= bbox.width
+            h *= bbox.height
+        }
+
+        if !(w > 0) || !(h > 0) {
+            return
+        }
+
+        var transform = Matrix3x2.identity
+        if let text = serverAttribute(index, "patternTransform") {
+            if let m = parseTransform(text) {
+                if m.determinant != 0 && !m.determinant.isNaN {
+                    transform = withOrigin(index, m)
+                }
+            }
+        }
+
+        transform = transform * outer
+        guard let inverse = transform.inverted() else { return }
+        let area = path.isEmpty ? bbox : (stroke == none ? path.bounds : path.stroked(stroke!).bounds)
+        let covered = inverse.transform(area)
+        let i0 = ((covered.x - x) / w).floor()
+        let j0 = ((covered.y - y) / h).floor()
+        let i1 = ((covered.maxX - x) / w).ceiling()
+        let j1 = ((covered.maxY - y) / h).ceiling()
+        if !((i1 - i0) * (j1 - j0) <= 4096) {
+            return
+        }
+
+        var content = Matrix3x2.identity
+        if let text = serverAttribute(index, "viewBox") {
+            if let box = parseViewBox(text) {
+                content = parseAspect(serverAttribute(index, "preserveAspectRatio")).transform(from: box, to: RectF(x: 0, y: 0, width: w, height: h))
+            }
+        } else if contentBox {
+            content = Matrix3x2(bbox.width, 0, 0, bbox.height, 0, 0)
+        }
+
+        let holder = serverChildren(index, none)
+        let holderStyle = styleOf(holder)
+        if sink.drawsPixels() {
+            rasterPattern(&sink, index, holder, holderStyle, path, style, stroke, RectF(x: x, y: y, width: w, height: h), transform, content, opacity)
+            return
+        }
+
+        var pushed: U8[>..] = []
+        if let s = stroke {
+            sink.pushClip(path.stroked(s), rule: .NonZero)
+        } else {
+            sink.pushClip(path, rule: style.fillRule)
+        }
+
+        pushed.append(2)
+        if opacity < 1 {
+            sink.pushLayer(opacity: opacity, blend: .SourceOver)
+            pushed.append(3)
+        }
+
+        pushTransform(&sink, transform)
+        pushed.append(1)
+        references += 1
+        applying.append(index)
+        var j = j0
+        while j < j1 {
+            var i = i0
+            while i < i1 {
+                pushTransform(&sink, Matrix3x2(translation: Vector2(x + i * w, y + j * h)))
+                sink.pushClip(Path2D.rect(RectF(x: 0, y: 0, width: w, height: h)), rule: .NonZero)
+                pushTransform(&sink, content)
+                bases.append(uses.count)
+                children(&sink, holder, holderStyle)
+                _ = bases.removeLast()
+                popTransform(&sink)
+                sink.popClip()
+                popTransform(&sink)
+                i += 1
+            }
+
+            j += 1
+        }
+
+        _ = applying.removeLast()
+        references -= 1
+        popAll(&sink, pushed)
+    }
+
+    /// A pattern for a sink that makes pixels, drawn as resvg draws it: its
+    /// tile drawn once, as an image of a whole number of pixels a side at
+    /// the scale the sink draws it, and that image repeated, sampled
+    /// bicubically.
+    mutating fn rasterPattern<S: DrawingSink>(_ sink: inout S, _ index: Int, _ holder: Int, _ holderStyle: SvgStyle, _ path: Path2D, _ style: SvgStyle, _ stroke: Stroke?, _ tile: RectF, _ transform: Matrix3x2, _ content: Matrix3x2, _ opacity: F32) {
+        let total = transform * ctm
+        let rs = options.rasterScale
+        let scaleX = (total.m11 * total.m11 + total.m21 * total.m21).squareRoot() * rs
+        let scaleY = (total.m12 * total.m12 + total.m22 * total.m22).squareRoot() * rs
+        let fw = (tile.width * scaleX).rounded()
+        let fh = (tile.height * scaleY).rounded()
+        let limit = F32(options.imageLimits.maximumWidth < 16384 ? options.imageLimits.maximumWidth : 16384)
+        if !(fw >= 1) || !(fh >= 1) || fw > limit || fh > limit {
+            return
+        }
+
+        let iw = Int(fw)
+        let ih = Int(fh)
+        if iw * ih * 4 > options.imageLimits.maximumBytes {
+            return
+        }
+
+        let kx = fw / tile.width
+        let ky = fh / tile.height
+        var canvas = Canvas(width: iw, height: ih)
+        let saved = ctms
+        ctms = [Matrix3x2(scale: Vector2(1 / rs, 1 / rs))]
+        references += 1
+        applying.append(index)
+        pushTransform(&canvas, content * Matrix3x2(scale: Vector2(kx, ky)))
+        bases.append(uses.count)
+        children(&canvas, holder, holderStyle)
+        _ = bases.removeLast()
+        popTransform(&canvas)
+        _ = applying.removeLast()
+        references -= 1
+        ctms = saved
+        let place = Matrix3x2(scale: Vector2(1 / kx, 1 / ky)) * Matrix3x2(translation: Vector2(tile.x, tile.y)) * transform
+        let pattern = ImagePattern(canvas.premultipliedImage, filter: .Bicubic, spreadX: .Repeat, spreadY: .Repeat, transform: place)
+        if opacity < 1 {
+            sink.pushLayer(opacity: opacity, blend: .SourceOver)
+            emit(&sink, path, .Pattern(pattern), style, stroke)
+            sink.popLayer()
+        } else {
+            emit(&sink, path, .Pattern(pattern), style, stroke)
+        }
+    }
+
+    // ---- Clipping and masking ---------------------------------------------
+
+    /// The paths a clip path is made of, in its own coordinates, each with
+    /// its rule.
+    mutating fn clipPaths(_ index: Int) -> SvgClipEntry[>..] {
+        var found: SvgClipEntry[>..] = []
+        for c in doc.nodes[index].children {
+            let node = doc.nodes[c]
+            if node.name == "" {
+                continue
+            }
+
+            if let display = node.props["display"] {
+                if display.trimmed() == "none" {
+                    continue
+                }
+            }
+
+            var target = c
+            var shift = Matrix3x2.identity
+            let style = styleOf(c)
+            if node.name == "use" {
+                guard let t = referenced(c) else { continue }
+                target = t
+                shift = Matrix3x2(translation: Vector2(lengthX(c, "x", 0, style.fontSize), lengthY(c, "y", 0, style.fontSize)))
+            }
+
+            let targetStyle = target == c ? style : style.child(doc.nodes[target].props, diagonal)
+            if !targetStyle.visible {
+                continue
+            }
+
+            guard let own = transformOf(c) else { continue }
+            var t = own
+            if target != c {
+                guard let inner = transformOf(target) else { continue }
+                t = inner * shift * own
+            }
+
+            var clip: Int? = none
+            if isCircular(c, "clip-path") { } else if let v = node.props["clip-path"] {
+                if let (id, _) = parseUrl(v) {
+                    if let other = doc.ids[id] {
+                        if !applying.contains(other) {
+                            if doc.nodes[other].name != "clipPath" {
+                                continue
+                            }
+
+                            clip = other
+                        }
+                    }
+                }
+            }
+
+            if doc.nodes[target].name == "text" {
+                let outline = textOutline(target, targetStyle)
+                if !outline.isEmpty {
+                    found.append(SvgClipEntry(path: outline, transform: t, rule: .NonZero, clip: clip))
+                }
+
+                continue
+            }
+
+            if let path = shapePath(target, targetStyle) {
+                found.append(SvgClipEntry(path: path, transform: t, rule: targetStyle.clipRule, clip: clip))
+            }
+        }
+
+        return found
+    }
+
+    /// Pushes the clip path for an element of the bounding box; false
+    /// where nothing of it is drawn.
+    mutating fn pushClipPath<S: DrawingSink>(_ sink: inout S, _ index: Int, _ bbox: RectF?, _ pushed: inout U8[>..]) -> Bool {
+        if references >= options.maxNesting {
+            return false
+        }
+
+        var t = transformOf(index) ?? Matrix3x2(0, 0, 0, 0, 0, 0)
+        if (prop(index, "clipPathUnits") ?? "").trimmed() == "objectBoundingBox" {
+            guard let box = bbox else { return false }
+            if !(box.width > 0) || !(box.height > 0) {
+                return false
+            }
+
+            t = Matrix3x2(box.width, 0, 0, box.height, box.x, box.y) * t
+        }
+
+        applying.append(index)
+        references += 1
+        let ok = clipPathContent(&sink, index, bbox, t, &pushed)
+        references -= 1
+        _ = applying.removeLast()
+        return ok
+    }
+
+    /// The clip path's own `clip-path` and its children, pushed.
+    mutating fn clipPathContent<S: DrawingSink>(_ sink: inout S, _ index: Int, _ bbox: RectF?, _ t: Matrix3x2, _ pushed: inout U8[>..]) -> Bool {
+        bases.append(uses.count)
+        defer {
+            _ = bases.removeLast()
+        }
+
+        if isCircular(index, "clip-path") { } else if let v = prop(index, "clip-path") {
+            if let (id, _) = parseUrl(v) {
+                if let target = doc.ids[id] {
+                    if !applying.contains(target) {
+                        if doc.nodes[target].name != "clipPath" || !pushClipPath(&sink, target, bbox, &pushed) {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+
+        let entries = clipPaths(index)
+        var clipped = false
+        for e in entries {
+            if e.clip != none {
+                clipped = true
+            }
+        }
+
+        if entries.count == 1 && !clipped {
+            sink.pushClip(entries[0].path.transformed(by: entries[0].transform * t), rule: entries[0].rule)
+            pushed.append(2)
+            return true
+        }
+
+        if entries.isEmpty {
+            sink.pushClip(Path2D(), rule: .NonZero)
+            pushed.append(2)
+            return true
+        }
+
+        sink.pushMask(.Alpha)
+        for e in entries {
+            guard let c = e.clip else {
+                sink.fill(e.path.transformed(by: e.transform * t), with: .Solid(Color.white), rule: e.rule)
+                continue
+            }
+
+            // A child's own clip path is in the child's user space.
+            sink.pushTransform(e.transform * t)
+            var inner: U8[>..] = []
+            if pushClipPath(&sink, c, e.path.bounds, &inner) {
+                sink.fill(e.path, with: .Solid(Color.white), rule: e.rule)
+            }
+
+            popAll(&sink, inner)
+            sink.popTransform()
+        }
+
+        sink.beginMaskedContent()
+        pushed.append(4)
+        return true
+    }
+
+    /// Pushes the mask for an element of the bounding box: its content
+    /// drawn within its region; false where nothing of it is drawn.
+    mutating fn pushMask<S: DrawingSink>(_ sink: inout S, _ index: Int, _ bbox: RectF?, _ pushed: inout U8[>..]) -> Bool {
+        if references >= options.maxNesting {
+            return false
+        }
+
+        let boxUnits = (prop(index, "maskUnits") ?? "objectBoundingBox").trimmed() != "userSpaceOnUse"
+        let contentBox = (prop(index, "maskContentUnits") ?? "").trimmed() == "objectBoundingBox"
+        var x = serverCoordinate(index, "x", "-10%", boxUnits, 0)
+        var y = serverCoordinate(index, "y", "-10%", boxUnits, 1)
+        var w = serverCoordinate(index, "width", "120%", boxUnits, 0)
+        var h = serverCoordinate(index, "height", "120%", boxUnits, 1)
+        if boxUnits || contentBox {
+            guard let box = bbox else { return false }
+            if !(box.width > 0) || !(box.height > 0) {
+                return false
+            }
+
+            if boxUnits {
+                x = box.x + x * box.width
+                y = box.y + y * box.height
+                w *= box.width
+                h *= box.height
+            }
+        }
+
+        if !(w > 0) || !(h > 0) {
+            return false
+        }
+
+        let kind: MaskKind = (prop(index, "mask-type") ?? "").trimmed() == "alpha" ? .Alpha : .Luminance
+        sink.pushMask(kind)
+        sink.pushClip(Path2D.rect(RectF(x: x, y: y, width: w, height: h)), rule: .NonZero)
+        references += 1
+        applying.append(index)
+        var inner: U8[>..] = []
+        var drawsAny = true
+        // A mask's own `mask` that closes a cycle is ignored, as resvg
+        // ignores it.
+        if let v = isCircular(index, "mask") ? none : prop(index, "mask") {
+            if let (id, _) = parseUrl(v) {
+                if let target = doc.ids[id] {
+                    if !applying.contains(target) {
+                        drawsAny = doc.nodes[target].name == "mask" && pushMask(&sink, target, bbox, &inner)
+                    }
+                }
+            }
+        }
+
+        if drawsAny {
+            var content: U8[>..] = []
+            if contentBox {
+                let box = bbox!
+                pushTransform(&sink, Matrix3x2(box.width, 0, 0, box.height, box.x, box.y))
+                content.append(1)
+            }
+
+            bases.append(uses.count)
+            children(&sink, index, styleOf(index))
+            _ = bases.removeLast()
+            popAll(&sink, content)
+        }
+
+        popAll(&sink, inner)
+        _ = applying.removeLast()
+        references -= 1
+        sink.popClip()
+        sink.beginMaskedContent()
+        pushed.append(4)
+        return true
+    }
+
+    // ---- Bounding boxes ---------------------------------------------------
+
+    /// The element's bounding box in its user space (its own transform
+    /// not applied): of its geometry, strokes left out; none for one of no
+    /// geometry.
+    mutating fn boundingBox(_ index: Int, _ style: SvgStyle) -> RectF? {
+        let node = doc.nodes[index]
+        match node.name {
+            case "g", "a", "svg", "switch", "symbol", "clipPath", "mask", "pattern" => {
+                var box: RectF? = none
+                for c in node.children {
+                    let child = doc.nodes[c]
+                    if child.name == "" || isNeverRendered(child.name) {
+                        continue
+                    }
+
+                    if let display = child.props["display"] {
+                        if display.trimmed() == "none" {
+                            continue
+                        }
+                    }
+
+                    guard let t = transformOf(c) else { continue }
+                    if let b = boundingBox(c, style.child(child.props, diagonal)) {
+                        let moved = t.transform(b)
+                        box = box == none ? moved : box!.union(moved)
+                    }
+                }
+
+                return box
+            }
+            case "use" => {
+                guard let target = referenced(index) else { return none }
+                if uses.count >= options.maxNesting || uses.contains(index) {
+                    return none
+                }
+
+                uses.append(index)
+                let shift = Matrix3x2(translation: Vector2(lengthX(index, "x", 0, style.fontSize), lengthY(index, "y", 0, style.fontSize)))
+                let inner = transformOf(target) ?? Matrix3x2.identity
+                let b = boundingBox(target, style.child(doc.nodes[target].props, diagonal))
+                uses.removeLast()
+                guard let found = b else { return none }
+                return (inner * shift).transform(found)
+            }
+            case "image" => {
+                let w = lengthX(index, "width", 0, style.fontSize)
+                let h = lengthY(index, "height", 0, style.fontSize)
+                return RectF(x: lengthX(index, "x", 0, style.fontSize), y: lengthY(index, "y", 0, style.fontSize), width: w.maximum(0), height: h.maximum(0))
+            }
+            case "text" => return textBox(index, style)
+            case _ => {
+                guard let path = shapePath(index, style) else { return none }
+                return path.bounds
+            }
+        }
+    }
+}
+
+/// Whether the element is one SVG draws (or groups what it draws).
+fn isGraphic(_ name: String) -> Bool => graphicElements.contains(name)
+
+let graphicElements = ["g", "a", "svg", "switch", "use", "image", "text", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "foreignObject"]
+
+/// A shape of a clip path: its path in its own user space, what moves it
+/// to the clip path's, its rule and the clip path clipping it.
+struct SvgClipEntry {
+    var path: Path2D
+    var transform: Matrix3x2
+    var rule: FillRule
+    var clip: Int?
+}
+
+/// The blend mode of a `mix-blend-mode` value; source-over for `normal`,
+/// for the non-separable modes (`hue`, `saturation`, `color`,
+/// `luminosity`), which `BlendMode` has not, and for what is not one.
+fn blendModeOf(_ name: String) -> BlendMode {
+    return match name {
+        case "multiply"     => .Multiply
+        case "screen"       => .Screen
+        case "overlay"      => .Overlay
+        case "darken"       => .Darken
+        case "lighten"      => .Lighten
+        case "color-dodge"  => .ColorDodge
+        case "color-burn"   => .ColorBurn
+        case "hard-light"   => .HardLight
+        case "soft-light"   => .SoftLight
+        case "difference"   => .Difference
+        case "exclusion"    => .Exclusion
+        case "hue"          => .Hue
+        case "saturation"   => .Saturation
+        case "color"        => .Color
+        case "luminosity"   => .Luminosity
+        case "plus-lighter" => .Lighter
+        case _              => .SourceOver
+    }
+}
+
+/// A segment of a path as markers see it: 0 a move, 1 a line, 2 a cubic
+/// (a quadratic raised to one), 3 a close; its control points and end.
+struct SvgSegment {
+    var kind: Int
+    var c1: PointF = PointF.zero
+    var c2: PointF = PointF.zero
+    var p: PointF = PointF.zero
+}
+
+/// The paint a context element gives: what it paints with, its colour, its
+/// user space and its bounding box (none where it has no area).
+struct SvgContextPaint {
+    var spec: SvgPaintSpec
+    var color: Color
+    var ctm: Matrix3x2
+    var box: RectF?
+}
+
+/// A context element's fill and stroke.
+struct SvgPaintContext {
+    var fill: SvgContextPaint
+    var stroke: SvgContextPaint
+}
+
+/// The path's segments, its quadratics raised to cubics.
+fn markerSegments(_ path: Path2D) -> SvgSegment[>..] {
+    var found: SvgSegment[>..] = []
+    var previous = PointF.zero
+    var start = PointF.zero
+    for e in path.steps {
+        match e {
+            case .MoveTo(let p) => {
+                found.append(SvgSegment(kind: 0, p: p))
+                previous = p
+                start = p
+            }
+            case .LineTo(let p) => {
+                found.append(SvgSegment(kind: 1, p: p))
+                previous = p
+            }
+            case .QuadTo(let c, let p) => {
+                let c1 = PointF(x: (previous.x + 2 * c.x) / 3, y: (previous.y + 2 * c.y) / 3)
+                let c2 = PointF(x: (p.x + 2 * c.x) / 3, y: (p.y + 2 * c.y) / 3)
+                found.append(SvgSegment(kind: 2, c1: c1, c2: c2, p: p))
+                previous = p
+            }
+            case .CubicTo(let c1, let c2, let p) => {
+                found.append(SvgSegment(kind: 2, c1: c1, c2: c2, p: p))
+                previous = p
+            }
+            case .Close => {
+                found.append(SvgSegment(kind: 3))
+                previous = start
+            }
+        }
+    }
+
+    return found
+}
+
+/// Where the subpath of the segment before the index starts.
+fn subpathStart(_ segments: SvgSegment[>..], _ index: Int) -> PointF {
+    var i = index - 1
+    while i >= 0 {
+        if segments[i].kind == 0 {
+            return segments[i].p
+        }
+
+        i -= 1
+    }
+
+    return PointF.zero
+}
+
+/// The vertex before the index.
+fn previousVertex(_ segments: SvgSegment[>..], _ index: Int) -> PointF {
+    let s = segments[index - 1]
+    return s.kind == 3 ? subpathStart(segments, index) : s.p
+}
+
+/// Whether two coordinates are the same, to a few units in the last place.
+fn nearlyEqual(_ a: F32, _ b: F32) -> Bool => (a - b).abs() <= 4 * F32.epsilon * a.abs().maximum(b.abs()).maximum(1)
+
+fn nearlyEqual(_ a: PointF, _ b: PointF) -> Bool => nearlyEqual(a.x, b.x) && nearlyEqual(a.y, b.y)
+
+/// The angle a marker at the vertex of the index turns to, in degrees, as
+/// resvg computes it: the bisector of the directions in and out.
+fn vertexAngle(_ s: SvgSegment[>..], _ i: Int) -> F32 {
+    let last = s.count - 1
+    if i == 0 {
+        let a = s[0]
+        let b = s[1]
+        if a.kind != 0 {
+            return 0
+        }
+
+        if b.kind == 1 {
+            return lineAngle(a.p, b.p)
+        }
+
+        if b.kind == 2 {
+            return nearlyEqual(a.p, b.c1) ? lineAngle(a.p, b.p) : lineAngle(a.p, b.c1)
+        }
+
+        return 0
+    }
+
+    if i == last {
+        let a = s[i - 1]
+        let b = s[i]
+        if b.kind == 1 {
+            return lineAngle(previousVertex(s, i), b.p)
+        }
+
+        if b.kind == 2 {
+            return nearlyEqual(b.c2, b.p) ? lineAngle(b.c1, b.p) : lineAngle(b.c2, b.p)
+        }
+
+        if b.kind == 3 {
+            let next = subpathStart(s, i)
+            if a.kind == 1 {
+                return lineAngle(a.p, next)
+            }
+
+            if a.kind == 2 {
+                let prev = previousVertex(s, i)
+                return curvesAngle(prev, a.c2, a.p, next, next)
+            }
+        }
+
+        return 0
+    }
+
+    let a = s[i]
+    let b = s[i + 1]
+    if a.kind == 0 {
+        if b.kind == 1 {
+            return lineAngle(a.p, b.p)
+        }
+
+        return b.kind == 2 ? lineAngle(a.p, b.c1) : 0
+    }
+
+    if a.kind == 3 {
+        return 0
+    }
+
+    let prev = previousVertex(s, i)
+    if b.kind == 0 {
+        if a.kind == 2 && !nearlyEqual(a.p, a.c2) {
+            return lineAngle(a.c2, a.p)
+        }
+
+        return lineAngle(prev, a.p)
+    }
+
+    if b.kind == 3 {
+        let next = subpathStart(s, i)
+        return a.kind == 1 ? angleBetween(prev, a.p, a.p, next) : lineAngle(prev, next)
+    }
+
+    if a.kind == 1 && b.kind == 1 {
+        return angleBetween(prev, a.p, a.p, b.p)
+    }
+
+    if a.kind == 2 && b.kind == 2 {
+        return curvesAngle(prev, a.c2, a.p, b.c1, b.p)
+    }
+
+    if a.kind == 1 {
+        return curvesAngle(prev, prev, a.p, b.c1, b.p)
+    }
+
+    return curvesAngle(prev, a.c2, a.p, b.p, b.p)
+}
+
+fn lineAngle(_ a: PointF, _ b: PointF) -> F32 => angleBetween(a, b, a, b)
+
+/// The angle at a vertex between curves: of the control points about it,
+/// or of the vertices where a control point is on it.
+fn curvesAngle(_ prev: PointF, _ c1: PointF, _ p: PointF, _ c2: PointF, _ next: PointF) -> F32 {
+    if nearlyEqual(c1, p) {
+        return angleBetween(prev, p, p, c2)
+    }
+
+    if nearlyEqual(p, c2) {
+        return angleBetween(c1, p, p, next)
+    }
+
+    return angleBetween(c1, p, p, c2)
+}
+
+/// The bisector of the direction from a to b and that from c to d, in
+/// degrees from 0 to 360.
+fn angleBetween(_ a: PointF, _ b: PointF, _ c: PointF, _ d: PointF) -> F32 {
+    let inAngle = directionOf(b.x - a.x, b.y - a.y)
+    let outAngle = directionOf(d.x - c.x, d.y - c.y)
+    let half = (outAngle - inAngle) * 0.5
+    var angle = inAngle + half
+    if half.abs() > F32.pi / 2 {
+        angle -= F32.pi
+    }
+
+    return normalizedRadians(angle) * 180 / F32.pi
+}
+
+fn directionOf(_ x: F32, _ y: F32) -> F32 {
+    let r = F32.atan2(y: y, x: x)
+    return r.isNaN ? 0 : normalizedRadians(r)
+}
+
+fn normalizedRadians(_ r: F32) -> F32 {
+    let v = r.truncatingRemainder(dividingBy: 2 * F32.pi)
+    return v < 0 ? v + 2 * F32.pi : v
+}
+
+/// An angle (`deg`, `grad`, `rad`, `turn` or none, which is degrees), in
+/// degrees; none where it is not one.
+fn parseAngle(_ text: String) -> F32? {
+    let t = text.trimmed()
+    let units = ["deg", "grad", "rad", "turn"]
+    let factors: F32[4] = [1, 0.9, 180 / F32.pi, 360]
+    var number = t
+    var factor: F32 = 1
+    for k in 0..<4 {
+        if t.hasSuffix(units[k]) {
+            let bytes = t.utf8Bytes()
+            number = String.fromUtf8Lossy(bytes[0..<(bytes.count - units[k].utf8Bytes().count)])
+            factor = factors[k]
+            break
+        }
+    }
+
+    let n = parseNumbers(number)
+    if n.count != 1 {
+        return none
+    }
+
+    return n[0] * factor
+}
+
+/// The paint, its coordinates moved by the transform after its own.
+fn movedPaint(_ paint: Paint, _ m: Matrix3x2) -> Paint {
+    match paint {
+        case .Solid(_) => return paint
+        case .Linear(var g) => {
+            g.transform = g.transform * m
+            return .Linear(g)
+        }
+        case .Radial(var g) => {
+            g.transform = g.transform * m
+            return .Radial(g)
+        }
+        case .Conic(var g) => {
+            g.transform = g.transform * m
+            return .Conic(g)
+        }
+        case .Pattern(var p) => {
+            p.transform = p.transform * m
+            return .Pattern(p)
+        }
+    }
+}
+
+/// Whether the paint is a paint server's.
+fn isServer(_ spec: SvgPaintSpec) -> Bool {
+    match spec {
+        case .Server(_, _, _) => return true
+        case _                => return false
+    }
+}

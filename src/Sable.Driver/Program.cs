@@ -124,13 +124,37 @@ if (errors is not null) {
     Console.SetError(TextWriter.Synchronized(errors));
 }
 
+// '--deny-warnings' (#580), from anywhere before '--', in the commands that
+// take it: standard error's warnings counted, as written, before colour or
+// JSON changes them; any there were fail a command that would have succeeded.
+var arguments = rest[1..];
+WarningCounter? counter = null;
+if (command.TakesDenyWarnings) {
+    var end = Array.IndexOf(arguments, "--") is var dashes and >= 0 ? dashes : arguments.Length;
+    if (Array.IndexOf(arguments, "--deny-warnings", 0, end) >= 0) {
+        arguments = [..arguments[..end].Where(static a => a != "--deny-warnings"), ..arguments[end..]];
+        counter = new WarningCounter(Console.Error);
+        Console.SetError(TextWriter.Synchronized(counter));
+    }
+}
+
+WarningCounter.Current = counter;
+
 if (options.Verbosity == Verbosity.Verbose) {
     NativeBuild.CommandLog = Console.Error;
 }
 
 try {
-    return command.Run(rest[1..]);
+    var code = command.Run(arguments);
+    if (code == 0 && counter is { Count: > 0 and var count }) {
+        Console.Error.WriteLine(WarningCounter.Denied(count));
+        return 1;
+    }
+
+    return code;
 } finally {
+    WarningCounter.Current = null;
+    Console.Error.Flush();
     output?.Flush();
     errors?.Flush();
     Console.SetOut(standardOutput);

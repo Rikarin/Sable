@@ -58,17 +58,19 @@ public sealed class MobileTests {
     // ---- Triples ---------------------------------------------------------------
 
     [Theory]
-    [InlineData("arm64-apple-ios-simulator", "ios", true, "arm64-apple-ios17.0-simulator", NativePlatform.MacOS)]
-    [InlineData("arm64-apple-ios16.4-simulator", "ios", true, "arm64-apple-ios16.4-simulator", NativePlatform.MacOS)]
-    [InlineData("aarch64-apple-ios", "ios", false, "aarch64-apple-ios17.0", NativePlatform.MacOS)]
-    [InlineData("aarch64-apple-ios18.0", "ios", false, "aarch64-apple-ios18.0", NativePlatform.MacOS)]
-    [InlineData("aarch64-linux-android", "android", false, "aarch64-linux-android28", NativePlatform.Linux)]
-    [InlineData("aarch64-unknown-linux-android34", "android", false, "aarch64-unknown-linux-android34", NativePlatform.Linux)]
-    public void APhonesTripleNamesItsSystemAndVersion(string triple, string os, bool simulator, string versioned, NativePlatform family) {
+    [InlineData("arm64-apple-ios-simulator", "ios", "arm64", true, "arm64-apple-ios17.0-simulator", NativePlatform.MacOS)]
+    [InlineData("arm64-apple-ios16.4-simulator", "ios", "arm64", true, "arm64-apple-ios16.4-simulator", NativePlatform.MacOS)]
+    [InlineData("aarch64-apple-ios", "ios", "arm64", false, "aarch64-apple-ios17.0", NativePlatform.MacOS)]
+    [InlineData("aarch64-apple-ios18.0", "ios", "arm64", false, "aarch64-apple-ios18.0", NativePlatform.MacOS)]
+    [InlineData("aarch64-linux-android", "android", "arm64", false, "aarch64-linux-android28", NativePlatform.Linux)]
+    [InlineData("aarch64-unknown-linux-android34", "android", "arm64", false, "aarch64-unknown-linux-android34", NativePlatform.Linux)]
+    [InlineData("x86_64-linux-android", "android", "x86_64", false, "x86_64-linux-android28", NativePlatform.Linux)]
+    [InlineData("x86_64-linux-android35", "android", "x86_64", false, "x86_64-linux-android35", NativePlatform.Linux)]
+    public void APhonesTripleNamesItsSystemAndVersion(string triple, string os, string arch, bool simulator, string versioned, NativePlatform family) {
         var target = NativeTarget.Parse(triple, out var error);
         Assert.True(target is not null, error);
         Assert.Equal(os, target.Os);
-        Assert.Equal("arm64", target.Arch);
+        Assert.Equal(arch, target.Arch);
         Assert.Equal(simulator, target.IsSimulator);
         Assert.Equal(versioned, target.Triple);
         Assert.Equal(family, target.Family);
@@ -78,12 +80,13 @@ public sealed class MobileTests {
         Assert.Equal(target.MinimumOs, Pipeline.ParseOptionsFor(false, target).MinimumOsVersion);
     }
 
-    [Theory]
-    [InlineData("x86_64-apple-ios-simulator")]
-    [InlineData("x86_64-linux-android")]
-    public void APhoneIsBuiltForOnArm64Alone(string triple) {
-        Assert.Null(NativeTarget.Parse(triple, out var error));
+    /// <summary>iOS is built for arm64 alone; Android for x86_64 too, its emulator's on an x86-64 host.</summary>
+    [Fact]
+    public void AnIphoneIsBuiltForOnArm64Alone() {
+        Assert.Null(NativeTarget.Parse("x86_64-apple-ios-simulator", out var error));
         Assert.Contains("on arm64 (aarch64) alone", error, StringComparison.Ordinal);
+        Assert.Null(NativeTarget.Parse("wasm32-linux-android", out error));
+        Assert.Contains("pairs wasm32 with android", error, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -143,6 +146,8 @@ public sealed class MobileTests {
         Assert.Contains("<string>iPhoneSimulator</string>", plist, StringComparison.Ordinal);
         Assert.Contains("<string>iPhoneOS</string>", DeviceRun.InfoPlist("tool", "dev.sable.tool", NativeTarget.Of("aarch64-apple-ios")), StringComparison.Ordinal);
         Assert.Equal("'it'\\''s'", DeviceRun.ShellQuote("it's"));
+        Assert.Equal("arm64-v8a", DeviceRun.AndroidAbi(Android));
+        Assert.Equal("x86_64", DeviceRun.AndroidAbi(NativeTarget.Of("x86_64-linux-android")));
     }
 
     // ---- Run where they run ----------------------------------------------------------
@@ -179,15 +184,18 @@ public sealed class MobileTests {
         }
     }
 
+    /// <summary>Built for the device's own ABI: arm64 for a phone, x86_64 for the emulator on an x86-64 host.</summary>
     [Fact]
     public void AProgramRunsOnAnAndroidDevice() {
-        if (!CanRun(Android, "android", () => DeviceRun.Adb() is { } adb && DeviceRun.AndroidDevice(adb) is not null)) {
+        var target = DeviceRun.Adb() is { } adb && DeviceRun.AndroidDevice(adb) is { } serial
+            && DeviceRun.AndroidAbis(adb, serial) is ["x86_64", ..] ? NativeTarget.Of("x86_64-linux-android") : Android;
+        if (!CanRun(target, "android", () => DeviceRun.Adb() is { } found && DeviceRun.AndroidDevice(found) is not null)) {
             return;
         }
 
-        var (stdout, stderr, exitCode) = BuildAndRun(Android, ["3"]);
+        var (stdout, stderr, exitCode) = BuildAndRun(target, ["3"]);
         Assert.True(exitCode == 3, $"exit {exitCode}: {stderr}");
-        Assert.Equal("7 true android android arm64 2\n", stdout);
+        Assert.Equal($"7 true android android {target.Arch} 2\n", stdout);
     }
 
     /// <summary>

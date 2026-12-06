@@ -1,0 +1,1609 @@
+module Sable.Drawing
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A filter primitive's input: the source, its alpha, or (0 and up) the
+/// result of an earlier primitive of the same filter.
+let feSourceGraphic = -1
+let feSourceAlpha = -2
+
+/// `feComponentTransfer`'s function of a channel: `kind` 0 identity, 1 a
+/// table, 2 discrete, 3 linear, 4 gamma.
+struct FeTransfer {
+    var kind: Int = 0
+    var values: F32[>..] = []
+    var slope: F32 = 1
+    var intercept: F32 = 0
+    var amplitude: F32 = 1
+    var exponent: F32 = 1
+    var offset: F32 = 0
+}
+
+/// The light of `feDiffuseLighting` and `feSpecularLighting`: `kind` 0 a
+/// distant light, 1 a point, 2 a spot.
+struct FeLight {
+    var kind: Int = 0
+    var azimuth: F32 = 0
+    var elevation: F32 = 0
+    var x: F32 = 0
+    var y: F32 = 0
+    var z: F32 = 0
+    var atX: F32 = 0
+    var atY: F32 = 0
+    var atZ: F32 = 0
+    var exponent: F32 = 1
+    var cone: F32? = none
+}
+
+/// A primitive as resvg reads it: its subregion and its lengths in user
+/// space, its inputs resolved. What `numbers`, `ints`, `op` and `flag` hold
+/// depends on the primitive (`filterPrimitive`).
+struct FePrimitive {
+    var name: String
+    var node: Int = -1
+    var rect: RectF = RectF.zero
+    var linear: Bool = true
+    var result: String = ""
+    var inputs: Int[>..] = []
+    var numbers: F32[>..] = []
+    var ints: Int[>..] = []
+    var color: Rgba8 = Rgba8(r: 0, g: 0, b: 0, a: 0)
+    var mode: BlendMode = .SourceOver
+    var op: String = ""
+    var matrix: F32[>..] = []
+    var transfers: FeTransfer[>..] = []
+    var light: FeLight = FeLight()
+    var flag: Bool = false
+}
+
+/// A filter: its region in user space and its primitives.
+struct FeFilter {
+    var rect: RectF
+    var primitives: FePrimitive[>..]
+}
+
+/// An item of a `filter` list: `url` and the id, or a filter function and
+/// what it was given.
+struct FeItem {
+    var name: String
+    var link: String = ""
+    var numbers: F32[>..] = []
+    var lengths: SvgLength[>..] = []
+    var color: Color? = none
+}
+
+/// A primitive that draws nothing: what resvg puts for one it cannot read.
+fn feNothing() -> FePrimitive => FePrimitive(name: "feFlood")
+
+/// The items of a `filter` value, as svgtypes reads them: none where the
+/// list is in error (and so is ignored as a whole).
+fn feFilterItems(_ text: String) -> FeItem[>..]? {
+    let b = text.utf8Bytes()
+    var r = PathDataReader(bytes: b)
+    var items: FeItem[>..] = []
+    while true {
+        r.skipWhite()
+        if r.at >= b.count {
+            return items
+        }
+
+        if feStartsWith(b, r.at, "none") {
+            r.at += 4
+            r.skipWhite()
+            return r.at >= b.count ? items : none
+        }
+
+        let nameStart = r.at
+        while r.at < b.count && feIdentByte(b[r.at]) {
+            r.at += 1
+        }
+
+        let name = String.fromUtf8Lossy(b[nameStart..<r.at])
+
+        r.skipWhite()
+        if r.at >= b.count || b[r.at] != 0x28 {
+            return none
+        }
+
+        r.at += 1
+        r.skipWhite()
+        var item = FeItem(name: name)
+        let closed = r.at < b.count && b[r.at] == 0x29
+        match name {
+            case "url" => {
+                if r.at >= b.count || b[r.at] != 0x23 {
+                    return none
+                }
+
+                r.at += 1
+                let start = r.at
+                while r.at < b.count && b[r.at] != 0x20 && b[r.at] != 0x29 {
+                    r.at += 1
+                }
+
+                if r.at == start {
+                    return none
+                }
+
+                item.link = String.fromUtf8Lossy(b[start..<r.at])
+            }
+            case "blur" => {
+                if closed {
+                    item.lengths.append(SvgLength(0))
+                } else {
+                    guard let l = r.length() else { return none }
+                    if l.value < 0 || l.unit == .Percent {
+                        return none
+                    }
+
+                    item.lengths.append(l)
+                }
+            }
+            case "drop-shadow" => {
+                if closed {
+                    return none
+                }
+
+                var current = false
+                var colored = false
+                if let (c, isCurrent) = feColorToken(&r) {
+                    item.color = c
+                    current = isCurrent
+                    colored = !isCurrent
+                    r.skipWhite()
+                }
+
+                for _ in 0..<2 {
+                    // svgtypes reads no comma between them (a number would
+                    // skip it).
+                    if r.at < b.count && b[r.at] == 0x2C {
+                        return none
+                    }
+
+                    guard let l = r.length() else { return none }
+                    if l.unit == .Percent {
+                        return none
+                    }
+
+                    item.lengths.append(l)
+                    r.skipWhite()
+                }
+
+                let at = r.at
+                if r.at < b.count && b[r.at] == 0x2C {
+                    return none
+                }
+
+                if let l = r.length() {
+                    if l.value < 0 || l.unit == .Percent {
+                        r.at = at
+                    } else {
+                        item.lengths.append(l)
+                        r.skipWhite()
+                    }
+                } else {
+                    r.at = at
+                }
+
+                if !colored && !current {
+                    if let (c, _) = feColorToken(&r) {
+                        item.color = c
+                    }
+                }
+            }
+            case "hue-rotate" => {
+                if closed {
+                    item.numbers.append(0)
+                } else {
+                    guard let n = r.number() else { return none }
+                    var degrees = n
+                    if feStartsWith(b, r.at, "deg") {
+                        r.at += 3
+                    } else if feStartsWith(b, r.at, "grad") {
+                        r.at += 4
+                        degrees = n * 0.9
+                    } else if feStartsWith(b, r.at, "rad") {
+                        r.at += 3
+                        degrees = n * 180 / F32.pi
+                    } else if feStartsWith(b, r.at, "turn") {
+                        r.at += 4
+                        degrees = n * 360
+                    } else if n != 0 {
+                        return none
+                    }
+
+                    item.numbers.append(degrees)
+                }
+            }
+            case "brightness", "contrast", "grayscale", "invert", "opacity", "saturate", "sepia" => {
+                if closed {
+                    item.numbers.append(1)
+                } else {
+                    guard var n = r.number() else { return none }
+                    if r.at < b.count && b[r.at] == 0x25 {
+                        r.at += 1
+                        n /= 100
+                    }
+
+                    if n < 0 || (n == 0 && 1 / n < 0) {
+                        return none
+                    }
+
+                    item.numbers.append(n)
+                }
+            }
+            case _ => return none
+        }
+
+        r.skipWhite()
+        if r.at >= b.count || b[r.at] != 0x29 {
+            return none
+        }
+
+        r.at += 1
+        items.append(item)
+    }
+}
+
+/// Whether the bytes have the text at the offset.
+fn feStartsWith(_ b: U8[>..], _ at: Int, _ text: String) -> Bool {
+    let t = text.utf8Bytes()
+    if at + t.count > b.count {
+        return false
+    }
+
+    for i in 0..<t.count {
+        if b[at + i] != t[i] {
+            return false
+        }
+    }
+
+    return true
+}
+
+/// A byte of an ASCII identifier: a letter, a digit, `-` or `_`.
+fn feIdentByte(_ c: U8) -> Bool => (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || (c >= 0x30 && c <= 0x39) || c == 0x2D || c == 0x5F
+
+/// A colour at the reader, and whether it is `currentColor` (none then):
+/// nothing read where there is none.
+fn feColorToken(_ r: inout PathDataReader) -> (Color?, Bool)? {
+    let b = r.bytes
+    let start = r.at
+    if start >= b.count {
+        return none
+    }
+
+    var end = start
+    if b[end] == 0x23 {
+        end += 1
+        while end < b.count && feIdentByte(b[end]) {
+            end += 1
+        }
+    } else if (b[end] >= 0x61 && b[end] <= 0x7A) || (b[end] >= 0x41 && b[end] <= 0x5A) {
+        while end < b.count && feIdentByte(b[end]) {
+            end += 1
+        }
+
+        if end < b.count && b[end] == 0x28 {
+            while end < b.count && b[end] != 0x29 {
+                end += 1
+            }
+
+            if end < b.count {
+                end += 1
+            }
+        }
+    } else {
+        return none
+    }
+
+    let token = String.fromUtf8Lossy(b[start..<end])
+    if token == "currentColor" {
+        r.at = end
+        return (none, true)
+    }
+
+    guard let c = Color.parse(token) else { return none }
+    r.at = end
+    return (c, false)
+}
+
+/// A number alone (no unit, no percentage) of the text.
+fn feNumber(_ text: String?) -> F32? {
+    guard let t = text else { return none }
+    guard let l = SvgLength.parse(t.trimmed()) else { return none }
+    return l.unit == .None ? l.value : none
+}
+
+/// The numbers of a list, or none where it is not one.
+fn feNumberList(_ text: String?) -> F32[>..]? {
+    guard let t = text else { return none }
+    var r = PathDataReader(bytes: t.utf8Bytes())
+    var found: F32[>..] = []
+    while true {
+        r.skipSpace()
+        if r.at >= r.bytes.count {
+            return found
+        }
+
+        if r.bytes[r.at] == 0x2C && !found.isEmpty {
+            r.at += 1
+            continue
+        }
+
+        guard let n = r.number() else { return none }
+        found.append(n)
+    }
+}
+
+/// The numbers at the head of a list, up to the first that is not one.
+fn feLeadingNumbers(_ text: String) -> F32[>..] {
+    var r = PathDataReader(bytes: text.utf8Bytes())
+    var found: F32[>..] = []
+    while let n = r.number() {
+        found.append(n)
+    }
+
+    return found
+}
+
+/// The rectangle of whole pixels a rectangle is in, as usvg's
+/// `to_int_rect` makes it: its corner floored, its size rounded up, at
+/// least 1 a side.
+fn feIntRect(_ r: RectF) -> Rect {
+    let w = r.width.ceiling()
+    let h = r.height.ceiling()
+    return Rect(x: feInt(feSnapped(r.x).floor()), y: feInt(feSnapped(r.y).floor()), width: w >= 1 ? feInt(w) : 1, height: h >= 1 ? feInt(h) : 1)
+}
+
+/// The value, or the whole number it is within F32's rounding of: a
+/// subregion that should start at 0 comes out at -0.0000038 after a
+/// rotation is taken out, and would otherwise start a pixel early.
+fn feSnapped(_ v: F32) -> F32 {
+    let whole = v.rounded()
+    return (v - whole).abs() <= 1e-5 * whole.abs().maximum(1) ? whole : v
+}
+
+/// The number as an integer, saturated to a range no image reaches, NaN 0.
+fn feInt(_ v: F32) -> Int {
+    if !(v == v) {
+        return 0
+    }
+
+    let limit: F32 = 1073741824
+    return Int(v < -limit ? -limit : (v > limit ? limit : v))
+}
+
+/// The rectangle within the bounds: none where nothing of it is.
+fn feFit(_ r: Rect, _ bounds: Rect) -> Rect? {
+    let left = r.x < bounds.x ? bounds.x : r.x
+    let top = r.y < bounds.y ? bounds.y : r.y
+    let right = r.x + r.width > bounds.x + bounds.width ? bounds.x + bounds.width : r.x + r.width
+    let bottom = r.y + r.height > bounds.y + bounds.height ? bounds.y + bounds.height : r.y + r.height
+    if right <= left || bottom <= top {
+        return none
+    }
+
+    return Rect(x: left, y: top, width: right - left, height: bottom - top)
+}
+
+/// The transform's scale across and down: the lengths of its axes.
+fn feScale(_ m: Matrix3x2) -> (F32, F32) => ((m.m11 * m.m11 + m.m12 * m.m12).squareRoot(), (m.m21 * m.m21 + m.m22 * m.m22).squareRoot())
+
+extension SvgRender {
+    /// Draws the element through the filters its `filter` property names,
+    /// as resvg draws a group with filters: into a layer of whole pixels
+    /// in a space of the sink's scale (its rotation and skew left to the
+    /// layer's drawing), each filter applied to the layer in turn. 0 where
+    /// it is to be drawn unfiltered (the list is in error), 1 where it is
+    /// drawn, 2 where it is not to be drawn (a filter that is not there or
+    /// not valid, a region of no area).
+    mutating fn filtered<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle, _ value: String, _ bbox: RectF?) -> Int {
+        guard let filters = filterList(index, value, style, bbox) else { return 2 }
+        if filters.isEmpty {
+            return 0
+        }
+
+        if references >= options.maxNesting {
+            return 2
+        }
+
+        var zone = filters[0].rect
+        for f in filters {
+            zone = zone.union(f.rect)
+        }
+
+        // The layer's space: the sink's, its rotation and skew taken out.
+        var rs = options.rasterScale
+        var device = ctm * Matrix3x2(scale: Vector2(rs, rs))
+        let (ax, ay) = feScale(device)
+        if !(ax > 0) || !(ay > 0) {
+            return 2
+        }
+
+        let rest = Matrix3x2(device.m11 / ax, device.m12 / ax, device.m21 / ay, device.m22 / ay, 0, 0)
+        guard let unrest = rest.inverted() else { return 2 }
+        var layer = device * unrest
+        var lb = layer.transform(zone)
+        // At most the largest image allowed: the layer drawn at a smaller
+        // scale where it would be larger.
+        let maxW = F32(options.imageLimits.maximumWidth < 16384 ? options.imageLimits.maximumWidth : 16384)
+        let maxH = F32(options.imageLimits.maximumHeight < 16384 ? options.imageLimits.maximumHeight : 16384)
+        let bounds = deviceBox ?? RectF(x: 0, y: 0, width: lb.maxX.maximum(1), height: lb.maxY.maximum(1))
+        var limit = unrest.transform(RectF(x: bounds.x - 2 * bounds.width, y: bounds.y - 2 * bounds.height, width: 5 * bounds.width, height: 5 * bounds.height))
+        let fw = lb.width.minimum(limit.width)
+        let fh = lb.height.minimum(limit.height)
+        if fw > maxW || fh > maxH {
+            let k = (maxW / fw).minimum(maxH / fh)
+            rs *= k
+            device = ctm * Matrix3x2(scale: Vector2(rs, rs))
+            layer = device * unrest
+            lb = layer.transform(zone)
+            limit = RectF(x: limit.x * k, y: limit.y * k, width: limit.width * k, height: limit.height * k)
+        }
+
+        let maxBox = Rect(x: feInt(limit.x.floor()), y: feInt(limit.y.floor()), width: feInt(limit.width.ceiling().maximum(1)), height: feInt(limit.height.ceiling().maximum(1)))
+        let own = Rect(x: feInt(lb.x.floor()), y: feInt(lb.y.floor()), width: feInt(lb.width.ceiling().maximum(1)), height: feInt(lb.height.ceiling().maximum(1)))
+        guard let ibox = feFit(own, maxBox) else { return 2 }
+        let w = ibox.width
+        let h = ibox.height
+        if w * h * 4 > options.imageLimits.maximumBytes || F32(w) > maxW + 1 || F32(h) > maxH + 1 {
+            return 2
+        }
+
+        let toLayer = layer * Matrix3x2(translation: Vector2(F32(-ibox.x), F32(-ibox.y)))
+        var canvas = Canvas(width: w, height: h)
+        canvas.transform = toLayer
+        canvas.antialias = style.antialias
+        let savedCtms = ctms
+        let savedBox = deviceBox
+        ctms = [toLayer * Matrix3x2(scale: Vector2(1 / options.rasterScale, 1 / options.rasterScale))]
+        deviceBox = RectF(x: 0, y: 0, width: F32(w), height: F32(h))
+        references += 1
+        content(&canvas, index, style)
+        var pixels = canvas.premultipliedImage
+        bases.append(uses.count)
+        for f in filters {
+            applyFilter(f, toLayer, &pixels)
+        }
+
+        _ = bases.removeLast()
+        references -= 1
+        ctms = savedCtms
+        deviceBox = savedBox
+        let back = Matrix3x2(translation: Vector2(F32(ibox.x), F32(ibox.y))) * rest * Matrix3x2(scale: Vector2(1 / rs, 1 / rs)) * (ctm.inverted() ?? Matrix3x2.identity)
+        pushTransform(&sink, back)
+        sink.drawImage(pixels, in: RectF(x: 0, y: 0, width: F32(w), height: F32(h)), filter: .Bilinear)
+        popTransform(&sink)
+        return 1
+    }
+
+    /// The filters of a `filter` value: none where the element is not to
+    /// be drawn (only references in error), none of them where the list is
+    /// in error.
+    mutating fn filterList(_ index: Int, _ value: String, _ style: SvgStyle, _ bbox: RectF?) -> FeFilter[>..]? {
+        guard let items = feFilterItems(value) else { return [] }
+        var filters: FeFilter[>..] = []
+        var invalid = false
+        for item in items {
+            if item.name == "url" {
+                guard let target = doc.ids[item.link] else {
+                    invalid = true
+                    continue
+                }
+
+                if let f = filterElement(target, bbox) {
+                    filters.append(f)
+                } else {
+                    invalid = true
+                }
+            } else if let f = filterFunction(item, style, bbox) {
+                filters.append(f)
+            }
+        }
+
+        if filters.isEmpty && invalid {
+            return none
+        }
+
+        return filters
+    }
+
+    /// A filter function as a filter of one primitive, its region about the
+    /// bounding box: none where there is no box.
+    fn filterFunction(_ item: FeItem, _ style: SvgStyle, _ bbox: RectF?) -> FeFilter? {
+        guard let b = bbox else { return none }
+        if !(b.width > 0) || !(b.height > 0) {
+            return none
+        }
+
+        let wide = item.name == "blur" || item.name == "drop-shadow"
+        let rect = wide ? RectF(x: b.x - 0.5 * b.width, y: b.y - 0.5 * b.height, width: 2 * b.width, height: 2 * b.height) : RectF(x: b.x - 0.1 * b.width, y: b.y - 0.1 * b.height, width: 1.2 * b.width, height: 1.2 * b.height)
+        var p = FePrimitive(name: "feColorMatrix")
+        p.rect = rect
+        p.linear = false
+        p.result = "result"
+        p.inputs = [feSourceGraphic]
+        let fs = style.fontSize
+        let n = item.numbers.isEmpty ? F32(1) : item.numbers[0]
+        let amount = n.minimum(1)
+        match item.name {
+            case "blur" => {
+                let d = item.lengths[0].resolved(relativeTo: viewport.width, fontSize: fs).maximum(0)
+                p.name = "feGaussianBlur"
+                p.numbers = [d, d]
+            }
+            case "drop-shadow" => {
+                let c = item.color ?? style.color
+                let d = item.lengths.count > 2 ? item.lengths[2].resolved(relativeTo: viewport.width, fontSize: fs).maximum(0) : 0
+                p.name = "feDropShadow"
+                p.numbers = [item.lengths[0].resolved(relativeTo: viewport.width, fontSize: fs), item.lengths[1].resolved(relativeTo: viewport.width, fontSize: fs), d, d]
+                p.color = Rgba8(r: toByte(c.r * 255), g: toByte(c.g * 255), b: toByte(c.b * 255), a: toByte(c.a * 255))
+            }
+            case "hue-rotate" => {
+                p.op = "hueRotate"
+                p.numbers = [n]
+            }
+            case "saturate" => {
+                p.op = "saturate"
+                p.numbers = [n.maximum(0)]
+            }
+            case "grayscale" => {
+                let k = 1 - amount
+                p.op = "matrix"
+                p.numbers = [0.2126 + 0.7874 * k, 0.7152 - 0.7152 * k, 0.0722 - 0.0722 * k, 0, 0,
+                    0.2126 - 0.2126 * k, 0.7152 + 0.2848 * k, 0.0722 - 0.0722 * k, 0, 0,
+                    0.2126 - 0.2126 * k, 0.7152 - 0.7152 * k, 0.0722 + 0.9278 * k, 0, 0,
+                    0, 0, 0, 1, 0]
+            }
+            case "sepia" => {
+                let k = 1 - amount
+                p.op = "matrix"
+                p.numbers = [0.393 + 0.607 * k, 0.769 - 0.769 * k, 0.189 - 0.189 * k, 0, 0,
+                    0.349 - 0.349 * k, 0.686 + 0.314 * k, 0.168 - 0.168 * k, 0, 0,
+                    0.272 - 0.272 * k, 0.534 - 0.534 * k, 0.131 + 0.869 * k, 0, 0,
+                    0, 0, 0, 1, 0]
+            }
+            case _ => {
+                p.name = "feComponentTransfer"
+                var t: FeTransfer[>..] = [FeTransfer(), FeTransfer(), FeTransfer(), FeTransfer()]
+                if item.name == "opacity" {
+                    t[3] = FeTransfer(kind: 1, values: [0, amount])
+                } else {
+                    for k in 0..<3 {
+                        match item.name {
+                            case "invert"     => { t[k] = FeTransfer(kind: 1, values: [amount, 1 - amount]) }
+                            case "brightness" => { t[k] = FeTransfer(kind: 3, slope: n, intercept: 0) }
+                            case _            => { t[k] = FeTransfer(kind: 3, slope: n, intercept: 0.5 - 0.5 * n) }
+                        }
+                    }
+                }
+
+                p.transfers = t
+            }
+        }
+
+        return FeFilter(rect: rect, primitives: [p])
+    }
+
+    /// The attribute of a filter, or of the filter its `href` names where
+    /// it has none, and so on.
+    fn filterAttribute(_ index: Int, _ name: String) -> String? {
+        var at = index
+        var hops = 0
+        while hops < 16 {
+            if let v = prop(at, name) {
+                return v
+            }
+
+            guard let next = referenced(at) else { return none }
+            if doc.nodes[next].name != "filter" {
+                return none
+            }
+
+            at = next
+            hops += 1
+        }
+
+        return none
+    }
+
+    /// A `<filter>` element read as usvg reads it: none where it is not
+    /// valid (not a filter, a region of no area, of the bounding box with
+    /// none, no primitives).
+    fn filterElement(_ target: Int, _ bbox: RectF?) -> FeFilter? {
+        if doc.nodes[target].name != "filter" {
+            return none
+        }
+
+        let boxUnits = (filterAttribute(target, "filterUnits") ?? "").trimmed() != "userSpaceOnUse"
+        let primitiveBox = (filterAttribute(target, "primitiveUnits") ?? "").trimmed() == "objectBoundingBox"
+        var x = filterLength(target, "x", -0.1, boxUnits, 0)
+        var y = filterLength(target, "y", -0.1, boxUnits, 1)
+        var w = filterLength(target, "width", 1.2, boxUnits, 0)
+        var h = filterLength(target, "height", 1.2, boxUnits, 1)
+        if !(w > 0) || !(h > 0) {
+            return none
+        }
+
+        var box = RectF.zero
+        if boxUnits || primitiveBox {
+            guard let b = bbox else { return none }
+            if !(b.width > 0) || !(b.height > 0) {
+                return none
+            }
+
+            box = b
+        }
+
+        if boxUnits {
+            x = box.x + x * box.width
+            y = box.y + y * box.height
+            w *= box.width
+            h *= box.height
+        }
+
+        let rect = RectF(x: x, y: y, width: w, height: h)
+        // The first in the `href` chain with children: they are its
+        // primitives.
+        var holder = target
+        var hops = 0
+        while !hasElementChild(holder) {
+            guard let next = referenced(holder) else { return none }
+            if doc.nodes[next].name != "filter" || hops >= 16 {
+                return none
+            }
+
+            holder = next
+            hops += 1
+        }
+
+        var primitives: FePrimitive[>..] = []
+        var names: [String: Bool] = [:]
+        var counter = 1
+        for c in doc.nodes[holder].children {
+            let name = doc.nodes[c].name
+            if name == "" {
+                continue
+            }
+
+            guard let sub = primitiveRegion(c, primitiveBox, box, rect) else { break }
+            guard var p = filterPrimitive(c, name, primitiveBox ? box : RectF(x: 0, y: 0, width: 1, height: 1), primitives) else { continue }
+            p.rect = sub
+            p.linear = filterSpaceIsLinear(c)
+            if let given = prop(c, "result") {
+                p.result = given
+                names[given] = true
+                counter += 1
+            } else {
+                while true {
+                    let generated = "result\(counter)"
+                    counter += 1
+                    if names[generated] == none {
+                        p.result = generated
+                        break
+                    }
+                }
+            }
+
+            primitives.append(p)
+        }
+
+        if primitives.isEmpty {
+            return none
+        }
+
+        return FeFilter(rect: rect, primitives: primitives)
+    }
+
+    /// Whether the element has an element as a child.
+    fn hasElementChild(_ index: Int) -> Bool {
+        for c in doc.nodes[index].children {
+            if doc.nodes[c].name != "" {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// A coordinate of a filter's region: a fraction of the box where its
+    /// units are the box's, else a length of the viewport.
+    fn filterLength(_ index: Int, _ name: String, _ fallback: F32, _ boxUnits: Bool, _ axis: Int) -> F32 {
+        guard let text = filterAttribute(index, name) else {
+            return boxUnits ? fallback : fallback * (axis == 0 ? viewport.width : viewport.height)
+        }
+
+        guard let l = SvgLength.parse(text.trimmed()) else {
+            return boxUnits ? fallback : fallback * (axis == 0 ? viewport.width : viewport.height)
+        }
+
+        if boxUnits {
+            return l.unit == .Percent ? l.value / 100 : l.value
+        }
+
+        return l.resolved(relativeTo: axis == 0 ? viewport.width : viewport.height, fontSize: styleOf(index).fontSize)
+    }
+
+    /// A primitive's subregion: its `x`, `y`, `width` and `height`, each
+    /// the filter region's where it has none; none where it has no area.
+    fn primitiveRegion(_ index: Int, _ boxUnits: Bool, _ box: RectF, _ zone: RectF) -> RectF? {
+        var r = zone
+        let names: String[4] = ["x", "y", "width", "height"]
+        for k in 0..<4 {
+            guard let text = prop(index, names[k]) else { continue }
+            guard let l = SvgLength.parse(text.trimmed()) else { continue }
+            var v: F32 = 0
+            if boxUnits {
+                let f = l.unit == .Percent ? l.value / 100 : l.value
+                match k {
+                    case 0 => { v = box.x + f * box.width }
+                    case 1 => { v = box.y + f * box.height }
+                    case 2 => { v = f * box.width }
+                    case _ => { v = f * box.height }
+                }
+            } else {
+                v = l.resolved(relativeTo: k % 2 == 0 ? viewport.width : viewport.height, fontSize: styleOf(index).fontSize)
+            }
+
+            match k {
+                case 0 => { r.x = v }
+                case 1 => { r.y = v }
+                case 2 => { r.width = v }
+                case _ => { r.height = v }
+            }
+        }
+
+        if !(r.width > 0) || !(r.height > 0) {
+            return none
+        }
+
+        return r
+    }
+
+    /// Whether the primitive works in linear RGB: its
+    /// `color-interpolation-filters` or the nearest ancestor's, linear
+    /// unless it is `sRGB`.
+    fn filterSpaceIsLinear(_ index: Int) -> Bool {
+        var at = index
+        while at >= 0 {
+            if let v = prop(at, "color-interpolation-filters") {
+                let t = v.trimmed()
+                if t != "inherit" {
+                    return t != "sRGB"
+                }
+            }
+
+            at = doc.nodes[at].parent
+        }
+
+        return true
+    }
+
+    /// The input of the attribute: a result named, or the previous
+    /// primitive's (the source for the first) where it names none known.
+    fn filterInput(_ index: Int, _ attribute: String, _ earlier: FePrimitive[>..]) -> Int {
+        let previous = earlier.isEmpty ? feSourceGraphic : earlier.count - 1
+        guard let value = prop(index, attribute) else { return previous }
+        let name = value.trimmed()
+        match name {
+            case "SourceGraphic"                                                  => return feSourceGraphic
+            case "SourceAlpha"                                                    => return feSourceAlpha
+            case "BackgroundImage", "BackgroundAlpha", "FillPaint", "StrokePaint" => return feSourceGraphic
+            case _ => {
+                var k = earlier.count - 1
+                while k >= 0 {
+                    if earlier[k].result == name {
+                        return k
+                    }
+
+                    k -= 1
+                }
+
+                return previous
+            }
+        }
+    }
+
+    /// `stdDeviation` across and down, of the scale: two numbers at most,
+    /// a negative one 0.
+    fn filterDeviations(_ index: Int, _ fallback: String, _ scale: RectF) -> (F32, F32) {
+        let n = feLeadingNumbers(prop(index, "stdDeviation") ?? fallback)
+        var sx: F32 = 0
+        var sy: F32 = 0
+        if n.count == 1 {
+            sx = n[0]
+            sy = n[0]
+        } else if n.count == 2 {
+            sx = n[0]
+            sy = n[1]
+        }
+
+        sx *= scale.width
+        sy *= scale.height
+        return (sx >= 0 ? sx : 0, sy >= 0 ? sy : 0)
+    }
+
+    /// `flood-color` and `flood-opacity` as resvg draws them: the colour,
+    /// its alpha the two opacities' product, rounded to 8 bits.
+    fn filterColor(_ index: Int, _ colorName: String, _ opacityName: String?) -> Rgba8 {
+        var color = opacityName == none ? Color.white : Color.black
+        // `inherit` is the parent's value, and so on up.
+        var at = index
+        var value = prop(index, colorName)
+        while value?.trimmed() == "inherit" {
+            at = doc.nodes[at].parent
+            value = at >= 0 ? prop(at, colorName) : none
+        }
+
+        if let v = value {
+            let t = v.trimmed()
+            if t == "currentColor" || t == "currentcolor" {
+                color = styleOf(at).color
+            } else if let c = Color.parse(t) {
+                color = c
+            }
+        }
+
+        var opacity: F32 = 1
+        if let name = opacityName {
+            if let v = prop(index, name) {
+                opacity = clampUnit(parseUnit(v) ?? 1)
+            }
+        }
+
+        return Rgba8(r: toByte(color.r * 255), g: toByte(color.g * 255), b: toByte(color.b * 255), a: opacityName == none ? 255 : toByte(color.a * opacity * 255))
+    }
+
+    /// A primitive element as usvg reads it, of the scale of its units
+    /// (the bounding box's size, or 1 by 1): none where the element is not
+    /// one.
+    fn filterPrimitive(_ index: Int, _ name: String, _ scale: RectF, _ earlier: FePrimitive[>..]) -> FePrimitive? {
+        var p = FePrimitive(name: name)
+        p.node = index
+        match name {
+            case "feFlood" => {
+                p.color = filterColor(index, "flood-color", "flood-opacity")
+            }
+            case "feOffset" => {
+                p.inputs = [filterInput(index, "in", earlier)]
+                p.numbers = [(feNumber(prop(index, "dx")) ?? 0) * scale.width, (feNumber(prop(index, "dy")) ?? 0) * scale.height]
+            }
+            case "feGaussianBlur" => {
+                p.inputs = [filterInput(index, "in", earlier)]
+                let (sx, sy) = filterDeviations(index, "0 0", scale)
+                p.numbers = [sx, sy]
+            }
+            case "feDropShadow" => {
+                p.inputs = [filterInput(index, "in", earlier)]
+                let (sx, sy) = filterDeviations(index, "2 2", scale)
+                p.numbers = [(feNumber(prop(index, "dx")) ?? 2) * scale.width, (feNumber(prop(index, "dy")) ?? 2) * scale.height, sx, sy]
+                p.color = filterColor(index, "flood-color", "flood-opacity")
+            }
+            case "feBlend" => {
+                p.inputs = [filterInput(index, "in", earlier), filterInput(index, "in2", earlier)]
+                let mode = (prop(index, "mode") ?? "normal").trimmed()
+                p.mode = mode == "plus-lighter" ? .SourceOver : blendModeOf(mode)
+            }
+            case "feComposite" => {
+                p.inputs = [filterInput(index, "in", earlier), filterInput(index, "in2", earlier)]
+                let op = (prop(index, "operator") ?? "over").trimmed()
+                p.op = ["in", "out", "atop", "xor", "lighter", "arithmetic"].contains(op) ? op : "over"
+                p.numbers = [feNumber(prop(index, "k1")) ?? 0, feNumber(prop(index, "k2")) ?? 0, feNumber(prop(index, "k3")) ?? 0, feNumber(prop(index, "k4")) ?? 0]
+            }
+            case "feMerge" => {
+                for c in doc.nodes[index].children {
+                    if doc.nodes[c].name != "" {
+                        p.inputs.append(filterInput(c, "in", earlier))
+                    }
+                }
+            }
+            case "feTile" => {
+                p.inputs = [filterInput(index, "in", earlier)]
+            }
+            case "feImage" => { }
+            case "feComponentTransfer" => {
+                p.inputs = [filterInput(index, "in", earlier)]
+                var t: FeTransfer[>..] = [FeTransfer(), FeTransfer(), FeTransfer(), FeTransfer()]
+                for c in doc.nodes[index].children {
+                    var k = -1
+                    match doc.nodes[c].name {
+                        case "feFuncR" => { k = 0 }
+                        case "feFuncG" => { k = 1 }
+                        case "feFuncB" => { k = 2 }
+                        case "feFuncA" => { k = 3 }
+                        case _         => { }
+                    }
+
+                    if k < 0 {
+                        continue
+                    }
+
+                    if let f = transferFunction(c) {
+                        t[k] = f
+                    }
+                }
+
+                p.transfers = t
+            }
+            case "feColorMatrix" => {
+                p.inputs = [filterInput(index, "in", earlier)]
+                let values = feNumberList(prop(index, "values"))
+                p.op = "matrix"
+                match (prop(index, "type") ?? "").trimmed() {
+                    case "saturate" => {
+                        if let list = values {
+                            p.op = "saturate"
+                            p.numbers = [list.isEmpty ? 1 : clampUnit(list[0])]
+                        }
+                    }
+                    case "hueRotate" => {
+                        if let list = values {
+                            p.op = "hueRotate"
+                            p.numbers = [list.isEmpty ? 0 : list[0]]
+                        }
+                    }
+                    case "luminanceToAlpha" => {
+                        p.op = "luminanceToAlpha"
+                    }
+                    case _ => {
+                        if let list = values {
+                            if list.count == 20 {
+                                p.numbers = list
+                            }
+                        }
+                    }
+                }
+
+                if p.op == "matrix" && p.numbers.count != 20 {
+                    p.numbers = [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]
+                }
+            }
+            case "feConvolveMatrix" => {
+                return convolveMatrix(index, earlier) ?? feNothing()
+            }
+            case "feMorphology" => {
+                p.inputs = [filterInput(index, "in", earlier)]
+                p.op = (prop(index, "operator") ?? "").trimmed() == "dilate" ? "dilate" : "erode"
+                var rx = scale.width
+                var ry = scale.height
+                if let list = feNumberList(prop(index, "radius")) {
+                    var x: F32 = 0
+                    var y: F32 = 0
+                    if list.count == 2 {
+                        x = list[0]
+                        y = list[1]
+                    } else if list.count == 1 {
+                        x = list[0]
+                        y = list[0]
+                    }
+
+                    if x == 0 && y == 0 {
+                        x = 1
+                        y = 1
+                    }
+
+                    if x == 0 {
+                        x = 1
+                    }
+
+                    if y == 0 {
+                        y = 1
+                    }
+
+                    if x > 0 && y > 0 {
+                        rx = x * scale.width
+                        ry = y * scale.height
+                    }
+                }
+
+                p.numbers = [rx, ry]
+            }
+            case "feDisplacementMap" => {
+                p.inputs = [filterInput(index, "in", earlier), filterInput(index, "in2", earlier)]
+                p.numbers = [(feNumber(prop(index, "scale")) ?? 0) * (scale.width + scale.height) / 2]
+                p.ints = [feChannel(prop(index, "xChannelSelector")), feChannel(prop(index, "yChannelSelector"))]
+            }
+            case "feTurbulence" => {
+                var fx: F32 = 0
+                var fy: F32 = 0
+                if let list = feNumberList(prop(index, "baseFrequency")) {
+                    var x: F32 = 0
+                    var y: F32 = 0
+                    if list.count == 2 {
+                        x = list[0]
+                        y = list[1]
+                    } else if list.count == 1 {
+                        x = list[0]
+                        y = list[0]
+                    }
+
+                    if x >= 0 && y >= 0 {
+                        fx = x
+                        fy = y
+                    }
+                }
+
+                var octaves = feNumber(prop(index, "numOctaves")) ?? 1
+                if octaves < 0 {
+                    octaves = 0
+                }
+
+                p.numbers = [fx, fy]
+                p.ints = [feInt(octaves.rounded()), feInt(feNumber(prop(index, "seed")) ?? 0)]
+                p.flag = (prop(index, "stitchTiles") ?? "").trimmed() == "stitch"
+                p.op = (prop(index, "type") ?? "").trimmed() == "fractalNoise" ? "fractalNoise" : "turbulence"
+            }
+            case "feDiffuseLighting", "feSpecularLighting" => {
+                guard let light = lightSource(index) else { return feNothing() }
+                p.inputs = [filterInput(index, "in", earlier)]
+                p.light = light
+                p.color = filterColor(index, "lighting-color", none)
+
+                let surface = feNumber(prop(index, "surfaceScale")) ?? 1
+                if name == "feDiffuseLighting" {
+                    p.numbers = [surface, feNumber(prop(index, "diffuseConstant")) ?? 1]
+                } else {
+                    let exponent = feNumber(prop(index, "specularExponent")) ?? 1
+                    if !(exponent >= 1 && exponent <= 128) {
+                        return feNothing()
+                    }
+
+                    p.numbers = [surface, feNumber(prop(index, "specularConstant")) ?? 1, exponent]
+                }
+            }
+            case _ => return none
+        }
+
+        return p
+    }
+
+    /// A transfer function element: none where its `type` is none known.
+    fn transferFunction(_ index: Int) -> FeTransfer? {
+        guard let type = prop(index, "type") else { return none }
+        match type.trimmed() {
+            case "identity" => return FeTransfer()
+            case "table", "discrete" => {
+                let values = feNumberList(prop(index, "tableValues")) ?? []
+                return FeTransfer(kind: type.trimmed() == "table" ? 1 : 2, values: values)
+            }
+            case "linear" => return FeTransfer(kind: 3, slope: feNumber(prop(index, "slope")) ?? 1, intercept: feNumber(prop(index, "intercept")) ?? 0)
+            case "gamma"  => return FeTransfer(kind: 4, amplitude: feNumber(prop(index, "amplitude")) ?? 1, exponent: feNumber(prop(index, "exponent")) ?? 1, offset: feNumber(prop(index, "offset")) ?? 0)
+            case _        => return none
+        }
+    }
+
+    /// `feConvolveMatrix` as usvg reads it: none where it is not valid.
+    fn convolveMatrix(_ index: Int, _ earlier: FePrimitive[>..]) -> FePrimitive? {
+        var p = FePrimitive(name: "feConvolveMatrix")
+        p.node = index
+        var orderX = 3
+        var orderY = 3
+        if let text = prop(index, "order") {
+            let n = feLeadingNumbers(text)
+            let x = n.count > 0 ? feInt(n[0]) : 3
+            let y = n.count > 1 ? feInt(n[1]) : x
+            if x > 0 && y > 0 {
+                orderX = x
+                orderY = y
+            }
+        }
+
+        var kernel: F32[>..] = []
+        if let list = feNumberList(prop(index, "kernelMatrix")) {
+            if list.count == orderX * orderY {
+                kernel = list
+            }
+        }
+
+        if kernel.count != orderX * orderY {
+            return none
+        }
+
+        var sum: F32 = 0
+        for k in kernel {
+            sum += k
+        }
+
+        sum = (sum * 1000000).rounded() / 1000000
+        if sum == 0 {
+            sum = 1
+        }
+
+        let divisor = feNumber(prop(index, "divisor")) ?? sum
+        if divisor == 0 {
+            return none
+        }
+
+        let tx = feInt(feNumber(prop(index, "targetX")) ?? F32(orderX / 2))
+        let ty = feInt(feNumber(prop(index, "targetY")) ?? F32(orderY / 2))
+        if tx < 0 || tx >= orderX || ty < 0 || ty >= orderY {
+            return none
+        }
+
+        var edge = 1
+        match (prop(index, "edgeMode") ?? "").trimmed() {
+            case "none" => { edge = 0 }
+            case "wrap" => { edge = 2 }
+            case _      => { }
+        }
+
+        p.inputs = [filterInput(index, "in", earlier)]
+        p.matrix = kernel
+        p.ints = [orderX, orderY, tx, ty, edge]
+        p.numbers = [divisor, feNumber(prop(index, "bias")) ?? 0]
+        p.flag = (prop(index, "preserveAlpha") ?? "").trimmed() == "true"
+        return p
+    }
+
+    /// The light of a lighting primitive: its first light child.
+    fn lightSource(_ index: Int) -> FeLight? {
+        for c in doc.nodes[index].children {
+            let name = doc.nodes[c].name
+            if name == "feDistantLight" {
+                return FeLight(kind: 0, azimuth: feNumber(prop(c, "azimuth")) ?? 0, elevation: feNumber(prop(c, "elevation")) ?? 0)
+            }
+
+            if name == "fePointLight" || name == "feSpotLight" {
+                var l = FeLight(kind: name == "fePointLight" ? 1 : 2)
+                l.x = feNumber(prop(c, "x")) ?? 0
+                l.y = feNumber(prop(c, "y")) ?? 0
+                l.z = feNumber(prop(c, "z")) ?? 0
+                l.atX = feNumber(prop(c, "pointsAtX")) ?? 0
+                l.atY = feNumber(prop(c, "pointsAtY")) ?? 0
+                l.atZ = feNumber(prop(c, "pointsAtZ")) ?? 0
+                let e = feNumber(prop(c, "specularExponent")) ?? 1
+                l.exponent = e >= 0 ? e : 1
+                l.cone = feNumber(prop(c, "limitingConeAngle"))
+                return l
+            }
+        }
+
+        return none
+    }
+
+    // ---- Applying a filter ------------------------------------------------
+
+    /// The filter applied to the layer, as resvg applies it: its region in
+    /// the layer's whole pixels, each primitive's result an 8-bit
+    /// premultiplied image of the region, the last drawn in place of the
+    /// layer (which is cleared where the filter is in error).
+    mutating fn applyFilter(_ filter: FeFilter, _ ts: Matrix3x2, _ layer: inout Image<Rgba8>) {
+        let full = Rect(x: 0, y: 0, width: layer.width, height: layer.height)
+        guard let zone = feFit(feIntRect(ts.transform(filter.rect)), full) else {
+            layer = Image<Rgba8>(width: layer.width, height: layer.height, fill: Rgba8(r: 0, g: 0, b: 0, a: 0), alphaMode: .Premultiplied)
+            return
+        }
+
+        let source = feCrop(layer, zone)
+        let local = ts * Matrix3x2(translation: Vector2(F32(-zone.x), F32(-zone.y)))
+        let whole = Rect(x: 0, y: 0, width: zone.width, height: zone.height)
+        var results: FeResult[>..] = []
+        for p in filter.primitives {
+            var sub = feIntRect(local.transform(p.rect))
+            if p.name == "feOffset" && p.inputs[0] >= 0 {
+                sub = results[p.inputs[0]].zone
+            }
+
+            guard var result = primitiveResult(p, source, whole, sub, local, results) else {
+                layer = Image<Rgba8>(width: layer.width, height: layer.height, fill: Rgba8(r: 0, g: 0, b: 0, a: 0), alphaMode: .Premultiplied)
+                return
+            }
+
+            if sub.x != whole.x || sub.y != whole.y || sub.width != whole.width || sub.height != whole.height {
+                if p.name != "feOffset" {
+                    feClearOutside(&result.image, sub)
+                }
+
+                result.zone = sub
+            }
+
+            results.append(result)
+        }
+
+        let last = feInSpace(results[results.count - 1], false).image
+        var made = Image<Rgba8>(width: layer.width, height: layer.height, fill: Rgba8(r: 0, g: 0, b: 0, a: 0), alphaMode: .Premultiplied)
+        for y in 0..<zone.height {
+            for x in 0..<zone.width {
+                made.pixels[(y + zone.y) * layer.width + x + zone.x] = last.pixels[y * zone.width + x]
+            }
+        }
+
+        layer = made
+    }
+
+    /// An input of a primitive: the source, its alpha, or a result.
+    fn primitiveInput(_ input: Int, _ source: Image<Rgba8>, _ whole: Rect, _ results: FeResult[>..]) -> FeResult {
+        if input >= 0 {
+            return results[input]
+        }
+
+        var image = source
+        if input == feSourceAlpha {
+            for i in 0..<image.pixels.count {
+                image.pixels[i] = Rgba8(r: 0, g: 0, b: 0, a: image.pixels[i].a)
+            }
+        }
+
+        return FeResult(image: image, zone: whole, linear: false)
+    }
+
+    /// A primitive's result: none where it is in error.
+    mutating fn primitiveResult(_ p: FePrimitive, _ source: Image<Rgba8>, _ whole: Rect, _ sub: Rect, _ ts: Matrix3x2, _ results: FeResult[>..]) -> FeResult? {
+        let w = whole.width
+        let h = whole.height
+        let (sx, sy) = feScale(ts)
+        let input = p.inputs.isEmpty ? FeResult(image: source, zone: whole, linear: false) : primitiveInput(p.inputs[0], source, whole, results)
+        match p.name {
+            case "feFlood" => {
+                let c = p.color
+                let a = F32(c.a) / 255
+                let fill = Rgba8(r: toByte(F32(c.r) * a), g: toByte(F32(c.g) * a), b: toByte(F32(c.b) * a), a: c.a)
+                return FeResult(image: feBlank(w, h, fill), zone: whole, linear: false)
+            }
+            case "feOffset" => {
+                let dx = p.numbers[0] * sx
+                let dy = p.numbers[1] * sy
+                if dx.abs() <= 4 * F32.epsilon && dy.abs() <= 4 * F32.epsilon {
+                    return input
+                }
+
+                var result = input
+                result.image = feDrawn(feBlank(w, h, Rgba8(r: 0, g: 0, b: 0, a: 0)), input.image, feInt(dx), feInt(dy), .SourceOver)
+                result.zone = whole
+                return result
+            }
+            case "feGaussianBlur" => {
+                guard let (dx, dy, box) = feDeviations(p.numbers[0], p.numbers[1], ts) else { return input }
+                var result = feInSpace(input, p.linear)
+                if box {
+                    feBoxBlur(&result.image, dx, dy)
+                } else {
+                    feIirBlur(&result.image, dx, dy)
+                }
+
+                result.zone = whole
+                return result
+            }
+            case "feDropShadow" => {
+                let dx = p.numbers[0] * sx
+                let dy = p.numbers[1] * sy
+                let shown = feInSpace(input, p.linear)
+                var shadow = shown.image
+                if let (bx, by, box) = feDeviations(p.numbers[2], p.numbers[3], ts) {
+                    if box {
+                        feBoxBlur(&shadow, bx, by)
+                    } else {
+                        feIirBlur(&shadow, bx, by)
+                    }
+                }
+
+                let c = p.color
+                for i in 0..<shadow.pixels.count {
+                    let a = F32(c.a) / 255 * (F32(shadow.pixels[i].a) / 255)
+                    shadow.pixels[i] = Rgba8(r: toByte(F32(c.r) * a), g: toByte(F32(c.g) * a), b: toByte(F32(c.b) * a), a: toByte(a * 255))
+                }
+
+                if p.linear {
+                    shadow = feConverted(shadow, true)
+                }
+
+                var made = feDrawn(feBlank(w, h, Rgba8(r: 0, g: 0, b: 0, a: 0)), shadow, feInt(dx), feInt(dy), .SourceOver)
+                made = feDrawn(made, shown.image, 0, 0, .SourceOver)
+                return FeResult(image: made, zone: whole, linear: p.linear)
+            }
+            case "feBlend", "feComposite" => {
+                let a = feInSpace(input, p.linear)
+                let b = feInSpace(primitiveInput(p.inputs[1], source, whole, results), p.linear)
+                if p.op == "arithmetic" {
+                    return FeResult(image: feArithmetic(p.numbers, a.image, b.image), zone: whole, linear: p.linear)
+                }
+
+                var mode = p.mode
+                if p.name == "feComposite" {
+                    match p.op {
+                        case "in"      => { mode = .SourceIn }
+                        case "out"     => { mode = .SourceOut }
+                        case "atop"    => { mode = .SourceAtop }
+                        case "xor"     => { mode = .Xor }
+                        case "lighter" => { mode = .Lighter }
+                        case _         => { mode = .SourceOver }
+                    }
+                }
+
+                let under = feDrawn(feBlank(w, h, Rgba8(r: 0, g: 0, b: 0, a: 0)), b.image, 0, 0, .SourceOver)
+                return FeResult(image: feDrawn(under, a.image, 0, 0, mode), zone: whole, linear: p.linear)
+            }
+            case "feMerge" => {
+                var made = feBlank(w, h, Rgba8(r: 0, g: 0, b: 0, a: 0))
+                for i in p.inputs {
+                    made = feDrawn(made, feInSpace(primitiveInput(i, source, whole, results), p.linear).image, 0, 0, .SourceOver)
+                }
+
+                return FeResult(image: made, zone: whole, linear: p.linear)
+            }
+            case "feTile" => {
+                guard let tile = feFit(input.zone, whole) else { return none }
+                var made = feBlank(w, h, Rgba8(r: 0, g: 0, b: 0, a: 0))
+                for y in 0..<h {
+                    let ty = tile.y + feWrap(y - tile.y, tile.height)
+                    for x in 0..<w {
+                        let tx = tile.x + feWrap(x - tile.x, tile.width)
+                        made.pixels[y * w + x] = input.image.pixels[ty * w + tx]
+                    }
+                }
+
+                return FeResult(image: made, zone: whole, linear: false)
+            }
+            case "feImage" => {
+                return FeResult(image: feImageResult(p, w, h, sub, sx, sy), zone: whole, linear: false)
+            }
+            case "feComponentTransfer" => {
+                var result = feInSpace(input, p.linear)
+                feComponentTransfer(&result.image, p.transfers)
+                result.zone = whole
+                return result
+            }
+            case "feColorMatrix" => {
+                var result = feInSpace(input, p.linear)
+                feColorMatrix(&result.image, p.op, p.numbers)
+                result.zone = whole
+                return result
+            }
+            case "feConvolveMatrix" => {
+                var result = feInSpace(input, p.linear)
+                feConvolve(&result.image, p)
+                result.zone = whole
+                return result
+            }
+            case "feMorphology" => {
+                var result = feInSpace(input, p.linear)
+                result.zone = whole
+                let rx = p.numbers[0] * sx
+                let ry = p.numbers[1] * sy
+                if !(rx > 0 && ry > 0) {
+                    result.image = feBlank(w, h, Rgba8(r: 0, g: 0, b: 0, a: 0))
+                    return result
+                }
+
+                feMorphology(&result.image, p.op == "dilate", rx, ry)
+                return result
+            }
+            case "feDisplacementMap" => {
+                let a = feInSpace(input, p.linear)
+                var map = feInSpace(primitiveInput(p.inputs[1], source, whole, results), p.linear).image
+                feUnpremultiply(&map)
+                let made = feDisplaced(a.image, map, p.numbers[0] * sx, p.numbers[0] * sy, p.ints[0], p.ints[1])
+                return FeResult(image: made, zone: whole, linear: p.linear)
+            }
+            case "feTurbulence" => {
+                var made = feBlank(w, h, Rgba8(r: 0, g: 0, b: 0, a: 0))
+                if sx.abs() > 4 * F32.epsilon && sy.abs() > 4 * F32.epsilon {
+                    feTurbulence(&made, F64(-ts.m31), F64(-ts.m32), F64(sx), F64(sy), p)
+                    fePremultiply(&made)
+                }
+
+                return FeResult(image: made, zone: whole, linear: p.linear)
+            }
+            case "feDiffuseLighting", "feSpecularLighting" => {
+                var light = p.light
+                if light.kind != 0 {
+                    let sz = (ts.m11 * ts.m11 + ts.m22 * ts.m22).squareRoot() / F32(2).squareRoot()
+                    let at = ts.transformPosition(Vector2(light.x, light.y))
+                    light.x = at.x
+                    light.y = at.y
+                    light.z *= sz
+                    let to = ts.transformPosition(Vector2(light.atX, light.atY))
+                    light.atX = to.x
+                    light.atY = to.y
+                    light.atZ *= sz
+                }
+
+                var made = feBlank(w, h, Rgba8(r: 0, g: 0, b: 0, a: 0))
+                feLighting(&made, input.image, p, light)
+                return FeResult(image: made, zone: whole, linear: p.linear)
+            }
+            case _ => return input
+        }
+    }
+
+    /// `feImage`'s image: the element it refers to, or the image of its
+    /// `href` fitted to its subregion, drawn at the subregion at the
+    /// layer's scale.
+    mutating fn feImageResult(_ p: FePrimitive, _ w: Int, _ h: Int, _ sub: Rect, _ sx: F32, _ sy: F32) -> Image<Rgba8> {
+        var canvas = Canvas(width: w, height: h)
+        guard let href = prop(p.node, "href") else { return canvas.premultipliedImage }
+        let place = Matrix3x2(sx, 0, 0, sy, F32(sub.x), F32(sub.y))
+        canvas.transform = place
+        let savedCtms = ctms
+        let savedBox = deviceBox
+        ctms = [place * Matrix3x2(scale: Vector2(1 / options.rasterScale, 1 / options.rasterScale))]
+        deviceBox = RectF(x: 0, y: 0, width: F32(w), height: F32(h))
+        if let target = referenced(p.node) {
+            if href.trimmed().hasPrefix("#") && !isCircular(p.node, "href") {
+                references += 1
+                bases.append(uses.count)
+                element(&canvas, target, styleOf(doc.nodes[target].parent))
+                _ = bases.removeLast()
+                references -= 1
+            }
+        } else if !href.trimmed().hasPrefix("#") {
+            let style = styleOf(p.node)
+            let aspect = parseAspect(prop(p.node, "preserveAspectRatio"))
+            drawHref(&canvas, href, RectF(x: 0, y: 0, width: p.rect.width, height: p.rect.height), aspect, style)
+        }
+
+        ctms = savedCtms
+        deviceBox = savedBox
+        return canvas.premultipliedImage
+    }
+}
+
+/// A primitive's result: its image (of the filter region), the part of it
+/// that has what it drew, and its colour space.
+struct FeResult {
+    var image: Image<Rgba8>
+    var zone: Rect
+    var linear: Bool
+}
+
+/// An image of the size, every pixel the one given.
+fn feBlank(_ w: Int, _ h: Int, _ fill: Rgba8) -> Image<Rgba8> => Image<Rgba8>(width: w, height: h, fill: fill, alphaMode: .Premultiplied)
+
+/// The part of the image in the rectangle, as an image of its own.
+fn feCrop(_ image: Image<Rgba8>, _ r: Rect) -> Image<Rgba8> {
+    var made = feBlank(r.width, r.height, Rgba8(r: 0, g: 0, b: 0, a: 0))
+    for y in 0..<r.height {
+        for x in 0..<r.width {
+            made.pixels[y * r.width + x] = image[x + r.x, y + r.y]
+        }
+    }
+
+    return made
+}
+
+/// The image with what is outside the rectangle cleared.
+fn feClearOutside(_ image: inout Image<Rgba8>, _ r: Rect) {
+    let w = image.width
+    for y in 0..<image.height {
+        for x in 0..<w {
+            if x < r.x || x >= r.x + r.width || y < r.y || y >= r.y + r.height {
+                image.pixels[y * w + x] = Rgba8(r: 0, g: 0, b: 0, a: 0)
+            }
+        }
+    }
+}
+
+/// The image drawn on the backdrop at whole pixels by the mode, as
+/// tiny-skia draws a pixmap: over the image's own rectangle alone, each
+/// pixel blended in floats and rounded.
+fn feDrawn(_ backdrop: Image<Rgba8>, _ image: Image<Rgba8>, _ dx: Int, _ dy: Int, _ mode: BlendMode) -> Image<Rgba8> {
+    var made = backdrop
+    let w = made.width
+    let x0 = dx > 0 ? dx : 0
+    let y0 = dy > 0 ? dy : 0
+    let x1 = dx + image.width < w ? dx + image.width : w
+    let y1 = dy + image.height < made.height ? dy + image.height : made.height
+    var y = y0
+    while y < y1 {
+        var x = x0
+        while x < x1 {
+            let s = image.pixels[(y - dy) * image.width + x - dx]
+            let i = y * w + x
+            if mode == .SourceOver && s.a == 255 {
+                made.pixels[i] = s
+            } else if !(mode == .SourceOver && s.a == 0 && s.r == 0 && s.g == 0 && s.b == 0) {
+                made.pixels[i] = mode.apply(s, over: made.pixels[i])
+            }
+
+            x += 1
+        }
+
+        y += 1
+    }
+
+    return made
+}
+
+/// The result in the colour space wanted: converted as resvg converts, on
+/// 8-bit colours unpremultiplied and premultiplied again.
+fn feInSpace(_ r: FeResult, _ linear: Bool) -> FeResult {
+    if r.linear == linear {
+        return r
+    }
+
+    return FeResult(image: feConverted(r.image, linear), zone: r.zone, linear: linear)
+}
+
+/// The image from sRGB to linear RGB, or back.
+fn feConverted(_ image: Image<Rgba8>, _ toLinear: Bool) -> Image<Rgba8> {
+    var table = U8[>..](repeating: 0, count: 256)
+    for i in 0..<256 {
+        let c = F64(i) / 255
+        var v: F64 = 0
+        if toLinear {
+            v = c <= 0.04045 ? c / 12.92 : F64.pow((c + 0.055) / 1.055, 2.4)
+        } else {
+            v = c <= 0.0031308 ? c * 12.92 : 1.055 * F64.pow(c, 1 / 2.4) - 0.055
+        }
+
+        table[i] = U8(Int(v * 255 + 0.5))
+    }
+
+    var made = image
+    feUnpremultiply(&made)
+    for i in 0..<made.pixels.count {
+        let p = made.pixels[i]
+        made.pixels[i] = Rgba8(r: table[Int(p.r)], g: table[Int(p.g)], b: table[Int(p.b)], a: p.a)
+    }
+
+    fePremultiply(&made)
+    return made
+}
+
+/// The colours divided by alpha, as resvg divides them: rounded, 255 at
+/// most.
+fn feUnpremultiply(_ image: inout Image<Rgba8>) {
+    for i in 0..<image.pixels.count {
+        let p = image.pixels[i]
+        let a = F32(p.a) / 255
+        image.pixels[i] = Rgba8(r: feByteOf(F32(p.r) / a + 0.5), g: feByteOf(F32(p.g) / a + 0.5), b: feByteOf(F32(p.b) / a + 0.5), a: p.a)
+    }
+}
+
+/// The colours multiplied by alpha, rounded.
+fn fePremultiply(_ image: inout Image<Rgba8>) {
+    for i in 0..<image.pixels.count {
+        let p = image.pixels[i]
+        let a = F32(p.a) / 255
+        image.pixels[i] = Rgba8(r: feByteOf(F32(p.r) * a + 0.5), g: feByteOf(F32(p.g) * a + 0.5), b: feByteOf(F32(p.b) * a + 0.5), a: p.a)
+    }
+}
+
+/// The number as a byte as Rust's `as u8` makes it: truncated, saturated,
+/// NaN 0.
+fn feByteOf(_ v: F32) -> U8 {
+    if !(v > 0) {
+        return 0
+    }
+
+    return v >= 255 ? 255 : U8(Int(v))
+}
+
+/// The position within a tile of the length, from its start.
+fn feWrap(_ v: Int, _ n: Int) -> Int {
+    let m = v % n
+    return m < 0 ? m + n : m
+}
+
+/// The deviations in the layer's pixels and whether a box blur does them
+/// (either 2 or more), as resvg decides: none where both are 0.
+fn feDeviations(_ x: F32, _ y: F32, _ ts: Matrix3x2) -> (F64, F64, Bool)? {
+    let (sx, sy) = feScale(ts)
+    var dx = x * sx
+    var dy = y * sy
+    if dx.abs() <= 4 * F32.epsilon && dy.abs() <= 4 * F32.epsilon {
+        return none
+    }
+
+    if dx < 0.05 {
+        dx = 0
+    }
+
+    if dy < 0.05 {
+        dy = 0
+    }
+
+    return (F64(dx), F64(dy), dx >= 2 || dy >= 2)
+}
+
+/// A channel selector's channel: 0 red, 1 green, 2 blue, 3 alpha.
+fn feChannel(_ text: String?) -> Int {
+    match (text ?? "").trimmed() {
+        case "R" => return 0
+        case "G" => return 1
+        case "B" => return 2
+        case _   => return 3
+    }
+}

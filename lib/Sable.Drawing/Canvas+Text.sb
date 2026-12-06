@@ -1,5 +1,7 @@
 module Sable.Drawing
 
+import Sable.Math.Geometry
+
 extension Canvas {
     /// Draws the text in the font, `size` pixels to the em, its baseline
     /// starting at `origin` (moved by `transform`), shaped by
@@ -8,7 +10,8 @@ extension Canvas {
     /// direction of the text's first strong character. Text of another
     /// shaper, direction, or features turned on or off, is drawn by
     /// `drawGlyphs`. The glyphs' outlines are filled as paths are,
-    /// unhinted.
+    /// unhinted; colour glyphs are drawn in their colours, as `drawGlyphs`
+    /// draws them.
     ///
     /// ```sable
     /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
@@ -21,7 +24,14 @@ extension Canvas {
         drawGlyphs(OpenTypeShaper().shape(text, font: font), at: origin, font: font, size: size, color: color)
     }
 
-    /// Draws glyphs a shaper positioned, as `drawText` draws its own.
+    /// Draws glyphs a shaper positioned, as `drawText` draws its own. A
+    /// colour glyph is drawn in its colours, `color` being the foreground
+    /// colour: its COLR paint graph (`Font.colorPaint`, of the palette
+    /// given) if it has one, else its element of the `SVG ` table's
+    /// document (`Font.svgDocument`, drawn by `SvgDocument`, `color` being
+    /// `currentColor`), else its CBDT or sbix image for the size
+    /// (`Font.bitmap`), scaled to it, bilinear. A colour glyph whose data
+    /// is malformed is filled as an outline.
     ///
     /// ```sable
     /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
@@ -29,8 +39,184 @@ extension Canvas {
     /// let glyphs = OpenTypeShaper(features: [Feature("kern"): false]).shape("AV", font: font)
     /// canvas.drawGlyphs(glyphs, at: PointF(x: 2, y: 15), font: font, size: 14, color: Color.black)
     /// assert(canvas.image.pixels.contains { $0.r < 64 })
+    ///
+    /// let colr = try! Font.load("tests/lib/Sable.Drawing/fonts/chromacheck-colr.ttf")
+    /// var colored = Canvas(width: 24, height: 24, background: Color.white)
+    /// let glyph = ShapedGlyph(glyph: GlyphID(1), cluster: 0, xAdvance: colr.advance(of: GlyphID(1)))
+    /// colored.drawGlyphs([glyph], at: PointF(x: 2, y: 20), font: colr, size: 20, color: Color.black)
+    /// assert(colored.image.pixels.contains { $0.r != $0.g || $0.g != $0.b })
     /// ```
-    public mutating fn drawGlyphs(_ glyphs: ShapedGlyph[:], at origin: PointF, font: Font, size: F32, color: Color) {
-        fill(font.path(of: glyphs, at: origin, size: size), with: .Solid(color))
+    public mutating fn drawGlyphs(_ glyphs: ShapedGlyph[:], at origin: PointF, font: Font, size: F32, color: Color, palette: Int = 0) {
+        if !font.hasColorGlyphs {
+            fill(font.path(of: glyphs, at: origin, size: size), with: .Solid(color))
+            return
+        }
+
+        // Runs of glyphs of outlines alone are filled as one path; a
+        // colour glyph is drawn where it is in the run.
+        let scale = font.metrics.scale(forSize: size)
+        var penX = 0
+        var penY = 0
+        var runStart = 0
+        var runOrigin = origin
+        for k in 0..<glyphs.count {
+            let g = glyphs[k]
+            let x = origin.x + F32(penX + g.xOffset) * scale
+            let y = origin.y - F32(penY + g.yOffset) * scale
+            if font.isColorGlyph(g.glyph) {
+                if drawColorGlyph(g.glyph, x, y, font, size, color, palette) {
+                    if runStart < k {
+                        fill(font.path(of: glyphs[runStart..<k], at: runOrigin, size: size), with: .Solid(color))
+                    }
+
+                    runStart = k + 1
+                    runOrigin = PointF(x: origin.x + F32(penX + g.xAdvance) * scale, y: origin.y - F32(penY + g.yAdvance) * scale)
+                }
+            }
+
+            penX += g.xAdvance
+            penY += g.yAdvance
+        }
+
+        if runStart < glyphs.count {
+            fill(font.path(of: glyphs[runStart..<glyphs.count], at: runOrigin, size: size), with: .Solid(color))
+        }
+    }
+
+    /// Draws the colour glyph with its origin at (x, y): its paint graph,
+    /// else its SVG, else its image; false, drawing nothing, where it has
+    /// none of them or the one it has is malformed.
+    mutating fn drawColorGlyph(_ glyph: GlyphID, _ x: F32, _ y: F32, _ font: Font, _ size: F32, _ color: Color, _ palette: Int) -> Bool {
+        var paint: ColorPaint? = none
+        var svg: SvgGlyphDocument? = none
+        var bitmap: GlyphBitmap? = none
+        do {
+            paint = try font.colorPaint(of: glyph, palette: palette, foreground: color)
+            if paint == none {
+                svg = try font.svgDocument(of: glyph)
+            }
+
+            if paint == none && svg == none {
+                bitmap = try font.bitmap(of: glyph, size: size)
+            }
+        } catch {
+            return false
+        }
+
+        if let p = paint {
+            let s = font.metrics.scale(forSize: size)
+            let user = transform
+            drawColorPaint(p, font, Matrix3x2(s, 0, 0, -s, x, y) * user)
+            transform = user
+            return true
+        }
+
+        if let doc = svg {
+            return drawSvgGlyph(doc, x, y, font, size, color)
+        }
+
+        guard let b = bitmap else { return false }
+        var image = Image<Rgba8>(width: 1, height: 1, fill: Rgba8(r: 0, g: 0, b: 0, a: 0))
+        do {
+            image = try b.decode()
+        } catch {
+            return false
+        }
+
+        let k = size / F32(b.ppem < 1 ? 1 : b.ppem)
+        let left = x + F32(b.left) * k
+        let top = y - F32(b.top) * k
+        let pattern = ImagePattern(image, filter: .Bilinear, transform: Matrix3x2(k, 0, 0, k, left, top))
+        fill(Path2D.rect(RectF(x: left, y: top, width: F32(image.width) * k, height: F32(image.height) * k)), with: .Pattern(pattern))
+        return true
+    }
+
+    /// Draws the glyph's element of the SVG document, in the font's units
+    /// with y down, with its origin at (x, y); false, drawing nothing,
+    /// where the document is not SVG or has no such element.
+    mutating fn drawSvgGlyph(_ doc: SvgGlyphDocument, _ x: F32, _ y: F32, _ font: Font, _ size: F32, _ color: Color) -> Bool {
+        var document: SvgDocument
+        do {
+            document = try SvgDocument.parse(bytes: doc.text.utf8Bytes())
+        } catch {
+            return false
+        }
+
+        let s = font.metrics.scale(forSize: size)
+        var options = SvgRenderOptions()
+        options.color = color
+        options.rasterScale = s
+        let user = transform
+        transform = Matrix3x2(s, 0, 0, s, x, y) * user
+        let drawn = document.render(element: doc.elementID, into: &self, options: options)
+        transform = user
+        return drawn
+    }
+
+    /// Draws the paint, its coordinates moved into the canvas's by `m`.
+    mutating fn drawColorPaint(_ paint: ColorPaint, _ font: Font, _ m: Matrix3x2) {
+        match paint {
+            case .Layers(let layers) => {
+                for layer in layers {
+                    drawColorPaint(layer, font, m)
+                }
+            }
+            case .Fill(let p) => {
+                // Everywhere: the canvas's bounds in the paint's coordinates.
+                guard let back = m.inverted() else { return }
+                transform = m
+                fill(Path2D.rect(back.transform(RectF(x: 0, y: 0, width: F32(width), height: F32(height)))), with: p)
+            }
+            case .Glyph(let g, let child) => {
+                guard let outline = try? font.outline(of: g) else { return }
+                // A fill under transforms alone fills the outline, the
+                // transforms moving its gradient.
+                var t = Matrix3x2.identity
+                var inner = child
+                var peeling = true
+                while peeling {
+                    if case .Transform(let step, let next) = inner {
+                        t = step * t
+                        inner = next
+                    } else {
+                        peeling = false
+                    }
+                }
+
+                if case .Fill(let p) = inner {
+                    transform = m
+                    fill(outline, with: movedPaint(p, t))
+                    return
+                }
+
+                save()
+                transform = m
+                clip(outline)
+                drawColorPaint(child, font, m)
+                restore()
+            }
+            case .Transform(let t, let child) => {
+                // A skew of 90 degrees is infinite: nothing is drawn.
+                let moved = t * m
+                if moved.m11.isFinite && moved.m12.isFinite && moved.m21.isFinite && moved.m22.isFinite && moved.m31.isFinite && moved.m32.isFinite {
+                    drawColorPaint(child, font, moved)
+                }
+            }
+            case .Composite(let source, let mode, let backdrop) => {
+                beginLayer()
+                drawColorPaint(backdrop, font, m)
+                beginLayer(blend: mode)
+                drawColorPaint(source, font, m)
+                endLayer()
+                endLayer()
+            }
+            case .Clip(let box, let child) => {
+                save()
+                transform = m
+                clip(Path2D.rect(box))
+                drawColorPaint(child, font, m)
+                restore()
+            }
+        }
     }
 }

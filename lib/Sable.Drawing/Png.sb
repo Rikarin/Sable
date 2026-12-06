@@ -2,12 +2,15 @@ module Sable.Drawing
 
 import Sable.IO.Compression
 import Sable.IO.Hashing
+import Sable.Text
 
 /// Portable Network Graphics (W3C PNG, third edition; RFC 2083). It reads
 /// every colour type at every bit depth the format allows, with a palette's
 /// or a colour key's transparency (tRNS), and Adam7 interlacing, checking
 /// each chunk's CRC. An APNG reads as its default image with `decode`, and
-/// as its frames with `decodeAnimation`. It writes 8 bits a
+/// as its frames with `decodeAnimation`. `ImageInfo.read` gives its colour
+/// chunks (iCCP's profile, sRGB, gAMA, cHRM) and its layout (`PngInfo`),
+/// and `imageData` its compressed rows as they are. It writes 8 bits a
 /// channel, or 16 for pixels of more, grey or colour, with alpha where the
 /// pixels have it, each row with the filter that suits it best.
 ///
@@ -97,6 +100,30 @@ public struct Png {
         }
 
         return Animation(frames: frames, loopCount: header.plays)
+    }
+
+    /// The image data as it is stored: its IDAT chunks' data joined, one
+    /// zlib stream of its rows (each a filter byte and its samples, packed
+    /// at `ImageInfo.bitDepth` as `PngInfo.colourType` and `interlaced`
+    /// say). Each chunk's CRC is checked, but nothing is decompressed. A
+    /// non-interlaced PNG of 8 bits a sample, grey or RGB, can be embedded
+    /// in a PDF as it is: `/FlateDecode` with `/DecodeParms << /Predictor
+    /// 15 /Colors n /BitsPerComponent 8 /Columns w >>`.
+    ///
+    /// ```sable
+    /// let img = Image<L8>(width: 5, height: 3) { x, y in L8(value: U8(x * 50 + y)) }
+    /// let data = try! Png.imageData(Png.encode(img))
+    /// // A zlib stream: its first byte says deflate, of a window of 2^(7 + 8).
+    /// assert(data[0] == 0x78)
+    /// ```
+    public static fn imageData(_ bytes: U8[:]) throws(ImageError) -> U8[>..] {
+        let header = try PngHeader.read(bytes, limits: ImageLimits.unlimited, pixelSize: 1)
+        var data: U8[>..] = []
+        for range in header.data {
+            data.append(contentsOf: bytes[range])
+        }
+
+        return data
     }
 
     /// The pixels of the image the header describes, whose compressed data
@@ -696,6 +723,16 @@ struct PngHeader {
     // Where the IDAT chunks' data are in the file.
     var data: Range<Int>[>..] = []
 
+    // The colour chunks before PLTE and IDAT, each the first of its kind
+    // that is well formed, as libpng keeps them: iCCP's name and where its
+    // compressed profile is; sRGB's intent; gAMA's and cHRM's values, in
+    // hundred-thousandths.
+    var iccName: String = ""
+    var iccData: Range<Int>? = none
+    var renderingIntent: Int? = none
+    var gamma: Int? = none
+    var chromaticities: Int[>..] = []
+
     // An APNG's: whether it has an acTL, how many frames and plays it says,
     // each frame's fcTL with where its data is, and the sequence number the
     // next fcTL or fdAT takes.
@@ -774,6 +811,24 @@ struct PngHeader {
                     }
                 }
                 case "tRNS" => try header.readTransparency(data)
+                case "iCCP" => header.readIcc(data, at - 4 - length, seenData || header.palette.count > 0)
+                case "sRGB" => {
+                    if data.count == 1 && data[0] <= 3 && header.renderingIntent == none && !seenData && header.palette.count == 0 {
+                        header.renderingIntent = Int(data[0])
+                    }
+                }
+                case "gAMA" => {
+                    if data.count == 4 && header.gamma == none && !seenData && header.palette.count == 0 && readU32BigEndian(data, 0) != 0 {
+                        header.gamma = Int(readU32BigEndian(data, 0))
+                    }
+                }
+                case "cHRM" => {
+                    if data.count == 32 && header.chromaticities.isEmpty && !seenData && header.palette.count == 0 {
+                        for i in 0..<8 {
+                            header.chromaticities.append(Int(readU32BigEndian(data, 4 * i)))
+                        }
+                    }
+                }
                 case "IDAT" => {
                     seenData = true
                     header.data.append(at - 4 - length..<at - 4)
@@ -804,6 +859,44 @@ struct PngHeader {
 
         header.finishAnimation()
         return header
+    }
+
+    /// iCCP (PNG §11.3.2.3): a name of 1 to 79 Latin-1 characters, its
+    /// end, compression method 0, and the profile compressed; kept where it
+    /// is well formed and comes before PLTE and IDAT, as the first.
+    mutating fn readIcc(_ chunk: U8[:], _ start: Int, _ late: Bool) {
+        if late || iccData != none {
+            return
+        }
+
+        var end = 0
+        while end < chunk.count && chunk[end] != 0 {
+            end += 1
+        }
+
+        if end == 0 || end > 79 || end + 2 > chunk.count || chunk[end + 1] != 0 {
+            return
+        }
+
+        iccName = String.fromLatin1(chunk[0..<end])
+        iccData = start + end + 2..<start + chunk.count
+    }
+
+    /// The ICC profile iCCP holds, decompressed: empty where there is none,
+    /// or where its data does not decompress, which libpng passes over too.
+    fn iccProfile(_ bytes: U8[:]) -> U8[>..] {
+        guard let range = iccData else {
+            return []
+        }
+
+        var profile = ByteBuffer()
+        do {
+            try Zlib.decompress(bytes[range], into: &profile, limits: DecompressionLimits(maximumLength: 1 << 26))
+        } catch {
+            return []
+        }
+
+        return profile.takeBytes()
     }
 
     mutating fn fail(_ why: String) {

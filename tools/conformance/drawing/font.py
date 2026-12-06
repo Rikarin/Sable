@@ -2,9 +2,12 @@
 """Sable.Drawing's fonts against a TrueType and CFF reader written apart from them.
 
     python3 -I tools/conformance/drawing/font.py check <font>...
+    python3 -I tools/conformance/drawing/font.py subsets <font>...
     python3 -I tools/conformance/drawing/font.py expect <font> <out>
     python3 -I tools/conformance/drawing/font.py subset <font> <out> <text> [<family>]
     python3 -I tools/conformance/drawing/font.py ops <out>
+    python3 -I tools/conformance/drawing/font.py collection <out> <font>...
+    python3 -I tools/conformance/drawing/font.py variable <out>
 
 `check` builds fontanswer.sb and asks it, for each font, for what Sable reads
 of it: the metrics and names, the glyph of each character the cmap maps, the
@@ -12,13 +15,25 @@ advance and outline of every glyph, and every pair of the `kern` table; each
 must be what the reader below reads. A font Sable refuses must be one the
 reader refuses too, or one it says is unsupported (CFF2 outlines).
 
+`subsets` asks Sable for subsets of each font (every glyph, and every 7th
+with its ids retained and numbered anew, with a cmap, of CFF as OpenType),
+and checks each with the reader: its table checksums and checkSumAdjustment,
+and of each glyph kept its advance, side bearing and outline, and of each
+character the cmap maps to one, the glyph, against the original's. It is for
+large fonts, which are not committed: download one (Liberation Sans, Source
+Sans 3, Source Han Sans) into a scratch directory and give its path.
+
 `expect` writes the same as text, for FontTests to compare with what it
 reads of the committed font. `subset` keeps of a font the glyphs of the text
 (and the components they use), with the tables Sable reads, a cmap of
 formats 4 and 12 for Windows and 0 and 6 for the Mac, and the `kern` pairs
 between them; of a CFF font, cff.py's subset of its CFF table, and the
 family named <family>. `ops` writes cff.py's font of every charstring
-operator. tests/lib/Sable.Drawing/fonts/ holds what they made.
+operator. `collection` puts the fonts in one collection (a `.ttc`, version
+1), each face's tables as they are, a table of the same bytes as another
+face's written once and shared. `variable` writes a variable font of its own
+making (variable_font below). tests/lib/Sable.Drawing/fonts/ holds what they
+made.
 
 `laid_out` lays out tests/lib/Sable.Drawing/golden/text.txt's strings as the
 canvas's simple shaper does (cmap, advances, then `kern`), as path data,
@@ -781,9 +796,185 @@ def sfnt(tables):
     return bytes(out + body)
 
 
+def collection(fonts):
+    faces = []
+    for data in fonts:
+        version, n = struct.unpack(">IH", data[:6])
+        tables = []
+        for k in range(n):
+            tag, _, at, length = struct.unpack(">4sIII", data[12 + 16 * k:28 + 16 * k])
+            tables.append((tag, data[at:at + length]))
+        faces.append((version, sorted(tables)))
+    header = 12 + 4 * len(faces)
+    directories = [12 + 16 * len(t) for _, t in faces]
+    at = header + sum(directories)
+    body = bytearray()
+    placed = {}
+    out = bytearray(struct.pack(">4sHHI", b"ttcf", 1, 0, len(faces)))
+    offset = header
+    for size in directories:
+        out += struct.pack(">I", offset)
+        offset += size
+    for version, tables in faces:
+        n = len(tables)
+        power = 1
+        while power * 2 <= n:
+            power *= 2
+        out += struct.pack(">IHHHH", version, n, 16 * power, int(math.log2(power)), 16 * n - 16 * power)
+        for tag, data in tables:
+            if data not in placed:
+                placed[data] = at + len(body)
+                body += data
+                while len(body) % 4:
+                    body.append(0)
+            out += struct.pack(">4sIII", tag, checksum(data), placed[data], len(data))
+    return bytes(out + body)
+
+
 def checksum(data):
     padded = data + b"\0" * (-len(data) % 4)
     return sum(struct.unpack(f">{len(padded) // 4}I", padded)) & 0xFFFFFFFF
+
+
+# A variable font for the tests: made here, not taken from a font.
+
+def pack_points(points):
+    """gvar's packed point numbers: a count, then runs of byte or word
+    differences."""
+    out = bytearray([len(points)] if len(points) < 128 else [0x80 | len(points) >> 8, len(points) & 0xFF])
+    last, k = 0, 0
+    while k < len(points):
+        run = points[k:k + 128]
+        wide = any(p - q > 255 for p, q in zip(run, [last] + run))
+        out.append((0x80 if wide else 0) | (len(run) - 1))
+        for p in run:
+            out += struct.pack(">H" if wide else ">B", p - last)
+            last = p
+        k += len(run)
+    return bytes(out)
+
+
+def pack_deltas(deltas):
+    """gvar's packed deltas: runs of zeros, of bytes and of words."""
+    out = bytearray()
+    k = 0
+    while k < len(deltas):
+        if deltas[k] == 0:
+            n = 1
+            while k + n < len(deltas) and deltas[k + n] == 0 and n < 64:
+                n += 1
+            out.append(0x80 | (n - 1))
+        else:
+            wide = not -128 <= deltas[k] <= 127
+            n = 1
+            while k + n < len(deltas) and deltas[k + n] != 0 and (not -128 <= deltas[k + n] <= 127) == wide and n < 64:
+                n += 1
+            out.append((0x40 if wide else 0) | (n - 1))
+            for d in deltas[k:k + n]:
+                out += struct.pack(">h" if wide else ">b", d)
+        k += n
+    return bytes(out)
+
+
+def f2(v):
+    return struct.pack(">h", round(v * 16384))
+
+
+def simple_glyph(contours):
+    """A glyph of contours of points on the curve, each coordinate a word."""
+    points = [p for c in contours for p in c]
+    xs = [x for x, _ in points]
+    ys = [y for _, y in points]
+    ends, n = [], 0
+    for c in contours:
+        n += len(c)
+        ends.append(n - 1)
+    out = struct.pack(">hhhhh", len(contours), min(xs), min(ys), max(xs), max(ys))
+    out += struct.pack(f">{len(ends)}H", *ends) + b"\0\0" + bytes([1] * len(points))
+    for coords in (xs, ys):
+        last = 0
+        for v in coords:
+            out += struct.pack(">h", v - last)
+            last = v
+    return out
+
+
+def variable_font():
+    """SableTestVar.ttf: axes wght (100 to 900, 400 the default) and wdth
+    (50 to 200, 100), avar bending wght, and three glyphs: .notdef, `I` (a
+    bar of six points) and `L`, a composite of `I` moved right. gvar moves
+    `I` with a shared tuple over all its points, a tuple of its own on
+    private points (the others interpolated), and an intermediate one, and
+    moves `L`'s component; HVAR widens both through an index map."""
+    bar = [(100, 0), (100, 350), (100, 700), (200, 700), (200, 350), (200, 0)]
+    glyphs = [b"", simple_glyph([bar]), struct.pack(">hhhhhHHhh", -1, 150, 0, 250, 700, 0x0003, 1, 50, 0)]
+    advances = [500, 300, 400]
+    glyf, loca = b"", [0]
+    for g in glyphs:
+        glyf += g + b"\0" * (-len(g) % 4)
+        loca.append(len(glyf))
+    t = {}
+    t["head"] = struct.pack(">IIIIHHqqhhhhHHhhh", 0x00010000, 0x00010000, 0, 0x5F0F3CF5, 3, 1000, 0, 0,
+                            0, 0, 250, 700, 0, 8, 2, 1, 0)
+    t["hhea"] = struct.pack(">Ihhh" + "H" + "hhh" + "hhh" + "hhhhh" + "H", 0x00010000, 800, -200, 0, 500,
+                            0, 0, 250, 1, 0, 0, 0, 0, 0, 0, 0, 3)
+    t["maxp"] = struct.pack(">IH", 0x00005000, 3)
+    t["hmtx"] = b"".join(struct.pack(">Hh", a, 0) for a in advances)
+    t["loca"] = struct.pack(">4I", *loca)
+    t["glyf"] = glyf
+    t["cmap"] = cmap_of({ord("I"): 1, ord("L"): 2})
+    names = {1: "Sable Test Var", 2: "Regular", 4: "Sable Test Var Regular"}
+    records, data = [], b""
+    for nid in sorted(names):
+        raw = names[nid].encode("utf-16-be")
+        records.append(struct.pack(">HHHHHH", 3, 1, 0x409, nid, len(raw), len(data)))
+        data += raw
+    t["name"] = struct.pack(">HHH", 0, len(records), 6 + 12 * len(records)) + b"".join(records) + data
+    t["post"] = struct.pack(">IIhhIIIII", 0x00030000, 0, -100, 50, 0, 0, 0, 0, 0)
+    axes = [(b"wght", 100, 400, 900), (b"wdth", 50, 100, 200)]
+    t["fvar"] = struct.pack(">HHHHHHHH", 1, 0, 16, 2, 2, 20, 0, 12) + b"".join(
+        struct.pack(">4siiiHH", tag, low << 16, mid << 16, high << 16, 0, 256) for tag, low, mid, high in axes)
+    maps = [[(-1, -1), (0, 0), (0.5, 0.25), (1, 1)], [(-1, -1), (0, 0), (1, 1)]]
+    t["avar"] = struct.pack(">HHHH", 1, 0, 0, 2) + b"".join(
+        struct.pack(">H", len(m)) + b"".join(f2(a) + f2(b) for a, b in m) for m in maps)
+    # gvar: one shared tuple, wght at its most.
+    shared = f2(1) + f2(0)
+    n = len(bar) + 4
+    # `I`: all points at wght 1; points 2 and 5 alone at wdth 1 (the
+    # others interpolated); all again between wght 0 and 1, peaking at 0.5.
+    tuples = [
+        (struct.pack(">H", 0), pack_deltas([-30, -30, -30, 30, 30, 30, 0, 300, 0, 0]) + pack_deltas([0] * n)),
+        (struct.pack(">H", 0xA000) + f2(0) + f2(1), pack_points([2, 5]) + pack_deltas([0, 100]) + pack_deltas([40, 0])),
+        (struct.pack(">H", 0xC000) + f2(0.5) + f2(0) + f2(0) + f2(0) + f2(1) + f2(0), pack_deltas([0] * n) + pack_deltas([50] * 6 + [0] * 4)),
+    ]
+    variations = []
+    body = b""
+    headers = b""
+    for header, serial in tuples:
+        headers += struct.pack(">H", len(serial)) + header
+        body += serial
+    variations.append(struct.pack(">HH", len(tuples), 4 + len(headers)) + headers + body)
+    # `L`: its component 20 to the right at wght 1, all points shared.
+    serial = pack_points([]) + pack_deltas([20, 0, 0, 0, 0]) + pack_deltas([0] * 5)
+    variations.append(struct.pack(">HH", 0x8001, 4 + 4) + struct.pack(">HH", len(serial) - 1, 0) + serial)
+    blobs, offsets = b"", [0]
+    for v in [b""] + variations:
+        blobs += v + b"\0" * (-len(v) % 2)
+        offsets.append(len(blobs))
+    offsets = offsets[1:]
+    offsets = [0] + offsets
+    table_head = 20 + 4 * 4
+    t["gvar"] = struct.pack(">HHHHIHHI", 1, 0, 2, 1, table_head, 3, 1, table_head + len(shared)) + \
+        struct.pack(">4I", *offsets) + shared + blobs
+    # HVAR: regions wght 1 and wdth 1; rows of a word and a byte delta;
+    # glyphs 1 and 2 share row 1.
+    regions = struct.pack(">HH", 2, 2) + f2(0) + f2(1) + f2(1) + f2(0) + f2(0) + f2(0) + \
+        f2(0) + f2(0) + f2(0) + f2(0) + f2(1) + f2(1)
+    rows = struct.pack(">HHH", 2, 1, 2) + struct.pack(">HH", 0, 1) + struct.pack(">hb", 0, 0) + struct.pack(">hb", 300, 20)
+    store = struct.pack(">HIHI", 1, 12, 1, 12 + len(regions)) + regions + rows
+    mapping = struct.pack(">BBH", 0, 0x00, 3) + bytes([0, 1, 1])
+    t["HVAR"] = struct.pack(">HHIIII", 1, 0, 20, 20 + len(store), 0, 0) + store + mapping
+    return sfnt(t)
 
 
 # Golden renders of text.
@@ -856,6 +1047,55 @@ def check(paths):
     tally.finish()
 
 
+def subsets(paths):
+    sys.path.insert(0, str(HERE.parent))
+    import tempfile
+    from common import Tally, ask, build
+    program = build(HERE / "fontanswer.sb")
+    tally = Tally()
+    cases = [("1", 1), ("1", 7), ("0", 7)]
+    with tempfile.TemporaryDirectory(prefix="sable-subset-") as scratch:
+        requests = []
+        for k, path in enumerate(paths):
+            for retain, step in cases:
+                out = pathlib.Path(scratch) / f"{k}-{retain}-{step}.font"
+                requests.append((path, out, f"subset\t{path}\t{out}\t{retain}\t{step}"))
+        for (path, out, _), answer in zip(requests, ask(program, [r[2] for r in requests])):
+            name = f"{pathlib.Path(path).name} {out.stem}"
+            if answer != "ok":
+                tally.check("subset", False, f"{name}: {answer}")
+                continue
+            data = out.read_bytes()
+            tally.check("checksums", checksums_verify(data), name)
+            original = Font(pathlib.Path(path).read_bytes())
+            sub = Font(data)
+            olds = [int(v) for v in pathlib.Path(str(out) + ".map").read_text().split()]
+            tally.check("count", len(olds) == sub.glyph_count, f"{name}: {len(olds)} for {sub.glyph_count}")
+            for new, old in enumerate(olds):
+                if old < 0:
+                    continue
+                same_glyph = (sub.advances[new] == original.advances[old] and sub.bearings[new] == original.bearings[old]
+                              and path_text(sub.outline(new)) == path_text(original.outline(old)))
+                tally.check("glyph", same_glyph, f"{name}: glyph {new}, once {old}")
+            new_of = {old: new for new, old in enumerate(olds) if old >= 0}
+            for c, g in original.cmap.items():
+                if g in new_of and g != 0:
+                    tally.check("cmap", sub.cmap.get(c) == new_of[g], f"{name}: U+{c:04X}")
+    tally.finish()
+
+
+def checksums_verify(data):
+    count = struct.unpack_from(">H", data, 4)[0]
+    for k in range(count):
+        tag, sum_, at, length = struct.unpack_from(">4sIII", data, 12 + 16 * k)
+        table = bytearray(data[at:at + length])
+        if tag == b"head":
+            table[8:12] = b"\0\0\0\0"
+        if checksum(bytes(table)) != sum_:
+            return False
+    return checksum(data) == 0xB1B0AFBA
+
+
 def same(a, b):
     """Lines equal, numbers within 1/1000."""
     x, y = a.split(" "), b.split(" ")
@@ -877,13 +1117,19 @@ def main(args):
         sys.exit(__doc__)
     if args[0] == "check":
         check(args[1:])
+    elif args[0] == "subsets":
+        subsets(args[1:])
     elif args[0] == "expect":
         pathlib.Path(args[2]).write_text("\n".join(describe(Font(pathlib.Path(args[1]).read_bytes()))) + "\n")
     elif args[0] == "subset":
         family = args[4] if len(args) > 4 else None
         pathlib.Path(args[2]).write_bytes(subset(Font(pathlib.Path(args[1]).read_bytes()), args[3], family))
+    elif args[0] == "collection":
+        pathlib.Path(args[1]).write_bytes(collection([pathlib.Path(a).read_bytes() for a in args[2:]]))
     elif args[0] == "ops":
         pathlib.Path(args[1]).write_bytes(ops_font())
+    elif args[0] == "variable":
+        pathlib.Path(args[1]).write_bytes(variable_font())
     else:
         sys.exit(__doc__)
     return 0

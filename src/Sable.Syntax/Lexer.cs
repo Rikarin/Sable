@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Text;
@@ -404,7 +405,7 @@ public sealed class Lexer {
             return ScanEscapedIdentifier();
         }
 
-        if (SyntaxFacts.IsIdentifierStart(c)) {
+        if (SyntaxFacts.IdentifierStartLength(_source.Text.AsSpan(_position)) > 0) {
             return ScanIdentifierOrKeyword();
         }
 
@@ -438,14 +439,10 @@ public sealed class Lexer {
 
     (SyntaxKind, object?, ImmutableArray<StringPart>) ScanIdentifierOrKeyword() {
         var start = _position;
-        while (!AtEnd && SyntaxFacts.IsIdentifierContinue(Current)) {
-            _position++;
-        }
+        _position += SyntaxFacts.IdentifierContinueLength(_source.Text.AsSpan(_position));
 
         var text = TextBetween(start, _position);
-        var normalized = text.IsNormalized(NormalizationForm.FormC)
-            ? text
-            : text.Normalize(NormalizationForm.FormC);
+        var normalized = UnicodeTables.ToNfc(text);
 
         // A lone '_' is the wildcard, not an identifier (spec/lexical.md §3).
         if (normalized == "_") {
@@ -456,6 +453,9 @@ public sealed class Lexer {
         object? value = kind switch {
             SyntaxKind.TrueKeyword => true,
             SyntaxKind.FalseKeyword => false,
+            // A name spelled other than in NFC carries its NFC form, as an
+            // escaped identifier carries its name without the backticks.
+            SyntaxKind.IdentifierToken when !ReferenceEquals(normalized, text) => normalized,
             _ => null,
         };
 
@@ -1708,13 +1708,28 @@ public sealed class Lexer {
                 return SyntaxKind.GreaterToken;
 
             default:
-                _diagnostics.Error(
-                    ErrorCode.ERR_UnexpectedCharacter,
-                    new(_position - 1, 1),
-                    $"unexpected character '{c}' (U+{(int)c:X4})"
-                );
+                ReportUnexpectedCharacter(_position - 1);
                 return SyntaxKind.BadToken;
         }
+    }
+
+    /// <summary>
+    ///     Reports the character at <paramref name="start" /> as unexpected. A
+    ///     character outside the BMP is one character, so the whole surrogate
+    ///     pair is consumed and named (U+1F600, not U+D83D and U+DE00).
+    /// </summary>
+    void ReportUnexpectedCharacter(int start) {
+        string message;
+        if (Rune.DecodeFromUtf16(_source.Text.AsSpan(start), out var rune, out var length) == OperationStatus.Done) {
+            _position = start + length;
+            message = Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format
+                ? $"unexpected character U+{rune.Value:X4}"
+                : $"unexpected character '{rune}' (U+{rune.Value:X4})";
+        } else {
+            message = $"unexpected unpaired surrogate U+{(int)_source[start]:X4}";
+        }
+
+        _diagnostics.Error(ErrorCode.ERR_UnexpectedCharacter, new(start, _position - start), message);
     }
 
     // -----------------------------------------------------------------------
@@ -1872,9 +1887,7 @@ public sealed class Lexer {
 
         var i = _position + 1;
         var start = i;
-        while (i < _source.Length && SyntaxFacts.IsIdentifierContinue(_source[i])) {
-            i++;
-        }
+        i += SyntaxFacts.IdentifierContinueLength(_source.Text.AsSpan(i));
 
         // Per spec/lexical.md §9 a directive is first on its line, and the
         // name does not have to be one we know: an unrecognised directive is
@@ -1893,9 +1906,7 @@ public sealed class Lexer {
         _position++; // '#'
 
         var nameStart = _position;
-        while (!AtEnd && SyntaxFacts.IsIdentifierContinue(Current)) {
-            _position++;
-        }
+        _position += SyntaxFacts.IdentifierContinueLength(_source.Text.AsSpan(_position));
 
         var name = TextBetween(nameStart, _position);
 

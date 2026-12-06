@@ -1,0 +1,438 @@
+module Sable.Math.Sparse
+
+/// Which factorisation `SparseCholesky` makes.
+///
+/// ```sable
+/// let a = SparseMatrix<F64>(rows: 2, columns: 2, dense: [4, 2, 2, 5])
+/// let rooted = SparseCholesky.factor(a, ordering: .Natural, form: .LLT)!
+/// assert(rooted.form == .LLT && rooted.diagonal == [4, 4]) // L = [[2, 0], [1, 2]]
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum CholeskyForm {
+    /// `LLᵀ`: Cholesky's, `L` lower triangular with a positive diagonal; of
+    /// a positive definite matrix only.
+    LLT
+
+    /// `LDLᵀ`: `L` unit lower triangular and `D` diagonal, with no square
+    /// root; also of a symmetric indefinite matrix whose leading minors are
+    /// not singular (a quasi-definite one, such as a saddle point's).
+    LDLT
+}
+
+/// A sparse Cholesky factorisation of a symmetric matrix, `PAPᵀ = LLᵀ` or
+/// `PAPᵀ = LDLᵀ` (`CholeskyForm`), supernodal and left-looking: the
+/// factor's columns that share a pattern are factored together as a dense
+/// block, after the updates of the blocks left of them that reach them. The
+/// ordering `P` keeps the fill small (`SparseOrdering`, AMD unless told
+/// otherwise).
+///
+/// The analysis of the pattern — the ordering, the elimination tree, the
+/// supernodes — is a `SymbolicFactorization`, made once and reused for
+/// every matrix of the same pattern: a mesh whose weights change, a time
+/// step. `factor` fails (gives none) where a pivot is not above 1e-12 times
+/// the largest magnitude in its column of the lower triangle, or, for
+/// `LLT`, is not positive.
+///
+/// The lower triangle is read (with the upper's mirror where the lower is
+/// missing). Every step is sequential, so the answer is the same bits on
+/// every run.
+///
+/// ```sable
+/// let a = SparseMatrix<F64>(rows: 3, columns: 3, dense: [4, -1, 0, -1, 4, -1, 0, -1, 4])
+/// let cholesky = SparseCholesky.factor(a)!
+/// var x = F64[>..](repeating: 0, count: 3)
+/// cholesky.solve([3, 2, 3], into: &x)
+/// assert((x[0] - 1).abs() < 1e-15 && (x[1] - 1).abs() < 1e-15 && cholesky.isPositiveDefinite)
+/// // The same pattern, other values: the analysis is reused.
+/// let again = SparseCholesky.factor(a.scaled(by: 2), symbolic: cholesky.symbolic)!
+/// again.solve([3, 2, 3], into: &x)
+/// assert((x[1] - 0.5).abs() < 1e-15)
+/// ```
+public final class SparseCholesky {
+    /// The analysis of the pattern factored.
+    public let symbolic: SymbolicFactorization
+
+    /// The factorisation made.
+    public let form: CholeskyForm
+
+    // The supernodes' blocks: L below each block's diagonal; on it, L's
+    // diagonal (LLᵀ) or D (LDLᵀ, L's diagonal of ones not stored).
+    let value: F64[>..]
+
+    init(_ symbolic: SymbolicFactorization, _ form: CholeskyForm, _ value: F64[>..]) {
+        self.symbolic = symbolic
+        self.form = form
+        self.value = value
+    }
+
+    /// The factorisation of a symmetric matrix, its pattern analysed by
+    /// `symbolic` (which must be of this pattern: it traps otherwise) or,
+    /// without one, analysed here in `ordering`. None where a pivot is too
+    /// small: a singular matrix, one that needs pivoting, or for `LLT` one
+    /// not positive definite.
+    public static fn factor(_ matrix: SparseMatrix<F64>, symbolic: SymbolicFactorization? = none, ordering: SparseOrdering = .ApproximateMinimumDegree, form: CholeskyForm = .LDLT) -> SparseCholesky? {
+        let analysis = symbolic ?? SymbolicFactorization(matrix, ordering: ordering)
+        precondition(analysis.isPattern(of: matrix), "a factorisation of a matrix whose pattern was not analysed")
+        var values = zeros(analysis.valueCount)
+        let assembly = analysis.assembly
+        for index in 0..<assembly.count {
+            let at = assembly[index]
+            if at >= 0 {
+                values[at] = matrix.value[index]
+            }
+        }
+
+        if !factorSupernodes(analysis, &values, form == .LLT) {
+            return none
+        }
+
+        return SparseCholesky(analysis, form, values)
+    }
+
+    /// Whether every pivot is positive: the matrix is positive definite.
+    /// Always so of an `LLT` factorisation, which exists of no other.
+    public var isPositiveDefinite: Bool {
+        get {
+            for d in diagonal {
+                if !(d > 0) {
+                    return false
+                }
+            }
+
+            return true
+        }
+    }
+
+    /// The pivots, in the factor's order: `D` of `LDLᵀ`, or the squares of
+    /// `L`'s diagonal, which are the same.
+    public var diagonal: F64[>..] {
+        get {
+            let s = symbolic
+            var d = zeros(s.size)
+            for node in 0..<s.supernodeCount {
+                let first = s.superStart[node]
+                let height = s.superRowStart[node + 1] - s.superRowStart[node]
+                for k in 0..<(s.superStart[node + 1] - first) {
+                    let pivot = value[s.valueStart[node] + k * height + k]
+                    d[first + k] = form == .LLT ? pivot * pivot : pivot
+                }
+            }
+
+            return d
+        }
+    }
+
+    /// `L`, in the factor's order (`PAPᵀ = LLᵀ` or `LDLᵀ`): every entry
+    /// stored, zeros among them (those of the fill and those the supernodes
+    /// keep), and for `LDLᵀ` its diagonal of ones.
+    public var lower: SparseMatrix<F64> {
+        get {
+            let s = symbolic
+            var builder = SparseMatrixBuilder<F64>(rowCount: s.size, columnCount: s.size)
+            for node in 0..<s.supernodeCount {
+                let first = s.superStart[node]
+                let rowsAt = s.superRowStart[node]
+                let height = s.superRowStart[node + 1] - rowsAt
+                for k in 0..<(s.superStart[node + 1] - first) {
+                    let column = s.valueStart[node] + k * height
+                    builder.add(first + k, first + k, form == .LLT ? value[column + k] : 1)
+                    for p in (k + 1)..<height {
+                        builder.add(s.superRows[rowsAt + p], first + k, value[column + p])
+                    }
+                }
+            }
+
+            return builder.build()
+        }
+    }
+
+    /// Writes `A⁻¹b` into `x`; each has the matrix's size.
+    public fn solve(_ right: F64[:], into x: inout F64[:]) {
+        let n = symbolic.size
+        precondition(right.count == n && x.count == n, "vectors of \(right.count) and \(x.count) for \(n) rows")
+        let order = symbolic.order
+        var work = zeros(n)
+        for i in 0..<n {
+            work[i] = right[order[i]]
+        }
+
+        substituteSupernodes(symbolic, value, form == .LLT, &work)
+        for i in 0..<n {
+            x[order[i]] = work[i]
+        }
+    }
+}
+
+// Left-looking supernodal factorisation in place of the assembled blocks.
+// Each supernode first takes, from each block left of it whose rows reach
+// its columns (found through lists linked by the next row each still has to
+// give), the product of that block's rows from there down with its rows in
+// these columns; then its block is factored densely, its rows below the
+// diagonal block with it.
+fn factorSupernodes(_ s: SymbolicFactorization, _ values: inout F64[>..], _ rooted: Bool) -> Bool {
+    let n = s.size
+    let count = s.supernodeCount
+    let superStart = s.superStart
+    let rowStart = s.superRowStart
+    let rows = s.superRows
+    let valueStart = s.valueStart
+    let owner = s.supernodeOf
+    // Each column's largest magnitude in the lower triangle, before any
+    // update: what its pivot is measured against.
+    var magnitude = zeros(n)
+    for node in 0..<count {
+        let height = rowStart[node + 1] - rowStart[node]
+        for k in 0..<(superStart[node + 1] - superStart[node]) {
+            let column = valueStart[node] + k * height
+            var largest = 0.0
+            for p in k..<height {
+                let size = values[column + p].abs()
+                largest = size > largest ? size : largest
+            }
+
+            magnitude[superStart[node] + k] = largest
+        }
+    }
+
+    var link = Int[>..](repeating: -1, count: count)
+    var nextLink = Int[>..](repeating: -1, count: count)
+    var position = Int[>..](repeating: 0, count: count)
+    var map = Int[>..](repeating: -1, count: n)
+    var update: F64[>..] = []
+    for node in 0..<count {
+        let first = superStart[node]
+        let end = superStart[node + 1]
+        let width = end - first
+        let rowsAt = rowStart[node]
+        let height = rowStart[node + 1] - rowsAt
+        let base = valueStart[node]
+        for p in 0..<height {
+            map[rows[rowsAt + p]] = p
+        }
+
+        var descendant = link[node]
+        while descendant >= 0 {
+            let following = nextLink[descendant]
+            let dWidth = superStart[descendant + 1] - superStart[descendant]
+            let dRows = rowStart[descendant]
+            let dHeight = rowStart[descendant + 1] - dRows
+            let dBase = valueStart[descendant]
+            let top = position[descendant]
+            var bottom = top
+            while bottom < dHeight && rows[dRows + bottom] < end {
+                bottom += 1
+            }
+
+            // The update's lower part, m rows by c columns, by columns.
+            let m = dHeight - top
+            let c = bottom - top
+            while update.count < m * c {
+                update.append(0)
+            }
+
+            for j in 0..<c {
+                for i in j..<m {
+                    update[j * m + i] = 0
+                }
+            }
+
+            // Four of its columns at a time, each entry kept in a register
+            // across them: the same sums, in the same order, as one at a
+            // time.
+            var k = 0
+            while k + 4 <= dWidth {
+                let c0 = dBase + k * dHeight + top
+                let c1 = c0 + dHeight
+                let c2 = c1 + dHeight
+                let c3 = c2 + dHeight
+                let p0 = rooted ? 1.0 : values[c0 - top + k]
+                let p1 = rooted ? 1.0 : values[c1 - top + k + 1]
+                let p2 = rooted ? 1.0 : values[c2 - top + k + 2]
+                let p3 = rooted ? 1.0 : values[c3 - top + k + 3]
+                for j in 0..<c {
+                    let t0 = values[c0 + j] * p0
+                    let t1 = values[c1 + j] * p1
+                    let t2 = values[c2 + j] * p2
+                    let t3 = values[c3 + j] * p3
+                    let at = j * m
+                    for i in j..<m {
+                        var u = update[at + i]
+                        u = u + values[c0 + i] * t0
+                        u = u + values[c1 + i] * t1
+                        u = u + values[c2 + i] * t2
+                        u = u + values[c3 + i] * t3
+                        update[at + i] = u
+                    }
+                }
+
+                k += 4
+            }
+
+            while k < dWidth {
+                let column = dBase + k * dHeight
+                let pivot = rooted ? 1.0 : values[column + k]
+                for j in 0..<c {
+                    let t = values[column + top + j] * pivot
+                    for i in j..<m {
+                        update[j * m + i] = update[j * m + i] + values[column + top + i] * t
+                    }
+                }
+
+                k += 1
+            }
+
+            for j in 0..<c {
+                let target = base + (rows[dRows + top + j] - first) * height
+                for i in j..<m {
+                    let at = target + map[rows[dRows + top + i]]
+                    values[at] = values[at] - update[j * m + i]
+                }
+            }
+
+            position[descendant] = bottom
+            if bottom < dHeight {
+                let next = owner[rows[dRows + bottom]]
+                nextLink[descendant] = link[next]
+                link[next] = descendant
+            }
+
+            descendant = following
+        }
+
+        // The block itself, left-looking: each column takes the columns
+        // before it, four at a time as above, then is scaled by its pivot.
+        // The same sums, in the same order, as right-looking.
+        for j in 0..<width {
+            let target = base + j * height
+            var k = 0
+            while k + 4 <= j {
+                let c0 = base + k * height
+                let c1 = c0 + height
+                let c2 = c1 + height
+                let c3 = c2 + height
+                let t0 = rooted ? values[c0 + j] : values[c0 + j] * values[c0 + k]
+                let t1 = rooted ? values[c1 + j] : values[c1 + j] * values[c1 + k + 1]
+                let t2 = rooted ? values[c2 + j] : values[c2 + j] * values[c2 + k + 2]
+                let t3 = rooted ? values[c3 + j] : values[c3 + j] * values[c3 + k + 3]
+                for i in j..<height {
+                    var a = values[target + i]
+                    a = a - values[c0 + i] * t0
+                    a = a - values[c1 + i] * t1
+                    a = a - values[c2 + i] * t2
+                    a = a - values[c3 + i] * t3
+                    values[target + i] = a
+                }
+
+                k += 4
+            }
+
+            while k < j {
+                let column = base + k * height
+                let t = rooted ? values[column + j] : values[column + j] * values[column + k]
+                for i in j..<height {
+                    values[target + i] = values[target + i] - values[column + i] * t
+                }
+
+                k += 1
+            }
+
+            let pivot = values[target + j]
+            if rooted {
+                if !(pivot > relativeEpsilon * magnitude[first + j]) {
+                    return false
+                }
+
+                let root = pivot.squareRoot()
+                values[target + j] = root
+                for i in (j + 1)..<height {
+                    values[target + i] = values[target + i] / root
+                }
+            } else {
+                if !(pivot.abs() > relativeEpsilon * magnitude[first + j]) {
+                    return false
+                }
+
+                for i in (j + 1)..<height {
+                    values[target + i] = values[target + i] / pivot
+                }
+            }
+        }
+
+        if height > width {
+            position[node] = width
+            let next = owner[rows[rowsAt + width]]
+            nextLink[node] = link[next]
+            link[next] = node
+        }
+    }
+
+    return true
+}
+
+// L, then D, then Lᵀ, in place, in the factor's order.
+fn substituteSupernodes(_ s: SymbolicFactorization, _ values: F64[:], _ rooted: Bool, _ work: inout F64[>..]) {
+    let count = s.supernodeCount
+    for node in 0..<count {
+        let first = s.superStart[node]
+        let rowsAt = s.superRowStart[node]
+        let height = s.superRowStart[node + 1] - rowsAt
+        for k in 0..<(s.superStart[node + 1] - first) {
+            let column = s.valueStart[node] + k * height
+            if rooted {
+                work[first + k] = work[first + k] / values[column + k]
+            }
+
+            let wk = work[first + k]
+            for p in (k + 1)..<height {
+                let row = s.superRows[rowsAt + p]
+                work[row] = work[row] - values[column + p] * wk
+            }
+        }
+    }
+
+    if !rooted {
+        for node in 0..<count {
+            let first = s.superStart[node]
+            let height = s.superRowStart[node + 1] - s.superRowStart[node]
+            for k in 0..<(s.superStart[node + 1] - first) {
+                work[first + k] = work[first + k] / values[s.valueStart[node] + k * height + k]
+            }
+        }
+    }
+
+    var node = count - 1
+    while node >= 0 {
+        let first = s.superStart[node]
+        let rowsAt = s.superRowStart[node]
+        let height = s.superRowStart[node + 1] - rowsAt
+        var k = s.superStart[node + 1] - first - 1
+        while k >= 0 {
+            let column = s.valueStart[node] + k * height
+            var sum = work[first + k]
+            for p in (k + 1)..<height {
+                sum = sum - values[column + p] * work[s.superRows[rowsAt + p]]
+            }
+
+            work[first + k] = rooted ? sum / values[column + k] : sum
+            k -= 1
+        }
+
+        node -= 1
+    }
+}
+
+extension SparseMatrix where T == F64 {
+    /// Whether the matrix is symmetric (exactly) and positive definite: a
+    /// check for tests, by whether `LLᵀ` of it exists. A matrix whose least
+    /// eigenvalue is within about 1e-12 of its largest entries counts as
+    /// not.
+    ///
+    /// ```sable
+    /// assert(SparseMatrix<F64>(rows: 2, columns: 2, dense: [2, -1, -1, 2]).isPositiveDefinite())
+    /// assert(!SparseMatrix<F64>(rows: 2, columns: 2, dense: [1, 2, 2, 1]).isPositiveDefinite())
+    /// assert(!SparseMatrix<F64>(rows: 2, columns: 2, dense: [2, 1, 0, 2]).isPositiveDefinite())
+    /// ```
+    public fn isPositiveDefinite() -> Bool {
+        return isSquare && isSymmetric() && SparseCholesky.factor(self, form: .LLT) != none
+    }
+}

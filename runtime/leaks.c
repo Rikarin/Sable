@@ -4,8 +4,9 @@
 
 // ---- Leaks -----------------------------------------------------------------
 
-// With SABLE_CHECK_LEAKS set, every live object is kept in a set, so that a
-// program ending with objects alive can say which (docs/02 §2.2): how many
+// With SABLE_CHECK_LEAKS set — to anything but '0', which is as unset: what
+// a test that leaks by design asks, as a caught panic does — every live
+// object is kept in a set, so that a program ending with objects alive can say which (docs/02 §2.2): how many
 // of each type, and the reference cycles among them — under ARC the usual
 // reason an object outlives the program. The walk follows each object's
 // strong references through its metadata's visitor, which the compiler
@@ -151,7 +152,7 @@ static void set_clear(ObjectSet *set) {
 
 static void leaks_start(void) {
     const char *leaks = getenv("SABLE_CHECK_LEAKS");
-    tracking_all = leaks != NULL;
+    tracking_all = leaks != NULL && strcmp(leaks, "0") != 0;
     births_checked = leaks != NULL && strcmp(leaks, "backtraces") == 0;
     tracking = tracking_all;
     checking_shared = getenv("SABLE_CHECK_SHARED") != NULL;
@@ -877,6 +878,11 @@ static void report_leaks(void) {
     spin_unlock(&walk_lock);
     if (out.length > 0) {
         fwrite(out.bytes, 1, out.length, stderr);
+        // What a caught panic's calls held is leaked, as Task.catchingPanic says.
+        int64_t caught = __atomic_load_n(&panics_caught, __ATOMIC_RELAXED);
+        if (caught > 0) {
+            fprintf(stderr, "note: %lld panic(s) caught by Task.catchingPanic leaked what their calls held\n", (long long)caught);
+        }
     }
 
     free(out.bytes);
@@ -1287,7 +1293,8 @@ static void heap_snapshot(Buffer *out, bool retained) {
 
 // The heap as Sable.Diagnostics' Heap reads it, a line each, tab-separated:
 // "type", a count and a type's name; "cycle", as write_cycle has it.
-// 0 is what the innermost watch saw made and still alive, with its cycles;
+// 0 is what the innermost watch saw made and still alive, with its cycles
+// and, last, "total" and the bytes those objects take (object_bytes);
 // 1 every object alive, by type, with their bytes, and 2 with the objects
 // that keep the most alive too (heap_snapshot). A watch's report, taken while
 // other threads change what is looked at, may be wrong: it is for objects
@@ -1300,6 +1307,14 @@ SableString *sable_heap_report(int64_t which) {
         spin_lock(&walk_lock);
         if (heap_gather(&watch_set, watch_starts[watch_depth - 1], INT64_MAX)) {
             heap_write(&out, false, true);
+            int64_t total = 0;
+            for (int64_t i = 0; i < leaked_count; i++) {
+                total += object_bytes(leaked[i]);
+            }
+
+            buffer_text(&out, "total\t");
+            buffer_number(&out, total);
+            buffer_text(&out, "\n");
         }
 
         heap_forget();

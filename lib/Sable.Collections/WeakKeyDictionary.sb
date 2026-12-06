@@ -1,0 +1,180 @@
+module Sable.Collections
+
+/// Objects to values, each key held `weak`: a key does not live longer for
+/// being in it, and once its object is gone the key and its value are as
+/// good as removed — nothing finds them, counts them or goes through them.
+/// .NET's ConditionalWeakTable: what is known of an object kept beside it,
+/// not in it, for as long as the object lives.
+///
+/// Keys are compared by identity (`===`, `ObjectIdentity`), never by `==`:
+/// two objects are two keys, equal or not, and a key's class need not be
+/// `Hashable`. A key gone leaves its value held until the dictionary next
+/// sweeps, which it does as adding doubles what it holds, or until
+/// `removeAll()`; then the value is released.
+///
+/// A value must not hold its own key strongly (an ephemeron would let it):
+/// the key would then never go. Hold it `weak` or `unowned` there.
+///
+/// ```sable
+/// class Node { }
+/// var notes = WeakKeyDictionary<Node, String>()
+/// var node: Node? = Node()
+/// notes[node!] = "root"
+/// assert(notes[node!] == "root")
+/// assert(notes.count == 1)
+/// node = none
+/// assert(notes.count == 0)
+/// ```
+public struct WeakKeyDictionary<Key: AnyObject, Value> {
+    var map: [ObjectIdentity: WeakKeyEntry<Key, Value>] = [:]
+
+    // How many entries, live or gone, the map may hold before adding sweeps
+    // the gone ones out.
+    var sweepAt = 8
+
+    /// An empty dictionary.
+    public init() { }
+
+    /// The key's value, or none. Setting a value adds the key or changes its
+    /// value; setting none removes it.
+    public subscript(key: Key) -> Value? {
+        get {
+            if let entry = map[ObjectIdentity(key)], entry.key === key {
+                return entry.value
+            }
+
+            return none
+        }
+        set {
+            if let value = newValue {
+                set(value, key)
+            } else {
+                _ = remove(key)
+            }
+        }
+    }
+
+    /// Whether the key has a value.
+    public fn contains(_ key: Key) -> Bool {
+        if let entry = map[ObjectIdentity(key)] {
+            return entry.key === key
+        }
+
+        return false
+    }
+
+    /// How many keys, still alive, have values: each looked at, so linear.
+    public var count: Int {
+        get {
+            var live = 0
+            for (_, entry) in map {
+                if entry.key !== none {
+                    live += 1
+                }
+            }
+
+            return live
+        }
+    }
+
+    /// Whether no key still alive has a value.
+    public var isEmpty: Bool {
+        get {
+            for (_, entry) in map {
+                if entry.key !== none {
+                    return false
+                }
+            }
+
+            return true
+        }
+    }
+
+    /// The key's value, first set to what `make` gives if the key had none:
+    /// `make` is called only then. ConditionalWeakTable's `GetValue`.
+    ///
+    /// ```sable
+    /// class Node { }
+    /// var depths = WeakKeyDictionary<Node, Int>()
+    /// let node = Node()
+    /// assert(depths.orInsertWith(node) { 3 } == 3)
+    /// assert(depths.orInsertWith(node) { 4 } == 3)
+    /// ```
+    public mutating fn orInsertWith(_ key: Key, _ make: () -> Value) -> Value {
+        if let value = self[key] {
+            return value
+        }
+
+        let value = make()
+        set(value, key)
+        return value
+    }
+
+    /// Removes the key and its value; the value, or none if it had none.
+    @discardable
+    public mutating fn remove(_ key: Key) -> Value? {
+        let identity = ObjectIdentity(key)
+        if let entry = map[identity], entry.key === key {
+            map[identity] = none
+            return entry.value
+        }
+
+        return none
+    }
+
+    /// Removes every key and value, those of keys gone included.
+    public mutating fn removeAll() {
+        map.removeAll()
+        sweepAt = 8
+    }
+
+    /// Removes the values of keys that are gone, releasing them now rather
+    /// than when adding next sweeps.
+    public mutating fn removeDead() {
+        map.retain { _, entry in entry.key !== none }
+        sweepAt = map.count > 4 ? map.count * 2 : 8
+    }
+
+    /// Sets the key's value. An entry of a key gone whose address the key
+    /// now has is replaced; adding past `sweepAt` first sweeps the gone ones.
+    mutating fn set(_ value: Value, _ key: Key) {
+        if map.count >= sweepAt {
+            removeDead()
+        }
+
+        var entry = WeakKeyEntry<Key, Value> { value: value }
+        entry.key = key
+        map[ObjectIdentity(key)] = entry
+    }
+}
+
+extension WeakKeyDictionary: Sequence {
+    /// An iterator over each key still alive with its value, in the order
+    /// the keys were first added.
+    public fn makeIterator() -> WeakKeyDictionaryIterator<Key, Value> {
+        return WeakKeyDictionaryIterator { entries: map.makeIterator() }
+    }
+}
+
+/// Goes through a `WeakKeyDictionary`'s keys still alive, each with its
+/// value, in the order the keys were first added.
+public struct WeakKeyDictionaryIterator<Key: AnyObject, Value>: Iterator {
+    var entries: DictionaryIterator<ObjectIdentity, WeakKeyEntry<Key, Value>>
+
+    /// The next key with its value, or none after the last.
+    public mutating fn next() -> (Key, Value)? {
+        while let (_, entry) = entries.next() {
+            if let key = entry.key {
+                return (key, entry.value)
+            }
+        }
+
+        return none
+    }
+}
+
+/// A key held weakly, with its value.
+struct WeakKeyEntry<Key: AnyObject, Value> {
+    weak var key: Key? = none
+    var value: Value
+}

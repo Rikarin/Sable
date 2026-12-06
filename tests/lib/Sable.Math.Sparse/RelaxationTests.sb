@@ -1,0 +1,125 @@
+module RelaxationTests
+
+// Relaxation: Jacobi, Gauss–Seidel, SOR, SSOR and multicolour Gauss–Seidel,
+// as solvers, smoothers and preconditioners.
+
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+let methods: RelaxationMethod[>..] = [.Jacobi, .GaussSeidel, .BackwardGaussSeidel, .SymmetricGaussSeidel, .MulticolorGaussSeidel]
+
+@test(arguments: [RelaxationMethod.Jacobi, .GaussSeidel, .BackwardGaussSeidel, .SymmetricGaussSeidel, .MulticolorGaussSeidel])
+fn everyMethodSolvesADominantSystem(_ method: RelaxationMethod) {
+    var random = SeededRandomNumberGenerator(seed: 11)
+    let size = 12
+    let dense = dominantSymmetric(&random, size)
+    let right = randomVector(&random, size, -3, 3)
+    let relaxation = Relaxation(SparseMatrix<F64>(rows: size, columns: size, dense: dense), method: method, weight: method == .Jacobi ? 0.6 : 1)
+    var x = F64[>..](repeating: 0, count: size)
+    let report = relaxation.solve(right, &x, iterations: 2000, tolerance: SolveTolerance(relative: 1e-12))
+    expect(report.converged, "\(method): \(report)")
+    assertClose(x, solveDense(dense, right, size), 1e-9)
+}
+
+@test
+fn gaussSeidelIsFasterThanJacobiAndSorFasterStill() {
+    let a = poisson(10)
+    let right = exactRight(a.rowCount)
+    let tolerance = SolveTolerance(relative: 1e-8)
+    fn sweeps(_ method: RelaxationMethod, _ weight: F64) -> Int {
+        var x = F64[>..](repeating: 0, count: a.rowCount)
+        let report = Relaxation(a, method: method, weight: weight).solve(right, &x, iterations: 5000, tolerance: tolerance)
+        expect(report.converged)
+        return report.iterations
+    }
+
+    let jacobi = sweeps(.Jacobi, 1)
+    let gaussSeidel = sweeps(.GaussSeidel, 1)
+    let sor = sweeps(.GaussSeidel, 1.6)
+    expect(gaussSeidel < jacobi && sor < gaussSeidel, "Jacobi \(jacobi), Gauss–Seidel \(gaussSeidel), SOR \(sor)")
+}
+
+@test
+fn aSweepOfGaussSeidelIsTheTextbooksOne() {
+    let a = SparseMatrix<F64>(rows: 2, columns: 2, dense: [2, 1, 1, 2])
+    var x = F64[>..](repeating: 0, count: 2)
+    Relaxation(a, method: .GaussSeidel).smooth([3, 3], &x, sweeps: 1)
+    // x0 = 3/2, then x1 = (3 − 3/2)/2.
+    assertEqual(x, [1.5, 0.75])
+    var y = F64[>..](repeating: 0, count: 2)
+    Relaxation(a, method: .BackwardGaussSeidel).smooth([3, 3], &y, sweeps: 1)
+    assertEqual(y, [0.75, 1.5])
+    var z = F64[>..](repeating: 0, count: 2)
+    Relaxation(a, method: .Jacobi).smooth([3, 3], &z, sweeps: 1)
+    assertEqual(z, [1.5, 1.5])
+}
+
+@test
+fn aRowWithoutADiagonalIsLeftAlone() {
+    let a = SparseMatrix<F64>(rows: 2, columns: 2, dense: [2, 0, 1, 0])
+    for method in methods {
+        var x: F64[>..] = [0, 9]
+        Relaxation(a, method: method).smooth([4, 1], &x, sweeps: 3)
+        assertEqual(x[1], 9)
+    }
+}
+
+@test
+fn colorsShareNoEntry() {
+    let a = poisson(9)
+    let relaxation = Relaxation(a, method: .MulticolorGaussSeidel)
+    assertEqual(relaxation.colorCount, 2)
+    assertEqual(Relaxation(a, method: .Jacobi).colorCount, 0)
+    // A pattern that is not symmetric is coloured by both directions.
+    let skew = SparseMatrix<F64>(rows: 3, columns: 3, dense: [1, 1, 0, 0, 1, 1, 1, 0, 1])
+    assertEqual(Relaxation(skew, method: .MulticolorGaussSeidel).colorCount, 3)
+}
+
+@test
+fn aMulticolorSweepIsTheSameBitsAtAnyDegreeAndGrain() {
+    let a = poisson(120)
+    let relaxation = Relaxation(a, method: .MulticolorGaussSeidel)
+    let right = smoothRight(a.rowCount)
+    var serial = F64[>..](repeating: 0, count: a.rowCount)
+    relaxation.smooth(right, &serial, sweeps: 3, degree: 1)
+    for (degree, grain) in [(0, 0), (2, 1), (4, 37), (16, 512)] {
+        var x = F64[>..](repeating: 0, count: a.rowCount)
+        relaxation.smooth(right, &x, sweeps: 3, degree: degree, grain: grain)
+        assertSameBits(x, serial)
+    }
+}
+
+@test
+fn ssorPreconditionsConjugateGradients() {
+    let a = poisson(20)
+    let right = exactRight(a.rowCount)
+    let tolerance = SolveTolerance(relative: 1e-10)
+    var x = F64[>..](repeating: 0, count: a.rowCount)
+    let ssor = ConjugateGradient(a as any LinearOperator, preconditioner: Relaxation(a, method: .SymmetricGaussSeidel, weight: 1.5)).solve(right, &x, iterations: 400, tolerance: tolerance)
+    var y = F64[>..](repeating: 0, count: a.rowCount)
+    let plain = ConjugateGradient(a, kind: .None).solve(right, &y, iterations: 400, tolerance: tolerance)
+    expect(ssor.converged && ssor.iterations * 2 < plain.iterations, "SSOR took \(ssor.iterations), none \(plain.iterations)")
+    assertClose(x, y, 1e-8)
+}
+
+@test
+fn badWeightsAndShapesAreRefused() {
+    expectPanic("a weight of 2") { _ = Relaxation(poisson(2), weight: 2) }
+    expectPanic("not square") { _ = Relaxation(rectangular(3, 2)) }
+    let relaxation = Relaxation(poisson(2))
+    expectPanic("a budget of -1") {
+        var x = F64[>..](repeating: 0, count: 4)
+        relaxation.smooth(F64[>..](repeating: 0, count: 4), &x, sweeps: -1)
+    }
+
+    expectPanic("a residual of 3") {
+        var z = F64[>..](repeating: 0, count: 4)
+        relaxation.apply(F64[>..](repeating: 0, count: 3), into: &z)
+    }
+
+    var x = F64[>..](repeating: 0, count: 4)
+    let budget = relaxation.solve(F64[>..](repeating: 1, count: 4), &x, iterations: 3)
+    assertEqual(budget.iterations, 3)
+    expect(!budget.converged)
+}

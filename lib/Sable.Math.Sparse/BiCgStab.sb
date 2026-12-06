@@ -1,0 +1,158 @@
+module Sable.Math.Sparse
+
+/// BiCGSTAB (van der Vorst): `Ax = b` for a square `A` that need not be
+/// symmetric — an advection, a Jacobian — in short recurrences, so in room
+/// that does not grow with the iterations. Preconditioned on the right, if
+/// a preconditioner is given (ILU(0) is the usual).
+///
+/// A solve starts from what the solution holds, runs at most its budget,
+/// and stops once `‖b − Ax‖` meets the tolerance, or early where it breaks
+/// down: `r̂ᵀr` not above `1e-30` of its start's square, `r̂ᵀv` or `‖t‖²`
+/// zero, or ω zero. The report's residual is the true one.
+///
+/// ```sable
+/// let a = SparseMatrix<F64>(rows: 3, columns: 3, dense: [4, 1, 0, -1, 3, 1, 0, -2, 5])
+/// var x = F64[>..](repeating: 0, count: 3)
+/// let report = BiCgStab(a).solve([5, 3, 3], &x, iterations: 20, tolerance: SolveTolerance(relative: 1e-12))
+/// assert(report.converged && report.residual < 1e-10)
+/// assert((x[0] - 1).abs() < 1e-10 && (x[1] - 1).abs() < 1e-10 && (x[2] - 1).abs() < 1e-10)
+/// ```
+public final class BiCgStab {
+    /// The operator solved with.
+    public let matrix: any LinearOperator
+
+    let preconditioner: (any Preconditioning)?
+    let kind: PreconditionerKind
+    let fellBack: Bool
+    var r: F64[>..]
+    var shadow: F64[>..]
+    var p: F64[>..]
+    var v: F64[>..]
+    var s: F64[>..]
+    var t: F64[>..]
+    var hat: F64[>..]
+
+    /// A solver of a square operator, preconditioned by what is given.
+    public init(_ matrix: any LinearOperator, preconditioner: (any Preconditioning)? = none) {
+        precondition(matrix.rowCount == matrix.columnCount, "BiCGSTAB of an operator of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        self.matrix = matrix
+        self.preconditioner = preconditioner
+        let described = describe(preconditioner)
+        kind = described.0
+        fellBack = described.1
+        let n = matrix.rowCount
+        r = zeros(n)
+        shadow = zeros(n)
+        p = zeros(n)
+        v = zeros(n)
+        s = zeros(n)
+        t = zeros(n)
+        hat = zeros(n)
+    }
+
+    /// Solves `Ax = b` from what `solution` holds, in at most `iterations`
+    /// iterations (each two products), with the same bits for any `degree`
+    /// and `grain`.
+    public fn solve(_ right: F64[:], _ solution: inout F64[:], iterations: Int, tolerance: SolveTolerance = SolveTolerance(), recordingHistory: Bool = false, degree: Int = 0, grain: Int = 0) -> SolveReport {
+        checkBudget(iterations, degree, grain)
+        let n = matrix.rowCount
+        precondition(right.count == n && solution.count == n, "vectors of \(right.count) and \(solution.count) for \(n) rows")
+        let threshold = tolerance.threshold(forRightHandSideNorm: norm(right))
+        residualOf(matrix, right, solution, &v, &r, degree, grain)
+        for i in 0..<n {
+            shadow[i] = r[i]
+            p[i] = 0
+            v[i] = 0
+        }
+
+        let floor = ConjugateGradient.exhausted * dot(r, r)
+        var rhoOld = 1.0
+        var alpha = 1.0
+        var omega = 1.0
+        var ran = 0
+        var stopped = false
+        var converged = tolerance.isSet && norm(r) <= threshold
+        var history: F64[>..] = []
+        if recordingHistory {
+            history.append(norm(r))
+        }
+
+        while ran < iterations && !converged {
+            let rho = dot(shadow, r)
+            if !(rho.abs() > floor) {
+                stopped = true
+                break
+            }
+
+            let beta = (rho / rhoOld) * (alpha / omega)
+            for i in 0..<n {
+                p[i] = r[i] + beta * (p[i] - omega * v[i])
+            }
+
+            preconditioned(preconditioner, p, &hat)
+            matrix.multiply(hat, into: &v, degree: degree, grain: grain)
+            let projection = dot(shadow, v)
+            if !(projection != 0) || projection.isNaN {
+                stopped = true
+                break
+            }
+
+            alpha = rho / projection
+            for i in 0..<n {
+                s[i] = r[i] - alpha * v[i]
+                solution[i] = solution[i] + alpha * hat[i]
+            }
+
+            ran += 1
+            if tolerance.isSet && norm(s) <= threshold {
+                for i in 0..<n {
+                    r[i] = s[i]
+                }
+
+                if recordingHistory {
+                    history.append(norm(r))
+                }
+
+                converged = true
+                break
+            }
+
+            preconditioned(preconditioner, s, &hat)
+            matrix.multiply(hat, into: &t, degree: degree, grain: grain)
+            let tt = dot(t, t)
+            if !(tt > 0) {
+                if recordingHistory {
+                    history.append(norm(s))
+                }
+
+                stopped = true
+                break
+            }
+
+            omega = dot(t, s) / tt
+            for i in 0..<n {
+                solution[i] = solution[i] + omega * hat[i]
+                r[i] = s[i] - omega * t[i]
+            }
+
+            if recordingHistory {
+                history.append(norm(r))
+            }
+
+            if tolerance.isSet && norm(r) <= threshold {
+                converged = true
+                break
+            }
+
+            if !(omega != 0) || omega.isNaN {
+                stopped = true
+                break
+            }
+
+            rhoOld = rho
+        }
+
+        residualOf(matrix, right, solution, &v, &r, degree, grain)
+        return SolveReport(iterations: ran, preconditioner: kind, preconditionerFellBack: fellBack, stoppedEarly: stopped, converged: converged, residual: norm(r), residualHistory: history)
+    }
+}

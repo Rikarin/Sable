@@ -1,0 +1,689 @@
+module Sable.Drawing
+
+import Sable.IO.Compression
+import Sable.Math.Geometry
+import Sable.Serialize.Xml
+import Sable.Text
+
+let svgNamespace = "http://www.w3.org/2000/svg"
+let xlinkNamespace = "http://www.w3.org/1999/xlink"
+let xmlNamespace = "http://www.w3.org/XML/1998/namespace"
+
+/// The properties CSS sets that are not presentation attributes.
+let cssOnlyProperties = ["mix-blend-mode", "isolation", "font-kerning"]
+
+/// The values of `image-rendering` that only CSS gives it.
+let cssOnlyImageRendering = ["smooth", "high-quality", "crisp-edges", "pixelated"]
+
+/// The properties whose value may be `inherit`, as resvg reads them.
+let svgInheritAllowed = [
+    "alignment-baseline", "baseline-shift", "clip-path", "clip-rule", "color", "color-interpolation-filters", "direction",
+    "display", "dominant-baseline", "fill", "fill-opacity", "fill-rule", "filter", "flood-color", "flood-opacity",
+    "font-family", "font-kerning", "font-optical-sizing", "font-size", "font-stretch", "font-style", "font-variant",
+    "font-weight", "image-rendering", "kerning", "letter-spacing", "marker-end", "marker-mid", "marker-start", "mask",
+    "opacity", "overflow", "shape-rendering", "stop-color", "stop-opacity", "stroke", "stroke-dasharray",
+    "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-opacity", "stroke-width",
+    "text-anchor", "text-decoration", "text-rendering", "visibility", "word-spacing", "writing-mode",
+]
+
+/// The properties an element does not inherit: `inherit` takes its
+/// parent's alone.
+let svgNotInherited = [
+    "alignment-baseline", "baseline-shift", "clip-path", "display", "filter", "flood-color", "flood-opacity", "mask",
+    "opacity", "overflow", "lighting-color", "stop-color", "stop-opacity", "text-decoration", "transform",
+    "transform-origin",
+]
+
+/// The value `inherit` stands for where nothing has the property, as
+/// resvg has them; none for a property it lists none for.
+fn svgInitialValue(_ name: String) -> String? {
+    if svgNoneInitially.contains(name) {
+        return "none"
+    }
+
+    if svgNormalInitially.contains(name) {
+        return "normal"
+    }
+
+    if svgOneInitially.contains(name) {
+        return "1"
+    }
+
+    match name {
+        case "image-rendering", "shape-rendering", "text-rendering" => return "auto"
+        case "fill", "flood-color", "stop-color"                    => return "black"
+        case "clip-rule", "fill-rule"                               => return "nonzero"
+        case "baseline-shift"                                       => return "baseline"
+        case "color-interpolation-filters"                          => return "linearRGB"
+        case "direction"                                            => return "ltr"
+        case "display"                                              => return "inline"
+        case "font-size"                                            => return "medium"
+        case "overflow", "visibility"                               => return "visible"
+        case "stroke-dashoffset"                                    => return "0"
+        case "stroke-linecap"                                       => return "butt"
+        case "stroke-linejoin"                                      => return "miter"
+        case "stroke-miterlimit"                                    => return "4"
+        case "stroke-width"                                         => return "1"
+        case "text-anchor"                                          => return "start"
+        case "writing-mode"                                         => return "lr-tb"
+        case _                                                      => return none
+    }
+}
+
+/// The properties whose initial value is `none`, `normal` and 1.
+let svgNoneInitially = ["clip-path", "filter", "marker-end", "marker-mid", "marker-start", "mask", "stroke", "stroke-dasharray", "text-decoration"]
+
+let svgNormalInitially = ["font-stretch", "font-style", "font-variant", "font-weight", "letter-spacing", "word-spacing"]
+
+let svgOneInitially = ["fill-opacity", "flood-opacity", "opacity", "stop-opacity", "stroke-opacity"]
+
+/// The geometry attributes, which only SVG 2 lets style set.
+let svgGeometryAttributes = ["x", "y", "width", "height", "r", "rx", "ry", "cx", "cy", "x1", "y1", "x2", "y2", "d", "points", "href"]
+
+/// An SVG document, read from its XML: the elements of SVG's namespace,
+/// each with its attributes and the properties its style sheets, `style`
+/// attribute and presentation attributes give it, ready to be rendered
+/// through a `DrawingSink` (`render`). An SVG file is untrusted: the XML is
+/// read with a DOCTYPE's entities bounded (`SvgOptions.xml`), at most
+/// `maxElements` elements are kept, and elements and attributes not known
+/// are kept but ignored. Only text that is not an SVG document at all is
+/// an error.
+///
+/// ```sable
+/// let svg = try! SvgDocument.parse("<svg xmlns='http://www.w3.org/2000/svg' width='4cm' height='30' viewBox='0 0 40 30'><rect width='40' height='30' fill='red'/></svg>")
+/// assert(svg.size.width == SvgLength(4, .Cm) && svg.size.height == SvgLength(30))
+/// assert(svg.size.viewBox == RectF(x: 0, y: 0, width: 40, height: 30))
+/// let image = svg.rasterize()
+/// assert(image.width == 151 && image.height == 30 && image[75, 15] == Rgba8(r: 255, g: 0, b: 0))
+/// do {
+///     _ = try SvgDocument.parse("<html/>")
+///     assertionFailure("not SVG")
+/// } catch {
+///     assert(error == .NotSvg("the root element is <html>, not <svg>"))
+/// }
+/// ```
+public struct SvgDocument {
+    /// The elements and the text in them, the root first, in document order.
+    var nodes: SvgNode[>..]
+
+    /// The element of each `id`, the first of it.
+    var ids: [String: Int]
+
+    /// The root `<svg>`'s width, height and view box.
+    public let size: SvgSize
+
+    init(nodes: SvgNode[>..], ids: [String: Int], size: SvgSize) {
+        self.nodes = nodes
+        self.ids = ids
+        self.size = size
+    }
+
+    /// The document of the text, which must be XML whose root element is
+    /// `<svg>` (in SVG's namespace, or in none).
+    public static fn parse(_ text: String, _ options: SvgOptions = SvgOptions()) throws(SvgError) -> SvgDocument {
+        var xml: XmlDocument
+        do {
+            xml = try Xml.parse(text, options.xml)
+        } catch {
+            throw .NotXml(error.description())
+        }
+
+        return try SvgDocument(xml, options)
+    }
+
+    /// The document of the bytes, UTF-8 (or as the XML declaration says),
+    /// or gzip-compressed (an `.svgz`), decompressed to no more than
+    /// `maxDecompressedLength`.
+    ///
+    /// ```sable
+    /// let svg = try! SvgDocument.parse(bytes: "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 4'/>".utf8Bytes())
+    /// assert(svg.size.width == SvgLength(100, .Percent) && svg.size.pixels == SizeF(width: 8, height: 4))
+    /// ```
+    public static fn parse(bytes: U8[>..], _ options: SvgOptions = SvgOptions()) throws(SvgError) -> SvgDocument {
+        var text = bytes
+        if isGzip(bytes) {
+            do {
+                text = try Gzip.decompress(bytes, limits: DecompressionLimits(maximumLength: options.maxDecompressedLength))
+            } catch {
+                throw .NotXml("gzip: \(error.description())")
+            }
+        }
+
+        var xml: XmlDocument
+        do {
+            xml = try Xml.parse(bytes: text, options.xml)
+        } catch {
+            throw .NotXml(error.description())
+        }
+
+        return try SvgDocument(xml, options)
+    }
+
+    init(_ xml: XmlDocument, _ options: SvgOptions) throws(SvgError) {
+        let root = xml.root
+        if root.localName != "svg" || !(root.namespace == svgNamespace || root.namespace == "") {
+            throw .NotSvg("the root element is <\(root.name)>, not <svg>")
+        }
+
+        var builder = SvgBuilder(limit: options.maxElements)
+        builder.add(root, parent: -1)
+        builder.cascade()
+        let top = builder.nodes[0]
+        var viewBox: RectF? = none
+        if let text = top.props["viewBox"] {
+            viewBox = parseViewBox(text)
+        }
+
+        let width = parseRootLength(top.props["width"])
+        let height = parseRootLength(top.props["height"])
+        let aspect = parseAspect(top.props["preserveAspectRatio"])
+        self.init(nodes: builder.nodes, ids: builder.ids, size: SvgSize(width: width, height: height, viewBox: viewBox, preserveAspectRatio: aspect))
+    }
+
+    /// The `id`s of the document's elements, in document order.
+    ///
+    /// ```sable
+    /// let svg = try! SvgDocument.parse("<svg xmlns='http://www.w3.org/2000/svg'><g id='a'><path id='b'/></g></svg>")
+    /// assert(svg.elementIDs == ["a", "b"])
+    /// ```
+    public var elementIDs: String[>..] {
+        get {
+            var found: String[>..] = []
+            for k in 0..<nodes.count {
+                if let id = nodes[k].props["id"] {
+                    if ids[id] == k {
+                        found.append(id)
+                    }
+                }
+            }
+
+            return found
+        }
+    }
+
+    /// How many elements the document has.
+    public var elementCount: Int {
+        get {
+            var count = 0
+            for node in nodes {
+                if node.name != "" {
+                    count += 1
+                }
+            }
+
+            return count
+        }
+    }
+}
+
+/// An element, or text in one (named ""), of an `SvgDocument`.
+struct SvgNode {
+    /// The local name of an element of SVG's namespace; "" for text.
+    var name: String
+
+    /// The text of a text node.
+    var text: String
+
+    /// The attributes, by local name (`href` for `xlink:href` too,
+    /// `xml:space`), and over them the properties of the cascade.
+    var props: [String: String]
+
+    /// The node this one is in; -1 for the root.
+    var parent: Int
+
+    /// The nodes in this one, in order.
+    var children: Int[>..]
+}
+
+/// Whether the bytes begin as gzip's do.
+fn isGzip(_ bytes: U8[>..]) -> Bool => bytes.count >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B
+
+fn parseRootLength(_ text: String?) -> SvgLength {
+    guard let text = text else { return SvgLength(100, .Percent) }
+    guard let length = SvgLength.parse(text) else { return SvgLength(100, .Percent) }
+    return length.value >= 0 ? length : SvgLength(100, .Percent)
+}
+
+fn parseAspect(_ text: String?) -> SvgAspect {
+    guard let text = text else { return SvgAspect() }
+    return SvgAspect.parse(text) ?? SvgAspect()
+}
+
+fn parseViewBox(_ text: String) -> RectF? {
+    let n = parseNumbers(text)
+    if n.count != 4 || !(n[2] > 0) || !(n[3] > 0) {
+        return none
+    }
+
+    return RectF(x: n[0], y: n[1], width: n[2], height: n[3])
+}
+
+/// Numbers separated by white space or commas; those up to the first that
+/// is not a number.
+fn parseNumbers(_ text: String) -> F32[>..] {
+    var reader = PathDataReader(bytes: text.utf8Bytes())
+    var found: F32[>..] = []
+    while let n = reader.number() {
+        found.append(n)
+    }
+
+    return found
+}
+
+/// The words of the `font` shorthand that are a weight, and a stretch.
+let fontWeightWords = ["bold", "bolder", "lighter", "100", "200", "300", "400", "500", "600", "700", "800", "900"]
+
+let fontStretchWords = [
+    "ultra-condensed", "extra-condensed", "condensed", "semi-condensed", "semi-expanded", "expanded", "extra-expanded",
+    "ultra-expanded",
+]
+
+/// The properties CSS's `font` shorthand sets, each it does not name set
+/// back to its initial value, or none where the shorthand is in error.
+///
+/// ```sable
+/// let props = fontShorthand("bold 50px 'Noto Sans'")!
+/// assert(props.contains(where: { $0.0 == "font-weight" && $0.1 == "bold" }))
+/// assert(fontShorthand("'Noto Sans'") == none)
+/// ```
+fn fontShorthand(_ text: String) -> (String, String)[>..]? {
+    var reader = PathDataReader(bytes: text.utf8Bytes())
+    var style = "normal"
+    var variant = "normal"
+    var weight = "normal"
+    var stretch = "normal"
+    reader.skipWhite()
+    var mark = reader.at
+    var known = true
+    var round = 0
+    while known && round < 4 {
+        round += 1
+        let word = reader.asciiIdent()
+        if word == "small-caps" {
+            variant = word
+        } else if word == "italic" || word == "oblique" {
+            style = word
+        } else if fontWeightWords.contains(word) {
+            weight = word
+        } else if fontStretchWords.contains(word) {
+            stretch = word
+        } else if word != "normal" {
+            known = false
+        }
+
+        if known {
+            reader.skipWhite()
+            mark = reader.at
+        } else {
+            reader.at = mark
+        }
+    }
+
+    guard reader.at < reader.bytes.count else { return none }
+    if reader.bytes[reader.at] >= 0x30 && reader.bytes[reader.at] <= 0x39 {
+        guard reader.length() != none else { return none }
+    } else {
+        let word = reader.asciiIdent()
+        let sizes = ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "larger", "smaller"]
+        guard sizes.contains(word) else { return none }
+    }
+
+    let size = String.fromUtf8Lossy(reader.bytes[mark..<reader.at])
+    reader.skipWhite()
+    if reader.at < reader.bytes.count && reader.bytes[reader.at] == 0x2F {
+        reader.at += 1
+        reader.skipWhite()
+        guard reader.length() != none else { return none }
+        reader.skipWhite()
+    }
+
+    guard reader.at < reader.bytes.count else { return none }
+    let family = String.fromUtf8Lossy(reader.bytes[reader.at..<reader.bytes.count])
+    return [
+        ("font-style", style), ("font-variant", variant), ("font-weight", weight), ("font-stretch", stretch),
+        ("font-kerning", "auto"), ("font-variant-caps", "normal"), ("font-size", size), ("font-family", family),
+    ]
+}
+
+extension PathDataReader {
+    /// Skips white space, not commas (which svgtypes reads in a list of
+    /// numbers, but not in a `filter` list or the `font` shorthand).
+    mutating fn skipWhite() {
+        while at < bytes.count && (bytes[at] == 0x20 || (bytes[at] >= 0x09 && bytes[at] <= 0x0D)) {
+            at += 1
+        }
+    }
+
+    /// The ASCII letters, digits, `-` and `_` from here on.
+    mutating fn asciiIdent() -> String {
+        let start = at
+        while at < bytes.count {
+            let b = bytes[at]
+            let letter = (b | 0x20) >= 0x61 && (b | 0x20) <= 0x7A
+            guard letter || (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x5F else { break }
+            at += 1
+        }
+
+        return String.fromUtf8Lossy(bytes[start..<at])
+    }
+
+    /// A length: a number and its unit.
+    mutating fn length() -> SvgLength? {
+        guard let value = number() else { return none }
+        if at < bytes.count && bytes[at] == 0x25 {
+            at += 1
+            return SvgLength(value, .Percent)
+        }
+
+        if at + 1 < bytes.count {
+            let a = bytes[at] | 0x20
+            let b = bytes[at + 1] | 0x20
+            var unit: SvgUnit? = none
+            if a == 0x70 && b == 0x78 {
+                unit = .Px
+            } else if a == 0x63 && b == 0x6D {
+                unit = .Cm
+            } else if a == 0x6D && b == 0x6D {
+                unit = .Mm
+            } else if a == 0x69 && b == 0x6E {
+                unit = .In
+            } else if a == 0x70 && b == 0x74 {
+                unit = .Pt
+            } else if a == 0x70 && b == 0x63 {
+                unit = .Pc
+            } else if a == 0x65 && b == 0x6D {
+                unit = .Em
+            } else if a == 0x65 && b == 0x78 {
+                unit = .Ex
+            }
+
+            if let u = unit {
+                at += 2
+                return SvgLength(value, u)
+            }
+        }
+
+        return SvgLength(value)
+    }
+}
+
+/// What builds an SvgDocument's nodes from the XML, and gives them their
+/// properties.
+struct SvgBuilder {
+    var nodes: SvgNode[>..] = []
+    var ids: [String: Int] = [:]
+    var sheets: String[>..] = []
+    var limit: Int
+    var elements: Int = 0
+
+    init(limit: Int) {
+        self.limit = limit
+    }
+
+    mutating fn add(_ element: XmlElement, parent: Int) {
+        if elements >= limit {
+            return
+        }
+
+        elements += 1
+        var props: [String: String] = [:]
+        for attribute in element.attributes {
+            if attribute.isNamespaceDeclaration {
+                continue
+            }
+
+            if attribute.namespace == "" {
+                // These are CSS's alone, as resvg reads them: an attribute
+                // of the name is not one of them.
+                let name = attribute.localName
+                if cssOnlyProperties.contains(name) || (name == "image-rendering" && cssOnlyImageRendering.contains(attribute.value)) {
+                    continue
+                }
+
+                props[name] = attribute.value
+            } else if attribute.namespace == xlinkNamespace && attribute.localName == "href" {
+                if props["href"] == none {
+                    props["href"] = attribute.value
+                }
+            } else if attribute.namespace == xmlNamespace && attribute.localName == "space" {
+                props["xml:space"] = attribute.value
+            }
+        }
+
+        let index = nodes.count
+        nodes.append(SvgNode(name: element.localName, text: "", props: props, parent: parent, children: []))
+        if parent >= 0 {
+            nodes[parent].children.append(index)
+        }
+
+        if let id = props["id"] {
+            if ids[id] == none {
+                ids[id] = index
+            }
+        }
+
+        let name = element.localName
+        if name == "style" {
+            let type = (props["type"] ?? "text/css").trimmed().lowercased()
+            if type == "" || type == "text/css" {
+                sheets.append(element.text)
+            }
+
+            return
+        }
+
+        // Every element's text is kept: a `tref` may take any element's.
+        for child in element.children {
+            match child {
+                case .Element(let e) => {
+                    if e.namespace == svgNamespace || e.namespace == "" {
+                        add(e, parent: index)
+                    }
+                }
+                case .Text(let t)  => addText(t, index)
+                case .CData(let t) => addText(t, index)
+                case _             => { }
+            }
+        }
+    }
+
+    mutating fn addText(_ text: String, _ parent: Int) {
+        let index = nodes.count
+        nodes.append(SvgNode(name: "", text: text, props: [:], parent: parent, children: []))
+        nodes[parent].children.append(index)
+    }
+
+    /// Whether CSS may set the property: not the geometry of SVG 1.1's
+    /// attributes, which only SVG 2 lets style set.
+    fn isStyleProperty(_ name: String) -> Bool => !svgGeometryAttributes.contains(name)
+
+    /// Sets the property a declaration of CSS gives the element, each of
+    /// those of a shorthand (`marker`, which is no attribute) for it.
+    mutating fn declare(_ index: Int, _ d: CssDeclaration) {
+        if !isStyleProperty(d.name) {
+            return
+        }
+
+        if d.name == "marker" {
+            nodes[index].props["marker-start"] = d.value
+            nodes[index].props["marker-mid"] = d.value
+            nodes[index].props["marker-end"] = d.value
+            return
+        }
+
+        if d.name == "font" {
+            for (name, value) in fontShorthand(d.value) ?? [] {
+                nodes[index].props[name] = value
+            }
+
+            return
+        }
+
+        nodes[index].props[d.name] = d.value
+    }
+
+    /// Gives each element the properties of the style sheets and of its
+    /// `style` attribute, over its presentation attributes: the sheets'
+    /// rules in order of specificity and then of the sheets, `!important`
+    /// declarations after all others.
+    mutating fn cascade() {
+        var rules: CssRule[>..] = []
+        for sheet in sheets {
+            parseStyleSheet(sheet, into: &rules)
+        }
+
+        for i in 0..<nodes.count {
+            if nodes[i].name == "" {
+                continue
+            }
+
+            var matched: CssRule[>..] = []
+            for rule in rules {
+                if matches(rule.selector, i) {
+                    matched.append(rule)
+                }
+            }
+
+            matched.sort(by: { a, b in a.specificity < b.specificity || (a.specificity == b.specificity && a.order < b.order) })
+            var important: CssDeclaration[>..] = []
+            for rule in matched {
+                for d in rule.declarations {
+                    if d.important {
+                        important.append(d)
+                    } else {
+                        declare(i, d)
+                    }
+                }
+            }
+
+            if let style = nodes[i].props["style"] {
+                for d in parseDeclarations(String.fromUtf8Lossy(cssWithoutComments(style.utf8Bytes()))) {
+                    if d.important {
+                        important.append(d)
+                    } else {
+                        declare(i, d)
+                    }
+                }
+            }
+
+            for d in important {
+                declare(i, d)
+            }
+
+            resolveInherit(i)
+        }
+    }
+
+    /// Puts in place of each `inherit` the value it stands for, as resvg
+    /// does once the cascade is done: an inherited property's from the
+    /// nearest ancestor that has it, another's from the parent alone, and
+    /// where there is none, the initial value (or nothing, for a property
+    /// without one listed). Parents come before their children, so theirs
+    /// are resolved already.
+    mutating fn resolveInherit(_ index: Int) {
+        var names: String[>..] = []
+        for (name, value) in nodes[index].props {
+            if value.trimmed() == "inherit" && svgInheritAllowed.contains(name) {
+                names.append(name)
+            }
+        }
+
+        for name in names {
+            var found: String? = none
+            var at = nodes[index].parent
+            while at >= 0 && found == none {
+                found = nodes[at].props[name]
+                at = svgNotInherited.contains(name) ? -1 : nodes[at].parent
+            }
+
+            if let v = found ?? svgInitialValue(name) {
+                nodes[index].props[name] = v
+            } else {
+                _ = nodes[index].props.remove(name)
+            }
+        }
+    }
+
+    /// Whether the element matches the selector: its last compound, and
+    /// each compound before it in an ancestor (or the parent, for `>`).
+    fn matches(_ selector: CssSelector, _ index: Int) -> Bool {
+        let parts = selector.compounds
+        if parts.isEmpty || !matchesCompound(parts[parts.count - 1], index) {
+            return false
+        }
+
+        return matchesFrom(selector, parts.count - 2, nodes[index].parent, parts[parts.count - 1].child)
+    }
+
+    fn matchesFrom(_ selector: CssSelector, _ part: Int, _ start: Int, _ child: Bool) -> Bool {
+        if part < 0 {
+            return true
+        }
+
+        var at = start
+        while at >= 0 {
+            if matchesCompound(selector.compounds[part], at) && matchesFrom(selector, part - 1, nodes[at].parent, selector.compounds[part].child) {
+                return true
+            }
+
+            if child {
+                return false
+            }
+
+            at = nodes[at].parent
+        }
+
+        return false
+    }
+
+    fn matchesCompound(_ compound: CssCompound, _ index: Int) -> Bool {
+        let node = nodes[index]
+        if compound.type != "" && compound.type != "*" && compound.type != node.name {
+            return false
+        }
+
+        if compound.id != "" && node.props["id"] != compound.id {
+            return false
+        }
+
+        if !compound.classes.isEmpty {
+            let classes = (node.props["class"] ?? "").splitWhitespace()
+            for c in compound.classes {
+                var found = false
+                for k in classes {
+                    if k == c {
+                        found = true
+                    }
+                }
+
+                if !found {
+                    return false
+                }
+            }
+        }
+
+        for test in compound.attributes {
+            guard let actual = node.props[test.name] else { return false }
+            if let v = test.value {
+                if actual != v {
+                    return false
+                }
+            }
+        }
+
+        if compound.firstChild {
+            let parent = node.parent
+            if parent < 0 {
+                return false
+            }
+
+            for c in nodes[parent].children {
+                if nodes[c].name != "" {
+                    return c == index
+                }
+            }
+        }
+
+        return true
+    }
+}

@@ -244,14 +244,139 @@ public static class Toolchains {
         }
     }
 
-    /// <summary>Removes an installed toolchain.</summary>
+    /// <summary>
+    ///     Removes an installed toolchain. The default one is refused: removing
+    ///     it would leave <c>$SABLE_HOME/bin/sable</c> running nothing, which
+    ///     every command outside a pinned workspace would then fail on.
+    /// </summary>
     public static void Uninstall(string home, string version) {
         var target = Path.Combine(Directory(home), version);
         if (!System.IO.Directory.Exists(target)) {
             throw new PackageException($"toolchain {version} is not installed");
         }
 
+        if (Default(home) == version) {
+            throw new PackageException($"toolchain {version} is the default, which {DefaultEntry(home)} runs, so it was not removed: make another the default first with 'sable toolchain default <version>', or remove {DefaultEntry(home)}");
+        }
+
         System.IO.Directory.Delete(target, true);
+    }
+
+    /// <summary>
+    ///     On Windows, the file naming the default toolchain, which
+    ///     <c>bin\sable.cmd</c> reads (see <see cref="SetDefault" />).
+    /// </summary>
+    public const string DefaultFile = "default-toolchain";
+
+    /// <summary>
+    ///     What runs the default toolchain: <c>$SABLE_HOME/bin/sable</c>, a
+    ///     link; on Windows <c>bin\sable.cmd</c>, a script that reads
+    ///     <see cref="DefaultFile" />.
+    /// </summary>
+    public static string DefaultEntry(string home) => Path.Combine(home, "bin", OperatingSystem.IsWindows() ? "sable.cmd" : "sable");
+
+    /// <summary>
+    ///     The default toolchain: the one <see cref="DefaultEntry" /> runs, by
+    ///     version, whether or not it is still installed; null when there is
+    ///     none, or when <c>bin/sable</c> is not a link to a toolchain.
+    /// </summary>
+    public static string? Default(string home) {
+        if (OperatingSystem.IsWindows()) {
+            var file = Path.Combine(home, DefaultFile);
+            return File.Exists(file) && File.Exists(DefaultEntry(home)) ? File.ReadAllLines(file).Select(static l => l.Trim()).FirstOrDefault(static l => l.Length > 0) : null;
+        }
+
+        var link = DefaultEntry(home);
+        if (new FileInfo(link).LinkTarget is not { } target) {
+            return null;
+        }
+
+        // install.sh writes ../toolchains/<version>/sable; an absolute link is read too.
+        var resolved = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(link)!, target));
+        var directory = Path.GetDirectoryName(resolved);
+        return directory is not null && Path.GetFileName(resolved) == "sable"
+            && string.Equals(Path.GetDirectoryName(directory), Path.GetFullPath(Directory(home)), StringComparison.Ordinal)
+            ? Path.GetFileName(directory)
+            : null;
+    }
+
+    /// <summary>
+    ///     Makes the installed toolchain <paramref name="version" /> the one
+    ///     <see cref="DefaultEntry" /> runs. On macOS and Linux that is a link,
+    ///     <c>bin/sable</c> → <c>../toolchains/&lt;version&gt;/sable</c>, as
+    ///     tools/release/install.sh writes it: written beside the old one and
+    ///     moved over it, so an interrupted switch leaves the old one. On
+    ///     Windows, where a link needs developer mode or an administrator,
+    ///     <c>bin\sable.cmd</c> is a script that never changes and runs the
+    ///     toolchain <see cref="DefaultFile" /> names; that file is replaced the
+    ///     same way. (Rewriting the script itself could break a <c>sable</c>
+    ///     running from it, as cmd.exe reads a script while it runs it.)
+    /// </summary>
+    public static void SetDefault(string home, string version) {
+        CheckVersion(version);
+        var directory = Path.Combine(Directory(home), version);
+        if (!System.IO.Directory.Exists(directory) || Entry(directory) is null) {
+            throw new PackageException($"toolchain {version} is not installed: 'sable toolchain install {version}' installs it");
+        }
+
+        var native = OperatingSystem.IsWindows() ? "sable.exe" : "sable";
+        if (!File.Exists(Path.Combine(directory, native))) {
+            throw new PackageException($"toolchain {version} has no {native} to run, only sable.dll, so it cannot be the default");
+        }
+
+        var bin = Path.Combine(home, "bin");
+        System.IO.Directory.CreateDirectory(bin);
+        var entry = DefaultEntry(home);
+        if (OperatingSystem.IsWindows()) {
+            // A sable.exe beside it (a build published into bin) is found first.
+            if (File.Exists(Path.Combine(bin, "sable.exe"))) {
+                throw new PackageException($"{Path.Combine(bin, "sable.exe")} is not a toolchain's, and it runs before {entry} would: move it away, or install it as a toolchain with 'sable toolchain install <version> --from <its directory>'");
+            }
+
+            if (!File.Exists(entry) || File.ReadAllText(entry) != WindowsShim) {
+                Replace(entry, path => File.WriteAllText(path, WindowsShim));
+            }
+
+            Replace(Path.Combine(home, DefaultFile), path => File.WriteAllText(path, version + "\r\n"));
+            return;
+        }
+
+        var existing = new FileInfo(entry);
+        if (existing.Exists && existing.LinkTarget is null) {
+            throw new PackageException($"{entry} is not a link to a toolchain (a build published there?), so it was left as it is: move it away, or install it as a toolchain with 'sable toolchain install <version> --from <its directory>'");
+        }
+
+        Replace(entry, path => File.CreateSymbolicLink(path, $"../toolchains/{version}/sable"));
+    }
+
+    /// <summary>
+    ///     <c>bin\sable.cmd</c> on Windows: runs the toolchain
+    ///     <see cref="DefaultFile" /> names, with the arguments it was given.
+    /// </summary>
+    static readonly string WindowsShim = """
+        @echo off
+        rem Runs the default Sable toolchain, which ..\default-toolchain names: 'sable toolchain default <version>' sets it.
+        setlocal
+        set "SABLE_DEFAULT_TOOLCHAIN="
+        if exist "%~dp0..\default-toolchain" set /p SABLE_DEFAULT_TOOLCHAIN=<"%~dp0..\default-toolchain"
+        if not defined SABLE_DEFAULT_TOOLCHAIN (
+            >&2 echo error: there is no default toolchain: 'sable toolchain default ^<version^>' sets one
+            exit /b 1
+        )
+        if not exist "%~dp0..\toolchains\%SABLE_DEFAULT_TOOLCHAIN%\sable.exe" (
+            >&2 echo error: the default toolchain %SABLE_DEFAULT_TOOLCHAIN% is not installed
+            exit /b 1
+        )
+        "%~dp0..\toolchains\%SABLE_DEFAULT_TOOLCHAIN%\sable.exe" %*
+
+        """.ReplaceLineEndings("\r\n");
+
+    /// <summary>Writes <paramref name="path" /> beside it with <paramref name="write" /> and moves it over it, so that it is the old or the new, never half of one.</summary>
+    static void Replace(string path, Action<string> write) {
+        var temporary = path + ".tmp";
+        File.Delete(temporary);
+        write(temporary);
+        File.Move(temporary, path, overwrite: true);
     }
 
     /// <summary>

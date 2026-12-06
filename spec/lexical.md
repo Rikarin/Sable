@@ -29,9 +29,13 @@ IdentStart     = Letter | "_"                      (* Unicode XID_Start + '_' *)
 IdentContinue  = Letter | Digit | "_"              (* Unicode XID_Continue    *)
 ```
 
-Identifiers are compared after NFC normalisation. A leading `_` is conventional
-for "unused" but carries no special meaning except that `_` alone is the
-wildcard and is not an identifier.
+These are UAX #31's default identifiers, of the Unicode version of the
+standard library's tables: a character is read whole, so a combining mark
+(`e` + U+0301) continues a name and a letter outside the BMP (`𝑥`, U+1D465)
+is one character. Identifiers are compared after NFC normalisation, so
+`café` spelt with U+00E9 or with `e` + U+0301 is one name. A leading `_` is
+conventional for "unused" but carries no special meaning except that `_`
+alone is the wildcard and is not an identifier.
 
 Escaped identifiers for keyword collisions: `` `class` ``, `` `match` ``.
 

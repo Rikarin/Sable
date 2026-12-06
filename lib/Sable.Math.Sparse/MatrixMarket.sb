@@ -1,0 +1,267 @@
+module Sable.Math.Sparse
+
+/// Why text is not a Matrix Market file `SparseMatrix<F64>(matrixMarket:)`
+/// reads, and where: lines count from 1.
+///
+/// ```sable
+/// do {
+///     _ = try SparseMatrix<F64>(matrixMarket: "%%MatrixMarket matrix coordinate complex general\n1 1 0\n")
+/// } catch {
+///     assert(error == .Unsupported("complex"))
+/// }
+/// ```
+public union MatrixMarketError: Error {
+    /// The first line is not `%%MatrixMarket matrix` and its format,
+    /// field and symmetry.
+    Header
+
+    /// A real matrix cannot hold what the file does: a `complex` field or
+    /// `hermitian` symmetry.
+    Unsupported(String)
+
+    /// The line is not what the format has there: not the size, not an
+    /// entry, or an entry outside the size.
+    Malformed(line: Int)
+
+    /// The file has other than the number of entries its size line gave.
+    Count(expected: Int, found: Int)
+
+    /// What is wrong with the file, and where.
+    public fn description() -> String {
+        return match self {
+            case .Header                         => "not a Matrix Market header"
+            case .Unsupported(let what)          => "a real matrix cannot hold a \(what) one"
+            case .Malformed(let line)            => "not what the format has at line \(line)"
+            case .Count(let expected, let found) => "\(found) entries where the size line gave \(expected)"
+        }
+    }
+}
+
+extension MatrixMarketError: Equatable {
+    public operator == (lhs: MatrixMarketError, rhs: MatrixMarketError) -> Bool {
+        return match (lhs, rhs) {
+            case (.Header, .Header)                           => true
+            case (.Unsupported(let a), .Unsupported(let b))   => a == b
+            case (.Malformed(let a), .Malformed(let b))       => a == b
+            case (.Count(let a, let x), .Count(let b, let y)) => a == b && x == y
+            case _                                            => false
+        }
+    }
+}
+
+extension MatrixMarketError: Debug {
+    /// The case as source writes it: `MatrixMarketError.Malformed(line: 3)`.
+    public fn debugDescription() -> String {
+        return match self {
+            case .Header                         => "MatrixMarketError.Header"
+            case .Unsupported(let what)          => "MatrixMarketError.Unsupported(\"\(what)\")"
+            case .Malformed(let line)            => "MatrixMarketError.Malformed(line: \(line))"
+            case .Count(let expected, let found) => "MatrixMarketError.Count(expected: \(expected), found: \(found))"
+        }
+    }
+}
+
+extension SparseMatrix where T == F64 {
+    /// A matrix from the text of a Matrix Market file (NIST's exchange
+    /// format, that of the SuiteSparse Matrix Collection): `coordinate`
+    /// (the entries, 1-based) or `array` (every entry, by columns); a
+    /// `real`, `integer` or `pattern` field (a pattern's entries are 1);
+    /// `general`, `symmetric` or `skew-symmetric`, the last two giving one
+    /// triangle that is mirrored (negated for skew). Duplicate entries are
+    /// summed, as `SparseMatrixBuilder` sums them; explicit zeros are kept.
+    ///
+    /// ```sable
+    /// let text = "%%MatrixMarket matrix coordinate real symmetric\n% a comment\n2 2 2\n1 1 4\n2 1 -1\n"
+    /// let a = try! SparseMatrix<F64>(matrixMarket: text)
+    /// assert(a[0, 1] == -1 && a[1, 0] == -1 && a.nonZeroCount == 3)
+    /// ```
+    public init(matrixMarket text: String) throws(MatrixMarketError) {
+        let lines = text.lines()
+        if lines.isEmpty {
+            throw .Header
+        }
+
+        let header = lines[0].lowercased().splitWhitespace()
+        if header.count != 5 || header[0] != "%%matrixmarket" || header[1] != "matrix" {
+            throw .Header
+        }
+
+        let coordinate = header[2] == "coordinate"
+        if !coordinate && header[2] != "array" {
+            throw .Header
+        }
+
+        let field = header[3]
+        if field == "complex" {
+            throw .Unsupported("complex")
+        }
+
+        if field != "real" && field != "integer" && field != "double" && field != "pattern" {
+            throw .Header
+        }
+
+        let symmetry = header[4]
+        if symmetry == "hermitian" {
+            throw .Unsupported("hermitian")
+        }
+
+        if symmetry != "general" && symmetry != "symmetric" && symmetry != "skew-symmetric" {
+            throw .Header
+        }
+
+        if field == "pattern" && !coordinate {
+            throw .Header
+        }
+
+        let mirrored = symmetry != "general"
+        let sign = symmetry == "skew-symmetric" ? -1.0 : 1.0
+        var at = 1
+        while at < lines.count && (lines[at].hasPrefix("%") || lines[at].trimmed().isEmpty) {
+            at += 1
+        }
+
+        if at == lines.count {
+            throw .Malformed(line: at + 1)
+        }
+
+        let size = lines[at].splitWhitespace()
+        let rows = parseCount(size, 0)
+        let columns = parseCount(size, 1)
+        let declared = coordinate ? parseCount(size, 2) : rows * columns
+        if size.count != (coordinate ? 3 : 2) || rows < 0 || columns < 0 || declared < 0 || (mirrored && rows != columns) {
+            throw .Malformed(line: at + 1)
+        }
+
+        var builder = SparseMatrixBuilder<F64>(rowCount: rows, columnCount: columns)
+        var found = 0
+        at += 1
+        while at < lines.count {
+            let line = lines[at]
+            at += 1
+            if line.hasPrefix("%") || line.trimmed().isEmpty {
+                continue
+            }
+
+            let fields = line.splitWhitespace()
+            var row = 0
+            var column = 0
+            var value = 1.0
+            if coordinate {
+                if fields.count != (field == "pattern" ? 2 : 3) {
+                    throw .Malformed(line: at)
+                }
+
+                row = parseCount(fields, 0) - 1
+                column = parseCount(fields, 1) - 1
+                if field != "pattern" {
+                    guard let number = parseValue(fields[2]) else {
+                        throw .Malformed(line: at)
+                    }
+
+                    value = number
+                }
+            } else {
+                if fields.count != 1 || found >= declared {
+                    throw .Malformed(line: at)
+                }
+
+                // By columns; a symmetric array gives the lower triangle's
+                // columns only.
+                guard let number = parseValue(fields[0]) else {
+                    throw .Malformed(line: at)
+                }
+
+                value = number
+                if mirrored {
+                    var index = found
+                    column = 0
+                    let skip = symmetry == "skew-symmetric" ? 1 : 0
+                    while index >= rows - column - skip {
+                        index -= rows - column - skip
+                        column += 1
+                    }
+
+                    row = column + skip + index
+                } else {
+                    row = found % rows
+                    column = found / rows
+                }
+            }
+
+            if row < 0 || row >= rows || column < 0 || column >= columns || (mirrored && row < column) {
+                throw .Malformed(line: at)
+            }
+
+            builder.add(row, column, value)
+            if mirrored && row != column {
+                builder.add(column, row, sign * value)
+            }
+
+            found += 1
+        }
+
+        let expected = coordinate || !mirrored ? declared : (symmetry == "skew-symmetric" ? rows * (rows - 1) / 2 : rows * (rows + 1) / 2)
+        if found != expected {
+            throw .Count(expected: expected, found: found)
+        }
+
+        self = builder.build()
+    }
+
+    /// The matrix as the text of a Matrix Market file: `coordinate real`,
+    /// its entries (explicit zeros among them) row by row, 1-based, each
+    /// value in the shortest form that reads back as the same bits. With
+    /// `symmetric`, the matrix must be symmetric (it traps otherwise) and
+    /// only its lower triangle is written.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(rows: 2, columns: 2, dense: [4, -1, -1, 0.1])
+    /// let text = a.matrixMarket(symmetric: true)
+    /// assert(text == "%%MatrixMarket matrix coordinate real symmetric\n2 2 3\n1 1 4.0\n2 1 -1.0\n2 2 0.1\n")
+    /// assert(try! SparseMatrix<F64>(matrixMarket: text) == a)
+    /// ```
+    public fn matrixMarket(symmetric: Bool = false) -> String {
+        precondition(!symmetric || isSymmetric(), "a symmetric Matrix Market file of a matrix that is not symmetric")
+        var count = 0
+        for row in 0..<rowCount {
+            for index in rowStart[row]..<rowStart[row + 1] {
+                if !symmetric || columnIndex[index] <= row {
+                    count += 1
+                }
+            }
+        }
+
+        var text = "%%MatrixMarket matrix coordinate real \(symmetric ? "symmetric" : "general")\n\(rowCount) \(columnCount) \(count)\n"
+        for row in 0..<rowCount {
+            for index in rowStart[row]..<rowStart[row + 1] {
+                if !symmetric || columnIndex[index] <= row {
+                    text += "\(row + 1) \(columnIndex[index] + 1) \(value[index])\n"
+                }
+            }
+        }
+
+        return text
+    }
+}
+
+// A field read as a count, -1 where it is missing or not one.
+fn parseCount(_ fields: String[>..], _ at: Int) -> Int {
+    if at >= fields.count {
+        return -1
+    }
+
+    do {
+        return try Int.parse(fields[at])
+    } catch {
+        return -1
+    }
+}
+
+// A field read as a number: Fortran's exponent `D` as `E`.
+fn parseValue(_ field: String) -> F64? {
+    do {
+        return try F64.parse(field.replacing("d", with: "e").replacing("D", with: "e"))
+    } catch {
+        return none
+    }
+}

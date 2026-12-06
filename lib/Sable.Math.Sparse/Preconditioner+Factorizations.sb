@@ -1,0 +1,368 @@
+module Sable.Math.Sparse
+
+// The factorisations Preconditioner builds beyond IC(0) and ILU(0): ILUT and
+// ICT (thresholded fill) and block Jacobi's dense blocks. Each returns
+// false where it breaks down, and the preconditioner falls back to Jacobi.
+
+// What a row of a threshold factorisation drops below: the drop tolerance
+// times the row's 2-norm.
+fn rowNorm(_ matrix: SparseMatrix<F64>, _ row: Int) -> F64 {
+    var sum = 0.0
+    for index in matrix.rowStart[row]..<matrix.rowStart[row + 1] {
+        sum = sum + matrix.value[index] * matrix.value[index]
+    }
+
+    return sum.squareRoot()
+}
+
+// Keeps the `limit` entries of largest magnitude among `candidates`, ties
+// to the lower column, then puts them back in column order.
+fn keepLargest(_ candidates: inout Int[>..], _ w: F64[:], _ limit: Int) {
+    if candidates.count > limit {
+        candidates.sort(by: { w[$0].abs() > w[$1].abs() || (w[$0].abs() == w[$1].abs() && $0 < $1) })
+        while candidates.count > limit {
+            _ = candidates.removeLast()
+        }
+    }
+
+    sortIndices(&candidates)
+}
+
+// A binary min-heap of row numbers, each pushed once: the columns left of
+// the diagonal still to eliminate, in ascending order.
+fn heapPush(_ heap: inout Int[>..], _ value: Int) {
+    heap.append(value)
+    var at = heap.count - 1
+    while at > 0 {
+        let parent = (at - 1) / 2
+        if heap[parent] <= heap[at] {
+            break
+        }
+
+        let swap = heap[parent]
+        heap[parent] = heap[at]
+        heap[at] = swap
+        at = parent
+    }
+}
+
+fn heapPop(_ heap: inout Int[>..]) -> Int {
+    let top = heap[0]
+    let last = heap.removeLast()
+    if heap.count > 0 {
+        heap[0] = last
+        var at = 0
+        while true {
+            let left = 2 * at + 1
+            let right = left + 1
+            var least = at
+            if left < heap.count && heap[left] < heap[least] {
+                least = left
+            }
+
+            if right < heap.count && heap[right] < heap[least] {
+                least = right
+            }
+
+            if least == at {
+                break
+            }
+
+            let swap = heap[least]
+            heap[least] = heap[at]
+            heap[at] = swap
+            at = least
+        }
+    }
+
+    return top
+}
+
+// ILUT (Saad, Algorithm 10.6): row by row in IKJ order, each row's
+// multipliers below `tolerance·‖aᵢ‖` dropped as they are made, then of the
+// rest the largest (the row of A's count in each triangle, plus `fill`)
+// kept, in L and in U apart. The factor is kept as ILU(0)'s: L's entries
+// (unit diagonal) before `diagonalAt[i]`, U's from it.
+fn incompleteLUThreshold(_ matrix: SparseMatrix<F64>, _ tolerance: F64, _ fill: Int, _ starts: inout Int[>..], _ columns: inout Int[>..], _ values: inout F64[>..], _ diagonalAt: inout Int[>..]) -> Bool {
+    let size = matrix.rowCount
+    starts = Int[>..](repeating: 0, count: size + 1)
+    columns = []
+    values = []
+    diagonalAt = Int[>..](repeating: -1, count: size)
+    var w = zeros(size)
+    var marked = Bool[>..](repeating: false, count: size)
+    var heap: Int[>..] = []
+    var lower: Int[>..] = []
+    var upper: Int[>..] = []
+    var touched: Int[>..] = []
+    for row in 0..<size {
+        let drop = tolerance * rowNorm(matrix, row)
+        var lowerInA = 0
+        var upperInA = 0
+        lower.removeAll(keepingCapacity: true)
+        upper.removeAll(keepingCapacity: true)
+        touched.removeAll(keepingCapacity: true)
+        for index in matrix.rowStart[row]..<matrix.rowStart[row + 1] {
+            let column = matrix.columnIndex[index]
+            w[column] = matrix.value[index]
+            marked[column] = true
+            touched.append(column)
+            if column < row {
+                heapPush(&heap, column)
+                lowerInA += 1
+            } else {
+                upper.append(column)
+                if column > row {
+                    upperInA += 1
+                }
+            }
+        }
+
+        while heap.count > 0 {
+            let k = heapPop(&heap)
+            let factor = w[k] / values[diagonalAt[k]]
+            if factor.abs() < drop {
+                w[k] = 0
+                continue
+            }
+
+            w[k] = factor
+            lower.append(k)
+            for index in (diagonalAt[k] + 1)..<starts[k + 1] {
+                let column = columns[index]
+                if marked[column] {
+                    w[column] = w[column] - factor * values[index]
+                } else {
+                    marked[column] = true
+                    touched.append(column)
+                    w[column] = -factor * values[index]
+                    if column < row {
+                        heapPush(&heap, column)
+                    } else {
+                        upper.append(column)
+                    }
+                }
+            }
+        }
+
+        var keptUpper: Int[>..] = []
+        var pivot = 0.0
+        for column in upper {
+            if column == row {
+                pivot = w[column]
+            } else if w[column].abs() >= drop {
+                keptUpper.append(column)
+            }
+        }
+
+        keepLargest(&lower, w, lowerInA + fill)
+        keepLargest(&keptUpper, w, upperInA + fill)
+        let magnitude = matrix.rowMagnitude(row)
+        let failed = !(pivot.abs() > relativeEpsilon * magnitude)
+        if !failed {
+            for column in lower {
+                columns.append(column)
+                values.append(w[column])
+            }
+
+            diagonalAt[row] = columns.count
+            columns.append(row)
+            values.append(pivot)
+            for column in keptUpper {
+                columns.append(column)
+                values.append(w[column])
+            }
+
+            starts[row + 1] = columns.count
+        }
+
+        // Every place this row touched goes back to 0.
+        for column in touched {
+            w[column] = 0
+            marked[column] = false
+        }
+
+        if failed {
+            return false
+        }
+    }
+
+    return true
+}
+
+// ICT: a threshold incomplete Cholesky in the form M = UᵀD⁻¹U, D U's
+// diagonal, which is symmetric positive definite while every pivot is
+// above 0. Row i of U is the matrix's upper row less what each finished row
+// k with an entry U_ki contributes (U_ki/U_kk times its row), found through
+// lists of each column's rows; then its off-diagonal entries below
+// `tolerance·‖aᵢ‖` are dropped and the largest (the row of A's count, plus
+// `fill`) kept. The diagonal is each row's first entry.
+fn incompleteCholeskyThreshold(_ matrix: SparseMatrix<F64>, _ tolerance: F64, _ fill: Int, _ starts: inout Int[>..], _ columns: inout Int[>..], _ values: inout F64[>..], _ diagonal: inout F64[>..]) -> Bool {
+    let size = matrix.rowCount
+    starts = Int[>..](repeating: 0, count: size + 1)
+    columns = []
+    values = []
+    diagonal = zeros(size)
+    // For each column, the finished rows with an entry in it, ascending:
+    // a list through `next` of entry indices.
+    var head = Int[>..](repeating: -1, count: size)
+    var tail = Int[>..](repeating: -1, count: size)
+    var next: Int[>..] = []
+    var entryRow: Int[>..] = []
+    var w = zeros(size)
+    var marked = Bool[>..](repeating: false, count: size)
+    var upper: Int[>..] = []
+    for row in 0..<size {
+        let drop = tolerance * rowNorm(matrix, row)
+        var upperInA = 0
+        var original = 0.0
+        upper.removeAll(keepingCapacity: true)
+        for index in matrix.rowStart[row]..<matrix.rowStart[row + 1] {
+            let column = matrix.columnIndex[index]
+            if column >= row {
+                w[column] = matrix.value[index]
+                marked[column] = true
+                upper.append(column)
+                if column == row {
+                    original = matrix.value[index]
+                } else {
+                    upperInA += 1
+                }
+            }
+        }
+
+        var entry = head[row]
+        while entry >= 0 {
+            let k = entryRow[entry]
+            let multiplier = values[entry] / diagonal[k]
+            // Row k's entries from this column on: `entry` is its column-
+            // `row` entry, and the row's columns ascend.
+            for index in entry..<starts[k + 1] {
+                let column = columns[index]
+                if marked[column] {
+                    w[column] = w[column] - multiplier * values[index]
+                } else {
+                    marked[column] = true
+                    w[column] = -multiplier * values[index]
+                    upper.append(column)
+                }
+            }
+
+            entry = next[entry]
+        }
+
+        let pivot = marked[row] ? w[row] : 0.0
+        var kept: Int[>..] = []
+        for column in upper {
+            if column != row && w[column].abs() >= drop {
+                kept.append(column)
+            }
+        }
+
+        keepLargest(&kept, w, upperInA + fill)
+        var keptValue: F64[>..] = []
+        for column in kept {
+            keptValue.append(w[column])
+        }
+
+        for column in upper {
+            w[column] = 0
+            marked[column] = false
+        }
+
+        if !(pivot > relativeEpsilon * original) {
+            return false
+        }
+
+        diagonal[row] = pivot
+        columns.append(row)
+        values.append(pivot)
+        entryRow.append(row)
+        next.append(-1)
+        for i in 0..<kept.count {
+            let column = kept[i]
+            let at = columns.count
+            columns.append(column)
+            values.append(keptValue[i])
+            entryRow.append(row)
+            next.append(-1)
+            if tail[column] < 0 {
+                head[column] = at
+            } else {
+                next[tail[column]] = at
+            }
+
+            tail[column] = at
+        }
+
+        starts[row + 1] = columns.count
+    }
+
+    return true
+}
+
+// Block Jacobi: the matrix's diagonal blocks of `blockSize` rows (the last
+// may be smaller), each a dense LU with partial pivoting, kept one after
+// another row by row with its pivots. A pivot not above 1e-12 times its
+// block's largest magnitude is a breakdown.
+fn blockFactors(_ matrix: SparseMatrix<F64>, _ blockSize: Int, _ factors: inout F64[>..], _ pivots: inout Int[>..]) -> Bool {
+    let size = matrix.rowCount
+    factors = []
+    pivots = Int[>..](repeating: 0, count: size)
+    var first = 0
+    while first < size {
+        let end = first + blockSize < size ? first + blockSize : size
+        let b = end - first
+        let at = factors.count
+        for _ in 0..<(b * b) {
+            factors.append(0)
+        }
+
+        var magnitude = 0.0
+        for row in first..<end {
+            for index in matrix.rowStart[row]..<matrix.rowStart[row + 1] {
+                let column = matrix.columnIndex[index]
+                if column >= first && column < end {
+                    factors[at + (row - first) * b + column - first] = matrix.value[index]
+                    let entry = matrix.value[index].abs()
+                    magnitude = entry > magnitude ? entry : magnitude
+                }
+            }
+        }
+
+        for k in 0..<b {
+            var best = k
+            for i in (k + 1)..<b {
+                if factors[at + i * b + k].abs() > factors[at + best * b + k].abs() {
+                    best = i
+                }
+            }
+
+            pivots[first + k] = best
+            if best != k {
+                for j in 0..<b {
+                    let swap = factors[at + k * b + j]
+                    factors[at + k * b + j] = factors[at + best * b + j]
+                    factors[at + best * b + j] = swap
+                }
+            }
+
+            let pivot = factors[at + k * b + k]
+            if !(pivot.abs() > relativeEpsilon * magnitude) {
+                return false
+            }
+
+            for i in (k + 1)..<b {
+                let factor = factors[at + i * b + k] / pivot
+                factors[at + i * b + k] = factor
+                for j in (k + 1)..<b {
+                    factors[at + i * b + j] = factors[at + i * b + j] - factor * factors[at + k * b + j]
+                }
+            }
+        }
+
+        first = end
+    }
+
+    return true
+}

@@ -1,0 +1,202 @@
+module StorageTests
+
+// The storage forms and their conversions: SparseMatrix over F32, F64 and
+// complex numbers, the coordinate form, compressed columns, one triangle of
+// a symmetric matrix, and products with dense matrices against Tensor's.
+
+import Sable.Math
+import Sable.Math.Sparse
+import Sable.Math.Tensors
+import Sable.Testing
+import SparseSupport
+
+fn randomSparse(_ random: inout SeededRandomNumberGenerator, _ rows: Int, _ columns: Int) -> SparseMatrix<F64> {
+    var builder = SparseMatrixBuilder<F64>(rowCount: rows, columnCount: columns)
+    for _ in 0..<(rows * columns / 3 + 1) {
+        let row = Int(random.next(upperBound: U64(rows)))
+        let column = Int(random.next(upperBound: U64(columns)))
+        builder.add(row, column, uniform(&random, -2, 2))
+    }
+
+    return builder.build()
+}
+
+@test
+fn anF32MatrixIsTheF64OneRounded() {
+    var random = SeededRandomNumberGenerator(seed: 5)
+    let a = randomSparse(&random, 9, 7)
+    let single = a.mapValues { F32($0) }
+    expect(single.rowStart == a.rowStart && single.columnIndex == a.columnIndex)
+    let x: F32[>..] = [1, -1, 0.5, 2, 0, 3, -0.25]
+    var y = F32[>..](repeating: 0, count: 9)
+    single.multiply(x, into: &y)
+    var wide = F64[>..](repeating: 0, count: 9)
+    a.mapValues { F64(F32($0)) }.multiply(x.map { F64($0) }, into: &wide)
+    for i in 0..<9 {
+        assertNear(F64(y[i]), wide[i], 1e-5)
+    }
+
+    let back = single.mapValues { F64($0) }
+    expect(back.transposed().transposed() == back)
+    expect(single.isSymmetric() == false)
+    expect(SparseMatrix<F32>.identity(3).isSymmetric(tolerance: 0.1))
+}
+
+@test
+fn aComplexMatrixMultipliesAsComplexNumbersDo() {
+    var builder = SparseMatrixBuilder<Complex<F64>>(rowCount: 2, columnCount: 2)
+    builder.add(0, 0, Complex(0.0, 1.0))
+    builder.add(0, 1, Complex(2.0, 0.0))
+    builder.add(1, 1, Complex(1.0, -1.0))
+    let a = builder.build()
+    var y = Complex<F64>[>..](repeating: Complex<F64>.zero, count: 2)
+    a.multiply([Complex(1.0, 0.0), Complex(0.0, 1.0)], into: &y)
+    // i·1 + 2·i, and (1 − i)·i.
+    expect(y[0] == Complex(0.0, 3.0) && y[1] == Complex(1.0, 1.0))
+    let product = a * a
+    expect(product[0, 0] == Complex(-1.0, 0.0))
+    let doubled = (a + a) - a.scaled(by: Complex(2.0, 0.0))
+    expect(doubled.nonZeroCount == 3 && doubled[1, 1] == Complex<F64>.zero)
+}
+
+@test
+fn theCoordinateFormGoesThereAndBack() {
+    var random = SeededRandomNumberGenerator(seed: 8)
+    for _ in 0..<20 {
+        let a = randomSparse(&random, 6, 11)
+        let triplets = SparseMatrixBuilder(a)
+        assertEqual(triplets.tripletCount, a.nonZeroCount)
+        assertEqual(triplets.build(), a)
+    }
+}
+
+@test
+fn aDenseProductIsTensorsMatmul() {
+    var random = SeededRandomNumberGenerator(seed: 13)
+    let a = randomSparse(&random, 7, 5)
+    let x = randomVector(&random, 5 * 4, -3, 3)
+    let reference = Tensor<F64>.matmul(Tensor(shape: [7, 5], elements: a.toDense()), Tensor(shape: [5, 4], elements: x)).toArray()
+    assertClose(a.multiply(dense: x, columns: 4), reference, 1e-12)
+    let left = randomVector(&random, 3 * 7, -3, 3)
+    let leftReference = Tensor<F64>.matmul(Tensor(shape: [3, 7], elements: left), Tensor(shape: [7, 5], elements: a.toDense())).toArray()
+    assertClose(a.leftMultiply(dense: left, rows: 3), leftReference, 1e-12)
+    expectPanic("a dense matrix of") { _ = a.multiply(dense: x, columns: 3) }
+    expectPanic("a dense matrix of") { _ = a.leftMultiply(dense: left, rows: 2) }
+}
+
+@test
+fn aLargeDenseProductIsTheSameBitsOnAnyNumberOfThreads() {
+    let a = poisson(70)
+    let x = smoothRight(a.columnCount * 3)
+    let serial = a.multiply(dense: x, columns: 3, degree: 1)
+    let left = a.leftMultiply(dense: x, rows: 3, degree: 1)
+    for (degree, grain) in [(0, 0), (2, 1), (4, 37), (16, 512)] {
+        assertSameBits(a.multiply(dense: x, columns: 3, degree: degree, grain: grain), serial)
+        assertSameBits(a.leftMultiply(dense: x, rows: 3, degree: degree, grain: grain), left)
+    }
+}
+
+@test
+fn compressedColumnsAreTheTransposesRows() {
+    var random = SeededRandomNumberGenerator(seed: 21)
+    let a = randomSparse(&random, 8, 6)
+    let columns = SparseColumnMatrix(a)
+    let t = a.transposed()
+    expect(columns.columnStart == t.rowStart && columns.rowIndex == t.columnIndex && columns.value == t.value)
+    assertEqual(columns.nonZeroCount, a.nonZeroCount)
+    assertEqual(columns.toRows(), a)
+    for row in 0..<8 {
+        for column in 0..<6 {
+            assertEqual(columns[row, column], a[row, column])
+        }
+    }
+
+    let x = randomVector(&random, 6, -1, 1)
+    var byColumns = F64[>..](repeating: 0, count: 8)
+    columns.multiply(x, into: &byColumns)
+    assertSameBits(byColumns, product(a, x))
+    var asOperator = F64[>..](repeating: 0, count: 8)
+    (columns as any LinearOperator).multiply(x, into: &asOperator, degree: 0, grain: 0)
+    assertSameBits(asOperator, byColumns)
+    let w = randomVector(&random, 8, -1, 1)
+    var transposed = F64[>..](repeating: 0, count: 6)
+    columns.multiplyTransposed(w, into: &transposed)
+    assertSameBits(transposed, product(t, w))
+    expectPanic("outside a matrix") { _ = columns[8, 0] }
+    expectPanic("column 6 of 6") { _ = columns.column(6) }
+    expectPanic("a vector of") { columns.multiply([1], into: &byColumns) }
+    expectPanic("a destination of") {
+        var short = F64[>..](repeating: 0, count: 1)
+        columns.multiply(x, into: &short)
+    }
+}
+
+@test
+fn oneTriangleIsTheWholeSymmetricMatrix() {
+    var random = SeededRandomNumberGenerator(seed: 34)
+    let size = 9
+    let full = SparseMatrix<F64>(rows: size, columns: size, dense: dominantSymmetric(&random, size))
+    let symmetric = SymmetricSparseMatrix(full)
+    expect(symmetric.nonZeroCount < full.nonZeroCount)
+    assertEqual(symmetric.toFull(), full)
+    assertEqual(SymmetricSparseMatrix(lower: symmetric.lower), symmetric)
+    assertEqual(symmetric.rowCount, size)
+    assertEqual(symmetric.columnCount, size)
+    for row in 0..<size {
+        for column in 0..<size {
+            assertEqual(symmetric[row, column], full[row, column])
+        }
+    }
+
+    let x = randomVector(&random, size, -2, 2)
+    var y = F64[>..](repeating: 0, count: size)
+    symmetric.multiply(x, into: &y)
+    assertClose(y, product(full, x), 1e-13)
+    var solved = F64[>..](repeating: 0, count: size)
+    let report = ConjugateGradient(symmetric as any LinearOperator).solve(x, &solved, iterations: 100, tolerance: SolveTolerance(relative: 1e-12))
+    expect(report.converged)
+    assertClose(solved, solveDense(full.toDense(), x, size), 1e-9)
+    expect(symmetric.transpose != none)
+    expectPanic("not square") { _ = SymmetricSparseMatrix(rectangular(3, 2)) }
+    expectPanic("not square") { _ = SymmetricSparseMatrix(lower: rectangular(3, 2)) }
+    expectPanic("above the diagonal") { _ = SymmetricSparseMatrix(lower: full) }
+}
+
+@test
+fn aLargeSymmetricProductIsTheSameBitsOnAnyNumberOfThreads() {
+    let symmetric = SymmetricSparseMatrix(poisson(80))
+    let x = smoothRight(symmetric.rowCount)
+    var serial = F64[>..](repeating: 0, count: symmetric.rowCount)
+    symmetric.multiply(x, into: &serial, degree: 1)
+    for (degree, grain) in [(0, 0), (2, 1), (4, 37), (16, 512)] {
+        var y = F64[>..](repeating: 0, count: symmetric.rowCount)
+        symmetric.multiply(x, into: &y, degree: degree, grain: grain)
+        assertSameBits(y, serial)
+    }
+}
+
+@test
+fn transposesOfOperatorsAreTheirMatricesTransposes() {
+    let a = rectangular(7, 4)
+    let x = exactRight(7)
+    var expected = F64[>..](repeating: 0, count: 4)
+    a.transposed().multiply(x, into: &expected)
+    var y = F64[>..](repeating: 0, count: 4)
+    a.transpose!.multiply(x, into: &y, degree: 0, grain: 0)
+    assertSameBits(y, expected)
+    let square = poisson(3)
+    let shifted = ShiftedOperator(square, shift: 1.5)
+    var viaShift = F64[>..](repeating: 0, count: 9)
+    shifted.transpose!.multiply(exactRight(9), into: &viaShift, degree: 0, grain: 0)
+    var direct = F64[>..](repeating: 0, count: 9)
+    shifted.multiply(exactRight(9), into: &direct)
+    assertSameBits(viaShift, direct)
+    let productOperator = OperatorProduct(a.transposed(), a)
+    var viaProduct = F64[>..](repeating: 0, count: 4)
+    productOperator.transpose!.multiply([1, 2, 3, 4], into: &viaProduct, degree: 0, grain: 0)
+    assertClose(viaProduct, product(a.transposed() * a, [1, 2, 3, 4]), 1e-13)
+    let closure = MatrixFreeOperator(rowCount: 9, columnCount: 9) { (x, y) in square.multiply(x, into: &y) }
+    expect(ShiftedOperator(closure, shift: 1).transpose == none)
+    expect(OperatorProduct(closure, square).transpose == none)
+    expect(OperatorProduct(square, closure).transpose == none)
+}

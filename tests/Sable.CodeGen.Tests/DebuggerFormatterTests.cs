@@ -17,7 +17,7 @@ namespace Sable.CodeGen.Tests;
 ///     Without them every test passes vacuously.
 /// </remarks>
 public sealed partial class DebuggerFormatterTests {
-    const string Values = """
+    internal const string Values = """
                           module Values
                           import Sable.Collections
 
@@ -111,7 +111,7 @@ public sealed partial class DebuggerFormatterTests {
                           }
                           """;
 
-    const string Steps = """
+    internal const string Steps = """
                          module Steps
 
                          fn triple(_ n: Int) -> Int {
@@ -158,14 +158,34 @@ public sealed partial class DebuggerFormatterTests {
                          }
                          """;
 
-    /// <summary>Why the tests that run lldb are skipped on Windows.</summary>
-    const string NeedsLldb = "lldb's Python formatter plugin and these sessions are for lldb on macOS and Linux; a Windows build is described in CodeView, for the PDB its debuggers read, which no test here drives";
+    /// <summary>
+    ///     Why most tests that run lldb are skipped on Windows. There lldb
+    ///     reads the PDB, and the plugin shows the same values
+    ///     (<see cref="Shows" />), with their types and functions named as
+    ///     Sable writes them (<see cref="TypesAndFunctionsAreNamedAsSableWritesThem" />);
+    ///     but a CodeView variable's type is a typedef's target, not the
+    ///     typedef, so lldb names a scalar by C (<c>long long</c>,
+    ///     <c>char32_t</c>), and an optional class is the class.
+    /// </summary>
+    const string NeedsLldb = "lldb reads the PDB a Windows build has, but CodeView keeps no typedef for a variable's type: these sessions show scalars, which lldb names by C there (Int is long long), or an optional class, which is the class there";
+
+    /// <summary>Why a test of <see cref="Shows" /> is skipped on Windows: an optional class is the class in CodeView.</summary>
+    const string OptionalClassIsTheClass = "an optional class reference is a typedef of the class's, which CodeView does not keep: from the PDB the plugin cannot tell it from the class, and shows none as <null>";
+
+    /// <summary>Why a test of <see cref="Shows" /> is skipped on Windows: a Char is C's char32_t in CodeView.</summary>
+    const string CharIsChar32 = "a Char is a typedef of char32_t, which CodeView does not keep: from the PDB lldb shows it as C's char32_t, U+0078 U'x', and the plugin's Char summary does not apply";
+
+    /// <summary>Why a test of <see cref="Shows" /> is skipped on Windows: the kept types are not found in a PDB.</summary>
+    const string NoKeptTypes = "the plugin finds an existential's dynamic type through the global sable.debug.types, which lldb does not find in the PDB (its S_LDATA32 is there): it shows the type's name and not the value";
+
+    /// <summary>Why the dev build's session is skipped on Windows.</summary>
+    const string ClosureOnlyOutOfLine = "from the PDB lldb resolves the breakpoint on mappingCase to the closure's out-of-line function alone, which the program does not call, and never stops (ALibraryFrameShowsItsSource stops in the library there)";
 
     static readonly Lazy<string?> Lldb = new(FindLldb);
 
     /// <summary>An lldb that can launch and stop a program here; null when there is none.</summary>
     static string? FindLldb() {
-        if (!Programs.CanBuild || OperatingSystem.IsWindows()) {
+        if (!Programs.CanBuild) {
             return null;
         }
 
@@ -180,9 +200,11 @@ public sealed partial class DebuggerFormatterTests {
             return null;
         }
 
-        // Tracing may be impossible even so: try it on the smallest program.
-        var probe = Run(lldb, "module Probe\n@main\nfn main() {\n    print(1)\n}\n", "probe.sb", ["b probe.sb:4", "run", "kill"]).GetAwaiter().GetResult();
-        return probe.Contains("stop reason = breakpoint", StringComparison.Ordinal) ? lldb : null;
+        // Tracing may be impossible even so, or the plugin's Python missing
+        // (lldb on Windows is built for a Python it may not find): try both
+        // on the smallest program.
+        var probe = Run(lldb, "module Probe\n@main\nfn main() {\n    print(1)\n}\n", "probe.sb", ["script print('python' + ' here')", "b probe.sb:4", "run", "kill"]).GetAwaiter().GetResult();
+        return probe.Contains("stop reason = breakpoint", StringComparison.Ordinal) && probe.Contains("python here", StringComparison.Ordinal) ? lldb : null;
     }
 
     /// <summary>Builds the program with debug information and runs lldb on it, with the plugin loaded; returns what it printed.</summary>
@@ -226,7 +248,7 @@ public sealed partial class DebuggerFormatterTests {
             var plugin = Path.Combine(directory.FullName, "sable_lldb.py");
             File.WriteAllText(plugin, NativeBuild.LldbPluginSource);
 
-            var start = new ProcessStartInfo(lldb) { RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(executable)! };
+            var start = new ProcessStartInfo(lldb) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(executable)! };
             foreach (var argument in (string[]) [
                          "--batch",
                          "--one-line-before-file", "settings set target.load-script-from-symbol-file false",
@@ -245,7 +267,10 @@ public sealed partial class DebuggerFormatterTests {
             start.ArgumentList.Add("--");
             start.ArgumentList.Add(executable);
 
+            // With nothing to read once its commands are done: an lldb left
+            // the test host's input can wait on it.
             using var process = Process.Start(start)!;
+            process.StandardInput.Close();
             var output = process.StandardOutput.ReadToEndAsync();
             var errors = process.StandardError.ReadToEndAsync();
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
@@ -256,13 +281,13 @@ public sealed partial class DebuggerFormatterTests {
                 throw;
             }
 
-            return await output + await errors;
+            return (await output + await errors).ReplaceLineEndings("\n");
         } finally {
             directory.Delete(true);
         }
     }
 
-    static int LineOf(string source, string marker) =>
+    internal static int LineOf(string source, string marker) =>
         source.Split('\n').Select((text, index) => (text, index)).First(l => l.text.Contains(marker, StringComparison.Ordinal)).index + 1;
 
     /// <summary>The program's variables where it stops, as <c>frame variable</c> shows them; null when there is no lldb.</summary>
@@ -271,21 +296,43 @@ public sealed partial class DebuggerFormatterTests {
             ? null
             : Run(lldb, Values, "values.sb", [$"b values.sb:{LineOf(Values, "// stop")}", "run", "frame variable", "kill"]).GetAwaiter().GetResult());
 
+    /// <summary>
+    ///     That <c>frame variable</c> showed each variable as given. On
+    ///     Windows, from the PDB, the value and not the type in front of it:
+    ///     there lldb names the type by what CodeView keeps (<see cref="NeedsLldb" />).
+    /// </summary>
     static void Shows(params string[] expected) {
         if (ValuesOutput.Value is not { } output) {
             return;
         }
 
         foreach (var text in expected) {
-            Assert.Contains(text, output, StringComparison.Ordinal);
+            if (OperatingSystem.IsWindows()) {
+                Assert.Matches(@"(?m)^\(.*\) " + Regex.Escape(Untyped(text)), output);
+            } else {
+                Assert.Contains(text, output, StringComparison.Ordinal);
+            }
         }
     }
 
-    [PosixFact(NeedsLldb)]
+    /// <summary>A variable as <c>frame variable</c> shows it, without the type in front: <c>(Int) x = 1</c> is <c>x = 1</c>.</summary>
+    static string Untyped(string shown) {
+        var depth = 0;
+        for (var i = 0; i < shown.Length; i++) {
+            depth += shown[i] switch { '(' => 1, ')' => -1, _ => 0 };
+            if (depth == 0) {
+                return shown[(i + 1)..].TrimStart();
+            }
+        }
+
+        return shown;
+    }
+
+    [Fact]
     public void StringsShowTheirText() =>
         Shows("(String) greeting = \"hello, world\"", "(String) blank = \"\"", "(String?) maybeText = \"maybe\"");
 
-    [PosixFact(NeedsLldb)]
+    [Fact]
     public void ListsShowTheirCountAndElements() =>
         Shows(
             "([Int]) numbers = count = 3 {\n  [0] = 10\n  [1] = 20\n  [2] = 30\n}",
@@ -294,14 +341,14 @@ public sealed partial class DebuggerFormatterTests {
         );
 
     /// <summary>A slice shows its own run of the buffer it views: its count, and its elements from its start.</summary>
-    [PosixFact(NeedsLldb)]
+    [Fact]
     public void SlicesShowTheirCountAndElements() =>
         Shows(
             "([Int:]) middle = count = 2 {\n  [0] = 20\n  [1] = 30\n}",
             "([Int:]) noneOfThem = count = 0"
         );
 
-    [PosixFact(NeedsLldb)]
+    [Fact]
     public void UnionsShowTheirCaseAndPayload() =>
         Shows(
             "(Values.Shape) circle = Circle(radius: 1.5)",
@@ -311,7 +358,7 @@ public sealed partial class DebuggerFormatterTests {
             "(Values.Direction) heading = West"
         );
 
-    [PosixFact(NeedsLldb)]
+    [PosixFact(OptionalClassIsTheClass)]
     public void OptionalsShowTheirValueOrNone() =>
         Shows(
             "(Int?) answer = 42",
@@ -321,7 +368,7 @@ public sealed partial class DebuggerFormatterTests {
             "(Values.Node?) someNode = Values.Node {"
         );
 
-    [PosixFact(NeedsLldb)]
+    [PosixFact(NoKeptTypes)]
     public void ExistentialsShowTheDynamicTypeAndValue() =>
         Shows(
             "(any Values.Named) pet = Values.Dog {\n  [value] = (breed = \"collie\")\n}",
@@ -329,19 +376,54 @@ public sealed partial class DebuggerFormatterTests {
             "(any Values.Named) bird = Values.Bird {\n  [value] = Values.Bird {\n    legs = 2\n"
         );
 
-    [PosixFact(NeedsLldb)]
+    [PosixFact(OptionalClassIsTheClass)]
     public void ClassInstancesShowTheirFieldsAndReferenceCount() =>
         Shows("(Values.Node) node = Values.Node {\n  value = 7\n  label = \"seven\"\n  next = none\n  [strong] = 2\n}");
 
-    [PosixFact(NeedsLldb)]
+    /// <summary>
+    ///     A value's type is named as Sable writes it, from a PDB as from
+    ///     DWARF: there CodeView keeps no typedef of a variable's type, and
+    ///     the plugin names a list, a union, an optional, a class, a closure
+    ///     by its type less the suffix the compiler gives it (<c>[Int]$list</c>),
+    ///     a String (<c>SableString *</c>) as String, and the compiler names
+    ///     an enum's enumeration as the enum.
+    /// </summary>
+    [Fact]
+    public void TypesAndFunctionsAreNamedAsSableWritesThem() {
+        if (ValuesOutput.Value is not { } output) {
+            return;
+        }
+
+        foreach (var text in (string[]) [
+                     "(String) greeting = \"hello, world\"",
+                     "([Int]) numbers = count = 3 {",
+                     "([Int:]) middle = count = 2 {",
+                     "(Values.Shape) circle = Circle(radius: 1.5)",
+                     "(Values.Direction) heading = West",
+                     "(Int?) answer = 42",
+                     "(Values.Point?) somePoint = (x: 5, y: 6)",
+                     "(any Values.Named) pet = Values.Dog {",
+                     "(Values.Node) node = Values.Node {",
+                     "(Values.Line) line = {",
+                     "((Int, String)) pair = (1, \"one\")",
+                     "((Int) -> Int) times = Values.main$closure0",
+                     "(Sable.Core.Dictionary<String, Int>) ages = count = 1 {",
+                 ]) {
+            Assert.Contains(text, output, StringComparison.Ordinal);
+        }
+
+        Assert.Contains("Values.main at values.sb:", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void NestedStructsShowFieldByField() =>
         Shows("(Values.Line) line = {\n  from = (x = 1, y = 2)\n  to = (x = 3, y = 4)\n  name = \"diagonal\"\n}");
 
-    [PosixFact(NeedsLldb)]
+    [PosixFact(CharIsChar32)]
     public void TuplesCharactersAndClosures() =>
         Shows("((Int, String)) pair = (1, \"one\")", "(Char) letter = 'x'", "((Int) -> Int) times = Values.main$closure0");
 
-    [PosixFact(NeedsLldb)]
+    [Fact]
     public void DictionariesShowTheirEntriesByKey() =>
         Shows(
             "(Sable.Core.Dictionary<String, Int>) ages = count = 1 {\n  [\"ann\"] = 31\n}",
@@ -353,7 +435,7 @@ public sealed partial class DebuggerFormatterTests {
     ///     (#244) — and a heap report of it: 'p' prints an expression's result
     ///     to any depth, so the cycle is shown to a depth, not without end.
     /// </summary>
-    [PosixFact(NeedsLldb)]
+    [Fact]
     public async Task ACycleIsShownToADepthAndAHeapReportReadably() {
         if (Lldb.Value is not { } lldb) {
             return;
@@ -418,7 +500,7 @@ public sealed partial class DebuggerFormatterTests {
     ///     stops there, the backtrace names its frame and the program's, and
     ///     the program's frame shows its values through the formatters.
     /// </summary>
-    [PosixFact(NeedsLldb)]
+    [PosixFact(ClosureOnlyOutOfLine)]
     public async Task ADevBuildStopsInTheOptimisedLibraryAndShowsTheProgramsValues() {
         if (Lldb.Value is not { } lldb) {
             return;
@@ -456,6 +538,36 @@ public sealed partial class DebuggerFormatterTests {
         Expect(output, "[0] = \"pear\"");
     }
 
+    /// <summary>
+    ///     A stop in the standard library's code shows its source: from the
+    ///     text DWARF carries, or, on Windows, from the file the PDB names,
+    ///     which the compiler wrote out (LibrarySourceFiles).
+    /// </summary>
+    [Fact]
+    public async Task ALibraryFrameShowsItsSource() {
+        if (Lldb.Value is not { } lldb) {
+            return;
+        }
+
+        const string source = """
+                              module Shout
+
+                              @main
+                              fn main() {
+                                  let words: String[>..] = ["fig"]
+                                  print(words[0].uppercased())
+                              }
+                              """;
+        var output = await Run(lldb, source, "shout.sb", ["br set -r uppercased", "run", "kill"]);
+
+        Expect(output, "stop reason = breakpoint");
+        // Stopped in a file of the library's, and its line is listed with its
+        // text. lldb names a file whose text DWARF carries by the temporary
+        // file it writes it to: "-0ec689.String+Case.sb".
+        Assert.Matches(@"at (-[0-9a-f]+\.)?String(\+Case)?\.sb:\d+", output);
+        Assert.Matches(@"(?m)^\s*-> +\d+\s+\S", output);
+    }
+
     [PosixFact(NeedsLldb)]
     public async Task StepGoesThroughAnExistentialIntoTheMethod() {
         if (Lldb.Value is not { } lldb) {
@@ -486,7 +598,13 @@ public sealed partial class DebuggerFormatterTests {
         Expect(output, "(Int) add.count = 2");
     }
 
-    [PosixFact(NeedsLldb)]
+    /// <summary>
+    ///     A function is found, and its frame named, by its Sable name: from a
+    ///     PDB too, where lldb names it by its public symbol,
+    ///     <c>sable.Steps.triple</c>, which the plugin's <c>b</c> and frame
+    ///     names take the <c>sable.</c> from.
+    /// </summary>
+    [Fact]
     public async Task FunctionsAreFoundByTheirSableNames() {
         if (Lldb.Value is not { } lldb) {
             return;
@@ -675,8 +793,21 @@ public sealed partial class DebuggerFormatterTests {
             Assert.Contains("!DISubprogram(name: \"Scopes.main\"", ir, StringComparison.Ordinal);
             Assert.Contains("distinct !DILexicalBlock(", ir, StringComparison.Ordinal);
             Assert.Contains("!DIGlobalVariable(name: \"counter\"", ir, StringComparison.Ordinal);
-            // CodeView has no place for a file's text.
+            // CodeView has no place for a file's text: a library file is
+            // named where it was written out, which a debugger can open.
             Assert.DoesNotContain("source: ", ir, StringComparison.Ordinal);
+            const string usesTheLibrary = "module Lib\n@main\nfn main() {\n    let words: String[>..] = [\"fig\"]\n    print(words[0].uppercased())\n}\n";
+            var library = Pipeline.Compile([SyntaxTree.Parse(new SourceText(usesTheLibrary, "lib.sb"))], directory.FullName, target: windows);
+            Assert.True(library.Succeeded, string.Join("\n", library.Errors));
+            var files = Regex.Matches(library.LlvmIr!, @"!DIFile\(filename: ""([^""]+)"", directory: ""([^""]+)""\)")
+                .Select(static m => (Name: Unquote(m.Groups[1].Value), Directory: Unquote(m.Groups[2].Value)))
+                .Where(static f => f.Name != "lib.sb")
+                .ToList();
+            Assert.Contains(files, static f => f.Name.EndsWith("String+Case.sb", StringComparison.Ordinal));
+            foreach (var (name, written) in files) {
+                Assert.StartsWith(Path.Combine(NativeBuild.SableHome, "sources"), written, StringComparison.Ordinal);
+                Assert.True(File.Exists(Path.Combine(written, name)), $"{name} is not in {written}");
+            }
 
             if (!Programs.CanBuild) {
                 return;
@@ -694,6 +825,10 @@ public sealed partial class DebuggerFormatterTests {
             directory.Delete(true);
         }
     }
+
+    /// <summary>A string of LLVM IR's metadata as it is: each <c>\XX</c> the character it stands for.</summary>
+    static string Unquote(string quoted) =>
+        Regex.Replace(quoted, @"\\([0-9A-F]{2})", static m => ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString());
 
     /// <summary>
     ///     Debug information clang cannot use — here one subprogram two
@@ -732,6 +867,38 @@ public sealed partial class DebuggerFormatterTests {
             Assert.Contains("clang dropped all of it", compiled.Output, StringComparison.Ordinal);
             Assert.Contains("DISubprogram attached to more than one function", compiled.Output, StringComparison.Ordinal);
             Assert.False(File.Exists(objectPath), "an object without its debug information was written");
+        } finally {
+            directory.Delete(true);
+        }
+    }
+
+    /// <summary>
+    ///     The same of a program compiled and linked whole: clang drops the
+    ///     debug information and links, warning, and the build fails
+    ///     instead, leaving no executable.
+    /// </summary>
+    [Fact]
+    public void DebugInformationClangDropsFailsTheWholeProgramsBuild() {
+        if (!Programs.CanBuild) {
+            return;
+        }
+
+        var directory = Directory.CreateTempSubdirectory("sable-invalid-debug-");
+        try {
+            var result = Pipeline.Compile(new SourceText("module Twin\n@main\nfn main() {\n    print(1)\n}\n", "twin.sb"), directory.FullName);
+            Assert.True(result.Succeeded, string.Join("\n", result.Errors));
+
+            // A second function given main's subprogram.
+            var main = Regex.Match(result.LlvmIr!, @"define [^\n]*@""?sable\.Twin\.main""?\([^\n]*!dbg (![0-9]+)");
+            Assert.True(main.Success, "no subprogram for Twin.main");
+            var ir = result.LlvmIr + $"\ndefine void @twin_of_main() !dbg {main.Groups[1].Value} {{\n  ret void\n}}\n";
+
+            var executable = Path.Combine(directory.FullName, OperatingSystem.IsWindows() ? "twin.exe" : "twin");
+            var built = NativeBuild.Build(ir, executable, optimise: false, debug: true);
+            Assert.False(built.Succeeded, built.Output);
+            Assert.Contains("clang dropped all of it", built.Output, StringComparison.Ordinal);
+            Assert.Contains("DISubprogram attached to more than one function", built.Output, StringComparison.Ordinal);
+            Assert.False(File.Exists(executable), "an executable without its debug information was written");
         } finally {
             directory.Delete(true);
         }
@@ -842,10 +1009,67 @@ public sealed partial class DebuggerFormatterTests {
             "run", "frame variable order", "continue", "bt 1", "finish", "step", "kill",
         ]);
 
-        Expect(output, "(Gen.Order) order = {\n  id = 7\n  at = (x = 3, y = -4)\n  paid = true\n}");
+        Expect(output, "(Gen.Order) order = {\n  id = 7\n  at = (x = 3, y = -4)\n  paid = true\n  codes = count = 2 {\n    [0] = 1\n    [1] = 2\n  }\n}");
         Expect(output, "Gen.describe<String>(value=");
         Expect(output, "Sable.Collections.Stack<Int>.push(");
         Expect(output, "items.append(item)");
+    }
+
+    /// <summary>An <c>@inline_layout</c> value with variable-size fields of every kind, where it stops.</summary>
+    internal const string Orders = """
+                          module Rec
+
+                          @inline_layout
+                          struct Spot {
+                              var x: I32
+                              var y: I32
+                          }
+
+                          @inline_layout
+                          struct Tag {
+                              var kind: U16
+                              var letters: U16[>..]
+                          }
+
+                          @inline_layout
+                          struct Order {
+                              var id: U64
+                              var paid: Bool
+                              var codes: U16[..8]
+                              var spots: Spot[>..]
+                              var tag: Tag
+                              var tags: Tag[..4]
+                          }
+
+                          @main
+                          fn main() {
+                              let order = Order {
+                                  id: 7, paid: true, codes: [1, 2], spots: [Spot { x: 5, y: 6 }], tag: Tag { kind: 9, letters: [65, 66] },
+                                  tags: [Tag { kind: 1, letters: [] }, Tag { kind: 2, letters: [67] }]
+                              }
+                              print(Int(order.id)) // stop
+                          }
+                          """;
+
+    /// <summary>
+    ///     An <c>@inline_layout</c> value's variable-size fields, each where
+    ///     the one before it ends: bounded and grow-only arrays, of scalars,
+    ///     of fixed-size structs and of variable-size ones, and a nested
+    ///     variable-size struct, read from the bytes as the runtime reads them.
+    /// </summary>
+    [Fact]
+    public async Task AnInlineLayoutsVariableSizeFieldsAreShown() {
+        if (Lldb.Value is not { } lldb) {
+            return;
+        }
+
+        var output = await Run(lldb, Orders, "rec.sb", [$"b rec.sb:{LineOf(Orders, "// stop")}", "run", "frame variable order", "kill"]);
+
+        Expect(output, " order = {\n  id = 7\n  paid = true\n  codes = count = 2 {\n    [0] = 1\n    [1] = 2\n  }\n");
+        Expect(output, "\n  spots = count = 1 {\n    [0] = (x = 5, y = 6)\n  }\n");
+        Expect(output, "\n  tag = {\n    kind = 9\n    letters = count = 2 {\n      [0] = 65\n      [1] = 66\n    }\n  }\n");
+        Expect(output, "\n  tags = count = 2 {\n    [0] = {\n      kind = 1\n      letters = count = 0");
+        Expect(output, "\n    [1] = {\n      kind = 2\n      letters = count = 1 {\n        [0] = 67\n      }\n    }\n  }\n}");
     }
 
     [Fact]

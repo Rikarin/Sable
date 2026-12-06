@@ -23,18 +23,22 @@ python3 -I tools/conformance/compression/throughput.py [--rounds N] [--codec lz4
 python3 -I tools/conformance/drawing/run.py data/pngsuite data/apng --gif data/gif --jpeg data/libjpeg-turbo --webp data/libwebp-test-data --tiff data/libtiff/test/images
 python3 -I tools/conformance/drawing/canvas.py [--resvg] [--check]
 python3 -I tools/conformance/drawing/font.py check data/fonts/*.ttf data/fonts/*.otf
+python3 -I tools/conformance/drawing/svg.py data/resvg-0.50.0/crates/resvg/tests [--only shapes/rect] [--save renders]
 python3 -I tools/conformance/drawing/shape.py data/harfbuzz/test/shape/data
 python3 -I tools/conformance/hashing/run.py data/xxhash
 python3 -I tools/conformance/net/run.py data/iana
 python3 -I tools/conformance/http/run.py h2spec path/to/h2spec | redbot path/to/redbot
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
+python3 -I tools/conformance/text/scripts.py data/ucd
 python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
 python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server
 python3 -I tools/conformance/grpc/run.py self | server <interop_client> | client <interop_server> [--tls <grpc testdata>] [--compression]
 python3 -I tools/conformance/otel/run.py path/to/otelcol-contrib [--bless]
 python3 -I tools/conformance/clef/run.py clef path/to/clef | seq http://127.0.0.1:5341
+python3 -I tools/conformance/sparse/fetch.py data/suitesparse
+python3 -I tools/conformance/sparse/run.py data/suitesparse
 ```
 
 A script builds the Sable program beside it (`answer.sb`, `stream.sb`), which
@@ -42,6 +46,15 @@ only answers, and compares the answers with the data. It prints what failed and
 how many cases of each part passed, failed and were skipped, and why; it exits
 with 1 if any failed. Each suite's directory has only what this says of it, and
 nothing in it is run but PractRand.
+
+## sparse: the SuiteSparse Matrix Collection
+
+`sparse/fetch.py` downloads the matrices `sparse/matrices.py` lists from
+https://sparse.tamu.edu (each archive checked against its SHA-256, only its
+`.mtx` taken out) and `sparse/run.py` solves each with the solvers listed for
+it — direct, Krylov, least squares, LOBPCG — and with dense Gaussian
+elimination, and compares (its head says how closely). The `sparse.yml`
+workflow runs both every night.
 
 ## geometry: System.Numerics
 
@@ -154,7 +167,11 @@ unpacked (SHA-256 `0294b244…37bfdc8`): Willem van Schaik's images of every
 colour type, bit depth, interlacing, filter, chunk order and size, and 14
 corrupt ones; free to use. Each good image is decoded and compared with what a
 small PNG reader in `run.py`, on Python's zlib, makes of it, and encoded again
-as PNG, QOI and BMP; each corrupt one must be refused.
+as PNG, QOI and BMP; each corrupt one must be refused. Each good one's
+`ImageInfo` must give its colour type, interlacing and colour chunks (gAMA,
+cHRM, sRGB and iCCP, each the first well formed before PLTE and IDAT, as
+libpng keeps them, the profile decompressed), and `Png.imageData` its IDAT
+chunks' data joined (162 of them).
 
 `data/apng/` (the script's second argument), `000.png` to `060.png` of
 Philip Taylor's APNG tests, https://philip.html5.org/tests/apng/tests.html,
@@ -193,6 +210,17 @@ without restart markers, each of which must be byte for byte what
 `cjpeg -dct int -baseline` writes with the same options (96 of them). The
 small JPEGs of `tests/lib/Sable.Drawing/images/` are made the same way, by
 `drawing/jpeg-fixtures.py`, and the encoder's tests compare with them.
+Each JPEG of `data/libjpeg-turbo/` and of those small ones must have the
+`ImageInfo` its markers give (`JpegInfo`: components, colour as libjpeg's
+`jdapimin.c` guesses it, Adobe transform, process, arithmetic coding,
+whether it is decoded, and the precision), 25 of them. `testorig.ppm` is
+also written by `WebP.encode` (lossy) at QuestPDF's qualities, 100, 90, 75,
+50, 25 and 10: each must be smaller than the one before, decode by libwebp
+(`dwebp`, or else Pillow's libwebp; 1.6.0 when it was run) to exactly what
+`WebP.decode` makes of it, and be within 1 dB of the PSNR, and a quarter of
+the size, of libwebp's own encoding at the quality (`cwebp -q`, or Pillow's
+of method 4). When it was run, its sizes were within 6% of libwebp's and its
+PSNR from 0.1 to 0.8 dB above.
 Each invalid one's frames must be refused, and its default image still read.
 
 `data/gif/` (after `--gif`), the `test-suite/` directory of Robert Ancell's
@@ -283,6 +311,49 @@ against the committed PNG and fails where one is more than 2 off; with
 every committed resvg PNG exactly; another version of resvg may differ at
 edges, and its renders are made again with `canvas.py --resvg`.
 
+## drawing: resvg's SVG tests
+
+`data/resvg-0.50.0/`, the source of resvg's tag v0.50.0
+(https://github.com/linebender/resvg/archive/refs/tags/v0.50.0.tar.gz,
+SHA-256 `ea6629ec…195beb1`, MIT or Apache 2.0; its test fonts are OFL or
+Apache 2.0, each with its licence beside it), unpacked. Its
+`crates/resvg/tests/tests/<area>/<feature>/<name>.svg` cases each have
+resvg's render beside them, 300 pixels wide. `svg.py` builds `svganswer.sb`,
+which renders each case with `SvgDocument` as resvg's harness does (300
+pixels wide, a root font size of 12, the suite's fonts by family) and
+compares it with resvg's, premultiplied, with DrawingSupport's tolerance (3
+in a channel, 64 on an edge). A case passes where no more than a 400th of
+its pixels are further off. Skipped are colour fonts (`text/color-font`,
+#561, which the issue leaves to that one); Malayalam
+(`text/font-family/noto-sans-malayalam-1`, which needs the Indic shaper,
+#559); the six cases resvg's own harness does not run (an invalid size or
+encoding, and a radial gradient whose rounding differs by machine); the two
+where resvg reads a CSS 4 colour of mixed numbers and percentages as no
+colour; and the cases whose title marks them undefined, "(UB)". The script
+lists each with its reason.
+
+With resvg 0.50.0's suite, all 1707 of the cases in scope pass (73 are
+skipped):
+
+| area | passed | failed | skipped |
+|---|---|---|---|
+| shapes | 133 | 0 | 0 |
+| structure | 255 | 0 | 12 |
+| painting | 307 | 0 | 7 |
+| paint-servers | 154 | 0 | 9 |
+| masking | 98 | 0 | 2 |
+| filters | 399 | 0 | 17 |
+| text | 361 | 0 | 26 |
+
+`--save` writes each render and resvg's side by side to compare them.
+
+`--pick tests/lib/Sable.Drawing/svg <part/name>...` copied the cases
+SvgTests draws: 201, up to two of each feature directory (three of each
+filter's, and of markers, context paints, blend modes, masks and style
+sheets) with neither text nor an image file (text needs the suite's Noto
+fonts, which are not committed), the smallest that pass, with resvg's
+licence beside them.
+
 ## drawing: fonts
 
 `data/fonts/`, any TrueType fonts; those checked are Liberation 2.1.5's twelve
@@ -314,6 +385,28 @@ and `font.py ops` makes `SableTestOps.otf`, a font of every charstring
 operator and of a dozen malformed charstrings, which `CffTests` reads with
 their `.expected`.
 
+## drawing: colour fonts
+
+`colour.py` reads COLR (versions 0 and 1), CPAL, CBDT/CBLC and sbix, written
+apart from Sable's reader from OpenType 1.9's chapters on them, with a PNG
+decoder of its own, and makes `golden/colour.txt`'s lines scenes of
+`canvas.py`'s reference renderer: `canvas.py` writes them as
+`golden/colour-<name>.png` (`--check` compares, as for the other scenes;
+`--resvg` leaves them out, as SVG cannot say a sweep or a paint graph's
+composites). `ColorFontTests` draws the same glyphs with
+`Canvas.drawGlyphs`. The fonts, in `tests/lib/Sable.Drawing/fonts/` with
+their licences beside them: ChromaCheck's four (MIT, one glyph in each
+format), two subsets of Noto Color Emoji from HarfBuzz's test fonts (OFL
+1.1), and four of https://github.com/googlefonts/color-fonts (Apache 2.0):
+`test_glyphs-glyf_colr_1.ttf`, of every paint of COLR version 1, and Noto
+Emoji's writing hand in COLR version 1, sbix and gzipped SVG. Every pixel of
+the 24 scenes agrees within 8 of the reference, but for a seam: that font's
+circles are four quarters wound in turn one way and the other, whose areas
+the canvas sums in a pixel, as FreeType does, and `colour.txt` counts those
+pixels. Where a sweep's two angles are one, both draw the colour line of no
+length as Firefox does: padded, the first colour before the angle and the
+last from it; repeated or reflected, nothing.
+
 ## drawing: HarfBuzz's shaping tests
 
 `data/harfbuzz/`, HarfBuzz 10.1.0
@@ -327,25 +420,26 @@ without a shell, asks `shapeanswer.sb` to shape the case with
 `OpenTypeShaper`, in the direction given or the one hb-shape would guess
 from the script, and writes its glyphs as hb-shape does (names from `post`,
 clusters as code point indices, offsets and advances at the font size) to
-compare. What the first two tiers do not shape is skipped with its reason:
-the scripts of tier 3, vertical directions, variations, AAT, cluster levels
-1 to 3, context before or after the text, ranges of features, CFF glyph
-names. A CFF font's case is shaped from a TrueType-flavoured copy, its
+compare. What the shaper does not do is skipped with its reason: scripts of
+no tier (Hangul's jamo, Ethiopic...), vertical directions, variations, AAT,
+cluster levels 1 to 3, context before or after the text, ranges of
+features, CFF glyph names, and the tests HarfBuzz's `DISABLED` files list. A CFF font's case is shaped from a TrueType-flavoured copy, its
 outlines left out (shaping reads none).
 
-Of 5,923 cases, 491 pass, 24 fail and 5,408 are skipped. The failures:
-Arabic's fallback shaping for fonts without GSUB and `stch` (14, #425),
-fallback mark positioning in a font without GPOS (2, #425), a variation
-sequence (1, #427), four of Unicode's SHARAN-1 by a unit of rounding at
-`--font-size=1000` with FreeType's metrics, a mark on an Arabic ligature
-that a multiple substitution follows (1), `rand`'s random alternates (1)
-and a language HarfBuzz maps otherwise (1). `Font` keeps a glyph a cmap
+Of 5,923 cases, 1,289 pass, none fails and 4,634 are skipped. A case
+of hb-shape's `--font-size` is shaped at that size (`OpenTypeShaper.size`),
+each of the font's values scaled by itself as HarfBuzz scales it, and
+`--disabled` runs the tests HarfBuzz's `DISABLED` files list too: Unicode's
+SHARAN-1, SHBALI-1 and -2 and SHKNDA-2 and -3, which HarfBuzz lists for
+rounding differences, then differ by a unit. `Font` keeps a glyph a cmap
 names past the glyph count, as HarfBuzz does (FreeType drops it), reads a
 Mac cmap as Mac Roman or, where its language is Turkish, Mac Turkish, and
 reads `kern` tables of Apple's version and format 2. `shape.py --pick`
 wrote `tests/lib/Sable.Drawing/shaping/cases.txt`, 213 of the AOTS and
-text-rendering-tests cases that pass and 115 of the in-house Arabic, Hebrew,
-Mongolian, Phags-pa, cursive and fraction cases that pass, with their fonts
+text-rendering-tests cases that pass and 538 of the in-house cases that
+pass (Arabic, Hebrew, Mongolian, Phags-pa, cursive and fractions; Thai and
+Lao, Indic, Khmer, Myanmar and the Universal Shaping Engine's, but for those
+of fonts over 90 KB), with their fonts
 (`LICENSE-aots`, `LICENSE-text-rendering-tests`, `LICENSE-harfbuzz`), which
 `ShapingTests` reads.
 
@@ -593,6 +687,18 @@ class, none of them a bracket, at each paragraph level a line's bitset names
 writes the committed subset, `tests/lib/Sable.Text/ucd/BidiTest.txt` and
 `BidiCharacterTest.txt` (its docstring says which cases), which
 `tests/lib/Sable.Text/BidiTests.sb` reads.
+
+## text: the Script and Script_Extensions properties
+
+`data/ucd/`, `Scripts.txt`, `ScriptExtensions.txt` and
+`PropertyValueAliases.txt` of Unicode 16.0.0, from the same place (SHA-256
+`9e88f0a6…5508e0039`, `049117ce…715980700` and `440fd3e5…e8e2620bf9`). The UCD
+has no test file of scripts, so `scripts.py` asks `scripts.sb` for every code
+point's `Char.script` and `Char.scriptExtensions` and compares them with what
+it reads in the files itself (not as `tools/unicode-tables.py` reads them):
+all 1,112,064 scalars agree on both. Script runs have no such data: ICU's
+TestUScriptRunAPI case and others of the kinds Chromium's ScriptRunIterator
+tests are in `tests/lib/Sable.Text/ScriptTests.sb`.
 
 ## random: PractRand
 

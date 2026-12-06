@@ -1,0 +1,187 @@
+module Sable.Math.Sparse
+
+/// LSQR (Paige and Saunders): the `x` that makes `‖b − Ax‖² + λ²‖x‖²`
+/// least, for an `A` of any shape — a least-squares fit, or with the
+/// damping `λ` a regularised one — by Golub–Kahan bidiagonalisation, which
+/// is CGLS's iteration in a form that keeps more of its digits. It needs
+/// products with `A` and `Aᵀ`: the operator's `transpose`, which a
+/// `SparseMatrix` builds and a `MatrixFreeOperator` may be given.
+///
+/// A solve starts from what the solution holds — the damping then applies
+/// to the step from it, as SciPy's does — runs at most its budget, and
+/// stops once either `‖b − Ax‖` meets the tolerance (relative to `‖b‖`: a
+/// consistent system) or `‖Aᵀr − λ²x‖` does (relative to its start's: a
+/// fit), or early where the bidiagonalisation ends (`Aᵀr` already 0, or ρ
+/// zero). The report's residual is the true `‖b − Ax‖`.
+///
+/// ```sable
+/// // The line through (1, 1), (2, 2) and (3, 2) nearest them all.
+/// let a = SparseMatrix<F64>(rows: 3, columns: 2, dense: [1, 1, 1, 2, 1, 3])
+/// var x = F64[>..](repeating: 0, count: 2)
+/// _ = Lsqr(a).solve([1, 2, 2], &x, iterations: 10)
+/// assert((x[0] - 2.0 / 3).abs() < 1e-12 && (x[1] - 0.5).abs() < 1e-12)
+/// // Damped, the fit shrinks toward 0.
+/// var damped = F64[>..](repeating: 0, count: 2)
+/// _ = Lsqr(a, damping: 1).solve([1, 2, 2], &damped, iterations: 10)
+/// assert(damped[0].abs() + damped[1].abs() < x[0].abs() + x[1].abs())
+/// ```
+public final class Lsqr {
+    /// The operator fitted.
+    public let matrix: any LinearOperator
+
+    /// Its transpose.
+    public let transpose: any LinearOperator
+
+    /// λ: how much the size of the solution's step counts against it.
+    public let damping: F64
+
+    var u: F64[>..]
+    var v: F64[>..]
+    var w: F64[>..]
+    var rowScratch: F64[>..]
+    var columnScratch: F64[>..]
+
+    /// A solver of an operator, which must have a `transpose` (a
+    /// `SparseMatrix` makes its own); one without traps.
+    public init(_ matrix: any LinearOperator, damping: F64 = 0) {
+        guard let transpose = matrix.transpose else {
+            preconditionFailure("LSQR of an operator of \(matrix.rowCount) by \(matrix.columnCount) with no transpose")
+        }
+
+        precondition(transpose.rowCount == matrix.columnCount && transpose.columnCount == matrix.rowCount, "a transpose of \(transpose.rowCount) by \(transpose.columnCount) for \(matrix.rowCount) by \(matrix.columnCount)")
+        precondition(damping >= 0, "a damping of \(damping)")
+        self.matrix = matrix
+        self.transpose = transpose
+        self.damping = damping
+        u = zeros(matrix.rowCount)
+        rowScratch = zeros(matrix.rowCount)
+        v = zeros(matrix.columnCount)
+        w = zeros(matrix.columnCount)
+        columnScratch = zeros(matrix.columnCount)
+    }
+
+    /// Fits `x` from what `solution` holds, in at most `iterations`
+    /// iterations (each a product with `A` and one with `Aᵀ`), with the same
+    /// bits for any `degree` and `grain`.
+    public fn solve(_ right: F64[:], _ solution: inout F64[:], iterations: Int, tolerance: SolveTolerance = SolveTolerance(), recordingHistory: Bool = false, degree: Int = 0, grain: Int = 0) -> SolveReport {
+        checkBudget(iterations, degree, grain)
+        let rows = matrix.rowCount
+        let columns = matrix.columnCount
+        precondition(right.count == rows && solution.count == columns, "a right-hand side of \(right.count) and a solution of \(solution.count) for \(rows) by \(columns)")
+        let residualThreshold = tolerance.threshold(forRightHandSideNorm: norm(right))
+        residualOf(matrix, right, solution, &rowScratch, &u, degree, grain)
+        var beta = norm(u)
+        var history: F64[>..] = []
+        if recordingHistory {
+            history.append(beta)
+        }
+
+        var ran = 0
+        var stopped = false
+        var converged = false
+        if !(beta > 0) {
+            return report(right, solution, 0, false, tolerance.isSet, history, degree, grain)
+        }
+
+        for i in 0..<rows {
+            u[i] = u[i] / beta
+        }
+
+        transpose.multiply(u, into: &v, degree: degree, grain: grain)
+        var alpha = norm(v)
+        if !(alpha > 0) {
+            return report(right, solution, 0, true, tolerance.isSet, history, degree, grain)
+        }
+
+        for i in 0..<columns {
+            v[i] = v[i] / alpha
+            w[i] = v[i]
+        }
+
+        let gradientThreshold = tolerance.threshold(forRightHandSideNorm: alpha * beta)
+        let dampingSquared = damping * damping
+        var rhobar = alpha
+        var phibar = beta
+        var dampedResidual = 0.0
+        while ran < iterations {
+            matrix.multiply(v, into: &rowScratch, degree: degree, grain: grain)
+            for i in 0..<rows {
+                u[i] = rowScratch[i] - alpha * u[i]
+            }
+
+            beta = norm(u)
+            if beta > 0 {
+                for i in 0..<rows {
+                    u[i] = u[i] / beta
+                }
+
+                transpose.multiply(u, into: &columnScratch, degree: degree, grain: grain)
+                for i in 0..<columns {
+                    v[i] = columnScratch[i] - beta * v[i]
+                }
+
+                alpha = norm(v)
+                if alpha > 0 {
+                    for i in 0..<columns {
+                        v[i] = v[i] / alpha
+                    }
+                }
+            }
+
+            // A rotation takes the damping out, then one makes the
+            // bidiagonal upper.
+            var rhobar1 = rhobar
+            var psi = 0.0
+            if damping > 0 {
+                rhobar1 = (rhobar * rhobar + dampingSquared).squareRoot()
+                psi = damping / rhobar1 * phibar
+                phibar = rhobar / rhobar1 * phibar
+            }
+
+            let rho = (rhobar1 * rhobar1 + beta * beta).squareRoot()
+            if !(rho > 0) {
+                stopped = true
+                break
+            }
+
+            let cs = rhobar1 / rho
+            let sn = beta / rho
+            let theta = sn * alpha
+            rhobar = -cs * alpha
+            let phi = cs * phibar
+            phibar = sn * phibar
+            let tau = sn * phi
+            let t1 = phi / rho
+            let t2 = -theta / rho
+            for i in 0..<columns {
+                solution[i] = solution[i] + t1 * w[i]
+                w[i] = v[i] + t2 * w[i]
+            }
+
+            ran += 1
+            dampedResidual = dampedResidual + psi * psi
+            let residualNorm = (phibar * phibar + dampedResidual).squareRoot()
+            if recordingHistory {
+                history.append(residualNorm)
+            }
+
+            let gradientNorm = alpha * tau.abs()
+            if tolerance.isSet && (residualNorm <= residualThreshold || gradientNorm <= gradientThreshold) {
+                converged = true
+                break
+            }
+
+            if !(alpha > 0) || !(beta > 0) {
+                stopped = true
+                break
+            }
+        }
+
+        return report(right, solution, ran, stopped, converged, history, degree, grain)
+    }
+
+    fn report(_ right: F64[:], _ solution: F64[:], _ ran: Int, _ stopped: Bool, _ converged: Bool, _ history: F64[>..], _ degree: Int, _ grain: Int) -> SolveReport {
+        residualOf(matrix, right, solution, &rowScratch, &u, degree, grain)
+        return SolveReport(iterations: ran, preconditioner: .None, preconditionerFellBack: false, stoppedEarly: stopped, converged: converged, residual: norm(u), residualHistory: history)
+    }
+}

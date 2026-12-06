@@ -92,6 +92,10 @@ public static class SilPrinter {
                         builder.Append(" empty_from ").Append(emptyFrom);
                     }
 
+                    if (classType.UnmanagedFields.Count > 0) {
+                        builder.Append(" unmanaged(").Append(string.Join(", ", classType.UnmanagedFields)).Append(')');
+                    }
+
                     builder.Append(Described(classType)).Append('\n');
                     break;
             }
@@ -550,7 +554,7 @@ public static class SilPrinter {
                         break;
 
                     case WeakCopyValueInst or UnownedCopyValueInst or StrongCopyWeakValueInst or StrongCopyUnownedValueInst:
-                        builder.Append(' ').Append(Name(instruction.Operands[0]));
+                        builder.Append(instruction is StrongCopyUnownedValueInst { Borrowed: true } ? " [borrowed] " : " ").Append(Name(instruction.Operands[0]));
                         break;
 
                     case DestroyValueInst destroy:

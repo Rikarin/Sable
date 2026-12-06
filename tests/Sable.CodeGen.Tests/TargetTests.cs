@@ -150,6 +150,7 @@ public sealed class TargetTests {
     [InlineData("arm64-apple-ios-simulator")]
     [InlineData("aarch64-apple-ios")]
     [InlineData("aarch64-linux-android")]
+    [InlineData("x86_64-linux-android")]
     public void AProgramCompilesToAnObjectForEachTarget(string triple) {
         if (!CanBuild) {
             return;

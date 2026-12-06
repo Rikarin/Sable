@@ -1,0 +1,142 @@
+module Sable.Math.Sparse
+
+/// A matrix's entries as they come — row, column and value, in any order,
+/// a place more than once — and the `SparseMatrix` they make: the
+/// coordinate (COO) form. Assembling a mesh's Laplacian adds a value a
+/// triangle at each pair of its corners, so a place recurs once for each
+/// triangle around it, and that is no misuse.
+///
+/// `build` sums what was added at one place **in the order it was added**:
+/// floating-point addition is not associative, and the order is part of the
+/// answer. An entry added as 0 is kept, so the pattern does not depend on
+/// the values.
+///
+/// ```sable
+/// var builder = SparseMatrixBuilder<F64>(rowCount: 1, columnCount: 2)
+/// builder.add(0, 1, 0.5)
+/// builder.add(0, 0, 0)
+/// builder.add(0, 1, 0.25)
+/// let a = builder.build()
+/// assert(a.nonZeroCount == 2 && a[0, 1] == 0.75)
+/// assert(builder.tripletCount == 3)
+/// ```
+public struct SparseMatrixBuilder<T: SparseScalar> {
+    /// How many rows the matrix has.
+    public let rowCount: Int
+
+    /// How many columns the matrix has.
+    public let columnCount: Int
+
+    /// The row of each entry added, in the order added.
+    public private(set) var rows: Int[>..]
+
+    /// The column of each entry added.
+    public private(set) var columns: Int[>..]
+
+    /// The value of each entry added.
+    public private(set) var values: T[>..]
+
+    /// A builder of a matrix of a shape; 0 rows or columns is allowed.
+    public init(rowCount: Int, columnCount: Int) {
+        precondition(rowCount >= 0 && columnCount >= 0, "a matrix of \(rowCount) by \(columnCount)")
+        self.rowCount = rowCount
+        self.columnCount = columnCount
+        rows = []
+        columns = []
+        values = []
+    }
+
+    /// How many entries were added, before those at one place are summed.
+    public var tripletCount: Int => rows.count
+
+    /// Room for so many entries more, without growing.
+    public mutating fn reserveCapacity(_ count: Int) {
+        rows.reserveCapacity(rows.count + count)
+        columns.reserveCapacity(columns.count + count)
+        values.reserveCapacity(values.count + count)
+    }
+
+    /// Adds a value at a row and a column, which traps outside the matrix.
+    public mutating fn add(_ row: Int, _ column: Int, _ value: T) {
+        precondition(row >= 0 && row < rowCount && column >= 0 && column < columnCount, "(\(row), \(column)) is outside a matrix of \(rowCount) by \(columnCount)")
+        rows.append(row)
+        columns.append(column)
+        values.append(value)
+    }
+
+    /// The matrix of everything added: scattered to rows by counting, each
+    /// row sorted by column with a stable insertion sort, and each run of
+    /// one column summed in the order it was added. The builder is left as
+    /// it was.
+    public fn build() -> SparseMatrix<T> {
+        let count = rows.count
+        var starts = Int[>..](repeating: 0, count: rowCount + 1)
+        for row in rows {
+            starts[row + 1] += 1
+        }
+
+        for row in 0..<rowCount {
+            starts[row + 1] += starts[row]
+        }
+
+        var cursor = starts
+        var scatteredColumns = Int[>..](repeating: 0, count: count)
+        var scatteredValues = T[>..](repeating: T.zero, count: count)
+        for triplet in 0..<count {
+            let slot = cursor[rows[triplet]]
+            cursor[rows[triplet]] = slot + 1
+            scatteredColumns[slot] = columns[triplet]
+            scatteredValues[slot] = values[triplet]
+        }
+
+        for row in 0..<rowCount {
+            sortRow(&scatteredColumns, &scatteredValues, starts[row], starts[row + 1])
+        }
+
+        var mergedStarts = Int[>..](repeating: 0, count: rowCount + 1)
+        var mergedColumns: Int[>..] = []
+        var mergedValues: T[>..] = []
+        mergedColumns.reserveCapacity(count)
+        mergedValues.reserveCapacity(count)
+        for row in 0..<rowCount {
+            var index = starts[row]
+            let end = starts[row + 1]
+            while index < end {
+                let column = scatteredColumns[index]
+                var sum = scatteredValues[index]
+                index += 1
+                while index < end && scatteredColumns[index] == column {
+                    sum = sum + scatteredValues[index]
+                    index += 1
+                }
+
+                mergedColumns.append(column)
+                mergedValues.append(sum)
+            }
+
+            mergedStarts[row + 1] = mergedColumns.count
+        }
+
+        return SparseMatrix<T>(rowCount, columnCount, mergedStarts, mergedColumns, mergedValues)
+    }
+}
+
+// A stable insertion sort by column of one row's entries: strictly greater
+// moves, so entries of one column keep the order they were added in.
+fn sortRow<T>(_ columns: inout Int[>..], _ values: inout T[>..], _ first: Int, _ end: Int) {
+    var index = first + 1
+    while index < end {
+        let column = columns[index]
+        let value = values[index]
+        var slot = index - 1
+        while slot >= first && columns[slot] > column {
+            columns[slot + 1] = columns[slot]
+            values[slot + 1] = values[slot]
+            slot -= 1
+        }
+
+        columns[slot + 1] = column
+        values[slot + 1] = value
+        index += 1
+    }
+}

@@ -4,9 +4,17 @@ Load it into lldb with
 
     (lldb) command script import tools/lldb/sable_lldb.py
 
-or put that line in ~/.lldbinit. `sable debug <file.sb>` loads it for you,
-and on macOS `sable build -g` copies it into the program's .dSYM, where lldb
-finds it once `settings set target.load-script-from-symbol-file true` is set.
+or have every lldb load it: `sable debug --lldbinit >> ~/.lldbinit` (the one
+way on Linux, where lldb loads no program's Python by itself). `sable debug
+<file.sb>` loads it for you, and on macOS `sable build -g` copies it into the
+program's .dSYM, where lldb finds it once `settings set
+target.load-script-from-symbol-file true` is set. gdb has its own port,
+tools/gdb/sable_gdb.py, which a Linux program carries.
+
+From a PDB (Windows), where CodeView keeps no typedef of a variable's type,
+it names a value's type as Sable writes it by the type less its suffix
+below ('[Int]$list' is '[Int]'), and a function without the 'sable.' of the
+public symbol lldb names it by; a scalar stays as lldb names it, by C.
 
 What the compiler's DWARF says, and what this file builds on (see
 src/Sable.CodeGen/LlvmEmitter.Debug.cs): every Sable type that needs help to
@@ -24,6 +32,7 @@ in a suffix saying what kind of thing it is:
     M.Holder<T>     -> M.Holder<T>$generic    a struct of unspecialised code's: its fields
     T, T?, (T, Int) -> SableValue$dynamic     in unspecialised code: $address (where it is), $metadata (its type's)
     @inline_layout  -> S$inline               $block -> header, length, capacity, fields (the fixed-size ones, packed)
+                                              then $varying: the variable-size ones, each where the last ends
     T[k]            -> T[k]                   a C array of k, where the value is (lldb's own)
     T[..k]          -> T[..k]$bounded         count, elements (a C array of k, the first count of them elements)
 
@@ -51,6 +60,7 @@ brackets: '<invalid list at 0x10>'.
 
 import re
 import struct
+import sys
 
 import lldb
 
@@ -442,19 +452,38 @@ def _substitute(text, arguments):
     return re.sub(r"(?<![\w.$])(?:%s)(?![\w.])" % names, lambda m: arguments[m.group(0)], text)
 
 
+# What a type's name ends in that says what kind of thing it is: a PDB names
+# a value's type by it, where DWARF has the typedef over it, the Sable name.
+KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|closure|existential|inline|generic)$")
+
+
+def _sable_name(name):
+    """A type's name as Sable writes it: '[Int]' for '[Int]$list'."""
+    return KIND_SUFFIX.sub("", name)
+
+
 def _type_name(valobj):
-    """A value's type's name, with the frame's type parameters the types they are."""
-    name = _raw(valobj).GetTypeName() or ""
+    """A value's type's name, as Sable writes it, with the frame's type parameters the types they are."""
+    name = _sable_name(_raw(valobj).GetTypeName() or "")
     return _substitute(name, _type_arguments(valobj.GetFrame()))
+
+
+def _shown_type_name(valobj):
+    """A value's type's name as Sable writes it: from a PDB, which keeps no typedef of a variable's type, '[Int]', not '[Int]$list'."""
+    return _sable_name(_raw(valobj).GetTypeName() or "")
 
 
 _frame_format = None
 
 
 def frame_name(frame, internal_dict):
-    """A frame's function and its arguments, as '${function.name-with-args}' gives them, with an unspecialised one's type arguments."""
+    """A frame's function and its arguments, as '${function.name-with-args}' gives them, with an unspecialised one's type arguments.
+
+    From a PDB, lldb names a function by its public symbol, 'sable.Steps.triple':
+    it is shown without the 'sable.', as the PDB's own record of it has it.
+    """
     global _frame_format
-    name = frame.GetFunctionName() or ""
+    name = _unprefixed(frame.GetFunctionName() or "")
     # A thunk the compiler made is its own name.
     arguments = _type_arguments(frame) if not name.startswith("$") and ("<" in name or "$generic" in name) else {}
     if not arguments:
@@ -462,13 +491,18 @@ def frame_name(frame, internal_dict):
             _frame_format = lldb.SBFormat("${function.name-with-args}", lldb.SBError())
         stream = lldb.SBStream()
         described = frame.GetDescriptionWithFormat(_frame_format, stream).Success()
-        return stream.GetData() or "" if described else frame.GetDisplayFunctionName() or ""
+        return _unprefixed(stream.GetData() or "" if described else frame.GetDisplayFunctionName() or "")
     shown = _substitute(name, arguments)
     if shown == name:
         # A function with no type arguments in its name: an initialiser's body, a closure.
         shown = "%s<%s>" % (name.replace("$generic", ""), ", ".join(arguments[n] for n in arguments))
     given = ["%s=%s" % (a.GetName(), _describe(a)[:ARGUMENT_LIMIT]) for a in frame.GetVariables(True, False, False, True)]
     return "%s(%s)" % (shown, ", ".join(given)) if given else shown
+
+
+def _unprefixed(name):
+    """A function's name without the 'sable.' its symbol has, which lldb names it by from a PDB."""
+    return name[len("sable."):] if name.startswith("sable.") else name
 
 
 def _pointer_value(valobj, name, address, sbtype):
@@ -580,6 +614,32 @@ def string_summary(valobj, internal_dict):
         address = _raw(valobj).GetValueAsUnsigned(0)
         return "<null>" if address == 0 else "<invalid string at 0x%x>" % address
     return _quote(text)
+
+
+class StringProvider(object):
+    """A String: no children, its summary being its text; named String from a PDB too, which names its type 'SableString *' (CodeView keeps no typedef of a variable's type)."""
+
+    def __init__(self, valobj, internal_dict):
+        self.valobj = valobj
+
+    def update(self):
+        return False
+
+    def num_children(self, max_children=None):
+        return 0
+
+    def has_children(self):
+        return False
+
+    def get_child_index(self, name):
+        return -1
+
+    def get_child_at_index(self, index):
+        return None
+
+    def get_type_name(self):
+        name = self.valobj.GetTypeName() or ""
+        return "String" if name in ("SableString *", "SableString") else name
 
 
 # ---------------------------------------------------------------------------
@@ -797,6 +857,9 @@ def _is_tuple(value):
 class UnionProvider(object):
     """The active case's payload: a tuple's elements, or the one value."""
 
+    def get_type_name(self):
+        return _shown_type_name(self.valobj)
+
     def __init__(self, valobj, internal_dict):
         self.valobj = valobj
         self.children = []
@@ -842,6 +905,9 @@ def union_summary(valobj, internal_dict):
 
 class OptionalProvider(object):
     """What a 'some' holds: its children, if it has any."""
+
+    def get_type_name(self):
+        return _shown_type_name(self.valobj)
 
     def __init__(self, valobj, internal_dict):
         self.valobj = valobj
@@ -962,28 +1028,174 @@ class ObjectProvider(object):
 # ---------------------------------------------------------------------------
 
 class InlineProvider(object):
-    """An @inline_layout value's fixed fields, read where its bytes are."""
+    """An @inline_layout value's fields, read where its bytes are: the fixed ones, then the variable-size ones."""
+
+    def get_type_name(self):
+        return _shown_type_name(self.valobj)
 
     def __init__(self, valobj, internal_dict):
         self.valobj = valobj
-        self.fields = None
+        self.children = []
 
     def update(self):
         block = _raw(self.valobj).GetChildMemberWithName("$block")
-        self.fields = block.Dereference().GetChildMemberWithName("fields") if block.IsValid() and block.GetValueAsUnsigned(0) != 0 else None
+        self.children = []
+        if block.IsValid() and block.GetValueAsUnsigned(0) != 0:
+            # The bytes start past the block's header, length and capacity.
+            self.children = _inline_fields(block.Dereference(), block.GetValueAsUnsigned(0) + 32)
         return False
 
     def num_children(self, max_children=None):
-        return self.fields.GetNumChildren() if self.fields is not None else 0
+        return len(self.children)
 
     def has_children(self):
         return True
 
     def get_child_index(self, name):
-        return self.fields.GetIndexOfChildWithName(name) if self.fields is not None else -1
+        return next((i for i, child in enumerate(self.children) if child.GetName() == name), -1)
 
     def get_child_at_index(self, index):
-        return self.fields.GetChildAtIndex(index) if self.fields is not None else None
+        return self.children[index] if 0 <= index < len(self.children) else None
+
+
+# The bytes of an @inline_layout value (runtime/inline_layout.c): its
+# fixed-size fields first, packed, in 'fields'; then, under '$varying', its
+# variable-size ones, each where the one before it ends — an array's count
+# (in the bytes '$inline_bounded<w>' says, or a LEB128 varint for
+# '$inline_grow') and its elements, or a nested value ('$inline_value').
+
+def _inline_fields(value, bytes):
+    """The children of a block or an $inline_value whose bytes start at the address: its fixed fields, then its variable-size ones."""
+    fields = value.GetChildMemberWithName("fields")
+    children = [fields.GetChildAtIndex(i) for i in range(fields.GetNumChildren())] if fields.IsValid() else []
+    varying = value.GetChildMemberWithName("$varying")
+    if not varying.IsValid():
+        return children
+    process = value.GetProcess()
+    # A struct of no fixed fields may have no 'fields' member: there are none to pass.
+    at = bytes + (fields.GetType().GetByteSize() if fields.IsValid() else 0)
+    sbtype = varying.GetType()
+    for i in range(sbtype.GetNumberOfFields()):
+        field = sbtype.GetFieldAtIndex(i)
+        end = _inline_end(process, field.GetType(), at)
+        if end is None:
+            break
+        children.append(value.CreateValueFromAddress(field.GetName(), at, field.GetType()))
+        at = end
+    return children
+
+
+def _inline_count(process, sbtype, at):
+    """An inline array's count and where its elements start; None for the count where it cannot be read."""
+    name = sbtype.GetName() or ""
+    if name.endswith("$inline_grow"):
+        count, shift = 0, 0
+        for i in range(10):
+            byte = _read(process, at + i, 1)
+            if byte is None:
+                return None, at
+            count |= (byte[0] & 0x7F) << shift
+            shift += 7
+            if not byte[0] & 0x80:
+                return count, at + i + 1
+        return None, at
+    width = int(name.rsplit("$inline_bounded", 1)[1])
+    data = _read(process, at, width)
+    return (int.from_bytes(data, "little"), at + width) if data is not None else (None, at)
+
+
+def _is_inline_array(sbtype):
+    name = sbtype.GetName() or ""
+    return name.endswith("$inline_grow") or "$inline_bounded" in name
+
+
+def _inline_end(process, sbtype, at, depth=0):
+    """Where a value of an inline type stored at the address ends; None where its bytes cannot be walked."""
+    if depth > DEPTH_LIMIT:
+        return None
+    name = sbtype.GetName() or ""
+    if _is_inline_array(sbtype):
+        count, at = _inline_count(process, sbtype, at)
+        if count is None or count > SIZE_LIMIT:
+            return None
+        element = sbtype.GetFieldAtIndex(0).GetType()
+        if not (element.GetName() or "").endswith("$inline_value"):
+            return at + count * element.GetByteSize()
+        for _ in range(count):
+            at = _inline_end(process, element, at, depth + 1)
+            if at is None:
+                return None
+        return at
+    if name.endswith("$inline_value"):
+        for i in range(sbtype.GetNumberOfFields()):
+            if sbtype.GetFieldAtIndex(i).GetName() == "fields":
+                at += sbtype.GetFieldAtIndex(i).GetType().GetByteSize()
+        for i in range(sbtype.GetNumberOfFields()):
+            if sbtype.GetFieldAtIndex(i).GetName() != "$varying":
+                continue
+            varying = sbtype.GetFieldAtIndex(i).GetType()
+            for j in range(varying.GetNumberOfFields()):
+                at = _inline_end(process, varying.GetFieldAtIndex(j).GetType(), at, depth + 1)
+                if at is None:
+                    return None
+        return at
+    return at + sbtype.GetByteSize()
+
+
+class InlineArrayProvider(object):
+    """A variable-size field's inline array: its elements, [0] to [count - 1], each where the one before it ends."""
+
+    def __init__(self, valobj, internal_dict):
+        self.valobj = valobj
+        self.children = []
+
+    def update(self):
+        self.children = []
+        raw = _raw(self.valobj)
+        sbtype = raw.GetType()
+        process = raw.GetProcess()
+        count, at = _inline_count(process, sbtype, raw.GetLoadAddress())
+        element = sbtype.GetFieldAtIndex(0).GetType()
+        for i in range(min(count or 0, ENTRY_LIMIT)):
+            end = _inline_end(process, element, at)
+            if end is None:
+                break
+            self.children.append(raw.CreateValueFromAddress("[%d]" % i, at, element))
+            at = end
+        return False
+
+    def num_children(self, max_children=None):
+        return len(self.children)
+
+    def has_children(self):
+        return True
+
+    def get_child_index(self, name):
+        try:
+            return int(name.lstrip("[").rstrip("]"))
+        except ValueError:
+            return -1
+
+    def get_child_at_index(self, index):
+        return self.children[index] if 0 <= index < len(self.children) else None
+
+
+def inline_array_summary(valobj, internal_dict):
+    raw = _raw(valobj)
+    count, _ = _inline_count(raw.GetProcess(), raw.GetType(), raw.GetLoadAddress())
+    return "count = %d" % count if count is not None else "<unreadable>"
+
+
+class InlineValueProvider(InlineArrayProvider):
+    """A variable-size struct within another's bytes: its fixed fields, then its variable-size ones."""
+
+    def update(self):
+        raw = _raw(self.valobj)
+        self.children = _inline_fields(raw, raw.GetLoadAddress())
+        return False
+
+    def get_child_index(self, name):
+        return next((i for i, child in enumerate(self.children) if child.GetName() == name), -1)
 
 
 # ---------------------------------------------------------------------------
@@ -1073,13 +1285,16 @@ def _function_at(target, address):
     sbaddress = target.ResolveLoadAddress(address)
     function = sbaddress.GetFunction()
     if function.IsValid():
-        return function.GetDisplayName() or function.GetName()
+        return _unprefixed(function.GetDisplayName() or function.GetName())
     symbol = sbaddress.GetSymbol()
-    return symbol.GetName() if symbol.IsValid() else "0x%x" % address
+    return _unprefixed(symbol.GetName()) if symbol.IsValid() else "0x%x" % address
 
 
 class ClosureProvider(object):
     """The function a closure calls, and what it captured."""
+
+    def get_type_name(self):
+        return _shown_type_name(self.valobj)
 
     def __init__(self, valobj, internal_dict):
         self.valobj = valobj
@@ -1153,6 +1368,9 @@ def _existential_value(valobj):
 
 class ExistentialProvider(object):
     """[type], the dynamic type, and [value], the value held."""
+
+    def get_type_name(self):
+        return _shown_type_name(self.valobj)
 
     def __init__(self, valobj, internal_dict):
         self.valobj = valobj
@@ -1464,6 +1682,7 @@ def _register(debugger, module):
         (DICTIONARY, "dictionary_summary", "-e"),
         ("\\$slice$", "slice_summary", "-e"),
         ("\\$bounded$", "bounded_summary", "-e"),
+        ("\\$inline_(bounded[0-9]+|grow)$", "inline_array_summary", "-e"),
         ("\\$union$", "union_summary", ""),
         ("\\$optional$", "optional_summary", ""),
         ("\\$ref$", "object_summary", "-e"),
@@ -1484,9 +1703,15 @@ def _register(debugger, module):
         ("\\$closure$", "ClosureProvider"),
         ("\\$existential$", "ExistentialProvider"),
         ("\\$inline$", "InlineProvider"),
+        ("\\$inline_(bounded[0-9]+|grow)$", "InlineArrayProvider"),
+        ("\\$inline_value$", "InlineValueProvider"),
         ("\\$generic$", "GenericProvider"),
         ("\\$dynamic$", "DynamicProvider"),
     ]
+    if sys.platform == "win32":
+        # Only for a PDB, which names a String 'SableString *': lldb shows no
+        # struct on one line that has a child with a provider.
+        synthetics.append(("^SableString \\*$", "StringProvider"))
     for regex, function, flags in summaries:
         run('type summary add -w %s -p -r %s -x "%s" -F %s.%s' % (CATEGORY, flags, regex, module, function))
     for regex, provider in synthetics:
@@ -1537,9 +1762,13 @@ def _register(debugger, module):
 SABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)+$")
 
 
-def break_pattern(name):
-    """The regular expression 'b' sets a breakpoint by for a Sable function's name: each part with or without type arguments."""
-    return "^" + "(<.*>)?\\.".join(re.escape(part) for part in name.split(".")) + "(<.*>)?$"
+def break_pattern(name, symbols=False):
+    """The regular expression 'b' sets a breakpoint by for a Sable function's name: each part with or without type arguments.
+
+    From a PDB (symbols), lldb names a function by its public symbol, the
+    name with 'sable.' before it.
+    """
+    return "^" + ("(sable\\.)?" if symbols else "") + "(<.*>)?\\.".join(re.escape(part) for part in name.split(".")) + "(<.*>)?$"
 
 
 def break_command(debugger, command, result, internal_dict):
@@ -1547,7 +1776,8 @@ def break_command(debugger, command, result, internal_dict):
     text = command.strip()
     bare = text[1:-1] if len(text) > 1 and text[0] == text[-1] and text[0] in "'\"" else text
     if SABLE_FUNCTION.match(bare):
-        forwarded = "breakpoint set --func-regex '%s'" % break_pattern(bare)
+        windows = "windows" in (debugger.GetSelectedTarget().GetTriple() or "")
+        forwarded = "breakpoint set --func-regex '%s'" % break_pattern(bare, symbols=windows)
     else:
         forwarded = "_regexp-break " + command
     debugger.GetCommandInterpreter().HandleCommand(forwarded, result)

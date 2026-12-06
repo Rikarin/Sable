@@ -6,8 +6,11 @@
 //
 // Intl reads ICU's data by its own way, not the tables the script makes, so
 // this is a check of the script as well as of the library. Left out is what
-// the library does not do as ICU does: zone names, other calendars, the Han
-// order. Rounding is asked of Intl as half to even, the library's.
+// the library does not do as ICU does: zone names, the Han order. Dates are
+// asked for in the Gregorian calendar (the tests ask for it too), the other
+// calendars being of the CLDR's data, which may be newer than Node's ICU's
+// (tests/lib/Sable.Globalization/CalendarTests.sb). Rounding is asked of
+// Intl as half to even, the library's.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

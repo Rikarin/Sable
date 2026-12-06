@@ -268,6 +268,9 @@ public abstract class HarnessCommand : Command {
     ///     with nothing to test when <paramref name="passOverEmpty" />.
     /// </summary>
     int? Run(Options options, LocalPackage? member, bool passOverEmpty = false) {
+        // '--deny-warnings': the warnings of this harness's build, not an earlier member's.
+        var warned = WarningCounter.Current?.Count ?? 0;
+
         // A package's generator snapshots run first (docs/08 §8.8); a package
         // of generators alone has nothing else to test.
         var snapshots = Kind == TestKind.Test && member is not null ? Snapshots(member, options.Bless) : null;
@@ -304,10 +307,21 @@ public abstract class HarnessCommand : Command {
         TargetDirectory = program.TargetDirectory;
         Bless = options.Bless;
         try {
-            var code = Build(program.Trees, program.Directory, options, executable, program.Cache, program.Link, program.LinkInputs, program.Own)
-                ?? (options.Output is not null ? 0
+            var code = Build(program.Trees, program.Directory, options, executable, program.Cache, program.Link, program.LinkInputs, program.Own);
+
+            // A build with warnings, under '--deny-warnings', fails as one with
+            // errors does, running nothing; what the tests print is theirs.
+            if (code is null && WarningCounter.Current is { } counter && counter.Count > warned) {
+                Console.Error.WriteLine(WarningCounter.Denied(counter.Count - warned));
+                code = 1;
+            }
+
+            using (WarningCounter.Current?.Pause()) {
+                code ??= options.Output is not null ? 0
                     : options.Target is { RunsOnDevice: true } device ? ExecuteOnDevice(device, executable, options.HarnessArguments)
-                    : Execute(executable, options.HarnessArguments));
+                    : Execute(executable, options.HarnessArguments);
+            }
+
             return snapshots is { Outcome.Failed: > 0 } ? 1 : code;
         } finally {
             if (options.Output is null) {

@@ -74,7 +74,10 @@ public sealed class PromoteToStack : ISilPass {
                     // An array literal: its header and its elements together. A
                     // slice of it is followed as a copy is: a counted reference
                     // to the header in the frame, which may not outlive it.
-                    case BuiltinInst { Name: "array_literal", Type: ArrayType } literal when !SilBuiltins.IsConstantArray(literal) && Promotable(literal, inLoop, uses, summaries, Dominators, out var holders, followViews: true):
+                    // One of constants is a constant of the program, made nowhere,
+                    // unless it is changed where it is kept: then the first change
+                    // copied it to the heap, and the frame holds it instead.
+                    case BuiltinInst { Name: "array_literal", Type: ArrayType } literal when (!SilBuiltins.IsConstantArray(literal) || ChangedInPlace(literal, uses)) && Promotable(literal, inLoop, uses, summaries, Dominators, out var holders, followViews: true):
                         literal.Rename("array_literal_stack");
                         promoted.Add((literal, holders));
                         break;
@@ -732,6 +735,8 @@ public sealed class PromoteToStack : ISilPass {
             "crypto_cipher" or "crypto_cipher_in_place" => !ReferenceEquals(builtin.Operands[0], value),
             // The runtime keeps the hook it is given, for as long as the program runs.
             "trap_hook_set" or "trap_hook_take" => false,
+            // Task.catchingPanic's closure is run, and kept not.
+            "panic_catch" => true,
             "string_count" or "string_at" or "string_slice" or "string_contains" or "string_index_of" or "string_trimmed"
                 or "string_split" or "string_concat" or "string_concat_many" or "array_count" or "array_get" or "array_get_borrowed" or "print_String" => true,
             _ when builtin.Name.StartsWith("cmp_", StringComparison.Ordinal) => true,
@@ -740,6 +745,37 @@ public sealed class PromoteToStack : ISilPass {
                 && builtin.Type.IsTrivial
                 && !builtin.Operands.Any(static o => o.Type is AddressType),
         };
+    }
+
+    /// <summary>
+    ///     Whether an array literal is changed in a slot it is stored in —
+    ///     written, addressed or appended to — with every append outside a
+    ///     loop, so that the appends are counted and room is left for them
+    ///     (<see cref="StackHeaders.Room" />): made in the frame, it changes
+    ///     there with no copy to the heap.
+    /// </summary>
+    static bool ChangedInPlace(BuiltinInst literal, Uses uses) {
+        var changed = false;
+        foreach (var user in uses.Of(literal)) {
+            if (user is not StoreInst { Address: AllocStackInst slot } store || !ReferenceEquals(store.Value, literal)) {
+                continue;
+            }
+
+            foreach (var use in uses.Of(slot)) {
+                if (use is not BuiltinInst { Name: "array_append" or "array_set" or "array_set_unique" or "array_element_addr" or "array_element_addr_unique" } change
+                    || !ReferenceEquals(change.Operands[0], slot)) {
+                    continue;
+                }
+
+                if (change.Name == "array_append" && InLoop(change.Block!)) {
+                    return false;
+                }
+
+                changed = true;
+            }
+        }
+
+        return changed;
     }
 
     static bool InLoop(SilBlock block) {

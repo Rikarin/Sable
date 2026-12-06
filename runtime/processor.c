@@ -71,3 +71,12 @@ static inline int processor_known(void) {
 static inline bool processor_has_avx2(void) {
     return (processor_known() & PROCESSOR_AVX2) != 0;
 }
+
+// The size of the vector registers of the build of a '@vectorised' function
+// this processor runs (LlvmEmitter.Vectorised.cs chooses by the same word):
+// 64 with AVX-512, 32 with AVX2, and the baseline's 16 otherwise and on every
+// other processor, as SABLE_PORTABLE leaves them (Platform.processorVectorBytes).
+static int64_t processor_vector_bytes(void) {
+    int features = processor_known();
+    return (features & PROCESSOR_AVX512) != 0 ? 64 : (features & PROCESSOR_AVX2) != 0 ? 32 : 16;
+}

@@ -1,0 +1,438 @@
+module Sable.Math.Sparse
+
+/// What `Lobpcg.eigenpairs` found: the eigenvalues, least first (or
+/// greatest first, where the largest were asked for), their eigenvectors,
+/// and how far each pair is from exact.
+///
+/// ```sable
+/// let report = Lobpcg.eigenpairs(of: SparseMatrix<F64>(diagonal: [3, 1, 2, 5, 4, 6]), count: 1, iterations: 30)
+/// assert(report.converged && (report.values[0] - 1).abs() < 1e-8)
+/// assert(report.residuals.count == 1 && report.iterations <= 30)
+/// ```
+@derive(Equatable, Debug)
+public struct EigenpairsReport: Sendable {
+    /// The eigenvalues found.
+    public let values: F64[>..]
+
+    /// Their eigenvectors, of unit length (`xᵀBx = 1` with a mass
+    /// operator), each orthogonal to the others (through `B`).
+    public let vectors: F64[>..][>..]
+
+    /// `‖Ax − λBx‖` of each pair.
+    public let residuals: F64[>..]
+
+    /// How many iterations ran.
+    public let iterations: Int
+
+    /// Whether every pair met the tolerance.
+    public let converged: Bool
+}
+
+/// LOBPCG (Knyazev's locally optimal block preconditioned conjugate
+/// gradient): a few of the least (or greatest) eigenvalues of a symmetric
+/// operator `A` and their eigenvectors, or of the generalised problem
+/// `Ax = λBx` with `B` symmetric positive definite (a mass matrix, the
+/// degrees of a normalised Laplacian). Each iteration minimises the
+/// Rayleigh quotient over the current vectors, their preconditioned
+/// residuals and the last step's directions; a preconditioner for `A`
+/// (incomplete Cholesky, multigrid) speeds it as it speeds CG.
+///
+/// Vectors known to be eigenvectors — a Laplacian's constant one — can be
+/// passed as `orthogonalTo`, and the pairs are sought orthogonal to them.
+/// The basis is kept orthonormal (through `B`) by Gram–Schmidt twice over,
+/// dropping what is left of a direction once it falls to 1e-10 of its
+/// length, and the small projected problem is solved by Jacobi rotations;
+/// a pair is converged once `‖Ax − λBx‖` is at most `tolerance` times the
+/// largest Ritz value's magnitude seen, an estimate of `‖A‖`. Each pair
+/// whose residual is converged drops out of the iteration's new directions.
+///
+/// The start is fixed (a seeded generator's numbers), every reduction runs
+/// in index order, and the operators' products are the same bits for any
+/// `degree` and `grain`: so is the answer.
+///
+/// ```sable
+/// // A path of 12 points: its Laplacian's least eigenvalue is 0, of the
+/// // constant vector; the next, 2 − 2cos(π/12), of the Fiedler vector.
+/// var builder = SparseMatrixBuilder<F64>(rowCount: 12, columnCount: 12)
+/// for i in 0..<12 {
+///     builder.add(i, i, i == 0 || i == 11 ? 1 : 2)
+///     if i > 0 { builder.add(i, i - 1, -1) }
+///     if i < 11 { builder.add(i, i + 1, -1) }
+/// }
+/// let constant = F64[>..](repeating: 1, count: 12)
+/// let report = Lobpcg.eigenpairs(of: builder.build(), count: 1, iterations: 100, orthogonalTo: [constant])
+/// assert(report.converged && (report.values[0] - (2 - 2 * F64.cos(F64.pi / 12))).abs() < 1e-9)
+/// assert(report.vectors[0][0] * report.vectors[0][11] < 0) // its ends have opposite signs
+/// ```
+public struct Lobpcg {
+    /// The `count` least eigenvalues of a symmetric operator (the greatest,
+    /// if `largest`), in at most `iterations` iterations; see the type.
+    /// `count` and the vectors of `orthogonalTo` together must be fewer
+    /// than the operator's size.
+    public static fn eigenpairs(of matrix: any LinearOperator, count: Int, iterations: Int, mass: (any LinearOperator)? = none, preconditioner: (any Preconditioning)? = none, orthogonalTo constraints: F64[>..][>..] = [], largest: Bool = false, tolerance: F64 = 1e-8, degree: Int = 0, grain: Int = 0) -> EigenpairsReport {
+        let n = matrix.rowCount
+        precondition(matrix.columnCount == n, "eigenvalues of an operator of \(n) by \(matrix.columnCount), which is not square")
+        precondition(count >= 1 && count + constraints.count <= n, "\(count) eigenpairs and \(constraints.count) constraints for an operator of \(n)")
+        precondition(iterations >= 0 && degree >= 0 && grain >= 0 && tolerance >= 0, "a budget of \(iterations) iterations, a tolerance of \(tolerance), a degree of \(degree) and a grain of \(grain)")
+        if let b = mass {
+            precondition(b.rowCount == n && b.columnCount == n, "a mass operator of \(b.rowCount) by \(b.columnCount) for \(n)")
+        }
+
+        for y in constraints {
+            precondition(y.count == n, "a constraint of \(y.count) for an operator of \(n)")
+        }
+
+        var state = LobpcgState(matrix, mass, degree, grain)
+        // The constraints, orthonormal through B.
+        for y in constraints {
+            var v = y
+            var bv = zeros(n)
+            state.massProduct(v, &bv)
+            if state.orthonormalise(&v, &bv, state.constraints, state.massConstraints) {
+                state.constraints.append(v)
+                state.massConstraints.append(bv)
+            }
+        }
+
+        // The start: seeded numbers, orthogonal to the constraints.
+        var random = SeededRandomNumberGenerator(seed: 0x10B_9C6)
+        var basis: F64[>..][>..] = []
+        var massBasis: F64[>..][>..] = []
+        var attempts = 0
+        while basis.count < count && attempts < 4 * count + 8 {
+            attempts += 1
+            var v = zeros(n)
+            for i in 0..<n {
+                v[i] = F64(random.next() >> 11) / 9007199254740992.0 - 0.5
+            }
+
+            var bv = zeros(n)
+            state.massProduct(v, &bv)
+            if state.orthonormalise(&v, &bv, state.constraints, state.massConstraints) && state.orthonormalise(&v, &bv, basis, massBasis) {
+                basis.append(v)
+                massBasis.append(bv)
+            }
+        }
+
+        precondition(basis.count == count, "no \(count) start vectors orthogonal to the constraints")
+        var products: F64[>..][>..] = []
+        for v in basis {
+            var av = zeros(n)
+            matrix.multiply(v, into: &av, degree: degree, grain: grain)
+            products.append(av)
+        }
+
+        var directions: F64[>..][>..] = []
+        var directionProducts: F64[>..][>..] = []
+        var directionMass: F64[>..][>..] = []
+        var values = state.rayleighRitz(&basis, &products, &massBasis, &directions, &directionProducts, &directionMass, count, count, largest)
+        var residuals = zeros(count)
+        var ran = 0
+        var converged = false
+        var r = zeros(n)
+        while true {
+            // Residuals, and which pairs are still active.
+            var active: Int[>..] = []
+            for j in 0..<count {
+                copy(products[j], into: &r)
+                addScaled(&r, -values[j], massBasis[j])
+                residuals[j] = norm(r)
+                if !(residuals[j] <= tolerance * state.spectrumScale) {
+                    active.append(j)
+                }
+            }
+
+            if active.isEmpty {
+                converged = true
+                break
+            }
+
+            if ran == iterations {
+                break
+            }
+
+            ran += 1
+            // The preconditioned residuals of the active pairs, then their
+            // last directions, made orthonormal against what is kept.
+            let keptBefore = basis.count
+            for j in active {
+                copy(products[j], into: &r)
+                addScaled(&r, -values[j], massBasis[j])
+                var w = zeros(n)
+                preconditioned(preconditioner, r, &w)
+                var bw = zeros(n)
+                state.massProduct(w, &bw)
+                if state.orthonormalise(&w, &bw, state.constraints, state.massConstraints) && state.orthonormalise(&w, &bw, basis, massBasis) {
+                    var aw = zeros(n)
+                    matrix.multiply(w, into: &aw, degree: degree, grain: grain)
+                    basis.append(w)
+                    massBasis.append(bw)
+                    products.append(aw)
+                }
+            }
+
+            if directions.count == count {
+                for j in active {
+                    var p = directions[j]
+                    var bp = directionMass[j]
+                    var ap = directionProducts[j]
+                    if state.orthonormaliseCarrying(&p, &bp, &ap, basis, massBasis, products) {
+                        basis.append(p)
+                        massBasis.append(bp)
+                        products.append(ap)
+                    }
+                }
+            }
+
+            if basis.count == keptBefore {
+                // Nothing new to search: the pairs are as good as the
+                // arithmetic makes them.
+                break
+            }
+
+            values = state.rayleighRitz(&basis, &products, &massBasis, &directions, &directionProducts, &directionMass, count, count, largest)
+        }
+
+        return EigenpairsReport(values: values, vectors: basis, residuals: residuals, iterations: ran, converged: converged)
+    }
+}
+
+struct LobpcgState {
+    let matrix: any LinearOperator
+    let mass: (any LinearOperator)?
+    let degree: Int
+    let grain: Int
+    var constraints: F64[>..][>..]
+    var massConstraints: F64[>..][>..]
+
+    // The largest Ritz value's magnitude seen: what a residual is measured
+    // against.
+    var spectrumScale: F64
+
+    init(_ matrix: any LinearOperator, _ mass: (any LinearOperator)?, _ degree: Int, _ grain: Int) {
+        self.matrix = matrix
+        self.mass = mass
+        self.degree = degree
+        self.grain = grain
+        constraints = []
+        massConstraints = []
+        spectrumScale = 0
+    }
+
+    fn massProduct(_ v: F64[:], _ bv: inout F64[>..]) {
+        if let b = mass {
+            b.multiply(v, into: &bv, degree: degree, grain: grain)
+        } else {
+            copy(v, into: &bv)
+        }
+    }
+
+    // Makes v orthogonal to the basis through B, twice over, and of unit
+    // B-length, Bv following; false where too little of it was left.
+    fn orthonormalise(_ v: inout F64[>..], _ bv: inout F64[>..], _ basis: F64[>..][>..], _ massBasis: F64[>..][>..]) -> Bool {
+        let before = dot(v, bv)
+        if !(before > 0) {
+            return false
+        }
+
+        for _ in 0..<2 {
+            for i in 0..<basis.count {
+                let c = dot(basis[i], bv)
+                addScaled(&v, -c, basis[i])
+                addScaled(&bv, -c, massBasis[i])
+            }
+        }
+
+        let after = dot(v, bv)
+        if !(after > 1e-20 * before) {
+            return false
+        }
+
+        let length = after.squareRoot()
+        scale(&v, 1 / length)
+        scale(&bv, 1 / length)
+        return true
+    }
+
+    // The same, Av following too.
+    fn orthonormaliseCarrying(_ v: inout F64[>..], _ bv: inout F64[>..], _ av: inout F64[>..], _ basis: F64[>..][>..], _ massBasis: F64[>..][>..], _ products: F64[>..][>..]) -> Bool {
+        let before = dot(v, bv)
+        if !(before > 0) {
+            return false
+        }
+
+        for _ in 0..<2 {
+            for i in 0..<basis.count {
+                let c = dot(basis[i], bv)
+                addScaled(&v, -c, basis[i])
+                addScaled(&bv, -c, massBasis[i])
+                addScaled(&av, -c, products[i])
+            }
+        }
+
+        let after = dot(v, bv)
+        if !(after > 1e-20 * before) {
+            return false
+        }
+
+        let length = after.squareRoot()
+        scale(&v, 1 / length)
+        scale(&bv, 1 / length)
+        scale(&av, 1 / length)
+        return true
+    }
+
+    // The Rayleigh–Ritz step on an orthonormal basis whose first `kept`
+    // vectors are the current ones: the projected matrix's eigenpairs by
+    // Jacobi rotations; the `count` wanted become the basis, and what of
+    // each came from beyond the first `kept` its direction.
+    mutating fn rayleighRitz(_ basis: inout F64[>..][>..], _ products: inout F64[>..][>..], _ massBasis: inout F64[>..][>..], _ directions: inout F64[>..][>..], _ directionProducts: inout F64[>..][>..], _ directionMass: inout F64[>..][>..], _ kept: Int, _ count: Int, _ largest: Bool) -> F64[>..] {
+        let k = basis.count
+        var g = zeros(k * k)
+        for i in 0..<k {
+            for j in i..<k {
+                // Symmetric by construction: the mean of both products.
+                let value = j == i ? dot(basis[i], products[i]) : (dot(basis[i], products[j]) + dot(basis[j], products[i])) / 2
+                g[i * k + j] = value
+                g[j * k + i] = value
+            }
+        }
+
+        var vectors = zeros(k * k)
+        let theta = jacobiEigen(&g, &vectors, k)
+        var order = Int[>..](0..<k)
+        order.sort(by: { theta[$0] < theta[$1] || (theta[$0] == theta[$1] && $0 < $1) })
+        for value in theta {
+            spectrumScale = value.abs() > spectrumScale ? value.abs() : spectrumScale
+        }
+
+        let n = basis[0].count
+        var values = zeros(count)
+        var newBasis: F64[>..][>..] = []
+        var newProducts: F64[>..][>..] = []
+        var newMass: F64[>..][>..] = []
+        var newDirections: F64[>..][>..] = []
+        var newDirectionProducts: F64[>..][>..] = []
+        var newDirectionMass: F64[>..][>..] = []
+        let hasDirections = k > kept
+        for t in 0..<count {
+            let column = largest ? order[k - 1 - t] : order[t]
+            values[t] = theta[column]
+            var x = zeros(n)
+            var ax = zeros(n)
+            var bx = zeros(n)
+            var p = zeros(n)
+            var ap = zeros(n)
+            var bp = zeros(n)
+            for i in 0..<k {
+                let c = vectors[i * k + column]
+                if i < kept {
+                    addScaled(&x, c, basis[i])
+                    addScaled(&ax, c, products[i])
+                    addScaled(&bx, c, massBasis[i])
+                } else {
+                    addScaled(&p, c, basis[i])
+                    addScaled(&ap, c, products[i])
+                    addScaled(&bp, c, massBasis[i])
+                }
+            }
+
+            if hasDirections {
+                addScaled(&x, 1, p)
+                addScaled(&ax, 1, ap)
+                addScaled(&bx, 1, bp)
+                newDirections.append(p)
+                newDirectionProducts.append(ap)
+                newDirectionMass.append(bp)
+            }
+
+            newBasis.append(x)
+            newProducts.append(ax)
+            newMass.append(bx)
+        }
+
+        basis = newBasis
+        products = newProducts
+        massBasis = newMass
+        if hasDirections {
+            directions = newDirections
+            directionProducts = newDirectionProducts
+            directionMass = newDirectionMass
+        }
+
+        return values
+    }
+}
+
+// The eigenvalues of a small dense symmetric matrix (row-major, k by k) by
+// cyclic Jacobi rotations, its eigenvectors the columns of `vectors`. The
+// matrix is overwritten; the eigenvalues are returned unsorted.
+fn jacobiEigen(_ a: inout F64[>..], _ vectors: inout F64[>..], _ k: Int) -> F64[>..] {
+    for i in 0..<(k * k) {
+        vectors[i] = 0
+    }
+
+    for i in 0..<k {
+        vectors[i * k + i] = 1
+    }
+
+    var total = 0.0
+    for i in 0..<(k * k) {
+        total = total + a[i] * a[i]
+    }
+
+    for _ in 0..<100 {
+        var off = 0.0
+        for i in 0..<k {
+            for j in (i + 1)..<k {
+                off = off + a[i * k + j] * a[i * k + j]
+            }
+        }
+
+        if !(off > 1e-32 * total) {
+            break
+        }
+
+        for p in 0..<k {
+            for q in (p + 1)..<k {
+                let apq = a[p * k + q]
+                if apq == 0 {
+                    continue
+                }
+
+                // The rotation that zeroes (p, q) (Rutishauser's form).
+                let theta = (a[q * k + q] - a[p * k + p]) / (2 * apq)
+                let t = (theta >= 0 ? 1.0 : -1.0) / (theta.abs() + (theta * theta + 1).squareRoot())
+                let c = 1 / (t * t + 1).squareRoot()
+                let s = t * c
+                for r in 0..<k {
+                    let arp = a[r * k + p]
+                    let arq = a[r * k + q]
+                    a[r * k + p] = c * arp - s * arq
+                    a[r * k + q] = s * arp + c * arq
+                }
+
+                for r in 0..<k {
+                    let apr = a[p * k + r]
+                    let aqr = a[q * k + r]
+                    a[p * k + r] = c * apr - s * aqr
+                    a[q * k + r] = s * apr + c * aqr
+                }
+
+                for r in 0..<k {
+                    let vrp = vectors[r * k + p]
+                    let vrq = vectors[r * k + q]
+                    vectors[r * k + p] = c * vrp - s * vrq
+                    vectors[r * k + q] = s * vrp + c * vrq
+                }
+            }
+        }
+    }
+
+    var values = zeros(k)
+    for i in 0..<k {
+        values[i] = a[i * k + i]
+    }
+
+    return values
+}

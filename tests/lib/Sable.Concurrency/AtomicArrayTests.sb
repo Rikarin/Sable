@@ -1,0 +1,186 @@
+module AtomicArrayTests
+
+// AtomicArray (Sable.Concurrency): values changed atomically where they lie,
+// by many tasks at once.
+
+import Sable.Concurrency
+import Sable.Testing
+
+@test
+fn valuesAreMadeAndCopiedOut() {
+    let zeros = AtomicArray<Int>(count: 5, repeating: 0)
+    expect(zeros.count == 5)
+    expect(zeros.toArray() == [0, 0, 0, 0, 0])
+    let given = AtomicArray<U16>([7, 8, 9])
+    expect(given.count == 3 && given.toArray() == [7, 8, 9])
+    let nothing = AtomicArray<I32>(count: 0, repeating: 1)
+    expect(nothing.count == 0 && nothing.toArray().isEmpty)
+    let empty = AtomicArray<I8>([])
+    expect(empty.toArray().isEmpty)
+}
+
+@test
+fn eachOperationChangesOneValue() {
+    let xs = AtomicArray<Int>([10, 20, 30])
+    expect(xs.load(at: 1) == 20)
+    xs.store(25, at: 1)
+    expect(xs.load(at: 1, ordering: .Acquire) == 25)
+    expect(xs.exchange(5, at: 0) == 10)
+    expect(xs.add(3, at: 0) == 5)
+    expect(xs.subtract(1, at: 2, ordering: .Relaxed) == 30)
+    expect(xs.toArray() == [8, 25, 29])
+    let (exchanged, original) = xs.compareExchange(at: 2, expected: 29, desired: 1)
+    expect(exchanged && original == 29)
+    let failed = xs.compareExchange(at: 2, expected: 29, desired: 2, ordering: .AcquireRelease)
+    expect(!failed.exchanged && failed.original == 1)
+    var tried = xs.compareExchangeWeak(at: 1, expected: 25, desired: 26)
+    while !tried.exchanged {
+        tried = xs.compareExchangeWeak(at: 1, expected: 25, desired: 26)
+    }
+
+    expect(xs.compareExchangeWeak(at: 1, expected: 0, desired: 9).original == 26)
+    expect(xs.update(at: 0) { $0 * 4 } == 8)
+    expect(xs.update(at: 0, ordering: .Relaxed) { $0 + 1 } == 32)
+    expect(xs.toArray() == [33, 26, 1])
+}
+
+@test
+fn bitsAndBoundsAreChangedInPlace() {
+    let xs = AtomicArray<U8>(count: 2, repeating: 0b1100)
+    expect(xs.bitwiseAnd(0b0100, at: 0) == 0b1100)
+    expect(xs.bitwiseOr(0b0011, at: 0) == 0b0100)
+    expect(xs.bitwiseXor(0b1111, at: 1) == 0b1100)
+    expect(xs.toArray() == [0b0111, 0b0011])
+    expect(xs.min(1, at: 0) == 0b0111)
+    expect(xs.max(200, at: 1) == 0b0011)
+    expect(xs.min(9, at: 0) == 1)
+    expect(xs.max(5, at: 1) == 200)
+    expect(xs.toArray() == [1, 200])
+    let signed = AtomicArray<I64>(count: 1, repeating: 0)
+    _ = signed.min(-5, at: 0)
+    _ = signed.max(-9, at: 0)
+    expect(signed.load(at: 0) == -5)
+}
+
+@test
+fn flagsAreChangedInPlace() {
+    let flags = AtomicArray<Bool>(count: 3, repeating: false)
+    expect(!flags.logicalOr(true, at: 0))
+    expect(flags.logicalAnd(false, at: 0))
+    expect(!flags.logicalXor(true, at: 2))
+    flags.store(true, at: 1, ordering: .Release)
+    expect(flags.toArray() == [false, true, true])
+    expect(flags.exchange(false, at: 1))
+    expect(flags.compareExchange(at: 1, expected: false, desired: true).exchanged)
+}
+
+@test(arguments: [1, 2, 3, 4, 8, 0])
+fn manyTasksAddToTheSameValues(_ degree: Int) {
+    let counts = AtomicArray<Int>(count: 7, repeating: 0)
+    let total = AtomicArray<I32>(count: 1, repeating: 0)
+    parallelFor(0..<70_000, degree: degree) { i in
+        _ = counts.add(1, at: i % 7)
+        _ = total.add(1, at: 0, ordering: .Relaxed)
+        _ = counts.update(at: (i + 3) % 7) { $0 + 1 }
+    }
+
+    expect(counts.toArray() == [20_000, 20_000, 20_000, 20_000, 20_000, 20_000, 20_000])
+    expect(total.load(at: 0) == 70_000)
+}
+
+// A triangle's texels: a run of the atlas, from where its index puts it.
+fn texels(_ triangle: Int, _ count: Int) -> Range<Int> {
+    let first = (triangle &* 7919) % count
+    let end = first + 1 + triangle % 37
+    return first..<(end < count ? end : count)
+}
+
+@test(arguments: [1, 2, 3, 4, 8, 0], [1, 16])
+fn aClaimByMinAndMaxIsTheSameAtEveryDegree(_ degree: Int, _ grain: Int) {
+    // The texture bake's claim: each texel's owner is the lowest triangle
+    // over it, the other the highest, and its row flagged.
+    let count = 4096
+    let triangles = 3000
+    let owner = AtomicArray<I32>(count: count, repeating: I32.max)
+    let other = AtomicArray<I32>(count: count, repeating: -1)
+    let rows = AtomicArray<Bool>(count: count / 64, repeating: false)
+    parallelFor(0..<triangles, degree: degree, grain: grain) { triangle in
+        for texel in texels(triangle, count) {
+            _ = owner.min(I32(triangle), at: texel)
+            _ = other.max(I32(triangle), at: texel)
+            rows.store(true, at: texel / 64)
+        }
+    }
+
+    var lowest: I32[>..] = []
+    lowest.append(repeating: I32.max, count: count)
+    var highest: I32[>..] = []
+    highest.append(repeating: -1, count: count)
+    for triangle in 0..<triangles {
+        for texel in texels(triangle, count) {
+            if I32(triangle) < lowest[texel] {
+                lowest[texel] = I32(triangle)
+            }
+
+            if I32(triangle) > highest[texel] {
+                highest[texel] = I32(triangle)
+            }
+        }
+    }
+
+    expect(owner.toArray() == lowest)
+    expect(other.toArray() == highest)
+    let flagged = rows.toArray()
+    for row in 0..<count / 64 {
+        expect(flagged[row] == (0..<64).contains { highest[row * 64 + $0] >= 0 })
+    }
+}
+
+@test(arguments: [2, 4, 8])
+fn compareExchangeLoopsUnderContentionLoseNothing(_ degree: Int) {
+    let sums = AtomicArray<U32>(count: 3, repeating: 0)
+    parallelFor(0..<30_000, degree: degree) { i in
+        let at = i % 3
+        var seen = sums.load(at: at, ordering: .Relaxed)
+        while true {
+            let (exchanged, found) = sums.compareExchangeWeak(at: at, expected: seen, desired: seen + 2)
+            if exchanged {
+                break
+            }
+
+            seen = found
+        }
+    }
+
+    expect(sums.toArray() == [20_000, 20_000, 20_000])
+}
+
+@test
+fn anIndexOutOfRangeTraps() {
+    expectPanic("out of range") {
+        let xs = AtomicArray<Int>(count: 2, repeating: 0)
+        _ = xs.load(at: 2)
+    }
+
+    expectPanic("out of range") {
+        let xs = AtomicArray<Int>(count: 2, repeating: 0)
+        _ = xs.add(1, at: -1)
+    }
+
+    expectPanic("-1 values") {
+        _ = AtomicArray<Int>(count: -1, repeating: 0)
+    }
+}
+
+@test
+fn anOrderingThatCannotBeTraps() {
+    expectPanic("a load cannot release") {
+        let xs = AtomicArray<Int>(count: 1, repeating: 0)
+        _ = xs.load(at: 0, ordering: .Release)
+    }
+
+    expectPanic("a store cannot acquire") {
+        let xs = AtomicArray<Int>(count: 1, repeating: 0)
+        xs.store(1, at: 0, ordering: .Acquire)
+    }
+}

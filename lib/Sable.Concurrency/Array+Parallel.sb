@@ -39,23 +39,32 @@ extension<Element: Sendable> Element[:] {
     /// A chunk is of use until the body returns: kept, and used after, it is
     /// empty.
     public mutating fn parallelModifyChunks<E: Error>(of size: Int, degree: Int = 0, grain: Int = 1, _ body: @Sendable (ArrayChunk<Element>) throws(E) -> Void) throws(E) {
-        precondition(size >= 0, "a chunk of \(size) elements")
-        let total = self.count
-        let each = size == 0 ? 1 : size
-        let pieces = total / each + (total % each == 0 ? 0 : 1)
+        try modifyChunks(ChunkLayout(count, size: size), degree, grain, body)
+    }
+
+    /// As `parallelModifyChunks(of:)`, the array taken as rows `width`
+    /// elements long, and a chunk for each column: its element `i` is row
+    /// `i`'s, `width` apart (`stride`). The pass down the columns of an image
+    /// whose rows another pass went along.
+    ///
+    /// ```sable
+    /// // Two rows of three: each column's running sum, down it.
+    /// var image = [1, 2, 3, 10, 20, 30]
+    /// image.parallelModifyChunks(columnsOf: 3) { column in
+    ///     for i in 1..<column.count {
+    ///         column[i] += column[i - 1]
+    ///     }
+    /// }
+    /// assert(image == [1, 2, 3, 11, 22, 33])
+    /// ```
+    public mutating fn parallelModifyChunks<E: Error>(columnsOf width: Int, degree: Int = 0, grain: Int = 1, _ body: @Sendable (ArrayChunk<Element>) throws(E) -> Void) throws(E) {
+        try modifyChunks(ChunkLayout(count, columnsOf: width), degree, grain, body)
+    }
+
+    mutating fn modifyChunks<E: Error>(_ layout: ChunkLayout, _ degree: Int, _ grain: Int, _ body: @Sendable (ArrayChunk<Element>) throws(E) -> Void) throws(E) {
         try withMutablePointer { (start: RawPtr<Element>) throws(E) -> Void in
-            // What two elements hold may be one object, which two threads
-            // then count.
-            var i = 0
-            while i < total {
-                unsafe {
-                    Runtime.share(start.load(at: i))
-                }
-
-                i += 1
-            }
-
-            try parallelForChunks(0..<pieces, degree: degree, grain: grain) { (taken: Range<Int>) throws(E) -> Void in
+            shareElements(start, layout.total)
+            try parallelForChunks(0..<layout.pieces, degree: degree, grain: grain) { (taken: Range<Int>) throws(E) -> Void in
                 let chunk = ArrayChunk<Element>(start)
                 defer {
                     chunk.end()
@@ -63,14 +72,50 @@ extension<Element: Sendable> Element[:] {
 
                 var piece = taken.lowerBound
                 while piece < taken.upperBound {
-                    let first = piece * each
-                    let after = size == 0 ? taken.upperBound : piece + 1
-                    let end = after * each
-                    chunk.cover(first, end < total ? end : total)
+                    let after = layout.next(piece, taken)
+                    chunk.cover(layout, piece, after, true)
                     try body(chunk)
                     piece = after
                 }
             }
+        }
+    }
+
+    /// Makes the element at each of the indices, several at a time and in no
+    /// order, and stores it there: what `body` gives for the index, reading
+    /// the array as it was before the call — Jacobi's update of the indices,
+    /// which is Gauss–Seidel's where none of them reads another (a colour of
+    /// a graph). What it makes is kept apart until all is made, one element
+    /// for each index, and then stored; the array is not copied, if it is
+    /// this one's alone. The result is the same whatever `degree` and
+    /// `grain` are.
+    ///
+    /// ```sable
+    /// // Each odd place made the sum of its neighbours.
+    /// var xs = [1, 0, 2, 0, 3]
+    /// xs.parallelUpdate(at: [1, 3]) { i, old in old[i - 1] + old[i + 1] }
+    /// assert(xs == [1, 3, 2, 5, 3])
+    /// ```
+    ///
+    /// No index may be given twice: with `SABLE_CHECK_SHARED` set, one that
+    /// is stops the program. If the closure throws, no more are begun and
+    /// the array is as it was.
+    public mutating fn parallelUpdate<E: Error>(at indices: Int[:], degree: Int = 0, grain: Int = 1, _ body: @Sendable (Int, Element[:]) throws(E) -> Element) throws(E) {
+        precondition(degree >= 0 && grain >= 1, "a degree of \(degree) and a grain of \(grain)")
+        checkIndices(indices, count, distinct: Runtime.environment(name: "SABLE_CHECK_SHARED") != none)
+
+        let made = try updates(indices, degree, grain, body)
+        var k = 0
+        while k < made.count {
+            self[indices[k]] = made[k]
+            k += 1
+        }
+    }
+
+    fn updates<E: Error>(_ indices: Int[:], _ degree: Int, _ grain: Int, _ body: @Sendable (Int, Element[:]) throws(E) -> Element) throws(E) -> Element[>..] {
+        let old: Element[:] = self
+        return try indices.parallel.withDegree(degree).withGrain(grain).map { (i: Int) throws(E) -> Element in
+            return try body(i, old)
         }
     }
 
@@ -101,5 +146,194 @@ extension<Element: Sendable & Comparable> Element[:] {
     /// ```
     public mutating fn parallelSort(degree: Int = 0) {
         parallelSorted(&self, degree, NaturalOrder<Element> { })
+    }
+}
+
+// Each index in 0..<count, and, if asked, none twice: here, on the thread
+// that called, before any body runs.
+fn checkIndices(_ indices: Int[:], _ count: Int, distinct: Bool) {
+    if !distinct {
+        for i in indices {
+            precondition(index: i, inBounds: count)
+        }
+
+        return
+    }
+
+    var seen: Bool[>..] = []
+    seen.append(repeating: false, count: count)
+    for i in indices {
+        precondition(index: i, inBounds: count)
+        precondition(!seen[i], "index \(i) is given twice, which two threads would store")
+        seen[i] = true
+    }
+}
+
+// Several arrays changed a chunk at a time: the same places of each.
+
+/// Runs the body for the same chunk of each array — the same places, of
+/// arrays as long — several at a time and in no order, to change where they
+/// are: the rows of an image's channels, each kept in an array of its own,
+/// one thread a row. As `parallelModifyChunks(of:)` is for one array; nothing
+/// is copied, if the arrays are this one's alone.
+///
+/// An array may be empty where the others are not, for a channel that is not
+/// there: its chunks are then empty too, at the others' place.
+///
+/// ```sable
+/// // Two channels of 2×3 texels, a row at a time.
+/// var red = [1, 2, 3, 4, 5, 6]
+/// var lit = [false, false, false, false, false, false]
+/// parallelModifyChunks(of: 3, in: &red, &lit) { r, l in
+///     for i in 0..<r.count {
+///         r[i] *= 10
+///         l[i] = r.startIndex == 3
+///     }
+/// }
+/// assert(red == [10, 20, 30, 40, 50, 60])
+/// assert(lit == [false, false, false, true, true, true])
+/// ```
+public fn parallelModifyChunks<A: Sendable, B: Sendable, E: Error>(of size: Int, in a: inout A[:], _ b: inout B[:], degree: Int = 0, grain: Int = 1, _ body: @Sendable (ArrayChunk<A>, ArrayChunk<B>) throws(E) -> Void) throws(E) {
+    try modifyChunks(ChunkLayout(ChunkLayout.common([a.count, b.count]), size: size), &a, &b, degree, grain, body)
+}
+
+/// As the same of two arrays, of three.
+public fn parallelModifyChunks<A: Sendable, B: Sendable, C: Sendable, E: Error>(of size: Int, in a: inout A[:], _ b: inout B[:], _ c: inout C[:], degree: Int = 0, grain: Int = 1, _ body: @Sendable (ArrayChunk<A>, ArrayChunk<B>, ArrayChunk<C>) throws(E) -> Void) throws(E) {
+    try modifyChunks(ChunkLayout(ChunkLayout.common([a.count, b.count, c.count]), size: size), &a, &b, &c, degree, grain, body)
+}
+
+/// As the same of two arrays, of four.
+public fn parallelModifyChunks<A: Sendable, B: Sendable, C: Sendable, D: Sendable, E: Error>(of size: Int, in a: inout A[:], _ b: inout B[:], _ c: inout C[:], _ d: inout D[:], degree: Int = 0, grain: Int = 1, _ body: @Sendable (ArrayChunk<A>, ArrayChunk<B>, ArrayChunk<C>, ArrayChunk<D>) throws(E) -> Void) throws(E) {
+    try modifyChunks(ChunkLayout(ChunkLayout.common([a.count, b.count, c.count, d.count]), size: size), &a, &b, &c, &d, degree, grain, body)
+}
+
+/// As `parallelModifyChunks(of:in:)`, the arrays taken as rows `width`
+/// elements long, and a chunk of each for each column, as
+/// `parallelModifyChunks(columnsOf:)` takes one array.
+///
+/// ```sable
+/// var heights = [1, 2, 3, 4]
+/// var steps = [0, 0, 0, 0]
+/// parallelModifyChunks(columnsOf: 2, in: &heights, &steps) { h, s in
+///     s[1] = h[1] - h[0]
+/// }
+/// assert(steps == [0, 0, 2, 2])
+/// ```
+public fn parallelModifyChunks<A: Sendable, B: Sendable, E: Error>(columnsOf width: Int, in a: inout A[:], _ b: inout B[:], degree: Int = 0, grain: Int = 1, _ body: @Sendable (ArrayChunk<A>, ArrayChunk<B>) throws(E) -> Void) throws(E) {
+    try modifyChunks(ChunkLayout(ChunkLayout.common([a.count, b.count]), columnsOf: width), &a, &b, degree, grain, body)
+}
+
+/// As the same of two arrays, of three.
+public fn parallelModifyChunks<A: Sendable, B: Sendable, C: Sendable, E: Error>(columnsOf width: Int, in a: inout A[:], _ b: inout B[:], _ c: inout C[:], degree: Int = 0, grain: Int = 1, _ body: @Sendable (ArrayChunk<A>, ArrayChunk<B>, ArrayChunk<C>) throws(E) -> Void) throws(E) {
+    try modifyChunks(ChunkLayout(ChunkLayout.common([a.count, b.count, c.count]), columnsOf: width), &a, &b, &c, degree, grain, body)
+}
+
+/// As the same of two arrays, of four.
+public fn parallelModifyChunks<A: Sendable, B: Sendable, C: Sendable, D: Sendable, E: Error>(columnsOf width: Int, in a: inout A[:], _ b: inout B[:], _ c: inout C[:], _ d: inout D[:], degree: Int = 0, grain: Int = 1, _ body: @Sendable (ArrayChunk<A>, ArrayChunk<B>, ArrayChunk<C>, ArrayChunk<D>) throws(E) -> Void) throws(E) {
+    try modifyChunks(ChunkLayout(ChunkLayout.common([a.count, b.count, c.count, d.count]), columnsOf: width), &a, &b, &c, &d, degree, grain, body)
+}
+
+fn modifyChunks<A: Sendable, B: Sendable, E: Error>(_ layout: ChunkLayout, _ a: inout A[:], _ b: inout B[:], _ degree: Int, _ grain: Int, _ body: @Sendable (ArrayChunk<A>, ArrayChunk<B>) throws(E) -> Void) throws(E) {
+    let hasA = a.count > 0
+    let hasB = b.count > 0
+    try a.withMutablePointer { (pa: RawPtr<A>) throws(E) -> Void in
+        try b.withMutablePointer { (pb: RawPtr<B>) throws(E) -> Void in
+            shareElements(pa, hasA ? layout.total : 0)
+            shareElements(pb, hasB ? layout.total : 0)
+            try parallelForChunks(0..<layout.pieces, degree: degree, grain: grain) { (taken: Range<Int>) throws(E) -> Void in
+                let ca = ArrayChunk<A>(pa)
+                let cb = ArrayChunk<B>(pb)
+                defer {
+                    ca.end()
+                    cb.end()
+                }
+
+                var piece = taken.lowerBound
+                while piece < taken.upperBound {
+                    let after = layout.next(piece, taken)
+                    ca.cover(layout, piece, after, hasA)
+                    cb.cover(layout, piece, after, hasB)
+                    try body(ca, cb)
+                    piece = after
+                }
+            }
+        }
+    }
+}
+
+fn modifyChunks<A: Sendable, B: Sendable, C: Sendable, E: Error>(_ layout: ChunkLayout, _ a: inout A[:], _ b: inout B[:], _ c: inout C[:], _ degree: Int, _ grain: Int, _ body: @Sendable (ArrayChunk<A>, ArrayChunk<B>, ArrayChunk<C>) throws(E) -> Void) throws(E) {
+    let hasA = a.count > 0
+    let hasB = b.count > 0
+    let hasC = c.count > 0
+    try a.withMutablePointer { (pa: RawPtr<A>) throws(E) -> Void in
+        try b.withMutablePointer { (pb: RawPtr<B>) throws(E) -> Void in
+            try c.withMutablePointer { (pc: RawPtr<C>) throws(E) -> Void in
+                shareElements(pa, hasA ? layout.total : 0)
+                shareElements(pb, hasB ? layout.total : 0)
+                shareElements(pc, hasC ? layout.total : 0)
+                try parallelForChunks(0..<layout.pieces, degree: degree, grain: grain) { (taken: Range<Int>) throws(E) -> Void in
+                    let ca = ArrayChunk<A>(pa)
+                    let cb = ArrayChunk<B>(pb)
+                    let cc = ArrayChunk<C>(pc)
+                    defer {
+                        ca.end()
+                        cb.end()
+                        cc.end()
+                    }
+
+                    var piece = taken.lowerBound
+                    while piece < taken.upperBound {
+                        let after = layout.next(piece, taken)
+                        ca.cover(layout, piece, after, hasA)
+                        cb.cover(layout, piece, after, hasB)
+                        cc.cover(layout, piece, after, hasC)
+                        try body(ca, cb, cc)
+                        piece = after
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn modifyChunks<A: Sendable, B: Sendable, C: Sendable, D: Sendable, E: Error>(_ layout: ChunkLayout, _ a: inout A[:], _ b: inout B[:], _ c: inout C[:], _ d: inout D[:], _ degree: Int, _ grain: Int, _ body: @Sendable (ArrayChunk<A>, ArrayChunk<B>, ArrayChunk<C>, ArrayChunk<D>) throws(E) -> Void) throws(E) {
+    let hasA = a.count > 0
+    let hasB = b.count > 0
+    let hasC = c.count > 0
+    let hasD = d.count > 0
+    try a.withMutablePointer { (pa: RawPtr<A>) throws(E) -> Void in
+        try b.withMutablePointer { (pb: RawPtr<B>) throws(E) -> Void in
+            try c.withMutablePointer { (pc: RawPtr<C>) throws(E) -> Void in
+                try d.withMutablePointer { (pd: RawPtr<D>) throws(E) -> Void in
+                    shareElements(pa, hasA ? layout.total : 0)
+                    shareElements(pb, hasB ? layout.total : 0)
+                    shareElements(pc, hasC ? layout.total : 0)
+                    shareElements(pd, hasD ? layout.total : 0)
+                    try parallelForChunks(0..<layout.pieces, degree: degree, grain: grain) { (taken: Range<Int>) throws(E) -> Void in
+                        let ca = ArrayChunk<A>(pa)
+                        let cb = ArrayChunk<B>(pb)
+                        let cc = ArrayChunk<C>(pc)
+                        let cd = ArrayChunk<D>(pd)
+                        defer {
+                            ca.end()
+                            cb.end()
+                            cc.end()
+                            cd.end()
+                        }
+
+                        var piece = taken.lowerBound
+                        while piece < taken.upperBound {
+                            let after = layout.next(piece, taken)
+                            ca.cover(layout, piece, after, hasA)
+                            cb.cover(layout, piece, after, hasB)
+                            cc.cover(layout, piece, after, hasC)
+                            cd.cover(layout, piece, after, hasD)
+                            try body(ca, cb, cc, cd)
+                            piece = after
+                        }
+                    }
+                }
+            }
+        }
     }
 }

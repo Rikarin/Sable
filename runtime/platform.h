@@ -104,6 +104,35 @@ _Noreturn static void stop_trapped(void);
 // dialog — as a test that expects one asks (Runtime.expectTrap).
 static void expect_trap(void);
 
+// A place in a frame still on the stack that a trap goes back to
+// (Task.catchingPanic, traps.c's catch_trap): set where PLATFORM_JUMP_SET is
+// the whole of an if's condition — 0 as it is set, 1 as it is gone back
+// to — and gone back to by platform_jump_back. Nothing is unwound and no
+// signal mask is saved or restored: the frames between are dropped as
+// they are. platform_jump_ready, called once the place is set, keeps
+// Windows' longjmp from unwinding them through their unwind tables, which
+// the compiled code need not have. WASI has none: SABLE_CAN_JUMP is 0.
+#if defined(__wasi__)
+#define SABLE_CAN_JUMP 0
+#else
+#define SABLE_CAN_JUMP 1
+#include <setjmp.h>
+typedef jmp_buf PlatformJump;
+#if defined(_WIN32)
+#define PLATFORM_JUMP_SET(place) setjmp(place)
+#define platform_jump_back(place) longjmp(place, 1)
+static inline void platform_jump_ready(PlatformJump place) {
+    ((_JUMP_BUFFER *)place)->Frame = 0;
+}
+#else
+#define PLATFORM_JUMP_SET(place) _setjmp(place)
+#define platform_jump_back(place) _longjmp(place, 1)
+static inline void platform_jump_ready(PlatformJump place) {
+    (void)place;
+}
+#endif
+#endif
+
 // Whether a debugger is attached to the process now (Debugger.isAttached):
 // what Debugger.break() asks before it stops for one.
 bool sable_debugger_attached(void);

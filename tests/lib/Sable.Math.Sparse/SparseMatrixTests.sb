@@ -1,0 +1,298 @@
+module SparseMatrixTests
+
+// SparseMatrix and SparseMatrixBuilder: Vixen's SparseMatrixTests (9 + 1),
+// then the rest of the storage — products, sums, permutations, triangles.
+
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+@test
+fn entriesAreSortedByColumnWhateverOrderTheyArrivedIn() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 2, columnCount: 4)
+    builder.add(0, 3, 1)
+    builder.add(1, 0, 2)
+    builder.add(0, 1, 3)
+    builder.add(0, 0, 4)
+    builder.add(1, 3, 5)
+    let matrix = builder.build()
+    assertEqual(matrix.rowStart, [0, 3, 5])
+    assertEqual(matrix.columnIndex, [0, 1, 3, 0, 3])
+    assertEqual(matrix.value, [4, 3, 1, 2, 5])
+}
+
+@test
+fn duplicatesAccumulate() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 1, columnCount: 2)
+    builder.add(0, 1, 0.5)
+    builder.add(0, 0, 1)
+    builder.add(0, 1, 0.25)
+    builder.add(0, 1, 0.125)
+    let matrix = builder.build()
+    assertEqual(matrix.nonZeroCount, 2)
+    assertEqual(matrix[0, 0], 1)
+    assertEqual(matrix[0, 1], 0.875)
+}
+
+@test
+fn duplicatesAccumulateInTheOrderTheyWereAdded() {
+    let tiny = 1e-16
+    var forward = SparseMatrixBuilder<F64>(rowCount: 1, columnCount: 1)
+    forward.add(0, 0, 1)
+    forward.add(0, 0, tiny)
+    forward.add(0, 0, tiny)
+    var reverse = SparseMatrixBuilder<F64>(rowCount: 1, columnCount: 1)
+    reverse.add(0, 0, tiny)
+    reverse.add(0, 0, tiny)
+    reverse.add(0, 0, 1)
+    assertEqual(forward.build()[0, 0], 1)
+    assertEqual(reverse.build()[0, 0], (1.0).nextUp)
+}
+
+@test
+fn anEmptyRowStoresNothingAndMultipliesToZero() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 3, columnCount: 3)
+    builder.add(0, 0, 2)
+    builder.add(2, 2, 3)
+    let matrix = builder.build()
+    assertEqual(matrix.rowStart[1], matrix.rowStart[2])
+    assertEqual(matrix.diagonal(1), 0)
+    assertEqual(matrix.rowMagnitude(1), 0)
+    assertEqual(product(matrix, [1, 1, 1]), [2, 0, 3])
+}
+
+@test
+fn anExplicitZeroSurvivesAsAStoredEntry() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 1, columnCount: 2)
+    builder.add(0, 0, 0)
+    builder.add(0, 1, 1)
+    let matrix = builder.build()
+    assertEqual(matrix.nonZeroCount, 2)
+    assertEqual(matrix.columnIndex, [0, 1])
+}
+
+@test
+fn aMatrixWithNoRowsBuilds() {
+    let matrix = SparseMatrixBuilder<F64>(rowCount: 0, columnCount: 0).build()
+    assertEqual(matrix.rowCount, 0)
+    assertEqual(matrix.nonZeroCount, 0)
+    expect(matrix.isSquare)
+}
+
+@test
+fn theTransposeSwapsTheShapeAndKeepsTheOrdering() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 2, columnCount: 3)
+    builder.add(0, 0, 1)
+    builder.add(0, 2, 2)
+    builder.add(1, 1, 3)
+    let transpose = builder.build().transposed()
+    assertEqual(transpose.rowCount, 3)
+    assertEqual(transpose.columnCount, 2)
+    assertEqual(transpose.rowStart, [0, 1, 2, 3])
+    assertEqual(transpose.columnIndex, [0, 1, 0])
+    assertEqual(transpose.value, [1, 3, 2])
+}
+
+@test
+fn multiplyingByTheTransposeIsTheOtherProduct() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 3, columnCount: 2)
+    builder.add(0, 0, 1)
+    builder.add(0, 1, 1)
+    builder.add(1, 0, 1)
+    builder.add(1, 1, 2)
+    builder.add(2, 0, 1)
+    builder.add(2, 1, 3)
+    assertEqual(product(builder.build().transposed(), [1, 2, 2]), [5, 11])
+}
+
+@test(arguments: [(-1, 0), (0, -1), (2, 0), (0, 3)])
+fn anEntryOutsideTheShapeTraps(_ row: Int, _ column: Int) {
+    expectPanic("outside a matrix") {
+        var builder = SparseMatrixBuilder<F64>(rowCount: 2, columnCount: 3)
+        builder.add(row, column, 1)
+    }
+}
+
+@test
+fn aVectorOfTheWrongLengthTraps() {
+    let matrix = poisson(3)
+    expectPanic("a vector of 8") {
+        var y = F64[>..](repeating: 0, count: 9)
+        matrix.multiply(F64[>..](repeating: 0, count: 8), into: &y)
+    }
+
+    expectPanic("a destination of 8") {
+        var y = F64[>..](repeating: 0, count: 8)
+        matrix.multiply(F64[>..](repeating: 0, count: 9), into: &y)
+    }
+}
+
+@test
+fn theBuilderKeepsItsTripletsAndCanBuildAgain() {
+    var builder = SparseMatrixBuilder<F64>(rowCount: 2, columnCount: 2)
+    builder.reserveCapacity(3)
+    builder.add(1, 0, 2)
+    builder.add(0, 1, 3)
+    builder.add(1, 0, 4)
+    assertEqual(builder.tripletCount, 3)
+    assertEqual(builder.rows, [1, 0, 1])
+    assertEqual(builder.columns, [0, 1, 0])
+    assertEqual(builder.values, [2, 3, 4])
+    assertEqual(builder.build(), builder.build())
+    assertEqual(builder.build().toDense(), [0, 3, 6, 0])
+}
+
+@test
+fn arraysThatKeepTheInvariantAreWrapped() {
+    let a = SparseMatrix<F64>(rowCount: 2, columnCount: 3, rowStart: [0, 2, 3], columnIndex: [0, 2, 1], value: [1, 2, 3])
+    assertEqual(a.toDense(), [1, 0, 2, 0, 3, 0])
+    expect(!a.isSquare)
+}
+
+@test(arguments: [
+    ([0, 2, 3], [2, 0, 1]),
+    ([0, 2, 3], [0, 0, 1]),
+    ([0, 2, 3], [0, 3, 1]),
+    ([1, 2, 3], [0, 1, 1]),
+    ([0, 2], [0, 1]),
+])
+fn arraysThatBreakTheInvariantTrap(_ starts: Int[>..], _ columns: Int[>..]) {
+    expectPanic() {
+        _ = SparseMatrix<F64>(rowCount: 2, columnCount: 3, rowStart: starts, columnIndex: columns, value: F64[>..](repeating: 1, count: columns.count))
+    }
+}
+
+@test
+fn readingOutsideTheMatrixTraps() {
+    let a = SparseMatrix<F64>.identity(2)
+    expectPanic("outside a matrix") { _ = a[2, 0] }
+}
+
+@test
+fn theIdentityAndADiagonalMultiplyAsTheyShould() {
+    let x: F64[>..] = [1, -2, 3]
+    assertEqual(product(SparseMatrix<F64>.identity(3), x), x)
+    assertEqual(product(SparseMatrix<F64>(diagonal: [2, 0, -1]), x), [2, 0, -3])
+    assertEqual(SparseMatrix<F64>(diagonal: [2, 0, -1]).diagonal(), [2, 0, -1])
+}
+
+@test
+fn theDiagonalOfARowPastTheColumnsIsZero() {
+    let tall = SparseMatrix<F64>(rows: 3, columns: 2, dense: [1, 0, 0, 2, 5, 5])
+    assertEqual(tall.diagonal(), [1, 2, 0])
+}
+
+@test
+fn aProductIsTheSameBitsOnAnyNumberOfThreads() {
+    let a = poisson(96)
+    require(a.rowCount >= SparseMatrix<F64>.parallelThreshold, "the parallel path is reached")
+    let x = smoothRight(a.columnCount)
+    let serial = product(a, x)
+    for degree in [0, 1, 2, 4, 16] {
+        for grain in [0, 1, 37, 512] {
+            var y = F64[>..](repeating: 0, count: a.rowCount)
+            a.multiply(x, into: &y, degree: degree, grain: grain)
+            assertSameBits(y, serial)
+        }
+    }
+}
+
+@test
+fn sumsAndDifferencesMergeThePatterns() {
+    let a = SparseMatrix<F64>(rows: 2, columns: 3, dense: [1, 0, 2, 0, 0, 3])
+    let b = SparseMatrix<F64>(rows: 2, columns: 3, dense: [0, 4, 2, 5, 0, 0])
+    assertEqual((a + b).toDense(), [1, 4, 4, 5, 0, 3])
+    assertEqual((a - b).toDense(), [1, -4, 0, -5, 0, 3])
+    // A difference that cancels keeps its entry.
+    assertEqual((a - b).nonZeroCount, 5)
+    expectPanic("matrices of") { _ = a + SparseMatrix<F64>.identity(2) }
+}
+
+@test
+fn productsMatchTheDenseProduct() {
+    var random = SeededRandomNumberGenerator(seed: 564)
+    for _ in 0..<20 {
+        let m = 1 + Int(random.next(upperBound: U64(6)))
+        let k = 1 + Int(random.next(upperBound: U64(6)))
+        let n = 1 + Int(random.next(upperBound: U64(6)))
+        var left = randomVector(&random, m * k, -2, 2)
+        var right = randomVector(&random, k * n, -2, 2)
+        for i in 0..<left.count {
+            if left[i].abs() < 1 {
+                left[i] = 0
+            }
+        }
+
+        for i in 0..<right.count {
+            if right[i].abs() < 1 {
+                right[i] = 0
+            }
+        }
+
+        let product = SparseMatrix<F64>(rows: m, columns: k, dense: left) * SparseMatrix<F64>(rows: k, columns: n, dense: right)
+        let dense = product.toDense()
+        for i in 0..<m {
+            for j in 0..<n {
+                var sum = 0.0
+                for p in 0..<k {
+                    sum = sum + left[i * k + p] * right[p * n + j]
+                }
+
+                assertNear(dense[i * n + j], sum, 1e-12)
+            }
+        }
+    }
+
+    expectPanic("a product of") { _ = SparseMatrix<F64>.identity(2) * SparseMatrix<F64>.identity(3) }
+}
+
+@test
+fn theNormalMatrixIsSymmetric() {
+    let a = rectangular(40, 15)
+    let normal = a.transposed() * a
+    expect(normal.isSymmetric(tolerance: 1e-15))
+    expect(normal.isSquare && normal.rowCount == 15)
+    expect((a * a.transposed()).isSymmetric(tolerance: 1e-15))
+}
+
+@test
+fn symmetryIsDecidedEntryByEntry() {
+    expect(poisson(4).isSymmetric())
+    expect(!rectangular(4, 3).isSymmetric())
+    let skewed = SparseMatrix<F64>(rows: 2, columns: 2, dense: [1, 1, 1 + 1e-10, 1])
+    expect(!skewed.isSymmetric())
+    expect(skewed.isSymmetric(tolerance: 1e-9))
+}
+
+@test
+fn permutingMovesEveryEntryAndUndoesItself() {
+    let a = SparseMatrix<F64>(rows: 3, columns: 3, dense: [1, 2, 0, 0, 3, 4, 5, 0, 6])
+    let order: Int[>..] = [2, 0, 1]
+    let moved = a.permuted(rows: order, columns: [1, 2, 0])
+    for i in 0..<3 {
+        for j in 0..<3 {
+            assertEqual(moved[i, j], a[order[i], [1, 2, 0][j]])
+        }
+    }
+
+    let symmetric = a.permuted(symmetric: order)
+    assertEqual(symmetric.permuted(symmetric: [1, 2, 0]), a)
+    expectPanic("is not a permutation") { _ = a.permuted(symmetric: [0, 0, 1]) }
+}
+
+@test
+fn trianglesKeepTheirSideOfTheDiagonal() {
+    let a = SparseMatrix<F64>(rows: 3, columns: 3, dense: [1, 2, 3, 4, 5, 6, 7, 8, 9])
+    assertEqual(a.lowerTriangle().toDense(), [1, 0, 0, 4, 5, 0, 7, 8, 9])
+    assertEqual(a.upperTriangle().toDense(), [1, 2, 3, 0, 5, 6, 0, 0, 9])
+    assertEqual(a.lowerTriangle(offset: -1).toDense(), [0, 0, 0, 4, 0, 0, 7, 8, 0])
+    assertEqual(a.upperTriangle(offset: 1).toDense(), [1, 2, 3, 4, 5, 6, 0, 8, 9])
+    assertEqual(a.lowerTriangle(offset: -1) + SparseMatrix<F64>(diagonal: a.diagonal()) + a.upperTriangle(offset: -1), a)
+}
+
+@test
+fn scalingKeepsThePattern() {
+    let a = poisson(3).scaled(by: 0)
+    assertEqual(a.nonZeroCount, poisson(3).nonZeroCount)
+    assertEqual(poisson(2).scaled(by: 2).toDense(), poisson(2, scale: 2).toDense())
+}

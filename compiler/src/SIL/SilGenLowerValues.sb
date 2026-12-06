@@ -1,0 +1,1005 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs, lines 10438-11284 of FunctionLowering (the
+// "Expressions" section, first part of what is left of it): casts decided
+// where the instance is known, error casts, type tests, numeric
+// conversions, ranges, records, union cases, gathered arguments, array
+// literals, subscripts and their witnesses, '?.' chains and stores
+// through them, '??', Bools made by branching, and string '+' chains
+// flattened. The operators, comparisons, 'match', 'if' and 'try' as
+// values are in SilGenLowerOperators.sb.
+//
+// What the C# writes as a static of FunctionLowering is a static here,
+// called as 'FunctionLowering.x'; a static of SilGen, as 'SilGen.x'.
+//
+// Not ported here: nothing is left as TODO(#496) in this part.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension FunctionLowering {
+    /// True for a type parameter that this instance makes a type whose
+    /// values carry nothing of what they are — not an object, an
+    /// existential or a union — so a cast of one is decided here.
+    fn isKnownHere(_ type: TypeSymbol) -> Bool {
+        guard type is TypeParameterSymbol else {
+            return false
+        }
+
+        let known = sub(type)
+        if known is TypeParameterSymbol || known is ExistentialTypeSymbol || known is OptionalTypeSymbol {
+            return false
+        }
+
+        return known.typeKind != .Class && known.typeKind != .Actor && StructuralUnionTypeSymbol.of(known) == none
+    }
+
+    /// Whether two types are one in this instance. An instance is made
+    /// once for each lowered type, and every kind of array lowers to one,
+    /// so the answer is the same for all of them: one instance serves an S
+    /// that is 'Int[]' and one that is 'Int[>..]'.
+    fn isSameHere(_ type: TypeSymbol, _ other: TypeSymbol) -> Bool {
+        if sub(type).equals(sub(other)) {
+            return true
+        }
+
+        guard let lowered = lowerType(type), let otherLowered = lowerType(other) else {
+            return false
+        }
+
+        return lowered == otherLowered
+    }
+
+    /// 'elements as? Element[>..]' for an S this instance makes a known
+    /// type: the value itself when S is that type, none — or for 'as!', a
+    /// trap — when it is not.
+    fn knownCast(_ conversion: BoundConversion) -> SilValue? {
+        let optional = SilGen.givesOptional(conversion, sub(conversion.type))
+        let targetSymbol = SilGen.asked(conversion, sub(conversion.type))
+        guard let resultType = lowerType(conversion.type) else {
+            return none
+        }
+
+        // 'value as? any Named': whether the type conforms is known now too.
+        if let wanted = castTarget(targetSymbol) as? ExistentialTypeSymbol, Conversions.satisfies(sub(conversion.operand.type), wanted.constraint) {
+            guard let held = expression(BoundConversion(conversion.syntax, wanted, conversion.operand, .Existential)) else {
+                return none
+            }
+
+            if optional {
+                let result = resultType as! EnumType
+                return emit(EnumInst(result, result.caseIndex("Some"), FunctionLowering.carried(held)))
+            }
+
+            return held
+        }
+
+        guard let value = expression(conversion.operand) else {
+            return none
+        }
+
+        let same = isSameHere(conversion.operand.type, targetSymbol)
+        if optional {
+            let result = resultType as! EnumType
+            if same {
+                return emit(EnumInst(result, result.caseIndex("Some"), FunctionLowering.carried(owned(value))))
+            }
+
+            destroy(value)
+            return emit(EnumInst(result, result.caseIndex("None"), none))
+        }
+
+        if same {
+            return value
+        }
+
+        destroy(value)
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "cast to '\(targetSymbol.toDisplayString())' failed"))
+        jump(UnreachableInst())
+
+        // Never reached: a block nothing branches to, dropped with what uses it.
+        let unreached = function.addBlock()
+        current = unreached
+        return unreached.addArgument(resultType)
+    }
+
+    /// 'error as? IoError' and 'error as! IoError' of an 'any Error': what
+    /// 'match error { case let e as IoError => e; default => none }' gives,
+    /// and, for 'as!', unwrapped.
+    fn errorCast(_ conversion: BoundConversion) -> SilValue? {
+        let optional = SilGen.givesOptional(conversion, sub(conversion.type)) ? sub(conversion.type) as! OptionalTypeSymbol : OptionalTypeSymbol(sub(conversion.type))
+        let at = conversion.syntax
+        let local = LocalSymbol("$error", core.unit, none, false)
+        let underlying = optional.underlyingType
+        local.typeResolver = { underlying }
+        let matched = BoundMatch(at, optional, conversion.operand, [
+            BoundMatchArm(at, [BoundTypeTestPattern(at, conversion.operand.type, optional.underlyingType, local)], none,
+                BoundConversion(at, optional, BoundLocalAccess(at, local), .OptionalWrap)),
+            BoundMatchArm(at, [], none, BoundLiteral(at, optional, none)),
+        ])
+        return SilGen.givesOptional(conversion, conversion.type)
+            ? expression(matched)
+            : expression(BoundConversion(at, optional.underlyingType, matched, .Explicit))
+    }
+
+    /// 'x is Dog': whether the object is of the class, or a subclass of it.
+    fn typeTest(_ test: BoundTypeTest) -> SilValue? {
+        // 'x is Named' of a value only its metadata knows: its dynamic type asked.
+        if isOpaqueHere(test.operand.type), let operandMetadata = metadataOf(sub(test.operand.type)), let wantedType = lowerType(castTarget(test.testedType)) {
+            guard let opaqueValue = borrow(test.operand) else {
+                return none
+            }
+
+            let dynamicType = emit(BuiltinInst("opaque_type", SilType.metadata, [opaqueValue, operandMetadata]))
+            let isSubtype = emit(BuiltinInst("metadata_is_subtype", SilType.bool, [dynamicType, emit(MetadataInst(wantedType))]))
+            end(opaqueValue)
+            return isSubtype
+        }
+
+        // 't is any P.Type': whether the type conforms.
+        if let testedExistential = sub(test.testedType) as? ExistentialTypeSymbol, let conformed = testedExistential.metatypeOf, let operandType = lowerType(test.operand.type), operandType == SilType.metadata {
+            guard let asked = lowerType(ExistentialTypeSymbol(conformed)), let type = expression(test.operand) else {
+                return none
+            }
+
+            return emit(BuiltinInst("metadata_is_subtype", SilType.bool, [type, emit(MetadataInst(asked))]))
+        }
+
+        // A value already known to be of the type: a union's binding that an
+        // earlier test, failing, narrowed down to this one case.
+        if sub(test.operand.type).equals(sub(test.testedType)) {
+            return emit(IntegerLiteralInst(SilType.bool, 1))
+        }
+
+        // 'elements is Int[>..]' for an S this instance makes a known type:
+        // whether it is that one, known now. (The operand is still evaluated,
+        // for what it does.)
+        if isKnownHere(test.operand.type) && !(castTarget(test.testedType) is ExistentialTypeSymbol) {
+            guard let evaluated = expression(test.operand) else {
+                return none
+            }
+
+            destroy(evaluated)
+            return emit(IntegerLiteralInst(SilType.bool, isSameHere(test.operand.type, test.testedType) ? 1 : 0))
+        }
+
+        // 'shape is Square', 'shape is Named': whether the cast would succeed.
+        if isExistential(test.operand.type) {
+            return existentialTest(test)
+        }
+
+        // 'circle is Named' of a value whose type is known: whether the type
+        // conforms, which is known now. (The operand is still evaluated, for
+        // what it does.)
+        let operandHere = sub(test.operand.type)
+        if let wanted = castTarget(test.testedType) as? ExistentialTypeSymbol, !(operandHere is ExistentialTypeSymbol), !(operandHere is TypeParameterSymbol),
+            operandHere.typeKind != .Class, operandHere.typeKind != .Actor {
+            guard let evaluated = expression(test.operand) else {
+                return none
+            }
+
+            destroy(evaluated)
+            return emit(IntegerLiteralInst(SilType.bool, Conversions.satisfies(operandHere, wanted.constraint) ? 1 : 0))
+        }
+
+        if let unionType = StructuralUnionTypeSymbol.of(operandHere) {
+            return unionTypeTest(test, unionType)
+        }
+
+        // 'animal is Named': asked of the conformance registry, which the
+        // object's class's metadata, and its superclasses', carry.
+        if let wantedProtocols = castTarget(test.testedType) as? ExistentialTypeSymbol, let protocols = SilGen.existentialProtocols(wantedProtocols.constraint), protocols.count > 0,
+            operandHere.typeKind == .Class || operandHere.typeKind == .Actor {
+            guard let reference = borrow(test.operand), reference.type is ClassType else {
+                return none
+            }
+
+            var names: String[>..] = []
+            for protocolType in protocols {
+                names.append(SilGen.qualifiedName(protocolType))
+            }
+
+            let conforms = emit(BuiltinInst("class_conforms:\(names.joined(separator: "&"))", SilType.bool, [reference]))
+            end(reference)
+            return conforms
+        }
+
+        // 'error is CancellationError': whether an 'any Error' boxes one.
+        if let errorType = lowerType(test.operand.type), errorType == generator.anyErrorType(), !(castTarget(test.testedType) is ExistentialTypeSymbol), let boxed = lowerType(test.testedType) {
+            guard let error = borrow(test.operand) else {
+                return none
+            }
+
+            let boxes = emit(BuiltinInst("class_is:\(generator.errorBox(boxed).name)", SilType.bool, [error]))
+            end(error)
+            return boxes
+        }
+
+        guard let target = lowerType(test.testedType) as? ClassType, let value = borrow(test.operand), value.type is ClassType else {
+            return missing(test, "'is \(test.testedType.toDisplayString())' on '\(test.operand.type.toDisplayString())'")
+        }
+
+        let isA = emit(BuiltinInst("class_is:\(target.name)", SilType.bool, [value]))
+        end(value)
+        return isA
+    }
+
+    fn numericConversion(_ conversion: BoundConversion) -> SilValue? {
+        guard var value = expression(conversion.operand), let target = lowerType(conversion.type) else {
+            return none
+        }
+
+        // 'Status.Closed as U8': the integer the case is; '9 as Status': the
+        // case that integer is, or a trap.
+        if value.type is EnumType, let from = sub(conversion.operand.type) as? NamedTypeSymbol, from.typeKind == .Enum {
+            guard let fromRaw = lowerType(generator.compilation.enumRawType(from)) else {
+                return none
+            }
+
+            value = rawValue(value, from, fromRaw)
+            if value.type == target {
+                return value
+            }
+        } else if let targetEnum = target as? EnumType, let to = sub(conversion.type) as? NamedTypeSymbol, to.typeKind == .Enum {
+            guard let toRaw = lowerType(generator.compilation.enumRawType(to)) else {
+                return none
+            }
+
+            if value.type != toRaw {
+                let widen = "convert_\(value.type)_\(toRaw)"
+                if SilBuiltins.find(widen) == none {
+                    return missing(conversion, "the conversion from \(value.type) to \(toRaw)")
+                }
+
+                value = emit(BuiltinInst(widen, toRaw, [value]))
+            }
+
+            return caseOfValue(value, to, targetEnum)
+        }
+
+        if value.type == target {
+            return value
+        }
+
+        // A character converts through its code point, an Int: to an integer
+        // as an Int converts, and from one only when the number is a Unicode
+        // scalar, which 'as' checks and traps on.
+        if value.type == SilType.char && SilType.isInteger(target) {
+            let code = emit(BuiltinInst("char_to_Int", SilType.int, [value]))
+            return target == SilType.int ? code : emit(BuiltinInst("\(conversion.isUnchecked ? "wrap" : "convert")_Int_\(target)", target, [code]))
+        }
+
+        if target == SilType.char && SilType.isInteger(value.type) {
+            let number = value.type == SilType.int ? value : emit(BuiltinInst("convert_\(value.type)_Int", SilType.int, [value]))
+            let scalar = emit(BuiltinInst("char_from_Int", SilType.tuple([SilType.bool, SilType.char]), [number]))
+            let valid = emit(TupleExtractInst(scalar, 0))
+            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", SilType.bool, [valid])), "\(value.type) is not a Unicode scalar, so it is no Char"))
+            return emit(TupleExtractInst(scalar, 1))
+        }
+
+        // 'unchecked as' wraps where 'as' would trap.
+        let name = "\(conversion.isUnchecked ? "wrap" : "convert")_\(value.type)_\(target)"
+        return SilBuiltins.find(name) != none
+            ? emit(BuiltinInst(name, target, [value]))
+            : missing(conversion, "the conversion from \(value.type) to \(target)")
+    }
+
+    /// 'a..<b' or 'a...b' as a value: the Sable.Core struct, built from its
+    /// two bounds.
+    fn rangeValue(_ range: BoundRange) -> SilValue? {
+        guard let structType = lowerType(range.type) as? StructType else {
+            return missing(range, "a range of type '\(sub(range.type).toDisplayString())'")
+        }
+
+        // A one-sided range has a field for the bound it has, and only that.
+        var given: (field: String, value: BoundExpression)[>..] = []
+        if let lowerBound = range.lower {
+            given.append((field: "lowerBound", value: lowerBound))
+        }
+
+        if let upperBound = range.upper {
+            given.append((field: "upperBound", value: upperBound))
+        }
+
+        if given.count != structType.fields.count || given.contains(where: { structType.fieldIndex($0.field) < 0 }) {
+            return missing(range, "a range of type '\(sub(range.type).toDisplayString())'")
+        }
+
+        var givenValues: BoundExpression[>..] = []
+        for g in given {
+            givenValues.append(g.value)
+        }
+
+        guard let bounds = evaluate(givenValues) else {
+            return none
+        }
+
+        var fields = SilValue?[>..](repeating: none, count: structType.fields.count)
+        for i in 0..<given.count {
+            fields[structType.fieldIndex(given[i].field)] = bounds[i]
+        }
+
+        var made: SilValue[>..] = []
+        for field in fields {
+            made.append(field!)
+        }
+
+        return emit(StructInst(structType, made))
+    }
+
+    fn record(_ record: BoundRecordExpression) -> SilValue? {
+        if let inline = lowerType(record.type) as? StructType, inline.isInline {
+            return inlineRecord(record, inline)
+        }
+
+        guard let structType = lowerType(record.type) as? StructType else {
+            return missing(record, "a record of type '\(record.type.toDisplayString())'")
+        }
+
+        var written: BoundExpression[>..] = []
+        for f in record.fields {
+            written.append(f.value)
+        }
+
+        guard let values = evaluate(written) else {
+            return none
+        }
+
+        var fields = SilValue?[>..](repeating: none, count: structType.fields.count)
+        for i in 0..<values.count {
+            fields[structType.fieldIndex(record.fields[i].field.name)] = values[i]
+        }
+
+        // A field the record leaves out takes its initial value, evaluated
+        // after the ones written, as the type's initialisers store it.
+        if fields.contains(where: { $0 == none }), let named = sub(record.type) as? NamedTypeSymbol {
+            let definition = named.originalDefinition
+            for member in definition.members {
+                guard let field = member as? FieldSymbol else {
+                    continue
+                }
+
+                if field.isStatic || field.isComputed || !field.hasInitializer {
+                    continue
+                }
+
+                let index = structType.fieldIndex(field.name)
+                if index < 0 || fields[index] != none {
+                    continue
+                }
+
+                var initialValue: SilValue? = none
+                if let initial = generator.fieldInitializer(field) {
+                    initialValue = asOwner(record.type, { expression(initial) })
+                }
+
+                guard let value = initialValue else {
+                    for made in fields {
+                        if let made = made {
+                            destroy(made)
+                        }
+                    }
+
+                    return none
+                }
+
+                fields[index] = owned(value)
+            }
+        }
+
+        if fields.contains(where: { $0 == none }) {
+            for value in values {
+                destroy(value)
+            }
+
+            return missing(record, "a record that leaves a field to its default")
+        }
+
+        var stored: SilValue[>..] = []
+        for i in 0..<fields.count {
+            let fieldType = structType.fields[i].type
+            stored.append(SilGen.intoField(fieldType, asFunction(fields[i]!, fieldType), { emit($0) }))
+        }
+
+        return emit(StructInst(structType, stored))
+    }
+
+    fn unionCase(_ unionType: TypeSymbol, _ name: String, _ arguments: BoundExpression[>..], _ at: BoundNode) -> SilValue? {
+        guard let enumType = lowerType(unionType) as? EnumType, enumType.caseIndex(name) >= 0 else {
+            return missing(at, "the case '\(name)'")
+        }
+
+        let index = enumType.caseIndex(name)
+        guard var values = evaluate(arguments) else {
+            return none
+        }
+
+        // An indirect case's payload is built as any other, then boxed.
+        let indirect = generator.isIndirect(enumType, index)
+        let payloadType = indirect ? (enumType.cases[index].payload as! ClassType).fields[0].type : enumType.cases[index].payload
+        // A function of the union's type parameters' values is kept in its own convention.
+        for i in 0..<values.count {
+            values[i] = asFunction(values[i], values.count == 1 ? payloadType! : (payloadType as! TupleType).elements[i])
+        }
+
+        var payload: SilValue? = none
+        if values.count == 1 {
+            // One field is the payload itself, even when it is a tuple.
+            payload = values[0]
+        } else if values.count > 1 {
+            payload = emit(TupleInst(payloadType as! TupleType, values))
+        }
+
+        if indirect, let carried = payload {
+            let box = emit(AllocRefInst(enumType.cases[index].payload as! ClassType))
+            _ = emit(StoreInst(owned(carried), emit(RefElementAddrInst(box, 0)), .Assign))
+            payload = box
+        }
+
+        return emit(EnumInst(enumType, index, payload))
+    }
+
+    /// Expressions gathered into a new array: what a variadic parameter
+    /// receives.
+    fn gather(_ type: SilType, _ elements: BoundExpression[>..]) -> SilValue? {
+        // A variadic parameter is a slice: the arguments, gathered into an
+        // array, are the whole of it.
+        if let slice = type as? SliceType {
+            guard let gathered = gather(ArrayType(slice.element), elements) else {
+                return none
+            }
+
+            return wholeSlice(gathered)
+        }
+
+        guard let arrayType = type as? ArrayType else {
+            return none
+        }
+
+        let empty = emit(BuiltinInst("array_empty", arrayType))
+        if elements.isEmpty {
+            return empty
+        }
+
+        let slot = newSlot(arrayType)
+        _ = emit(StoreInst(empty, slot, .Assign))
+        for element in elements {
+            guard let value = expression(element) else {
+                return none
+            }
+
+            _ = emit(BuiltinInst("array_append", SilType.unit, [slot, value]))
+        }
+
+        return emit(LoadInst(slot, .Take))
+    }
+
+    /// '[a, b]': an array made of its elements.
+    fn arrayLiteral(_ array: BoundArray, _ type: TypeSymbol) -> SilValue? {
+        // '[1, 2, 3]' where a slice is wanted: the array, and the whole of it viewed.
+        if lowerType(type) is SliceType {
+            guard let literal = arrayLiteral(array, ArrayTypeSymbol((sub(type) as! ArrayTypeSymbol).elementType, .Grow)) else {
+                return none
+            }
+
+            return wholeSlice(literal)
+        }
+
+        // 'T[k]' and 'T[..k]': the elements held where the array is.
+        if let inline = lowerType(type) as? FixedArrayType {
+            if array.elements.isEmpty && inline.isBounded {
+                return emit(BuiltinInst("array_empty", inline))
+            }
+
+            guard let held = evaluate(array.elements) else {
+                return none
+            }
+
+            var heldTypes: SilType[>..] = []
+            for value in held {
+                heldTypes.append(value.type)
+            }
+
+            if SilBuiltins.resolve("array_literal", heldTypes, inline) == none {
+                for value in held {
+                    destroy(value)
+                }
+
+                return missing(array, "\(held.count) elements for '\(type.toDisplayString())'")
+            }
+
+            var elements: SilValue[>..] = []
+            for value in held {
+                elements.append(owned(value))
+            }
+
+            return emit(BuiltinInst("array_literal", inline, elements))
+        }
+
+        guard let arrayType = lowerType(type) as? ArrayType else {
+            return missing(array, "an array of type '\(type.toDisplayString())'")
+        }
+
+        if array.elements.isEmpty {
+            return emit(BuiltinInst("array_empty", arrayType))
+        }
+
+        // The elements, then the array of them: of numbers, Bools and Chars
+        // every one a literal, a constant, which native code keeps in
+        // read-only memory, made once and never counted (#265); of anything
+        // else, made and filled in one go, in the frame when it does not
+        // escape it (PromoteToStack).
+        guard let values = evaluate(array.elements) else {
+            return none
+        }
+
+        var elements: SilValue[>..] = []
+        for value in values {
+            elements.append(owned(value))
+        }
+
+        return emit(BuiltinInst("array_literal", arrayType, elements))
+    }
+
+    /// A protocol's subscript, used on a T that stands for a known type now:
+    /// that type's own. Any other subscript is itself.
+    ///
+    /// Only a requirement has a witness: a subscript a protocol's extension
+    /// gives, by a FromEnd or a range, is its own getter.
+    fn subscriptWitness(_ subscriptFunction: FunctionSymbol, _ receiver: BoundExpression) -> FunctionSymbol {
+        if let owner = SilGen.ownerOf(subscriptFunction), owner.typeKind == .Protocol, !(subscriptFunction.containingSymbol is ExtensionSymbol),
+            let concrete = sub(receiver.type) as? NamedTypeSymbol, let own = SilGen.implementation(concrete, subscriptFunction), own.functionKind == .Subscript {
+            return own
+        }
+
+        return subscriptFunction
+    }
+
+    /// A protocol's property, used on a T that stands for a known type now:
+    /// that type's own field. None for any other property.
+    fn propertyWitness(_ property: FieldSymbol, _ receiver: BoundExpression) -> FieldSymbol? {
+        guard !property.isStatic, let owner = property.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol,
+            let concrete = sub(receiver.type) as? NamedTypeSymbol, concrete.typeKind != .Protocol else {
+            return none
+        }
+
+        return SilGen.findField(concrete, property.name)
+    }
+
+    /// A protocol's subscript used where Self is now an array: the array's
+    /// own indexing, which needs no subscript.
+    ///
+    /// A subscript a protocol's extension gives, by a FromEnd or a range, is
+    /// a getter like any other, called with Self the array.
+    fn asArrayIndexing(_ index: BoundIndexAccess) -> BoundIndexAccess? {
+        guard let subscriptFunction = index.subscriptFunction, let owner = SilGen.ownerOf(subscriptFunction), owner.typeKind == .Protocol,
+            !(subscriptFunction.containingSymbol is ExtensionSymbol), sub(index.receiver.type) is ArrayTypeSymbol else {
+            return none
+        }
+
+        return BoundIndexAccess(index.syntax, index.type, index.receiver, index.indices)
+    }
+
+    /// A protocol's static property read through a type: the type's own
+    /// property of that name when it is a requirement the type meets;
+    /// otherwise the protocol extension's, or the default the requirement is
+    /// written with, its getter called with Self standing for the type.
+    fn staticPropertyWitness(_ access: BoundFieldAccess, _ on: BoundTypeExpression) -> SilValue? {
+        let property = access.field
+        if !SilGen.isExtensionOnly(property), let concrete = sub(on.referencedType) as? NamedTypeSymbol, concrete.typeKind != .Protocol,
+            let own = FunctionLowering.staticField(concrete, property.name) {
+            // A generic type's, 'Complex<F64>.zero', is the instance for its arguments.
+            let read = BoundFieldAccess(access.syntax, none, own, type: access.type)
+            read.substitution = TypeSubstitution.forType(concrete)
+            return expression(read)
+        }
+
+        // The requirement's own default ('static var kind: String { get => "" }') where no extension gives one.
+        let chosen = SilGen.isExtensionOnly(property) ? property : FunctionLowering.defaultStaticField(property) ?? property
+        guard let getter = generator.getterOf(chosen) else {
+            return missing(access, "'\(property.name)' on '\(sub(on.referencedType).toDisplayString())'")
+        }
+
+        return expression(BoundCall(access.syntax, on, getter, [], type: access.type))
+    }
+
+    /// A type's own static property (not its protocols' defaults), by name.
+    static fn staticField(_ concrete: NamedTypeSymbol, _ name: String) -> FieldSymbol? {
+        var at: NamedTypeSymbol? = concrete.originalDefinition
+        while let type = at {
+            for member in type.members {
+                if let found = member as? FieldSymbol, found.name == name, found.isStatic {
+                    return found
+                }
+            }
+
+            at = SilGen.superclassOf(type)?.originalDefinition
+        }
+
+        return none
+    }
+
+    /// The default an extension of the requirement's protocol gives a static
+    /// property.
+    static fn defaultStaticField(_ requirement: FieldSymbol) -> FieldSymbol? {
+        guard let protocolType = requirement.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol else {
+            return none
+        }
+
+        for member in protocolType.originalDefinition.members {
+            if let f = member as? FieldSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic {
+                return f
+            }
+        }
+
+        return none
+    }
+
+    fn indexRead(_ index: BoundIndexAccess) -> SilValue? {
+        if let arrayIndexing = asArrayIndexing(index) {
+            return indexRead(arrayIndexing)
+        }
+
+        // A type's own subscript: a call to its getter.
+        if var subscriptFunction = index.subscriptFunction {
+            // A protocol's requirement on a type parameter of unspecialised code: through the table it is given.
+            if let owner = subscriptFunction.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
+                let requiredCall = BoundCall(index.syntax, index.receiver, subscriptFunction, index.indices, type: index.type)
+                requiredCall.substitution = index.substitution
+                if let opaqueSelf = opaqueSelf(requiredCall) {
+                    return genericRequirementCall(requiredCall, opaqueSelf)
+                }
+            }
+
+            subscriptFunction = subscriptWitness(subscriptFunction, index.receiver)
+            guard let getter = generator.subscriptGetter(subscriptFunction) else {
+                return missing(index, "indexing '\(index.receiver.type.toDisplayString())'")
+            }
+
+            let call = BoundCall(index.syntax, index.receiver, getter, index.indices, type: index.type)
+            call.substitution = index.substitution
+            return expression(call)
+        }
+
+        if let rangeIndex = slicingRange(index) {
+            return rangeRead(index, rangeIndex)
+        }
+
+        if isInlineArray(index.receiver) {
+            return inlineRead(index)
+        }
+
+        guard sub(index.receiver.type) is ArrayTypeSymbol, index.indices.count == 1 else {
+            return missing(index, "indexing '\(index.receiver.type.toDisplayString())'")
+        }
+
+        let indexExpression = index.indices[0]
+
+        // An array's element, or a slice's: the index is checked against the
+        // slice's own count, not its buffer's.
+        guard let array = borrow(index.receiver), let elementType = ArrayType.elementOf(array.type) else {
+            return none
+        }
+
+        guard let position = expression(indexExpression) else {
+            return none
+        }
+
+        let element = emit(BuiltinInst("array_get", elementType, [array, position]))
+        end(array)
+        return element
+    }
+
+    /// 'xs[1..<3]': the elements in the range, as a slice — a view that
+    /// shares the array's buffer, as 'slice(from:to:)' is, trapping where
+    /// the range is not within the array. A range written in place may leave
+    /// out a bound: the start, or the array's count. A slice of a slice is a
+    /// view of the same buffer, its range within the slice's. An array field
+    /// of an inline struct is viewed whole first, its elements copied out
+    /// (InlineArrayAsSlice).
+    fn rangeRead(_ index: BoundIndexAccess, _ rangeIndex: BoundExpression) -> SilValue? {
+        let inline = isInlineArray(index.receiver)
+        guard let array = inline ? inlineArrayAsSlice(index.receiver) : borrow(index.receiver) else {
+            return none
+        }
+
+        fn done() {
+            if inline {
+                destroy(array)
+            } else {
+                end(array)
+            }
+        }
+
+        guard let elementType = ArrayType.elementOf(array.type), let bounds = rangeBounds(rangeIndex, { emit(BuiltinInst("array_count", SilType.int, [array])) }) else {
+            done()
+            return none
+        }
+
+        let (from, to) = bounds
+        let slice = emit(BuiltinInst("array_slice", SliceType(elementType), [array, from, to]))
+        done()
+        return slice
+    }
+
+    /// A member reached through '?.': the receiver is optional, and the
+    /// member is not the optional's own.
+    fn isChainedThrough(_ receiver: BoundExpression, _ member: Symbol) -> Bool {
+        guard sub(receiver.type) is OptionalTypeSymbol else {
+            return false
+        }
+
+        if let owner = member.containingSymbol as? NamedTypeSymbol, owner.originalDefinition === core.optional {
+            return false
+        }
+
+        return true
+    }
+
+    /// 'x?.call()': the method called on what the optional holds. A mutating
+    /// method of a value is called where the value is, with the chain of
+    /// value fields to it taken apart down to the optional —
+    /// 'o.inner?.items.append(1)' calls 'append' on the 'items' of the
+    /// 'inner' in 'o' — so that what it changes stays there (#487).
+    fn chainedCall(_ chained: BoundExpression, _ call: BoundCall, _ chainedFrom: BoundExpression, _ flatten: Bool) -> SilValue? {
+        fn called(_ receiver: BoundExpression) -> BoundExpression {
+            let made = BoundCall(call.syntax, receiver, call.function, call.arguments, type: call.type)
+            made.substitution = call.substitution
+            return made
+        }
+
+        if !call.function.isMutating {
+            return optionalChain(chained, chainedFrom, { called($0) }, flatten: flatten)
+        }
+
+        var optional = chainedFrom
+        var receiverOf: (BoundExpression) -> BoundExpression = { $0 }
+        while true {
+            guard let field = optional as? BoundFieldAccess, let inner = field.receiver, let reached = field.type as? OptionalTypeSymbol, !field.flattensChain,
+                isChainedThrough(inner, field.field) else {
+                break
+            }
+
+            let outer = receiverOf
+            receiverOf = { through in outer(BoundFieldAccess(field.syntax, through, field.field, type: reached.underlyingType)) }
+            optional = inner
+        }
+
+        let reachedBy = receiverOf
+        return optionalChain(chained, optional, { through in called(reachedBy(through)) }, flatten: flatten, changes: true)
+    }
+
+    /// '?.': the receiver unwrapped into a temporary, the member reached
+    /// through it and its result wrapped; none when the receiver is none.
+    ///
+    /// With 'flatten', what is reached is optional already, and is the
+    /// result as it is.
+    ///
+    /// With 'changes', the member is a mutating method of a value,
+    /// 'h.items?.append(5)': it is called on the optional's payload where it
+    /// is ('enum_payload_addr'), as a store through '?.' is
+    /// (chainedAssignment), so that what it changes stays in the optional
+    /// (#487).
+    fn optionalChain(_ chained: BoundExpression, _ receiver: BoundExpression, _ through: (BoundExpression) -> BoundExpression, flatten: Bool = false, changes: Bool = false) -> SilValue? {
+        let unwrappedType = (sub(receiver.type) as! OptionalTypeSymbol).underlyingType
+        let changesInPlace = changes && !unwrappedType.isReferenceType
+        var borrows: SilValue[>..] = []
+        var place: SilValue? = none
+        var received: SilValue? = none
+        if changesInPlace {
+            place = address(receiver, &borrows)
+            if let at = place {
+                received = emit(LoadInst(at))
+            }
+        } else {
+            received = expression(receiver)
+        }
+
+        guard let value = received, let optional = value.type as? EnumType, let resultType = lowerType(chained.type) as? EnumType else {
+            endAll(borrows)
+            return received == none && changesInPlace ? none : missing(chained, "this '?.'")
+        }
+
+        let someCase = optional.caseIndex("Some")
+        let present = function.addBlock()
+        let payload = FunctionLowering.payload(present, optional.cases[someCase].payload)
+        let absent = function.addBlock()
+        let after = function.addBlock()
+        let result = after.addArgument(resultType)
+        jump(SwitchEnumInst(value, [(caseIndex: someCase, target: present)], absent))
+
+        current = present
+        var reachedThrough: BoundExpression
+        if changesInPlace {
+            destroy(value)
+            reachedThrough = BoundPayloadPlace(receiver.syntax, unwrappedType, place!, someCase)
+        } else {
+            let temporary = LocalSymbol("$chained", core.unit, none, false)
+            slots[temporary] = newSlot(payload.type, "$chained")
+            bindLocal(temporary, payload, chained.syntax, declaration: true)
+            destroy(value)
+            reachedThrough = BoundLocalAccess(receiver.syntax, temporary, narrowed: unwrappedType)
+        }
+
+        if let reached = expression(through(reachedThrough)) {
+            // A member that gives Void makes a Void?, whose 'Some' carries nothing.
+            let resultSome = resultType.caseIndex("Some")
+            branch(after, [flatten ? owned(reached)
+                : emit(EnumInst(resultType, resultSome, resultType.cases[resultSome].payload == none ? none : owned(reached)))])
+        }
+
+        current = absent
+        destroy(value)
+        branch(after, [emit(EnumInst(resultType, resultType.caseIndex("None"), none))])
+
+        current = after
+        endAll(borrows)
+        return result
+    }
+
+    /// 'a.next?.v = 9': when there is a next, its v is stored, and the value
+    /// evaluated only then; when there is none, nothing is. An object is
+    /// written where it is; so is a value, in the optional's payload
+    /// ('enum_payload_addr'), with no copy taken out of it. Used as a value,
+    /// it is what was stored, wrapped, or none when nothing was — or, where
+    /// the chain flattens, what was stored.
+    fn chainedAssignment(_ assignment: BoundAssignment, _ target: BoundFieldAccess, _ chainedFrom: BoundExpression, asValue: Bool = false) -> SilValue? {
+        var resultType: EnumType? = none
+        if asValue {
+            guard let lowered = lowerType(assignment.type) as? EnumType else {
+                return missing(assignment, "the value of this store through '?.'")
+            }
+
+            resultType = lowered
+        }
+
+        let flattens = target.flattensChain
+        let unwrappedType = (sub(chainedFrom.type) as! OptionalTypeSymbol).underlyingType
+        let writesBack = !unwrappedType.isReferenceType
+
+        var borrows: SilValue[>..] = []
+        var place: SilValue? = none
+        var loaded: SilValue? = none
+        if writesBack {
+            place = address(chainedFrom, &borrows)
+            if let at = place {
+                loaded = emit(LoadInst(at))
+            }
+        } else {
+            loaded = expression(chainedFrom)
+        }
+
+        guard let value = loaded, let optional = value.type as? EnumType else {
+            return loaded == none ? none : missing(assignment, "this store through '?.'")
+        }
+
+        let someCase = optional.caseIndex("Some")
+        let present = function.addBlock()
+        let payload = FunctionLowering.payload(present, optional.cases[someCase].payload)
+        let absent = function.addBlock()
+        let after = function.addBlock()
+        var result: SilArgument? = none
+        if let wrapped = resultType {
+            result = after.addArgument(wrapped)
+        }
+
+        jump(SwitchEnumInst(value, [(caseIndex: someCase, target: present)], absent))
+
+        current = present
+        var through: BoundExpression
+        if writesBack {
+            // A value is changed where it is, in the optional's payload.
+            destroy(value)
+            through = BoundPayloadPlace(chainedFrom.syntax, unwrappedType, place!, someCase)
+        } else {
+            let temporary = LocalSymbol("$chained", core.unit, none, true)
+            slots[temporary] = newSlot(payload.type, "$chained")
+            bindLocal(temporary, payload, assignment.syntax, declaration: true)
+            destroy(value)
+            through = BoundLocalAccess(chainedFrom.syntax, temporary, narrowed: unwrappedType)
+        }
+
+        let store = BoundAssignment(assignment.syntax, BoundFieldAccess(target.syntax, through, target.field, type: assignment.value.type), assignment.value)
+        guard let stored = resultType == none ? self.assignment(store) : assignmentValue(store) else {
+            return none
+        }
+
+        if let wrapped = resultType {
+            branch(after, [flattens ? owned(stored) : emit(EnumInst(wrapped, wrapped.caseIndex("Some"), owned(stored)))])
+        } else {
+            destroy(stored)
+            branch(after)
+        }
+
+        current = absent
+        destroy(value)
+        if let wrapped = resultType {
+            branch(after, [emit(EnumInst(wrapped, wrapped.caseIndex("None"), none))])
+        } else {
+            branch(after)
+        }
+
+        current = after
+        endAll(borrows)
+        if let made = result {
+            return made
+        }
+
+        return UnitValue.instance
+    }
+
+    /// 'a ?? b': a's value when there is one; b, evaluated only then, when
+    /// there is not.
+    fn coalesce(_ coalesce: BoundBinaryOperator) -> SilValue? {
+        guard let value = expression(coalesce.left), let optional = value.type as? EnumType, let type = lowerType(coalesce.type) else {
+            return missing(coalesce, "this '??'")
+        }
+
+        let someCase = optional.caseIndex("Some")
+        var decision: SilDecision? = none
+        if let written = BinaryExpressionSyntax.cast(coalesce.syntax) {
+            decision = decide(written.operatorToken.span.start, "??", ["value", "fallback"])
+        }
+
+        let present = mark(function.addBlock(), decision, 0)
+        let payload = FunctionLowering.payload(present, optional.cases[someCase].payload)
+        let absent = mark(function.addBlock(), decision, 1)
+        let after = function.addBlock()
+        let result = after.addArgument(type)
+        jump(SwitchEnumInst(value, [(caseIndex: someCase, target: present)], absent))
+
+        // 'a ?? b' of two optionals is an optional: what the left holds, wrapped again.
+        current = present
+        let unwrapped = owned(payload)
+        destroy(value)
+        branch(after, [type == optional ? emit(EnumInst(optional, someCase, FunctionLowering.carried(unwrapped))) : unwrapped])
+
+        current = absent
+        destroy(value)
+        if let fallback = expression(coalesce.right) {
+            branch(after, [fallback])
+        }
+
+        current = after
+        return result
+    }
+
+    /// A Bool computed by branching: '&&', '||' and '!' as values.
+    fn boolFromBranch(_ condition: BoundExpression) -> SilValue {
+        let whenTrue = function.addBlock()
+        let whenFalse = function.addBlock()
+        let after = function.addBlock()
+        let result = after.addArgument(SilType.bool)
+        self.condition(condition, whenTrue, whenFalse)
+
+        current = whenTrue
+        branch(after, [emit(IntegerLiteralInst(SilType.bool, 1))])
+        current = whenFalse
+        branch(after, [emit(IntegerLiteralInst(SilType.bool, 0))])
+
+        current = after
+        return result
+    }
+
+    /// The built-in '+' of two strings.
+    fn isStringConcat(_ expression: BoundExpression) -> Bool {
+        guard let concat = expression as? BoundBinaryOperator, concat.operatorKind == .Add, concat.method == none else {
+            return false
+        }
+
+        return sub(concat.left.type).equals(core.string) && sub(concat.right.type).equals(core.string)
+    }
+
+    /// The operands of a chain of string '+'s, left to right.
+    fn flatten(_ expression: BoundExpression, _ operands: inout BoundExpression[>..]) {
+        if isStringConcat(expression) {
+            let concat = expression as! BoundBinaryOperator
+            flatten(concat.left, &operands)
+            operands.append(concat.right)
+        } else {
+            operands.append(expression)
+        }
+    }
+}

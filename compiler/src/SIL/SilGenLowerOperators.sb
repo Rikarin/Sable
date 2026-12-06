@@ -1,0 +1,1048 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs, lines 11286-12192 of FunctionLowering (the
+// "Expressions" section, up to "Calls"): the built-in binary and unary
+// operators, comparisons of metatypes, optionals, arrays, plain enums and
+// objects, a plain enum's raw value and name, 'match', 'if' and 'try' as
+// values, and what an expression can throw.
+//
+// What the C# writes as a static of FunctionLowering is a static here,
+// called as 'FunctionLowering.x'; a static of SilGen, as 'SilGen.x'.
+// Names the language keeps for itself are renamed: Match is 'matchValue',
+// Try is 'tryValue', Throws is 'mayThrow'. The C#'s pattern of an optional's
+// enum, '{ Cases: [("Some", { } payload), ("None", null)] }', is
+// 'optionalOf'.
+//
+// Not ported here: nothing is left as TODO(#496) in this part.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension FunctionLowering {
+    fn binary(_ binary: BoundBinaryOperator) -> SilValue? {
+        let comparesEquality = binary.operatorKind == .Equal || binary.operatorKind == .NotEqual
+
+        // 'T.self == Int.self': a metatype's one value is its type, so in this
+        // instance of the code the two are equal or not already. An operand
+        // other than 'X.self' is still evaluated, for what it does.
+        if comparesEquality, let leftMetatype = sub(binary.left.type) as? MetatypeTypeSymbol, let rightMetatype = sub(binary.right.type) as? MetatypeTypeSymbol {
+            // In unspecialised code a type parameter's is known only at run time.
+            if genericMetadata.count > 0 {
+                var parameters: TypeParameterSymbol[>..] = []
+                for (parameter, _) in genericMetadata {
+                    parameters.append(parameter)
+                }
+
+                if SilGen.mentions(leftMetatype.instanceType, parameters) || SilGen.mentions(rightMetatype.instanceType, parameters) {
+                    guard let leftType = expression(binary.left), let rightType = expression(binary.right) else {
+                        return none
+                    }
+
+                    let sameType = emit(BuiltinInst("metadata_equal", SilType.bool, [leftType, rightType]))
+                    return binary.operatorKind == .Equal ? sameType : emit(BuiltinInst("not_Bool", SilType.bool, [sameType]))
+                }
+            }
+
+            // 'T.self' does nothing, and its metadata is not wanted.
+            if !(binary.left is BoundMetatype) && expression(binary.left) == none || !(binary.right is BoundMetatype) && expression(binary.right) == none {
+                return none
+            }
+
+            let same = leftMetatype.instanceType.equals(rightMetatype.instanceType)
+            let equal = binary.operatorKind == .Equal
+            return emit(IntegerLiteralInst(SilType.bool, same == equal ? 1 : 0))
+        }
+
+        // 'x == none': only the case matters, so any optional compares.
+        if comparesEquality, let tested = FunctionLowering.isNone(binary.right) ? binary.left : FunctionLowering.isNone(binary.left) ? binary.right : none {
+            guard let testedValue = borrow(tested), let testedType = testedValue.type as? EnumType else {
+                return missing(binary, "this comparison with 'none'")
+            }
+
+            let noneCase = testedType.caseIndex("None")
+            let isNone = function.addBlock()
+            let isSome = function.addBlock()
+            let joined = function.addBlock()
+            let answer = joined.addArgument(SilType.bool)
+            let equal = binary.operatorKind == .Equal
+            jump(SwitchEnumInst(testedValue, [(caseIndex: noneCase, target: isNone)], isSome))
+            current = isNone
+            branch(joined, [emit(IntegerLiteralInst(SilType.bool, equal ? 1 : 0))])
+            current = isSome
+            branch(joined, [emit(IntegerLiteralInst(SilType.bool, equal ? 0 : 1))])
+            current = joined
+            end(testedValue)
+            return answer
+        }
+
+        // '(a, b) == (c, d)': the tuples given to the comparison bound over
+        // them, which compares element by element.
+        if let byElement = binary.structural, sub(binary.left.type) is TupleTypeSymbol {
+            guard let leftTuple = expression(binary.left) else {
+                return none
+            }
+
+            bindLocal(byElement.left, leftTuple, binary.syntax, declaration: true)
+            guard let rightTuple = expression(binary.right) else {
+                return none
+            }
+
+            bindLocal(byElement.right, rightTuple, binary.syntax, declaration: true)
+            guard let same = expression(byElement.equal) else {
+                return none
+            }
+
+            return binary.operatorKind == .Equal ? same : emit(BuiltinInst("not_Bool", SilType.bool, [same]))
+        }
+
+        // '[1, 2] == [1, 2]': as many elements, each equal to the other's.
+        if let byIndex = binary.structural, sub(binary.left.type) is ArrayTypeSymbol {
+            guard let leftArray = borrow(binary.left) else {
+                return none
+            }
+
+            guard let rightArray = borrow(binary.right) else {
+                end(leftArray)
+                return none
+            }
+
+            let same = arrayEquals(leftArray, rightArray, byIndex, binary)
+            end(rightArray)
+            end(leftArray)
+            guard let compared = same else {
+                return none
+            }
+
+            return binary.operatorKind == .Equal ? compared : emit(BuiltinInst("not_Bool", SilType.bool, [compared]))
+        }
+
+        // 'a + b + c' on strings: one string of the three, not one for each '+'.
+        if isStringConcat(binary) && isStringConcat(binary.left) {
+            var operands: BoundExpression[>..] = []
+            flatten(binary, &operands)
+            var pieces: SilValue[>..] = []
+            for operand in operands {
+                guard let piece = borrow(operand) else {
+                    var i = pieces.count - 1
+                    while i >= 0 {
+                        end(pieces[i])
+                        i -= 1
+                    }
+
+                    return none
+                }
+
+                pieces.append(piece)
+            }
+
+            return joined(pieces)
+        }
+
+        guard var left = borrow(binary.left) else {
+            return none
+        }
+
+        guard var right = borrow(binary.right) else {
+            end(left)
+            return none
+        }
+
+        // An optional compared with a plain value: the value, wrapped.
+        if comparesEquality {
+            if let leftOptional = FunctionLowering.optionalOf(left.type), right.type == leftOptional.payload {
+                right = hold(wrapped(leftOptional.optional, right))
+            } else if let rightOptional = FunctionLowering.optionalOf(right.type), left.type == rightOptional.payload {
+                // Left was borrowed first; keep the temporaries in order.
+                _ = unhold(right)
+                left = wrapped(rightOptional.optional, left)
+                _ = hold(left)
+                _ = hold(right)
+            }
+        }
+
+        // Optionals compare equal when both are none, or both hold equal values.
+        if comparesEquality, let leftOptional = FunctionLowering.optionalOf(left.type), right.type == left.type {
+            let equal = optionalEquals(leftOptional.optional, leftOptional.payload, left, right, binary, byPayload: binary.structural)
+            end(right)
+            end(left)
+            guard let compared = equal else {
+                return none
+            }
+
+            return binary.operatorKind == .Equal ? compared : emit(BuiltinInst("not_Bool", SilType.bool, [compared]))
+        }
+
+        // An enum with no payloads and no '==' of its own is equal to another
+        // when the two are the same case.
+        if comparesEquality && FunctionLowering.isPayloadFree(left.type) && right.type == left.type {
+            let compared = sameCase(left, right, binary.operatorKind == .Equal)
+            end(right)
+            end(left)
+            return compared
+        }
+
+        // 'a === b': the one object, whatever class each is seen as.
+        if (binary.operatorKind == .ReferenceEqual || binary.operatorKind == .ReferenceNotEqual)
+            && FunctionLowering.isIdentityOperand(left.type) && FunctionLowering.isIdentityOperand(right.type) {
+            let same = identical(left, right)
+            end(right)
+            end(left)
+            return binary.operatorKind == .ReferenceEqual ? same : emit(BuiltinInst("not_Bool", SilType.bool, [same]))
+        }
+
+        let op: String? = match binary.operatorKind {
+            case .Add                => left.type == SilType.string ? "string_concat" : "add"
+            case .Subtract           => "sub"
+            case .Multiply           => "mul"
+            case .Divide             => "div"
+            case .Remainder          => "rem"
+            case .And                => "and"
+            case .Or                 => "or"
+            case .ExclusiveOr        => "xor"
+            case .LeftShift          => "shl"
+            case .RightShift         => "shr"
+            case .Equal              => "cmp_eq"
+            case .NotEqual           => "cmp_ne"
+            case .LessThan           => "cmp_lt"
+            case .LessThanOrEqual    => "cmp_le"
+            case .GreaterThan        => "cmp_gt"
+            case .GreaterThanOrEqual => "cmp_ge"
+            default                  => none
+        }
+
+        // A shift takes its amount as any integer (Binder.ResultTypeOf), and
+        // the instruction as the shifted value's type: converted, an amount
+        // that does not fit traps, as one out of range does.
+        if (op == "shl" || op == "shr") && left.type != right.type && SilBuiltins.find("convert_\(right.type)_\(left.type)") != none {
+            let amount = emit(BuiltinInst("convert_\(right.type)_\(left.type)", left.type, [right]))
+            end(right)
+            right = amount
+        }
+
+        var name: String? = op
+        if let known = op, known != "string_concat" {
+            name = "\(known)_\(left.type)"
+        }
+
+        guard let builtin = name, let signature = SilBuiltins.find(builtin), left.type == right.type else {
+            end(right)
+            end(left)
+            return missing(binary, "the operator in '\(FunctionLowering.describe(binary.syntax))' on '\(binary.left.type.toDisplayString())'")
+        }
+
+        let result = emit(BuiltinInst(builtin, signature.result, [left, right]))
+        end(right)
+        end(left)
+        return result
+    }
+
+    /// An optional's enum, and what its 'Some' holds: the C#'s pattern
+    /// 'EnumType { Cases: [("Some", { } payload), ("None", null)] }'.
+    static fn optionalOf(_ type: SilType) -> (optional: EnumType, payload: SilType)? {
+        guard let optional = type as? EnumType, optional.cases.count == 2, optional.cases[0].name == "Some", optional.cases[1].name == "None", optional.cases[1].payload == none else {
+            return none
+        }
+
+        guard let payload = optional.cases[0].payload else {
+            return none
+        }
+
+        return (optional: optional, payload: payload)
+    }
+
+    static fn isPayloadFree(_ type: SilType) -> Bool {
+        guard let enumType = type as? EnumType, enumType.cases.count > 0 else {
+            return false
+        }
+
+        return enumType.cases.allSatisfy({ $0.payload == none })
+    }
+
+    /// Whether two payload-free enum values are the same case (or, with
+    /// 'equal' false, different ones).
+    fn sameCase(_ left: SilValue, _ right: SilValue, _ equal: Bool) -> SilValue {
+        let enumType = left.type as! EnumType
+        let first = caseNumber(left, enumType)
+        let second = caseNumber(right, enumType)
+        return emit(BuiltinInst(equal ? "cmp_eq_Int" : "cmp_ne_Int", SilType.bool, [first, second]))
+    }
+
+    /// A plain enum's value as the integer its case is: one block per case,
+    /// joined.
+    fn rawValue(_ value: SilValue, _ enumSymbol: NamedTypeSymbol, _ raw: SilType) -> SilValue {
+        var cases: EnumCaseSymbol[>..] = []
+        for member in enumSymbol.originalDefinition.members {
+            if let enumCase = member as? EnumCaseSymbol {
+                cases.append(enumCase)
+            }
+        }
+
+        return byCase(value, value.type as! EnumType, raw, { i in emit(IntegerLiteralInst(raw, Int(cases[i].rawValue))) })
+    }
+
+    /// A plain enum's value as its case's name.
+    fn caseName(_ value: SilValue, _ type: EnumType) -> SilValue => byCase(value, type, SilType.string, { i in emit(StringLiteralInst(type.cases[i].name)) })
+
+    /// One value for each case of a payload-free enum: a block per case,
+    /// joined.
+    fn byCase(_ value: SilValue, _ type: EnumType, _ result: SilType, _ make: (Int) -> SilValue) -> SilValue {
+        let joined = function.addBlock()
+        let made = joined.addArgument(result)
+        var targets: (caseIndex: Int, target: SilBlock)[>..] = []
+        for i in 0..<type.cases.count {
+            targets.append((caseIndex: i, target: function.addBlock()))
+        }
+
+        jump(SwitchEnumInst(value, targets, none))
+        for target in targets {
+            current = target.target
+            branch(joined, [make(target.caseIndex)])
+        }
+
+        current = joined
+        return made
+    }
+
+    /// The case an integer is, compared with each case's value in turn; one
+    /// that is no case's traps, as an unwrapped none does.
+    fn caseOfValue(_ raw: SilValue, _ enumSymbol: NamedTypeSymbol, _ type: EnumType) -> SilValue? {
+        let compare = "cmp_eq_\(raw.type)"
+        if SilBuiltins.find(compare) == none {
+            return none
+        }
+
+        var cases: EnumCaseSymbol[>..] = []
+        for member in enumSymbol.originalDefinition.members {
+            if let enumCase = member as? EnumCaseSymbol {
+                cases.append(enumCase)
+            }
+        }
+
+        let joined = function.addBlock()
+        let made = joined.addArgument(type)
+        for enumCase in cases {
+            let found = function.addBlock()
+            let next = function.addBlock()
+            let same = emit(BuiltinInst(compare, SilType.bool, [raw, emit(IntegerLiteralInst(raw.type, Int(enumCase.rawValue)))]))
+            jump(CondBranchInst(same, found, [], next, []))
+            current = found
+            branch(joined, [emit(EnumInst(type, type.caseIndex(enumCase.name), none))])
+            current = next
+        }
+
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "no case of '\(enumSymbol.name)' has this value"))
+        jump(UnreachableInst())
+        current = joined
+        return made
+    }
+
+    /// A '@flags' enum's value as the name of the case it is exactly, or else
+    /// its integer.
+    fn flagsName(_ raw: SilValue, _ flags: NamedTypeSymbol, _ at: BoundNode) -> SilValue? {
+        let compare = "cmp_eq_\(raw.type)"
+        let digits = "string_from_\(raw.type)"
+        if SilBuiltins.find(compare) == none || SilBuiltins.find(digits) == none {
+            return missing(at, "interpolating a value of '\(flags.name)'")
+        }
+
+        let joined = function.addBlock()
+        let made = joined.addArgument(SilType.string)
+        var seen = Set<I64>()
+        for member in flags.originalDefinition.members {
+            guard let flag = member as? EnumCaseSymbol else {
+                continue
+            }
+
+            if !seen.insert(flag.rawValue) {
+                continue
+            }
+
+            let found = function.addBlock()
+            let next = function.addBlock()
+            let same = emit(BuiltinInst(compare, SilType.bool, [raw, emit(IntegerLiteralInst(raw.type, Int(flag.rawValue)))]))
+            jump(CondBranchInst(same, found, [], next, []))
+            current = found
+            branch(joined, [emit(StringLiteralInst(flag.name))])
+            current = next
+        }
+
+        branch(joined, [emit(BuiltinInst(digits, SilType.string, [raw]))])
+        current = joined
+        return made
+    }
+
+    /// Which case a payload-free enum value is, as an Int: one block per
+    /// case, joined.
+    fn caseNumber(_ value: SilValue, _ type: EnumType) -> SilValue {
+        let joined = function.addBlock()
+        let number = joined.addArgument(SilType.int)
+        var targets: (caseIndex: Int, target: SilBlock)[>..] = []
+        for i in 0..<type.cases.count {
+            targets.append((caseIndex: i, target: function.addBlock()))
+        }
+
+        jump(SwitchEnumInst(value, targets, none))
+        for target in targets {
+            current = target.target
+            branch(joined, [emit(IntegerLiteralInst(SilType.int, target.caseIndex))])
+        }
+
+        current = joined
+        return number
+    }
+
+    static fn isNone(_ expression: BoundExpression) -> Bool {
+        if let literal = expression as? BoundLiteral {
+            return literal.value == none
+        }
+
+        if let conversion = expression as? BoundConversion {
+            return FunctionLowering.isNone(conversion.operand)
+        }
+
+        return false
+    }
+
+    /// How many elements it takes for the runtime's comparison of them all
+    /// to be quicker than comparing each: Array+Comparison.sb's
+    /// 'comparedByBits'.
+    static var comparedByBits: Int => 8
+
+    /// Two arrays compared: unequal at once if their counts differ, and
+    /// otherwise element by element, each pair bound to the comparison's
+    /// locals, until one pair differs.
+    fn arrayEquals(_ left: SilValue, _ right: SilValue, _ byIndex: StructuralComparison, _ at: BoundNode) -> SilValue? {
+        guard let element = ArrayType.elementOf(left.type) else {
+            return missing(at, "comparing arrays")
+        }
+
+        let count = emit(BuiltinInst("array_count", SilType.int, [left]))
+        let sameCount = emit(BuiltinInst("cmp_eq_Int", SilType.bool, [count, emit(BuiltinInst("array_count", SilType.int, [right]))]))
+        let header = function.addBlock()
+        let index = header.addArgument(SilType.int)
+        let body = function.addBlock()
+        let after = function.addBlock()
+        let result = after.addArgument(SilType.bool)
+        let differ = emit(IntegerLiteralInst(SilType.bool, 0))
+        if SilBuiltins.comparesByBits(element) {
+            // More than a few elements that are equal when their bits are, as
+            // Array+Comparison.sb's '==' compares them: at once.
+            let sized = function.addBlock()
+            let atOnce = function.addBlock()
+            jump(CondBranchInst(sameCount, sized, [], after, [differ]))
+
+            current = sized
+            let many = emit(BuiltinInst("cmp_ge_Int", SilType.bool, [count, emit(IntegerLiteralInst(SilType.int, FunctionLowering.comparedByBits))]))
+            jump(CondBranchInst(many, atOnce, [], header, [emit(IntegerLiteralInst(SilType.int, 0))]))
+
+            current = atOnce
+            let mismatch = emit(BuiltinInst("array_mismatch", SilType.int, [left, right]))
+            branch(after, [emit(BuiltinInst("cmp_eq_Int", SilType.bool, [mismatch, count]))])
+        } else {
+            jump(CondBranchInst(sameCount, header, [emit(IntegerLiteralInst(SilType.int, 0))], after, [differ]))
+        }
+
+        // Every index looked at, and every element equal: the arrays are.
+        current = header
+        let more = emit(BuiltinInst("cmp_lt_Int", SilType.bool, [index, count]))
+        jump(CondBranchInst(more, body, [], after, [emit(IntegerLiteralInst(SilType.bool, 1))]))
+
+        current = body
+        bindLocal(byIndex.left, emit(BuiltinInst("array_get", element, [left, index])), at.syntax, declaration: true)
+        bindLocal(byIndex.right, emit(BuiltinInst("array_get", element, [right, index])), at.syntax, declaration: true)
+        guard let same = expression(byIndex.equal) else {
+            return none
+        }
+
+        let next = emit(BuiltinInst("add_Int", SilType.int, [index, emit(IntegerLiteralInst(SilType.int, 1))]))
+        jump(CondBranchInst(same, header, [next], after, [emit(IntegerLiteralInst(SilType.bool, 0))]))
+
+        current = after
+        return result
+    }
+
+    /// What '===' compares: a class reference, or an optional one.
+    static fn isIdentityOperand(_ type: SilType) -> Bool => type is ClassType || FunctionLowering.optionalClass(type) != none
+
+    static fn optionalClass(_ type: SilType) -> EnumType? {
+        guard let optional = FunctionLowering.optionalOf(type), optional.payload is ClassType else {
+            return none
+        }
+
+        return optional.optional
+    }
+
+    /// Whether two class references, either optional, are the one object:
+    /// none is only none, as Swift's '===' on 'AnyObject?' has it (#447).
+    fn identical(_ left: SilValue, _ right: SilValue) -> SilValue {
+        var left = left
+        var right = right
+        var optional: EnumType
+        if let leftOptional = FunctionLowering.optionalClass(left.type) {
+            optional = leftOptional
+        } else {
+            guard let other = FunctionLowering.optionalClass(right.type) else {
+                return identicalObjects(left.type as! ClassType, left, right.type as! ClassType, right)
+            }
+
+            // An object is never none: only the other's object can be it.
+            let object = left
+            left = right
+            right = object
+            optional = other
+        }
+
+        let someCase = optional.caseIndex("Some")
+        let leftSome = function.addBlock()
+        let leftObject = FunctionLowering.payload(leftSome, optional.cases[someCase].payload!)
+        let leftNone = function.addBlock()
+        let after = function.addBlock()
+        let result = after.addArgument(SilType.bool)
+        jump(SwitchEnumInst(left, [(caseIndex: someCase, target: leftSome)], leftNone))
+
+        current = leftSome
+        branch(after, [identical(leftObject, right)])
+
+        // None: identical only to another none.
+        current = leftNone
+        if let rightOptional = FunctionLowering.optionalClass(right.type) {
+            let rightSomeCase = rightOptional.caseIndex("Some")
+            let rightSome = function.addBlock()
+            _ = FunctionLowering.payload(rightSome, rightOptional.cases[rightSomeCase].payload!)
+            let bothNone = function.addBlock()
+            jump(SwitchEnumInst(right, [(caseIndex: rightSomeCase, target: rightSome)], bothNone))
+            current = rightSome
+            branch(after, [emit(IntegerLiteralInst(SilType.bool, 0))])
+            current = bothNone
+            branch(after, [emit(IntegerLiteralInst(SilType.bool, 1))])
+        } else {
+            branch(after, [emit(IntegerLiteralInst(SilType.bool, 0))])
+        }
+
+        current = after
+        return result
+    }
+
+    /// Two objects seen as the same class, the subclass's side as its base.
+    /// Two classes neither derives from never share an object.
+    fn identicalObjects(_ leftClass: ClassType, _ left: SilValue, _ rightClass: ClassType, _ right: SilValue) -> SilValue {
+        if leftClass == rightClass {
+            return emit(BuiltinInst("ref_identical", SilType.bool, [left, right]))
+        }
+
+        if rightClass.isSubclassOf(leftClass) {
+            return emit(BuiltinInst("ref_identical", SilType.bool, [left, emit(UpcastInst(right, leftClass))]))
+        }
+
+        if leftClass.isSubclassOf(rightClass) {
+            return emit(BuiltinInst("ref_identical", SilType.bool, [emit(UpcastInst(left, rightClass)), right]))
+        }
+
+        return emit(IntegerLiteralInst(SilType.bool, 0))
+    }
+
+    /// Two optionals of a comparable type compared: by case, and then by
+    /// value.
+    ///
+    /// Two values held compare by their built-in comparison or, where there
+    /// is none, by the one the binder bound over stand-ins for them
+    /// ('byPayload'): a type's own '==', or a tuple's element by element.
+    fn optionalEquals(_ optional: EnumType, _ payloadType: SilType, _ left: SilValue, _ right: SilValue, _ at: BoundNode, byPayload: StructuralComparison? = none) -> SilValue? {
+        let compare = "cmp_eq_\(payloadType)"
+        if SilBuiltins.find(compare) == none && byPayload == none {
+            return missing(at, "comparing optionals of \(payloadType)")
+        }
+
+        let someCase = optional.caseIndex("Some")
+        let leftSome = function.addBlock()
+        let leftValue = FunctionLowering.payload(leftSome, payloadType)
+        let leftNone = function.addBlock()
+        let after = function.addBlock()
+        let result = after.addArgument(SilType.bool)
+        jump(SwitchEnumInst(left, [(caseIndex: someCase, target: leftSome)], leftNone))
+
+        // Left holds a value: equal only if right holds an equal one.
+        current = leftSome
+        let bothSome = function.addBlock()
+        let rightValue = FunctionLowering.payload(bothSome, payloadType)
+        let differ = function.addBlock()
+        jump(SwitchEnumInst(right, [(caseIndex: someCase, target: bothSome)], differ))
+        current = bothSome
+        if SilBuiltins.find(compare) != none {
+            branch(after, [emit(BuiltinInst(compare, SilType.bool, [leftValue, rightValue]))])
+        } else if let comparison = byPayload {
+            bindLocal(comparison.left, owned(leftValue), at.syntax, declaration: true)
+            bindLocal(comparison.right, owned(rightValue), at.syntax, declaration: true)
+            guard let same = expression(comparison.equal) else {
+                return none
+            }
+
+            branch(after, [same])
+        }
+
+        current = differ
+        branch(after, [emit(IntegerLiteralInst(SilType.bool, 0))])
+
+        // Left is none: equal only if right is too.
+        current = leftNone
+        let rightSome = function.addBlock()
+        _ = FunctionLowering.payload(rightSome, payloadType)
+        let bothNone = function.addBlock()
+        jump(SwitchEnumInst(right, [(caseIndex: someCase, target: rightSome)], bothNone))
+        current = rightSome
+        branch(after, [emit(IntegerLiteralInst(SilType.bool, 0))])
+        current = bothNone
+        branch(after, [emit(IntegerLiteralInst(SilType.bool, 1))])
+
+        current = after
+        return result
+    }
+
+    fn unary(_ unary: BoundUnaryOperator) -> SilValue? {
+        if unary.operatorKind == .Plus {
+            return expression(unary.operand)
+        }
+
+        guard let operand = expression(unary.operand) else {
+            return none
+        }
+
+        let op: String? = match unary.operatorKind {
+            case .Negate     => "neg"
+            case .Complement => "not"
+            default          => none
+        }
+
+        guard let known = op, let signature = SilBuiltins.find("\(known)_\(operand.type)") else {
+            return missing(unary, "the operator in '\(FunctionLowering.describe(unary.syntax))'")
+        }
+
+        return emit(BuiltinInst("\(known)_\(operand.type)", signature.result, [operand]))
+    }
+
+    /// A 'match': arms tried in order, each pattern in turn, then the guard.
+    /// The binder has checked it is exhaustive, so failing every arm cannot
+    /// happen. The subject lives until an arm is chosen.
+    fn matchValue(_ matched: BoundMatch) -> SilValue? {
+        guard let subject = expression(matched.subject) else {
+            return none
+        }
+
+        let resultType = lowerType(matched.type)
+        var producesValue = false
+        if let lowered = resultType, lowered != SilType.unit, !matched.type.equals(core.never) {
+            producesValue = true
+        }
+
+        let after = function.addBlock()
+        var result: SilArgument? = none
+        if producesValue, let lowered = resultType {
+            result = after.addArgument(lowered)
+        }
+
+        // An outcome per arm: chosen, its guard if any having held.
+        var decision: SilDecision? = none
+        if let written = MatchExpressionSyntax.cast(matched.syntax) {
+            var outcomes: String[>..] = []
+            for a in matched.arms {
+                if let armSyntax = MatchArmSyntax.cast(a.syntax), !a.isDefault {
+                    var patterns: String[>..] = []
+                    for pattern in armSyntax.patterns {
+                        patterns.append(textOf(pattern.node))
+                    }
+
+                    var outcome = patterns.joined(separator: ", ")
+                    if let whereClause = armSyntax.whereClause {
+                        outcome += " " + textOf(whereClause.node)
+                    }
+
+                    outcomes.append(outcome)
+                } else {
+                    outcomes.append("default")
+                }
+            }
+
+            decision = decide(written.matchKeyword.span.start, "match", outcomes)
+        }
+
+        for index in 0..<matched.arms.count {
+            let arm = matched.arms[index]
+            let body = function.addBlock()
+            let nextArm = function.addBlock()
+            if arm.guardExpression == none {
+                _ = mark(body, decision, index)
+            }
+
+            _ = hold(subject)
+            if arm.isDefault {
+                branch(body)
+            } else {
+                for i in 0..<arm.patterns.count {
+                    let nextPattern = i == arm.patterns.count - 1 ? nextArm : function.addBlock()
+                    pattern(arm.patterns[i], subject, body, nextPattern)
+                    current = nextPattern
+                }
+            }
+
+            current = body
+            if let guardExpression = arm.guardExpression {
+                let guarded = mark(function.addBlock(), decision, index)
+                condition(guardExpression, guarded, nextArm)
+                current = guarded
+            }
+
+            _ = unhold(subject)
+            destroy(subject)
+
+            if let statement = arm.body as? BoundStatement {
+                self.statement(statement)
+                if current != none {
+                    if producesValue {
+                        jump(UnreachableInst())
+                    } else {
+                        branch(after)
+                    }
+                }
+            } else if let value = arm.body as? BoundExpression {
+                if let armValue = expression(value), current != none {
+                    if !producesValue {
+                        destroy(armValue)
+                        branch(after)
+                    } else if let lowered = resultType, !(armValue is UnitValue), armValue.type == lowered {
+                        branch(after, [armValue])
+                    } else {
+                        jump(UnreachableInst())
+                    }
+                }
+            }
+
+            current = nextArm
+        }
+
+        jump(UnreachableInst())
+        current = after
+
+        // Every arm left: nothing comes here.
+        if matched.type.equals(core.never) {
+            jump(UnreachableInst())
+        }
+
+        if let made = result {
+            return made
+        }
+
+        return UnitValue.instance
+    }
+
+    /// 'if c { a } else { b }' as a value: the condition branches, as for
+    /// the statement, and each branch's last line goes to the join as its
+    /// value, after the branch's defers have run.
+    fn ifValue(_ ifExpression: BoundIfExpression) -> SilValue? {
+        guard let resultType = lowerType(ifExpression.type) else {
+            return missing(ifExpression, "an 'if' of type '\(ifExpression.type.toDisplayString())'")
+        }
+
+        let producesValue = resultType != SilType.unit && !ifExpression.type.equals(core.never)
+        let after = function.addBlock()
+        var result: SilArgument? = none
+        if producesValue {
+            result = after.addArgument(resultType)
+        }
+
+        fn arm(_ body: BoundStatement) {
+            guard current != none, let block = body as? BoundBlock else {
+                return
+            }
+
+            scopes.append([])
+            for statement in block.statements {
+                if current == none {
+                    break
+                }
+
+                guard statement === block.statements[block.statements.count - 1], let last = statement as? BoundExpressionStatement else {
+                    self.statement(statement)
+                    continue
+                }
+
+                guard let value = expression(last.expression), current != none else {
+                    break
+                }
+
+                runDefers(scopes.count - 1)
+                if producesValue && !(value is UnitValue) && value.type == resultType {
+                    branch(after, [value])
+                } else {
+                    destroy(value)
+                    if producesValue {
+                        jump(UnreachableInst())
+                    } else {
+                        branch(after)
+                    }
+                }
+            }
+
+            // A branch that ends some other way leaves: by 'return' or
+            // 'throw', where it has run its defers already.
+            if current != none {
+                runDefers(scopes.count - 1)
+                jump(UnreachableInst())
+            }
+
+            _ = scopes.removeLast()
+        }
+
+        fn branches(_ branch: BoundIf) {
+            let consequence = function.addBlock()
+            let alternative = function.addBlock()
+            var decision: SilDecision? = none
+            if let written = IfStatementSyntax.cast(branch.syntax) {
+                decision = decide(written.ifKeyword.span.start, "if", ["true", "false"])
+            }
+
+            condition(branch.condition, mark(consequence, decision, 0), mark(alternative, decision, 1))
+
+            current = consequence
+            arm(branch.consequence)
+
+            current = alternative
+            if let elseIf = branch.alternative as? BoundIf {
+                branches(elseIf)
+            } else if let otherwise = branch.alternative {
+                arm(otherwise)
+            }
+        }
+
+        branches(ifExpression.body)
+        current = after
+        if let made = result {
+            return made
+        }
+
+        return UnitValue.instance
+    }
+
+    /// 'try e' lets errors go to the handler in force; the others put a
+    /// handler of their own around 'e'.
+    fn tryValue(_ tryExpression: BoundTry) -> SilValue? {
+        if tryExpression.tryKind == .Propagate {
+            return expression(tryExpression.expression)
+        }
+
+        // Nothing in 'e' throws (the binder warns, S3036), so there is no
+        // error to handle: 'try? e' is 'e' made optional, and 'try! e' and
+        // 'try e ?? f' are 'e'.
+        if tryExpression.errorLocal == none && !mayThrow(tryExpression.expression) {
+            let plain = expression(tryExpression.expression)
+            guard let value = plain, current != none, tryExpression.tryKind == .Optional else {
+                return plain
+            }
+
+            guard let wrapped = lowerType(tryExpression.type) as? EnumType else {
+                return missing(tryExpression, "a 'try' of type '\(tryExpression.type.toDisplayString())'")
+            }
+
+            return emit(EnumInst(wrapped, wrapped.caseIndex("Some"), FunctionLowering.carried(value)))
+        }
+
+        // What the catch's 'error' is, when it names it; otherwise whatever
+        // the expression can throw.
+        var thrownType: SilType? = none
+        if let named = tryExpression.errorLocal {
+            thrownType = lowerType(named.type)
+        } else {
+            thrownType = thrownBy(tryExpression.expression)
+        }
+
+        guard let errorType = thrownType else {
+            return missing(tryExpression, "a 'try' whose error type has no SIL type")
+        }
+
+        guard let resultType = lowerType(tryExpression.type) else {
+            return missing(tryExpression, "a 'try' of type '\(tryExpression.type.toDisplayString())'")
+        }
+
+        // Its outcomes: a value, or an error caught, which only the handler's
+        // own edges reach.
+        var decision: SilDecision? = none
+        if let written = TryExpressionSyntax.cast(tryExpression.syntax) {
+            var kind = "catch"
+            if tryExpression.tryKind == .Optional {
+                kind = "try?"
+            } else if tryExpression.tryKind == .Force {
+                kind = "try!"
+            }
+
+            decision = decide(written.tryKeyword.span.start, kind, ["value", "error"])
+        }
+
+        let handler = mark(function.addBlock(), decision, 1)
+        let error = handler.addArgument(errorType)
+        let after = function.addBlock()
+        var result: SilArgument? = none
+        if resultType != SilType.unit {
+            result = after.addArgument(resultType)
+        }
+
+        handlers.append(LoweringHandler(block: handler, type: errorType, scopes: scopes.count, temporaries: temporaries.count))
+        let value = expression(tryExpression.expression)
+        _ = handlers.removeLast()
+
+        if let tried = value, current != none {
+            enter(decision, 0)
+            if tryExpression.tryKind == .Optional {
+                let optional = resultType as! EnumType
+                branch(after, [emit(EnumInst(optional, optional.caseIndex("Some"), FunctionLowering.carried(tried)))])
+            } else if result == none {
+                branch(after)
+            } else {
+                branch(after, [tried])
+            }
+        }
+
+        current = handler
+        if tryExpression.tryKind == .Optional {
+            destroy(error)
+            let optional = resultType as! EnumType
+            branch(after, [emit(EnumInst(optional, optional.caseIndex("None"), none))])
+        } else if tryExpression.tryKind == .Force {
+            _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "'try!' caught an error"))
+            jump(UnreachableInst())
+        } else if tryExpression.tryKind == .Fallback, let fallback = tryExpression.fallback {
+            if let local = tryExpression.errorLocal {
+                bindLocal(local, error, tryExpression.syntax)
+            } else {
+                destroy(error)
+            }
+
+            // A 'catch { ... }' block's statements run before its value, in a
+            // scope of their own that the value can see.
+            if let body = tryExpression.fallbackBody {
+                scopes.append([])
+                for statement in body.statements {
+                    self.statement(statement)
+                }
+            }
+
+            let alternative = current == none ? none : expression(fallback)
+            if tryExpression.fallbackBody != none {
+                if current != none {
+                    runDefers(scopes.count - 1)
+                }
+
+                _ = scopes.removeLast()
+            }
+
+            if let otherwise = alternative, current != none {
+                if result == none {
+                    destroy(otherwise)
+                    branch(after)
+                } else {
+                    branch(after, [otherwise])
+                }
+            }
+        }
+
+        current = after
+        if let made = result {
+            return made
+        }
+
+        return UnitValue.instance
+    }
+
+    /// The error type of the throwing calls inside an expression: one's, or
+    /// the union of theirs.
+    fn thrownBy(_ node: BoundNode) -> SilType? {
+        var thrown: TypeSymbol[>..] = []
+        collectThrown(node, &thrown)
+        if thrown.isEmpty {
+            return none
+        }
+
+        if thrown.contains(where: { $0.equals(core.anyError) }) {
+            return lowerType(core.anyError)
+        }
+
+        return lowerType(StructuralUnionTypeSymbol.create(thrown))
+    }
+
+    fn mayThrow(_ node: BoundNode) -> Bool {
+        var thrown: TypeSymbol[>..] = []
+        collectThrown(node, &thrown)
+        return thrown.count > 0
+    }
+
+    /// True for an error type that, here, has no values: Never, or a union
+    /// of nothing else.
+    fn throwsNothing(_ thrown: TypeSymbol) -> Bool {
+        if canonicalHere(thrown).equals(core.never) {
+            return true
+        }
+
+        guard let unionType = thrown as? StructuralUnionTypeSymbol else {
+            return false
+        }
+
+        return unionType.cases.allSatisfy({ canonicalHere($0).equals(core.never) })
+    }
+
+    fn collectThrown(_ node: BoundNode, _ into: inout TypeSymbol[>..]) {
+        if let rethrowing = node as? BoundCall, rethrowing.function.isRethrows {
+            // A 'rethrows' callee throws what its arguments do, not all its
+            // signature allows. So does a 'rethrows(E)' one, and E as well.
+            if let rethrown = FunctionLowering.rethrownBy(rethrowing) {
+                into.append(sub(rethrowing.substitution.apply(rethrown)))
+            }
+
+            if let also = rethrowing.function.rethrownAlso {
+                into.append(sub(rethrowing.substitution.apply(also)))
+            }
+        } else if let call = node as? BoundCall, let yielding = generator.compilation.getGenerator(call.function), yielding.function === call.function {
+            // A generator's call captures; its 'next()' is what throws.
+        } else if let call = node as? BoundCall, let thrown = call.function.thrownType {
+            into.append(sub(call.substitution.apply(thrown)))
+        } else if let indirect = node as? BoundIndirectCall, let calleeType = indirect.callee.type as? FunctionTypeSymbol, let indirectThrown = calleeType.thrownType {
+            into.append(sub(indirectThrown))
+        }
+
+        // What throws Never throws nothing.
+        let never = core.never
+        into = into.filter({ !$0.equals(never) })
+
+        for child in node.children {
+            if !(child is BoundClosure) {
+                collectThrown(child, &into)
+            }
+        }
+    }
+
+    /// What a call to a 'rethrows' function can throw: what the arguments it
+    /// was given throw, before they were converted to its parameters' types
+    /// — as the binder decided whether it needs 'try'.
+    static fn rethrownBy(_ call: BoundCall) -> TypeSymbol? {
+        var thrown: TypeSymbol? = none
+        for argument in call.arguments {
+            var passed = argument.type
+            if let conversion = argument as? BoundConversion, conversion.conversionKind == .Upcast || conversion.conversionKind == .Identity {
+                passed = conversion.operand.type
+            }
+
+            if let optional = passed as? OptionalTypeSymbol {
+                passed = optional.underlyingType
+            }
+
+            if let functionType = passed as? FunctionTypeSymbol, let one = functionType.thrownType {
+                if let before = thrown {
+                    thrown = StructuralUnionTypeSymbol.create([before, one])
+                } else {
+                    thrown = one
+                }
+            }
+        }
+
+        return thrown
+    }
+}

@@ -213,7 +213,42 @@ whether the library is lowered whole or on demand, but takes the library
 to check cleanly); a package's own generators and their caches on disk;
 the interpreter's tasks, threads, files, processes and network (they
 trap); the optimising passes (Specialise, Devirtualise, the inliner and
-the loop passes); AsyncLowering and what runs after the passes.
+the loop passes).
+
+### Step 4: LLVM IR
+
+`LlvmEmitter.cs` and its partials are ported in `compiler/src/CodeGen`
+(module `Compiler.CodeGen`): the module's text (`LlvmEmitter.sb`), types,
+value witnesses and metadata (`LlvmEmitterWitnesses.sb`, `…Layout.sb`,
+`…Metadata.sb`), the C calling conventions (`…CAbi.sb`), SIMD, inline
+arrays, `@vectorised` functions, hot reload and plugins' starts, and a
+function's code in `FunctionEmitter*.sb` (the C#'s nested FunctionEmitter,
+top level here: its instructions, builtins and numeric operations by part
+of the C# file). `LlvmLifetimes.sb` scans the function's text where the C#
+uses regexes, and `SymbolNames.sb` shortens the symbols. Before emitting,
+`AsyncLowering`, `ShareStores` and `StackHeaders` (`compiler/src/SIL`) run
+as in the C#; the SIL interpreter runs AsyncLowering too. `NetHashSet.sb`
+enumerates SIL values in the order .NET's `HashSet` does, which the frames
+AsyncLowering makes follow. The target is the host's, as `clang
+-print-target-triple` says, and the header's data layout is clang's for it
+(`NativeTarget.sb`, `NativeBuild.sb`).
+
+The port answers `sable dump ir <file>` at `-O0`, as the C# driver does.
+Where it stands: of the 37 programs in `tests/corpus`, `tests/programs`
+and `examples`, the 16 that have an entry point give byte for byte the C#
+driver's IR (54,033 functions, the largest examples/10-orders-controllers
+at 58 MB), and the other 21 give its error. The port takes about one and a half times as
+long as the C# Debug build on the largest.
+
+Not ported yet, each marked `TODO(#496)`: debug information
+(`LlvmEmitter.Debug.cs`, which `dump ir` does not emit); a plugin unit's
+imports (`PluginImports`); building and linking (the rest of
+`NativeBuild.cs`) and the targets' sysroots (the rest of `NativeTarget.cs`);
+the rest of `Coverage.cs`; and `-O1` and above, whose passes are not ported.
+The C# keeps each aggregate's layout in a weak table by the type object;
+the port keeps it by a serial each SilType has, for as long as the
+compiler runs (gaps 3 and 4): worked out each time, a nested type's layout
+cost time exponential in its depth.
 
 ## The library inside the compiler
 

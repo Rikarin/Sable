@@ -201,22 +201,19 @@ bound (its signatures forced, as asking for its diagnostics does), lowered
 by file with the library lowered only where the program reaches it,
 verified, its unreachable functions dropped, then the passes.
 
-Where it stands: of the 37 programs in `tests/corpus` and `examples`, 28
-give byte for byte what the C# driver gives, after lowering and after
-each pass (most corpus files have no entry point and give the C#'s error for it). Seven differ
-by two to seven functions each (examples 02, 03, 04, 05-echo-server,
-05-worker, 09, 10-chat): a global the C# folds to a constant with the SIL
-interpreter, which the port keeps stored. Two stop with an error the C#
-does not give (06-shop, 10-orders-controllers): they need the library's
-generators.
+Where it stands: all 37 programs in `tests/corpus` and `examples` give
+byte for byte what the C# driver gives, after lowering and after each
+pass (most corpus files have no entry point and give the C#'s error for
+it). Constants are computed by the ported SIL interpreter, and the
+library's source generators (`compiler/src/Driver`) run on it.
 
-Not ported yet, each marked `TODO(#496)` where it goes: the library's
-generators (`LibraryGenerators.Expand`); the check of the library's bodies
-in `Library.CheckFor` (the port decides as the C# does whether the library
-is lowered whole or on demand, but takes the library to check cleanly);
-the optimising passes (Specialise, Devirtualise, the inliner and the loop
-passes); and the SIL interpreter, so a global the C# folds to a compile-time constant stays a
-stored global in the port.
+Not ported yet, each marked `TODO(#496)` where it goes: the check of the
+library's bodies in `Library.CheckFor` (the port decides as the C# does
+whether the library is lowered whole or on demand, but takes the library
+to check cleanly); a package's own generators and their caches on disk;
+the interpreter's tasks, threads, files, processes and network (they
+trap); the optimising passes (Specialise, Devirtualise, the inliner and
+the loop passes); AsyncLowering and what runs after the passes.
 
 ## The library inside the compiler
 

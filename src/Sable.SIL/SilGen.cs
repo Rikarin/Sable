@@ -3841,6 +3841,13 @@ public sealed partial class SilGen {
                 case BoundSelfAccess self:
                     Add(SelfKey, self.Type, symbol.IsContainedClosure && self is { IsMutable: true, Type.IsReferenceType: false } && OutermostFunction(symbol) is { SelfChangedInClosure: true }, null);
                     break;
+
+                // A member called with no receiver written, 'bump(n)' in a
+                // local function of a method: its receiver is self, which the
+                // call reads as a captured self.
+                case BoundCall { Receiver: null, Function: var called } when !IsLocalFunction(called) && HasSelf(called) && HasSelf(OutermostFunction(symbol)):
+                    Add(SelfKey, SelfType(OutermostFunction(symbol), TypeSubstitution.Empty), false, null);
+                    break;
             }
         }
 

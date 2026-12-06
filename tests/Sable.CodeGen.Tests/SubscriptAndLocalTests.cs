@@ -228,6 +228,47 @@ public sealed class SubscriptAndLocalTests {
         );
 
     [Fact]
+    public void ALocalFunctionCallsItsTypesMembersWithoutSelf() =>
+        // 'bump(n)' in a local function of a method: its receiver is self,
+        // captured as 'self.bump(n)' would capture it.
+        Prints(
+            "9\n5\n",
+            """
+            final class Counter {
+                var total = 0
+
+                fn bump(_ by: Int) -> Int {
+                    total += by
+                    return total
+                }
+
+                fn run() -> Int {
+                    fn twice(_ n: Int) -> Int {
+                        return bump(n) + bump(n)
+                    }
+
+                    return twice(3)
+                }
+            }
+
+            struct Pair {
+                let a: Int
+
+                fn get() -> Int => a
+
+                fn sum() -> Int {
+                    fn inner() -> Int => get() + 1
+                    return inner()
+                }
+            }
+            """,
+            """
+                print(Counter().run())
+                print(Pair(a: 4).sum())
+            """
+        );
+
+    [Fact]
     public void ALocalFunctionThatCapturesCanThrowAndBePassedOn() =>
         Prints(
             "6\nnegative\n",

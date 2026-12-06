@@ -221,8 +221,8 @@ which the C# driver has no command for: it is what the CodeGen tests'
 output on stdout, its errors and the trap's report on stderr, the trap's
 exit status). Every program in `examples`, `tests/corpus` and
 `tests/programs` with an entry point gives what the C# interpreter gives,
-but `examples/08-traceroute.sb`, which neither compiles (S3004 at 42:12;
-the port prints the diagnostic as `dump sil` does, without the source).
+but `examples/08-traceroute.sb`, which neither compiles (S3004 at 42:12):
+the port reports it as the C#'s `sable build` does, byte for byte.
 What differs from the C#, each marked `TODO(#496)`: the system is reached
 through Sable.Core's `Runtime` calls (`runtime/fs.c`, `process.c`,
 `net.c`, `watch.c`), where the C# calls libc or .NET; with no readiness
@@ -242,9 +242,8 @@ unsupported.
 sil` and `dump ir` take `-O<level>`, and lower for an optimised build
 above `-O0`. At `-O1` and `-O2`, in the specialised generics mode, every
 program of `tests/corpus`, `tests/programs` and `examples` gives the C#'s
-SIL after each pass and its IR, but `examples/08-traceroute.sb`, whose
-error the port writes as `id: message` rather than as the C#'s report (as
-at `-O0`). `examples/10-chat.sb` and `10-orders-controllers.sb` are held
+SIL after each pass and its IR, `examples/08-traceroute.sb`'s error
+included (neither compiles it). `examples/10-chat.sb` and `10-orders-controllers.sb` are held
 to the C#'s IR only: the C# driver runs out of memory writing their SIL
 after every pass, and without `--each-pass` its SIL carries more of the
 library's functions than the port's (1,876 more at `-O1` for 10-chat),

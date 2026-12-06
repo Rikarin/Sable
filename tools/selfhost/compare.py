@@ -33,6 +33,8 @@ Options:
                           at the first difference
     --batch <n>           files given to one run of tokens, tree, symbols, bound or diagnostics
                           (default 200)
+    --jobs <n>            sil and ir: how many files are dumped at once, each by
+                          both compilers (default 1); the report is the same
 
 The paths are files or directories (every .sb file under one); the default
 corpus is lib/, tests/, examples/, benchmarks/ and tools/fuzz/ (for interface,
@@ -40,6 +42,7 @@ every module of lib/). Run from the repository root. Exits 0 when the two
 agree on everything compared, 1 on a difference, 2 on bad usage.
 """
 
+import concurrent.futures
 import os
 import shlex
 import subprocess
@@ -170,6 +173,7 @@ def main(argv):
     target = []
     keep_going = False
     batch = 200
+    jobs = 1
     paths = []
     i = 1
     while i < len(argv):
@@ -187,6 +191,8 @@ def main(argv):
             target, i = ["--target", value], i + 1
         elif option == "--batch" and value:
             batch, i = int(value), i + 1
+        elif option == "--jobs" and value:
+            jobs, i = max(1, int(value)), i + 1
         elif option == "--keep-going":
             keep_going = True
         elif not option.startswith("-"):
@@ -232,20 +238,24 @@ def main(argv):
                 break
     else:
         names = files_of(paths or ["examples", "tests/programs", "tests/corpus", "benchmarks"])
-        for mode in generics:
-            for level in levels:
-                for name in names:
-                    arguments = [layer, name, f"-O{level}", *target] + (["--each-pass"] if layer == "sil" else [])
-                    code_a, a, err_a = run(reference, arguments, mode)
-                    code_b, b, err_b = run(candidate, arguments, mode)
-                    what = f"{name} (-O{level}, {mode})"
-                    if not comparison.check(what, a + b"\n--- stderr\n" + err_a, b + b"\n--- stderr\n" + err_b):
-                        going = False
-                        break
-                if not going:
+        cases = [(mode, level, name) for mode in generics for level in levels for name in names]
+
+        def dumped(case):
+            mode, level, name = case
+            arguments = [layer, name, f"-O{level}", *target] + (["--each-pass"] if layer == "sil" else [])
+            _, a, err_a = run(reference, arguments, mode)
+            _, b, err_b = run(candidate, arguments, mode)
+            return a + b"\n--- stderr\n" + err_a, b + b"\n--- stderr\n" + err_b
+
+        # Each case is two processes of its own: --jobs of them at once,
+        # checked in order, so the report is the same however many ran.
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
+        try:
+            for (mode, level, name), (a, b) in zip(cases, pool.map(dumped, cases)):
+                if not comparison.check(f"{name} (-O{level}, {mode})", a, b):
                     break
-            if not going:
-                break
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
 
     total = comparison.same + len(comparison.different)
     print(f"{layer}: {comparison.same} of {total} identical" + (f", {len(comparison.different)} different" if comparison.different else ""))

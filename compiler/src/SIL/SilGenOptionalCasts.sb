@@ -1,0 +1,153 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.OptionalCasts.cs, whole: casts and type tests of an
+// optional, lowered as a match of what it holds. The C#'s
+// LocalSymbol.Synthesised is Compiler.Symbols's 'LocalSymbol.synthesised'.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Syntax
+
+extension SilGen {
+    /// Whether a cast gives an optional of what it asks for: 'as?' does;
+    /// 'as!' gives what it asks for, which may be an optional itself ('x as!
+    /// Int?', #475), as may any other conversion's type. 'type' is the
+    /// conversion's type, as the code being lowered has it.
+    static fn givesOptional(_ conversion: BoundConversion, _ type: TypeSymbol) -> Bool {
+        if !(type is OptionalTypeSymbol) {
+            return false
+        }
+
+        return !FunctionLowering.isForced(conversion)
+    }
+
+    /// What a cast asks for: of 'x as? T', a 'T?', the 'T'; of 'x as! T?',
+    /// the 'T?'.
+    static fn asked(_ conversion: BoundConversion, _ type: TypeSymbol) -> TypeSymbol {
+        if SilGen.givesOptional(conversion, type) {
+            return (type as! OptionalTypeSymbol).underlyingType
+        }
+
+        return type
+    }
+}
+
+extension FunctionLowering {
+    /// 'e is IoError', 'e as? IoError' and 'e as! IoError' of an optional:
+    /// asked of the value it holds, and of none, no. 'as!' to the optional
+    /// itself is it; but 'as!' to an optional of another type ('v as! Int?'
+    /// of an '(any Any)?', #475) is none of none, and of what it holds, what
+    /// that is cast to. 'as?' to an optional ('v as? Date?', a 'Date??',
+    /// #521) is some of the optional itself where it is that type; otherwise
+    /// some of none of none, which is a 'Date?', and of what it holds, what
+    /// that is cast to.
+    static fn isOptionalCast(_ conversion: BoundConversion) -> Bool {
+        guard conversion.conversionKind == .Explicit, let from = conversion.operand.type as? OptionalTypeSymbol,
+            let cast = CastExpressionSyntax.cast(conversion.syntax), let mark = cast.questionOrBangToken else {
+            return false
+        }
+
+        if mark.kind == SableKind.QuestionToken.raw {
+            return conversion.type is OptionalTypeSymbol
+        }
+
+        return !from.underlyingType.equals(conversion.type) && !from.equals(conversion.type)
+    }
+
+    static fn isForced(_ conversion: BoundConversion) -> Bool {
+        guard let cast = CastExpressionSyntax.cast(conversion.syntax), let mark = cast.questionOrBangToken else {
+            return false
+        }
+
+        return mark.kind == SableKind.BangToken.raw
+    }
+
+    fn optionalCast(_ conversion: BoundConversion) -> SilValue? {
+        let held = (conversion.operand.type as! OptionalTypeSymbol).underlyingType
+        let at = conversion.syntax
+        let local = LocalSymbol.synthesised("$held", core.unit, held)
+        let read: BoundExpression = BoundLocalAccess(at, local)
+        if let forced = conversion.type as? OptionalTypeSymbol, FunctionLowering.isForced(conversion) {
+            // 'as!' to an optional: none of none, and what it holds cast with 'as!' to it.
+            return expression(
+                FunctionLowering.heldMatch(at, conversion.operand, local, forced, BoundConversion(at, forced, read, .Explicit), BoundLiteral(at, forced, none))
+            )
+        }
+
+        guard let result = conversion.type as? OptionalTypeSymbol else {
+            // 'as!': a trap of none too, as of '!'.
+            let noneValue = BoundLiteral(at, OptionalTypeSymbol(conversion.type), none)
+            return expression(
+                FunctionLowering.heldMatch(
+                    at,
+                    conversion.operand,
+                    local,
+                    conversion.type,
+                    BoundConversion(at, conversion.type, read, .Explicit),
+                    BoundConversion(at, conversion.type, noneValue, .Explicit)
+                )
+            )
+        }
+
+        if let asked = result.underlyingType as? OptionalTypeSymbol {
+            // 'as?' to an optional: the optional itself, where it is one of
+            // those; otherwise none is a none of it, and what it holds is
+            // cast with 'as?' to it.
+            if conversion.operand.type.equals(asked) {
+                return expression(BoundConversion(at, result, conversion.operand, .OptionalWrap))
+            }
+
+            return expression(
+                FunctionLowering.heldMatch(
+                    at,
+                    conversion.operand,
+                    local,
+                    result,
+                    BoundConversion(at, result, read, .Explicit),
+                    BoundConversion(at, result, BoundLiteral(at, asked, none), .OptionalWrap)
+                )
+            )
+        }
+
+        let kind: ConversionKind = held.equals(result.underlyingType) ? .OptionalWrap : .Explicit
+        return expression(FunctionLowering.heldMatch(at, conversion.operand, local, result, BoundConversion(at, result, read, kind), BoundLiteral(at, result, none)))
+    }
+
+    /// A 'Derived?' as a 'Base?': what it holds upcast and wrapped again,
+    /// and none as none.
+    fn optionalUpcast(_ conversion: BoundConversion) -> SilValue? {
+        let held = (conversion.operand.type as! OptionalTypeSymbol).underlyingType
+        let result = conversion.type as! OptionalTypeSymbol
+        let at = conversion.syntax
+        let local = LocalSymbol.synthesised("$held", core.unit, held)
+        let upcast = BoundConversion(at, result.underlyingType, BoundLocalAccess(at, local), .Upcast)
+        return expression(
+            FunctionLowering.heldMatch(at, conversion.operand, local, result, BoundConversion(at, result, upcast, .OptionalWrap), BoundLiteral(at, result, none))
+        )
+    }
+
+    fn optionalTest(_ test: BoundTypeTest) -> SilValue? {
+        let held = (test.operand.type as! OptionalTypeSymbol).underlyingType
+        let at = test.syntax
+        let local = LocalSymbol.synthesised("$held", core.unit, held)
+        return expression(
+            FunctionLowering.heldMatch(
+                at,
+                test.operand,
+                local,
+                core.bool,
+                BoundTypeTest(at, core.bool, BoundLocalAccess(at, local), test.testedType),
+                BoundLiteral(at, core.bool, LiteralValue.Token(SyntaxValue.Boolean(false)))
+            )
+        )
+    }
+
+    /// 'match operand { .Some(let held) => some, _ => none }'.
+    static fn heldMatch(_ at: SyntaxNode, _ operand: BoundExpression, _ held: LocalSymbol, _ type: TypeSymbol, _ someValue: BoundExpression, _ noneValue: BoundExpression) -> BoundMatch {
+        let optional = operand.type as! OptionalTypeSymbol
+        return BoundMatch(at, type, operand, [
+            BoundMatchArm(at, [BoundSomePattern(at, optional, BoundBindingPattern(at, held.type, held))], none, someValue),
+            BoundMatchArm(at, [BoundWildcardPattern(at, optional)], none, noneValue),
+        ])
+    }
+}

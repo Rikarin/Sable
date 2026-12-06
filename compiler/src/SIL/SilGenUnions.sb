@@ -1,0 +1,266 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Unions.cs, whole: structural unions (docs/03 §3.5,
+// SYNTAX.md "Structural unions"): 'F64 | String' is lowered to a nominal
+// tagged union — an enum with a case per member type, carrying the value
+// (LowerUnion, which error conversion shares). A value goes in where the
+// union is wanted, 'x is String' tests the case, and a read of a binding a
+// test has narrowed takes the payload out.
+//
+// The binding a narrowed read is of, which the C# works out with the same
+// switch in three places, is 'narrowedBinding' here.
+
+import Compiler.Symbols
+import Sable.Collections
+
+extension FunctionLowering {
+    /// A narrowed read's binding, as declared, and its declared type; none
+    /// for a read no test has narrowed.
+    fn narrowedBinding(_ expression: BoundExpression) -> (whole: BoundExpression, declared: TypeSymbol)? {
+        if let local = expression as? BoundLocalAccess, local.isNarrowed {
+            return (whole: BoundLocalAccess(local.syntax, local.local), declared: local.local.type)
+        }
+
+        if let parameter = expression as? BoundParameterAccess, parameter.isNarrowed {
+            return (whole: BoundParameterAccess(parameter.syntax, parameter.parameter), declared: parameter.parameter.type)
+        }
+
+        return none
+    }
+
+    /// A read of a binding of union type that a test has narrowed to one of
+    /// its members, or to a union of some of them: the binding as declared,
+    /// and which members are left.
+    fn narrowedUnion(_ expression: BoundExpression) -> (whole: BoundExpression, cases: Int[>..])? {
+        guard let binding = narrowedBinding(expression) else {
+            return none
+        }
+
+        let whole = binding.whole
+        let declared = binding.declared
+
+        // 'if x != none' (or the else of 'x == none', or an early return)
+        // leaves an optional as its payload: an optional is an enum like a
+        // union, and the narrowed read is its 'Some' case.
+        if let optional = sub(declared) as? OptionalTypeSymbol {
+            if sub(expression.type).equals(sub(optional.underlyingType)), let lowered = lowerType(optional) as? EnumType {
+                return (whole: whole, cases: [lowered.caseIndex("Some")])
+            }
+
+            return none
+        }
+
+        guard let unionType = StructuralUnionTypeSymbol.of(sub(declared)) else {
+            return none
+        }
+
+        // 'if v is Int { return }' leaves an 'Int | String | Vec3' as a
+        // 'String | Vec3': each of those is a case of the declared union.
+        let narrowed = sub(expression.type)
+        var cases: Int[>..] = []
+        if let left = narrowed as? StructuralUnionTypeSymbol {
+            for member in left.cases {
+                cases.append(unionCase(sub(declared), unionType, member))
+            }
+        } else {
+            cases.append(unionCase(sub(declared), unionType, narrowed))
+        }
+
+        return cases.contains(-1) ? none : (whole: whole, cases: cases)
+    }
+
+    /// A read of a binding of a class that a test has narrowed to a
+    /// subclass, 'item is Derived': the binding as declared.
+    fn narrowedClass(_ expression: BoundExpression) -> BoundExpression? {
+        guard let binding = narrowedBinding(expression), let stored = lowerType(binding.declared) as? ClassType, let narrowed = lowerType(expression.type) as? ClassType,
+            narrowed != stored, narrowed.isSubclassOf(stored) else {
+            return none
+        }
+
+        return binding.whole
+    }
+
+    /// A read of a binding of an existential that a test has narrowed to a
+    /// concrete type, 'if shape is Square { shape.side }': the binding as
+    /// declared.
+    fn narrowedExistential(_ expression: BoundExpression) -> BoundExpression? {
+        guard let binding = narrowedBinding(expression), sub(binding.declared) is ExistentialTypeSymbol else {
+            return none
+        }
+
+        let narrowed = sub(expression.type)
+        if narrowed is ExistentialTypeSymbol || narrowed is CompositionTypeSymbol {
+            return none
+        }
+
+        if let named = narrowed as? NamedTypeSymbol, named.typeKind == .Protocol {
+            return none
+        }
+
+        return binding.whole
+    }
+
+    /// The narrowed existential's value, as the type the test said it holds.
+    fn narrowedHeld(_ expression: BoundExpression, _ whole: BoundExpression) -> SilValue? {
+        guard let existential = self.expression(whole) else {
+            return none
+        }
+
+        return unbox(existential, sub(expression.type), expression)
+    }
+
+    /// The narrowed object: the binding's, as the subclass the test said it is.
+    fn narrowedObject(_ expression: BoundExpression, _ whole: BoundExpression) -> SilValue? {
+        guard let value = self.expression(whole), value.type is ClassType, let narrowed = lowerType(expression.type) as? ClassType else {
+            return none
+        }
+
+        let cast = emit(CopyValueInst(emit(UncheckedRefCastInst(value, narrowed))))
+        destroy(value)
+        return cast
+    }
+
+    /// The narrowed binding's value: its payload, which the test has said is
+    /// there — or, narrowed to several members, the value moved to the
+    /// smaller union's case for the member it holds.
+    fn narrowedRead(_ expression: BoundExpression, _ whole: BoundExpression, _ cases: Int[>..]) -> SilValue? {
+        guard let value = borrow(whole), let unionType = value.type as? EnumType else {
+            return missing(expression, "a read of '\(expression.type.toDisplayString())' narrowed from '\(whole.type.toDisplayString())'")
+        }
+
+        if cases.count > 1 {
+            return narrowedToUnion(expression, value, unionType, cases)
+        }
+
+        let index = cases[0]
+
+        let present = function.addBlock()
+        let payload = FunctionLowering.payload(present, unionType.cases[index].payload!)
+        let absent = function.addBlock()
+        jump(SwitchEnumInst(value, [(caseIndex: index, target: present)], absent))
+
+        current = absent
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "a narrowed union held another case"))
+        jump(UnreachableInst())
+
+        current = present
+        let result = owned(payload)
+        end(value)
+        return result
+    }
+
+    fn narrowedToUnion(_ expression: BoundExpression, _ value: SilValue, _ unionType: EnumType, _ cases: Int[>..]) -> SilValue? {
+        guard let smaller = lowerType(expression.type) as? EnumType else {
+            end(value)
+            return missing(expression, "the union '\(expression.type.toDisplayString())'")
+        }
+
+        let joined = function.addBlock()
+        let result = joined.addArgument(smaller)
+        var targets: (caseIndex: Int, target: SilBlock)[>..] = []
+        var blocks: SilBlock[>..] = []
+        for index in cases {
+            let block = function.addBlock()
+            targets.append((caseIndex: index, target: block))
+            blocks.append(block)
+        }
+
+        let absent = function.addBlock()
+        jump(SwitchEnumInst(value, targets, absent))
+
+        for i in 0..<cases.count {
+            current = blocks[i]
+            let payload = FunctionLowering.payload(blocks[i], unionType.cases[cases[i]].payload!)
+            let smallerCase = smaller.cases.firstIndex(where: { c in
+                if let carried = c.payload {
+                    return carried == payload.type
+                }
+
+                return false
+            }) ?? -1
+
+            branch(joined, emit(EnumInst(smaller, smallerCase, owned(payload))))
+        }
+
+        current = absent
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "a narrowed union held another case"))
+        jump(UnreachableInst())
+
+        current = joined
+        end(value)
+        return result
+    }
+
+    /// Where a member of a union is among the cases it is lowered with,
+    /// which are in the order of their types' names (SilGen.lowerUnion); -1
+    /// when it is none.
+    fn unionCase(_ type: TypeSymbol, _ unionType: StructuralUnionTypeSymbol, _ member: TypeSymbol) -> Int {
+        guard unionType.cases.contains(where: { $0.equals(member) }), let lowered = lowerType(type) as? EnumType, let payload = lowerType(member) else {
+            return -1
+        }
+
+        return lowered.cases.firstIndex(where: { c in
+            if let carried = c.payload {
+                return carried == payload
+            }
+
+            return false
+        }) ?? -1
+    }
+
+    /// A value where a union of its type is wanted: the case for its type,
+    /// carrying it.
+    fn inject(_ conversion: BoundConversion) -> SilValue? {
+        guard let unionType = StructuralUnionTypeSymbol.of(sub(conversion.type)), let enumType = lowerType(conversion.type) as? EnumType else {
+            return missing(conversion, "a value of the union '\(conversion.type.toDisplayString())'")
+        }
+
+        var operandType = sub(conversion.operand.type)
+        // A literal takes the first member it can be: '1' for 'F64 | String' is an F64.
+        if !unionType.cases.contains(where: { $0.equals(operandType) }) && conversion.operand is BoundLiteral {
+            let given = operandType
+            operandType = unionType.cases.first(where: { self.core.isNumeric(given) && self.core.isNumeric($0) }) ?? operandType
+        }
+
+        let index = unionCase(sub(conversion.type), unionType, operandType)
+
+        if index < 0 {
+            return missing(conversion, "'\(operandType.toDisplayString())' as the union '\(conversion.type.toDisplayString())'")
+        }
+
+        var value: SilValue? = none
+        if let literalOperand = conversion.operand as? BoundLiteral {
+            value = literal(literalOperand, operandType)
+        } else {
+            value = expression(conversion.operand)
+        }
+
+        guard let carried = value else {
+            return none
+        }
+
+        return emit(EnumInst(enumType, index, owned(carried)))
+    }
+
+    /// 'd is String' on a union: whether it holds that case.
+    fn unionTypeTest(_ test: BoundTypeTest, _ unionType: StructuralUnionTypeSymbol) -> SilValue? {
+        let index = unionCase(sub(test.operand.type), unionType, sub(test.testedType))
+        guard index >= 0, let value = borrow(test.operand), let enumType = value.type as? EnumType else {
+            return missing(test, "'is \(test.testedType.toDisplayString())' on '\(test.operand.type.toDisplayString())'")
+        }
+
+        let yes = function.addBlock()
+        _ = FunctionLowering.payload(yes, enumType.cases[index].payload!)
+        let no = function.addBlock()
+        let joined = function.addBlock()
+        let answer = joined.addArgument(SilType.bool)
+        jump(SwitchEnumInst(value, [(caseIndex: index, target: yes)], no))
+        current = yes
+        branch(joined, emit(IntegerLiteralInst(SilType.bool, 1)))
+        current = no
+        branch(joined, emit(IntegerLiteralInst(SilType.bool, 0)))
+        current = joined
+        end(value)
+        return answer
+    }
+}

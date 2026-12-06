@@ -1,0 +1,105 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Decisions.cs, whole: decisions marked for branch
+// coverage ('sable test --coverage'): where the source chooses — an 'if',
+// a 'while', a ternary, '&&' and '||', a 'match' or 'switch', an 'if let',
+// '??', 'try?' — each outcome gets a block that only it enters, tagged with
+// the decision and the outcome, for Coverage.Instrument to count. Where an
+// outcome's target is entered other ways too (the join after an 'if'
+// without 'else', a 'switch' case a 'fallthrough' reaches), the outcome
+// gets a block of its own on the way there. Unmarked — every other build —
+// lowering makes nothing extra.
+//
+// SilGen's '_markDecisions' is its 'markDecisions' (SilGen.sb). 'decide'
+// takes its outcomes as a variadic list, as the C#'s 'params'.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Syntax
+
+extension FunctionLowering {
+    /// A decision written at 'at', when decisions are marked; none
+    /// otherwise, which the helpers below take as nothing to mark.
+    fn decide(_ at: Int, _ kind: String, _ outcomes: String...) -> SilDecision? {
+        if !generator.markDecisions {
+            return none
+        }
+
+        // One-based, as the C#'s GetLinePosition gives.
+        let position = source.linePosition(of: at)
+        var listed: String[>..] = []
+        for outcome in outcomes {
+            listed.append(outcome)
+        }
+
+        let decision = SilDecision(SilLocation(position.line + 1, position.character + 1, scope: scope), kind, listed)
+        function.decisions.append(decision)
+        return decision
+    }
+
+    /// The source's text of a node, on one line: a match arm's patterns, a
+    /// case's values.
+    fn textOf(_ node: SyntaxNode) -> String {
+        var words: String[>..] = []
+        var word = ""
+        for c in source.text(of: node.span) {
+            if c == '\n' || c == '\r' || c == '\t' || c == ' ' {
+                if !word.isEmpty {
+                    words.append(word)
+                    word = ""
+                }
+            } else {
+                word += "\(c)"
+            }
+        }
+
+        if !word.isEmpty {
+            words.append(word)
+        }
+
+        return words.joined(separator: " ")
+    }
+
+    /// Tags a block that only the outcome's edges enter — one just made for
+    /// where the outcome goes — as the outcome; a block already standing for
+    /// another gets one of its own before it.
+    fn mark(_ block: SilBlock, _ decision: SilDecision?, _ outcome: Int) -> SilBlock {
+        guard let marked = decision else {
+            return block
+        }
+
+        if block.outcome != none {
+            return land(block, marked, outcome)
+        }
+
+        block.outcome = (decision: marked, outcome: outcome)
+        return block
+    }
+
+    /// A block of its own on the way to 'target', standing for the outcome:
+    /// for a target other edges enter too. It has no place in the source,
+    /// so that line coverage does not count it as a line run.
+    fn land(_ target: SilBlock, _ decision: SilDecision?, _ outcome: Int) -> SilBlock {
+        guard let marked = decision, target.arguments.isEmpty else {
+            return target
+        }
+
+        let landing = function.addBlock()
+        _ = landing.append(BranchInst(target))
+        landing.outcome = (decision: marked, outcome: outcome)
+        return landing
+    }
+
+    /// Goes on, from where lowering is, in a block of its own standing for
+    /// the outcome.
+    fn enter(_ decision: SilDecision?, _ outcome: Int) {
+        guard let marked = decision, current != none else {
+            return
+        }
+
+        let block = function.addBlock()
+        block.outcome = (decision: marked, outcome: outcome)
+        branch(block)
+        current = block
+    }
+}

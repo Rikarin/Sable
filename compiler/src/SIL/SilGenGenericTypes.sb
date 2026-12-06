@@ -1,0 +1,179 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.GenericTypes.cs, whole: a generic type without its
+// type arguments, as a value (#81, #297): 'Stack.self', Sable.Core's
+// 'GenericType': its name, how many type arguments it takes, and a function
+// that makes its metadata from theirs, as code compiled once makes
+// 'Stack<T>''s, once each meets its constraints.
+//
+// The C#'s 'using (Opaque(...))', 'using (_diagnostics.Suppress())' are
+// the scope 'opaque' gives (SilGen.Unspecialised.cs:120), ended with
+// 'dispose()', and DiagnosticBag's suppress/unsuppress.
+
+import Compiler.Symbols
+import Sable.Collections
+
+extension SilGen {
+    /// The function that makes an instance's metadata from an array of its
+    /// type arguments'; none when the type is not one laid out at run time,
+    /// or a constraint of it is none the metadata can be asked about: the
+    /// function then gives none.
+    fn genericTypeMaker(_ definition: NamedTypeSymbol) -> (name: String, type: FunctionType)? {
+        guard let optional = lower(OptionalTypeSymbol(core.type)) as? EnumType else {
+            return none
+        }
+
+        let name = "$generic$type$\(SilGen.qualifiedName(definition))"
+        let type = FunctionType([ArrayType(SilType.metadata)], optional)
+        if silModule.find(name) != none {
+            return (name: name, type: type)
+        }
+
+        var made = instanceMetadata(definition)
+        var constraints: (index: Int, constraint: TypeSymbol)[>..] = []
+        var i = 0
+        for parameter in definition.typeParameters {
+            for given in parameter.constraints {
+                for constraint in CompositionTypeSymbol.partsOf(given) {
+                    var plain = false
+                    if let named = constraint as? NamedTypeSymbol, named.name == "Sendable" || named.name == "PlainData", let declaringModule = named.containingSymbol as? ModuleSymbol,
+                        declaringModule.name == "Sable.Core" {
+                        plain = true
+                    }
+
+                    if !plain {
+                        constraints.append((index: i, constraint: constraint))
+                    }
+                }
+            }
+
+            i += 1
+        }
+
+        var asked: (index: Int, type: SilType)[>..] = []
+        for (index, constraint) in constraints {
+            var wanted = constraint
+            if let protocolType = constraint as? NamedTypeSymbol, protocolType.typeKind == .Protocol, protocolType.typeParameters.isEmpty {
+                wanted = ExistentialTypeSymbol(protocolType)
+            }
+
+            var unaskable = SilGen.mentions(wanted, definition.typeParameters)
+            if let named = wanted as? NamedTypeSymbol, named.typeKind == .Protocol {
+                unaskable = true
+            }
+
+            if unaskable {
+                made = none
+            } else if let lowered = lower(wanted) {
+                asked.append((index: index, type: lowered))
+            } else {
+                made = none
+            }
+        }
+
+        let function = SilFunction(name, type)
+        function.parameterNames.append("arguments")
+        let entry = function.addBlock()
+        let given = entry.addArgument(type.parameters[0])
+        guard let maker = made else {
+            _ = entry.append(ReturnInst(entry.append(EnumInst(optional, optional.caseIndex("None"), none))))
+            _ = silModule.add(function)
+            return (name: name, type: type)
+        }
+
+        var arguments: SilValue[>..] = []
+        for index in 0..<definition.typeParameters.count {
+            arguments.append(entry.append(BuiltinInst("array_get", SilType.metadata, [given, entry.append(IntegerLiteralInst(SilType.int, index))])))
+        }
+
+        // Where a constraint is not met.
+        var refused: SilBlock? = none
+        if !asked.isEmpty {
+            let block = function.addBlock()
+            _ = block.append(ReturnInst(block.append(EnumInst(optional, optional.caseIndex("None"), none))))
+            refused = block
+        }
+
+        var at = entry
+        for (index, wanted) in asked {
+            let met = at.append(BuiltinInst("metadata_is_subtype", SilType.bool, [arguments[index], at.append(MetadataInst(wanted))]))
+            let next = function.addBlock()
+            _ = at.append(CondBranchInst(met, next, [], refused!, []))
+            at = next
+        }
+
+        let metadata = at.append(ApplyInst(at.append(FunctionRefInst(maker.name, maker.type)), SilType.metadata, arguments))
+        _ = at.append(ReturnInst(at.append(EnumInst(optional, optional.caseIndex("Some"), metadata))))
+        _ = silModule.add(function)
+        return (name: name, type: type)
+    }
+
+    /// A generic type's metadata from its type arguments', compiled once;
+    /// none when it is not laid out at run time.
+    fn instanceMetadata(_ definition: NamedTypeSymbol) -> (name: String, type: FunctionType)? {
+        let kind = definition.typeKind
+        if kind != .Struct && kind != .Class && kind != .Union || !SilGen.isPlainGeneric(definition)
+            || definition.typeParameters.contains(where: { $0.isValue || $0.allowsNoncopyable }) {
+            return none
+        }
+
+        opening()
+        var arguments: TypeSymbol[>..] = []
+        for parameter in definition.typeParameters {
+            arguments.append(parameter)
+        }
+
+        let opaqueScope = opaque(GenericShape(definition.typeParameters, []))
+        diagnosticBag.suppress()
+        let made = lower(definition.construct(arguments))
+        diagnosticBag.unsuppress()
+        opaqueScope.dispose()
+
+        guard let lowered = made else {
+            return none
+        }
+
+        let name = "$metadata$of$\(SilGen.qualifiedName(definition))"
+        var parameters: SilType[>..] = []
+        for _ in definition.typeParameters {
+            parameters.append(SilType.metadata)
+        }
+
+        let type = FunctionType(parameters, SilType.metadata)
+        if silModule.find(name) == none {
+            let function = SilFunction(name, type)
+            for parameter in definition.typeParameters {
+                function.parameterNames.append("$metadata.\(parameter.name)")
+            }
+
+            let block = function.addBlock()
+            for _ in definition.typeParameters {
+                _ = block.addArgument(SilType.metadata)
+            }
+
+            _ = block.append(ReturnInst(block.append(MetadataInst(lowered))))
+            _ = silModule.add(function)
+        }
+
+        return (name: name, type: type)
+    }
+}
+
+extension FunctionLowering {
+    /// 'Stack.self': its name, its type parameters' count, and what makes a
+    /// type of it.
+    fn genericTypeValue(_ generic: BoundGenericType) -> SilValue? {
+        let definition = generic.definition
+        guard let layout = lowerType(generic.type) as? StructType, let made = generator.genericTypeMaker(definition), layout.fields.count > 2,
+            let holder = layout.fields[2].type as? ClassType, holder.fields.count == 1, let thick = holder.fields[0].type as? ThickFunctionType else {
+            return missing(generic, "'\(definition.name).self'")
+        }
+
+        let thunk = generator.thunk(made.name, made.type)
+        let make = emit(PartialApplyInst(emit(FunctionRefInst(thunk, thick.implementation)), none, thick))
+        let written = emit(StringLiteralInst((definition.typeKind == .Protocol ? "any " : "") + SilGen.qualifiedName(definition)))
+        let maker = emit(AllocRefInst(holder))
+        _ = emit(StoreInst(make, emit(RefElementAddrInst(maker, 0)), .Init))
+        return emit(StructInst(layout, [written, emit(IntegerLiteralInst(SilType.int, definition.typeParameters.count)), maker]))
+    }
+}

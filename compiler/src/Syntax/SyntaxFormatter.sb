@@ -1,0 +1,1524 @@
+module Compiler.Syntax
+
+// src/Sable.Syntax/SyntaxFormatter.cs, method for method: a tree written as
+// canonically formatted source, for 'sable fmt'.
+//
+// The C# tree flattens a list into the node that holds it: a list's items
+// are that node's children, and their parent is that node. Here a list is a
+// node of its own, so 'children', 'parentOf' and the walks below step over
+// it. The output is kept as UTF-8 bytes, so its offsets are bytes; the one
+// place the C# counts its UTF-16 units, a match arm's column, counts them.
+
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// Renders a syntax tree as canonically formatted source.
+///
+/// There are no options, by design: one style, settled once. The formatter
+/// walks the tree rather than the token stream, because almost every hard
+/// spacing question is answered for free by the node a token belongs to.
+/// Formatting is idempotent and never changes the tree; comments survive,
+/// and so do the author's blank lines between members and statements, one at
+/// most. 'blankLinesRequiredBefore' has the blank lines the style adds.
+public struct SyntaxFormatter {
+    /// The file formatted: its root, a compilation unit, which owns its end
+    /// of file.
+    public static fn format(_ root: SyntaxNode) -> String {
+        let writer = FormatWriter()
+        writer.writeNode(root, root.kind)
+        return writer.finish()
+    }
+
+    /// Source text formatted directly.
+    public static fn format(_ text: String, _ options: ParseOptions) -> String {
+        let parsed = ParsedFile.parse(text, options)
+        return SyntaxFormatter.format(SyntaxNode(parsed.root))
+    }
+}
+
+/// Where a match arm, its '=>' and its end were written (-1 until they are).
+final class FormattedArm {
+    let start: Int
+    var arrow: Int = -1
+    var end: Int = -1
+
+    init(_ start: Int) {
+        self.start = start
+    }
+}
+
+/// An open bracket, or a line the formatter started, and the indentation the
+/// author's breaks inside it have added.
+final class FormatGroup {
+    /// The token that closes it; 0 for a line.
+    let closer: U16
+
+    /// The token count when it opened: a break right after the opener breaks
+    /// the group.
+    let openedAt: Int
+
+    /// Broken right after its opener: one item per line, indented.
+    var broken: Bool = false
+
+    /// Broken somewhere in the middle: the rest of it indented once.
+    var continued: Bool = false
+
+    /// The token the continuation began at.
+    var continuedAt: U16 = 0
+
+    var indents: Int = 0
+
+    init(_ closer: U16, _ openedAt: Int) {
+        self.closer = closer
+        self.openedAt = openedAt
+    }
+}
+
+/// An open brace: whether it introduced an indented body, and how much output
+/// existed at the time, so an empty body can stay on one line.
+struct OpenBrace {
+    let opensBody: Bool
+    let mark: Int
+    let oneLineMembers: Bool
+}
+
+/// SyntaxFormatter.Writer.
+final class FormatWriter {
+    static let indentUnit: String = "    "
+
+    var output: U8[>..] = []
+    var indent: Int = 0
+    var pendingLines: Int = 0
+    var pendingSpace: Bool = false
+    var started: Bool = false
+
+    var previousKind: U16 = 0
+    var previousParent: U16 = 0
+
+    /// True when the previous token was the operator of a range with no
+    /// upper bound, 'b...': what follows is no operand, so it takes its
+    /// usual space ('for x in b... {').
+    var previousEndsRange: Bool = false
+
+    /// True when the previous token's trailing trivia ended its line.
+    var previousEndedLine: Bool = false
+
+    /// The arms of each match being written, innermost last.
+    var matches: FormattedArm[>..][>..] = []
+
+    /// For each '#if' open at this point, whether it stands inside an
+    /// inactive region, so that its '#elseif', '#else' and '#endif' do too.
+    var conditionals: Bool[>..] = []
+
+    /// True between a body's '{' and the first thing written inside it.
+    var atBodyStart: Bool = false
+
+    /// True when the break about to be written is the formatter's own.
+    var structuralBreak: Bool = false
+
+    /// Tokens written so far.
+    var tokens: Int = 0
+
+    var groups: FormatGroup[>..] = []
+    var braces: OpenBrace[>..] = []
+
+    init() { }
+
+    fn finish() -> String {
+        // Exactly one trailing newline.
+        while output.count > 0 && (output[output.count - 1] == 0x20 || output[output.count - 1] == 0x0A) {
+            _ = output.removeLast()
+        }
+
+        if output.count > 0 {
+            output.append(0x0A)
+        }
+
+        return String.fromUtf8Lossy(output)
+    }
+
+    fn writeNode(_ node: SyntaxNode, _ parentKind: U16) {
+        let startsLine = Shape.startsOnItsOwnLine(node, parentKind)
+        if startsLine && !insideInlineBrace {
+            let before = Shape.blankLinesBefore(node, previousEndedLine)
+            let needed = Shape.blankLinesRequiredBefore(node)
+            breakLine(before > needed ? before : needed)
+        }
+
+        // A line the formatter starts is a unit for kept breaks: a
+        // continuation inside it is indented until it ends.
+        var line: FormatGroup? = none
+        if startsLine {
+            let opened = FormatGroup(0, tokens)
+            groups.append(opened)
+            line = opened
+        }
+
+        let isMatch = node.kind == SableKind.MatchExpression.raw
+        if isMatch {
+            matches.append([])
+        }
+
+        for child in Shape.children(node) {
+            if let token = child.token {
+                writeToken(token, node)
+            } else {
+                writeNode(child.node!, node.kind)
+            }
+        }
+
+        if node.kind == SableKind.MatchArm.raw && matches.count > 0 {
+            let top = matches[matches.count - 1]
+            if top.count > 0 {
+                let arm = top[top.count - 1]
+                if arm.end < 0 {
+                    arm.end = output.count
+                }
+            }
+        }
+
+        if isMatch {
+            alignArrows(matches.removeLast())
+        }
+
+        if let colon = Shape.caseColon(node), !colon.isMissing, !Shape.isOneLineCase(node) {
+            outdent()
+        }
+
+        if let opened = line {
+            // Whatever a malformed tree left open closes with its line.
+            while groups.count > 0 {
+                let closing = groups.removeLast()
+                release(closing)
+                if closing === opened {
+                    break
+                }
+            }
+        }
+
+        if Shape.endsItsLine(node, parentKind) && !insideInlineBrace {
+            breakLine(0)
+        }
+    }
+
+    fn writeToken(_ token: SyntaxToken, _ parent: SyntaxNode?) {
+        let parentKind: U16 = parent?.kind ?? 0
+        let kind = token.kind
+        let leading = token.green.leadingTrivia
+        let trailing = token.green.trailingTrivia
+        if token.isMissing {
+            writeTrivia(leading, true)
+            return
+        }
+
+        // A line break the author made inside an expression, where the
+        // formatter would not make one, is kept: gofmt's rule, since there
+        // is no line width here to decide it instead.
+        let brokenBefore = started && (previousEndedLine || Shape.has(leading, SableKind.NewLineTrivia))
+        let hasBrace = braces.count > 0
+        let topOpensBody = hasBrace && braces[braces.count - 1].opensBody
+        let closesGroup = Shape.isCloser(kind) && groups.count > 0 && groups[groups.count - 1].closer == kind && (kind != SableKind.CloseBraceToken.raw || (hasBrace && !topOpensBody))
+        let closesBody = kind == SableKind.CloseBraceToken.raw && hasBrace && topOpensBody
+        if brokenBefore && !structuralBreak && !closesGroup && !closesBody && !Shape.continuesTheLineBefore(kind, parentKind) {
+            keepBreak(kind)
+        }
+
+        writeTrivia(leading, true)
+        if closesGroup {
+            release(groups.removeLast())
+            if brokenBefore && !structuralBreak {
+                breakLine(0, structural: false)
+            }
+        }
+
+        if kind == SableKind.CloseBraceToken.raw && braces.count > 0 {
+            let brace = braces.removeLast()
+            if brace.opensBody {
+                outdent()
+
+                // Nothing was written inside, so keep '{ }' on one line.
+                if output.count == brace.mark {
+                    pendingLines = 0
+                    pendingSpace = true
+                } else {
+                    breakLine(0)
+                }
+            }
+        }
+
+        // '} else {' and '} catch {' read better than a break between.
+        if Shape.continuesTheLineBefore(kind, parentKind) && pendingLines > 0 {
+            pendingLines = 0
+            pendingSpace = true
+        }
+
+        if started && needsSpace(kind, parentKind) {
+            pendingSpace = true
+        }
+
+        write(token.text)
+        tokens += 1
+
+        // A colon-form case's statements are indented from its 'case', as a
+        // block's are from its '{'; the case's end takes it back.
+        if kind == SableKind.ColonToken.raw, let owner = parent, let colon = Shape.caseColon(owner), colon == token, !Shape.isOneLineCase(owner) {
+            increaseIndent()
+        }
+
+        if let owner = parent, let arm = MatchArmSyntax.cast(owner), matches.count > 0 {
+            let offset = output.count - token.text.utf8Count
+            let top = matches.count - 1
+            if token == arm.caseOrDefaultKeyword {
+                matches[top].append(FormattedArm(offset))
+            } else if token == arm.arrowToken && matches[top].count > 0 {
+                let written = matches[top][matches[top].count - 1]
+                written.arrow = offset
+            }
+        }
+
+        previousKind = kind
+        previousParent = parentKind
+        previousEndsRange = false
+        if let owner = parent {
+            if let range = RangeExpressionSyntax.cast(owner) {
+                previousEndsRange = range.right == none
+            } else if let range = RangePatternSyntax.cast(owner) {
+                previousEndsRange = range.right == none
+            }
+        }
+
+        // Trailing trivia first, so a comment after '{' stays on its line.
+        // The mark is taken before it: a body holding only a comment is not
+        // empty, and its '}' must not land after a line comment.
+        let mark = output.count
+        writeTrivia(trailing, false)
+        if kind == SableKind.OpenBraceToken.raw {
+            let opensBody = Shape.opensABody(parent)
+            var oneLineMembers = false
+            if !opensBody, let owner = parent {
+                oneLineMembers = Shape.isTypeDeclaration(owner)
+            }
+
+            braces.append(OpenBrace(opensBody: opensBody, mark: mark, oneLineMembers: oneLineMembers))
+            if opensBody {
+                // A body is indented from its line, not from a continuation
+                // of it: 'if a &&\n    b {' closes at 'if'.
+                if groups.count > 0 {
+                    let continued = groups[groups.count - 1]
+                    if continued.continued && continued.continuedAt != SableKind.CatchKeyword.raw {
+                        continued.continued = false
+                        continued.indents -= 1
+                        outdent()
+                    }
+                }
+
+                increaseIndent()
+
+                // '{ a, b in' keeps its header on the brace's line; the body
+                // starts after 'in'.
+                var headed = false
+                if let owner = parent, let closure = BraceClosureExpressionSyntax.cast(owner) {
+                    headed = closure.header != none
+                }
+
+                if !headed {
+                    breakLine(0)
+                    atBodyStart = true
+                }
+            } else {
+                groups.append(FormatGroup(SableKind.CloseBraceToken.raw, tokens))
+            }
+        } else if kind == SableKind.InKeyword.raw, let header = parent, header.kind == SableKind.ClosureHeader.raw {
+            if let closure = Shape.parentOf(header), closure.kind == SableKind.BraceClosureExpression.raw, Shape.opensABody(closure) {
+                breakLine(0)
+                atBodyStart = true
+            }
+        } else if kind == SableKind.OpenParenToken.raw || kind == SableKind.OpenBracketToken.raw {
+            groups.append(FormatGroup(kind == SableKind.OpenParenToken.raw ? SableKind.CloseParenToken.raw : SableKind.CloseBracketToken.raw, tokens))
+        }
+
+        previousEndedLine = Shape.has(trailing, SableKind.NewLineTrivia)
+
+        // In a type's body written on one line, a ';' separates members that
+        // stay on that line: 'struct Q { var x: Int; var y: Int }'.
+        if token.green.terminatesStatement && kind != SableKind.EndOfFile.raw && kind != SableKind.OpenBraceToken.raw && !(braces.count > 0 && braces[braces.count - 1].oneLineMembers) {
+            breakLine(0)
+        }
+    }
+
+    // ---- Alignment -----------------------------------------------------------
+
+    /// Where the output's line holding the offset starts.
+    fn lineStart(_ offset: Int) -> Int {
+        var at = offset
+        while at > 0 && output[at - 1] != 0x0A {
+            at -= 1
+        }
+
+        return at
+    }
+
+    /// The UTF-16 units of the output between two offsets, as the C# counts
+    /// columns.
+    fn width(_ from: Int, _ to: Int) -> Int {
+        var units = 0
+        for i in from..<to {
+            let byte = output[i]
+            if (byte & 0xC0) != 0x80 {
+                units += byte >= 0xF0 ? 2 : 1
+            }
+        }
+
+        return units
+    }
+
+    fn onOneLine(_ arm: FormattedArm) -> Bool {
+        if arm.arrow < 0 || arm.end < arm.arrow {
+            return false
+        }
+
+        for i in arm.start..<arm.end {
+            if output[i] == 0x0A {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Lines up the '=>' of a match's arms, as gofmt lines up the values of
+    /// consecutive lines: each run of arms written one to a line, with no
+    /// blank line or comment between them, has its arrows in one column, the
+    /// one its longest pattern needs. The arms are already written, so their
+    /// arrows are moved in place, last first so the earlier offsets still
+    /// hold.
+    fn alignArrows(_ arms: FormattedArm[>..]) {
+        var runs: FormattedArm[>..][>..] = []
+        var inRun = false
+        for arm in arms {
+            if !onOneLine(arm) {
+                inRun = false
+                continue
+            }
+
+            // The next line of the run starts right where this one ended.
+            var follows = false
+            if inRun {
+                let run = runs[runs.count - 1]
+                let last = run[run.count - 1]
+                follows = last.end + 1 == lineStart(arm.start) && output[last.end] == 0x0A
+            }
+
+            if !follows {
+                runs.append([])
+                inRun = true
+            }
+
+            runs[runs.count - 1].append(arm)
+        }
+
+        var moves: (at: Int, spaces: Int)[>..] = []
+        for run in runs {
+            if run.count <= 1 {
+                continue
+            }
+
+            var column = 0
+            for arm in run {
+                let at = width(arm.start, arm.arrow)
+                if at > column {
+                    column = at
+                }
+            }
+
+            for arm in run {
+                moves.append((at: arm.arrow, spaces: column - width(arm.start, arm.arrow)))
+            }
+        }
+
+        // Stable, by offset, last first.
+        var order: Int[>..] = []
+        for i in 0..<moves.count {
+            order.append(i)
+        }
+
+        let placed = moves
+        order.sort(by: { a, b in
+            if placed[a].at != placed[b].at {
+                return placed[a].at > placed[b].at
+            }
+
+            return a < b
+        })
+
+        for i in order {
+            let shift = moves[i]
+            for _ in 0..<(shift.spaces > 0 ? shift.spaces : 0) {
+                output.insert(0x20, at: shift.at)
+            }
+        }
+    }
+
+    // ---- Trivia --------------------------------------------------------------
+
+    fn writeTrivia(_ trivia: GreenNode[:], _ leading: Bool) {
+        if trivia.isEmpty {
+            return
+        }
+
+        // When the token before ended its line, the first newline here
+        // already makes a blank one.
+        var sawNewLine = leading && previousEndedLine
+        var blankLines = 0
+        var wroteLine = false
+        for index in 0..<trivia.count {
+            let item = trivia[index]
+            let previous: U16 = index > 0 ? trivia[index - 1].kind : 0
+            let kind = item.kind
+            if kind == SableKind.NewLineTrivia.raw {
+                if sawNewLine {
+                    blankLines += 1
+                }
+
+                sawNewLine = true
+                continue
+            }
+
+            if kind == SableKind.WhitespaceTrivia.raw {
+                continue
+            }
+
+            if kind == SableKind.DirectiveTrivia.raw && insideAnInactiveRegion(trivia, index) {
+                // A directive the active text never reaches is part of the
+                // inactive region around it, and is written as that is:
+                // verbatim, with its own indentation (#416).
+                breakLine(0, structural: false)
+                let indentation = previous == SableKind.WhitespaceTrivia.raw ? trivia[index - 1].text : ""
+                writeVerbatim(indentation + item.text.trimmedEnd(), indent: false)
+                wroteLine = true
+                sawNewLine = false
+                blankLines = 0
+                continue
+            }
+
+            if kind == SableKind.LineCommentTrivia.raw || kind == SableKind.DocCommentTrivia.raw || kind == SableKind.ModuleDocCommentTrivia.raw || kind == SableKind.ShebangTrivia.raw || kind == SableKind.DirectiveTrivia.raw {
+                if leading && (sawNewLine || !started) {
+                    breakLine(blankLines < 1 ? blankLines : 1, structural: false)
+                } else {
+                    pendingSpace = true
+                }
+
+                write(item.text.trimmedEnd())
+                breakLine(0, structural: false)
+                wroteLine = true
+
+                // The newline that ends this comment is its own, not a blank
+                // line before whatever follows.
+                sawNewLine = false
+                blankLines = 0
+                continue
+            }
+
+            if kind == SableKind.BlockCommentTrivia.raw {
+                if leading && sawNewLine {
+                    breakLine(blankLines < 1 ? blankLines : 1, structural: false)
+                } else {
+                    pendingSpace = true
+                }
+
+                write(item.text)
+                if leading && sawNewLine {
+                    breakLine(0, structural: false)
+                    wroteLine = true
+                }
+
+                blankLines = 0
+                continue
+            }
+
+            if kind == SableKind.DisabledTextTrivia.raw {
+                // An inactive region, a line at a time, verbatim and with its
+                // own indentation. A line with nothing on it either ends the
+                // directive before it or is a blank line the author left.
+                if item.text.trimmed().isEmpty {
+                    if previous != SableKind.DirectiveTrivia.raw && started {
+                        pendingLines += 1
+                    }
+                } else {
+                    breakLine(0, structural: false)
+                    writeVerbatim(item.text, indent: false)
+                }
+
+                wroteLine = true
+                sawNewLine = false
+                blankLines = 0
+                continue
+            }
+
+            if kind == SableKind.SkippedTokensTrivia.raw {
+                // Text the parser could not use: emitted verbatim so nothing
+                // is ever lost.
+                if leading {
+                    breakLine(0, structural: false)
+                }
+
+                writeVerbatim(item.text)
+                continue
+            }
+        }
+
+        // A blank line between a comment and what it precedes stays.
+        if leading && wroteLine && blankLines > 0 {
+            breakLine(1, structural: false)
+        }
+    }
+
+    /// True when the directive at the index belongs to an '#if' that stands
+    /// inside an inactive region. Asked once of every directive, in order,
+    /// since it keeps track of the open ones.
+    fn insideAnInactiveRegion(_ trivia: GreenNode[:], _ index: Int) -> Bool {
+        var before = index - 1
+        if before >= 0 && trivia[before].kind == SableKind.WhitespaceTrivia.raw {
+            before -= 1
+        }
+
+        let inactive = before >= 0 && trivia[before].kind == SableKind.DisabledTextTrivia.raw
+        let name = TextBuilder()
+        var first = true
+        for c in trivia[index].text {
+            if first {
+                first = false
+                continue
+            }
+
+            if !SyntaxFacts.isIdentifierContinue(c) {
+                break
+            }
+
+            name.append(c)
+        }
+
+        let directive = name.build()
+        if directive == "if" {
+            conditionals.append(inactive)
+            return inactive
+        }
+
+        if directive == "elseif" || directive == "else" {
+            return conditionals.count > 0 ? conditionals[conditionals.count - 1] : inactive
+        }
+
+        if directive == "endif" {
+            return conditionals.count > 0 ? conditionals.removeLast() : inactive
+        }
+
+        return inactive
+    }
+
+    // ---- Output primitives ---------------------------------------------------
+
+    fn write(_ text: String) {
+        if text.isEmpty {
+            return
+        }
+
+        flush(true)
+        output.append(contentsOf: text.utf8Bytes())
+        started = true
+        structuralBreak = false
+        atBodyStart = false
+    }
+
+    fn writeVerbatim(_ text: String, indent: Bool = true) {
+        if text.isEmpty {
+            return
+        }
+
+        pendingSpace = false
+        flush(indent)
+        output.append(contentsOf: text.trimmedEnd(where: { c in c == '\n' || c == '\r' }).utf8Bytes())
+        started = true
+        structuralBreak = false
+        atBodyStart = false
+        breakLine(0, structural: false)
+    }
+
+    fn flush(_ indenting: Bool) {
+        if pendingLines > 0 {
+            for _ in 0..<pendingLines {
+                output.append(0x0A)
+            }
+
+            pendingLines = 0
+            pendingSpace = false
+            if indenting {
+                for _ in 0..<indent {
+                    output.append(contentsOf: FormatWriter.indentUnit.utf8Bytes())
+                }
+            }
+        } else if pendingSpace {
+            if output.count > 0 && output[output.count - 1] != 0x20 && output[output.count - 1] != 0x0A {
+                output.append(0x20)
+            }
+
+            pendingSpace = false
+        }
+    }
+
+    /// 'structural': false for a break only trivia or the author asked for;
+    /// a structural one is the formatter's own, and a kept break never adds
+    /// to it.
+    fn breakLine(_ blank: Int, structural: Bool = true) {
+        if !started {
+            return
+        }
+
+        // A body never opens on a blank line.
+        var blankLines = blank
+        if atBodyStart {
+            blankLines = 0
+        }
+
+        pendingSpace = false
+        if 1 + blankLines > pendingLines {
+            pendingLines = 1 + blankLines
+        }
+
+        if structural {
+            structuralBreak = true
+        }
+    }
+
+    /// Keeps a break the author made, indenting what follows it.
+    fn keepBreak(_ at: U16) {
+        // A break before the first token of a line is what the line is in
+        // that breaks, not the line.
+        var found: FormatGroup? = none
+        var i = groups.count - 1
+        while i >= 0 {
+            let candidate = groups[i]
+            if candidate.closer != 0 || candidate.openedAt != tokens {
+                found = candidate
+                break
+            }
+
+            i -= 1
+        }
+
+        if let group = found {
+            if group.closer != 0 && !group.broken && tokens == group.openedAt {
+                group.broken = true
+                group.indents += 1
+                increaseIndent()
+            } else if !group.broken && !group.continued {
+                group.continued = true
+                group.continuedAt = at
+                group.indents += 1
+                increaseIndent()
+            }
+        }
+
+        breakLine(0, structural: false)
+    }
+
+    /// Takes back the indentation a group added, as it closes.
+    fn release(_ group: FormatGroup) {
+        for _ in 0..<group.indents {
+            outdent()
+        }
+
+        group.indents = 0
+    }
+
+    fn increaseIndent() {
+        indent += 1
+    }
+
+    fn outdent() {
+        indent = indent > 0 ? indent - 1 : 0
+    }
+
+    /// True when the innermost open brace stayed on one line, such as a short
+    /// accessor list; nothing inside it breaks.
+    var insideInlineBrace: Bool => braces.count > 0 && !braces[braces.count - 1].opensBody
+
+    fn needsSpace(_ kind: U16, _ parentKind: U16) -> Bool {
+        if previousKind == 0 {
+            return false
+        }
+
+        // A modifier's parenthesised argument: 'private(set)'.
+        if kind == SableKind.OpenParenToken.raw && Shape.isModifierKeyword(previousKind) {
+            return false
+        }
+
+        // An operator's name stands apart from its parameters: 'operator == (lhs: T, rhs: T)'.
+        if kind == SableKind.OpenParenToken.raw && previousParent == SableKind.OperatorDeclaration.raw {
+            return true
+        }
+
+        // A case's type and its dot: 'catch IoError.NotFound(_)', but 'catch .NotFound(_)'.
+        if kind == SableKind.DotToken.raw && parentKind == SableKind.UnionCasePattern.raw && previousKind == SableKind.IdentifierToken.raw {
+            return false
+        }
+
+        if Shape.noSpaceBefore(kind, parentKind) {
+            return false
+        }
+
+        if Shape.noSpaceAfter(previousKind, previousParent) && !previousEndsRange {
+            return false
+        }
+
+        return true
+    }
+}
+
+/// The layout rules of SyntaxFormatter.Writer that ask only the tree.
+struct Shape {
+    // ---- The tree as the C# has it -------------------------------------------
+
+    /// A node's children, a list's items in the list's place.
+    static fn children(_ node: SyntaxNode) -> SyntaxElement[>..] {
+        var all: SyntaxElement[>..] = []
+        for child in node.children {
+            if let inner = child.node, inner.isList {
+                for item in inner.children {
+                    all.append(item)
+                }
+            } else {
+                all.append(child)
+            }
+        }
+
+        return all
+    }
+
+    /// The child nodes, a list's items in the list's place.
+    static fn childNodes(_ node: SyntaxNode) -> SyntaxNode[>..] {
+        var all: SyntaxNode[>..] = []
+        for child in Shape.children(node) {
+            if let inner = child.node {
+                all.append(inner)
+            }
+        }
+
+        return all
+    }
+
+    /// The node a node is in, a list stepped over.
+    static fn parentOf(_ node: SyntaxNode) -> SyntaxNode? {
+        guard let up = node.parent else {
+            return none
+        }
+
+        return up.isList ? up.parent : up
+    }
+
+    /// The node a token is in, a list stepped over.
+    static fn parentOf(_ token: SyntaxToken) -> SyntaxNode? {
+        guard let up = token.parent else {
+            return none
+        }
+
+        return up.isList ? up.parent : up
+    }
+
+    /// Every token under the node, missing ones included, in order.
+    static fn tokensOf(_ node: SyntaxNode) -> SyntaxToken[>..] {
+        var all: SyntaxToken[>..] = []
+        Shape.collectTokens(node, &all)
+        return all
+    }
+
+    static fn collectTokens(_ node: SyntaxNode, _ all: inout SyntaxToken[>..]) {
+        for child in node.children {
+            if let token = child.token {
+                all.append(token)
+            } else {
+                Shape.collectTokens(child.node!, &all)
+            }
+        }
+    }
+
+    /// Whether any node under it (and it too, with 'includingSelf') passes
+    /// the test; a list is not a node.
+    static fn anyNode(_ node: SyntaxNode, includingSelf: Bool, _ test: (SyntaxNode) -> Bool) -> Bool {
+        if includingSelf && !node.isList && test(node) {
+            return true
+        }
+
+        for child in node.children {
+            if let inner = child.node, Shape.anyNode(inner, includingSelf: true, test) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn firstToken(_ node: SyntaxNode) -> SyntaxToken? {
+        for child in node.children {
+            if let token = child.token {
+                return token
+            }
+
+            if let token = Shape.firstToken(child.node!) {
+                return token
+            }
+        }
+
+        return none
+    }
+
+    static fn has(_ trivia: GreenNode[:], _ kind: SableKind) -> Bool {
+        for piece in trivia {
+            if piece.kind == kind.raw {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn isComment(_ kind: U16) -> Bool {
+        return kind == SableKind.LineCommentTrivia.raw || kind == SableKind.BlockCommentTrivia.raw || kind == SableKind.DocCommentTrivia.raw || kind == SableKind.ModuleDocCommentTrivia.raw
+    }
+
+    static fn hasComment(_ trivia: GreenNode[:]) -> Bool {
+        for piece in trivia {
+            if Shape.isComment(piece.kind) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn isDirectiveOrDisabled(_ kind: U16) -> Bool {
+        return kind == SableKind.DirectiveTrivia.raw || kind == SableKind.DisabledTextTrivia.raw
+    }
+
+    /// A new line or a comment.
+    static fn breaksOrComments(_ trivia: GreenNode[:]) -> Bool {
+        for piece in trivia {
+            if piece.kind == SableKind.NewLineTrivia.raw || Shape.isComment(piece.kind) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn isStatement(_ node: SyntaxNode) -> Bool => StatementSyntax.cast(node) != none
+
+    static fn isDeclaration(_ node: SyntaxNode) -> Bool => DeclarationSyntax.cast(node) != none
+
+    // ---- Layout rules --------------------------------------------------------
+
+    static fn isCloser(_ kind: U16) -> Bool {
+        return kind == SableKind.CloseParenToken.raw || kind == SableKind.CloseBracketToken.raw || kind == SableKind.CloseBraceToken.raw
+    }
+
+    /// Keywords that belong on the same line as the brace before them.
+    static fn continuesTheLineBefore(_ kind: U16, _ parentKind: U16) -> Bool {
+        return (kind == SableKind.ElseKeyword.raw && parentKind == SableKind.ElseClause.raw) || (kind == SableKind.CatchKeyword.raw && parentKind == SableKind.CatchClause.raw) || (kind == SableKind.WhileKeyword.raw && parentKind == SableKind.RepeatStatement.raw)
+    }
+
+    /// Blank lines the author left before a node, capped at one.
+    static fn blankLinesBefore(_ node: SyntaxNode, _ previousEndedLine: Bool) -> Int {
+        let kind = node.kind
+        if !Shape.isMember(node) && !Shape.isStatement(node) && kind != SableKind.ImportDeclaration.raw && kind != SableKind.ModuleDeclaration.raw && kind != SableKind.Accessor.raw && kind != SableKind.MatchArm.raw && kind != SableKind.MatchCaseBlock.raw && kind != SableKind.SwitchCase.raw {
+            return 0
+        }
+
+        guard let first = Shape.firstToken(node) else {
+            return 0
+        }
+
+        var newLines = previousEndedLine ? 1 : 0
+        for trivia in first.green.leadingTrivia {
+            if trivia.kind == SableKind.NewLineTrivia.raw {
+                newLines += 1
+            } else if Shape.isComment(trivia.kind) || Shape.isDirectiveOrDisabled(trivia.kind) {
+                // Whatever comes after that is the trivia's to place.
+                break
+            }
+        }
+
+        return newLines >= 2 ? 1 : 0
+    }
+
+    /// Blank lines the style requires before a node, whatever the author
+    /// left: one after a statement that closed an indented body; one after
+    /// the module header and after the import list; one between members
+    /// where either reads as a paragraph of its own.
+    static fn blankLinesRequiredBefore(_ node: SyntaxNode) -> Int {
+        guard let above = Shape.previousSibling(node) else {
+            return 0
+        }
+
+        if Shape.isStatement(node) {
+            return Shape.isStatement(above) && !Shape.crossesADirective(node) && Shape.opensAnIndentedBody(above) ? 1 : 0
+        }
+
+        if above.kind == SableKind.ModuleDeclaration.raw {
+            return 1
+        }
+
+        // Across a conditional directive nothing is required (#416).
+        if Shape.crossesADirective(node) {
+            return 0
+        }
+
+        if above.kind == SableKind.ImportDeclaration.raw {
+            return node.kind == SableKind.ImportDeclaration.raw ? 0 : 1
+        }
+
+        return Shape.isMember(node) && Shape.isMember(above) && (Shape.takesABlankLineBelow(above) || Shape.takesABlankLineAbove(node)) ? 1 : 0
+    }
+
+    /// True when a conditional directive, or a region one left inactive,
+    /// stands between the node and what is written before it.
+    static fn crossesADirective(_ node: SyntaxNode) -> Bool {
+        guard let first = Shape.firstToken(node) else {
+            return false
+        }
+
+        for trivia in first.green.leadingTrivia {
+            if Shape.isDirectiveOrDisabled(trivia.kind) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The node written before it among its parent's children, if any.
+    static fn previousSibling(_ node: SyntaxNode) -> SyntaxNode? {
+        guard let parent = Shape.parentOf(node) else {
+            return none
+        }
+
+        var previous: SyntaxNode? = none
+        for child in Shape.childNodes(parent) {
+            if child == node {
+                return previous
+            }
+
+            previous = child
+        }
+
+        return none
+    }
+
+    /// A member that reads as a paragraph of its own, so the member above it
+    /// is separated from it by a blank line; its own comment counts.
+    static fn takesABlankLineAbove(_ member: SyntaxNode) -> Bool {
+        if Shape.takesABlankLineBelow(member) {
+            return true
+        }
+
+        guard let first = Shape.firstToken(member) else {
+            return false
+        }
+
+        return Shape.hasComment(first.green.leadingTrivia)
+    }
+
+    /// A member that reads as a paragraph of its own by its shape alone: a
+    /// type, or anything that came out on more than one line.
+    static fn takesABlankLineBelow(_ member: SyntaxNode) -> Bool {
+        return Shape.isTypeDeclaration(member) || Shape.opensAnIndentedBody(member) || Shape.spansLines(member)
+    }
+
+    /// True when a node's own text takes more than one line, whatever is
+    /// above it; a missing token is skipped rather than counted.
+    static fn spansLines(_ node: SyntaxNode) -> Bool {
+        var previous: SyntaxToken? = none
+        for token in Shape.tokensOf(node) {
+            if token.isMissing {
+                continue
+            }
+
+            // A break between two tokens that are both there, written on
+            // either side of it, is a break inside the node.
+            if let above = previous, Shape.lineBreaks(above.green.trailingTrivia) || Shape.lineBreaks(token.green.leadingTrivia) {
+                return true
+            }
+
+            previous = token
+        }
+
+        return false
+    }
+
+    static fn lineBreaks(_ trivia: GreenNode[:]) -> Bool {
+        for item in trivia {
+            if item.kind == SableKind.NewLineTrivia.raw || Shape.isComment(item.kind) || Shape.isDirectiveOrDisabled(item.kind) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// True when a statement's or a member's own layout opens an indented
+    /// body, so it ends with a brace on a line of its own. A bare block asks
+    /// for nothing after it; the brace has to be there.
+    static fn opensAnIndentedBody(_ node: SyntaxNode) -> Bool {
+        if node.kind == SableKind.Block.raw {
+            return false
+        }
+
+        for token in Shape.tokensOf(node) {
+            if token.kind == SableKind.OpenBraceToken.raw && !token.isMissing {
+                let parent = Shape.parentOf(token)
+                if Shape.opensABody(parent) && Shape.holdsSomething(parent) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// True when there is something between a body's braces for the writer
+    /// to indent: an empty body stays as '{ }', and one holding only a
+    /// comment is not empty.
+    static fn holdsSomething(_ body: SyntaxNode?) -> Bool {
+        guard let given = body, let block = BlockSyntax.cast(given) else {
+            return true
+        }
+
+        return block.statements.count > 0 || Shape.hasComment(block.openBraceToken.green.trailingTrivia) || Shape.hasComment(block.closeBraceToken.green.leadingTrivia)
+    }
+
+    static fn startsOnItsOwnLine(_ node: SyntaxNode, _ parentKind: U16) -> Bool {
+        let kind = node.kind
+        // 'else if' is one line: the 'if' continues the 'else'. An 'if' that
+        // gives a value stays where the value goes: 'let s = if c {'.
+        if Shape.isStatement(node) && kind != SableKind.Block.raw && parentKind != SableKind.ElseClause.raw && parentKind != SableKind.LabeledStatement.raw && parentKind != SableKind.IfExpression.raw && !Shape.isArmStatement(node) {
+            var inOneLineCase = false
+            if let parent = Shape.parentOf(node), Shape.isCase(parent), Shape.isOneLineCase(parent) {
+                inOneLineCase = true
+            }
+
+            if !inOneLineCase {
+                return true
+            }
+        }
+
+        if Shape.isMember(node) {
+            return true
+        }
+
+        if kind == SableKind.Accessor.raw && !Shape.isPropertyArrow(node) {
+            return true
+        }
+
+        if kind == SableKind.ImportDeclaration.raw || kind == SableKind.ModuleDeclaration.raw || kind == SableKind.MatchArm.raw || kind == SableKind.MatchCaseBlock.raw || kind == SableKind.SwitchCase.raw {
+            return true
+        }
+
+        return kind == SableKind.Attribute.raw && Shape.isMemberKind(parentKind)
+    }
+
+    /// 'case .Some(let r) => return r': an arm's statement written without
+    /// braces, which stays on the arm's line.
+    static fn isArmStatement(_ node: SyntaxNode) -> Bool {
+        guard let parent = Shape.parentOf(node), let block = BlockSyntax.cast(parent), block.openBraceToken.isMissing else {
+            return false
+        }
+
+        guard let arm = Shape.parentOf(parent) else {
+            return false
+        }
+
+        return arm.kind == SableKind.MatchArm.raw
+    }
+
+    /// 'var area: F64 => w * h': a getter written without its keyword and
+    /// braces, which stays on its property's line.
+    static fn isPropertyArrow(_ node: SyntaxNode) -> Bool {
+        guard let accessor = AccessorSyntax.cast(node) else {
+            return false
+        }
+
+        return accessor.keyword.isMissing
+    }
+
+    static fn endsItsLine(_ node: SyntaxNode, _ parentKind: U16) -> Bool {
+        let kind = node.kind
+        return Shape.isMember(node) || kind == SableKind.ImportDeclaration.raw || kind == SableKind.ModuleDeclaration.raw || (kind == SableKind.Attribute.raw && Shape.isMemberKind(parentKind))
+    }
+
+    /// A member is a declaration that is not the module header or an import,
+    /// both of which have their own layout.
+    static fn isMember(_ node: SyntaxNode) -> Bool {
+        return Shape.isDeclaration(node) && node.kind != SableKind.ModuleDeclaration.raw && node.kind != SableKind.ImportDeclaration.raw
+    }
+
+    /// True when a brace opens an indented, line-per-item body.
+    ///
+    /// A short accessor list or a one-expression closure reads better on one
+    /// line: 'var x: Int { get }' and 'xs.filter { $0 > 1 }'. Anything
+    /// holding statements gets the indented form, except a declaration's
+    /// body of one simple statement that its author wrote on one line.
+    static fn opensABody(_ given: SyntaxNode?) -> Bool {
+        guard let parent = given else {
+            return false
+        }
+
+        if let block = BlockSyntax.cast(parent) {
+            return !Shape.isOneLineBody(block)
+        }
+
+        if Shape.isTypeDeclaration(parent) {
+            return !Shape.isOneLineTypeBody(parent)
+        }
+
+        if parent.kind == SableKind.MatchExpression.raw || parent.kind == SableKind.SwitchStatement.raw {
+            return true
+        }
+
+        if let accessors = AccessorListSyntax.cast(parent) {
+            if accessors.openBraceToken.isMissing {
+                return false
+            }
+
+            var anyBody = false
+            var allOneLine = true
+            for accessor in accessors.accessors {
+                if accessor.body != none || accessor.expressionBody != none {
+                    anyBody = true
+                }
+
+                if let body = accessor.body, !Shape.isOneLineBody(body) {
+                    allOneLine = false
+                }
+            }
+
+            return anyBody && !(Shape.writtenOnOneLine(parent, 0) && allOneLine)
+        }
+
+        // '{ x in x * 2 }' written on one line stays there, as one without a
+        // header does.
+        if let closure = BraceClosureExpressionSyntax.cast(parent) {
+            if closure.statements.count > 1 {
+                return true
+            }
+
+            var allSimple = true
+            for statement in closure.statements {
+                if statement.node.kind != SableKind.ExpressionStatement.raw {
+                    return true
+                }
+
+                if !Shape.isSimple(statement.node) {
+                    allSimple = false
+                }
+            }
+
+            return closure.header != none && !(allSimple && Shape.writtenOnOneLine(parent, 0))
+        }
+
+        return false
+    }
+
+    /// A function's, initialiser's, operator's or accessor's body, or a block
+    /// inside an expression or a match arm, or a guard's exit, of one
+    /// statement with no block of its own, written on one line; and the
+    /// blocks of an 'if'/'else' chain written on one line, each of them such
+    /// a body. A loop's block always takes its own lines.
+    static fn isOneLineBody(_ block: BlockSyntax) -> Bool {
+        guard let parent = Shape.parentOf(block.node) else {
+            return false
+        }
+
+        let kind = parent.kind
+        if kind == SableKind.FunctionDeclaration.raw || kind == SableKind.InitDeclaration.raw || kind == SableKind.DeinitDeclaration.raw || kind == SableKind.OperatorDeclaration.raw || kind == SableKind.Accessor.raw || ExpressionSyntax.cast(parent) != none || kind == SableKind.MatchArm.raw || kind == SableKind.GuardStatement.raw {
+            return Shape.isSimpleBlock(block) && Shape.writtenOnOneLine(block.node, 0)
+        }
+
+        // 'if a { return 1 } else { return 2 }': the whole chain on one line
+        // as written, each block of it one simple statement.
+        if kind == SableKind.IfStatement.raw || kind == SableKind.ElseClause.raw {
+            return Shape.isOneLineIf(block) || (Shape.isIfValueBranch(block) && Shape.isSimpleBlock(block) && Shape.writtenOnOneLine(block.node, 0))
+        }
+
+        return false
+    }
+
+    /// A branch of an 'if' that gives a value, which reads as a conditional
+    /// does: 'if c { a } else { b }'.
+    static fn isIfValueBranch(_ block: BlockSyntax) -> Bool {
+        var node = Shape.parentOf(block.node)
+        while let here = node, here.kind == SableKind.IfStatement.raw || here.kind == SableKind.ElseClause.raw {
+            if let up = Shape.parentOf(here), up.kind == SableKind.IfExpression.raw {
+                return true
+            }
+
+            node = Shape.parentOf(here)
+        }
+
+        return false
+    }
+
+    static fn isCase(_ node: SyntaxNode) -> Bool {
+        return node.kind == SableKind.MatchCaseBlock.raw || node.kind == SableKind.SwitchCase.raw
+    }
+
+    /// A colon-form case's colon, none for a node that is not one.
+    static fn caseColon(_ node: SyntaxNode) -> SyntaxToken? {
+        if let block = MatchCaseBlockSyntax.cast(node) {
+            return block.colonToken
+        }
+
+        if let switchCase = SwitchCaseSyntax.cast(node) {
+            return switchCase.colonToken
+        }
+
+        return none
+    }
+
+    /// A colon-form case of one simple statement its author wrote on the
+    /// case's line, which stays there: 'case 200, 201: handleOk()'.
+    static fn isOneLineCase(_ node: SyntaxNode) -> Bool {
+        var colon: SyntaxToken? = none
+        var statements: SyntaxList<StatementSyntax>? = none
+        if let block = MatchCaseBlockSyntax.cast(node) {
+            colon = block.colonToken
+            statements = block.statements
+        } else if let switchCase = SwitchCaseSyntax.cast(node) {
+            colon = switchCase.colonToken
+            statements = switchCase.statements
+        }
+
+        guard let token = colon, let list = statements, list.count == 1 else {
+            return false
+        }
+
+        let only = list[0].node
+        return !token.isMissing && !Shape.breaksOrComments(token.green.trailingTrivia) && Shape.isSimple(only) && Shape.writtenOnOneLine(only, 0)
+    }
+
+    static fn isSimpleBlock(_ block: BlockSyntax) -> Bool {
+        return block.statements.count == 1 && Shape.isSimple(block.statements[0].node)
+    }
+
+    /// A statement with no declaration and no braces of its own.
+    static fn isSimple(_ statement: SyntaxNode) -> Bool {
+        if statement.kind == SableKind.DeclarationStatement.raw {
+            return false
+        }
+
+        return !Shape.anyNode(statement, includingSelf: false, { n in n.kind == SableKind.Block.raw || n.kind == SableKind.BraceClosureExpression.raw || n.kind == SableKind.MatchExpression.raw })
+    }
+
+    static fn isOneLineIf(_ block: BlockSyntax) -> Bool {
+        var top = Shape.parentOf(block.node)!
+        while let up = Shape.parentOf(top), up.kind == SableKind.IfStatement.raw || up.kind == SableKind.ElseClause.raw {
+            top = up
+        }
+
+        guard let chain = IfStatementSyntax.cast(top), Shape.writtenOnOneLine(top, SableKind.IfKeyword.raw) else {
+            return false
+        }
+
+        var link: SyntaxNode? = chain.node
+        while let here = link {
+            if let conditional = IfStatementSyntax.cast(here), Shape.isSimpleBlock(conditional.body) {
+                link = conditional.elseClause?.body.node
+            } else if let last = BlockSyntax.cast(here), Shape.isSimpleBlock(last) {
+                link = none
+            } else {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn isTypeDeclaration(_ node: SyntaxNode) -> Bool {
+        let kind = node.kind
+        return kind == SableKind.StructDeclaration.raw || kind == SableKind.ClassDeclaration.raw || kind == SableKind.ActorDeclaration.raw || kind == SableKind.ProtocolDeclaration.raw || kind == SableKind.UnionDeclaration.raw || kind == SableKind.EnumDeclaration.raw || kind == SableKind.ExtensionDeclaration.raw
+    }
+
+    /// A type's body its author wrote on one line, of members with no body of
+    /// their own: 'struct P { var x: Int }'. It stays on one line.
+    static fn isOneLineTypeBody(_ declaration: SyntaxNode) -> Bool {
+        var inside = false
+        var members = 0
+        for child in Shape.children(declaration) {
+            if let token = child.token {
+                if token.kind == SableKind.OpenBraceToken.raw {
+                    inside = true
+                } else if token.kind == SableKind.CloseBraceToken.raw {
+                    break
+                }
+
+                continue
+            }
+
+            if !inside {
+                continue
+            }
+
+            members += 1
+            let member = child.node!
+            let opens = Shape.anyNode(member, includingSelf: true, { n in
+                if let block = BlockSyntax.cast(n), !Shape.isOneLineBody(block) {
+                    return true
+                }
+
+                if n.kind == SableKind.BraceClosureExpression.raw || n.kind == SableKind.MatchExpression.raw || n.kind == SableKind.Attribute.raw || Shape.isTypeDeclaration(n) {
+                    return true
+                }
+
+                if let accessor = AccessorSyntax.cast(n), accessor.expressionBody != none {
+                    return true
+                }
+
+                return false
+            })
+
+            if opens {
+                return false
+            }
+        }
+
+        // From its '{': what comes before is the declaration's, not its
+        // body's.
+        return members > 0 && Shape.writtenOnOneLine(declaration, SableKind.OpenBraceToken.raw)
+    }
+
+    /// No line break or comment anywhere inside the node, up to its last
+    /// token; from its first token of kind 'from' when that is not 0, and
+    /// ignoring what comes before that token.
+    static fn writtenOnOneLine(_ node: SyntaxNode, _ from: U16) -> Bool {
+        let all = Shape.tokensOf(node)
+        if all.isEmpty {
+            return true
+        }
+
+        let last = all[all.count - 1]
+        var started = from == 0
+        for token in all {
+            if !started {
+                if token.kind != from {
+                    continue
+                }
+
+                started = true
+                if Shape.breaksOrComments(token.green.trailingTrivia) {
+                    return false
+                }
+
+                continue
+            }
+
+            if token.isMissing {
+                return false
+            }
+
+            if Shape.lineBreaks(token.green.leadingTrivia) {
+                return false
+            }
+
+            if token != last && Shape.breaksOrComments(token.green.trailingTrivia) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn isModifierKeyword(_ kind: U16) -> Bool {
+        return kind == SableKind.PublicKeyword.raw || kind == SableKind.PackageKeyword.raw || kind == SableKind.InternalKeyword.raw || kind == SableKind.PrivateKeyword.raw || kind == SableKind.WeakKeyword.raw || kind == SableKind.UnownedKeyword.raw
+    }
+
+    static fn noSpaceBefore(_ raw: U16, _ parentRaw: U16) -> Bool {
+        guard let kind = SableKind.of(raw) else {
+            return false
+        }
+
+        let parent = SableKind.of(parentRaw)
+        return match kind {
+            // Nothing inside an interpolated string takes added whitespace.
+            case .InterpolatedTextToken, .InterpolationStartToken, .InterpolationFormatToken, .InterpolationEndToken, .InterpolatedStringEndToken => true
+            case .CommaToken, .SemicolonToken                                                                                                     => true
+            case .CloseParenToken, .CloseBracketToken                                                                                             => true
+            case .DotToken                                                                                                                        => !Shape.among(parent, [.ImplicitMemberAccessExpression, .UnionCasePattern])
+            case .QuestionDotToken                                                                                                                => true
+            case .ColonToken                                                                                                                      => parentRaw != SableKind.ConditionalExpression.raw
+            case .QuestionToken                                                                                                                   => Shape.among(parent, [.OptionalType, .OptionalPattern, .ReferenceType, .CastExpression, .TryExpression, .InitDeclaration, .InvocationExpression, .ElementAccessExpression])
+            case .BangToken                                                                                                                       => Shape.among(parent, [.PostfixUnaryExpression, .ImplicitlyUnwrappedType, .CastExpression, .TryExpression])
+            case .OpenParenToken                                                                                                                  => Shape.among(parent, [.ArgumentList, .ParameterList, .PatternArgumentList, .UnionCasePayloadList, .ThrowsSpec, .Attribute, .Accessor])
+            case .OpenBracketToken                                                                                                                => Shape.among(parent, [.ElementAccessExpression, .ArgumentList, .FixedSizeArrayType, .InlineArrayType, .GrowArrayType, .SliceType])
+            case .LessToken, .GreaterToken                                                                                                        => Shape.among(parent, [.TypeArgumentList, .GenericParameterList, .RelativeReferenceSpec, .GrowArrayType])
+            case .DotDotToken, .DotDotLessToken, .DotDotDotToken                                                                                  => true
+            // '&x' as an argument follows '(' with no space, as anything
+            // does, but a comma or a label's colon with one: 'f(a, &b)'.
+            case .AmpersandToken => parentRaw == SableKind.ReferenceType.raw
+            default              => false
+        }
+    }
+
+    static fn noSpaceAfter(_ raw: U16, _ parentRaw: U16) -> Bool {
+        guard let kind = SableKind.of(raw) else {
+            return false
+        }
+
+        let parent = SableKind.of(parentRaw)
+        return match kind {
+            case .InterpolatedStringStartToken, .InterpolatedTextToken, .InterpolationStartToken, .InterpolationFormatToken, .InterpolationEndToken => true
+            case .DotToken, .QuestionDotToken                                                                                                       => true
+            case .AtToken, .HashToken, .DollarToken, .BackslashToken                                                                                => true
+            case .OpenParenToken                                                                                                                    => parentRaw != SableKind.ConditionalExpression.raw
+            case .OpenBracketToken                                                                                                                  => true
+            case .LessToken                                                                                                                         => Shape.among(parent, [.TypeArgumentList, .GenericParameterList, .RelativeReferenceSpec])
+            case .DotDotToken                                                                                                                       => parentRaw != SableKind.UnionDeclaration.raw
+            case .DotDotLessToken                                                                                                                   => true
+            case .DotDotDotToken                                                                                                                    => Shape.among(parent, [.RangeExpression, .RangePattern])
+            case .AmpersandToken, .MinusToken, .PlusToken, .BangToken                                                                               => Shape.among(parent, [.PrefixUnaryExpression, .Argument, .LiteralPattern])
+            // '^1', counted from the end.
+            case .CaretToken => parentRaw == SableKind.PrefixUnaryExpression.raw
+            // '~x' and '~Copyable'.
+            case .TildeToken => Shape.among(parent, [.PrefixUnaryExpression, .Argument, .LiteralPattern, .SuppressedType])
+            // 'f()?.x' and 'xs[0]?.y'; but 'try? f()' and 'x as? T' take a space.
+            case .QuestionToken => Shape.among(parent, [.InvocationExpression, .ElementAccessExpression])
+            case .GreaterToken  => parentRaw == SableKind.GrowArrayType.raw
+            default             => false
+        }
+    }
+
+    static fn among(_ kind: SableKind?, _ kinds: SableKind[:]) -> Bool {
+        guard let given = kind else {
+            return false
+        }
+
+        for each in kinds {
+            if each.raw == given.raw {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn isMemberKind(_ raw: U16) -> Bool {
+        guard let kind = SableKind.of(raw) else {
+            return false
+        }
+
+        return match kind {
+            case .FunctionDeclaration, .FieldDeclaration, .ConstDeclaration, .ComptimeDeclaration, .InitDeclaration, .DeinitDeclaration, .SubscriptDeclaration, .OperatorDeclaration => true
+            case .StructDeclaration, .ClassDeclaration, .ActorDeclaration, .ProtocolDeclaration, .UnionDeclaration, .EnumDeclaration, .ExtensionDeclaration                          => true
+            case .AliasDeclaration, .AssociatedTypeDeclaration                                                                                                                       => true
+            case .UnionCaseDeclaration, .EnumCaseDeclaration                                                                                                                         => true
+            default                                                                                                                                                                  => false
+        }
+    }
+}

@@ -205,8 +205,12 @@ public static partial class SableSyntaxGenerator {
             public enum ErrorCode: U16 {
 
             """);
+        var numbers = new List<string>();
         foreach (Match member in CodeMember().Matches(diagnosticsSource[start..end])) {
             builder.Append("    ").Append(member.Groups[1].Value).Append(" = ").Append(member.Groups[2].Value).Append('\n');
+            if (member.Groups[2].Value != "0") {
+                numbers.Add(member.Groups[2].Value);
+            }
         }
 
         builder.Append("""
@@ -221,6 +225,24 @@ public static partial class SableSyntaxGenerator {
                     get {
                         let n = self as U16
                         return n < 10 ? "S000\(n)" : n < 100 ? "S00\(n)" : n < 1000 ? "S0\(n)" : "S\(n)"
+                    }
+                }
+
+                /// The code a number is, none for one no code is (0 among them):
+                /// 'sable explain' asks it of what a user typed.
+                public static fn of(_ number: U16) -> ErrorCode? {
+                    return match number {
+
+            """);
+        // The arrows aligned, as 'sable fmt' aligns them.
+        var patterns = numbers.Chunk(16).Select(static chunk => "case " + string.Join(", ", chunk)).ToList();
+        var width = patterns.Max(static p => p.Length);
+        foreach (var pattern in patterns) {
+            builder.Append("            ").Append(pattern.PadRight(width)).Append(" => number as ErrorCode\n");
+        }
+
+        builder.Append("            ").Append("default".PadRight(width)).Append(" => none\n");
+        builder.Append("""
                     }
                 }
             }

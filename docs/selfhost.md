@@ -419,6 +419,57 @@ and exits 1. Not run on macOS or Linux, nor with an Objective-C SDK at
 hand (the `--objc` case is clang's arm64-apple-macosx14 target reading the
 test's header alone).
 
+### The source tools
+
+`SyntaxFormatter.cs` is ported in `compiler/src/Syntax/SyntaxFormatter.sb`,
+and `FmtCommand.cs`, `ExplainCommand.cs` and `DiagnosticDocs.cs` (the
+diagnostics' pages carried with `#embed`), `CompletionsCommand.cs`,
+`DocCommand.cs` with `Docs/` (`DocModel.cs`, `HtmlDocWriter.cs`,
+`JsonDocWriter.cs`), and what `Program.cs` answers before a command runs
+(`--help`, `help <command>`, `<command> --help`, `--version`, an unknown
+command) in `compiler/src/Driver` (`ToolCommands.sb` dispatches them).
+The commands' lines and usages (`Commands.sb`) are copied from the C#'s.
+
+```
+tools/selfhost/toolscmp.py fmt|explain|completions|help|doc --candidate <sable> [<path>…]
+```
+
+runs each with the reference and the candidate and compares standard
+output, standard error and exit status byte for byte, and for `doc` every
+file written. Where it stands, on Windows x86_64:
+
+- `fmt`: `sable fmt -` on every file of lib/, tests/lib, examples,
+  tools/fuzz and compiler/src, as written and with every line's
+  indentation taken away, then `sable fmt --check` over them: 5,779 cases,
+  none differing; tests/negative, tests/corpus, tests/programs and
+  benchmarks (syntax errors among them): 741 cases, none differing once a
+  diagnostic's column and caret counted UTF-16 units as the C#'s do
+  (`LibraryGenerators.format`).
+- `explain`: every code `sable explain --list` gives, the list, and codes
+  with no page or none: 271 cases, none differing.
+- `completions`: bash, zsh, fish, a shell there is not, none: 5 cases,
+  none differing.
+- `help`: `--help`, `-h`, `help`, nothing, and `help <command>` and
+  `<command> --help` for each of the 39 commands, an unknown one: 84
+  cases, none differing.
+- `doc`: `sable doc --std`, as HTML (1,927 files, 51 modules, 20,100
+  declarations) and with `--json`, every file identical; each of the 50
+  files of examples, tests/corpus and tests/programs as HTML and with
+  `--json` (several do not compile, and give the same errors in the same
+  order), and five bad usages: 105 cases, none differing.
+
+Not ported yet, each marked `TODO(#496)` and refused saying so: `sable
+lint` and `sable fix` (`LintCommand.cs`, `FixCommand.cs`, `LintFixer.cs`
+and the lints of Sable.Symbols), `sable diag` (`DiagCommand.cs`,
+`DiagnosticsClient.cs`), `sable tree` (the package graph), `sable dump
+interface` and `dump diagnostics` (`LibraryInterface.cs`,
+`SymbolInterface.cs`), a package's documentation (`sable doc` in a
+package, `-p`) and `sable doc --open`, the global options (`-q`, `-v`,
+`--color`, `--message-format`, `-j`, `--offline`), and the redirect to a
+toolchain a workspace pins. `sable --version` gives the start of the
+compiler's identity where the C# gives the commit it was built from.
+`ConsoleOutput.cs` (colours) goes with `--color`.
+
 ## The library inside the compiler
 
 The C# driver carries lib/, the runtime's C and the diagnostics' docs as .NET

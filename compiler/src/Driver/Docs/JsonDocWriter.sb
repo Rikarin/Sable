@@ -1,0 +1,190 @@
+module Main
+
+// src/Sable.Driver/Docs/JsonDocWriter.cs: a DocSet as a symbol graph, every
+// documented declaration as a node with its kind, signature and comment, and
+// the edges between them ('memberOf', 'conformsTo', 'extends'). Written as
+// .NET's Utf8JsonWriter writes it indented: two spaces a level, the system's
+// line ending, and strings escaped as its default encoder escapes them.
+
+import Sable.Text
+
+/// Utf8JsonWriter's indented output, as far as the symbol graph needs it.
+final class JsonText {
+    let text: TextBuilder = TextBuilder()
+    var depth: Int = 0
+
+    /// Whether the container being written has an item already.
+    var hasItem: Bool[>..] = [false]
+
+    init() { }
+
+    /// The separator and the indentation before an item.
+    fn item() {
+        if hasItem[hasItem.count - 1] {
+            text.append(",")
+        }
+
+        if depth > 0 {
+            text.append(Platform.newline)
+            for _ in 0..<depth {
+                text.append("  ")
+            }
+        }
+
+        hasItem[hasItem.count - 1] = true
+    }
+
+    fn open(_ name: String?, _ bracket: String) {
+        item()
+        if let key = name {
+            text.append(JsonText.quoted(key) + ": ")
+        }
+
+        text.append(bracket)
+        depth += 1
+        hasItem.append(false)
+    }
+
+    fn close(_ bracket: String) {
+        depth -= 1
+        let had = hasItem.removeLast()
+        if had {
+            text.append(Platform.newline)
+            for _ in 0..<depth {
+                text.append("  ")
+            }
+        }
+
+        text.append(bracket)
+    }
+
+    fn startObject(_ name: String? = none) {
+        open(name, "{")
+    }
+
+    fn endObject() {
+        close("}")
+    }
+
+    fn startArray(_ name: String) {
+        open(name, "[")
+    }
+
+    fn endArray() {
+        close("]")
+    }
+
+    fn string(_ name: String, _ value: String) {
+        item()
+        text.append(JsonText.quoted(name) + ": " + JsonText.quoted(value))
+    }
+
+    fn number(_ name: String, _ value: Int) {
+        item()
+        text.append(JsonText.quoted(name) + ": \(value)")
+    }
+
+    /// A string as JavaScriptEncoder.Default escapes it: printable ASCII
+    /// but '"', '&', ''', '+', '<', '>', '\' and '`' as it is, the rest as
+    /// '\uXXXX' of its UTF-16 units, short forms for the controls that have
+    /// them.
+    static fn quoted(_ value: String) -> String {
+        let built = TextBuilder()
+        built.append("\"")
+        for unit in DocText.utf16(value) {
+            if unit == 0x5C {
+                built.append("\\\\")
+            } else if unit == 0x0A {
+                built.append("\\n")
+            } else if unit == 0x0D {
+                built.append("\\r")
+            } else if unit == 0x09 {
+                built.append("\\t")
+            } else if unit == 0x08 {
+                built.append("\\b")
+            } else if unit == 0x0C {
+                built.append("\\f")
+            } else if unit >= 0x20 && unit < 0x7F && unit != 0x22 && unit != 0x26 && unit != 0x27 && unit != 0x2B && unit != 0x3C && unit != 0x3E && unit != 0x60 {
+                built.append(Char.fromCodePoint(value: Int(unit))!)
+            } else {
+                var digits = DocText.hex(Int(unit)).uppercased()
+                while digits.count < 4 {
+                    digits = "0" + digits
+                }
+
+                built.append("\\u" + digits)
+            }
+        }
+
+        built.append("\"")
+        return built.build()
+    }
+}
+
+struct JsonDocWriter {
+    static fn render(_ set: DocSet) -> String {
+        let json = JsonText()
+        json.startObject()
+        json.number("formatVersion", 1)
+        json.startArray("modules")
+        for moduleName in set.modules {
+            json.startObject()
+            json.string("name", moduleName.name)
+            json.string("doc", moduleName.doc)
+            json.endObject()
+        }
+
+        json.endArray()
+        let entries = set.sortedEntries
+        json.startArray("symbols")
+        for entry in entries {
+            json.startObject()
+            json.string("id", entry.id)
+            json.string("kind", entry.kind)
+            json.string("name", entry.name)
+            json.string("module", entry.moduleName)
+            json.string("signature", entry.signature)
+            json.string("doc", entry.doc)
+            json.string("href", HtmlDocWriter.href(entry))
+            json.endObject()
+        }
+
+        json.endArray()
+        json.startArray("relationships")
+        for entry in entries {
+            if let parent = entry.parent {
+                JsonDocWriter.edge(json, "memberOf", entry.id, parent.id)
+            }
+
+            for supertype in entry.supertypes {
+                var name = supertype
+                if let (before, _) = supertype.splitOnce("<") {
+                    name = before
+                }
+
+                JsonDocWriter.edge(json, "conformsTo", entry.id, set.resolveType(name, entry.moduleName)?.id ?? supertype)
+            }
+        }
+
+        for moduleName in set.modules {
+            for (type, members) in moduleName.extensions {
+                let target = set.resolveType(type.name, type.containingModule?.name ?? "")?.id ?? type.qualifiedName
+                for member in members {
+                    JsonDocWriter.edge(json, "extends", member.id, target)
+                }
+            }
+        }
+
+        json.endArray()
+        json.endObject()
+        return json.text.build() + "\n"
+    }
+
+    static fn edge(_ json: JsonText, _ kind: String, _ source: String, _ target: String) {
+        json.startObject()
+        json.string("kind", kind)
+        json.string("source", source)
+        json.string("target", target)
+        json.endObject()
+    }
+}

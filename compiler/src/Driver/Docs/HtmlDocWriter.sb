@@ -1,0 +1,599 @@
+module Main
+
+// src/Sable.Driver/Docs/HtmlDocWriter.cs: a DocSet as static HTML, an index,
+// a page per module and a page per type, with the names in signatures and
+// in '`code`' spans linked to their types. One small stylesheet, inline;
+// the only script is the index's filter box. Text is escaped as .NET's
+// WebUtility.HtmlEncode escapes it.
+
+import Sable.Text
+
+struct HtmlDocWriter {
+    /// The files to write, by name relative to the output directory, in
+    /// ordinal order of their names.
+    static fn render(_ set: DocSet) -> (name: String, text: String)[>..] {
+        var files: (name: String, text: String)[>..] = [(name: "index.html", text: HtmlDocWriter.index(set))]
+        for moduleName in set.modules {
+            files.append((name: HtmlDocWriter.pageOf(moduleName.name), text: HtmlDocWriter.modulePage(set, moduleName)))
+            for outer in moduleName.types {
+                for type in HtmlDocWriter.flatten(outer) {
+                    files.append((name: HtmlDocWriter.pageOf(type.id), text: HtmlDocWriter.typePage(set, type)))
+                }
+            }
+        }
+
+        // A later file of one name replaces an earlier one, as the C#'s
+        // dictionary does.
+        var unique: (name: String, text: String)[>..] = []
+        for file in files {
+            var replaced = false
+            for i in 0..<unique.count {
+                if unique[i].name == file.name {
+                    unique[i] = file
+                    replaced = true
+                }
+            }
+
+            if !replaced {
+                unique.append(file)
+            }
+        }
+
+        unique.sort(by: { a, b in DocText.ordinalLess(a.name, b.name) })
+        return unique
+    }
+
+    /// A type and the types nested in it, outermost first.
+    static fn flatten(_ type: DocEntry) -> DocEntry[>..] {
+        var all: DocEntry[>..] = [type]
+        for member in type.members {
+            if member.isType {
+                all.append(contentsOf: HtmlDocWriter.flatten(member))
+            }
+        }
+
+        return all
+    }
+
+    static fn pageOf(_ id: String) -> String => id.replacing("/", with: ".") + ".html"
+
+    /// Where an entry is documented: its type's page, or its module's, at its
+    /// anchor; a type is its own page.
+    static fn href(_ entry: DocEntry) -> String {
+        if entry.isType {
+            return HtmlDocWriter.pageOf(entry.id)
+        }
+
+        if let parent = entry.parent {
+            return "\(HtmlDocWriter.pageOf(parent.id))#\(entry.anchor)"
+        }
+
+        return "\(HtmlDocWriter.pageOf(entry.moduleName))#\(HtmlDocWriter.anchor(entry))"
+    }
+
+    /// A module-level entry's anchor; an extension member's carries its type,
+    /// so two types' 'count' differ.
+    static fn anchor(_ entry: DocEntry) -> String {
+        // The extended type's name and a '/' before the entry's own, or
+        // nothing.
+        let id = HtmlDocWriter.chars(entry.id)
+        let type = HtmlDocWriter.text(id, entry.moduleName.count + 1, id.count - entry.leaf.count)
+        return DocEntry.sanitise(type.replacing("/", with: "-")) + entry.anchor
+    }
+
+    // ---- Pages -----------------------------------------------------------------
+
+    static fn index(_ set: DocSet) -> String {
+        let body = TextBuilder()
+        body.append("<h1>API documentation</h1>\n")
+        body.append("<input id=\"filter\" type=\"search\" placeholder=\"Filter\" autofocus>\n")
+        body.append("<h2>Modules</h2>\n<ul class=\"list\">\n")
+        for moduleName in set.modules {
+            body.append("<li><a href=\"\(HtmlDocWriter.pageOf(moduleName.name))\">\(HtmlDocWriter.e(moduleName.name))</a> \(HtmlDocWriter.summary(moduleName.doc))</li>\n")
+        }
+
+        body.append("</ul>\n<h2>Declarations</h2>\n<ul class=\"list\" id=\"all\">\n")
+        var all: DocEntry[>..] = []
+        for entry in set.sortedEntries {
+            if entry.isType || entry.parent == none {
+                all.append(entry)
+            }
+        }
+
+        all.sort(by: { a, b in
+            if DocText.ordinalIgnoringCaseLess(a.name, b.name) {
+                return true
+            }
+
+            if DocText.ordinalIgnoringCaseLess(b.name, a.name) {
+                return false
+            }
+
+            return DocText.ordinalLess(a.id, b.id)
+        })
+
+        for entry in all {
+            body.append("<li data-name=\"\(HtmlDocWriter.e(entry.name.lowercased()))\"><span class=\"kind\">\(HtmlDocWriter.e(entry.kind))</span> <a href=\"\(HtmlDocWriter.href(entry))\">\(HtmlDocWriter.e(entry.name))</a> <span class=\"where\">\(HtmlDocWriter.e(entry.moduleName))</span></li>\n")
+        }
+
+        body.append("</ul>\n")
+        body.append("<script>\n")
+        body.append("document.getElementById('filter').addEventListener('input', e => {\n")
+        body.append("  const q = e.target.value.toLowerCase();\n")
+        body.append("  for (const li of document.querySelectorAll('#all li')) li.hidden = !li.dataset.name.includes(q);\n")
+        body.append("});\n")
+        body.append("</script>\n")
+        return HtmlDocWriter.page("API documentation", body.build(), [])
+    }
+
+    static fn modulePage(_ set: DocSet, _ moduleName: DocModule) -> String {
+        let body = TextBuilder()
+        body.append("<h1><span class=\"kind\">module</span> \(HtmlDocWriter.e(moduleName.name))</h1>\n")
+        body.append(HtmlDocWriter.markdown(set, moduleName.doc, moduleName.name))
+        HtmlDocWriter.section(body, set, "Types", moduleName.types, summaryOnly: true)
+        HtmlDocWriter.section(body, set, "Functions", moduleName.functions, summaryOnly: false)
+        HtmlDocWriter.section(body, set, "Values", moduleName.values, summaryOnly: false)
+        for (type, members) in moduleName.extensions {
+            let target = set.resolveType(type.name, type.containingModule?.name ?? "")
+            var name = HtmlDocWriter.e(type.name)
+            if let found = target {
+                name = "<a href=\"\(HtmlDocWriter.href(found))\">\(HtmlDocWriter.e(type.name))</a>"
+            }
+
+            body.append("<h2>Extensions to \(name)</h2>\n")
+            for member in members {
+                HtmlDocWriter.declaration(body, set, member, HtmlDocWriter.anchor(member))
+            }
+        }
+
+        return HtmlDocWriter.page(moduleName.name, body.build(), [(name: "index", href: "index.html")])
+    }
+
+    static fn typePage(_ set: DocSet, _ type: DocEntry) -> String {
+        let body = TextBuilder()
+        body.append("<h1><span class=\"kind\">\(HtmlDocWriter.e(type.kind))</span> \(HtmlDocWriter.e(type.name))</h1>\n")
+        body.append("<pre class=\"sig\">\(HtmlDocWriter.signature(set, type))</pre>\n")
+        body.append(HtmlDocWriter.markdown(set, type.doc, type.moduleName))
+        var extenders: String[>..] = []
+        for moduleName in set.modules {
+            var extends = false
+            for extended in moduleName.extensions {
+                if extended.type.name == type.name, let resolved = set.resolveType(type.name, extended.type.containingModule?.name ?? ""), resolved === type {
+                    extends = true
+                }
+            }
+
+            if extends {
+                extenders.append("<a href=\"\(HtmlDocWriter.pageOf(moduleName.name))\">\(HtmlDocWriter.e(moduleName.name))</a>")
+            }
+        }
+
+        if !extenders.isEmpty {
+            body.append("<p class=\"where\">Extended in \(extenders.joined(separator: ", ")).</p>\n")
+        }
+
+        let titles: String[:] = ["Nested types", "Cases", "Associated types", "Initialisers", "Properties", "Methods", "Operators", "Aliases"]
+        for title in titles {
+            var held: DocEntry[>..] = []
+            for member in type.members {
+                if HtmlDocWriter.holds(title, member) {
+                    held.append(member)
+                }
+            }
+
+            HtmlDocWriter.section(body, set, title, held, summaryOnly: title == "Nested types")
+        }
+
+        var crumbs: (name: String, href: String)[>..] = [(name: "index", href: "index.html"), (name: type.moduleName, href: HtmlDocWriter.pageOf(type.moduleName))]
+        var parent = type.parent
+        while let outer = parent {
+            crumbs.insert((name: outer.name, href: HtmlDocWriter.pageOf(outer.id)), at: 2)
+            parent = outer.parent
+        }
+
+        return HtmlDocWriter.page("\(type.name) — \(type.moduleName)", body.build(), crumbs)
+    }
+
+    /// Whether a member belongs under a type page's heading.
+    static fn holds(_ title: String, _ member: DocEntry) -> Bool {
+        let kind = member.kind
+        return match title {
+            case "Nested types"     => member.isType
+            case "Cases"            => kind == "case"
+            case "Associated types" => kind == "associatedtype"
+            case "Initialisers"     => kind == "init"
+            case "Properties"       => kind == "var" || kind == "let"
+            case "Methods"          => kind == "fn" || kind == "subscript"
+            case "Operators"        => kind == "operator"
+            default                 => kind == "alias"
+        }
+    }
+
+    static fn section(_ body: TextBuilder, _ set: DocSet, _ title: String, _ entries: DocEntry[:], summaryOnly: Bool) {
+        if entries.isEmpty {
+            return
+        }
+
+        body.append("<h2>\(HtmlDocWriter.e(title))</h2>\n")
+        if summaryOnly {
+            body.append("<ul class=\"list\">\n")
+            for entry in entries {
+                body.append("<li><span class=\"kind\">\(HtmlDocWriter.e(entry.kind))</span> <a href=\"\(HtmlDocWriter.href(entry))\">\(HtmlDocWriter.e(entry.name))</a> \(HtmlDocWriter.summary(entry.doc))</li>\n")
+            }
+
+            body.append("</ul>\n")
+            return
+        }
+
+        for entry in entries {
+            HtmlDocWriter.declaration(body, set, entry, entry.parent == none ? HtmlDocWriter.anchor(entry) : entry.anchor)
+        }
+    }
+
+    static fn declaration(_ body: TextBuilder, _ set: DocSet, _ entry: DocEntry, _ anchor: String) {
+        body.append("<section class=\"decl\" id=\"\(HtmlDocWriter.e(anchor))\">\n")
+        body.append("<pre class=\"sig\"><a class=\"self\" href=\"#\(HtmlDocWriter.e(anchor))\">§</a> \(HtmlDocWriter.signature(set, entry))</pre>\n")
+        body.append(HtmlDocWriter.markdown(set, entry.doc, entry.moduleName))
+        body.append("</section>\n")
+    }
+
+    // ---- Text ------------------------------------------------------------------
+
+    static fn chars(_ text: String) -> Char[>..] {
+        var all: Char[>..] = []
+        for c in text {
+            all.append(c)
+        }
+
+        return all
+    }
+
+    /// The characters from 'from' up to 'to'.
+    static fn text(_ chars: Char[:], _ from: Int, _ to: Int) -> String {
+        let built = TextBuilder()
+        var i = from
+        while i < to {
+            built.append(chars[i])
+            i += 1
+        }
+
+        return built.build()
+    }
+
+    static fn isIdentifierStart(_ c: Char) -> Bool {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+    }
+
+    static fn isIdentifierPart(_ c: Char) -> Bool {
+        return HtmlDocWriter.isIdentifierStart(c) || (c >= '0' && c <= '9')
+    }
+
+    /// Where 'needle' first is in 'haystack', or -1.
+    static fn indexOf(_ haystack: Char[:], _ needle: Char[:]) -> Int {
+        if needle.count > haystack.count {
+            return -1
+        }
+
+        for i in 0...(haystack.count - needle.count) {
+            var found = true
+            for j in 0..<needle.count {
+                if haystack[i + j] != needle[j] {
+                    found = false
+                    break
+                }
+            }
+
+            if found {
+                return i
+            }
+        }
+
+        return -1
+    }
+
+    /// A signature, escaped, with each name of a documented type linked to
+    /// it.
+    static fn signature(_ set: DocSet, _ entry: DocEntry) -> String {
+        let signature = HtmlDocWriter.chars(entry.signature)
+        let text = TextBuilder()
+        var last = 0
+        var i = 0
+        let declared = HtmlDocWriter.indexOf(signature, HtmlDocWriter.chars(" " + entry.name)) + 1
+        while i < signature.count {
+            if !HtmlDocWriter.isIdentifierStart(signature[i]) {
+                i += 1
+                continue
+            }
+
+            var end = i + 1
+            while end < signature.count && HtmlDocWriter.isIdentifierPart(signature[end]) {
+                end += 1
+            }
+
+            text.append(HtmlDocWriter.e(HtmlDocWriter.text(signature, last, i)))
+            last = end
+            let name = HtmlDocWriter.text(signature, i, end)
+            let isDeclaredName = entry.isType && name == entry.name && i == declared
+            var linked = false
+            if !isDeclaredName && !entry.typeParameters.contains(name), let target = set.resolveType(name, entry.moduleName), HtmlDocWriter.isTypePosition(signature, i) {
+                text.append("<a href=\"\(HtmlDocWriter.href(target))\">\(HtmlDocWriter.e(name))</a>")
+                linked = true
+            }
+
+            if !linked {
+                text.append(HtmlDocWriter.e(name))
+            }
+
+            i = end
+        }
+
+        text.append(HtmlDocWriter.e(HtmlDocWriter.text(signature, last, signature.count)))
+        return text.build()
+    }
+
+    /// True when the name at an offset is where a type is written: after
+    /// ':', '->', '<', ',', '(', '[', '&', '=' or 'throws('.
+    static fn isTypePosition(_ signature: Char[:], _ at: Int) -> Bool {
+        var i = at - 1
+        while i >= 0 && signature[i] == ' ' {
+            i -= 1
+        }
+
+        if i < 0 {
+            return false
+        }
+
+        // A parameter's name follows its label, or starts the list: 'label name: T'.
+        let c = signature[i]
+        if (c == '(' || c == ',') && HtmlDocWriter.nextNonSpace(signature, at) == ':' {
+            return false
+        }
+
+        return c == ':' || c == '>' || c == '<' || c == ',' || c == '(' || c == '[' || c == '&' || c == '=' || c == '|' || (i >= 1 && signature[i - 1] == '-' && c == '>')
+    }
+
+    static fn nextNonSpace(_ text: Char[:], _ at: Int) -> Char {
+        var i = at
+        while i < text.count && (text[i].isLetter || text[i].isDigit || text[i] == '_') {
+            i += 1
+        }
+
+        while i < text.count && text[i] == ' ' {
+            i += 1
+        }
+
+        return i < text.count ? text[i] : '\0'
+    }
+
+    /// A doc comment's first sentence, for a list.
+    static fn summary(_ doc: String) -> String {
+        if doc.isEmpty {
+            return ""
+        }
+
+        var paragraph = doc
+        if let (first, _) = doc.splitOnce("\n\n") {
+            paragraph = first
+        }
+
+        paragraph = paragraph.replacing("\n", with: " ")
+        var sentence = paragraph
+        if let (before, _) = paragraph.splitOnce(". ") {
+            sentence = before + "."
+        }
+
+        return "<span class=\"summary\">— \(HtmlDocWriter.inlineCode(sentence))</span>"
+    }
+
+    /// The little Markdown doc comments use: paragraphs, '```' blocks, '- '
+    /// lists and '`code`', the last linked when it names a documented type.
+    static fn markdown(_ set: DocSet, _ doc: String, _ moduleName: String) -> String {
+        if doc.isEmpty {
+            return ""
+        }
+
+        var html = "<div class=\"doc\">\n"
+        let lines = doc.split(separator: '\n')
+        var paragraph: String[>..] = []
+        var inList = false
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            if line.trimmedStart().hasPrefix("```") {
+                if !paragraph.isEmpty {
+                    html += "<p>" + HtmlDocWriter.inline(set, paragraph.joined(separator: " "), moduleName) + "</p>\n"
+                    paragraph = []
+                }
+
+                if inList {
+                    html += "</ul>\n"
+                    inList = false
+                }
+
+                var code: String[>..] = []
+                i += 1
+                while i < lines.count && !lines[i].trimmedStart().hasPrefix("```") {
+                    code.append(lines[i])
+                    i += 1
+                }
+
+                html += "<pre class=\"code\">" + HtmlDocWriter.e(code.joined(separator: "\n")) + "</pre>\n"
+            } else if line.trimmedStart().hasPrefix("- ") {
+                if !paragraph.isEmpty {
+                    html += "<p>" + HtmlDocWriter.inline(set, paragraph.joined(separator: " "), moduleName) + "</p>\n"
+                    paragraph = []
+                }
+
+                if !inList {
+                    html += "<ul>\n"
+                    inList = true
+                }
+
+                let item = line.trimmedStart()
+                html += "<li>" + HtmlDocWriter.inline(set, item.slice(from: 2, to: item.count), moduleName) + "</li>\n"
+            } else if line.trimmed().isEmpty {
+                if !paragraph.isEmpty {
+                    html += "<p>" + HtmlDocWriter.inline(set, paragraph.joined(separator: " "), moduleName) + "</p>\n"
+                    paragraph = []
+                }
+
+                if inList {
+                    html += "</ul>\n"
+                    inList = false
+                }
+            } else if inList && line.hasPrefix("  ") {
+                // A list item's continuation line.
+                html = html.slice(from: 0, to: html.count - "</li>\n".count)
+                html += " " + HtmlDocWriter.inline(set, line.trimmed(), moduleName) + "</li>\n"
+            } else {
+                if inList {
+                    html += "</ul>\n"
+                    inList = false
+                }
+
+                paragraph.append(line.trimmed())
+            }
+
+            i += 1
+        }
+
+        if !paragraph.isEmpty {
+            html += "<p>" + HtmlDocWriter.inline(set, paragraph.joined(separator: " "), moduleName) + "</p>\n"
+        }
+
+        if inList {
+            html += "</ul>\n"
+        }
+
+        return html + "</div>\n"
+    }
+
+    /// Each '`code`' span of the text, as (start, end of its code, end):
+    /// what '`([^`]+)`' matches.
+    static fn codeSpans(_ text: Char[:]) -> (start: Int, end: Int)[>..] {
+        var spans: (start: Int, end: Int)[>..] = []
+        var i = 0
+        while i < text.count {
+            if text[i] != '`' {
+                i += 1
+                continue
+            }
+
+            var j = i + 1
+            while j < text.count && text[j] != '`' {
+                j += 1
+            }
+
+            if j < text.count && j > i + 1 {
+                spans.append((start: i, end: j + 1))
+                i = j + 1
+            } else {
+                i += 1
+            }
+        }
+
+        return spans
+    }
+
+    static fn inline(_ set: DocSet, _ text: String, _ moduleName: String) -> String {
+        let chars = HtmlDocWriter.chars(text)
+        let html = TextBuilder()
+        var last = 0
+        for span in HtmlDocWriter.codeSpans(chars) {
+            html.append(HtmlDocWriter.e(HtmlDocWriter.text(chars, last, span.start)))
+            last = span.end
+            let code = HtmlDocWriter.text(chars, span.start + 1, span.end - 1)
+            if let target = set.resolveType(code, moduleName) {
+                html.append("<a href=\"\(HtmlDocWriter.href(target))\"><code>\(HtmlDocWriter.e(code))</code></a>")
+            } else {
+                html.append("<code>\(HtmlDocWriter.e(code))</code>")
+            }
+        }
+
+        html.append(HtmlDocWriter.e(HtmlDocWriter.text(chars, last, chars.count)))
+        return html.build()
+    }
+
+    /// The text escaped, each '`code`' span of it made a '<code>'.
+    static fn inlineCode(_ text: String) -> String {
+        let chars = HtmlDocWriter.chars(HtmlDocWriter.e(text))
+        let html = TextBuilder()
+        var last = 0
+        for span in HtmlDocWriter.codeSpans(chars) {
+            html.append(HtmlDocWriter.text(chars, last, span.start))
+            html.append("<code>" + HtmlDocWriter.text(chars, span.start + 1, span.end - 1) + "</code>")
+            last = span.end
+        }
+
+        html.append(HtmlDocWriter.text(chars, last, chars.count))
+        return html.build()
+    }
+
+    /// WebUtility.HtmlEncode: '<', '>', '"', ''' and '&' as entities, and
+    /// the characters U+00A0 to U+00FF and those past U+FFFF by number.
+    static fn e(_ text: String) -> String {
+        let built = TextBuilder()
+        for c in text {
+            let point = c.codePoint
+            if c == '<' {
+                built.append("&lt;")
+            } else if c == '>' {
+                built.append("&gt;")
+            } else if c == '"' {
+                built.append("&quot;")
+            } else if c == '\'' {
+                built.append("&#39;")
+            } else if c == '&' {
+                built.append("&amp;")
+            } else if (point >= 160 && point < 256) || point >= 0x10000 {
+                built.append("&#\(point);")
+            } else {
+                built.append(c)
+            }
+        }
+
+        return built.build()
+    }
+
+    static fn page(_ title: String, _ body: String, _ crumbs: (name: String, href: String)[:]) -> String {
+        var nav = ""
+        if !crumbs.isEmpty {
+            var links: String[>..] = []
+            for crumb in crumbs {
+                links.append("<a href=\"\(crumb.href)\">\(HtmlDocWriter.e(crumb.name))</a>")
+            }
+
+            nav = "<nav>" + links.joined(separator: " / ") + "</nav>\n"
+        }
+
+        let text = TextBuilder()
+        text.append("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+        text.append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+        text.append("<title>\(HtmlDocWriter.e(title))</title>\n<style>\n")
+        text.append(HtmlDocWriter.stylesheet)
+        text.append("\n</style>\n</head>\n<body>\n<main>\n")
+        text.append(nav)
+        text.append(body)
+        text.append("</main>\n</body>\n</html>\n")
+        return text.build()
+    }
+
+    static let stylesheet: String = """
+        :root { --fg: #1d1f21; --muted: #6a737d; --bg: #fff; --code: #f4f5f7; --link: #0b5cad; --rule: #e1e4e8; }
+        @media (prefers-color-scheme: dark) { :root { --fg: #dcdfe4; --muted: #8b949e; --bg: #16181c; --code: #22262c; --link: #6cb6ff; --rule: #30363d; } }
+        body { background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, sans-serif; margin: 0; }
+        main { max-width: 52rem; margin: 0 auto; padding: 1.5rem 1rem 4rem; }
+        a { color: var(--link); text-decoration: none; } a:hover { text-decoration: underline; }
+        nav { color: var(--muted); font-size: .9rem; margin-bottom: 1rem; }
+        h1 { font-size: 1.7rem; margin: .2rem 0 1rem; } h2 { font-size: 1.2rem; border-bottom: 1px solid var(--rule); padding-bottom: .2rem; margin-top: 2rem; }
+        .kind { color: var(--muted); font-weight: normal; font-size: .85em; }
+        .where, .summary { color: var(--muted); }
+        pre, code { font: .9rem/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+        code { background: var(--code); padding: .05rem .25rem; border-radius: 3px; }
+        pre.sig, pre.code { background: var(--code); padding: .6rem .8rem; border-radius: 4px; overflow-x: auto; white-space: pre-wrap; }
+        .decl { margin: 1.2rem 0; } .decl .doc { margin-left: .8rem; }
+        a.self { color: var(--muted); }
+        ul.list { list-style: none; padding: 0; } ul.list li { margin: .25rem 0; }
+        input[type=search] { width: 100%; padding: .4rem .6rem; font-size: 1rem; border: 1px solid var(--rule); border-radius: 4px; background: var(--bg); color: var(--fg); }
+        """
+}

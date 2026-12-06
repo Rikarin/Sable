@@ -1,0 +1,171 @@
+module Main
+
+// src/Sable.Driver/Program.cs: what it does before a command runs ('sable
+// --version', 'sable --help', 'sable help <command>', 'sable <command>
+// --help', an unknown command), and the commands of the source tools that
+// are ported: 'sable fmt' (FmtCommand.sb), 'sable explain'
+// (ExplainCommand.sb), 'sable completions' (CompletionsCommand.sb) and
+// 'sable doc' (Docs/DocCommand.sb).
+//
+// TODO(#496): not ported: the global options (GlobalOptions: '-q', '-v',
+// '--color', '--message-format', '-j', '--offline' and '-generics='), and
+// the redirect to the toolchain a workspace pins (Toolchains.Redirect).
+
+import Compiler.CodeGen
+import Sable.IO
+
+/// Lines written as the C#'s Console.WriteLine writes them: each ended by
+/// the system's line ending, '\r\n' on Windows.
+struct Lines {
+    /// A line to standard output.
+    static fn out(_ text: String) {
+        var stdout = StandardOutput()
+        stdout.write(text + Platform.newline)
+    }
+
+    /// A line to standard error.
+    static fn error(_ text: String) {
+        var errors = StandardError()
+        errors.write(text + Platform.newline)
+    }
+
+    /// Text to standard output as it is.
+    static fn write(_ text: String) {
+        var stdout = StandardOutput()
+        stdout.write(text)
+    }
+}
+
+struct ToolCommands {
+    /// What Program.cs answers before a command runs, and the commands of
+    /// the source tools; none for the rest, which main.sb runs.
+    static fn dispatch(_ arguments: String[:]) -> Int? {
+        if arguments.count >= 1 && (arguments[0] == "-V" || arguments[0] == "--version") {
+            // TODO(#496): the C# says the commit it was built from
+            // (Toolchains.RunningBuild); the port knows no commit, and says
+            // its identity instead (gap 2 of docs/selfhost.md).
+            let identity = CompilerIdentity.current.utf8Bytes()
+            let build = String.fromUtf8Lossy(identity[0..<(identity.count < 12 ? identity.count : 12)])
+            Lines.out("sable \(CompilerIdentity.version) (\(build))")
+            return 0
+        }
+
+        if arguments.isEmpty || arguments[0] == "-h" || arguments[0] == "--help" || (arguments.count == 1 && arguments[0] == "help") {
+            let help = ToolCommands.help()
+            if arguments.isEmpty {
+                Lines.error(help)
+                return 2
+            }
+
+            Lines.out(help)
+            return 0
+        }
+
+        // 'sable help build' is 'sable build --help'.
+        if arguments.count == 2 && arguments[0] == "help" {
+            guard let helped = Commands.find(arguments[1]) else {
+                Lines.error("sable: no command '\(arguments[1])'; 'sable --help' lists them")
+                return 2
+            }
+
+            Lines.out(helped.usage)
+            return 0
+        }
+
+        // 'interpret' is the port's own: the C# has no such command.
+        guard let command = Commands.find(arguments[0]) else {
+            if arguments[0] == "interpret" {
+                return none
+            }
+
+            Lines.error("sable: no command '\(arguments[0])'; 'sable --help' lists them")
+            return 2
+        }
+
+        if arguments.count > 1 && (arguments[1] == "-h" || arguments[1] == "--help") {
+            Lines.out(command.usage)
+            return 0
+        }
+
+        var rest: String[>..] = []
+        for i in 1..<arguments.count {
+            rest.append(arguments[i])
+        }
+
+        if command.name == "fmt" {
+            return FmtCommand.run(rest)
+        }
+
+        if command.name == "explain" {
+            return ExplainCommand.run(rest)
+        }
+
+        if command.name == "completions" {
+            return CompletionsCommand.run(rest)
+        }
+
+        if command.name == "doc" {
+            return DocCommand.run(rest)
+        }
+
+        // TODO(#496): not ported: 'sable lint' and 'sable fix' (LintCommand,
+        // FixCommand, LintFixer and the lints of Sable.Symbols), 'sable diag'
+        // (DiagCommand, DiagnosticsClient), 'sable tree' (TreeCommand: the
+        // package graph), and 'sable dump interface' and 'dump diagnostics'
+        // (LibraryInterface, SymbolInterface). Each is refused, saying so.
+        let refused = ["lint", "fix", "diag", "tree"]
+        if refused.contains(command.name) {
+            Lines.error("sable \(command.name): not ported to the compiler in Sable yet (#496)")
+            return 1
+        }
+
+        if command.name == "dump" && rest.count >= 1 && (rest[0] == "interface" || rest[0] == "diagnostics") {
+            Lines.error("sable dump \(rest[0]): not ported to the compiler in Sable yet (#496)")
+            return 1
+        }
+
+        return none
+    }
+
+    /// 'sable --help': the commands, each with its line, then the options
+    /// every command takes. Written as one line.
+    static fn help() -> String {
+        var text = "usage: sable [options] <command> [arguments]" + Platform.newline + Platform.newline
+        for command in Commands.all {
+            var name = command.name
+            while name.utf8Count < 12 {
+                name += " "
+            }
+
+            text += "  \(name) \(command.summary)" + Platform.newline
+        }
+
+        text += Platform.newline
+        text += ToolCommands.globalOptions + Platform.newline
+        text += "'sable help <command>' or 'sable <command> --help' shows a command's arguments."
+        return text
+    }
+
+    /// GlobalOptions.Help.
+    static let globalOptions: String = """
+        Options every command takes, before or after its name:
+
+          -q, --quiet                 say only what went wrong: no "Compiling …" lines
+          -v, --verbose               also print the commands run (clang, the linker)
+          --color <auto|always|never> colour the output (default: auto, which NO_COLOR turns off)
+          --message-format <human|json>
+                                      json: each diagnostic as one JSON object a line, on standard output
+          -j, --jobs <n>              run at most n jobs at once (default: one a core)
+          --offline                   never reach the registry: use the cache and vendor/ only
+          -V, --version               print the toolchain's version
+        """
+
+    /// Command.BadUsage: the usage to standard error, and 2.
+    static fn badUsage(_ name: String) -> Int {
+        if let command = Commands.find(name) {
+            Lines.error(command.usage)
+        }
+
+        return 2
+    }
+}

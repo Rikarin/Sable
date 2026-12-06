@@ -205,12 +205,27 @@ Where it stands: all 37 programs in `tests/corpus` and `examples` give
 byte for byte what the C# driver gives, after lowering and after each
 pass (most corpus files have no entry point and give the C#'s error for
 it). Constants are computed by the ported SIL interpreter, and the
-library's source generators (`compiler/src/Driver`) run on it.
+library's source generators (`compiler/src/Driver`) run on it. A
+package's own generators (`generators/`, `Packages/PackageGenerators.sb`)
+and their inputs (`[generators] inputs`) run before its build, their output
+kept under `target/generated/` and their runs under the cache's
+`generated/` (`Generators/GeneratorRuns.sb`); the library's generator runs
+are kept there too. `sable test` runs a package's generator snapshot cases
+(`Generators/GeneratorSnapshots.sb`, `--bless`), and for a package of
+generators alone nothing else. `tools/selfhost/gencmp.py` builds ten
+packages copied from `SourceGeneratorTests.cs` (and `examples/06-shop`
+twice) with both drivers: nine give the same output, exit status and
+generated files; in the tenth (attributes misplaced) the errors that have no
+place are written without the empty line the C# package build puts after
+each (`Pipeline.compile` writes them as a file's build does).
 
 Not ported yet, each marked `TODO(#496)` where it goes: the check of the
 library's bodies in `Library.CheckFor` (the port decides as the C# does
 whether the library is lowered whole or on demand, but takes the library
-to check cleanly); and a package's own generators and their caches on disk.
+to check cleanly); a generator's effects checked (`CheckEffects`, which
+needs `SemanticModel.getSymbolOf` for expressions); a generator's
+diagnostics kept by file; dependencies' generators; the editor's and test
+cases' generator runs (`ForEditor`, `ForTestCase`).
 
 The interpreter is ported whole: its tasks, threads, files, file system,
 processes, signals and network (`SilInterpreter*.sb`, one file to each C#
@@ -285,8 +300,15 @@ the C# driver does (at `-O0` no SIL pass runs, so every local stays in its
 slot), CodeView on Windows and DWARF 5 elsewhere; `tools/selfhost/compare.py
 ir-debug` holds it to the C#'s.
 
-Not ported yet, each marked `TODO(#496)`: a plugin unit's
-imports (`PluginImports`); and the rest of `Coverage.cs`. `-O1` and above
+A plugin unit's imports (`LlvmEmitterPlugins.sb`) and the host object of
+its symbols (`NativeBuildPlugins.sb`, linked when the options carry a
+plugin host manifest) are ported, and give the C#'s text for the IR of
+`examples/07-plugins`, `04-async-service`, `01-hello` and
+`tests/programs/json`, on Windows and Linux; but no driver path reaches
+them yet: `--emit plugin`, `--plugin-host`, `--hot` and patches need
+separate units (`IncrementalBuild`) and `PluginManifest` (an interface's
+fingerprint), not ported. Not ported yet, marked `TODO(#496)`: the rest of
+`Coverage.cs`. `-O1` and above
 are as Step 3 says. Building and linking are Step 5.
 The C# keeps each aggregate's layout in a weak table by the type object;
 the port keeps it by a serial each SilType has, for as long as the
@@ -360,9 +382,10 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
   kinds, `--shared`, plugins, hot reload, profile-guided builds and
   coverage are refused.
 - Packages: dependencies of any kind, workspaces of several members, the
-  lock file, features, a package's own generators and generator inputs, build scripts, native
+  lock file, features, dependencies' generators, build scripts, native
   libraries, `[lib] kind`, a package of only a library, `--timings`;
-  `sable check`, `test`, `fix` and the other package commands; the cache's
+  `sable check`, `test` (but for generator snapshots), `fix` and the
+  other package commands; the hint `sable explain` after diagnostics; the cache's
   pruning (`sable cache`) and the prebuilt entries a release carries.
 - `EmbeddedFiles.Fingerprint` (no unit is kept between builds yet).
 - The library is read from the nearest directory at or above the current

@@ -10,13 +10,11 @@ module Main
 // calls the generator, and prints what it produced (Sable.Generators'
 // 'readGeneratorRequest' and 'writeGeneratorOutput').
 //
+// Compiled programs and runs are kept for the life of the process, keyed
+// by SHA-256 hashes as the C#'s are, and the library's runs on disk
+// (GeneratorRuns).
+//
 // Not ported, each marked where it would go:
-// - TODO(#496): the C# keeps compiled programs and runs for the life of
-//   the process, keyed by SHA-256 hashes (SourceGenerators.cs:95-96, 149),
-//   and the library's runs on disk (GeneratorRuns.cs, read and written at
-//   SourceGenerators.cs:177-192); the port keeps both for its one run, keyed
-//   by the text the C# hashes.
-// - TODO(#496): Check (SourceGenerators.cs:212), the editor's question.
 // - TODO(#496): CheckEffects (SourceGenerators.cs:529), which asks the
 //   semantic model what a name in a generator refers to: the port's
 //   SemanticModel.getSymbolOf answers only for declarations.
@@ -24,6 +22,7 @@ module Main
 //   (Compilation.GetAllDiagnosticsByFile, SourceGenerators.cs:369): the
 //   port puts those of declaring on the program's first file.
 
+import Compiler.CodeGen
 import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
@@ -169,7 +168,7 @@ final class GeneratorRun {
         self.generator = generator
         self.items = items
         self.input = input
-        key = "\(generatorSet.key)\n\(generator.name)\n\(input)"
+        key = CacheKey.checksum("\(generatorSet.key)\n\(generator.name)\n\(input)")
     }
 
     /// What it is about, for messages.
@@ -249,13 +248,29 @@ struct SourceGenerators {
                 }
             }
 
-            let compiled = SourceGenerators.compile(generatorSet)
-            diagnostics.append(contentsOf: compiled.diagnosticsFor(generatorSet))
-            guard let silModule = compiled.silModule else {
-                continue
+            var outputs: RunOutput?[>..] = []
+            if generatorSet.isLibrary && SourceGenerators.allKept(group) {
+                // A library generator's, of this compiler's: nothing to compile or run.
+                for request in group {
+                    outputs.append(SourceGenerators.runs[request.key])
+                }
+            } else {
+                let compiled = SourceGenerators.compile(generatorSet)
+                diagnostics.append(contentsOf: compiled.diagnosticsFor(generatorSet))
+                guard let silModule = compiled.silModule else {
+                    continue
+                }
+
+                outputs = SourceGenerators.execute(compiled, silModule, group, input.stepLimit, &diagnostics)
+                if generatorSet.isLibrary {
+                    for i in 0..<group.count {
+                        if let output = outputs[i] {
+                            GeneratorRuns.write(group[i].key, SourceGenerators.kept(output))
+                        }
+                    }
+                }
             }
 
-            let outputs = SourceGenerators.execute(compiled, silModule, group, input.stepLimit, &diagnostics)
             var names: Dictionary<String, GeneratorRun> = [:]
             for i in 0..<group.count {
                 if let output = outputs[i] {
@@ -265,6 +280,66 @@ struct SourceGenerators {
         }
 
         return GenerationResult(files: generated, diagnostics: diagnostics)
+    }
+
+    /// What is wrong with a generator program, as the editor shows it on
+    /// the program's files (docs/08 §8.7): the rules of §8.5 and the
+    /// generators' names. The compiler's own errors are the editor's
+    /// analysis's to report. (No caller yet: the language server is not
+    /// ported.)
+    static fn check(_ generatorSet: GeneratorSet) -> PlacedDiagnostic[>..] {
+        var diagnostics: PlacedDiagnostic[>..] = []
+        _ = SourceGenerators.visible([generatorSet], &diagnostics)
+        for placed in SourceGenerators.compile(generatorSet).diagnosticsFor(generatorSet) {
+            if placed.diagnostic.code == .ERR_GeneratorRule {
+                diagnostics.append(placed)
+            }
+        }
+
+        return diagnostics
+    }
+
+    /// Whether every run of the group is known, in this process or on disk
+    /// (GeneratorRuns): what is read from disk is known from then on.
+    static fn allKept(_ group: GeneratorRun[>..]) -> Bool {
+        for request in group {
+            if SourceGenerators.runs[request.key] != none {
+                continue
+            }
+
+            guard let kept = GeneratorRuns.read(request.key) else {
+                return false
+            }
+
+            var messages: RunMessage[>..] = []
+            for message in kept.messages {
+                messages.append(RunMessage(severity: message.severity == "error" ? .Error : .Warning, location: message.location, text: message.text))
+            }
+
+            var files: (name: String, moduleName: String, text: String)[>..] = []
+            for file in kept.files {
+                files.append((name: file.name, moduleName: file.moduleName, text: file.text))
+            }
+
+            SourceGenerators.runs[request.key] = RunOutput(messages, files)
+        }
+
+        return true
+    }
+
+    /// A run's output as GeneratorRuns keeps it.
+    static fn kept(_ output: RunOutput) -> KeptOutput {
+        var messages: KeptMessage[>..] = []
+        for message in output.messages {
+            messages.append(KeptMessage(severity: message.severity == .Error ? "error" : "warning", location: message.location, text: message.text))
+        }
+
+        var files: KeptFile[>..] = []
+        for file in output.files {
+            files.append(KeptFile(name: file.name, moduleName: file.moduleName, text: file.text))
+        }
+
+        return KeptOutput(messages: messages, files: files)
     }
 
     /// The generators by the attribute they answer to, with what is wrong

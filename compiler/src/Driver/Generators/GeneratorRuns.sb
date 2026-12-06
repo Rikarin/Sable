@@ -1,0 +1,151 @@
+module Main
+
+// src/Sable.Driver/Generators/GeneratorRuns.cs: what the library's
+// generators gave for an input (docs/08 §8.6), kept under
+// '$SABLE_HOME/cache' with the compiler's other records of its library,
+// which 'sable cache' prunes and cleans: a build with nothing new to
+// generate neither compiles the generators nor runs them.
+//
+// The records are this compiler's, under its identity's directory, and
+// read by no other: the JSON is Sable.Serialize's of these structs, where
+// the C#'s is JsonSerializer's of its records.
+
+import Compiler.CodeGen
+import Sable.IO
+import Sable.Serialize
+import Sable.Time
+
+/// A message a run reported, and where: 'severity' is "error" or "warning".
+@derive(Serializable)
+struct KeptMessage {
+    var severity: String
+    var location: String
+    var text: String
+}
+
+/// A file a run wrote.
+@derive(Serializable)
+struct KeptFile {
+    var name: String
+    var moduleName: String
+    var text: String
+}
+
+/// What a run gave.
+@derive(Serializable)
+struct KeptOutput {
+    var messages: KeptMessage[>..]
+    var files: KeptFile[>..]
+}
+
+/// A file a package's generators wrote: for which of its files (by index), by which generator, named what.
+@derive(Serializable)
+struct KeptPackageFile {
+    var origin: Int
+    var generator: String
+    var name: String
+    var text: String
+}
+
+/// What a package's generators wrote over all its files, which reported nothing.
+@derive(Serializable)
+struct KeptPackageOutput {
+    var files: KeptPackageFile[>..]
+}
+
+struct GeneratorRuns {
+    /// How many are kept: past it, the older half goes.
+    static let limit: Int = 1000
+
+    /// The directory of the compiler's records of its library
+    /// (Library.RecordsOf(Library.CheckedPath)), and in it 'generated'.
+    static var directory: String => Path.join(Path.join(Path.join(Path.join(NativeBuild.sableHome, "cache"), "library-checked"), CompilerIdentity.current), "generated")
+
+    static fn pathOf(_ key: String) -> String => Path.join(GeneratorRuns.directory, key + ".json")
+
+    /// What the run of this key gave, if it is kept.
+    static fn read(_ key: String) -> KeptOutput? {
+        guard let text = GeneratorRuns.readText(key) else {
+            return none
+        }
+
+        return try? Json.decode(KeptOutput.self, from: text)
+    }
+
+    /// What a package's run of this key gave, if it is kept.
+    static fn readPackage(_ key: String) -> KeptPackageOutput? {
+        guard let text = GeneratorRuns.readText("package-" + key) else {
+            return none
+        }
+
+        return try? Json.decode(KeptPackageOutput.self, from: text)
+    }
+
+    /// Keeps what the run of this key gave.
+    static fn write(_ key: String, _ output: KeptOutput) {
+        if let text = try? Json.encode(output) {
+            GeneratorRuns.writeText(key, text)
+        }
+    }
+
+    /// Keeps what a package's run of this key gave.
+    static fn writePackage(_ key: String, _ output: KeptPackageOutput) {
+        if let text = try? Json.encode(output) {
+            GeneratorRuns.writeText("package-" + key, text)
+        }
+    }
+
+    static fn readText(_ key: String) -> String? {
+        let path = GeneratorRuns.pathOf(key)
+        if !File.exists(path) {
+            return none
+        }
+
+        return try? File.read(path)
+    }
+
+    static fn writeText(_ key: String, _ text: String) {
+        let directory = GeneratorRuns.directory
+        let path = GeneratorRuns.pathOf(key)
+        do {
+            try Directory.create(directory, recursive: true)
+            if File.exists(path) {
+                return
+            }
+
+            // Whole or not at all: another process may be reading it.
+            let temporary = Path.join(directory, "\(UUID.random())".replacing("-", with: "") + ".tmp")
+            try File.write(temporary, text)
+            try File.rename(from: temporary, to: path, overwrite: true)
+            GeneratorRuns.prune(directory)
+        } catch {
+            // Run again by the next process.
+        }
+    }
+
+    /// Past the limit, the older half of the records goes.
+    static fn prune(_ directory: String) {
+        guard let names = try? Directory.list(directory) else {
+            return
+        }
+
+        var kept: (path: String, modified: UtcDateTime)[>..] = []
+        for name in names {
+            if name.hasSuffix(".json") {
+                let path = Path.join(directory, name)
+                if let metadata = try? File.metadata(path) {
+                    kept.append((path: path, modified: metadata.modified))
+                }
+            }
+        }
+
+        if kept.count <= GeneratorRuns.limit {
+            return
+        }
+
+        kept.sort(by: { $0.modified < $1.modified })
+        for i in 0..<(kept.count / 2) {
+            _ = try? File.remove(kept[i].path)
+        }
+    }
+}

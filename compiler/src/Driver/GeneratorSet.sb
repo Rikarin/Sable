@@ -3,20 +3,16 @@ module Main
 // src/Sable.Driver/Generators/GeneratorSet.cs: a package's generator
 // program, and the generators it declares.
 //
-// TODO(#496): Load, FromTrees and TestsDirectory (GeneratorSet.cs:93-139),
-// a package's own generators read from its directory and the editor's,
-// are not ported: the port runs only the library's. The key
-// (GeneratorSet.cs:62) is not hashed with SHA-256 of the toolchain, the
-// library and the files: the port keeps what it compiles for one run only,
-// so the package's name keys it.
-//
-// TODO(#496): GeneratorSnapshots.cs, a package's generator snapshot cases
-// (docs/08 §8.8, run by HarnessCommand.cs:344), is not ported: the port has
-// no test command.
+// The key (GeneratorSet.cs:62) is of the compiler's identity
+// (CompilerIdentity, where the C# takes its assembly's ModuleVersionId),
+// the generator library's source and the files.
 
+import Compiler.CodeGen
 import Compiler.Symbols
 import Compiler.Syntax
+import Sable.IO
 import Sable.Syntax
+import Sable.Text
 
 /// What a generator is given: one declaration a run, or the package's all at once (docs/08 §8.1).
 enum SourceGeneratorKind {
@@ -124,7 +120,41 @@ final class GeneratorSet {
         }
 
         self.generators = generators
-        key = packageName
+        let text = TextBuilder()
+        text.append(CompilerIdentity.current)
+        text.append("\n")
+        text.append(GeneratorSet.librarySource)
+        text.append("\n")
+        for tree in files {
+            text.append(tree.path)
+            text.append("\n")
+            text.append(tree.parsed.text)
+            text.append("\n")
+        }
+
+        key = CacheKey.checksum(text.build())
+    }
+
+    static var librarySourceKnown: String? = none
+
+    /// The generator library's source (Library.Source of Sable.Generators),
+    /// its files' text one after another in their order: what the program
+    /// is compiled with besides its own files.
+    static var librarySource: String {
+        get {
+            if let known = GeneratorSet.librarySourceKnown {
+                return known
+            }
+
+            let text = TextBuilder()
+            for file in Library.module(SourceGenerators.libraryModule, ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch())) {
+                text.append(file.parsed.text)
+            }
+
+            let made = text.build()
+            GeneratorSet.librarySourceKnown = made
+            return made
+        }
     }
 
     /// The attributes the generators answer to, and read on members: what a file that can see them may write.
@@ -147,6 +177,48 @@ final class GeneratorSet {
             return (types: types, members: members)
         }
     }
+
+    /// The directory of a package's generator snapshot tests (docs/08 §8.8).
+    static fn testsDirectory(_ packageDirectory: String) -> String => Path.join(Path.join(packageDirectory, SourceGenerators.directoryName), "tests")
+
+    /// The generators of the package in 'directory', each file named as
+    /// 'nameOf' says; none when it has no 'generators/' directory, or
+    /// nothing in it.
+    static fn load(_ packageName: String, _ directory: String, _ nameOf: (String) -> String) -> GeneratorSet? {
+        let generators = Path.join(directory, SourceGenerators.directoryName)
+        if !Directory.exists(generators) {
+            return none
+        }
+
+        let tests = NativeBuild.fullPath(GeneratorSet.testsDirectory(directory))
+        var paths: String[>..] = []
+        do {
+            for try entry in try Directory.glob(generators, "**/*.sb") {
+                let full = NativeBuild.fullPath("\(entry.path)")
+                if !full.hasPrefix(tests + "/") && !full.hasPrefix(tests + "\\") {
+                    paths.append(full)
+                }
+            }
+        } catch {
+            return none
+        }
+
+        if paths.isEmpty {
+            return none
+        }
+
+        paths.sort()
+        var files: (name: String, text: String)[>..] = []
+        for path in paths {
+            files.append((name: nameOf(path), text: Library.source(path)))
+        }
+
+        return GeneratorSet.fromSources(packageName, files)
+    }
+
+    /// A generator program from trees already parsed: the editor's
+    /// documents, so that what is said about them is said about those.
+    static fn fromTrees(_ packageName: String, _ files: SourceFile[>..]) -> GeneratorSet => GeneratorSet(packageName, files)
 
     /// A generator program from its files' names and text.
     static fn fromSources(_ packageName: String, _ files: (name: String, text: String)[>..]) -> GeneratorSet {

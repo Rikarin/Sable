@@ -13,7 +13,7 @@ module Main
 //   is the same;
 // - the dev profile's debug information (LlvmEmitter.Debug.cs); other
 //   profiles ('--release', '--profile');
-// - a package's own generators (PackageGenerators), build scripts, native
+// - its dependencies' generators (PackageGenerators), build scripts, native
 //   libraries ('[lib] kind'), features, '--deny-unsafe' and the runtime
 //   profiles' checks, 'sable check', 'sable fix' and the test programs;
 // - the timings ('--timings') and diagnostics' hints.
@@ -52,60 +52,34 @@ struct PackageBuilder {
 
     /// The trees of one target: the binary's entry file first (where the
     /// entry point is looked for), then the package's library files, each
-    /// parsed with 'DEBUG' or 'RELEASE' as 'optimise' says, named as the
-    /// workspace's root sees it; then what the library's generators the
-    /// files import write for them (PackageGenerators), written under
-    /// 'target/generated/<package>/'. Or what the generators reported.
-    ///
-    /// TODO(#496): the package's own generators, its generator inputs, and
-    /// the runs kept between builds (GeneratorRuns).
-    static fn program(_ workspace: Workspace, _ member: LocalPackage, _ bin: BinTarget?, optimise: Bool = false) -> (SourceFile[>..]?, String[>..]) {
+    /// parsed with 'DEBUG' or 'RELEASE' as 'optimise' says and the
+    /// attributes of the generators the package can see, named as the
+    /// workspace's root sees it. Each file is followed by what the
+    /// generators wrote for it (docs/08), under 'target/generated/'.
+    static fn program(_ workspace: Workspace, _ member: LocalPackage, _ bin: BinTarget?, _ generated: GeneratedSources, optimise: Bool = false) -> SourceFile[>..] {
         var files: String[>..] = []
         if let entry = bin {
             files.append(entry.path)
         }
 
         files.append(contentsOf: member.librarySources())
-        let target = NativeTarget.host
-        let options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([optimise ? "RELEASE" : "DEBUG"]))
         var trees: SourceFile[>..] = []
         for file in files {
-            let tree = SourceFile(workspace.relative(file), ParsedFile.parse(Library.source(file), options), packageName: member.name)
-            tree.directory = Path.directory(file)
-            trees.append(tree)
+            trees.append(PackageGenerators.parse(workspace, member, file, optimise))
+            for path in generated.forOrigin(file) {
+                trees.append(PackageGenerators.parse(workspace, member, path, optimise))
+            }
         }
 
-        let visible = LibraryGenerators.visibleTo(trees)
-        if visible.isEmpty {
-            return (trees, [])
-        }
-
-        let result = SourceGenerators.run(GenerationInput(member.name, visible, trees))
-        let errors = LibraryGenerators.formatted(result.diagnostics, .Error)
-        if !errors.isEmpty {
-            return (none, errors)
-        }
-
-        let generated = Path.join(Path.join(workspace.targetDirectory, "generated"), member.name)
-        for file in result.files {
-            let path = Path.join(Path.join(generated, file.generator), file.fileName)
-            PackageBuilder.write(path, file.text)
-            let tree = SourceFile(workspace.relative(path), ParsedFile.parse(file.text, file.origin.options), packageName: member.name)
-            tree.directory = Path.directory(path)
-            trees.append(tree)
-        }
-
-        return (trees, [])
+        return trees
     }
 
-    /// A generated file written, unless it is there already as it is.
-    static fn write(_ path: String, _ text: String) {
-        if File.exists(path), let known = try? File.read(path), known == text {
-            return
+    /// Diagnostics as a package build reports them: each, then an empty line.
+    static fn report(_ texts: String[>..]) {
+        var errors = StandardError()
+        for text in texts {
+            errors.write("\(text)\n\n")
         }
-
-        _ = try? Directory.create(Path.directory(path), recursive: true)
-        _ = try? File.write(path, text)
     }
 
     static fn describe(_ member: LocalPackage, _ workspace: Workspace) -> String {
@@ -134,6 +108,17 @@ struct PackageBuilder {
             }
 
             errors.write("   Compiling \(PackageBuilder.describe(member, workspace))\n")
+            // The generators, run once for the member's targets
+            // (PackageBuilder.Generate).
+            let generated = PackageGenerators.run(workspace, member, optimise: false)
+            PackageBuilder.report(generated.warnings)
+            if !generated.errors.isEmpty {
+                PackageBuilder.report(generated.errors)
+                // TODO(#496): DiagnosticDocs.WriteHint.
+                errors.write("error: could not compile \(member.name)\n")
+                return none
+            }
+
             if bins.isEmpty {
                 // Type-checked: the library's files, compiled as a program
                 // with no entry point would be.
@@ -151,12 +136,8 @@ struct PackageBuilder {
                 _ = try? Directory.create(output, recursive: true)
                 let executable = Path.join(output, bin.name + NativeTarget.host.executableSuffix)
                 let target = NativeTarget.host
-                let (program, reported) = PackageBuilder.program(workspace, member, bin)
-                for error in reported {
-                    errors.write("\(error)\n")
-                }
-
-                guard let trees = program, let llvmIr = Pipeline.llvmIr(trees, target) else {
+                let trees = PackageBuilder.program(workspace, member, bin, generated)
+                guard let llvmIr = Pipeline.llvmIr(trees, target) else {
                     errors.write("error: could not compile \(member.name)\n")
                     return none
                 }

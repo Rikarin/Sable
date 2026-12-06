@@ -1,0 +1,92 @@
+module Main
+
+// src/Sable.Driver/Pipeline.cs, Check and Diagnose's errors: a program
+// type-checked, its errors formatted, without lowering it to run.
+//
+// TODO(#496): not ported: Diagnose's warnings (Pipeline.Warnings), and the
+// library's own bodies checked where the program reaches into it
+// (Library.CheckFor gives no check here, as in Pipeline.compile).
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+
+extension Pipeline {
+    /// The program's errors, each formatted against its file: what the
+    /// library's generators report for it, else what checking its bodies
+    /// and signatures reports, else lowering's checks, else what computing
+    /// its constants reports. No entry point is needed.
+    static fn check(_ given: SourceFile[>..]) -> String[>..] {
+        let (program, reported, _) = LibraryGenerators.expand(given)
+        if !reported.isEmpty {
+            return reported
+        }
+
+        let options = given[0].options
+        var files = program
+        files.append(contentsOf: Library.forProgram(program, options))
+        let compilation = Compilation(files, options)
+        var checked: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
+        for file in program {
+            for diagnostic in compilation.getSemanticModel(file).getDiagnostics() {
+                // TODO(#644): as in Pipeline.compile.
+                let placed: SourceFile? = file
+                checked.append((diagnostic: diagnostic, tree: placed))
+            }
+        }
+
+        for diagnostic in compilation.getDiagnostics() {
+            checked.append((diagnostic: diagnostic, tree: none))
+        }
+
+        let errors = Pipeline.formatted(checked, program)
+        if !errors.isEmpty {
+            return errors
+        }
+
+        let onDemand: ((SourceFile) -> Bool)? = compilation.reachesIntoLibrary(program) ? none : { file in
+            !program.contains(where: { $0 === file })
+        }
+
+        let lowered = Pipeline.formatted(SilGen.check(compilation, onDemand: onDemand), program)
+        if !lowered.isEmpty {
+            return lowered
+        }
+
+        // What computing the constants reports (Pipeline.ConstantErrors), in
+        // the program's order of files, then by place.
+        var constants: (order: Int, start: Int, index: Int, text: String)[>..] = []
+        for (diagnostic, tree) in SilGen.evaluateConstants(compilation) {
+            if diagnostic.severity != .Error {
+                continue
+            }
+
+            let index = program.firstIndex(where: { $0 === tree })
+            let order = index ?? Int.max
+            let text = index != none && diagnostic.span.start + diagnostic.span.length <= tree.parsed.text.utf8Count
+                ? LibraryGenerators.format(diagnostic, tree)
+                : "error[\(diagnostic.id)] in the standard library: \(diagnostic.message)"
+            constants.append((order: order, start: diagnostic.span.start, index: constants.count, text: text))
+        }
+
+        constants.sort(by: { a, b in
+            if a.order != b.order {
+                return a.order < b.order
+            }
+
+            if a.start != b.start {
+                return a.start < b.start
+            }
+
+            return a.index < b.index
+        })
+
+        var texts: String[>..] = []
+        for constant in constants {
+            texts.append(constant.text)
+        }
+
+        return texts
+    }
+}

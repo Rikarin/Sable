@@ -1,0 +1,109 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.Views.cs.
+
+import Sable.Collections
+
+/// A slice's bytes seen as another plain type's, interpreted
+/// ('slice_reinterpret', Array+Views.sb).
+///
+/// Natively the view is the same buffer. Here a buffer holds values, not
+/// bytes, so the run is written out as its bytes, little endian, as
+/// natively, and read back as the other type's values, into a buffer of its
+/// own: what may be seen through it is the same, and a view written where
+/// the receiver lends its storage is read back the same way before it is
+/// stored over the receiver's elements. The checks are the native ones, on
+/// the run's bytes and where they start in their buffer.
+extension SilInterpreter {
+    fn reinterpret(_ builtin: BuiltinInst, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        let from = try concrete((builtin.operands[0].type as! SliceType).element)
+        let to = try concrete((builtin.type as! SliceType).element)
+        let run = try SilInterpreter.elementsOf(operands[0])
+        let fromStride = SilInterpreter.integer(operands[1])
+        let toStride = SilInterpreter.integer(operands[2])
+        let firstByte = run.start * fromStride
+        let byteCount = run.count * fromStride
+        if byteCount % toStride != 0 {
+            throw SilTrap("a slice reinterpreted as a type its bytes are not a whole number of")
+        }
+
+        if firstByte % toStride != 0 {
+            throw SilTrap("a slice reinterpreted as a type it does not start at a multiple of the stride of")
+        }
+
+        guard let buffer = run.buffer, byteCount != 0 else {
+            return SliceValue.empty
+        }
+
+        var bytes = U8[>..](repeating: 0, count: byteCount)
+        for i in 0..<run.count {
+            try SilInterpreter.writePlain(from, (try SilInterpreter.alive(buffer)).elements[run.start + i], &bytes, i * fromStride)
+        }
+
+        let viewed = byteCount / toStride
+        var elements: AnyValue[>..] = []
+        for i in 0..<viewed {
+            elements.append(try SilInterpreter.readPlain(to, bytes, i * toStride))
+        }
+
+        // Natively the same buffer: no allocation, as a program that counts
+        // them sees.
+        let view = allocate(HeapArray(ArrayType(to), elements))
+        allocations -= 1
+        return SliceValue(view, 0, viewed)
+    }
+
+    /// A plain value's bytes, written where they go: a scalar's, a struct's
+    /// fields', an inline array's elements'.
+    static fn writePlain(_ type: SilType, _ value: AnyValue, _ into: inout U8[>..], _ at: Int) throws(SilTrap) {
+        if let structType = type as? StructType, let fields = value as? AnyValue[>..] {
+            for i in 0..<structType.fields.count {
+                try SilInterpreter.writePlain(structType.fields[i].type, fields[i], &into, at + TypeLayout.fieldOffset(structType, i))
+            }
+
+            return
+        }
+
+        if let fixed = type as? FixedArrayType, let elements = value as? AnyValue[>..] {
+            let stride = TypeLayout.stride(fixed.element)
+            let first = at + TypeLayout.elementsOffset(fixed)
+            for i in 0..<fixed.count {
+                try SilInterpreter.writePlain(fixed.element, elements[i], &into, first + i * stride)
+            }
+
+            return
+        }
+
+        // A hole is no value: its bytes are zero, as nothing wrote them.
+        if let given = value, let bytes = try SilInterpreter.encode(type, given) {
+            for i in 0..<bytes.count {
+                into[at + i] = bytes[i]
+            }
+        }
+    }
+
+    /// A plain value read from its bytes.
+    static fn readPlain(_ type: SilType, _ from: U8[>..], _ at: Int) throws(SilTrap) -> AnyValue {
+        if let structType = type as? StructType {
+            var fields: AnyValue[>..] = []
+            for i in 0..<structType.fields.count {
+                fields.append(try SilInterpreter.readPlain(structType.fields[i].type, from, at + TypeLayout.fieldOffset(structType, i)))
+            }
+
+            return fields
+        }
+
+        if let fixed = type as? FixedArrayType {
+            let stride = TypeLayout.stride(fixed.element)
+            let first = at + TypeLayout.elementsOffset(fixed)
+            var elements: AnyValue[>..] = []
+            for i in 0..<fixed.count {
+                elements.append(try SilInterpreter.readPlain(fixed.element, from, first + i * stride))
+            }
+
+            return elements
+        }
+
+        return try SilInterpreter.decode(type, from, at)
+    }
+}

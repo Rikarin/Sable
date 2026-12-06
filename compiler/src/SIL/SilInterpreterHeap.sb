@@ -1,0 +1,371 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.Heap.cs: a watch of the heap, as the runtime
+// keeps one (runtime/leaks.c, Sable.Diagnostics' 'Heap'): each object
+// numbered as it is made while a watch is open, and asked for, those still
+// alive that the innermost watch saw made — by type, and the reference
+// cycles among them, written as the runtime writes them so that both agree.
+//
+// The state, a Sable extension having none of its own, is the class's
+// (SilInterpreter.sb): 'bornAt', 'watchStarts' and 'births'.
+
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+/// A reference among the objects a report is of: to which, and by which
+/// field (none for an array's element).
+struct HeapEdge {
+    let to: Int
+    let field: String?
+}
+
+extension SilInterpreter {
+    /// An object made: numbered, while a watch is open.
+    fn born(_ value: Counted) {
+        if !watchStarts.isEmpty {
+            births += 1
+            bornAt[value] = births
+        }
+    }
+
+    fn heapWatch(_ open: Bool) throws(SilTrap) {
+        if open {
+            if watchStarts.count == 16 {
+                throw SilTrap("more than 16 heap watches open at once")
+            }
+
+            watchStarts.append(births)
+        } else if !watchStarts.isEmpty {
+            _ = watchStarts.removeLast()
+            if watchStarts.isEmpty {
+                bornAt = [:]
+            }
+        }
+    }
+
+    /// The heap as 'sable_heap_report' writes it: 0 what the innermost watch
+    /// saw made and still alive, with its cycles; 1 every object alive by
+    /// type, which the runtime keeps only under SABLE_CHECK_LEAKS — nor does
+    /// the interpreter keep it.
+    fn heapReport(_ which: Int) -> String {
+        if which == 1 {
+            return Environment.variable("SABLE_CHECK_LEAKS") == none ? "unavailable\n" : liveTypes()
+        }
+
+        if which != 0 || watchStarts.isEmpty {
+            return ""
+        }
+
+        let start = watchStarts[watchStarts.count - 1]
+        var born: (object: Counted, number: Int)[>..] = []
+        for (object, number) in bornAt {
+            if number > start && !object.freed && state.live.contains(object) {
+                born.append((object: object, number: number))
+            }
+        }
+
+        born.sort(by: { $0.number < $1.number })
+        var objects: Counted[>..] = []
+        for made in born {
+            objects.append(made.object)
+        }
+
+        let text = TextBuilder()
+        SilInterpreter.writeTypes(text, objects)
+        var index: Dictionary<Counted, Int> = [:]
+        for i in 0..<objects.count {
+            index[objects[i]] = i
+        }
+
+        // The references among them, each with the field it is held by.
+        var edges: HeapEdge[>..][>..] = []
+        for i in 0..<objects.count {
+            var found: HeapEdge[>..] = []
+            if let instance = objects[i] as? HeapObject, !instance.deinited {
+                for f in 0..<instance.fields.count {
+                    let field = instance.type.fields[f].name
+                    var held: Counted[>..] = []
+                    SilInterpreter.heldDirectly(instance.type.fields[f].type, instance.fields[f], &held)
+                    for c in held {
+                        if let to = index[c] {
+                            found.append(HeapEdge(to: to, field: field))
+                        }
+                    }
+                }
+            } else if let array = objects[i] as? HeapArray {
+                for element in array.elements {
+                    var held: Counted[>..] = []
+                    SilInterpreter.heldDirectly(array.type.element, element, &held)
+                    for c in held {
+                        if let to = index[c] {
+                            found.append(HeapEdge(to: to, field: none))
+                        }
+                    }
+                }
+            }
+
+            edges.append(found)
+        }
+
+        // The objects are in the order they were made: a component's first
+        // is its first made, and the components are taken in that order.
+        let component = SilInterpreter.components(edges)
+        var written = Set<Int>()
+        for i in 0..<objects.count {
+            if !written.insert(component[i]) {
+                continue
+            }
+
+            var cyclic = false
+            for v in 0..<edges.count {
+                if component[v] == component[i] {
+                    for e in edges[v] {
+                        if component[e.to] == component[i] {
+                            cyclic = true
+                        }
+                    }
+                }
+            }
+
+            if !cyclic {
+                continue
+            }
+
+            SilInterpreter.writeCycle(text, objects, edges, component, i)
+        }
+
+        return text.build()
+    }
+
+    fn liveTypes() -> String {
+        let text = TextBuilder()
+        var objects: Counted[>..] = []
+        for c in state.live {
+            if !c.freed && (c is HeapObject || c is HeapArray) {
+                objects.append(c)
+            }
+        }
+
+        SilInterpreter.writeTypes(text, objects)
+        return text.build()
+    }
+
+    static fn writeTypes(_ text: TextBuilder, _ objects: Counted[>..]) {
+        var counts: Dictionary<String, Int> = [:]
+        for object in objects {
+            let name = SilInterpreter.typeName(object)
+            counts[name] = (counts[name] ?? 0) + 1
+        }
+
+        var types: (name: String, count: Int)[>..] = []
+        for (name, count) in counts {
+            types.append((name: name, count: count))
+        }
+
+        types.sort(by: { $0.count != $1.count ? $0.count > $1.count : $0.name < $1.name })
+        for (name, count) in types {
+            text.append("type\t\(count)\t\(name)\n")
+        }
+    }
+
+    static fn typeName(_ counted: Counted) -> String {
+        if let instance = counted as? HeapObject {
+            return instance.type.description
+        }
+
+        if let array = counted as? HeapArray {
+            return array.type.description
+        }
+
+        if counted is HeapString {
+            return "String"
+        }
+
+        return "?"
+    }
+
+    /// Each counted object a value holds itself, strongly: not those they
+    /// hold in turn.
+    static fn heldDirectly(_ type: SilType, _ value: AnyValue, _ found: inout Counted[>..]) {
+        guard let value = value else {
+            return
+        }
+
+        if type.isTrivial || type is WeakStorageType || type is UnownedStorageType {
+            return
+        }
+
+        if type is ThickFunctionType, let closure = value as? ClosureValue {
+            if let context = closure.context as? Counted {
+                found.append(context)
+            }
+
+            return
+        }
+
+        if let counted = value as? Counted {
+            found.append(counted)
+            return
+        }
+
+        if let slice = value as? SliceValue {
+            if let buffer = slice.buffer {
+                found.append(buffer)
+            }
+
+            return
+        }
+
+        if let structType = type as? StructType, let fields = value as? AnyValue[>..] {
+            for i in 0..<fields.count {
+                SilInterpreter.heldDirectly(structType.fields[i].type, fields[i], &found)
+            }
+
+            return
+        }
+
+        if let tuple = type as? TupleType, let elements = value as? AnyValue[>..] {
+            for i in 0..<elements.count {
+                SilInterpreter.heldDirectly(tuple.elements[i], elements[i], &found)
+            }
+
+            return
+        }
+
+        if let enumType = type as? EnumType, let enumValue = value as? EnumValue {
+            if let payload = enumType.cases[enumValue.caseIndex].payload {
+                SilInterpreter.heldDirectly(payload, enumValue.payload, &found)
+            }
+        }
+    }
+
+    /// The strongly connected components of the references, by Tarjan's
+    /// algorithm.
+    static fn components(_ edges: HeapEdge[>..][>..]) -> Int[>..] {
+        let n = edges.count
+        var index = Int[>..](repeating: -1, count: n)
+        var low = Int[>..](repeating: 0, count: n)
+        var onStack = Bool[>..](repeating: false, count: n)
+        var stack: Int[>..] = []
+        var component = Int[>..](repeating: 0, count: n)
+        var counter = 0
+        var components = 0
+        for root in 0..<n {
+            if index[root] >= 0 {
+                continue
+            }
+
+            var calls: (node: Int, next: Int)[>..] = []
+            calls.append((node: root, next: 0))
+            index[root] = counter
+            low[root] = counter
+            counter += 1
+            stack.append(root)
+            onStack[root] = true
+            while !calls.isEmpty {
+                let (v, next) = calls.removeLast()
+                if next < edges[v].count {
+                    calls.append((node: v, next: next + 1))
+                    let w = edges[v][next].to
+                    if index[w] < 0 {
+                        index[w] = counter
+                        low[w] = counter
+                        counter += 1
+                        stack.append(w)
+                        onStack[w] = true
+                        calls.append((node: w, next: 0))
+                    } else if onStack[w] && index[w] < low[v] {
+                        low[v] = index[w]
+                    }
+
+                    continue
+                }
+
+                if !calls.isEmpty && low[v] < low[calls[calls.count - 1].node] {
+                    low[calls[calls.count - 1].node] = low[v]
+                }
+
+                if low[v] == index[v] {
+                    var w = -1
+                    while w != v {
+                        w = stack.removeLast()
+                        onStack[w] = false
+                        component[w] = components
+                    }
+
+                    components += 1
+                }
+            }
+        }
+
+        return component
+    }
+
+    /// The shortest cycle through 'start' in its component, found breadth
+    /// first as the runtime finds it: "cycle", the step suggested to be weak
+    /// — the last with a field's name — and each step's type and field.
+    static fn writeCycle(_ text: TextBuilder, _ objects: Counted[>..], _ edges: HeapEdge[>..][>..], _ component: Int[>..], _ start: Int) {
+        var parent = Int[>..](repeating: -1, count: objects.count)
+        var queue: Int[>..] = [start]
+        var head = 0
+        var back = -1
+        while head < queue.count && back < 0 {
+            let v = queue[head]
+            head += 1
+            for edge in edges[v] {
+                let w = edge.to
+                if component[w] != component[start] {
+                    continue
+                }
+
+                if w == start {
+                    back = v
+                    break
+                }
+
+                if parent[w] < 0 {
+                    parent[w] = v
+                    queue.append(w)
+                }
+            }
+        }
+
+        var path: Int[>..] = []
+        var v = back
+        while v >= 0 && v != start {
+            path.append(v)
+            v = parent[v]
+        }
+
+        path.append(start)
+        path.reverse()
+        var fields: String?[>..] = []
+        for i in 0..<path.count {
+            let to = path[(i + 1) % path.count]
+            var field: String? = none
+            for edge in edges[path[i]] {
+                if edge.to == to {
+                    field = edge.field
+                    break
+                }
+            }
+
+            fields.append(field)
+        }
+
+        var suggested = -1
+        for i in 0..<fields.count {
+            if fields[i] != none {
+                suggested = i
+            }
+        }
+
+        text.append("cycle\t\(suggested)")
+        for i in 0..<path.count {
+            text.append("\t\(SilInterpreter.typeName(objects[path[i]]))\t\(fields[i] ?? "")")
+        }
+
+        text.append("\n")
+    }
+}

@@ -1,0 +1,926 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.Inline.cs: inline layout, interpreted
+// (docs/02 §2.5): the same bytes the native runtime keeps, walked the same
+// way — so that the two agree on every count, every offset and every
+// refusal.
+
+import Sable.Collections
+import Sable.Text
+
+/// A block: the bytes of one inline value, counted and copied on write.
+final class InlineBlock: Counted {
+    var bytes: U8[>..]
+
+    init(_ bytes: U8[>..]) {
+        self.bytes = bytes
+        super.init()
+    }
+}
+
+/// A view: where in a block something inline is. None is a null reference.
+final class InlineView {
+    let block: InlineBlock
+    let offset: Int
+
+    init(_ block: InlineBlock, _ offset: Int) {
+        self.block = block
+        self.offset = offset
+    }
+}
+
+/// A relative reference in a block: where it is, where it points, and how
+/// wide it is.
+struct InlineLink {
+    let at: Int
+    let target: Int
+    let width: Int
+
+    init(_ at: Int, _ target: Int, _ width: Int) {
+        self.at = at
+        self.target = target
+        self.width = width
+    }
+}
+
+extension SilInterpreter {
+    static fn readUnsigned(_ bytes: U8[>..], _ at: Int, _ width: Int) -> Int {
+        var value = 0
+        for i in 0..<width {
+            value |= Int.truncating(bytes[at + i]) << (8 * i)
+        }
+
+        return value
+    }
+
+    static fn writeUnsigned(_ bytes: inout U8[>..], _ at: Int, _ width: Int, _ value: Int) {
+        for i in 0..<width {
+            bytes[at + i] = U8.truncating(value >> (8 * i))
+        }
+    }
+
+    static fn readVarint(_ bytes: U8[>..], _ at: Int) -> (value: Int, size: Int) {
+        var value = 0
+        var i = 0
+        while true {
+            value |= Int.truncating(bytes[at + i] & 0x7F) << (7 * i)
+            let more = (bytes[at + i] & 0x80) != 0
+            i += 1
+            if !more {
+                break
+            }
+        }
+
+        return (value: value, size: i)
+    }
+
+    static fn varint(_ given: Int) -> U8[>..] {
+        var value = given
+        var result: U8[>..] = []
+        while true {
+            let b = U8.truncating(value & 0x7F)
+            value >>= 7
+            result.append(b | (value != 0 ? 0x80 : 0))
+            if value == 0 {
+                break
+            }
+        }
+
+        return result
+    }
+
+    static fn referenceOffset(_ bytes: U8[>..], _ at: Int, _ width: Int) -> Int {
+        match width {
+            case 1  => return Int.truncating(I8.truncating(bytes[at]))
+            case 2  => return Int.truncating(I16.truncating(SilInterpreter.readUnsigned(bytes, at, 2)))
+            default => return Int.truncating(I32.truncating(SilInterpreter.readUnsigned(bytes, at, 4)))
+        }
+    }
+
+    static fn arrayCount(_ slot: InlineLayout.Slot, _ bytes: U8[>..], _ at: Int) -> (count: Int, elements: Int) {
+        if slot.kind == InlineLayout.boundedKind {
+            return (count: SilInterpreter.readUnsigned(bytes, at, slot.width), elements: at + slot.width)
+        }
+
+        let (count, size) = SilInterpreter.readVarint(bytes, at)
+        return (count: count, elements: at + size)
+    }
+
+    static fn skipElement(_ slot: InlineLayout.Slot, _ bytes: U8[>..], _ at: Int) -> Int {
+        if slot.elementKind == InlineLayout.structKind {
+            return SilInterpreter.skipValue(InlineLayout.of(slot.layout!), bytes, at)
+        }
+
+        return at + slot.elementWidth
+    }
+
+    static fn skipSlot(_ slot: InlineLayout.Slot, _ bytes: U8[>..], _ at: Int) -> Int {
+        if slot.kind == InlineLayout.structKind {
+            return SilInterpreter.skipValue(InlineLayout.of(slot.layout!), bytes, at)
+        }
+
+        let found = SilInterpreter.arrayCount(slot, bytes, at)
+        let count = found.count
+        var element = found.elements
+        var i = 0
+        while i < count {
+            element = SilInterpreter.skipElement(slot, bytes, element)
+            i += 1
+        }
+
+        return element
+    }
+
+    static fn skipValue(_ layout: InlineLayout, _ bytes: U8[>..], _ at: Int) -> Int {
+        if let size = layout.fixedSize {
+            return at + size
+        }
+
+        var q = at + layout.prefixSize
+        for slot in layout.slots {
+            if !slot.isFixed {
+                q = SilInterpreter.skipSlot(slot, bytes, q)
+            }
+        }
+
+        return q
+    }
+
+    static fn emptySize(_ layout: InlineLayout) -> Int {
+        var size = layout.prefixSize
+        for s in layout.slots {
+            if s.isFixed {
+                continue
+            }
+
+            if s.kind == InlineLayout.boundedKind {
+                size += s.width
+            } else if s.kind == InlineLayout.growKind {
+                size += 1
+            } else {
+                size += SilInterpreter.emptySize(InlineLayout.of(s.layout!))
+            }
+        }
+
+        return size
+    }
+
+    static fn fieldOffset(_ layout: InlineLayout, _ bytes: U8[>..], _ at: Int, _ slot: Int) -> Int {
+        if layout.slots[slot].isFixed {
+            return at + layout.slots[slot].offset
+        }
+
+        var q = at + layout.prefixSize
+        for i in 0..<slot {
+            if !layout.slots[i].isFixed {
+                q = SilInterpreter.skipSlot(layout.slots[i], bytes, q)
+            }
+        }
+
+        return q
+    }
+
+    fn newBlock(_ bytes: U8[>..], onStack: Bool = false) -> InlineBlock => allocate(InlineBlock(bytes), onStack: onStack)
+
+    /// The block at an address, made the only reference to its bytes.
+    fn unique(_ slot: StorageReference, _ type: StructType, _ depth: Int) throws(SilTrap) -> InlineBlock {
+        let block = try SilInterpreter.alive(try slot.get()! as! InlineBlock)
+        if block.strong == 1 && !block.immortal {
+            return block
+        }
+
+        let copy = newBlock(block.bytes)
+        try release(type, block, depth)
+        try slot.set(copy)
+        return copy
+    }
+
+    static fn collect(_ layout: InlineLayout, _ bytes: U8[>..], _ at: Int, _ links: inout InlineLink[>..]) {
+        var q = at + layout.prefixSize
+        for slot in layout.slots {
+            let place = slot.isFixed ? at + slot.offset : q
+            if slot.kind == InlineLayout.referenceKind {
+                let offset = SilInterpreter.referenceOffset(bytes, place, slot.width)
+                if offset != 0 {
+                    links.append(InlineLink(place, place + offset, slot.width))
+                }
+            } else if slot.kind == InlineLayout.structKind {
+                SilInterpreter.collect(InlineLayout.of(slot.layout!), bytes, place, &links)
+            } else if slot.kind == InlineLayout.boundedKind || slot.kind == InlineLayout.growKind {
+                let found = SilInterpreter.arrayCount(slot, bytes, place)
+                let count = found.count
+                var element = found.elements
+                var i = 0
+                while i < count {
+                    if slot.elementKind == InlineLayout.structKind {
+                        SilInterpreter.collect(InlineLayout.of(slot.layout!), bytes, element, &links)
+                    }
+
+                    element = SilInterpreter.skipElement(slot, bytes, element)
+                    i += 1
+                }
+            }
+
+            if !slot.isFixed {
+                q = SilInterpreter.skipSlot(slot, bytes, q)
+            }
+        }
+    }
+
+    /// As the runtime's splice: bytes replaced, what follows moved, every
+    /// relative reference kept pointing where it did.
+    fn splice(_ slot: StorageReference, _ root: InlineLayout, _ at: Int, _ removed: Int, _ inserted: U8[>..], _ depth: Int) throws(SilTrap) {
+        var links = try self.links(slot, root, depth)
+        try splice(slot, root, at, removed, inserted, depth, &links)
+    }
+
+    /// Every relative reference in the block, read while its bytes are a
+    /// value — before a change that takes more than one splice, as an append
+    /// does: between the two, the count does not yet take in the element,
+    /// and a walk of it reads into whatever follows.
+    fn links(_ slot: StorageReference, _ root: InlineLayout, _ depth: Int) throws(SilTrap) -> InlineLink[>..] {
+        var links: InlineLink[>..] = []
+        SilInterpreter.collect(root, try unique(slot, root.type, depth).bytes, 0, &links)
+        return links
+    }
+
+    /// A splice with the links read before it, which it moves with the
+    /// bytes, for the next.
+    fn splice(_ slot: StorageReference, _ root: InlineLayout, _ at: Int, _ removed: Int, _ inserted: U8[>..], _ depth: Int, _ links: inout InlineLink[>..]) throws(SilTrap) {
+        let block = try unique(slot, root.type, depth)
+        var moved: InlineLink[>..] = []
+
+        let delta = inserted.count - removed
+        block.bytes.replaceSubrange(at..<at + removed, with: inserted)
+
+        for link in links {
+            if link.at >= at && link.at < at + removed {
+                continue
+            }
+
+            if link.target >= at && link.target < at + removed && removed > 0 {
+                throw SilTrap("a relative reference's target was replaced")
+            }
+
+            let from = link.at >= at + removed ? link.at + delta : link.at
+            let to = link.target >= at + removed ? link.target + delta : link.target
+            let offset = to - from
+            if (link.width == 2 && (offset < -32768 || offset > 32767)) || (link.width == 1 && (offset < -128 || offset > 127)) {
+                throw SilTrap("a relative reference no longer fits its width")
+            }
+
+            SilInterpreter.writeUnsigned(&block.bytes, from, link.width, offset)
+            moved.append(InlineLink(from, to, link.width))
+        }
+
+        links = moved
+    }
+
+    static fn view(_ value: AnyValue) throws(SilTrap) -> InlineView {
+        if let view = value as? InlineView {
+            return view
+        }
+
+        if let block = value as? InlineBlock {
+            return InlineView(try SilInterpreter.alive(block), 0)
+        }
+
+        throw SilTrap("use of a null inline reference")
+    }
+
+    static fn inlineOf(_ type: SilType) -> StructType {
+        if let pointer = type as? InlinePointerType, let inlineType = pointer.pointee as? StructType {
+            return inlineType
+        }
+
+        if let address = type as? AddressType, let inlineType = address.pointee as? StructType {
+            return inlineType
+        }
+
+        return type as! StructType
+    }
+
+    static fn valueBytes(_ layout: InlineLayout, _ view: InlineView) -> U8[>..] {
+        let end = SilInterpreter.skipValue(layout, view.block.bytes, view.offset)
+        var bytes: U8[>..] = []
+        bytes.reserveCapacity(end - view.offset)
+        for i in view.offset..<end {
+            bytes.append(view.block.bytes[i])
+        }
+
+        return bytes
+    }
+
+    static fn loadScalar(_ type: SilType, _ bytes: U8[>..], _ at: Int) throws(SilTrap) -> AnyValue {
+        let width = InlineLayout.scalar(type)!.width
+        var wideRaw: U128 = 0
+        for i in 0..<width {
+            wideRaw |= U128.truncating(bytes[at + i]) << U128.truncating(8 * i)
+        }
+
+        if type == SilType.u128 {
+            return wideRaw
+        }
+
+        if type == SilType.i128 {
+            return I128.truncating(wideRaw)
+        }
+
+        let raw = U64.truncating(wideRaw)
+        if type == SilType.bool {
+            return raw != 0
+        }
+
+        if type == SilType.char {
+            guard let scalar = Char.fromCodePoint(value: Int.truncating(raw)) else {
+                throw SilTrap("a Char that is not a Unicode scalar value")
+            }
+
+            return scalar
+        }
+
+        if type == SilType.f64 {
+            return F64.fromBits(raw)
+        }
+
+        if type == SilType.f32 {
+            return F32.fromBits(U32.truncating(raw))
+        }
+
+        if type == SilType.f16 {
+            return F16.fromBits(U16.truncating(raw))
+        }
+
+        if type == SilType.bf16 {
+            return BF16.fromBits(U16.truncating(raw))
+        }
+
+        let (bits, signed) = SilType.integerInfo(type)!
+        if !signed {
+            if type == SilType.u64 || type == SilType.uInt {
+                return raw
+            }
+
+            return Int.truncating(raw)
+        }
+
+        let shift = 64 - bits
+        return (Int.truncating(raw) << shift) >> shift
+    }
+
+    static fn scalarBytes(_ type: SilType, _ value: AnyValue) throws(SilTrap) -> U8[>..] {
+        let width = InlineLayout.scalar(type)!.width
+        var raw: U128 = 0
+        if let b = value as? Bool {
+            raw = b ? 1 : 0
+        } else if let r = value as? Char {
+            raw = U128.truncating(r.codePoint)
+        } else if let d = value as? F64 {
+            raw = U128.truncating(d.bits)
+        } else if let f = value as? F32 {
+            raw = U128.truncating(f.bits)
+        } else if let h = value as? F16 {
+            raw = U128.truncating(h.bits)
+        } else if let b = value as? BF16 {
+            raw = U128.truncating(b.bits)
+        } else if let l = value as? Int {
+            raw = U128.truncating(U64.truncating(l))
+        } else if let u = value as? U64 {
+            raw = U128.truncating(u)
+        } else if let i = value as? I128 {
+            raw = U128.truncating(i)
+        } else if let u = value as? U128 {
+            raw = u
+        } else {
+            throw SilTrap("not a scalar")
+        }
+
+        var bytes = U8[>..](repeating: 0, count: width)
+        for i in 0..<width {
+            bytes[i] = U8.truncating(raw >> U128.truncating(8 * i))
+        }
+
+        return bytes
+    }
+
+    fn inline(_ builtin: BuiltinInst, _ operands: AnyValue[>..], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let name = builtin.name
+        if name.hasPrefix("inline_field.") {
+            let view = try SilInterpreter.view(operands[0])
+            let layout = InlineLayout.of(SilInterpreter.inlineOf(builtin.operands[0].type))
+            let slot = layout.slotOf(SilInterpreter.parseInteger(name.slice(from: "inline_field.".count, to: name.count))!)
+            return InlineView(view.block, SilInterpreter.fieldOffset(layout, view.block.bytes, view.offset, slot))
+        }
+
+        match name {
+            case "inline_new", "inline_new_stack" => {
+                let size = SilInterpreter.emptySize(InlineLayout.of(builtin.type as! StructType))
+                return newBlock(U8[>..](repeating: 0, count: size), onStack: name == "inline_new_stack")
+            }
+
+            case "inline_base" => return InlineView(try SilInterpreter.alive(operands[0]! as! InlineBlock), 0)
+
+            case "inline_unique" => return InlineView(try unique(operands[0]! as! StorageReference, SilInterpreter.inlineOf(builtin.operands[0].type), depth), 0)
+
+            case "inline_copy" => return newBlock(SilInterpreter.valueBytes(InlineLayout.of(builtin.type as! StructType), try SilInterpreter.view(operands[0])))
+
+            case "inline_load" => {
+                let view = try SilInterpreter.view(operands[0])
+                return try SilInterpreter.loadScalar(builtin.type, view.block.bytes, view.offset)
+            }
+
+            case "inline_store" => {
+                let view = try SilInterpreter.view(operands[0])
+                let bytes = try SilInterpreter.scalarBytes(builtin.operands[1].type, operands[1])
+                for i in 0..<bytes.count {
+                    view.block.bytes[view.offset + i] = bytes[i]
+                }
+
+                return none
+            }
+
+            case "inline_count" => {
+                let view = try SilInterpreter.view(operands[0])
+                return SilInterpreter.arrayCount(SilInterpreter.arraySlot(builtin.operands[0]), view.block.bytes, view.offset).count
+            }
+
+            case "inline_first" => {
+                let view = try SilInterpreter.view(operands[0])
+                return InlineView(view.block, SilInterpreter.arrayCount(SilInterpreter.arraySlot(builtin.operands[0]), view.block.bytes, view.offset).elements)
+            }
+
+            case "inline_next" => {
+                let element = try SilInterpreter.view(operands[1])
+                return InlineView(element.block, SilInterpreter.skipElement(SilInterpreter.arraySlot(builtin.operands[0]), element.block.bytes, element.offset))
+            }
+
+            case "inline_at" => {
+                let view = try SilInterpreter.view(operands[0])
+                let slot = SilInterpreter.arraySlot(builtin.operands[0])
+                let (count, elements) = SilInterpreter.arrayCount(slot, view.block.bytes, view.offset)
+                let index = SilInterpreter.integer(operands[1])
+                if index < 0 || index >= count {
+                    throw SilTrap("array index out of range")
+                }
+
+                let size = slot.elementKind == InlineLayout.structKind ? InlineLayout.of(slot.layout!).fixedSize! : slot.elementWidth
+                return InlineView(view.block, elements + index * size)
+            }
+
+            case "inline_append" => {
+                let root = operands[0]! as! StorageReference
+                let rootLayout = InlineLayout.of(SilInterpreter.inlineOf(builtin.operands[0].type))
+                let slot = SilInterpreter.arraySlot(builtin.operands[1])
+                let array = try SilInterpreter.view(operands[1])
+                let bytes = array.block.bytes
+                let (count, elements) = SilInterpreter.arrayCount(slot, bytes, array.offset)
+                if slot.kind == InlineLayout.boundedKind && count >= slot.capacity {
+                    throw SilTrap("inline array is full")
+                }
+
+                var element: U8[>..] = []
+                if InlineLayout.scalar(builtin.operands[2].type) != none {
+                    element = try SilInterpreter.scalarBytes(builtin.operands[2].type, operands[2])
+                } else {
+                    element = SilInterpreter.valueBytes(InlineLayout.of(slot.layout!), try SilInterpreter.view(operands[2]))
+                }
+
+                // The element, then the count that takes it in: the links
+                // read once, before either, from bytes that are a value.
+                let end = SilInterpreter.skipSlot(slot, bytes, array.offset)
+                var links = try self.links(root, rootLayout, depth)
+                try splice(root, rootLayout, end, 0, element, depth, &links)
+                let encoded = slot.kind == InlineLayout.boundedKind ? SilInterpreter.countBytes(slot.width, count + 1) : SilInterpreter.varint(count + 1)
+                try splice(root, rootLayout, array.offset, elements - array.offset, encoded, depth, &links)
+                return none
+            }
+
+            case "inline_assign_string" => {
+                let root = operands[0]! as! StorageReference
+                let slot = SilInterpreter.arraySlot(builtin.operands[1])
+                let array = try SilInterpreter.view(operands[1])
+                let text = (try text(operands[2])).value.utf8Bytes()
+                if slot.kind == InlineLayout.boundedKind && text.count > slot.capacity {
+                    throw SilTrap("too many bytes for the inline array")
+                }
+
+                let old = SilInterpreter.skipSlot(slot, array.block.bytes, array.offset) - array.offset
+                var count = slot.kind == InlineLayout.boundedKind ? SilInterpreter.countBytes(slot.width, text.count) : SilInterpreter.varint(text.count)
+                for b in text {
+                    count.append(b)
+                }
+
+                try splice(root, InlineLayout.of(SilInterpreter.inlineOf(builtin.operands[0].type)), array.offset, old, count, depth)
+                return none
+            }
+
+            case "inline_assign" => {
+                let root = operands[0]! as! StorageReference
+                let layout = InlineLayout.of(SilInterpreter.inlineOf(builtin.operands[1].type))
+                let place = try SilInterpreter.view(operands[1])
+                let value = SilInterpreter.valueBytes(layout, try SilInterpreter.view(operands[2]))
+                let old = SilInterpreter.skipValue(layout, place.block.bytes, place.offset) - place.offset
+                try splice(root, InlineLayout.of(SilInterpreter.inlineOf(builtin.operands[0].type)), place.offset, old, value, depth)
+                return none
+            }
+
+            case "inline_ref_get" => {
+                let place = try SilInterpreter.view(operands[0])
+                let width = SilInterpreter.referenceWidth(builtin.operands[0].type)
+                let offset = SilInterpreter.referenceOffset(place.block.bytes, place.offset, width)
+                if offset == 0 {
+                    return none
+                }
+
+                return InlineView(place.block, place.offset + offset)
+            }
+
+            case "inline_is_null" => {
+                if let _ = operands[0] {
+                    return false
+                }
+
+                return true
+            }
+
+            case "inline_ref_set" => {
+                let block = try SilInterpreter.alive(try (operands[0]! as! StorageReference).get()! as! InlineBlock)
+                let place = try SilInterpreter.view(operands[1])
+                let target = try SilInterpreter.view(operands[2])
+                let width = SilInterpreter.referenceWidth(builtin.operands[1].type)
+                if target.block !== block || target.offset < 0 || target.offset >= block.bytes.count {
+                    throw SilTrap("a relative reference must point into its own block")
+                }
+
+                let offset = target.offset - place.offset
+                if offset == 0 {
+                    throw SilTrap("a relative reference cannot point at itself")
+                }
+
+                if (width == 2 && (offset < -32768 || offset > 32767)) || (width == 1 && (offset < -128 || offset > 127)) {
+                    throw SilTrap("a relative reference does not fit its width")
+                }
+
+                SilInterpreter.writeUnsigned(&place.block.bytes, place.offset, width, offset)
+                return none
+            }
+
+            case "inline_ref_clear" => {
+                let place = try SilInterpreter.view(operands[0])
+                SilInterpreter.writeUnsigned(&place.block.bytes, place.offset, SilInterpreter.referenceWidth(builtin.operands[0].type), 0)
+                return none
+            }
+
+            case "inline_to_string" => {
+                let array = try SilInterpreter.view(operands[0])
+                let (count, elements) = SilInterpreter.arrayCount(SilInterpreter.arraySlot(builtin.operands[0]), array.block.bytes, array.offset)
+                var bytes: U8[>..] = []
+                for i in elements..<elements + count {
+                    bytes.append(array.block.bytes[i])
+                }
+
+                return allocate(HeapString(SilInterpreter.decodeUtf8Text(bytes)))
+            }
+
+            case "inline_bytes" => {
+                let bytes = SilInterpreter.valueBytes(InlineLayout.of(SilInterpreter.inlineOf(builtin.operands[0].type)), try SilInterpreter.view(operands[0]))
+                if bytes.isEmpty {
+                    return none
+                }
+
+                var elements: AnyValue[>..] = []
+                for b in bytes {
+                    elements.append(Int.truncating(b))
+                }
+
+                return allocate(HeapArray(ArrayType(SilType.u8), elements))
+            }
+
+            case "inline_from" => {
+                var bytes: U8[>..] = []
+                if let array = operands[0] as? HeapArray {
+                    for e in array.elements {
+                        bytes.append(U8.truncating(e! as! Int))
+                    }
+                }
+
+                return newBlock(bytes)
+            }
+
+            case "inline_invalid" => {
+                let why = SilInterpreter.validate(InlineLayout.of(builtin.operands[0].type as! StructType), (try SilInterpreter.alive(operands[0]! as! InlineBlock)).bytes)
+                guard let reason = why else {
+                    return SilInterpreter.emptyString
+                }
+
+                return allocate(HeapString(reason))
+            }
+
+            default => { }
+        }
+
+        throw SilTrap("builtin \"\(name)\" cannot take these operands")
+    }
+
+    /// A string no count frees ('EmptyString').
+    static fn immortalString(_ value: String) -> HeapString {
+        let made = HeapString(value)
+        made.immortal = true
+        return made
+    }
+
+    static fn countBytes(_ width: Int, _ count: Int) -> U8[>..] {
+        var bytes = U8[>..](repeating: 0, count: width)
+        for i in 0..<width {
+            bytes[i] = U8.truncating(count >> (8 * i))
+        }
+
+        return bytes
+    }
+
+    static fn arraySlot(_ array: SilValue) -> InlineLayout.Slot => InlineLayout.describeArray((array.type as! InlinePointerType).pointee as! InlineArrayType)
+
+    /// The width of the relative reference an inline pointer points at.
+    static fn referenceWidth(_ type: SilType) -> Int => ((type as! InlinePointerType).pointee as! RelativeReferenceType).width
+
+    /// UTF-8, as the runtime decodes it: each byte of an ill-formed sequence
+    /// read as U+FFFD.
+    static fn decodeUtf8Text(_ bytes: U8[>..]) -> String {
+        let text = TextBuilder()
+        var i = 0
+        while i < bytes.count {
+            let b = Int.truncating(bytes[i])
+            var need = -1
+            if b < 0x80 {
+                need = 0
+            } else if b >= 0xC2 && b <= 0xDF {
+                need = 1
+            } else if b >= 0xE0 && b <= 0xEF {
+                need = 2
+            } else if b >= 0xF0 && b <= 0xF4 {
+                need = 3
+            }
+
+            var ok = need >= 0 && i + need < bytes.count
+            var k = 1
+            while ok && k <= need {
+                let c = Int.truncating(bytes[i + k])
+                var low = 0x80
+                var high = 0xBF
+                if k == 1 && b == 0xE0 {
+                    low = 0xA0
+                } else if k == 1 && b == 0xED {
+                    high = 0x9F
+                } else if k == 1 && b == 0xF0 {
+                    low = 0x90
+                } else if k == 1 && b == 0xF4 {
+                    high = 0x8F
+                }
+
+                ok = c >= low && c <= high
+                k += 1
+            }
+
+            if ok {
+                var scalar = need == 0 ? b : need == 1 ? b & 0x1F : need == 2 ? b & 0x0F : b & 0x07
+                for j in 1..<need + 1 {
+                    scalar = (scalar << 6) | (Int.truncating(bytes[i + j]) & 0x3F)
+                }
+
+                text.append(Char.fromCodePoint(value: scalar)!)
+                i += need + 1
+            } else {
+                text.append(Char.fromCodePoint(value: 0xFFFD)!)
+                i += 1
+            }
+        }
+
+        return text.build()
+    }
+
+    // ---- Validation, as the runtime's -------------------------------------
+
+    /// Null when the bytes are a valid value of the layout; why not,
+    /// otherwise.
+    static fn validate(_ layout: InlineLayout, _ bytes: U8[>..]) -> String? {
+        let check = InlineCheck(bytes)
+        var end = 0
+        if SilInterpreter.checkValue(check, layout, 0, &end, 0) && end != bytes.count {
+            _ = check.fail("bytes after the value")
+        }
+
+        if check.why == none {
+            for link in check.links {
+                if link.target < 0 || link.target >= bytes.count || !check.places.contains(InlinePlace(link.target, link.layout)) {
+                    _ = check.fail("a relative reference that does not point at a value of its type")
+                    break
+                }
+            }
+        }
+
+        return check.why
+    }
+
+    static fn checkScalar(_ check: InlineCheck, _ kind: Int, _ width: Int, _ at: Int) -> Bool {
+        if check.bytes.count - at < width {
+            return check.fail("truncated")
+        }
+
+        if kind == InlineLayout.boolKind && check.bytes[at] > 1 {
+            return check.fail("a Bool that is neither 0 nor 1")
+        }
+
+        if kind == InlineLayout.charKind {
+            let c = SilInterpreter.readUnsigned(check.bytes, at, 4)
+            if c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) {
+                return check.fail("a Char that is not a Unicode scalar value")
+            }
+        }
+
+        return true
+    }
+
+    static fn checkSlot(_ check: InlineCheck, _ slot: InlineLayout.Slot, _ at: Int, _ end: inout Int, _ depth: Int) -> Bool {
+        end = at
+        if slot.kind == InlineLayout.scalarKind || slot.kind == InlineLayout.boolKind || slot.kind == InlineLayout.charKind {
+            end = at + slot.width
+            return SilInterpreter.checkScalar(check, slot.kind, slot.width, at)
+        }
+
+        if slot.kind == InlineLayout.referenceKind {
+            if check.bytes.count - at < slot.width {
+                return check.fail("truncated")
+            }
+
+            let offset = SilInterpreter.referenceOffset(check.bytes, at, slot.width)
+            if offset == 0 && !slot.optional {
+                return check.fail("a relative reference that may not be null is null")
+            }
+
+            if offset != 0 {
+                check.links.append(InlineCheckLink(at, at + offset, InlineLayout.of(slot.layout!)))
+            }
+
+            end = at + slot.width
+            return true
+        }
+
+        if slot.kind == InlineLayout.structKind {
+            return SilInterpreter.checkValue(check, InlineLayout.of(slot.layout!), at, &end, depth + 1)
+        }
+
+        var count = 0
+        var element = 0
+        if slot.kind == InlineLayout.boundedKind {
+            if check.bytes.count - at < slot.width {
+                return check.fail("truncated")
+            }
+
+            count = SilInterpreter.readUnsigned(check.bytes, at, slot.width)
+            if count > slot.capacity {
+                return check.fail("an inline array longer than its bound")
+            }
+
+            element = at + slot.width
+        } else {
+            var i = 0
+            while true {
+                if i == 5 {
+                    return check.fail("a count that is not a varint")
+                }
+
+                if at + i >= check.bytes.count {
+                    return check.fail("truncated")
+                }
+
+                count |= Int.truncating(check.bytes[at + i] & 0x7F) << (7 * i)
+                if (check.bytes[at + i] & 0x80) == 0 {
+                    break
+                }
+
+                i += 1
+            }
+
+            if count > 2_147_483_647 {
+                return check.fail("a count that is not a varint")
+            }
+
+            element = at + i + 1
+        }
+
+        let least = slot.elementKind == InlineLayout.structKind ? SilInterpreter.emptySize(InlineLayout.of(slot.layout!)) : slot.elementWidth
+        if least > 0 ? count > (check.bytes.count - element) / least : count > 65536 {
+            return check.fail("a count longer than the bytes")
+        }
+
+        var i = 0
+        while i < count {
+            if slot.elementKind == InlineLayout.structKind {
+                var next = element
+                if !SilInterpreter.checkValue(check, InlineLayout.of(slot.layout!), element, &next, depth + 1) {
+                    return false
+                }
+
+                element = next
+            } else {
+                if !SilInterpreter.checkScalar(check, slot.elementKind, slot.elementWidth, element) {
+                    return false
+                }
+
+                element += slot.elementWidth
+            }
+
+            i += 1
+        }
+
+        end = element
+        return true
+    }
+
+    static fn checkValue(_ check: InlineCheck, _ layout: InlineLayout, _ at: Int, _ end: inout Int, _ depth: Int) -> Bool {
+        end = at
+        if depth > 64 {
+            return check.fail("nested too deeply")
+        }
+
+        if check.bytes.count - at < layout.prefixSize {
+            return check.fail("truncated")
+        }
+
+        _ = check.places.insert(InlinePlace(at, layout))
+        var q = at + layout.prefixSize
+        for slot in layout.slots {
+            if slot.isFixed {
+                var ignored = 0
+                if !SilInterpreter.checkSlot(check, slot, at + slot.offset, &ignored, depth) {
+                    return false
+                }
+            } else {
+                var next = q
+                if !SilInterpreter.checkSlot(check, slot, q, &next, depth) {
+                    return false
+                }
+
+                q = next
+            }
+        }
+
+        end = q
+        return true
+    }
+}
+
+/// A validation under way: the bytes, the places a value of a layout starts
+/// at, the relative references to check once all are known, and why the
+/// first failure failed.
+final class InlineCheck {
+    let bytes: U8[>..]
+    var places: Set<InlinePlace> = Set<InlinePlace>()
+    var links: InlineCheckLink[>..] = []
+    var why: String? = none
+
+    init(_ bytes: U8[>..]) {
+        self.bytes = bytes
+    }
+
+    fn fail(_ why: String) -> Bool {
+        if self.why == none {
+            self.why = why
+        }
+
+        return false
+    }
+}
+
+/// Where a value of a layout starts: the C#'s '(int, InlineLayout)', the
+/// layout told by its struct's name.
+struct InlinePlace: Hashable {
+    let at: Int
+    let layout: String
+
+    init(_ at: Int, _ layout: InlineLayout) {
+        self.at = at
+        self.layout = layout.type.name
+    }
+
+    operator == (lhs: InlinePlace, rhs: InlinePlace) -> Bool {
+        return lhs.at == rhs.at && lhs.layout == rhs.layout
+    }
+
+    fn hash(into hasher: inout Hasher) {
+        hasher.combine(at)
+        hasher.combine(layout)
+    }
+}
+
+struct InlineCheckLink {
+    let at: Int
+    let target: Int
+    let layout: InlineLayout
+
+    init(_ at: Int, _ target: Int, _ layout: InlineLayout) {
+        self.at = at
+        self.target = target
+        self.layout = layout
+    }
+}

@@ -1,0 +1,610 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/DerivedBodies.cs: the bodies of the members '@derive'
+// makes, as bound trees built from the type's fields: what the binder
+// would have made of the members written out by hand.
+//
+// A field is compared, ordered, hashed or described through the core
+// protocol's requirement — 'Equatable.==', 'Hashable.hash(into:)' — so that
+// SIL lowering finds the field type's own member once the type is known,
+// as it does for any call through a type parameter. That is what lets one
+// body serve every construction of a generic type. The numbers, 'Bool' and
+// 'Char' use the built-in operators instead, which is what their
+// conformances do anyway.
+//
+// Every node points at the '@derive' attribute, so a failure lowering one
+// is reported where the derivation was asked for.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// One pair of operands a lexicographic comparison takes: each use makes a
+/// node of its own.
+struct OrderedPair {
+    let type: TypeSymbol
+    let left: () -> BoundExpression
+    let right: () -> BoundExpression
+
+    init(_ type: TypeSymbol, _ left: @escaping () -> BoundExpression, _ right: @escaping () -> BoundExpression) {
+        self.type = type
+        self.left = left
+        self.right = right
+    }
+}
+
+/// A value a derived 'debugDescription()' describes: its label, if it has
+/// one, its type and the value.
+struct DescribedValue {
+    let label: String?
+    let type: TypeSymbol
+    let value: BoundExpression
+
+    init(_ label: String?, _ type: TypeSymbol, _ value: BoundExpression) {
+        self.label = label
+        self.type = type
+        self.value = value
+    }
+}
+
+/// The bodies of the members '@derive' makes.
+final class DerivedBodies {
+    let core: CoreTypes
+    let requirement: (String, String) -> FunctionSymbol?
+    unowned let compilation: Compilation
+    var atNode: SyntaxNode? = none
+    var functionMade: FunctionSymbol? = none
+
+    init(_ core: CoreTypes, _ requirement: @escaping (String, String) -> FunctionSymbol?, _ compilation: Compilation) {
+        self.core = core
+        self.requirement = requirement
+        self.compilation = compilation
+    }
+
+    /// The '@derive' every node points at.
+    var at: SyntaxNode => atNode!
+
+    /// The member whose body is being built.
+    var function: FunctionSymbol => functionMade!
+
+    fn build(_ derivation: Derivation) -> BoundBlock? {
+        atNode = derivation.attribute.node
+        functionMade = derivation.function
+        let type = derivation.type
+        let selfType = Compilation.selfOf(type)
+
+        let member = derivation.member
+        if member == .Encode || member == .Decode || member == .Describe {
+            var statements: BoundStatement[>..]? = none
+            if member == .Encode {
+                statements = encode(type, selfType)
+            } else if member == .Decode {
+                statements = decode(type, selfType)
+            } else {
+                statements = describe(type, selfType)
+            }
+
+            guard let made = statements else {
+                return none
+            }
+
+            return BoundBlock(at, [], made)
+        }
+
+        if !derivation.isConditional {
+            return BoundBlock(at, [], callable(member, type, selfType))
+        }
+
+        if member == .Arbitrary {
+            guard let made = arbitrary(type, selfType) else {
+                return none
+            }
+
+            return BoundBlock(at, [], made)
+        }
+
+        // 'hash(into:)' is statements, each feeding the hasher, and returns nothing.
+        if member == .Hash {
+            var fed: BoundStatement[>..]? = none
+            if type.typeKind == .Enum {
+                fed = enumHash(type, selfType)
+            } else if type.typeKind == .Union {
+                fed = unionHash(type, selfType)
+            } else {
+                fed = structHash(type, selfType)
+            }
+
+            guard let made = fed else {
+                return none
+            }
+
+            return BoundBlock(at, [], made)
+        }
+
+        var value: BoundExpression? = none
+        if type.typeKind == .Enum {
+            value = enumMember(member, type, selfType)
+        } else if member == .Equals {
+            value = type.typeKind == .Union ? unionEquals(type, selfType) : structEquals(type, selfType)
+        } else if member == .LessThan {
+            value = type.typeKind == .Union ? unionLessThan(type, selfType) : structLessThan(type, selfType)
+        } else {
+            value = type.typeKind == .Union ? unionDebug(type, selfType) : structDebug(type, selfType)
+        }
+
+        guard let made = value else {
+            return none
+        }
+
+        return BoundBlock(at, [], [BoundReturn(at, made)])
+    }
+
+    // ---- Structs ----------------------------------------------------------
+
+    fn structEquals(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundExpression? {
+        let (lhs, rhs) = operands(selfType)
+        var parts: BoundExpression?[>..] = []
+        for stored in DerivedConformance.storedFields(type) {
+            parts.append(equal(stored.type, fieldAccess(lhs(), stored), fieldAccess(rhs(), stored)))
+        }
+
+        return all(parts)
+    }
+
+    fn structLessThan(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundExpression? {
+        let (lhs, rhs) = operands(selfType)
+        var pairs: OrderedPair[>..] = []
+        for stored in DerivedConformance.storedFields(type) {
+            pairs.append(OrderedPair(stored.type, { self.fieldAccess(lhs(), stored) }, { self.fieldAccess(rhs(), stored) }))
+        }
+
+        return lexicographic(pairs)
+    }
+
+    /// 'hasher.combine(field)' for each field, in declaration order.
+    fn structHash(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundStatement[>..]? {
+        var values: BoundExpression[>..] = []
+        for stored in DerivedConformance.storedFields(type) {
+            values.append(fieldAccess(BoundSelfAccess(at, selfType), stored))
+        }
+
+        return feed(values)
+    }
+
+    /// 'Point(x: 1, y: 2)': the name, and each field labelled.
+    fn structDebug(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundExpression? {
+        var values: DescribedValue[>..] = []
+        for stored in DerivedConformance.storedFields(type) {
+            values.append(DescribedValue(stored.displayName, stored.type, fieldAccess(BoundSelfAccess(at, selfType), stored)))
+        }
+
+        return describe(type.name, values)
+    }
+
+    // ---- Unions -----------------------------------------------------------
+
+    /// 'match lhs { case .A(a…) => match rhs { case .A(b…) => a… == b…; default => false } … }'
+    fn unionEquals(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundExpression? {
+        let (lhs, rhs) = operands(selfType)
+        var arms: BoundMatchArm[>..] = []
+        for unionCase in DerivedBodies.cases(type) {
+            let (left, leftLocals) = bind(selfType, unionCase, "a")
+            let (right, rightLocals) = bind(selfType, unionCase, "b")
+            var parts: BoundExpression?[>..] = []
+            for i in 0..<unionCase.payload.count {
+                parts.append(equal(unionCase.payload[i].type, local(leftLocals[i]), local(rightLocals[i])))
+            }
+
+            guard let same = all(parts) else {
+                return none
+            }
+
+            let inner = BoundMatch(at, core.bool, rhs(), [arm(right, same), BoundMatchArm(at, [], none, literal(false))])
+            arms.append(arm(left, inner))
+        }
+
+        return BoundMatch(at, core.bool, lhs(), arms)
+    }
+
+    /// By case, in declaration order, and then by payload: for each case of
+    /// 'lhs', the same case of 'rhs' compares payloads, and any other decides
+    /// by which case comes first.
+    fn unionLessThan(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundExpression? {
+        let (lhs, rhs) = operands(selfType)
+        let cases = DerivedBodies.cases(type)
+        var arms: BoundMatchArm[>..] = []
+        for i in 0..<cases.count {
+            let (left, leftLocals) = bind(selfType, cases[i], "a")
+            let (right, rightLocals) = bind(selfType, cases[i], "b")
+            var pairs: OrderedPair[>..] = []
+            for k in 0..<cases[i].payload.count {
+                let leftLocal = leftLocals[k]
+                let rightLocal = rightLocals[k]
+                pairs.append(OrderedPair(cases[i].payload[k].type, { self.local(leftLocal) }, { self.local(rightLocal) }))
+            }
+
+            guard let less = lexicographic(pairs) else {
+                return none
+            }
+
+            var inner: BoundMatchArm[>..] = [arm(right, less)]
+            for j in 0..<cases.count {
+                if j != i {
+                    inner.append(arm(ignore(selfType, cases[j]), literal(i < j)))
+                }
+            }
+
+            arms.append(arm(left, BoundMatch(at, core.bool, rhs(), inner)))
+        }
+
+        return BoundMatch(at, core.bool, lhs(), arms)
+    }
+
+    /// The case's position, then its payload, fed to the hasher in the
+    /// case's arm: 'match self { case .A(a0) => { 0.hash(into: &hasher); a0.hash(into: &hasher) } … }'.
+    fn unionHash(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundStatement[>..]? {
+        let cases = DerivedBodies.cases(type)
+        var arms: BoundMatchArm[>..] = []
+        for i in 0..<cases.count {
+            let (pattern, locals) = bind(selfType, cases[i], "a")
+            var values: BoundExpression[>..] = [literal(i)]
+            for k in 0..<cases[i].payload.count {
+                values.append(local(locals[k]))
+            }
+
+            guard let fed = feed(values) else {
+                return none
+            }
+
+            arms.append(BoundMatchArm(at, [pattern], none, BoundBlock(at, [], fed)))
+        }
+
+        return [BoundExpressionStatement(at, BoundMatch(at, core.void, BoundSelfAccess(at, selfType), arms))]
+    }
+
+    /// The case's position, fed to the hasher.
+    fn enumHash(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundStatement[>..]? {
+        if type.isFlags {
+            return feed([raw(type, BoundSelfAccess(at, selfType))])
+        }
+
+        let cases = DerivedBodies.enumCases(type)
+        var arms: BoundMatchArm[>..] = []
+        for i in 0..<cases.count {
+            arms.append(arm(BoundEnumCasePattern(at, selfType, cases[i]), literal(i)))
+        }
+
+        let position = BoundMatch(at, core.int, BoundSelfAccess(at, selfType), arms)
+        return feed([position])
+    }
+
+    /// 'Shape.Circle(radius: 1.5)'; 'Shape.Empty' for a case that carries nothing.
+    fn unionDebug(_ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundExpression? {
+        var arms: BoundMatchArm[>..] = []
+        for unionCase in DerivedBodies.cases(type) {
+            let (pattern, locals) = bind(selfType, unionCase, "a")
+            let name = "\(type.name).\(unionCase.name)"
+            var description: BoundExpression? = none
+            if unionCase.hasPayload {
+                var values: DescribedValue[>..] = []
+                for k in 0..<unionCase.payload.count {
+                    let part = unionCase.payload[k]
+                    values.append(DescribedValue(part.label, part.type, local(locals[k])))
+                }
+
+                description = describe(name, values)
+            } else {
+                description = literal(name)
+            }
+
+            guard let described = description else {
+                return none
+            }
+
+            arms.append(arm(pattern, described))
+        }
+
+        return BoundMatch(at, core.string, BoundSelfAccess(at, selfType), arms)
+    }
+
+    static fn cases(_ type: NamedTypeSymbol) -> UnionCaseSymbol[>..] {
+        var found: UnionCaseSymbol[>..] = []
+        for member in type.members {
+            if let unionCase = member as? UnionCaseSymbol {
+                found.append(unionCase)
+            }
+        }
+
+        return found
+    }
+
+    static fn enumCases(_ type: NamedTypeSymbol) -> EnumCaseSymbol[>..] {
+        var found: EnumCaseSymbol[>..] = []
+        for member in type.members {
+            if let enumCase = member as? EnumCaseSymbol {
+                found.append(enumCase)
+            }
+        }
+
+        return found
+    }
+
+    // ---- Enums ------------------------------------------------------------
+
+    /// An enum's members, by case, as a union's are with no payloads: equal
+    /// when the same case, ordered as the cases are declared, hashed by
+    /// position, described as 'Direction.North' (the C#'s Enum).
+    fn enumMember(_ member: DerivedMember, _ type: NamedTypeSymbol, _ selfType: NamedTypeSymbol) -> BoundExpression? {
+        let cases = DerivedBodies.enumCases(type)
+        let (lhs, rhs) = operands(selfType)
+
+        // A '@flags' enum's value is the integer it is: equal when that is,
+        // described as the case it is exactly, 'Permissions.Read', or else
+        // as the integer, 'Permissions(3)'.
+        if type.isFlags {
+            let rawType = compilation.enumRawType(type)
+            if member == .Equals {
+                return equal(rawType, raw(type, lhs()), raw(type, rhs()))
+            }
+
+            guard let otherwise = describe(type.name, [DescribedValue(none, rawType, raw(type, BoundSelfAccess(at, selfType)))]) else {
+                return none
+            }
+
+            var arms: BoundMatchArm[>..] = []
+            var seen: I64[>..] = []
+            for enumCase in cases {
+                if seen.contains(enumCase.rawValue) {
+                    continue
+                }
+
+                seen.append(enumCase.rawValue)
+                arms.append(arm(BoundEnumCasePattern(at, selfType, enumCase), literal("\(type.name).\(enumCase.name)")))
+            }
+
+            arms.append(BoundMatchArm(at, [], none, otherwise))
+            return BoundMatch(at, core.string, BoundSelfAccess(at, selfType), arms)
+        }
+
+        fn casePattern(_ i: Int) -> BoundPattern {
+            return BoundEnumCasePattern(at, selfType, cases[i])
+        }
+
+        fn byCase(_ subject: BoundExpression, _ result: TypeSymbol, _ made: (Int) -> BoundExpression) -> BoundExpression {
+            var arms: BoundMatchArm[>..] = []
+            for i in 0..<cases.count {
+                arms.append(arm(casePattern(i), made(i)))
+            }
+
+            return BoundMatch(at, result, subject, arms)
+        }
+
+        if member == .Equals {
+            return byCase(lhs(), core.bool, { i in BoundMatch(self.at, self.core.bool, rhs(), [self.arm(casePattern(i), self.literal(true)), BoundMatchArm(self.at, [], none, self.literal(false))]) })
+        }
+
+        if member == .LessThan {
+            return byCase(lhs(), core.bool, { i in
+                byCase(rhs(), self.core.bool, { j in self.literal(i < j) })
+            })
+        }
+
+        return byCase(BoundSelfAccess(at, selfType), core.string, { i in self.literal("\(type.name).\(cases[i].name)") })
+    }
+
+    /// A '@flags' enum's value as the integer it is: 'value as U32'.
+    fn raw(_ type: NamedTypeSymbol, _ value: BoundExpression) -> BoundExpression {
+        return BoundConversion(at, compilation.enumRawType(type), value, .Explicit)
+    }
+
+    /// 'case .A(let a0, let a1)', with the locals it binds.
+    fn bind(_ selfType: NamedTypeSymbol, _ unionCase: UnionCaseSymbol, _ namePrefix: String) -> (BoundPattern, LocalSymbol[>..]) {
+        let substitution = TypeSubstitution.forType(selfType)
+        var locals: LocalSymbol[>..] = []
+        var payload: BoundPattern[>..] = []
+        for part in unionCase.payload {
+            let made = LocalSymbol("\(namePrefix)\(part.ordinal)", function, none, false)
+            let partType = part.type
+            made.typeResolver = { substitution.apply(partType) }
+            locals.append(made)
+        }
+
+        for made in locals {
+            payload.append(BoundBindingPattern(at, made.type, made))
+        }
+
+        return (BoundUnionCasePattern(at, selfType, unionCase, payload), locals)
+    }
+
+    /// 'case .B(_, _)'.
+    fn ignore(_ selfType: NamedTypeSymbol, _ unionCase: UnionCaseSymbol) -> BoundPattern {
+        let substitution = TypeSubstitution.forType(selfType)
+        var payload: BoundPattern[>..] = []
+        for part in unionCase.payload {
+            payload.append(BoundWildcardPattern(at, substitution.apply(part.type)))
+        }
+
+        return BoundUnionCasePattern(at, selfType, unionCase, payload)
+    }
+
+    fn arm(_ pattern: BoundPattern, _ body: BoundExpression) -> BoundMatchArm {
+        return BoundMatchArm(at, [pattern], none, body)
+    }
+
+    // ---- Pieces -----------------------------------------------------------
+
+    /// Makers of 'lhs' and 'rhs': each use is a node of its own, as the binder's would be.
+    fn operands(_ selfType: NamedTypeSymbol) -> (() -> BoundExpression, () -> BoundExpression) {
+        let node = at
+        let lhs = function.parameters[0]
+        let rhs = function.parameters[1]
+        let left: () -> BoundExpression = { BoundParameterAccess(node, lhs, narrowed: selfType) }
+        let right: () -> BoundExpression = { BoundParameterAccess(node, rhs, narrowed: selfType) }
+        return (left, right)
+    }
+
+    fn fieldAccess(_ receiver: BoundExpression, _ stored: FieldSymbol) -> BoundExpression {
+        return BoundFieldAccess(at, receiver, stored, type: TypeSubstitution.forType(receiver.type).apply(stored.type))
+    }
+
+    fn local(_ made: LocalSymbol) -> BoundExpression {
+        return BoundLocalAccess(at, made)
+    }
+
+    fn literal(_ value: Bool) -> BoundExpression {
+        return BoundLiteral(at, core.bool, LiteralValue.Token(SyntaxValue.Boolean(value)))
+    }
+
+    fn literal(_ value: String) -> BoundExpression {
+        return BoundLiteral(at, core.string, LiteralValue.Token(SyntaxValue.Text(value)))
+    }
+
+    fn literal(_ value: Int) -> BoundExpression {
+        return BoundLiteral(at, core.int, LiteralValue.Int64(value))
+    }
+
+    /// The built-in operators serve the numbers, 'Bool' and 'Char'; everything else conforms.
+    fn isPrimitive(_ type: TypeSymbol) -> Bool {
+        return core.isNumeric(type) || type.equals(core.bool) || type.equals(core.char)
+    }
+
+    fn equal(_ type: TypeSymbol, _ left: BoundExpression, _ right: BoundExpression) -> BoundExpression? {
+        if isPrimitive(type) {
+            return BoundBinaryOperator(at, core.bool, .Equal, left, right)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return structural(optional.underlyingType, left, right)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return structural(array.elementType, left, right)
+        }
+
+        guard let equals = requirement("Equatable", "==") else {
+            return none
+        }
+
+        return BoundBinaryOperator(at, core.bool, .UserDefined, left, right, method: equals)
+    }
+
+    /// Two optionals or two arrays compared by what they hold, as the binder
+    /// makes '==' of them: a comparison of two of the parts, bound to locals
+    /// that lowering gives each pair in turn.
+    fn structural(_ part: TypeSymbol, _ left: BoundExpression, _ right: BoundExpression) -> BoundExpression? {
+        let leftPart = LocalSymbol("$left", function, none, false)
+        leftPart.typeResolver = { part }
+        let rightPart = LocalSymbol("$right", function, none, false)
+        rightPart.typeResolver = { part }
+        guard let same = equal(part, BoundLocalAccess(at, leftPart), BoundLocalAccess(at, rightPart)) else {
+            return none
+        }
+
+        let result = BoundBinaryOperator(at, core.bool, .Equal, left, right)
+        result.structural = StructuralComparison(leftPart, rightPart, same)
+        return result
+    }
+
+    fn less(_ type: TypeSymbol, _ left: BoundExpression, _ right: BoundExpression) -> BoundExpression? {
+        if isPrimitive(type) {
+            return BoundBinaryOperator(at, core.bool, .LessThan, left, right)
+        }
+
+        guard let lessThan = requirement("Comparable", "<") else {
+            return none
+        }
+
+        return BoundBinaryOperator(at, core.bool, .UserDefined, left, right, method: lessThan)
+    }
+
+    /// 'a && b && …'; 'true' for nothing.
+    fn all(_ parts: BoundExpression?[>..]) -> BoundExpression? {
+        var result: BoundExpression? = none
+        for each in parts {
+            guard let part = each else {
+                return none
+            }
+
+            if let before = result {
+                result = BoundBinaryOperator(at, core.bool, .LogicalAnd, before, part)
+            } else {
+                result = part
+            }
+        }
+
+        return result ?? literal(true)
+    }
+
+    /// 'a0 < b0 || !(b0 < a0) && (…the rest…)', the last pair plain 'a < b';
+    /// 'false' for nothing, which no value precedes.
+    fn lexicographic(_ pairs: OrderedPair[>..]) -> BoundExpression? {
+        if pairs.isEmpty {
+            return literal(false)
+        }
+
+        let last = pairs[pairs.count - 1]
+        var result = less(last.type, last.left(), last.right())
+        var i = pairs.count - 2
+        while i >= 0 {
+            guard let rest = result else {
+                break
+            }
+
+            let pair = pairs[i]
+            guard let before = less(pair.type, pair.left(), pair.right()), let after = less(pair.type, pair.right(), pair.left()) else {
+                return none
+            }
+
+            let notAfter = BoundUnaryOperator(at, core.bool, .Not, after)
+            let both = BoundBinaryOperator(at, core.bool, .LogicalAnd, notAfter, rest)
+            result = BoundBinaryOperator(at, core.bool, .LogicalOr, before, both)
+            i -= 1
+        }
+
+        return result
+    }
+
+    /// 'value.hash(into: &hasher)' for each value in turn: the requirement,
+    /// so that each value's own conformance is found once its type is known,
+    /// the hasher being the derived member's parameter.
+    fn feed(_ values: BoundExpression[>..]) -> BoundStatement[>..]? {
+        guard let hash = requirement("Hashable", "hash") else {
+            return none
+        }
+
+        // An inout argument is the place itself, as the binder leaves '&hasher'.
+        let hasher = function.parameters[0]
+        var statements: BoundStatement[>..] = []
+        for value in values {
+            statements.append(BoundExpressionStatement(at, BoundCall(at, value, hash, [BoundParameterAccess(at, hasher)], type: core.void)))
+        }
+
+        return statements
+    }
+
+    /// '"Name(" + "label: " + value.debugDescription() + ", " + … + ")"'.
+    fn describe(_ name: String, _ values: DescribedValue[>..]) -> BoundExpression? {
+        guard let debug = requirement("Debug", "debugDescription") else {
+            return none
+        }
+
+        var parts: BoundExpression[>..] = []
+        var text = name + "("
+        var first = true
+        for each in values {
+            text += (first ? "" : ", ") + (each.label.map { $0 + ": " } ?? "")
+            parts.append(literal(text))
+            parts.append(BoundCall(at, each.value, debug, [], type: core.string))
+            text = ""
+            first = false
+        }
+
+        parts.append(literal(text + ")"))
+        var result = parts[0]
+        for i in 1..<parts.count {
+            result = BoundBinaryOperator(at, core.string, .Add, result, parts[i])
+        }
+
+        return result
+    }
+}

@@ -1,0 +1,478 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/SerializeOptions.cs: what '@serialize(…)' asks of a
+// derived Serializable conformance (docs/06 §6.5): on the type,
+// 'renameAll:' a naming policy and, on a union, how a case is tagged —
+// externally by default ('{"Circle": {…}}', a case with no payload its
+// bare name), internally ('tag: "type"', the tag a member beside the
+// payload's fields) or adjacently ('tag: "t", content: "c"') or not at all
+// ('untagged': the first case whose payload decodes); on a field or a
+// case, 'rename:' its key, and on a field 'skip' (never written, its
+// initial value on reading) or 'defaulted' (its initial value when the key
+// is missing) or 'flatten' (its members are the enclosing struct's).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// The key a field or a case is written under, and whether it is skipped,
+/// defaulted or flattened.
+struct SerializeMember {
+    let key: String
+    let skip: Bool
+    let defaulted: Bool
+    let flatten: Bool
+
+    init(_ key: String, _ skip: Bool, _ defaulted: Bool, _ flatten: Bool) {
+        self.key = key
+        self.skip = skip
+        self.defaulted = defaulted
+        self.flatten = flatten
+    }
+}
+
+/// What '@serialize(…)' on a type and its members asks.
+final class SerializeOptions {
+    let renameAll: String?
+    let tag: String?
+    let content: String?
+    let untagged: Bool
+
+    init(_ renameAll: String?, _ tag: String?, _ content: String?, _ untagged: Bool) {
+        self.renameAll = renameAll
+        self.tag = tag
+        self.content = content
+        self.untagged = untagged
+    }
+
+    static let policies: String[>..] = ["CamelCase", "PascalCase", "SnakeCase", "ScreamingSnakeCase", "KebabCase"]
+
+    static fn serializeAttributes(_ symbol: Symbol) -> AttributeSyntax[>..] {
+        var found: AttributeSyntax[>..] = []
+        for declaration in symbol.declaringSyntax {
+            for attribute in Compilation.attributesOf(declaration) {
+                if attribute.name.node.text.trimmed() == "serialize" {
+                    found.append(attribute)
+                }
+            }
+        }
+
+        return found
+    }
+
+    static fn arguments(_ attribute: AttributeSyntax) -> ArgumentSyntax[>..] {
+        var found: ArgumentSyntax[>..] = []
+        if let list = attribute.argumentList {
+            for argument in list.arguments {
+                found.append(argument)
+            }
+        }
+
+        return found
+    }
+
+    /// Each argument of the '@serialize's on a symbol, in order.
+    static fn allArguments(_ symbol: Symbol) -> ArgumentSyntax[>..] {
+        var found: ArgumentSyntax[>..] = []
+        for attribute in SerializeOptions.serializeAttributes(symbol) {
+            found.append(contentsOf: SerializeOptions.arguments(attribute))
+        }
+
+        return found
+    }
+
+    static fn label(_ argument: ArgumentSyntax) -> String {
+        return argument.nameToken?.text ?? ""
+    }
+
+    static fn value(_ argument: ArgumentSyntax) -> String {
+        return argument.expression.node.text.trimmed()
+    }
+
+    static fn stringValue(_ argument: ArgumentSyntax) -> String? {
+        var characters: Char[>..] = []
+        for c in argument.expression.node.text.trimmed() {
+            characters.append(c)
+        }
+
+        let count = characters.count
+        if count < 2 || characters[0] != '"' || characters[count - 1] != '"' {
+            return none
+        }
+
+        return SymbolAttribute.text(characters, 1, count - 1)
+    }
+
+    /// The type's options.
+    static fn of(_ type: NamedTypeSymbol) -> SerializeOptions {
+        var renameAll: String? = none
+        var tag: String? = none
+        var content: String? = none
+        var untagged = false
+        for argument in SerializeOptions.allArguments(type) {
+            let label = SerializeOptions.label(argument)
+            if label == "renameAll" {
+                renameAll = argument.expression.node.text.trimmed().trimmedStart(where: { $0 == '.' })
+            } else if label == "tag" {
+                tag = SerializeOptions.stringValue(argument)
+            } else if label == "content" {
+                content = SerializeOptions.stringValue(argument)
+            } else if label == "" && SerializeOptions.value(argument) == "untagged" {
+                untagged = true
+            }
+        }
+
+        return SerializeOptions(renameAll, tag, content, untagged)
+    }
+
+    /// A field's or a case's key, after its own rename or the type's policy.
+    fn memberOf(_ member: Symbol, _ name: String) -> SerializeMember {
+        var rename: String? = none
+        var skip = false
+        var defaulted = false
+        var flatten = false
+        for argument in SerializeOptions.allArguments(member) {
+            let label = SerializeOptions.label(argument)
+            let written = argument.expression.node.text.trimmed()
+            if label == "rename" {
+                rename = SerializeOptions.stringValue(argument)
+            } else if label == "" && written == "skip" {
+                skip = true
+            } else if label == "" && written == "defaulted" {
+                defaulted = true
+            } else if label == "" && written == "flatten" {
+                flatten = true
+            }
+        }
+
+        return SerializeMember(rename ?? SerializeOptions.apply(renameAll, name), skip, defaulted, flatten)
+    }
+
+    /// The keys a struct's fields are written under, leaving out 'but': a
+    /// flattened field's own members' where its type is a struct that
+    /// derives them, which is when they are known.
+    static fn keys(_ type: NamedTypeSymbol, _ substitution: TypeSubstitution, _ but: FieldSymbol? = none) -> String[>..] {
+        var found: String[>..] = []
+        let options = SerializeOptions.of(type.originalDefinition)
+        for field in DerivedConformance.storedFields(type.originalDefinition) {
+            let member = options.memberOf(field, field.name)
+            if member.skip {
+                continue
+            }
+
+            if let left = but, left === field {
+                continue
+            }
+
+            if !member.flatten {
+                found.append(member.key)
+            } else if let inner = substitution.apply(field.type) as? NamedTypeSymbol, inner.typeKind == .Struct, SerializeOptions.derives(inner) {
+                found.append(contentsOf: SerializeOptions.keys(inner, TypeSubstitution.forType(inner)))
+            }
+        }
+
+        return found
+    }
+
+    static fn derives(_ type: NamedTypeSymbol) -> Bool {
+        for declaration in type.originalDefinition.declaringSyntax {
+            for attribute in Compilation.attributesOf(declaration) {
+                if attribute.name.node.text.trimmed() == "derive" && SerializeOptions.arguments(attribute).contains(where: { SerializeOptions.value($0) == "Serializable" }) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Why a field's type can never be flattened, or none: it is written as
+    /// no struct or map.
+    static fn unflattenable(_ type: TypeSymbol) -> String? {
+        if type is ArrayTypeSymbol {
+            return "an array"
+        }
+
+        if type is OptionalTypeSymbol {
+            return "an optional, whose none would be no members at all"
+        }
+
+        if type is TupleTypeSymbol {
+            return "a tuple"
+        }
+
+        guard let named = type as? NamedTypeSymbol else {
+            return none
+        }
+
+        if named.typeKind == .Enum {
+            return "an enum, written as its case's name"
+        }
+
+        if named.typeKind == .Union && SerializeOptions.derives(named) && SerializeOptions.of(named.originalDefinition).tag == none {
+            return "a union without a 'tag:', which may be written as anything but a struct"
+        }
+
+        if named.originalDefinition.containingSymbol?.name == "Sable.Core" && named.name != "Dictionary" {
+            return "'\(named.name)', a single value"
+        }
+
+        return none
+    }
+
+    /// Checks the options on the type and its members, reporting what is
+    /// wrong; false when anything was.
+    static fn check(_ type: NamedTypeSymbol, _ report: (TextSpan, String) -> Void) -> Bool {
+        var ok = true
+        for attribute in SerializeOptions.serializeAttributes(type) {
+            for argument in SerializeOptions.arguments(attribute) {
+                let label = SerializeOptions.label(argument)
+                let value = argument.expression.node.text.trimmed()
+                let span = argument.node.span
+                if label == "renameAll" && !SerializeOptions.policies.contains(value.trimmedStart(where: { $0 == '.' })) {
+                    report(span, "'renameAll' is one of .\(SerializeOptions.policies.joined(separator: ", .")), not '\(value)'")
+                    ok = false
+                } else if (label == "tag" || label == "content") && type.typeKind != .Union {
+                    report(span, "'\(label)' says how a union's case is tagged; '\(type.name)' is not a union")
+                    ok = false
+                } else if (label == "tag" || label == "content") && SerializeOptions.stringValue(argument) == none {
+                    report(span, "'\(label)' is a key, written as a string literal")
+                    ok = false
+                } else if label.isEmpty && value == "untagged" {
+                    if type.typeKind != .Union {
+                        report(span, "'untagged' leaves a union's case without a tag; '\(type.name)' is not a union")
+                        ok = false
+                    }
+                } else if label != "renameAll" && label != "tag" && label != "content" {
+                    report(span, "'@serialize' on a type takes 'renameAll:', and on a union 'tag:', 'content:' and 'untagged'; not '\(argument.node.text)'")
+                    ok = false
+                }
+            }
+        }
+
+        let options = SerializeOptions.of(type)
+        if options.content != none && options.tag == none {
+            report(SerializeOptions.serializeAttributes(type)[0].node.span, "'content:' goes with 'tag:': the case's name, and beside it its payload")
+            ok = false
+        }
+
+        if options.untagged && (options.tag != none || options.content != none) {
+            report(SerializeOptions.serializeAttributes(type)[0].node.span, "'untagged' leaves the tag out, so there is none for 'tag:' or 'content:' to name")
+            ok = false
+        }
+
+        // An untagged case that carries nothing is null, which the first such takes.
+        if options.untagged {
+            var first = true
+            for member in type.members {
+                guard let second = member as? UnionCaseSymbol, !second.hasPayload else {
+                    continue
+                }
+
+                if first {
+                    first = false
+                    continue
+                }
+
+                report(
+                    SerializeOptions.spanOf(second, type),
+                    "an untagged case that carries nothing is written as null, and an earlier one of '\(type.name)' already is, so '\(second.name)' would never be read back"
+                )
+                ok = false
+            }
+        }
+
+        // An internally tagged case's payload is members beside the tag: each named.
+        if options.tag != none && options.content == none {
+            for member in type.members {
+                guard let unionCase = member as? UnionCaseSymbol, unionCase.payload.contains(where: { $0.label == none }) else {
+                    continue
+                }
+
+                report(
+                    SerializeOptions.spanOf(unionCase, type),
+                    "an internally tagged case's payload is written as members beside the tag, so each needs a label; '\(unionCase.name)' has one without"
+                )
+                ok = false
+            }
+        }
+
+        var members: Symbol[>..] = []
+        if type.typeKind == .Union {
+            for member in type.members {
+                if member is UnionCaseSymbol {
+                    members.append(member)
+                }
+            }
+        } else if type.typeKind == .Enum {
+            for member in type.members {
+                if member is EnumCaseSymbol {
+                    members.append(member)
+                }
+            }
+        } else {
+            for field in DerivedConformance.storedFields(type) {
+                members.append(field)
+            }
+        }
+
+        for member in members {
+            for argument in SerializeOptions.allArguments(member) {
+                let label = SerializeOptions.label(argument)
+                let value = argument.expression.node.text.trimmed()
+                let isField = member is FieldSymbol
+                let span = argument.node.span
+                let modifier = value == "skip" || value == "defaulted"
+                if label == "rename" && SerializeOptions.stringValue(argument) == none {
+                    report(span, "'rename' is a key, written as a string literal")
+                    ok = false
+                } else if label == "rename" && !isField && options.untagged {
+                    report(span, "an untagged case's name is never written, so '\(member.name)' has nothing to rename")
+                    ok = false
+                } else if label.isEmpty && value == "flatten" && !isField {
+                    report(span, "'flatten' is for a field, whose members it writes into the struct's; a case has no members of its own")
+                    ok = false
+                } else if label.isEmpty && modifier && !isField {
+                    report(span, "'\(value)' is for a field; a case is renamed, never skipped")
+                    ok = false
+                } else if !(label == "rename" || label.isEmpty && (modifier || value == "flatten")) {
+                    let what = isField ? "field" : "case"
+                    let others = isField ? ", 'skip', 'defaulted' and 'flatten'" : ""
+                    report(span, "'@serialize' on a \(what) takes 'rename:'\(others); not '\(argument.node.text)'")
+                    ok = false
+                }
+            }
+
+            if let flattened = member as? FieldSymbol {
+                let asks = options.memberOf(flattened, flattened.name)
+                if asks.flatten {
+                    let at = SerializeOptions.serializeAttributes(flattened)[0].node.span
+                    if asks.skip || asks.defaulted || SerializeOptions.allArguments(flattened).contains(where: { SerializeOptions.label($0) == "rename" }) {
+                        report(at, "'\(flattened.name)' is flattened, so it has no key of its own: 'flatten' does not go with 'rename:', 'skip' or 'defaulted'")
+                        ok = false
+                    } else if let why = SerializeOptions.unflattenable(flattened.type) {
+                        report(at, "'\(flattened.name)' cannot be flattened: only what is written as a struct or a map has members to write into '\(type.name)', and it is \(why)")
+                        ok = false
+                    }
+                }
+            }
+
+            // A field skipped or defaulted is given its initial value, so it
+            // needs one — an optional's is none.
+            if let field = member as? FieldSymbol, !field.hasInitializer, !(field.type is OptionalTypeSymbol) {
+                let asked = options.memberOf(field, field.name)
+                if asked.skip || asked.defaulted {
+                    let at = field.declaringSyntax.isEmpty ? SerializeOptions.serializeAttributes(field)[0].node.span : field.declaringSyntax[0].span
+                    report(
+                        at,
+                        "'\(field.name)' is \(asked.skip ? "skipped" : "defaulted"), so it is given its initial value, and it has none: write one, as in 'var \(field.name): … = …'"
+                    )
+                    ok = false
+                }
+            }
+        }
+
+        // A flattened field's members are beside the struct's own: no key twice.
+        if ok && type.typeKind == .Struct {
+            var flattens: FieldSymbol? = none
+            for field in DerivedConformance.storedFields(type) {
+                if options.memberOf(field, field.name).flatten {
+                    flattens = field
+                    break
+                }
+            }
+
+            if let flattened = flattens {
+                var seen = Set<String>()
+                for key in SerializeOptions.keys(type, TypeSubstitution.empty) {
+                    if seen.contains(key) {
+                        report(SerializeOptions.serializeAttributes(flattened)[0].node.span, "flattened, '\(type.name)' has the key \"\(key)\" twice; rename one of them")
+                        ok = false
+                        break
+                    }
+
+                    seen.insert(key)
+                }
+            }
+        }
+
+        return ok
+    }
+
+    /// Where a case is declared, or else the type's first '@serialize'.
+    static fn spanOf(_ member: Symbol, _ type: NamedTypeSymbol) -> TextSpan {
+        if member.declaringSyntax.isEmpty {
+            return SerializeOptions.serializeAttributes(type)[0].node.span
+        }
+
+        return member.declaringSyntax[0].span
+    }
+
+    /// A lowerCamelCase or UpperCamelCase name, as the policy writes it:
+    /// Sable.Serialize's NamingPolicy.apply.
+    static fn apply(_ policy: String?, _ name: String) -> String {
+        guard let asked = policy else {
+            return name
+        }
+
+        var words: String[>..] = []
+        var current: Char[>..] = []
+        for c in name {
+            if c.isAsciiUppercase && !current.isEmpty {
+                words.append(SymbolAttribute.text(current, 0, current.count))
+                current = []
+            }
+
+            current.append(c)
+        }
+
+        if !current.isEmpty {
+            words.append(SymbolAttribute.text(current, 0, current.count))
+        }
+
+        var lower: String[>..] = []
+        for word in words {
+            lower.append(word.lowercased())
+        }
+
+        if asked == "CamelCase" || asked == "PascalCase" {
+            let builder = TextBuilder()
+            var i = 0
+            for word in lower {
+                builder.append(i == 0 && asked == "CamelCase" ? word : SerializeOptions.capital(word))
+                i += 1
+            }
+
+            return builder.build()
+        }
+
+        if asked == "SnakeCase" {
+            return lower.joined(separator: "_")
+        }
+
+        if asked == "ScreamingSnakeCase" {
+            return lower.joined(separator: "_").uppercased()
+        }
+
+        if asked == "KebabCase" {
+            return lower.joined(separator: "-")
+        }
+
+        return name
+    }
+
+    static fn capital(_ word: String) -> String {
+        var characters: Char[>..] = []
+        for c in word {
+            characters.append(c)
+        }
+
+        if characters.isEmpty {
+            return word
+        }
+
+        let first = SymbolAttribute.text(characters, 0, 1).uppercased()
+        return first + SymbolAttribute.text(characters, 1, characters.count)
+    }
+}

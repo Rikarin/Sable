@@ -244,10 +244,8 @@ through Sable.Core's `Runtime` calls (`runtime/fs.c`, `process.c`,
 `net.c`, `watch.c`), where the C# calls libc or .NET; with no readiness
 call (gap 6) sockets, pipes, watches and signals are polled, every
 millisecond while nothing else can run; a child's inherited output is a
-pipe the interpreter copies to the program's; `library_symbol` finds a
-symbol but has no address to give for it (Sable.Interop `DynamicLibrary`
-gives none), so calling one traps; `net_send_file` and `net_adopt` say
-unsupported.
+pipe the interpreter copies to the program's; `net_send_file` and
+`net_adopt` say unsupported.
 
 -O1 and above: the optimising passes are ported, each from its C# file
 (`Specialise.sb`, `Devirtualise.sb` with SpeculativeDevirtualise,
@@ -261,13 +259,32 @@ program of `tests/corpus`, `tests/programs` and `examples` gives the C#'s
 SIL after each pass and its IR, `examples/08-traceroute.sb`'s error
 included (neither compiles it). `examples/10-chat.sb` and `10-orders-controllers.sb` are held
 to the C#'s IR only: the C# driver runs out of memory writing their SIL
-after every pass, and without `--each-pass` its SIL carries more of the
-library's functions than the port's (1,876 more at `-O1` for 10-chat),
-at `-O0` too, where the two agree with `--each-pass`. Specialise does its work only in the unspecialised
-mode, where `tests/programs/json.sb` gives the C#'s SIL at `-O2`; that mode
-is not held to the C# whole yet (`examples/02-shapes.sb` orders its
-globals otherwise, at `-O0` too). `CallProfile.cs` (a build's profile) is
-not ported.
+after every pass.
+
+Without `--each-pass` the C#'s SIL of a program with async functions
+carries more than the port's (1,181 more functions at `-O0` for 10-chat):
+every async function's `$resume` and `$drop`, `main$entry`, and the
+`share_into` builtins ShareStores adds. `DumpCommand` prints `result.Sil`
+after `LlvmEmitter.Emit`, which runs AsyncLowering, ShareStores and
+StackHeaders over the module first, so the dump shows the code
+generator's lowering as well as the passes. That is the C#'s mistake: the
+dump is the program's SIL after the passes, as its own `--each-pass`
+ends, and the port prints that. The C# is left as it is.
+
+`CallProfile.cs` is ported (`CallProfile.sb`: InstrumentProfile,
+UseProfile and the profile's text) and `Pipeline.compile` takes a
+profile's pass; the port's `sable build` refuses `--profile-generate` and
+`--profile-use` still, with optimised builds, so it is not run or compared
+yet.
+
+Both generics modes: over the 50 programs of `examples`, `tests/corpus`
+and `tests/programs` (every file a program or not), `sil --each-pass` and
+`ir` at `-O0` give the C#'s output in the specialised and the
+unspecialised mode, 100 of 100 each.
+At `-O1` and above the unspecialised mode is not yet held to the C# over
+the whole corpus; the C# driver itself fails on `examples/09-todo-api.sb`
+unspecialised at `-O2` and `-Os` ("a value of type () live across an
+await in Sable.Web.AppCore.respond$resume", in AsyncLowering).
 
 ### Step 4: LLVM IR
 

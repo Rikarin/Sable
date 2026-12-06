@@ -5,14 +5,6 @@ module Compiler.SIL
 // 4700-4950 (what a type holds, its names and its conformances): the SIL
 // type a language type lowers to.
 //
-// Not ported yet, each marked TODO(#496) where the C# has it:
-// - The size of an inline array (TypeLayout.InlineBytes), which refuses one
-//   over 64 KiB (S7004): TypeLayout is not ported, and every inline array
-//   is lowered.
-// - Converting a value into a weak or unowned field and out of it
-//   (IntoField, OutOfField, SilGen.cs:4770-4791), which only FunctionLowering
-//   calls.
-//
 // The C#'s Dictionary<TypeSymbol, SilType?> is LoweredTypes: Sable's
 // symbols hash by identity, and a type is found by structure.
 
@@ -23,22 +15,40 @@ import Sable.Collections
 
 /// The language types lowered so far and their SIL types, none for one
 /// that has none, found by structure: two 'Int?' are one type. The C#'s
-/// '_types'.
+/// '_types', a Dictionary, which is looked through in the order .NET's
+/// gives: the order the entries were added in, an entry added after one
+/// was removed taking the place of the last one removed.
 final class LoweredTypes {
-    /// The entries, bucketed by how the type is written: types written alike
-    /// are told apart by 'equals'.
-    var buckets: Dictionary<String, (type: TypeSymbol, silType: SilType?)[>..]> = [:]
+    /// The entries in .NET's order, none where one was removed.
+    var entries: (type: TypeSymbol, silType: SilType?)?[>..] = []
+
+    /// The places of the entries removed, the last removed last: the next
+    /// added takes its place.
+    var free: Int[>..] = []
+
+    /// The places of the entries, bucketed by how the type is written:
+    /// types written alike are told apart by 'equals'.
+    var buckets: Dictionary<String, Int[>..]> = [:]
 
     init() { }
 
-    /// Whether the type has been lowered, and what to.
-    fn lookup(_ type: TypeSymbol) -> (found: Bool, silType: SilType?) {
-        if let bucket = buckets[type.toDisplayString()] {
-            for entry in bucket {
-                if entry.type.equals(type) {
-                    return (found: true, silType: entry.silType)
+    /// The place of the type's entry, if it has one.
+    fn find(_ type: TypeSymbol, _ key: String) -> Int? {
+        if let bucket = buckets[key] {
+            for at in bucket {
+                if let entry = entries[at], entry.type.equals(type) {
+                    return at
                 }
             }
+        }
+
+        return none
+    }
+
+    /// Whether the type has been lowered, and what to.
+    fn lookup(_ type: TypeSymbol) -> (found: Bool, silType: SilType?) {
+        if let at = find(type, type.toDisplayString()), let entry = entries[at] {
+            return (found: true, silType: entry.silType)
         }
 
         return (found: false, silType: none)
@@ -46,43 +56,61 @@ final class LoweredTypes {
 
     fn set(_ type: TypeSymbol, _ silType: SilType?) {
         let key = type.toDisplayString()
-        var bucket = buckets[key] ?? []
-        for i in 0..<bucket.count {
-            if bucket[i].type.equals(type) {
-                bucket[i] = (type: bucket[i].type, silType: silType)
-                buckets[key] = bucket
-                return
-            }
+        if let at = find(type, key), let entry = entries[at] {
+            entries[at] = (type: entry.type, silType: silType)
+            return
         }
 
-        bucket.append((type: type, silType: silType))
+        var at = entries.count
+        if !free.isEmpty {
+            at = free.removeLast()
+            entries[at] = (type: type, silType: silType)
+        } else {
+            entries.append((type: type, silType: silType))
+        }
+
+        var bucket = buckets[key] ?? []
+        bucket.append(at)
         buckets[key] = bucket
     }
 
     fn remove(_ type: TypeSymbol) {
         let key = type.toDisplayString()
-        guard var bucket = buckets[key] else {
+        guard let at = find(type, key), var bucket = buckets[key] else {
             return
         }
 
-        if let at = bucket.firstIndex(where: { $0.type.equals(type) }) {
-            _ = bucket.remove(at: at)
+        if let place = bucket.firstIndex(of: at) {
+            _ = bucket.remove(at: place)
             buckets[key] = bucket
         }
+
+        entries[at] = none
+        free.append(at)
     }
 
     /// Whether some type lowered to this one, as it is (the C#'s
     /// ContainsValue on a class, compared by reference).
     fn containsValue(_ silType: SilType) -> Bool {
-        for (_, bucket) in buckets {
-            for entry in bucket {
-                if let lowered = entry.silType, lowered === silType {
-                    return true
-                }
+        for entry in entries {
+            if let lowered = entry?.silType, lowered === silType {
+                return true
             }
         }
 
         return false
+    }
+
+    /// The first language type, in .NET's order, lowered to one equal to
+    /// this SIL type (the C#'s FirstOrDefault over '_types').
+    fn firstType(loweredTo silType: SilType) -> TypeSymbol? {
+        for entry in entries {
+            if let found = entry, let lowered = found.silType, lowered == silType {
+                return found.type
+            }
+        }
+
+        return none
     }
 }
 
@@ -586,11 +614,18 @@ extension SilGen {
                 return none
             }
 
-            // TODO(#496): one too large to hold on a stack is refused
-            // (S7004) by its size, TypeLayout.InlineBytes
-            // (src/Sable.SIL/SilGen.cs:2596, TypeLayout.cs:102), which is not
-            // ported: 'tooLargeArray' is never set.
-            return FixedArrayType(inlineElement, Int(inlineCount), array.arrayKind == .Inline)
+            // One too large to hold on a stack is refused (S7004).
+            let bounded = array.arrayKind == .Inline
+            let bytes = TypeLayout.inlineBytes(inlineElement, Int(inlineCount), bounded)
+            if bytes > TypeLayout.maximumInlineBytes {
+                if tooLargeArray == none {
+                    tooLargeArray = (array: array, bytes: bytes)
+                }
+
+                return none
+            }
+
+            return FixedArrayType(inlineElement, Int(inlineCount), bounded)
         }
 
         // The growable kinds and 'T[]' share a counted buffer. A slice is a

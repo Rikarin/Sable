@@ -9,10 +9,16 @@ namespace Sable.Driver.Build;
 ///     packages, from their files and manifests.
 /// </summary>
 public static class AffectedScopes {
-    /// <summary>The root of the git repository holding <paramref name="directory" />, with '/'; null when it is in none.</summary>
+    /// <summary>
+    ///     The root of the git repository holding <paramref name="directory" />;
+    ///     null when it is in none. It is reached from the directory as written
+    ///     (git's <c>--show-cdup</c>), not as git resolves it: through a link
+    ///     (macOS's <c>/var</c>, which is <c>/private/var</c>) the packages'
+    ///     paths and the root's must start alike to be compared.
+    /// </summary>
     public static string? Root(string directory) {
-        var (code, output, _) = GitSource.Run(directory, ["rev-parse", "--show-toplevel"]);
-        return code == 0 && output.Length > 0 ? Path.GetFullPath(output) : null;
+        var (code, output, _) = GitSource.Run(directory, ["rev-parse", "--show-cdup"]);
+        return code == 0 ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(directory, output))) : null;
     }
 
     /// <summary>

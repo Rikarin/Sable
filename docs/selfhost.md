@@ -190,9 +190,33 @@ hash by identity here.
 
 ### Step 3: SIL
 
-The SIL model and its printer are ported (`compiler/src/SIL`, module
-`Compiler.SIL`); SilGen, the passes, the verifier and the interpreter are
-next, held to `sable dump sil --each-pass` at `-O0`.
+The SIL model, its printer, the verifier, SilGen whole (`SilGen*.sb`, by
+the C#'s partial files: types, globals, functions, statements,
+expressions, calls, closures, errors, generators, tasks and actors,
+witness tables, reabstraction, unspecialised generics and their shapes,
+templates, reflection, SIMD) and every pass `-O0` runs are ported
+(`compiler/src`, module `Compiler.SIL`). The port answers
+`sable dump sil <file> [--each-pass]` as the C# driver does: the program
+bound (its signatures forced, as asking for its diagnostics does), lowered
+by file with the library lowered only where the program reaches it,
+verified, its unreachable functions dropped, then the passes.
+
+Where it stands: of the 37 programs in `tests/corpus` and `examples`, 28
+give byte for byte what the C# driver gives, after lowering and after
+each pass (most corpus files have no entry point and give the C#'s error for it). Seven differ
+by two to seven functions each (examples 02, 03, 04, 05-echo-server,
+05-worker, 09, 10-chat): a global the C# folds to a constant with the SIL
+interpreter, which the port keeps stored. Two stop with an error the C#
+does not give (06-shop, 10-orders-controllers): they need the library's
+generators.
+
+Not ported yet, each marked `TODO(#496)` where it goes: the library's
+generators (`LibraryGenerators.Expand`); the check of the library's bodies
+in `Library.CheckFor` (the port decides as the C# does whether the library
+is lowered whole or on demand, but takes the library to check cleanly);
+the optimising passes (Specialise, Devirtualise, the inliner and the loop
+passes); and the SIL interpreter, so a global the C# folds to a compile-time constant stays a
+stored global in the port.
 
 ## The library inside the compiler
 

@@ -1,0 +1,236 @@
+module Compiler.SIL
+
+// src/Sable.SIL/ReadElementReferences.cs. The C#'s local functions Changes
+// and Walk are closures over the walk's state; its ToLookup of the blocks'
+// predecessors is a Dictionary of them, in the order the blocks and their
+// successors are.
+
+import Sable.Collections
+
+/// A 'T&' binding of an array's element that is only read through — 'let p
+/// = &items[i]; sum += p.a' — is lowered as the read 'let p = items[i]' is
+/// (#414): a read access and the element read in place into an unmanaged
+/// slot (BorrowLets' form), not a modify access and the element's address,
+/// which makes the array unique, marks it shared where it is an object's,
+/// and keeps an address in a slot.
+///
+/// It runs before PromoteSlots, which would make the binding's slot the
+/// address itself. The array must stay as it is wherever the slot is read,
+/// by 'steady''s rule for a 'let': storage only what is given its address
+/// can change (a stack slot, an inout parameter), or a field of an object a
+/// parameter lends — a closure's captured 'let' among them — that nothing
+/// calls out or writes over.
+public final class ReadElementReferences: SilPass {
+    public init() { }
+
+    public var name: String => "read-element-references"
+
+    public fn run(_ function: SilFunction) {
+        if function.blocks.isEmpty || function.type.isAsync {
+            return
+        }
+
+        let uses = Uses(function)
+        var slots: AllocStackInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let slot = instruction as? AllocStackInst {
+                    slots.append(slot)
+                }
+            }
+        }
+
+        for slot in slots {
+            guard !slot.unmanaged, let pointer = slot.elementType as? AddressType else {
+                continue
+            }
+
+            let elementType = pointer.pointee
+            if let nominal = elementType as? NominalType, nominal.isNoncopyable {
+                continue
+            }
+
+            var store: StoreInst? = none
+            var reads: LoadInst[>..] = []
+            var fits = true
+            for user in uses.of(slot) {
+                if let stored = user as? StoreInst, stored.address === slot, store == none {
+                    store = stored
+                } else if let through = user as? LoadInst, through.kind == .Trivial, ReadElementReferences.onlyReadThrough(through, uses) {
+                    // The element's address, read through: 'p.a', or 'p' whole.
+                    reads.append(through)
+                } else if user is DeallocStackInst {
+                    // Nothing to do.
+                } else {
+                    fits = false
+                }
+            }
+
+            guard fits, let theStore = store, let element = theStore.value as? BuiltinInst, element.name == "array_element_addr", element.operands.count == 2 else {
+                continue
+            }
+
+            let array = element.operands[0]
+            let index = element.operands[1]
+            guard let arrayAddress = array.type as? AddressType, arrayAddress.pointee is ArrayType else {
+                continue
+            }
+
+            if !SilEdit.same(element.block, theStore.block) || uses.of(element).count != 1 || !ReadElementReferences.steady(array, theStore, reads, function) {
+                continue
+            }
+
+            let storeBlock = theStore.block!
+            // The access the element's address was checked for, a read now.
+            var k = SilEdit.indexOf(storeBlock.instructions, element) - 1
+            while k >= 0 {
+                if let check = storeBlock.instructions[k] as? BuiltinInst, check.name == "access_check_modify", check.operands.count == 1, check.operands[0] === array {
+                    check.rename("access_check_read")
+                    break
+                }
+
+                k -= 1
+            }
+
+            let slotBlock = slot.block!
+            let held = SilEdit.placed(AllocStackInst(elementType, variableName: slot.variableName), slotBlock, slot.location)
+            held.unmanaged = true
+            slotBlock.instructions[SilEdit.indexOf(slotBlock.instructions, slot)] = held
+            let lent = SilEdit.placed(LoadBorrowInst(array), storeBlock, element.location)
+            let read = SilEdit.placed(BuiltinInst("array_get_borrowed", elementType, [lent, index]), storeBlock, element.location)
+            let at = SilEdit.indexOf(storeBlock.instructions, element)
+            storeBlock.instructions[at] = read
+            storeBlock.instructions.insert(lent, at: at)
+            theStore.setOperand(0, read)
+
+            // The array's borrow, and those it is reached through ('s' of
+            // 's.items'), last to the store at least.
+            var ended: SilInstruction[>..] = [SilEdit.placed(EndBorrowInst(lent), storeBlock, theStore.location)]
+            var j = SilEdit.indexOf(storeBlock.instructions, read) + 1
+            while j < SilEdit.indexOf(storeBlock.instructions, theStore) {
+                if let end = storeBlock.instructions[j] as? EndBorrowInst {
+                    _ = storeBlock.instructions.remove(at: j)
+                    ended.append(end)
+                } else {
+                    j += 1
+                }
+            }
+
+            var after = SilEdit.indexOf(storeBlock.instructions, theStore) + 1
+            for end in ended {
+                storeBlock.instructions.insert(end, at: after)
+                after += 1
+            }
+
+            for address in reads {
+                Uses.replace(function, address, held)
+                SilEdit.remove(address.block!, address)
+            }
+
+            Uses.replace(function, slot, held)
+        }
+    }
+
+    /// Whether every use of the element's address loaded from the slot only
+    /// reads through it.
+    static fn onlyReadThrough(_ through: LoadInst, _ uses: Uses) -> Bool {
+        return uses.of(through).allSatisfy({ (u: SilInstruction) -> Bool in
+            if let load = u as? LoadInst {
+                return load.kind == .Trivial || load.kind == .Copy
+            }
+
+            if u is LoadBorrowInst {
+                return true
+            }
+
+            if u is StructElementAddrInst || u is TupleElementAddrInst {
+                return BorrowLets.onlyRead(u, uses)
+            }
+
+            return false
+        })
+    }
+
+    /// True when the array an element binding reads stays as it is, and
+    /// alive, from the binding's store to each read of its slot.
+    static fn steady(_ array: SilValue, _ store: StoreInst, _ reads: LoadInst[>..], _ function: SilFunction) -> Bool {
+        let exclusive = BorrowLoads.exclusiveOf(array)
+        if exclusive == none && !BorrowLets.ofParameter(array, function) {
+            return false
+        }
+
+        if BorrowHeld.letField(array) != none {
+            return true
+        }
+
+        // A branch changes nothing; a call that can throw is a call.
+        let changes = { (instruction: SilInstruction) -> Bool in
+            if instruction is TryApplyInst {
+                return true
+            }
+
+            if instruction.isTerminator {
+                return false
+            }
+
+            return BorrowLoads.mayWrite(instruction, exclusive, none)
+        }
+
+        // Back from each read to the store: where the slot holds the element.
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in function.blocks {
+            for successor in block.successors {
+                predecessors[successor, default: []].append(block)
+            }
+        }
+
+        var seen = Set<SilBlock>()
+        var pending: SilBlock[>..] = []
+        var head = 0
+        let walk = { (block: SilBlock, end: Int) -> Bool in
+            var i = end - 1
+            while i >= 0 {
+                let instruction = block.instructions[i]
+                if instruction === store {
+                    return true
+                }
+
+                if changes(instruction) {
+                    return false
+                }
+
+                i -= 1
+            }
+
+            // A read the store does not reach first.
+            if block === function.entry {
+                return false
+            }
+
+            for predecessor in predecessors[block] ?? [] {
+                if seen.insert(predecessor) {
+                    pending.append(predecessor)
+                }
+            }
+
+            return true
+        }
+
+        for read in reads {
+            let block = read.block!
+            if !walk(block, SilEdit.indexOf(block.instructions, read)) {
+                return false
+            }
+        }
+
+        while head < pending.count {
+            let next = pending[head]
+            head += 1
+            if !walk(next, next.instructions.count) {
+                return false
+            }
+        }
+
+        return true
+    }
+}

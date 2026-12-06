@@ -82,7 +82,7 @@ fn main() -> Int {
         }
     }
 
-    let options = ParseOptions(targetOs: hostOs(), targetArch: hostArch(), symbols: Set<String>([optimise ? "RELEASE" : "DEBUG"]))
+    let options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set<String>([optimise ? "RELEASE" : "DEBUG"]))
     let output = TextBuilder()
     if layer == "tokens" {
         for input in inputs {
@@ -202,34 +202,53 @@ fn reparse(_ text: String, _ options: ParseOptions) -> (Int, String?) {
     return (edits, none)
 }
 
-/// What declaring makes of a file, with what it imports of the library: the
-/// symbols of its module, then every diagnostic of the compilation, those
-/// of other files by their message alone. DumpCommand.Symbols.
-///
-/// TODO(#496): the library's source generators (LibraryGenerators.Expand)
-/// are not run.
+/// What declaring makes of a file, with what it imports of the library and
+/// what the library's generators write for it: the symbols of its module,
+/// then every diagnostic of the compilation, those of other files by their
+/// message alone. DumpCommand.Symbols.
 fn symbols(_ path: String, _ options: ParseOptions) -> String {
     let text = Library.source(path)
     let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options))
-    var files: SourceFile[>..] = [tree]
-    files.append(contentsOf: Library.forProgram(files, options))
-    let compilation = Compilation(files, options)
     let output = TextBuilder()
+    let (program, reported, _) = LibraryGenerators.expand([tree])
+    if !reported.isEmpty {
+        for error in reported {
+            output.append(error)
+            output.append("\n\n")
+        }
+
+        return output.build()
+    }
+
+    var files = program
+    files.append(contentsOf: Library.forProgram(program, options))
+    let compilation = Compilation(files, options)
     output.append(SymbolWriter.write([compilation.getFileScope(tree).moduleSymbol], context: compilation.modules))
     writeDiagnostics(output, compilation.getDiagnostics(), text)
     return output.build()
 }
 
-/// What binding makes of each body and initializer of the file, a node a
-/// line, then the diagnostics of declaring and binding.
+/// What binding makes of each body and initializer of the file, with the
+/// library it imports and the library's generators run first, a node a
+/// line, then the diagnostics of declaring and binding. DumpCommand.Bound.
 fn bound(_ path: String, _ options: ParseOptions) -> String {
     let text = Library.source(path)
     let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options))
-    var files: SourceFile[>..] = [tree]
-    files.append(contentsOf: Library.forProgram(files, options))
+    let output = TextBuilder()
+    let (program, reported, _) = LibraryGenerators.expand([tree])
+    if !reported.isEmpty {
+        for error in reported {
+            output.append(error)
+            output.append("\n\n")
+        }
+
+        return output.build()
+    }
+
+    var files = program
+    files.append(contentsOf: Library.forProgram(program, options))
     let compilation = Compilation(files, options)
     let model = SemanticModel(compilation, tree)
-    let output = TextBuilder()
     output.append(BoundDump.of(model))
     var diagnostics = compilation.getDiagnostics()
     diagnostics.append(contentsOf: model.getDiagnostics())
@@ -243,24 +262,38 @@ fn bound(_ path: String, _ options: ParseOptions) -> String {
 /// -O0 runs. With 'eachPass', the module after lowering and after each
 /// pass; else after the last. The errors go to standard error.
 ///
-/// TODO(#496): the library's generators (LibraryGenerators.Expand), and
-/// the library's own bodies checked where the program reaches into it
-/// (Library.CheckFor gives no check): the library's files are taken to
-/// check cleanly.
+/// TODO(#496): the library's own bodies checked where the program reaches
+/// into it (Library.CheckFor gives no check): the library's files are taken
+/// to check cleanly.
 fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool) -> (String, Bool) {
     let text = Library.source(path)
     let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options))
-    var files: SourceFile[>..] = [tree]
-    files.append(contentsOf: Library.forProgram(files, options))
-    let compilation = Compilation(files, options)
     let output = TextBuilder()
     var errors = StandardError()
+    // What the library's generators write for it is compiled with it
+    // (Pipeline.Compile).
+    let (program, reported, _) = LibraryGenerators.expand([tree])
+    if !reported.isEmpty {
+        for error in reported {
+            errors.write("\(error)\n")
+        }
+
+        return ("", true)
+    }
+
+    var files = program
+    files.append(contentsOf: Library.forProgram(program, options))
+    let compilation = Compilation(files, options)
     var failed = false
     // The program's bodies, and every signature, bound and checked, as the
     // C#'s asking for every diagnostic binds them (GetAllDiagnosticsByFile,
     // the library's bodies left out): what an extension conforms a type to
     // is known only then.
-    var checked = compilation.getSemanticModel(tree).getDiagnostics()
+    var checked: SableDiagnostic[>..] = []
+    for file in program {
+        checked.append(contentsOf: compilation.getSemanticModel(file).getDiagnostics())
+    }
+
     checked.append(contentsOf: compilation.getDiagnostics())
     for diagnostic in checked {
         if diagnostic.severity == .Error {
@@ -276,7 +309,10 @@ fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool) -> (String, Bo
     // A program that reaches into the library (Library.CheckFor gives no
     // check) has it lowered whole, its unreachable functions dropped after;
     // any other only where the program reaches it.
-    let onDemand: ((SourceFile) -> Bool)? = compilation.reachesIntoLibrary([tree]) ? none : { $0 !== tree }
+    let onDemand: ((SourceFile) -> Bool)? = compilation.reachesIntoLibrary(program) ? none : { file in
+        !program.contains(where: { $0 === file })
+    }
+
     let (silModule, diagnostics) = SilGen.lowerByFile(compilation, onDemand: onDemand)
     for placed in diagnostics {
         let diagnostic = placed.diagnostic
@@ -357,30 +393,6 @@ fn writeDiagnostics(_ output: TextBuilder, _ found: SableDiagnostic[>..], _ text
 
         output.append("\n")
     }
-}
-
-fn hostOs() -> String {
-    #if os(windows)
-    return "windows"
-    #elseif os(macos)
-    return "macos"
-    #elseif os(linux)
-    return "linux"
-    #else
-    return "unknown"
-    #endif
-}
-
-fn hostArch() -> String {
-    #if arch(arm64)
-    return "arm64"
-    #elseif arch(x86_64)
-    return "x86_64"
-    #elseif arch(wasm32)
-    return "wasm32"
-    #else
-    return "unknown"
-    #endif
 }
 
 fn usage() -> Int {

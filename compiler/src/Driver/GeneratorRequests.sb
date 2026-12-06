@@ -1,0 +1,1001 @@
+module Main
+
+// src/Sable.Driver/Generators/GeneratorRequests.cs: the declarations of a
+// package's files that generators answer to, described as
+// Sable.Generators' reader reads them (docs/08 §8.3), with their types
+// resolved against the package's declarations.
+//
+// The C#'s Describe keeps what it writes in local functions' captures; the
+// port keeps it in a GeneratorDescription, whose methods are those local
+// functions. The C# guards each question to the compiler (Guarded) against
+// an exception on a program that does not compile yet; Sable has none to
+// catch, so the port asks plainly. Types are keys by structure in the C#
+// (TypeSymbol.Equals); the port, whose symbols hash by identity, keeps its
+// tables as lists searched with 'equals'.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// A declaration that carries a generator's attribute, and the places a message about it can point at.
+/// 'spans' is what a location's second part indexes: the declaration's name first, then each field, case and parameter.
+final class GeneratorItem {
+    let tree: SourceFile
+    let unit: CompilationUnitSyntax
+    let node: SyntaxNode
+    let attribute: AttributeSyntax
+    let name: String
+    let spans: TextSpan[>..]
+
+    init(_ tree: SourceFile, _ unit: CompilationUnitSyntax, _ node: SyntaxNode, _ attribute: AttributeSyntax, _ name: String, _ spans: TextSpan[>..]) {
+        self.tree = tree
+        self.unit = unit
+        self.node = node
+        self.attribute = attribute
+        self.name = name
+        self.spans = spans
+    }
+}
+
+/// A declaration found carrying one of the names asked for.
+struct FoundDeclaration {
+    let name: String
+    let node: SyntaxNode
+    let attribute: AttributeSyntax
+    let container: String
+}
+
+/// What every kind of type declaration has.
+struct TypeDeclarationParts {
+    let keyword: String
+    let identifier: SyntaxToken
+    let attributes: SyntaxList<AttributeSyntax>
+    let modifiers: SyntaxTokenList
+    let typeParameters: GenericParameterListSyntax?
+    let baseTypes: BaseTypeListSyntax?
+    let members: SyntaxList<SyntaxNode>
+}
+
+final class GeneratorRequests {
+    static let fieldSeparator: String = "\u{1f}"
+    static let recordStart: String = "\u{1e}"
+    static let lineBreak: String = "\u{1d}"
+
+    let files: SourceFile[>..]
+    let references: SourceFile[>..]
+    var compilation: Compilation? = none
+    var conformances: (type: TypeSymbol, names: String[>..])[>..] = []
+    var protocols: NamedTypeSymbol[>..]? = none
+
+    init(_ files: SourceFile[>..], _ references: SourceFile[>..]) {
+        self.files = files
+        self.references = references
+    }
+
+    // ---- Finding them -------------------------------------------------------
+
+    /// Every declaration in the file that carries one of the names: types at
+    /// the top level or nested in a type, functions at the top level, and
+    /// methods of types and extensions (docs/08 §8.2). Each comes once for
+    /// each such attribute it has.
+    static fn find(_ unit: CompilationUnitSyntax, _ names: Set<String>) -> FoundDeclaration[>..] {
+        var found: FoundDeclaration[>..] = []
+        GeneratorRequests.walk(unit.members, "", names, &found)
+        return found
+    }
+
+    static fn walk(_ members: SyntaxList<SyntaxNode>, _ container: String, _ names: Set<String>, _ found: inout FoundDeclaration[>..]) {
+        for member in members {
+            if let parts = GeneratorRequests.typeParts(member) {
+                GeneratorRequests.add(member, parts.attributes, container, names, &found)
+                GeneratorRequests.walk(parts.members, GeneratorRequests.qualified(container, parts.identifier.text), names, &found)
+            } else if let function = FunctionDeclarationSyntax.cast(member) {
+                GeneratorRequests.add(member, function.attributes, container, names, &found)
+            } else if let extended = ExtensionDeclarationSyntax.cast(member) {
+                GeneratorRequests.walk(extended.members, extended.type.node.text.trimmed(), names, &found)
+            }
+        }
+    }
+
+    static fn add(_ node: SyntaxNode, _ attributes: SyntaxList<AttributeSyntax>, _ container: String, _ names: Set<String>, _ found: inout FoundDeclaration[>..]) {
+        for attribute in attributes {
+            let name = attribute.name.node.text.trimmed()
+            if names.contains(name) {
+                found.append(FoundDeclaration(name: name, node: node, attribute: attribute, container: container))
+            }
+        }
+    }
+
+    static fn qualified(_ container: String, _ name: String) -> String => container.isEmpty ? name : "\(container).\(name)"
+
+    static fn typeParts(_ member: SyntaxNode?) -> TypeDeclarationParts? {
+        guard let node = member else {
+            return none
+        }
+
+        if let s = StructDeclarationSyntax.cast(node) {
+            return TypeDeclarationParts(keyword: "struct", identifier: s.identifier, attributes: s.attributes, modifiers: s.modifiers, typeParameters: s.typeParameters, baseTypes: s.baseTypes, members: s.members)
+        }
+
+        if let c = ClassDeclarationSyntax.cast(node) {
+            return TypeDeclarationParts(keyword: "class", identifier: c.identifier, attributes: c.attributes, modifiers: c.modifiers, typeParameters: c.typeParameters, baseTypes: c.baseTypes, members: c.members)
+        }
+
+        if let a = ActorDeclarationSyntax.cast(node) {
+            return TypeDeclarationParts(keyword: "actor", identifier: a.identifier, attributes: a.attributes, modifiers: a.modifiers, typeParameters: a.typeParameters, baseTypes: a.baseTypes, members: a.members)
+        }
+
+        if let u = UnionDeclarationSyntax.cast(node) {
+            return TypeDeclarationParts(keyword: "union", identifier: u.identifier, attributes: u.attributes, modifiers: u.modifiers, typeParameters: u.typeParameters, baseTypes: u.baseTypes, members: u.members)
+        }
+
+        if let e = EnumDeclarationSyntax.cast(node) {
+            return TypeDeclarationParts(keyword: "enum", identifier: e.identifier, attributes: e.attributes, modifiers: e.modifiers, typeParameters: none, baseTypes: e.baseTypes, members: e.members)
+        }
+
+        if let p = ProtocolDeclarationSyntax.cast(node) {
+            return TypeDeclarationParts(keyword: "protocol", identifier: p.identifier, attributes: p.attributes, modifiers: p.modifiers, typeParameters: p.typeParameters, baseTypes: p.baseTypes, members: p.members)
+        }
+
+        return none
+    }
+
+    /// A declaration's name, for messages.
+    static fn nameOf(_ node: SyntaxNode) -> String {
+        if let parts = GeneratorRequests.typeParts(node) {
+            return parts.identifier.text
+        }
+
+        if let function = FunctionDeclarationSyntax.cast(node) {
+            return function.identifier.text
+        }
+
+        return "?"
+    }
+
+    // ---- Describing them ----------------------------------------------------
+
+    /// A declaration as the reader reads it, as the 'index'th of its
+    /// request: its lines, through 'E', and the places its locations name.
+    fn describe(_ index: Int, _ tree: SourceFile, _ unit: CompilationUnitSyntax, _ node: SyntaxNode, _ attribute: AttributeSyntax, _ container: String, _ packageName: String = "") -> (lines: String, item: GeneratorItem) {
+        let d = GeneratorDescription(self, index, tree, unit, node)
+        let symbol = symbolOf(tree, node)
+        if let parts = GeneratorRequests.typeParts(node) {
+            let location = d.location(parts.identifier.span)
+            d.line(["D", parts.keyword, parts.identifier.text, container, d.moduleName, GeneratorRequests.flag(GeneratorRequests.isPublic(parts.modifiers)), GeneratorRequests.flag(GeneratorRequests.isStatic(parts.modifiers)), tree.path, location, packageName])
+            if let type = symbol as? NamedTypeSymbol {
+                var self_: NamedTypeSymbol = type
+                if !type.typeParameters.isEmpty {
+                    var arguments: TypeSymbol[>..] = []
+                    for parameter in type.typeParameters {
+                        arguments.append(parameter)
+                    }
+
+                    self_ = type.construct(arguments)
+                }
+
+                d.line(["DT", GeneratorRequests.id(d.types.add(self_))])
+                var supertypes: TypeSymbol[>..] = []
+                for supertype in Conversions.supertypes(self_) {
+                    if !supertype.equals(self_) && !supertypes.contains(where: { $0.equals(supertype) }) {
+                        supertypes.append(supertype)
+                    }
+                }
+
+                for supertype in supertypes {
+                    d.line(["DS", GeneratorRequests.id(d.types.add(supertype))])
+                }
+
+                for parameter in type.typeParameters {
+                    for constraint in parameter.constraints {
+                        d.line(["TC", parameter.name, GeneratorRequests.id(d.types.add(constraint))])
+                    }
+                }
+
+                d.line(["DF", GeneratorRequests.flag(type.isFinal)])
+
+                for conformed in conformancesOf(type) {
+                    d.line(["X", conformed])
+                }
+
+                if type.typeKind == .Class {
+                    for base in type.baseTypes {
+                        if let superclass = base as? NamedTypeSymbol, superclass.typeKind == .Class {
+                            d.line(["S", superclass.name])
+                            break
+                        }
+                    }
+                }
+            }
+
+            d.common(parts.typeParameters, parts.baseTypes)
+            d.attributes(parts.attributes, "d")
+            for member in parts.members {
+                if let field = FieldDeclarationSyntax.cast(member), GeneratorRequests.isStored(field) {
+                    let identifier = BindingPatternSyntax.cast(field.declarator.pattern.node)!.identifier
+                    let name = identifier.text
+                    var resolved: TypeSymbol? = none
+                    if let owner = symbol as? NamedTypeSymbol {
+                        for each in owner.members {
+                            if let found = each as? FieldSymbol, found.name == name {
+                                resolved = found.type
+                                break
+                            }
+                        }
+                    }
+
+                    let typeId = d.types.add(resolved)
+                    let written = field.declarator.typeAnnotation?.type.node.text.trimmed() ?? resolved?.toDisplayString() ?? ""
+                    let isVar = field.letOrVarKeyword?.kind == SableKind.VarKeyword.raw
+                    d.line(["F", name, written, GeneratorRequests.flag(isVar), GeneratorRequests.flag(field.declarator.initializer != none), GeneratorRequests.flag(GeneratorRequests.isPublic(field.modifiers)), d.location(identifier.span), GeneratorRequests.id(typeId)])
+                    d.attributes(field.attributes, "f")
+                } else if let unionCase = UnionCaseDeclarationSyntax.cast(member) {
+                    var caseSymbol: UnionCaseSymbol? = none
+                    if let owner = symbol as? NamedTypeSymbol {
+                        for each in owner.members {
+                            if let found = each as? UnionCaseSymbol, found.name == unionCase.identifier.text {
+                                caseSymbol = found
+                                break
+                            }
+                        }
+                    }
+
+                    var payloadIds: Int[>..] = []
+                    var payload: UnionCaseFieldSyntax[>..] = []
+                    if let list = unionCase.payload {
+                        for field in list.fields {
+                            payload.append(field)
+                        }
+                    }
+
+                    for i in 0..<payload.count {
+                        var payloadType: TypeSymbol? = none
+                        if let c = caseSymbol, i < c.payload.count {
+                            payloadType = c.payload[i].type
+                        }
+
+                        payloadIds.append(d.types.add(payloadType))
+                    }
+
+                    d.line(["K", unionCase.identifier.text, "0", "", d.location(unionCase.identifier.span)])
+                    d.attributes(unionCase.attributes, "c")
+                    for i in 0..<payload.count {
+                        d.line(["P", payload[i].nameToken?.text ?? "", payload[i].type.node.text.trimmed(), GeneratorRequests.id(payloadIds[i])])
+                    }
+                } else if let enumCase = EnumCaseDeclarationSyntax.cast(member) {
+                    d.line(["K", enumCase.identifier.text, GeneratorRequests.flag(enumCase.value != none), enumCase.value?.node.text.trimmed() ?? "", d.location(enumCase.identifier.span)])
+                    d.attributes(enumCase.attributes, "c")
+                }
+            }
+
+            if parts.keyword == "protocol" {
+                d.requirements(symbol as? NamedTypeSymbol, location)
+            } else {
+                d.members(parts, symbol as? NamedTypeSymbol)
+            }
+        } else if let function = FunctionDeclarationSyntax.cast(node) {
+            let location = d.location(function.identifier.span)
+            d.line(["D", "fn", function.identifier.text, container, d.moduleName, GeneratorRequests.flag(GeneratorRequests.isPublic(function.modifiers)), GeneratorRequests.flag(GeneratorRequests.isStatic(function.modifiers)), tree.path, location, packageName])
+            let functionSymbol = symbol as? FunctionSymbol
+            let returned = functionSymbol?.returnType
+            var returnId = -1
+            if function.returnClause != none, let type = returned, type.name != "Void" {
+                returnId = d.types.add(type)
+            }
+
+            d.line(["V", GeneratorRequests.flag(GeneratorRequests.isAsync(function)), GeneratorRequests.flag(function.throwsSpec != none), function.returnClause?.type.node.text.trimmed() ?? "", GeneratorRequests.id(returnId)])
+            d.common(function.typeParameters, none)
+            d.attributes(function.attributes, "d")
+            d.parameters(GeneratorRequests.parametersOf(function.parameters), functionSymbol)
+        }
+
+        d.line(["E"])
+        return (lines: d.lines.build(), item: GeneratorItem(tree, unit, node, attribute, GeneratorRequests.nameOf(node), d.spans))
+    }
+
+    static fn parametersOf(_ list: ParameterListSyntax) -> ParameterSyntax[>..] {
+        var parameters: ParameterSyntax[>..] = []
+        for parameter in list.parameters {
+            parameters.append(parameter)
+        }
+
+        return parameters
+    }
+
+    static fn id(_ id: Int) -> String => "\(id)"
+
+    /// A field with storage: not static, and with no accessors of its own.
+    static fn isStored(_ field: FieldDeclarationSyntax) -> Bool {
+        return field.accessors == none && BindingPatternSyntax.cast(field.declarator.pattern.node) != none && !GeneratorRequests.isStatic(field.modifiers)
+    }
+
+    static fn isAsync(_ function: FunctionDeclarationSyntax) -> Bool {
+        return function.modifiers.contains(where: { $0.kind == SableKind.AsyncKeyword.raw }) || function.asyncKeyword?.kind == SableKind.AsyncKeyword.raw
+    }
+
+    static fn isPublic(_ modifiers: SyntaxTokenList) -> Bool => modifiers.contains(where: { $0.kind == SableKind.PublicKeyword.raw })
+
+    static fn isStatic(_ modifiers: SyntaxTokenList) -> Bool => modifiers.contains(where: { $0.kind == SableKind.StaticKeyword.raw })
+
+    static fn flag(_ value: Bool) -> String => value ? "1" : "0"
+
+    /// A value as one field of one line: line breaks as U+001D, and the separators the protocol uses taken out.
+    static fn encoded(_ value: String) -> String {
+        return value.replacing("\r\n", with: "\n")
+            .replacing(GeneratorRequests.fieldSeparator, with: " ")
+            .replacing(GeneratorRequests.recordStart, with: " ")
+            .replacing("\n", with: GeneratorRequests.lineBreak)
+    }
+
+    /// Fields joined into one line, each encoded.
+    static fn joined(_ fields: String[>..]) -> String {
+        let text = TextBuilder()
+        var first = true
+        for field in fields {
+            if !first {
+                text.append(GeneratorRequests.fieldSeparator)
+            }
+
+            first = false
+            text.append(GeneratorRequests.encoded(field))
+        }
+
+        text.append("\n")
+        return text.build()
+    }
+
+    // ---- Resolving them -----------------------------------------------------
+
+    /// The package's declarations bound, without their bodies: what resolves
+    /// a declaration's types.
+    var semantic: Compilation {
+        get {
+            if let known = compilation {
+                return known
+            }
+
+            var program: SourceFile[>..] = []
+            program.append(contentsOf: files)
+            program.append(contentsOf: references)
+            let options = program.isEmpty ? ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch()) : program[0].options
+            var all = program
+            all.append(contentsOf: Library.forProgram(program, options))
+            let made = Compilation(all, options)
+            // Every declaration bound — an extension's conformances among
+            // them — but no body.
+            _ = made.getDiagnostics()
+            compilation = made
+            return made
+        }
+    }
+
+    fn symbolOf(_ tree: SourceFile, _ node: SyntaxNode) -> Symbol? {
+        return semantic.getSemanticModel(tree).getSymbolOf(node)
+    }
+
+    /// Every protocol the type conforms to, by name, in a fixed order.
+    fn conformancesOf(_ type: TypeSymbol) -> String[>..] {
+        for known in conformances {
+            if known.type.equals(type) {
+                return known.names
+            }
+        }
+
+        var applies = false
+        if let named = type as? NamedTypeSymbol, named.typeKind != .Error {
+            applies = true
+        } else if type is ExistentialTypeSymbol {
+            applies = true
+        }
+
+        if !applies {
+            let nothing: String[>..] = []
+            conformances.append((type: type, names: nothing))
+            return nothing
+        }
+
+        if protocols == none {
+            var found: NamedTypeSymbol[>..] = []
+            for moduleName in semantic.modules {
+                for member in moduleName.members {
+                    if let named = member as? NamedTypeSymbol, named.typeKind == .Protocol, named.typeParameters.isEmpty {
+                        found.append(named)
+                    }
+                }
+            }
+
+            // Stable, as OrderBy is.
+            var order: Int[>..] = []
+            for i in 0..<found.count {
+                order.append(i)
+            }
+
+            order.sort(by: { a, b in
+                if found[a].name != found[b].name {
+                    return found[a].name < found[b].name
+                }
+
+                return a < b
+            })
+
+            var sorted: NamedTypeSymbol[>..] = []
+            for i in order {
+                sorted.append(found[i])
+            }
+
+            protocols = sorted
+        }
+
+        var names: String[>..] = []
+        for conformed in protocols! {
+            if Conversions.satisfies(type, conformed) && !names.contains(conformed.name) {
+                names.append(conformed.name)
+            }
+        }
+
+        conformances.append((type: type, names: names))
+        return names
+    }
+}
+
+/// What Describe's local functions share: the lines written, the places
+/// named, and the declaration's types.
+final class GeneratorDescription {
+    let owner: GeneratorRequests
+    let index: Int
+    let tree: SourceFile
+    let unit: CompilationUnitSyntax
+    let node: SyntaxNode
+    let lines: TextBuilder = TextBuilder()
+    var spans: TextSpan[>..] = []
+    var typeTable: GeneratorTypeTable? = none
+    let moduleName: String
+
+    init(_ owner: GeneratorRequests, _ index: Int, _ tree: SourceFile, _ unit: CompilationUnitSyntax, _ node: SyntaxNode) {
+        self.owner = owner
+        self.index = index
+        self.tree = tree
+        self.unit = unit
+        self.node = node
+        if let declaration = unit.moduleName {
+            moduleName = declaration.name.node.text.trimmed()
+        } else {
+            moduleName = ""
+        }
+    }
+
+    var types: GeneratorTypeTable {
+        get {
+            if let table = typeTable {
+                return table
+            }
+
+            let table = GeneratorTypeTable(owner, lines)
+            typeTable = table
+            return table
+        }
+    }
+
+    fn line(_ fields: String[>..]) {
+        lines.append(GeneratorRequests.joined(fields))
+    }
+
+    fn location(_ span: TextSpan) -> String {
+        spans.append(span)
+        return "\(index):\(spans.count - 1)"
+    }
+
+    fn attributes(_ attributes: SyntaxList<AttributeSyntax>, _ target: String) {
+        for a in attributes {
+            line(["A", target, a.name.node.text.trimmed()])
+            guard let list = a.argumentList else {
+                continue
+            }
+
+            for argument in list.arguments {
+                let text = argument.expression.node.text.trimmed()
+                let value = GeneratorSet.stringValue(argument.expression)
+                line(["G", argument.nameToken?.text ?? "", text, GeneratorRequests.flag(value != none), value ?? ""])
+            }
+        }
+    }
+
+    fn labelOf(_ parameter: ParameterSyntax) -> String {
+        guard let label = parameter.label else {
+            return parameter.identifier.text
+        }
+
+        return label.text == "_" ? "" : label.text
+    }
+
+    fn parameters(_ parameters: ParameterSyntax[>..], _ function: FunctionSymbol?) {
+        for i in 0..<parameters.count {
+            let parameter = parameters[i]
+            var type: TypeSymbol? = none
+            if let f = function, i < f.parameters.count {
+                type = f.parameters[i].type
+            }
+
+            let typeId = types.add(type)
+            line(["Q", labelOf(parameter), parameter.identifier.text, parameter.type.node.text.trimmed(), GeneratorRequests.flag(parameter.defaultValue != none), location(parameter.identifier.span), GeneratorRequests.id(typeId),
+                parameter.defaultValue?.value.node.text.trimmed() ?? ""])
+            attributes(parameter.attributes, "q")
+        }
+    }
+
+    /// A type's initialisers and methods: 'M', then its parameters.
+    fn member(_ kind: String, _ name: String, _ modifiers: SyntaxTokenList?, _ isPublic: Bool, _ isAsync: Bool, _ isThrowing: Bool, _ returned: TypeSymbol?, _ attributes: SyntaxList<AttributeSyntax>?, _ span: TextSpan) {
+        var returnId = -1
+        if let type = returned, type.name != "Void" {
+            returnId = types.add(type)
+        }
+
+        var isStatic = false
+        if let written = modifiers {
+            isStatic = GeneratorRequests.isStatic(written)
+        }
+
+        line(["M", kind, name, GeneratorRequests.flag(isPublic), GeneratorRequests.flag(isStatic), GeneratorRequests.flag(isAsync), GeneratorRequests.flag(isThrowing), GeneratorRequests.id(returnId), location(span)])
+        if let written = attributes {
+            self.attributes(written, "m")
+        }
+    }
+
+    fn members(_ parts: TypeDeclarationParts, _ type: NamedTypeSymbol?) {
+        var declared = false
+        for member in parts.members {
+            if let initializer = InitDeclarationSyntax.cast(member) {
+                declared = true
+                let initSymbol = owner.symbolOf(tree, member) as? FunctionSymbol
+                self.member("init", "init", initializer.modifiers, GeneratorRequests.isPublic(initializer.modifiers), initSymbol?.isAsync ?? false, initSymbol?.thrownType != none, none, initializer.attributes, initializer.initKeyword.span)
+                parameters(GeneratorRequests.parametersOf(initializer.parameters), initSymbol)
+                line(["ME"])
+            } else if let method = FunctionDeclarationSyntax.cast(member) {
+                let methodSymbol = owner.symbolOf(tree, member) as? FunctionSymbol
+                self.member("fn", method.identifier.text, method.modifiers, GeneratorRequests.isPublic(method.modifiers), GeneratorRequests.isAsync(method), method.throwsSpec != none,
+                    methodSymbol?.returnType, method.attributes, method.identifier.span)
+                parameters(GeneratorRequests.parametersOf(method.parameters), methodSymbol)
+                line(["ME"])
+            }
+        }
+
+        // The one the compiler writes, of the stored properties.
+        if declared {
+            return
+        }
+
+        guard let owner = type else {
+            return
+        }
+
+        var found: FunctionSymbol? = none
+        for each in owner.members(named: "init") {
+            if let function = each as? FunctionSymbol {
+                found = function
+                break
+            }
+        }
+
+        guard let memberwise = found else {
+            return
+        }
+
+        self.member("init", "init", none, memberwise.declaredAccessibility == .Public, false, memberwise.thrownType != none, none, none, parts.identifier.span)
+        for parameter in memberwise.parameters {
+            var field: FieldDeclarationSyntax? = none
+            for each in parts.members {
+                if let candidate = FieldDeclarationSyntax.cast(each), let binding = BindingPatternSyntax.cast(candidate.declarator.pattern.node), binding.identifier.text == parameter.name {
+                    field = candidate
+                    break
+                }
+            }
+
+            let typeId = types.add(parameter.type)
+            let label = parameter.label == "_" ? "" : (parameter.label ?? parameter.name)
+            let written = field?.declarator.typeAnnotation?.type.node.text.trimmed() ?? ""
+            let hasDefault = parameter.hasDefaultValue || field?.declarator.initializer != none
+            let span = field?.declarator.pattern.node.span ?? parts.identifier.span
+            line(["Q", label, parameter.name, written, GeneratorRequests.flag(hasDefault), location(span), GeneratorRequests.id(typeId),
+                field?.declarator.initializer?.value.node.text.trimmed() ?? ""])
+            if let written = field {
+                attributes(written.attributes, "q")
+            }
+        }
+
+        line(["ME"])
+    }
+
+    /// A protocol's requirements, its own and those of the protocols it
+    /// refines, each once, as members: what a type that conforms has to
+    /// give. Each says which protocol asks for it; one declared elsewhere
+    /// is reported at the protocol's name.
+    fn requirements(_ conformed: NamedTypeSymbol?, _ at: String) {
+        var seen = Set<NamedTypeSymbol>()
+        if let given = conformed {
+            requirementsOf(given, at, &seen)
+        }
+    }
+
+    fn requirementsOf(_ each: NamedTypeSymbol, _ at: String, _ seen: inout Set<NamedTypeSymbol>) {
+        let definition = each.originalDefinition
+        if seen.contains(definition) {
+            return
+        }
+
+        seen.insert(definition)
+        for base in definition.baseTypes {
+            if let refined = base as? NamedTypeSymbol, refined.typeKind == .Protocol {
+                requirementsOf(refined, at, &seen)
+            }
+        }
+
+        for associated in definition.associatedTypes {
+            line(["M", "associatedtype", associated.name, "1", "0", "0", "0", "-1", at, "0", "-1", "0", definition.name])
+            line(["ME"])
+        }
+
+        for requirement in definition.members {
+            if let function = requirement as? FunctionSymbol, function.isAbstract {
+                requirementFunction(function, definition.name, at)
+            } else if let property = requirement as? FieldSymbol, property.isAbstract {
+                let type = property.type
+                line(["M", "var", property.name, "1", GeneratorRequests.flag(property.isStatic), GeneratorRequests.flag(property.isAsyncGetter), "0",
+                    GeneratorRequests.id(types.add(type)), place(property, at),
+                    "0", "-1", GeneratorRequests.flag(property.isComputed ? property.hasSetter : property.isMutable), definition.name])
+                line(["ME"])
+            }
+        }
+    }
+
+    fn requirementFunction(_ function: FunctionSymbol, _ declaredIn: String, _ at: String) {
+        var kind = ""
+        match function.functionKind {
+            case .Initializer => kind = "init"
+            case .Operator    => kind = "operator"
+            case .Subscript   => kind = "subscript"
+            case .Ordinary    => kind = "fn"
+            default           => return
+        }
+
+        let returned: TypeSymbol? = kind == "init" ? none : function.returnType
+        let thrown = function.thrownType
+        // 'throws' alone is 'throws(any Error)', which it is not said to be.
+        var thrownId = -1
+        if let type = thrown {
+            var isError = false
+            if let existential = type as? ExistentialTypeSymbol, existential.constraint.name == "Error" {
+                isError = true
+            }
+
+            if !isError {
+                thrownId = types.add(type)
+            }
+        }
+
+        var returnId = -1
+        if let type = returned, type.name != "Void" {
+            returnId = types.add(type)
+        }
+
+        line(["M", kind, function.name, "1", GeneratorRequests.flag(function.isStatic), GeneratorRequests.flag(function.isAsync), GeneratorRequests.flag(thrown != none),
+            GeneratorRequests.id(returnId), place(function, at),
+            GeneratorRequests.flag(function.isMutating), GeneratorRequests.id(thrownId), "0", declaredIn])
+        // Its attributes, and its parameters', as a type's methods have theirs.
+        if let first = function.declarations.first, let declared = FunctionDeclarationSyntax.cast(first) {
+            attributes(declared.attributes, "m")
+        }
+
+        for parameter in function.typeParameters {
+            line(["MT", parameter.name])
+        }
+
+        for parameter in function.parameters {
+            var written: ParameterSyntax? = none
+            if let first = parameter.declarations.first {
+                written = ParameterSyntax.cast(first)
+            }
+
+            var modifier = ""
+            match parameter.modifier {
+                case .InOut     => modifier = "inout"
+                case .Out       => modifier = "out"
+                case .None      => modifier = ""
+                case .Consuming => modifier = "consuming"
+                case .In        => modifier = "in"
+            }
+
+            let label = parameter.label == "_" ? "" : (parameter.label ?? parameter.name)
+            line(["Q", label, parameter.name,
+                written?.type.node.text.trimmed() ?? parameter.type.toDisplayString(), GeneratorRequests.flag(parameter.hasDefaultValue),
+                place(parameter, at), GeneratorRequests.id(types.add(parameter.type)),
+                written?.defaultValue?.value.node.text.trimmed() ?? "",
+                modifier, GeneratorRequests.flag(parameter.isVariadic), GeneratorRequests.flag(parameter.isAutoclosure), GeneratorRequests.flag(parameter.isEscaping)])
+            if let declared = written {
+                attributes(declared.attributes, "q")
+            }
+        }
+
+        line(["ME"])
+    }
+
+    /// Where a requirement declared in this protocol is; the protocol's
+    /// name for one it refines.
+    fn place(_ requirement: Symbol, _ fallback: String) -> String {
+        guard let declaration = requirement.declarations.first else {
+            return fallback
+        }
+
+        var up: SyntaxNode? = declaration
+        while let here = up {
+            if here == node {
+                if let f = FunctionDeclarationSyntax.cast(declaration) {
+                    return location(f.identifier.span)
+                }
+
+                if let p = ParameterSyntax.cast(declaration) {
+                    return location(p.identifier.span)
+                }
+
+                return location(declaration.span)
+            }
+
+            up = here.parent
+        }
+
+        return fallback
+    }
+
+    fn common(_ typeParameters: GenericParameterListSyntax?, _ baseTypes: BaseTypeListSyntax?) {
+        for importing in unit.imports {
+            line(["I", importing.name.node.text.trimmed()])
+        }
+
+        if let list = typeParameters {
+            for parameter in list.parameters {
+                line(["T", parameter.identifier.text])
+            }
+        }
+
+        if let list = baseTypes {
+            for conformance in list.types {
+                line(["C", conformance.node.text.trimmed()])
+            }
+        }
+    }
+}
+
+/// The resolved types of one declaration, each written once as 'Y' lines
+/// before what uses it, its arguments before it, so the reader can build
+/// each from those it has.
+final class GeneratorTypeTable {
+    let owner: GeneratorRequests
+    let lines: TextBuilder
+    var ids: (type: TypeSymbol, id: Int)[>..] = []
+    var next: Int = 0
+
+    init(_ owner: GeneratorRequests, _ lines: TextBuilder) {
+        self.owner = owner
+        self.lines = lines
+    }
+
+    /// The type's id, writing it and what it is made of first; -1 for none.
+    fn add(_ given: TypeSymbol?, _ depth: Int = 0) -> Int {
+        guard let type = given else {
+            return -1
+        }
+
+        for known in ids {
+            if known.type.equals(type) {
+                return known.id
+            }
+        }
+
+        let (kind, name, arguments) = GeneratorTypeTable.shape(type)
+        var argumentIds: Int[>..] = []
+        if depth < 8 {
+            for argument in arguments {
+                let argumentId = add(argument, depth + 1)
+                if argumentId >= 0 {
+                    argumentIds.append(argumentId)
+                }
+            }
+        }
+
+        let id = next
+        next += 1
+        ids.append((type: type, id: id))
+        var isFinal = false
+        if let named = type as? NamedTypeSymbol {
+            isFinal = named.isFinal || named.typeKind != .Class
+        }
+
+        line(["Y", GeneratorRequests.id(id), kind, name, GeneratorTypeTable.moduleOf(type), type.toDisplayString(), GeneratorTypeTable.qualifiedNameOf(type), GeneratorTypeTable.written(type), GeneratorRequests.flag(GeneratorTypeTable.isPublicType(type)), GeneratorRequests.flag(isFinal)])
+        for conformed in owner.conformancesOf(type) {
+            line(["YC", conformed])
+        }
+
+        if let named = type as? NamedTypeSymbol, let declaration = named.declarations.first {
+            for child in GeneratorTypeTable.childNodes(declaration) {
+                if let attribute = AttributeSyntax.cast(child) {
+                    line(["YA", attribute.name.node.text.trimmed()])
+                }
+            }
+        }
+
+        for argument in argumentIds {
+            line(["YG", GeneratorRequests.id(argument)])
+        }
+
+        return id
+    }
+
+    /// A node's children as the C#'s ChildNodes gives them: a list's
+    /// elements in its place.
+    static fn childNodes(_ node: SyntaxNode) -> SyntaxNode[>..] {
+        var all: SyntaxNode[>..] = []
+        for child in node.childNodes {
+            if child.isList {
+                all.append(contentsOf: child.childNodes)
+            } else {
+                all.append(child)
+            }
+        }
+
+        return all
+    }
+
+    fn line(_ fields: String[>..]) {
+        lines.append(GeneratorRequests.joined(fields))
+    }
+
+    static fn shape(_ type: TypeSymbol) -> (String, String, TypeSymbol[>..]) {
+        if let optional = type as? OptionalTypeSymbol {
+            return ("optional", "Optional", [optional.underlyingType])
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return ("array", "Array", [array.elementType])
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return ("tuple", "", tuple.elementTypes)
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            var arguments = function.parameterTypes
+            arguments.append(function.returnType)
+            return ("function", "", arguments)
+        }
+
+        if let parameter = type as? TypeParameterSymbol {
+            return ("parameter", parameter.name, [])
+        }
+
+        if let existential = type as? ExistentialTypeSymbol {
+            if let constraint = existential.constraint as? NamedTypeSymbol {
+                return ("protocol", constraint.name, constraint.typeArguments)
+            }
+
+            return ("unresolved", existential.constraint.name, [])
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            if named.name == "Dictionary" && GeneratorTypeTable.moduleOf(named) == CoreLibrary.moduleName {
+                return ("dictionary", "Dictionary", named.typeArguments)
+            }
+
+            var kind = "unresolved"
+            match named.typeKind {
+                case .Struct, .Builtin => kind = "struct"
+                case .Class            => kind = "class"
+                case .Actor            => kind = "actor"
+                case .Protocol         => kind = "protocol"
+                case .Union            => kind = "union"
+                case .Enum             => kind = "enum"
+                default                => kind = "unresolved"
+            }
+
+            return (kind, named.name, named.typeArguments)
+        }
+
+        return ("unresolved", type.name, [])
+    }
+
+    /// The type's name as code outside the types it is in writes it: 'Outer.Inner'.
+    static fn qualifiedNameOf(_ type: TypeSymbol) -> String {
+        var named: Symbol = type
+        if let existential = type as? ExistentialTypeSymbol, let constraint = existential.constraint as? NamedTypeSymbol {
+            named = constraint
+        }
+
+        var (_, name, _) = GeneratorTypeTable.shape(type)
+        var current = named.containingSymbol as? NamedTypeSymbol
+        while let outer = current {
+            name = "\(outer.name).\(name)"
+            current = outer.containingSymbol as? NamedTypeSymbol
+        }
+
+        return name
+    }
+
+    /// What a type's kind leaves out of how it is written: an array's brackets, and a function's effects.
+    static fn written(_ type: TypeSymbol) -> String {
+        if let array = type as? ArrayTypeSymbol {
+            if array.arrayKind == .Fixed && array.capacity == none && array.capacityParameter == none {
+                return "[]"
+            }
+
+            if array.arrayKind == .Grow {
+                return "[>..]"
+            }
+
+            if array.arrayKind == .GrowShrink {
+                return "[>..<]"
+            }
+
+            return "[:]"
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return (function.isAsync ? "async " : "") + (function.thrownType != none ? "throws" : "")
+        }
+
+        return ""
+    }
+
+    static fn isPublicType(_ type: TypeSymbol) -> Bool {
+        if let existential = type as? ExistentialTypeSymbol {
+            return GeneratorTypeTable.isPublicType(existential.constraint)
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            if named.originalDefinition.declaredAccessibility != .Public {
+                return false
+            }
+
+            if let outer = named.containingSymbol as? NamedTypeSymbol, !GeneratorTypeTable.isPublicType(outer) {
+                return false
+            }
+
+            return named.typeArguments.allSatisfy({ GeneratorTypeTable.isPublicType($0) })
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return GeneratorTypeTable.isPublicType(optional.underlyingType)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return GeneratorTypeTable.isPublicType(array.elementType)
+        }
+
+        if let function = type as? FunctionTypeSymbol {
+            return function.parameterTypes.allSatisfy({ GeneratorTypeTable.isPublicType($0) }) && GeneratorTypeTable.isPublicType(function.returnType)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.allSatisfy({ GeneratorTypeTable.isPublicType($0) })
+        }
+
+        return true
+    }
+
+    static fn moduleOf(_ type: TypeSymbol) -> String {
+        var start: Symbol = type
+        if let existential = type as? ExistentialTypeSymbol, let constraint = existential.constraint as? NamedTypeSymbol {
+            start = constraint
+        }
+
+        var current: Symbol? = start
+        while let here = current {
+            if let moduleName = here as? ModuleSymbol {
+                return moduleName.name
+            }
+
+            current = here.containingSymbol
+        }
+
+        return ""
+    }
+}

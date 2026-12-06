@@ -1,0 +1,385 @@
+module Compiler.SIL
+
+// src/Sable.SIL/Devirtualise.cs: Devirtualise and SpeculativeDevirtualise.
+//
+// The C#'s private 'Run(function, module, classes)' of each is
+// 'runFunction' here, as the pass's own 'run(_ function:)' takes one
+// argument. A vtable slot the C# finds with 'FirstOrDefault(…).Function',
+// null when there is none, is 'slot', none when there is none. Types are
+// compared as the C#'s SilType '==' compares them, by their text.
+
+import Sable.Collections
+
+/// Calls a method directly where the vtable could only ever give one
+/// function: 'class_method' becomes 'function_ref'.
+///
+/// A whole program knows every class it has. A call through a reference
+/// of class C can only reach the method in the slot of C or of a subclass
+/// of C; when every one of those slots names the same function — no
+/// subclass overrides it, or there is none — that function is the callee.
+/// A direct call costs no load from the object's metadata, and the inliner
+/// can then inline it.
+///
+/// The method's self may be a superclass of the reference's class — an
+/// inherited method — and is then given the reference upcast; that is a
+/// borrow, so a method that consumes its self is left to the vtable. One
+/// unit of a program compiled separately cannot know the classes the
+/// others add, and is left alone.
+public final class Devirtualise: SilPass {
+    public init() { }
+
+    public var name: String => "devirtualise"
+
+    public fn runModule(_ silModule: SilModule) {
+        if silModule.unit != none {
+            return
+        }
+
+        let classes = Devirtualise.classesOf(silModule)
+        for function in silModule.functions {
+            Devirtualise.runFunction(function, silModule, classes)
+        }
+    }
+
+    public fn run(_ function: SilFunction) {
+        if let silModule = function.owningModule, silModule.unit == none {
+            Devirtualise.runFunction(function, silModule, Devirtualise.classesOf(silModule))
+        }
+    }
+
+    /// The module's classes, in its order.
+    static fn classesOf(_ silModule: SilModule) -> ClassType[>..] {
+        var classes: ClassType[>..] = []
+        for type in silModule.types {
+            if let classType = type as? ClassType {
+                classes.append(classType)
+            }
+        }
+
+        return classes
+    }
+
+    /// The function in a class's vtable slot for a method; none when it has none.
+    static fn slot(_ classType: ClassType, _ method: String) -> String? {
+        if let entry = classType.vTable.first(where: { $0.method == method }) {
+            return entry.function
+        }
+
+        return none
+    }
+
+    static fn runFunction(_ function: SilFunction, _ silModule: SilModule, _ classes: ClassType[>..]) {
+        var uses: Uses? = none
+        for block in function.blocks {
+            var i = 0
+            while i < block.instructions.count {
+                guard let dispatch = block.instructions[i] as? ClassMethodInst, let owner = dispatch.reference.type as? ClassType else {
+                    i += 1
+                    continue
+                }
+
+                var targets: String?[>..] = []
+                for c in classes {
+                    if c.isSubclassOf(owner) {
+                        let found = Devirtualise.slot(c, dispatch.method)
+                        if !targets.contains(where: { $0 == found }) {
+                            targets.append(found)
+                        }
+                    }
+                }
+
+                guard targets.count == 1, let name = targets[0], let target = silModule.find(name) else {
+                    i += 1
+                    continue
+                }
+
+                let type = dispatch.type as! FunctionType
+                if !Devirtualise.fits(target.type, type) {
+                    i += 1
+                    continue
+                }
+
+                // An inherited method takes self as its own class: each call
+                // passes the reference upcast.
+                if uses == none {
+                    uses = Uses(function)
+                }
+
+                let upcast = !(target.type.parameters[0] == type.parameters[0])
+                let calls = uses!.of(dispatch)
+                if upcast && (target.type.isOwned(0) || calls.contains(where: { c in Devirtualise.notSelfCall(c, dispatch) })) {
+                    i += 1
+                    continue
+                }
+
+                let direct = SilEdit.placed(FunctionRefInst(target.name, target.type), block, dispatch.location)
+                block.instructions[i] = direct
+                Uses.replace(function, dispatch, direct)
+                if upcast {
+                    for call in calls {
+                        let callBlock = call.block!
+                        let selfValue = SilEdit.placed(UpcastInst(call.operands[1], target.type.parameters[0] as! ClassType), callBlock, call.location)
+                        callBlock.instructions.insert(selfValue, at: SilEdit.indexOf(callBlock.instructions, call))
+                        call.setOperand(1, selfValue)
+                    }
+
+                    i = SilEdit.indexOf(block.instructions, direct)
+                }
+
+                uses = none
+                i += 1
+            }
+        }
+    }
+
+    /// The C#'s 'c is not (ApplyInst or TryApplyInst) || c.Operands.Count < 2 || c.Operands.Skip(1).Contains(dispatch)'.
+    static fn notSelfCall(_ c: SilInstruction, _ dispatch: SilValue) -> Bool {
+        if !(c is ApplyInst) && !(c is TryApplyInst) || c.operands.count < 2 {
+            return true
+        }
+
+        var i = 1
+        while i < c.operands.count {
+            if c.operands[i] === dispatch {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    /// Whether two optional types are the same, as the C#'s '==' of them says.
+    static fn same(_ a: SilType?, _ b: SilType?) -> Bool {
+        if let x = a, let y = b {
+            return x == y
+        }
+
+        return a == none && b == none
+    }
+
+    /// Whether the parameters after the first are the same, and the owned flags.
+    static fn sameRest(_ target: FunctionType, _ call: FunctionType) -> Bool {
+        if target.parameters.count != call.parameters.count {
+            return false
+        }
+
+        var i = 1
+        while i < target.parameters.count {
+            if !(target.parameters[i] == call.parameters[i]) {
+                return false
+            }
+
+            i += 1
+        }
+
+        return target.owned == call.owned
+    }
+
+    /// True when the function can be called where the vtable's would be:
+    /// the same signature, but for a self of a class the reference's class
+    /// inherits from.
+    static fn fits(_ target: FunctionType, _ call: FunctionType) -> Bool {
+        if target.parameters.count != call.parameters.count || target.parameters.isEmpty || !(target.result == call.result)
+            || !Devirtualise.same(target.thrown, call.thrown) || !Devirtualise.sameRest(target, call) {
+            return false
+        }
+
+        if target.parameters[0] == call.parameters[0] {
+            return true
+        }
+
+        if let selfType = call.parameters[0] as? ClassType, let inherited = target.parameters[0] as? ClassType {
+            return selfType.isSubclassOf(inherited)
+        }
+
+        return false
+    }
+}
+
+/// Calls through the vtable that could reach a few small overrides are
+/// made to test for each and call it directly — where the inliner can then
+/// take its body — with the vtable left for anything else.
+///
+/// Of the classes a 'class_method''s reference could be, the ones with no
+/// subclass whose method no other class shares are each tested for
+/// ('class_is', which for a class with no subclass is one comparison of the
+/// object's metadata) — at most 'mostGuesses', and only methods the
+/// inliner would take, since a direct call alone saves little over an
+/// indirect one. The test is exact, so a guess is never wrong; where none
+/// matches, the vtable decides as before.
+///
+/// The call must be an 'apply' of a method whose self is borrowed, so that
+/// the cast to the guessed class only borrows the reference. Only a whole
+/// program knows its classes; one unit of one compiled separately is left
+/// alone, as by Devirtualise.
+public final class SpeculativeDevirtualise: SilPass {
+    /// The most overrides one call guesses at.
+    public static let mostGuesses: Int = 2
+
+    public init() { }
+
+    public var name: String => "speculative-devirtualise"
+
+    public fn runModule(_ silModule: SilModule) {
+        if silModule.unit != none {
+            return
+        }
+
+        let classes = Devirtualise.classesOf(silModule)
+        for function in silModule.functions {
+            SpeculativeDevirtualise.runFunction(function, silModule, classes)
+        }
+    }
+
+    public fn run(_ function: SilFunction) {
+        if let silModule = function.owningModule, silModule.unit == none {
+            SpeculativeDevirtualise.runFunction(function, silModule, Devirtualise.classesOf(silModule))
+        }
+    }
+
+    static fn runFunction(_ function: SilFunction, _ silModule: SilModule, _ classes: ClassType[>..]) {
+        let uses = Uses(function)
+        var dispatches: ClassMethodInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let dispatch = instruction as? ClassMethodInst {
+                    dispatches.append(dispatch)
+                }
+            }
+        }
+
+        for dispatch in dispatches {
+            guard let owner = dispatch.reference.type as? ClassType else {
+                continue
+            }
+
+            let users = uses.of(dispatch)
+            guard users.count == 1, let call = users[0] as? ApplyInst, call.callee === dispatch, call.block! === dispatch.block!,
+                !call.arguments.contains(where: { $0 === dispatch }), !(dispatch.type as! FunctionType).isAsync else {
+                continue
+            }
+
+            let guesses = SpeculativeDevirtualise.guesses(owner, dispatch, silModule, classes)
+            if guesses.isEmpty {
+                continue
+            }
+
+            SpeculativeDevirtualise.speculate(function, dispatch, call, guesses)
+        }
+    }
+
+    /// The classes worth testing for, each with the method it would call.
+    static fn guesses(_ owner: ClassType, _ dispatch: ClassMethodInst, _ silModule: SilModule, _ classes: ClassType[>..]) -> (classType: ClassType, target: SilFunction)[>..] {
+        var possible: ClassType[>..] = []
+        for c in classes {
+            if c.isSubclassOf(owner) {
+                possible.append(c)
+            }
+        }
+
+        var slots: (classType: ClassType, function: String)[>..] = []
+        var distinct = Set<String>()
+        for c in possible {
+            guard let found = Devirtualise.slot(c, dispatch.method) else {
+                return []
+            }
+
+            slots.append((classType: c, function: found))
+            _ = distinct.insert(found)
+        }
+
+        if distinct.count < 2 {
+            return []
+        }
+
+        var guesses: (classType: ClassType, target: SilFunction)[>..] = []
+        for (type, name) in slots {
+            if possible.contains(where: { c in !(c == type) && c.isSubclassOf(type) }) {
+                continue
+            }
+
+            var sharing = 0
+            for s in slots {
+                if s.function == name {
+                    sharing += 1
+                }
+            }
+
+            if sharing != 1 {
+                continue
+            }
+
+            guard let target = silModule.find(name), !target.type.parameters.isEmpty, !target.type.isOwned(0), let selfType = target.type.parameters[0] as? ClassType,
+                type.isSubclassOf(selfType), SpeculativeDevirtualise.fits(target.type, dispatch.type as! FunctionType), Inliner.wouldInline(target) else {
+                continue
+            }
+
+            guesses.append((classType: type, target: target))
+        }
+
+        return guesses.count > SpeculativeDevirtualise.mostGuesses ? [] : guesses
+    }
+
+    static fn fits(_ target: FunctionType, _ call: FunctionType) -> Bool =>
+        target.parameters.count == call.parameters.count
+        && target.result == call.result
+        && Devirtualise.same(target.thrown, call.thrown)
+        && Devirtualise.sameRest(target, call)
+
+    /// '%r = apply %m(%self, …)' becomes a test of each guess in turn, each
+    /// calling its method directly, the last falling back to the vtable;
+    /// all meet in a block that takes the result.
+    static fn speculate(_ function: SilFunction, _ dispatch: ClassMethodInst, _ call: ApplyInst, _ guesses: (classType: ClassType, target: SilFunction)[>..]) {
+        let block = call.block!
+        let at = SilEdit.indexOf(block.instructions, call)
+        let rest = function.addBlock()
+        var i = at + 1
+        while i < block.instructions.count {
+            let moved = block.instructions[i]
+            moved.block = rest
+            rest.instructions.append(moved)
+            i += 1
+        }
+
+        while block.instructions.count > at {
+            _ = block.instructions.removeLast()
+        }
+
+        SilEdit.remove(block, dispatch)
+        if call.hasResult {
+            let result = rest.addArgument(call.type)
+            Uses.replace(function, call, result)
+        }
+
+        let selfValue = call.operands[1]
+        var arguments: SilValue[>..] = []
+        var a = 2
+        while a < call.operands.count {
+            arguments.append(call.operands[a])
+            a += 1
+        }
+
+        let location = call.location
+        var testing = block
+        for (type, target) in guesses {
+            let isA = testing.append(SilEdit.placed(BuiltinInst("class_is:\(type.name)", SilType.bool, [selfValue]), none, location))
+            let direct = function.addBlock()
+            let next = function.addBlock()
+            _ = testing.append(SilEdit.placed(CondBranchInst(isA, direct, [], next, []), none, location))
+
+            let cast = direct.append(SilEdit.placed(UncheckedRefCastInst(selfValue, target.type.parameters[0] as! ClassType), none, location))
+            let callee = direct.append(SilEdit.placed(FunctionRefInst(target.name, target.type), none, location))
+            var passed: SilValue[>..] = [cast]
+            passed.append(contentsOf: arguments)
+            let made = direct.append(SilEdit.placed(ApplyInst(callee, call.type, passed), none, location))
+            _ = direct.append(SilEdit.placed(BranchInst(rest, call.hasResult ? [made as SilValue] : []), none, location))
+            testing = next
+        }
+
+        _ = testing.append(dispatch)
+        _ = testing.append(call)
+        _ = testing.append(SilEdit.placed(BranchInst(rest, call.hasResult ? [call as SilValue] : []), none, location))
+    }
+}

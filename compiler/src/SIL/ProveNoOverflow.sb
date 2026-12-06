@@ -1,0 +1,349 @@
+module Compiler.SIL
+
+// src/Sable.SIL/ProveNoOverflow.cs.
+//
+// The C#'s Facts is a lazy sequence of the comparisons known where a block
+// is; here a list, made for each site: what it holds decides only whether
+// any proves the site, not in what order. The arguments assumed never
+// negative are dropped to a fixed point, which is the same whatever the
+// order they are looked at in.
+
+import Sable.Collections
+
+/// Drops the overflow check of an Int addition or subtraction of a
+/// constant where what is known of the other operand shows it cannot
+/// overflow: a comparison it passed on the way, or that it is never
+/// negative. The arithmetic of a loop's indices — 'i + 1' under 'i < n',
+/// 'j - 1' under 'j > 0' or of an index counted up from zero — in loops
+/// VersionLoops leaves as they are.
+///
+/// What is known of a value 'x' where the addition is:
+///
+/// - A comparison of it the code branched on to get there: the block is
+///   reached only through the branch's one side, its successor having no
+///   other predecessor. 'x < y' and 'x <= y', where 'y' is an array's
+///   count, leave room for any addend up to 2³²; 'x < y' for 'x + 1' under
+///   any bound but a constant, where 'x' is not divided (LLVM, told the
+///   range of an index it divides, narrows 'i % 7' to 32 bits, which on
+///   arm64 is longer; a constant bound it sees itself). 'x > y' leaves room
+///   for 'x - 1', and 'x > y' or 'x >= y', with 'y' never negative or a
+///   constant no less than -2⁶², for a subtrahend up to 2³².
+/// - That it is never negative: a constant that is not, an array's count, a
+///   checked sum or product of such values (which traps where it would
+///   not be), or a block's argument every value handed to which is never
+///   negative. 'x - k' then cannot overflow for any 'k' from 0 to 2⁶².
+///
+/// The operation becomes its wrapping form, which in range is the same,
+/// marked as never wrapping ('[no_overflow]', LLVM's 'nsw') so that LLVM
+/// still knows what the checked form told it; one whose overflow none of
+/// this rules out keeps its trap.
+public final class ProveNoOverflow: SilPass {
+    public init() { }
+
+    public var name: String => "prove-no-overflow"
+
+    static let small: Int = 1 << 32
+    static let large: Int = 1 << 62
+
+    public fn run(_ function: SilFunction) {
+        if function.blocks.count == 0 {
+            return
+        }
+
+        var sites: (site: BuiltinInst, value: SilValue, delta: Int)[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let site = instruction as? BuiltinInst, site.name == "add_Int" || site.name == "sub_Int", let moved = ProveNoOverflow.delta(site) {
+                    sites.append((site: site, value: moved.value, delta: moved.delta))
+                }
+            }
+        }
+
+        if sites.count == 0 {
+            return
+        }
+
+        let dominators = SilVerifier.dominators(function)
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in function.blocks {
+            predecessors[block] = []
+        }
+
+        for block in function.blocks {
+            for successor in SilEdit.distinct(block.successors) {
+                if predecessors.contains(successor) {
+                    predecessors[successor, default: []].append(block)
+                }
+            }
+        }
+
+        let nonNegative = ProveNoOverflow.nonNegative(function, predecessors)
+        let divided = ProveNoOverflow.divided(function)
+        for each in sites {
+            guard let dominating = dominators[each.site.block!] else {
+                continue // unreachable
+            }
+
+            if ProveNoOverflow.fits(each.value, each.delta, nonNegative, divided, ProveNoOverflow.facts(dominating, predecessors)) {
+                each.site.rename(SilBuiltins.wrappingPrefix + each.site.name)
+                each.site.noOverflow = true
+            }
+        }
+    }
+
+    /// The value an addition or subtraction moves by a constant, and by how
+    /// much; none for any other, and for a constant of zero, which LLVM
+    /// drops as it is (made wrapping, xxh3's short hashes, inlined with
+    /// many, came out two instructions longer a call).
+    static fn delta(_ site: BuiltinInst) -> (value: SilValue, delta: Int)? {
+        let add = site.name == "add_Int"
+        if let right = site.operands[1] as? IntegerLiteralInst, right.value != Int.min, right.value != 0 {
+            return (value: site.operands[0], delta: add ? right.value : -right.value)
+        }
+
+        if add, let left = site.operands[0] as? IntegerLiteralInst, left.value != Int.min, left.value != 0 {
+            return (value: site.operands[1], delta: left.value)
+        }
+
+        return none
+    }
+
+    /// The comparisons known true where a block is: those of the branches only one side of which leads to it.
+    static fn facts(_ dominating: Set<SilBlock>, _ predecessors: Dictionary<SilBlock, SilBlock[>..]>) -> (comparison: BuiltinInst, holds: Bool)[>..] {
+        var facts: (comparison: BuiltinInst, holds: Bool)[>..] = []
+        for block in dominating {
+            let from = predecessors[block]!
+            if from.count != 1 {
+                continue
+            }
+
+            guard let branch = from[0].terminator as? CondBranchInst, branch.whenTrue !== branch.whenFalse, let comparison = branch.condition as? BuiltinInst else {
+                continue
+            }
+
+            match comparison.name {
+                case "cmp_lt_Int", "cmp_le_Int", "cmp_gt_Int", "cmp_ge_Int" => facts.append((comparison: comparison, holds: branch.whenTrue === block))
+                default                                                     => continue
+            }
+        }
+
+        return facts
+    }
+
+    /// The relation a comparison's name says: 'lt', 'le', 'gt' or 'ge' (the C#'s 'Name[4..6]').
+    static fn relationOf(_ name: String) -> String {
+        if name.hasPrefix("cmp_lt") {
+            return "lt"
+        }
+
+        if name.hasPrefix("cmp_le") {
+            return "le"
+        }
+
+        if name.hasPrefix("cmp_gt") {
+            return "gt"
+        }
+
+        return "ge"
+    }
+
+    static fn fits(_ value: SilValue, _ delta: Int, _ nonNegative: Set<SilValue>, _ divided: Set<SilValue>, _ facts: (comparison: BuiltinInst, holds: Bool)[>..]) -> Bool {
+        if delta < 0 && delta >= -ProveNoOverflow.large && nonNegative.contains(value) {
+            return true
+        }
+
+        for fact in facts {
+            // As 'value < other', 'value <= other', 'value > other' or 'value >= other'.
+            let a = fact.comparison.operands[0]
+            let b = fact.comparison.operands[1]
+            var relation: String
+            var other: SilValue
+            if a === value {
+                relation = ProveNoOverflow.relationOf(fact.comparison.name)
+                other = b
+            } else if b === value {
+                match ProveNoOverflow.relationOf(fact.comparison.name) {
+                    case "lt" => relation = "gt"
+                    case "le" => relation = "ge"
+                    case "gt" => relation = "lt"
+                    default   => relation = "le"
+                }
+
+                other = a
+            } else {
+                continue
+            }
+
+            if !fact.holds {
+                match relation {
+                    case "lt" => relation = "ge"
+                    case "le" => relation = "gt"
+                    case "gt" => relation = "le"
+                    default   => relation = "lt"
+                }
+            }
+
+            // Any step under an array's count; one of 1 under another bound
+            // that is no constant, unless the value is divided: LLVM, told
+            // the range of an index it divides, narrows the division to 32
+            // bits, which on arm64 is longer ('round % 7' under 'round <
+            // 50000', 'i % 10' under 'i < lines': the kernels and words
+            // benchmarks), and a constant bound it sees itself.
+            var proves: Bool
+            match relation {
+                case "lt" => proves = delta > 0 && delta <= ProveNoOverflow.small && ProveNoOverflow.atMostLarge(other)
+                    || delta == 1 && !(other is IntegerLiteralInst) && !divided.contains(value)
+                case "le" => proves = delta > 0 && delta <= ProveNoOverflow.small && ProveNoOverflow.atMostLarge(other)
+                case "gt" => proves = delta == -1 || delta < 0 && delta >= -ProveNoOverflow.small && ProveNoOverflow.atLeastMinusLarge(other, nonNegative)
+                default   => proves = delta < 0 && delta >= -ProveNoOverflow.small && ProveNoOverflow.atLeastMinusLarge(other, nonNegative)
+            }
+
+            if proves {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The Int values a division or remainder takes, and those they are worked out from by addition, subtraction or multiplication.
+    static fn divided(_ function: SilFunction) -> Set<SilValue> {
+        var divided = Set<SilValue>()
+        var pending: SilValue[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let division = instruction as? BuiltinInst {
+                    match division.name {
+                        case "div_Int", "rem_Int", "wrapping_div_Int", "wrapping_rem_Int" => pending.append(division.operands[0])
+                        default                                                           => continue
+                    }
+                }
+            }
+        }
+
+        while !pending.isEmpty {
+            let value = pending.removeLast()
+            if divided.insert(value), let arithmetic = value as? BuiltinInst {
+                match arithmetic.name {
+                    case "add_Int", "sub_Int", "mul_Int", "wrapping_add_Int", "wrapping_sub_Int", "wrapping_mul_Int" => {
+                        for operand in arithmetic.operands {
+                            pending.append(operand)
+                        }
+                    }
+                    default => continue
+                }
+            }
+        }
+
+        return divided
+    }
+
+    static fn atMostLarge(_ value: SilValue) -> Bool {
+        if let builtin = value as? BuiltinInst {
+            return builtin.name == "array_count"
+        }
+
+        return false
+    }
+
+    static fn atLeastMinusLarge(_ value: SilValue, _ nonNegative: Set<SilValue>) -> Bool {
+        if let literal = value as? IntegerLiteralInst, literal.value >= -ProveNoOverflow.large {
+            return true
+        }
+
+        return nonNegative.contains(value)
+    }
+
+    /// The Int values of a function that are never negative: assumed of
+    /// every block's argument at first, and taken back from each handed a
+    /// value that may be, until none is.
+    static fn nonNegative(_ function: SilFunction, _ predecessors: Dictionary<SilBlock, SilBlock[>..]>) -> Set<SilValue> {
+        var assumed = Set<SilValue>()
+        var order: SilArgument[>..] = []
+        for i in 1..<function.blocks.count {
+            for argument in function.blocks[i].arguments {
+                if argument.type == SilType.int && assumed.insert(argument) {
+                    order.append(argument)
+                }
+            }
+        }
+
+        // What each block's arguments are handed, by every way in; none where a way in hands them what cannot be seen.
+        var incoming: Dictionary<SilValue, SilValue[>..]> = [:]
+        for argument in order {
+            let block = argument.block
+            let at = CanonicalLoops.argumentIndex(block.arguments, argument)
+            var values: SilValue[>..] = []
+            var seen = true
+            for from in predecessors[block]! {
+                if let branch = from.terminator as? BranchInst {
+                    values.append(branch.operands[at])
+                } else if let branch = from.terminator as? CondBranchInst, branch.whenTrue !== branch.whenFalse {
+                    values.append(branch.whenTrue === block ? branch.trueArguments[at] : branch.falseArguments[at])
+                } else {
+                    seen = false
+                    break
+                }
+            }
+
+            if seen {
+                incoming[argument] = values
+            }
+        }
+
+        fn holds(_ value: SilValue, _ depth: Int) -> Bool {
+            if depth >= 32 {
+                return false
+            }
+
+            if let literal = value as? IntegerLiteralInst {
+                return literal.value >= 0
+            }
+
+            if value is SilArgument {
+                return assumed.contains(value)
+            }
+
+            if let builtin = value as? BuiltinInst {
+                match builtin.name {
+                    case "array_count"        => return true
+                    case "add_Int", "mul_Int" => return holds(builtin.operands[0], depth + 1) && holds(builtin.operands[1], depth + 1)
+                    default                   => return false
+                }
+            }
+
+            return false
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            for argument in order {
+                if !assumed.contains(argument) {
+                    continue
+                }
+
+                var fine = false
+                if let values = incoming[argument] {
+                    fine = values.allSatisfy({ holds($0, 0) })
+                }
+
+                if !fine {
+                    _ = assumed.remove(argument)
+                    changed = true
+                }
+            }
+        }
+
+        var result = assumed
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if instruction.hasResult && instruction.type == SilType.int && holds(instruction, 0) {
+                    _ = result.insert(instruction)
+                }
+            }
+        }
+
+        return result
+    }
+}

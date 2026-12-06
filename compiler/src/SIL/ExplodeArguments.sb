@@ -1,0 +1,388 @@
+module Compiler.SIL
+
+// src/Sable.SIL/ExplodeArguments.cs: a struct parameter a function only
+// reads fields of, passed as those fields.
+//
+// The C#'s tuple of a function's references and calls, whose lists it adds
+// to through the dictionary, is a FunctionReferences here, a class, so that
+// adding to it adds to the one the dictionary holds.
+
+import Sable.Collections
+
+/// A function's references and the calls they are the callee of: none
+/// among the calls for a use that is not one (ExplodeArguments.References).
+final class FunctionReferences {
+    var references: FunctionRefInst[>..] = []
+    var calls: SilInstruction?[>..] = []
+
+    init() { }
+}
+
+/// Passes a struct parameter that a function only reads fields of as those
+/// fields (Swift's argument explosion): a call then gives the callee the
+/// fields it reads, not the whole struct.
+///
+/// A struct is passed as its fields, each a register or a slot on the
+/// stack, and a callee keeps what it is given: a 'Font' of forty words,
+/// passed to a method that reads four of them, is forty words stored by
+/// each caller and loaded and spilled by the callee, for every glyph looked
+/// up (#250's text-shape). Where the parameter's every use is a
+/// 'struct_extract', the function takes the fields extracted instead, in
+/// the order of the struct's fields, and each call extracts them from what
+/// it passed: free, where the caller holds the struct as values, and fewer
+/// loads where it reads it from memory.
+///
+/// A parameter is guaranteed, the caller keeping it alive for the call, and
+/// so are the fields it passes in its place: nothing of what is owned
+/// changes. Only a function every reference to which is the callee of a
+/// call is changed — not one a closure, a vtable, a witness table, an
+/// export or the runtime may call — in a program compiled whole; and not
+/// one that is async, unspecialised, vectorised, or whose result may refer
+/// into a parameter. A callee is changed before its callers: a struct a
+/// caller only passes on to fields of is then only read fields of too, and
+/// goes in turn.
+public final class ExplodeArguments: SilPass {
+    /// The most rounds made: each one may change the callers of what the last changed.
+    static let rounds: Int = 8
+
+    public init() { }
+
+    public var name: String => "explode-arguments"
+
+    public fn run(_ function: SilFunction) {
+        if let silModule = function.owningModule {
+            runModule(silModule)
+        }
+    }
+
+    public fn runModule(_ silModule: SilModule) {
+        if silModule.unit != none || silModule.isLibrary || silModule.entryPoint == none {
+            return
+        }
+
+        let named = ExplodeArguments.namedElsewhere(silModule)
+        for _ in 0..<ExplodeArguments.rounds {
+            let references = ExplodeArguments.references(silModule)
+            var changed = false
+            for function in silModule.functions {
+                if ExplodeArguments.candidate(function, named, references) {
+                    changed = ExplodeArguments.explode(function, references[function.name]!) || changed
+                }
+            }
+
+            if !changed {
+                break
+            }
+        }
+    }
+
+    /// The functions named other than by a 'function_ref': what the runtime, C, a table or a class calls.
+    static fn namedElsewhere(_ silModule: SilModule) -> Set<String> {
+        var named = Set<String>(["$globals.init", "$globals.deinit"])
+        if let entry = silModule.entryPoint {
+            _ = named.insert(entry)
+        }
+
+        for export in silModule.exports.keys {
+            _ = named.insert(export)
+        }
+
+        for (_, accessor) in silModule.superclassAccessors {
+            _ = named.insert(accessor)
+        }
+
+        for (_, deinitName) in silModule.genericDeinits {
+            _ = named.insert(deinitName)
+        }
+
+        for registry in [silModule.describers, silModule.debugDescribers, silModule.errorErasers, silModule.boxers, silModule.callables, silModule.casters] {
+            for (_, registered) in registry {
+                _ = named.insert(registered.function)
+            }
+        }
+
+        for table in silModule.witnessTables {
+            for entry in table.entries {
+                if let function = entry.function {
+                    _ = named.insert(function)
+                }
+            }
+
+            for accessor in table.accessors {
+                _ = named.insert(accessor)
+            }
+        }
+
+        for type in silModule.types {
+            if let structType = type as? StructType {
+                if let deinitName = structType.deinitFunction {
+                    _ = named.insert(deinitName)
+                }
+            } else if let classType = type as? ClassType {
+                if let classDeinit = classType.deinitFunction {
+                    _ = named.insert(classDeinit)
+                }
+
+                for method in classType.vTable {
+                    _ = named.insert(method.function)
+                }
+            }
+        }
+
+        for function in silModule.functions {
+            if let target = function.trampolineTarget {
+                _ = named.insert(target)
+            }
+        }
+
+        return named
+    }
+
+    /// Each function's references, by its name, and the calls they are the
+    /// callee of; a none among the calls for a use that is not one.
+    static fn references(_ silModule: SilModule) -> Dictionary<String, FunctionReferences> {
+        var references: Dictionary<String, FunctionReferences> = [:]
+        for function in silModule.functions {
+            let uses = Uses(function)
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    guard let reference = instruction as? FunctionRefInst else {
+                        continue
+                    }
+
+                    let found = references[reference.function] ?? FunctionReferences()
+                    references[reference.function] = found
+                    found.references.append(reference)
+                    for user in uses.of(reference) {
+                        var lentNone = false
+                        if let apply = user as? ApplyInst {
+                            lentNone = apply.lent.isEmpty
+                        } else if let tryApply = user as? TryApplyInst {
+                            lentNone = tryApply.lent.isEmpty
+                        }
+
+                        var passed = false
+                        for k in 1..<user.operands.count {
+                            if user.operands[k] === reference {
+                                passed = true
+                            }
+                        }
+
+                        let direct = lentNone && user.operands[0] === reference && !passed
+                        found.calls.append(direct ? user : none)
+                    }
+                }
+            }
+        }
+
+        return references
+    }
+
+    static fn candidate(_ function: SilFunction, _ named: Set<String>, _ references: Dictionary<String, FunctionReferences>) -> Bool {
+        if function.blocks.isEmpty || function.isUnspecialised || function.vectorised || function.type.isAsync {
+            return false
+        }
+
+        if let roots = function.resultRoots, roots.count > 0 {
+            return false
+        }
+
+        if named.contains(function.name) {
+            return false
+        }
+
+        guard let found = references[function.name], found.calls.count > 0, found.calls.allSatisfy({ $0 != none }) else {
+            return false
+        }
+
+        return function.entry.arguments.count == function.type.parameters.count
+    }
+
+    /// A struct whose values are SSA values made of its fields: not one held in memory, opaque, or with a deinit.
+    static fn explodable(_ type: SilType) -> Bool {
+        guard let structType = type as? StructType, !structType.isInline, !structType.isNoncopyable, structType.deinitFunction == none, structType.fields.count > 0 else {
+            return false
+        }
+
+        return !SilType.isInMemory(type) && !SilType.isIndirect(type)
+    }
+
+    /// About how many registers a value of the type takes.
+    static fn words(_ type: SilType, _ depth: Int = 0) -> Int {
+        if depth > 8 {
+            return 1
+        }
+
+        if let structure = type as? StructType, !structure.isInline {
+            var sum = 0
+            for field in structure.fields {
+                sum += ExplodeArguments.words(field.type, depth + 1)
+            }
+
+            return sum > 1 ? sum : 1
+        }
+
+        if let tuple = type as? TupleType {
+            var sum = 0
+            for element in tuple.elements {
+                sum += ExplodeArguments.words(element, depth + 1)
+            }
+
+            return sum > 1 ? sum : 1
+        }
+
+        if let enumeration = type as? EnumType {
+            var most = 0
+            for c in enumeration.cases {
+                let payload = c.payload == none ? 0 : ExplodeArguments.words(c.payload!, depth + 1)
+                if payload > most {
+                    most = payload
+                }
+            }
+
+            return 1 + most
+        }
+
+        return 1
+    }
+
+    /// Each struct parameter only read fields of, those fields passed in its place; whether any was.
+    static fn explode(_ function: SilFunction, _ references: FunctionReferences) -> Bool {
+        let entry = function.entry
+        let uses = Uses(function)
+        let type = function.type
+        // For each parameter, the fields passed in its place, or none where it is passed as it is.
+        var plan: Int[>..]?[>..] = []
+        var exploding = false
+        for i in 0..<entry.arguments.count {
+            let parameter = entry.arguments[i]
+            var fields: Int[>..]? = none
+            let users = uses.of(parameter)
+            if !type.isOwned(i) && ExplodeArguments.explodable(parameter.type) && users.allSatisfy({ $0 is StructExtractInst }) {
+                let structure = parameter.type as! StructType
+                var read: Int[>..] = []
+                for user in users {
+                    let field = (user as! StructExtractInst).fieldIndex
+                    if !read.contains(field) {
+                        read.append(field)
+                    }
+                }
+
+                read.sort()
+                var sum = 0
+                for f in read {
+                    sum += ExplodeArguments.words(structure.fields[f].type)
+                }
+
+                if sum < ExplodeArguments.words(structure) {
+                    fields = read
+                    exploding = true
+                }
+            }
+
+            plan.append(fields)
+        }
+
+        if !exploding {
+            return false
+        }
+
+        // The callee: its parameters, the extracts' uses moved to them.
+        var parameters: SilType[>..] = []
+        var owned: Bool[>..] = []
+        let naming = function.parameterNames.count == entry.arguments.count
+        var names: String[>..] = []
+        var arguments: SilArgument[>..] = []
+        var replaced: Dictionary<SilValue, SilValue> = [:]
+        for i in 0..<entry.arguments.count {
+            let parameter = entry.arguments[i]
+            guard let fields = plan[i] else {
+                parameters.append(parameter.type)
+                owned.append(type.isOwned(i))
+                if naming {
+                    names.append(function.parameterNames[i])
+                }
+
+                arguments.append(parameter)
+                continue
+            }
+
+            let structure = parameter.type as! StructType
+            var made: Dictionary<Int, SilArgument> = [:]
+            for f in fields {
+                made[f] = SilArgument(entry, structure.fields[f].type)
+            }
+
+            for field in fields {
+                parameters.append(structure.fields[field].type)
+                owned.append(false)
+                if naming {
+                    names.append("\(function.parameterNames[i]).\(structure.fields[field].name)")
+                }
+
+                arguments.append(made[field]!)
+            }
+
+            for user in uses.of(parameter) {
+                let extract = user as! StructExtractInst
+                replaced[extract] = made[extract.fieldIndex]!
+            }
+        }
+
+        for block in function.blocks {
+            var kept: SilInstruction[>..] = []
+            for instruction in block.instructions {
+                if replaced[instruction] == none {
+                    kept.append(instruction)
+                }
+            }
+
+            block.instructions = kept
+            for instruction in block.instructions {
+                for k in 0..<instruction.operands.count {
+                    if let to = replaced[instruction.operands[k]] {
+                        instruction.setOperand(k, to)
+                    }
+                }
+            }
+        }
+
+        entry.arguments = arguments
+        if naming {
+            function.parameterNames = names
+        }
+
+        let exploded = FunctionType(parameters, type.result, thrown: type.thrown, owned: owned, isAsync: type.isAsync)
+        function.type = exploded
+
+        // Each call: the fields extracted from what it passed, just before it.
+        for reference in references.references {
+            reference.retype(exploded)
+        }
+
+        for found in references.calls {
+            let call = found!
+            let block = call.block!
+            var given: SilValue[>..] = [call.operands[0]]
+            for i in 0..<plan.count {
+                let argument = call.operands[i + 1]
+                guard let fields = plan[i] else {
+                    given.append(argument)
+                    continue
+                }
+
+                var at = SilEdit.indexOf(block.instructions, call)
+                for field in fields {
+                    let extract = SilEdit.placed(StructExtractInst(argument, field), block, call.location)
+                    block.instructions.insert(extract, at: at)
+                    at += 1
+                    given.append(extract)
+                }
+            }
+
+            call.replaceOperands(given)
+        }
+
+        return true
+    }
+}

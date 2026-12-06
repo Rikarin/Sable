@@ -1,12 +1,11 @@
 module Main
 
 // src/Sable.Driver/Pipeline.cs, Compile: a program's files checked, lowered
-// to SIL and through the passes -O0 runs, then to LLVM IR.
+// to SIL and through the passes of its opt-level, then to LLVM IR.
 //
 // TODO(#496): not ported: the library's own bodies checked where the
 // program reaches into it (Library.CheckFor gives no check: the library's
-// files are taken to check cleanly); -O1 and above, whose passes are not
-// ported; '--deny-reflection', exclusivity and overflow
+// files are taken to check cleanly); '--deny-reflection', exclusivity and overflow
 // checks turned off, ARC checks, call profiles and a library's build (no
 // entry point).
 
@@ -20,12 +19,6 @@ import Sable.Syntax
 import Sable.Text
 
 struct Pipeline {
-    /// What ends a line written to standard error, as .NET's
-    /// 'Console.Error.WriteLine' ends it: CRLF on Windows.
-    static fn lineEnd() -> String {
-        return Library.hostOs() == "windows" ? "\r\n" : "\n"
-    }
-
     /// The errors, each formatted against its file, in the program's order
     /// of files, then by place (Pipeline.Formatted): one with no file
     /// against the program's only file, or else by its code alone.
@@ -72,9 +65,9 @@ struct Pipeline {
         return texts
     }
 
-    /// The program lowered to SIL at -O0: the standard library lowered only
+    /// The program lowered to SIL at 'optLevel': the standard library lowered only
     /// where the program reaches it, verified, its unreachable functions
-    /// gone, then the passes -O0 runs. The first file is where the entry
+    /// gone, then the passes of its opt-level. The first file is where the entry
     /// point is looked for. With 'eachPass', the module after lowering and
     /// after each pass; else after the last, unless not 'printing'. The
     /// module too, when it compiled. The errors go to standard error.
@@ -83,7 +76,14 @@ struct Pipeline {
     /// 'debugDirectory'), which at -O0 runs no pass: every local stays in
     /// its slot, where the debug information says it is. The files whose
     /// text it carries are left in 'embedded'.
-    static fn compile(_ given: SourceFile[>..], _ eachPass: Bool, printing: Bool = true, debug: Bool = false) -> (String, SilModule?, Bool) {
+    static fn compile(_ given: SourceFile[>..], _ eachPass: Bool, optLevel: String = "0", printing: Bool = true, debug: Bool = false) -> (String, SilModule?, Bool) {
+        // Lowering for an optimised build ('SilGen.UseOptimised'), until
+        // the compile is done.
+        let optimisedBefore = SilGen.useOptimised(optLevel != "0")
+        defer {
+            _ = SilGen.useOptimised(optimisedBefore)
+        }
+
         let options = given[0].options
         let output = TextBuilder()
         var errors = StandardError()
@@ -92,7 +92,7 @@ struct Pipeline {
         let (program, reported, _) = LibraryGenerators.expand(given)
         if !reported.isEmpty {
             for error in reported {
-                errors.write(error + Pipeline.lineEnd())
+                errors.write("\(error)\(Platform.newline)")
             }
 
             return ("", none, true)
@@ -129,7 +129,7 @@ struct Pipeline {
         }
 
         for error in Pipeline.formatted(checked, program) {
-            errors.write(error + Pipeline.lineEnd())
+            errors.write("\(error)\(Platform.newline)")
             failed = true
         }
 
@@ -146,7 +146,7 @@ struct Pipeline {
 
         let (silModule, diagnostics) = SilGen.lowerByFile(compilation, onDemand: onDemand)
         for error in Pipeline.formatted(diagnostics, program) {
-            errors.write(error + Pipeline.lineEnd())
+            errors.write("\(error)\(Platform.newline)")
             failed = true
         }
 
@@ -157,14 +157,14 @@ struct Pipeline {
         let problems = SilVerifier.verify(silModule)
         if !problems.isEmpty {
             for problem in problems {
-                errors.write("internal error: SIL verification failed: \(problem)" + Pipeline.lineEnd())
+                errors.write("internal error: SIL verification failed: \(problem)\(Platform.newline)")
             }
 
             return ("", none, true)
         }
 
         if silModule.entryPoint == none {
-            errors.write("error: no entry point: mark a function '@main' or name one 'main'" + Pipeline.lineEnd())
+            errors.write("error: no entry point: mark a function '@main' or name one 'main'\(Platform.newline)")
             return ("", none, true)
         }
 
@@ -186,12 +186,12 @@ struct Pipeline {
         }
 
         do {
-            try SilPassManager.run(silModule, SilPassManager.forLevel("0"), eachPass ? { passName, passed in
+            try SilPassManager.run(silModule, SilPassManager.forLevel(optLevel, none), eachPass ? { passName, passed in
                 output.append("// after \(passName)\n")
                 output.append(SilPrinter.print(passed))
             } : none)
         } catch {
-            errors.write("internal error: \(error)" + Pipeline.lineEnd())
+            errors.write("internal error: \(error)\(Platform.newline)")
             return (output.build(), none, true)
         }
 

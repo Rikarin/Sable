@@ -1,0 +1,3158 @@
+module Compiler.SIL
+
+// src/Sable.SIL/Specialise.cs: the Specialise pass, the Specialiser that
+// makes and keeps its copies, and SpecialisedCopy, one copy.
+//
+// The C#'s nested types are top level here: Specialiser.Role is
+// SpecialiserRole, Specialiser.Plan SpecialiserPlan (a 'with' a
+// SpecialiserPlan.changed), Specialiser.Conversion SpecialiserConversion,
+// and SpecialisedCopy's Refused, GenericReference, NaturalClosureValue and
+// ValueAddress are SpecialiseRefused (an error type, thrown by the
+// functions marked 'throws(SpecialiseRefused)' where the C# throws the
+// exception), SpecialisedGenericReference, SpecialisedNaturalClosure and
+// SpecialisedValueAddress. A Conversion's emit is given the conversion
+// itself, where the C#'s closure names the variable it is assigned to.
+//
+// The C#'s '_copies' holds null for a copy refused: here the copies made
+// are 'copies' and the keys refused 'refused'. Its 'out' parameters are a
+// tuple returned ('copyOf'). Renamed for keywords: SpecialisedCopy's
+// '_out' is 'outSlot', '_copy' 'specialised'. Clone takes closures that
+// cannot throw: the operands and targets of an instruction cloned are
+// mapped first ('copyInstruction'), which throws as the C#'s Value and
+// Block would. OpaqueInName, a regular expression in the C#, is scanned
+// by hand ('replaceOpaqueInName').
+
+import Compiler.Symbols
+import Sable.Collections
+import Sable.IO
+
+/// Specialises unspecialised generic code where its types are known
+/// (#297 stage 5, docs/06 §6.2): a call of a '$generic' function whose
+/// metadata and witness tables are constants calls a copy of it made for
+/// those types instead, in which nothing is opaque.
+///
+/// The copy (Specialiser) is the generic body with each '@opaque(T)' — and
+/// each array, optional, tuple and generic type of one — replaced by the
+/// type 'T' is: the views between the two ('opaque_cast',
+/// 'opaque_borrow_as', 'opaque_take_as') are the value itself; a borrowed
+/// value's storage ('opaque_address') read is the value; the metadata
+/// parameters are constants; a witness table's requirement
+/// ('witness_generic:i') is the conformance's witness, called directly and
+/// itself specialised for its 'Self'; associated types are the types the
+/// conformances bind; a value witness is the type's own copy, move or
+/// destroy; a value written out or boxed as an error, the describer's or
+/// eraser's copy for the type; and a result written where the caller said
+/// is returned. A closure the caller reabstracted to the generic
+/// convention is given with its reabstraction copied for the types, and a
+/// slot the caller copied a value into for the call is the value,
+/// borrowed. What is left is code as the specialised lowering writes it,
+/// which the inliner and the passes after it treat as any other.
+///
+/// The calls of the copy are specialised as it is made, so a chain of
+/// generic calls becomes a chain of specialised ones. A function that
+/// cannot be copied — it uses something the copy cannot express for its
+/// types — stays generic, and its callers call it as before; so do the
+/// calls of a generic function whose types are known only at run time.
+///
+/// The cost: one copy for each set of types a function is called with, at
+/// most 'maxCopies'. An optimised build makes every one, as Swift's does; a
+/// build for size ('-Os') makes only those of functions small enough to
+/// inline (Inliner.singleCallerThreshold), or called in a loop, where the
+/// hidden parameters and the indirection cost the most.
+///
+/// 'SABLE_SPECIALISE=0' turns the pass off, to compare the unspecialised
+/// code with and without it.
+public final class Specialise: SilPass {
+    /// The most copies made of one generic function.
+    public static let maxCopies: Int = 64
+
+    let forSize: Bool
+
+    public init(forSize: Bool = false) {
+        self.forSize = forSize
+    }
+
+    public var name: String => "specialise"
+
+    /// Whether the pass runs: unless 'SABLE_SPECIALISE' is '0', 'off' or 'false'.
+    public static var enabled: Bool {
+        get {
+            if let setting = Environment.variable("SABLE_SPECIALISE") {
+                return !(setting == "0" || setting == "off" || setting == "false" || setting == "no")
+            }
+
+            return true
+        }
+    }
+
+    public fn run(_ function: SilFunction) {
+        if let silModule = function.owningModule {
+            Specialiser(silModule, forSize).rewrite(function)
+        }
+    }
+
+    public fn runModule(_ silModule: SilModule) {
+        if !Specialise.enabled || !silModule.functions.contains(where: { $0.isUnspecialised }) {
+            return
+        }
+
+        let specialiser = Specialiser(silModule, forSize)
+        var callers: SilFunction[>..] = []
+        for function in silModule.functions {
+            if !function.isUnspecialised && function.blocks.count > 0 {
+                callers.append(function)
+            }
+        }
+
+        for function in callers {
+            specialiser.rewrite(function)
+        }
+
+        // What no longer has a caller goes: the generic functions every
+        // call of which was specialised. Only those, and only from a whole
+        // program, whose callers are all here.
+        // One a function that stays still names — a witness of a type
+        // nothing makes any more, which the passes after drop — stays too.
+        if silModule.unit == none, let reached = SilPassManager.reachable(silModule) {
+            // Whatever is kept keeps what it names: the pass leaves every
+            // other function, a witness thunk the walk did not reach among
+            // them, and such a thunk may call a generic function.
+            var kept = Set<String>()
+            var pending: String[>..] = []
+            for function in silModule.functions {
+                if !function.isUnspecialised || reached.contains(function.name) {
+                    if kept.insert(function.name) {
+                        pending.append(function.name)
+                    }
+                }
+            }
+
+            while !pending.isEmpty {
+                let name = pending.removeLast()
+                guard let function = silModule.find(name) else {
+                    continue
+                }
+
+                for block in function.blocks {
+                    for instruction in block.instructions {
+                        if let reference = instruction as? FunctionRefInst, kept.insert(reference.function) {
+                            pending.append(reference.function)
+                        }
+                    }
+                }
+            }
+
+            _ = silModule.removeAll({ !kept.contains($0.name) })
+        }
+    }
+}
+
+/// What a parameter of a generic function is.
+enum SpecialiserRole {
+    Value
+
+    /// The address its result is written to, which the copy returns instead.
+    Out
+
+    Metadata
+    Table
+}
+
+/// A call of a generic function, with its types: the copy it calls, by 'key'.
+final class SpecialiserPlan {
+    let generic: SilFunction
+    let roles: SpecialiserRole[>..]
+    let types: Dictionary<String, SilType>
+    let tables: SilWitnessTable[>..]
+    let key: String
+
+    /// The closure parameters the copy takes as the caller made them,
+    /// before their reabstraction to the generic convention — a result
+    /// returned rather than written where the caller says — by index.
+    var natural: Dictionary<Int, ThickFunctionType> = [:]
+
+    init(_ generic: SilFunction, _ roles: SpecialiserRole[>..], _ types: Dictionary<String, SilType>, _ tables: SilWitnessTable[>..], _ key: String) {
+        self.generic = generic
+        self.roles = roles
+        self.types = types
+        self.tables = tables
+        self.key = key
+    }
+
+    /// The C#'s 'plan with { Key = …, Natural = … }'.
+    fn changed(key: String, natural: Dictionary<Int, ThickFunctionType>) -> SpecialiserPlan {
+        let made = SpecialiserPlan(generic, roles, types, tables, key)
+        made.natural = natural
+        return made
+    }
+
+    fn has(_ role: SpecialiserRole) -> Bool => roles.contains(where: { $0 == role })
+}
+
+/// Why a copy cannot be made: the C#'s SpecialisedCopy.Refused.
+struct SpecialiseRefused: Error {
+    let why: String
+
+    init(_ why: String) {
+        self.why = why
+    }
+
+    fn description() -> String {
+        return why
+    }
+}
+
+/// How an argument is passed as the type the copy takes: made before the
+/// call, and ended after it.
+final class SpecialiserConversion {
+    let emitter: (SilFunction, SpecialiserConversion) -> SilValue
+    var ends: SilInstruction[>..] = []
+
+    init(_ emit: @escaping (SilFunction, SpecialiserConversion) -> SilValue) {
+        emitter = emit
+    }
+
+    fn emit(_ function: SilFunction) -> SilValue => emitter(function, self)
+
+    /// Inserts the ends at 'at', and gives where the next goes.
+    fn after(_ block: SilBlock, _ at: Int) -> Int {
+        var next = at
+        for end in ends {
+            end.block = block
+            block.instructions.insert(end, at: next)
+            next += 1
+        }
+
+        return next
+    }
+}
+
+/// Makes and keeps the specialised copies of a module's generic functions (Specialise).
+final class Specialiser {
+    let silModule: SilModule
+    let forSize: Bool
+
+    /// Each copy by its generic function and types; 'refused' those that could not be made.
+    var copies: Dictionary<String, SilFunction> = [:]
+    var refused = Set<String>()
+
+    var copiesOf: Dictionary<String, Int> = [:]
+
+    /// The copies made, in order: what is taken back with one that fails.
+    var made: (key: String, copy: SilFunction, generic: String)[>..] = []
+
+    init(_ silModule: SilModule, _ forSize: Bool) {
+        self.silModule = silModule
+        self.forSize = forSize
+    }
+
+    /// Each parameter's role, or none for a function the copy cannot be made of.
+    static fn roles(_ function: SilFunction) -> SpecialiserRole[>..]? {
+        let parameters = function.type.parameters
+        if function.blocks.count == 0 || function.entry.arguments.count != parameters.count {
+            return none
+        }
+
+        var roles: SpecialiserRole[>..] = []
+        for i in 0..<parameters.count {
+            let name = i < function.parameterNames.count ? function.parameterNames[i] : ""
+            if name.hasPrefix("$metadata.") {
+                roles.append(.Metadata)
+            } else if name.hasPrefix("$witnesses.") {
+                roles.append(.Table)
+            } else if name == "$out" && function.type.thrown == none && function.type.result == SilType.unit && parameters[i] is AddressType {
+                roles.append(.Out)
+            } else {
+                roles.append(.Value)
+            }
+        }
+
+        return roles
+    }
+
+    /// The type parameter a '$metadata.' parameter's name names.
+    static fn metadataParameter(_ name: String) -> String => name.slice(from: "$metadata.".count, to: name.count)
+
+    /// What a call of the generic function with these arguments specialises it for; none when its types are not known here.
+    fn planCall(_ generic: SilFunction, _ arguments: SilValue[>..]) -> SpecialiserPlan? {
+        guard let roles = Specialiser.roles(generic), roles.count == arguments.count else {
+            return none
+        }
+
+        var types: Dictionary<String, SilType> = [:]
+        var tables: SilWitnessTable[>..] = []
+        var key = generic.name + "<"
+        for i in 0..<roles.count {
+            match roles[i] {
+                case .Metadata => {
+                    guard let type = knownType(arguments[i]) else {
+                        return none
+                    }
+
+                    types[Specialiser.metadataParameter(generic.parameterNames[i])] = type
+                    key += type.description + ","
+                }
+                case .Table => {
+                    guard let table = knownTable(arguments[i]) else {
+                        return none
+                    }
+
+                    tables.append(table)
+                    key += "\(table.conformer.description):\(table.protocolName),"
+                }
+                default => { }
+            }
+        }
+
+        return SpecialiserPlan(generic, roles, types, tables, key + ">")
+    }
+
+    /// The type a metadata value is known to be, here, as a value of it is
+    /// held: a '@flags' enum's, its integer (FlagsType.stored).
+    fn knownMetadata(_ value: SilValue) -> SilType? {
+        if let type = knownType(value) {
+            return FlagsType.stored(type)
+        }
+
+        return none
+    }
+
+    /// The type a metadata value is known to be, here — a constant, or one made from constants — a '@flags' enum's its own.
+    fn knownType(_ value: SilValue) -> SilType? {
+        if let metadata = value as? MetadataInst, !SilType.mentionsOpaque(metadata.described) {
+            return metadata.described
+        }
+
+        guard let builtin = value as? BuiltinInst, builtin.operands.count == 1 else {
+            return none
+        }
+
+        if builtin.name == "metadata_array" {
+            if let known = knownType(builtin.operands[0]) {
+                return ArrayType(known)
+            }
+
+            return none
+        }
+
+        if builtin.name.hasPrefix("witness_associated:") {
+            guard let known = knownTable(builtin.operands[0]) else {
+                return none
+            }
+
+            let index = SilInterpreter.parseInteger(builtin.name.slice(from: "witness_associated:".count, to: builtin.name.count))!
+            return index < known.associatedTypes.count ? known.associatedTypes[index].type : none
+        }
+
+        return none
+    }
+
+    /// The witness table a value is known to be, here: the table of a known type's conformance this module made.
+    fn knownTable(_ value: SilValue) -> SilWitnessTable? {
+        guard let builtin = value as? BuiltinInst, builtin.operands.count == 1 else {
+            return none
+        }
+
+        let name = builtin.name
+        let operand = builtin.operands[0]
+        if name.hasPrefix("witness_table_known:") || name.hasPrefix("witness_table:") {
+            if let type = knownType(operand), let colon = name.indexOf(character: ':') {
+                return silModule.findWitnessTable(type, name.slice(from: colon + 1, to: name.count))
+            }
+
+            return none
+        }
+
+        if name.hasPrefix("witness_base:"), let refining = knownTable(operand) {
+            let index = SilInterpreter.parseInteger(name.slice(from: "witness_base:".count, to: name.count))!
+            return index < refining.bases.count ? silModule.findWitnessTable(refining.conformer, refining.bases[index]) : none
+        }
+
+        return none
+    }
+
+    /// The copy a call specialises its callee to; none when it is not made (refused, too many, or not worth it in a build for size).
+    fn copyFor(_ plan: SpecialiserPlan, hot: Bool) -> SilFunction? {
+        if refused.contains(plan.key) {
+            return none
+        }
+
+        if let known = copies[plan.key] {
+            return known
+        }
+
+        if (copiesOf[plan.generic.name] ?? 0) >= Specialise.maxCopies
+            || forSize && !hot && Inliner.cost(plan.generic, Inliner.singleCallerThreshold) > Inliner.singleCallerThreshold {
+            return none
+        }
+
+        if let endless = endless(plan) {
+            if Environment.variable("SABLE_SPECIALISE_TRACE") != none {
+                var standardError = StandardError()
+                standardError.write("not specialised \(plan.key): \(endless)\n")
+            }
+
+            return none
+        }
+
+        let start = made.count
+        let cloner = SpecialisedCopy(self, plan)
+        guard let copy = cloner.shell() else {
+            _ = refused.insert(plan.key)
+            return none
+        }
+
+        copies[plan.key] = copy
+        made.append((key: plan.key, copy: copy, generic: plan.generic.name))
+        copiesOf[plan.generic.name] = (copiesOf[plan.generic.name] ?? 0) + 1
+        _ = silModule.add(copy)
+        filling.append(plan)
+        let filled = cloner.fill()
+        _ = filling.removeLast()
+
+        if !filled {
+            // Taken back with every copy made for it, which may call it.
+            var kept: (key: String, copy: SilFunction, generic: String)[>..] = []
+            for i in 0..<made.count {
+                let entry = made[i]
+                if i < start {
+                    kept.append(entry)
+                    continue
+                }
+
+                _ = copies.remove(entry.key)
+                _ = silModule.removeAll({ $0 === entry.copy })
+                copiesOf[entry.generic] = (copiesOf[entry.generic] ?? 0) - 1
+            }
+
+            made = kept
+            _ = copies.remove(plan.key)
+            _ = refused.insert(plan.key)
+            return none
+        }
+
+        return copy
+    }
+
+    /// The copies being filled, outermost first: those whose calls are specialised as they are made.
+    var filling: SpecialiserPlan[>..] = []
+
+    /// Why a copy would be one of an endless series, or none: polymorphic
+    /// recursion, as 'SilGen.endlessInstances' finds it in a specialised
+    /// build — a copy being filled of the same function calls it, directly
+    /// or through others, with a type built from its own, as
+    /// 'deep((x, x), n - 1)' in 'deep<T>' does. Each copy would ask for a
+    /// larger one; with the types doubling, their names would outgrow
+    /// memory long before 'Specialise.maxCopies'. The copy that asks is not
+    /// made, so its caller calls the generic function, which serves every
+    /// type.
+    fn endless(_ plan: SpecialiserPlan) -> String? {
+        for outer in filling {
+            if outer.generic !== plan.generic {
+                continue
+            }
+
+            for (parameter, after) in plan.types {
+                if let before = outer.types[parameter], Specialiser.grows(before, after) {
+                    return "\(parameter) = \(before.description) leads to \(parameter) = \(after.description), a larger type again, without end"
+                }
+            }
+
+            let count = outer.tables.count < plan.tables.count ? outer.tables.count : plan.tables.count
+            for i in 0..<count {
+                if Specialiser.grows(outer.tables[i].conformer, plan.tables[i].conformer) {
+                    return "\(outer.tables[i].conformer.description): \(outer.tables[i].protocolName) leads to \(plan.tables[i].conformer.description), a larger type again, without end"
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// True when 'after' is made of 'before' and more.
+    static fn grows(_ before: SilType, _ after: SilType) -> Bool {
+        let part = before.description
+        return after.description != part && Specialiser.occurs(part, after)
+    }
+
+    /// True when the type written 'part' is 'type', or one of the types it is made of.
+    static fn occurs(_ part: String, _ type: SilType) -> Bool {
+        if type.description == part {
+            return true
+        }
+
+        if let nominal = type as? NominalType {
+            return nominal.typeArguments.contains(where: { Specialiser.occurs(part, $0) })
+        }
+
+        if let array = type as? ArrayType {
+            return Specialiser.occurs(part, array.element)
+        }
+
+        if let slice = type as? SliceType {
+            return Specialiser.occurs(part, slice.element)
+        }
+
+        if let array = type as? FixedArrayType {
+            return Specialiser.occurs(part, array.element)
+        }
+
+        if let array = type as? InlineArrayType {
+            return Specialiser.occurs(part, array.element)
+        }
+
+        if let address = type as? AddressType {
+            return Specialiser.occurs(part, address.pointee)
+        }
+
+        if let tuple = type as? TupleType {
+            return tuple.elements.contains(where: { Specialiser.occurs(part, $0) })
+        }
+
+        if let function = type as? ThickFunctionType {
+            return Specialiser.occurs(part, function.signature)
+        }
+
+        if let function = type as? FunctionType {
+            if function.parameters.contains(where: { Specialiser.occurs(part, $0) }) || Specialiser.occurs(part, function.result) {
+                return true
+            }
+
+            if let thrown = function.thrown {
+                return Specialiser.occurs(part, thrown)
+            }
+
+            return false
+        }
+
+        return false
+    }
+
+    /// A name for a new function, not yet taken.
+    fn freshName(_ name: String) -> String {
+        if silModule.find(name) == none {
+            return name
+        }
+
+        var i = 2
+        while true {
+            if silModule.find("\(name)$\(i)") == none {
+                return "\(name)$\(i)"
+            }
+
+            i += 1
+        }
+    }
+
+    /// A copy of a function that is not generic but takes values of opaque
+    /// types — a closure's reabstraction to the generic convention, made
+    /// where the types are known — for the closure type the copy that is
+    /// given it takes: its opaque types the types they are there.
+    fn thunkFor(_ name: String, _ wanted: ThickFunctionType) -> SilFunction? {
+        guard let thunk = silModule.find(name), !thunk.isUnspecialised, let roles = Specialiser.roles(thunk), !roles.contains(where: { $0 != .Value }) else {
+            return none
+        }
+
+        var types: Dictionary<String, SilType> = [:]
+        if !Specialiser.unify(thunk.type, wanted.implementation, &types) {
+            return none
+        }
+
+        var names: String[>..] = []
+        for (key, _) in types {
+            names.append(key)
+        }
+
+        names.sort()
+        var bound: String[>..] = []
+        for key in names {
+            bound.append("\(key)=\(types[key]!.description)")
+        }
+
+        let key = "\(name)<\(bound.joined(separator: ","))>"
+        if let copy = copyFor(SpecialiserPlan(thunk, roles, types, [], key), hot: true), copy.type.description == wanted.implementation.description {
+            return copy
+        }
+
+        return none
+    }
+
+    /// Binds each opaque type in a type to what is in its place in another; false where the two differ otherwise.
+    static fn unify(_ generic: SilType, _ known: SilType, _ types: inout Dictionary<String, SilType>) -> Bool {
+        if !SilType.mentionsOpaque(generic) {
+            return generic == known
+        }
+
+        if let opaque = generic as? OpaqueType {
+            if let bound = types[opaque.name] {
+                return bound == known
+            }
+
+            types[opaque.name] = known
+            return !SilType.mentionsOpaque(known)
+        }
+
+        if let a = generic as? ArrayType, let b = known as? ArrayType {
+            return Specialiser.unify(a.element, b.element, &types)
+        }
+
+        if let a = generic as? SliceType, let b = known as? SliceType {
+            return Specialiser.unify(a.element, b.element, &types)
+        }
+
+        if let a = generic as? AddressType, let b = known as? AddressType {
+            return Specialiser.unify(a.pointee, b.pointee, &types)
+        }
+
+        if let a = generic as? TupleType, let b = known as? TupleType {
+            if a.elements.count != b.elements.count {
+                return false
+            }
+
+            for i in 0..<a.elements.count {
+                if !Specialiser.unify(a.elements[i], b.elements[i], &types) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        if let a = generic as? ThickFunctionType, let b = known as? ThickFunctionType {
+            return Specialiser.unify(a.signature, b.signature, &types)
+        }
+
+        if let a = generic as? FunctionType, let b = known as? FunctionType {
+            if a.parameters.count != b.parameters.count || a.isAsync != b.isAsync || a.owned.count != b.owned.count {
+                return false
+            }
+
+            for i in 0..<a.owned.count {
+                if a.owned[i] != b.owned[i] {
+                    return false
+                }
+            }
+
+            for i in 0..<a.parameters.count {
+                if !Specialiser.unify(a.parameters[i], b.parameters[i], &types) {
+                    return false
+                }
+            }
+
+            if !Specialiser.unify(a.result, b.result, &types) {
+                return false
+            }
+
+            if let aThrown = a.thrown {
+                if let bThrown = b.thrown {
+                    return Specialiser.unify(aThrown, bThrown, &types)
+                }
+
+                return false
+            }
+
+            return b.thrown == none
+        }
+
+        // A generic type of opaque types, by name: the copy checks the name it has once they are bound.
+        return generic is NominalType && known is NominalType
+    }
+
+    // ---- Calls from code that knows the types --------------------------------
+
+    /// The reabstracted closures the call being rewritten is given as they were made ('convert'), whose reabstractions then go.
+    var unwrapped: PartialApplyInst[>..] = []
+
+    /// Makes each call of a generic function in the function whose types it knows a call of the copy for them.
+    public fn rewrite(_ function: SilFunction) {
+        var changed = false
+        for block in function.blocks {
+            var calls: SilInstruction[>..] = []
+            for instruction in block.instructions {
+                if instruction is ApplyInst || instruction is TryApplyInst {
+                    calls.append(instruction)
+                }
+            }
+
+            for call in calls {
+                guard let reference = call.operands[0] as? FunctionRefInst, let generic = silModule.find(reference.function), generic.isUnspecialised else {
+                    continue
+                }
+
+                var arguments: SilValue[>..] = []
+                for i in 1..<call.operands.count {
+                    arguments.append(call.operands[i])
+                }
+
+                guard let plan = planCall(generic, arguments) else {
+                    continue
+                }
+
+                if call is TryApplyInst && plan.has(.Out) {
+                    continue
+                }
+
+                unwrapped = []
+                let hot = Specialiser.inLoop(call.block!)
+                let natural = Specialiser.naturals(function, call, plan)
+                var reabstracted: PartialApplyInst[>..] = []
+                for (i, _) in natural {
+                    reabstracted.append(call.operands[i + 1] as! PartialApplyInst)
+                }
+
+                if natural.count > 0 {
+                    var naturals: String[>..] = []
+                    for (i, type) in natural {
+                        naturals.append("\(i)=\(type.description)")
+                    }
+
+                    if let direct = copyFor(plan.changed(key: "\(plan.key)|\(naturals.joined(separator: ","))", natural: natural), hot: hot),
+                        callCopy(function, call, plan.changed(key: plan.key, natural: natural), direct) {
+                        for closure in reabstracted {
+                            Specialiser.dropReabstraction(function, closure)
+                        }
+
+                        changed = true
+                        continue
+                    }
+                }
+
+                guard let copy = copyFor(plan, hot: hot), callCopy(function, call, plan, copy) else {
+                    continue
+                }
+
+                for closure in unwrapped {
+                    Specialiser.dropReabstraction(function, closure)
+                }
+
+                changed = true
+            }
+        }
+
+        if changed {
+            Specialiser.removeDeadViews(function)
+            Specialiser.forwardCopiedSlots(function)
+        }
+    }
+
+    /// Removes every instruction in the set from every block of the function.
+    static fn removeEach(_ function: SilFunction, _ gone: Set<SilValue>) {
+        for block in function.blocks {
+            _ = Specialiser.removeEach(block, gone)
+        }
+    }
+
+    /// Removes every instruction in the set from the block: how many.
+    static fn removeEach(_ block: SilBlock, _ gone: Set<SilValue>) -> Int {
+        var kept: SilInstruction[>..] = []
+        for instruction in block.instructions {
+            if !gone.contains(instruction) {
+                kept.append(instruction)
+            }
+        }
+
+        let removed = block.instructions.count - kept.count
+        if removed > 0 {
+            block.instructions = kept
+        }
+
+        return removed
+    }
+
+    /// A slot a call of generic code was given a copy of a value in —
+    /// 'store (copy_value x) to [init] s', or a 'load [copy]' of a local's
+    /// slot stored there — borrowed from within the block, then destroyed,
+    /// which the copy it now calls borrows as it is: each borrow from the
+    /// slot is a borrow of the value, which outlives them, or of the local,
+    /// which nothing changes meanwhile; and the copy and the slot go.
+    static fn forwardCopiedSlots(_ function: SilFunction) {
+        Specialiser.forwardUnmanagedSlots(function)
+        var uses = Uses(function)
+        for block in function.blocks {
+            var slots: AllocStackInst[>..] = []
+            for instruction in block.instructions {
+                if let slot = instruction as? AllocStackInst, !slot.unmanaged, !slot.elementType.isTrivial {
+                    slots.append(slot)
+                }
+            }
+
+            for slot in slots {
+                let users = uses.of(slot)
+                var stores = 0
+                var firstStore: SilInstruction? = none
+                var others = false
+                for user in users {
+                    if user is StoreInst {
+                        stores += 1
+                        if firstStore == none {
+                            firstStore = user
+                        }
+                    } else if !(user is LoadBorrowInst || user is DestroyAddrInst || user is DeallocStackInst) {
+                        others = true
+                    }
+                }
+
+                guard stores == 1, let store = firstStore as? StoreInst, store.kind == .Init, store.address === slot, let copied = store.value as? SilInstruction,
+                    uses.of(store.value).count == 1, !others else {
+                    continue
+                }
+
+                let at = store.block!
+                var borrows: LoadBorrowInst[>..] = []
+                for user in users {
+                    if let borrow = user as? LoadBorrowInst {
+                        borrows.append(borrow)
+                    }
+                }
+
+                var ends: SilInstruction[>..] = []
+                for borrow in borrows {
+                    for user in uses.of(borrow) {
+                        if user is EndBorrowInst {
+                            ends.append(user)
+                        }
+                    }
+                }
+
+                let position: (SilInstruction) -> Int = { SilEdit.indexOf(at.instructions, $0) }
+                if borrows.isEmpty || ends.isEmpty {
+                    continue
+                }
+
+                var lastEnd = position(ends[0])
+                for end in ends {
+                    let p = position(end)
+                    if p > lastEnd {
+                        lastEnd = p
+                    }
+                }
+
+                var fits = true
+                for borrow in borrows {
+                    if !SilEdit.same(borrow.block, at) || position(borrow) < position(store) {
+                        fits = false
+                    }
+                }
+
+                for end in ends {
+                    if !SilEdit.same(end.block, at) {
+                        fits = false
+                    }
+                }
+
+                if fits {
+                    for borrow in borrows {
+                        for user in uses.of(borrow) {
+                            if !SilEdit.same(user.block, at) || position(user) > lastEnd {
+                                fits = false
+                            }
+                        }
+                    }
+                }
+
+                if !fits {
+                    continue
+                }
+
+                let last = lastEnd
+                var value: SilValue
+                var keep = false
+                if let copy = copied as? CopyValueInst {
+                    let original = copy.value
+                    // The value must be borrowed for longer: a parameter, borrowed for the whole call,
+                    // a borrow in this block ended after them, or a copy destroyed here after them and taken by nothing else.
+                    var outlives = false
+                    if let argument = original as? SilArgument {
+                        outlives = argument.block === function.entry
+                    } else if let outer = original as? LoadBorrowInst {
+                        var outerEnds: SilInstruction[>..] = []
+                        for user in uses.of(outer) {
+                            if user is EndBorrowInst {
+                                outerEnds.append(user)
+                            }
+                        }
+
+                        outlives = outerEnds.count > 0 && !outerEnds.contains(where: { !SilEdit.same($0.block, at) || position($0) <= last })
+                    } else if let owned = original as? LoadInst, owned.kind == .Copy {
+                        var consumers: SilInstruction[>..] = []
+                        for user in uses.of(owned) {
+                            if Uses.consumes(user, owned) {
+                                consumers.append(user)
+                            }
+                        }
+
+                        if consumers.count == 1, let destroy = consumers[0] as? DestroyValueInst {
+                            outlives = SilEdit.same(destroy.block, at) && position(destroy) > last
+                        }
+                    }
+
+                    if !outlives {
+                        continue
+                    }
+
+                    value = original
+                } else if !Specialiser.isCopyOfSlot(copied) {
+                    // A value made to be stored there, destroyed with the slot in this block: the value, destroyed there.
+                    var destroys: SilInstruction[>..] = []
+                    for user in users {
+                        if user is DestroyAddrInst && SilEdit.same(user.block, at) {
+                            destroys.append(user)
+                        }
+                    }
+
+                    if !SilEdit.same(copied.block, at) || destroys.count != 1 || position(destroys[0]) < last {
+                        continue
+                    }
+
+                    let destroy = destroys[0]
+                    at.instructions.insert(SilEdit.placed(DestroyValueInst(copied), at, destroy.location), at: position(destroy))
+                    value = copied
+                    keep = true
+                } else {
+                    // A local's slot nothing names from the copy until the last borrow ends: borrowed there instead.
+                    let local = (copied as! LoadInst).address
+                    if !SilEdit.same(copied.block, at) {
+                        continue
+                    }
+
+                    var named = false
+                    let from = position(copied) + 1
+                    var i = from
+                    while i < at.instructions.count && i < from + (last - position(copied)) {
+                        if SilEdit.holds(at.instructions[i].operands, local) {
+                            named = true
+                        }
+
+                        i += 1
+                    }
+
+                    if named {
+                        continue
+                    }
+
+                    let borrowed = SilEdit.placed(LoadBorrowInst(local), at, copied.location)
+                    at.instructions.insert(borrowed, at: position(copied))
+                    at.instructions.insert(SilEdit.placed(EndBorrowInst(borrowed), at, at.instructions[last + 1].location), at: last + 2)
+                    value = borrowed
+                }
+
+                for borrow in borrows {
+                    Uses.replace(function, borrow, value)
+                }
+
+                var gone = Set<SilValue>()
+                for borrow in borrows {
+                    _ = gone.insert(borrow)
+                }
+
+                for end in ends {
+                    _ = gone.insert(end)
+                }
+
+                _ = gone.insert(store)
+                _ = gone.insert(slot)
+                for user in users {
+                    if user is DestroyAddrInst || user is DeallocStackInst {
+                        _ = gone.insert(user)
+                    }
+                }
+
+                if !keep {
+                    _ = gone.insert(copied)
+                }
+
+                Specialiser.removeEach(function, gone)
+                uses = Uses(function)
+            }
+        }
+    }
+
+    /// The C#'s 'LoadInst { Kind: LoadKind.Copy, Address: AllocStackInst }'.
+    static fn isCopyOfSlot(_ instruction: SilInstruction) -> Bool {
+        if let load = instruction as? LoadInst, load.kind == .Copy, load.address is AllocStackInst {
+            return true
+        }
+
+        return false
+    }
+
+    /// A slot that holds, unmanaged, the one value stored in it — a
+    /// witness's 'self', which its caller keeps alive — and is only
+    /// borrowed from: each borrow is the value, and the slot goes.
+    static fn forwardUnmanagedSlots(_ function: SilFunction) {
+        let uses = Uses(function)
+        var gone = Set<SilValue>()
+        var slots: AllocStackInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let slot = instruction as? AllocStackInst, slot.unmanaged {
+                    slots.append(slot)
+                }
+            }
+        }
+
+        for slot in slots {
+            let users = uses.of(slot)
+            var stores: StoreInst[>..] = []
+            var others = false
+            for user in users {
+                if let store = user as? StoreInst {
+                    stores.append(store)
+                } else if !(user is LoadBorrowInst || user is DeallocStackInst) {
+                    others = true
+                }
+            }
+
+            guard stores.count == 1, stores[0].kind == .Init, stores[0].address === slot, !others else {
+                continue
+            }
+
+            let store = stores[0]
+
+            // The value is the one stored where the slot is made, before anything borrows it.
+            var borrows: LoadBorrowInst[>..] = []
+            for user in users {
+                if let borrow = user as? LoadBorrowInst {
+                    borrows.append(borrow)
+                }
+            }
+
+            let storeBlock = store.block!
+            if !SilEdit.same(store.block, slot.block) {
+                continue
+            }
+
+            var borrowedBefore = false
+            var elsewhere = false
+            for borrow in borrows {
+                if SilEdit.same(borrow.block, storeBlock) && SilEdit.indexOf(storeBlock.instructions, borrow) < SilEdit.indexOf(storeBlock.instructions, store) {
+                    borrowedBefore = true
+                }
+
+                if !SilEdit.same(borrow.block, storeBlock) {
+                    elsewhere = true
+                }
+            }
+
+            var atEntry = false
+            if let given = store.value as? SilArgument {
+                atEntry = given.block === function.entry
+            } else if let defined = store.value as? SilInstruction {
+                atEntry = SilEdit.same(defined.block, function.entry)
+            }
+
+            if borrowedBefore || !atEntry && elsewhere {
+                continue
+            }
+
+            for borrow in borrows {
+                for user in uses.of(borrow) {
+                    if user is EndBorrowInst {
+                        _ = gone.insert(user)
+                    }
+                }
+
+                Uses.replace(function, borrow, store.value)
+                _ = gone.insert(borrow)
+            }
+
+            _ = gone.insert(store)
+            _ = gone.insert(slot)
+            for user in users {
+                if user is DeallocStackInst {
+                    _ = gone.insert(user)
+                }
+            }
+        }
+
+        if gone.count > 0 {
+            Specialiser.removeEach(function, gone)
+        }
+    }
+
+    /// The closure arguments of a call that the caller reabstracted to the
+    /// generic convention, writing their result where they are told, from
+    /// closures that return it ('$reabstract$', its context's 'function' a
+    /// copy of the closure): by index, the closure's own type.
+    static fn naturals(_ function: SilFunction, _ call: SilInstruction, _ plan: SpecialiserPlan) -> Dictionary<Int, ThickFunctionType> {
+        var natural: Dictionary<Int, ThickFunctionType> = [:]
+        for i in 0..<plan.roles.count {
+            guard plan.roles[i] == .Value, let closure = call.operands[i + 1] as? PartialApplyInst, let context = closure.context as? AllocRefInst else {
+                continue
+            }
+
+            let generic = closure.thickType.signature
+            guard generic.result == SilType.unit, let last = generic.parameters.last, let written = last as? AddressType, SilType.isIndirect(written.pointee) else {
+                continue
+            }
+
+            guard let reabstracted = Specialiser.reabstracted(function, context), let original = reabstracted.type as? ThickFunctionType else {
+                continue
+            }
+
+            if original.signature.result != SilType.unit && original.signature.parameters.count == generic.parameters.count - 1 {
+                natural[i] = original
+            }
+        }
+
+        return natural
+    }
+
+    /// The instructions of the function that take the value as an operand, in order.
+    static fn usersOf(_ function: SilFunction, _ value: SilValue) -> SilInstruction[>..] {
+        var users: SilInstruction[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if SilEdit.holds(instruction.operands, value) {
+                    users.append(instruction)
+                }
+            }
+        }
+
+        return users
+    }
+
+    /// The C#'s 'BuiltinInst { Name: name }'.
+    static fn isBuiltin(_ instruction: SilInstruction, _ name: String) -> Bool {
+        if let builtin = instruction as? BuiltinInst {
+            return builtin.name == name
+        }
+
+        return false
+    }
+
+    /// A reabstraction nothing calls any more, only destroys: gone, with
+    /// its context and the copy of the closure it held, so that what calls
+    /// the closure sees the closure itself.
+    static fn dropReabstraction(_ function: SilFunction, _ closure: PartialApplyInst) {
+        guard let context = closure.context as? AllocRefInst else {
+            return
+        }
+
+        let closureUsers = Specialiser.usersOf(function, closure)
+        if closureUsers.contains(where: { !($0 is DestroyValueInst) }) {
+            return
+        }
+
+        let contextUsers = Specialiser.usersOf(function, context)
+        var field: SilInstruction[>..] = []
+        for user in contextUsers {
+            if user is RefElementAddrInst {
+                field.append(user)
+            }
+        }
+
+        guard field.count == 1 else {
+            return
+        }
+
+        let address = field[0]
+        if contextUsers.contains(where: { $0 !== closure && $0 !== address && !Specialiser.isBuiltin($0, "share_into") }) {
+            return
+        }
+
+        let addressUsers = Specialiser.usersOf(function, address)
+        var stored: SilInstruction[>..] = []
+        for user in addressUsers {
+            if let marker = user as? BuiltinInst, SharedStorage.isMarker(marker.name) {
+                continue
+            }
+
+            stored.append(user)
+        }
+
+        guard stored.count == 1, let store = stored[0] as? StoreInst, let held = store.value as? SilInstruction else {
+            return
+        }
+
+        if Specialiser.usersOf(function, held).contains(where: { $0 !== store && !Specialiser.isBuiltin($0, "share_into") && held is CopyValueInst }) {
+            return
+        }
+
+        // The closure the context held: a copy of it goes; one moved in is destroyed where it was.
+        var gone = Set<SilValue>()
+        _ = gone.insert(closure)
+        _ = gone.insert(context)
+        _ = gone.insert(address)
+        _ = gone.insert(store)
+        for user in closureUsers {
+            _ = gone.insert(user)
+        }
+
+        for user in contextUsers {
+            if user is BuiltinInst {
+                _ = gone.insert(user)
+            }
+        }
+
+        for user in addressUsers {
+            if user is BuiltinInst {
+                _ = gone.insert(user)
+            }
+        }
+
+        if held is CopyValueInst {
+            _ = gone.insert(held)
+        } else {
+            let storeBlock = store.block!
+            storeBlock.instructions.insert(SilEdit.placed(DestroyValueInst(held), storeBlock, store.location), at: SilEdit.indexOf(storeBlock.instructions, store))
+        }
+
+        Specialiser.removeEach(function, gone)
+    }
+
+    /// The closure a reabstraction's context was given a copy of, or none.
+    static fn reabstracted(_ function: SilFunction, _ context: AllocRefInst) -> SilValue? {
+        let fields = context.classType.fields
+        guard fields.count == 1, fields[0].name == "function", fields[0].type is ThickFunctionType else {
+            return none
+        }
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let store = instruction as? StoreInst, let field = store.address as? RefElementAddrInst, field.fieldIndex == 0, field.reference === context {
+                    if let copy = store.value as? CopyValueInst {
+                        return copy.value
+                    }
+
+                    return store.value
+                }
+            }
+        }
+
+        return none
+    }
+
+    static fn inLoop(_ block: SilBlock) -> Bool {
+        var seen = Set<SilBlock>()
+        var pending: SilBlock[>..] = block.successors
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            if next === block {
+                return true
+            }
+
+            if seen.insert(next) {
+                for successor in next.successors {
+                    pending.append(successor)
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Replaces a call of a generic function with one of its copy: each
+    /// argument passed as the type it is, the metadata and tables left out,
+    /// and a result the copy returns stored where the call was to write it.
+    /// False, having changed nothing, when an argument cannot be seen as its
+    /// type here.
+    fn callCopy(_ function: SilFunction, _ call: SilInstruction, _ plan: SpecialiserPlan, _ copy: SilFunction) -> Bool {
+        var arguments: SilValue[>..] = []
+        for i in 1..<call.operands.count {
+            arguments.append(call.operands[i])
+        }
+
+        let parameters = copy.type.parameters
+        var conversions: SpecialiserConversion[>..] = []
+        var outAddress: SilValue? = none
+        var p = 0
+        for i in 0..<arguments.count {
+            match plan.roles[i] {
+                case .Value => {
+                    if plan.natural[i] != none {
+                        conversions.append(Specialiser.naturalClosure(function, arguments[i] as! PartialApplyInst))
+                        p += 1
+                    } else {
+                        guard let conversion = convert(function, arguments[i], parameters[p], copy.type.isOwned(p), call) else {
+                            return false
+                        }
+
+                        conversions.append(conversion)
+                        p += 1
+                    }
+                }
+                case .Out => {
+                    guard let address = convert(function, arguments[i], SilType.address(copy.type.result), false, call) else {
+                        return false
+                    }
+
+                    conversions.append(address)
+                    outAddress = arguments[i]
+                }
+                default => { }
+            }
+        }
+
+        // A result of a type the call's users see opaque — an array of a type parameter's values — is seen so again.
+        var resultType = SilType.unit
+        if let apply = call as? ApplyInst {
+            resultType = apply.type
+        } else if let tryApply = call as? TryApplyInst {
+            resultType = tryApply.resultType
+        }
+
+        if let tryApply = call as? TryApplyInst, tryApply.error.arguments.count == 1, let copyThrown = copy.type.thrown {
+            let thrownArgument = tryApply.error.arguments[0]
+            if thrownArgument.type != copyThrown
+                && !(thrownArgument.type is AddressType && copyThrown is AddressType && SilType.sameErasingOpaque(thrownArgument.type, copyThrown, opaqueOnly: true)) {
+                return false
+            }
+        }
+
+        if outAddress == none && resultType != copy.type.result {
+            if let tryApply = call as? TryApplyInst, tryApply.normal.arguments.count != 1 {
+                return false
+            }
+
+            if !SilType.sameErasingOpaque(copy.type.result, resultType, opaqueOnly: true) {
+                return false
+            }
+        }
+
+        let block = call.block!
+        let reference = Specialiser.insert(block, call, Specialiser.located(FunctionRefInst(copy.name, copy.type), call.location))
+        var converted: SilValue[>..] = []
+        var outConverted: SilValue? = none
+        var c = 0
+        for i in 0..<arguments.count {
+            match plan.roles[i] {
+                case .Value => {
+                    converted.append(conversions[c].emit(function))
+                    c += 1
+                }
+                case .Out => {
+                    outConverted = conversions[c].emit(function)
+                    c += 1
+                }
+                default => { }
+            }
+        }
+
+        let at = SilEdit.indexOf(block.instructions, call)
+        var replacement: SilInstruction
+        if let tryApply = call as? TryApplyInst {
+            let normal = resultType == copy.type.result ? tryApply.normal : Specialiser.returned(function, tryApply.normal, copy.type.result)
+            replacement = TryApplyInst(reference, copy.type.result, converted, normal, Specialiser.thrown(function, tryApply.error, copy.type.thrown))
+        } else {
+            replacement = ApplyInst(reference, copy.type.result, converted)
+        }
+
+        replacement.location = call.location
+        replacement.inlinedSite = call.inlinedSite
+        replacement.block = block
+        block.instructions[at] = replacement
+
+        var after = at + 1
+        if let address = outConverted {
+            block.instructions.insert(SilEdit.placed(StoreInst(replacement, address, .Init), block, call.location), at: after)
+            after += 1
+        } else if call is ApplyInst && call.hasResult {
+            var result: SilValue = replacement
+            if resultType != copy.type.result {
+                let view = SilEdit.placed(BuiltinInst("opaque_take_as", resultType, [replacement]), block, call.location)
+                block.instructions.insert(view, at: after)
+                after += 1
+                result = view
+            }
+
+            Uses.replace(function, call, result)
+        }
+
+        for conversion in conversions {
+            after = conversion.after(block, after)
+        }
+
+        return true
+    }
+
+    /// Where a throwing call that now returns the type it is goes: its
+    /// normal block, taking that type — what only viewed the result as the
+    /// type it is now the result — or else a block that views it as the
+    /// call's users did and goes on there.
+    static fn returned(_ function: SilFunction, _ normal: SilBlock, _ type: SilType) -> SilBlock {
+        let argument = normal.arguments[0]
+        let users = Specialiser.usersOf(function, argument)
+        var predecessors = 0
+        for block in function.blocks {
+            if block.successors.contains(where: { $0 === normal }) {
+                predecessors += 1
+            }
+        }
+
+        if predecessors == 1 && users.count > 0 && !users.contains(where: { !Specialiser.isBuiltin($0, "opaque_take_as") || $0.type != type }) {
+            let retyped = SilArgument(normal, type)
+            normal.arguments[0] = retyped
+            for view in users {
+                Uses.replace(function, view, retyped)
+                SilEdit.remove(view.block!, view)
+            }
+
+            return normal
+        }
+
+        let relay = function.addBlock()
+        let result = relay.addArgument(type)
+        let seen = relay.append(BuiltinInst("opaque_take_as", argument.type, [result]))
+        _ = relay.append(BranchInst(normal, [seen]))
+        return relay
+    }
+
+    /// Where a throwing call whose error the copy throws as the type it is
+    /// goes: its error block, or, for an error written where the caller
+    /// said, a block that views that address as the call's users did.
+    static fn thrown(_ function: SilFunction, _ error: SilBlock, _ thrown: SilType?) -> SilBlock {
+        guard let type = thrown, error.arguments.count == 1, error.arguments[0].type != type else {
+            return error
+        }
+
+        let argument = error.arguments[0]
+        let relay = function.addBlock()
+        let address = relay.addArgument(type)
+        _ = relay.append(BranchInst(error, [relay.append(BuiltinInst("opaque_cast", argument.type, [address]))]))
+        return relay
+    }
+
+    /// The instruction, given its location: the C#'s '{ Location = … }'.
+    static fn located<T: SilInstruction>(_ instruction: T, _ location: SilLocation?) -> T {
+        let made = instruction as SilInstruction
+        made.location = location
+        return instruction
+    }
+
+    static fn insert<T: SilInstruction>(_ block: SilBlock, _ before: SilInstruction, _ instruction: T) -> T {
+        let made = instruction as SilInstruction
+        made.block = block
+        block.instructions.insert(made, at: SilEdit.indexOf(block.instructions, before))
+        return instruction
+    }
+
+    static fn insertAfter<T: SilInstruction>(_ after: SilInstruction, _ instruction: T) -> T {
+        let made = instruction as SilInstruction
+        let block = after.block!
+        made.block = block
+        block.instructions.insert(made, at: SilEdit.indexOf(block.instructions, after) + 1)
+        return instruction
+    }
+
+    /// A reabstracted closure passed as the closure it reabstracts: a copy
+    /// of that, made where the reabstraction's context was given one, and
+    /// destroyed wherever the reabstraction is.
+    static fn naturalClosure(_ function: SilFunction, _ closure: PartialApplyInst) -> SpecialiserConversion {
+        return SpecialiserConversion({ _, _ in
+            var found: StoreInst? = none
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if found == none, let store = instruction as? StoreInst, let field = store.address as? RefElementAddrInst, field.fieldIndex == 0,
+                        let context = closure.context, field.reference === context {
+                        found = store
+                    }
+                }
+            }
+
+            let given = found!
+            // A copy of the closure, made where the context was given it (or its own copy of it).
+            var copy: CopyValueInst
+            if let original = given.value as? CopyValueInst {
+                copy = Specialiser.insertAfter(original, Specialiser.located(CopyValueInst(original.value), closure.location))
+            } else {
+                copy = Specialiser.insert(given.block!, given, Specialiser.located(CopyValueInst(given.value), closure.location))
+            }
+
+            var destroys: DestroyValueInst[>..] = []
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let destroy = instruction as? DestroyValueInst, destroy.value === closure {
+                        destroys.append(destroy)
+                    }
+                }
+            }
+
+            for destroy in destroys {
+                _ = Specialiser.insertAfter(destroy, Specialiser.located(DestroyValueInst(copy), destroy.location))
+            }
+
+            return copy
+        })
+    }
+
+    /// The C#'s 'BuiltinInst { Name: name, Operands: [var only] }': the one operand.
+    static fn soleOperand(_ value: SilValue, _ name: String) -> SilValue? {
+        if let builtin = value as? BuiltinInst, builtin.name == name, builtin.operands.count == 1 {
+            return builtin.operands[0]
+        }
+
+        return none
+    }
+
+    /// How a caller's argument is seen as the type the copy takes: as it
+    /// is; the storage a view of it was made from; or a view made at the
+    /// call. None when it cannot be.
+    fn convert(_ function: SilFunction, _ argument: SilValue, _ target: SilType, _ owned: Bool, _ call: SilInstruction) -> SpecialiserConversion? {
+        if argument.type == target {
+            return SpecialiserConversion({ _, _ in argument })
+        }
+
+        // An address seen as a type parameter's: the address it was.
+        if target is AddressType {
+            if let original = Specialiser.soleOperand(argument, "opaque_cast"), original.type == target {
+                return SpecialiserConversion({ _, _ in original })
+            }
+
+            if argument.type is AddressType && SilType.sameErasingOpaque(argument.type, target, opaqueOnly: true) {
+                return SpecialiserConversion({ _, _ in Specialiser.insert(call.block!, call, Specialiser.located(BuiltinInst("opaque_cast", target, [argument]), call.location)) })
+            }
+
+            return none
+        }
+
+        // A value borrowed from a slot seen as a type parameter's: borrowed from the slot.
+        if !owned, let borrow = argument as? LoadBorrowInst, let slot = Specialiser.soleOperand(borrow.address, "opaque_cast"), slot.type == SilType.address(target) {
+            if target.isTrivial {
+                return SpecialiserConversion({ _, _ in Specialiser.insertAfter(borrow, Specialiser.located(LoadInst(slot, .Trivial), borrow.location)) })
+            }
+
+            return SpecialiserConversion({ f, _ in
+                let again = Specialiser.insertAfter(borrow, Specialiser.located(LoadBorrowInst(slot), borrow.location))
+                var ends: EndBorrowInst[>..] = []
+                for block in f.blocks {
+                    for instruction in block.instructions {
+                        if let end = instruction as? EndBorrowInst, end.borrowed === borrow {
+                            ends.append(end)
+                        }
+                    }
+                }
+
+                for end in ends {
+                    let endBlock = end.block!
+                    endBlock.instructions.insert(SilEdit.placed(EndBorrowInst(again), endBlock, end.location), at: SilEdit.indexOf(endBlock.instructions, end))
+                }
+
+                return again
+            })
+        }
+
+        // A value taken out of a slot seen as a type parameter's, for a 'consuming' parameter: taken out of the slot.
+        if owned, let taken = argument as? LoadInst, taken.kind == .Take, let source = Specialiser.soleOperand(taken.address, "opaque_cast"), source.type == SilType.address(target) {
+            return SpecialiserConversion({ f, _ in
+                let again = Specialiser.insertAfter(taken, Specialiser.located(LoadInst(source, target.isTrivial ? .Trivial : .Take), taken.location))
+                Uses.replace(f, taken, again)
+                SilEdit.remove(taken.block!, taken)
+                return again
+            })
+        }
+
+        // A closure reabstracted to the generic convention, where the copy takes it as it was made, borrowed
+        // ('(Int, Int) -> Bool', which the types make of '(Int, @opaque(T)) -> Bool'): the closure itself,
+        // and its reabstraction gone, context and all, once the call no longer uses it (#386).
+        if !owned, let own = target as? ThickFunctionType, let wrapped = argument as? PartialApplyInst, let reabstraction = wrapped.function as? FunctionRefInst,
+            let context = wrapped.context as? AllocRefInst, reabstraction.function.hasPrefix("$reabstract$"),
+            let natural = Specialiser.reabstracted(function, context), natural.type == own,
+            !Specialiser.usersOf(function, wrapped).contains(where: { $0 !== call && !($0 is DestroyValueInst) }) {
+            let unwrappedClosure = Specialiser.naturalClosure(function, wrapped)
+            return SpecialiserConversion({ f, _ in
+                self.unwrapped.append(wrapped)
+                return unwrappedClosure.emit(f)
+            })
+        }
+
+        // A closure made here in the generic convention, by a reabstraction of one that knows the types:
+        // the same closure, its reabstraction specialised — when nothing but the call and its destruction uses it.
+        if let thick = target as? ThickFunctionType, let closure = argument as? PartialApplyInst, let thunk = closure.function as? FunctionRefInst,
+            !Specialiser.usersOf(function, closure).contains(where: { $0 !== call && !($0 is DestroyValueInst) }), let specialisedThunk = thunkFor(thunk.function, thick) {
+            return SpecialiserConversion({ _, _ in
+                let reference = Specialiser.insertAfter(closure, Specialiser.located(FunctionRefInst(specialisedThunk.name, specialisedThunk.type), closure.location))
+                let made = Specialiser.insertAfter(reference, Specialiser.located(PartialApplyInst(reference, closure.context, thick), closure.location))
+                Uses.replace(function, closure, made)
+                SilEdit.remove(closure.block!, closure)
+                return made
+            })
+        }
+
+        if let viewed = Specialiser.soleOperand(argument, "opaque_borrow_as"), viewed.type == target, !owned {
+            return SpecialiserConversion({ _, _ in viewed })
+        }
+
+        // A type parameter's value, borrowed: read where it is.
+        if argument.type is OpaqueType && !owned {
+            if target.isTrivial {
+                return SpecialiserConversion({ _, _ in
+                    let address = Specialiser.insert(call.block!, call, Specialiser.located(BuiltinInst("opaque_address", SilType.address(target), [argument]), call.location))
+                    return Specialiser.insert(call.block!, call, Specialiser.located(LoadInst(address, .Trivial), call.location))
+                })
+            }
+
+            if !(call is ApplyInst) {
+                return none
+            }
+
+            return SpecialiserConversion({ _, conversion in
+                let address = Specialiser.insert(call.block!, call, Specialiser.located(BuiltinInst("opaque_address", SilType.address(target), [argument]), call.location))
+                let borrowed = Specialiser.insert(call.block!, call, Specialiser.located(LoadBorrowInst(address), call.location))
+                conversion.ends.append(Specialiser.located(EndBorrowInst(borrowed), call.location))
+                return borrowed
+            })
+        }
+
+        // A value seen as one naming a type parameter — an array of them — is the same bits seen as the type it is.
+        if SilType.mentionsOpaque(argument.type) && SilType.sameErasingOpaque(argument.type, target, opaqueOnly: true) {
+            return SpecialiserConversion({ _, _ in Specialiser.insert(call.block!, call, Specialiser.located(BuiltinInst(owned ? "opaque_take_as" : "opaque_borrow_as", target, [argument]), call.location)) })
+        }
+
+        return none
+    }
+
+    /// Deletes the views, metadata and tables the specialised calls no
+    /// longer use, and a borrow of a view nothing reads but its ends.
+    static fn removeDeadViews(_ function: SilFunction) {
+        var again = true
+        while again {
+            again = false
+            let uses = Uses(function)
+            for block in function.blocks {
+                var gone = Set<SilValue>()
+                for instruction in block.instructions {
+                    if Specialiser.deadView(instruction, uses) {
+                        _ = gone.insert(instruction)
+                    }
+                }
+
+                if Specialiser.removeEach(block, gone) > 0 {
+                    again = true
+                }
+            }
+        }
+    }
+
+    static fn deadView(_ instruction: SilInstruction, _ uses: Uses) -> Bool {
+        if let end = instruction as? EndBorrowInst {
+            if let borrow = end.borrowed as? LoadBorrowInst {
+                return Specialiser.deadBorrow(borrow, uses)
+            }
+
+            return false
+        }
+
+        if let borrow = instruction as? LoadBorrowInst {
+            return Specialiser.deadBorrow(borrow, uses)
+        }
+
+        if instruction is MetadataInst || instruction is FunctionRefInst {
+            return uses.of(instruction).count == 0
+        }
+
+        if let builtin = instruction as? BuiltinInst {
+            return uses.of(instruction).count == 0 && Specialiser.pureView(builtin.name)
+        }
+
+        return false
+    }
+
+    static fn deadBorrow(_ borrow: LoadBorrowInst, _ uses: Uses) -> Bool => !uses.of(borrow).contains(where: { !($0 is EndBorrowInst) })
+
+    static fn pureView(_ name: String) -> Bool =>
+        name == "opaque_cast" || name == "opaque_borrow_as" || name == "opaque_address" || name == "metadata_array"
+        || name.hasPrefix("witness_table_known:") || name.hasPrefix("witness_table:")
+        || name.hasPrefix("witness_base:") || name.hasPrefix("witness_associated:")
+        || name.hasPrefix("witness_generic:") || name.hasPrefix("opaque_metadata:")
+}
+
+/// A function value of a generic function or a witness, called only once its types are known.
+final class SpecialisedGenericReference: SilValue {
+    let function: String
+
+    init(_ function: String) {
+        self.function = function
+        super.init()
+    }
+
+    override var type: SilType => SilType.unit
+}
+
+/// A closure parameter taken as its caller made it, which returns its result: only called, its result stored where the call said.
+final class SpecialisedNaturalClosure: SilValue {
+    let closure: SilArgument
+
+    init(_ closure: SilArgument) {
+        self.closure = closure
+        super.init()
+    }
+
+    override var type: SilType => closure.type
+}
+
+/// The storage of a borrowed value, read only: what is read from it is the value.
+final class SpecialisedValueAddress: SilValue {
+    let value: SilValue
+
+    init(_ value: SilValue) {
+        self.value = value
+        super.init()
+    }
+
+    override var type: SilType => SilType.address(value.type)
+}
+
+/// One specialised copy of a generic function (Specialise): its signature
+/// for the types, then its body, instruction by instruction.
+final class SpecialisedCopy {
+    let specialiser: Specialiser
+    let plan: SpecialiserPlan
+    let generic: SilFunction
+    let silModule: SilModule
+    var types: Dictionary<String, SilType>
+    var values: Dictionary<SilValue, SilValue> = [:]
+    var blocks: Dictionary<SilBlock, SilBlock> = [:]
+    var unborrowed = Set<SilValue>()
+    var substituted: Dictionary<String, SilType> = [:]
+    var specialised: SilFunction? = none
+    var outSlot: AllocStackInst? = none
+
+    /// Set where the rest of the block being copied is not reached.
+    var unreached: Bool = false
+
+    /// The generic body's blocks a branch taken in this copy leads to.
+    var reached = Set<SilBlock>()
+    var into: SilBlock? = none
+
+    init(_ specialiser: Specialiser, _ plan: SpecialiserPlan) {
+        self.specialiser = specialiser
+        self.plan = plan
+        generic = plan.generic
+        silModule = specialiser.silModule
+        types = plan.types
+    }
+
+    /// The copy's signature, its body yet to come; none when the types do not make one.
+    fn shell() -> SilFunction? {
+        do {
+            return try makeShell()
+        } catch {
+            trace(error.why)
+            return none
+        }
+    }
+
+    fn makeShell() throws(SpecialiseRefused) -> SilFunction {
+        // An associated type is what its base's conformance binds it to.
+        var progress = true
+        while progress {
+            progress = false
+            for associated in generic.associatedMetadata {
+                if types[associated.name] != none {
+                    continue
+                }
+
+                guard let baseType = types[associated.base] else {
+                    continue
+                }
+
+                guard let table = silModule.findWitnessTable(baseType, associated.protocolName), associated.index < table.associatedTypes.count else {
+                    throw SpecialiseRefused("no table of \(baseType.description): \(associated.protocolName) for \(associated.name)")
+                }
+
+                types[associated.name] = table.associatedTypes[associated.index].type
+                progress = true
+            }
+        }
+
+        var parameters: SilType[>..] = []
+        var owned: Bool[>..] = []
+        var result = try substitute(generic.type.result)
+        for i in 0..<plan.roles.count {
+            match plan.roles[i] {
+                case .Value => {
+                    if let natural = plan.natural[i] {
+                        // The generic convention's signature, as the types make it, must be the closure's with its result written out.
+                        let substitutedType = (try substitute(generic.type.parameters[i]) as! ThickFunctionType).signature
+                        let count = substitutedType.parameters.count - 1
+                        var same = count == natural.signature.parameters.count
+                        if same {
+                            for k in 0..<count {
+                                if substitutedType.parameters[k] != natural.signature.parameters[k] {
+                                    same = false
+                                }
+                            }
+                        }
+
+                        var substitutedThrown = ""
+                        if let thrown = substitutedType.thrown {
+                            substitutedThrown = "$" + thrown.description
+                        }
+
+                        var naturalThrown = ""
+                        if let thrown = natural.signature.thrown {
+                            naturalThrown = "$" + thrown.description
+                        }
+
+                        if !same || substitutedType.parameters[count] != SilType.address(natural.signature.result)
+                            || substitutedThrown != naturalThrown || substitutedType.isAsync != natural.signature.isAsync {
+                            throw SpecialiseRefused("\(natural.description) is not \(substitutedType.description) with its result returned")
+                        }
+
+                        parameters.append(natural)
+                        owned.append(generic.type.isOwned(i))
+                    } else {
+                        parameters.append(try substitute(generic.type.parameters[i]))
+                        owned.append(generic.type.isOwned(i))
+                    }
+                }
+                case .Out => {
+                    result = try substitute((generic.type.parameters[i] as! AddressType).pointee)
+                }
+                default => { }
+            }
+        }
+
+        var thrown: SilType? = none
+        if let genericThrown = generic.type.thrown {
+            thrown = try substitute(genericThrown)
+        }
+
+        let type = FunctionType(parameters, result, thrown: thrown, owned: owned, isAsync: generic.type.isAsync)
+        let baseName = generic.name.hasSuffix("$generic") ? generic.name.slice(from: 0, to: generic.name.count - "$generic".count) : generic.name
+        var names: String[>..] = []
+        if plan.has(.Metadata) {
+            for i in 0..<plan.roles.count {
+                if plan.roles[i] == .Metadata {
+                    names.append(SilGen.sanitise(types[Specialiser.metadataParameter(generic.parameterNames[i])]!.description))
+                }
+            }
+        } else {
+            for (_, known) in plan.types {
+                names.append(SilGen.sanitise(known.description))
+            }
+        }
+
+        let copy = SilFunction(specialiser.freshName("\(baseName)$specialised$\(names.joined(separator: "$"))"), type)
+        copy.displayName = generic.displayName
+        copy.sourceFile = generic.sourceFile
+        copy.line = generic.line
+        copy.inline = generic.inline
+        copy.vectorised = generic.vectorised
+        copy.scopes.append(contentsOf: generic.scopes)
+        copy.decisions.append(contentsOf: generic.decisions)
+        for i in 0..<plan.roles.count {
+            if plan.roles[i] == .Value {
+                copy.parameterNames.append(i < generic.parameterNames.count ? generic.parameterNames[i] : "$argument\(i)")
+            }
+        }
+
+        if let roots = generic.resultRoots {
+            var kept: Int[>..] = []
+            for root in roots {
+                if root < plan.roles.count && plan.roles[root] == .Value {
+                    var before = 0
+                    for k in 0..<root {
+                        if plan.roles[k] == .Value {
+                            before += 1
+                        }
+                    }
+
+                    kept.append(before)
+                }
+            }
+
+            copy.resultRoots = kept
+        }
+
+        specialised = copy
+        return copy
+    }
+
+    /// Copies the body; false when something in it cannot be specialised, and the copy is to be dropped.
+    fn fill() -> Bool {
+        do {
+            try body()
+            let copy = specialised!
+            Specialiser.removeDeadViews(copy)
+            // What the generic body read by copying, the copy borrows where it can, and a slot given a copy of a parameter is the parameter.
+            BorrowLoads().run(copy)
+            Specialiser.forwardCopiedSlots(copy)
+            return true
+        } catch {
+            trace(error.why)
+            return false
+        }
+    }
+
+    /// With 'SABLE_SPECIALISE_TRACE' set, why a copy was not made.
+    fn trace(_ why: String) {
+        if Environment.variable("SABLE_SPECIALISE_TRACE") != none {
+            var standardError = StandardError()
+            standardError.write("not specialised \(plan.key): \(why)\n")
+        }
+    }
+
+    fn body() throws(SpecialiseRefused) {
+        let copy = specialised!
+        let order = SilVerifier.reversePostorder(generic)
+
+        // A case block whose payload the copy's enum does not carry — the
+        // 'Some' of a 'T?' with T Never or Void, which is 'Void?' — takes
+        // nothing: its payload is the unit value.
+        var carryingNothing = Set<SilBlock>()
+        for block in order {
+            for instruction in block.instructions {
+                if let switchEnum = instruction as? SwitchEnumInst, let genericEnum = switchEnum.value.type as? EnumType {
+                    for c in switchEnum.cases {
+                        if carriesNothing(genericEnum, c.caseIndex) {
+                            _ = carryingNothing.insert(c.target)
+                        }
+                    }
+                }
+            }
+        }
+
+        for block in order {
+            let copyBlock = copy.addBlock()
+            copyBlock.outcome = block.outcome
+            blocks[block] = copyBlock
+            if block === generic.entry {
+                continue
+            }
+
+            if carryingNothing.contains(block) && block.arguments.count == 1 {
+                var location: SilLocation? = none
+                if let first = block.instructions.first {
+                    location = first.location
+                }
+
+                values[block.arguments[0]] = copyBlock.append(Specialiser.located(TupleInst(TupleType([]), []), location))
+                continue
+            }
+
+            for argument in block.arguments {
+                let type = try substitute(argument.type)
+                values[argument] = copyBlock.addArgument(type, guaranteed: argument.isGuaranteed && !type.isTrivial)
+            }
+        }
+
+        // The parameters: each value as the type it is; metadata and tables constants; the result's address a slot of the copy's own.
+        let entry = blocks[generic.entry]!
+        into = entry
+        var tables = 0
+        for i in 0..<plan.roles.count {
+            let parameter = generic.entry.arguments[i]
+            match plan.roles[i] {
+                case .Value => {
+                    if let natural = plan.natural[i] {
+                        values[parameter] = SpecialisedNaturalClosure(entry.addArgument(natural))
+                    } else {
+                        values[parameter] = entry.addArgument(try substitute(parameter.type))
+                    }
+                }
+                case .Metadata => {
+                    values[parameter] = try emit(MetadataInst(types[Specialiser.metadataParameter(generic.parameterNames[i])]!), none)
+                }
+                case .Table => {
+                    let table = plan.tables[tables]
+                    tables += 1
+                    let conformer = try emit(MetadataInst(table.conformer), none)
+                    values[parameter] = try emit(BuiltinInst("witness_table_known:\(table.protocolName)", SilType.witnessTable, [conformer]), none)
+                }
+                case .Out => {
+                    let slot = try emit(AllocStackInst(copy.type.result, variableName: "$out"), none)
+                    outSlot = slot
+                    values[parameter] = slot
+                }
+            }
+        }
+
+        // A block only branches this copy never takes lead to is left out:
+        // what is in it may be what only another type's copy can say.
+        _ = reached.insert(generic.entry)
+        for block in order {
+            if !reached.contains(block) {
+                continue
+            }
+
+            into = blocks[block]!
+            unreached = false
+            for instruction in block.instructions {
+                if unreached {
+                    break
+                }
+
+                if let decided = instruction as? CondBranchInst {
+                    let condition = try raw(decided.condition)
+                    if let taken = condition as? IntegerLiteralInst {
+                        let target = taken.value != 0 ? decided.whenTrue : decided.whenFalse
+                        let passed = taken.value != 0 ? decided.trueArguments : decided.falseArguments
+                        let targetCopy = try blockOf(target)
+                        let mapped = try valuesOf(passed)
+                        _ = try emit(BranchInst(targetCopy, mapped), instruction)
+                        _ = reached.insert(target)
+                        break
+                    }
+                }
+
+                try copyInstruction(instruction)
+                if instruction.isTerminator && !unreached {
+                    for successor in block.successors {
+                        _ = reached.insert(successor)
+                    }
+                }
+            }
+        }
+
+        for (block, copyBlock) in blocks {
+            if !reached.contains(block) {
+                _ = copyBlock.append(UnreachableInst())
+            }
+        }
+
+        copy.removeUnreachableBlocks()
+    }
+
+    fn emit<T: SilInstruction>(_ instruction: T, _ original: SilInstruction?) throws(SpecialiseRefused) -> T {
+        if let from = original {
+            let made = instruction as SilInstruction
+            made.location = from.location
+            made.inlinedSite = from.inlinedSite
+        }
+
+        return try SpecialisedCopy.checked(into!.append(instruction))
+    }
+
+    /// The instruction, unless what it makes is still of an opaque type — a closure's context, a function taking one — which the copy cannot have.
+    static fn checked<T: SilInstruction>(_ instruction: T) throws(SpecialiseRefused) -> T {
+        let made = instruction as SilInstruction
+        if made.hasResult && SilType.mentionsOpaque(made.type) {
+            throw SpecialiseRefused("\(made.opcode) of \(made.type.description)")
+        }
+
+        return instruction
+    }
+
+    /// The copy's value for one of the generic body's; a function value of a generic function or a value's storage only where 'copyInstruction' takes one.
+    fn value(_ value: SilValue) throws(SpecialiseRefused) -> SilValue {
+        let mapped = try raw(value)
+        if mapped is SpecialisedGenericReference || mapped is SpecialisedValueAddress || mapped is SpecialisedNaturalClosure {
+            throw SpecialiseRefused("a generic function value or a value's storage used as \(mapped.type.description)")
+        }
+
+        return mapped
+    }
+
+    fn raw(_ value: SilValue) throws(SpecialiseRefused) -> SilValue {
+        guard let mapped = values[value] else {
+            throw SpecialiseRefused("a value used where it is not defined")
+        }
+
+        return mapped
+    }
+
+    fn blockOf(_ block: SilBlock) throws(SpecialiseRefused) -> SilBlock {
+        guard let mapped = blocks[block] else {
+            throw SpecialiseRefused("a branch to a block not reached")
+        }
+
+        return mapped
+    }
+
+    fn map(_ original: SilInstruction, _ copy: SilValue) {
+        values[original] = copy
+    }
+
+    /// The values of the operands, in order.
+    fn valuesOf(_ operands: SilValue[>..]) throws(SpecialiseRefused) -> SilValue[>..] {
+        var mapped: SilValue[>..] = []
+        for operand in operands {
+            mapped.append(try value(operand))
+        }
+
+        return mapped
+    }
+
+    /// The blocks an instruction branches to.
+    static fn targetsOf(_ instruction: SilInstruction) -> SilBlock[>..] {
+        if let branch = instruction as? BranchInst {
+            return [branch.target]
+        }
+
+        if let conditional = instruction as? CondBranchInst {
+            return [conditional.whenTrue, conditional.whenFalse]
+        }
+
+        if let switchEnum = instruction as? SwitchEnumInst {
+            var all: SilBlock[>..] = []
+            for c in switchEnum.cases {
+                all.append(c.target)
+            }
+
+            if let fallback = switchEnum.defaultTarget {
+                all.append(fallback)
+            }
+
+            return all
+        }
+
+        if let tryApply = instruction as? TryApplyInst {
+            return [tryApply.normal, tryApply.error]
+        }
+
+        return []
+    }
+
+    fn copyInstruction(_ instruction: SilInstruction) throws(SpecialiseRefused) {
+        if let metadata = instruction as? MetadataInst {
+            map(instruction, try emit(MetadataInst(try substitute(metadata.described)), instruction))
+            return
+        }
+
+        if let builtin = instruction as? BuiltinInst {
+            try copyBuiltin(builtin)
+            return
+        }
+
+        if let reference = instruction as? FunctionRefInst {
+            var genericFunction = false
+            if let function = silModule.find(reference.function), function.isUnspecialised {
+                genericFunction = true
+            }
+
+            if genericFunction || SilType.mentionsOpaque(reference.type) {
+                map(instruction, SpecialisedGenericReference(reference.function))
+            } else {
+                map(instruction, try emit(FunctionRefInst(reference.function, try substitute(reference.type) as! FunctionType), instruction))
+            }
+
+            return
+        }
+
+        if instruction is ApplyInst || instruction is TryApplyInst {
+            try copyCall(instruction)
+            return
+        }
+
+        if let structInst = instruction as? StructInst {
+            let made = StructInst(try SpecialisedCopy.asStruct(try substitute(structInst.structType)), try valuesOf(structInst.operands))
+            made.borrowed = structInst.borrowed
+            map(instruction, try emit(made, instruction))
+            return
+        }
+
+        // The unit value a 'T?' with T Never or Void would carry is not carried: the copy's 'Some' has no payload.
+        if let enumInst = instruction as? EnumInst {
+            let type = try SpecialisedCopy.asEnum(try substitute(enumInst.enumType))
+            var payload: SilValue? = none
+            if let given = enumInst.payload, !carriesNothing(enumInst.enumType, enumInst.caseIndex) {
+                payload = try value(given)
+            }
+
+            map(instruction, try emit(EnumInst(type, enumInst.caseIndex, payload), instruction))
+            return
+        }
+
+        if let payloadAddress = instruction as? EnumPayloadAddrInst, carriesNothing(payloadAddress.enumType, payloadAddress.caseIndex) {
+            let type = try substitute(payloadAddress.enumType)
+            throw SpecialiseRefused("the address of a payload \(type.description) does not carry in #\(payloadAddress.enumType.cases[payloadAddress.caseIndex].name)")
+        }
+
+        if let tupleInst = instruction as? TupleInst {
+            guard let type = (try substitute(tupleInst.tupleType)) as? TupleType else {
+                throw SpecialiseRefused("a tuple that is not one")
+            }
+
+            map(instruction, try emit(TupleInst(type, try valuesOf(tupleInst.operands)), instruction))
+            return
+        }
+
+        if let slot = instruction as? AllocStackInst {
+            let made = AllocStackInst(try substitute(slot.elementType), variableName: slot.variableName)
+            made.unmanaged = slot.unmanaged
+            map(instruction, try emit(made, instruction))
+            return
+        }
+
+        if let load = instruction as? LoadInst {
+            let address = try raw(load.address)
+            if let storage = address as? SpecialisedValueAddress {
+                if storage.value.type.isTrivial {
+                    map(instruction, storage.value)
+                } else if load.kind == .Copy {
+                    map(instruction, try emit(CopyValueInst(storage.value), instruction))
+                } else {
+                    throw SpecialiseRefused("a borrowed value's storage taken from")
+                }
+
+                return
+            }
+
+            guard let addressType = (try value(load.address)).type as? AddressType else {
+                throw SpecialiseRefused("a load from a value")
+            }
+
+            let loaded = addressType.pointee
+            var kind = load.kind
+            if loaded.isTrivial {
+                kind = .Trivial
+            } else if load.kind == .Trivial {
+                kind = .Copy
+            }
+
+            map(instruction, try emit(LoadInst(try value(load.address), kind), instruction))
+            return
+        }
+
+        if let borrow = instruction as? LoadBorrowInst {
+            let address = try raw(borrow.address)
+            if let storage = address as? SpecialisedValueAddress {
+                _ = unborrowed.insert(instruction)
+                map(instruction, storage.value)
+                return
+            }
+
+            if ((try value(borrow.address)).type as! AddressType).pointee.isTrivial {
+                _ = unborrowed.insert(instruction)
+                map(instruction, try emit(LoadInst(try value(borrow.address), .Trivial), instruction))
+                return
+            }
+
+            map(instruction, try emit(LoadBorrowInst(try value(borrow.address)), instruction))
+            return
+        }
+
+        if let end = instruction as? EndBorrowInst {
+            if !unborrowed.contains(end.borrowed) && !(try value(end.borrowed)).type.isTrivial {
+                _ = try emit(EndBorrowInst(try value(end.borrowed)), instruction)
+            }
+
+            return
+        }
+
+        if let copy = instruction as? CopyValueInst {
+            let copied = try value(copy.value)
+            if copied.type.isTrivial {
+                map(instruction, copied)
+            } else {
+                map(instruction, try emit(CopyValueInst(copied), instruction))
+            }
+
+            return
+        }
+
+        if let destroy = instruction as? DestroyValueInst {
+            if !(try value(destroy.value)).type.isTrivial {
+                let made = DestroyValueInst(try value(destroy.value))
+                made.uncounted = destroy.uncounted
+                _ = try emit(made, instruction)
+            }
+
+            return
+        }
+
+        if let destroy = instruction as? DestroyAddrInst {
+            if let address = (try value(destroy.address)).type as? AddressType, !address.pointee.isTrivial {
+                let made = DestroyAddrInst(try value(destroy.address))
+                made.uncounted = destroy.uncounted
+                _ = try emit(made, instruction)
+            }
+
+            return
+        }
+
+        if let alloc = instruction as? AllocRefInst {
+            let made = AllocRefInst(try SpecialisedCopy.asClass(try substitute(alloc.classType)))
+            made.onStack = alloc.onStack
+            made.unassigned = alloc.unassigned
+            map(instruction, try emit(made, instruction))
+            return
+        }
+
+        if let partial = instruction as? PartialApplyInst {
+            guard let thick = (try substitute(partial.thickType)) as? ThickFunctionType else {
+                throw SpecialiseRefused("a closure that is not one")
+            }
+
+            var function: SilValue
+            if let reference = (try raw(partial.function)) as? SpecialisedGenericReference {
+                guard let thunk = specialiser.thunkFor(reference.function, thick) else {
+                    throw SpecialiseRefused("\(reference.function) is not specialised for \(thick.description)")
+                }
+
+                function = try emit(FunctionRefInst(thunk.name, thick.implementation), instruction)
+            } else {
+                function = try value(partial.function)
+            }
+
+            var context: SilValue? = none
+            if let given = partial.context {
+                context = try value(given)
+            }
+
+            map(instruction, try emit(PartialApplyInst(function, context, thick), instruction))
+            return
+        }
+
+        if let cast = instruction as? UncheckedRefCastInst {
+            map(instruction, try emit(UncheckedRefCastInst(try value(cast.value), try SpecialisedCopy.asClass(try substitute(cast.type))), instruction))
+            return
+        }
+
+        if let upcast = instruction as? UpcastInst {
+            map(instruction, try emit(UpcastInst(try value(upcast.value), try SpecialisedCopy.asClass(try substitute(upcast.type))), instruction))
+            return
+        }
+
+        // One called in its slot's own convention, which no copy of the caller changes.
+        if let method = instruction as? ClassMethodInst {
+            if let slot = method.type as? FunctionType, SilType.mentionsOpaque(slot) {
+                throw SpecialiseRefused("a call through a generic class's vtable")
+            }
+
+            map(instruction, try emit(ClassMethodInst(try value(method.reference), method.method, try substitute(method.type) as! FunctionType), instruction))
+            return
+        }
+
+        if let global = instruction as? GlobalAddrInst {
+            map(instruction, try emit(GlobalAddrInst(global.global, try substitute(global.valueType)), instruction))
+            return
+        }
+
+        if instruction is ReturnInst, let slot = outSlot {
+            let result = try emit(LoadInst(slot, slot.elementType.isTrivial ? .Trivial : .Take), instruction)
+            _ = try emit(DeallocStackInst(slot), instruction)
+            _ = try emit(ReturnInst(result), instruction)
+            return
+        }
+
+        // Clone's closures cannot throw: the targets and operands are mapped first.
+        var targets: Dictionary<SilBlock, SilBlock> = [:]
+        for target in SpecialisedCopy.targetsOf(instruction) {
+            targets[target] = try blockOf(target)
+        }
+
+        var operands: Dictionary<SilValue, SilValue> = [:]
+        for operand in instruction.operands {
+            operands[operand] = try value(operand)
+        }
+
+        let cloned = instruction.clone({ operands[$0]! }, { targets[$0]! })
+        cloned.inlinedSite = instruction.inlinedSite
+        map(instruction, try SpecialisedCopy.checked(into!.append(cloned)))
+    }
+
+    fn copyCall(_ call: SilInstruction) throws(SpecialiseRefused) {
+        let callee = try raw(call.operands[0])
+        var arguments: SilValue[>..] = []
+        for i in 1..<call.operands.count {
+            arguments.append(try value(call.operands[i]))
+        }
+
+        if let natural = callee as? SpecialisedNaturalClosure {
+            // Its result returned, and stored where the generic convention would have had it written.
+            let closure = natural.closure
+            let signature = (closure.type as! ThickFunctionType).signature
+            let written = arguments[arguments.count - 1]
+            var given: SilValue[>..] = []
+            for i in 0..<arguments.count - 1 {
+                given.append(arguments[i])
+            }
+
+            if let tryApply = call as? TryApplyInst {
+                let returned = specialised!.addBlock()
+                let result = returned.addArgument(signature.result)
+                let errorBlock = try blockOf(tryApply.error)
+                _ = try emit(TryApplyInst(closure, signature.result, given, returned, errorBlock), call)
+                _ = returned.append(Specialiser.located(StoreInst(result, written, .Init), call.location))
+                _ = returned.append(Specialiser.located(BranchInst(try blockOf(tryApply.normal)), call.location))
+                return
+            }
+
+            let apply = try emit(ApplyInst(closure, signature.result, given), call)
+            _ = try emit(StoreInst(apply, written, .Init), call)
+            return
+        }
+
+        // 'T.self == Int.self', of a T known here.
+        if let reference = callee as? FunctionRefInst, reference.function == "Sable.Core.Type.==", arguments.count == 2,
+            let leftType = specialiser.knownType(arguments[0]), let rightType = specialiser.knownType(arguments[1]) {
+            map(call, try emit(IntegerLiteralInst(SilType.bool, leftType == rightType ? 1 : 0), call))
+            return
+        }
+
+        guard let genericReference = callee as? SpecialisedGenericReference else {
+            let calleeValue = try value(call.operands[0])
+            if let tryApply = call as? TryApplyInst {
+                let resultType = try substitute(tryApply.resultType)
+                map(call, try emit(TryApplyInst(calleeValue, resultType, arguments, try blockOf(tryApply.normal), try blockOf(tryApply.error)), call))
+            } else {
+                map(call, try emit(ApplyInst(calleeValue, try substitute(call.type), arguments), call))
+            }
+
+            return
+        }
+
+        let (copy, passed, outAddress) = try copyOf(genericReference.function, arguments, call is TryApplyInst)
+        let reference = try emit(FunctionRefInst(copy.name, copy.type), call)
+        if let tryApply = call as? TryApplyInst {
+            if (try substitute(tryApply.resultType)) != copy.type.result {
+                throw SpecialiseRefused("a throwing call whose result changes type")
+            }
+
+            let errorBlock = try blockOf(tryApply.error)
+            if errorBlock.arguments.count == 1, let copyThrown = copy.type.thrown, errorBlock.arguments[0].type != copyThrown {
+                throw SpecialiseRefused("a call throwing \(copyThrown.description) to a block taking \(errorBlock.arguments[0].type.description)")
+            }
+
+            map(call, try emit(TryApplyInst(reference, copy.type.result, passed, try blockOf(tryApply.normal), try blockOf(tryApply.error)), call))
+            return
+        }
+
+        let apply = try emit(ApplyInst(reference, copy.type.result, passed), call)
+        if let address = outAddress {
+            _ = try emit(StoreInst(apply, address, .Init), call)
+        } else {
+            let changes = SilType.mentionsOpaque(call.type) ? !SilType.sameErasingOpaque(call.type, copy.type.result, opaqueOnly: true) : call.type != copy.type.result
+            if changes {
+                throw SpecialiseRefused("a call whose result changes type")
+            }
+        }
+
+        map(call, apply)
+    }
+
+    var users: Dictionary<SilValue, SilInstruction[>..]>? = none
+
+    /// Whether a value seen as a callee's type is only passed to calls, borrowed from there or not.
+    fn isLent(_ value: SilValue) -> Bool {
+        if users == none {
+            var found: Dictionary<SilValue, SilInstruction[>..]> = [:]
+            for block in plan.generic.blocks {
+                for instruction in block.instructions {
+                    for operand in instruction.operands {
+                        found[operand, default: []].append(instruction)
+                    }
+                }
+            }
+
+            users = found
+        }
+
+        guard let valueUsers = users![value] else {
+            return false
+        }
+
+        for user in valueUsers {
+            if user is ApplyInst || user is TryApplyInst {
+                if user.operands[0] === value {
+                    return false
+                }
+            } else if user is LoadBorrowInst {
+                if !isLent(user) {
+                    return false
+                }
+            } else if !(user is EndBorrowInst) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The copy a call of a generic function or a witness, with types now
+    /// known, calls instead; what it is passed of the arguments, and where
+    /// the call was to write a result the copy returns.
+    fn copyOf(_ name: String, _ arguments: SilValue[>..], _ throwing: Bool) throws(SpecialiseRefused) -> (SilFunction, SilValue[>..], SilValue?) {
+        guard let function = silModule.find(name), let calleePlan = specialiser.planCall(function, arguments) else {
+            throw SpecialiseRefused("a call of \(name) whose types are not known")
+        }
+
+        if throwing && calleePlan.has(.Out) {
+            throw SpecialiseRefused("a throwing call of \(name) with an indirect result")
+        }
+
+        guard let copy = specialiser.copyFor(calleePlan, hot: true) else {
+            throw SpecialiseRefused("\(name) is not specialised for \(calleePlan.key)")
+        }
+
+        var passed: SilValue[>..] = []
+        var outAddress: SilValue? = none
+        var p = 0
+        for i in 0..<arguments.count {
+            match calleePlan.roles[i] {
+                case .Value => {
+                    if arguments[i].type != copy.type.parameters[p] {
+                        throw SpecialiseRefused("\(arguments[i].type.description) passed as \(copy.type.parameters[p].description)")
+                    }
+
+                    passed.append(arguments[i])
+                    p += 1
+                }
+                case .Out => {
+                    if arguments[i].type != SilType.address(copy.type.result) {
+                        throw SpecialiseRefused("a result of \(copy.type.result.description) written to \(arguments[i].type.description)")
+                    }
+
+                    outAddress = arguments[i]
+                }
+                default => { }
+            }
+        }
+
+        return (copy, passed, outAddress)
+    }
+
+    /// A value written out, or boxed as 'any Error', by the function made
+    /// for its type to do it given the value's storage
+    /// (SilModule.describers, SilModule.errorErasers): that function's copy
+    /// for the type, called with the value. Boxing takes the value; the
+    /// function copies it.
+    fn boxing(_ builtin: BuiltinInst, _ made: Dictionary<String, (type: SilType, function: String)>, takes: Bool) throws(SpecialiseRefused) {
+        let boxed = try value(builtin.operands[0])
+
+        // A '@flags' enum's value is its integer: its metadata says which it is.
+        var type = boxed.type
+        if builtin.operands.count > 1 {
+            let metadata = try value(builtin.operands[1])
+            if let flags = specialiser.knownType(metadata) as? FlagsType, flags.raw == boxed.type {
+                type = flags
+            }
+        }
+
+        guard let helper = made[type.description] else {
+            throw SpecialiseRefused("\(builtin.name) of \(type.description), which has no function to do it")
+        }
+
+        let metadata = try emit(MetadataInst(type), builtin)
+        let (copy, passed, _) = try copyOf(helper.function, [boxed, metadata], false)
+        let reference = try emit(FunctionRefInst(copy.name, copy.type), builtin)
+        let apply = try emit(ApplyInst(reference, copy.type.result, passed), builtin)
+        if takes && !boxed.type.isTrivial {
+            _ = try emit(DestroyValueInst(boxed), builtin)
+        }
+
+        map(builtin, apply)
+    }
+
+    fn copyBuiltin(_ builtin: BuiltinInst) throws(SpecialiseRefused) {
+        let name = builtin.name
+        if name.hasPrefix("opaque_metadata:") {
+            guard let type = associated(name.slice(from: "opaque_metadata:".count, to: name.count)) else {
+                throw SpecialiseRefused("no type for \(name)")
+            }
+
+            map(builtin, try emit(MetadataInst(type), builtin))
+            return
+        }
+
+        if name.hasPrefix("witness_generic:") {
+            guard let table = specialiser.knownTable(try value(builtin.operands[0])) else {
+                throw SpecialiseRefused("\(name) of a table not known")
+            }
+
+            let index = SilInterpreter.parseInteger(name.slice(from: "witness_generic:".count, to: name.count))!
+            guard index < table.entries.count, let witness = table.entries[index].function else {
+                throw SpecialiseRefused("no witness \(index) in \(table.conformer.description): \(table.protocolName)")
+            }
+
+            map(builtin, SpecialisedGenericReference(witness))
+            return
+        }
+
+        if name.hasPrefix("witness_associated:") {
+            let table = try value(builtin.operands[0])
+            if let associatedType = specialiser.knownMetadata(BuiltinInst(name, SilType.metadata, [table])) {
+                map(builtin, try emit(MetadataInst(associatedType), builtin))
+                return
+            }
+        }
+
+        var operands: SilValue[>..] = []
+        for operand in builtin.operands {
+            operands.append(try raw(operand))
+        }
+
+        if name == "opaque_cast" || name == "opaque_borrow_as" || name == "opaque_take_as" {
+            let viewed = try value(builtin.operands[0])
+
+            // A function a generic type keeps in its own convention, seen as this code's: the copy would call it in another.
+            // One over it that converts, as code that knows the types has.
+            if builtin.operands[0].type is ThickFunctionType && SpecialisedCopy.isStored(builtin.operands[0].type) != SpecialisedCopy.isStored(builtin.type) {
+                guard name == "opaque_take_as", let from = viewed.type as? ThickFunctionType else {
+                    throw SpecialiseRefused("\(name) of a function kept in a generic type")
+                }
+
+                guard let to = (try substitute(builtin.type)) as? ThickFunctionType, let reabstraction = SilGen.reabstract(silModule, from, to) else {
+                    throw SpecialiseRefused("\(name) of a function kept in a generic type")
+                }
+
+                if from == to {
+                    map(builtin, viewed)
+                    return
+                }
+
+                let holder = try emit(AllocRefInst(reabstraction.context), builtin)
+                let field = try emit(RefElementAddrInst(holder, 0), builtin)
+                _ = try emit(StoreInst(viewed, field, .Init), builtin)
+                let thunk = try emit(FunctionRefInst(reabstraction.thunk, to.implementation), builtin)
+                map(builtin, try emit(PartialApplyInst(thunk, holder, to), builtin))
+                return
+            }
+
+            // A value lent to another generic function as its own type parameter's: in the copy, as it is.
+            if name != "opaque_take_as" && !SilType.mentionsOpaque(viewed.type) && isLent(builtin) {
+                map(builtin, viewed)
+                return
+            }
+
+            let target = try substitute(builtin.type)
+            if viewed.type == target {
+                map(builtin, viewed)
+                return
+            }
+
+            if !SilType.mentionsOpaque(viewed.type) && !SilType.mentionsOpaque(target) {
+                throw SpecialiseRefused("\(name) from \(viewed.type.description) to \(target.description)")
+            }
+        } else if name == "opaque_address" {
+            let addressed = try value(builtin.operands[0])
+            let seen = try substitute(builtin.type)
+            if SilType.address(addressed.type) != seen {
+                throw SpecialiseRefused("the storage of \(addressed.type.description) seen as \(seen.description)")
+            }
+
+            map(builtin, SpecialisedValueAddress(addressed))
+            return
+        } else if name == "opaque_copy_as" {
+            let held = try value(builtin.operands[0])
+            if held.type != builtin.type {
+                throw SpecialiseRefused("\(name) of \(held.type.description) as \(builtin.type.description)")
+            }
+
+            if held.type.isTrivial {
+                map(builtin, held)
+            } else {
+                map(builtin, try emit(CopyValueInst(held), builtin))
+            }
+
+            return
+        } else if name == "opaque_type" {
+            // Its dynamic type: what the metadata says, but for an object, whose class may be a subclass.
+            // And for an existential, what its box holds.
+            if let known = specialiser.knownMetadata(operands[1]) {
+                if known is ClassType && (try value(builtin.operands[0])).type == known {
+                    map(builtin, try emit(BuiltinInst("object_metadata", SilType.metadata, [try value(builtin.operands[0])]), builtin))
+                    return
+                }
+
+                if TypeMetadata.isExistential(known) {
+                    if (try value(builtin.operands[0])).type != known {
+                        throw SpecialiseRefused("\(name) of an existential elsewhere")
+                    }
+
+                    let box = try emit(StructExtractInst(try value(builtin.operands[0]), 0), builtin)
+                    map(builtin, try emit(BuiltinInst("box_metadata", SilType.metadata, [box]), builtin))
+                    return
+                }
+
+                if !(known is ClassType) {
+                    map(builtin, operands[1])
+                    return
+                }
+            }
+
+            throw SpecialiseRefused("\(name), which needs the value boxed")
+        } else if name == "generic_describe" {
+            try boxing(builtin, silModule.describers, takes: false)
+            return
+        } else if name == "generic_debug_describe" {
+            try boxing(builtin, silModule.debugDescribers, takes: false)
+            return
+        } else if name == "opaque_erase_error" {
+            // An error of a type with no values — Never, laid out as nothing — is never thrown: the code that boxes one is not reached.
+            if (try value(builtin.operands[0])).type == SilType.unit {
+                _ = try emit(UnreachableInst(), builtin)
+                unreached = true
+                return
+            }
+
+            try boxing(builtin, silModule.errorErasers, takes: true)
+            return
+        } else if try answerKnown(builtin, operands) {
+            return
+        }
+
+        let type = try substitute(builtin.type)
+        let made = BuiltinInst(name, type, try valuesOf(builtin.operands))
+        made.inBounds = builtin.inBounds
+        made.reassociate = builtin.reassociate
+        map(builtin, try emit(made, builtin))
+    }
+
+    /// The builtins the copy answers where the types are known: what the
+    /// C#'s switch takes with a 'when'. False for one it leaves as it is.
+    fn answerKnown(_ builtin: BuiltinInst, _ operands: SilValue[>..]) throws(SpecialiseRefused) -> Bool {
+        let name = builtin.name
+        if name == "metadata_array" {
+            if let element = specialiser.knownMetadata(operands[0]) {
+                map(builtin, try emit(MetadataInst(ArrayType(element)), builtin))
+                return true
+            }
+
+            return false
+        }
+
+        if name == "metadata_equal" {
+            if let a = specialiser.knownType(operands[0]), let b = specialiser.knownType(operands[1]) {
+                map(builtin, try emit(IntegerLiteralInst(SilType.bool, a == b ? 1 : 0), builtin))
+                return true
+            }
+
+            return false
+        }
+
+        if name == "metadata_kind" {
+            if let kindOf = specialiser.knownMetadata(operands[0]) {
+                map(builtin, try emit(IntegerLiteralInst(SilType.int, TypeMetadata.kindOf(kindOf).value), builtin))
+                return true
+            }
+
+            return false
+        }
+
+        if name == "cmp_eq_Int" {
+            if operands.count == 2, let one = operands[0] as? IntegerLiteralInst, let other = operands[1] as? IntegerLiteralInst {
+                map(builtin, try emit(IntegerLiteralInst(SilType.bool, one.value == other.value ? 1 : 0), builtin))
+                return true
+            }
+
+            return false
+        }
+
+        if name == "value_witness_copy" || name == "value_witness_take" || name == "value_witness_destroy" {
+            guard let type = specialiser.knownMetadata(operands[0]) else {
+                return false
+            }
+
+            let given = try value(builtin.operands[1])
+            if given.type != type {
+                return false
+            }
+
+            if name == "value_witness_copy" {
+                if type.isTrivial {
+                    map(builtin, given)
+                } else {
+                    map(builtin, try emit(CopyValueInst(given), builtin))
+                }
+            } else if name == "value_witness_take" {
+                map(builtin, given)
+            } else if !type.isTrivial {
+                _ = try emit(DestroyValueInst(given), builtin)
+            }
+
+            return true
+        }
+
+        if name == "value_witness_assign" {
+            guard let type = specialiser.knownMetadata(operands[0]) else {
+                return false
+            }
+
+            let assigned = try value(builtin.operands[2])
+            if assigned.type != type {
+                return false
+            }
+
+            var stored: SilValue = assigned
+            if !type.isTrivial {
+                stored = try emit(CopyValueInst(assigned), builtin)
+            }
+
+            _ = try emit(StoreInst(stored, try value(builtin.operands[1]), .Assign), builtin)
+            return true
+        }
+
+        return false
+    }
+
+    // ---- Types --------------------------------------------------------------
+
+    /// A function type of a generic type's own convention (SilGen.storedFunctionType), the same in every copy.
+    static fn isStored(_ type: SilType) -> Bool {
+        if !(type is ThickFunctionType) {
+            return false
+        }
+
+        let text = type.description
+        return text.contains("@opaque(" + TypeParameterSymbol.storedPrefix) || text.contains("$opaque$" + TypeParameterSymbol.storedPrefix)
+    }
+
+    /// True for the 'Some' of a generic body's 'T?' whose T the copy has as
+    /// a value of no bytes, Never or Void: the copy's optional is 'Void?',
+    /// which carries nothing ('substituteNominal'). Asked without making
+    /// the copy's type, which a body's every switch asks of.
+    fn carriesNothing(_ generic: EnumType, _ caseIndex: Int) -> Bool {
+        guard TypeMetadata.isOptional(generic), !generic.isUnion, caseIndex < generic.cases.count, let opaque = generic.cases[caseIndex].payload as? OpaqueType else {
+            return false
+        }
+
+        if let type = associated(opaque.name) {
+            return type == SilType.unit
+        }
+
+        return false
+    }
+
+    static fn asStruct(_ type: SilType) throws(SpecialiseRefused) -> StructType {
+        guard let structType = type as? StructType else {
+            throw SpecialiseRefused("\(type.description) is not a struct")
+        }
+
+        return structType
+    }
+
+    static fn asEnum(_ type: SilType) throws(SpecialiseRefused) -> EnumType {
+        guard let enumType = type as? EnumType else {
+            throw SpecialiseRefused("\(type.description) is not an enum")
+        }
+
+        return enumType
+    }
+
+    static fn asClass(_ type: SilType) throws(SpecialiseRefused) -> ClassType {
+        guard let classType = type as? ClassType else {
+            throw SpecialiseRefused("\(type.description) is not a class")
+        }
+
+        return classType
+    }
+
+    /// A type of the generic body as it is in the copy: each opaque type the type it is, and each type made of one the same type made of that.
+    fn substitute(_ type: SilType) throws(SpecialiseRefused) -> SilType {
+        if !SilType.mentionsOpaque(type) {
+            return type
+        }
+
+        if let opaque = type as? OpaqueType {
+            guard let known = associated(opaque.name) else {
+                throw SpecialiseRefused("no type for \(opaque.description)")
+            }
+
+            return FlagsType.stored(known)
+        }
+
+        if let array = type as? ArrayType {
+            return ArrayType(try substitute(array.element))
+        }
+
+        if let slice = type as? SliceType {
+            return SliceType(try substitute(slice.element))
+        }
+
+        if let address = type as? AddressType {
+            return SilType.address(try substitute(address.pointee))
+        }
+
+        if let pointer = type as? InlinePointerType {
+            return InlinePointerType(try substitute(pointer.pointee))
+        }
+
+        if let inline = type as? InlineArrayType {
+            return InlineArrayType(try substitute(inline.element), inline.capacity)
+        }
+
+        if let fixedArray = type as? FixedArrayType {
+            return FixedArrayType(try substitute(fixedArray.element), fixedArray.count, fixedArray.isBounded)
+        }
+
+        if type is VectorType {
+            return type
+        }
+
+        if let function = type as? FunctionType {
+            var parameters: SilType[>..] = []
+            for parameter in function.parameters {
+                parameters.append(try substitute(parameter))
+            }
+
+            let result = try substitute(function.result)
+            var thrown: SilType? = none
+            if let given = function.thrown {
+                thrown = try substitute(given)
+            }
+
+            return FunctionType(parameters, result, thrown: thrown, owned: function.owned, isAsync: function.isAsync)
+        }
+
+        if let thick = type as? ThickFunctionType {
+            if SpecialisedCopy.isStored(type) {
+                return type
+            }
+
+            return ThickFunctionType(try substitute(thick.signature) as! FunctionType)
+        }
+
+        if let tuple = type as? TupleType {
+            var elements: SilType[>..] = []
+            for element in tuple.elements {
+                elements.append(try substitute(element))
+            }
+
+            return SilType.tuple(elements)
+        }
+
+        if let weakStorage = type as? WeakStorageType {
+            return WeakStorageType(try SpecialisedCopy.asEnum(try substitute(weakStorage.optional)))
+        }
+
+        if let nominal = type as? NominalType {
+            return try substituteNominal(nominal)
+        }
+
+        throw SpecialiseRefused("a type it cannot specialise: \(type.description)")
+    }
+
+    /// The type an opaque type's name stands for: a type parameter's, or
+    /// an associated type read through one, 'Self.Iter', as a conformance
+    /// of the type it is read through binds it — where the function, a
+    /// witness, does not say which conformance, the one of the type's that
+    /// has an associated type of that name.
+    fn associated(_ name: String) -> SilType? {
+        if let known = types[name] {
+            return known
+        }
+
+        var dot = -1
+        var i = 0
+        for c in name {
+            if c == '.' {
+                dot = i
+            }
+
+            i += 1
+        }
+
+        if dot < 0 {
+            return none
+        }
+
+        guard let baseType = associated(name.slice(from: 0, to: dot)) else {
+            return none
+        }
+
+        let member = name.slice(from: dot + 1, to: name.count)
+        var bound: SilType[>..] = []
+        for table in silModule.witnessTables {
+            if table.conformer != baseType {
+                continue
+            }
+
+            for associatedType in table.associatedTypes {
+                if associatedType.name == member && !bound.contains(where: { $0 == associatedType.type }) {
+                    bound.append(associatedType.type)
+                }
+            }
+        }
+
+        if bound.count == 1 {
+            types[name] = bound[0]
+            return bound[0]
+        }
+
+        return none
+    }
+
+    /// A character of the name an opaque type is written by in a type's name: the C#'s '[A-Za-z0-9_.]'.
+    static fn isOpaqueNameCharacter(_ c: Char) -> Bool {
+        let code = c.codePoint
+        return code >= 0x41 && code <= 0x5A || code >= 0x61 && code <= 0x7A || code >= 0x30 && code <= 0x39 || c == '_' || c == '.'
+    }
+
+    /// The name with each opaque type it names, as 'SilGen.sanitise' writes
+    /// '@opaque(T.Element)': '$opaque$T.Element$', replaced by the type it
+    /// is, sanitised: the C#'s OpaqueInName().Replace.
+    fn replaceOpaqueInName(_ name: String, _ nominal: NominalType) throws(SpecialiseRefused) -> String {
+        var chars: Char[>..] = []
+        for c in name {
+            chars.append(c)
+        }
+
+        let marker: Char[>..] = ['$', 'o', 'p', 'a', 'q', 'u', 'e', '$']
+        var replaced = ""
+        var i = 0
+        while i < chars.count {
+            var matches = i + marker.count <= chars.count
+            if matches {
+                for k in 0..<marker.count {
+                    if chars[i + k] != marker[k] {
+                        matches = false
+                    }
+                }
+            }
+
+            if matches {
+                var j = i + marker.count
+                while j < chars.count && SpecialisedCopy.isOpaqueNameCharacter(chars[j]) {
+                    j += 1
+                }
+
+                if j > i + marker.count && j < chars.count && chars[j] == '$' {
+                    var group = ""
+                    for k in (i + marker.count)..<j {
+                        group += "\(chars[k])"
+                    }
+
+                    guard let type = associated(group) else {
+                        throw SpecialiseRefused("no type for $opaque$\(group)$ in \(nominal.description)")
+                    }
+
+                    replaced += SilGen.sanitise(FlagsType.stored(type).description)
+                    i = j + 1
+                    continue
+                }
+            }
+
+            replaced += "\(chars[i])"
+            i += 1
+        }
+
+        return replaced
+    }
+
+    /// The C#'s 'GetType().Name' of a nominal type.
+    static fn kindName(_ type: NominalType) -> String {
+        if type is StructType {
+            return "StructType"
+        }
+
+        if type is EnumType {
+            return "EnumType"
+        }
+
+        return "ClassType"
+    }
+
+    /// A generic type of opaque types — an optional, a generic struct or
+    /// enum, named for them ('Optional$$opaque$T$') — as the same type of
+    /// the types they are: the one the module has by that name, or, for an
+    /// enum or a struct with no deinit, one made like it.
+    fn substituteNominal(_ nominal: NominalType) throws(SpecialiseRefused) -> SilType {
+        let name = try replaceOpaqueInName(nominal.name, nominal)
+        if let made = substituted[name] {
+            return made
+        }
+
+        if SilType.mentionsOpaque(ScalarType(name)) {
+            throw SpecialiseRefused("no type for \(nominal.description)")
+        }
+
+        if let existing = silModule.findType(name) {
+            if SpecialisedCopy.kindName(existing) == SpecialisedCopy.kindName(nominal) {
+                return existing
+            }
+
+            throw SpecialiseRefused("\(name) is not a \(SpecialisedCopy.kindName(nominal))")
+        }
+
+        if let enumType = nominal as? EnumType {
+            let copy = EnumType(name)
+            copy.displayName = enumType.displayName
+            copy.isNoncopyable = enumType.isNoncopyable
+            copy.isUnion = enumType.isUnion
+            substituted[name] = copy
+            copy.conformances.append(contentsOf: enumType.conformances)
+            copy.conditionalConformances.append(contentsOf: enumType.conditionalConformances)
+            var arguments: SilType[>..] = []
+            for argument in enumType.typeArguments {
+                arguments.append(try substitute(argument))
+            }
+
+            copy.typeArguments = arguments
+            silModule.meetConditionalConformances(copy)
+            // An optional of a value of no bytes, Never or Void, is 'Void?', whose 'Some' carries nothing (SilGen.lower).
+            let optional = TypeMetadata.isOptional(enumType) && !enumType.isUnion
+            for c in enumType.cases {
+                var payload: SilType? = none
+                if let given = c.payload {
+                    let substitutedPayload = try substitute(given)
+                    if !(optional && substitutedPayload == SilType.unit) {
+                        payload = substitutedPayload
+                    }
+                }
+
+                copy.cases.append((name: c.name, payload: payload))
+            }
+
+            for (caseName, labels) in enumType.payloadLabels {
+                copy.payloadLabels[caseName] = labels
+            }
+
+            return silModule.addType(copy)
+        }
+
+        if let structType = nominal as? StructType, structType.deinitFunction == none, !structType.isInline {
+            let copy = StructType(name)
+            copy.displayName = structType.displayName
+            copy.isNoncopyable = structType.isNoncopyable
+            copy.isPacked = structType.isPacked
+            copy.alignment = structType.alignment
+            substituted[name] = copy
+            copy.conformances.append(contentsOf: structType.conformances)
+            copy.conditionalConformances.append(contentsOf: structType.conditionalConformances)
+            var arguments: SilType[>..] = []
+            for argument in structType.typeArguments {
+                arguments.append(try substitute(argument))
+            }
+
+            copy.typeArguments = arguments
+            silModule.meetConditionalConformances(copy)
+            for field in structType.fields {
+                copy.fields.append((name: field.name, type: try substitute(field.type)))
+            }
+
+            return silModule.addType(copy)
+        }
+
+        // A generic class compiled once, laid out for its arguments: no
+        // superclass, no vtable, no deinit, so its fields are all of it.
+        if let classType = nominal as? ClassType, classType.superclass == none, classType.vTable.isEmpty, classType.deinitFunction == none, !classType.isCoroutineFrame {
+            var arguments: SilType[>..] = []
+            for argument in classType.typeArguments {
+                arguments.append(try substitute(argument))
+            }
+
+            var display = classType.displayName
+            if let written = classType.displayName, let angle = written.indexOf(character: '<'), angle > 0 {
+                var shown: String[>..] = []
+                for argument in arguments {
+                    shown.append(TypeMetadata.displayName(argument))
+                }
+
+                display = "\(written.slice(from: 0, to: angle))<\(shown.joined(separator: ", "))>"
+            }
+
+            var deinitFunction: String? = none
+            if let shown = display {
+                if let end = shown.indexOf(character: '<'), end > 0 {
+                    deinitFunction = silModule.genericDeinits[shown.slice(from: 0, to: end)]
+                } else {
+                    deinitFunction = silModule.genericDeinits[shown]
+                }
+            }
+
+            if classType.hasGenericDeinit && deinitFunction == none {
+                throw SpecialiseRefused("\(nominal.description), whose deinit is another unit's")
+            }
+
+            let copy = ClassType(name)
+            copy.displayName = display
+            copy.deinitFunction = deinitFunction
+            substituted[name] = copy
+            copy.conformances.append(contentsOf: classType.conformances)
+            copy.conditionalConformances.append(contentsOf: classType.conditionalConformances)
+            copy.typeArguments = arguments
+            silModule.meetConditionalConformances(copy)
+            for field in classType.fields {
+                copy.fields.append((name: field.name, type: try substitute(field.type)))
+            }
+
+            return silModule.addType(copy)
+        }
+
+        throw SpecialiseRefused("no type \(name) for \(nominal.description)")
+    }
+}

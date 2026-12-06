@@ -1,0 +1,118 @@
+module Main
+
+// A program run in the SIL interpreter, whole:
+//
+//     sable interpret <file.sb> [--steps <limit>] [-- <arguments>]
+//
+// The C# driver has no command for it: what runs a whole program in the
+// interpreter there is the CodeGen tests' harness (tests/Sable.CodeGen.Tests,
+// Programs.AssertAgree), which compiles it as Pipeline.Compile does at -O0
+// and runs it with a step limit — 50,000,000 for the examples
+// (ExampleProgramTests) — no arguments and no input, and holds the native
+// program to what it printed. This is that, as a command, so that the port's
+// interpreter can be held to the C#'s: standard input is the interpreter's
+// input, what the program printed is written to standard output and
+// standard error, and the program ends as the harness takes it to — 0, the
+// status it ended itself with, or the trap's (134, or 1 for an error main
+// threw). A leak is said on standard error, as the harness fails one.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+struct InterpretCommand {
+    static var usage: String => "usage: sable interpret <file.sb> [--steps <limit>] [-- <arguments>]"
+
+    static fn run(_ arguments: String[>..]) -> Int {
+        var input: String? = none
+        var steps = 50_000_000
+        var programArguments: String[>..] = []
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            if argument == "--" {
+                for j in (i + 1)..<arguments.count {
+                    programArguments.append(arguments[j])
+                }
+
+                break
+            }
+
+            if argument == "--steps" && i + 1 < arguments.count, let limit = try? Int.parse(arguments[i + 1]) {
+                steps = limit
+                i += 2
+                continue
+            }
+
+            if argument.hasPrefix("-") || input != none {
+                BuildCommand.fail(InterpretCommand.usage)
+                return 2
+            }
+
+            input = argument
+            i += 1
+        }
+
+        guard let path = input else {
+            BuildCommand.fail(InterpretCommand.usage)
+            return 2
+        }
+
+        if !File.exists(path) {
+            BuildCommand.fail("sable: no such file '\(path)'")
+            return 1
+        }
+
+        let target = NativeTarget.host
+        let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>(["DEBUG"]))
+        let tree = SourceFile(Path.fileName(path), ParsedFile.parse(Library.source(path), parseOptions))
+        tree.directory = BuildCommand.directoryOf(path)
+        let (_, compiled, failed) = Pipeline.compile([tree], false, printing: false)
+        guard !failed, let silModule = compiled, silModule.entryPoint != none else {
+            return 1
+        }
+
+        // Made first: an async entry point is lowered as the interpreter is
+        // made, and the function to run is then the one that drives it.
+        let interpreter = SilInterpreter(silModule, steps)
+        let entry = silModule.entryPoint!
+        interpreter.input = InterpretCommand.standardInput()
+        interpreter.arguments = programArguments
+        var status = 0
+        var report = ""
+        do {
+            _ = try interpreter.run(entry)
+            if interpreter.liveObjects != 0 {
+                report = "the interpreter found \(interpreter.liveObjects) object(s) leaked\n"
+            }
+        } catch {
+            report = error.report
+            status = error.exitStatus
+        }
+
+        var stdout = StandardOutput()
+        stdout.write(interpreter.output.build())
+        var stderr = StandardError()
+        stderr.write(interpreter.errorOutput.build() + report)
+        return status
+    }
+
+    /// Standard input, to its end.
+    static fn standardInput() -> String {
+        let handle = Runtime.fileStandard(0)
+        var bytes: U8[>..] = []
+        while true {
+            let read = Runtime.fileRead(handle, 65536, -1)
+            if read.isEmpty {
+                return String.fromUtf8Lossy(bytes)
+            }
+
+            bytes.append(contentsOf: read)
+        }
+    }
+}

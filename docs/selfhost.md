@@ -211,9 +211,29 @@ Not ported yet, each marked `TODO(#496)` where it goes: the check of the
 library's bodies in `Library.CheckFor` (the port decides as the C# does
 whether the library is lowered whole or on demand, but takes the library
 to check cleanly); a package's own generators and their caches on disk;
-the interpreter's tasks, threads, files, processes and network (they
-trap); the optimising passes (Specialise, Devirtualise, the inliner and
-the loop passes).
+the optimising passes (Specialise, Devirtualise, the inliner and the loop
+passes).
+
+The interpreter is ported whole: its tasks, threads, files, file system,
+processes, signals and network (`SilInterpreter*.sb`, one file to each C#
+partial), the sandbox (`SilSandbox.sb`) and the system builtins. The port
+runs a program in it with `sable interpret <file.sb> [--steps N] [-- args]`,
+which the C# driver has no command for: it is what the CodeGen tests'
+`Programs.AssertAgree` does (`-O0`, debug, 50,000,000 steps, the program's
+output on stdout, its errors and the trap's report on stderr, the trap's
+exit status). Every program in `examples`, `tests/corpus` and
+`tests/programs` with an entry point gives what the C# interpreter gives,
+but `examples/08-traceroute.sb`, which neither compiles (S3004 at 42:12;
+the port prints the diagnostic as `dump sil` does, without the source).
+What differs from the C#, each marked `TODO(#496)`: the system is reached
+through Sable.Core's `Runtime` calls (`runtime/fs.c`, `process.c`,
+`net.c`, `watch.c`), where the C# calls libc or .NET; with no readiness
+call (gap 6) sockets, pipes, watches and signals are polled, every
+millisecond while nothing else can run; a child's inherited output is a
+pipe the interpreter copies to the program's; `library_symbol` finds a
+symbol but has no address to give for it (Sable.Interop `DynamicLibrary`
+gives none), so calling one traps; `net_send_file` and `net_adopt` say
+unsupported.
 
 ### Step 4: LLVM IR
 
@@ -447,8 +467,8 @@ native calls are libm through `NativeLibrary` (`Libm.cs`, so interpreted
 Win32 file system calls behind `runtime/fs.c` (Sable.IO `File`, `Directory`,
 or the runtime's own C called directly); `kill` and signals (Sable.Process);
 the user's locale (Sable.Globalization `Locale.current`); and sockets with
-`Socket.Select` (Sable.Net; no public readiness API, so an interpreter in
-Sable waits with `async`). Its values are boxed `object?` read back with
+`Socket.Select` (Sable.Net; no public readiness API, so the port polls the
+runtime's sockets, above). Its values are boxed `object?` read back with
 casts: in Sable a `union` of value kinds.
 
 ### Gaps
@@ -467,7 +487,9 @@ casts: in Sable a `union` of value kinds.
    keep it alive after a bug in analysis. A Sable panic cannot be caught, and
    `Task.catchingPanic` (spec/SYNTAX.md §18) is not in lib/ (#579).
 6. Smaller: regexes compiled at build time, an enum's cases listed,
-   redirecting the console, socket readiness.
+   redirecting the console, socket readiness (the interpreter polls), a
+   dynamic library's symbol as an address (`DynamicLibrary` calls it but
+   does not give it).
 
 ### What the C# leans on in the language
 

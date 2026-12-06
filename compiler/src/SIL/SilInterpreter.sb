@@ -20,34 +20,26 @@ module Compiler.SIL
 // addresses compare by identity (StorageOf's paths). Its ReferenceEquals is
 // '===', and its Equals of two values 'SilInterpreter.same'.
 //
-// Run's thread with a stack of 512 MB is not needed: the port's calls are
-// its own frames, and the depth limit stops a runaway recursion. Run's
-// 'ref current' is a field of the frame (InterpretedFrame).
+// Run's 'ref current' is a field of the frame (InterpretedFrame).
 //
 // Renamed from the C#, for keywords: the module is 'silModule'; a Field's
 // Index and an instruction's Field are 'index' and 'fieldIndex'; an
 // EnumValue's and an EnumPayload's Case 'caseIndex'.
 //
-// Not ported yet, each marked TODO(#496) where it goes:
-// - Running an async function: AsyncLowering makes the module's async
-//   functions coroutines as the interpreter is made, as the C#'s does, but
-//   their frames are on the running task's slab, which the not ported
-//   .Tasks partial keeps ('pushFrame' traps).
-// - The sandbox (src/Sable.SIL/SilSandbox.cs): a path is used as it is.
-// - The C#'s Interrupt, a CancellationToken: 'interrupted' is a closure the
-//   interpreter asks.
-// - The partial files .Tasks, .Threads, .Files, .FileSystem, .Processes and
-//   .Net (src/Sable.SIL/SilInterpreter.{Tasks,Threads,Files,FileSystem,
-//   Processes,Net}.cs): each builtin they interpret is a trap, "not
-//   supported by the port's interpreter" (SilInterpreterNotPorted.sb).
-// - What needs the operating system the C# reaches through .NET, each a trap
-//   that says so where it is: files and directories, the environment's
-//   variables, the machine's names and numbers, the process's id and
-//   directory, the clocks, sleeping; and the runtime's P/Invoke calls
-//   (descriptors, handles, native libraries: SilInterpreterRuntime.sb).
+// A Sable extension holds no stored property, so the state of every partial
+// (tasks, threads, files, the file system, processes, the network) is
+// declared here, in the class, each group under the partial's name.
+//
+// What the C# reaches through .NET or the C library (files, directories,
+// the environment, the machine, the clocks, processes, sockets) the port
+// reaches through Sable.IO and Sable.Core's Runtime calls, the native
+// runtime's own (runtime/*.c). Where that differs from the C#, the partial
+// says so in its header, and what is missing is marked TODO(#496).
 
 import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
+import Sable.Interop
 import Sable.Math
 import Sable.Text
 
@@ -228,11 +220,23 @@ public final class SilInterpreter {
     /// The program's arguments, after its own name.
     public var arguments: String[>..] = []
 
-    /// The path a runtime call is to use.
-    /// TODO(#496): the sandbox (SilSandbox, src/Sable.SIL/SilSandbox.cs) a
-    /// build script runs in, which checks it first
-    /// (src/Sable.SIL/SilInterpreter.cs:152), is not ported.
-    fn pathFor(_ operand: AnyValue) throws(SilTrap) -> String => try text(operand).value
+    /// What the program may do outside itself — read, write, run, see of
+    /// the environment — when that is limited, as a build script's is
+    /// (docs/05 §5.6); none for everything, as a native program may.
+    public var sandbox: SilSandbox? = none
+
+    /// The path a runtime call is to use, once the sandbox, if there is one,
+    /// allows it.
+    fn pathFor(_ operand: AnyValue, _ access: SilAccess) throws(SilTrap) -> String => try checked((try text(operand)).value, access)
+
+    /// The path, once the sandbox, if there is one, allows it.
+    fn checked(_ path: String, _ access: SilAccess) throws(SilTrap) -> String {
+        if let within = sandbox {
+            return try within.check(path, access)
+        }
+
+        return path
+    }
 
     /// The last program 'Runtime.run' ran: how it ended, and what it wrote
     /// to standard error.
@@ -243,9 +247,9 @@ public final class SilInterpreter {
     /// Whether the last runtime call that can fail did.
     var ioFailed: Bool = false
 
-    /// Stops the program, as a trap, once it says so: for a REPL, whose
-    /// step limit is too high to wait for (the C#'s CancellationToken).
-    public var interrupted: (() -> Bool)? = none
+    /// Stops the program, as a trap, once it is cancelled: for a REPL, whose
+    /// step limit is too high to wait for.
+    public var interrupt: CancellationToken = CancellationToken.never
 
     /// Heap objects allocated and not yet freed: after a whole program, a
     /// leak — unless an immortal object keeps it alive, as the runtime's
@@ -391,6 +395,10 @@ public final class SilInterpreter {
             return own
         }
 
+        if let within = sandbox {
+            return within.environment(name)
+        }
+
         return Environment.variable(name)
     }
 
@@ -460,6 +468,10 @@ public final class SilInterpreter {
     var libraryError: Int = 0
     var pluginError: Int = 0
 
+    /// The libraries opened, by a handle of the interpreter's.
+    var libraries: Dictionary<Int, DynamicLibrary> = [:]
+    var nextLibrary: Int = 0
+
     // SilInterpreterRaw.sb: the blocks allocated so far, by where each
     // starts (the C#'s SortedList: 'rawStarts' in order, 'rawBlocks' by
     // start); where the next block may start, clear of zero, so no block is
@@ -484,6 +496,94 @@ public final class SilInterpreter {
     var locks: Dictionary<Int, Bool> = [:]
     var readers: Dictionary<Int, Int> = [:]
     var nextLock: Int = 1
+
+    // SilInterpreterTasks.sb: the run queue, a queue per priority band,
+    // high first, as the runtime's; the wait lists, by handle; the tasks
+    // that wait until no other can go on (Task.settle()), the first to wait
+    // first; how many times each wait list has been woken (its ticket), and
+    // how many grants each holds, given while no task was parked to take
+    // one; the sleepers, by deadline and then by when they began to sleep
+    // (a ticket that is no longer the task's is one it has left); every
+    // task by handle, until the program releases it and it is done; the
+    // groups; the running task; whether the next task spawned starts
+    // cancelled (a cancelled group's child); and the entry's own task, what
+    // runs when no task does, and an async entry point's frames' owner.
+    let runQueues: Queue<InterpretedTask>[>..] = [Queue<InterpretedTask>(), Queue<InterpretedTask>(), Queue<InterpretedTask>(), Queue<InterpretedTask>()]
+    var waitLists: Dictionary<Int, InterpretedWaitList> = [:]
+    let settling: Queue<InterpretedTask> = Queue<InterpretedTask>()
+    var waitListTickets: Dictionary<Int, Int> = [:]
+    var waitListGrants: Dictionary<Int, Int> = [:]
+    let sleepers: PriorityQueue<Sleeper> = PriorityQueue<Sleeper>()
+    var tasks: Dictionary<Int, InterpretedTask> = [:]
+    var released: Set<Int> = Set<Int>()
+    var groups: Dictionary<Int, InterpretedGroup> = [:]
+    var currentTask: InterpretedTask? = none
+    var spawnCancelled: Bool = false
+    var nextHandle: Int = 0
+    var nextTicket: Int = 0
+    let mainTask: InterpretedTask = InterpretedTask()
+
+    /// The most frames a task has held at once, and how many it holds now,
+    /// across tasks: what the slab tests see.
+    public var mostFrames: Int = 0
+
+    /// How many tasks were dropped as the program ended, still waiting.
+    public var droppedTasks: Int = 0
+
+    // SilInterpreterThreads.sb: the threads by id, the main one, the blocks
+    // done, the running thread.
+    var threads: Dictionary<Int, InterpretedThread> = [:]
+    let mainThread: InterpretedThread = InterpretedThread(1, "main")
+    var blocksDone: Set<Int> = Set<Int>()
+    var currentThreadMade: InterpretedThread? = none
+    var nextThread: Int = 1
+    var nextLocal: Int = 0
+
+    // SilInterpreterFiles.sb: the files open, by handle; why the last file
+    // call failed; standard input's bytes; the arrays mapped.
+    var openFiles: Dictionary<Int, OpenFile> = [:]
+    var nextFile: Int = 3
+    var fileError: Int = 0
+    var fileErrorCode: Int = 0
+    var inputBytesMade: U8[>..]? = none
+    var mappings: Dictionary<Counted, Mapping> = [:]
+
+    // SilInterpreterFileSystem.sb: the directories open, and the watches,
+    // by handle.
+    var directories: Dictionary<Int, Int> = [:]
+    var watches: Dictionary<Int, WatchSource> = [:]
+
+    // SilInterpreterProcesses.sb: what a task waits for that is no socket,
+    // by handle; the children; who listens for signals; the tasks waiting
+    // for a source, and which way; the children whose streams are still
+    // read; why the last start failed; the signal that ended the last
+    // program run.
+    var sources: Dictionary<Int, InterpretedSource> = [:]
+    var children: Dictionary<Int, InterpretedChild> = [:]
+    var signalWatches: Dictionary<Int, SignalWatch> = [:]
+    var sourceWaiters: (task: InterpretedTask, source: InterpretedSource, writable: Bool)[>..] = []
+    var pumping: InterpretedChild[>..] = []
+    var processError: Int = 0
+    var processErrorCode: Int = 0
+    var lastSignal: Int = 0
+
+    // SilInterpreterNet.sb: the sockets, by handle (sockets, sources,
+    // directories and lookups are numbered as one); what the last socket
+    // call did (0 done, 1 would block, 2 failed) and why the last that
+    // failed did; the tasks waiting for a socket, and which way; whether a
+    // socket moved bytes since they were last tried; the address the last
+    // call that gives one gave; what 'bytes_net_receive_many' received, for
+    // 'net_received'; the lookups.
+    var sockets: Dictionary<Int, InterpretedSocket> = [:]
+    var nextSocket: Int = 0
+    var netStatus: Int = 0
+    var netError: Int = 0
+    var netErrorCode: Int = 0
+    var ioWaiters: (task: InterpretedTask, socket: InterpretedSocket, writable: Bool)[>..] = []
+    var socketsMoved: Bool = false
+    var netAddress: NetAddress? = none
+    var netReceived: (count: Int, from: NetAddress)? = none
+    var lookups: Dictionary<Int, Int> = [:]
 
     /// The empty string 'inline_invalid' answers with, never freed
     /// (SilInterpreter.Inline.cs's 'EmptyString').
@@ -1632,7 +1732,31 @@ extension SilInterpreter {
             fatalError("no function @\(function)")
         }
 
-        return try runHere(target, arguments)
+        // Each SIL call is a native call here, and a deep program (a parser
+        // given 500 nested arrays) needs more stack than a thread is given
+        // by default. The depth limit, not the stack, is what stops a
+        // runaway recursion. The interpreter is the thread's alone while it
+        // runs: this one waits for it (unsafe: what it captures is not
+        // Sendable).
+        var result: AnyValue = none
+        var failure: SilTrap? = none
+        unsafe {
+            Thread.scope { scope in
+                scope.spawn(stackSize: 512 * 1024 * 1024) {
+                    do {
+                        result = try self.runHere(target, arguments)
+                    } catch {
+                        failure = error
+                    }
+                }
+            }
+        }
+
+        if let trap = failure {
+            throw trap
+        }
+
+        return result
     }
 
     fn runHere(_ target: SilFunction, _ arguments: AnyValue[>..]) throws(SilTrap) -> AnyValue {
@@ -1787,7 +1911,7 @@ extension SilInterpreter {
                 }
 
                 // Asked every so many steps, not every one: a REPL's Ctrl-C.
-                if (steps & 0xFFFF) == 0, let interrupted = self.interrupted, interrupted() {
+                if (steps & 0xFFFF) == 0 && interrupt.isCancellationRequested {
                     throw SilTrap("interrupted")
                 }
 
@@ -2911,16 +3035,214 @@ extension SilInterpreter {
                 return allocate(HeapString(line ?? ""))
             }
 
-            case "io_read_file", "io_write_file", "io_file_exists", "io_is_directory", "io_remove_file", "io_make_directory",
-                "io_list_directory", "env_all", "env_bytes", "system_text", "system_number", "measurement", "time_sleep",
-                "process_change_directory", "process_notify", "process_current_directory", "process_service", "process_id",
-                "time_monotonic", "time_suspending", "time_wall_clock" => {
-                // TODO(#496): what the C# asks .NET's File, Directory,
-                // Environment, Process, Stopwatch and Thread for
-                // (src/Sable.SIL/SilInterpreter.cs:2106-2296): not ported, the
-                // library having no equal of some yet.
-                throw SilTrap("'\(name)' is not supported by the port's interpreter")
+            case "io_read_file" => {
+                // Bytes, decoded as the runtime decodes them: no byte-order
+                // mark taken as a request for UTF-16, and ill-formed UTF-8
+                // as U+FFFD.
+                let path = try pathFor(operands[0], .Read)
+                var contents: String? = none
+                if let bytes = try? File.readBytes(path) {
+                    contents = String.fromUtf8Lossy(bytes)
+                }
+
+                ioFailed = contents == none
+                return allocate(HeapString(contents ?? ""))
             }
+
+            case "io_write_file" => {
+                let path = try pathFor(operands[0], .Write)
+                let contents = (try text(operands[1])).value
+                do {
+                    if SilInterpreter.flag(operands[2]) {
+                        try File.append(path, contents)
+                    } else {
+                        try File.write(path, contents)
+                    }
+
+                    return true
+                } catch {
+                    return false
+                }
+            }
+
+            case "io_file_exists" => {
+                let path = try pathFor(operands[0], .Read)
+                return File.exists(path) || Directory.exists(path)
+            }
+
+            case "io_is_directory" => return Directory.exists(try pathFor(operands[0], .Read))
+
+            case "io_remove_file" => {
+                let path = try pathFor(operands[0], .Write)
+                let metadata = Runtime.pathMetadata(path, true)
+                if metadata.count > 1 {
+                    // A file, or an empty directory.
+                    return Runtime.removePath(path, metadata[1] == 1)
+                }
+
+                return false
+            }
+
+            case "io_make_directory" => {
+                let path = try pathFor(operands[0], .Write)
+                let parent = Path.directory(SilInterpreter.fullPath(path, Runtime.currentDirectory()))
+                if File.exists(path) || Directory.exists(path) || !parent.isEmpty && !Directory.exists(parent) {
+                    return false
+                }
+
+                return Runtime.createDirectory(path, 0o777)
+            }
+
+            case "io_list_directory" => {
+                let path = try pathFor(operands[0], .Read)
+                guard let listed = try? Directory.list(path) else {
+                    ioFailed = true
+                    return allocate(HeapArray(ArrayType(SilType.string), []))
+                }
+
+                // Byte by byte, as the native runtime sorts them.
+                var names = listed
+                names.sort()
+                ioFailed = false
+                var elements: AnyValue[>..] = []
+                for listedName in names {
+                    elements.append(allocate(HeapString(listedName)))
+                }
+
+                return allocate(HeapArray(ArrayType(SilType.string), elements))
+            }
+
+            case "env_all", "env_bytes" => {
+                var all: Dictionary<String, String> = [:]
+                if let within = sandbox {
+                    for variable in within.environmentNames {
+                        if let value = within.environment(variable) {
+                            all[variable] = value
+                        }
+                    }
+                } else {
+                    for entry in Runtime.environmentEntries() {
+                        if let (variable, value) = SilInterpreter.variableIn(entry) {
+                            all[variable] = value
+                        }
+                    }
+                }
+
+                for (variable, setting) in environment {
+                    if let value = setting {
+                        all[variable] = value
+                    } else {
+                        _ = all.remove(variable)
+                    }
+                }
+
+                var keys: String[>..] = []
+                for (variable, _) in all {
+                    keys.append(variable)
+                }
+
+                keys.sort()
+                if name == "env_bytes" {
+                    var bytes: AnyValue[>..] = []
+                    for variable in keys {
+                        for b in "\(variable)=\(all[variable]!)\0".utf8Bytes() {
+                            bytes.append(Int(b))
+                        }
+                    }
+
+                    return allocate(HeapArray(ArrayType(SilType.u8), bytes))
+                }
+
+                var entries: AnyValue[>..] = []
+                for variable in keys {
+                    entries.append(allocate(HeapString("\(variable)=\(all[variable]!)")))
+                }
+
+                return allocate(HeapArray(ArrayType(SilType.string), entries))
+            }
+
+            // What the system says of itself, as the runtime asks it: the
+            // home directory as the program's environment has it first.
+            case "system_text" => {
+                let which = SilInterpreter.integer(operands[0])
+                if which == 2 {
+                    #if os(windows)
+                    let home = variableOf("USERPROFILE")
+                    #else
+                    let home = variableOf("HOME")
+                    #endif
+                    return allocate(HeapString(home ?? Runtime.systemText(2)))
+                }
+
+                return allocate(HeapString(which >= 0 && which <= 5 ? Runtime.systemText(which) : ""))
+            }
+
+            case "system_number" => {
+                let which = SilInterpreter.integer(operands[0])
+                return which >= 0 && which <= 2 ? Runtime.systemNumber(which) : 0
+            }
+
+            // Nothing is counted but what the machine itself does, and its
+            // time is this process's.
+            case "measurement" => {
+                match SilInterpreter.integer(operands[0]) {
+                    case 0  => return Runtime.measurement(0)
+                    case 1  => return 0
+                    default => return -1
+                }
+            }
+
+            // The runtime's one monotonic clock for both.
+            case "time_monotonic", "time_suspending" => return Runtime.monotonicNanoseconds()
+
+            case "time_wall_clock" => return Runtime.wallClockNanoseconds()
+
+            case "time_sleep" => {
+                let nanoseconds = SilInterpreter.integer(operands[0])
+                if nanoseconds > 0 {
+                    Runtime.sleep(nanoseconds: nanoseconds)
+                }
+
+                return none
+            }
+
+            case "process_current_directory" => return allocate(HeapString(sandbox?.currentDirectory ?? Runtime.currentDirectory()))
+
+            case "process_service" => {
+                // A program the interpreter runs is no Windows service: there
+                // is none such but on Windows.
+                #if os(windows)
+                return 1
+                #else
+                return 3
+                #endif
+            }
+
+            case "process_notify" => {
+                if sandbox != none {
+                    return 1
+                }
+
+                return Runtime.notifyService((try text(operands[0])).value, (try text(operands[1])).value)
+            }
+
+            case "process_change_directory" => {
+                // A sandboxed program's working directory is its own: the
+                // process's stays where it is, for the rest of the build.
+                if let within = sandbox {
+                    let directory = try within.check((try text(operands[0])).value, .Read)
+                    if !Runtime.isDirectory(path: directory) {
+                        return false
+                    }
+
+                    within.currentDirectory = directory
+                    return true
+                }
+
+                return Runtime.changeDirectory(path: (try text(operands[0])).value)
+            }
+
+            case "process_id" => return Runtime.processId()
 
             case "io_environment" => {
                 let value = variableOf((try text(operands[0])).value)
@@ -3000,9 +3322,10 @@ extension SilInterpreter {
 
                         return count
                     }
-                    case 10 => return blocksRetired
-                    case 11 => return blocksReclaimed
-                    default => return 0
+                    case 10     => return blocksRetired
+                    case 11     => return blocksReclaimed
+                    case 12, 13 => return Runtime.memoryStatistic(SilInterpreter.integer(operands[0]))
+                    default     => return 0
                 }
             }
 
@@ -3550,7 +3873,11 @@ extension SilInterpreter {
         }
 
         // Datagrams into slots of a slice, and reads into one.
-        if name == "bytes_net_receive_many" || name == "bytes_net_read" || name == "bytes_net_receive" || name.hasPrefix("net_") {
+        if name == "bytes_net_receive_many" || name == "bytes_net_read" || name == "bytes_net_receive" {
+            return try netIntoSlice(builtin, operands)
+        }
+
+        if name.hasPrefix("net_") {
             return try net(name, operands)
         }
 

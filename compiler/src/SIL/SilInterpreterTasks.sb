@@ -1,0 +1,867 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.Tasks.cs. The state is the class's
+// (SilInterpreter.sb): a Sable extension keeps none. The C#'s dictionary of
+// each task's handle is the task's own 'handle'; a wait list, a List the C#
+// shares by reference, is an InterpretedWaitList; its Stopwatch and
+// Thread.Sleep are the runtime's monotonic clock and its sleep.
+
+import Sable.Collections
+
+/// Tasks, interpreted as the runtime runs them (runtime/tasks.c) with no
+/// pool (SABLE_WORKERS=0): one executor, on one thread, that resumes each
+/// task that can go on, in the same order — by priority band, then in the
+/// order they became ready — so the interpreter's interleaving is the
+/// native one's with one thread. The interpreter stays on one thread; a
+/// program whose output does not depend on how its tasks interleave prints
+/// the same natively on the pool. With one thread running at a time, an
+/// actor is never held by another task when one hops to it — a task lets
+/// its actor go as it suspends — so a hop never waits here. A task is its
+/// root frame, made from its start function when it first runs and polled
+/// by its resume function each time it is resumed (AsyncLowering); its
+/// frames come from a slab of its own. Tasks are structured as the
+/// runtime's are: a child starts with its parent's priority and
+/// cancellation, is cancelled with it, and keeps it from finishing until
+/// the child has; a group hears of its children as they finish; and a task
+/// that can no longer go on as the program ends is dropped, its frames
+/// destroyed by their drop functions.
+final class InterpretedTask {
+    let start: String?
+    let resume: String?
+    let drop: String?
+    let context: AnyValue
+
+    /// Its handle, once spawned: the C#'s '_handles'. The entry's own task
+    /// has none.
+    var handle: Int = 0
+
+    /// The root frame, once the task has begun.
+    var frame: HeapObject? = none
+
+    var done: Bool = false
+    var finishing: Bool = false
+    var cancelled: Bool = false
+    var sleeping: Bool = false
+    var queued: Bool = false
+    var timed: Bool = false
+    var timedWoken: Bool = false
+    var deadline: Int = 0
+    var sleepTicket: Int = 0
+    var priority: Int = SilInterpreter.mediumPriority
+    var escalated: Int = SilInterpreter.mediumPriority
+
+    /// The task it waits for, which its escalation reaches.
+    var waitingOn: InterpretedTask? = none
+    var waiters: InterpretedTask[>..] = []
+
+    /// Its parent, unless detached; its children not yet finished.
+    var parent: InterpretedTask? = none
+
+    var children: InterpretedTask[>..] = []
+
+    /// The group it was spawned in, until taken from it.
+    var group: InterpretedGroup? = none
+
+    /// Its cancellation handlers, the latest last: each a function and the
+    /// object it is given.
+    var handlers: (run: String, context: HeapObject)[>..] = []
+
+    /// The wait list it is parked in so that its cancellation wakes it
+    /// (WaitList.parkCancellably), if it is.
+    var parkedIn: InterpretedWaitList? = none
+
+    /// The task-locals bound where it is, the innermost first.
+    var locals: TaskLocal? = none
+
+    /// The task's frames, the most recent last: pushed and popped as its
+    /// calls begin and end.
+    var frames: HeapObject[>..] = []
+
+    init(_ start: String? = none, _ resume: String? = none, _ drop: String? = none, _ context: AnyValue = none) {
+        self.start = start
+        self.resume = resume
+        self.drop = drop
+        self.context = context
+    }
+}
+
+/// The tasks parked in a wait list, in the order they parked: the C#'s
+/// List, shared by reference.
+final class InterpretedWaitList {
+    var parked: InterpretedTask[>..] = []
+
+    init() { }
+
+    fn remove(_ task: InterpretedTask) {
+        if let at = parked.firstIndex(where: { $0 === task }) {
+            _ = parked.remove(at: at)
+        }
+    }
+}
+
+/// A task group's children (Sable.Core's TaskGroup): those finished and not
+/// yet taken, how many run, and who waits.
+final class InterpretedGroup {
+    let done: Queue<Int> = Queue<Int>()
+    var running: Int = 0
+    var waiter: InterpretedTask? = none
+
+    init() { }
+}
+
+/// A sleeper: its task, the ticket it began to sleep with, and when it is
+/// to wake; the first to wake first, then the first to sleep.
+struct Sleeper: Comparable {
+    let task: InterpretedTask
+    let ticket: Int
+    let deadline: Int
+
+    operator == (a: Sleeper, b: Sleeper) -> Bool {
+        return a.deadline == b.deadline && a.ticket == b.ticket
+    }
+
+    operator < (a: Sleeper, b: Sleeper) -> Bool {
+        return a.deadline < b.deadline || a.deadline == b.deadline && a.ticket < b.ticket
+    }
+}
+
+extension SilInterpreter {
+    /// TaskPriority.medium: the main task's, and a detached task's unless
+    /// it says.
+    static var mediumPriority: Int => 21
+
+    static fn band(_ priority: Int) -> Int => priority >= 25 ? 0 : priority >= 21 ? 1 : priority >= 17 ? 2 : 3
+
+    fn enqueue(_ task: InterpretedTask) {
+        task.queued = true
+        runQueues[SilInterpreter.band(task.escalated)].enqueue(task)
+    }
+
+    fn tryDequeue() -> InterpretedTask? {
+        for queue in runQueues {
+            if let task = queue.dequeue() {
+                task.queued = false
+                return task
+            }
+        }
+
+        return none
+    }
+
+    var anyQueued: Bool {
+        get {
+            for queue in runQueues {
+                if !queue.isEmpty {
+                    return true
+                }
+            }
+
+            return false
+        }
+    }
+
+    /// Raised to at least this priority, with what it waits for and its
+    /// children: a higher-priority task waits for it. One queued already
+    /// moves to the back of its new band, as the runtime's does.
+    fn escalate(_ given: InterpretedTask?, _ priority: Int) {
+        var at = given
+        while let task = at, !task.done, task.escalated < priority {
+            let from = SilInterpreter.band(task.escalated)
+            task.escalated = priority
+            if task.queued && SilInterpreter.band(priority) < from {
+                var others: InterpretedTask[>..] = []
+                while let queued = runQueues[from].dequeue() {
+                    if queued !== task {
+                        others.append(queued)
+                    }
+                }
+
+                for other in others {
+                    runQueues[from].enqueue(other)
+                }
+
+                enqueue(task)
+            }
+
+            for child in task.children {
+                escalate(child, priority)
+            }
+
+            at = task.waitingOn
+        }
+    }
+
+    /// The entry's own task, unless another runs.
+    var current: InterpretedTask {
+        get {
+            if let task = currentTask {
+                return task
+            }
+
+            currentTask = mainTask
+            return mainTask
+        }
+    }
+
+    static fn monotonic() -> Int => Runtime.monotonicNanoseconds()
+
+    static fn least(_ a: Int, _ b: Int) -> Int => a < b ? a : b
+
+    static fn greatest(_ a: Int, _ b: Int) -> Int => a > b ? a : b
+
+    /// A frame for the running task, on its slab.
+    fn pushFrame(_ type: ClassType) throws(SilTrap) -> HeapObject {
+        let frame = HeapObject(type)
+        for slot in type.tailSlots {
+            frame.fields[slot] = FrameTail()
+        }
+
+        let task = current
+        task.frames.append(frame)
+        mostFrames = SilInterpreter.greatest(mostFrames, task.frames.count)
+        return frame
+    }
+
+    /// A frame given back: the most recent of its task's, as a slab's must
+    /// be.
+    fn popFrame(_ task: InterpretedTask, _ frame: HeapObject) throws(SilTrap) {
+        guard let top = task.frames.last, top === frame else {
+            throw SilTrap("an async frame freed out of order", located: false)
+        }
+
+        _ = task.frames.removeLast()
+        frame.freed = true
+    }
+
+    fn sleepersDue(_ now: Int) -> Bool {
+        if let key = sleepers.peek() {
+            return key.deadline <= now
+        }
+
+        return false
+    }
+
+    /// Every sleeper whose time has come, queued in the order of their
+    /// deadlines.
+    fn wakeSleepers() {
+        if sleepers.isEmpty {
+            return
+        }
+
+        let now = SilInterpreter.monotonic()
+        while sleepersDue(now) {
+            let sleeper = sleepers.pop()!
+            if sleeper.task.sleeping && sleeper.task.sleepTicket == sleeper.ticket {
+                sleeper.task.sleeping = false
+                enqueue(sleeper.task)
+            }
+        }
+    }
+
+    /// True while a sleeper is still asleep: the stale entries of those
+    /// woken early are dropped.
+    fn anySleeping() -> Bool {
+        while let entry = sleepers.peek() {
+            if entry.task.sleeping && entry.task.sleepTicket == entry.ticket {
+                return true
+            }
+
+            _ = sleepers.pop()
+        }
+
+        return false
+    }
+
+    /// Nothing is queued: waits for the earliest sleeper.
+    fn waitForSleeper() throws(SilTrap) {
+        let key = sleepers.peek()!
+        let left = key.deadline - SilInterpreter.monotonic()
+        if left > 0 {
+            try sleep(left)
+        }
+
+        wakeSleepers()
+    }
+
+    /// The interpreter's thread asleep for so long, unless the program is to
+    /// stop: the C#'s Thread.Sleep, which its Interrupt does not wake, in
+    /// slices that 'interrupt' is asked between.
+    fn sleep(_ nanoseconds: Int) throws(SilTrap) {
+        var left = nanoseconds
+        while left > 0 {
+            if interrupt.isCancellationRequested {
+                throw SilTrap("interrupted", located: false)
+            }
+
+            let slice = SilInterpreter.least(left, 50_000_000)
+            Runtime.sleep(nanoseconds: slice)
+            left -= slice
+        }
+    }
+
+    /// The executor: resumes each task queued, in turn, until none can go
+    /// on — or, with 'until', until that task can.
+    fn runTasks(_ until: InterpretedTask?, _ done: (() -> Bool)? = none) throws(SilTrap) {
+        while true {
+            if let finished = done, finished() {
+                return
+            }
+
+            wakeSleepers()
+            pollSockets(0)
+            try pollSources()
+            guard let task = tryDequeue() else {
+                // No task can go on: the first that waits for that does.
+                if let settled = settling.dequeue() {
+                    enqueue(settled)
+                    continue
+                }
+
+                // A pipe, a child's end or a signal, with whatever else is
+                // waited for.
+                if try waitForSources(draining: until == none && done == none) {
+                    continue
+                }
+
+                // Waiting for a socket, until the earliest sleeper at the
+                // latest.
+                if !ioWaiters.isEmpty {
+                    try waitForSockets(anySleeping() ? sleepers.peek()!.deadline : -1)
+                    continue
+                }
+
+                if anySleeping() {
+                    try waitForSleeper()
+                    continue
+                }
+
+                if until == none && done == none {
+                    return
+                }
+
+                throw SilTrap("every task is waiting: the program cannot go on", located: false)
+            }
+
+            if let wanted = until, task === wanted {
+                return
+            }
+
+            try step(task)
+        }
+    }
+
+    /// Resumes a task until it finishes or waits: its root frame made
+    /// first, the first time.
+    fn step(_ task: InterpretedTask) throws(SilTrap) {
+        let previous = currentTask
+        currentTask = task
+        var finished = false
+        do {
+            defer {
+                currentTask = previous
+            }
+
+            if task.frame == none {
+                guard let start = silModule.find(task.start!) else {
+                    throw SilTrap("call to undefined @\(task.start!)")
+                }
+
+                task.frame = try call(start, [task.context], 0)! as! HeapObject
+            }
+
+            guard let resume = silModule.find(task.resume!) else {
+                throw SilTrap("call to undefined @\(task.resume!)")
+            }
+
+            let frame: AnyValue = task.frame!
+            finished = try call(resume, [frame], 0)! as! Bool
+            if finished {
+                // Its body is done, and its frames go; it is done once its
+                // children are.
+                try popFrame(task, task.frame!)
+                task.frame = none
+            }
+        }
+
+        if finished {
+            if !task.children.isEmpty {
+                task.finishing = true
+            } else {
+                try complete(task)
+            }
+        }
+    }
+
+    /// Finished, its children too: its waiters go on, its group hears, and a
+    /// parent waiting only for it finishes.
+    fn complete(_ task: InterpretedTask) throws(SilTrap) {
+        try leaveLocals(task)
+        task.done = true
+        task.finishing = false
+        for waiter in task.waiters {
+            waiter.waitingOn = none
+            enqueue(waiter)
+        }
+
+        task.waiters = []
+        if let group = task.group {
+            group.done.enqueue(task.handle)
+            group.running -= 1
+            if let waiter = group.waiter {
+                enqueue(waiter)
+                group.waiter = none
+            }
+        }
+
+        let parent = task.parent
+        leaveParent(task)
+        forget(task)
+        if let above = parent, above.finishing, above.children.isEmpty {
+            try complete(above)
+        }
+    }
+
+    fn leaveParent(_ task: InterpretedTask) {
+        if let parent = task.parent, let at = parent.children.firstIndex(where: { $0 === task }) {
+            _ = parent.children.remove(at: at)
+        }
+
+        task.parent = none
+    }
+
+    /// A task done and released: nothing refers to it any more.
+    fn forget(_ task: InterpretedTask) {
+        if task.done && task.handle != 0 && released.remove(task.handle) {
+            _ = tasks.remove(task.handle)
+        }
+    }
+
+    fn yieldTask() -> Bool {
+        wakeSleepers()
+        if !anyQueued {
+            return false
+        }
+
+        enqueue(current)
+        return true
+    }
+
+    /// Marked; its handlers run, the latest first; woken if it sleeps; and
+    /// so on through its children.
+    fn cancel(_ task: InterpretedTask, _ depth: Int) throws(SilTrap) {
+        if task.done || task.cancelled {
+            return
+        }
+
+        task.cancelled = true
+        var i = task.handlers.count - 1
+        while i >= 0 {
+            let (run, context) = task.handlers[i]
+            guard let function = silModule.find(run) else {
+                throw SilTrap("call to undefined @\(run)")
+            }
+
+            _ = try call(function, [context], depth + 1)
+            i -= 1
+        }
+
+        if task.sleeping {
+            task.sleeping = false
+            enqueue(task)
+        }
+
+        if let parkedIn = task.parkedIn {
+            parkedIn.remove(task)
+            task.parkedIn = none
+            enqueue(task)
+        }
+
+        ioCancel(task, resume: true)
+        let children = task.children
+        for child in children {
+            try cancel(child, depth)
+        }
+    }
+
+    /// A task that can no longer go on, as the program ends: its frames
+    /// destroyed from the root, and given back.
+    fn dropTask(_ task: InterpretedTask) throws(SilTrap) {
+        ioCancel(task, resume: false)
+        if let parkedIn = task.parkedIn {
+            parkedIn.remove(task)
+        }
+
+        task.parkedIn = none
+        if let frame = task.frame {
+            let previous = currentTask
+            currentTask = task
+            defer {
+                currentTask = previous
+            }
+
+            guard let drop = silModule.find(task.drop!) else {
+                throw SilTrap("call to undefined @\(task.drop!)")
+            }
+
+            _ = try call(drop, [frame], 0)
+            try popFrame(task, frame)
+            task.frame = none
+        }
+
+        droppedTasks += 1
+        try leaveLocals(task)
+        task.done = true
+        task.waiters = []
+        leaveParent(task)
+        forget(task)
+    }
+
+    /// As the entry point returns: every task run that can be, then each
+    /// still waiting dropped, the earliest spawned first.
+    fn drain() throws(SilTrap) {
+        repeat {
+            try runTasks(none)
+            var handles: Int[>..] = []
+            for (handle, task) in tasks {
+                if !task.done {
+                    handles.append(handle)
+                }
+            }
+
+            handles.sort()
+            var waiting: InterpretedTask[>..] = []
+            for handle in handles {
+                waiting.append(tasks[handle]!)
+            }
+
+            for task in waiting {
+                try dropTask(task)
+            }
+        } while try endThreadLocals()
+    }
+
+    fn task(_ name: String, _ operands: AnyValue[>..], _ depth: Int) throws(SilTrap) -> AnyValue {
+        match name {
+            case "task_spawn" => {
+                let detached = SilInterpreter.flag(operands[5])
+                let parent: InterpretedTask? = detached ? none : current
+                let priority = SilInterpreter.integer(operands[4])
+                let task = InterpretedTask(operands[0]! as! String, operands[1]! as! String, operands[2]! as! String, operands[3])
+                task.parent = parent
+                task.cancelled = (parent?.cancelled ?? false) || spawnCancelled
+                task.priority = priority >= 0 ? priority : parent?.priority ?? SilInterpreter.mediumPriority
+                task.escalated = task.priority
+                task.locals = SilInterpreter.retained(parent?.locals)
+                spawnCancelled = false
+                if let above = parent {
+                    above.children.append(task)
+                }
+
+                nextHandle += 1
+                let handle = nextHandle
+                tasks[handle] = task
+                task.handle = handle
+                enqueue(task)
+                return handle
+            }
+
+            // Whether the running task must wait for this one: if so, it is
+            // among its waiters, and resumed once it has finished.
+            case "async_wait" => {
+                let task = tasks[SilInterpreter.integer(operands[0])]!
+                if task.done {
+                    return false
+                }
+
+                task.waiters.append(current)
+                current.waitingOn = task
+                escalate(task, current.escalated)
+                return true
+            }
+
+            case "task_timed_begin" => {
+                current.timedWoken = false
+                return none
+            }
+
+            case "task_timed_woken" => return current.timedWoken
+
+            case "task_timed_end" => {
+                if let waiting = current.parent {
+                    waiting.timedWoken = true
+                    if waiting.timed && waiting.sleeping {
+                        waiting.sleeping = false
+                        enqueue(waiting)
+                    }
+                }
+
+                return none
+            }
+
+            case "task_spawn_cancelled" => {
+                spawnCancelled = true
+                return none
+            }
+
+            // A hop never waits on one thread (see above); where a task runs
+            // is not kept.
+            case "async_hop" => return false
+
+            case "task_actor_current" => return 0
+
+            case "task_waitlist_new" => {
+                nextHandle += 1
+                waitLists[nextHandle] = InterpretedWaitList()
+                return nextHandle
+            }
+
+            case "task_waitlist_free" => {
+                let handle = SilInterpreter.integer(operands[0])
+                if let list = waitLists[handle] {
+                    for parked in list.parked {
+                        parked.parkedIn = none
+                    }
+                }
+
+                _ = waitLists.remove(handle)
+                _ = waitListTickets.remove(handle)
+                _ = waitListGrants.remove(handle)
+                return none
+            }
+
+            case "async_park" => {
+                // No list is Task.settle()'s: until no other task can go on.
+                let handle = SilInterpreter.integer(operands[0])
+                if handle == 0 {
+                    settling.enqueue(current)
+                    return true
+                }
+
+                waitLists[handle]!.parked.append(current)
+                return true
+            }
+
+            // Not parked if woken since the ticket, or cancelled; parked, a
+            // cancellation takes it out and wakes it.
+            case "async_park_cancellable" => {
+                let handle = SilInterpreter.integer(operands[0])
+                let ticket = SilInterpreter.integer(operands[1])
+                // The least there is: for a grant, taken at once if one was
+                // given.
+                if ticket == Int.min {
+                    let grants = waitListGrants[handle] ?? 0
+                    if grants > 0 {
+                        waitListGrants[handle] = grants - 1
+                        return false
+                    }
+
+                    waitLists[handle]!.parked.append(current)
+                    return true
+                }
+
+                // Under -1: one whose cancellation does not wake it, that
+                // much under -2.
+                let cancellable = ticket >= -1
+                let since = cancellable ? ticket : -2 - ticket
+                if since >= 0 && (waitListTickets[handle] ?? 0) != since || cancellable && current.cancelled {
+                    return false
+                }
+
+                let list = waitLists[handle]!
+                list.parked.append(current)
+                if cancellable {
+                    current.parkedIn = list
+                }
+
+                return true
+            }
+
+            case "task_waitlist_ticket" => return waitListTickets[SilInterpreter.integer(operands[0])] ?? 0
+
+            case "task_waitlist_wake" => {
+                let handle = SilInterpreter.integer(operands[0])
+                let list = waitLists[handle]!
+                waitListTickets[handle] = (waitListTickets[handle] ?? 0) + 1
+                for parked in list.parked {
+                    parked.parkedIn = none
+                    enqueue(parked)
+                }
+
+                list.parked = []
+                return none
+            }
+
+            case "task_waitlist_grant" => {
+                let handle = SilInterpreter.integer(operands[0])
+                let list = waitLists[handle]!
+                if !list.parked.isEmpty {
+                    let parked = list.parked.remove(at: 0)
+                    enqueue(parked)
+                } else {
+                    waitListGrants[handle] = (waitListGrants[handle] ?? 0) + 1
+                }
+
+                return none
+            }
+
+            case "task_waitlist_wake_one" => {
+                let handle = SilInterpreter.integer(operands[0])
+                let list = waitLists[handle]!
+                waitListTickets[handle] = (waitListTickets[handle] ?? 0) + 1
+                if !list.parked.isEmpty {
+                    let parked = list.parked.remove(at: 0)
+                    parked.parkedIn = none
+                    enqueue(parked)
+                }
+
+                return none
+            }
+
+            case "async_yield" => return yieldTask()
+
+            // A cancelled task does not sleep.
+            case "async_sleep" => {
+                // Under 0: for as long above it, or until a child's
+                // 'task_timed_end'.
+                var nanoseconds = SilInterpreter.integer(operands[0])
+                let sleeping = current
+                sleeping.timed = nanoseconds < 0
+                nanoseconds = nanoseconds == Int.min ? Int.max : nanoseconds < 0 ? -nanoseconds : nanoseconds
+                if nanoseconds == 0 || sleeping.cancelled {
+                    return yieldTask()
+                }
+
+                if sleeping.timed && sleeping.timedWoken {
+                    return false
+                }
+
+                let now = SilInterpreter.monotonic()
+                sleeping.deadline = nanoseconds > Int.max - now ? Int.max : now + nanoseconds
+                sleeping.sleeping = true
+                nextTicket += 1
+                sleeping.sleepTicket = nextTicket
+                sleepers.push(Sleeper(task: sleeping, ticket: sleeping.sleepTicket, deadline: sleeping.deadline))
+                return true
+            }
+
+            // A socket to be ready: off the run queue until it is.
+            case "async_io_wait" => return ioWait(operands[0], SilInterpreter.flag(operands[1]))
+
+            // Blocking work runs at once here, on the one thread: nothing
+            // waits.
+            case "async_blocking" => {
+                let run = operands[0]! as! String
+                guard let function = silModule.find(run) else {
+                    throw SilTrap("call to undefined @\(run)")
+                }
+
+                _ = try call(function, [operands[1]], depth + 1)
+                return false
+            }
+
+            case "async_frame_free" => {
+                try popFrame(current, operands[0]! as! HeapObject)
+                return none
+            }
+
+            case "task_cancel" => {
+                try cancel(tasks[SilInterpreter.integer(operands[0])]!, depth)
+                return none
+            }
+
+            case "task_is_cancelled" => return current.cancelled
+
+            case "task_priority" => return current.priority
+
+            // A handler for the running task, run at once if it is already
+            // cancelled.
+            case "task_handler_push" => {
+                let run = operands[0]! as! String
+                let context = operands[1]! as! HeapObject
+                current.handlers.append((run: run, context: context))
+                if current.cancelled {
+                    guard let function = silModule.find(run) else {
+                        throw SilTrap("call to undefined @\(run)")
+                    }
+
+                    _ = try call(function, [context], depth + 1)
+                }
+
+                return none
+            }
+
+            case "task_handler_pop" => {
+                let (_, context) = current.handlers.removeLast()
+                try release(context.type, context, depth)
+                return none
+            }
+
+            // The program no longer holds it: once it has finished, nothing
+            // does.
+            case "task_release" => {
+                let handle = SilInterpreter.integer(operands[0])
+                if let task = tasks[handle] {
+                    _ = released.insert(handle)
+                    forget(task)
+                }
+
+                return none
+            }
+
+            case "task_group_new" => {
+                nextHandle += 1
+                groups[nextHandle] = InterpretedGroup()
+                return nextHandle
+            }
+
+            case "task_group_add" => {
+                let group = groups[SilInterpreter.integer(operands[0])]!
+                tasks[SilInterpreter.integer(operands[1])]!.group = group
+                group.running += 1
+                return none
+            }
+
+            // Whether the running task must wait for a child to finish: not
+            // if one has, or none runs.
+            case "async_group_wait" => {
+                let group = groups[SilInterpreter.integer(operands[0])]!
+                if !group.done.isEmpty || group.running == 0 {
+                    return false
+                }
+
+                group.waiter = current
+                return true
+            }
+
+            case "task_group_take" => {
+                let group = groups[SilInterpreter.integer(operands[0])]!
+                guard let handle = group.done.dequeue() else {
+                    return 0
+                }
+
+                if let task = tasks[handle] {
+                    task.group = none
+                }
+
+                return handle
+            }
+
+            case "task_group_free" => {
+                _ = groups.remove(SilInterpreter.integer(operands[0]))
+                return none
+            }
+
+            case "task_run_until_main" => {
+                try runTasks(mainTask)
+                return none
+            }
+
+            case "task_drain" => {
+                try drain()
+                return none
+            }
+
+            default => return none
+        }
+    }
+}

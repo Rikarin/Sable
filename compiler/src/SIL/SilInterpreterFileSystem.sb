@@ -1,0 +1,245 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.FileSystem.cs. The state is the class's
+// (SilInterpreter.sb). Where the C# calls the C library on POSIX, as the
+// runtime does, and .NET on Windows, the port calls the runtime's own calls
+// (Sable.Core's Runtime): runtime/fs.c, on every system, so that both fail
+// the same way and say why as the runtime says it. What the C# writes of
+// its own — removing a tree by descriptors, a copy, a directory's entries,
+// a file's metadata from the system's — is therefore the runtime's here,
+// and not ported. A watch is the runtime's (runtime/watch.c), asked for
+// what it saw where the C# hears .NET's FileSystemWatcher.
+
+import Sable.Collections
+import Sable.IO
+
+/// What happened to a path, as runtime/platform.h's WATCH_ say, and where
+/// in it: the runtime's watch, read ahead so that whether one has come can
+/// be asked.
+final class WatchSource: InterpretedSource {
+    let native: Int
+    var taken: U8[>..][>..] = []
+
+    init(_ native: Int) {
+        self.native = native
+        super.init()
+    }
+
+    /// What came next, as the runtime gives it — its kind, then the path's
+    /// bytes — or none.
+    fn take() -> U8[>..]? {
+        if !taken.isEmpty {
+            return taken.remove(at: 0)
+        }
+
+        let event = Runtime.takeWatched(native)
+        return event.isEmpty ? none : event
+    }
+
+    override var background: Bool => true
+
+    override fn ready(_ writable: Bool) -> Bool {
+        if taken.isEmpty {
+            let event = Runtime.takeWatched(native)
+            if !event.isEmpty {
+                taken.append(event)
+            }
+        }
+
+        return !taken.isEmpty
+    }
+
+    override fn close() {
+        Runtime.unwatchPath(native)
+    }
+}
+
+/// The file system by path, interpreted as the runtime gives it
+/// (runtime/fs.c, runtime/watch.c): its calls, by the runtime itself.
+extension SilInterpreter {
+    fn fileSystem(_ name: String, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        match name {
+            case "fs_close_directory" => {
+                if let native = directories.remove(SilInterpreter.integer(operands[0])) {
+                    Runtime.closeDirectory(native)
+                }
+
+                return none
+            }
+
+            case "fs_watch_event" => return operands[0]
+
+            case "fs_watch_take" => {
+                guard let watch = watches[SilInterpreter.integer(operands[0])], let taken = watch.take() else {
+                    return none
+                }
+
+                return byteArray(taken)
+            }
+
+            case "fs_unwatch" => {
+                let handle = SilInterpreter.integer(operands[0])
+                _ = watches.remove(handle)
+                closeSource(handle)
+                return none
+            }
+
+            default => { }
+        }
+
+        fileError = 0
+        fileErrorCode = 0
+        return try fileSystemCall(name, operands)
+    }
+
+    fn fileSystemCall(_ name: String, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        match name {
+            case "fs_metadata" => {
+                let follow = SilInterpreter.flag(operands[1])
+                let path = follow ? try pathFor(operands[0], .Read) : try pathItself(operands[0], .Read)
+                let metadata = noted(Runtime.pathMetadata(path, follow))
+                return metadata.isEmpty ? none : intArray(metadata)
+            }
+
+            case "fs_set_permissions" => {
+                let path = try pathFor(operands[0], .Write)
+                return noted(Runtime.setPathPermissions(path, SilInterpreter.integer(operands[1])))
+            }
+
+            case "fs_set_time" => {
+                let path = try pathFor(operands[0], .Write)
+                return noted(Runtime.setPathTime(path, SilInterpreter.integer(operands[1]), SilInterpreter.integer(operands[2]), SilInterpreter.integer(operands[3])))
+            }
+
+            case "fs_make_directory" => {
+                let path = try pathFor(operands[0], .Write)
+                return noted(Runtime.createDirectory(path, SilInterpreter.integer(operands[1])))
+            }
+
+            case "fs_remove" => {
+                let path = try pathItself(operands[0], .Write)
+                return noted(Runtime.removePath(path, SilInterpreter.flag(operands[1])))
+            }
+
+            case "fs_remove_tree" => {
+                let path = try pathItself(operands[0], .Write)
+                return noted(Runtime.removeTree(path))
+            }
+
+            case "fs_rename" => {
+                let from = try pathItself(operands[0], .Write)
+                let to = try pathItself(operands[1], .Write)
+                return noted(Runtime.renamePath(from, to, SilInterpreter.flag(operands[2])))
+            }
+
+            case "fs_link" => {
+                let kind = SilInterpreter.integer(operands[2])
+                let path = try pathItself(operands[1], .Write)
+                // A hard link's file may be written through it.
+                let target = kind == 0 ? try pathItself(operands[0], .Write) : (try text(operands[0])).value
+                return noted(Runtime.linkPath(target, path, kind))
+            }
+
+            case "fs_read_link" => {
+                let path = try pathItself(operands[0], .Read)
+                return byteArray(noted(Runtime.readLink(path)))
+            }
+
+            case "fs_open_directory" => {
+                let path = try pathFor(operands[0], .Read)
+                let native = noted(Runtime.openDirectory(path))
+                if native == 0 {
+                    return 0
+                }
+
+                nextSocket += 1
+                directories[nextSocket] = native
+                return nextSocket
+            }
+
+            case "fs_next_entry" => {
+                guard let native = directories[SilInterpreter.integer(operands[0])] else {
+                    fileError = 6
+                    return none
+                }
+
+                return byteArray(noted(Runtime.nextEntry(native)))
+            }
+
+            case "fs_watch" => {
+                let path = try pathFor(operands[0], .Read)
+                let native = noted(Runtime.watchPath(path, SilInterpreter.flag(operands[1])))
+                if native == 0 {
+                    return 0
+                }
+
+                let watch = WatchSource(native)
+                let handle = opened(watch)
+                watches[handle] = watch
+                return handle
+            }
+
+            default => throw SilTrap("no file system builtin '\(name)'")
+        }
+    }
+
+    fn byteArray(_ bytes: U8[>..]) -> AnyValue {
+        if bytes.isEmpty {
+            return none
+        }
+
+        var elements: AnyValue[>..] = []
+        elements.reserveCapacity(bytes.count)
+        for b in bytes {
+            elements.append(Int(b))
+        }
+
+        return allocate(HeapArray(ArrayType(SilType.u8), elements))
+    }
+
+    fn intArray(_ values: Int[>..]) -> HeapArray {
+        var elements: AnyValue[>..] = []
+        for value in values {
+            elements.append(value)
+        }
+
+        return allocate(HeapArray(ArrayType(SilType.int), elements))
+    }
+
+    /// The path as 'pathFor' gives it, but for a link that is its last
+    /// part, which is not followed: what is done is done to the link.
+    fn pathItself(_ operand: AnyValue, _ access: SilAccess) throws(SilTrap) -> String {
+        let path = (try text(operand)).value
+        guard let within = sandbox else {
+            return path
+        }
+
+        if !path.isEmpty && !path.contains("\0") {
+            let full = SilInterpreter.trimmedSeparators(SilInterpreter.fullPath(path, within.currentDirectory))
+            let directory = Path.directory(full)
+            let link = Runtime.pathMetadata(full, false)
+            if !directory.isEmpty && link.count > 1 && link[1] == 2 {
+                return Path.join(try within.check(directory, access), Path.fileName(full))
+            }
+        }
+
+        return try within.check(path, access)
+    }
+
+    /// The path made absolute from 'base': .NET's Path.GetFullPath(path,
+    /// base).
+    static fn fullPath(_ path: String, _ base: String) -> String {
+        return Path.normalized(Path.isAbsolute(path) ? path : Path.join(base, path))
+    }
+
+    /// The path without the separators it ends with, unless it is a root:
+    /// .NET's Path.TrimEndingDirectorySeparator.
+    static fn trimmedSeparators(_ path: String) -> String {
+        var trimmed = path
+        while trimmed.count > 1 && (trimmed.hasSuffix("/") || trimmed.hasSuffix("\\")) && !trimmed.hasSuffix(":\\") && !trimmed.hasSuffix(":/") {
+            trimmed = trimmed.slice(from: 0, to: trimmed.count - 1)
+        }
+
+        return trimmed
+    }
+}

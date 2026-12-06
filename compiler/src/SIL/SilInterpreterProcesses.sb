@@ -1,0 +1,821 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilInterpreter.Processes.cs. The state is the class's
+// (SilInterpreter.sb). Where the C# starts a .NET Process and has .NET's
+// threads read, write and wait for it, telling the interpreter's thread
+// through an event, the port starts the child with the runtime's own call
+// (Runtime.spawn) and asks its pipes and its end itself, nonblocking, each
+// time the executor goes round: no thread tells it, so where nothing can go
+// on it looks again after a moment (SilInterpreter.pollInterval). A stream
+// the child is to inherit is a pipe here, read as it comes and printed, as
+// the C#'s is. The C#'s 'kill' through libc is the runtime's signal.
+
+import Sable.Collections
+import Sable.Text
+
+/// What a task waits for that is no socket: a pipe's end, a child's ending,
+/// a signal, a watch.
+abstract class InterpretedSource {
+    /// It may never happen, and a program whose main has returned does not
+    /// wait for it.
+    let background: Bool
+
+    init(background: Bool = false) {
+        self.background = background
+    }
+
+    abstract fn ready(_ writable: Bool) -> Bool
+
+    abstract fn close()
+}
+
+/// A pipe from a child: the runtime's, read ahead a chunk at a time, so that
+/// whether bytes have come can be asked.
+final class PipeFrom: InterpretedSource {
+    let native: Int
+    var chunk: U8[>..] = []
+    var at: Int = 0
+    var ended: Bool = false
+    var closed: Bool = false
+
+    init(_ native: Int) {
+        self.native = native
+        super.init()
+    }
+
+    /// The next chunk read, if the last is taken and one has come.
+    fn fill() {
+        if at < chunk.count || ended || closed {
+            return
+        }
+
+        let bytes = Runtime.readSocket(native, 65536)
+        let status = Runtime.socketStatus()
+        if status == 0 && !bytes.isEmpty {
+            chunk = bytes
+            at = 0
+        } else if status != 1 {
+            ended = true
+        }
+    }
+
+    override fn ready(_ writable: Bool) -> Bool {
+        fill()
+        return at < chunk.count || ended || closed
+    }
+
+    /// Some bytes, none at the end; none at all ('none') when none have
+    /// come.
+    fn read(_ most: Int) -> U8[>..]? {
+        fill()
+        if at == chunk.count {
+            if ended || closed {
+                return []
+            }
+
+            return none
+        }
+
+        let take = SilInterpreter.least(most, chunk.count - at)
+        let bytes = SilInterpreter.bytesIn(chunk, at, at + take)
+        at += take
+        return bytes
+    }
+
+    override fn close() {
+        if !closed {
+            closed = true
+            Runtime.closeSocket(native)
+        }
+    }
+}
+
+/// A pipe to a child: the runtime's, written nonblocking. Whether it can be
+/// written is not known until it is: one that would not take bytes is
+/// tried again after a moment.
+final class PipeTo: InterpretedSource {
+    let native: Int
+    var blockedAt: Int? = none
+
+    init(_ native: Int) {
+        self.native = native
+        super.init()
+    }
+
+    override fn ready(_ writable: Bool) -> Bool {
+        guard let since = blockedAt else {
+            return true
+        }
+
+        return SilInterpreter.monotonic() - since >= SilInterpreter.pollInterval
+    }
+
+    /// How many of the bytes were written; -1 while none can be; -2 when
+    /// they cannot be.
+    fn write(_ bytes: U8[>..]) -> Int {
+        let put = Runtime.writeSocket(native, bytes[0...])
+        let status = Runtime.socketStatus()
+        if status == 0 {
+            blockedAt = none
+            return put
+        }
+
+        if status == 1 {
+            blockedAt = SilInterpreter.monotonic()
+            return -1
+        }
+
+        return -2
+    }
+
+    override fn close() {
+        Runtime.closeSocket(native)
+    }
+}
+
+/// A child ended, for one task to wait for.
+final class EndedEvent: InterpretedSource {
+    let child: InterpretedChild
+
+    init(_ child: InterpretedChild) {
+        self.child = child
+        super.init()
+    }
+
+    override fn ready(_ writable: Bool) -> Bool => child.ended()
+
+    override fn close() { }
+}
+
+/// A child: the runtime's, its pipes' handles here, and what reads the
+/// streams it was to inherit (and those to go nowhere), as the C#'s pumps
+/// do.
+final class InterpretedChild {
+    let native: Int
+    var pipes: Int[>..] = [0, 0, 0]
+    var id: Int = 0
+
+    /// The streams read for it: the pipe, whether it is standard error, and
+    /// whether what comes is kept to print, and what has come.
+    var pumps: (pipe: PipeFrom, errors: Bool, kept: Bool)[>..] = []
+    var gathered: U8[>..][>..] = []
+
+    /// When it was first seen ended, while its streams were still open.
+    var endedAt: Int? = none
+
+    init(_ native: Int) {
+        self.native = native
+    }
+
+    /// Whether the pumps have read all there is.
+    var pumped: Bool {
+        get {
+            for pump in pumps {
+                if !pump.pipe.ended {
+                    return false
+                }
+            }
+
+            return true
+        }
+    }
+
+    /// Done once the child has ended and what it wrote to streams not piped
+    /// has been read — unless something it started holds them open after
+    /// it, for more than a second.
+    fn ended() -> Bool {
+        if !Runtime.childEnded(native) {
+            return false
+        }
+
+        if pumped {
+            return true
+        }
+
+        let now = SilInterpreter.monotonic()
+        guard let since = endedAt else {
+            endedAt = now
+            return false
+        }
+
+        return now - since >= 1_000_000_000
+    }
+}
+
+/// Who listens for signals, as bits by number, and those that came: the
+/// runtime's watch, asked for what came.
+final class SignalWatch: InterpretedSource {
+    let native: Int
+    let wanted: Int
+    var came: Int = 0
+    var event: Int = 0
+
+    init(_ native: Int, _ wanted: Int) {
+        self.native = native
+        self.wanted = wanted
+        super.init(background: true)
+    }
+
+    fn arrived(_ signal: Int) {
+        came |= 1 << signal
+    }
+
+    fn poll() {
+        while true {
+            let signal = Runtime.takeSignal(native)
+            if signal == 0 {
+                return
+            }
+
+            arrived(signal)
+        }
+    }
+
+    override fn ready(_ writable: Bool) -> Bool {
+        poll()
+        return came != 0
+    }
+
+    fn take() -> Int {
+        poll()
+        if came == 0 {
+            return 0
+        }
+
+        let signal = came.trailingZeroCount
+        came &= came - 1
+        return signal
+    }
+
+    override fn close() {
+        Runtime.unwatchSignals(native)
+    }
+}
+
+/// Processes and signals, interpreted as the runtime gives them
+/// (runtime/process.c). A child is the runtime's, its pipes' ends and its
+/// ending sources a task waits for as it waits for a socket. A stream
+/// inherited goes to 'output' and 'errorOutput', as everything the program
+/// prints does here, and standard input is at its end.
+extension SilInterpreter {
+    /// How long the executor waits, where nothing can go on, before it asks
+    /// again whether a pipe, a child, a signal or a socket is ready: no
+    /// thread tells it, as .NET's tell the C#'s.
+    static var pollInterval: Int => 1_000_000
+
+    /// What children wrote to streams they inherited, printed as it is read
+    /// to its end.
+    fn printWritten() {
+        var i = 0
+        while i < pumping.count {
+            let child = pumping[i]
+            for p in 0..<child.pumps.count {
+                let pump = child.pumps[p]
+                while let bytes = pump.pipe.read(65536), !bytes.isEmpty {
+                    if pump.kept {
+                        child.gathered[p].append(contentsOf: bytes)
+                    }
+                }
+            }
+
+            if child.pumped {
+                for p in 0..<child.pumps.count {
+                    let pump = child.pumps[p]
+                    if pump.kept {
+                        (pump.errors ? errorOutput : output).append(String.fromUtf8Lossy(child.gathered[p]))
+                    }
+
+                    pump.pipe.close()
+                }
+
+                _ = pumping.remove(at: i)
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    fn opened(_ source: InterpretedSource) -> Int {
+        nextSocket += 1
+        sources[nextSocket] = source
+        return nextSocket
+    }
+
+    /// The tasks whose sources are ready, queued.
+    fn pollSources() throws(SilTrap) {
+        printWritten()
+        var i = 0
+        while i < sourceWaiters.count {
+            let waiter = sourceWaiters[i]
+            if waiter.source.ready(waiter.writable) {
+                _ = sourceWaiters.remove(at: i)
+                enqueue(waiter.task)
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    /// Nothing can run: waits a moment for a source or a socket to be
+    /// ready, no longer than until the earliest sleeper. False when there
+    /// is nothing to wait for but what the program, its main having
+    /// returned, need not.
+    fn waitForSources(draining: Bool) throws(SilTrap) -> Bool {
+        if sourceWaiters.isEmpty {
+            return false
+        }
+
+        if draining {
+            var all = true
+            for waiter in sourceWaiters {
+                if !waiter.source.background {
+                    all = false
+                    break
+                }
+            }
+
+            if all {
+                return false
+            }
+        }
+
+        if interrupt.isCancellationRequested {
+            throw SilTrap("interrupted", located: false)
+        }
+
+        var wait = SilInterpreter.pollInterval
+        if anySleeping() {
+            wait = SilInterpreter.least(wait, SilInterpreter.greatest(0, sleepers.peek()!.deadline - SilInterpreter.monotonic()))
+        }
+
+        if wait > 0 {
+            Runtime.sleep(nanoseconds: wait)
+        }
+
+        // A socket waited for is tried again, as nothing says it is ready
+        // (SilInterpreterNet.sb).
+        wakeSocketWaiters()
+        return true
+    }
+
+    fn sourceWait(_ handle: Int, _ writable: Bool) -> Bool? {
+        guard let source = sources[handle] else {
+            return none
+        }
+
+        if !source.ready(writable) {
+            sourceWaiters.append((task: current, source: source, writable: writable))
+            return true
+        }
+
+        return false
+    }
+
+    /// net_read, net_write, net_shutdown and net_close of a source that is
+    /// no socket: whether it is one, and what the call gives.
+    fn sourceCall(_ name: String, _ operands: AnyValue[>..]) throws(SilTrap) -> (Bool, AnyValue) {
+        if name == "net_status" {
+            return (true, netStatus)
+        }
+
+        if operands.isEmpty {
+            return (false, none)
+        }
+
+        guard let handle = operands[0] as? Int, let source = sources[handle] else {
+            return (false, none)
+        }
+
+        netStatus = 0
+        if name == "net_read", let from = source as? PipeFrom {
+            let read = from.read(SilInterpreter.greatest(0, SilInterpreter.least(SilInterpreter.integer(operands[1]), 65536)))
+            guard let bytes = read else {
+                netStatus = 1
+                return (true, none)
+            }
+
+            return (true, byteArray(bytes))
+        }
+
+        if name == "net_write", let to = source as? PipeTo {
+            let bytes = try SilInterpreter.bytesOf(operands[1])
+            let put = bytes.isEmpty ? 0 : to.write(bytes)
+            netStatus = put >= 0 ? 0 : put == -1 ? 1 : 2
+            let written: AnyValue = SilInterpreter.greatest(0, put)
+            return (true, written)
+        }
+
+        if name == "net_close" {
+            closeSource(handle)
+            return (true, none)
+        }
+
+        netStatus = name == "net_shutdown" ? 0 : 2
+        if name == "net_accept" || name == "net_write" || name == "net_send" || name == "net_send_many" || name == "net_option" {
+            return (true, 0)
+        }
+
+        if name == "net_connected" || name == "net_connect_datagram" || name == "net_name" || name == "net_set_option" || name == "net_membership" {
+            return (true, false)
+        }
+
+        return (true, none)
+    }
+
+    fn closeSource(_ handle: Int) {
+        guard let source = sources.remove(handle) else {
+            return
+        }
+
+        var i = 0
+        while i < sourceWaiters.count {
+            if sourceWaiters[i].source === source {
+                enqueue(sourceWaiters.remove(at: i).task)
+            } else {
+                i += 1
+            }
+        }
+
+        source.close()
+    }
+
+    /// The program to start, as the sandbox allows it.
+    fn programFor(_ operand: AnyValue) throws(SilTrap) -> String {
+        let name = (try text(operand)).value
+        if let within = sandbox {
+            return try within.checkProgram(name)
+        }
+
+        return name
+    }
+
+    /// The environment a child is started with, as "NAME=value": the
+    /// process's, with the sandbox's over it and what the program set in its
+    /// own over that, as a child of a native one would inherit it; none
+    /// when that is the process's as it is.
+    fn programEnvironment() -> String[>..]? {
+        if sandbox == none && environment.isEmpty {
+            return none
+        }
+
+        var all: Dictionary<String, String> = [:]
+        var order: String[>..] = []
+        for entry in Runtime.environmentEntries() {
+            if let (variable, value) = SilInterpreter.variableIn(entry) {
+                if all[variable] == none {
+                    order.append(variable)
+                }
+
+                all[variable] = value
+            }
+        }
+
+        if let within = sandbox {
+            for (variable, setting) in within.programEnvironment {
+                if all[variable] == none {
+                    order.append(variable)
+                }
+
+                all[variable] = setting
+            }
+        }
+
+        for (variable, setting) in environment {
+            if let value = setting {
+                if all[variable] == none {
+                    order.append(variable)
+                }
+
+                all[variable] = value
+            } else {
+                _ = all.remove(variable)
+            }
+        }
+
+        var entries: String[>..] = []
+        for variable in order {
+            if let value = all[variable] {
+                entries.append("\(variable)=\(value)")
+            }
+        }
+
+        return entries
+    }
+
+    /// A variable's name and value in "NAME=value": the name before the
+    /// first '=' after its first character, as one may begin with '=' (cmd's
+    /// do on Windows); none with no '=' there.
+    static fn variableIn(_ entry: String) -> (String, String)? {
+        let bytes = entry.utf8Bytes()
+        var i = 1
+        while i < bytes.count {
+            if bytes[i] == 0x3D {
+                return (String.fromUtf8Lossy(SilInterpreter.bytesIn(bytes, 0, i)), String.fromUtf8Lossy(SilInterpreter.bytesIn(bytes, i + 1, bytes.count)))
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    fn textsOf(_ array: AnyValue) throws(SilTrap) -> String[>..] {
+        guard let given = array as? HeapArray else {
+            return []
+        }
+
+        var texts: String[>..] = []
+        for element in (try SilInterpreter.alive(given)).elements {
+            texts.append((try text(element)).value)
+        }
+
+        return texts
+    }
+
+    /// The child started by the runtime: its handle, or 0 with the error
+    /// kept.
+    fn started(_ program: String, _ arguments: String[>..], _ environment: String[>..]?, _ flags: Int, _ directory: String, _ files: String[>..]) -> Int {
+        processError = 0
+        processErrorCode = 0
+        let native = Runtime.spawn(program, arguments, environment ?? [], flags | (environment != none ? 64 : 0), directory, files)
+        if native == 0 {
+            processError = Runtime.processError()
+            processErrorCode = Runtime.processErrorCode()
+        }
+
+        return native
+    }
+
+    fn processes(_ name: String, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        printWritten()
+        match name {
+            case "process_run" => {
+                let program = try programFor(operands[0])
+                let arguments = try textsOf(operands[1])
+                let directory = sandbox?.currentDirectory ?? ""
+                let native = started(program, arguments, programEnvironment(), 2 | 2 << 2 | 2 << 4, directory, ["", "", ""])
+                if native == 0 {
+                    ioFailed = true
+                    return allocate(HeapString(""))
+                }
+
+                // Its input written as its output and errors are read, all
+                // three at once, so that neither side waits on a full pipe.
+                // Text goes to and from the program as UTF-8, as the native
+                // runtime passes it.
+                let input = (try text(operands[2])).value.utf8Bytes()
+                var written = 0
+                var pipes: Int[>..] = [Runtime.childPipe(native, 0), Runtime.childPipe(native, 1), Runtime.childPipe(native, 2)]
+                var gathered: U8[>..][>..] = [[], [], []]
+                while pipes[0] != 0 || pipes[1] != 0 || pipes[2] != 0 {
+                    var moved = false
+                    if pipes[0] != 0 {
+                        let put = written == input.count ? 0 : Runtime.writeSocket(pipes[0], input[written...])
+                        let status = Runtime.socketStatus()
+                        if status == 0 && put > 0 {
+                            written += put
+                            moved = true
+                        }
+
+                        // Done, or it stopped reading: either way, its input
+                        // ends.
+                        if status == 2 || written == input.count {
+                            Runtime.closeSocket(pipes[0])
+                            pipes[0] = 0
+                            moved = true
+                        }
+                    }
+
+                    for i in 1..<3 {
+                        if pipes[i] == 0 {
+                            continue
+                        }
+
+                        let bytes = Runtime.readSocket(pipes[i], 65536)
+                        let status = Runtime.socketStatus()
+                        if status == 0 && !bytes.isEmpty {
+                            gathered[i].append(contentsOf: bytes)
+                            moved = true
+                        } else if status != 1 {
+                            Runtime.closeSocket(pipes[i])
+                            pipes[i] = 0
+                            moved = true
+                        }
+                    }
+
+                    if !moved {
+                        Runtime.sleep(nanoseconds: SilInterpreter.pollInterval)
+                    }
+                }
+
+                while !Runtime.childEnded(native) {
+                    Runtime.sleep(nanoseconds: SilInterpreter.pollInterval)
+                }
+
+                lastStatus = Runtime.childExit(native, signal: false)
+                lastSignal = Runtime.childExit(native, signal: true)
+                Runtime.releaseChild(native)
+                lastErrorOutput = String.fromUtf8Lossy(gathered[2])
+                ioFailed = false
+                return allocate(HeapString(String.fromUtf8Lossy(gathered[1])))
+            }
+
+            case "process_status_signal" => return lastSignal
+
+            case "process_error" => return processError
+
+            case "process_error_code" => return processErrorCode
+
+            case "process_spawn" => return try spawn(operands)
+
+            case "process_pipe" => return children[SilInterpreter.integer(operands[0])]!.pipes[SilInterpreter.integer(operands[1])]
+
+            case "process_child_id" => return children[SilInterpreter.integer(operands[0])]!.id
+
+            case "process_ended" => return children[SilInterpreter.integer(operands[0])]!.ended()
+
+            case "process_exit_code" => return Runtime.childExit(children[SilInterpreter.integer(operands[0])]!.native, signal: SilInterpreter.flag(operands[1]))
+
+            case "process_exit_event" => {
+                let child = children[SilInterpreter.integer(operands[0])]!
+                return child.ended() ? 0 : opened(EndedEvent(child))
+            }
+
+            case "process_signal" => {
+                let child = children[SilInterpreter.integer(operands[0])]!
+                if child.ended() {
+                    return 1
+                }
+
+                return Runtime.signalChild(child.native, SilInterpreter.integer(operands[1]))
+            }
+
+            case "process_release" => {
+                if let child = children.remove(SilInterpreter.integer(operands[0])) {
+                    Runtime.releaseChild(child.native)
+                }
+
+                return none
+            }
+
+            case "process_exit" => {
+                let status = SilInterpreter.integer(operands[0])
+                let trap = SilTrap("the program ended itself with status \(status)", located: false)
+                trap.exits = true
+                #if os(windows)
+                trap.exitStatus = status
+                #else
+                trap.exitStatus = status & 0xFF
+                #endif
+                throw trap
+            }
+
+            case "process_abort" => {
+                let trap = SilTrap("the program aborted itself", located: false)
+                trap.exits = true
+                throw trap
+            }
+
+            default => throw SilTrap("no process call '\(name)'")
+        }
+    }
+
+    fn spawn(_ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        let program = try programFor(operands[0])
+        let arguments = try textsOf(operands[1])
+        let flags = SilInterpreter.integer(operands[3])
+        var environment = programEnvironment()
+        if (flags & 64) != 0 {
+            // A name may begin with '=', as cmd's do on Windows.
+            var given: String[>..] = []
+            for variable in try textsOf(operands[2]) {
+                if SilInterpreter.variableIn(variable) != none {
+                    given.append(variable)
+                }
+            }
+
+            environment = given
+        }
+
+        processErrorCode = 0
+        var directory = sandbox?.currentDirectory ?? ""
+        if !(try text(operands[4])).value.isEmpty {
+            directory = try pathFor(operands[4], .Read)
+            if !Runtime.isDirectory(path: directory) {
+                processError = 3
+                return 0
+            }
+        }
+
+        // What each stream is: a stream to inherit is a pipe here, read and
+        // printed, and standard input inherited is at its end.
+        let names = try textsOf(operands[5])
+        let kinds: Int[>..] = [flags & 3, (flags >> 2) & 3, (flags >> 4) & 3]
+        var files: String[>..] = ["", "", ""]
+        var spawned = 0
+        for i in 0..<3 {
+            var kind = kinds[i]
+            if kind == 3 {
+                files[i] = try checked(names.count > i ? names[i] : "", i == 0 ? .Read : .Write)
+            } else if kind == 0 {
+                kind = i == 0 ? 1 : 2
+            }
+
+            spawned |= kind << (2 * i)
+        }
+
+        let native = started(program, arguments, environment, spawned, directory, files)
+        if native == 0 {
+            return 0
+        }
+
+        let child = InterpretedChild(native)
+        child.id = Runtime.childId(native)
+        if kinds[0] == 2 {
+            child.pipes[0] = opened(PipeTo(Runtime.childPipe(native, 0)))
+        }
+
+        for i in 1..<3 {
+            if kinds[i] == 2 {
+                child.pipes[i] = opened(PipeFrom(Runtime.childPipe(native, i)))
+            } else if kinds[i] == 0 {
+                child.pumps.append((pipe: PipeFrom(Runtime.childPipe(native, i)), errors: i == 2, kept: true))
+                child.gathered.append([])
+            }
+        }
+
+        if !child.pumps.isEmpty {
+            pumping.append(child)
+        }
+
+        nextSocket += 1
+        children[nextSocket] = child
+        return nextSocket
+    }
+
+    fn signals(_ name: String, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        match name {
+            case "signal_watch" => {
+                if sandbox != none {
+                    throw SilTrap("a build script may not catch signals")
+                }
+
+                let wanted = SilInterpreter.integer(operands[0])
+                for signal in 0..<64 {
+                    // As the runtime refuses them: a fault's, and what no
+                    // program can catch.
+                    if (wanted & (1 << signal)) != 0 && (signal == 0 || signal == 4 || signal == 5 || signal == 6 || signal == 8 || signal == 9 || signal == 11) {
+                        return 0
+                    }
+                }
+
+                let native = Runtime.watchSignals(wanted)
+                if native == 0 {
+                    return 0
+                }
+
+                let watch = SignalWatch(native, wanted)
+                watch.event = opened(watch)
+                signalWatches[watch.event] = watch
+                return watch.event
+            }
+
+            case "signal_event" => return operands[0]
+
+            case "signal_take" => return signalWatches[SilInterpreter.integer(operands[0])]!.take()
+
+            case "signal_unwatch" => {
+                let handle = SilInterpreter.integer(operands[0])
+                _ = signalWatches.remove(handle)
+                closeSource(handle)
+                return none
+            }
+
+            // The program's own, and not the process's that interprets it:
+            // to who listens here, or the program's end.
+            case "signal_raise" => {
+                let signal = SilInterpreter.integer(operands[0])
+                var heard = false
+                if signal >= 0 && signal < 64 {
+                    for (_, watch) in signalWatches {
+                        if (watch.wanted & (1 << signal)) != 0 {
+                            watch.arrived(signal)
+                            heard = true
+                        }
+                    }
+                }
+
+                if !heard {
+                    let trap = SilTrap("the program sent itself signal \(signal)", located: false)
+                    trap.exits = true
+                    trap.exitStatus = 128 + signal
+                    throw trap
+                }
+
+                return true
+            }
+
+            default => throw SilTrap("no signal call '\(name)'")
+        }
+    }
+}

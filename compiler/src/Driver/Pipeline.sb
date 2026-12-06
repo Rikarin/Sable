@@ -8,8 +8,7 @@ module Main
 // files are taken to check cleanly); -O1 and above, whose passes are not
 // ported; debug information; '--deny-reflection', exclusivity and overflow
 // checks turned off, ARC checks, call profiles and a library's build (no
-// entry point); errors written as the C#'s 'Report' writes them, with the
-// file, the line and the source (here 'id: message').
+// entry point).
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -21,6 +20,58 @@ import Sable.Syntax
 import Sable.Text
 
 struct Pipeline {
+    /// What ends a line written to standard error, as .NET's
+    /// 'Console.Error.WriteLine' ends it: CRLF on Windows.
+    static fn lineEnd() -> String {
+        return Library.hostOs() == "windows" ? "\r\n" : "\n"
+    }
+
+    /// The errors, each formatted against its file, in the program's order
+    /// of files, then by place (Pipeline.Formatted): one with no file
+    /// against the program's only file, or else by its code alone.
+    static fn formatted(_ diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..], _ program: SourceFile[>..]) -> String[>..] {
+        var errors: (order: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
+        for (diagnostic, tree) in diagnostics {
+            if diagnostic.severity != .Error {
+                continue
+            }
+
+            var order = Int.max
+            if let file = tree, let index = program.firstIndex(where: { $0 === file }) {
+                order = index
+            }
+
+            errors.append((order: order, start: diagnostic.span.start, index: errors.count, diagnostic: diagnostic, tree: tree))
+        }
+
+        errors.sort(by: { a, b in
+            if a.order != b.order {
+                return a.order < b.order
+            }
+
+            if a.start != b.start {
+                return a.start < b.start
+            }
+
+            return a.index < b.index
+        })
+
+        var texts: String[>..] = []
+        for error in errors {
+            if let file = error.tree {
+                texts.append(LibraryGenerators.format(error.diagnostic, file))
+            } else if program.count == 1 && error.diagnostic.span.start + error.diagnostic.span.length <= program[0].parsed.text.utf8Count {
+                texts.append(LibraryGenerators.format(error.diagnostic, program[0]))
+            } else if program.count == 1 {
+                texts.append("error[\(error.diagnostic.id)] in the standard library: \(error.diagnostic.message)")
+            } else {
+                texts.append("error[\(error.diagnostic.id)]: \(error.diagnostic.message)")
+            }
+        }
+
+        return texts
+    }
+
     /// The program lowered to SIL at -O0: the standard library lowered only
     /// where the program reaches it, verified, its unreachable functions
     /// gone, then the passes -O0 runs. The first file is where the entry
@@ -36,7 +87,7 @@ struct Pipeline {
         let (program, reported, _) = LibraryGenerators.expand(given)
         if !reported.isEmpty {
             for error in reported {
-                errors.write("\(error)\n")
+                errors.write(error + Pipeline.lineEnd())
             }
 
             return ("", none, true)
@@ -50,17 +101,24 @@ struct Pipeline {
         // the C#'s asking for every diagnostic binds them
         // (GetAllDiagnosticsByFile, the library's bodies left out): what an
         // extension conforms a type to is known only then.
-        var checked: SableDiagnostic[>..] = []
+        var checked: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
         for file in program {
-            checked.append(contentsOf: compilation.getSemanticModel(file).getDiagnostics())
+            for diagnostic in compilation.getSemanticModel(file).getDiagnostics() {
+                let placed: SourceFile? = file
+                checked.append((diagnostic: diagnostic, tree: placed))
+            }
         }
 
-        checked.append(contentsOf: compilation.getDiagnostics())
-        for diagnostic in checked {
-            if diagnostic.severity == .Error {
-                errors.write("\(diagnostic.id): \(diagnostic.message)\n")
-                failed = true
-            }
+        // TODO(#496): the C#'s GetAllDiagnosticsByFile gives each of these
+        // its file; the port's getDiagnostics does not, so they are placed as
+        // Formatted places one with none.
+        for diagnostic in compilation.getDiagnostics() {
+            checked.append((diagnostic: diagnostic, tree: none))
+        }
+
+        for error in Pipeline.formatted(checked, program) {
+            errors.write(error + Pipeline.lineEnd())
+            failed = true
         }
 
         if failed {
@@ -75,12 +133,9 @@ struct Pipeline {
         }
 
         let (silModule, diagnostics) = SilGen.lowerByFile(compilation, onDemand: onDemand)
-        for placed in diagnostics {
-            let diagnostic = placed.diagnostic
-            if diagnostic.severity == .Error {
-                errors.write("\(diagnostic.id): \(diagnostic.message)\n")
-                failed = true
-            }
+        for error in Pipeline.formatted(diagnostics, program) {
+            errors.write(error + Pipeline.lineEnd())
+            failed = true
         }
 
         if failed {
@@ -90,14 +145,14 @@ struct Pipeline {
         let problems = SilVerifier.verify(silModule)
         if !problems.isEmpty {
             for problem in problems {
-                errors.write("internal error: SIL verification failed: \(problem)\n")
+                errors.write("internal error: SIL verification failed: \(problem)" + Pipeline.lineEnd())
             }
 
             return ("", none, true)
         }
 
         if silModule.entryPoint == none {
-            errors.write("error: no entry point: mark a function '@main' or name one 'main'\n")
+            errors.write("error: no entry point: mark a function '@main' or name one 'main'" + Pipeline.lineEnd())
             return ("", none, true)
         }
 
@@ -113,7 +168,7 @@ struct Pipeline {
                 output.append(SilPrinter.print(passed))
             } : none)
         } catch {
-            errors.write("internal error: \(error)\n")
+            errors.write("internal error: \(error)" + Pipeline.lineEnd())
             return (output.build(), none, true)
         }
 

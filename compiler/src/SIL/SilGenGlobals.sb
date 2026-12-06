@@ -395,8 +395,7 @@ extension SilGen {
         let source = textOf(tree)
         let function = SilFunction(name, type)
         function.sourceFile = tree.path
-        // One-based, as the C#'s GetLinePosition gives.
-        function.line = source.linePosition(of: syntax.span.start).line + 1
+        function.line = SilGen.linePosition(source, syntax.span.start).line
         function.inline = SilGen.inlineOf(symbol)
         if let _ = symbol.attribute("vectorised") {
             function.vectorised = true
@@ -424,10 +423,11 @@ extension SilGen {
             initialize.parameterNames.append("self")
             initialize.parameterNames.append(contentsOf: function.parameterNames)
 
-            // TODO(#496): compiled once (#297), both take the class's
-            // arguments' metadata, after the initialiser's own parameters:
-            // '_unspecialised[initialize.Name] = generic'
-            // (src/Sable.SIL/SilGen.cs:1373), SilGen.Unspecialised.cs's.
+            // Compiled once (#297): both take the class's arguments'
+            // metadata, after the initialiser's own parameters.
+            if let generic = unspecialised[name] {
+                unspecialised[initialize.name] = generic
+            }
 
             FunctionLowering(self, symbol, initialize, source, substitution).lower(body)
             initialize.removeUnreachableBlocks()
@@ -462,10 +462,7 @@ extension SilGen {
 
         _ = silModule.add(function)
 
-        // TODO(#496): not for a deinit compiled once
-        // ('!_unspecialised.ContainsKey(name)', src/Sable.SIL/SilGen.cs:1404),
-        // SilGen.Unspecialised.cs's.
-        if symbol.functionKind == .Deinitializer, let owner = lower(SilGen.selfType(symbol, substitution)) {
+        if symbol.functionKind == .Deinitializer, unspecialised[name] == none, let owner = lower(SilGen.selfType(symbol, substitution)) {
             if let classOwner = owner as? ClassType {
                 classOwner.deinitFunction = function.name
             } else if let structOwner = owner as? StructType {
@@ -479,6 +476,37 @@ extension SilGen {
     }
 
     public static fn initializerName(_ allocator: String) -> String => allocator + "$initialize"
+
+    /// The C#'s SourceText.GetLinePosition: the line, from 1, and the
+    /// column, from 1, in bytes. An offset past the text, or within a
+    /// character — the globals' initialiser reads every file's code with the
+    /// first's text — is counted all the same, as the C# counts it.
+    public static fn linePosition(_ source: SourceText, _ offset: Int) -> (line: Int, column: Int) {
+        var low = 0
+        var high = source.lineCount - 1
+        var index = -1
+        while low <= high {
+            let middle = (low + high) / 2
+            let start = source.lineStart(middle)
+            if start == offset {
+                index = middle
+                break
+            }
+
+            if start < offset {
+                index = middle
+                low = middle + 1
+            } else {
+                high = middle - 1
+            }
+        }
+
+        if index < 0 {
+            index = 0
+        }
+
+        return (line: index + 1, column: offset - source.lineStart(index) + 1)
+    }
 
     /// What initialising takes: the object, then the initialiser's own
     /// parameters; it gives nothing, and may suspend or throw as the

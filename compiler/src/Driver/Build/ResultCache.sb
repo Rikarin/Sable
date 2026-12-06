@@ -1,0 +1,334 @@
+module Main
+
+// src/Sable.Driver/Build/ResultCache.cs: what 'sable check', 'test' and
+// 'bench' worked out from a program, kept under a key over everything they
+// read. The entry is the JSON .NET's JsonSerializer writes of the C#'s
+// record, written here by hand: its encoder's escapes ('<' for '<',
+// every scalar past ASCII as UTF-16 escapes) are not Sable.Serialize's.
+//
+// TODO(#496): no command of the port reads or writes it yet: 'sable check',
+// 'test' and 'bench' of a package are not ported.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+/// What 'sable check', 'test' and 'bench' worked out from a program, kept
+/// under a key over everything they read — the compiler, the settings, and
+/// each file's name, text and the options it was parsed with — so that
+/// running one again on unchanged sources reads the answer instead of
+/// type-checking or compiling the program again (docs/05 §5.4). As with the
+/// build cache, the key is content, never a timestamp, and an entry is
+/// written whole or not at all; one that cannot be read is a miss.
+struct ResultCache {
+    /// Format version: bump when what is kept, or how it is keyed, changes
+    /// meaning.
+    static var version: String => "sable-result-cache-1"
+
+    /// The key of a program's result under 'settings'.
+    static fn key(_ program: SourceFile[>..], _ settings: String) -> String {
+        let text = TextBuilder()
+        text.append(ResultCache.version + "\n" + IncrementalBuild.toolchain + "\n" + settings + "\n")
+        for tree in program {
+            let options = tree.options
+            var symbols: String[>..] = []
+            for symbol in options.symbols {
+                symbols.append(symbol)
+            }
+
+            symbols.sort()
+            var features: String[>..] = []
+            for feature in options.features {
+                features.append(feature)
+            }
+
+            features.sort()
+            text.append(tree.path + "\n")
+            text.append(symbols.joined(separator: ",") + "|" + features.joined(separator: ",") + "|" + ResultCache.targetKey(options) + "|" + (tree.workspace ?? "") + "\n")
+            text.append(IncrementalBuild.hash(tree.parsed.text) + "\n")
+        }
+
+        return IncrementalBuild.hash(text.build())
+    }
+
+    /// ParseOptions.TargetKey: the target's system and its oldest version,
+    /// then its architecture.
+    static fn targetKey(_ options: ParseOptions) -> String {
+        let minimum = options.minimumOsVersion.map { OsVersions.display($0) } ?? ""
+        return "\(options.targetOs)\(minimum)-\(options.targetArch)"
+    }
+
+    /// The errors and warnings kept in 'file' under 'key', or none.
+    static fn read(_ file: String, _ key: String) -> (errors: String[>..], warnings: String[>..])? {
+        guard File.exists(file), let text = try? File.read(file) else {
+            return none
+        }
+
+        var reader = JsonStrings(text)
+        guard let fields = reader.object(), let kept = fields["Key"], kept.count == 1, kept[0] == key, let errors = fields["Errors"], let warnings = fields["Warnings"] else {
+            return none
+        }
+
+        return (errors: errors, warnings: warnings)
+    }
+
+    /// Keeps the errors and warnings in 'file' under 'key'.
+    static fn write(_ file: String, _ key: String, _ errors: String[>..], _ warnings: String[>..]) {
+        _ = try? Directory.create(Path.directory(file), recursive: true)
+        let unique = "\(UUID.random())".replacing("-", with: "")
+        let temporary = file + ".\(Process.id()).\(unique).tmp"
+        let text = TextBuilder()
+        text.append("{\"Key\":" + ResultCache.quoted(key) + ",\"Errors\":[")
+        for (i, error) in errors.enumerated() {
+            text.append((i > 0 ? "," : "") + ResultCache.quoted(error))
+        }
+
+        text.append("],\"Warnings\":[")
+        for (i, warning) in warnings.enumerated() {
+            text.append((i > 0 ? "," : "") + ResultCache.quoted(warning))
+        }
+
+        text.append("]}")
+        do {
+            try File.write(temporary, text.build())
+            try File.rename(from: temporary, to: file)
+        } catch {
+            // A cache that cannot be written is only slower next time.
+            _ = try? File.remove(temporary)
+        }
+    }
+
+    /// A string as System.Text.Json's default encoder writes it: '"' and
+    /// '\' escaped, the HTML-sensitive '&', ''', '+', '<', '>' and '`', every
+    /// control character and everything past ASCII as '\uXXXX' (UTF-16
+    /// units, upper-case hexadecimal), and '\b', '\f', '\n', '\r', '\t' short.
+    static fn quoted(_ text: String) -> String {
+        let built = TextBuilder()
+        built.append("\"")
+        for c in text {
+            let code = c.codePoint
+            if c == '"' {
+                built.append("\\\"")
+            } else if c == '\\' {
+                built.append("\\\\")
+            } else if c == '\n' {
+                built.append("\\n")
+            } else if c == '\r' {
+                built.append("\\r")
+            } else if c == '\t' {
+                built.append("\\t")
+            } else if code == 0x08 {
+                built.append("\\b")
+            } else if code == 0x0C {
+                built.append("\\f")
+            } else if code < 0x20 || code >= 0x7F || c == '&' || c == '\'' || c == '+' || c == '<' || c == '>' || c == '`' {
+                if code >= 0x10000 {
+                    let value = code - 0x10000
+                    built.append(ResultCache.escape(0xD800 + (value >> 10)))
+                    built.append(ResultCache.escape(0xDC00 + (value & 0x3FF)))
+                } else {
+                    built.append(ResultCache.escape(code))
+                }
+            } else {
+                built.append(c)
+            }
+        }
+
+        built.append("\"")
+        return built.build()
+    }
+
+    static fn escape(_ unit: Int) -> String {
+        let digits = "0123456789ABCDEF".utf8Bytes()
+        var text = "\\u"
+        var shift = 12
+        while shift >= 0 {
+            text += String.fromUtf8Lossy([digits[(unit >> shift) & 0xF]])
+            shift -= 4
+        }
+
+        return text
+    }
+
+    /// A name for a file in the cache, from anything.
+    static fn fileName(_ name: String) -> String => IncrementalBuild.sanitise(name)
+}
+
+/// An object whose members are strings or lists of strings, read from
+/// JSON: each member's strings, a string as a list of one. None for
+/// anything else.
+struct JsonStrings {
+    let bytes: U8[>..]
+    var at: Int = 0
+
+    init(_ text: String) {
+        bytes = text.utf8Bytes()
+    }
+
+    mutating fn space() {
+        while at < bytes.count && (bytes[at] == 0x20 || bytes[at] == 0x09 || bytes[at] == 0x0A || bytes[at] == 0x0D) {
+            at += 1
+        }
+    }
+
+    mutating fn take(_ byte: U8) -> Bool {
+        space()
+        if at < bytes.count && bytes[at] == byte {
+            at += 1
+            return true
+        }
+
+        return false
+    }
+
+    mutating fn object() -> Dictionary<String, String[>..]>? {
+        var fields: Dictionary<String, String[>..]> = [:]
+        if !take(0x7B) {
+            return none
+        }
+
+        if take(0x7D) {
+            return fields
+        }
+
+        while true {
+            guard let name = string(), take(0x3A) else {
+                return none
+            }
+
+            if take(0x5B) {
+                var items: String[>..] = []
+                if !take(0x5D) {
+                    while true {
+                        guard let item = string() else {
+                            return none
+                        }
+
+                        items.append(item)
+                        if take(0x5D) {
+                            break
+                        }
+
+                        if !take(0x2C) {
+                            return none
+                        }
+                    }
+                }
+
+                fields[name] = items
+            } else {
+                guard let value = string() else {
+                    return none
+                }
+
+                fields[name] = [value]
+            }
+
+            if take(0x7D) {
+                space()
+                return at == bytes.count ? fields : none
+            }
+
+            if !take(0x2C) {
+                return none
+            }
+        }
+    }
+
+    mutating fn string() -> String? {
+        if !take(0x22) {
+            return none
+        }
+
+        var built: U8[>..] = []
+        while at < bytes.count {
+            let b = bytes[at]
+            at += 1
+            if b == 0x22 {
+                return String.fromUtf8Lossy(built)
+            }
+
+            if b != 0x5C {
+                built.append(b)
+                continue
+            }
+
+            if at >= bytes.count {
+                return none
+            }
+
+            let escaped = bytes[at]
+            at += 1
+            if escaped == 0x75 {
+                guard var unit = hex() else {
+                    return none
+                }
+
+                // A surrogate pair is one scalar.
+                if unit >= 0xD800 && unit < 0xDC00 && at + 1 < bytes.count && bytes[at] == 0x5C && bytes[at + 1] == 0x75 {
+                    at += 2
+                    guard let low = hex() else {
+                        return none
+                    }
+
+                    unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                }
+
+                JsonStrings.encode(unit, &built)
+            } else {
+                let plain: U8 = escaped == 0x6E ? 0x0A : escaped == 0x72 ? 0x0D : escaped == 0x74 ? 0x09 : escaped == 0x62 ? 0x08 : escaped == 0x66 ? 0x0C : escaped
+                built.append(plain)
+            }
+        }
+
+        return none
+    }
+
+    mutating fn hex() -> Int? {
+        if at + 4 > bytes.count {
+            return none
+        }
+
+        var value = 0
+        for _ in 0..<4 {
+            let b = Int(bytes[at])
+            at += 1
+            var digit = 0
+            if b >= 0x30 && b <= 0x39 {
+                digit = b - 0x30
+            } else if b >= 0x41 && b <= 0x46 {
+                digit = b - 0x41 + 10
+            } else if b >= 0x61 && b <= 0x66 {
+                digit = b - 0x61 + 10
+            } else {
+                return none
+            }
+
+            value = value * 16 + digit
+        }
+
+        return value
+    }
+
+    /// A scalar's UTF-8.
+    static fn encode(_ scalar: Int, _ bytes: inout U8[>..]) {
+        if scalar < 0x80 {
+            bytes.append(U8(scalar))
+        } else if scalar < 0x800 {
+            bytes.append(U8(0xC0 | (scalar >> 6)))
+            bytes.append(U8(0x80 | (scalar & 0x3F)))
+        } else if scalar < 0x10000 {
+            bytes.append(U8(0xE0 | (scalar >> 12)))
+            bytes.append(U8(0x80 | ((scalar >> 6) & 0x3F)))
+            bytes.append(U8(0x80 | (scalar & 0x3F)))
+        } else {
+            bytes.append(U8(0xF0 | (scalar >> 18)))
+            bytes.append(U8(0x80 | ((scalar >> 12) & 0x3F)))
+            bytes.append(U8(0x80 | ((scalar >> 6) & 0x3F)))
+            bytes.append(U8(0x80 | (scalar & 0x3F)))
+        }
+    }
+}

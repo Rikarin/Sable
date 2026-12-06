@@ -1,0 +1,430 @@
+module Main
+
+// src/Sable.Driver/Commands/CacheCommand.cs: 'sable cache', what
+// '$SABLE_HOME/cache' holds — the fetched packages (PackageCache, ported
+// here as far as listing and removing them goes) and the build cache's
+// entries (BuildCache) — collecting what is no longer used, and filling it
+// ahead of a build. Library.cs's PruneChecked and CleanChecked, the records
+// that the library checks cleanly, are here too.
+//
+// TODO(#496): 'warm --into', the prebuilt entries a release carries, is
+// refused: the port does not read prebuilt entries yet.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Time
+
+struct CacheCommand {
+    /// The usage, as 'sable help cache' writes it (Commands.sb).
+    static var usage: String => Commands.find("cache")!.usage
+
+    /// Library.CheckedDirectory: where the records that a library checks
+    /// cleanly are, in the build cache.
+    static var checkedDirectory: String => "library-checked"
+
+    static fn run(_ arguments: String[>..]) -> Int {
+        if arguments.count == 1 && arguments[0] == "list" {
+            return CacheCommand.list()
+        }
+
+        if arguments.count >= 1 && arguments[0] == "prune" {
+            var days = 30
+            if arguments.count == 3 && arguments[1] == "--max-age" {
+                guard let parsed = try? Int.parse(arguments[2]), parsed >= 0 else {
+                    return CacheCommand.badUsage()
+                }
+
+                days = parsed
+            } else if arguments.count != 1 {
+                return CacheCommand.badUsage()
+            }
+
+            return CacheCommand.prune(days)
+        }
+
+        if arguments.count == 1 && arguments[0] == "clean" {
+            return CacheCommand.clean()
+        }
+
+        if arguments.count >= 1 && arguments[0] == "warm" {
+            var rest: String[>..] = []
+            for i in 1..<arguments.count {
+                rest.append(arguments[i])
+            }
+
+            return CacheCommand.warm(rest)
+        }
+
+        return CacheCommand.badUsage()
+    }
+
+    static fn badUsage() -> Int {
+        var errors = StandardError()
+        errors.write(CacheCommand.usage + "\n")
+        return 2
+    }
+
+    static fn list() -> Int {
+        let packages = CacheCommand.packages()
+        for fetched in packages {
+            print("\(CacheCommand.padRight(Path.fileName(fetched.directory), 40)) \(CacheCommand.padLeft(CacheCommand.describe(fetched.bytes), 10))  used \(CacheCommand.date(fetched.lastUsed))")
+        }
+
+        let cache = BuildCache.standard
+        let entries = cache.entries()
+        for entry in entries {
+            let what = "\(entry.packageName) \(entry.kind) for \(entry.target)\(entry.profile.isEmpty ? "" : " (\(entry.profile))")"
+            print("\(Path.fileName(entry.directory))  \(CacheCommand.padRight(what, 60)) \(CacheCommand.padLeft(CacheCommand.describe(entry.bytes), 10))  used \(CacheCommand.date(entry.lastUsed))\(entry.current ? "" : "  (another compiler's)")")
+        }
+
+        var packageBytes = 0
+        for fetched in packages {
+            packageBytes += fetched.bytes
+        }
+
+        var entryBytes = 0
+        for entry in entries {
+            entryBytes += entry.bytes
+        }
+
+        print("\(packages.count) package(s), \(CacheCommand.describe(packageBytes)); \(entries.count) build entr\(entries.count == 1 ? "y" : "ies"), \(CacheCommand.describe(entryBytes)); in \(PackageEnvironment.cacheDirectory)")
+        return 0
+    }
+
+    static fn prune(_ days: Int) -> Int {
+        let cache = BuildCache.standard
+        let (entries, entryBytes) = cache.prune(days)
+        let (packages, packageBytes) = CacheCommand.collect(days)
+        let records = CacheCommand.removeChecked(cache.root, all: false)
+        var status = StandardError()
+        var count = 0
+        for group in [entries, packages, records] {
+            for path in group {
+                status.write("    Removing \(path)\n")
+                count += 1
+            }
+        }
+
+        status.write("     Removed \(count) item(s), \(CacheCommand.describe(entryBytes + packageBytes))\n")
+        return 0
+    }
+
+    static fn clean() -> Int {
+        let cache = BuildCache.standard
+        let bytes = cache.clean() + CacheCommand.clear()
+        _ = CacheCommand.removeChecked(cache.root, all: true)
+        var status = StandardError()
+        status.write("     Removed the cache, \(CacheCommand.describe(bytes))\n")
+        return 0
+    }
+
+    static fn warm(_ arguments: String[>..]) -> Int {
+        var target: NativeTarget? = none
+        var release = false
+        var imports: String[>..] = []
+        var into: String? = none
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            if i + 1 >= arguments.count {
+                return CacheCommand.badUsage()
+            }
+
+            i += 1
+            let value = arguments[i]
+            if argument == "--target" {
+                let (parsed, error) = NativeTarget.parse(value)
+                guard let known = parsed else {
+                    var errors = StandardError()
+                    errors.write("sable: \(error ?? "unknown target '\(value)'")\n")
+                    return 2
+                }
+
+                target = known
+            } else if argument == "--profile" {
+                if value == "dev" {
+                    release = false
+                } else if value == "release" {
+                    release = true
+                } else {
+                    return CacheCommand.badUsage()
+                }
+            } else if argument == "--import" {
+                imports.append(value)
+            } else if argument == "--into" {
+                into = value
+            } else {
+                return CacheCommand.badUsage()
+            }
+
+            i += 1
+        }
+
+        var errors = StandardError()
+        if into != none {
+            // TODO(#496): prebuilt entries are not read by the port.
+            errors.write("error: 'sable cache warm --into' is not ported yet (#496)\n")
+            return 1
+        }
+
+        if !NativeObjects.compilerAvailable {
+            errors.write("error: \(NativeBuild.missingCompilerMessage)\n")
+            return 1
+        }
+
+        let built = target ?? NativeTarget.host
+        if !built.hasRuntime {
+            errors.write("error: \(NativeBuild.noRuntime(built))\n")
+            return 1
+        }
+
+        var modules: String[>..] = []
+        for (name, _) in LibraryTiers.modules {
+            modules.append(name)
+        }
+
+        modules.sort(by: { a, b in EmbeddedFiles.ordinalLess(a, b) })
+        var unknown: String[>..] = []
+        for moduleName in imports {
+            if !modules.contains(moduleName) {
+                unknown.append("'\(moduleName)'")
+            }
+        }
+
+        if !unknown.isEmpty {
+            errors.write("error: no library module \(unknown.joined(separator: ", ")); the modules are \(modules.joined(separator: ", "))\n")
+            return 1
+        }
+
+        let profile = release ? "release" : "dev"
+        var settings = release ? BuildSettings("release", true, none, false) : BuildSettings("dev", false, LibraryUnit.debugDirectory, true)
+        settings.arcChecks = !release
+        settings.debugAssertionsGiven = !release
+        settings.overflowChecks = true
+        if let given = target {
+            var native = settings.native
+            native.target = given
+            settings.nativeGiven = native
+        }
+
+        if !settings.separate {
+            errors.write("error: the \(profile) profile compiles each program whole, with nothing kept to warm\n")
+            return 1
+        }
+
+        // The library alone, then as each module brings in more of it.
+        var sets: String[>..][>..] = []
+        if !imports.isEmpty {
+            sets.append(imports)
+        } else {
+            sets.append([])
+            for moduleName in modules {
+                sets.append([moduleName])
+            }
+        }
+
+        let cache = BuildCache.standard
+        var status = StandardError()
+        for set in sets {
+            status.write("     Warming the standard library\(set.isEmpty ? "" : " with \(set.joined(separator: ", "))") for \(built.triple) (\(profile))\n")
+            let warmed = IncrementalBuild.warm(set, settings, cache)
+            if !warmed.succeeded {
+                for error in warmed.errors {
+                    errors.write(error + "\n")
+                }
+
+                return 1
+            }
+        }
+
+        status.write("    Finished warming \(cache.root)\n")
+        return 0
+    }
+
+    /// PackageCache.List: every fetched package, least recently used first.
+    static fn packages() -> (directory: String, bytes: Int, lastUsed: UtcDateTime)[>..] {
+        var found: (directory: String, bytes: Int, lastUsed: UtcDateTime)[>..] = []
+        let root = PackageEnvironment.cacheDirectory
+        guard Directory.exists(root), let names = try? Directory.list(root) else {
+            return found
+        }
+
+        for name in names {
+            let directory = Path.join(root, name)
+            if Directory.exists(directory) && File.exists(Path.join(directory, SourceStore.checksumFile)) {
+                found.append((directory: directory, bytes: BuildCache.size(directory), lastUsed: CacheCommand.lastUsed(directory)))
+            }
+        }
+
+        found.sort(by: { a, b in a.lastUsed < b.lastUsed })
+        return found
+    }
+
+    /// PackageCache.Collect: removes the packages not used, and the
+    /// evaluated manifests not made or read, in 'days' days — and anything
+    /// a fetch interrupted left behind.
+    static fn collect(_ days: Int) -> (removed: String[>..], bytes: Int) {
+        let now = UtcDateTime.now()
+        let cutoff = now.adding(Duration.days(-days))
+        let hourAgo = now.adding(Duration.hours(-1))
+        var removed: String[>..] = []
+        var bytes = 0
+        let root = PackageEnvironment.cacheDirectory
+        if Directory.exists(root), let names = try? Directory.list(root) {
+            for name in names {
+                let directory = Path.join(root, name)
+                if !Directory.exists(directory) {
+                    continue
+                }
+
+                let written = (try? File.metadata(directory))?.modified ?? now
+                let interrupted = name.contains(AtomicDirectory.temporaryMarker) && written < hourAgo
+                if interrupted || File.exists(Path.join(directory, SourceStore.checksumFile)) && CacheCommand.lastUsed(directory) < cutoff {
+                    bytes += BuildCache.size(directory)
+                    _ = try? Directory.remove(directory, recursive: true)
+                    removed.append(directory)
+                }
+            }
+        }
+
+        let manifests = Path.join(NativeBuild.sableHome, "manifests")
+        if Directory.exists(manifests), let names = try? Directory.list(manifests) {
+            for name in names {
+                let file = Path.join(manifests, name)
+                guard !Directory.exists(file), let metadata = try? File.metadata(file), metadata.modified < cutoff else {
+                    continue
+                }
+
+                bytes += metadata.size
+                _ = try? File.remove(file)
+                removed.append(file)
+            }
+        }
+
+        return (removed: removed, bytes: bytes)
+    }
+
+    /// PackageCache.Clear: removes every fetched package and evaluated
+    /// manifest, the whole cache directory with them.
+    static fn clear() -> Int {
+        var bytes = 0
+        for directory in [PackageEnvironment.cacheDirectory, Path.join(NativeBuild.sableHome, "manifests")] {
+            if Directory.exists(directory) {
+                bytes += BuildCache.size(directory)
+                _ = try? Directory.remove(directory, recursive: true)
+            }
+        }
+
+        return bytes
+    }
+
+    static fn lastUsed(_ directory: String) -> UtcDateTime {
+        let stamp = Path.join(directory, SourceStore.usedFile)
+        let file = File.exists(stamp) ? stamp : Path.join(directory, SourceStore.checksumFile)
+        return (try? File.metadata(file))?.modified ?? UtcDateTime.unixEpoch
+    }
+
+    /// Library.PruneChecked ('all' false: the records another build of the
+    /// compiler wrote) and CleanChecked ('all' true): the paths removed.
+    static fn removeChecked(_ cache: String, all: Bool) -> String[>..] {
+        let directory = Path.join(cache, CacheCommand.checkedDirectory)
+        guard Directory.exists(directory), let names = try? Directory.list(directory) else {
+            return []
+        }
+
+        var removed: String[>..] = []
+        for name in names {
+            if !all && name == CompilerIdentity.current {
+                continue
+            }
+
+            let path = Path.join(directory, name)
+            if Directory.exists(path) {
+                _ = try? Directory.remove(path, recursive: true)
+            } else {
+                _ = try? File.remove(path)
+            }
+
+            removed.append(path)
+        }
+
+        return removed
+    }
+
+    /// PackageCache.Describe: bytes as a person reads them, '12.3 MB'.
+    static fn describe(_ bytes: Int) -> String {
+        if bytes < 1024 {
+            return "\(bytes) B"
+        }
+
+        let (unit, name) = bytes < 1024 * 1024 ? (1024, "KB") : bytes < 1024 * 1024 * 1024 ? (1024 * 1024, "MB") : (1024 * 1024 * 1024, "GB")
+        // .NET's "0.0" rounds half away from zero.
+        let tenths = (bytes * 10 + unit / 2) / unit
+        return "\(tenths / 10).\(tenths % 10) \(name)"
+    }
+
+    /// A time as the day it falls on here: 'yyyy-MM-dd'.
+    static fn date(_ time: UtcDateTime) -> String {
+        return time.local.format(pattern: "yyyy-MM-dd")
+    }
+
+    static fn padRight(_ text: String, _ width: Int) -> String {
+        var padded = text
+        var length = EmbeddedFiles.utf16Count(text)
+        while length < width {
+            padded += " "
+            length += 1
+        }
+
+        return padded
+    }
+
+    static fn padLeft(_ text: String, _ width: Int) -> String {
+        var padded = text
+        var length = EmbeddedFiles.utf16Count(text)
+        while length < width {
+            padded = " " + padded
+            length += 1
+        }
+
+        return padded
+    }
+}
+
+/// src/Sable.Driver/Commands/CleanCommand.cs: 'sable clean' removes the
+/// workspace's 'target/' (PackageBuilder.Clean).
+struct CleanCommand {
+    static fn run(_ arguments: String[>..]) -> Int {
+        if !arguments.isEmpty {
+            var errors = StandardError()
+            errors.write(Commands.find("clean")!.usage + "\n")
+            return 2
+        }
+
+        var workspace: Workspace
+        do {
+            workspace = try PackageCommand.loadWorkspace()
+        } catch {
+            return PackageCommand.report(error)
+        }
+
+        let target = workspace.targetDirectory
+        if Directory.exists(target) {
+            do {
+                try Directory.remove(target, recursive: true)
+            } catch {
+                var errors = StandardError()
+                errors.write("error: \(error)\n")
+                return 1
+            }
+
+            var status = StandardError()
+            status.write("     Removed \(workspace.relative(target))\n")
+        }
+
+        return 0
+    }
+}

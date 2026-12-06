@@ -9,9 +9,8 @@ module Compiler.CodeGen
 // longer than the build of a small program. A compiler rebuilt is written
 // anew, and so is another compiler still.
 //
-// TODO(#496): not ported: 'sable cache' (Entries, Prune, Clean and the
-// interrupted entries they collect); the prebuilt entries a release carries
-// beside the compiler.
+// TODO(#496): not ported: the prebuilt entries a release carries beside
+// the compiler ('sable cache warm --into').
 
 import Sable.Collections
 import Sable.Crypto
@@ -213,16 +212,185 @@ public final class BuildCache {
         return (directory: directory, result: result)
     }
 
-    /// Notes that a build used the entry in 'directory'.
-    ///
-    /// TODO(#496): the C# touches it at most once a day; this writes it
-    /// only when it is not there.
+    /// Notes that a build used the entry in 'directory': touched at most
+    /// once a day.
     public static fn markUsed(_ directory: String) {
         let stamp = Path.join(directory, BuildCache.usedFile)
+        // A cache that cannot be marked is pruned sooner, and built again
+        // when it is next needed.
         if !File.exists(stamp) {
-            // A cache that cannot be marked is pruned sooner, and built
-            // again when it is next needed.
             _ = try? File.write(stamp, "")
+            return
         }
+
+        let now = UtcDateTime.now()
+        if let metadata = try? File.metadata(stamp), metadata.modified < now.adding(Duration.days(-1)) {
+            _ = try? File.setModified(stamp, now)
+        }
+    }
+
+    /// Every entry in the cache, least recently used first.
+    public fn entries() -> CacheEntry[>..] {
+        guard Directory.exists(root), let names = try? Directory.list(root) else {
+            return []
+        }
+
+        var entries: CacheEntry[>..] = []
+        for name in names {
+            let directory = Path.join(root, name)
+            let file = Path.join(directory, BuildCache.entryFile)
+            guard Directory.exists(directory), File.exists(file), let text = try? File.read(file) else {
+                continue
+            }
+
+            var fields: Dictionary<String, String> = [:]
+            for line in text.lines() {
+                let bytes = line.utf8Bytes()
+                guard let equals = bytes.firstIndex(of: 0x3D), equals > 0, !line.hasPrefix("option "), !line.hasPrefix("dependency ") else {
+                    continue
+                }
+
+                let field = String.fromUtf8Lossy(bytes[0..<equals])
+                if fields[field] == none {
+                    fields[field] = String.fromUtf8Lossy(bytes[(equals + 1)...])
+                }
+            }
+
+            let stamp = Path.join(directory, BuildCache.usedFile)
+            let used = (try? File.metadata(File.exists(stamp) ? stamp : file))?.modified ?? UtcDateTime.unixEpoch
+            entries.append(CacheEntry(directory, fields["kind"] ?? "?", fields["package"] ?? "?", fields["target"] ?? "?", fields["profile"] ?? "", fields["compiler"] == identity, used, BuildCache.size(directory)))
+        }
+
+        entries.sort(by: { a, b in a.lastUsed < b.lastUsed })
+        return entries
+    }
+
+    /// Removes the entries another compiler wrote, those no build has used
+    /// in 'days' days, and what a build that was stopped left half-made more
+    /// than an hour ago: what was removed, and how many bytes. Nothing
+    /// removed is lost: a build makes it again.
+    public fn prune(_ days: Int) -> (removed: String[>..], bytes: Int) {
+        let now = UtcDateTime.now()
+        let cutoff = now.adding(Duration.days(-days))
+        var removed: String[>..] = []
+        var bytes = 0
+        for entry in entries() {
+            if entry.current && !(entry.lastUsed < cutoff) {
+                continue
+            }
+
+            bytes += entry.bytes
+            BuildCache.remove(entry.directory)
+            removed.append(entry.directory)
+        }
+
+        for directory in interrupted(now.adding(Duration.hours(-1))) {
+            bytes += BuildCache.size(directory)
+            BuildCache.remove(directory)
+            removed.append(directory)
+        }
+
+        return (removed: removed, bytes: bytes)
+    }
+
+    /// Removes every entry, and anything half-made: the bytes freed.
+    public fn clean() -> Int {
+        var bytes = 0
+        var doomed: String[>..] = []
+        for entry in entries() {
+            doomed.append(entry.directory)
+        }
+
+        for directory in interrupted(none) {
+            doomed.append(directory)
+        }
+
+        for directory in doomed {
+            bytes += BuildCache.size(directory)
+            BuildCache.remove(directory)
+        }
+
+        return bytes
+    }
+
+    /// The entries a build was making when it stopped, last written before
+    /// 'before' (any time when none).
+    fn interrupted(_ before: UtcDateTime?) -> String[>..] {
+        guard Directory.exists(root), let names = try? Directory.list(root) else {
+            return []
+        }
+
+        var found: String[>..] = []
+        for name in names {
+            let directory = Path.join(root, name)
+            let bytes = name.utf8Bytes()
+            if bytes.count <= 32 || !String.fromUtf8Lossy(bytes[32...]).hasPrefix(AtomicDirectory.temporaryMarker) || !Directory.exists(directory) {
+                continue
+            }
+
+            if let limit = before {
+                guard let metadata = try? File.metadata(directory), metadata.modified < limit else {
+                    continue
+                }
+            }
+
+            found.append(directory)
+        }
+
+        return found
+    }
+
+    /// Removes an entry: renamed out of the way first, so that a build never
+    /// finds it half-removed, then deleted.
+    static fn remove(_ directory: String) {
+        let doomed = AtomicDirectory.temporaryFor(directory)
+        do {
+            try File.rename(from: directory, to: doomed, overwrite: false)
+        } catch {
+            return
+        }
+
+        _ = try? Directory.remove(doomed, recursive: true)
+    }
+
+    /// The bytes of every file under 'directory'.
+    public static fn size(_ directory: String) -> Int {
+        var bytes = 0
+        do {
+            for try entry in try Directory.walk(directory) {
+                if !entry.isDirectory, let metadata = try? File.metadata("\(entry.path)") {
+                    bytes += metadata.size
+                }
+            }
+        } catch {
+            // What cannot be read is not counted.
+        }
+
+        return bytes
+    }
+}
+
+/// An entry of the build cache as 'sable cache list' shows it: what it is
+/// for, whether this compiler wrote it, when a build last used it and its
+/// size.
+public struct CacheEntry {
+    public let directory: String
+    public let kind: String
+    public let packageName: String
+    public let target: String
+    public let profile: String
+    public let current: Bool
+    public let lastUsed: UtcDateTime
+    public let bytes: Int
+
+    public init(_ directory: String, _ kind: String, _ packageName: String, _ target: String, _ profile: String, _ current: Bool, _ lastUsed: UtcDateTime, _ bytes: Int) {
+        self.directory = directory
+        self.kind = kind
+        self.packageName = packageName
+        self.target = target
+        self.profile = profile
+        self.current = current
+        self.lastUsed = lastUsed
+        self.bytes = bytes
     }
 }

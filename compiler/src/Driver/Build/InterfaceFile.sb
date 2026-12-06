@@ -1,0 +1,324 @@
+module Main
+
+// src/Sable.Driver/Build/InterfaceFile.cs: a unit's '.sbi' file, written
+// as .NET's BinaryWriter writes it — a string its UTF-8 length as a 7-bit
+// encoded integer then its bytes, an integer four bytes little-endian — so
+// that the file is the same bytes as the C#'s.
+
+import Sable.Collections
+import Sable.Crypto
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+/// A unit's '.sbi' file (docs/05 §5.4): what other units bind and lower
+/// against — for each file its interface fingerprint, its extensions'
+/// fingerprint, the dotted names it writes, each top-level declaration's
+/// fingerprint and the names it mentions, the names the file writes, and
+/// its source with every body that is not interface blanked — written when
+/// the unit's interface is first worked out, and read back by later builds:
+/// an unchanged unit's interface is not worked out again, and a unit whose
+/// object is kept is parsed and bound from it rather than from its source.
+///
+/// The file is binary: the bytes 'SBI', a version, the payload, and the
+/// payload's SHA-256. One of another version, cut short, or whose hash does
+/// not match is not read, and is worked out again. In the payload a source
+/// is a list of pieces of text, each followed by a count of spaces — a
+/// blanked body, or indentation — so that what other units do not see takes
+/// almost no room.
+///
+/// It is kept in the build cache under a key over the unit's content and
+/// the build's settings. What else the interface depends on — which of the
+/// types its extensions extend the program declares as concrete types — is
+/// written in it ('assumed'), and a build that finds the program otherwise
+/// works the interface out again.
+final class InterfaceFile {
+    let unit: String
+    let assumed: String[>..]
+    let files: (file: String, face: FileInterface)[>..]
+
+    init(_ unit: String, _ assumed: String[>..], _ files: (file: String, face: FileInterface)[>..]) {
+        self.unit = unit
+        self.assumed = assumed
+        self.files = files
+    }
+
+    /// The format's version: bump when what is written, or what it means,
+    /// changes.
+    static var version: Int => 4
+
+    /// Indentation and blanked bodies: runs of at least this many spaces
+    /// are counted, not written.
+    static var run: Int => 4
+
+    /// The file's bytes.
+    fn write() -> U8[>..] {
+        var payload = BinaryOut()
+        payload.string(unit)
+        payload.list(assumed)
+        payload.int(files.count)
+        for (file, face) in files {
+            payload.string(file)
+            payload.string(face.fingerprint)
+            payload.string(face.extensions)
+            payload.list(face.references)
+            payload.int(face.declarations.count)
+            for declaration in face.declarations {
+                payload.string(declaration.name)
+                payload.string(declaration.fingerprint)
+                payload.list(declaration.mentions)
+            }
+
+            payload.list(face.uses)
+            InterfaceFile.writeSource(&payload, face.source)
+        }
+
+        var output = BinaryOut()
+        output.bytes.append(0x53)
+        output.bytes.append(0x42)
+        output.bytes.append(0x49)
+        output.int(InterfaceFile.version)
+        output.bytes.append(contentsOf: payload.bytes)
+        output.bytes.append(contentsOf: HashAlgorithm.Sha256.digest(of: payload.bytes).bytes)
+        return output.bytes
+    }
+
+    static fn writeSource(_ writer: inout BinaryOut, _ source: String) {
+        let bytes = source.utf8Bytes()
+        var pieces: (start: Int, length: Int, spaces: Int)[>..] = []
+        var start = 0
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] != 0x20 {
+                i += 1
+                continue
+            }
+
+            var end = i
+            while end < bytes.count && bytes[end] == 0x20 {
+                end += 1
+            }
+
+            if end - i >= InterfaceFile.run {
+                pieces.append((start: start, length: i - start, spaces: end - i))
+                start = end
+            }
+
+            i = end
+        }
+
+        pieces.append((start: start, length: bytes.count - start, spaces: 0))
+        writer.int(pieces.count)
+        for piece in pieces {
+            writer.utf8(bytes, piece.start, piece.length)
+            writer.int(piece.spaces)
+        }
+    }
+
+    /// What a '.sbi' file holds; none unless it is whole, of this version,
+    /// of this unit and of exactly these files.
+    static fn read(_ path: String, _ unit: String, _ names: String[>..]) -> InterfaceFile? {
+        if !File.exists(path) {
+            return none
+        }
+
+        guard let bytes = try? File.readBytes(path) else {
+            return none
+        }
+
+        let header = 7
+        let hash = 32
+        if bytes.count < header + hash || bytes[0] != 0x53 || bytes[1] != 0x42 || bytes[2] != 0x49 {
+            return none
+        }
+
+        var reader = BinaryIn(bytes, 3, bytes.count - hash)
+        guard let version = reader.int(), version == InterfaceFile.version else {
+            return none
+        }
+
+        var body: U8[>..] = []
+        for k in header..<(bytes.count - hash) {
+            body.append(bytes[k])
+        }
+
+        let digest = HashAlgorithm.Sha256.digest(of: body).bytes
+        for k in 0..<hash {
+            if digest[k] != bytes[bytes.count - hash + k] {
+                return none
+            }
+        }
+
+        guard let named = reader.string(), named == unit, let assumed = reader.list(), let count = reader.int(), count == names.count else {
+            return none
+        }
+
+        var read: (file: String, face: FileInterface)[>..] = []
+        for file in names {
+            guard let written = reader.string(), written == file, let fingerprint = reader.string(), let extensions = reader.string(), let references = reader.list(), let declared = reader.int(), declared >= 0 else {
+                return none
+            }
+
+            var declarations: DeclarationPrint[>..] = []
+            for _ in 0..<declared {
+                guard let name = reader.string(), let print = reader.string(), let mentions = reader.list() else {
+                    return none
+                }
+
+                declarations.append(DeclarationPrint(name: name, fingerprint: print, mentions: mentions))
+            }
+
+            guard let uses = reader.list(), let source = InterfaceFile.readSource(&reader) else {
+                return none
+            }
+
+            read.append((file: file, face: FileInterface(fingerprint, source, extensions, references, declarations, uses)))
+        }
+
+        return InterfaceFile(unit, assumed, read)
+    }
+
+    static fn readSource(_ reader: inout BinaryIn) -> String? {
+        guard let count = reader.int(), count >= 0 else {
+            return none
+        }
+
+        let source = TextBuilder()
+        for _ in 0..<count {
+            guard let piece = reader.string(), let spaces = reader.int(), spaces >= 0 else {
+                return none
+            }
+
+            source.append(piece)
+            for _ in 0..<spaces {
+                source.append(" ")
+            }
+        }
+
+        return source.build()
+    }
+
+    /// Writes the file whole or not at all.
+    fn writeTo(_ path: String) {
+        _ = try? Directory.create(Path.directory(path), recursive: true)
+        let unique = "\(UUID.random())".replacing("-", with: "")
+        let temporary = path + ".\(Process.id()).\(unique).tmp"
+        do {
+            try File.writeBytes(temporary, write())
+            try File.rename(from: temporary, to: path)
+        } catch {
+            // Not kept: the next build works the interface out again.
+            _ = try? File.remove(temporary)
+        }
+    }
+}
+
+/// Bytes as .NET's BinaryWriter writes them.
+struct BinaryOut {
+    var bytes: U8[>..] = []
+
+    init() { }
+
+    /// Four bytes, little-endian.
+    mutating fn int(_ value: Int) {
+        let bits = value & 0xFFFFFFFF
+        bytes.append(U8(bits & 0xFF))
+        bytes.append(U8((bits >> 8) & 0xFF))
+        bytes.append(U8((bits >> 16) & 0xFF))
+        bytes.append(U8((bits >> 24) & 0xFF))
+    }
+
+    /// Its UTF-8 length as a 7-bit encoded integer, then its UTF-8.
+    mutating fn string(_ text: String) {
+        let encoded = text.utf8Bytes()
+        utf8(encoded, 0, encoded.count)
+    }
+
+    mutating fn utf8(_ source: U8[>..], _ start: Int, _ length: Int) {
+        var left = length
+        while left >= 0x80 {
+            bytes.append(U8((left & 0x7F) | 0x80))
+            left = left >> 7
+        }
+
+        bytes.append(U8(left))
+        for k in start..<(start + length) {
+            bytes.append(source[k])
+        }
+    }
+
+    mutating fn list(_ items: String[>..]) {
+        int(items.count)
+        for item in items {
+            string(item)
+        }
+    }
+}
+
+/// Bytes as .NET's BinaryReader reads them, from 'at' up to 'end'; none
+/// for what runs past the end.
+struct BinaryIn {
+    let bytes: U8[>..]
+    var at: Int
+    let end: Int
+
+    init(_ bytes: U8[>..], _ at: Int, _ end: Int) {
+        self.bytes = bytes
+        self.at = at
+        self.end = end
+    }
+
+    mutating fn int() -> Int? {
+        if at + 4 > end {
+            return none
+        }
+
+        let value = Int(bytes[at]) | Int(bytes[at + 1]) << 8 | Int(bytes[at + 2]) << 16 | Int(bytes[at + 3]) << 24
+        at += 4
+        // An Int32: the top bit is its sign.
+        return value >= 0x80000000 ? value - 0x100000000 : value
+    }
+
+    mutating fn string() -> String? {
+        var length = 0
+        var shift = 0
+        while true {
+            if at >= end || shift > 28 {
+                return none
+            }
+
+            let b = Int(bytes[at])
+            at += 1
+            length |= (b & 0x7F) << shift
+            shift += 7
+            if (b & 0x80) == 0 {
+                break
+            }
+        }
+
+        if at + length > end {
+            return none
+        }
+
+        let text = String.fromUtf8Lossy(bytes[at..<(at + length)])
+        at += length
+        return text
+    }
+
+    mutating fn list() -> String[>..]? {
+        guard let count = int(), count >= 0 else {
+            return none
+        }
+
+        var items: String[>..] = []
+        for _ in 0..<count {
+            guard let item = string() else {
+                return none
+            }
+
+            items.append(item)
+        }
+
+        return items
+    }
+}

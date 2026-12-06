@@ -4,15 +4,6 @@ module Main
 // run' of a package — its binaries built to 'target/<profile>/'.
 //
 // TODO(#496): not ported:
-// - the build itself is the whole program's, every file of the packages
-//   and the library they reach compiled together, through the SIL passes
-//   of the profile's opt-level, and linked with the runtime from the build
-//   cache, as the C# builds a profile with 'lto = "fat"' or
-//   'codegen-units = 1'; the C# builds any other profile each package a
-//   unit of its own, incrementally (the library optimised even in a dev
-//   build), its units' objects and interfaces kept in
-//   'target/<profile>/cache' (IncrementalBuild, UnitGraph, ResultCache,
-//   InterfaceFile): nothing is reused between builds here;
 // - its dependencies' generators (PackageGenerators: a dependency with
 //   any is refused), build scripts (BuildScripts: a graph with one is
 //   refused), native libraries ('[lib] kind': refused), registry and git
@@ -20,8 +11,7 @@ module Main
 //   'sable fix' and the test programs;
 // - a package of only a library is checked as the C#'s Pipeline.Diagnose
 //   checks one, but for the compiler's warnings, which no command of this
-//   compiler reports yet;
-// - the timings ('--timings').
+//   compiler reports yet.
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -65,6 +55,9 @@ struct BuildRequest {
     /// '--min-os': the oldest version of the target's system to build
     /// for, as written.
     var minimumOs: String? = none
+
+    /// '--timings': where the build's time went (BuildTimings).
+    var timings: Bool = false
 }
 
 /// A binary built: its package's name and its own, its path, and the
@@ -375,6 +368,7 @@ struct PackageBuilder {
     static fn build(_ workspace: Workspace, _ given: BuildRequest) throws(PackageError) -> BuiltBinary[>..]? {
         let request = try PackageBuilder.withMinimumOs(workspace, given)
         let clock = Stopwatch(clock: MonotonicClock())
+        let timings: BuildTimings? = request.timings ? BuildTimings() : none
         var errors = StandardError()
         let graph = try PackageBuilder.resolve(workspace, request)
         let profile = try workspace.rootManifest.profileNamed(request.profile)
@@ -476,24 +470,19 @@ struct PackageBuilder {
                     return none
                 }
 
+                // Incrementally (docs/05 §5.4): the cache in target/<profile>/cache.
                 _ = try? Directory.create(output, recursive: true)
                 let executable = Path.join(output, bin.name + target.executableSuffix)
-                let trees = try PackageBuilder.program(graph, member.name, bin, generated, optimise: !profile.debugAssertions, target: request.target)
-                guard let llvmIr = PackageBuilder.llvmIr(trees, workspace, profile, target, PackageBuilder.deniesReflection(workspace, request)) else {
-                    errors.write("error: could not compile \(member.name)\n")
+                let settings = PackageUnits.settingsFor(graph, member.name, profile, request, profile.debug ? workspace.root : none)
+                let outcome = IncrementalBuild.build(try PackageUnits.of(graph, member.name, bin, generated), settings, executable, Path.join(output, "cache"), timings: timings)
+                PackageBuilder.report(outcome.warnings)
+                if !outcome.succeeded {
+                    PackageBuilder.failed(outcome.errors, member.name)
                     return none
                 }
 
-                var native = profile.native
-                native.target = request.target
-                native.sysroot = request.sysroot
-                native.runtime = runtime
-                let result = NativeBuild.build(llvmIr, executable, native)
-                if !result.succeeded {
-                    // As IncrementalBuild reports it: an error, then a blank line.
-                    PackageBuilder.report([result.report.trimmedEnd()])
-                    errors.write("error: could not compile \(member.name)\n")
-                    return none
+                if timings != none {
+                    GlobalOptions.status("       Built \(bin.name): \(outcome.kind), \(outcome.compiled) unit(s) compiled, \(outcome.reused) reused")
                 }
 
                 // Its local symbols stripped (#300), a frame is named by
@@ -518,34 +507,11 @@ struct PackageBuilder {
 
         let settings = (profile.optimise ? "optimised" : "unoptimised") + (profile.debug ? " + debuginfo" : "")
         GlobalOptions.status("    Finished `\(profile.name)` profile [\(settings)] target(s) in \(PackageBuilder.twoPlaces(clock.elapsed.totalMilliseconds))s")
-        return built
-    }
-
-    /// A binary's program compiled to LLVM IR with the profile's settings
-    /// (SettingsFor): its opt-level's SIL passes, exclusivity, overflow and
-    /// ARC checks, reflection, and the debug information of a profile with
-    /// 'debug', its paths relative to the workspace's root. None when it
-    /// did not compile, its errors written.
-    static fn llvmIr(_ trees: SourceFile[>..], _ workspace: Workspace, _ profile: Profile, _ target: NativeTarget, _ denyReflection: Bool) -> String? {
-        let (_, compiled, failed) = Pipeline.compile(
-            trees,
-            false,
-            optLevel: profile.optLevel,
-            printing: false,
-            debug: profile.debug,
-            checkExclusivity: profile.exclusivity,
-            checkOverflow: profile.overflowChecks,
-            checkArc: profile.arcChecks,
-            denyReflection: denyReflection,
-            paragraphs: true
-        )
-        guard let silModule = compiled, !failed else {
-            return none
+        if let measured = timings {
+            measured.write(&errors)
         }
 
-        return profile.debug
-            ? LlvmEmitter.emitWithDebugInfo(silModule, workspace.root, target: target, optimised: profile.optimise, sources: Pipeline.embedded)
-            : LlvmEmitter.emit(silModule, target: target)
+        return built
     }
 
     /// Milliseconds as seconds, as .NET's "0.00" writes them.

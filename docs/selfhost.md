@@ -533,7 +533,7 @@ Packages (`packagecmp.py`: each case's packages written twice, the same
 by the port, each with its own `$SABLE_HOME` and a registry that is not
 there; stdout, stderr and exit status, the lock files left and the
 canonical TOML of the `package.sb` manifests compared), on Windows
-x86_64: all 54 cases agree: path dependencies, a workspace of members
+x86_64: 54 of 54 cases agree: path dependencies, a workspace of members
 found by glob and `exclude`, run from a member's subdirectory and from
 the root, `-p`, features on, off, from the command line and weak ones, a
 dependency cycle, `--locked` with a lock file that fits and one that is
@@ -582,41 +582,64 @@ own here), a package's files are given the library's generators
 (`@syntax`), and the library, its generators and `lib/package.sb` are
 found from anywhere in the repository.
 
+Separate and incremental builds are ported (`compiler/src/Driver/Build`:
+`IncrementalBuild`, `UnitGraph`, `InterfaceFingerprint`, `InterfaceFile`,
+`LibraryUnit`, `ResultCache`, `BuildTimings`; `EmbeddedFiles.Fingerprint`):
+a file built at `-O0` is compiled on its own and linked against the
+standard library's archive in the build cache (`BuildSeparately`), and a
+package is built a unit per package of its graph with its profile's
+settings (debug information, `--target`, `--sysroot`, the runtime
+profile, the checks), its objects and interfaces kept in
+`target/<profile>/cache`, a registry dependency's archive and interface
+in the shared build cache; the units' objects are compiled by as many
+clangs at once as `-j` says. In the 30-package workspace of
+`tools/incremental` (and in a package of a binary and a six-unit
+library), a first build, an unchanged one, a body edit and an interface
+edit in `pkg15` compile what the C# compiles (31, 0, 1 and 2 units of
+32), the programs give the same output, and the 33 `.sbi` files written
+are the same bytes as the C#'s; the port's first build takes 155 s (the
+standard library's unit included, which a new build of the compiler
+compiles again), its edits 21 s and 28 s, the C#'s 13 s, 2.8 s and
+4.9 s. The registry packages of `netpkgcmp.py` build and run as the
+C#'s do. `sable build --timings`,
+`sable cache list|prune|clean|warm` and `sable clean` are ported; `cache
+list` and `prune` print what the C#'s print. A small program's build
+(`examples/01-hello.sb`) takes 6.0 s rather than 7.2 s, against the C#
+Debug driver's 3.0 s: the library is still declared and bound from its
+source each time (no `LibraryInterface` yet), only its lowering and
+compiling are kept.
+
 Not ported yet, each marked `TODO(#496)` or refused saying so:
 
-- The C# builds a file at `-O0` separately, against an archive of the
-  library (`BuildSeparately`, `IncrementalBuild`), and a package
-  incrementally, a unit per package with its objects and interfaces kept
-  in `target/<profile>/cache` (`UnitGraph`, `ResultCache`,
-  `InterfaceFile`); the port compiles the whole program, library
-  included, each time. The output is the same; a small program's build
-  takes several seconds more than the C# Debug driver's, and the times of
-  the larger ones were not measured apart from the C#'s warm caches.
+- Of separate and incremental builds (`compiler/src/Driver/Build`): a
+  library's interface and symbols (`LibraryInterface`, `LibrarySymbols`),
+  so a build declares the standard library from its source each time and
+  only its lowering and compiling are kept; the check of the library's
+  own bodies; a link's inputs from build scripts (`LinkInputs`).
+  `ResultCache` is ported but no command uses it (`sable check`, `test`
+  and `bench` of a package are not ported). The units' objects are
+  compiled by clang at once, as many as `-j` says (one a core by
+  default), after the units are lowered one after another; the C# lowers
+  them at once too.
 - `--shared`, `--plugin-host`, `--hot`, `--emit plugin|patch` and
   `sable run --hot` are refused; so are coloured diagnostics
-  and `--message-format json`. `-j` is taken and has no effect. The
-  compiler's warnings are not written.
-- A package is compiled whole in every profile; the C# compiles a
-  profile without `lto = "fat"` or `codegen-units = 1` a package a unit
-  (the library optimised even in a dev build), so its programs behave
-  the same but their code differs.
+  and `--message-format json`. The compiler's warnings are not written.
 - `Toolchains.cs` (a workspace's pinned toolchain, `sable toolchain`)
   and `Sysroots.cs` (`sable target add`) are not ported.
 - Packages: git dependencies (`GitSource`, refused); dependencies'
   generators (a dependency with any is refused), build scripts (a graph
   with one is refused), native libraries (`[lib] kind`, refused), lint
-  plugins (refused), `--timings`, the compiler's warnings of a package of
-  only a library; `sable check` (publishing type-checks the package's
+  plugins (refused), the compiler's warnings of a package of only a
+  library; `sable check` (publishing type-checks the package's
   library and binaries, without the lints, and refuses a package with
   tests or benches), `test` (but for generator snapshots; publishing
   refuses a package with tests unless `--no-verify`), `fix`, `install`
-  and `uninstall` (they build with the release profile), `clean`; `sable
+  and `uninstall` (they build with the release profile); `sable
   login` reads the token without asking for it on a terminal; the
   registry server does not serialise its writes; the language server's
   projects (`LanguageProjects`); `ToolBuilder` (a package's `[tools]` are
-  resolved and locked, not built); the cache's pruning (`sable cache`,
-  refused) and the prebuilt entries a release carries.
-- `EmbeddedFiles.Fingerprint` (no unit is kept between builds yet).
+  resolved and locked, not built); the prebuilt entries a release
+  carries (`sable cache warm --into`).
 - The library is read from the nearest directory at or above the current
   one that has `lib/Sable.Core`, not carried with `#embed` yet.
 

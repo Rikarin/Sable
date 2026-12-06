@@ -1,0 +1,160 @@
+module Main
+
+// src/Sable.Driver/Build/UnitGraph.cs: what a unit declares and names of
+// the program's modules (UnitFacts), and which units each depends on
+// (UnitGraph).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// What a unit declares and names of the program's modules, from which the
+/// units it depends on are found ('UnitGraph'): the modules its files
+/// declare, those they import by the names written, and the dotted names
+/// they write, any of which may start with a module's name.
+struct UnitFacts {
+    let modules: Set<String>
+    let imports: Set<String>
+    let references: Set<String>
+
+    /// The module a file declares and those it imports, read from its first
+    /// lines.
+    static fn of(_ tree: SourceFile) -> (moduleName: String?, imports: String[>..]) {
+        guard let unit = CompilationUnitSyntax.cast(tree.root) else {
+            return (moduleName: none, imports: [])
+        }
+
+        var imports: String[>..] = []
+        for importing in unit.imports {
+            imports.append(UnitFacts.name(importing.name.node))
+        }
+
+        guard let declaration = unit.moduleName else {
+            return (moduleName: none, imports: imports)
+        }
+
+        return (moduleName: UnitFacts.name(declaration.name.node), imports: imports)
+    }
+
+    /// A name as written, its tokens' text run together.
+    static fn name(_ node: SyntaxNode) -> String {
+        let text = TextBuilder()
+        for token in node.descendantTokens() {
+            text.append(token.text)
+        }
+
+        return text.build()
+    }
+}
+
+/// Which of a program's units each depends on (docs/05 §5.4): a unit's
+/// object is keyed by its own files and the interfaces of these, so a
+/// change to a unit's interface compiles again the units that depend on
+/// it, and no others.
+///
+/// A unit depends on the units declaring a module it imports, or names in
+/// full ('Shapes.Square' needs no import), and on those its modules are
+/// shared with — what is declared in a module, another unit of it sees as
+/// its own: a subclass of a class that is not open, an overload of a
+/// function — and then on what those depend on. The unit holding the entry
+/// point depends on every unit, since it sets up every global. The standard
+/// library is not one of them: every unit depends on it, and it on none.
+struct UnitGraph {
+    /// For each unit, the others it depends on, directly or not, in order;
+    /// the first unit is the program's entry.
+    static fn dependencies(_ units: UnitFacts[>..]) -> Int[>..][>..] {
+        var declaring: Dictionary<String, Int[>..]> = [:]
+        var moduleOrder: String[>..] = []
+        for i in 0..<units.count {
+            for moduleName in units[i].modules {
+                if var list = declaring[moduleName] {
+                    list.append(i)
+                    declaring[moduleName] = list
+                } else {
+                    declaring[moduleName] = [i]
+                    moduleOrder.append(moduleName)
+                }
+            }
+        }
+
+        var direct: Set<Int>[>..] = []
+        for i in 0..<units.count {
+            var found = Set<Int>()
+            for moduleName in units[i].modules {
+                UnitGraph.add(moduleName, declaring, &found)
+            }
+
+            // An import names a module, or the start of one's name: an alias
+            // of 'Sable' reaches 'Sable.Math' as 'S.Math'.
+            for importing in units[i].imports {
+                UnitGraph.add(importing, declaring, &found)
+                for moduleName in moduleOrder {
+                    if moduleName.hasPrefix(importing + ".") {
+                        UnitGraph.add(moduleName, declaring, &found)
+                    }
+                }
+            }
+
+            // A dotted name may start with a module's: each of its prefixes.
+            for reference in units[i].references {
+                let bytes = reference.utf8Bytes()
+                for at in 0..<bytes.count {
+                    if bytes[at] == 0x2E {
+                        UnitGraph.add(String.fromUtf8Lossy(bytes[0..<at]), declaring, &found)
+                    }
+                }
+
+                UnitGraph.add(reference, declaring, &found)
+            }
+
+            found.remove(i)
+            direct.append(found)
+        }
+
+        if units.count > 0 {
+            for i in 1..<units.count {
+                direct[0].insert(i)
+            }
+        }
+
+        // What each depends on, directly or through another.
+        var closure: Int[>..][>..] = []
+        for i in 0..<units.count {
+            var seen = Set<Int>()
+            var pending: Int[>..] = []
+            for next in direct[i] {
+                pending.append(next)
+            }
+
+            while !pending.isEmpty {
+                let next = pending.removeLast()
+                if next != i && !seen.contains(next) {
+                    seen.insert(next)
+                    for further in direct[next] {
+                        pending.append(further)
+                    }
+                }
+            }
+
+            var ordered: Int[>..] = []
+            for unit in seen {
+                ordered.append(unit)
+            }
+
+            ordered.sort()
+            closure.append(ordered)
+        }
+
+        return closure
+    }
+
+    static fn add(_ moduleName: String, _ declaring: Dictionary<String, Int[>..]>, _ found: inout Set<Int>) {
+        if let list = declaring[moduleName] {
+            for unit in list {
+                found.insert(unit)
+            }
+        }
+    }
+}

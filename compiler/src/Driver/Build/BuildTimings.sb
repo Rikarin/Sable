@@ -1,0 +1,117 @@
+module Main
+
+// src/Sable.Driver/BuildTimings.cs: where a build's time went, phase by
+// phase ('sable build --timings'). The C#'s 'using' scope is a start taken
+// with 'BuildTimings.start' and ended with 'end'; the port builds on one
+// thread, so its tables are plain dictionaries.
+
+import Sable.Collections
+import Sable.IO
+import Sable.Time
+
+/// Where a build's time went, phase by phase, and what each phase counted.
+/// Phases that run at once add up their own time, so the sum can be more
+/// than the wall-clock time.
+final class BuildTimings {
+    var nanoseconds: Dictionary<String, Int> = [:]
+    var counts: Dictionary<String, Int> = [:]
+
+    /// The phases and counts in the order each was first recorded, a count
+    /// marked with '#'.
+    var order: String[>..] = []
+
+    init() { }
+
+    /// Now, to time a phase from: what 'end' takes. None when there is
+    /// nothing to record into.
+    static fn start(_ timings: BuildTimings?) -> Instant? {
+        guard timings != none else {
+            return none
+        }
+
+        return MonotonicClock().now()
+    }
+
+    /// Adds the time since 'started' to 'phase': the C#'s scope disposed.
+    static fn end(_ timings: BuildTimings?, _ phase: String, _ started: Instant?) {
+        guard let owner = timings, let from = started else {
+            return
+        }
+
+        owner.add(phase, nanoseconds: MonotonicClock().now().durationSince(from).totalNanoseconds)
+    }
+
+    /// Times 'action' under 'phase'.
+    fn measure<T>(_ phase: String, _ action: () -> T) -> T {
+        let started = MonotonicClock().now()
+        let result = action()
+        add(phase, nanoseconds: MonotonicClock().now().durationSince(started).totalNanoseconds)
+        return result
+    }
+
+    fn add(_ phase: String, nanoseconds elapsed: Int) {
+        if let known = nanoseconds[phase] {
+            nanoseconds[phase] = known + elapsed
+        } else {
+            nanoseconds[phase] = elapsed
+            order.append(phase)
+        }
+    }
+
+    /// Counts something a phase did (files parsed, objects reused, ...).
+    fn count(_ what: String, by: Int = 1) {
+        if let known = counts[what] {
+            counts[what] = known + by
+        } else {
+            counts[what] = by
+            order.append("#" + what)
+        }
+    }
+
+    fn countOf(_ what: String) -> Int => counts[what] ?? 0
+
+    /// The phases in the order they first ran, each with its time, then the
+    /// counts.
+    fn write(_ writer: inout StandardError) {
+        writer.write("     Timings\n")
+        for entry in order {
+            if entry.hasPrefix("#") {
+                let what = String(entry.dropFirst(1))
+                writer.write("\(BuildTimings.pad("", 16))\(BuildTimings.pad(what, 24))\(BuildTimings.padLeft("\(counts[what] ?? 0)", 9))\n")
+            } else {
+                writer.write("\(BuildTimings.pad("", 16))\(BuildTimings.pad(entry, 24))\(BuildTimings.padLeft(BuildTimings.tenths(nanoseconds[entry] ?? 0), 9)) ms\n")
+            }
+        }
+    }
+
+    /// Nanoseconds as milliseconds, as .NET's "0.0" writes them: rounded
+    /// half away from zero to a tenth.
+    static fn tenths(_ nanoseconds: Int) -> String {
+        let tenths = (nanoseconds + 50000) / 100000
+        return "\(tenths / 10).\(tenths % 10)"
+    }
+
+    /// 'text' and spaces after it to 'width' (.NET's '{x,-width}').
+    static fn pad(_ text: String, _ width: Int) -> String {
+        var padded = text
+        var length = text.count
+        while length < width {
+            padded += " "
+            length += 1
+        }
+
+        return padded
+    }
+
+    /// Spaces before 'text' to 'width' (.NET's '{x,width}').
+    static fn padLeft(_ text: String, _ width: Int) -> String {
+        var padding = ""
+        var length = text.count
+        while length < width {
+            padding += " "
+            length += 1
+        }
+
+        return padding + text
+    }
+}

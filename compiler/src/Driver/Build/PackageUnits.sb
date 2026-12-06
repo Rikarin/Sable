@@ -1,0 +1,97 @@
+module Main
+
+// src/Sable.Driver/Packages/PackageBuilder.cs's Units, UnitOf, WithGenerated,
+// SourceOf and SettingsFor: a binary's units of separate compilation, and
+// the settings its profile builds them with.
+//
+// TODO(#496): the link's inputs (PackageGraph.LinkInputs), as build scripts
+// are refused.
+
+import Sable.IO
+
+struct PackageUnits {
+    /// A binary's units, in the order of PackageBuilder.program: its entry
+    /// file, then each package's library, its own first. What the
+    /// generators wrote is in the unit of the file it was written for.
+    static fn of(_ graph: PackageGraph, _ memberName: String, _ bin: BinTarget, _ generated: GeneratedSources) throws(PackageError) -> UnitPlan[>..] {
+        let own = graph.packages[memberName]!
+        var units: UnitPlan[>..] = [UnitPlan("bin \(memberName)/\(bin.name)", try PackageUnits.withGenerated(graph, own, bin.path, generated))]
+        for pkg in graph.closure(memberName) {
+            var files: PlannedFile[>..] = []
+            for file in graph.librarySources(pkg) {
+                files.append(contentsOf: try PackageUnits.withGenerated(graph, pkg, file, generated))
+            }
+
+            var unit = UnitPlan(PackageUnits.unitName(pkg), files)
+            // A registry or git dependency's — when all it depends on is
+            // too — kept in the shared build cache, built once for every
+            // project that uses it; a workspace package's, in the
+            // workspace's 'target/'.
+            let closure = graph.closure(pkg.name)
+            if !closure.contains(where: { $0.isLocal }) {
+                var dependencies: String[>..] = []
+                for i in 1..<closure.count {
+                    dependencies.append(PackageUnits.unitName(closure[i]))
+                }
+
+                unit.packageUnit = PackageUnit(name: pkg.name, version: pkg.version.description, dependencies: dependencies)
+            }
+
+            units.append(unit)
+        }
+
+        return units
+    }
+
+    static fn unitName(_ pkg: ResolvedPackage) -> String => "lib \(pkg.name)-\(pkg.version.description)"
+
+    /// A file of a package, then each file the generators wrote for it, as
+    /// the package's.
+    static fn withGenerated(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ file: String, _ generated: GeneratedSources) throws(PackageError) -> PlannedFile[>..] {
+        let source = try PackageUnits.sourceOf(graph, pkg, file)
+        var files: PlannedFile[>..] = [source]
+        for path in generated.forOrigin(file) {
+            var made = PlannedFile(path, graph.workspace.relative(path), source.features, workspace: source.workspace, packageName: source.packageName)
+            made.generatorTypes = source.generatorTypes
+            made.generatorMembers = source.generatorMembers
+            files.append(made)
+        }
+
+        return files
+    }
+
+    /// A file of a package, with the name its diagnostics give it, the
+    /// features it is parsed with and the attributes of its generators.
+    static fn sourceOf(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ file: String) throws(PackageError) -> PlannedFile {
+        if !File.exists(file) {
+            throw PackageError("\(pkg.name): no such file '\(file)'")
+        }
+
+        // A workspace's own packages share 'package' members; a registry
+        // dependency is a workspace of its own.
+        let own = "\(pkg.name)-\(pkg.version.description)"
+        let name = pkg.isLocal ? graph.workspace.relative(file) : "\(own)/\(Workspace.relativePath(file, pkg.pkg.directory))"
+        var source = PlannedFile(file, name, pkg.features.sorted(), workspace: pkg.isLocal ? none : own, packageName: pkg.name)
+        let (types, members) = PackageGenerators.attributesFor(graph.workspace, pkg.pkg)
+        source.generatorTypes = types
+        source.generatorMembers = members
+        return source
+    }
+
+    /// What a profile builds a package's binaries with (SettingsFor).
+    static fn settingsFor(_ graph: PackageGraph, _ member: String, _ profile: Profile, _ request: BuildRequest, _ debugDirectory: String?) -> BuildSettings {
+        var settings = BuildSettings(profile.name, profile.optimise, debugDirectory, profile.exclusivity)
+        var native = profile.native
+        native.target = request.target
+        native.sysroot = request.sysroot
+        native.linkArguments = graph.linkArguments(member)
+        native.runtime = PackageBuilder.runtimeProfileOf(graph.workspace, request)
+        settings.nativeGiven = native
+        settings.whole = profile.codegenUnits == 1 || !profile.incremental
+        settings.arcChecks = profile.arcChecks
+        settings.debugAssertionsGiven = profile.debugAssertions
+        settings.overflowChecks = profile.overflowChecks
+        settings.denyReflection = PackageBuilder.deniesReflection(graph.workspace, request)
+        return settings
+    }
+}

@@ -1,0 +1,779 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Generators.cs, whole (lines 1-651): generators
+// (spec/SYNTAX.md §5, "Generators"), the coroutine split. GeneratorState
+// (line 435) is in SilGenFunction.sb.
+//
+// A generator's call builds its sequence, a struct of what it captured —
+// 'self' and its arguments, by value — and runs nothing; the sequence's
+// 'makeIterator()' builds the iterator: the captured values again, a resume
+// state of 0, and a field for every slot the body uses, each empty. The
+// iterator's 'next()' runs the body from where the state says it stopped
+// until it yields or ends.
+//
+// The body is lowered once, as one function — its resume function — taking
+// the iterator's address and the captured values, as an ordinary function
+// takes its parameters. Every slot it makes (every local, every loop's
+// counter, the array a loop goes through) is in the iterator instead of the
+// frame: the slot's address is that field's, so a value the body leaves in
+// a slot is there when 'next()' is called again. A 'yield' stores the state
+// to resume at and returns the element; the entry branches on the state to
+// where the body left off, to its start for 0, and to an end that returns
+// none once the body has finished. Nothing else may live across a yield,
+// and lowering checks that nothing does.
+//
+// Storage that holds nothing is empty, all zeros (a released slot is
+// emptied, as a taken one is), so the fields of slots the body is not using
+// are empty, and copying or destroying the iterator — dropping it part-way
+// — copies or destroys exactly what the body holds. The iterator is an
+// ordinary struct: no allocation, and a copy goes on from where the
+// original was, separately.
+//
+// The C#'s ClosureKey names a generator by its function's identity hash;
+// here by the symbol's serial. Its _resumes, keyed by reference, is keyed
+// by the iterator's SIL type, which a module has one of by its name. A
+// SourceText's FileName is its file's path ('fileNameOf'). Keywords rename
+// three of the C#'s methods: Yield is 'yieldValue'; the Return
+// (SilGen.cs:6172) it calls is 'returnValue'; and Context, the context a
+// closure is made with (SilGen.cs), whose name FunctionLowering's field
+// 'context' has, is 'closureContext'.
+//
+// TODO(#496): what EmitFrame and LowerGeneratorPart record of a function
+// they add, MoveChecker.Check and the function's source (_sources,
+// SilGen.cs), are not ported: see SilGen.sb's header.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// A closure that is a generator, where it is lowered: its body, its
+/// source, and its context, which the sequence and the iterator hold after
+/// its arguments.
+struct GeneratorClosure {
+    let body: BoundBlock
+    let source: SourceText
+    let syntax: SyntaxNode
+    let closure: ClosureInfo
+}
+
+/// Where an iterator keeps its body's state: the captured values, the
+/// resume state and the slots. Usually the iterator struct itself; for a
+/// body with a 'defer', an object the iterator holds, whose deinit resumes
+/// the body to leave it — running the defers still pending — when the last
+/// iterator holding it goes. 'storage' is the iterator struct, or the frame
+/// object; 'captured', how many captured values come first; 'deinit', for
+/// a frame object, its deinit.
+final class GeneratorFrame {
+    let resume: SilFunction
+    let source: SourceText
+    let captured: Int
+    let storage: NominalType
+    let deinitFunction: SilFunction?
+
+    init(_ resume: SilFunction, _ source: SourceText, _ captured: Int, _ storage: NominalType, _ deinitFunction: SilFunction?) {
+        self.resume = resume
+        self.source = source
+        self.captured = captured
+        self.storage = storage
+        self.deinitFunction = deinitFunction
+    }
+
+    var boxed: Bool => storage is ClassType
+}
+
+extension GeneratorState {
+    /// Adds a field to where the state is: the C#'s Fields.Add, as
+    /// 'fields' gives a copy.
+    fn addField(_ name: String, _ type: SilType) {
+        if let box = storage as? ClassType {
+            box.fields.append((name: name, type: type))
+        } else if let structType = storage as? StructType {
+            structType.fields.append((name: name, type: type))
+        }
+    }
+}
+
+extension SilGen {
+    /// The state an iterator is in once its body has finished.
+    static var generatorDone: Int => -1
+
+    static fn closureKey(_ generator: GeneratorSymbols, _ construction: NamedTypeSymbol) -> String {
+        var arguments: String[>..] = []
+        for argument in construction.typeArguments {
+            arguments.append(argument.toDisplayString())
+        }
+
+        return "\(generator.function.serial)<\(arguments.joined(separator: ","))>"
+    }
+
+    /// The tree whose text a source is (SilGen.cs:147).
+    fn treeOf(_ source: SourceText) -> SourceFile? {
+        for (tree, text) in texts {
+            if text === source {
+                return tree
+            }
+        }
+
+        return none
+    }
+
+    /// The C#'s SourceText.FileName: the path of the file it is the text of.
+    fn fileNameOf(_ source: SourceText) -> String {
+        return treeOf(source)?.path ?? "<unknown>"
+    }
+
+    /// The address of a field of a generator's state: in the struct it
+    /// points to, or in the frame object.
+    static fn frameField(_ frame: SilValue, _ field: Int) -> SilInstruction {
+        if frame.type is ClassType {
+            return RefElementAddrInst(frame, field)
+        }
+
+        return StructElementAddrInst(frame, field)
+    }
+
+    /// True for a body whose defers must run when its iterator is dropped
+    /// part-way.
+    static fn defers(_ node: BoundNode) -> Bool {
+        if node is BoundDefer {
+            return true
+        }
+
+        if node is BoundClosure {
+            return false
+        }
+
+        return node.children.contains(where: { SilGen.defers($0) })
+    }
+
+    /// The sequence or iterator type of a generator: the captured values
+    /// and, for the iterator, the state and the body's slots — which the
+    /// body, lowered here, decides.
+    fn lowerGeneratorType(_ named: NamedTypeSymbol, _ generator: GeneratorSymbols) -> StructType? {
+        let substitution = SilGen.withAssociatedTypes(generator.function, generator.bodySubstitution(named))
+        let structType = begin(named, StructType(typeName(named)))
+        guard let captured = capturedOf(generator, named, substitution) else {
+            return none
+        }
+
+        if let sequence = generator.sequenceType, named.originalDefinition === sequence {
+            structType.fields.append(contentsOf: captured)
+            return SilGen.holdsItself(structType) ? none : structType
+        }
+
+        guard let body = generatorBody(generator, named) else {
+            return none
+        }
+
+        var storage: NominalType = structType
+        if SilGen.defers(body.body) {
+            let frame = silModule.addType(ClassType(structType.name + "$frame"))
+            frame.emptyFrom = captured.count + 1
+            frame.fields.append(contentsOf: captured)
+            frame.fields.append((name: "$state", type: SilType.int))
+            structType.fields.append((name: "$frame", type: frame as SilType))
+            storage = frame
+        } else {
+            structType.fields.append(contentsOf: captured)
+            structType.fields.append((name: "$state", type: SilType.int))
+        }
+
+        if !lowerResume(generator, named, structType, storage, captured.count, substitution) {
+            return none
+        }
+
+        if SilGen.holdsItself(structType) {
+            if !generator.function.declarations.isEmpty {
+                unsupported(
+                    generator.function.declarations[0],
+                    "a generator whose body holds its own iterator — it goes through '\(generator.function.name)' itself — which would make the iterator hold itself"
+                )
+            }
+
+            return none
+        }
+
+        return structType
+    }
+
+    /// What a generator's call captures, in order: 'self', then each
+    /// argument.
+    fn capturedOf(_ generator: GeneratorSymbols, _ construction: NamedTypeSymbol, _ substitution: TypeSubstitution) -> (name: String, type: SilType)[>..]? {
+        let function = generator.function
+        var captured: (name: String, type: SilType)[>..] = []
+        if SilGen.hasSelf(function) {
+            guard let selfType = lower(SilGen.selfType(function, substitution)) else {
+                return none
+            }
+
+            captured.append((name: "self", type: selfType))
+        }
+
+        for parameter in function.parameters {
+            guard let type = lower(SilGen.substitute(substitution, parameter.type)) else {
+                return none
+            }
+
+            captured.append((name: parameter.name, type: type))
+        }
+
+        // A closure's context, last, as its code takes it.
+        if let closure = generatorClosures[SilGen.closureKey(generator, construction)], let context = closure.closure.context {
+            captured.append((name: "$context", type: context as SilType))
+        }
+
+        return captured
+    }
+
+    /// The bound body of a generator, and the source it is in.
+    fn generatorBody(_ generator: GeneratorSymbols, _ construction: NamedTypeSymbol) -> (body: BoundBlock, syntax: SyntaxNode, source: SourceText)? {
+        if let closure = generatorClosures[SilGen.closureKey(generator, construction)] {
+            return (body: closure.body, syntax: closure.syntax, source: closure.source)
+        }
+
+        guard let declaration = declarationsBySymbol[generator.function], let body = bodyModel(declaration.model, declaration.syntax).getBoundNode(declaration.syntax) as? BoundBlock else {
+            return none
+        }
+
+        return (body: body, syntax: declaration.syntax, source: textOf(declaration.model.tree))
+    }
+
+    /// Lowers a generator's body as the resume function of an iterator
+    /// type, whose slots it adds to where its state is.
+    fn lowerResume(_ generator: GeneratorSymbols, _ construction: NamedTypeSymbol, _ iterator: StructType, _ storage: NominalType, _ captured: Int, _ substitution: TypeSubstitution) -> Bool {
+        guard let found = generatorBody(generator, construction) else {
+            return false
+        }
+
+        let body = found.body
+        let syntax = found.syntax
+        let source = found.source
+        let function = generator.function
+        guard let result = lower(SilGen.substitute(substitution, OptionalTypeSymbol(generator.element))) as? EnumType else {
+            return false
+        }
+
+        var thrown: SilType? = none
+        if let thrownSymbol = generator.next.thrownType, !SilGen.substitute(substitution, thrownSymbol).equals(core.never) {
+            thrown = lower(SilGen.substitute(substitution, thrownSymbol))
+            if thrown == none {
+                return false
+            }
+        }
+
+        var fields: (name: String, type: SilType)[>..] = []
+        if let frame = storage as? ClassType {
+            fields = frame.fields
+        } else if let structType = storage as? StructType {
+            fields = structType.fields
+        }
+
+        let boxed = storage is ClassType
+
+        // The frame — the iterator's address, or the object — and, for an
+        // object, whether to leave the body rather than go on; then what the
+        // body takes as a function would.
+        var parameters: SilType[>..] = [boxed ? storage : SilType.address(storage)]
+        if boxed {
+            parameters.append(SilType.bool)
+        }
+
+        for i in 0..<captured {
+            parameters.append(fields[i].type)
+        }
+
+        let resume = SilFunction(iterator.name + "$resume", FunctionType(parameters, result, thrown: thrown, isAsync: generator.isAsync))
+        resume.sourceFile = fileNameOf(source)
+        resume.line = source.linePosition(of: syntax.span.start).line + 1
+        resume.parameterNames.append("$frame")
+        if boxed {
+            resume.parameterNames.append("$leave")
+        }
+
+        for i in 0..<captured {
+            resume.parameterNames.append(fields[i].name)
+        }
+
+        let reported = diagnosticBag.items.count
+        let lowering = loweringInstance
+        let state = GeneratorState(storage, captured, result)
+        var closure: ClosureInfo? = none
+        if let made = generatorClosures[SilGen.closureKey(generator, construction)], made.closure.context != none {
+            closure = made.closure
+        }
+
+        let bodyLowering = FunctionLowering(self, function, resume, source, SilGen.withAssociatedTypes(function, substitution), closure)
+        bodyLowering.generatorState = state
+        bodyLowering.lower(body)
+        resume.removeUnreachableBlocks()
+        loweringInstance = lowering
+        if let tree = treeOf(source) {
+            place(reported, tree)
+        }
+
+        var deinitFunction: SilFunction? = none
+        if let box = storage as? ClassType {
+            // The frame's deinit: the body left from where it stopped.
+            let made = SilFunction(box.name + "$deinit", FunctionType([box], SilType.unit))
+            made.sourceFile = resume.sourceFile
+            made.line = resume.line
+            made.parameterNames.append("self")
+            let entry = made.addBlock()
+            let selfValue = entry.addArgument(box)
+            let leave = entry.append(IntegerLiteralInst(SilType.bool, 1))
+            let read = SilGen.capturedValues(entry, selfValue, box.fields, captured)
+            let values = read.values
+            let copies = read.copies
+            let callee = entry.append(FunctionRefInst(resume.name, resume.type))
+            var done = entry
+            var passed: SilValue[>..] = [selfValue, leave]
+            passed.append(contentsOf: values)
+            var noneValue: SilValue
+            if let error = thrown {
+                // Leaving runs only defers and returns, so it never throws;
+                // the resume function's type says it may.
+                done = made.addBlock()
+                noneValue = done.addArgument(result)
+                let failed = made.addBlock()
+                let errorValue = failed.addArgument(error)
+                _ = entry.append(TryApplyInst(callee, result, passed, done, failed))
+                if !error.isTrivial {
+                    _ = failed.append(DestroyValueInst(errorValue))
+                }
+
+                _ = failed.append(UnreachableInst())
+            } else {
+                noneValue = entry.append(ApplyInst(callee, result, passed))
+            }
+
+            if !result.isTrivial {
+                _ = done.append(DestroyValueInst(noneValue))
+            }
+
+            SilGen.destroy(done, copies)
+            _ = done.append(ReturnInst(none))
+            box.deinitFunction = made.name
+            deinitFunction = made
+        }
+
+        resumes[iterator] = GeneratorFrame(resume, source, captured, storage, deinitFunction)
+        return true
+    }
+
+    /// The captured values, read from where a generator's state is: copies,
+    /// since the body writes there.
+    static fn capturedValues(_ block: SilBlock, _ frame: SilValue, _ fields: (name: String, type: SilType)[>..], _ captured: Int) -> (values: SilValue[>..], copies: SilValue[>..]) {
+        var values: SilValue[>..] = []
+        var copies: SilValue[>..] = []
+        for i in 0..<captured {
+            let field = block.append(SilGen.frameField(frame, i))
+            if fields[i].type.isTrivial {
+                values.append(block.append(LoadInst(field, .Trivial)))
+            } else {
+                let value = block.append(LoadInst(field, .Copy))
+                copies.append(value)
+                values.append(value)
+            }
+        }
+
+        return (values: values, copies: copies)
+    }
+
+    static fn destroy(_ block: SilBlock, _ values: SilValue[>..]) {
+        var i = values.count - 1
+        while i >= 0 {
+            _ = block.append(DestroyValueInst(values[i]))
+            i -= 1
+        }
+    }
+
+    /// The functions that run an iterator's body, in this module once any
+    /// of its parts is.
+    fn emitFrame(_ frame: GeneratorFrame) {
+        var functions: SilFunction[>..] = [frame.resume]
+        if let made = frame.deinitFunction {
+            functions.append(made)
+        }
+
+        for function in functions {
+            if silModule.find(function.name) != none {
+                continue
+            }
+
+            _ = silModule.add(function)
+            // TODO(#496): MoveChecker.Check(function, frame.Source,
+            // _diagnostics) and _sources[function] = frame.Source
+            // (src/Sable.SIL/SilGen.Generators.cs:301-302).
+        }
+    }
+
+    /// The code of a generator's parts, which no source spells: its call,
+    /// which captures; 'makeIterator()', which starts an iterator; and
+    /// 'next()', which resumes the body. False for any other function.
+    fn lowerGeneratorPart(_ symbol: FunctionSymbol, _ syntax: SyntaxNode, _ source: SourceText, _ name: String, _ type: FunctionType, _ substitution: TypeSubstitution) -> Bool {
+        guard let generator = compilation.getGenerator(symbol) else {
+            return false
+        }
+
+        let function = SilFunction(name, type)
+        function.sourceFile = fileNameOf(source)
+        function.line = source.linePosition(of: syntax.span.start).line + 1
+        let entry = function.addBlock()
+        var arguments: SilValue[>..] = []
+        for parameter in type.parameters {
+            arguments.append(entry.addArgument(parameter))
+        }
+
+        if symbol === generator.function {
+            // The call: what it captures, copied, in the sequence — or, for
+            // an iterator generator, in an iterator at its start.
+            if SilGen.hasSelf(symbol) {
+                function.parameterNames.append("self")
+            }
+
+            for parameter in symbol.parameters {
+                function.parameterNames.append(parameter.name)
+            }
+
+            var captured: SilValue[>..] = []
+            for (i, argument) in arguments.enumerated() {
+                captured.append(type.isOwned(i) || argument.type.isTrivial ? argument : entry.append(CopyValueInst(argument)))
+            }
+
+            _ = entry.append(ReturnInst(make(entry, type.result as! StructType, captured)))
+        } else if let makeIterator = generator.makeIterator, symbol === makeIterator {
+            // 'makeIterator()': the sequence's captured values, copied, in
+            // an iterator at its start.
+            function.parameterNames.append("self")
+            let sequence = arguments[0]
+            let fields = (sequence.type as! StructType).fields
+            var captured: SilValue[>..] = []
+            for (i, f) in fields.enumerated() {
+                let field = entry.append(StructExtractInst(sequence, i))
+                captured.append(f.type.isTrivial ? field : entry.append(CopyValueInst(field)))
+            }
+
+            _ = entry.append(ReturnInst(make(entry, type.result as! StructType, captured)))
+        } else {
+            // 'next()': the body, resumed, given what the iterator captured.
+            function.parameterNames.append("self")
+            let iterator = (type.parameters[0] as! AddressType).pointee as! StructType
+            guard let frame = resumes[iterator] else {
+                return true
+            }
+
+            emitFrame(frame)
+            let selfValue = arguments[0]
+            var held: SilValue[>..] = []
+            var state: SilValue = selfValue
+            var leading: SilValue[>..] = []
+            if frame.boxed {
+                state = entry.append(LoadInst(entry.append(StructElementAddrInst(selfValue, 0)), .Copy))
+                held.append(state)
+                leading.append(entry.append(IntegerLiteralInst(SilType.bool, 0)))
+            }
+
+            let storageFields = frame.boxed ? (frame.storage as! ClassType).fields : iterator.fields
+            let read = SilGen.capturedValues(entry, state, storageFields, frame.captured)
+            let values = read.values
+            let copies = read.copies
+            var allHeld = copies
+            allHeld.append(contentsOf: held)
+            held = allHeld
+            let callee = entry.append(FunctionRefInst(frame.resume.name, frame.resume.type))
+            var passed: SilValue[>..] = [state]
+            passed.append(contentsOf: leading)
+            passed.append(contentsOf: values)
+            if let thrown = frame.resume.type.thrown {
+                let normal = function.addBlock()
+                let failed = function.addBlock()
+                let element = normal.addArgument(type.result)
+                let error = failed.addArgument(thrown)
+                _ = entry.append(TryApplyInst(callee, type.result, passed, normal, failed))
+                SilGen.destroy(normal, held)
+                _ = normal.append(ReturnInst(element))
+                SilGen.destroy(failed, held)
+                _ = failed.append(ThrowInst(error))
+            } else {
+                let element = entry.append(ApplyInst(callee, type.result, passed))
+                SilGen.destroy(entry, held)
+                _ = entry.append(ReturnInst(element))
+            }
+        }
+
+        _ = silModule.add(function)
+        // TODO(#496): _sources[function] = source
+        // (src/Sable.SIL/SilGen.Generators.cs:384).
+        _ = substitution
+        return true
+    }
+
+    /// What a generator's call or 'makeIterator()' gives: the sequence of
+    /// the captured values, or an iterator at its start.
+    fn make(_ block: SilBlock, _ made: StructType, _ captured: SilValue[>..]) -> SilValue {
+        guard let frame = resumes[made] else {
+            return block.append(StructInst(made, captured))
+        }
+
+        emitFrame(frame)
+        return SilGen.start(block, made, frame, captured)
+    }
+
+    /// An iterator at its start: the captured values, state 0, and every
+    /// slot's field empty — built in storage that starts empty, as a
+    /// struct's initialiser builds its value, and taken out; or, for a frame
+    /// object, in a new one, which starts empty too.
+    static fn start(_ block: SilBlock, _ iterator: StructType, _ frame: GeneratorFrame, _ captured: SilValue[>..]) -> SilValue {
+        if let box = frame.storage as? ClassType {
+            let made = block.append(AllocRefInst(box))
+            for i in 0..<captured.count {
+                _ = block.append(StoreInst(captured[i], block.append(RefElementAddrInst(made, i)), .Init))
+            }
+
+            _ = block.append(StoreInst(block.append(IntegerLiteralInst(SilType.int, 0)), block.append(RefElementAddrInst(made, captured.count)), .Init))
+            return block.append(StructInst(iterator, [made]))
+        }
+
+        let storage = block.append(AllocStackInst(iterator))
+        for i in 0..<captured.count {
+            _ = block.append(StoreInst(captured[i], block.append(StructElementAddrInst(storage, i)), .Init))
+        }
+
+        let state = block.append(StructElementAddrInst(storage, captured.count))
+        _ = block.append(StoreInst(block.append(IntegerLiteralInst(SilType.int, 0)), state, .Init))
+        let started = block.append(LoadInst(storage, iterator.isTrivial ? .Trivial : .Take))
+        _ = block.append(DeallocStackInst(storage))
+        return started
+    }
+}
+
+extension FunctionLowering {
+    /// A closure that yields: its code captures its arguments and its
+    /// context in its sequence (or iterator), whose parts are lowered as a
+    /// generator function's are — from the closure's body.
+    fn generatorClosure(_ closureExpression: BoundClosure, _ yielding: GeneratorSymbols) -> SilValue? {
+        let captures = generator.capturesOf(closureExpression)
+        let name = generator.closureName(function.name)
+        var contextClass: ClassType? = none
+        if captures.count > 0 {
+            contextClass = contextType(closureExpression, captures, name)
+            if contextClass == none {
+                return none
+            }
+        }
+
+        guard let construction = sub(yielding.result) as? NamedTypeSymbol else {
+            return missing(closureExpression, "a generator closure")
+        }
+
+        var byKey: Dictionary<CaptureKey, Capture> = [:]
+        for capture in captures {
+            byKey[capture.key] = capture
+        }
+
+        let info = ClosureInfo(contextClass, byKey)
+        generator.generatorClosures[SilGen.closureKey(yielding, construction)] = GeneratorClosure(body: closureExpression.body, source: source, syntax: closureExpression.syntax, closure: info)
+
+        // Its parts are found as a declared generator's are.
+        let model = generator.compilation.getSemanticModel(generator.treeOf(source)!)
+        var parts: FunctionSymbol[>..] = []
+        if let makeIterator = yielding.makeIterator {
+            parts.append(makeIterator)
+        }
+
+        parts.append(yielding.next)
+        for part in parts {
+            if generator.names[part] == none {
+                generator.names[part] = "\(name)$\(part.name)"
+                generator.declarationsBySymbol[part] = FunctionSource(part, closureExpression.syntax, model)
+            }
+        }
+
+        guard let thick = lowerType(closureExpression.type) as? ThickFunctionType else {
+            return missing(closureExpression, "a closure of type '\(closureExpression.type.toDisplayString())'")
+        }
+
+        // Not generic: lowered once, here.
+        if yielding.typeParameters.isEmpty {
+            for part in parts {
+                if let partName = generator.names[part], generator.silModule.find(partName) == none,
+                    let signature = generator.signatureOf(part, closureExpression.syntax, TypeSubstitution.empty) {
+                    _ = generator.lowerGeneratorPart(part, closureExpression.syntax, source, partName, signature, TypeSubstitution.empty)
+                }
+            }
+        }
+
+        // The code: what the call captures, in the sequence.
+        let code = SilFunction(name, thick.implementation)
+        code.sourceFile = function.sourceFile
+        code.line = source.linePosition(of: closureExpression.syntax.span.start).line + 1
+        for parameter in yielding.function.parameters {
+            code.parameterNames.append(parameter.name)
+        }
+
+        let entry = code.addBlock()
+        var arguments: SilValue[>..] = []
+        for parameter in thick.implementation.parameters {
+            arguments.append(entry.addArgument(parameter))
+        }
+
+        var captured: SilValue[>..] = []
+        for i in 0..<arguments.count - 1 {
+            let argument = arguments[i]
+            captured.append(thick.implementation.isOwned(i) || argument.type.isTrivial ? argument : entry.append(CopyValueInst(argument)))
+        }
+
+        if let made = contextClass {
+            captured.append(entry.append(CopyValueInst(entry.append(UncheckedRefCastInst(arguments[arguments.count - 1], made)))))
+        }
+
+        let result = thick.implementation.result as! StructType
+        _ = entry.append(ReturnInst(generator.make(entry, result, captured)))
+        _ = generator.silModule.add(code)
+        // TODO(#496): generator._sources[code] = source
+        // (src/Sable.SIL/SilGen.Generators.cs:508).
+
+        locate(closureExpression.syntax)
+        let reference = emit(FunctionRefInst(name, thick.implementation))
+        guard let made = contextClass else {
+            return emit(PartialApplyInst(reference, none, thick))
+        }
+
+        guard let given = closureContext(closureExpression, made, captures) else {
+            return none
+        }
+
+        return emit(PartialApplyInst(reference, unhold(given), thick))
+    }
+
+    /// The generator's result for "no more": none.
+    fn noMoreElements() -> SilValue {
+        let state = generatorState!
+        return emit(EnumInst(state.result, state.result.caseIndex("None"), none))
+    }
+
+    fn storeState(_ state: Int) {
+        let field = emit(SilGen.frameField(iterator!, generatorState!.state))
+        _ = emit(StoreInst(emit(IntegerLiteralInst(SilType.int, state)), field, .Assign))
+    }
+
+    /// 'yield value': the state to resume at, then the value, returned. The
+    /// body goes on from a block of its own, which the entry branches to
+    /// when that state is next resumed. With a frame object, it may instead
+    /// be left from here: a block of its own returns, as a 'return' here
+    /// would, running the defers pending.
+    fn yieldValue(_ statement: BoundYield) {
+        guard let state = generatorState else {
+            fail(statement.syntax, "'yield' outside a generator")
+            return
+        }
+
+        guard let value = expression(statement.value) else {
+            return
+        }
+
+        if temporaries.count > 0 {
+            fail(statement.syntax, "'yield' while an expression is half evaluated")
+            return
+        }
+
+        let element = emit(EnumInst(state.result, state.result.caseIndex("Some"), owned(value)))
+        let resume = function.addBlock()
+        state.resumes.append(resume)
+        storeState(state.resumes.count)
+        jump(ReturnInst(element))
+
+        if state.boxed {
+            let leaving = function.addBlock()
+            state.leaves.append(leaving)
+            current = leaving
+            returnValue(none)
+        }
+
+        current = resume
+    }
+
+    /// Makes the lowered body resumable: each slot becomes its field of the
+    /// iterator (or its frame object), and the entry branches on the state.
+    fn split() {
+        let state = generatorState!
+        let entry = self.entry!
+
+        // Each slot, the iterator's field instead, in its place in the
+        // entry.
+        var fields: Dictionary<AllocStackInst, SilInstruction> = [:]
+        for slot in allocations {
+            let index = state.fields.count
+            state.addField("\(slot.variableName ?? "$slot")$\(index)", slot.elementType)
+            fields[slot] = SilGen.frameField(iterator!, index)
+        }
+
+        CoroutineSplit.slotsToFields(function, fields)
+
+        // What the entry did before the body is the body's start, as state
+        // 0.
+        let start = function.addBlock()
+        var moved: SilInstruction[>..] = []
+        for i in allocations.count..<entry.instructions.count {
+            moved.append(entry.instructions[i])
+        }
+
+        entry.instructions.removeLast(moved.count)
+        for instruction in moved {
+            // A cast of the context stays where every state can use it.
+            if let cast = instruction as? UncheckedRefCastInst, let argument = cast.value as? SilArgument, argument.block === entry {
+                _ = entry.append(instruction)
+                continue
+            }
+
+            _ = start.append(instruction)
+        }
+
+        // The entry: on to where the state says — or, leaving, out from
+        // there.
+        current = entry
+        location = none
+        let stateValue = emit(LoadInst(emit(SilGen.frameField(iterator!, state.state)), .Trivial))
+        var targets: SilBlock[>..] = [start]
+        targets.append(contentsOf: state.resumes)
+        if let leaving = leave {
+            let goOn = function.addBlock()
+            let leavingBlock = function.addBlock()
+            jump(CondBranchInst(leaving, leavingBlock, [], goOn, []))
+            current = leavingBlock
+            dispatch(stateValue, state.leaves, 1)
+            current = goOn
+        }
+
+        dispatch(stateValue, targets, 0)
+        checkNothingLivesAcrossYields(state.resumes)
+        checkNothingLivesAcrossYields(state.leaves)
+    }
+
+    /// To the block for each state from 'first'; for any other, finished:
+    /// no more, however often it is asked.
+    fn dispatch(_ state: SilValue, _ targets: SilBlock[>..], _ first: Int) {
+        current = CoroutineSplit.dispatch(function, current!, state, targets, first)
+        jump(ReturnInst(noMoreElements()))
+    }
+
+    /// A value the body made before a yield and uses after it would be gone
+    /// when it resumes: everything the body keeps is in its slots.
+    fn checkNothingLivesAcrossYields(_ resumes: SilBlock[>..]) {
+        let entry = self.entry!
+        let live = CoroutineSplit.liveIn(function)
+        for resume in resumes {
+            guard let values = live[resume] else {
+                continue
+            }
+
+            for value in values {
+                if !CoroutineSplit.madeByEntry(value, entry) {
+                    fail(body!.syntax, "a generator holding a value across 'yield' outside a variable")
+                    return
+                }
+            }
+        }
+    }
+}

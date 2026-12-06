@@ -1,0 +1,516 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.YieldingModify.cs, whole (lines 1-308): a
+// subscript's 'modify' that yields (SYNTAX.md, "Subscripts"), a call that
+// is given what the caller does with the value.
+//
+// 'modify { …; yield &value; … }' is lowered as a function taking a
+// closure, '(inout Value) -> ()', last: its 'yield' calls it with the place
+// (the binder made it that call). The code before the yield finds the
+// value — one probe of a hash table — and the code after stores what the
+// caller left there, or removes it: what a reference into the receiver
+// cannot do for a 'Value?' whose 'none' is a key's absence.
+//
+// The caller's part is that closure, made here: a compound assignment
+// ('d[k]! += 1'), or an assignment whose right side reads the same
+// subscript with the same indices ('d[k] = (d[k] ?? 0) + 1'). Its code is
+// the assignment itself, lowered with the subscript's access standing for
+// its parameter ('standIns', a field of FunctionLowering) and each operand
+// evaluated first standing for what the context captured of it. Inlined,
+// the closure is no closure at all (InlineClosures): one probe, the change,
+// and the store.
+//
+// ThroughYield's local function Fuses is a method here, given the lists it
+// fills. FunctionSymbol.SynthesizedClosure and LocalSymbol.Synthesised
+// (src/Sable.Symbols/MemberSymbols.cs:119, 708) are not in
+// Compiler.Symbols: YieldBody makes the symbols as they do.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension SilGen {
+    /// A subscript's 'modify' that yields, which compound assignments go
+    /// through; none when it has none.
+    fn subscriptYield(_ subscriptSymbol: FunctionSymbol) -> FunctionSymbol? {
+        if let modify = subscriptModifies[subscriptSymbol], SemanticModel.isYieldingModify(modify) {
+            return modify
+        }
+
+        return none
+    }
+}
+
+/// The closure a yielding 'modify' is given: the assignment it does, and
+/// what it is made of.
+final class BoundYieldBody: BoundExpression {
+    let assignment: BoundAssignment
+    let parts: YieldingAssignment
+
+    init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ assignment: BoundAssignment, _ parts: YieldingAssignment) {
+        self.assignment = assignment
+        self.parts = parts
+        super.init(syntax, type)
+    }
+
+    // Its operands are evaluated where it is made; the rest, in its code.
+    public override var children: BoundNode[>..] {
+        get {
+            var all: BoundNode[>..] = []
+            for operand in parts.operands {
+                all.append(operand)
+            }
+
+            return all
+        }
+    }
+}
+
+/// An assignment through a yielding 'modify': the subscript's access, its
+/// reads in the right side, and the operands evaluated before the call.
+final class YieldingAssignment {
+    let subscripted: BoundIndexAccess
+    let modify: FunctionSymbol
+    let reads: BoundExpression[>..]
+    let operands: BoundExpression[>..]
+
+    init(_ subscripted: BoundIndexAccess, _ modify: FunctionSymbol, _ reads: BoundExpression[>..], _ operands: BoundExpression[>..]) {
+        self.subscripted = subscripted
+        self.modify = modify
+        self.reads = reads
+        self.operands = operands
+    }
+}
+
+extension FunctionLowering {
+    fn standIn(_ expression: BoundExpression) -> BoundExpression? {
+        if let given = standIns {
+            return given[expression]
+        }
+
+        return none
+    }
+
+    /// Whether an assignment goes through a yielding 'modify': its target
+    /// is the subscript's access, or a stored part of it, and it is
+    /// compound, or a plain one whose right side reads that access again.
+    /// None for any other, which reads and stores as before.
+    fn throughYield(_ assignment: BoundAssignment) -> YieldingAssignment? {
+        // Unspecialised code (#297) cannot yet call one generic function
+        // given a closure over its own type parameters: it reads and sets.
+        if genericMetadata.count > 0 {
+            return none
+        }
+
+        guard let found = yieldedFrom(assignment.target) else {
+            return none
+        }
+
+        let subscripted = found.subscripted
+        let modify = found.modify
+
+        // 'd[k]! += 1': the right side and the operands evaluated first.
+        if let compound = compoundOperands(assignment) {
+            if !FunctionLowering.callsAlone(assignment.value, compound, [assignment.target], true) {
+                return none
+            }
+
+            var evaluated: BoundExpression[>..] = []
+            for operand in compound {
+                if !FunctionLowering.isConstant(operand) {
+                    evaluated.append(operand)
+                }
+            }
+
+            return YieldingAssignment(subscripted, modify, [], evaluated)
+        }
+
+        if let syntax = AssignmentExpressionSyntax.cast(assignment.syntax), syntax.operatorToken.kind != SableKind.EqualsToken.raw {
+            return none
+        }
+
+        // 'd[k] = (d[k] ?? 0) + 1': the reads of it are the value yielded.
+        // What else the right side reads is read first: only what nothing
+        // in it can change.
+        var reads: BoundExpression[>..] = []
+        var operands: BoundExpression[>..] = []
+        if !fuses(assignment.value, subscripted, &reads, &operands) || reads.count == 0 {
+            return none
+        }
+
+        let own = ownRoot(subscripted.receiver)
+        return FunctionLowering.callsAlone(assignment.value, operands, reads, own) ? YieldingAssignment(subscripted, modify, reads, operands) : none
+    }
+
+    /// ThroughYield's Fuses: whether the right side's node can be evaluated
+    /// in the closure, its reads of the access the value yielded.
+    fn fuses(_ node: BoundExpression, _ subscripted: BoundIndexAccess, _ reads: inout BoundExpression[>..], _ operands: inout BoundExpression[>..]) -> Bool {
+        if sameAccess(node, subscripted) {
+            reads.append(node)
+            return true
+        }
+
+        var mentions = false
+        for descendant in descendants(node) {
+            if let expression = descendant as? BoundExpression, sameAccess(expression, subscripted) {
+                mentions = true
+                break
+            }
+        }
+
+        if !mentions {
+            if FunctionLowering.isConstant(node) {
+                return true
+            }
+
+            if isPlainRead(node) && lowerType(sub(node.type)) != none {
+                operands.append(node)
+                return true
+            }
+
+            return false
+        }
+
+        if let conversion = node as? BoundConversion {
+            return fuses(conversion.operand, subscripted, &reads, &operands)
+        }
+
+        if let binary = node as? BoundBinaryOperator {
+            return fuses(binary.left, subscripted, &reads, &operands) && fuses(binary.right, subscripted, &reads, &operands)
+        }
+
+        if let call = node as? BoundCall, call.receiver == none {
+            for argument in call.arguments {
+                if !fuses(argument, subscripted, &reads, &operands) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        return false
+    }
+
+    /// The subscript access a place is part of when that subscript's
+    /// 'modify' yields: the place is it, or a stored field, a tuple element
+    /// or the unwrapped value of it.
+    fn yieldedFrom(_ place: BoundExpression) -> (subscripted: BoundIndexAccess, modify: FunctionSymbol)? {
+        var at = place
+        while true {
+            if standIn(at) != none || isInlineMember(at) {
+                return none
+            }
+
+            if let subscripted = at as? BoundIndexAccess, let subscriptSymbol = subscripted.subscriptFunction, asArrayIndexing(subscripted) == none {
+                if let modify = generator.subscriptYield(subscriptWitness(subscriptSymbol, subscripted.receiver)) {
+                    return (subscripted: subscripted, modify: modify)
+                }
+
+                return none
+            }
+
+            if let unwrap = at as? BoundConversion, unwrap.isForceUnwrap {
+                at = unwrap.operand
+                continue
+            }
+
+            if let conversion = at as? BoundConversion, conversion.conversionKind == .Identity {
+                at = conversion.operand
+                continue
+            }
+
+            if let access = at as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed && !access.field.isStatic, !sub(receiver.type).isReferenceType {
+                at = receiver
+                continue
+            }
+
+            if let element = at as? BoundTupleElementAccess {
+                at = element.receiver
+                continue
+            }
+
+            return none
+        }
+    }
+
+    /// Whether what the closure evaluates of 'value' — all but the
+    /// 'operands', evaluated first, and the 'places', the value yielded —
+    /// can run inside a closure that neither throws nor waits, while the
+    /// receiver is held: calls only where 'allowCalls' says nothing they
+    /// could reach is the receiver, and none that throws, waits or is given
+    /// a place to change.
+    static fn callsAlone(_ value: BoundExpression, _ operands: BoundExpression[>..], _ places: BoundExpression[>..], _ allowCalls: Bool) -> Bool {
+        var skipped = Set<BoundNode>()
+        for operand in operands {
+            _ = skipped.insert(operand)
+        }
+
+        for place in places {
+            _ = skipped.insert(place)
+        }
+
+        var pending: BoundNode[>..] = [value]
+        while !pending.isEmpty {
+            let node = pending.removeLast()
+            if skipped.contains(node) {
+                continue
+            }
+
+            if let call = node as? BoundCall {
+                if !allowCalls || call.function.thrownType != none || call.function.isAsync
+                    || call.function.parameters.contains(where: { $0.modifier == .InOut || $0.modifier == .Out }) {
+                    return false
+                }
+            }
+
+            if node is BoundIndirectCall || node is BoundTry || node is BoundClosure {
+                return false
+            }
+
+            if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Await || unary.operatorKind == .AddressOf {
+                return false
+            }
+
+            for child in node.children {
+                pending.append(child)
+            }
+        }
+
+        return true
+    }
+
+    /// Whether two expressions are the same access: one subscript of the
+    /// same receiver with the same indices, each read again giving what it
+    /// gave — a literal, or a local, a parameter or self.
+    fn sameAccess(_ node: BoundExpression, _ subscripted: BoundIndexAccess) -> Bool {
+        if node === subscripted {
+            return false
+        }
+
+        guard let other = node as? BoundIndexAccess, let subscriptSymbol = other.subscriptFunction, let own = subscripted.subscriptFunction, subscriptSymbol === own else {
+            return false
+        }
+
+        if other.indices.count != subscripted.indices.count || !sameRead(other.receiver, subscripted.receiver) {
+            return false
+        }
+
+        for i in 0..<other.indices.count {
+            if !sameRead(other.indices[i], subscripted.indices[i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    fn sameRead(_ a: BoundExpression, _ b: BoundExpression) -> Bool {
+        if let x = a as? BoundLocalAccess, let y = b as? BoundLocalAccess {
+            return x.local === y.local && !boxed.contains(x.local)
+        }
+
+        if let x = a as? BoundParameterAccess, let y = b as? BoundParameterAccess {
+            return x.parameter === y.parameter
+        }
+
+        if a is BoundSelfAccess && b is BoundSelfAccess {
+            return true
+        }
+
+        if let x = a as? BoundLiteral, let y = b as? BoundLiteral {
+            return FunctionLowering.sameLiteral(x.value, y.value) && x.type.equals(y.type)
+        }
+
+        if let x = a as? BoundFieldAccess, !x.field.isComputed, let y = b as? BoundFieldAccess {
+            if x.field !== y.field {
+                return false
+            }
+
+            if x.receiver == none && y.receiver == none {
+                return true
+            }
+
+            if let r = x.receiver, let s = y.receiver {
+                return sameRead(r, s)
+            }
+
+            return false
+        }
+
+        if let x = a as? BoundConversion, let y = b as? BoundConversion {
+            let kind = x.conversionKind
+            return kind == y.conversionKind && (kind == .Identity || kind == .LiteralTyping) && x.type.equals(y.type) && sameRead(x.operand, y.operand)
+        }
+
+        return false
+    }
+
+    /// Two literals' values equal, as the C#'s Equals of the boxed values
+    /// they are: of one kind, and equal.
+    static fn sameLiteral(_ a: LiteralValue?, _ b: LiteralValue?) -> Bool {
+        guard let x = a, let y = b else {
+            // Two nones are equal; a none and a value are not.
+            var given = 0
+            if let _ = a {
+                given += 1
+            }
+
+            if let _ = b {
+                given += 1
+            }
+
+            return given == 0
+        }
+
+        if case .Int64(let left) = x, case .Int64(let right) = y {
+            return left == right
+        }
+
+        if case .Int128(let left) = x, case .Int128(let right) = y {
+            return left == right
+        }
+
+        if case .Token(let left) = x, case .Token(let right) = y {
+            if case .Boolean(let l) = left, case .Boolean(let r) = right {
+                return l == r
+            }
+
+            if case .Integer(let l) = left, case .Integer(let r) = right {
+                return l == r
+            }
+
+            // A double's Equals holds NaN equal to itself.
+            if case .Float(let l) = left, case .Float(let r) = right {
+                return l == r || l.isNaN && r.isNaN
+            }
+
+            if case .Text(let l) = left, case .Text(let r) = right {
+                return l == r
+            }
+
+            if case .Character(let l) = left, case .Character(let r) = right {
+                return l == r
+            }
+        }
+
+        return false
+    }
+
+    /// A literal: evaluated in the closure, nothing to capture.
+    static fn isConstant(_ expression: BoundExpression) -> Bool {
+        if expression is BoundLiteral {
+            return true
+        }
+
+        if let conversion = expression as? BoundConversion,
+            conversion.conversionKind == .Identity || conversion.conversionKind == .LiteralTyping || conversion.conversionKind == .OptionalWrap {
+            return FunctionLowering.isConstant(conversion.operand)
+        }
+
+        return false
+    }
+
+    /// A read that nothing evaluated with it can change: a local's, or a
+    /// parameter's.
+    fn isPlainRead(_ expression: BoundExpression) -> Bool {
+        if let access = expression as? BoundLocalAccess {
+            return !boxed.contains(access.local)
+        }
+
+        if expression is BoundParameterAccess {
+            return true
+        }
+
+        if let conversion = expression as? BoundConversion,
+            conversion.conversionKind == .Identity || conversion.conversionKind == .LiteralTyping || conversion.conversionKind == .OptionalWrap {
+            return isPlainRead(conversion.operand)
+        }
+
+        return false
+    }
+
+    /// Whether a receiver is reached only by its name: a local no closure
+    /// captured, or an inout parameter, or a stored part of one. A call in
+    /// the right side cannot reach it then.
+    fn ownRoot(_ receiver: BoundExpression) -> Bool {
+        if let access = receiver as? BoundLocalAccess {
+            return !boxed.contains(access.local) && !capturedHere(access.local)
+        }
+
+        if let access = receiver as? BoundParameterAccess {
+            return access.parameter.modifier == .InOut && !capturedHere(access.parameter)
+        }
+
+        if let access = receiver as? BoundFieldAccess, let inner = access.receiver, !access.field.isComputed, !sub(inner.type).isReferenceType {
+            return ownRoot(inner)
+        }
+
+        return false
+    }
+
+    /// Whether this closure's context holds the symbol.
+    fn capturedHere(_ symbol: Symbol) -> Bool {
+        if let info = closure {
+            return info.captures[.Of(symbol)] != none
+        }
+
+        return false
+    }
+
+    /// The call through the 'modify': the receiver where it is, the
+    /// indices, and the closure that does the assignment.
+    fn assignThroughYield(_ assignment: BoundAssignment, _ parts: YieldingAssignment) -> SilValue? {
+        let subscripted = parts.subscripted
+        let closureType = FunctionTypeSymbol([subscripted.type], core.void)
+        closureType.inOutParameters = [true]
+        let body = BoundYieldBody(assignment.syntax, closureType, assignment, parts)
+        var arguments: BoundExpression[>..] = []
+        for index in subscripted.indices {
+            arguments.append(index)
+        }
+
+        arguments.append(body)
+        let call = BoundCall(assignment.syntax, subscripted.receiver, parts.modify, arguments, type: core.void)
+        call.substitution = subscripted.substitution
+        return expression(call) == none ? none : UnitValue.instance
+    }
+
+    /// The closure: its code the assignment, the subscript's access in it
+    /// standing for its parameter, and the operands for what its context
+    /// captured of them, which are evaluated here, as it is made.
+    fn yieldBody(_ body: BoundYieldBody) -> SilValue? {
+        guard let thick = lowerType(body.type) as? ThickFunctionType else {
+            return missing(body, "the closure a 'modify' is given")
+        }
+
+        let parts = body.parts
+
+        // FunctionSymbol.SynthesizedClosure(symbol, "value", type, InOut, Void).
+        let code = FunctionSymbol("", symbol, none, .Private, .Ordinary)
+        let voidType = core.void
+        code.returnTypeResolver = { voidType }
+        code.parameters = [ParameterSymbol.synthetic("value", code, parts.subscripted.type, .InOut)]
+
+        let value = BoundParameterAccess(body.syntax, code.parameters[0])
+        var given: Dictionary<BoundExpression, BoundExpression> = [:]
+        given[parts.subscripted] = value
+        for read in parts.reads {
+            given[read] = value
+        }
+
+        var captures: Capture[>..] = []
+        for operand in parts.operands {
+            // LocalSymbol.Synthesised("operand\(n)", code, operand.type).
+            let captured = LocalSymbol("operand\(captures.count)", code, none, false)
+            let operandType = operand.type
+            captured.typeResolver = { operandType }
+            captures.append(Capture(.Of(captured), operand.type, captures.count, false, operand))
+            given[operand] = BoundLocalAccess(operand.syntax, captured)
+        }
+
+        let statements = BoundBlock(body.syntax, [], [BoundExpressionStatement(body.syntax, body.assignment)])
+        return closureOf(body, code, statements, thick, captures, generator.closureName(function.name), given)
+    }
+}

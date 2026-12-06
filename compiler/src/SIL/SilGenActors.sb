@@ -1,0 +1,269 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Actors.cs, whole (lines 1-214): actors (SYNTAX.md
+// §19, docs/06 §6.7). Each actor object has a serial executor, three words
+// the runtime owns at the end of its fields, and a call into an actor — or
+// into '@MainActor' code — from outside it hops there first and back after
+// (runtime/tasks.c's sable_actor_hop): the task takes the actor if it is
+// free, and waits its turn otherwise. What crosses — the arguments, and the
+// result — is shared, counted atomically from then on, since the actor and
+// its caller may run on different threads. A call that stays inside the
+// actor, or to what is 'nonisolated', does not hop.
+//
+// The C#'s Symbol.IsOnMainActor and IsInEntryPoint (src/Sable.Symbols/
+// Symbol.cs:170-198) are not properties of Compiler.Symbols's Symbol, and
+// its Binder's own are not public: 'onMainActor' and 'inEntryPoint' here
+// walk the symbols as they do.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension SilGen {
+    /// The executor's three words: an inbox, a queue the actor's holder
+    /// keeps, and the holder.
+    static var executorField: String => "$executor"
+    static var executorQueueField: String => "$executor.queue"
+    static var executorHolderField: String => "$executor.holder"
+
+    /// The main actor, as a hop names it; 0 is anywhere.
+    static var mainActor: Int => 1
+
+    /// Declared 'nonisolated': reached from anywhere without a hop.
+    static fn isNonisolated(_ member: Symbol) -> Bool => member.isNonisolated
+
+    /// Declared '@MainActor', or inside a declaration that is.
+    static fn onMainActor(_ symbol: Symbol) -> Bool {
+        var at: Symbol? = symbol
+        while let here = at, !(here is ModuleSymbol) {
+            if here.hasAttribute("MainActor") {
+                return true
+            }
+
+            at = here.containingSymbol
+        }
+
+        return false
+    }
+
+    /// The program's entry point, or code inside it: it runs on the main
+    /// actor.
+    static fn inEntryPoint(_ symbol: Symbol) -> Bool {
+        var at: Symbol? = symbol
+        while let here = at, !(here is ModuleSymbol) {
+            if let function = here as? FunctionSymbol, function.containingSymbol is ModuleSymbol, function.name == "main" || function.hasAttribute("main") {
+                return true
+            }
+
+            at = here.containingSymbol
+        }
+
+        return false
+    }
+
+    /// The actor a member belongs to, if it is an actor's instance member.
+    static fn actorOf(_ member: Symbol) -> NamedTypeSymbol? {
+        // A property's accessor is the property's.
+        var owner = member.containingSymbol
+        if let property = owner as? FieldSymbol {
+            owner = property.containingSymbol
+        }
+
+        if let extensionSymbol = owner as? ExtensionSymbol {
+            if let actorSymbol = extensionSymbol.extendedType as? NamedTypeSymbol, actorSymbol.typeKind == .Actor {
+                return actorSymbol.originalDefinition
+            }
+
+            return none
+        }
+
+        if let actorSymbol = owner as? NamedTypeSymbol, actorSymbol.typeKind == .Actor {
+            return actorSymbol.originalDefinition
+        }
+
+        return none
+    }
+
+    /// Whether code in 'here' runs on the actor: inside its own
+    /// declaration or extensions, and not in a 'nonisolated' member of it
+    /// (or a function inside one), which runs wherever its caller does and
+    /// so reaches the actor's isolated members as code outside it does, by
+    /// a hop.
+    static fn inside(_ here: Symbol, _ actorSymbol: NamedTypeSymbol) -> Bool {
+        var at: Symbol? = here
+        while let symbol = at {
+            if symbol is FunctionSymbol && SilGen.isNonisolated(symbol) {
+                return false
+            }
+
+            if symbol === actorSymbol {
+                return true
+            }
+
+            if let extensionSymbol = symbol as? ExtensionSymbol, let extended = extensionSymbol.extendedType as? NamedTypeSymbol, extended.originalDefinition === actorSymbol {
+                return true
+            }
+
+            at = symbol.containingSymbol
+        }
+
+        return false
+    }
+}
+
+extension FunctionLowering {
+    /// Where a call to 'callee' from here must hop: its actor's object (the
+    /// receiver), the main actor, or nowhere. Only an async function hops:
+    /// the binder made a crossing call await, so it is in one.
+    fn crossing(_ callee: FunctionSymbol) -> (hops: Bool, main: Bool) {
+        if !function.type.isAsync || SilGen.isNonisolated(callee) || callee.isStatic || !(callee.functionKind == .Ordinary || callee.functionKind == .Accessor) {
+            return (hops: false, main: false)
+        }
+
+        if let actorSymbol = SilGen.actorOf(callee) {
+            return (hops: inClosure || !SilGen.inside(symbol, actorSymbol), main: false)
+        }
+
+        if SilGen.onMainActor(callee) && (inClosure || (!SilGen.onMainActor(symbol) || SilGen.isNonisolated(symbol)) && !SilGen.inEntryPoint(symbol)) {
+            return (hops: true, main: true)
+        }
+
+        return (hops: false, main: false)
+    }
+
+    /// Code in an async closure: it may run as a task of its own, spawned
+    /// where it was written but not on the actor that code is on, so it
+    /// hops into the actor whatever encloses it — at no more than a
+    /// comparison when it is there already.
+    var inClosure: Bool => symbol.name.isEmpty
+
+    /// An actor's 'var' read from outside it, in an async function: on the
+    /// actor.
+    fn isolatedRead(_ field: FieldSymbol) -> Bool {
+        guard function.type.isAsync && !field.isStatic && field.isMutable && !SilGen.isNonisolated(field), let actorSymbol = SilGen.actorOf(field) else {
+            return false
+        }
+
+        return inClosure || !SilGen.inside(symbol, actorSymbol)
+    }
+
+    /// The actor whose state an assignment writes, from an async closure
+    /// written inside it — which may run as a task of its own, off the
+    /// actor: 'self.count += 1' in 'Task.spawn { … }'. The receiver is what
+    /// can be read twice: 'self', a local or a parameter.
+    fn isolatedWrite(_ assignment: BoundAssignment) -> BoundExpression? {
+        if !function.type.isAsync || !inClosure {
+            return none
+        }
+
+        var target: BoundExpression? = assignment.target
+        while let at = target {
+            if let access = at as? BoundFieldAccess {
+                if !access.field.isStatic, let receiver = access.receiver, SilGen.actorOf(access.field) != none && !SilGen.isNonisolated(access.field) {
+                    return receiver is BoundSelfAccess || receiver is BoundLocalAccess || receiver is BoundParameterAccess ? receiver : none
+                }
+
+                target = access.receiver
+            } else if let index = at as? BoundIndexAccess {
+                target = index.receiver
+            } else {
+                return none
+            }
+        }
+
+        return none
+    }
+
+    /// An assignment to an actor's state from an async closure inside it:
+    /// on the actor, the read and the write together.
+    fn onActorFor(_ assignment: BoundAssignment, _ lower: () -> SilValue?) -> SilValue? {
+        guard let receiver = isolatedWrite(assignment), let actorValue = borrow(receiver), actorValue.type is ClassType else {
+            return lower()
+        }
+
+        let back = hopInto(actorValue, [])
+        end(actorValue)
+        let result = lower()
+        if current != none {
+            hopBack(back, none)
+        }
+
+        return result
+    }
+
+    /// Before a call into an actor: where the task runs now, kept to go
+    /// back to; the arguments shared; the hop. What to hop back to.
+    fn hopInto(_ given: SilValue?, _ arguments: SilValue[>..]) -> SilValue {
+        let back = emit(BuiltinInst("task_actor_current", SilType.int))
+        for argument in arguments {
+            var isActor = false
+            if let object = given {
+                isActor = argument === object
+            }
+
+            if !(argument.type is AddressType) && !isActor {
+                shareArgument(argument)
+            }
+        }
+
+        // Seen as the type a callee compiled once takes: the object is the
+        // one it is here.
+        var actorValue = given
+        while let builtin = actorValue as? BuiltinInst, builtin.name == "opaque_borrow_as", builtin.operands.count == 1 {
+            actorValue = builtin.operands[0]
+        }
+
+        var target: SilValue
+        if let object = actorValue, let actorType = object.type as? ClassType, actorType.fieldIndex(SilGen.executorField) >= 0 {
+            target = emit(BuiltinInst("address_to_int", SilType.int, [emit(RefElementAddrInst(object, actorType.fieldIndex(SilGen.executorField)))]))
+        } else {
+            target = emit(IntegerLiteralInst(SilType.int, SilGen.mainActor))
+        }
+
+        _ = emit(BuiltinInst("task_hop", SilType.unit, [target]))
+        return back
+    }
+
+    /// An argument shared: one seen as a type parameter of the callee,
+    /// which only the callee has the metadata of, as the type it is here.
+    fn shareArgument(_ argument: SilValue) {
+        if let builtin = argument as? BuiltinInst, builtin.name == "opaque_borrow_as", builtin.operands.count == 1, !(builtin.operands[0].type is AddressType) {
+            shareArgument(builtin.operands[0])
+            return
+        }
+
+        if let lent = argument as? LoadBorrowInst, lent.operands.count == 1, let cast = lent.operands[0] as? BuiltinInst, cast.name == "opaque_cast", cast.operands.count == 1 {
+            let place = cast.operands[0]
+            if let address = place.type as? AddressType, !address.pointee.isTrivial {
+                let borrowed = emit(LoadBorrowInst(place))
+                _ = emit(BuiltinInst("share", SilType.unit, [borrowed]))
+                _ = emit(EndBorrowInst(borrowed))
+            }
+
+            return
+        }
+
+        if !argument.type.isTrivial {
+            _ = emit(BuiltinInst("share", SilType.unit, [argument]))
+        }
+    }
+
+    /// A result, or an error, a call into an actor wrote where it was told:
+    /// shared, as one it returns is.
+    fn shareWritten(_ written: SilValue?, _ hoppedBack: SilValue?) -> SilValue? {
+        if hoppedBack != none, let value = written, !(value is UnitValue), current != none, !(value.type is AddressType), !value.type.isTrivial {
+            _ = emit(BuiltinInst("share", SilType.unit, [value]))
+        }
+
+        return written
+    }
+
+    /// After it: back where the task ran, and the result shared.
+    fn hopBack(_ back: SilValue, _ result: SilValue?) {
+        _ = emit(BuiltinInst("task_hop", SilType.unit, [back]))
+        if let value = result, !(value is UnitValue), !(value.type is AddressType), !value.type.isTrivial {
+            _ = emit(BuiltinInst("share", SilType.unit, [value]))
+        }
+    }
+}

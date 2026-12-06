@@ -1,0 +1,215 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Foreign.cs, whole (lines 1-179): C function
+// pointers (SYNTAX.md §24), what Sable.Interop's 'CFunction' and
+// 'CCallback' are made of.
+//
+// A function Sable gives C is an entry of C's calling convention
+// (LlvmEmitter's 'ExportedFunctions') over a SIL function of C's types,
+// whose address the builtin 'c_address' is. What captures nothing is
+// called by name; a closure is found again from the context C hands back,
+// which the runtime (runtime/foreign.c) looks up and traps for if it is
+// not one any more.
+//
+// A function C gives Sable is a closure over its address: a thunk that
+// calls through 'indirectSymbol', the module's declaration of a C function
+// whose first parameter is its code.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension SilGen {
+    /// In 'SilModule.foreign', the C symbol of a function called through
+    /// its address, its first parameter.
+    public static var indirectSymbol: String => "*"
+
+    /// One of the runtime's C functions, declared and named.
+    fn runtimeFunction(_ symbol: String, _ type: FunctionType) -> FunctionRefInst {
+        let name = "c." + symbol
+        silModule.foreign[name] = (symbol: symbol, type: type)
+        return FunctionRefInst(name, type)
+    }
+
+    /// The SIL function of C's types whose C entry calls the closure the
+    /// context — its first parameter, or its last — names.
+    fn contextEntry(_ thick: ThickFunctionType, _ first: Bool) -> String? {
+        let signature = thick.signature
+        if signature.parameters.count == 0 {
+            return none
+        }
+
+        guard let path = SilGen.pointerPath(signature.parameters[first ? 0 : signature.parameters.count - 1]) else {
+            return none
+        }
+
+        let name = "c.context.\(first ? "first" : "last")$\(SilGen.sanitise(signature.description))"
+        if silModule.find(name) != none {
+            return name
+        }
+
+        let entry = SilFunction(name, signature)
+        let block = entry.addBlock()
+        var arguments: SilValue[>..] = []
+        for parameter in signature.parameters {
+            arguments.append(block.addArgument(parameter))
+        }
+
+        var context: SilValue = arguments[first ? 0 : arguments.count - 1]
+        for _ in path {
+            context = block.append(StructExtractInst(context, 0))
+        }
+
+        let closureAt = block.append(ApplyInst(block.append(runtimeFunction("sable_callback_enter", FunctionType([SilType.int], SilType.int))), SilType.int, [context]))
+        // The table's, not counted: read as if moved out, and given back as
+        // if moved to where nothing is destroyed.
+        let closure = block.append(BuiltinInst("raw_take", thick, [closureAt]))
+        let result = block.append(ApplyInst(closure, signature.result, arguments))
+        _ = block.append(BuiltinInst("forget", SilType.unit, [closure]))
+        _ = block.append(ApplyInst(block.append(runtimeFunction("sable_callback_leave", FunctionType([SilType.int], SilType.unit))), SilType.unit, [context]))
+        _ = block.append(ReturnInst(signature.result == SilType.unit ? none : result))
+        _ = silModule.add(entry)
+        return name
+    }
+
+    /// A closure that captures nothing, as a function of its own type: what
+    /// C's entry calls.
+    fn plainEntry(_ code: String, _ thick: ThickFunctionType) -> String {
+        let name = code + "$c"
+        if silModule.find(name) != none {
+            return name
+        }
+
+        let entry = SilFunction(name, thick.signature)
+        let block = entry.addBlock()
+        var arguments: SilValue[>..] = []
+        for parameter in thick.signature.parameters {
+            arguments.append(block.addArgument(parameter))
+        }
+
+        let closure = block.append(PartialApplyInst(block.append(FunctionRefInst(code, thick.implementation)), none, thick))
+        let result = block.append(ApplyInst(closure, thick.signature.result, arguments))
+        _ = block.append(DestroyValueInst(closure))
+        _ = block.append(ReturnInst(thick.signature.result == SilType.unit ? none : result))
+        _ = silModule.add(entry)
+        return name
+    }
+
+    /// The code of a closure over a C function's address: its context is
+    /// the object whose 'address' is it.
+    fn indirectThunk(_ thick: ThickFunctionType, _ target: ClassType) -> String {
+        let signature = thick.signature
+        let name = "c.call$" + SilGen.sanitise(signature.description)
+        if silModule.find(name) != none {
+            return name
+        }
+
+        var foreignParameters: SilType[>..] = [SilType.int]
+        foreignParameters.append(contentsOf: signature.parameters)
+        let foreign = FunctionType(foreignParameters, signature.result)
+        silModule.foreign[name + "$c"] = (symbol: SilGen.indirectSymbol, type: foreign)
+        let thunk = SilFunction(name, thick.implementation)
+        let block = thunk.addBlock()
+        var arguments: SilValue[>..] = []
+        for parameter in signature.parameters {
+            arguments.append(block.addArgument(parameter))
+        }
+
+        let context = block.append(UncheckedRefCastInst(block.addArgument(SilType.object), target))
+        let address = block.append(LoadInst(block.append(RefElementAddrInst(context, target.fieldIndex("address")))))
+        var passed: SilValue[>..] = [address]
+        passed.append(contentsOf: arguments)
+        let result = block.append(ApplyInst(block.append(FunctionRefInst(name + "$c", foreign)), signature.result, passed))
+        _ = block.append(ReturnInst(signature.result == SilType.unit ? none : result))
+        _ = silModule.add(thunk)
+        return name
+    }
+
+    /// The fields to go through, a struct of one field at a time, to a
+    /// pointer's address; none for what is not a pointer.
+    static fn pointerPath(_ type: SilType) -> StructType[>..]? {
+        var path: StructType[>..] = []
+        var at = type
+        while let structure = at as? StructType, !structure.isInline, structure.fields.count == 1 {
+            path.append(structure)
+            if SilGen.isRawPointer(structure) {
+                return path
+            }
+
+            at = structure.fields[0].type
+        }
+
+        return none
+    }
+
+    /// An instance of Sable.Core's 'RawPtr'.
+    public static fn isRawPointer(_ type: StructType) -> Bool {
+        return type.name == "Sable.Core.RawPtr" || type.name.hasPrefix("Sable.Core.RawPtr$")
+    }
+}
+
+extension FunctionLowering {
+    /// Sable.Interop's '@builtin's that name no builtin: 'cFunction(function)',
+    /// the C function pointer of a function that captures nothing; and on
+    /// 'CFunction<F>', 'contextFirst()' and 'contextLast()', that of the
+    /// entry a closure is called through by its context; 'closure(target)',
+    /// the function value that calls the address the target holds. Each is
+    /// compiled for the F it is of.
+    fn foreignIntrinsic(_ call: BoundCall) -> SilValue? {
+        if call.function.name == "closure" {
+            guard let called = lowerType(call.type) as? ThickFunctionType, call.arguments.count == 1 else {
+                return missing(call, "a C function of type '\(call.type.toDisplayString())'")
+            }
+
+            guard let context = expression(call.arguments[0]), let target = context.type as? ClassType else {
+                return none
+            }
+
+            let held = hold(owned(context))
+            let thunk = generator.indirectThunk(called, target)
+            return emit(PartialApplyInst(emit(FunctionRefInst(thunk, called.implementation)), unhold(held), called))
+        }
+
+        guard let named = sub(call.type) as? NamedTypeSymbol, named.typeArguments.count == 1, let thick = lowerType(named.typeArguments[0]) as? ThickFunctionType,
+            let result = lowerType(call.type) as? StructType, var path = SilGen.pointerPath(result) else {
+            return missing(call, "the C function pointer '\(call.type.toDisplayString())'")
+        }
+
+        var address: SilValue
+        if call.function.name == "cFunction" {
+            guard call.arguments.count == 1, let value = expression(call.arguments[0]) else {
+                return none
+            }
+
+            let argument = call.arguments[0]
+            guard let apply = value as? PartialApplyInst, apply.context == none, let code = apply.function as? FunctionRefInst else {
+                generator.report(
+                    .ERR_CFunctionCaptures,
+                    argument.syntax.span,
+                    "a C function pointer is of a function named here, or of a closure written here that captures nothing: "
+                    + "what a closure captures goes to C as a 'CCallback' and its context"
+                )
+                failed = true
+                return none
+            }
+
+            let name = generator.plainEntry(code.function, thick)
+            _ = emit(DestroyValueInst(value))
+            _ = emit(ApplyInst(emit(generator.runtimeFunction("sable_threads_begin", FunctionType([], SilType.unit))), SilType.unit))
+            address = emit(BuiltinInst("c_address", SilType.int, [emit(FunctionRefInst(name, thick.signature))]))
+        } else if let entry = generator.contextEntry(thick, call.function.name == "contextFirst") {
+            address = emit(BuiltinInst("c_address", SilType.int, [emit(FunctionRefInst(entry, thick.signature))]))
+        } else {
+            // No context there: the null pointer, which the library says no to.
+            address = emit(IntegerLiteralInst(SilType.int, 0))
+        }
+
+        path.reverse()
+        for type in path {
+            address = emit(StructInst(type, [address]))
+        }
+
+        return address
+    }
+}

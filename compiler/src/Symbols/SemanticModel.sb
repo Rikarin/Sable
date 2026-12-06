@@ -26,7 +26,7 @@ public struct BoundRoot {
 /// Answers questions about one file: what its bodies bind to, and what is
 /// wrong with them.
 public final class SemanticModel {
-    let compilation: Compilation
+    unowned let compilation: Compilation
     public let tree: SourceFile
 
     var diagnostics: SableDiagnostic[>..] = []
@@ -35,6 +35,10 @@ public final class SemanticModel {
 
     /// Each accessor's function, made once (keyed by the accessor's node).
     var accessors: Dictionary<SyntaxNode, FunctionSymbol> = [:]
+
+    /// The accessors of requirements, which have no body
+    /// (getRequirementAccessor), made once apart from 'accessors'.
+    var requirementAccessors: Dictionary<SyntaxNode, FunctionSymbol> = [:]
 
     /// Each stored property's initial value, in the order bound: the C#'s
     /// dictionary, which iterates in that order.
@@ -66,6 +70,41 @@ public final class SemanticModel {
     public fn getAccessorSymbol(_ accessor: SyntaxNode) -> FunctionSymbol? {
         ensureBound()
         return accessors[accessor]
+    }
+
+    /// A protocol's property or subscript requirement's accessor, which has
+    /// no body: the function a witness table's entry for it stands for,
+    /// which unspecialised generic code calls (#297). Made once, apart from
+    /// the accessors that have bodies. An abstract class's abstract
+    /// property has one too: the slot its overrides fill.
+    public fn getRequirementAccessor(_ accessor: AccessorSyntax) -> FunctionSymbol? {
+        if let known = requirementAccessors[accessor.node] {
+            return known
+        }
+
+        if accessor.body != none || accessor.expressionBody != none {
+            return none
+        }
+
+        guard let owner = accessor.node.parent?.parent else {
+            return none
+        }
+
+        if let declaration = FieldDeclarationSyntax.cast(owner), let field = compilation.getDeclaredSymbol(declaration.node) as? FieldSymbol,
+            let type = field.containingSymbol as? NamedTypeSymbol {
+            if type.typeKind == .Protocol || field.isAbstract && !field.isStatic && type.typeKind == .Class {
+                return accessorFunction(accessor, field, field.type, requirement: true)
+            }
+
+            return none
+        }
+
+        if let declaration = SubscriptDeclarationSyntax.cast(owner), declaration.expressionBody == none,
+            let indexer = compilation.getDeclaredSymbol(declaration.node) as? FunctionSymbol, let type = indexer.containingSymbol as? NamedTypeSymbol, type.typeKind == .Protocol {
+            return accessorFunction(accessor, indexer, indexer.returnType, requirement: true)
+        }
+
+        return none
     }
 
     /// The symbol a declaration introduced.
@@ -637,8 +676,8 @@ public final class SemanticModel {
     ///
     /// TODO(#496): a library's accessors read from its interface
     /// (InterfaceAccessors), and a 'modify' that yields.
-    fn accessorFunction(_ accessor: AccessorSyntax, _ owner: Symbol, _ valueType: TypeSymbol) -> FunctionSymbol {
-        if let existing = accessors[accessor.node] {
+    fn accessorFunction(_ accessor: AccessorSyntax, _ owner: Symbol, _ valueType: TypeSymbol, requirement: Bool = false) -> FunctionSymbol {
+        if let existing = requirement ? requirementAccessors[accessor.node] : accessors[accessor.node] {
             return existing
         }
 
@@ -655,7 +694,12 @@ public final class SemanticModel {
         let name = SemanticModel.accessorName(accessor.keyword)
         let isAsync = isGetter && Symbol.hasModifier(accessor.modifiers, .AsyncKeyword)
         let function = SemanticModel.accessor(compilation, name, owner, accessor.node, isAsync, parameterName, valueType)
-        accessors[accessor.node] = function
+        if requirement {
+            requirementAccessors[accessor.node] = function
+        } else {
+            accessors[accessor.node] = function
+        }
+
         return function
     }
 

@@ -1,0 +1,1511 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.cs, lines 2250-2919 (the Types section), 3211-3271
+// (structural unions), 3985-4071 (an existential's box and layout) and
+// 4700-4950 (what a type holds, its names and its conformances): the SIL
+// type a language type lowers to.
+//
+// Not ported yet, each marked TODO(#496) where the C# has it:
+// - Unspecialised code's types (SilGen.cs:2265-2303, 2318-2363;
+//   SilGen.Unspecialised.cs): type parameters held opaque, the payloads
+//   and fields a generic type keeps a function in (StoredFunctionType,
+//   StoredPayloadType), which give none in a specialised build, and the
+//   instances laid out at run time (_runtimeInstances, SilGen.Templates.cs).
+// - 'SIMD<T, n>' and 'SIMDMask<n>', which lower to a VectorType (Simd.cs),
+//   not in the SIL model yet: they have no SIL type.
+// - The size of an inline array (TypeLayout.InlineBytes), which refuses one
+//   over 64 KiB (S7004): TypeLayout is not ported, and every inline array
+//   is lowered.
+// - 'any Error' and a union with it, which lower to the class of
+//   AnyErrorType (SilGen.cs:2937), whose describe slot is reflection's
+//   (ErrorDescriber, SilGen.Reflection.cs:356): they have no SIL type.
+// - A generator's sequence and iterator (LowerGeneratorType,
+//   SilGen.Generators.cs:89) and 'Task<T>' (TaskClass, SilGen.Tasks.cs:24):
+//   they have no SIL type.
+// - An actor's executor fields (SilGen.Actors.cs:19).
+// - Converting a value into a weak or unowned field and out of it
+//   (IntoField, OutOfField, SilGen.cs:4770-4791), which only FunctionLowering
+//   calls.
+//
+// The C#'s Dictionary<TypeSymbol, SilType?> is LoweredTypes: Sable's
+// symbols hash by identity, and a type is found by structure.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Syntax
+import Sable.Collections
+
+/// The language types lowered so far and their SIL types, none for one
+/// that has none, found by structure: two 'Int?' are one type. The C#'s
+/// '_types'.
+final class LoweredTypes {
+    /// The entries, bucketed by how the type is written: types written alike
+    /// are told apart by 'equals'.
+    var buckets: Dictionary<String, (type: TypeSymbol, silType: SilType?)[>..]> = [:]
+
+    init() { }
+
+    /// Whether the type has been lowered, and what to.
+    fn lookup(_ type: TypeSymbol) -> (found: Bool, silType: SilType?) {
+        if let bucket = buckets[type.toDisplayString()] {
+            for entry in bucket {
+                if entry.type.equals(type) {
+                    return (found: true, silType: entry.silType)
+                }
+            }
+        }
+
+        return (found: false, silType: none)
+    }
+
+    fn set(_ type: TypeSymbol, _ silType: SilType?) {
+        let key = type.toDisplayString()
+        var bucket = buckets[key] ?? []
+        for i in 0..<bucket.count {
+            if bucket[i].type.equals(type) {
+                bucket[i] = (type: bucket[i].type, silType: silType)
+                buckets[key] = bucket
+                return
+            }
+        }
+
+        bucket.append((type: type, silType: silType))
+        buckets[key] = bucket
+    }
+
+    fn remove(_ type: TypeSymbol) {
+        let key = type.toDisplayString()
+        guard var bucket = buckets[key] else {
+            return
+        }
+
+        if let at = bucket.firstIndex(where: { $0.type.equals(type) }) {
+            _ = bucket.remove(at: at)
+            buckets[key] = bucket
+        }
+    }
+
+    /// Whether some type lowered to this one, as it is (the C#'s
+    /// ContainsValue on a class, compared by reference).
+    fn containsValue(_ silType: SilType) -> Bool {
+        for (_, bucket) in buckets {
+            for entry in bucket {
+                if let lowered = entry.silType, lowered === silType {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+}
+
+extension SilGen {
+    /// The SIL type for a language type, or none when there is none yet.
+    ///
+    /// A named type is entered before its members are lowered, so that a
+    /// member reaching it again through a reference — a class's own type,
+    /// an array of it — finds it. One that holds itself by value has no
+    /// size and no SIL type; nor has one with a member that has none, and
+    /// every type begun while lowering it is taken back with it.
+    public fn lower(_ type: TypeSymbol) -> SilType? {
+        // TODO(#496): in unspecialised code, a type parameter's type, an
+        // associated type read through one, and an array, optional, tuple,
+        // union or generic type of them (SilGen.cs:2265-2303,
+        // SilGen.Unspecialised.cs:127) are opaque. A specialised build has
+        // none, which is all the port makes.
+        let cached = types.lookup(type)
+        if cached.found {
+            return cached.silType
+        }
+
+        if let constructed = type as? NamedTypeSymbol, constructed.isConstructed, let endless = endlessType(constructed) {
+            let definition = constructed.originalDefinition
+            if endlessTypes.insert(definition) {
+                var at: SyntaxNode? = none
+                if !definition.declarations.isEmpty {
+                    at = definition.declarations[0]
+                }
+
+                addAnchored(SableDiagnostic.error(.ERR_EndlessInstantiation, definition.location ?? TextSpan(start: 0, length: 0), endless), at)
+            }
+
+            types.set(type, none)
+            return none
+        }
+
+        let loweredCount = lowered.count
+        let typesCount = silModule.types.count
+        loweringTypes.append(type)
+        let result = lowerUncached(type)
+        _ = loweringTypes.removeLast()
+
+        if result == none {
+            // Take back every type begun inside this one.
+            for i in loweredCount..<lowered.count {
+                types.remove(lowered[i])
+            }
+
+            while lowered.count > loweredCount {
+                _ = lowered.removeLast()
+            }
+
+            var added: NominalType[>..] = []
+            for i in typesCount..<silModule.types.count {
+                added.append(silModule.types[i])
+            }
+
+            for begun in added {
+                silModule.removeType(begun)
+            }
+        }
+
+        types.set(type, result)
+        lowered.append(type)
+        return result
+    }
+
+    /// Why a copy of a generic type would be one of an endless series, or
+    /// none: lowering it is needed by lowering a copy of the same type
+    /// whose type arguments it grows from — 'Tree<T>' with a case that
+    /// holds a 'Tree<T?>', which holds a 'Tree<T??>', and so on ('grows') —
+    /// or by a chain of types too long to be anything else. A generic type
+    /// is laid out once for each set of type arguments, so its layout would
+    /// never be finished.
+    fn endlessType(_ type: NamedTypeSymbol) -> String? {
+        if loweringTypes.count >= SilGen.maxInstanceDepth {
+            return "'\(type.toDisplayString())' is reached through more than \(SilGen.maxInstanceDepth) types, each needing the next to be laid out: "
+                + "a generic type is laid out once for each set of type arguments it is used with, so this would not finish compiling"
+        }
+
+        for outer in loweringTypes {
+            guard let named = outer as? NamedTypeSymbol, named.originalDefinition === type.originalDefinition else {
+                continue
+            }
+
+            var i = 0
+            while i < type.typeArguments.count && i < named.typeArguments.count {
+                if SilGen.grows(named.typeArguments[i], type.typeArguments[i]) {
+                    let parameter = type.originalDefinition.typeParameters[i].name
+                    return "'\(named.toDisplayString())' holds a '\(type.toDisplayString())', which holds a larger type again, without end "
+                        + "(\(parameter) = '\(named.typeArguments[i].toDisplayString())' leads to \(parameter) = '\(type.typeArguments[i].toDisplayString())'): "
+                        + "a generic type is laid out once for each set of type arguments it is used with, so this would not finish compiling; "
+                        + "hold the same type arguments, or keep what grows in a value rather than in a type"
+                }
+
+                i += 1
+            }
+        }
+
+        return none
+    }
+
+    /// A type's deinit, if it declares one (SilGen.Unspecialised.cs:746).
+    static fn deinitOf(_ type: NamedTypeSymbol) -> FunctionSymbol? {
+        for member in type.members {
+            if let function = member as? FunctionSymbol, function.functionKind == .Deinitializer {
+                return function
+            }
+        }
+
+        return none
+    }
+
+    /// A generic type's deinit for an instance of the type: lowered for
+    /// its type arguments, as nothing calls it by name, and named now so
+    /// that what destroys a value of the type runs it.
+    ///
+    /// A type whose arguments are not all known — 'Box<S.Element>', lowered
+    /// to ask of a generic function's local whether it is move-only, before
+    /// any instance of the function says what S is — has no deinit instance
+    /// to name: none is made, and none is asked for.
+    fn genericDeinit(_ named: NamedTypeSymbol) -> String? {
+        guard let deinitFunction = SilGen.deinitOf(named.originalDefinition), SilGen.isGeneric(deinitFunction), !deinitFunction.declarations.isEmpty else {
+            return none
+        }
+
+        let at = deinitFunction.declarations[0]
+        let substitution = TypeSubstitution.forType(named)
+        for parameter in substitution.parameters {
+            guard let argument = substitution.lookup(parameter) else {
+                return none
+            }
+
+            if !(argument.equals(core.never) || argument is ValueTypeArgumentSymbol || lower(argument) != none) {
+                return none
+            }
+        }
+
+        return instance(deinitFunction, substitution, at)?.name
+    }
+
+    /// A move-only struct's deinit by the name it has, known from the type
+    /// itself: its body may be lowered only once something is found to use
+    /// the type, and how the type is laid out — with a flag for whether it
+    /// still holds its value — must be known before.
+    fn plainDeinit(_ named: NamedTypeSymbol) -> String? {
+        guard named.originalDefinition.isNoncopyable, let deinitFunction = SilGen.deinitOf(named.originalDefinition), !SilGen.isGeneric(deinitFunction) else {
+            return none
+        }
+
+        return names[deinitFunction]
+    }
+
+    /// Enters a named type before its members, so that they may refer to it.
+    fn begin<T: NominalType>(_ symbol: TypeSymbol, _ type: T) -> T {
+        let nominal = type as NominalType
+        if let constructed = symbol as? NamedTypeSymbol, constructed.isConstructed {
+            var arguments: String[>..] = []
+            for argument in constructed.typeArguments {
+                arguments.append(argument.toDisplayString())
+            }
+
+            nominal.displayName = "\(SilGen.qualifiedName(constructed))<\(arguments.joined(separator: ", "))>"
+        }
+
+        types.set(symbol, nominal)
+        lowered.append(symbol)
+
+        // Its type arguments, for its metadata: typeName has lowered each
+        // already.
+        if let generic = symbol as? NamedTypeSymbol, generic.isConstructed {
+            var arguments: SilType[>..] = []
+            var all = true
+            for argument in generic.typeArguments {
+                if let loweredArgument = lower(argument) {
+                    arguments.append(loweredArgument)
+                } else {
+                    all = false
+                }
+            }
+
+            if all {
+                nominal.typeArguments = arguments
+
+                // Its name has its arguments' as their metadata has them,
+                // qualified, as one made at run time from theirs does
+                // (sable_aggregate_type).
+                if !arguments.contains(where: { SilType.mentionsOpaque($0) }) {
+                    var written: String[>..] = []
+                    for argument in arguments {
+                        written.append(TypeMetadata.displayName(argument))
+                    }
+
+                    nominal.displayName = "\(SilGen.qualifiedName(generic))<\(written.joined(separator: ", "))>"
+                }
+            }
+        }
+
+        // What it declares it conforms to: its metadata's conformance
+        // records; and where its arguments are known, those of its
+        // conditional conformances they meet.
+        if let named = symbol as? NamedTypeSymbol {
+            nominal.conformances.append(contentsOf: SilGen.declaredProtocols(named.originalDefinition))
+            for conditional in SilGen.conditionalProtocols(named.originalDefinition) {
+                if !nominal.conformances.contains(conditional.protocolName) {
+                    nominal.conditionalConformances.append(conditional)
+                }
+            }
+
+            silModule.meetConditionalConformances(nominal)
+
+            // TODO(#496): an instance laid out at run time, for arguments
+            // known only there, gets template tables for its conformances
+            // (_runtimeInstances, SilGen.Templates.cs:34): only unspecialised
+            // code has one.
+        }
+
+        return silModule.addType(type)
+    }
+
+    fn lowerUncached(_ type: TypeSymbol) -> SilType? {
+        // A 'some P' result or local is laid out as what it hides; inside
+        // an optional or an array, too.
+        if let opaque = type as? OpaqueTypeSymbol, opaque.origin != none {
+            let hidden = TypeSubstitution.reveal(opaque)
+            return hidden is OpaqueTypeSymbol ? none : lower(hidden)
+        }
+
+        if type.equals(core.int) {
+            return SilType.int
+        }
+
+        if type.equals(core.bool) {
+            return SilType.bool
+        }
+
+        if type.equals(core.f64) {
+            return SilType.f64
+        }
+
+        if let primitive = type as? NamedTypeSymbol, primitive.typeArguments.isEmpty,
+            core.integers.contains(where: { $0 === primitive }) || core.floats.contains(where: { $0 === primitive }) {
+            for number in SilType.numbers {
+                if number.description == primitive.name {
+                    return number
+                }
+            }
+        }
+
+        if type.equals(core.char) {
+            return SilType.char
+        }
+
+        // 'SIMD<F32, 4>' is four F32 lanes, and 'SIMDMask<4>' four Bools: a
+        // vector, however Sable.Core declares the struct.
+        if core.simdLanes(type) != none {
+            // TODO(#496): VectorType (src/Sable.SIL/Simd.cs) is not in the
+            // SIL model yet (SilGen.cs:2534): a vector has no SIL type.
+            return none
+        }
+
+        // Never has no values: what gives it never returns, so it is laid
+        // out as nothing at all, and a call to it is followed by
+        // 'unreachable'.
+        if type.equals(core.void) || type.equals(core.never) {
+            return SilType.unit
+        }
+
+        if type.equals(core.string) {
+            return SilType.string
+        }
+
+        if type.equals(core.regionType) {
+            return SilType.regionType
+        }
+
+        if type.equals(core.type) {
+            return SilType.metadata
+        }
+
+        if let metatypeExistential = type as? ExistentialTypeSymbol, metatypeExistential.metatypeOf != none {
+            return SilType.metadata
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            var elements: SilType[>..] = []
+            for element in tuple.elementTypes {
+                guard let loweredElement = lower(element) else {
+                    return none
+                }
+
+                elements.append(loweredElement)
+            }
+
+            return SilType.tuple(elements)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return lowerArray(array)
+        }
+
+        if let existential = type as? ExistentialTypeSymbol {
+            // 'any Error': an object, which each error type boxes itself in.
+            if existential.constraint.equals(core.error) {
+                // TODO(#496): AnyErrorType (src/Sable.SIL/SilGen.cs:2937),
+                // whose describe slot is reflection's (ErrorDescriber,
+                // SilGen.Reflection.cs:356), is not ported.
+                return none
+            }
+
+            // 'any P', 'any A & B': the box holding the value, and a slot
+            // per requirement.
+            if let protocols = SilGen.existentialProtocols(existential.constraint) {
+                return existentialLayout(protocols)
+            }
+
+            return none
+        }
+
+        if let unionType = type as? StructuralUnionTypeSymbol {
+            // 'A | any Error' is any error at all.
+            if unionType.cases.contains(where: { $0.equals(core.anyError) }) {
+                // TODO(#496): AnyErrorType (src/Sable.SIL/SilGen.cs:2937) is
+                // not ported.
+                return none
+            }
+
+            // 'A | B': an enum with a case for each.
+            return lowerUnion(unionType)
+        }
+
+        // 'alias Json = … | Json[]': the same, named for the alias, so the
+        // cases that mention it find it while it is being made.
+        if let recursive = type as? RecursiveUnionTypeSymbol {
+            if let unionType = recursive.structural {
+                return lowerRecursiveUnion(recursive, unionType)
+            }
+
+            return none
+        }
+
+        // 'T.Type': its one value is the type, as its metadata — what a
+        // 'Type' holds too, so a metatype converts to one as it is. Each
+        // instance of generic code is generated for its types, so there the
+        // value is a constant, 'metadata $T'.
+        if type is MetatypeTypeSymbol {
+            return SilType.metadata
+        }
+
+        if let reference = type as? ReferenceTypeSymbol {
+            // A reference to an inline value, absolute or relative: a view of
+            // its bytes.
+            let referenced = lower(reference.referencedType)
+            if let inline = referenced as? StructType, inline.isInline {
+                return InlinePointerType(inline)
+            }
+
+            // A reference: the address of what it refers to. Root inference
+            // checks it does not outlive that.
+            if reference.relativeWidth == none {
+                if let target = referenced {
+                    return SilType.address(target)
+                }
+
+                return none
+            }
+
+            return none
+        }
+
+        // A function as a value: code and a context, called with both.
+        if let functionType = type as? FunctionTypeSymbol, !functionType.isRethrows {
+            return lowerFunctionType(functionType)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            guard let wrapped = lower(optional.underlyingType) else {
+                return none
+            }
+
+            let name = "Optional$\(SilGen.sanitise(wrapped.description))"
+            if let existing = silModule.findType(name) as? EnumType {
+                return existing
+            }
+
+            // 'Void?' — what 'try?' makes of a call that returns nothing —
+            // has nothing to carry: whether there was a value is all of it.
+            let made = EnumType(name)
+            made.isNoncopyable = SilGen.isMoveOnly(wrapped)
+            let enumType = begin(type, made)
+            enumType.cases.append((name: "Some", payload: wrapped == SilType.unit ? none : wrapped))
+            enumType.cases.append((name: "None", payload: none))
+            return SilGen.holdsItself(enumType) ? none : enumType
+        }
+
+        guard let named = type as? NamedTypeSymbol else {
+            return none
+        }
+
+        return lowerNamed(named)
+    }
+
+    /// An array of any kind (SilGen.cs:2589-2615).
+    fn lowerArray(_ array: ArrayTypeSymbol) -> SilType? {
+        // 'T[k]' and 'T[..k]' hold their elements where they are, by value
+        // (#304): in a local, a field, a payload. Inside an @inline_layout
+        // struct a bounded one is bytes in the block instead (inlineField).
+        if array.arrayKind == .Fixed || array.arrayKind == .Inline, let inlineCount = array.capacity {
+            guard let inlineElement = lower(array.elementType), !SilGen.isMoveOnly(inlineElement), !SilType.mentionsOpaque(inlineElement) else {
+                return none
+            }
+
+            // TODO(#496): one too large to hold on a stack is refused
+            // (S7004) by its size, TypeLayout.InlineBytes
+            // (src/Sable.SIL/SilGen.cs:2596, TypeLayout.cs:102), which is not
+            // ported: 'tooLargeArray' is never set.
+            return FixedArrayType(inlineElement, Int(inlineCount), array.arrayKind == .Inline)
+        }
+
+        // The growable kinds and 'T[]' share a counted buffer. A slice is a
+        // view of a run of such a buffer's elements, sharing it ('[T:]'), or
+        // of an inline array's, lent for a call. An array of move-only
+        // elements is move-only itself (#345): never shared, so never copied
+        // on write.
+        guard let elementType = lower(array.elementType) else {
+            return none
+        }
+
+        if array.arrayKind == .Slice {
+            return SliceType(elementType)
+        }
+
+        return ArrayType(elementType)
+    }
+
+    /// A function as a value (SilGen.cs:2633-2667).
+    fn lowerFunctionType(_ functionType: FunctionTypeSymbol) -> SilType? {
+        var parameters: SilType[>..] = []
+        for i in 0..<functionType.parameterTypes.count {
+            guard let loweredParameter = lower(functionType.parameterTypes[i]) else {
+                return none
+            }
+
+            // An inout parameter is the caller's storage, as a declared
+            // function's is.
+            parameters.append(functionType.isInOut(i) ? SilType.address(loweredParameter) : loweredParameter)
+        }
+
+        guard var result = lower(functionType.returnType) else {
+            return none
+        }
+
+        var thrown: SilType? = none
+        if let thrownSymbol = functionType.thrownType, !thrownSymbol.equals(core.never) {
+            guard let loweredThrown = lower(thrownSymbol) else {
+                return none
+            }
+
+            thrown = loweredThrown
+        }
+
+        // In unspecialised code, a function of a type parameter's values
+        // takes the generic convention (#297): a result of one is written
+        // where the caller says, after the parameters.
+        if SilType.isIndirect(result) {
+            parameters.append(SilType.address(result))
+            result = SilType.unit
+        }
+
+        // So is an error of one, thrown as that address.
+        if let error = thrown, SilType.isIndirect(error) {
+            let address = SilType.address(error)
+            thrown = address
+            parameters.append(address)
+        }
+
+        return ThickFunctionType(FunctionType(parameters, result, thrown: thrown, isAsync: functionType.isAsync))
+    }
+
+    /// A struct, class, actor, union or enum (SilGen.cs:2690-2851).
+    fn lowerNamed(_ named: NamedTypeSymbol) -> SilType? {
+        if !named.isGenericDefinition && named.typeKind == .Struct {
+            // A generator's sequence or iterator: what it captured, and the
+            // body's state.
+            if compilation.getGenerator(named) != none {
+                // TODO(#496): LowerGeneratorType
+                // (src/Sable.SIL/SilGen.Generators.cs:89) is not ported.
+                return none
+            }
+
+            if named.originalDefinition.isInlineLayout {
+                return lowerInline(named)
+            }
+
+            let made = StructType(typeName(named))
+            made.isNoncopyable = named.originalDefinition.isNoncopyable
+            made.isPacked = named.originalDefinition.isPacked
+            made.alignment = Int(named.originalDefinition.alignment)
+            let structType = begin(named, made)
+            let members = TypeSubstitution.forType(named)
+            for field in SilGen.storedFields(named.originalDefinition) {
+                // TODO(#496): StoredFunctionType
+                // (src/Sable.SIL/SilGen.Unspecialised.cs:935) gives none but
+                // for unspecialised generics.
+                guard let fieldType = lower(members.apply(field.type)) else {
+                    return none
+                }
+
+                structType.fields.append((name: field.name, type: SilGen.stored(field.referenceKind, fieldType)))
+            }
+
+            // A struct that holds a move-only value is move-only itself:
+            // copying it would copy the value, and run its deinit twice.
+            // This is how 'Box<T: ~Copyable>' holding a '@noncopy' type is
+            // moved, never copied.
+            if structType.fields.contains(where: { SilGen.isMoveOnly($0.type) }) {
+                structType.isNoncopyable = true
+            }
+
+            if SilGen.holdsItself(structType) {
+                return none
+            }
+
+            if structType.deinitFunction == none {
+                structType.deinitFunction = genericDeinit(named) ?? plainDeinit(named)
+            }
+
+            return structType
+        }
+
+        if named.typeArguments.count == 1, let task = core.task, named.originalDefinition.equals(task) {
+            // TODO(#496): TaskClass (src/Sable.SIL/SilGen.Tasks.cs:24) is not
+            // ported.
+            return none
+        }
+
+        // An actor is a class whose calls are serialised by its executor: a
+        // call from outside it hops onto it first (SilGen.Actors.cs).
+        if !named.isGenericDefinition && (named.typeKind == .Class || named.typeKind == .Actor) {
+            return lowerClass(named)
+        }
+
+        if !named.isGenericDefinition && named.typeKind == .Union {
+            return lowerDeclaredUnion(named)
+        }
+
+        // A '@flags' enum is any set of its cases: the integer it is.
+        if named.typeKind == .Enum && named.isFlags {
+            return lower(compilation.enumRawType(named))
+        }
+
+        if named.typeKind == .Enum {
+            let enumType = begin(named, EnumType(typeName(named)))
+            for member in named.members {
+                if let enumCase = member as? EnumCaseSymbol {
+                    enumType.cases.append((name: enumCase.name, payload: none))
+                }
+            }
+
+            return enumType
+        }
+
+        return none
+    }
+
+    fn lowerClass(_ named: NamedTypeSymbol) -> SilType? {
+        // 'Box<Int[]>' and 'Box<Int[>..]>' are one class here, as their
+        // arguments are one type: its methods have one set of instances.
+        let className = typeName(named)
+        if named.typeArguments.contains(where: { SilGen.mentionsArray($0) }) && named.typeArguments.allSatisfy({ lower($0) != none }) {
+            for (classType, symbol) in classes {
+                if classType.name == className && symbol.originalDefinition === named.originalDefinition {
+                    if types.containsValue(classType) {
+                        types.set(named, classType)
+                        return classType
+                    }
+
+                    break
+                }
+            }
+        }
+
+        let classType = begin(named, ClassType(className))
+        classes[classType] = named
+
+        // A superclass's fields come first, where they are in it.
+        if let superclass = SilGen.superclassOf(named.originalDefinition) {
+            guard let superType = lower(TypeSubstitution.forType(named).apply(superclass)) as? ClassType else {
+                return none
+            }
+
+            classType.superclass = superType
+            classType.fields.append(contentsOf: superType.fields)
+            for index in superType.letFields {
+                _ = classType.letFields.insert(index)
+            }
+        }
+
+        let members = TypeSubstitution.forType(named)
+        for field in SilGen.storedFields(named.originalDefinition) {
+            // TODO(#496): StoredFunctionType
+            // (src/Sable.SIL/SilGen.Unspecialised.cs:935) gives none but for
+            // unspecialised generics.
+            guard let fieldType = lower(members.apply(field.type)) else {
+                return none
+            }
+
+            if !field.isMutable && !field.isLazy {
+                _ = classType.letFields.insert(classType.fields.count)
+            }
+
+            classType.fields.append((name: field.name, type: SilGen.stored(field.referenceKind, fieldType)))
+        }
+
+        // An actor's serial executor, the runtime's: after every field,
+        // where reflection, which pairs the declared fields with the first
+        // ones, does not see it.
+        if named.typeKind == .Actor {
+            // TODO(#496): ExecutorField, ExecutorQueueField and
+            // ExecutorHolderField (src/Sable.SIL/SilGen.Actors.cs:19) are not
+            // ported, nor is anything that calls an actor: an actor has no
+            // SIL type.
+            return none
+        }
+
+        // Unspecialised code never makes one of a type only its metadata
+        // knows (#297): nothing destroys one as that.
+        if !SilType.mentionsOpaque(classType) {
+            if classType.deinitFunction == none {
+                classType.deinitFunction = genericDeinit(named)
+            }
+        } else {
+            classType.hasGenericDeinit = SilGen.deinitOf(named.originalDefinition) != none
+        }
+
+        return classType
+    }
+
+    fn lowerDeclaredUnion(_ named: NamedTypeSymbol) -> SilType? {
+        let made = EnumType(typeName(named))
+        made.isNoncopyable = named.originalDefinition.isNoncopyable
+        made.isUnion = true
+        let enumType = begin(named, made)
+        let members = TypeSubstitution.forType(named)
+        for member in named.originalDefinition.members {
+            guard let unionCase = member as? UnionCaseSymbol else {
+                continue
+            }
+
+            var payload: SilType? = none
+            if unionCase.payload.count > 0 {
+                var parts: SilType[>..] = []
+                for field in unionCase.payload {
+                    // TODO(#496): StoredPayloadType
+                    // (src/Sable.SIL/SilGen.Unspecialised.cs:914) gives none
+                    // but for unspecialised generics.
+                    guard let part = lower(members.apply(field.type)) else {
+                        return none
+                    }
+
+                    parts.append(part)
+                }
+
+                payload = parts.count == 1 ? parts[0] : SilType.tuple(parts)
+                if unionCase.payload.allSatisfy({ $0.label != none }) {
+                    var labels: String[>..] = []
+                    for field in unionCase.payload {
+                        labels.append(field.label!)
+                    }
+
+                    enumType.payloadLabels[unionCase.name] = labels
+                }
+            }
+
+            enumType.cases.append((name: unionCase.name, payload: payload))
+        }
+
+        // As for a struct: a union with a move-only payload is move-only.
+        if enumType.cases.contains(where: { c in
+            if let payload = c.payload {
+                return SilGen.isMoveOnly(payload)
+            }
+
+            return false
+        }) {
+            enumType.isNoncopyable = true
+        }
+
+        // A case that holds the union by value — 'Node(left: Tree<T>, …)' —
+        // would make it infinitely large: its payload goes in a box, a
+        // counted allocation shared on copy (docs/03 §"Indirect cases");
+        // '@indirect' asks for one anyway.
+        for i in 0..<enumType.cases.count {
+            guard let payload = enumType.cases[i].payload else {
+                continue
+            }
+
+            if SilGen.holds(payload, enumType) || SilGen.isMarkedIndirect(named.originalDefinition, enumType.cases[i].name) {
+                enumType.cases[i] = (name: enumType.cases[i].name, payload: boxType(payload))
+                var boxed = indirect[enumType.name] ?? Set<Int>()
+                _ = boxed.insert(i)
+                indirect[enumType.name] = boxed
+            }
+        }
+
+        return SilGen.holdsItself(enumType) ? none : enumType
+    }
+
+    /// An '@inline_layout' struct: its fields as they are stored — scalars,
+    /// inline arrays of scalars or inline structs, inline structs, relative
+    /// references to inline structs. Nothing with a pointer in it.
+    fn lowerInline(_ named: NamedTypeSymbol) -> StructType? {
+        let made = StructType(typeName(named))
+        made.isInline = true
+        made.alignment = Int(named.originalDefinition.alignment)
+        let structType = begin(named, made)
+        let members = TypeSubstitution.forType(named)
+        for field in SilGen.storedFields(named.originalDefinition) {
+            guard let fieldType = inlineField(members.apply(field.type)) else {
+                return none
+            }
+
+            structType.fields.append((name: field.name, type: fieldType))
+        }
+
+        return SilGen.holdsItself(structType) ? none : structType
+    }
+
+    static fn width(_ width: String?) -> Int? {
+        if width == "u8" || width == "U8" {
+            return 1
+        }
+
+        if width == "u16" || width == "U16" {
+            return 2
+        }
+
+        if width == "u32" || width == "U32" {
+            return 4
+        }
+
+        return none
+    }
+
+    fn inlineField(_ type: TypeSymbol) -> SilType? {
+        if let optional = type as? OptionalTypeSymbol, let reference = optional.underlyingType as? ReferenceTypeSymbol, reference.pool == none,
+            let bytes = SilGen.width(reference.relativeWidth), let target = lower(reference.referencedType) as? StructType, target.isInline {
+            return RelativeReferenceType(target, bytes, true)
+        }
+
+        if let reference = type as? ReferenceTypeSymbol, reference.pool == none, let bytes = SilGen.width(reference.relativeWidth),
+            let target = lower(reference.referencedType) as? StructType, target.isInline {
+            return RelativeReferenceType(target, bytes, false)
+        }
+
+        if let array = type as? ArrayTypeSymbol, array.arrayKind == .Inline, let capacity = array.capacity {
+            if let bounded = inlineElement(array.elementType) {
+                return InlineArrayType(bounded, Int(capacity))
+            }
+
+            return none
+        }
+
+        if let array = type as? ArrayTypeSymbol, array.arrayKind == .Grow {
+            if let grown = inlineElement(array.elementType) {
+                return InlineArrayType(grown, none)
+            }
+
+            return none
+        }
+
+        return inlineElement(type)
+    }
+
+    /// What an inline array, or a field, may hold by value: a scalar or an
+    /// inline struct.
+    fn inlineElement(_ type: TypeSymbol) -> SilType? {
+        guard let loweredType = lower(type) else {
+            return none
+        }
+
+        if let inline = loweredType as? StructType, inline.isInline {
+            return inline
+        }
+
+        if InlineLayout.scalar(loweredType) != none {
+            return loweredType
+        }
+
+        return none
+    }
+
+    /// The box a local lives in when a closure captures it by reference: an
+    /// object of one field, shared by the frame and every closure.
+    public fn boxType(_ type: SilType) -> ClassType {
+        let name = ClassType.boxPrefix + SilGen.sanitise(type.description)
+        if let existing = silModule.findType(name) as? ClassType {
+            return existing
+        }
+
+        let box = silModule.addType(ClassType(name))
+        box.fields.append((name: "value", type: type))
+
+        // Of a type only metadata knows: an instance of a generic class,
+        // laid out at run time (#297).
+        if SilType.mentionsOpaque(type) {
+            box.typeArguments = [type]
+            box.displayName = "$box<\(TypeMetadata.displayName(type))>"
+        }
+
+        return box
+    }
+
+    public fn isUnion(_ type: SilType) -> Bool {
+        if let enumType = type as? EnumType {
+            return unions.contains(enumType)
+        }
+
+        return false
+    }
+
+    /// 'A | B': an enum whose cases are named for, and carry, the types it
+    /// joins.
+    fn lowerUnion(_ unionType: StructuralUnionTypeSymbol) -> EnumType? {
+        var cases: SilType[>..] = []
+        for member in unionType.cases {
+            guard let loweredMember = lower(member), !cases.contains(loweredMember) else {
+                return none
+            }
+
+            cases.append(loweredMember)
+        }
+
+        // In the order of their types' names, as a union of types known
+        // only at run time orders them (sable_structural_union_type, #297).
+        cases.sort(by: { TypeMetadata.displayName($0) < TypeMetadata.displayName($1) })
+        var parts: String[>..] = []
+        var written: String[>..] = []
+        for loweredCase in cases {
+            parts.append(SilGen.sanitise(loweredCase.description))
+            written.append(TypeMetadata.displayName(loweredCase))
+        }
+
+        let name = "Union$" + parts.joined(separator: "$or$")
+        if let existing = silModule.findType(name) as? EnumType {
+            return existing
+        }
+
+        let made = EnumType(name)
+        made.isUnion = true
+        made.displayName = written.joined(separator: " | ")
+        let enumType = begin(unionType, made)
+        for loweredCase in cases {
+            enumType.cases.append((name: SilGen.unionCaseName(loweredCase), payload: loweredCase as SilType?))
+        }
+
+        _ = unions.insert(enumType)
+        return SilGen.holdsItself(enumType) ? none : enumType
+    }
+
+    /// A union's case is named for the type it carries — but a name must
+    /// start with a letter to be read back, and an array's or a tuple's
+    /// starts with a bracket.
+    static fn unionCaseName(_ payload: SilType) -> String {
+        let name = SilGen.sanitise(payload.description)
+        if let first = name.first, first.isLetter {
+            return name
+        }
+
+        return "_" + name
+    }
+
+    fn lowerRecursiveUnion(_ recursive: RecursiveUnionTypeSymbol, _ unionType: StructuralUnionTypeSymbol) -> EnumType? {
+        let name = "Union$" + SilGen.sanitise(SilGen.qualifiedName(recursive.aliasSymbol))
+        if let existing = silModule.findType(name) as? EnumType {
+            return existing
+        }
+
+        let made = EnumType(name)
+        made.isUnion = true
+        let enumType = begin(recursive, made)
+        _ = unions.insert(enumType)
+        for member in unionType.cases {
+            guard let loweredMember = lower(member) else {
+                return none
+            }
+
+            if enumType.cases.contains(where: { c in
+                if let payload = c.payload {
+                    return payload == loweredMember
+                }
+
+                return false
+            }) {
+                return none
+            }
+
+            enumType.cases.append((name: SilGen.unionCaseName(loweredMember), payload: loweredMember as SilType?))
+        }
+
+        return SilGen.holdsItself(enumType) ? none : enumType
+    }
+
+    // ---- An existential's box and layout (SilGen.cs:3985-4071) -------------
+
+    /// The class every existential's box is a subclass of: what the
+    /// existential holds, whatever the value's type, and what its
+    /// witnesses are given.
+    public fn existentialBoxRoot() -> ClassType {
+        if let existing = silModule.findType("any$box") as? ClassType {
+            return existing
+        }
+
+        return silModule.addType(ClassType("any$box"))
+    }
+
+    /// The box an existential keeps a value of one type in: a subclass of
+    /// 'existentialBoxRoot', so that which type it holds is the box's class
+    /// — what 'is' and 'as?' ask at run time.
+    public fn existentialBox(_ value: SilType) -> ClassType {
+        let name = "any$box$of$\(SilGen.sanitise(value.description))"
+        if let existing = silModule.findType(name) as? ClassType {
+            return existing
+        }
+
+        let made = ClassType(name)
+        made.superclass = existentialBoxRoot()
+        made.typeArguments = [value]
+        let box = silModule.addType(made)
+        box.fields.append((name: "value", type: value))
+        return box
+    }
+
+    /// The protocols an existential's constraint names: one, or each part
+    /// of a composition, 'any A & B'. None when a part is not a protocol.
+    public static fn existentialProtocols(_ constraint: TypeSymbol) -> NamedTypeSymbol[>..]? {
+        var protocols: NamedTypeSymbol[>..] = []
+        for part in CompositionTypeSymbol.partsOf(constraint) {
+            guard let protocolType = part as? NamedTypeSymbol, protocolType.typeKind == .Protocol else {
+                return none
+            }
+
+            protocols.append(protocolType)
+        }
+
+        return protocols
+    }
+
+    /// The struct 'any P' lowers to (docs/06 §6.2, #299): the box holding
+    /// the value, the value's metadata, then for each protocol — one, or
+    /// each part of 'any A & B' — a pointer to the conformance's witness
+    /// table. Copying an existential shares the box; a call through it gives
+    /// the witness the value where the box holds it, and the metadata; one
+    /// that changes the value first makes the box the existential's own
+    /// (copy on write). Its size does not grow with the protocol's
+    /// requirements.
+    public fn existentialLayout(_ protocols: NamedTypeSymbol[>..]) -> StructType {
+        var protocolNames: String[>..] = []
+        for protocolType in protocols {
+            protocolNames.append(typeName(protocolType))
+        }
+
+        let name = protocols.isEmpty ? "any$Any" : "any$" + protocolNames.joined(separator: "$and$")
+        if let existing = silModule.findType(name) as? StructType {
+            if layoutProtocols[existing.name] == none {
+                layoutProtocols[existing.name] = protocols
+            }
+
+            return existing
+        }
+
+        let layout = StructType(name)
+        layout.fields.append((name: "box", type: existentialBoxRoot() as SilType))
+        layout.fields.append((name: "type", type: SilType.metadata))
+        for protocolType in protocols {
+            layout.fields.append((name: typeName(protocolType), type: SilType.witnessTable))
+        }
+
+        // Of an instance of a generic protocol, its type arguments are the
+        // existential's, as its metadata lists them.
+        if protocols.contains(where: { $0.isConstructed }) {
+            var arguments: SilType[>..] = []
+            var all = true
+            for protocolType in protocols {
+                for argument in protocolType.typeArguments {
+                    if let loweredArgument = lower(argument), !SilType.mentionsOpaque(loweredArgument) {
+                        arguments.append(loweredArgument)
+                    } else {
+                        all = false
+                    }
+                }
+            }
+
+            if all {
+                layout.typeArguments = arguments
+                var written: String[>..] = []
+                for protocolType in protocols {
+                    if !protocolType.isConstructed {
+                        written.append(SilGen.qualifiedName(protocolType))
+                        continue
+                    }
+
+                    var protocolArguments: String[>..] = []
+                    for argument in protocolType.typeArguments {
+                        protocolArguments.append(TypeMetadata.displayName(lower(argument)!))
+                    }
+
+                    written.append("\(SilGen.qualifiedName(protocolType))<\(protocolArguments.joined(separator: ", "))>")
+                }
+
+                layout.displayName = "any " + written.joined(separator: " & ")
+            }
+        }
+
+        _ = silModule.addType(layout)
+        layoutProtocols[layout.name] = protocols
+        return layout
+    }
+
+    /// The field of an existential that holds its first protocol's witness
+    /// table: after the box and the metadata.
+    public static var existentialTables: Int => 2
+
+    /// The protocols an existential's layout holds a table for, in its
+    /// order.
+    public fn layoutProtocolsOf(_ layout: StructType) -> NamedTypeSymbol[>..] => layoutProtocols[layout.name]!
+
+    /// True for what 'any P' lowers to.
+    public fn isExistentialLayout(_ type: SilType) -> Bool {
+        if let layout = type as? StructType {
+            return layoutProtocols[layout.name] != none
+        }
+
+        return false
+    }
+
+    // ---- What a type holds (SilGen.cs:4700-4800) ----------------------------
+
+    /// The type, among a concrete type and its superclasses, that declares
+    /// a method — with the type arguments the concrete type gives it.
+    static fn constructedOwner(_ concrete: NamedTypeSymbol, _ method: FunctionSymbol) -> NamedTypeSymbol? {
+        let declaring = SilGen.owner(method)?.originalDefinition
+        var at: NamedTypeSymbol? = concrete
+        while let type = at {
+            if let wanted = declaring, type.originalDefinition === wanted {
+                return type
+            }
+
+            at = SilGen.superclassOf(type)
+        }
+
+        return none
+    }
+
+    /// True when a case's payload is in a box: the box's one field holds it.
+    public fn isIndirect(_ type: EnumType, _ index: Int) -> Bool => indirect[type.name]?.contains(index) ?? false
+
+    static fn isMarkedIndirect(_ unionType: NamedTypeSymbol, _ caseName: String) -> Bool {
+        for member in unionType.members {
+            if let unionCase = member as? UnionCaseSymbol, unionCase.name == caseName {
+                return unionCase.hasAttribute("indirect")
+            }
+        }
+
+        return false
+    }
+
+    /// True when a value of one type holds a value of another by value —
+    /// through no reference.
+    static fn holds(_ part: SilType, _ type: NominalType) -> Bool {
+        var seen = Set<SilType>()
+        return SilGen.reaches(part, type, &seen)
+    }
+
+    static fn reaches(_ at: SilType, _ type: NominalType, _ seen: inout Set<SilType>) -> Bool {
+        if at === type {
+            return true
+        }
+
+        if !seen.insert(at) {
+            return false
+        }
+
+        if let structType = at as? StructType {
+            for field in structType.fields {
+                if SilGen.reaches(field.type, type, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if let tuple = at as? TupleType {
+            for element in tuple.elements {
+                if SilGen.reaches(element, type, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if let enumType = at as? EnumType {
+            for c in enumType.cases {
+                if let payload = c.payload, SilGen.reaches(payload, type, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        // A scalar, or something reached through a reference.
+        return false
+    }
+
+    /// A value of this type cannot be copied: it is, or holds inline, a
+    /// move-only one.
+    public static fn isMoveOnly(_ type: SilType) -> Bool {
+        if let nominal = type as? NominalType {
+            return nominal.isNoncopyable
+        }
+
+        if let tuple = type as? TupleType {
+            return tuple.elements.contains(where: { SilGen.isMoveOnly($0) })
+        }
+
+        if let array = type as? ArrayType {
+            return SilGen.isMoveOnly(array.element)
+        }
+
+        return false
+    }
+
+    /// What a field of a struct or a class holds: a weak or unowned one its
+    /// object without keeping it.
+    static fn stored(_ kind: ReferenceKind, _ type: SilType) -> SilType {
+        if kind == .Weak, let optional = type as? EnumType {
+            return WeakStorageType(optional)
+        }
+
+        if kind == .Unowned, let referent = type as? ClassType {
+            return UnownedStorageType(referent)
+        }
+
+        if kind == .UnownedUnsafe, let referent = type as? ClassType {
+            return UnownedStorageType(referent, isUnsafe: true)
+        }
+
+        if kind == .UnownedUnsafe, let optional = type as? EnumType, let referent = TypeMetadata.optionalPayload(optional) as? ClassType {
+            return UnownedStorageType(referent, isUnsafe: true, optional: optional)
+        }
+
+        return type
+    }
+
+    /// True when a type contains itself by value — through no reference —
+    /// and so has no size.
+    static fn holdsItself(_ type: NominalType) -> Bool {
+        var seen = Set<SilType>()
+        if let structType = type as? StructType {
+            for field in structType.fields {
+                if SilGen.reaches(field.type, type, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if let enumType = type as? EnumType {
+            for c in enumType.cases {
+                if let payload = c.payload, SilGen.reaches(payload, type, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        return false
+    }
+
+    // ---- Names and conformances (SilGen.cs:4800-4950) -----------------------
+
+    /// The type a metadata of the type is of: a '@flags' enum's its own
+    /// (FlagsType), though its values are its integer, so that unspecialised
+    /// code given it does not write it out as a number, nor a number as one
+    /// of its cases (#506); any other type's, the type it lowers to.
+    public fn metadataType(_ type: TypeSymbol, _ loweredType: SilType) -> SilType {
+        if let flags = type as? NamedTypeSymbol, flags.typeKind == .Enum, flags.isFlags {
+            return FlagsType(typeName(flags), loweredType)
+        }
+
+        // An array of them, whose tables are of its elements' too.
+        if let arrayType = type as? ArrayTypeSymbol {
+            if let array = loweredType as? ArrayType, let of = metadataType(arrayType.elementType, array.element) as? FlagsType {
+                return ArrayType(of)
+            }
+
+            if let slice = loweredType as? SliceType, let of = metadataType(arrayType.elementType, slice.element) as? FlagsType {
+                return SliceType(of)
+            }
+        }
+
+        return loweredType
+    }
+
+    /// A type argument as an instance's name says it: the type it lowers
+    /// to, but a '@flags' enum, or a type with one in it, as itself — so
+    /// that 'show<ShaderStage>' is not 'show<U32>', whose values are the
+    /// same integers but are written out otherwise (#506).
+    fn instanceArgument(_ argument: TypeSymbol, _ loweredArgument: SilType) -> String {
+        let text = metadataType(argument, loweredArgument).description
+        var isFlags = false
+        if let named = argument as? NamedTypeSymbol, named.isFlags {
+            isFlags = true
+        }
+
+        return SilGen.sanitise(!isFlags && SilGen.mentionsFlags(argument) ? "\(text)$flags$\(argument.toDisplayString())" : text)
+    }
+
+    /// Whether a '@flags' enum is the type, or among its arguments, its
+    /// element or what it wraps.
+    static fn mentionsFlags(_ type: TypeSymbol) -> Bool {
+        if let named = type as? NamedTypeSymbol {
+            if named.typeKind == .Enum && named.isFlags {
+                return true
+            }
+
+            return named.typeArguments.contains(where: { SilGen.mentionsFlags($0) })
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return SilGen.mentionsFlags(array.elementType)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return SilGen.mentionsFlags(optional.underlyingType)
+        }
+
+        return false
+    }
+
+    /// 'M.Point'; a constructed type adds its arguments: 'M.Box$of$Int'.
+    public fn typeName(_ type: NamedTypeSymbol) -> String {
+        let name = SilGen.qualifiedName(type)
+        if !type.isConstructed {
+            return name
+        }
+
+        var arguments: String[>..] = []
+        for argument in type.typeArguments {
+            if let loweredArgument = lower(argument) {
+                arguments.append(instanceArgument(argument, loweredArgument))
+            } else {
+                arguments.append(SilGen.sanitise(argument.toDisplayString()))
+            }
+        }
+
+        return "\(name)$of$\(arguments.joined(separator: "$"))"
+    }
+
+    /// The protocols a type declares it conforms to — where it is declared
+    /// and in its extensions that hold for every instance, or with
+    /// 'conditional' in its constrained ones too — with those they refine,
+    /// by qualified name: 'M.Named'.
+    public static fn declaredProtocols(_ type: NamedTypeSymbol, conditional: Bool = false) -> String[>..] {
+        // Its base types have each extension's conformances too: a
+        // constrained one's are left out.
+        var constrained: TypeSymbol[>..] = []
+        if !conditional {
+            for extended in type.extensions {
+                if extended.isConstrained {
+                    constrained.append(contentsOf: extended.conformances)
+                }
+            }
+        }
+
+        let pending = Queue<TypeSymbol>()
+        for base in type.baseTypes {
+            if !constrained.contains(where: { $0 === base }) {
+                pending.enqueue(base)
+            }
+        }
+
+        for extended in type.extensions {
+            if !extended.isConstrained {
+                for conformance in extended.conformances {
+                    pending.enqueue(conformance)
+                }
+            }
+        }
+
+        var seen = Set<String>()
+        var found: String[>..] = []
+        while let next = pending.dequeue() {
+            guard let protocolType = next as? NamedTypeSymbol, protocolType.typeKind == .Protocol else {
+                continue
+            }
+
+            let name = SilGen.qualifiedName(protocolType)
+            if !seen.insert(name) {
+                continue
+            }
+
+            found.append(name)
+            for refined in protocolType.baseTypes {
+                pending.enqueue(refined)
+            }
+        }
+
+        return found
+    }
+
+    /// The protocols a generic type's constrained extensions conform it to
+    /// ('extension Box: P where T: P'), with those they refine, each with
+    /// what its type arguments must conform to, by index. One whose
+    /// requirements are not all a type parameter's conformance to a
+    /// protocol ('where T == Int') is left out: no record says so.
+    public static fn conditionalProtocols(_ type: NamedTypeSymbol) -> (protocolName: String, requirements: (argument: Int, protocolName: String)[>..])[>..] {
+        var found: (protocolName: String, requirements: (argument: Int, protocolName: String)[>..])[>..] = []
+        let parameters = type.typeParameters
+        for extended in type.extensions {
+            if !extended.isConstrained || !extended.sameTypeRequirements.isEmpty {
+                continue
+            }
+
+            var requirements: (argument: Int, protocolName: String)[>..] = []
+            var expressible = true
+            for requirement in extended.conformanceRequirements {
+                var index = -1
+                if let parameter = requirement.subject as? TypeParameterSymbol {
+                    index = parameters.firstIndex(where: { $0 === parameter }) ?? -1
+                }
+
+                guard index >= 0, let protocolType = requirement.constraint as? NamedTypeSymbol, protocolType.typeKind == .Protocol,
+                    protocolType.typeParameters.isEmpty else {
+                    expressible = false
+                    break
+                }
+
+                requirements.append((argument: index, protocolName: SilGen.qualifiedName(protocolType)))
+            }
+
+            if !expressible {
+                continue
+            }
+
+            let pending = Queue<TypeSymbol>()
+            for conformance in extended.conformances {
+                pending.enqueue(conformance)
+            }
+
+            var seen = Set<String>()
+            while let next = pending.dequeue() {
+                guard let protocolType = next as? NamedTypeSymbol, protocolType.typeKind == .Protocol, seen.insert(SilGen.qualifiedName(protocolType)) else {
+                    continue
+                }
+
+                found.append((protocolName: SilGen.qualifiedName(protocolType), requirements: requirements))
+                for refined in protocolType.baseTypes {
+                    pending.enqueue(refined)
+                }
+            }
+        }
+
+        return found
+    }
+
+    public static fn storedFields(_ type: NamedTypeSymbol) -> FieldSymbol[>..] {
+        var fields: FieldSymbol[>..] = []
+        for member in type.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed {
+                fields.append(field)
+            }
+        }
+
+        return fields
+    }
+
+    public fn report(_ code: ErrorCode, _ span: TextSpan, _ message: String) {
+        diagnosticBag.error(code, span, message)
+    }
+
+    public fn report(_ diagnostic: SableDiagnostic) {
+        diagnosticBag.add(diagnostic)
+    }
+
+    /// A stored property's initial value, bound: from the model of the file
+    /// that declares it.
+    public fn fieldInitializer(_ field: FieldSymbol) -> BoundExpression? {
+        if field.declarations.isEmpty {
+            return none
+        }
+
+        let syntax = field.declarations[0]
+        guard let tree = compilation.treeOf(syntax) else {
+            return none
+        }
+
+        return bodyModel(compilation.getSemanticModel(tree), syntax).getFieldInitializer(field)
+    }
+
+    /// Reports what lowering has no code for: the C#'s 'Unsupported<T>',
+    /// whose result, always null, each caller gives itself.
+    fn unsupported(_ at: SyntaxNode, _ what: String) {
+        reportNotLowered(at, what)
+    }
+}

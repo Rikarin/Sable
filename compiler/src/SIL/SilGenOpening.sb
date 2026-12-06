@@ -1,0 +1,1230 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Opening.cs, whole (lines 1-903): opening a 'Type' to
+// call a generic function (SYNTAX.md "Opening a type", #297 stage 6), and
+// opening an existential to call generic code on its value (#299, SE-0352).
+//
+// A 'Type' given for a callee's 'T.Type' binds T to the type it holds at
+// run time. The callee runs compiled once (its '$generic' instance, made in
+// a specialised build too), given the value's metadata as T's and, for each
+// protocol T must conform to, the type's witness table, which the
+// conformance registry is asked for ('witness_table_required': a trap,
+// naming the type and the protocol, when it does not conform). A result of
+// T is written to a buffer the metadata sizes ('opaque_alloc') and boxed as
+// the existential of T's protocols by the type's boxer ('opaque_box',
+// SilModule.boxers), with the metadata and the tables.
+//
+// The registry finds only the tables a program makes, and the runtime only
+// the boxers and describers it registers: an opened call makes them for
+// every type of the program that conforms to T's protocols, as a cast to
+// 'any P' makes tables for them.
+//
+// The fields are in SilGen.sb (openedProtocols, erasingAny) and
+// SilGenFunction.sb (openingCall). Renamed from the C#: '_erasesAny' is
+// 'erasingAny', as 'erasesAny()' is the method that sets it; Required is
+// 'requiredTable' ('required' is a keyword); the nested OnError is a class
+// of its own. The set the C# keys by (protocol, boxes, describes) is keyed
+// by an OpenedProtocolKey. The C#'s 'using (generator.Opaque(shape))' is
+// 'opaque(shape)', whose result, called, takes the shape back (SilGen.Unspecialised.cs:120).
+//
+// Nothing here is left as TODO(#496); what it calls of SilGen.Unspecialised.cs,
+// SilGen.Metadata.cs, SilGen.cs's existentials and FunctionLowering's
+// expressions is ported elsewhere.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// A protocol whose conformers have had what opened calls need made, with
+/// what was asked: boxers, describers.
+struct OpenedProtocolKey: Hashable {
+    let protocolType: NamedTypeSymbol
+    let boxes: Bool
+    let describes: Bool
+
+    init(_ protocolType: NamedTypeSymbol, _ boxes: Bool, _ describes: Bool) {
+        self.protocolType = protocolType
+        self.boxes = boxes
+        self.describes = describes
+    }
+
+    operator == (lhs: OpenedProtocolKey, rhs: OpenedProtocolKey) -> Bool {
+        return lhs.protocolType === rhs.protocolType && lhs.boxes == rhs.boxes && lhs.describes == rhs.describes
+    }
+
+    fn hash(into hasher: inout Hasher) {
+        hasher.combine(protocolType.serial)
+        hasher.combine(boxes)
+        hasher.combine(describes)
+    }
+}
+
+/// A step a call takes only if its callee throws: what was made for the
+/// call undone on the error's path (a result's buffer let go). Nothing on
+/// the normal path. (The C#'s FunctionLowering.OnError.)
+final class OnError: SilValue {
+    let action: () -> Void
+
+    init(_ action: @escaping () -> Void) {
+        self.action = action
+        super.init()
+    }
+
+    fn run() {
+        action()
+    }
+
+    public override var type: SilType => SilType.unit
+}
+
+extension SilGen {
+    /// What a generic function takes compiled once for a call that opens a
+    /// Type, or none when it cannot be: a function that only forwards to a
+    /// requirement, kept specialised until a call opens a Type, is decided
+    /// again.
+    fn openedShape(_ symbol: FunctionSymbol) -> GenericShape? {
+        opening()
+        if let known = shapes[symbol], known == none, let why = refusals[symbol], why.hasPrefix("it only hands") {
+            _ = shapes.remove(symbol)
+        }
+
+        return unspecialisedShape(symbol)
+    }
+
+    /// Says why a call cannot open a Type for its callee: the callee is not
+    /// compiled once (S3164).
+    fn cannotOpen(_ callee: FunctionSymbol, _ at: SyntaxNode) {
+        var name = callee.name
+        if callee.functionKind == .Initializer {
+            name = callee.containingSymbol?.name ?? callee.name
+        }
+
+        let why = refusals[callee] ?? "it is not compiled once for every type"
+        diagnosticBag.error(
+            .ERR_OpenedCalleeSpecialised,
+            at.span,
+            "'\(name)' cannot be called with a type known only at run time: it is copied for each type it is called with, not compiled once (\(why))"
+        )
+    }
+
+    /// What a call that opens a Type as a type conforming to the protocol
+    /// needs of each type of the program that conforms: its witness table,
+    /// with its generic entries, which the registry finds; its boxer, for a
+    /// result erased to an existential; its describer, for a callee that
+    /// writes a value out.
+    fn openedProtocol(_ given: NamedTypeSymbol, _ boxes: Bool, _ describes: Bool, _ at: SyntaxNode) {
+        let protocolType = given.originalDefinition
+        if !openedProtocols.insert(OpenedProtocolKey(protocolType, boxes, describes)) {
+            return
+        }
+
+        for conformer in conformingTypes(protocolType) {
+            guard let value = lower(conformer), !SilType.mentionsOpaque(value) else {
+                continue
+            }
+
+            if !genericTable(conformer, protocolType, at, describe: describes) {
+                continue
+            }
+
+            if describes {
+                describer(conformer, metadataType(conformer, value), at)
+            }
+
+            if boxes {
+                boxer(metadataType(conformer, value))
+            }
+        }
+    }
+
+    /// Boxes a value of a type code knows only by its metadata as an
+    /// existential ('opaque_box'): a function given the value and its
+    /// metadata that copies it into the box an existential keeps a value of
+    /// its type in (existentialBox). Made where the type is known, for each
+    /// type an opened call may erase a result of, and registered with the
+    /// runtime as a describer is, by the type of the metadata it is found by
+    /// — a '@flags' enum's its own.
+    fn boxer(_ described: SilType) {
+        if SilType.mentionsOpaque(described) || silModule.boxers[described.description] != none {
+            return
+        }
+
+        let value = FlagsType.stored(described)
+        let root = existentialBoxRoot()
+        let box = existentialBox(value)
+        let name = "$boxer$\(SilGen.sanitise(described.description))"
+        let opaque = OpaqueType("E")
+        let function = SilFunction(name, FunctionType([opaque, SilType.metadata], root))
+        function.parameterNames.append(contentsOf: ["$value", "$metadata.E"])
+        let block = function.addBlock()
+        let given = block.addArgument(opaque)
+        _ = block.addArgument(SilType.metadata)
+        let address = block.append(BuiltinInst("opaque_address", SilType.address(value), [given]))
+        let copy = block.append(LoadInst(address, value.isTrivial ? .Trivial : .Copy))
+        let made = block.append(AllocRefInst(box))
+        _ = block.append(StoreInst(copy, block.append(RefElementAddrInst(made, 0)), .Init))
+        let own = block.append(CopyValueInst(block.append(UpcastInst(made, root))))
+        _ = block.append(DestroyValueInst(made))
+        _ = block.append(ReturnInst(own))
+        _ = silModule.add(function)
+        silModule.boxers[described.description] = (type: described, function: name)
+    }
+
+    /// Casts to an existential in code that knows it only by its metadata
+    /// ('existential_cast'): a function given a box and where to put what
+    /// it holds, as the existential, if it is one. Made where the type is
+    /// known and handed to code compiled once, as a cast written there is
+    /// (existentialCast), and registered with the runtime as a describer
+    /// is.
+    fn caster(_ target: TypeSymbol, _ at: SyntaxNode) {
+        guard let existential = target as? ExistentialTypeSymbol, !existential.constraint.equals(core.error), let layout = lower(target) as? StructType,
+            !SilType.mentionsOpaque(layout), layoutProtocols[layout.name] != none, silModule.casters[layout.description] == none,
+            let cast = existentialCast(target, at), let optional = cast.type.result as? EnumType else {
+            return
+        }
+
+        let type = cast.type
+        let function = SilFunction("$caster$\(SilGen.sanitise(layout.description))", FunctionType([type.parameters[0], SilType.address(layout)], SilType.bool))
+        function.parameterNames.append(contentsOf: ["$box", "$into"])
+        let entry = function.addBlock()
+        let box = entry.addArgument(type.parameters[0])
+        let intoAddress = entry.addArgument(SilType.address(layout))
+        let castValue = entry.append(ApplyInst(entry.append(FunctionRefInst(cast.name, type)), optional, [box]))
+        let someBlock = function.addBlock()
+        let noneBlock = function.addBlock()
+        let payload = someBlock.addArgument(layout, guaranteed: true)
+        _ = entry.append(SwitchEnumInst(castValue, [(caseIndex: optional.caseIndex("Some"), target: someBlock)], noneBlock))
+        _ = someBlock.append(StoreInst(someBlock.append(CopyValueInst(payload)), intoAddress, .Init))
+        _ = someBlock.append(DestroyValueInst(castValue))
+        _ = someBlock.append(ReturnInst(someBlock.append(IntegerLiteralInst(SilType.bool, 1))))
+        _ = noneBlock.append(DestroyValueInst(castValue))
+        _ = noneBlock.append(ReturnInst(noneBlock.append(IntegerLiteralInst(SilType.bool, 0))))
+        _ = silModule.add(function)
+        silModule.casters[layout.description] = (type: layout, function: function.name)
+    }
+
+    /// A value of a type known only at run time is boxed as an existential:
+    /// in the box the program names the class of, where it does.
+    fn erasesAny() {
+        erasingAny = true
+    }
+
+    /// The module's optional of an opaque type named for a helper's own
+    /// parameter.
+    fn opaqueOptional(_ opaque: OpaqueType) -> EnumType {
+        let name = "Optional$\(SilGen.sanitise(opaque.description))"
+        if let existing = silModule.findType(name) as? EnumType {
+            return existing
+        }
+
+        let made = EnumType(name)
+        let payload: SilType? = opaque
+        made.cases.append((name: "Some", payload: payload))
+        made.cases.append((name: "None", payload: none))
+        return silModule.addType(made)
+    }
+
+    /// The metadata of an optional of a type known only by its own: what
+    /// makes it, compiled once.
+    fn optionalMetadata() -> (name: String, type: FunctionType) {
+        let name = "$metadata$optional"
+        let type = FunctionType([SilType.metadata], SilType.metadata)
+        if silModule.find(name) == none {
+            let function = SilFunction(name, type)
+            function.parameterNames.append("$metadata.E")
+            let block = function.addBlock()
+            _ = block.addArgument(SilType.metadata)
+            _ = block.append(ReturnInst(block.append(MetadataInst(opaqueOptional(OpaqueType("E"))))))
+            _ = silModule.add(function)
+        }
+
+        return (name: name, type: type)
+    }
+
+    /// What erases an optional of a type a call opened, or an array of its
+    /// values, to one of existentials (#297 stage 6): compiled once, given
+    /// where the optional is (which it takes) or the array, the type's
+    /// metadata and the existential's tables; each value is boxed by the
+    /// type's boxer.
+    fn manyEraser(_ erased: SilType, _ layout: StructType, _ tables: Int) -> (name: String, type: FunctionType) {
+        let opaque = OpaqueType("E")
+        let optional = erased as? EnumType
+        var source: SilType = ArrayType(opaque)
+        var family = "array"
+        if optional != none {
+            source = SilType.address(opaqueOptional(opaque))
+            family = "optional"
+        }
+
+        let name = "$erase$\(family)$\(SilGen.sanitise(layout.description))"
+        var parameterTypes: SilType[>..] = [source, SilType.metadata]
+        for _ in 0..<tables {
+            parameterTypes.append(SilType.witnessTable)
+        }
+
+        let type = FunctionType(parameterTypes, erased)
+        if silModule.find(name) != none {
+            return (name: name, type: type)
+        }
+
+        let function = SilFunction(name, type)
+        function.parameterNames.append(contentsOf: ["$value", "$metadata.E"])
+        for i in 0..<tables {
+            function.parameterNames.append("$table\(i)")
+        }
+
+        let entry = function.addBlock()
+        let value = entry.addArgument(source)
+        let metadata = entry.addArgument(SilType.metadata)
+        var given: SilValue[>..] = []
+        for _ in 0..<tables {
+            given.append(entry.addArgument(SilType.witnessTable))
+        }
+
+        fn boxed(_ block: SilBlock, _ owned: SilValue) -> SilValue {
+            let into = block.append(BuiltinInst("opaque_alloc", SilType.address(opaque), [metadata]))
+            _ = block.append(StoreInst(owned, into, .Init))
+            let box = block.append(BuiltinInst("opaque_box", existentialBoxRoot(), [into, metadata]))
+            var fields: SilValue[>..] = [box, metadata]
+            fields.append(contentsOf: given)
+            return block.append(StructInst(layout, fields))
+        }
+
+        if let optionalType = optional {
+            let taken = entry.append(LoadInst(value, .Take))
+            let someBlock = function.addBlock()
+            let noneBlock = function.addBlock()
+            let joined = function.addBlock()
+            let result = joined.addArgument(erased)
+            let payload = someBlock.addArgument(opaque, guaranteed: true)
+            _ = entry.append(SwitchEnumInst(taken, [(caseIndex: 0, target: someBlock)], noneBlock))
+            let existential = boxed(someBlock, someBlock.append(CopyValueInst(payload)))
+            _ = someBlock.append(DestroyValueInst(taken))
+            _ = someBlock.append(BranchInst(joined, [someBlock.append(EnumInst(optionalType, optionalType.caseIndex("Some"), existential))]))
+            _ = noneBlock.append(DestroyValueInst(taken))
+            _ = noneBlock.append(BranchInst(joined, [noneBlock.append(EnumInst(optionalType, optionalType.caseIndex("None"), none))]))
+            _ = joined.append(ReturnInst(result))
+        } else {
+            let made = entry.append(AllocStackInst(erased))
+            _ = entry.append(StoreInst(entry.append(BuiltinInst("array_empty", erased)), made, .Init))
+            let count = entry.append(BuiltinInst("array_count", SilType.int, [value]))
+            let header = function.addBlock()
+            let at = header.addArgument(SilType.int)
+            _ = entry.append(BranchInst(header, [entry.append(IntegerLiteralInst(SilType.int, 0))]))
+            let body = function.addBlock()
+            let end = function.addBlock()
+            _ = header.append(CondBranchInst(header.append(BuiltinInst("cmp_lt_Int", SilType.bool, [at, count])), body, [], end, []))
+            let existential = boxed(body, body.append(BuiltinInst("array_get", opaque, [value, at])))
+            _ = body.append(BuiltinInst("array_append", SilType.unit, [made, existential]))
+            _ = body.append(BranchInst(header, [body.append(BuiltinInst("add_Int", SilType.int, [at, body.append(IntegerLiteralInst(SilType.int, 1))]))]))
+            let result = end.append(LoadInst(made, .Take))
+            _ = end.append(DeallocStackInst(made))
+            _ = end.append(ReturnInst(result))
+        }
+
+        _ = silModule.add(function)
+        return (name: name, type: type)
+    }
+}
+
+extension FunctionLowering {
+    /// The metadata that sizes a buffer for a result of the type a call
+    /// opened, or an optional of one: what nothing here can keep otherwise.
+    /// None for any other result.
+    fn openedBufferMetadata(_ result: TypeSymbol) -> SilValue? {
+        if FunctionLowering.isOpenedHere(result) {
+            return metadataOf(result)
+        }
+
+        guard let optional = result as? OptionalTypeSymbol, FunctionLowering.isOpenedHere(optional.underlyingType), let metadata = metadataOf(optional.underlyingType) else {
+            return none
+        }
+
+        let made = generator.optionalMetadata()
+        return emit(ApplyInst(emit(FunctionRefInst(made.name, made.type)), SilType.metadata, [metadata]))
+    }
+
+    /// An optional of the opened type's value, in its buffer, or an array of
+    /// them, owned, as one of existentials.
+    fn erasedMany(_ value: SilValue, _ opened: TypeSymbol, _ erasure: BoundConversion) -> SilValue? {
+        var element: TypeSymbol? = none
+        var existential: TypeSymbol? = none
+        let target = sub(erasure.type)
+        if let from = opened as? OptionalTypeSymbol, let to = target as? OptionalTypeSymbol {
+            element = from.underlyingType
+            existential = to.underlyingType
+        } else if let from = opened as? ArrayTypeSymbol, let to = target as? ArrayTypeSymbol {
+            element = from.elementType
+            existential = to.elementType
+        }
+
+        guard let elementType = element, let existentialType = existential, let layout = lowerType(existentialType) as? StructType, let protocols = generator.tabledProtocols(layout),
+            let metadata = metadataOf(elementType), let erased = lowerType(erasure.type) else {
+            return missing(erasure, "'\(erasure.type.toDisplayString())' made from a type known only at run time")
+        }
+
+        let tables = erasedTables(elementType, protocols, metadata)
+        let eraser = generator.manyEraser(erased, layout, tables.count)
+        var passed = value
+        if value.type != eraser.type.parameters[0] {
+            passed = emit(BuiltinInst(value.type is AddressType ? "opaque_cast" : "opaque_borrow_as", eraser.type.parameters[0], [value]))
+        }
+
+        var arguments: SilValue[>..] = [passed, metadata]
+        arguments.append(contentsOf: tables)
+        let result = emit(ApplyInst(emit(FunctionRefInst(eraser.name, eraser.type)), eraser.type.result, arguments))
+        if value.type is AddressType {
+            _ = emit(BuiltinInst("opaque_free", SilType.unit, [value]))
+        } else {
+            destroy(value)
+        }
+
+        return result
+    }
+
+    /// What an optional or an array is of; any other type, itself.
+    static fn elementOf(_ type: TypeSymbol) -> TypeSymbol {
+        if let optional = type as? OptionalTypeSymbol {
+            return optional.underlyingType
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return array.elementType
+        }
+
+        return type
+    }
+
+    /// The tables of an opened type's conformances to an existential's
+    /// protocols: those the call has, or the registry's.
+    fn erasedTables(_ opened: TypeSymbol, _ protocols: NamedTypeSymbol[>..], _ metadata: SilValue) -> SilValue[>..] {
+        generator.erasingAny = generator.erasingAny || protocols.isEmpty
+        var tables: SilValue[>..] = []
+        for protocolType in protocols {
+            let definition = protocolType.originalDefinition
+            if let parameter = opened as? TypeParameterSymbol, let given = genericTables[GenericTableKey(parameter, definition)] {
+                tables.append(given)
+            } else {
+                tables.append(emit(BuiltinInst("witness_table_required:\(SilGen.qualifiedName(definition))", SilType.witnessTable, [metadata])))
+            }
+        }
+
+        return tables
+    }
+
+    /// The types a call opens Types as, each with the argument that opens
+    /// it.
+    static fn openedBy(_ call: BoundCall) -> (type: TypeParameterSymbol, source: BoundConversion)[>..] {
+        var opened: (type: TypeParameterSymbol, source: BoundConversion)[>..] = []
+        for argument in call.arguments {
+            if let source = argument as? BoundConversion, source.conversionKind == .Open, let metatype = source.type as? MetatypeTypeSymbol,
+                let type = metatype.instanceType as? TypeParameterSymbol, type.openedFrom != none {
+                opened.append((type: type, source: source))
+            }
+        }
+
+        return opened
+    }
+
+    /// The 'any P.Type' a static member is asked for through, opened; none
+    /// for any other use.
+    static fn openedReceiver(_ use: BoundExpression) -> BoundConversion? {
+        var receiver: BoundExpression? = none
+        if let call = use as? BoundCall {
+            receiver = call.receiver
+        } else if let access = use as? BoundFieldAccess {
+            receiver = access.receiver
+        }
+
+        if let through = receiver as? BoundConversion, through.conversionKind == .Open, let metatype = through.type as? MetatypeTypeSymbol,
+            let type = metatype.instanceType as? TypeParameterSymbol, type.openedFrom != none {
+            return through
+        }
+
+        return none
+    }
+
+    /// A static member used on an 'any P.Type': the type the value holds,
+    /// known here by its metadata and the registry's tables of its
+    /// conformances, as what the member is used on; a result of it erased as
+    /// 'openedCall''s is.
+    fn openedMetatypeUse(_ use: BoundExpression, _ through: BoundConversion, _ erasure: BoundConversion?) -> SilValue? {
+        locate(use.syntax)
+        let opened = (through.type as! MetatypeTypeSymbol).instanceType as! TypeParameterSymbol
+        var protocols: NamedTypeSymbol[>..] = []
+        for constraint in opened.constraints {
+            for part in CompositionTypeSymbol.partsOf(constraint) {
+                if let named = part as? NamedTypeSymbol {
+                    protocols.append(named.originalDefinition)
+                }
+            }
+        }
+
+        if let call = use as? BoundCall, !(call.function.containingSymbol is NamedTypeSymbol) {
+            if generator.openedShape(call.function) == none {
+                generator.cannotOpen(call.function, use.syntax)
+                failed = true
+                return none
+            }
+        } else {
+            generator.opening()
+        }
+
+        guard let metadata = expression(through.operand) else {
+            return none
+        }
+
+        let on = BoundTypeExpression(through.syntax, opened)
+        genericMetadata[opened] = metadata
+        defer {
+            _ = genericMetadata.remove(opened)
+            for protocolType in protocols {
+                _ = genericTables.remove(GenericTableKey(opened, protocolType))
+            }
+        }
+
+        var requirements: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[>..] = []
+        for protocolType in protocols {
+            requirements.append((parameter: opened, protocolType: protocolType))
+        }
+
+        let restore = generator.opaque(GenericShape([opened], requirements))
+        defer {
+            restore()
+        }
+
+        for protocolType in protocols {
+            var describes = false
+            if let described = use as? BoundCall {
+                describes = generator.describesValues(described.function)
+            }
+
+            generator.openedProtocol(protocolType, erasure != none, describes, use.syntax)
+            genericTables[GenericTableKey(opened, protocolType)] = requiredTable(opened, protocolType)
+        }
+
+        var rebuilt: BoundExpression = use
+        if let call = use as? BoundCall {
+            let made = BoundCall(call.syntax, on, call.function, call.arguments, type: call.type)
+            made.substitution = call.substitution
+            rebuilt = made
+        } else if let access = use as? BoundFieldAccess {
+            let made = BoundFieldAccess(access.syntax, on, access.field, type: access.type)
+            made.substitution = access.substitution
+            rebuilt = made
+        }
+
+        let outer = openingCall
+        openingCall = rebuilt as? BoundCall
+        let result = expression(rebuilt)
+        openingCall = outer
+        guard let erasing = erasure, let value = result, current != none else {
+            return result
+        }
+
+        let given = sub(use.type)
+        if given is OptionalTypeSymbol || given is ArrayTypeSymbol {
+            return erasedMany(value, given, erasing)
+        }
+
+        return erased(value, opened, erasing)
+    }
+
+    /// A call that opens a Type, its result erased to an existential when
+    /// 'erasure' says so: each opening argument's metadata, evaluated first,
+    /// then the tables of its conformances, asked of the registry; then the
+    /// call, to the callee compiled once, as unspecialised code makes one.
+    fn openedCall(_ call: BoundCall, _ erasure: BoundConversion?) -> SilValue? {
+        locate(call.syntax)
+        let opened = FunctionLowering.openedBy(call)
+        guard let shape = generator.openedShape(call.function) else {
+            generator.cannotOpen(call.function, call.syntax)
+            failed = true
+            return none
+        }
+
+        for each in opened {
+            guard let metadata = expression(each.source.operand) else {
+                return none
+            }
+
+            genericMetadata[each.type] = metadata
+        }
+
+        var tables: GenericTableKey[>..] = []
+        defer {
+            openingCall = none
+            for each in opened {
+                _ = genericMetadata.remove(each.type)
+            }
+
+            for key in tables {
+                _ = genericTables.remove(key)
+            }
+        }
+
+        var openedTypes: TypeParameterSymbol[>..] = []
+        for each in opened {
+            openedTypes.append(each.type)
+        }
+
+        let restore = generator.opaque(GenericShape(openedTypes, []))
+        defer {
+            restore()
+        }
+
+        for requirement in shape.requirements {
+            guard let type = call.substitution.lookup(requirement.parameter) as? TypeParameterSymbol, type.openedFrom != none else {
+                continue
+            }
+
+            generator.openedProtocol(requirement.protocolType, erasure != none, generator.describesValues(call.function), call.syntax)
+            genericTables[GenericTableKey(type, requirement.protocolType)] = requiredTable(type, requirement.protocolType)
+            tables.append(GenericTableKey(type, requirement.protocolType))
+        }
+
+        openingCall = call
+        let result = self.call(call)
+        openingCall = none
+        guard let erasing = erasure, let value = result, current != none else {
+            return result
+        }
+
+        let given = sub(call.type)
+        if given is OptionalTypeSymbol || given is ArrayTypeSymbol {
+            return erasedMany(value, given, erasing)
+        }
+
+        return erased(value, opened[0].type, erasing)
+    }
+
+    /// The registry's table of the opened type's conformance to the
+    /// protocol: a trap, naming both, when it has none. (The C#'s Required.)
+    fn requiredTable(_ opened: TypeParameterSymbol, _ protocolType: NamedTypeSymbol) -> SilValue {
+        let name = "witness_table_required:\(SilGen.qualifiedName(protocolType.originalDefinition))"
+        return emit(BuiltinInst(name, SilType.witnessTable, [genericMetadata[opened]!]))
+    }
+
+    /// A result of the opened type, in the buffer the call wrote it to, as
+    /// the existential of the type's protocols: boxed by its type's boxer
+    /// (which takes it, and lets the buffer go), with the type's metadata
+    /// and its tables.
+    fn erased(_ given: SilValue, _ opened: TypeSymbol, _ erasure: BoundConversion) -> SilValue? {
+        guard let layout = lowerType(erasure.type) as? StructType, let protocols = generator.tabledProtocols(layout), let metadata = metadataOf(opened) else {
+            return missing(erasure, "'\(erasure.type.toDisplayString())' made from a type known only at run time")
+        }
+
+        // A value, not yet in a buffer of its own (a requirement's result
+        // through an opened existential): moved into one.
+        var buffer = given
+        if let value = buffer.type as? OpaqueType {
+            let into = emit(BuiltinInst("opaque_alloc", SilType.address(value), [metadata]))
+            _ = emit(StoreInst(owned(buffer), into, .Init))
+            buffer = into
+        }
+
+        let box = emit(BuiltinInst("opaque_box", generator.existentialBoxRoot(), [buffer, metadata]))
+        let tables = erasedTables(opened, protocols, metadata)
+        var fields: SilValue[>..] = [box, metadata]
+        fields.append(contentsOf: tables)
+        return emit(StructInst(layout, fields))
+    }
+
+    /// The type parameters a call of generic code binds to existentials,
+    /// each with the one argument that gives it, when the call opens them
+    /// (#299, SE-0352). A type parameter is opened when it is constrained to
+    /// protocols, bound to 'any P' of protocols that are not generic, and
+    /// exactly one parameter, of exactly that type and taken by value or
+    /// 'inout' (changed in the box, first made the existential's own), names
+    /// it — so several, each from its own argument ('pair(a, b)' for
+    /// 'fn pair<A: P, B: Q>(_ a: A, _ b: B)') — and the result, if it names
+    /// it at all, is it (boxed again as the existential). Not opened: a type
+    /// parameter two parameters name (the two existentials may hold
+    /// different types), one a parameter names inside another type ('T?',
+    /// 'T[]', '(T) -> Int', which would need a value of that type made of
+    /// the opened one), one a result or an error names inside another type,
+    /// which cannot be erased — those calls run the callee's instance for
+    /// the existential, as before. The callee is compiled once. None when
+    /// none opens.
+    fn opensExistential(_ call: BoundCall) -> (parameter: TypeParameterSymbol, argument: Int)[>..]? {
+        let callee = call.function
+        if callee.typeParameters.isEmpty || call.arguments.count != callee.parameters.count || current == none {
+            return none
+        }
+
+        var opens: (parameter: TypeParameterSymbol, argument: Int)[>..] = []
+        for parameter in callee.typeParameters {
+            if parameter.constraints.isEmpty {
+                continue
+            }
+
+            guard let existential = call.substitution.lookup(parameter) as? ExistentialTypeSymbol else {
+                continue
+            }
+
+            let constraint = existential.constraint
+            if constraint.equals(core.error) {
+                continue
+            }
+
+            guard let protocols = SilGen.existentialProtocols(constraint), protocols.count > 0 else {
+                continue
+            }
+
+            if protocols.contains(where: { $0.isConstructed || !$0.typeParameters.isEmpty }) {
+                continue
+            }
+
+            if let thrown = callee.thrownType, SilGen.mentions(thrown, [parameter]) {
+                continue
+            }
+
+            let result = callee.returnType
+            if !result.equals(parameter) && SilGen.mentions(result, [parameter]) {
+                continue
+            }
+
+            if callee.sameTypeRequirements.contains(where: { SilGen.mentions($0.left, [parameter]) || SilGen.mentions($0.right, [parameter]) }) {
+                continue
+            }
+
+            var taking: Int[>..] = []
+            var other = false
+            for i in 0..<callee.parameters.count {
+                let type = callee.parameters[i].type
+                let modifier = callee.parameters[i].modifier
+                if type.equals(parameter) && (modifier == .None || modifier == .In || modifier == .InOut) && sub(call.arguments[i].type).equals(existential) {
+                    taking.append(i)
+                } else if SilGen.mentions(type, [parameter]) {
+                    other = true
+                }
+            }
+
+            if taking.count != 1 || other {
+                continue
+            }
+
+            opens.append((parameter: parameter, argument: taking[0]))
+        }
+
+        // Another type parameter's constraints naming an opened one
+        // ('U: Container, U.Item == T') would tie them: none opens then.
+        if opens.isEmpty {
+            return none
+        }
+
+        var openedParameters: TypeParameterSymbol[>..] = []
+        for each in opens {
+            openedParameters.append(each.parameter)
+        }
+
+        if callee.typeParameters.contains(where: { p in
+            p.constraints.contains(where: { SilGen.mentions($0, openedParameters) })
+        }) || generator.openedShape(callee) == none {
+            return none
+        }
+
+        return opens
+    }
+
+    /// A call that opens the existentials it gives generic code for its
+    /// type parameters (#299, SE-0352): each one's value, where its box
+    /// holds it, is its argument, of a type known here only by the metadata
+    /// the existential holds, conforming by its tables; the callee compiled
+    /// once is called as it is for a Type opened, and a result of one of the
+    /// types erased to its existential again, by the type's boxer. The
+    /// arguments are evaluated in their order.
+    fn openedExistentialCall(_ call: BoundCall, _ opens: (parameter: TypeParameterSymbol, argument: Int)[>..]) -> SilValue? {
+        var layouts: (parameter: TypeParameterSymbol, argument: Int, type: ExistentialTypeSymbol, protocols: NamedTypeSymbol[>..])[>..] = []
+        for each in opens {
+            let existentialType = call.substitution.lookup(each.parameter) as! ExistentialTypeSymbol
+            guard let layout = lowerType(existentialType) as? StructType, let protocols = generator.tabledProtocols(layout) else {
+                return missing(call, "opening '\(existentialType.toDisplayString())'")
+            }
+
+            layouts.append((parameter: each.parameter, argument: each.argument, type: existentialType, protocols: protocols))
+        }
+
+        let erasedFrom = layouts.firstIndex(where: { call.function.returnType.equals($0.parameter) }) ?? -1
+        for layout in layouts {
+            for protocolType in layout.protocols {
+                generator.openedProtocol(protocolType, erasedFrom >= 0, generator.describesValues(call.function), call.syntax)
+            }
+        }
+
+        // Each existential, held for the call, in the order of its argument.
+        var held: SilValue[>..] = []
+        var lentArguments: SilValue[>..] = []
+        var temporaryParameters: ParameterSymbol[>..] = []
+
+        // Those still held: the call ends an argument it was lent as it ends
+        // any temporary of its own.
+        fn endLent() {
+            var i = lentArguments.count - 1
+            while i >= 0 {
+                let each = lentArguments[i]
+                if temporaries.contains(each) {
+                    destroy(unhold(each))
+                }
+
+                i -= 1
+            }
+        }
+
+        // Those an inout parameter takes: each where the existential is.
+        var changed: Dictionary<Int, SilValue> = [:]
+        var borrows: SilValue[>..] = []
+        var openedTypes: TypeParameterSymbol[>..] = []
+        var givens: ParameterSymbol[>..] = []
+        var arguments = call.arguments
+        var callSubstitution = call.substitution
+        var requirements: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[>..] = []
+        defer {
+            openingCall = none
+            for given in givens {
+                _ = parameters.remove(given)
+            }
+
+            for temporary in temporaryParameters {
+                _ = parameters.remove(temporary)
+            }
+
+            for openedType in openedTypes {
+                _ = genericMetadata.remove(openedType)
+            }
+
+            for requirement in requirements {
+                _ = genericTables.remove(GenericTableKey(requirement.parameter, requirement.protocolType))
+            }
+        }
+
+        var evaluatedCount = 0
+        var ordered = layouts
+        ordered.sort(by: { a, b in a.argument < b.argument })
+        for layout in ordered {
+            let index = layout.argument
+
+            // The arguments before it are evaluated before it, as the call
+            // says, and lent to the call from here.
+            while evaluatedCount < index {
+                let at = evaluatedCount
+                evaluatedCount += 1
+                let before = call.arguments[at]
+                let declared = call.function.parameters[at]
+                let passable = (declared.modifier == .None || declared.modifier == .In) && !declared.isVariadic
+                if layouts.contains(where: { $0.argument == at }) || !passable || before is BoundLiteral || before is BoundClosure || before is BoundLocalAccess
+                    || before is BoundParameterAccess {
+                    continue
+                }
+
+                guard let value = expression(before) else {
+                    endLent()
+                    return none
+                }
+
+                lentArguments.append(hold(value))
+                let temporary = ParameterSymbol.synthetic("$before\(at)", symbol, before.type)
+                parameters[temporary] = value
+                temporaryParameters.append(temporary)
+                arguments[at] = BoundParameterAccess(before.syntax, temporary)
+            }
+
+            var protocolTypes: TypeSymbol[>..] = []
+            for protocolType in layout.protocols {
+                protocolTypes.append(protocolType)
+            }
+
+            let opened = TypeParameterSymbol.openedExistential(layout.parameter, protocolTypes)
+            let taken = call.function.parameters[index].modifier == .InOut
+            if taken {
+                guard let storage = address(call.arguments[index], &borrows) else {
+                    endAll(borrows)
+                    endLent()
+                    return none
+                }
+
+                changed[givens.count] = storage
+                held.append(storage)
+                genericMetadata[opened] = emit(LoadInst(emit(StructElementAddrInst(storage, 1))))
+                for i in 0..<layout.protocols.count {
+                    let definition = layout.protocols[i].originalDefinition
+                    genericTables[GenericTableKey(opened, definition)] = emit(LoadInst(emit(StructElementAddrInst(storage, SilGen.existentialTables + i))))
+                    requirements.append((parameter: opened, protocolType: definition))
+                }
+            } else {
+                guard let existential = expression(call.arguments[index]) else {
+                    endLent()
+                    return none
+                }
+
+                held.append(hold(existential))
+                lentArguments.append(existential)
+                genericMetadata[opened] = emit(StructExtractInst(existential, 1))
+                for i in 0..<layout.protocols.count {
+                    let definition = layout.protocols[i].originalDefinition
+                    genericTables[GenericTableKey(opened, definition)] = emit(StructExtractInst(existential, SilGen.existentialTables + i))
+                    requirements.append((parameter: opened, protocolType: definition))
+                }
+            }
+
+            let given = ParameterSymbol.synthetic("$opened\(givens.count)", symbol, opened, taken ? .InOut : .None)
+            givens.append(given)
+            openedTypes.append(opened)
+            arguments[index] = BoundParameterAccess(call.arguments[index].syntax, given)
+            callSubstitution = FunctionLowering.opening(callSubstitution, opened, layout.parameter)
+        }
+
+        let restore = generator.opaque(GenericShape(openedTypes, requirements))
+        defer {
+            restore()
+        }
+
+        // Each value where its box holds it, of the type it is opened as.
+        for i in 0..<givens.count {
+            let openedType = openedTypes[i]
+            if let at = changed[i] {
+                let projected = emit(StructElementAddrInst(at, 0))
+                parameters[givens[i]] = emit(BuiltinInst("box_project_unique", SilType.address(lowerType(openedType)!), [projected, genericMetadata[openedType]!]))
+            } else {
+                let box = emit(StructExtractInst(held[i], 0))
+                parameters[givens[i]] = emit(BuiltinInst("box_project", lowerType(openedType)!, [box, genericMetadata[openedType]!]))
+            }
+        }
+
+        var erasedResultType: TypeSymbol? = none
+        if erasedFrom >= 0 {
+            erasedResultType = callSubstitution.lookup(layouts[erasedFrom].parameter)
+        }
+
+        let rebuilt = BoundCall(call.syntax, call.receiver, call.function, arguments, type: erasedResultType ?? call.type)
+        rebuilt.substitution = callSubstitution
+        openingCall = rebuilt
+        let result = self.call(rebuilt)
+        openingCall = none
+        guard let value = result, current != none else {
+            endAll(borrows)
+            endLent()
+            return result
+        }
+
+        endAll(borrows)
+        var outcome: SilValue? = value
+        if let erasedType = erasedResultType {
+            outcome = erased(value, erasedType, BoundConversion(call.syntax, layouts[erasedFrom].type, call, .Existential))
+        }
+
+        endLent()
+        return outcome
+    }
+
+    /// Whether a member used on an existential of an instance of a generic
+    /// protocol, 'any Validator<Int>', is an extension's, no requirement:
+    /// code compiled once has no tables of such a protocol, so it runs the
+    /// member's instance whose Self is the existential, which its
+    /// requirements are called through.
+    fn isMemberOfInstance(_ existential: BoundExpression, _ member: Symbol, _ key: String) -> Bool {
+        guard let layout = lowerType(existential.type) as? StructType, generator.isExistentialLayout(layout), generator.tabledProtocols(layout) == none else {
+            return false
+        }
+
+        var ofExtension = false
+        if let container = member.containingSymbol {
+            if container is ExtensionSymbol {
+                ofExtension = true
+            } else if container is FieldSymbol || container is FunctionSymbol, let outer = container.containingSymbol, outer is ExtensionSymbol {
+                ofExtension = true
+            }
+        }
+
+        return ofExtension && !isRequirementOf(existential, key)
+    }
+
+    /// The instance of a generic protocol an existential's constraint says
+    /// it is of: 'Validator<Int>', for a member of Validator's. None for
+    /// none.
+    static fn instanceIn(_ constraint: TypeSymbol, _ protocolType: NamedTypeSymbol?) -> NamedTypeSymbol? {
+        guard let given = protocolType, given.typeKind == .Protocol else {
+            return none
+        }
+
+        let definition = given.originalDefinition
+        for part in CompositionTypeSymbol.partsOf(constraint) {
+            var found: NamedTypeSymbol? = none
+            if let named = part as? NamedTypeSymbol, named.originalDefinition === definition {
+                found = named
+            } else {
+                found = FunctionLowering.supertypeOf(part, definition)
+            }
+
+            if let instance = found, instance.isConstructed {
+                return instance
+            }
+        }
+
+        return none
+    }
+
+    /// The type a type derives from or conforms to of a definition, its
+    /// arguments as the type gives them: the C#'s TypeSymbol.SupertypeOf
+    /// (src/Sable.Symbols/TypeSymbol.cs:44). None when it has none.
+    static fn supertypeOf(_ type: TypeSymbol, _ definition: NamedTypeSymbol) -> NamedTypeSymbol? {
+        for supertype in Conversions.supertypes(type) {
+            if let named = supertype as? NamedTypeSymbol, named.originalDefinition === definition.originalDefinition {
+                return named
+            }
+        }
+
+        return none
+    }
+
+    /// Whether a member, by its key, is a requirement of an existential's
+    /// protocols, which its tables hold.
+    fn isRequirementOf(_ existential: BoundExpression, _ key: String) -> Bool {
+        guard let layout = lowerType(existential.type) as? StructType, generator.isExistentialLayout(layout) else {
+            return false
+        }
+
+        return generator.requirementOf(layout, key) != none
+    }
+
+    /// A call's substitution with the protocol's 'Self' bound to the type
+    /// an existential is opened as, and — through the existential erased —
+    /// its associated types read through that type again
+    /// ('Opened.Element').
+    static fn opening(_ substitution: TypeSubstitution, _ opened: TypeParameterSymbol, _ parameter: TypeParameterSymbol? = none) -> TypeSubstitution {
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for each in substitution.parameters {
+            map[each] = substitution.apply(each)
+        }
+
+        map[parameter ?? opened.openedFrom!] = opened
+        if parameter == none {
+            for associated in FunctionLowering.associatedOf(opened) {
+                map[associated] = DependentMemberTypeSymbol(opened, associated)
+            }
+        }
+
+        return TypeSubstitution(map)
+    }
+
+    /// The associated types of the protocol an existential is opened as
+    /// Self of, and of those it refines.
+    static fn associatedOf(_ opened: TypeParameterSymbol) -> TypeParameterSymbol[>..] {
+        var all: TypeParameterSymbol[>..] = []
+        var seen = Set<NamedTypeSymbol>()
+        fn visit(_ protocolType: NamedTypeSymbol) {
+            if !seen.insert(protocolType.originalDefinition) {
+                return
+            }
+
+            all.append(contentsOf: protocolType.originalDefinition.associatedTypes)
+            for refined in SilGen.bases(protocolType.originalDefinition) {
+                visit(refined)
+            }
+        }
+
+        if let from = opened.openedFrom, let protocolType = from.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol {
+            visit(protocolType)
+        }
+
+        return all
+    }
+
+    /// Whether a requirement's result or error is its protocol's 'Self' or
+    /// one of its associated types, which a call through an existential
+    /// gives back only by opening it and erasing the value again (#299,
+    /// SE-0352).
+    static fn opensForResult(_ member: Symbol, _ result: TypeSymbol, _ thrown: TypeSymbol?) -> Bool {
+        guard let protocolType = member.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol, let selfParameter = protocolType.selfTypeParameter else {
+            return false
+        }
+
+        var own: TypeParameterSymbol[>..] = [selfParameter]
+        own.append(contentsOf: FunctionLowering.associatedOf(TypeParameterSymbol.openedExistential(selfParameter, [protocolType])))
+        if SilGen.mentions(result, own) {
+            return true
+        }
+
+        if let error = thrown {
+            return SilGen.mentions(error, own)
+        }
+
+        return false
+    }
+
+    /// A member's type, of a protocol's 'Self' or associated type, read on
+    /// the type an existential is opened as.
+    static fn openedMember(_ member: Symbol, _ type: TypeSymbol, _ opened: TypeParameterSymbol, _ given: TypeSymbol) -> TypeSymbol {
+        if !FunctionLowering.opensForResult(member, type, none) {
+            return given
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        map[opened.openedFrom!] = opened
+        for associated in FunctionLowering.associatedOf(opened) {
+            map[associated] = DependentMemberTypeSymbol(opened, associated)
+        }
+
+        return TypeSubstitution(map).apply(type)
+    }
+
+    /// A member of an extension of a protocol, which is no requirement,
+    /// used on an existential (#299, SE-0352): the existential opened — its
+    /// value where its box holds it, of a type known here only by the
+    /// metadata it holds, which its tables say conforms — and the member,
+    /// compiled once, used on that value as on a type parameter's ('rebuild'
+    /// makes the use, given the value and the type). One that changes the
+    /// value is given its address, the box first made the existential's
+    /// own.
+    fn openedExistential(
+        _ receiver: BoundExpression,
+        _ member: Symbol,
+        _ changes: Bool,
+        _ at: BoundNode,
+        _ rebuild: (BoundExpression, TypeParameterSymbol) -> BoundExpression,
+        _ erasedTo: TypeSymbol? = none
+    ) -> SilValue? {
+        var declaring: NamedTypeSymbol? = none
+        if let extended = member.containingSymbol as? ExtensionSymbol {
+            declaring = extended.extendedType
+        } else if let field = member.containingSymbol as? FieldSymbol, let extended = field.containingSymbol as? ExtensionSymbol {
+            declaring = extended.extendedType
+        } else {
+            declaring = member.containingSymbol as? NamedTypeSymbol
+        }
+
+        guard let layout = lowerType(receiver.type) as? StructType, let protocols = generator.tabledProtocols(layout), let protocolType = declaring,
+            protocolType.typeKind == .Protocol, let selfParameter = protocolType.selfTypeParameter else {
+            return missing(at, "'\(member.name)' through '\(sub(receiver.type).toDisplayString())'")
+        }
+
+        // A specialised build compiles the member once from here on, as a
+        // call that opens a Type does.
+        if let function = member as? FunctionSymbol {
+            _ = generator.openedShape(function)
+        } else {
+            generator.opening()
+        }
+
+        // A result given back erased is boxed by its type's boxer, which
+        // every conformer of the protocols it is erased to needs.
+        var erasure: TypeSymbol? = none
+        if let to = erasedTo {
+            erasure = sub(to)
+        }
+
+        var erasedElement: TypeSymbol? = erasure
+        if let optionally = erasure as? OptionalTypeSymbol {
+            erasedElement = optionally.underlyingType
+        } else if let listed = erasure as? ArrayTypeSymbol {
+            erasedElement = listed.elementType
+        }
+
+        if let erasedExistential = erasedElement as? ExistentialTypeSymbol {
+            for each in SilGen.existentialProtocols(erasedExistential.constraint) ?? [] {
+                generator.openedProtocol(each, true, false, at.syntax)
+            }
+        }
+
+        var protocolTypes: TypeSymbol[>..] = []
+        for each in protocols {
+            protocolTypes.append(each)
+        }
+
+        let opened = TypeParameterSymbol.openedExistential(selfParameter, protocolTypes)
+        var borrows: SilValue[>..] = []
+        var existential: SilValue? = none
+        var metadata: SilValue? = none
+        var tables: SilValue[>..] = []
+        if !changes {
+            guard let borrowed = borrow(receiver) else {
+                return none
+            }
+
+            existential = borrowed
+            borrows.append(borrowed)
+            metadata = emit(StructExtractInst(borrowed, 1))
+            for i in 0..<protocols.count {
+                tables.append(emit(StructExtractInst(borrowed, SilGen.existentialTables + i)))
+            }
+        } else {
+            guard let storage = address(receiver, &borrows) else {
+                endAll(borrows)
+                return none
+            }
+
+            metadata = emit(LoadInst(emit(StructElementAddrInst(storage, 1))))
+            for i in 0..<protocols.count {
+                tables.append(emit(LoadInst(emit(StructElementAddrInst(storage, SilGen.existentialTables + i)))))
+            }
+
+            beginAccess(storage, modify: true, &borrows)
+            existential = storage
+        }
+
+        let existentialValue = existential!
+        let metadataValue = metadata!
+        genericMetadata[opened] = metadataValue
+        for i in 0..<protocols.count {
+            genericTables[GenericTableKey(opened, protocols[i].originalDefinition)] = tables[i]
+        }
+
+        defer {
+            _ = genericMetadata.remove(opened)
+            for protocolOf in protocols {
+                _ = genericTables.remove(GenericTableKey(opened, protocolOf.originalDefinition))
+            }
+        }
+
+        var requirements: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[>..] = []
+        for each in protocols {
+            requirements.append((parameter: opened, protocolType: each.originalDefinition))
+        }
+
+        let restore = generator.opaque(GenericShape([opened], requirements))
+        defer {
+            restore()
+        }
+
+        let opaque = lowerType(opened) as! OpaqueType
+        var held: SilValue = metadataValue
+        if changes {
+            let projected = emit(StructElementAddrInst(existentialValue, 0))
+            held = emit(BuiltinInst("box_project_unique", SilType.address(opaque), [projected, metadataValue]))
+        } else {
+            let box = emit(StructExtractInst(existentialValue, 0))
+            held = emit(BuiltinInst("box_project", opaque, [box, metadataValue]))
+        }
+
+        let parameter = ParameterSymbol.synthetic("self", symbol, opened, changes ? .InOut : .None)
+        parameters[parameter] = held
+        defer {
+            _ = parameters.remove(parameter)
+        }
+
+        let use = rebuild(BoundParameterAccess(at.syntax, parameter), opened)
+        var result = expression(use)
+
+        // A result of Self or of an associated type, erased to the
+        // existential the call gives (#299, SE-0352).
+        var opaqueResult = false
+        if let value = result {
+            if value.type is OpaqueType {
+                opaqueResult = true
+            } else if let pointer = value.type as? AddressType, pointer.pointee is OpaqueType {
+                opaqueResult = true
+            }
+        }
+
+        if let erasing = erasure, opaqueResult, let value = result, current != none {
+            result = erased(value, sub(use.type), BoundConversion(at.syntax, erasing, use, .Existential))
+        } else if let erasing = erasure, erasing is OptionalTypeSymbol || erasing is ArrayTypeSymbol, FunctionLowering.isOpenedHere(FunctionLowering.elementOf(sub(use.type))),
+            let value = result, current != none {
+            result = erasedMany(value, sub(use.type), BoundConversion(at.syntax, erasing, use, .Existential))
+        }
+
+        endAll(borrows)
+        return result
+    }
+}

@@ -1,0 +1,185 @@
+module Compiler.Syntax
+
+// src/Sable.Syntax/EmbeddedFiles.cs: what '#embed' puts in a program
+// (spec/SYNTAX.md §21, #496): a file's text, or the text of every file of
+// a directory a pattern matches, read as the program is compiled. A path
+// is relative to the directory of the file that embeds it, written with
+// '/'. The C#'s glob, a regular expression there, is matched by hand.
+//
+// TODO(#496): not ported: Fingerprint, which keys a build cache's entry by
+// what a file embeds (the port keeps no unit between builds yet).
+
+import Sable.IO
+import Sable.Text
+
+public struct EmbeddedFiles {
+    /// A file's text; or why it cannot be read, or is not UTF-8.
+    public static fn text(_ directory: String, _ path: String) -> (String?, String?) {
+        let full = EmbeddedFiles.resolve(directory, path)
+        if !File.exists(full) || Directory.exists(full) {
+            return (none, "there is no file '\(path)' to embed")
+        }
+
+        guard let bytes = try? File.readBytes(full) else {
+            return (none, "there is no file '\(path)' to embed")
+        }
+
+        return EmbeddedFiles.decode(bytes, path)
+    }
+
+    /// Every file under a directory whose path in it 'matching' matches
+    /// (every file when none), by its path in it, in ordinal order; or why
+    /// not, when the directory is not there or a file is not UTF-8.
+    ///
+    /// The pattern is a glob over the path in the directory: '*' is any run
+    /// of characters but '/', '?' one of them, and '**/' any number of
+    /// directories, none included.
+    public static fn directory(_ directory: String, _ path: String, _ matching: String?) -> ((path: String, text: String)[>..]?, String?) {
+        let full = EmbeddedFiles.resolve(directory, path)
+        if !Directory.exists(full) {
+            return (none, "there is no directory '\(path)' to embed")
+        }
+
+        var files: (path: String, text: String)[>..] = []
+        var found: String[>..] = []
+        do {
+            for try entry in try Directory.walk(full) {
+                if !entry.isDirectory {
+                    found.append("\(entry.path)")
+                }
+            }
+        } catch {
+            return (none, "there is no directory '\(path)' to embed")
+        }
+
+        var trimmed = path
+        while trimmed.hasSuffix("/") {
+            trimmed = trimmed.slice(from: 0, to: trimmed.count - 1)
+        }
+
+        for file in found {
+            let relative = (Path.relative(file, to: full) ?? file).replacing("\\", with: "/")
+            if let pattern = matching, !EmbeddedFiles.matches(pattern.utf8Bytes(), 0, relative.utf8Bytes(), 0) {
+                continue
+            }
+
+            guard let bytes = try? File.readBytes(file) else {
+                return (none, "'\(trimmed)/\(relative)' is not UTF-8 text")
+            }
+
+            let (text, error) = EmbeddedFiles.decode(bytes, trimmed + "/" + relative)
+            guard let decoded = text else {
+                return (none, error)
+            }
+
+            files.append((path: relative, text: decoded))
+        }
+
+        files.sort(by: { a, b in EmbeddedFiles.ordinalLess(a.path, b.path) })
+        return (files, none)
+    }
+
+    /// Whether 'a' sorts before 'b' as .NET's ordinal comparison has it: by
+    /// UTF-16 code units.
+    static fn ordinalLess(_ a: String, _ b: String) -> Bool {
+        var left: U16[>..] = []
+        for unit in a.utf16 {
+            left.append(unit)
+        }
+
+        var right: U16[>..] = []
+        for unit in b.utf16 {
+            right.append(unit)
+        }
+
+        var i = 0
+        while i < left.count && i < right.count {
+            if left[i] != right[i] {
+                return left[i] < right[i]
+            }
+
+            i += 1
+        }
+
+        return left.count < right.count
+    }
+
+    static fn resolve(_ directory: String, _ path: String) -> String {
+        return Path.normalized("\(FilePath(Path.join(directory, path)).absolute())")
+    }
+
+    static fn decode(_ bytes: U8[>..], _ path: String) -> (String?, String?) {
+        guard let text = try? String.fromUtf8(bytes) else {
+            return (none, "'\(path)' is not UTF-8 text")
+        }
+
+        // A byte order mark is no part of the text.
+        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            return (String.fromUtf8Lossy(bytes[3...]), none)
+        }
+
+        return (text, none)
+    }
+
+    /// Whether the glob from 'p' matches the path from 's', whole.
+    static fn matches(_ pattern: U8[>..], _ p: Int, _ path: U8[>..], _ s: Int) -> Bool {
+        if p == pattern.count {
+            return s == path.count
+        }
+
+        // '**/': any number of directories, none included.
+        if p + 2 < pattern.count && pattern[p] == 0x2A && pattern[p + 1] == 0x2A && pattern[p + 2] == 0x2F {
+            if EmbeddedFiles.matches(pattern, p + 3, path, s) {
+                return true
+            }
+
+            var i = s
+            while i < path.count {
+                if path[i] == 0x2F && EmbeddedFiles.matches(pattern, p + 3, path, i + 1) {
+                    return true
+                }
+
+                i += 1
+            }
+
+            return false
+        }
+
+        let c = pattern[p]
+        if c == 0x2A {
+            // Any run of characters but '/'.
+            var i = s
+            while true {
+                if EmbeddedFiles.matches(pattern, p + 1, path, i) {
+                    return true
+                }
+
+                if i == path.count || path[i] == 0x2F {
+                    return false
+                }
+
+                i += 1
+            }
+        }
+
+        if s == path.count {
+            return false
+        }
+
+        if c == 0x3F {
+            // One character but '/': a scalar's bytes.
+            if path[s] == 0x2F {
+                return false
+            }
+
+            var next = s + 1
+            while next < path.count && (path[next] & 0xC0) == 0x80 {
+                next += 1
+            }
+
+            return EmbeddedFiles.matches(pattern, p + 1, path, next)
+        }
+
+        return c == path[s] && EmbeddedFiles.matches(pattern, p + 1, path, s + 1)
+    }
+}

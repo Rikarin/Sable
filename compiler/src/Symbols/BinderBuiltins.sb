@@ -9,11 +9,6 @@ module Compiler.Symbols
 // (CheckLogTemplate, Binder.LogMessage.cs); a compound type written as an
 // expression (BindExpressionCore's TypeExpressionSyntax); and whether an
 // integer literal fits its type (CheckIntegerFits).
-//
-// TODO(#496):
-// - EmbeddedFiles (src/Sable.Syntax/EmbeddedFiles.cs) and the directory a
-//   file's text is in (SourceText.Directory): '#embed' checks its
-//   arguments, and is then bound to a BoundError, without a diagnostic.
 
 import Compiler.Syntax
 import Sable.Collections
@@ -87,12 +82,8 @@ extension Binder {
     /// '#embed("file")', a file's text as a 'String'; and
     /// '#embed(directory: "dir", matching: "*.sb")', every file of a
     /// directory as an array of '(path: String, text: String)' by path:
-    /// literals, read as the program is compiled.
-    ///
-    /// TODO(#496): EmbeddedFiles.Text and EmbeddedFiles.Directory
-    /// (src/Sable.Syntax/EmbeddedFiles.cs), and SourceText.Directory: what
-    /// is read is not, so the arguments are checked and the embed bound to
-    /// a BoundError, without a diagnostic.
+    /// literals, read as the program is compiled. A path is relative to the
+    /// directory of the file that embeds it ('SourceFile.directory').
     fn bindEmbed(_ syntax: BuiltinExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
         let node = syntax.node
         guard let list = syntax.argumentList else {
@@ -116,10 +107,41 @@ extension Binder {
             return failEmbed(node, list.node.span, "'#embed' takes a file, '#embed(\"file\")', or a directory and what of it, '#embed(directory: \"dir\", matching: \"*.txt\")'")
         }
 
-        // TODO(#496): the file or the directory read, as the C# reads them
-        // (EmbeddedFiles.Text, EmbeddedFiles.Directory).
-        _ = expectedType
-        return BoundError(node)
+        guard let directory = (compilation.treeOf(node) ?? scope.tree).directory else {
+            return failEmbed(node, node.span, "a file that is not on disk embeds nothing: there is no directory its paths are in")
+        }
+
+        if isFile {
+            let (text, error) = EmbeddedFiles.text(directory, values[0])
+            guard let found = text else {
+                return failEmbed(node, list.node.span, error ?? "")
+            }
+
+            let literal = BoundLiteral(node, core.string, .Token(.Text(found)))
+            record(node, literal)
+            return literal
+        }
+
+        let (files, problem) = EmbeddedFiles.directory(directory, values[0], values.count > 1 ? values[1] : none)
+        guard let embedded = files else {
+            return failEmbed(node, list.node.span, problem ?? "")
+        }
+
+        let names: String?[>..] = ["path", "text"]
+        let element = TupleTypeSymbol([core.string, core.string], names)
+        var elements: BoundExpression[>..] = []
+        for file in embedded {
+            elements.append(BoundTuple(node, element, [BoundLiteral(node, core.string, .Token(.Text(file.path))), BoundLiteral(node, core.string, .Token(.Text(file.text)))]))
+        }
+
+        var kind = ArrayKind.Fixed
+        if let expected = expectedType as? ArrayTypeSymbol {
+            kind = expected.arrayKind
+        }
+
+        let array = BoundArray(node, ArrayTypeSymbol(element, kind), elements)
+        record(node, array)
+        return array
     }
 
     fn failEmbed(_ node: SyntaxNode, _ span: TextSpan, _ message: String) -> BoundExpression {

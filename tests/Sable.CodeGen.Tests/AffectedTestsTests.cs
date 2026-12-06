@@ -138,6 +138,79 @@ public sealed class AffectedTestsTests {
         Assert.Contains(selection.Unmapped, static u => u.StartsWith("tests/expected.txt", StringComparison.Ordinal));
     }
 
+    /// <summary>
+    ///     A bench or a script under the package that no unit has is
+    ///     unmapped when it changes: it is there, so it is not a deleted
+    ///     source file whose module is unknown, and it selects nothing.
+    /// </summary>
+    [Fact]
+    public void ASourceFileNoUnitHasIsUnmappedNotGone() {
+        using var fixture = Repository();
+        var app = Path.Combine(fixture.Root, "app");
+        fixture.Write("app/benches/lexing/lexing.sb", "module LexingBench\n\nimport Lexer\n");
+        Git(app, "add", ".");
+        Git(app, "commit", "-q", "-m", "bench");
+        Edit(fixture, "benches/lexing/lexing.sb", "import Lexer", "import Lexer\nimport Parser");
+        var selection = Select(fixture);
+        Assert.Empty(Tests(selection));
+        Assert.Null(selection.Everything);
+        Assert.Contains(selection.Unmapped, static u => u.StartsWith("benches/lexing/lexing.sb", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    ///     A package that lists its modules keeps each in the directory of
+    ///     its name (the standard library's) or under src/ by the module its
+    ///     files declare (src/Lexing/ holding Lexer): either is the
+    ///     module's, and a change to it selects what depends on it.
+    /// </summary>
+    [Fact]
+    public void AListedModuleIsItsDirectoryOrItsFilesUnderSrc() {
+        using var fixture = new PackageFixture();
+        fixture.Package("app", "app", "0.1.0", "\n[modules]\nLexer = \"core\"\nParser = \"core\"\nFormat = \"extension\"\n",
+            ("src/Lexing/lexer.sb", "module Lexer\n\npublic fn lex() -> Int {\n    return 1\n}\n"),
+            ("src/Lexing/tokens.sb", "module Lexer\n\npublic fn tokens() -> Int {\n    return 2\n}\n"),
+            ("src/Parsing/parser.sb", "module Parser\n\nimport Lexer\n\npublic fn parse() -> Int {\n    return lex() + 1\n}\n"),
+            ("Format/format.sb", "module Format\n\npublic fn format() -> Int {\n    return 0\n}\n"),
+            ("tests/LexerTests.sb", Test("Lexer", "lex() == 1")),
+            ("tests/ParserTests.sb", Test("Parser", "parse() == 2")),
+            ("tests/FormatTests.sb", Test("Format", "format() == 0")));
+        var app = Path.Combine(fixture.Root, "app");
+        Git(app, "init", "-q", "-b", "main");
+        Git(app, "add", ".");
+        Git(app, "commit", "-q", "-m", "base");
+
+        Edit(fixture, "src/Lexing/tokens.sb", "return 2", "return 3 - 1");
+        var lexer = Select(fixture);
+        Assert.Null(lexer.Everything);
+        Assert.Equal(["LexerTests", "ParserTests"], Tests(lexer));
+        Git(app, "checkout", "-q", "--", ".");
+
+        Edit(fixture, "Format/format.sb", "return 0", "return 1 - 1");
+        Assert.Equal(["FormatTests"], Tests(Select(fixture)));
+    }
+
+    /// <summary>
+    ///     A test that imports App is not reached by a change to App.Geo,
+    ///     which 'import App' does not bring in scope; one that names
+    ///     App.Geo in full, or through an alias of App, is.
+    /// </summary>
+    [Fact]
+    public void AModuleUnderAnImportedOneIsReachedOnlyByNameOrAlias() {
+        using var fixture = new PackageFixture();
+        fixture.Package("app", "app", "0.1.0", "",
+            ("src/app.sb", "module App\n\npublic fn app() -> Int {\n    return 1\n}\n"),
+            ("src/geo.sb", "module App.Geo\n\npublic fn geo() -> Int {\n    return 2\n}\n"),
+            ("tests/AppTests.sb", Test("App", "app() == 1")),
+            ("tests/FullNameTests.sb", "module FullNameTests\n\nimport App\nimport Sable.Testing\n\n@test\nfn holds() {\n    expect(App.Geo.geo() == 2)\n}\n"),
+            ("tests/AliasTests.sb", "module AliasTests\n\nimport App as A\nimport Sable.Testing\n\n@test\nfn holds() {\n    expect(A.Geo.geo() == 2)\n}\n"));
+        var app = Path.Combine(fixture.Root, "app");
+        Git(app, "init", "-q", "-b", "main");
+        Git(app, "add", ".");
+        Git(app, "commit", "-q", "-m", "base");
+        Edit(fixture, "src/geo.sb", "return 2", "return 3 - 1");
+        Assert.Equal(["AliasTests", "FullNameTests"], Tests(Select(fixture)));
+    }
+
     /// <summary>A rename is both of its paths: the new is the module's file, the old the module that was there.</summary>
     [Fact]
     public void ARenameSelectsTheModuleByBothPaths() {

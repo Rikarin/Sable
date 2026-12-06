@@ -9,12 +9,14 @@ namespace Sable.Driver.Build;
 /// <param name="Modules">The modules its files declare.</param>
 /// <param name="Imports">The modules its files import, by the names written.</param>
 /// <param name="References">The dotted names its files write, any of which may start with a module's name.</param>
-public sealed record UnitFacts(IReadOnlySet<string> Modules, IReadOnlyCollection<string> Imports, IReadOnlyCollection<string> References) {
-    /// <summary>The modules a file declares and imports, read from its first lines.</summary>
-    public static (string? Module, IEnumerable<string> Imports) Of(SyntaxTree tree) =>
+/// <param name="Aliased">The imports written with <c>as</c>, whose alias reaches the modules under the one imported (<c>S.Math</c>).</param>
+public sealed record UnitFacts(IReadOnlySet<string> Modules, IReadOnlyCollection<string> Imports, IReadOnlyCollection<string> References, IReadOnlyCollection<string>? Aliased = null) {
+    /// <summary>The modules a file declares and imports, and the imports it gives an alias, read from its first lines.</summary>
+    public static (string? Module, IEnumerable<string> Imports, IEnumerable<string> Aliased) Of(SyntaxTree tree) =>
         tree.Root is CompilationUnitSyntax unit
-            ? (unit.Module is { } module ? Name(module.Name) : null, unit.Imports.Select(static i => Name(i.Name)))
-            : (null, []);
+            ? (unit.Module is { } module ? Name(module.Name) : null, unit.Imports.Select(static i => Name(i.Name)),
+                unit.Imports.Where(static i => i.Alias.Text.Length > 0).Select(static i => Name(i.Name)))
+            : (null, [], []);
 
     static string Name(SyntaxNode name) => string.Concat(name.DescendantTokens().Select(static t => t.Text));
 }
@@ -94,10 +96,18 @@ public static class UnitGraph {
                 Add(module);
             }
 
-            // An import names a module, or the start of one's name: an alias
-            // of 'Sable' reaches 'Sable.Math' as 'S.Math'.
+            // An import names a module, and that module alone: 'import App'
+            // does not bring 'App.Geo' in scope, and 'App.Geo.x' written
+            // in full is a reference, below. An alias reaches the modules
+            // under the one imported: 'import Sable as S' writes
+            // 'Sable.Math' as 'S.Math', which no reference shows.
+            var aliased = units[i].Aliased ?? [];
             foreach (var import in units[i].Imports) {
                 Add(import);
+                if (!aliased.Contains(import)) {
+                    continue;
+                }
+
                 foreach (var (module, _) in declaring) {
                     if (module.StartsWith(import + ".", StringComparison.Ordinal)) {
                         Add(module);

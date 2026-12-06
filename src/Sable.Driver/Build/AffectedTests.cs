@@ -53,7 +53,7 @@ public sealed record AffectedUnit(
 public sealed record AffectedScope(IReadOnlyList<AffectedUnit> Units, IReadOnlyList<PathPatterns> Inputs, IReadOnlyList<string> Packages);
 
 /// <summary>A file changed since the base, the systems it is built for (none: every one), and, for a source file now gone, the module it declared.</summary>
-public sealed record AffectedChange(string Path, IReadOnlyList<string> Platforms, string? GoneModule = null) {
+public sealed record AffectedChange(string Path, IReadOnlyList<string> Platforms, string? GoneModule = null, bool Gone = false) {
     public AffectedChange(string path) : this(path, []) {
     }
 }
@@ -199,9 +199,9 @@ public static class AffectedTests {
                 return [];
             }
 
-            // A source file no unit has was deleted (a new one is a unit's):
-            // what declares or uses its module is touched; with its module not
-            // known, the units of the files beside it.
+            // A deleted source file: what declares or uses its module is
+            // touched; with its module not known, the units of the files
+            // beside it.
             if (change.GoneModule is { } gone) {
                 for (var i = 0; i < all.Count; i++) {
                     var facts = all[i].Facts;
@@ -214,7 +214,7 @@ public static class AffectedTests {
                 return [..found.Order()];
             }
 
-            if (path.EndsWith(".sb", StringComparison.Ordinal)) {
+            if (change.Gone && path.EndsWith(".sb", StringComparison.Ordinal)) {
                 var beside = Parent(path);
                 for (var i = 0; i < all.Count; i++) {
                     if (all[i].Files.Any(f => Parent(f) == beside)) {
@@ -230,6 +230,8 @@ public static class AffectedTests {
                 return null;
             }
 
+            // A file still there that no unit has (a bench, a script, a
+            // document) is unmapped, a source file too.
             why = $"{path}: no unit has it, and no [tests] inputs or data name it";
             return [];
         }
@@ -270,16 +272,18 @@ public static class AffectedTests {
     public static (UnitFacts Facts, bool HasTests, bool HasExamples) Read(IEnumerable<SyntaxTree> trees, IEnumerable<string> modules) {
         var declared = new HashSet<string>(modules, StringComparer.Ordinal);
         var imports = new HashSet<string>(StringComparer.Ordinal);
+        var aliased = new HashSet<string>(StringComparer.Ordinal);
         var references = new HashSet<string>(StringComparer.Ordinal);
         var tests = false;
         var examples = false;
         foreach (var tree in trees) {
-            var (module, imported) = UnitFacts.Of(tree);
+            var (module, imported, aliases) = UnitFacts.Of(tree);
             if (module is not null) {
                 declared.Add(module);
             }
 
             imports.UnionWith(imported);
+            aliased.UnionWith(aliases);
             examples |= tree.Text.Text.Contains("```sable", StringComparison.Ordinal);
             var tokens = tree.Root.DescendantTokens().ToList();
             for (var i = 0; i < tokens.Count; i++) {
@@ -305,7 +309,7 @@ public static class AffectedTests {
             }
         }
 
-        return (new UnitFacts(declared, imports, references), tests, examples);
+        return (new UnitFacts(declared, imports, references, aliased), tests, examples);
     }
 
     /// <summary>

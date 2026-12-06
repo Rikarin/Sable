@@ -674,7 +674,8 @@ public static class IncrementalBuild {
                 return new UnitFacts(
                     declared.Select(static d => d.Module).OfType<string>().ToHashSet(StringComparer.Ordinal),
                     declared.SelectMany(static d => d.Imports).ToHashSet(StringComparer.Ordinal),
-                    faces[i].SelectMany(static f => f.References).ToHashSet(StringComparer.Ordinal));
+                    faces[i].SelectMany(static f => f.References).ToHashSet(StringComparer.Ordinal),
+                    declared.SelectMany(static d => d.Aliased).ToHashSet(StringComparer.Ordinal));
             }).ToList();
             var dependencies = UnitGraph.Dependencies(facts);
             var unitInterfaces = own.Select((u, i) => Hash(string.Join("\n", u.Trees.Select((t, j) => t.Text.FileName + "=" + faces[i][j].Fingerprint)))).ToList();

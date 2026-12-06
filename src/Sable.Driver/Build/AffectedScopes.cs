@@ -64,8 +64,8 @@ public static class AffectedScopes {
         }
 
         var (code, text, _) = GitSource.Run(root, ["show", $"{mergeBase}:{file}"]);
-        return code != 0 ? new(file)
-            : new(file, AffectedTests.Platforms(text), UnitFacts.Of(SyntaxTree.Parse(new SourceText(text, file), Pipeline.ParseOptionsFor(false))).Module);
+        return code != 0 ? new(file, [], null, Gone: true)
+            : new(file, AffectedTests.Platforms(text), UnitFacts.Of(SyntaxTree.Parse(new SourceText(text, file), Pipeline.ParseOptionsFor(false))).Module, Gone: true);
     }
 
     static string Git(string root, string[] arguments) {
@@ -103,19 +103,24 @@ public static class AffectedScopes {
                     DataOf(kind == AffectedKind.Program ? Path.GetFileName(owned!) : name));
             }
 
-            // The library: each module of a package of many in its directory,
-            // else the files under src/ by the module each declares.
-            if (package.Manifest.Modules.Count > 0) {
-                foreach (var (module, _) in package.Manifest.Modules) {
-                    var moduleDirectory = Path.Combine(package.Directory, module);
-                    if (Directory.Exists(moduleDirectory)) {
-                        units.Add(Unit(module, AffectedKind.Library, Sources(moduleDirectory), moduleDirectory, [module]));
-                    }
+            // The library: a listed module kept in the directory of its name
+            // (the standard library's lib/Sable.Text/) is that directory;
+            // the rest of its files, wherever the package keeps them (src/,
+            // or src/Text/ for a listed module that has no directory of its
+            // name), by the module each declares.
+            var kept = new List<string>();
+            foreach (var (module, _) in package.Manifest.Modules) {
+                var moduleDirectory = Path.Combine(package.Directory, module);
+                if (Directory.Exists(moduleDirectory)) {
+                    units.Add(Unit(module, AffectedKind.Library, Sources(moduleDirectory), moduleDirectory, [module]));
+                    kept.Add(Path.GetFullPath(moduleDirectory) + Path.DirectorySeparatorChar);
                 }
-            } else {
-                foreach (var (module, files) in ByModule(package.LibrarySources(), options)) {
-                    units.Add(Unit(module, AffectedKind.Library, files, null, []));
-                }
+            }
+
+            var rest = package.LibrarySources().Select(Path.GetFullPath)
+                .Where(f => !kept.Any(k => f.StartsWith(k, StringComparison.Ordinal))).ToList();
+            foreach (var (module, files) in ByModule(rest, options)) {
+                units.Add(Unit(module, AffectedKind.Library, files, null, []));
             }
 
             foreach (var bin in package.Bins.Where(static b => File.Exists(b.Path))) {

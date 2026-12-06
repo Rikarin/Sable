@@ -1,0 +1,585 @@
+module Compiler.SIL
+
+// src/Sable.SIL/SilGen.Globals.cs: the order globals are given their initial
+// values in. The C#'s local functions are closures over the walk's state, or
+// methods here where they recurse (Visit). Its OrderBy(Maybe).ThenBy(declared)
+// is a stable sort, kept stable by the place each need was found at.
+//
+// Not ported yet, each marked TODO(#496) where the C# has it:
+// - Another unit's member read as written (AsWritten, GetSpeculativeModel):
+//   the port's SemanticModel has no speculative model, so a member of a
+//   unit compiled elsewhere is read from the declarations the compilation
+//   has, with its file noted as read for the order.
+// - Compilation.GetWrittenBody is the declaring file's model's here, as in
+//   lowerBody (SilGenGlobals.sb).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Syntax
+import Sable.Collections
+import Sable.Text
+
+/// A global an initial value reads: through which functions, the first way
+/// found, and whether only a call that may go elsewhere reads it.
+struct GlobalNeed {
+    let global: FieldSymbol
+    let through: FunctionSymbol[>..]
+    let maybe: Bool
+
+    init(_ global: FieldSymbol, _ through: FunctionSymbol[>..], _ maybe: Bool) {
+        self.global = global
+        self.through = through
+        self.maybe = maybe
+    }
+}
+
+/// The globals some code names, and the functions it calls or names, in the
+/// order written; the members that may meet the protocol's properties read;
+/// and the closure literals it makes but does not call, whose bodies run
+/// only if what they are handed to calls them, maybe later.
+struct GlobalReferences {
+    let globals: FieldSymbol[>..]
+    let functions: FunctionSymbol[>..]
+    let maybe: FunctionSymbol[>..]
+    let closures: BoundClosure[>..]
+
+    init(_ globals: FieldSymbol[>..], _ functions: FunctionSymbol[>..], _ maybe: FunctionSymbol[>..], _ closures: BoundClosure[>..]) {
+        self.globals = globals
+        self.functions = functions
+        self.maybe = maybe
+        self.closures = closures
+    }
+}
+
+/// The state of ordering the globals: OrderGlobals' locals.
+final class GlobalOrdering {
+    var declared: Dictionary<FieldSymbol, Int> = [:]
+    var ordered: (field: FieldSymbol, name: String, model: SemanticModel)[>..] = []
+
+    /// False while being visited, true once placed.
+    var state: Dictionary<FieldSymbol, Bool> = [:]
+    var path: GlobalNeed[>..] = []
+    var reported: Set<FieldSymbol> = Set<FieldSymbol>()
+    var needs: Dictionary<FieldSymbol, GlobalNeed[>..]> = [:]
+
+    init() { }
+}
+
+extension SilGen {
+    /// The globals, in the order their initial values are stored: each after
+    /// the ones it reads, so that none reads one not yet set. The standard
+    /// library's come before the program's; globals that need nothing of
+    /// each other keep the order they were declared in. Two that need each
+    /// other, surely, are an error (S3411).
+    fn orderGlobals() -> (field: FieldSymbol, name: String, model: SemanticModel)[>..] {
+        let ordering = GlobalOrdering()
+        for i in 0..<globalFields.count {
+            ordering.declared[globalFields[i].field] = i
+        }
+
+        for library in [true, false] {
+            for i in 0..<globalFields.count {
+                if ordering.state[globalFields[i].field] == none && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(globalFields[i].model.tree)) == library {
+                    visitGlobal(i, ordering)
+                }
+            }
+        }
+
+        return ordering.ordered
+    }
+
+    fn globalNeeds(_ field: FieldSymbol, _ ordering: GlobalOrdering) -> GlobalNeed[>..] {
+        if let known = ordering.needs[field] {
+            return known
+        }
+
+        let found = globalsNeededBy(field, globalFields[ordering.declared[field]!].model)
+        var keyed: (need: GlobalNeed, maybe: Int, declared: Int, at: Int)[>..] = []
+        for i in 0..<found.count {
+            keyed.append((need: found[i], maybe: found[i].maybe ? 1 : 0, declared: ordering.declared[found[i].global]!, at: i))
+        }
+
+        keyed.sort(by: { a, b in
+            if a.maybe != b.maybe {
+                return a.maybe < b.maybe
+            }
+
+            if a.declared != b.declared {
+                return a.declared < b.declared
+            }
+
+            return a.at < b.at
+        })
+
+        var sorted: GlobalNeed[>..] = []
+        for entry in keyed {
+            sorted.append(entry.need)
+        }
+
+        ordering.needs[field] = sorted
+        return sorted
+    }
+
+    /// Whether one surely needs one still being visited, so that what only
+    /// may need it cannot come after it.
+    fn needsWhatIsVisited(_ field: FieldSymbol, _ ordering: GlobalOrdering) -> Bool {
+        var seen = Set<FieldSymbol>()
+        _ = seen.insert(field)
+        var pending: FieldSymbol[>..] = [field]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            for need in globalNeeds(next, ordering) {
+                if need.maybe {
+                    break
+                }
+
+                if let placed = ordering.state[need.global] {
+                    if !placed {
+                        return true
+                    }
+                } else if seen.insert(need.global) {
+                    pending.append(need.global)
+                }
+            }
+        }
+
+        return false
+    }
+
+    fn visitGlobal(_ index: Int, _ ordering: GlobalOrdering) {
+        let global = globalFields[index]
+        ordering.state[global.field] = false
+        for need in globalNeeds(global.field, ordering) {
+            if need.maybe && (ordering.state[need.global] != none || needsWhatIsVisited(need.global, ordering)) {
+                continue
+            }
+
+            ordering.path.append(GlobalNeed(global.field, need.through, need.maybe))
+            if let placed = ordering.state[need.global] {
+                if !placed {
+                    var cycle: GlobalNeed[>..] = []
+                    var started = false
+                    for step in ordering.path {
+                        if step.global === need.global {
+                            started = true
+                        }
+
+                        if started {
+                            cycle.append(step)
+                        }
+                    }
+
+                    if !cycle.contains(where: { $0.maybe }) {
+                        reportCycle(cycle, ordering)
+                    }
+                }
+            } else {
+                visitGlobal(ordering.declared[need.global]!, ordering)
+            }
+
+            _ = ordering.path.removeLast()
+        }
+
+        ordering.state[global.field] = true
+        ordering.ordered.append(global)
+    }
+
+    /// The globals a global's initial value reads, each with the functions
+    /// it reads it through, the first way found, and whether only a call
+    /// that may go elsewhere reads it.
+    fn globalsNeededBy(_ field: FieldSymbol, _ model: SemanticModel) -> GlobalNeed[>..] {
+        var needed: GlobalNeed[>..] = []
+        guard let initial = model.getFieldInitializer(field) else {
+            return needed
+        }
+
+        // Breadth first, so the way through functions each is named by is
+        // the shortest.
+        var seenGlobals = Set<FieldSymbol>()
+        var seenFunctions = Set<FunctionSymbol>()
+        var pending: (references: GlobalReferences, through: FunctionSymbol[>..])[>..] = []
+        var head = 0
+        var seenClosures = Set<BoundNode>()
+        var maybe: (function: FunctionSymbol, through: FunctionSymbol[>..])[>..] = []
+        var later: (closure: BoundClosure, through: FunctionSymbol[>..])[>..] = []
+        let direct: FunctionSymbol[>..] = []
+        pending.append((references: referencesOf([initial]), through: direct))
+        var certain = true
+        while head < pending.count || !maybe.isEmpty || !later.isEmpty {
+            // What may be called, once all that is has been followed.
+            for entry in maybe {
+                if seenFunctions.insert(entry.function) {
+                    var through = entry.through
+                    through.append(entry.function)
+                    pending.append((references: referencesOf(entry.function), through: through))
+                }
+            }
+
+            for entry in later {
+                if seenClosures.insert(entry.closure) {
+                    pending.append((references: referencesOf([entry.closure.body]), through: entry.through))
+                }
+            }
+
+            maybe = []
+            later = []
+            while head < pending.count {
+                let next = pending[head]
+                head += 1
+                for mayRun in next.references.maybe {
+                    maybe.append((function: mayRun, through: next.through))
+                }
+
+                for closure in next.references.closures {
+                    later.append((closure: closure, through: next.through))
+                }
+
+                for global in next.references.globals {
+                    if seenGlobals.insert(global) {
+                        needed.append(GlobalNeed(global, next.through, !certain))
+                    }
+                }
+
+                for function in next.references.functions {
+                    if seenFunctions.insert(function) {
+                        var through = next.through
+                        through.append(function)
+                        pending.append((references: referencesOf(function), through: through))
+                        for mayRun in self.mayRun(function, function.name, function.parameters.count) {
+                            maybe.append((function: mayRun, through: next.through))
+                        }
+                    }
+                }
+            }
+
+            certain = false
+        }
+
+        return needed
+    }
+
+    /// The functions a call of this one may run in its place: the members
+    /// types meet a requirement with, or override a method with.
+    fn mayRun(_ member: Symbol, _ name: String, _ parameters: Int) -> FunctionSymbol[>..] {
+        var requirement: NamedTypeSymbol? = none
+        if let called = member as? FunctionSymbol {
+            requirement = SilGen.requirementProtocol(called)
+        } else if let declaring = member.containingSymbol as? NamedTypeSymbol, declaring.typeKind == .Protocol {
+            requirement = declaring
+        }
+
+        var overridden: NamedTypeSymbol? = none
+        if requirement == none, let function = member as? FunctionSymbol, function.isOpen || function.isAbstract {
+            overridden = SilGen.owner(function)?.originalDefinition
+        }
+
+        if requirement == none {
+            guard let base = overridden, base.typeKind == .Class else {
+                return []
+            }
+        }
+
+        if typeMembers == none {
+            var gathered: Dictionary<String, FunctionSymbol[>..]> = [:]
+            for moduleSymbol in compilation.modules {
+                gatherTypeMembers(moduleSymbol.members, &gathered)
+            }
+
+            typeMembers = gathered
+        }
+
+        var named = name
+        if let field = member.containingSymbol as? FieldSymbol {
+            named = field.name
+        }
+
+        guard let candidates = typeMembers![named] else {
+            return []
+        }
+
+        var found: FunctionSymbol[>..] = []
+        for candidate in candidates {
+            guard candidate.parameters.count == parameters, let owner = SilGen.owner(candidate)?.originalDefinition else {
+                continue
+            }
+
+            if let wanted = requirement {
+                let conforms = Conversions.supertypes(owner).contains(where: { s in
+                    if let supertype = s as? NamedTypeSymbol {
+                        return supertype.originalDefinition === wanted.originalDefinition
+                    }
+
+                    return false
+                })
+
+                if conforms || Conversions.satisfies(owner, wanted) {
+                    found.append(candidate)
+                }
+            } else if let base = overridden, owner !== base, SilGen.supertypeOf(owner, base) != none {
+                found.append(candidate)
+            }
+        }
+
+        return found
+    }
+
+    fn gatherTypeMembers(_ members: Symbol[>..], _ gathered: inout Dictionary<String, FunctionSymbol[>..]>) {
+        for symbol in members {
+            guard let type = symbol as? NamedTypeSymbol else {
+                continue
+            }
+
+            gatherTypeMembers(type.members, &gathered)
+            if type.typeKind == .Protocol {
+                continue
+            }
+
+            for member in type.members {
+                var made: FunctionSymbol? = member as? FunctionSymbol
+                if let property = member as? FieldSymbol, property.isComputed {
+                    made = getterOf(property)
+                }
+
+                if let function = made {
+                    gathered[member.name, default: []].append(function)
+                }
+            }
+        }
+    }
+
+    /// What running a function reads and calls: what its body does, and for
+    /// an initialiser, what the initial values of its type's instance fields
+    /// do, as it stores them first. Worked out once for every global that
+    /// reaches it.
+    fn referencesOf(_ function: FunctionSymbol) -> GlobalReferences {
+        if let known = referencesForOrder[function] {
+            return known
+        }
+
+        var bodies: BoundNode[>..] = []
+        var syntax: SyntaxNode? = none
+        var model: SemanticModel? = none
+        if let declaration = declarationsBySymbol[function] {
+            syntax = declaration.declared
+            model = declaration.model
+        } else if !function.declarations.isEmpty, let found = modelOf(function.declarations[0]) {
+            syntax = function.declarations[0]
+            model = found
+        }
+
+        var body: BoundNode? = compilation.getDerivedBody(function)
+        if body == none, let known = model {
+            body = known.getWrittenBody(function)
+        }
+
+        if body == none {
+            body = compilation.getInheritedInitializerBody(function)
+        }
+
+        if body == none, let written = syntax, let known = model {
+            let asWritten = self.asWritten(written, known)
+            body = asWritten.model.getBoundNode(asWritten.syntax)
+        }
+
+        if let found = body {
+            bodies.append(found)
+        }
+
+        if function.functionKind == .Initializer, let owner = SilGen.owner(function) {
+            for member in owner.originalDefinition.members {
+                guard let instanceField = member as? FieldSymbol, !instanceField.isStatic, !instanceField.isComputed, !instanceField.declarations.isEmpty else {
+                    continue
+                }
+
+                let fieldSyntax = instanceField.declarations[0]
+                if let fieldModel = modelOf(fieldSyntax), let initial = self.asWritten(fieldSyntax, fieldModel).model.getFieldInitializer(instanceField) {
+                    bodies.append(initial)
+                }
+            }
+        }
+
+        let references = referencesOf(bodies)
+        referencesForOrder[function] = references
+        return references
+    }
+
+    /// A declaration, and the model to read its body with, as it is written.
+    /// Separately compiled, the unit that sets up the globals has the units
+    /// it does not compile from their interfaces; such a declaration is read
+    /// from its file as written (#522), and every other unit's file read is
+    /// noted, as what the order holds only while it is unchanged.
+    fn asWritten(_ syntax: SyntaxNode, _ model: SemanticModel) -> (syntax: SyntaxNode, model: SemanticModel) {
+        let tree = model.tree
+        guard let compiled = unit, !compiled.owns(tree) else {
+            return (syntax: syntax, model: bodyModel(model, syntax))
+        }
+
+        _ = compiled.readForOrder.insert(tree)
+        // TODO(#496): the member read from its file as written, bound over
+        // the declarations the compilation has (GetSpeculativeModel,
+        // src/Sable.SIL/SilGen.Globals.cs:283-310): the port's SemanticModel
+        // has no speculative model, so the member is read as declared.
+        return (syntax: syntax, model: bodyModel(model, syntax))
+    }
+
+    fn referencesOf(_ roots: BoundNode[>..]) -> GlobalReferences {
+        var globals: FieldSymbol[>..] = []
+        var functions: FunctionSymbol[>..] = []
+        var maybe: FunctionSymbol[>..] = []
+        var closures: BoundClosure[>..] = []
+
+        // Called in place, a closure literal's body runs with the code around
+        // it; so does an autoclosure's, as surely as the code reads it.
+        var calledInPlace = Set<BoundNode>()
+        var walk: BoundNode[>..] = []
+        var r = roots.count - 1
+        while r >= 0 {
+            walk.append(roots[r])
+            r -= 1
+        }
+
+        while !walk.isEmpty {
+            let node = walk.removeLast()
+            if let made = node as? BoundClosure, !made.isAutoclosure, !calledInPlace.contains(made) {
+                closures.append(made)
+                for capture in made.captures {
+                    if let captured = capture.initializer {
+                        walk.append(captured)
+                    }
+                }
+
+                continue
+            }
+
+            if let indirect = node as? BoundIndirectCall {
+                var callee = indirect.callee
+                while let conversion = callee as? BoundConversion {
+                    callee = conversion.operand
+                }
+
+                if let inPlace = callee as? BoundClosure {
+                    _ = calledInPlace.insert(inPlace)
+                }
+            }
+
+            let children = node.children
+            var c = children.count - 1
+            while c >= 0 {
+                walk.append(children[c])
+                c -= 1
+            }
+
+            if let access = node as? BoundFieldAccess {
+                if globalsByField[access.field] != none {
+                    globals.append(access.field)
+                } else if access.field.isComputed {
+                    // A computed property's getter runs where it is read.
+                    if let getter = getterOf(access.field) {
+                        functions.append(getter)
+                    }
+
+                    if let declaring = access.field.containingSymbol as? NamedTypeSymbol, declaring.typeKind == .Protocol {
+                        maybe.append(contentsOf: mayRun(access.field, access.field.name, 0))
+                    }
+                }
+            } else if let call = node as? BoundCall {
+                functions.append(call.function)
+            } else if let reference = node as? BoundFunctionReference {
+                functions.append(reference.function)
+            } else if let binary = node as? BoundBinaryOperator {
+                if let method = binary.method {
+                    functions.append(method)
+                }
+            } else if let unary = node as? BoundUnaryOperator {
+                if let method = unary.method {
+                    functions.append(method)
+                }
+            } else if let index = node as? BoundIndexAccess, let subscriptFunction = index.subscriptFunction {
+                functions.append(subscriptGetter(subscriptFunction) ?? subscriptFunction)
+            }
+        }
+
+        return GlobalReferences(globals, functions, maybe, closures)
+    }
+
+    /// Reports globals whose initial values need each other, once, at the
+    /// first of them; 'cycle' is each global with the functions it reads the
+    /// next one through, the last reading the first.
+    fn reportCycle(_ cycle: GlobalNeed[>..], _ ordering: GlobalOrdering) {
+        if cycle.isEmpty || cycle.contains(where: { ordering.reported.contains($0.global) }) {
+            return
+        }
+
+        for step in cycle {
+            _ = ordering.reported.insert(step.global)
+        }
+
+        var steps: String[>..] = []
+        for i in 0..<cycle.count {
+            steps.append(SilGen.reads(cycle[i].global, cycle[i].through, cycle[(i + 1) % cycle.count].global))
+        }
+
+        let first = cycle[0].global
+        var message = ""
+        if cycle.count == 1 {
+            message = "the initial value of '\(SilGen.globalName(first))' needs itself: \(steps[0])"
+        } else {
+            var names: String[>..] = []
+            for step in cycle {
+                names.append("'\(SilGen.globalName(step.global))'")
+            }
+
+            message = "the initial values of \(SilGen.both(names)) need each other, so none can be set first: \(SilGen.both(steps))"
+        }
+
+        guard !first.declarations.isEmpty, let model = modelOf(first.declarations[0]) else {
+            return
+        }
+
+        let syntax = first.declarations[0]
+        let before = diagnosticBag.items.count
+        diagnosticBag.error(.ERR_GlobalInitializationCycle, SilGen.identifierSpan(syntax, first) ?? syntax.span, message)
+        place(before, model.tree)
+    }
+
+    static fn globalName(_ field: FieldSymbol) -> String {
+        if let type = field.containingSymbol as? NamedTypeSymbol {
+            return "\(type.name).\(field.name)"
+        }
+
+        return field.name
+    }
+
+    static fn reads(_ reader: FieldSymbol, _ through: FunctionSymbol[>..], _ read: FieldSymbol) -> String {
+        if through.isEmpty {
+            return "'\(SilGen.globalName(reader))' reads '\(SilGen.globalName(read))'"
+        }
+
+        var called: String[>..] = []
+        for function in through {
+            called.append("'\(function.name)()'")
+        }
+
+        return "'\(SilGen.globalName(reader))' reads '\(SilGen.globalName(read))' through \(called.joined(separator: ", "))"
+    }
+
+    static fn both(_ items: String[>..]) -> String {
+        var leading: String[>..] = []
+        for i in 0..<(items.count - 1) {
+            leading.append(items[i])
+        }
+
+        return "\(leading.joined(separator: ", ")) and \(items[items.count - 1])"
+    }
+
+    /// Where a global's name is written in its declaration.
+    static fn identifierSpan(_ declaration: SyntaxNode, _ field: FieldSymbol) -> TextSpan? {
+        for token in declaration.descendantTokens() {
+            if token.kind == SableKind.IdentifierToken.raw && token.text == field.name {
+                return token.span
+            }
+        }
+
+        return none
+    }
+}

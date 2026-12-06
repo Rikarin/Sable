@@ -9,9 +9,7 @@ module Compiler.SIL
 //   (SilGenLower*.sb): a generator's parts (LowerGeneratorPart,
 //   SilGen.Generators.cs:311), an inherited initialiser's body
 //   (GetInheritedInitializerBody), what is compiled once (_unspecialised)
-//   and the move checker after it (MoveChecker, _sources). Nor does
-//   LowerGlobalLifetimes make the globals' initialisers, which need the
-//   globals' order besides (OrderGlobals, SilGen.Globals.cs:42).
+//   and the move checker after it (MoveChecker, _sources).
 // - The instances of a generic local function (Instance and the pending
 //   loop reading _localGenerics, which SilGenClosures.sb declares): only
 //   FunctionLowering declares one.
@@ -246,16 +244,81 @@ extension SilGen {
             return
         }
 
-        // TODO(#496): the globals in the order their initial values read
-        // each other (OrderGlobals, src/Sable.SIL/SilGen.Globals.cs:42),
-        // which a check orders too, and the initialisers lowered from them
-        // with FunctionLowering — '$globals.init', or each global's own for
-        // a session — and '$globals.deinit' after them
-        // (src/Sable.SIL/SilGen.cs:1213-1279), are not ported. When they
-        // are, a constant computed already reads as what it came to
-        // ('isWrittenConstant'), and '$globals.init' is lowered with
-        // 'writingGlobals' set (SilGenConstants.sb).
-        _ = initSymbol
+        guard let initFor = initSymbol, !patch else {
+            if checking {
+                _ = orderGlobals()
+            }
+
+            return
+        }
+
+        let ordered = orderGlobals()
+
+        // Lowered in the entry point's context: a function of no parameters.
+        let unit = FunctionType([], SilType.unit)
+        var statements: BoundStatement[>..] = []
+        for global in ordered {
+            if var initial = global.model.getFieldInitializer(global.field) {
+                let target = BoundFieldAccess(initial.syntax, none, global.field)
+                // A constant, computed already, reads as what it came to.
+                if isWrittenConstant(global.field) {
+                    initial = target
+                }
+
+                statements.append(BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial)))
+            }
+        }
+
+        // A session's globals are set up one at a time, as each is reached,
+        // and outlive the program: nothing destroys them at its end.
+        if lazyGlobals {
+            for global in globalFields {
+                guard let initial = global.model.getFieldInitializer(global.field) else {
+                    continue
+                }
+
+                let target = BoundFieldAccess(initial.syntax, none, global.field)
+                let assignment = BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial))
+                let own = SilFunction(SilGen.globalInitPrefix + global.name, unit)
+                FunctionLowering(self, initFor, own, textOf(global.model.tree), TypeSubstitution.empty).lower(BoundBlock(initial.syntax, [], [assignment]))
+                own.removeUnreachableBlocks()
+                makeImmortal(own, [global.field])
+                _ = silModule.add(own)
+            }
+
+            return
+        }
+
+        let source = textOf(globalFields[0].model.tree)
+        let syntax = globalFields[0].field.declarations[0]
+        let initFunction = SilFunction(SilGen.globalsInit, unit)
+        writingGlobals = true
+        FunctionLowering(self, initFor, initFunction, source, TypeSubstitution.empty).lower(BoundBlock(syntax, [], statements))
+        writingGlobals = false
+        initFunction.removeUnreachableBlocks()
+        var orderedFields: FieldSymbol[>..] = []
+        for global in ordered {
+            orderedFields.append(global.field)
+        }
+
+        makeImmortal(initFunction, orderedFields)
+        _ = silModule.add(initFunction)
+
+        let deinitFunction = SilFunction(SilGen.globalsDeinit, unit)
+        let entryBlock = deinitFunction.addBlock()
+        var i = ordered.count - 1
+        while i >= 0 {
+            let global = globalsByField[ordered[i].field]!
+            // An immortal global's objects are never released.
+            if !global.type.isTrivial && !ordered[i].field.isImmortal {
+                _ = entryBlock.append(DestroyAddrInst(entryBlock.append(GlobalAddrInst(global.name, global.type))))
+            }
+
+            i -= 1
+        }
+
+        _ = entryBlock.append(ReturnInst(none))
+        _ = silModule.add(deinitFunction)
     }
 
     /// The body of a function, lowered as a function of the module named

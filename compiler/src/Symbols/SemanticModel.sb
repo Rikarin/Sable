@@ -4,8 +4,7 @@ module Compiler.Symbols
 // binding them reports. What 'sable dump bound' reads (GetBoundRoots).
 //
 // TODO(#496): what is not here yet, each where the C# has it:
-// the comptime blocks lowering runs (RecordComptime, GetComptimeBlocks),
-// and the questions the tooling asks (GetSymbolOf of an expression, data
+// the questions the tooling asks (GetSymbolOf of an expression, data
 // and control flow).
 
 import Compiler.Syntax
@@ -48,6 +47,14 @@ public final class SemanticModel {
     /// The bodies the compiler wrote: a lazy or observed property's getter
     /// and setter, and a '@logMessage' function's.
     var writtenBodies: Dictionary<FunctionSymbol, BoundBlock> = [:]
+
+    /// The comptime blocks of the file's bodies and declarations, each as a
+    /// function of its own with its body (getComptimeBlocks).
+    var comptime: Dictionary<SyntaxNode, (function: FunctionSymbol, body: BoundBlock)> = [:]
+
+    /// Each constant's value as a function of no parameters
+    /// (getConstantFunction).
+    var constantFunctions: Dictionary<FieldSymbol, FunctionSymbol> = [:]
 
     public init(_ compilation: Compilation, _ tree: SourceFile) {
         self.compilation = compilation
@@ -368,7 +375,51 @@ public final class SemanticModel {
         // What runs in the compiler: a const fn's body, a comptime block.
         if let made = bound[declaration] {
             diagnostics.append(contentsOf: CompileTimeRules.checkBody(made, function))
+            recordComptime(made, function)
         }
+    }
+
+    /// Each 'comptime' block in a body, as a function of its own: it runs as
+    /// the program is compiled, apart from the function it is written in.
+    fn recordComptime(_ node: BoundNode, _ function: FunctionSymbol) {
+        if let block = node as? BoundScopedBlock, block.scopeKind == .Comptime {
+            comptime[block.syntax] = (function: comptimeFunction(block.syntax, function.containingSymbol!), body: block.body)
+            return
+        }
+
+        for child in node.children {
+            recordComptime(child, function)
+        }
+    }
+
+    fn comptimeFunction(_ syntax: SyntaxNode, _ owner: Symbol) -> FunctionSymbol {
+        let function = FunctionSymbol("comptime", owner, syntax, .Private, .Ordinary)
+        function.isStatic = owner is NamedTypeSymbol
+        function.isConst = true
+        let void = compilation.core.void
+        function.returnTypeResolver = { void }
+        return function
+    }
+
+    /// The file's comptime blocks, in the order they are written, with
+    /// their bodies: each a function of no parameters, with its body, that
+    /// lowering runs while the program is compiled.
+    public fn getComptimeBlocks() -> (syntax: SyntaxNode, function: FunctionSymbol, body: BoundBlock)[>..] {
+        ensureBound()
+        var blocks: (syntax: SyntaxNode, function: FunctionSymbol, body: BoundBlock)[>..] = []
+        for (syntax, made) in comptime {
+            blocks.append((syntax: syntax, function: made.function, body: made.body))
+        }
+
+        blocks.sort(by: { a, b in a.syntax.span.start < b.syntax.span.start })
+        return blocks
+    }
+
+    /// A constant's value as a function of no parameters, for lowering to
+    /// compute it with while the program is compiled.
+    public fn getConstantFunction(_ constant: FieldSymbol) -> FunctionSymbol? {
+        ensureBound()
+        return constantFunctions[constant]
     }
 
     fn bindSubscript(_ declaration: SubscriptDeclarationSyntax, _ scope: FileScope) {
@@ -589,6 +640,13 @@ public final class SemanticModel {
                 diagnostics.append(contentsOf: ConstantFolding.check(value, compilation.core))
             }
         }
+
+        let function = FunctionSymbol(constant.name, constant.containingSymbol!, declaration.node, .Private, .Ordinary)
+        function.isStatic = true
+        function.isConst = true
+        let void = compilation.core.void
+        function.returnTypeResolver = { void }
+        constantFunctions[constant] = function
     }
 
     fn bindComptime(_ declaration: ComptimeDeclarationSyntax, _ scope: FileScope) {
@@ -598,14 +656,11 @@ public final class SemanticModel {
             owner = type
         }
 
-        let function = FunctionSymbol("comptime", owner, declaration.node, .Private, .Ordinary)
-        function.isStatic = owner is NamedTypeSymbol
-        function.isConst = true
-        let void = compilation.core.void
-        function.returnTypeResolver = { void }
+        let function = comptimeFunction(declaration.node, owner)
         let binder = Binder(compilation, scope, function)
         let body = binder.bindFunctionBody(function, declaration.body)
         bound[declaration.node] = body
+        comptime[declaration.node] = (function: function, body: body)
         collect(binder)
         diagnostics.append(contentsOf: CompileTimeRules.checkComptime(body))
     }

@@ -19,7 +19,13 @@ module Main
 //
 // makes edits all over each file and reparses it incrementally after each,
 // and says where the tree or the diagnostics differ from a full parse's.
+//
+//     sable dump sil <file.sb> [--each-pass]
+//
+// the SIL the program lowers to at -O0, as the C# compiler's 'sable dump
+// sil' writes it: after the passes, or after lowering and after each pass.
 
+import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
@@ -36,6 +42,7 @@ fn main() -> Int {
     let layer = arguments[1]
     var inputs: String[>..] = []
     var optimise = false
+    var eachPass = false
     var i = 2
     while i < arguments.count {
         let argument = arguments[i]
@@ -43,6 +50,8 @@ fn main() -> Int {
             optimise = true
         } else if argument == "-O0" {
             optimise = false
+        } else if argument == "--each-pass" && layer == "sil" {
+            eachPass = true
         } else if argument.hasPrefix("-") {
             return usage()
         } else if Directory.exists(argument) {
@@ -124,6 +133,14 @@ fn main() -> Int {
             }
 
             output.append(bound(input, options))
+        }
+    } else if layer == "sil" && inputs.count == 1 && !optimise {
+        let (text, failed) = sil(inputs[0], options, eachPass)
+        output.append(text)
+        if failed {
+            var stdout = StandardOutput()
+            stdout.write(output.build())
+            return 1
         }
     } else {
         return usage()
@@ -220,6 +237,71 @@ fn bound(_ path: String, _ options: ParseOptions) -> String {
     return output.build()
 }
 
+/// The program lowered to SIL at -O0 (src/Sable.Driver/Pipeline.cs,
+/// CompileChecked): the standard library lowered only where the program
+/// reaches it, verified, its unreachable functions gone, then the passes
+/// -O0 runs. With 'eachPass', the module after lowering and after each
+/// pass; else after the last. The errors go to standard error.
+///
+/// TODO(#496): the library's generators (LibraryGenerators.Expand), the
+/// diagnostics of binding checked before lowering, and the library check
+/// that decides what is lowered on demand (Library.CheckFor): the
+/// library's files are taken to check cleanly, as they do in the C#
+/// compiler's second build, which its dump writes.
+fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool) -> (String, Bool) {
+    let text = Library.source(path)
+    let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options))
+    var files: SourceFile[>..] = [tree]
+    files.append(contentsOf: Library.forProgram(files, options))
+    let compilation = Compilation(files, options)
+    let output = TextBuilder()
+    var errors = StandardError()
+    let (silModule, diagnostics) = SilGen.lowerByFile(compilation, onDemand: { $0 !== tree })
+    var failed = false
+    for placed in diagnostics {
+        let diagnostic = placed.diagnostic
+        if diagnostic.severity == .Error {
+            errors.write("\(diagnostic.id): \(diagnostic.message)\n")
+            failed = true
+        }
+    }
+
+    if failed {
+        return ("", true)
+    }
+
+    let problems = SilVerifier.verify(silModule)
+    if !problems.isEmpty {
+        for problem in problems {
+            errors.write("internal error: SIL verification failed: \(problem)\n")
+        }
+
+        return ("", true)
+    }
+
+    SilPassManager.removeUnreachable(silModule)
+    if eachPass {
+        output.append("// after lowering\n")
+        output.append(SilPrinter.print(silModule))
+    }
+
+    do {
+        try SilPassManager.run(silModule, SilPassManager.forLevel("0"), eachPass ? { passName, passed in
+            output.append("// after \(passName)\n")
+            output.append(SilPrinter.print(passed))
+        } : none)
+    } catch {
+        errors.write("internal error: \(error)\n")
+        return (output.build(), true)
+    }
+
+    if !eachPass {
+        output.append(SilPrinter.print(silModule))
+    }
+
+    return (output.build(), false)
+}
+
 /// The diagnostics in the order 'sable dump' writes them: by place, then
 /// by id and message.
 fn writeDiagnostics(_ output: TextBuilder, _ found: SableDiagnostic[>..], _ text: String) {
@@ -277,7 +359,7 @@ fn hostArch() -> String {
 }
 
 fn usage() -> Int {
-    printFailure("usage: sable dump tokens|tree|symbols|bound|reparse <file.sb|directory>... [-O]")
+    printFailure("usage: sable dump tokens|tree|symbols|bound|reparse <file.sb|directory>... [-O] | sable dump sil <file.sb> [--each-pass]")
     return 2
 }
 

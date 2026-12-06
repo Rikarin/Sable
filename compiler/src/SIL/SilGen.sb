@@ -542,9 +542,9 @@ public final class SilGen {
                 }
             }
 
-            addStructural(.Array, SilGen.qualifiedName(arrayProtocol.proto), requirements)
+            addStructural(.Array, SilGen.qualifiedName(arrayProtocol.protocolType), requirements)
             if arrayProtocol.carrier.extendedArray!.arrayKind == .Slice {
-                addStructural(.Slice, SilGen.qualifiedName(arrayProtocol.proto), requirements)
+                addStructural(.Slice, SilGen.qualifiedName(arrayProtocol.protocolType), requirements)
             }
         }
 
@@ -584,8 +584,8 @@ public final class SilGen {
     /// The protocols array extensions make arrays conform to, with the
     /// extension: those of every array whose element meets what the
     /// extension asks, 'extension<E: Hashable> E[:]: Hashable'.
-    fn arrayProtocols() -> (proto: NamedTypeSymbol, carrier: NamedTypeSymbol)[>..] {
-        var found: (proto: NamedTypeSymbol, carrier: NamedTypeSymbol)[>..] = []
+    fn arrayProtocols() -> (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol)[>..] {
+        var found: (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol)[>..] = []
         for carrier in compilation.arrayCarriers {
             guard let extended = carrier.extendedArray, let element = extended.elementType as? TypeParameterSymbol, carrier.typeParameters.count == 1,
                 element === carrier.typeParameters[0] else {
@@ -624,7 +624,7 @@ public final class SilGen {
 
             for proto in SilGen.protocolClosure(roots) {
                 if proto.typeParameters.isEmpty {
-                    found.append((proto: proto, carrier: carrier))
+                    found.append((protocolType: proto, carrier: carrier))
                 }
             }
         }
@@ -1443,6 +1443,48 @@ public final class SilGen {
     /// For a library's unit, the generic functions of its files it compiled
     /// once: each defined here for every unit linked with it, and recorded
     /// for its interface (SilUnitInfo.generics).
+    /// A function a library keeps copied for each type because it works on
+    /// vectors of them, whose layout is the point: made here for every
+    /// type there is one of, each SIMD scalar, as no other type can be
+    /// given to it (SilUnitInfo.prepared).
+    fn prepare(_ symbol: FunctionSymbol, _ at: SyntaxNode) {
+        let parameters = SilGen.typeParametersOf(symbol)
+        guard symbol.hasBody, let info = silModule.unit, parameters.count == 1, !parameters[0].isValue else {
+            return
+        }
+
+        let parameter = parameters[0]
+        var found: NamedTypeSymbol? = none
+        for constraint in parameter.constraints {
+            for part in CompositionTypeSymbol.partsOf(constraint) {
+                if found == none, let named = part as? NamedTypeSymbol, named.name == "SIMDScalar", let owner = named.containingSymbol as? ModuleSymbol,
+                    owner.name == "Sable.Core" {
+                    found = named
+                }
+            }
+        }
+
+        guard let scalar = found else {
+            return
+        }
+
+        for conformer in conformingTypes(scalar) {
+            var meets = true
+            for constraint in parameter.constraints {
+                for part in CompositionTypeSymbol.partsOf(constraint) {
+                    if !Conversions.satisfies(conformer, part) {
+                        meets = false
+                    }
+                }
+            }
+
+            if meets, let made = instance(symbol, TypeSubstitution([parameter: conformer as TypeSymbol]), at) {
+                _ = info.prepared.insert(made.name)
+                _ = info.owned.insert(made.name)
+            }
+        }
+    }
+
     fn recordGenerics(_ info: SilUnitInfo) {
         guard let owner = unit, owner.compilesGenerics else {
             return

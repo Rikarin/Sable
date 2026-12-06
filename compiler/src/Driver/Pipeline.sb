@@ -1,0 +1,141 @@
+module Main
+
+// src/Sable.Driver/Pipeline.cs, Compile: a program's files checked, lowered
+// to SIL and through the passes -O0 runs, then to LLVM IR.
+//
+// TODO(#496): not ported: the library's own bodies checked where the
+// program reaches into it (Library.CheckFor gives no check: the library's
+// files are taken to check cleanly); -O1 and above, whose passes are not
+// ported; debug information; '--deny-reflection', exclusivity and overflow
+// checks turned off, ARC checks, call profiles and a library's build (no
+// entry point); errors written as the C#'s 'Report' writes them, with the
+// file, the line and the source (here 'id: message').
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+struct Pipeline {
+    /// The program lowered to SIL at -O0: the standard library lowered only
+    /// where the program reaches it, verified, its unreachable functions
+    /// gone, then the passes -O0 runs. The first file is where the entry
+    /// point is looked for. With 'eachPass', the module after lowering and
+    /// after each pass; else after the last, unless not 'printing'. The
+    /// module too, when it compiled. The errors go to standard error.
+    static fn compile(_ given: SourceFile[>..], _ eachPass: Bool, printing: Bool = true) -> (String, SilModule?, Bool) {
+        let options = given[0].options
+        let output = TextBuilder()
+        var errors = StandardError()
+        // What the library's generators write for it is compiled with it
+        // (Pipeline.Compile).
+        let (program, reported, _) = LibraryGenerators.expand(given)
+        if !reported.isEmpty {
+            for error in reported {
+                errors.write("\(error)\n")
+            }
+
+            return ("", none, true)
+        }
+
+        var files = program
+        files.append(contentsOf: Library.forProgram(program, options))
+        let compilation = Compilation(files, options)
+        var failed = false
+        // The program's bodies, and every signature, bound and checked, as
+        // the C#'s asking for every diagnostic binds them
+        // (GetAllDiagnosticsByFile, the library's bodies left out): what an
+        // extension conforms a type to is known only then.
+        var checked: SableDiagnostic[>..] = []
+        for file in program {
+            checked.append(contentsOf: compilation.getSemanticModel(file).getDiagnostics())
+        }
+
+        checked.append(contentsOf: compilation.getDiagnostics())
+        for diagnostic in checked {
+            if diagnostic.severity == .Error {
+                errors.write("\(diagnostic.id): \(diagnostic.message)\n")
+                failed = true
+            }
+        }
+
+        if failed {
+            return ("", none, true)
+        }
+
+        // A program that reaches into the library (Library.CheckFor gives no
+        // check) has it lowered whole, its unreachable functions dropped
+        // after; any other only where the program reaches it.
+        let onDemand: ((SourceFile) -> Bool)? = compilation.reachesIntoLibrary(program) ? none : { file in
+            !program.contains(where: { $0 === file })
+        }
+
+        let (silModule, diagnostics) = SilGen.lowerByFile(compilation, onDemand: onDemand)
+        for placed in diagnostics {
+            let diagnostic = placed.diagnostic
+            if diagnostic.severity == .Error {
+                errors.write("\(diagnostic.id): \(diagnostic.message)\n")
+                failed = true
+            }
+        }
+
+        if failed {
+            return ("", none, true)
+        }
+
+        let problems = SilVerifier.verify(silModule)
+        if !problems.isEmpty {
+            for problem in problems {
+                errors.write("internal error: SIL verification failed: \(problem)\n")
+            }
+
+            return ("", none, true)
+        }
+
+        if silModule.entryPoint == none {
+            errors.write("error: no entry point: mark a function '@main' or name one 'main'\n")
+            return ("", none, true)
+        }
+
+        SilPassManager.removeUnreachable(silModule)
+        if eachPass {
+            output.append("// after lowering\n")
+            output.append(SilPrinter.print(silModule))
+        }
+
+        do {
+            try SilPassManager.run(silModule, SilPassManager.forLevel("0"), eachPass ? { passName, passed in
+                output.append("// after \(passName)\n")
+                output.append(SilPrinter.print(passed))
+            } : none)
+        } catch {
+            errors.write("internal error: \(error)\n")
+            return (output.build(), none, true)
+        }
+
+        if !eachPass && printing {
+            output.append(SilPrinter.print(silModule))
+        }
+
+        return (output.build(), silModule, false)
+    }
+
+    /// The program's LLVM IR at -O0 for 'target', without the target's
+    /// header; none, the errors written, when it does not compile.
+    static fn llvmIr(_ program: SourceFile[>..], _ target: NativeTarget) -> String? {
+        let (_, compiled, failed) = Pipeline.compile(program, false, printing: false)
+        if failed {
+            return none
+        }
+
+        guard let silModule = compiled else {
+            return none
+        }
+
+        return LlvmEmitter.emit(silModule, target: target)
+    }
+}

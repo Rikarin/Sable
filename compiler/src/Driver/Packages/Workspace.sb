@@ -1,0 +1,190 @@
+module Main
+
+// src/Sable.Driver/Packages/Workspace.cs: a package on disk, and the
+// workspace a build is of — found from the directory the command runs in.
+//
+// TODO(#496): not ported: workspaces of several members (a manifest above
+// whose [workspace] lists this package is refused, saying so), members'
+// globs and exclusions, and the lock file.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+
+/// A package on disk: a directory with a manifest ('package.sb', or the
+/// canonical 'sable.toml') that describes a package.
+final class LocalPackage {
+    let directory: String
+    let manifest: Manifest
+
+    init(_ directory: String, _ manifest: Manifest) {
+        self.directory = NativeBuild.fullPath(directory)
+        self.manifest = manifest
+    }
+
+    var name: String => manifest.packageName ?? ""
+
+    var version: String => manifest.packageVersion
+
+    /// The library's root file: '[lib] path', else 'src/lib.sb' when there
+    /// is one.
+    var libraryFile: String? {
+        get {
+            if let path = manifest.libPath {
+                return NativeBuild.fullPath(Path.join(directory, path))
+            }
+
+            let library = Path.join(Path.join(directory, "src"), "lib.sb")
+            return File.exists(library) ? library : none
+        }
+    }
+
+    /// The binaries: the '[[bin]]' tables, else 'src/main.sb' (named for the
+    /// package) and each 'src/bin/*.sb'.
+    var bins: BinTarget[>..] {
+        get {
+            if !manifest.bins.isEmpty {
+                var given: BinTarget[>..] = []
+                for bin in manifest.bins {
+                    given.append(BinTarget(name: bin.name, path: NativeBuild.fullPath(Path.join(directory, bin.path))))
+                }
+
+                return given
+            }
+
+            var bins: BinTarget[>..] = []
+            let main = Path.join(Path.join(directory, "src"), "main.sb")
+            if File.exists(main) {
+                bins.append(BinTarget(name: LocalPackage.binaryName(name), path: main))
+            }
+
+            let binDirectory = Path.join(Path.join(directory, "src"), "bin")
+            if Directory.exists(binDirectory), let names = try? Directory.list(binDirectory) {
+                for file in names {
+                    if file.hasSuffix(".sb") {
+                        bins.append(BinTarget(name: Path.withoutExtension(file), path: Path.join(binDirectory, file)))
+                    }
+                }
+            }
+
+            return bins
+        }
+    }
+
+    /// A package name as a file name: 'org/name' becomes 'name'.
+    static fn binaryName(_ name: String) -> String {
+        let parts = name.split(separator: '/')
+        return parts[parts.count - 1]
+    }
+
+    /// The library's files: every '.sb' under 'src/' but the binaries' entry
+    /// files and 'src/bin/', sorted, so a package of many files is compiled
+    /// the same way every time.
+    fn librarySources() -> String[>..] {
+        let source = Path.join(directory, "src")
+        var files: String[>..] = []
+        if Directory.exists(source) {
+            do {
+                for try entry in try Directory.glob(source, "**/*.sb") {
+                    files.append(NativeBuild.fullPath("\(entry.path)"))
+                }
+            } catch {
+                files = []
+            }
+        }
+
+        if let library = libraryFile, !files.contains(library), File.exists(library) {
+            files.append(library)
+        }
+
+        var binPaths = Set<String>()
+        for bin in bins {
+            binPaths.insert(bin.path)
+        }
+
+        let binDirectory = Path.join(source, "bin")
+        var kept: String[>..] = []
+        for file in files {
+            if !binPaths.contains(file) && !file.hasPrefix(binDirectory + "/") && !file.hasPrefix(binDirectory + "\\") {
+                kept.append(file)
+            }
+        }
+
+        kept.sort()
+        return kept
+    }
+}
+
+/// The packages a build is of: the one found from where it runs.
+final class Workspace {
+    let root: String
+    var members: LocalPackage[>..] = []
+
+    init(_ root: String) {
+        self.root = root
+    }
+
+    /// Where builds go: 'target/' at the root.
+    var targetDirectory: String => Path.join(root, "target")
+
+    /// The workspace of the nearest package at or above 'start'; or why
+    /// there is none.
+    static fn load(_ start: String) -> (Workspace?, String?) {
+        guard let nearest = Workspace.findManifestDirectory(start) else {
+            return (none, "could not find \(ManifestFiles.packageFile) in '\(NativeBuild.fullPath(start))' or any directory above it; 'sable new' or 'sable init' makes one")
+        }
+
+        var parent = Path.directory(nearest)
+        while parent != Path.directory(parent) {
+            if ManifestFiles.exists(parent) {
+                let (above, _) = ManifestFiles.load(parent)
+                if let workspace = above, workspace.workspaceMembers != none {
+                    // TODO(#496): a workspace of several members.
+                    return (none, "\(ManifestFiles.pathIn(parent)): a workspace of several packages is not built by this compiler yet (#496)")
+                }
+            }
+
+            parent = Path.directory(parent)
+        }
+
+        let (manifest, problem) = ManifestFiles.load(nearest)
+        guard let found = manifest else {
+            return (none, problem)
+        }
+
+        if found.workspaceMembers != none {
+            return (none, "\(ManifestFiles.pathIn(nearest)): a workspace of several packages is not built by this compiler yet (#496)")
+        }
+
+        if found.packageName == none {
+            return (none, "\(found.file): this is a virtual workspace manifest, not a package")
+        }
+
+        let workspace = Workspace(nearest)
+        workspace.members.append(LocalPackage(nearest, found))
+        return (workspace, none)
+    }
+
+    /// The nearest directory at or above 'start' with a manifest.
+    static fn findManifestDirectory(_ start: String) -> String? {
+        var directory = NativeBuild.fullPath(start)
+        while true {
+            if ManifestFiles.exists(directory) {
+                return directory
+            }
+
+            let parent = Path.directory(directory)
+            if parent == directory {
+                return none
+            }
+
+            directory = parent
+        }
+    }
+
+    /// A path as the workspace's root sees it, with '/' between its parts.
+    fn relative(_ path: String) -> String {
+        let made = Path.relative(path, to: root) ?? path
+        return made.isEmpty ? "." : made.replacing("\\", with: "/")
+    }
+}

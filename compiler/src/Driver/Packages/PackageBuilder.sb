@@ -1,0 +1,184 @@
+module Main
+
+// src/Sable.Driver/Packages/PackageBuilder.cs: 'sable build' and 'sable
+// run' of a package — its binaries built to 'target/<profile>/'.
+//
+// TODO(#496): not ported:
+// - the build itself is the whole program's, at -O0, every file of the
+//   package and the library it reaches compiled together and linked with
+//   the runtime from the build cache; the C# builds each package a unit
+//   of its own, incrementally, its units' objects and interfaces kept in
+//   'target/<profile>/cache' (IncrementalBuild, UnitGraph, ResultCache,
+//   InterfaceFile): nothing is reused between builds here, and the output
+//   is the same;
+// - the dev profile's debug information (LlvmEmitter.Debug.cs); other
+//   profiles ('--release', '--profile');
+// - a package's own generators (PackageGenerators), build scripts, native
+//   libraries ('[lib] kind'), features, '--deny-unsafe' and the runtime
+//   profiles' checks, 'sable check', 'sable fix' and the test programs;
+// - the timings ('--timings') and diagnostics' hints.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Time
+
+/// What 'sable build' and 'sable run' of a package are asked for.
+struct BuildRequest {
+    var packageName: String? = none
+    var bin: String? = none
+}
+
+/// A binary built: its package's name and its own, and its path.
+struct BuiltBinary {
+    let packageName: String
+    let name: String
+    let path: String
+}
+
+struct PackageBuilder {
+    /// The members a command works on: the one named, or all.
+    static fn selected(_ workspace: Workspace, _ packageName: String?) -> LocalPackage[>..] {
+        guard let name = packageName else {
+            return workspace.members
+        }
+
+        return workspace.members.filter { $0.name == name }
+    }
+
+    /// The trees of one target: the binary's entry file first (where the
+    /// entry point is looked for), then the package's library files, each
+    /// parsed with 'DEBUG' or 'RELEASE' as 'optimise' says, named as the
+    /// workspace's root sees it.
+    static fn program(_ workspace: Workspace, _ member: LocalPackage, _ bin: BinTarget?, optimise: Bool = false) -> SourceFile[>..] {
+        var files: String[>..] = []
+        if let entry = bin {
+            files.append(entry.path)
+        }
+
+        files.append(contentsOf: member.librarySources())
+        let target = NativeTarget.host
+        let options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([optimise ? "RELEASE" : "DEBUG"]))
+        var trees: SourceFile[>..] = []
+        for file in files {
+            let tree = SourceFile(workspace.relative(file), ParsedFile.parse(Library.source(file), options), packageName: member.name)
+            tree.directory = Path.directory(file)
+            trees.append(tree)
+        }
+
+        return trees
+    }
+
+    static fn describe(_ member: LocalPackage, _ workspace: Workspace) -> String {
+        return "\(member.name) v\(member.version) (\(workspace.relative(member.directory)))"
+    }
+
+    /// 'sable build': every binary of the selected members (or the one
+    /// 'request.bin' names), to 'target/<profile>/'; a member with only a
+    /// library is type-checked. None means it failed.
+    static fn build(_ workspace: Workspace, _ request: BuildRequest) -> BuiltBinary[>..]? {
+        let clock = Stopwatch(clock: MonotonicClock())
+        var errors = StandardError()
+        let profile = "dev"
+        let output = Path.join(workspace.targetDirectory, profile)
+        var built: BuiltBinary[>..] = []
+        for member in PackageBuilder.selected(workspace, request.packageName) {
+            var bins: BinTarget[>..] = []
+            for bin in member.bins {
+                if request.bin == none || bin.name == request.bin {
+                    bins.append(bin)
+                }
+            }
+
+            if request.bin != none && bins.isEmpty {
+                continue
+            }
+
+            errors.write("   Compiling \(PackageBuilder.describe(member, workspace))\n")
+            if bins.isEmpty {
+                // Type-checked: the library's files, compiled as a program
+                // with no entry point would be.
+                // TODO(#496): Pipeline.Diagnose, which needs no entry point.
+                errors.write("error: a package with no binary is not built by this compiler yet (#496)\n")
+                return none
+            }
+
+            for bin in bins {
+                if !NativeObjects.compilerAvailable {
+                    errors.write("error: \(NativeBuild.missingCompilerMessage)\n")
+                    return none
+                }
+
+                _ = try? Directory.create(output, recursive: true)
+                let executable = Path.join(output, bin.name + NativeTarget.host.executableSuffix)
+                let target = NativeTarget.host
+                guard let llvmIr = Pipeline.llvmIr(PackageBuilder.program(workspace, member, bin), target) else {
+                    errors.write("error: could not compile \(member.name)\n")
+                    return none
+                }
+
+                let native = NativeOptions.of(false, false)
+                let result = NativeBuild.build(llvmIr, executable, native)
+                if !result.succeeded {
+                    errors.write((result.setup ? "error: " : "") + result.report.trimmedEnd() + "\n")
+                    errors.write("error: could not compile \(member.name)\n")
+                    return none
+                }
+
+                built.append(BuiltBinary(packageName: member.name, name: bin.name, path: executable))
+            }
+        }
+
+        if let wanted = request.bin, built.isEmpty {
+            errors.write("error: no binary called '\(wanted)'\n")
+            return none
+        }
+
+        errors.write("    Finished `\(profile)` profile [unoptimised] target(s) in \(PackageBuilder.twoPlaces(clock.elapsed.totalMilliseconds))s\n")
+        return built
+    }
+
+    /// Milliseconds as seconds, as .NET's "0.00" writes them.
+    static fn twoPlaces(_ milliseconds: Int) -> String {
+        let hundredths = (milliseconds + 5) / 10
+        let fraction = hundredths % 100
+        return "\(hundredths / 100).\(fraction < 10 ? "0" : "")\(fraction)"
+    }
+
+    /// 'sable run': builds the one binary there is (or the one asked for),
+    /// runs it, and returns its exit code.
+    static fn run(_ workspace: Workspace, _ request: BuildRequest, _ arguments: String[>..]) -> Int {
+        var candidates: (member: LocalPackage, bin: BinTarget)[>..] = []
+        for member in PackageBuilder.selected(workspace, request.packageName) {
+            for bin in member.bins {
+                if request.bin == none || bin.name == request.bin {
+                    candidates.append((member: member, bin: bin))
+                }
+            }
+        }
+
+        var errors = StandardError()
+        if candidates.isEmpty {
+            errors.write(request.bin == none ? "error: there is no binary to run: a package needs src/main.sb or a [[bin]]\n" : "error: no binary called '\(request.bin ?? "")'\n")
+            return 1
+        }
+
+        if candidates.count > 1 {
+            errors.write("error: there are several binaries; say which with --bin: \(candidates.map { $0.bin.name }.joined(separator: ", "))\n")
+            return 1
+        }
+
+        var only = request
+        only.packageName = candidates[0].member.name
+        only.bin = candidates[0].bin.name
+        guard let built = PackageBuilder.build(workspace, only), !built.isEmpty else {
+            return 1
+        }
+
+        errors.write("     Running `\(workspace.relative(built[0].path))`\n")
+        return BuildCommand.execute(built[0].path, arguments)
+    }
+}

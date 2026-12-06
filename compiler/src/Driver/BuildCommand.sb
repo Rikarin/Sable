@@ -1,0 +1,317 @@
+module Main
+
+// src/Sable.Driver/Commands/BuildCommand.cs: 'sable build <file.sb>', one
+// file to a native executable, and 'sable run <file.sb>', which builds it
+// to a temporary executable and runs it. The C# classes, a RunCommand
+// deriving from BuildCommand, are two structs here sharing 'parse' and
+// 'build'.
+//
+// TODO(#496): not ported:
+// - the C# builds an unoptimised file separately (BuildSeparately: the file
+//   a unit of its own, linked against the standard library's archive in
+//   the build cache, IncrementalBuild); this compiles it whole, the library
+//   with it, as the C# does an optimised build, at -O0;
+// - optimisation levels above -O0 (their SIL passes are not ported): the
+//   C#'s default is -O2, this one's -O0;
+// - '-g' (LlvmEmitter.Debug.cs), '--target' and '--min-os' (the library's
+//   parse options and the targets' sysroots), '--sysroot', '--runtime',
+//   '--deny-reflection', '--deny-unsafe', '--vectorize-report', '--shared',
+//   '--plugin-host', '--hot', '--emit staticlib|dylib|plugin|patch',
+//   '--profile-generate', '--profile-use', '--exclusivity=': each is
+//   parsed and refused with a message;
+// - an iOS app bundle and a program run on a device (DeviceRun); 'sable
+//   run --hot';
+// - diagnostics' hints (DiagnosticDocs.WriteHint).
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Syntax
+
+/// What the command line asked for.
+struct BuildOptions {
+    var input: String
+    var output: String?
+    var emit: String?
+    var optLevel: String
+    var debug: Bool
+    var exclusivity: Bool?
+    var programArguments: String[>..]
+
+    var optimise: Bool => optLevel != "0"
+
+    /// What clang is asked for.
+    var native: NativeOptions {
+        get {
+            var options = NativeOptions()
+            options.optLevel = optLevel
+            options.debugInfo = debug
+            return options
+        }
+    }
+}
+
+struct BuildCommand {
+    static var usage: String => """
+        usage: sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj] [-O0]
+
+          -o <output>        the executable's name (default: the file's)
+          --emit sil         print the verified SIL instead of building
+          --emit llvm-ir     print the LLVM IR instead of building
+          --emit obj         write the program's object file (<output>.o), without the runtime or a link
+          -O0                the optimisation level: -O0 alone is ported (and the default)
+
+        Without a file, builds the package in this directory or the nearest above it (package.sb).
+        """
+
+    /// A line on standard error: main.sb's 'printFailure', which the
+    /// entry file keeps to itself.
+    static fn fail(_ message: String) {
+        var errors = StandardError()
+        errors.write(message + "\n")
+    }
+
+    /// What the C# takes and this compiler does not build yet: refused,
+    /// saying so.
+    static fn unported(_ flag: String) -> Int {
+        BuildCommand.fail("sable: \(flag) is not ported to this compiler yet (#496)")
+        return 1
+    }
+
+    /// The options; none for a command line that is not one, or an error
+    /// code for one asking for what is not ported.
+    static fn parse(_ args: String[>..], takesProgramArguments: Bool) -> (BuildOptions?, Int?) {
+        var input: String? = none
+        var output: String? = none
+        var emit: String? = none
+        var level: String? = none
+        var debug = false
+        var arguments: String[>..] = []
+        var i = 0
+        while i < args.count {
+            let argument = args[i]
+            if argument == "--" && takesProgramArguments {
+                // Everything after '--' is the program's.
+                i += 1
+                while i < args.count {
+                    arguments.append(args[i])
+                    i += 1
+                }
+
+                break
+            } else if argument == "-o" && i + 1 < args.count && !takesProgramArguments {
+                i += 1
+                output = args[i]
+            } else if argument == "--emit" && i + 1 < args.count && !takesProgramArguments {
+                i += 1
+                emit = args[i]
+            } else if argument == "-O0" || argument == "-O1" || argument == "-O2" || argument == "-O3" || argument == "-Os" || argument == "-Oz" {
+                level = argument.slice(from: 2, to: argument.count)
+            } else if argument == "-g" {
+                debug = true
+            } else if argument == "--target" || argument == "--min-os" || argument == "--sysroot" || argument == "--runtime" || argument == "--shared" || argument == "--profile-use" {
+                return (none, BuildCommand.unported(argument))
+            } else if argument == "--deny-reflection" || argument == "--deny-unsafe" || argument == "--plugin-host" || argument == "--hot" || argument == "--vectorize-report" || argument.hasPrefix("--profile-generate") || argument.hasPrefix("--exclusivity=") {
+                return (none, BuildCommand.unported(argument))
+            } else {
+                if input != none || argument.hasPrefix("-") {
+                    return (none, none)
+                }
+
+                input = argument
+            }
+
+            i += 1
+        }
+
+        guard let file = input else {
+            return (none, none)
+        }
+
+        if let emitted = emit {
+            if emitted == "staticlib" || emitted == "dylib" || emitted == "plugin" || emitted == "patch" {
+                return (none, BuildCommand.unported("--emit \(emitted)"))
+            }
+
+            if emitted != "sil" && emitted != "llvm-ir" && emitted != "obj" {
+                return (none, none)
+            }
+        }
+
+        if debug {
+            return (none, BuildCommand.unported("-g"))
+        }
+
+        // TODO(#496): the C#'s default is -O2; the SIL passes above -O0 are
+        // not ported.
+        let optLevel = level ?? "0"
+        if optLevel != "0" {
+            return (none, BuildCommand.unported("-O\(optLevel)"))
+        }
+
+        return (BuildOptions(input: file, output: output, emit: emit, optLevel: optLevel, debug: debug, exclusivity: none, programArguments: arguments), none)
+    }
+
+    static fn run(_ arguments: String[>..]) -> Int {
+        if PackageCommand.isPackageMode(arguments) {
+            return PackageCommand.buildPackage(arguments, BuildCommand.usage)
+        }
+
+        let (parsed, refused) = BuildCommand.parse(arguments, takesProgramArguments: false)
+        if let code = refused {
+            return code
+        }
+
+        guard let options = parsed else {
+            BuildCommand.fail(BuildCommand.usage)
+            return 2
+        }
+
+        let target = NativeTarget.host
+        let name = Path.withoutExtension(Path.fileName(options.input))
+        let output = options.output ?? name + (options.emit == "obj" ? ".o" : target.executableSuffix)
+        if let failure = BuildCommand.build(options, output) {
+            return failure > 0 ? failure : 0
+        }
+
+        return 0
+    }
+
+    /// The directory a file on disk is in: where its '#embed's are found.
+    static fn directoryOf(_ file: String) -> String => Path.directory(NativeBuild.fullPath(file))
+
+    /// Builds 'executable'; none when built, -1 when --emit printed a stage
+    /// instead, else the exit code to fail with.
+    static fn build(_ options: BuildOptions, _ executable: String) -> Int? {
+        if !File.exists(options.input) {
+            BuildCommand.fail("sable: no such file '\(options.input)'")
+            return 1
+        }
+
+        let target = NativeTarget.host
+        let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([options.optimise ? "RELEASE" : "DEBUG"]))
+        let tree = SourceFile(Path.fileName(options.input), ParsedFile.parse(Library.source(options.input), parseOptions))
+        tree.directory = BuildCommand.directoryOf(options.input)
+        let (sil, compiled, failed) = Pipeline.compile([tree], false, printing: options.emit == "sil")
+
+        // --emit shows a stage's output, even when a later stage could not run.
+        if options.emit == "sil" {
+            var stdout = StandardOutput()
+            stdout.write(sil)
+            return failed ? 1 : -1
+        }
+
+        if failed {
+            return 1
+        }
+
+        guard let silModule = compiled else {
+            return 1
+        }
+
+        let llvmIr = LlvmEmitter.emit(silModule, target: target)
+        if options.emit == "llvm-ir" {
+            // As clang is given it: with the target's data layout and triple.
+            var stdout = StandardOutput()
+            stdout.write(NativeBuild.withTargetHeader(llvmIr, target))
+            return -1
+        }
+
+        if !NativeBuild.isAvailable() {
+            BuildCommand.fail("sable: \(NativeBuild.missingCompilerMessage)")
+            return 1
+        }
+
+        // An object file needs no runtime: it is what another machine's
+        // link, or a target the runtime is not built for yet, starts from.
+        if options.emit == "obj" {
+            var native = options.native
+            native.lto = .Off
+            let built = NativeObjects.compileIr(llvmIr, NativeBuild.fullPath(executable), native)
+            if !built.succeeded {
+                BuildCommand.fail("internal error: compiling for \(target.triple) failed:")
+                var errors = StandardError()
+                errors.write(built.output)
+                return 1
+            }
+
+            return none
+        }
+
+        if !target.hasRuntime {
+            BuildCommand.fail("sable: \(NativeBuild.noRuntime(target))")
+            return 1
+        }
+
+        let build = NativeBuild.build(llvmIr, executable, options.native)
+        if !build.succeeded {
+            BuildCommand.fail((build.setup ? "sable: " : "") + build.report.trimmedEnd())
+            return 1
+        }
+
+        return none
+    }
+
+    /// Runs 'executable' with this process's standard streams, and returns
+    /// its exit code.
+    static fn execute(_ executable: String, _ arguments: String[>..]) -> Int {
+        do {
+            let status = try Thread.blockOn {
+                try await Command(executable).arguments(arguments).status()
+            }
+
+            return status.shellStatus
+        } catch {
+            BuildCommand.fail("sable: cannot run '\(executable)': \(error)")
+            return 1
+        }
+    }
+}
+
+/// 'sable run <file.sb>': build to a temporary executable, run it, and exit
+/// with its code.
+struct RunCommand {
+    static var usage: String => """
+        usage: sable run <file.sb> [-O0] [-- <arguments>]
+
+          what follows '--' is passed to the program
+        """
+
+    static fn run(_ arguments: String[>..]) -> Int {
+        if PackageCommand.isPackageMode(arguments) {
+            return PackageCommand.runPackage(arguments, RunCommand.usage)
+        }
+
+        let (parsed, refused) = BuildCommand.parse(arguments, takesProgramArguments: true)
+        if let code = refused {
+            return code
+        }
+
+        guard let options = parsed else {
+            BuildCommand.fail(RunCommand.usage)
+            return 2
+        }
+
+        let target = NativeTarget.host
+        let unique = "\(UUID.random())".replacing("-", with: "")
+        let executable = Path.join("\(Environment.temporaryDirectory)", "sable-run-\(unique)\(target.executableSuffix)")
+        defer {
+            _ = try? File.remove(executable)
+            #if os(windows)
+            // The link's program database, beside it.
+            _ = try? File.remove(Path.withoutExtension(executable) + ".pdb")
+            #endif
+        }
+
+        if let failure = BuildCommand.build(options, executable) {
+            return failure > 0 ? failure : 0
+        }
+
+        return BuildCommand.execute(executable, options.programArguments)
+    }
+}

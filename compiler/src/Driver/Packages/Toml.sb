@@ -1,0 +1,445 @@
+module Main
+
+// src/Sable.Driver/Packages/Toml.cs, the reading half, for what a manifest
+// is: tables ('[a.b]'), arrays of tables ('[[a]]'), keys bare, quoted or
+// dotted, and values that are strings (basic and literal), integers,
+// floats, booleans, arrays and inline tables. Comments are left out.
+//
+// TODO(#496): not ported: multi-line strings, dates and times, the
+// writer, and the C#'s checks (a key defined twice, a table reopened) and
+// its messages with the line and column.
+
+import Sable.Collections
+import Sable.Text
+
+/// A TOML value: a string, an integer, a float or a boolean as its text, an
+/// array, or a table.
+final class TomlValue {
+    /// "string", "integer", "float", "boolean", "array" or "table".
+    let kind: String
+
+    /// A string's text, decoded; a number's or a boolean's as written.
+    let text: String
+
+    var items: TomlValue[>..] = []
+    let table: TomlTable?
+
+    init(_ kind: String, _ text: String, table: TomlTable? = none) {
+        self.kind = kind
+        self.text = text
+        self.table = table
+    }
+
+    static fn of(_ table: TomlTable) -> TomlValue => TomlValue("table", "", table: table)
+}
+
+/// A table: its keys in the order written, and their values.
+final class TomlTable {
+    var keys: String[>..] = []
+    var values: Dictionary<String, TomlValue> = [:]
+
+    init() { }
+
+    fn get(_ key: String) -> TomlValue? => values[key]
+
+    fn set(_ key: String, _ value: TomlValue) {
+        if values[key] == none {
+            keys.append(key)
+        }
+
+        values[key] = value
+    }
+
+    /// The table at 'key', made when it is not there.
+    fn tableAt(_ key: String) -> TomlTable {
+        if let value = values[key] {
+            if let table = value.table {
+                return table
+            }
+
+            // An array of tables: its last.
+            if value.kind == "array", !value.items.isEmpty, let last = value.items[value.items.count - 1].table {
+                return last
+            }
+        }
+
+        let made = TomlTable()
+        set(key, TomlValue.of(made))
+        return made
+    }
+
+    /// A string at 'key'.
+    fn string(_ key: String) -> String? {
+        if let value = values[key], value.kind == "string" {
+            return value.text
+        }
+
+        return none
+    }
+}
+
+/// A TOML document read; or why it is not one.
+struct Toml {
+    let bytes: U8[>..]
+    let text: String
+    var at: Int = 0
+    var line: Int = 1
+
+    init(_ text: String) {
+        self.text = text
+        bytes = text.utf8Bytes()
+    }
+
+    /// The document's root table; or the line and the message of what is
+    /// wrong.
+    static fn parse(_ text: String) -> (TomlTable?, String?) {
+        var reader = Toml(text)
+        let root = TomlTable()
+        var current = root
+        while reader.at < reader.bytes.count {
+            reader.skipBlank()
+            if reader.at >= reader.bytes.count {
+                break
+            }
+
+            let c = reader.bytes[reader.at]
+            if c == 0x0A {
+                reader.at += 1
+                reader.line += 1
+                continue
+            }
+
+            if c == 0x23 {
+                reader.skipComment()
+                continue
+            }
+
+            if c == 0x5B {
+                // '[table]' or '[[array of tables]]'.
+                let isArray = reader.at + 1 < reader.bytes.count && reader.bytes[reader.at + 1] == 0x5B
+                reader.at += isArray ? 2 : 1
+                guard let path = reader.key() else {
+                    return (none, reader.failure("a table's name"))
+                }
+
+                reader.skipBlank()
+                let closing = isArray ? 2 : 1
+                var i = 0
+                while i < closing {
+                    if reader.at >= reader.bytes.count || reader.bytes[reader.at] != 0x5D {
+                        return (none, reader.failure("']' closing a table's name"))
+                    }
+
+                    reader.at += 1
+                    i += 1
+                }
+
+                var table = root
+                for j in 0..<(path.count - 1) {
+                    table = table.tableAt(path[j])
+                }
+
+                let last = path[path.count - 1]
+                if isArray {
+                    let made = TomlTable()
+                    if let existing = table.get(last), existing.kind == "array" {
+                        existing.items.append(TomlValue.of(made))
+                    } else {
+                        let array = TomlValue("array", "")
+                        array.items.append(TomlValue.of(made))
+                        table.set(last, array)
+                    }
+
+                    current = made
+                } else {
+                    current = table.tableAt(last)
+                }
+
+                if let problem = reader.endOfLine() {
+                    return (none, problem)
+                }
+
+                continue
+            }
+
+            if let problem = reader.keyValue(into: current) {
+                return (none, problem)
+            }
+
+            if let problem = reader.endOfLine() {
+                return (none, problem)
+            }
+        }
+
+        return (root, none)
+    }
+
+    fn failure(_ wanted: String) -> String => "line \(line): expected \(wanted)"
+
+    mutating fn skipBlank() {
+        while at < bytes.count && (bytes[at] == 0x20 || bytes[at] == 0x09 || bytes[at] == 0x0D) {
+            at += 1
+        }
+    }
+
+    mutating fn skipComment() {
+        while at < bytes.count && bytes[at] != 0x0A {
+            at += 1
+        }
+    }
+
+    /// Nothing more on the line but a comment.
+    mutating fn endOfLine() -> String? {
+        skipBlank()
+        if at < bytes.count && bytes[at] == 0x23 {
+            skipComment()
+        }
+
+        if at < bytes.count && bytes[at] != 0x0A {
+            return failure("the end of the line")
+        }
+
+        return none
+    }
+
+    /// 'key = value', the key dotted or not.
+    mutating fn keyValue(into table: TomlTable) -> String? {
+        guard let path = key() else {
+            return failure("a key")
+        }
+
+        skipBlank()
+        if at >= bytes.count || bytes[at] != 0x3D {
+            return failure("'=' after a key")
+        }
+
+        at += 1
+        skipBlank()
+        guard let found = value() else {
+            return failure("a value")
+        }
+
+        var place = table
+        for j in 0..<(path.count - 1) {
+            place = place.tableAt(path[j])
+        }
+
+        place.set(path[path.count - 1], found)
+        return none
+    }
+
+    /// A key: its parts, bare or quoted, between dots.
+    mutating fn key() -> String[>..]? {
+        var parts: String[>..] = []
+        while true {
+            skipBlank()
+            if at >= bytes.count {
+                return none
+            }
+
+            let c = bytes[at]
+            if c == 0x22 || c == 0x27 {
+                guard let part = string() else {
+                    return none
+                }
+
+                parts.append(part)
+            } else {
+                let start = at
+                while at < bytes.count && Toml.isBare(bytes[at]) {
+                    at += 1
+                }
+
+                if at == start {
+                    return none
+                }
+
+                parts.append(Toml.piece(text, start, at))
+            }
+
+            skipBlank()
+            if at < bytes.count && bytes[at] == 0x2E {
+                at += 1
+                continue
+            }
+
+            return parts
+        }
+    }
+
+    static fn isBare(_ c: U8) -> Bool {
+        return (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F || c == 0x2D
+    }
+
+    mutating fn value() -> TomlValue? {
+        if at >= bytes.count {
+            return none
+        }
+
+        let c = bytes[at]
+        if c == 0x22 || c == 0x27 {
+            guard let decoded = string() else {
+                return none
+            }
+
+            return TomlValue("string", decoded)
+        }
+
+        if c == 0x5B {
+            at += 1
+            let array = TomlValue("array", "")
+            while true {
+                skipSpaceAndComments()
+                if at >= bytes.count {
+                    return none
+                }
+
+                if bytes[at] == 0x5D {
+                    at += 1
+                    return array
+                }
+
+                guard let item = value() else {
+                    return none
+                }
+
+                array.items.append(item)
+                skipSpaceAndComments()
+                if at < bytes.count && bytes[at] == 0x2C {
+                    at += 1
+                }
+            }
+        }
+
+        if c == 0x7B {
+            at += 1
+            let table = TomlTable()
+            while true {
+                skipBlank()
+                if at >= bytes.count {
+                    return none
+                }
+
+                if bytes[at] == 0x7D {
+                    at += 1
+                    return TomlValue.of(table)
+                }
+
+                if keyValue(into: table) != none {
+                    return none
+                }
+
+                skipBlank()
+                if at < bytes.count && bytes[at] == 0x2C {
+                    at += 1
+                }
+            }
+        }
+
+        // A number or a boolean: up to what ends it.
+        let start = at
+        while at < bytes.count && bytes[at] != 0x2C && bytes[at] != 0x5D && bytes[at] != 0x7D && bytes[at] != 0x0A && bytes[at] != 0x23 && bytes[at] != 0x20 && bytes[at] != 0x09 && bytes[at] != 0x0D {
+            at += 1
+        }
+
+        let word = Toml.piece(text, start, at)
+        if word == "true" || word == "false" {
+            return TomlValue("boolean", word)
+        }
+
+        if word.isEmpty {
+            return none
+        }
+
+        let digits = word.replacing("_", with: "")
+        if (try? Int.parse(digits)) != none {
+            return TomlValue("integer", digits)
+        }
+
+        return TomlValue("float", digits)
+    }
+
+    mutating fn skipSpaceAndComments() {
+        while at < bytes.count {
+            let c = bytes[at]
+            if c == 0x20 || c == 0x09 || c == 0x0D {
+                at += 1
+            } else if c == 0x0A {
+                at += 1
+                line += 1
+            } else if c == 0x23 {
+                skipComment()
+            } else {
+                return
+            }
+        }
+    }
+
+    /// A basic ('"…"', with escapes) or literal ('\'…\'') string.
+    mutating fn string() -> String? {
+        let quote = bytes[at]
+        at += 1
+        var decoded: U8[>..] = []
+        while at < bytes.count {
+            let c = bytes[at]
+            if c == quote {
+                at += 1
+                return String.fromUtf8Lossy(decoded)
+            }
+
+            if c == 0x0A {
+                return none
+            }
+
+            if c == 0x5C && quote == 0x22 && at + 1 < bytes.count {
+                let escaped = bytes[at + 1]
+                at += 2
+                if escaped == 0x6E {
+                    decoded.append(0x0A)
+                } else if escaped == 0x74 {
+                    decoded.append(0x09)
+                } else if escaped == 0x72 {
+                    decoded.append(0x0D)
+                } else if escaped == 0x62 {
+                    decoded.append(0x08)
+                } else if escaped == 0x66 {
+                    decoded.append(0x0C)
+                } else if escaped == 0x75 || escaped == 0x55 {
+                    let length = escaped == 0x75 ? 4 : 8
+                    if at + length > bytes.count {
+                        return none
+                    }
+
+                    var scalar = 0
+                    for digit in Toml.piece(text, at, at + length) {
+                        guard let value = digit.digitValue(radix: 16) else {
+                            return none
+                        }
+
+                        scalar = scalar * 16 + value
+                    }
+
+                    guard let character = Char.fromCodePoint(value: scalar) else {
+                        return none
+                    }
+
+                    decoded.append(contentsOf: String.fromChar(character: character).utf8Bytes())
+                    at += length
+                } else {
+                    decoded.append(escaped)
+                }
+
+                continue
+            }
+
+            decoded.append(c)
+            at += 1
+        }
+
+        return none
+    }
+
+    /// The text from byte 'start' to byte 'end'.
+    static fn piece(_ text: String, _ start: Int, _ end: Int) -> String =>
+        String(text[String.Index(utf8Offset: start)..<String.Index(utf8Offset: end)])
+}

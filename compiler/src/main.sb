@@ -29,6 +29,13 @@ module Main
 //
 // the LLVM IR the program compiles to at -O0 for this machine, as the C#
 // compiler's 'sable dump ir' writes it.
+//
+//     sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj] [-O0]
+//     sable run <file.sb> [-O0] [-- <arguments>]
+//
+// the program built at -O0 for this machine with the runtime, and run
+// (BuildCommand.sb); without a file, the package in this directory or the
+// nearest above it (PackageCommand.sb).
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -41,6 +48,15 @@ import Sable.Text
 
 fn main() -> Int {
     let arguments = Environment.arguments()
+    if arguments.count >= 1 && (arguments[0] == "build" || arguments[0] == "run") {
+        var rest: String[>..] = []
+        for i in 1..<arguments.count {
+            rest.append(arguments[i])
+        }
+
+        return arguments[0] == "build" ? BuildCommand.run(rest) : RunCommand.run(rest)
+    }
+
     if arguments.count < 3 || arguments[0] != "dump" {
         return usage()
     }
@@ -275,112 +291,12 @@ fn bound(_ path: String, _ options: ParseOptions) -> String {
     return output.build()
 }
 
-/// The program lowered to SIL at -O0 (src/Sable.Driver/Pipeline.cs,
-/// CompileChecked): the standard library lowered only where the program
-/// reaches it, verified, its unreachable functions gone, then the passes
-/// -O0 runs. With 'eachPass', the module after lowering and after each
-/// pass; else after the last, unless not 'printing'. The module too, when
-/// it compiled. The errors go to standard error.
-///
-/// TODO(#496): the library's own bodies checked where the program reaches
-/// into it (Library.CheckFor gives no check): the library's files are taken
-/// to check cleanly.
+/// The program lowered to SIL at -O0 ('Pipeline.compile'), the file as
+/// given its name.
 fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool, printing: Bool = true) -> (String, SilModule?, Bool) {
     let text = Library.source(path)
     let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options))
-    let output = TextBuilder()
-    var errors = StandardError()
-    // What the library's generators write for it is compiled with it
-    // (Pipeline.Compile).
-    let (program, reported, _) = LibraryGenerators.expand([tree])
-    if !reported.isEmpty {
-        for error in reported {
-            errors.write("\(error)\n")
-        }
-
-        return ("", none, true)
-    }
-
-    var files = program
-    files.append(contentsOf: Library.forProgram(program, options))
-    let compilation = Compilation(files, options)
-    var failed = false
-    // The program's bodies, and every signature, bound and checked, as the
-    // C#'s asking for every diagnostic binds them (GetAllDiagnosticsByFile,
-    // the library's bodies left out): what an extension conforms a type to
-    // is known only then.
-    var checked: SableDiagnostic[>..] = []
-    for file in program {
-        checked.append(contentsOf: compilation.getSemanticModel(file).getDiagnostics())
-    }
-
-    checked.append(contentsOf: compilation.getDiagnostics())
-    for diagnostic in checked {
-        if diagnostic.severity == .Error {
-            errors.write("\(diagnostic.id): \(diagnostic.message)\n")
-            failed = true
-        }
-    }
-
-    if failed {
-        return ("", none, true)
-    }
-
-    // A program that reaches into the library (Library.CheckFor gives no
-    // check) has it lowered whole, its unreachable functions dropped after;
-    // any other only where the program reaches it.
-    let onDemand: ((SourceFile) -> Bool)? = compilation.reachesIntoLibrary(program) ? none : { file in
-        !program.contains(where: { $0 === file })
-    }
-
-    let (silModule, diagnostics) = SilGen.lowerByFile(compilation, onDemand: onDemand)
-    for placed in diagnostics {
-        let diagnostic = placed.diagnostic
-        if diagnostic.severity == .Error {
-            errors.write("\(diagnostic.id): \(diagnostic.message)\n")
-            failed = true
-        }
-    }
-
-    if failed {
-        return ("", none, true)
-    }
-
-    let problems = SilVerifier.verify(silModule)
-    if !problems.isEmpty {
-        for problem in problems {
-            errors.write("internal error: SIL verification failed: \(problem)\n")
-        }
-
-        return ("", none, true)
-    }
-
-    if silModule.entryPoint == none {
-        errors.write("error: no entry point: mark a function '@main' or name one 'main'\n")
-        return ("", none, true)
-    }
-
-    SilPassManager.removeUnreachable(silModule)
-    if eachPass {
-        output.append("// after lowering\n")
-        output.append(SilPrinter.print(silModule))
-    }
-
-    do {
-        try SilPassManager.run(silModule, SilPassManager.forLevel("0"), eachPass ? { passName, passed in
-            output.append("// after \(passName)\n")
-            output.append(SilPrinter.print(passed))
-        } : none)
-    } catch {
-        errors.write("internal error: \(error)\n")
-        return (output.build(), none, true)
-    }
-
-    if !eachPass && printing {
-        output.append(SilPrinter.print(silModule))
-    }
-
-    return (output.build(), silModule, false)
+    return Pipeline.compile([tree], eachPass, printing: printing)
 }
 
 /// The diagnostics in the order 'sable dump' writes them: by place, then
@@ -416,7 +332,7 @@ fn writeDiagnostics(_ output: TextBuilder, _ found: SableDiagnostic[>..], _ text
 }
 
 fn usage() -> Int {
-    printFailure("usage: sable dump tokens|tree|symbols|bound|reparse <file.sb|directory>... [-O] | sable dump sil <file.sb> [--each-pass] | sable dump ir <file.sb>")
+    printFailure("usage: sable dump tokens|tree|symbols|bound|reparse <file.sb|directory>... [-O] | sable dump sil <file.sb> [--each-pass] | sable dump ir <file.sb> | sable build|run [<file.sb>] ...")
     return 2
 }
 

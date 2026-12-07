@@ -148,6 +148,25 @@ struct Pipeline {
         return (result.0, result.1, result.2, result.4)
     }
 
+    /// 'compile' once, its errors kept rather than written: the module, or
+    /// none if it failed; the warnings about the program's own files; and
+    /// the errors, each formatted (Pipeline.Compile's result), for the
+    /// caller to write after the warnings.
+    static fn compileCollected(
+        _ given: SourceFile[>..],
+        optLevel: String = "0",
+        debug: Bool = false,
+        checkExclusivity: Bool = true,
+        checkOverflow: Bool = true,
+        checkArc: Bool = false,
+        denyReflection: Bool = false,
+        library: Bool = false
+    ) -> (SilModule?, String[>..], String[>..]) {
+        let errors = PipelineErrors(true, collecting: true)
+        let result = Pipeline.compileOnce(given, false, optLevel, false, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, true, none, false, errors)
+        return (result.2 ? none : result.1, result.4, errors.lines)
+    }
+
     /// One compile of 'compile''s — its output, module and whether it
     /// failed — and whether it checked the standard library whole, not
     /// knowing yet that it checks cleanly.
@@ -164,14 +183,17 @@ struct Pipeline {
         _ library: Bool,
         _ paragraphs: Bool,
         _ profile: (any SilPass)?,
-        _ warning: Bool?
+        _ warning: Bool?,
+        _ collected: PipelineErrors? = none
     ) -> (String, SilModule?, Bool, Bool, String[>..]) {
         // 'warning': none, the warnings are not wanted; true, they are
-        // written first; false, only returned.
+        // written first; false, only returned. 'collected': the errors are
+        // kept there rather than written, for the caller to write after the
+        // warnings, as the C#'s callers of Pipeline.Compile do.
         let reportingWarnings = warning == true
         // Each error a line, as 'sable dump' writes them; or a paragraph, as
         // a build reports them (BuildCommand.Report).
-        let end = paragraphs ? Platform.newline + Platform.newline : Platform.newline
+        let errors = collected ?? PipelineErrors(paragraphs)
         // Lowering for an optimised build ('SilGen.UseOptimised'), until
         // the compile is done.
         let optimisedBefore = SilGen.useOptimised(optLevel != "0")
@@ -189,7 +211,7 @@ struct Pipeline {
                 Pipeline.report(generatorWarnings, paragraphs)
             }
 
-            Pipeline.report(reported, paragraphs)
+            errors.report(reported)
             return ("", none, true, false, generatorWarnings)
         }
 
@@ -225,7 +247,7 @@ struct Pipeline {
 
         let checkErrors = Pipeline.formatted(checked, program)
         if !checkErrors.isEmpty {
-            Pipeline.report(checkErrors, paragraphs)
+            errors.report(checkErrors)
             return ("", none, true, checkedWhole, warnings)
         }
 
@@ -241,21 +263,21 @@ struct Pipeline {
         let unfinished = { () -> String in printing && !eachPass ? SilPrinter.print(silModule) : "" }
         let loweringErrors = Pipeline.formatted(diagnostics, program)
         if !loweringErrors.isEmpty {
-            Pipeline.report(loweringErrors, paragraphs)
+            errors.report(loweringErrors)
             return (unfinished(), none, true, checkedWhole, warnings)
         }
 
         let problems = SilVerifier.verify(silModule)
         if !problems.isEmpty {
             for problem in problems {
-                Lines.writeError("internal error: SIL verification failed: \(problem)\(end)")
+                errors.internalError("internal error: SIL verification failed: \(problem)")
             }
 
             return (unfinished(), none, true, checkedWhole, warnings)
         }
 
         if silModule.entryPoint == none && !library {
-            Pipeline.report(["error: no entry point: mark a function '@main' or name one 'main'"], paragraphs)
+            errors.report(["error: no entry point: mark a function '@main' or name one 'main'"])
             return (unfinished(), none, true, checkedWhole, warnings)
         }
 
@@ -287,7 +309,7 @@ struct Pipeline {
                 output.append(SilPrinter.print(passed))
             } : none)
         } catch {
-            Lines.writeError("internal error: \(error)\(end)")
+            errors.internalError("internal error: \(error)")
             return (output.build(), none, true, checkedWhole, warnings)
         }
 
@@ -336,5 +358,36 @@ struct Pipeline {
         }
 
         return sources
+    }
+}
+
+/// Where a compile's errors go: written as they are found, each a line or
+/// a paragraph (Pipeline.report), or, 'collecting', kept for the caller.
+final class PipelineErrors {
+    let paragraphs: Bool
+    let collecting: Bool
+    var lines: String[>..] = []
+
+    init(_ paragraphs: Bool, collecting: Bool = false) {
+        self.paragraphs = paragraphs
+        self.collecting = collecting
+    }
+
+    /// Diagnostics, the hint after them when written as paragraphs.
+    fn report(_ found: String[>..]) {
+        if collecting {
+            lines.append(contentsOf: found)
+        } else {
+            Pipeline.report(found, paragraphs)
+        }
+    }
+
+    /// The compiler's own failure, which no hint is for.
+    fn internalError(_ line: String) {
+        if collecting {
+            lines.append(line)
+        } else {
+            Lines.writeError(line + (paragraphs ? Platform.newline + Platform.newline : Platform.newline))
+        }
     }
 }

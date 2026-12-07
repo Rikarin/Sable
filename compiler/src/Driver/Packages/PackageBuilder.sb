@@ -3,10 +3,9 @@ module Main
 // src/Sable.Driver/Packages/PackageBuilder.cs: 'sable build' and 'sable
 // run' of a package — its binaries built to 'target/<profile>/'.
 //
-// TODO(#496): not ported:
-// - its dependencies' generators (PackageGenerators: a dependency with
-//   any is refused). 'sable fix' is PackageCheck.sb's; the build scripts,
-//   BuildScripts.sb; git dependencies, GitSource.sb.
+// 'sable fix' is PackageCheck.sb's; the generators, PackageGenerators.sb;
+// the build scripts, BuildScripts.sb; the tools, ToolBuilder.sb; git
+// dependencies, GitSource.sb.
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -397,9 +396,7 @@ struct PackageBuilder {
 
             // The generators, run once for the member's targets
             // (PackageBuilder.Generate).
-            let generating = BuildTimings.start(timings)
-            let generated = PackageGenerators.run(graph, member.name, optimise: !profile.debugAssertions)
-            BuildTimings.end(timings, "generate", generating)
+            let generated = PackageGenerators.run(graph, member.name, optimise: !profile.debugAssertions, timings: timings)
             PackageBuilder.report(generated.warnings)
             if !generated.errors.isEmpty {
                 PackageBuilder.failed(generated.errors, member.name, hinting: generated.warnings)
@@ -484,6 +481,45 @@ struct PackageBuilder {
         }
 
         return built
+    }
+
+    /// A tool's executable (ToolBuilder), built for this machine with the
+    /// release profile into 'directory', incrementally as any binary is,
+    /// with its cache beside it: its path and how the build went, or none
+    /// having said why it failed. 'graph' is resolved for this machine, and
+    /// its build scripts have run for the tool's package and what it
+    /// depends on. BuildTool.
+    static fn buildTool(_ graph: PackageGraph, _ tool: ResolvedPackage, _ bin: BinTarget, _ directory: String) throws(PackageError) -> (path: String, kind: String)? {
+        if !NativeObjects.compilerAvailable {
+            Lines.writeError("error: cannot run '\(NativeBuild.compilerPath)'; set CC to a clang that can link for this platform\n")
+            return none
+        }
+
+        let profile = Profile.release
+        let generated = PackageGenerators.run(graph, tool.name, optimise: !profile.debugAssertions)
+        PackageBuilder.report(generated.warnings)
+        if !generated.errors.isEmpty {
+            PackageBuilder.report(generated.errors)
+            var reported = generated.warnings
+            reported.append(contentsOf: generated.errors)
+            DiagnosticDocs.writeHint(reported)
+            return none
+        }
+
+        _ = try? Directory.create(directory, recursive: true)
+        let executable = Path.join(directory, bin.name + NativeTarget.host.executableSuffix)
+        var request = BuildRequest()
+        request.profile = profile.name
+        let settings = PackageUnits.settingsFor(graph, tool.name, profile, request, none)
+        let outcome = IncrementalBuild.build(try PackageUnits.of(graph, tool.name, bin, generated), settings, executable, Path.join(directory, "cache"))
+        PackageBuilder.report(outcome.warnings)
+        if !outcome.succeeded {
+            PackageBuilder.report(outcome.errors)
+            DiagnosticDocs.writeHint(outcome.errors)
+            return none
+        }
+
+        return (path: executable, kind: outcome.kind)
     }
 
     /// A member's library built as a native one ('[lib] kind'), to

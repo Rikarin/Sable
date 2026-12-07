@@ -1,0 +1,243 @@
+module Main
+
+// src/Sable.Driver/Packages/ToolBuilder.cs: builds packages' tools
+// (docs/05 §5.2, §5.6): each executable a '[tools]' entry names, from the
+// package's source at its locked version, built for this machine —
+// whatever the build is for — into 'target/tools/<package>-<version>/',
+// with the release profile, incrementally and cached as any binary is. A
+// tool is built when it is first needed: by a build script whose
+// 'allowExec' names it, by 'sable tool run' or 'sable tool list'. There is
+// no separate step that restores them.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.Crypto
+import Sable.IO
+
+/// An executable a package may run as a tool: one of the binaries of a
+/// package its '[tools]' names, at the version the lock file holds, and
+/// where it is built for this machine.
+struct ToolExecutable {
+    /// The executable's name, which 'allowExec' and 'sable tool run' say.
+    let name: String
+
+    /// The tool's package, as the graph for this machine resolved it.
+    let pkg: ResolvedPackage
+
+    /// Its binary target.
+    let bin: BinTarget
+
+    /// 'target/tools/<package>-<version>/'.
+    let directory: String
+
+    /// The executable, once built.
+    var path: String => Path.join(directory, bin.name + NativeTarget.host.executableSuffix)
+}
+
+/// The executables a package may run as tools, by name ('offered'); and
+/// those of its tools' packages that its manifest does not name, which it
+/// may not run ('withheld'). The C#'s dictionary with null values.
+struct ToolSet {
+    var offered: Dictionary<String, ToolExecutable> = [:]
+    var withheld: Set<String> = Set<String>()
+
+    fn contains(_ name: String) -> Bool => offered[name] != none || withheld.contains(name)
+
+    /// The names it offers, in ordinal order.
+    var names: String[>..] {
+        get {
+            var names: String[>..] = []
+            for (name, _) in offered {
+                names.append(name)
+            }
+
+            names.sort()
+            return names
+        }
+    }
+}
+
+final class ToolBuilder {
+    let graph: PackageGraph
+    let profile: Profile
+    var built: Dictionary<String, String> = [:]
+    var host: PackageGraph? = none
+
+    /// 'graph': the build's graph, for whatever it builds for; 'profile':
+    /// the build's profile, which the tools' packages' build scripts run
+    /// with.
+    init(_ graph: PackageGraph, _ profile: Profile) {
+        self.graph = graph
+        self.profile = profile
+    }
+
+    /// 'sable tool list': the tools 'member' may run, each built (or found
+    /// up to date) for this machine, by name.
+    static fn list(_ workspace: Workspace, _ member: String) throws(PackageError) -> (tool: ToolExecutable, path: String)[>..] {
+        let tools = try ToolBuilder.forMember(workspace, member)
+        let available = try tools.toolsOf(member)
+        var listed: (tool: ToolExecutable, path: String)[>..] = []
+        for name in available.names {
+            let tool = available.offered[name]!
+            listed.append((tool: tool, path: try tools.build(tool)))
+        }
+
+        return listed
+    }
+
+    /// 'sable tool run': the executable of the tool 'name' of 'member',
+    /// built for this machine; the member having no tool of that name in
+    /// its lock file is an error.
+    static fn find(_ workspace: Workspace, _ member: String, _ name: String) throws(PackageError) -> String {
+        let tools = try ToolBuilder.forMember(workspace, member)
+        let available = try tools.toolsOf(member)
+        guard let tool = available.offered[name] else {
+            if available.withheld.contains(name) {
+                throw PackageError("'\(name)' is an executable of one of \(member)'s tools that the tool's 'executables' does not name; add it there to run it")
+            }
+
+            let named = available.names
+            throw PackageError("\(member) has no tool called '\(name)': \(named.isEmpty ? "it has none" : "it has \(named.joined(separator: ", "))"); a tool is a package in the manifest's tools, locked with the rest")
+        }
+
+        return try tools.build(tool)
+    }
+
+    /// A builder for a member's tools: the workspace resolved for this
+    /// machine, at the lock file's versions (ToolBuilder.For).
+    static fn forMember(_ workspace: Workspace, _ member: String) throws(PackageError) -> ToolBuilder {
+        let graph = try PackageGraph.resolveCached(workspace, ResolveOptions(packages: [member]))
+        return ToolBuilder(graph, workspace.rootManifest.dev)
+    }
+
+    /// Whether a graph is resolved for this machine.
+    static fn isForHost(_ graph: PackageGraph) -> Bool {
+        guard let target = graph.target else {
+            return true
+        }
+
+        return target.os == Library.hostOs() && target.arch == Library.hostArch()
+    }
+
+    /// The graph the tools are built from: the build's own when it is for
+    /// this machine; else the workspace resolved again for this machine, at
+    /// the versions the lock file holds — so that a cross build's tools run
+    /// where it is built, and its package is built for its target.
+    fn hostGraph() throws(PackageError) -> PackageGraph {
+        if let known = host {
+            return known
+        }
+
+        let made = ToolBuilder.isForHost(graph) ? graph : try PackageGraph.resolveCached(graph.workspace, ResolveOptions())
+        host = made
+        return made
+    }
+
+    /// The directory a tool's package is built in:
+    /// 'target/tools/<package>-<version>/'.
+    static fn directoryOf(_ workspace: Workspace, _ pkg: ResolvedPackage) -> String =>
+        Path.join(Path.join(workspace.targetDirectory, "tools"), "\(pkg.name.replacing("/", with: "~"))-\(pkg.version.description)")
+
+    /// The executables 'packageName' may run as tools, and those of its
+    /// tools' packages that its manifest does not name. A tool naming an
+    /// executable its package does not have, or two tools with executables
+    /// of one name, is an error.
+    fn toolsOf(_ packageName: String) throws(PackageError) -> ToolSet {
+        let hosted = try hostGraph()
+        var result = ToolSet()
+        guard let resolved = hosted.packages[packageName] else {
+            return result
+        }
+
+        let manifest = resolved.pkg.manifest
+        for name in resolved.tools {
+            let tool = hosted.packages[name]!
+            let spec = manifest.tools.first(where: { $0.name == name })!
+            let bins = tool.pkg.bins
+            if bins.isEmpty {
+                throw PackageError("\(manifest.file):\(spec.line): tool '\(name)': \(name) v\(tool.version.description) has no executables; a tool is a package with an .executable target")
+            }
+
+            var named: String[>..] = []
+            if let listed = spec.executables, !listed.isEmpty {
+                named = listed
+            } else {
+                for bin in bins {
+                    named.append(bin.name)
+                }
+            }
+
+            for wanted in named {
+                if !bins.contains(where: { $0.name == wanted }) {
+                    var has: String[>..] = []
+                    for bin in bins {
+                        has.append(bin.name)
+                    }
+
+                    throw PackageError("\(manifest.file):\(spec.line): tool '\(name)': \(name) v\(tool.version.description) has no executable '\(wanted)'; it has \(has.joined(separator: ", "))")
+                }
+            }
+
+            for bin in bins {
+                if !named.contains(bin.name) {
+                    if !result.contains(bin.name) {
+                        result.withheld.insert(bin.name)
+                    }
+
+                    continue
+                }
+
+                if let other = result.offered[bin.name] {
+                    throw PackageError("\(manifest.file):\(spec.line): tools \(other.pkg.name) and \(name) both have an executable called '\(bin.name)'; name the one to run in 'executables'")
+                }
+
+                result.withheld.remove(bin.name)
+                result.offered[bin.name] = ToolExecutable(name: bin.name, pkg: tool, bin: bin, directory: ToolBuilder.directoryOf(hosted.workspace, tool))
+            }
+        }
+
+        return result
+    }
+
+    /// What a build script's rerun key holds of a tool: its package, the
+    /// version and source the lock file has; for a tool on disk (a path
+    /// dependency), whose source may change under the same version, the
+    /// executable's bytes too.
+    fn key(_ tool: ToolExecutable) throws(PackageError) -> String {
+        let locked = (try hostGraph()).lock.find(tool.pkg.name)
+        var key = "\(tool.name)=\(tool.pkg.name) \(tool.pkg.version.description) \(locked?.source ?? "") \(locked?.checksum ?? "")"
+        if tool.pkg.isLocal && tool.pkg.git == none && File.exists(tool.path), let bytes = try? File.readBytes(tool.path) {
+            key += " \(HashAlgorithm.Sha256.digest(of: bytes))"
+        }
+
+        return key
+    }
+
+    /// The tool's executable: built, or found up to date in its cache —
+    /// its package's build scripts, and those of what it depends on, run
+    /// first, in the graph for this machine. One that does not build is an
+    /// error.
+    fn build(_ tool: ToolExecutable) throws(PackageError) -> String {
+        if let path = built[tool.name] {
+            return path
+        }
+
+        let hosted = try hostGraph()
+        var only: String[>..] = []
+        for pkg in hosted.closure(tool.pkg.name) {
+            only.append(pkg.name)
+        }
+
+        _ = try BuildScripts.run(hosted, profile, tools: self, only: only)
+        guard let (path, kind) = try PackageBuilder.buildTool(hosted, tool.pkg, tool.bin, tool.directory) else {
+            throw PackageError("could not build the tool '\(tool.name)' of \(tool.pkg.name) v\(tool.pkg.version.description)")
+        }
+
+        if kind != "fresh" {
+            GlobalOptions.status("       Built tool \(tool.name) (\(tool.pkg.name) v\(tool.pkg.version.description)) for \(NativeTarget.host.triple)")
+        }
+
+        built[tool.name] = path
+        return path
+    }
+}

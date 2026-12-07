@@ -9,9 +9,9 @@ module Main
 // 'sable:link-search=', 'sable:rerun-if-changed=' and 'sable:warning='
 // reaches the link, the stamp that says when it runs again, and the user.
 //
-// TODO(#496): not ported: the tools a script's allowExec names, built for
-// this machine first (ToolBuilder.ToolsOf and Build): a package with tools
-// and a build script is refused, saying so.
+// A script runs the tools its allowExec names as the executables built
+// for this machine at their locked versions (ToolBuilder), never as
+// programs found on PATH.
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -31,53 +31,55 @@ struct BuildScripts {
     /// Runs, or reuses the outcome of, the build script of each package in
     /// the graph that has one, for 'profile': what each left, by package.
     /// Each package's build-dependencies' scripts run before its own.
-    static fn run(_ graph: PackageGraph, _ profile: Profile) throws(PackageError) -> Dictionary<String, BuildScriptOutput> {
-        var outputs = graph.buildOutputs
-        var visited = Set<String>()
+    /// 'tools' builds the tools the scripts run (with none, one for this
+    /// graph); 'only' runs only those packages' scripts and what they need
+    /// first (with none, every package's). The graph keeps what has run, so
+    /// that a tool's package's scripts may run first, as the tool is built.
+    static fn run(_ graph: PackageGraph, _ profile: Profile, tools given: ToolBuilder? = none, only: String[>..]? = none) throws(PackageError) -> Dictionary<String, BuildScriptOutput> {
+        let tools = given ?? ToolBuilder(graph, profile)
         var names: String[>..] = []
-        for (name, _) in graph.packages {
-            names.append(name)
+        if let chosen = only {
+            names = chosen
+        } else {
+            for (name, _) in graph.packages {
+                names.append(name)
+            }
+
+            names.sort()
         }
 
-        names.sort()
         for name in names {
-            try BuildScripts.visit(graph, graph.packages[name]!, profile, &visited, &outputs)
+            try BuildScripts.visit(graph, graph.packages[name]!, profile, tools)
         }
 
-        return outputs
+        return graph.buildOutputs
     }
 
-    static fn visit(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ profile: Profile, _ visited: inout Set<String>, _ outputs: inout Dictionary<String, BuildScriptOutput>) throws(PackageError) {
-        if visited.contains(pkg.name) {
+    static fn visit(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ profile: Profile, _ tools: ToolBuilder) throws(PackageError) {
+        if graph.scriptsVisited.contains(pkg.name) {
             return
         }
 
-        visited.insert(pkg.name)
+        graph.scriptsVisited.insert(pkg.name)
         for dependency in graph.buildClosure(pkg.name) {
-            try BuildScripts.visit(graph, dependency, profile, &visited, &outputs)
+            try BuildScripts.visit(graph, dependency, profile, tools)
         }
 
         if pkg.pkg.manifest.build != none {
             // A script compiled with a build-dependency's library has what
             // that one's script wrote.
-            graph.buildOutputs = outputs
-            outputs[pkg.name] = try BuildScripts.runOne(graph, pkg, profile)
-            graph.buildOutputs = outputs
+            let output = try BuildScripts.runOne(graph, pkg, profile, tools)
+            graph.buildOutputs[pkg.name] = output
         }
     }
 
-    static fn runOne(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ profile: Profile) throws(PackageError) -> BuildScriptOutput {
+    static fn runOne(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ profile: Profile, _ toolBuilder: ToolBuilder) throws(PackageError) -> BuildScriptOutput {
         let workspace = graph.workspace
         let spec = pkg.pkg.manifest.build!
         let directory = pkg.pkg.directory
         let script = BuildScripts.fullPath(spec.script, directory)
         if !script.hasPrefix(BuildScripts.withoutTrailingSeparator(directory) + Workspace.separator) || !File.exists(script) {
             throw PackageError("\(pkg.name): the build script '\(spec.script)' is not a file in the package")
-        }
-
-        // TODO(#496): ToolBuilder: the tools its allowExec names.
-        if !pkg.tools.isEmpty {
-            throw PackageError("\(pkg.name): a build script with tools ([tools]) is not run by this compiler yet (#496)")
         }
 
         let buildDirectory = Path.join(Path.join(Path.join(workspace.targetDirectory, profile.name), "build"), "\(pkg.name.replacing("/", with: "~"))-\(pkg.version.description)")
@@ -95,6 +97,23 @@ struct BuildScripts {
             }
         }
 
+        // The tools its allowExec names, built for this machine first: each
+        // runs as exactly the executable the lock file's version built, and
+        // what the lock file says of it is part of its key, so another
+        // version of a tool runs the script again.
+        let available = pkg.tools.isEmpty ? ToolSet() : try toolBuilder.toolsOf(pkg.name)
+        var tools: Dictionary<String, String> = [:]
+        var withheld = Set<String>()
+        var toolKeys: String[>..] = []
+        for allowed in spec.allowExec {
+            if let tool = available.offered[allowed] {
+                tools[allowed] = try toolBuilder.build(tool)
+                toolKeys.append(try toolBuilder.key(tool))
+            } else if available.withheld.contains(allowed) {
+                withheld.insert(allowed)
+            }
+        }
+
         let host = NativeTarget.host
         let target = graph.target ?? BuildTargetName(os: host.os, arch: host.arch)
         let librariesText = TextBuilder()
@@ -104,7 +123,7 @@ struct BuildScripts {
 
         let key = CacheKey.checksum([
             CacheKey.checksum(librariesText.build()),
-            "",
+            toolKeys.joined(separator: "\n"),
             "\(target.os)/\(target.arch)",
             CompilerIdentity.version,
             text,
@@ -142,7 +161,7 @@ struct BuildScripts {
             "SABLE_TARGET_ARCH": target.arch,
         ]
         let name = "\(pkg.name)/\(spec.script)"
-        let sandbox = BuildSandbox(name, directory, outDirectory, spec, variables)
+        let sandbox = BuildSandbox(name, directory, outDirectory, spec, variables, tools: tools, withheld: withheld)
         let printed = try BuildScripts.interpret(script, text, name, features, libraries, sandbox, pkg.name)
 
         // What it printed for the build, a line each.
@@ -503,13 +522,21 @@ final class BuildSandbox: SilSandbox {
     let variables: Dictionary<String, String>
     var directory: String
 
+    /// The executables of the package's tools that allowExec names, by
+    /// name, each as the path of the one built; and those of a tool's
+    /// package that the manifest's 'executables' leaves out.
+    let tools: Dictionary<String, String>
+    let withheld: Set<String>
+
     /// Every path it read or listed, as it found it, in order, each once:
     /// what decides whether it must run again.
     var read: String[>..] = []
     var seen: Set<String> = Set<String>()
 
-    init(_ script: String, _ packageDirectory: String, _ outDirectory: String, _ spec: BuildSpec, _ variables: Dictionary<String, String>) {
+    init(_ script: String, _ packageDirectory: String, _ outDirectory: String, _ spec: BuildSpec, _ variables: Dictionary<String, String>, tools: Dictionary<String, String> = [:], withheld: Set<String> = Set<String>()) {
         self.script = script
+        self.tools = tools
+        self.withheld = withheld
         self.packageDirectory = packageDirectory
         self.spec = spec
         self.variables = variables
@@ -590,6 +617,15 @@ final class BuildSandbox: SilSandbox {
             allowed = spec.allowExec.contains(where: { ($0.contains("/") || $0.contains(Workspace.separator)) && BuildScripts.fullPath($0, packageDirectory) == wanted })
         } else {
             allowed = spec.allowExec.contains(program)
+        }
+
+        // A tool is run as the executable built for it, never found on PATH.
+        if allowed, let tool = tools[program] {
+            return tool
+        }
+
+        if allowed && withheld.contains(program) {
+            throw SilTrap("\(script) may not run '\(program)': it is an executable of one of its package's tools that the tool's 'executables' does not name; add it there to run it (docs/05 §5.6)")
         }
 
         if !allowed {

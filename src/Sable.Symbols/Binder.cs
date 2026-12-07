@@ -7582,6 +7582,14 @@ public sealed partial class Binder {
                 continue;
             }
 
+            // A tuple literal whose elements each convert to the parameter's,
+            // though the tuple does not: '(s: "x", box: box)' for a
+            // '(s: String, box: Box?)' (#644).
+            if (conversion is null && arguments[i] is BoundTuple tupleLiteral && WrittenTuple(tupleLiteral, wanted) is { } tupleParts) {
+                cost += WrittenTupleCost(tupleLiteral, tupleParts);
+                continue;
+            }
+
             if (conversion is null || inconsistent) {
                 return Reject(
                     $"argument {i + 1} is '{arguments[i].Type.ToDisplayString()}', "
@@ -8429,6 +8437,12 @@ public sealed partial class Binder {
         && tuple.Elements.Zip(parts).All(p => _conversions.Classify(p.First.Type, p.Second, IsLiteral(p.First)) is not null || WrittenTuple(p.First, p.Second) is not null)
             ? parts
             : null;
+
+    /// <summary>What a tuple literal taken element by element (<see cref="WrittenTuple" />) costs a call: its elements' conversions together.</summary>
+    int WrittenTupleCost(BoundTuple tuple, ImmutableArray<TypeSymbol> parts) =>
+        tuple.Elements.Zip(parts).Sum(p => _conversions.Classify(p.First.Type, p.Second, IsLiteral(p.First)) is { } kind
+            ? Conversions.Cost(kind)
+            : WrittenTupleCost((BoundTuple)p.First, WrittenTuple(p.First, p.Second)!.Value));
 
     /// <summary>An element of an argument's array literal as the element the parameter's array holds: a tuple literal element by element.</summary>
     BoundExpression ConvertElement(BoundExpression element, TypeSymbol target) {
@@ -11321,6 +11335,15 @@ public sealed partial class Binder {
                 [..writtenArray.AsWritten.Select(e => ConvertElement(e, boxed))]
             );
             _bound[writtenArray.Syntax] = made;
+            expression = made;
+        }
+
+        // A tuple literal that does not convert, whose elements each do:
+        // each converted to its own element of the tuple wanted (#644).
+        if (expression is BoundTuple { Syntax: TupleExpressionSyntax } tupleLiteral
+            && _conversions.Classify(tupleLiteral.Type, target, false) is null && WrittenTuple(tupleLiteral, target) is not null) {
+            var made = ConvertElement(tupleLiteral, target);
+            _bound[tupleLiteral.Syntax] = made;
             expression = made;
         }
 

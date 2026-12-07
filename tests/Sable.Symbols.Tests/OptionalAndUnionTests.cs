@@ -43,6 +43,43 @@ public sealed class OptionalAndUnionTests {
             """
         );
 
+    /// <summary>
+    ///     A tuple literal argument converts as its elements do: one wrapped
+    ///     in an optional beside a String, a struct or anything else that
+    ///     is its own type (#644).
+    /// </summary>
+    [Fact]
+    public void ATupleLiteralArgumentPromotesAnElementToAnOptional() {
+        const string source = """
+            class Box {
+                let name: String
+                init(_ name: String) { self.name = name }
+            }
+            struct Note { let text: String }
+            fn f() {
+                let box = Box("a")
+                let n = 3
+                var pairs: (s: String, box: Box?)[>..] = []
+                pairs.append((s: "x", box: box))
+                var notes: (n: Note, box: Box?)[>..] = []
+                notes.append((n: Note(text: "t"), box: box))
+                var counts: (n: Int, box: Box?)[>..] = []
+                counts.append((n: n, box: box))
+                var nested: (s: String, inner: (n: Int, box: Box?))[>..] = []
+                nested.append((s: "y", inner: (n: n, box: box)))
+                for each in [box] {
+                    pairs.append((s: "z", box: each))
+                }
+            }
+            """;
+        AssertClean(source);
+        var compilation = Compilation.Create($"module M\n{source}");
+        var tree = compilation.SyntaxTrees[0];
+        var model = compilation.GetSemanticModel(tree);
+        var tuple = tree.Root.DescendantNodes().OfType<TupleExpressionSyntax>().First();
+        Assert.Equal("(s: String, box: Box?)", Assert.IsAssignableFrom<BoundExpression>(model.GetBoundNode(tuple)).Type.ToDisplayString());
+    }
+
     [Fact]
     public void AnOptionalUnionIsShownWithItsParentheses() {
         var error = Assert.Single(ErrorsIn("fn f() { let u: (Int | String)? = 1.5 }"));

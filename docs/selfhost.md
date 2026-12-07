@@ -830,18 +830,26 @@ rename and rename, the outline, workspace symbols, folding and selection
 ranges and semantic tokens; the lints (once a file has no errors of its own) and code
 actions: a lint's fix and its '@allow', an error's carried fixes, the import
 of a module (the library's index, `LibraryIndex.cs`, built the first time a
-fix asks) and a call's label, and `source.fixAll`. A panic in a handler, a
+fix asks) and a call's label, and `source.fixAll`; the `sable.fixAll`
+command, which waits for the client's `workspace/applyEdit` answer (what
+arrives meanwhile is handled after it, in order); code lenses and their
+resolve, document links, and formatting (whole, a range, on typing `}`).
+A related location of a diagnostic is shown in the file of its anchor,
+as the C# shows it. `sable lsp` leaves at `exit` (`Process.exit`), its
+reader thread waiting on standard input abandoned as the C#'s read is. A panic in a handler, a
 round, an analysis or loading a folder is caught (`Task.catchingPanic`),
 logged and answered InternalError, as the C# catches an exception; an
 analysis that panicked panics again until a file it compiles changes. With
 the lints on (`lspcmp.py --lints`, which also asks the code actions of each
-diagnostic the C# reports and the file's `source.fixAll`), over the 153
-files of `examples` (but `vulkan`), `tests/corpus` and `tests/negative`:
-12,854 answers the same and 40 different, 2,488 of 2,490 code actions the
-same; every difference is the port binding or parsing the file otherwise
-(`06-shop`, `10-orders-controllers`, `19-syntax-coverage`,
-`99-explicit-type-arguments`, `99-identity-of-type-parameters`) or a
-related location's file (`04-conformance`), none the lints'. One thread reads the frames, the loop handles
+diagnostic the C# reports, the file's `source.fixAll` and `sable.fixAll`
+with the edit it sends, code lenses, links and formatting, and checks that
+each server ends at `exit` with its input open), over the 153 files of
+`examples` (but `vulkan`), `tests/corpus` and `tests/negative`: 24,776
+answers the same and 39 different, every server ended at `exit`; every
+difference is the port binding or parsing the file otherwise (`06-shop`,
+`10-orders-controllers`, `19-syntax-coverage`, `99-explicit-type-arguments`,
+`99-identity-of-type-parameters`) or the reference predating b647863a
+(`40-expressions`), none the lints'. One thread reads the frames, the loop handles
 them; the C#'s tasks and cancellation tokens are not needed for that.
 
 Where it stands (`tools/selfhost/lspcmp.py`: both servers started from the
@@ -861,10 +869,8 @@ lowered whole (the C#'s times were not measured).
 Not ported yet, each marked `TODO(#496)` or refused saying so (the
 capabilities announced are the C#'s, so an editor sees one server):
 
-- Completion and its resolve, signature help, the fix-all command
-  (`workspace/executeCommand`, which waits for the client's
-  `workspace/applyEdit`), code lenses, document links, inlay hints,
-  formatting, implementation and the call and type hierarchies: answered
+- Completion and its resolve, signature help, inlay hints,
+  implementation and the call and type hierarchies: answered
   RequestFailed, "'<method>' is not ported to the compiler in Sable yet
   (#496)".
 - Packages: a folder's files are all loose files, as if it had no
@@ -874,8 +880,11 @@ capabilities announced are the C#'s, so an editor sees one server):
   model and waits for its snapshot's compilation, where the C# answers a
   hover or a search from an older compilation and the member being edited
   (`BodyEdit.cs`); the answers are the same, later.
-- Related locations of a diagnostic are taken to be in its own file; the
-  work done progress of loading; the warm-up compilation.
+- The work done progress of loading; the warm-up compilation; the
+  library's index built in the background (it is built the first time a
+  fix asks, which the C#'s code actions wait for too, so the answers are
+  the same; only completion reads it before it is ready, and completion is
+  not ported).
 
 ### `sable check` and `sable test`
 

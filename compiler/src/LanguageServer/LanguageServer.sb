@@ -17,10 +17,9 @@ module Main
 // '$/cancelRequest' names before it is handled is answered "cancelled".
 //
 // TODO(#496): not ported:
-// - completion, completionItem/resolve, signature help, the fix-all
-//   command, code lenses, document links, inlay hints, formatting,
+// - completion, completionItem/resolve, signature help, inlay hints,
 //   implementation and the call and type hierarchies (Completion.cs,
-//   Commands.cs, InlayHints.cs, Formatting.cs, BodyEdit.cs, Hierarchy.cs
+//   InlayHints.cs, BodyEdit.cs, Hierarchy.cs
 //   but its type definition): each is refused with RequestFailed, saying
 //   it is not ported; the capabilities say what the C#'s say, so that an
 //   editor sees one server;
@@ -36,6 +35,7 @@ import Sable.Collections
 import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO
+import Sable.Process
 import Sable.Serialize
 import Sable.Syntax
 import Sable.Text
@@ -48,8 +48,11 @@ struct LspCommand {
             }
         }
 
+        // What the C# returns from leaves the process at once, its read of
+        // standard input abandoned: this one's reader thread, waiting in a
+        // read, would keep the process going until the input ends.
         let server = LanguageServer()
-        return server.run()
+        Process.exit(server.run())
     }
 }
 
@@ -140,6 +143,10 @@ final class LanguageServer {
     /// How long the workspace must be quiet before diagnostics are recomputed.
     let diagnosticsDelay: Int = 250000000
 
+    /// The frames that arrived while a request waited for the client's
+    /// answer (Commands.sb answerTo), handled next, in order.
+    var backlog: Frame[>..] = []
+
     /// The frames read and not yet handled.
     let inbox: Mutex<Frame[>..]> = Mutex([])
     let arrived: Condition = Condition()
@@ -208,7 +215,7 @@ final class LanguageServer {
 
     /// Whether a message has arrived that the loop has not handled: a round
     /// of diagnostics gives way to it.
-    var interrupted: Bool => inbox.withLock({ !$0.isEmpty })
+    var interrupted: Bool => !backlog.isEmpty || inbox.withLock({ !$0.isEmpty })
 
     /// Serves until 'exit' or the end of the input; the exit code the
     /// protocol asks for: 0 after 'shutdown', 1 otherwise.
@@ -229,7 +236,10 @@ final class LanguageServer {
 
         while true {
             var taken: Frame[>..] = []
-            if due {
+            if !backlog.isEmpty {
+                taken = backlog
+                backlog = []
+            } else if due {
                 let wait = loaded ? 0 : lastChange + diagnosticsDelay - Runtime.monotonicNanoseconds()
                 taken = take(within: wait)
                 if taken.isEmpty {
@@ -442,6 +452,34 @@ final class LanguageServer {
             return workspaceDiagnostics(snapshot, parameters)
         }
 
+        if method == "workspace/executeCommand" {
+            return try executeCommand(snapshot, parameters)
+        }
+
+        if method == "textDocument/codeLens" {
+            return try codeLenses(snapshot, parameters)
+        }
+
+        if method == "codeLens/resolve" {
+            return try codeLensResolve(snapshot, parameters)
+        }
+
+        if method == "textDocument/documentLink" {
+            return try documentLinks(snapshot, parameters)
+        }
+
+        if method == "textDocument/formatting" {
+            return try formatting(snapshot, parameters)
+        }
+
+        if method == "textDocument/rangeFormatting" {
+            return try rangeFormatting(snapshot, parameters)
+        }
+
+        if method == "textDocument/onTypeFormatting" {
+            return try onTypeFormatting(snapshot, parameters)
+        }
+
         throw LspError(LspError.requestFailed, "'\(method)' is not ported to the compiler in Sable yet (#496)")
     }
 
@@ -606,6 +644,11 @@ final class LanguageServer {
     /// The command that applies every fix of a file (Commands.cs).
     static let fixAllCommand: String = "sable.fixAll"
 
+    /// What a references lens runs: a client command, since showing a list
+    /// of places is the editor's to do; the VS Code extension maps it to its
+    /// own references view (Commands.cs).
+    static let showReferencesCommand: String = "sable.showReferences"
+
     // -----------------------------------------------------------------------
     // Messages
     // -----------------------------------------------------------------------
@@ -624,10 +667,13 @@ final class LanguageServer {
         writer.write(object([member("jsonrpc", text("2.0")), member("method", text(method)), member("params", parameters)]))
     }
 
-    /// Sends a request to the client; its answer is not waited for.
-    fn sendRequest(_ method: String, _ parameters: JsonValue) {
+    /// Sends a request to the client: its id, by which its answer is
+    /// waited for (Commands.sb answerTo), if it is.
+    fn sendRequest(_ method: String, _ parameters: JsonValue) -> String {
         requests += 1
-        writer.write(object([member("jsonrpc", text("2.0")), member("id", text("sable-\(requests)")), member("method", text(method)), member("params", parameters)]))
+        let id = "sable-\(requests)"
+        writer.write(object([member("jsonrpc", text("2.0")), member("id", text(id)), member("method", text(method)), member("params", parameters)]))
+        return id
     }
 
     /// Shows a warning unless the same one about the same thing was shown last.

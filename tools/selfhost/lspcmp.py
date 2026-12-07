@@ -9,13 +9,17 @@ Run from the repository root. Each path (a .sb file or a directory; by
 default examples/ and a few of lib/'s files) is opened alone in both servers,
 started with no workspace folder and the lints off (on with --lints), and
 asked the same requests: the outline, folding, selection ranges, semantic
-tokens and the pulled diagnostics of the file, the code actions of each
+tokens, the pulled diagnostics, code lenses (the first few resolved),
+document links and formatting (whole, the first lines, on the last '}') of
+the file, the code actions of each
 diagnostic the C# reported and the file's source.fixAll; and, at N names
 spread over it, hover,
 definition, declaration, type definition, references, highlights and
-prepare-rename. Then the file is edited — a line added at its top, sent as
+prepare-rename; and where it has diagnostics, the 'sable.fixAll' command
+and the edit it sends. Then the file is edited — a line added at its top, sent as
 an incremental change — and the file's requests are asked again, against
-the reparsed text. A workspace/symbol query ends the session.
+the reparsed text. A workspace/symbol query ends the session, and 'shutdown' and 'exit' with
+standard input left open, after which each server must have ended.
 
 Each answer is compared as the JSON text it was sent as: the result, or
 the error's code and message. A method the port refuses as not ported is
@@ -46,6 +50,7 @@ class Server:
         self.messages = queue.Queue()
         self.log = []
         self.next = 1
+        self.edits = []
         threading.Thread(target=self.read, daemon=True).start()
         threading.Thread(target=self.drain, daemon=True).start()
 
@@ -103,16 +108,29 @@ class Server:
             if message.get("id") == id and "method" not in message:
                 return text
             if "method" in message and "id" in message:
-                # A request of the server's: answered with nothing.
-                self.send({"jsonrpc": "2.0", "id": message["id"], "result": None})
+                # A request of the server's: an edit is kept, as its text
+                # less the id, and said to be applied; any other is
+                # answered with nothing.
+                if message["method"] == "workspace/applyEdit":
+                    start = text.find('"method":')
+                    self.edits.append(text[start:] if start >= 0 else text)
+                    self.send({"jsonrpc": "2.0", "id": message["id"], "result": {"applied": True}})
+                else:
+                    self.send({"jsonrpc": "2.0", "id": message["id"], "result": None})
 
     def close(self):
+        """How the server ended after 'shutdown' and 'exit', its standard
+        input still open: its exit code, or a word on why there is none."""
         try:
             self.request("shutdown", None, timeout=30)
             self.notify("exit", None)
-            self.process.wait(timeout=30)
-        except Exception:
+            return f"exit {self.process.wait(timeout=30)}"
+        except subprocess.TimeoutExpired:
             self.process.kill()
+            return "still running 30 s after 'exit'"
+        except Exception as e:
+            self.process.kill()
+            return f"failed: {e}"
 
 
 def answer(text):
@@ -191,7 +209,16 @@ def file_requests(servers, comparison, path, uri, text, positions, actions):
         ("textDocument/foldingRange", document),
         ("textDocument/semanticTokens/full", document),
         ("textDocument/diagnostic", document),
+        ("textDocument/codeLens", document),
+        ("textDocument/documentLink", document),
+        ("textDocument/formatting", dict(document, options={"tabSize": 4, "insertSpaces": True})),
+        ("textDocument/rangeFormatting", dict(document, range={"start": {"line": 0, "character": 0}, "end": {"line": 20, "character": 0}},
+                                              options={"tabSize": 4, "insertSpaces": True})),
     ]
+    brace = text.rfind("}")
+    if brace >= 0:
+        asked.append(("textDocument/onTypeFormatting", dict(document, position=utf16_position(text, brace + 1), ch="}",
+                                                            options={"tabSize": 4, "insertSpaces": True})))
 
     names = [m.start() for m in NAME.finditer(text)]
     step = max(1, len(names) // positions) if names else 1
@@ -214,6 +241,11 @@ def file_requests(servers, comparison, path, uri, text, positions, actions):
         comparison.check(where, method, answers[0], answers[1])
         if method == "textDocument/diagnostic" and answers[0] is not None:
             diagnostics = (json.loads(answers[0]).get("result") or {}).get("items") or []
+        if method == "textDocument/codeLens" and answers[0] is not None:
+            # The first few lenses the C# gave, resolved.
+            for lens in (json.loads(answers[0]).get("result") or [])[:4]:
+                resolved = [server.request("codeLens/resolve", lens) for server in servers]
+                comparison.check(f"{where}:{lens['range']['start']['line'] + 1}", "codeLens/resolve", resolved[0], resolved[1])
 
     # The code actions of what the C# reported: each diagnostic's quick
     # fixes, then the whole file's source.fixAll.
@@ -227,6 +259,15 @@ def file_requests(servers, comparison, path, uri, text, positions, actions):
                   "context": {"diagnostics": [], "only": ["source.fixAll"]}}
         answers = [server.request("textDocument/codeAction", params) for server in servers]
         comparison.check(path + " source.fixAll", "textDocument/codeAction", answers[0], answers[1])
+
+        # The same fixes as a command, and the edit it asks the client to make.
+        params = {"command": "sable.fixAll", "arguments": [uri]}
+        for server in servers:
+            server.edits = []
+        answers = [server.request("workspace/executeCommand", params) for server in servers]
+        comparison.check(path + " sable.fixAll", "workspace/executeCommand", answers[0], answers[1])
+        edits = [json.dumps(server.edits, ensure_ascii=False) for server in servers]
+        comparison.check(path + " sable.fixAll", "workspace/applyEdit", json.dumps({"result": edits[0]}), json.dumps({"result": edits[1]}))
 
 
 def main():
@@ -282,8 +323,8 @@ def main():
             replies = [server.request("workspace/symbol", {"query": os.path.basename(path)[:2]}) for server in servers]
             comparison.check(path, "workspace/symbol", replies[0], replies[1])
         finally:
-            for server in servers:
-                server.close()
+            ends = [server.close() for server in servers]
+            comparison.check(path, "exit", json.dumps({"result": ends[0]}), json.dumps({"result": ends[1]}))
         with comparison.lock:
             done[0] += 1
             print(f"[{done[0]}/{len(files)}] {path}", flush=True)

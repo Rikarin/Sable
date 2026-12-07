@@ -327,8 +327,8 @@ library to check cleanly there); a generator's effects checked (`CheckEffects`, 
 `SemanticModel.getSymbolOf` and `ManifestEvaluator.effectOf` are ported
 with the package model); a generator's diagnostics kept by file;
 the editor's and test cases' generator runs (`ForEditor`, `ForTestCase`).
-Dependencies' generators run as the C#'s do (`GeneratorEngine`, in
-`PackageGenerators.sb`).
+Dependencies' generators run as the C#'s do: one `GeneratorEngine`, in
+`PackageGenerators.sb`, for a build's runs (kept) and the editor's.
 
 The interpreter is ported whole: its tasks, threads, files, file system,
 processes, signals and network (`SilInterpreter*.sb`, one file to each C#

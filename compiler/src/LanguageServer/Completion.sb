@@ -1,0 +1,967 @@
+module Main
+
+// src/Sable.LanguageServer/Completion.cs: 'textDocument/completion',
+// 'completionItem/resolve' and 'textDocument/signatureHelp', and the edit
+// context they bind against: the member around the caret as it is now,
+// bound speculatively against the newest compilation when that is of an
+// older text, so that a keystroke does not wait for a compilation of its
+// own.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+/// Where a position is, semantically, while the user types: a model that
+/// has bound the member around it as it is now. 'model' is a member model
+/// of the document's own tree, a speculative model of the member's new
+/// text over an older compilation, or a file's model when the position is
+/// in no member.
+struct EditContext {
+    let analysis: Analysis
+    let model: SemanticModel
+    let speculative: Bool
+}
+
+/// The symbols of the latest completion list, by index, which
+/// 'completionItem/resolve' documents.
+struct CompletionMemory {
+    let id: Int
+    let analysis: Analysis
+    let symbols: Symbol[>..]
+}
+
+/// A symbol offered, ranked; 'importing' names the module whose import the
+/// item adds, for a symbol not yet in scope.
+struct Offer {
+    let symbol: Symbol
+    let rank: Int
+    let importing: String?
+
+    init(_ symbol: Symbol, _ rank: Int, _ importing: String? = none) {
+        self.symbol = symbol
+        self.rank = rank
+        self.importing = importing
+    }
+}
+
+extension Analysis {
+    /// Whether this analysis compiled this very tree (Analysis.cs Contains).
+    fn contains(_ tree: SourceFile) -> Bool => compilation.syntaxTrees.contains(where: { $0 === tree })
+}
+
+extension LanguageServer {
+    /// A model for a position in the document as it is, as cheaply as there
+    /// is one: the newest analysis, if it has this very tree; else the
+    /// member's new text bound speculatively against the newest analysis's
+    /// version of it; else — a new member, or none — an analysis of this
+    /// snapshot, built now.
+    fn editContext(_ snapshot: LspSnapshot, _ document: LspDocument, _ offset: Int) -> EditContext {
+        let tree = document.file
+        let member = SemanticModel.findMember(tree.root, offset)
+        let key = snapshot.keyOf(document)
+        let latest = analyses.latestOf(key)
+        if let newest = latest, let own = member, !newest.contains(tree), let older = newest.snapshot.find(document.uri), newest.contains(older.file),
+            let original = LanguageServer.mapMember(older.file.root, own) {
+            return EditContext(analysis: newest, model: newest.model(older.file).getSpeculativeModel(original, own, offset), speculative: true)
+        }
+
+        var analysis: Analysis
+        if let newest = latest, newest.contains(tree) {
+            analysis = newest
+        } else {
+            analysis = analyses.get(snapshot, key, { self.log($0) })
+        }
+
+        let model = analysis.model(tree)
+        if let own = member {
+            return EditContext(analysis: analysis, model: model.getMemberModel(own), speculative: false)
+        }
+
+        return EditContext(analysis: analysis, model: model, speculative: false)
+    }
+
+    /// The declaration in an older tree that a member of a newer one is an
+    /// edit of: the one at the same place among the same declarations, of
+    /// the same kind and name. Places are counted as the C# counts its
+    /// child nodes, a list's items as its parent's.
+    static fn mapMember(_ olderRoot: SyntaxNode, _ member: SyntaxNode) -> SyntaxNode? {
+        var path: (index: Int, kind: U16, name: String)[>..] = []
+        var node = member
+        while let parent = LanguageServer.syntaxParent(node) {
+            var index = 0
+            for child in LanguageServer.childNodes(parent) {
+                if child == node {
+                    break
+                }
+
+                index += 1
+            }
+
+            path.append((index: index, kind: node.kind, name: LanguageServer.nameOf(node)))
+            node = parent
+        }
+
+        var current = olderRoot
+        var i = path.count - 1
+        while i >= 0 {
+            let step = path[i]
+            let children = LanguageServer.childNodes(current)
+            if step.index >= children.count {
+                return none
+            }
+
+            let child = children[step.index]
+            if child.kind != step.kind || LanguageServer.nameOf(child) != step.name {
+                return none
+            }
+
+            current = child
+            i -= 1
+        }
+
+        return current
+    }
+
+    /// The node a node is in, a list skipped: where the C#'s Parent is.
+    static fn syntaxParent(_ node: SyntaxNode) -> SyntaxNode? {
+        var at = node.parent
+        while let up = at, up.isList {
+            at = up.parent
+        }
+
+        return at
+    }
+
+    /// A token's node, a list skipped.
+    static fn tokenParent(_ token: SyntaxToken) -> SyntaxNode? {
+        var at = token.parent
+        while let up = at, up.isList {
+            at = up.parent
+        }
+
+        return at
+    }
+
+    /// A node's child nodes as the C# lists them: a list's items in its place.
+    static fn childNodes(_ node: SyntaxNode) -> SyntaxNode[>..] {
+        var all: SyntaxNode[>..] = []
+        for child in node.childNodes {
+            if child.isList {
+                all.append(contentsOf: LanguageServer.childNodes(child))
+            } else {
+                all.append(child)
+            }
+        }
+
+        return all
+    }
+
+    static fn nameOf(_ node: SyntaxNode) -> String {
+        for token in node.descendantTokens() {
+            if token.kind == SableKind.IdentifierToken.raw {
+                return token.text
+            }
+
+            if token.kind == SableKind.OpenBraceToken.raw || token.kind == SableKind.OpenParenToken.raw || token.kind == SableKind.EqualsToken.raw {
+                break
+            }
+        }
+
+        return ""
+    }
+
+    // -----------------------------------------------------------------------
+    // Completion
+    // -----------------------------------------------------------------------
+
+    static var maximumItems: Int => 400
+
+    static var keywords: String[>..] => [
+        "let", "var", "fn", "if", "else", "guard", "while", "repeat", "for", "in", "match", "case", "return",
+        "throw", "yield", "try", "await", "break", "continue", "defer", "do", "catch", "struct", "class", "actor",
+        "union", "enum", "protocol", "extension", "import", "module", "public", "private", "internal",
+        "static", "mutating", "init", "self", "Self", "true", "false", "none", "region", "unsafe", "async",
+        "throws", "is", "as", "where", "move", "inout", "consuming", "alias", "const",
+    ]
+
+    /// 'textDocument/completion'.
+    fn completion(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let (document, offset) = try locate(snapshot, parameters)
+        let bytes = document.lines.bytes
+        let start = LanguageServer.nameStart(bytes, offset)
+        let typedName = String.fromUtf8Lossy(bytes[start..<offset])
+
+        // 'import Sable.Co|': module names, the whole dotted name replaced.
+        var lineStart = offset - 1
+        if lineStart < 0 {
+            lineStart = 0
+        }
+
+        while lineStart >= 0 && lineStart < bytes.count && bytes[lineStart] != 0x0A && bytes[lineStart] != 0x0D {
+            lineStart -= 1
+        }
+
+        lineStart += 1
+        if lineStart <= offset, let typed = LanguageServer.importTyped(String.fromUtf8Lossy(bytes[lineStart..<offset])) {
+            return moduleCompletion(snapshot, document, offset, typed)
+        }
+
+        let context = editContext(snapshot, document, offset)
+        var items: Offer[>..] = []
+        var labels: String[>..] = []
+        let root = document.file.root
+        var keywords = true
+        let dot = start > 0 ? SemanticModel.findTokenAt(root, start - 1) : none
+        if let found = dot, found.kind == SableKind.DotToken.raw || found.kind == SableKind.QuestionDotToken.raw {
+            keywords = false
+            if let parent = LanguageServer.tokenParent(found) {
+                if let access = MemberAccessExpressionSyntax.cast(parent) {
+                    LanguageServer.addMembers(context.model, access, found.kind == SableKind.QuestionDotToken.raw, &items)
+                } else if let implicitMember = ImplicitMemberAccessExpressionSyntax.cast(parent), let expected = LanguageServer.expectedTypeOf(context.model, implicitMember) {
+                    // '.Red' where a Color is wanted: the type's cases and statics.
+                    LanguageServer.addStatics(context.model, expected, &items)
+                }
+            }
+        } else {
+            labels.append(contentsOf: LanguageServer.argumentLabels(context.model, root, start, offset))
+            var rank = 0
+            var visible = Set<String>()
+            for symbol in context.model.lookupSymbols(offset) {
+                items.append(Offer(symbol, rank))
+                rank += 1
+                visible.insert(symbol.name)
+            }
+
+            // The library's index, as the C#'s is ready: once a round of
+            // diagnostics has ended, which starts its building there. Built
+            // here on first need, for a name of two letters or more.
+            if library == none && diagnosedOnce && EmbeddedFiles.utf16Count(typedName) >= 2 {
+                _ = libraryIndex()
+            }
+
+            LanguageServer.addImportable(context.analysis, library, document, typedName, visible, rank, &items)
+        }
+
+        completions += 1
+        let id = completions
+        var symbols: Symbol[>..] = []
+        for item in items {
+            symbols.append(item.symbol)
+        }
+
+        lastCompletion = CompletionMemory(id: id, analysis: context.analysis, symbols: symbols)
+        let useSnippets = snippets && !(offset < bytes.count && bytes[offset] == 0x28)
+        return LanguageServer.completionList(document, start, offset, typedName, items, labels, keywords, useSnippets, id)
+    }
+
+    /// Where the name ending at an offset starts: past each letter, digit
+    /// and '_' before it, as the C#'s char.IsLetterOrDigit reads UTF-16
+    /// units (a scalar past U+FFFF is two units that are neither).
+    static fn nameStart(_ bytes: U8[>..], _ offset: Int) -> Int {
+        var start = offset
+        while start > 0 {
+            var at = start - 1
+            while at > 0 && start - at < 4 && (bytes[at] & 0xC0) == 0x80 {
+                at -= 1
+            }
+
+            let scalar = String.fromUtf8Lossy(bytes[at..<start])
+            var isName = false
+            for c in scalar {
+                isName = LanguageServer.isNameCharacter(c)
+                break
+            }
+
+            if !isName {
+                break
+            }
+
+            start = at
+        }
+
+        return start
+    }
+
+    static fn isSpace(_ c: Char) -> Bool => c.isWhitespace
+
+    /// What an import line has typed of a module's name, or none for a line
+    /// that is not one: '^\s*(public\s+)?import\s+([A-Za-z0-9_.]*)$'.
+    static fn importTyped(_ line: String) -> String? {
+        var chars: Char[>..] = []
+        for c in line {
+            chars.append(c)
+        }
+
+        var at = 0
+        while at < chars.count && LanguageServer.isSpace(chars[at]) {
+            at += 1
+        }
+
+        let afterSpace = at
+        if LanguageServer.word(chars, at, "public") {
+            var past = at + 6
+            if past < chars.count && LanguageServer.isSpace(chars[past]) {
+                while past < chars.count && LanguageServer.isSpace(chars[past]) {
+                    past += 1
+                }
+
+                if let typed = LanguageServer.importRest(chars, past) {
+                    return typed
+                }
+            }
+        }
+
+        return LanguageServer.importRest(chars, afterSpace)
+    }
+
+    static fn word(_ chars: Char[>..], _ at: Int, _ wanted: String) -> Bool {
+        var i = at
+        for c in wanted {
+            if i >= chars.count || chars[i] != c {
+                return false
+            }
+
+            i += 1
+        }
+
+        return true
+    }
+
+    static fn importRest(_ chars: Char[>..], _ at: Int) -> String? {
+        if !LanguageServer.word(chars, at, "import") {
+            return none
+        }
+
+        var past = at + 6
+        if past >= chars.count || !LanguageServer.isSpace(chars[past]) {
+            return none
+        }
+
+        while past < chars.count && LanguageServer.isSpace(chars[past]) {
+            past += 1
+        }
+
+        let typed = TextBuilder()
+        while past < chars.count {
+            let c = chars[past]
+            if !(c.isAsciiAlphanumeric || c == '_' || c == '.') {
+                return none
+            }
+
+            typed.append(c)
+            past += 1
+        }
+
+        return typed.build()
+    }
+
+    /// The type a context wants of '.Name': what a parameter, an annotated
+    /// declaration, an assignment, a comparison or a 'return' expects
+    /// there. The binder knows it only while it binds, so it is worked out
+    /// again from the syntax around.
+    static fn expectedTypeOf(_ model: SemanticModel, _ implicitMember: ImplicitMemberAccessExpressionSyntax) -> TypeSymbol? {
+        var node = implicitMember.node
+
+        // Through parentheses, and a call of the member: '.circle(r)' is a
+        // value of the type wanted too, and a dot typed at the end of a line
+        // is read as calling what the next line starts with.
+        while let parent = LanguageServer.syntaxParent(node) {
+            if ParenthesizedExpressionSyntax.cast(parent) != none {
+                node = parent
+                continue
+            }
+
+            if let call = InvocationExpressionSyntax.cast(parent), call.expression.node == node {
+                node = parent
+                continue
+            }
+
+            break
+        }
+
+        var type: TypeSymbol? = none
+        if let parent = LanguageServer.syntaxParent(node) {
+            if let argument = ArgumentSyntax.cast(parent) {
+                if let list = LanguageServer.syntaxParent(parent), ArgumentListSyntax.cast(list) != none,
+                    let above = LanguageServer.syntaxParent(list), let invocation = InvocationExpressionSyntax.cast(above) {
+                    type = LanguageServer.parameterTypeAt(model, invocation, argument)
+                }
+            } else if EqualsValueClauseSyntax.cast(parent) != none {
+                if let declarator = LanguageServer.syntaxParent(parent) {
+                    type = LanguageServer.declaredTypeOf(model, declarator)
+                }
+            } else if let assignment = AssignmentExpressionSyntax.cast(parent) {
+                if assignment.right.node == node {
+                    type = model.getTypeOf(assignment.left.node)
+                }
+            } else if let binary = BinaryExpressionSyntax.cast(parent) {
+                type = model.getTypeOf(binary.right.node == node ? binary.left.node : binary.right.node)
+            } else if ReturnStatementSyntax.cast(parent) != none {
+                type = LanguageServer.returnTypeAt(model, parent)
+            }
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            type = optional.underlyingType
+        }
+
+        if let named = type as? NamedTypeSymbol, !named.isError {
+            return named
+        }
+
+        return none
+    }
+
+    /// The type of the parameter an argument is for: by its label, or by
+    /// its place among those without one.
+    static fn parameterTypeAt(_ model: SemanticModel, _ invocation: InvocationExpressionSyntax, _ argument: ArgumentSyntax) -> TypeSymbol? {
+        var index = -1
+        if let list = invocation.argumentList {
+            var i = 0
+            for each in list.arguments {
+                if each.node == argument.node {
+                    index = i
+                    break
+                }
+
+                i += 1
+            }
+        }
+
+        for function in LanguageServer.callCandidates(model, invocation).candidates {
+            var parameter: ParameterSymbol? = none
+            if let label = argument.nameToken, !label.text.isEmpty {
+                parameter = function.parameters.first(where: { LanguageServer.labelOf($0) == label.text })
+            } else if index >= 0 && index < function.parameters.count {
+                parameter = function.parameters[index]
+            }
+
+            if let found = parameter, !found.type.isError {
+                return found.type
+            }
+        }
+
+        return none
+    }
+
+    static fn declaredTypeOf(_ model: SemanticModel, _ declarator: SyntaxNode) -> TypeSymbol? {
+        var at: SyntaxNode? = declarator
+        while let node = at {
+            if let declaration = model.getBoundNode(node) as? BoundLocalDeclaration {
+                return declaration.local.type
+            }
+
+            if StatementSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none {
+                break
+            }
+
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        return none
+    }
+
+    static fn returnTypeAt(_ model: SemanticModel, _ node: SyntaxNode) -> TypeSymbol? {
+        var at = LanguageServer.syntaxParent(node)
+        while let ancestor = at {
+            if ClosureExpressionSyntax.cast(ancestor) != none || BraceClosureExpressionSyntax.cast(ancestor) != none {
+                return none
+            }
+
+            if FunctionDeclarationSyntax.cast(ancestor) != none {
+                return (model.getSymbolOf(ancestor) as? FunctionSymbol)?.returnType
+            }
+
+            at = LanguageServer.syntaxParent(ancestor)
+        }
+
+        return none
+    }
+
+    /// What a call's arguments write for a parameter: its label, or its
+    /// name when it has none; none for one written without.
+    static fn labelOf(_ parameter: ParameterSymbol) -> String? {
+        guard let label = parameter.label else {
+            return parameter.name
+        }
+
+        return label == "_" ? none : label
+    }
+
+    /// The functions a call may be to: the one it binds to first, then the
+    /// rest of its group or the type's initialisers.
+    static fn callCandidates(_ model: SemanticModel, _ invocation: InvocationExpressionSyntax) -> (candidates: FunctionSymbol[>..], chosen: FunctionSymbol?) {
+        var candidates: FunctionSymbol[>..] = []
+        var chosen: FunctionSymbol? = none
+        if let bound = model.getBoundNode(invocation.node) {
+            if let call = bound as? BoundCall {
+                chosen = call.function
+            } else if let call = SemanticModel.unconverted(bound) as? BoundCall {
+                chosen = call.function
+            }
+        }
+
+        if let callee = model.getBoundNode(invocation.expression.node) {
+            if let group = callee as? BoundFunctionGroup {
+                candidates.append(contentsOf: group.candidates)
+            } else if let type = callee as? BoundTypeExpression {
+                for member in model.getMembersOf(type.referencedType) {
+                    if let function = member as? FunctionSymbol, function.functionKind == .Initializer {
+                        candidates.append(function)
+                    }
+                }
+            }
+        }
+
+        if let function = chosen, !candidates.contains(where: { $0 === function }) {
+            candidates.insert(function, at: 0)
+        }
+
+        if candidates.isEmpty, let named = model.getSymbolOf(invocation.expression.node) as? FunctionSymbol {
+            candidates.append(named)
+        }
+
+        return (candidates: candidates, chosen: chosen)
+    }
+
+    /// At the start of an argument, the labels the call's parameters take
+    /// that no other argument has written yet: 'to:' in 'add(1, t|)'.
+    static fn argumentLabels(_ model: SemanticModel, _ root: SyntaxNode, _ start: Int, _ offset: Int) -> String[>..] {
+        guard start > 0, let before = SemanticModel.findTokenAt(root, start - 1) else {
+            return []
+        }
+
+        if before.kind != SableKind.OpenParenToken.raw && before.kind != SableKind.CommaToken.raw {
+            return []
+        }
+
+        guard let parent = LanguageServer.tokenParent(before), let list = ArgumentListSyntax.cast(parent),
+            let above = LanguageServer.syntaxParent(parent), let invocation = InvocationExpressionSyntax.cast(above) else {
+            return []
+        }
+
+        var written = Set<String>()
+        for argument in list.arguments {
+            if let name = argument.nameToken, !name.text.isEmpty {
+                let span = argument.node.span
+                if !(span.start <= offset && offset <= span.end) {
+                    written.insert(name.text)
+                }
+            }
+        }
+
+        var labels: String[>..] = []
+        for function in LanguageServer.callCandidates(model, invocation).candidates {
+            for parameter in function.parameters {
+                if let label = LanguageServer.labelOf(parameter), !written.contains(label), !labels.contains(label) {
+                    labels.append(label)
+                }
+            }
+        }
+
+        return labels
+    }
+
+    /// The public types and functions of the compilation's other modules
+    /// that the file does not import, for a name of two letters or more:
+    /// choosing one adds the import. So are those of the library modules
+    /// the compilation does not have, since nothing imports them yet, once
+    /// the library's index is built.
+    static fn addImportable(_ analysis: Analysis, _ library: LibraryEntry[>..]?, _ document: LspDocument, _ typedName: String, _ visible: Set<String>, _ first: Int,
+        _ items: inout Offer[>..]) {
+        guard EmbeddedFiles.utf16Count(typedName) >= 2, let unit = CompilationUnitSyntax.cast(document.file.root) else {
+            return
+        }
+
+        var rank = first
+        var own: String? = none
+        if let declared = unit.moduleName {
+            own = declared.name.node.text.trimmed()
+        }
+
+        let isOwn = { (name: String) -> Bool in
+            if let named = own {
+                return name == named
+            }
+
+            return false
+        }
+
+        var imported = Set<String>()
+        for each in unit.imports {
+            imported.insert(each.name.node.text.trimmed())
+        }
+
+        var modules = analysis.compilation.modules
+        modules.sort(by: { compareText($0.name, $1.name) < 0 })
+        for declaring in modules {
+            if declaring.name.isEmpty || isOwn(declaring.name) || declaring.name == CoreLibrary.moduleName || imported.contains(declaring.name) {
+                continue
+            }
+
+            for member in declaring.members {
+                var listed = member is NamedTypeSymbol || member is AliasSymbol
+                if let function = member as? FunctionSymbol, function.functionKind == .Ordinary {
+                    listed = true
+                }
+
+                if listed && member.declaredAccessibility == Accessibility.Public && !visible.contains(member.name) && LanguageServer.matches(typedName, member.name) {
+                    items.append(Offer(member, rank, declaring.name))
+                    rank += 1
+                }
+            }
+        }
+
+        var compiled = Set<String>()
+        for declaring in analysis.compilation.modules {
+            compiled.insert(declaring.name)
+        }
+
+        for entry in library ?? [] {
+            if !compiled.contains(entry.moduleName) && !isOwn(entry.moduleName) && !imported.contains(entry.moduleName)
+                && !visible.contains(entry.symbol.name) && LanguageServer.matches(typedName, entry.symbol.name) {
+                items.append(Offer(entry.symbol, rank, entry.moduleName))
+                rank += 1
+            }
+        }
+    }
+
+    /// A call written out as a snippet: each argument a placeholder, under
+    /// its label if it has one.
+    static fn callSnippet(_ function: FunctionSymbol) -> String {
+        var arguments: String[>..] = []
+        for (i, parameter) in function.parameters.enumerated() {
+            let label = LanguageServer.labelOf(parameter).map({ $0 + ": " }) ?? ""
+            arguments.append(label + "${\(i + 1):\(parameter.name)}")
+        }
+
+        return "\(function.name)(\(arguments.joined(separator: ", ")))$0"
+    }
+
+    /// 'completionItem/resolve': the item, with the documentation of the
+    /// symbol it offers — read only for the item the editor shows, not for
+    /// each of hundreds offered.
+    fn completionResolve(_ parameters: JsonValue?) -> JsonValue {
+        var item = membersOf(parameters ?? null())
+        let data = Lsp.get(parameters, "data")
+        if let id = Lsp.int(data, "completion"), let index = Lsp.int(data, "index"), let last = lastCompletion, last.id == id, index >= 0 && index < last.symbols.count,
+            let documentation = SymbolDisplay.documentation(last.symbols[index]) {
+            let value = object([member("kind", text("markdown")), member("value", text(documentation))])
+            // Set as a JsonObject sets it: in its place if it is there, last if not.
+            if let at = item.firstIndex(where: { $0.key == "documentation" }) {
+                item[at] = member("documentation", value)
+            } else {
+                item.append(member("documentation", value))
+            }
+        }
+
+        return object(item)
+    }
+
+    static fn addMembers(_ model: SemanticModel, _ access: MemberAccessExpressionSyntax, _ optionalChain: Bool, _ items: inout Offer[>..]) {
+        let receiver = access.expression.node
+        let bound = model.getBoundNode(receiver)
+        let typeExpression = bound as? BoundTypeExpression
+        var found: TypeSymbol? = none
+        if let written = typeExpression {
+            found = written.referencedType
+        } else {
+            found = model.getDeclaredTypeOf(receiver) ?? model.getTypeOf(receiver)
+        }
+
+        guard var type = found, !type.isError else {
+            return
+        }
+
+        if optionalChain, let optional = type as? OptionalTypeSymbol {
+            type = optional.underlyingType
+        }
+
+        if typeExpression != none {
+            LanguageServer.addStatics(model, type, &items)
+            return
+        }
+
+        var rank = 0
+        for member in model.getMembersOf(type) {
+            var offered = false
+            if let function = member as? FunctionSymbol, !function.isStatic && function.functionKind == .Ordinary {
+                offered = true
+            } else if let field = member as? FieldSymbol, !field.isStatic {
+                offered = true
+            }
+
+            if offered {
+                items.append(Offer(member, rank))
+                rank += 1
+            }
+        }
+    }
+
+    /// What a type offers after its name and a dot: its cases, statics and
+    /// nested types.
+    static fn addStatics(_ model: SemanticModel, _ type: TypeSymbol, _ items: inout Offer[>..]) {
+        var rank = 0
+        for member in model.getMembersOf(type) {
+            var offered = member is UnionCaseSymbol || member is EnumCaseSymbol || member is NamedTypeSymbol || member is AliasSymbol
+            if let function = member as? FunctionSymbol, function.isStatic && function.functionKind == .Ordinary {
+                offered = true
+            } else if let field = member as? FieldSymbol, field.isStatic {
+                offered = true
+            }
+
+            if offered {
+                items.append(Offer(member, rank))
+                rank += 1
+            }
+        }
+    }
+
+    /// A rank as 'D6' formats it: six digits at least, zeros in front.
+    static fn sortText(_ rank: Int) -> String {
+        var digits = "\(rank)"
+        while digits.utf8Count < 6 {
+            digits = "0" + digits
+        }
+
+        return digits
+    }
+
+    static fn completionList(_ document: LspDocument, _ start: Int, _ offset: Int, _ typedName: String, _ symbols: Offer[>..], _ labels: String[>..], _ keywords: Bool,
+        _ snippets: Bool, _ id: Int) -> JsonValue {
+        let range = Lsp.range(document.lines.rangeOf(TextSpan(start: start, length: offset - start)))
+        var items: JsonValue[>..] = []
+        var incomplete = false
+
+        // An argument's label first: at the start of an argument, it is
+        // what comes next.
+        for label in labels {
+            if LanguageServer.matches(typedName, label) {
+                items.append(object([
+                    member("label", text(label + ":")),
+                    member("kind", integer(5)),
+                    member("detail", text("argument label")),
+                    member("sortText", text("!" + label)),
+                    member("textEdit", object([member("range", range), member("newText", text(label + ": "))])),
+                ]))
+            }
+        }
+
+        for (index, offer) in symbols.enumerated() {
+            let symbol = offer.symbol
+            if !LanguageServer.matches(typedName, symbol.name) || !LanguageServer.isIdentifier(symbol.name) {
+                continue
+            }
+
+            if items.count >= LanguageServer.maximumItems {
+                incomplete = true
+                break
+            }
+
+            var newText = symbol.name
+            var snippet = false
+
+            // A function, written as a call with a placeholder per argument.
+            if snippets, let function = symbol as? FunctionSymbol, function.functionKind == .Ordinary {
+                newText = LanguageServer.callSnippet(function)
+                snippet = true
+            }
+
+            var detail = SymbolDisplay.signature(symbol)
+            if let declaring = offer.importing {
+                detail = "import \(declaring)\n\(SymbolDisplay.signature(symbol))"
+            }
+
+            var members: Member[>..] = [
+                member("label", text(symbol.name)),
+                member("kind", integer(SymbolDisplay.completionKind(symbol))),
+                member("detail", text(detail)),
+                member("sortText", text(LanguageServer.sortText(offer.rank))),
+                member("textEdit", object([member("range", range), member("newText", text(newText))])),
+                member("data", object([member("completion", integer(id)), member("index", integer(index))])),
+            ]
+
+            if snippet {
+                members.append(member("insertTextFormat", integer(2)))
+            }
+
+            // From a module the file does not import: the import comes with it.
+            if let declaring = offer.importing {
+                let line = LanguageServer.importLineOf(document)
+                members.append(member("labelDetails", object([member("description", text(declaring))])))
+                members.append(member("additionalTextEdits", array([
+                    object([member("range", Lsp.range(LspRange(LspPosition(line, 0), LspPosition(line, 0)))), member("newText", text("import \(declaring)\n"))]),
+                ])))
+            }
+
+            items.append(object(members))
+        }
+
+        if keywords {
+            for keyword in LanguageServer.keywords {
+                if LanguageServer.matches(typedName, keyword) && items.count < LanguageServer.maximumItems {
+                    items.append(object([
+                        member("label", text(keyword)),
+                        member("kind", integer(14)),
+                        member("sortText", text("9" + keyword)),
+                        member("textEdit", object([member("range", range), member("newText", text(keyword))])),
+                    ]))
+                }
+            }
+        }
+
+        return object([member("isIncomplete", boolean(incomplete)), member("items", array(items))])
+    }
+
+    fn moduleCompletion(_ snapshot: LspSnapshot, _ document: LspDocument, _ offset: Int, _ typed: String) -> JsonValue {
+        var known = Set<String>()
+        var names: String[>..] = []
+        let add = { (name: String) -> Void in
+            if !known.contains(name) {
+                known.insert(name)
+                names.append(name)
+            }
+        }
+
+        for name in Library.moduleNames() {
+            add(name)
+        }
+
+        add(CoreLibrary.moduleName)
+        let key = snapshot.keyOf(document)
+        let analysis = analyses.latestOf(key) ?? analyses.get(snapshot, key, { self.log($0) })
+        for declaring in analysis.compilation.modules {
+            if !declaring.name.isEmpty {
+                add(declaring.name)
+            }
+        }
+
+        names.sort(by: { compareText($0, $1) < 0 })
+        let typedLength = typed.utf8Count
+        let range = Lsp.range(document.lines.rangeOf(TextSpan(start: offset - typedLength, length: typedLength)))
+        var items: JsonValue[>..] = []
+        for name in names {
+            if LanguageServer.startsIgnoringCase(name, typed) || LanguageServer.matches(typed, name) {
+                items.append(object([
+                    member("label", text(name)),
+                    member("kind", integer(9)),
+                    member("textEdit", object([member("range", range), member("newText", text(name))])),
+                ]))
+            }
+        }
+
+        return object([member("isIncomplete", boolean(false)), member("items", array(items))])
+    }
+
+    /// 'StartsWith(typedName, OrdinalIgnoreCase)'.
+    static fn startsIgnoringCase(_ name: String, _ typedName: String) -> Bool {
+        var have: Char[>..] = []
+        for c in name {
+            have.append(c)
+        }
+
+        var i = 0
+        for c in typedName {
+            if i >= have.count || have[i].simpleUppercase != c.simpleUppercase {
+                return false
+            }
+
+            i += 1
+        }
+
+        return true
+    }
+
+    // -----------------------------------------------------------------------
+    // Signature help
+    // -----------------------------------------------------------------------
+
+    /// 'textDocument/signatureHelp'.
+    fn signatureHelp(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let (document, offset) = try locate(snapshot, parameters)
+        let at = offset - 1 > 0 ? offset - 1 : 0
+        var invocation: InvocationExpressionSyntax? = none
+        var node = SemanticModel.findTokenAt(document.file.root, at)?.parent
+        while let current = node {
+            if let candidate = InvocationExpressionSyntax.cast(current), let arguments = candidate.argumentList, arguments.openToken.span.end <= offset,
+                arguments.closeToken.isMissing || offset <= arguments.closeToken.span.start {
+                invocation = candidate
+                break
+            }
+
+            node = current.parent
+        }
+
+        guard let call = invocation else {
+            return null()
+        }
+
+        let context = editContext(snapshot, document, offset)
+        let (candidates, chosen) = LanguageServer.callCandidates(context.model, call)
+        if candidates.isEmpty {
+            return null()
+        }
+
+        // The argument being typed: one for each that ends before the
+        // caret, since a comma follows each of those.
+        var active = 0
+        for argument in call.argumentList!.arguments {
+            let span = argument.node.span
+            if span.length > 0 && span.end < offset {
+                active += 1
+            }
+        }
+
+        var signatures: JsonValue[>..] = []
+        for function in candidates {
+            signatures.append(LanguageServer.signatureNode(function))
+        }
+
+        var index = 0
+        if let function = chosen, let found = candidates.firstIndex(where: { $0 === function }) {
+            index = found
+        }
+
+        return object([member("signatures", array(signatures)), member("activeSignature", integer(index)), member("activeParameter", integer(active))])
+    }
+
+    static fn signatureNode(_ function: FunctionSymbol) -> JsonValue {
+        // Offsets into the label in UTF-16 units, as the C#'s StringBuilder counts.
+        let label = TextBuilder()
+        var length = 0
+        let add = { (piece: String) -> Void in
+            label.append(piece)
+            length += EmbeddedFiles.utf16Count(piece)
+        }
+
+        add(function.functionKind == .Initializer ? "init" : function.name)
+        add("(")
+        var parameters: JsonValue[>..] = []
+        for (i, parameter) in function.parameters.enumerated() {
+            if i > 0 {
+                add(", ")
+            }
+
+            let start = length
+            add(SymbolDisplay.parameter(parameter))
+            parameters.append(object([member("label", array([integer(start), integer(length)]))]))
+        }
+
+        add(")")
+        let result = function.returnType.toDisplayString()
+        if function.functionKind != .Initializer && result != "Void" && !function.returnType.isError {
+            add(" -> ")
+            add(result)
+        }
+
+        var members: Member[>..] = [member("label", text(label.build())), member("parameters", array(parameters))]
+        if let documentation = SymbolDisplay.documentation(function) {
+            members.append(member("documentation", object([member("kind", text("markdown")), member("value", text(documentation))])))
+        }
+
+        return object(members)
+    }
+}

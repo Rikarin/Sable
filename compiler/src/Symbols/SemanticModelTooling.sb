@@ -5,13 +5,11 @@ module Compiler.Symbols
 // position, the symbol a name names, and every reference to a symbol in a
 // file — what the language server and the lints ask. And SemanticModel.cs's
 // GetTypeOf and GetDeclaredTypeOf; its SymbolOf, CalleeOf and Unconverted
-// are SemanticModel.sb's.
-//
-// TODO(#496): not ported: member models (GetMemberModel) and speculative
-// models (GetSpeculativeModel), which bind one member alone, and
-// LookupSymbols and GetMembersOf, which completion asks; the Binder's
-// CapturePosition, which LookupSymbols reads. A request here binds the
-// whole file's model, which answers as the member's would.
+// are SemanticModel.sb's. A member model binds the one declaration it was
+// made for; a speculative one binds a declaration's new text, from a newer
+// tree, as the declaration the compilation has. A whole file's model
+// answers a name's symbol from itself where the C# asks the member's model
+// (ModelFor): the same answer, the whole file bound.
 
 import Compiler.Syntax
 import Sable.Collections
@@ -45,6 +43,194 @@ extension SemanticModel {
         }
 
         return member
+    }
+
+    /// A model that binds only 'member', a bindable declaration of this
+    /// file: what a request about one position needs. Kept, so that asking
+    /// again binds nothing.
+    public fn getMemberModel(_ member: SyntaxNode) -> SemanticModel {
+        precondition(SemanticModel.isBindableMember(member), "not a member with a body")
+        if let known = memberModels[member] {
+            return known
+        }
+
+        let model = SemanticModel(compilation, tree, member: member, original: none, capturePosition: -1, accessors: accessors)
+        memberModels[member] = model
+        return model
+    }
+
+    /// A model that binds 'replacement', a newer text of 'member' from
+    /// another tree, as the declaration the compilation has: its body is
+    /// new, its symbol and everything around it are the compilation's.
+    /// 'capturePosition' is a position in the replacement's tree to record
+    /// the names in scope at, for lookupSymbols; negative for none.
+    public fn getSpeculativeModel(_ member: SyntaxNode, _ replacement: SyntaxNode, _ capturePosition: Int = -1) -> SemanticModel {
+        precondition(SemanticModel.isBindableMember(member) && member.kind == replacement.kind, "a member is replaced by a declaration of the same kind")
+        return SemanticModel(compilation, tree, member: replacement, original: member, capturePosition: capturePosition)
+    }
+
+    /// Every name that can be used bare at a position, nearest first: the
+    /// locals and parameters in scope there, the enclosing types' members
+    /// and type parameters, the module's declarations, what the file
+    /// imports, and Sable.Core. A name declared twice is listed once, as
+    /// the nearer declaration.
+    public fn lookupSymbols(_ position: Int) -> Symbol[>..] {
+        let at = member ?? SemanticModel.findMember(tree.root, position)
+
+        var locals: Symbol[>..] = []
+        var context: Symbol? = none
+        if let own = at {
+            let probe = SemanticModel(compilation, tree, member: own, original: original, capturePosition: position)
+            probe.ensureBound()
+            locals = probe.capturedScope ?? []
+            context = probe.declaredSymbol(own)
+        } else {
+            var node = SemanticModel.findToken(tree.root, position)?.parent
+            while let found = node, context == none {
+                context = compilation.getDeclaredSymbol(found)
+                node = found.parent
+            }
+        }
+
+        var symbols: Symbol[>..] = []
+        var seen = Set<String>()
+        let add = { (symbol: Symbol) -> Void in
+            if !symbol.name.isEmpty && !seen.contains(symbol.name) {
+                seen.insert(symbol.name)
+                symbols.append(symbol)
+            }
+        }
+
+        for local in locals {
+            add(local)
+        }
+
+        var enclosing = context
+        while let symbol = enclosing {
+            if let function = symbol as? FunctionSymbol {
+                for parameter in function.typeParameters {
+                    add(parameter)
+                }
+            } else if let type = symbol as? NamedTypeSymbol {
+                for parameter in type.typeParameters {
+                    add(parameter)
+                }
+
+                for inherited in getMembersOf(type) {
+                    add(inherited)
+                }
+            } else if let extended = symbol as? ExtensionSymbol {
+                for aliased in extended.typeParameterAliases {
+                    add(aliased)
+                }
+            }
+
+            enclosing = symbol.containingSymbol
+        }
+
+        let scope = compilation.getFileScope(tree)
+        for declared in scope.moduleSymbol.members {
+            add(declared)
+        }
+
+        for (_, imported) in scope.importedNames {
+            add(imported)
+        }
+
+        for (_, aliased) in scope.importAliases {
+            add(aliased)
+        }
+
+        for importedModule in scope.imports {
+            for imported in importedModule.members {
+                if imported.declaredAccessibility == Accessibility.Public {
+                    add(imported)
+                }
+            }
+        }
+
+        for core in compilation.core.unit.members {
+            if core.declaredAccessibility == Accessibility.Public {
+                add(core)
+            }
+        }
+
+        return symbols
+    }
+
+    /// The members a value of a type offers after a dot: its own, those it
+    /// inherits, and — for a type parameter, an existential or an opaque
+    /// type — those of what it is constrained to. A name declared at
+    /// several levels is listed once, as the nearest declaration; overloads
+    /// are listed apiece, so a signature help can offer each.
+    public fn getMembersOf(_ type: TypeSymbol) -> Symbol[>..] {
+        // Base types and extensions bind with the signatures.
+        compilation.typeBinder.forceAll()
+        var members: Symbol[>..] = []
+        var seen = Set<String>()
+        var visited: TypeSymbol[>..] = []
+        collectMembers(type, &visited, &seen, &members)
+        return members
+    }
+
+    fn collectMembers(_ current: TypeSymbol, _ visited: inout TypeSymbol[>..], _ seen: inout Set<String>, _ members: inout Symbol[>..]) {
+        if visited.contains(where: { $0.equals(current) }) {
+            return
+        }
+
+        visited.append(current)
+        if let named = current as? NamedTypeSymbol {
+            for member in named.originalDefinition.members {
+                if member is ExtensionSymbol || member.name.isEmpty {
+                    continue
+                }
+
+                let key = member.name + SemanticModel.arity(member)
+                if !seen.contains(key) {
+                    seen.insert(key)
+                    members.append(member)
+                }
+            }
+
+            for baseType in named.originalDefinition.baseTypes {
+                collectMembers(baseType, &visited, &seen, &members)
+            }
+        } else if let array = current as? ArrayTypeSymbol {
+            for member in compilation.arrayMembers(array) {
+                let key = member.name + SemanticModel.arity(member)
+                if !seen.contains(key) {
+                    seen.insert(key)
+                    members.append(member)
+                }
+            }
+        } else if let reference = current as? ReferenceTypeSymbol {
+            collectMembers(reference.referencedType, &visited, &seen, &members)
+        } else if current is TypeParameterSymbol || current is DependentMemberTypeSymbol {
+            for constraint in AssociatedTypes.constraintsOf(current) {
+                collectMembers(constraint, &visited, &seen, &members)
+            }
+        } else if let opaque = current as? OpaqueTypeSymbol {
+            collectMembers(opaque.constraint, &visited, &seen, &members)
+        } else if let existential = current as? ExistentialTypeSymbol {
+            collectMembers(existential.constraint, &visited, &seen, &members)
+        } else if let composition = current as? CompositionTypeSymbol {
+            for part in composition.parts {
+                collectMembers(part, &visited, &seen, &members)
+            }
+        }
+    }
+
+    static fn arity(_ member: Symbol) -> String {
+        guard let function = member as? FunctionSymbol else {
+            return ""
+        }
+
+        var labels: String[>..] = []
+        for parameter in function.parameters {
+            labels.append(parameter.label ?? "_")
+        }
+
+        return "/" + labels.joined(separator: ",")
     }
 
     /// The token at a position: the one whose span holds it, or the word
@@ -119,7 +305,7 @@ extension SemanticModel {
 
     /// The symbol a name at a position refers to or declares.
     public fn getSymbolAt(_ position: Int) -> Symbol? {
-        guard let token = SemanticModel.findToken(tree.root, position) else {
+        guard let token = SemanticModel.findToken(member ?? tree.root, position) else {
             return none
         }
 
@@ -141,7 +327,7 @@ extension SemanticModel {
                 break
             }
 
-            guard let declared = compilation.getDeclaredSymbol(node) else {
+            guard let declared = declaredSymbol(node) else {
                 at = node.parent
                 continue
             }
@@ -294,7 +480,7 @@ extension SemanticModel {
     /// it is here, and each use.
     public fn findReferences(_ symbol: Symbol) -> TextSpan[>..] {
         let name = symbol.name
-        let root = tree.root
+        let root = member ?? tree.root
         if name.isEmpty || !root.fullText.contains(name) {
             return []
         }

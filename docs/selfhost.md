@@ -892,25 +892,35 @@ with the debug build of the port, 17 seconds for `examples/01-hello.sb`
 and 7 minutes for `examples/10-orders-controllers.sb`, whose library is
 lowered whole (the C#'s times were not measured).
 
+Completion, its resolve and signature help (`Completion.sb`) bind the
+member at the caret alone (`SemanticModel.getMemberModel`), or its new
+text over the newest compilation when that is of an older text
+(`getSpeculativeModel`, the binder recording the names in scope at the
+caret for `lookupSymbols`). `lspcmp.py` asks them first in each pass, so
+after the edit the port answers from the speculative model: over ten files
+of `tests/corpus` and `examples`, 256 completions, 402 resolves and 76
+signature helps the same, none different.
+
 Not ported yet, each marked `TODO(#496)` or refused saying so (the
 capabilities announced are the C#'s, so an editor sees one server):
 
-- Completion and its resolve, signature help, inlay hints,
-  implementation and the call and type hierarchies: answered
+- Inlay hints, implementation and the call and type hierarchies: answered
   RequestFailed, "'<method>' is not ported to the compiler in Sable yet
   (#496)".
 - Packages: a folder's files are all loose files, as if it had no
   manifest; the server says so once for a folder that has one. The lints
   run at their default levels (no `[lints]` table).
-- The member and speculative models: a request binds the whole file's
-  model and waits for its snapshot's compilation, where the C# answers a
-  hover or a search from an older compilation and the member being edited
-  (`BodyEdit.cs`); the answers are the same, later.
+- The speculative models of hover and the searches: those bind the whole
+  file's model and wait for their snapshot's compilation, where the C#
+  answers from an older compilation and the member being edited
+  (`BodyEdit.cs`); the answers are the same, later. Completion and
+  signature help have theirs (`Completion.sb`, `SemanticModel.getSpeculativeModel`,
+  the binder's capture position).
 - The work done progress of loading; the warm-up compilation; the
-  library's index built in the background (it is built the first time a
-  fix asks, which the C#'s code actions wait for too, so the answers are
-  the same; only completion reads it before it is ready, and completion is
-  not ported).
+  library's index built in the background: it is built the first time a
+  fix asks, or the first time completion needs it once a round of
+  diagnostics has ended, when the C# starts building it on another
+  thread (whose completion reads it only once it is ready).
 
 ### `sable check` and `sable test`
 

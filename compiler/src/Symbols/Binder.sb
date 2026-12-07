@@ -232,6 +232,19 @@ public final class Binder {
     /// fixes it, and the rest are checked against that.
     var inferringReturn: Bool = false
 
+    /// A position to record the names in scope at, for the language
+    /// server's completion; negative for none. See 'scopeAtCapture'.
+    public var capturePosition: Int = -1
+
+    /// The node the scope was last recorded for: the innermost one holding
+    /// the position.
+    public var capturedFor: TextSpan? = none
+
+    /// The locals and parameters in scope at 'capturePosition', innermost
+    /// first and with shadowed names left out, or none when binding never
+    /// passed it.
+    public var scopeAtCapture: Symbol[>..]? = none
+
     public init(_ compilation: Compilation, _ scope: FileScope, _ containingSymbol: Symbol) {
         self.compilation = compilation
         self.scope = scope
@@ -654,6 +667,60 @@ public final class Binder {
         _ = locals.removeLast()
     }
 
+    /// Records the scope as it is on entering a node that holds the
+    /// capture position (CaptureScope).
+    fn captureScope(_ node: SyntaxNode) {
+        if capturePosition >= 0 {
+            captureScopeAt(node.span)
+        }
+    }
+
+    /// Records the scope for a position between two statements of a block,
+    /// or before the first, or after the last.
+    fn captureScopeInGap(_ block: BlockSyntax, _ start: Int, _ end: Int) {
+        if capturePosition >= 0 && capturePosition >= start && capturePosition <= end {
+            captureScopeAt(block.node.span)
+        }
+    }
+
+    /// Where a block's last gap ends: before its closing brace, or at its
+    /// end when the brace is missing.
+    static fn gapEnd(_ block: BlockSyntax) -> Int {
+        let close = block.closeBraceToken
+        return close.isMissing ? block.node.span.end : close.span.start
+    }
+
+    fn captureScopeAt(_ span: TextSpan) {
+        // Ends are inclusive: a name being typed ends at the caret.
+        if capturePosition < span.start || capturePosition > span.end {
+            return
+        }
+
+        // Nodes holding the position nest, so a deeper one is never longer;
+        // one bound later that is longer is an outer one's gap, and loses.
+        if let previous = capturedFor, previous.length < span.length {
+            return
+        }
+
+        capturedFor = span
+        var seen = Set<String>()
+        var symbols: Symbol[>..] = []
+        var i = locals.count - 1
+        while i >= 0 {
+            let names = locals[i]
+            for (j, name) in names.names.enumerated() {
+                if !seen.contains(name) {
+                    seen.insert(name)
+                    symbols.append(names.symbols[j])
+                }
+            }
+
+            i -= 1
+        }
+
+        scopeAtCapture = symbols
+    }
+
     fn declare(_ name: String, _ symbol: Symbol) {
         // '_' names nothing.
         if name == "" || name == "_" || locals.isEmpty {
@@ -752,6 +819,7 @@ public final class Binder {
     // -----------------------------------------------------------------------
 
     public fn bindStatement(_ statement: StatementSyntax) -> BoundStatement {
+        captureScope(statement.node)
         let node = statement.node
         if let block = BlockSyntax.cast(node) {
             return bindBlock(block)
@@ -859,9 +927,14 @@ public final class Binder {
         // past the test with it false.
         pushNarrowing([:])
         var statements: BoundStatement[>..] = []
+        var gapStart = block.openBraceToken.span.end
         for statement in block.statements {
+            captureScopeInGap(block, gapStart, statement.node.span.start)
             statements.append(bindStatement(statement))
+            gapStart = statement.node.span.end
         }
+
+        captureScopeInGap(block, gapStart, Binder.gapEnd(block))
 
         var declared: LocalSymbol[>..] = []
         for symbol in locals[locals.count - 1].symbols {
@@ -1170,6 +1243,8 @@ public final class Binder {
     // -----------------------------------------------------------------------
 
     public fn bindExpression(_ expression: ExpressionSyntax, expectedType: TypeSymbol? = none) -> BoundExpression {
+        captureScope(expression.node)
+
         // An argument marked '&' or 'out' is written by the call: a
         // subscript chosen for it, or for what it is a part of, must store.
         var written: SyntaxNode[>..]? = none

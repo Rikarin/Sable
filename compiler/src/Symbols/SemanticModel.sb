@@ -33,8 +33,10 @@ public final class SemanticModel {
     var bound: Dictionary<SyntaxNode, BoundNode> = [:]
     var bodiesBound: Bool = false
 
-    /// Each accessor's function, made once (keyed by the accessor's node).
-    var accessors: Dictionary<SyntaxNode, FunctionSymbol> = [:]
+    /// Each accessor's function, made once (keyed by the accessor's node):
+    /// shared by a file's model and its member models, so that each asks
+    /// for the same function.
+    let accessors: AccessorFunctions
 
     /// The accessors of requirements, which have no body
     /// (getRequirementAccessor), made once apart from 'accessors'.
@@ -57,9 +59,72 @@ public final class SemanticModel {
     /// (getConstantFunction).
     var constantFunctions: Dictionary<FieldSymbol, FunctionSymbol> = [:]
 
+    /// For a member model, the only declaration it binds
+    /// (SemanticModel.Tooling.cs).
+    let member: SyntaxNode?
+
+    /// For a speculative model, the declaration whose symbol 'member' is
+    /// bound as.
+    let original: SyntaxNode?
+
+    /// The position to record the names in scope at, or negative.
+    let capturePosition: Int
+
+    var capturedFor: TextSpan? = none
+    var capturedScope: Symbol[>..]? = none
+
+    /// The member models made of this file's model, by their declaration.
+    var memberModels: Dictionary<SyntaxNode, SemanticModel> = [:]
+
     public init(_ compilation: Compilation, _ tree: SourceFile) {
         self.compilation = compilation
         self.tree = tree
+        accessors = AccessorFunctions()
+        member = none
+        original = none
+        capturePosition = -1
+    }
+
+    init(_ compilation: Compilation, _ tree: SourceFile, member: SyntaxNode, original: SyntaxNode?, capturePosition: Int, accessors: AccessorFunctions? = none) {
+        self.compilation = compilation
+        self.tree = tree
+        self.accessors = accessors ?? AccessorFunctions()
+        self.member = member
+        self.original = original
+        self.capturePosition = capturePosition
+    }
+
+    /// The declaration a member model binds, or none for a whole file's model.
+    public var memberDeclaration: SyntaxNode? => member
+
+    /// The symbol a declaration introduced — for a speculative model's own
+    /// declaration, the original's.
+    fn declaredSymbol(_ declaration: SyntaxNode) -> Symbol? {
+        if let replaced = original, let own = member, declaration == own {
+            return compilation.getDeclaredSymbol(replaced)
+        }
+
+        return compilation.getDeclaredSymbol(declaration)
+    }
+
+    fn newBinder(_ scope: FileScope, _ owner: Symbol) -> Binder {
+        let binder = Binder(compilation, scope, owner)
+        binder.capturePosition = capturePosition
+        return binder
+    }
+
+    /// Keeps the innermost scope any of this model's binders recorded.
+    fn collectScope(_ binder: Binder) {
+        guard let scope = binder.scopeAtCapture, let span = binder.capturedFor else {
+            return
+        }
+
+        if let previous = capturedFor, previous.length < span.length {
+            return
+        }
+
+        capturedFor = span
+        capturedScope = scope
     }
 
     /// Diagnostics from binding this file's bodies.
@@ -77,14 +142,14 @@ public final class SemanticModel {
     /// The function an accessor's body was bound as.
     public fn getAccessorSymbol(_ accessor: SyntaxNode) -> FunctionSymbol? {
         ensureBound()
-        return accessors[accessor]
+        return accessors.functions[accessor]
     }
 
     /// The function an accessor declares, without binding the file's bodies
     /// when they are not bound yet: none for one with no body, but a plain
     /// accessor of a property kept in 'field' (GetAccessorDeclaration).
     public fn getAccessorDeclaration(_ accessor: AccessorSyntax) -> FunctionSymbol? {
-        if let known = accessors[accessor.node] {
+        if let known = accessors.functions[accessor.node] {
             return known
         }
 
@@ -153,7 +218,7 @@ public final class SemanticModel {
     /// The symbol a declaration introduced, or the one a name or an
     /// expression refers to (GetSymbolOf).
     public fn getSymbolOf(_ syntax: SyntaxNode) -> Symbol? {
-        if let declared = compilation.getDeclaredSymbol(syntax) {
+        if let declared = declaredSymbol(syntax) {
             return declared
         }
 
@@ -340,16 +405,21 @@ public final class SemanticModel {
         bodiesBound = true
         compilation.typeBinder.forceAll()
         let scope = compilation.getFileScope(tree)
-        guard let unit = CompilationUnitSyntax.cast(tree.root) else {
+        var root = tree.root
+        if let own = member {
+            // A member model binds its one declaration (Tooling).
+            root = own
+            bindMember(own, scope)
+        } else if let unit = CompilationUnitSyntax.cast(tree.root) {
+            bindAll(unit.members, scope)
+        } else {
             return
         }
-
-        bindAll(unit.members, scope)
 
         // Types declared inside bodies exist once those bodies are bound,
         // and their own members can declare more. Document order visits an
         // outer one before anything inside it, so one pass reaches them all.
-        for node in unit.node.descendantNodes() {
+        for node in root.descendantNodes() {
             guard let statement = DeclarationStatementSyntax.cast(node) else {
                 continue
             }
@@ -491,7 +561,7 @@ public final class SemanticModel {
                 continue
             }
 
-            let binder = Binder(compilation, scope, function).forDeclaredDefault(parameter)
+            let binder = newBinder(scope, function).forDeclaredDefault(parameter)
             _ = binder.bindDefaultValue(clause.value, parameter, parameter.type)
             collect(binder)
         }
@@ -499,7 +569,7 @@ public final class SemanticModel {
 
     /// Binds whichever body a member declaration carries.
     fn bindBody(_ declaration: SyntaxNode, _ body: SyntaxNode?, _ expressionBody: SyntaxNode?, _ scope: FileScope) {
-        guard let function = compilation.getDeclaredSymbol(declaration) as? FunctionSymbol else {
+        guard let function = declaredSymbol(declaration) as? FunctionSymbol else {
             return
         }
 
@@ -522,7 +592,7 @@ public final class SemanticModel {
             return
         }
 
-        let binder = Binder(compilation, scope, function)
+        let binder = newBinder(scope, function)
         if let block = body.flatMap({ BlockSyntax.cast($0) }) {
             bound[declaration] = binder.bindFunctionBody(function, block)
         } else if let expression = expressionBody.flatMap({ ExpressionSyntax.cast($0) }) {
@@ -587,7 +657,7 @@ public final class SemanticModel {
             return
         }
 
-        guard let subscriptFunction = compilation.getDeclaredSymbol(declaration.node) as? FunctionSymbol else {
+        guard let subscriptFunction = declaredSymbol(declaration.node) as? FunctionSymbol else {
             return
         }
 
@@ -595,7 +665,7 @@ public final class SemanticModel {
     }
 
     fn bindField(_ declaration: FieldDeclarationSyntax, _ scope: FileScope) {
-        guard let field = compilation.getDeclaredSymbol(declaration.node) as? FieldSymbol else {
+        guard let field = declaredSymbol(declaration.node) as? FieldSymbol else {
             return
         }
 
@@ -701,7 +771,7 @@ public final class SemanticModel {
 
     /// A '@logMessage' function's body, written by the compiler.
     fn bindLogMessage(_ function: FunctionSymbol, _ declaration: FunctionDeclarationSyntax, _ attribute: AttributeSyntax, _ scope: FileScope) {
-        let binder = Binder(compilation, scope, function)
+        let binder = newBinder(scope, function)
         if let body = binder.bindLogMessage(function, declaration, attribute) {
             writtenBodies[function] = body
         }
@@ -731,7 +801,7 @@ public final class SemanticModel {
         }
 
         let at = declaration.declarator.node
-        let binder = Binder(compilation, scope, accessors.getter)
+        let binder = newBinder(scope, accessors.getter)
         let value = binder.bindInitializer(initializer, field.type)
         collect(binder)
 
@@ -784,7 +854,7 @@ public final class SemanticModel {
     }
 
     fn bindConstant(_ declaration: ConstDeclarationSyntax, _ scope: FileScope) {
-        guard let constant = compilation.getDeclaredSymbol(declaration.node) as? FieldSymbol else {
+        guard let constant = declaredSymbol(declaration.node) as? FieldSymbol else {
             return
         }
 
@@ -812,12 +882,12 @@ public final class SemanticModel {
     fn bindComptime(_ declaration: ComptimeDeclarationSyntax, _ scope: FileScope) {
         // In a type, it sees the type's static members, as a static method would.
         var owner: Symbol = scope.moduleSymbol
-        if let parent = Compilation.syntaxParent(declaration.node), let type = compilation.getDeclaredSymbol(parent) as? NamedTypeSymbol {
+        if let parent = Compilation.syntaxParent(declaration.node), let type = declaredSymbol(parent) as? NamedTypeSymbol {
             owner = type
         }
 
         let function = comptimeFunction(declaration.node, owner)
-        let binder = Binder(compilation, scope, function)
+        let binder = newBinder(scope, function)
         let body = binder.bindFunctionBody(function, declaration.body)
         bound[declaration.node] = body
         comptime[declaration.node] = (function: function, body: body)
@@ -849,7 +919,7 @@ public final class SemanticModel {
             }
 
             let function = accessorFunction(accessor, owner, valueType)
-            let binder = Binder(compilation, scope, function)
+            let binder = newBinder(scope, function)
             if let body = accessor.body {
                 bound[accessor.node] = binder.bindFunctionBody(function, body)
             } else if let expression = accessor.expressionBody {
@@ -889,7 +959,7 @@ public final class SemanticModel {
 
     /// An accessor's function, made the first time it is asked for.
     fn accessorFunction(_ accessor: AccessorSyntax, _ owner: Symbol, _ valueType: TypeSymbol, requirement: Bool = false) -> FunctionSymbol {
-        if let existing = requirement ? requirementAccessors[accessor.node] : accessors[accessor.node] {
+        if let existing = requirement ? requirementAccessors[accessor.node] : accessors.functions[accessor.node] {
             return existing
         }
 
@@ -906,7 +976,7 @@ public final class SemanticModel {
                 if requirement {
                     requirementAccessors[accessor.node] = declared
                 } else {
-                    accessors[accessor.node] = declared
+                    accessors.functions[accessor.node] = declared
                 }
 
                 return declared
@@ -929,7 +999,7 @@ public final class SemanticModel {
         if requirement {
             requirementAccessors[accessor.node] = function
         } else {
-            accessors[accessor.node] = function
+            accessors.functions[accessor.node] = function
         }
 
         return function
@@ -1015,7 +1085,7 @@ public final class SemanticModel {
     }
 
     fn bindInitializer(_ value: ExpressionSyntax, _ owner: Symbol, _ expected: TypeSymbol, _ scope: FileScope, defaultOf: Symbol? = none) {
-        let binder = Binder(compilation, scope, owner)
+        let binder = newBinder(scope, owner)
         if let declared = defaultOf {
             _ = binder.forDeclaredDefault(declared)
         }
@@ -1037,6 +1107,17 @@ public final class SemanticModel {
             bound[syntax] = node
         }
 
+        collectScope(binder)
+
         diagnostics.append(contentsOf: binder.diagnostics)
     }
+}
+
+/// The functions a file's accessors are bound as, by the accessor's node:
+/// one table for a file's model and its member models (the C# shares its
+/// dictionary).
+final class AccessorFunctions {
+    var functions: Dictionary<SyntaxNode, FunctionSymbol> = [:]
+
+    init() { }
 }

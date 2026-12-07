@@ -16,9 +16,14 @@ diagnostic the C# reported and the file's source.fixAll; and, at N names
 spread over it, hover,
 definition, declaration, type definition, references, highlights and
 prepare-rename; and where it has diagnostics, the 'sable.fixAll' command
-and the edit it sends. Then the file is edited — a line added at its top, sent as
-an incremental change — and the file's requests are asked again, against
-the reparsed text. A workspace/symbol query ends the session, and 'shutdown' and 'exit' with
+and the edit it sends. Completion is asked first: after dots, a name's first
+letter, on import lines (and, after the edit, whole names, which the
+library's index answers too), the first items of each list resolved, and
+signature help after the '(' of calls. Then the file is edited — a line
+added at its top, sent as an incremental change — and the file's requests
+are asked again, against the reparsed text, completion first, which the
+port answers from a speculative model of the member over the older
+compilation. A workspace/symbol query ends the session, and 'shutdown' and 'exit' with
 standard input left open, after which each server must have ended.
 
 Each answer is compared as the JSON text it was sent as: the result, or
@@ -202,7 +207,46 @@ class Comparison:
             print(f"DIFF {where} {method}\n  C#:   {a[:600]}\n  port: {b[:600]}", flush=True)
 
 
-def file_requests(servers, comparison, path, uri, text, positions, actions):
+def spread(offsets, count):
+    step = max(1, len(offsets) // count) if offsets else 1
+    return offsets[::step][:count]
+
+
+def completion_requests(servers, comparison, path, uri, text, positions, names, whole):
+    """Completion where an editor asks it — after a dot, a name's first
+    letter, an import line's name, and with 'whole' a whole name — each
+    list's first items resolved; and signature help just inside calls."""
+    dots = [i + 1 for i in range(1, len(text) - 1)
+            if text[i] == "." and (text[i - 1].isalnum() or text[i - 1] in "_)") and text[i + 1] != "."]
+    calls = [i + 1 for i in range(1, len(text)) if text[i] == "(" and (text[i - 1].isalnum() or text[i - 1] == "_")]
+    imports = [m.end() for m in re.finditer(r"(?m)^[ 	]*(?:public[ 	]+)?import[ 	]+[A-Za-z0-9_.]*", text)]
+    at = [(o, "dot") for o in spread(dots, max(1, positions // 2))]
+    at += [(o + 1, "letter") for o in spread(names, positions)]
+    at += [(o, "import") for o in imports[:2]]
+    if whole:
+        at += [(m.end(), "name") for m in (NAME.match(text, o) for o in spread(names, max(1, positions // 2))) if m]
+    for offset, what in at:
+        params = {"textDocument": {"uri": uri}, "position": utf16_position(text, offset), "context": {"triggerKind": 1}}
+        p = params["position"]
+        where = f"{path}:{p['line'] + 1}:{p['character'] + 1} ({what})"
+        answers = [server.request("textDocument/completion", params) for server in servers]
+        comparison.check(where, "textDocument/completion", answers[0], answers[1])
+        if answers[0] is None:
+            continue
+        result = json.loads(answers[0]).get("result") or {}
+        for item in [i for i in result.get("items") or [] if "data" in i][:2]:
+            resolved = [server.request("completionItem/resolve", item) for server in servers]
+            comparison.check(f"{where} {item['label']}", "completionItem/resolve", resolved[0], resolved[1])
+    for offset in spread(calls, max(1, positions // 2)):
+        params = {"textDocument": {"uri": uri}, "position": utf16_position(text, offset)}
+        p = params["position"]
+        answers = [server.request("textDocument/signatureHelp", params) for server in servers]
+        comparison.check(f"{path}:{p['line'] + 1}:{p['character'] + 1}", "textDocument/signatureHelp", answers[0], answers[1])
+
+
+def file_requests(servers, comparison, path, uri, text, positions, actions, whole=False):
+    names = [m.start() for m in NAME.finditer(text)]
+    completion_requests(servers, comparison, path, uri, text, positions, names, whole)
     document = {"textDocument": {"uri": uri}}
     asked = [
         ("textDocument/documentSymbol", document),
@@ -220,7 +264,6 @@ def file_requests(servers, comparison, path, uri, text, positions, actions):
         asked.append(("textDocument/onTypeFormatting", dict(document, position=utf16_position(text, brace + 1), ch="}",
                                                             options={"tabSize": 4, "insertSpaces": True})))
 
-    names = [m.start() for m in NAME.finditer(text)]
     step = max(1, len(names) // positions) if names else 1
     chosen = names[::step][:positions]
     asked.append(("textDocument/selectionRange", {"textDocument": {"uri": uri}, "positions": [utf16_position(text, o) for o in chosen[:8]]}))
@@ -318,7 +361,7 @@ def main():
                       "contentChanges": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "text": added}]}
             for server in servers:
                 server.notify("textDocument/didChange", change)
-            file_requests(servers, comparison, path + " (edited)", uri, added + text, max(1, arguments.positions // 3), arguments.actions)
+            file_requests(servers, comparison, path + " (edited)", uri, added + text, max(1, arguments.positions // 3), arguments.actions, whole=True)
 
             replies = [server.request("workspace/symbol", {"query": os.path.basename(path)[:2]}) for server in servers]
             comparison.check(path, "workspace/symbol", replies[0], replies[1])

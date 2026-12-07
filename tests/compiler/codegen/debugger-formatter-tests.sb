@@ -36,3 +36,464 @@ fn main() {
     n.next = Node(2)
     print(root.score(root))
 }
+//=== values-show-as-sable-writes-them
+//@ run: debug {file} --batch -o "b values-show-as-sable-writes-them.sb:96" -o run -o "frame variable" -o kill
+//@ requires: lldb os:macos|windows
+//@ view: grep ^\(.*\) (greeting|blank|numbers|names|nothingYet|middle|noneOfThem|circle|rect|tagged|hollow|heading|answer|absent|somePoint|line|pair|times|ages|map) = |^  (\[[0-9]+\]|\["[a-z]+"\]|from|to|name) = |Traceback
+// docs/04 Phase 5: lldb with the plugin shows Sable's values as Sable writes
+// them: strings, lists and slices with their counts and elements, unions by
+// case and payload, optionals, nested structs field by field, tuples,
+// closures by their function, dictionaries by key. Only the variables whose
+// lines are the same from DWARF and from a PDB are kept (scalars are C's
+// there, an optional class the class).
+module Values
+import Sable.Collections
+
+struct Point {
+    var x: Int
+    var y: Int
+}
+
+struct Line {
+    var from: Point
+    var to: Point
+    var name: String
+}
+
+union Shape {
+    Circle(radius: F64)
+    Rect(width: Int, height: Int)
+    Named(label: String)
+    Empty
+}
+
+enum Direction { North, East, South, West }
+
+protocol Named {
+    fn name() -> String
+}
+
+struct Dog: Named {
+    var breed: String
+    fn name() -> String { return breed }
+}
+
+open class Animal: Named {
+    var legs: Int
+    init(_ legs: Int) {
+        self.legs = legs
+    }
+    fn name() -> String { return "animal" }
+}
+
+class Bird: Animal {
+    init() {
+        super.init(2)
+    }
+}
+
+class Node {
+    var value: Int
+    var label: String
+    var next: Node?
+    init(_ value: Int, _ label: String) {
+        self.value = value
+        self.label = label
+        self.next = none
+    }
+}
+
+@main
+fn main() {
+    let greeting = "hello, world"
+    let blank = ""
+    let numbers: Int[>..] = [10, 20, 30]
+    let names: String[>..] = ["ann", "bob"]
+    let nothingYet: Int[>..] = []
+    let middle = numbers[1...]
+    let noneOfThem: Int[:] = []
+    let circle = Shape.Circle(radius: 1.5)
+    let rect = Shape.Rect(width: 2, height: 3)
+    let tagged = Shape.Named(label: "box")
+    let hollow = Shape.Empty
+    let heading = Direction.West
+    let answer: Int? = 42
+    let absent: Int? = none
+    let somePoint: Point? = Point { x: 5, y: 6 }
+    let maybeText: String? = "maybe"
+    let pet: any Named = Dog { breed: "collie" }
+    let bird: any Named = Bird()
+    let node = Node(7, "seven")
+    let noNode: Node? = none
+    let someNode: Node? = node
+    let line = Line { from: Point { x: 1, y: 2 }, to: Point { x: 3, y: 4 }, name: "diagonal" }
+    let pair = (1, "one")
+    let letter: Char = 'x'
+    let scale = 3
+    let times = { (a: Int) -> Int in a * scale }
+    var ages: [String: Int] = [:]
+    ages["ann"] = 31
+    var map: [String: Int] = ["one": 1, "gone": 0, "two": 2]
+    map["gone"] = none
+    print(times(numbers.count)) // stop
+}
+//=== functions-are-found-by-their-sable-names
+//@ run: debug {file} --batch -o 'settings set frame-format "frame #${frame.index}: ${script.frame:sable_lldb.frame_name} at ${line.file.basename}:${line.number}\n"' -o "b Steps.triple" -o run -o bt -o kill
+//@ requires: lldb os:macos|windows
+//@ view: grep frame #[0-9]+: Steps\.|Traceback
+// A function is found, and its frame named, by its Sable name, taken whole
+// as C takes a name (from a PDB too, where lldb names it by its public symbol
+// 'sable.Steps.triple'). The frame format is the plugin's naming without the
+// addresses.
+module Steps
+
+fn triple(_ n: Int) -> Int {
+    let doubled = n * 2
+    let tripled = doubled + n
+    return tripled
+}
+
+@main
+fn main() {
+    var total = 0
+    total = total + 1
+    let t = triple(total)
+    total = total + t
+    print(total)
+}
+//=== an-inline-layouts-variable-size-fields-are-shown
+//@ run: debug {file} --batch -o "b an-inline-layouts-variable-size-fields-are-shown.sb:35" -o run -o "frame variable order" -o kill
+//@ requires: lldb os:macos|windows
+//@ view: grep ^\(Rec\.Order\) order = \{$|^ +(\}|\[[0-9]+\] = |[a-z]+ = )|Traceback
+// An @inline_layout value's variable-size fields, each where the one before
+// it ends: bounded and grow-only arrays, of scalars, of fixed-size structs and
+// of variable-size ones, and a nested variable-size struct, read from the
+// bytes as the runtime reads them.
+module Rec
+
+@inline_layout
+struct Spot {
+    var x: I32
+    var y: I32
+}
+
+@inline_layout
+struct Tag {
+    var kind: U16
+    var letters: U16[>..]
+}
+
+@inline_layout
+struct Order {
+    var id: U64
+    var paid: Bool
+    var codes: U16[..8]
+    var spots: Spot[>..]
+    var tag: Tag
+    var tags: Tag[..4]
+}
+
+@main
+fn main() {
+    let order = Order {
+        id: 7, paid: true, codes: [1, 2], spots: [Spot { x: 5, y: 6 }], tag: Tag { kind: 9, letters: [65, 66] },
+        tags: [Tag { kind: 1, letters: [] }, Tag { kind: 2, letters: [67] }]
+    }
+    print(Int(order.id)) // stop
+}
+//=== a-cycle-is-shown-to-a-depth-and-a-heap-report-readably
+//@ run: debug {file} --batch -o "b a-cycle-is-shown-to-a-depth-and-a-heap-report-readably.sb:20" -o run -o "p kept" -o "frame variable report" -o kill
+//@ requires: lldb os:macos|windows
+//@ view: grep \[0\] = \(name = "Cycles\.Ring", count = 1\)|suggestedIndex = 0|Traceback
+// Objects in a reference cycle (what ARC leaks, and what one debugs, #244):
+// 'p' shows the cycle to a depth, not without end, and a heap report of it
+// reads as its fields. Only the report's lines that are the same whatever the
+// lldb are kept.
+module Cycles
+import Sable.Diagnostics
+
+class Ring {
+    var next: Ring? = none
+}
+
+@main
+fn main() {
+    var kept: Ring? = none
+    let report = Heap.watch {
+        let ring = Ring()
+        ring.next = ring
+        kept = ring
+    }
+    print(report.objectCount) // stop
+    kept!.next = none
+}
+//=== blocks-and-globals-are-described
+//@ run: build {file} --emit llvm-ir -g --target x86_64-unknown-linux-gnu
+//@ view: grep DICompileUnit\(|Dwarf Version|CodeView|DILocalVariable\(name: "x"|distinct !DILexicalBlock\(|^@"sable\.global\.Scopes\.limit" = |DIGlobalVariable\(name: "counter"
+//@ check: clean
+module Scopes
+
+let limit = 3
+var counter = 10
+
+@main
+fn main() {
+    let x = 1
+    var total = 0
+    for i in 0..<2 {
+        let x = i + 100
+        total = total + x
+        print(x) // inner
+    }
+    counter = counter + limit
+    print(x + total + counter) // after
+}
+// DWARF 5, a block's locals in a lexical block of their own (the inner 'x',
+// line 11, in the loop body's block, line 10), and the program's globals, in
+// the IR, whatever debugger there is. The unit's language is C's, which every
+// lldb reads (of one from DWARF's user range, an older lldb shows no
+// variables), and an unoptimised build's unit says it is not optimised. The
+// cases after this one run on its program: built for Windows, the same nodes
+// are CodeView, with no Dwarf Version and no file's text ('source: '), so no
+// line of those may match; optimised, the unit says it is.
+//=== a-windows-target-is-described-in-codeview
+//@ source: blocks-and-globals-are-described
+//@ run: build {file} --emit llvm-ir -g --target x86_64-pc-windows-msvc
+//@ view: grep CodeView|Dwarf Version|DISubprogram\(name: "Scopes\.main"|distinct !DILexicalBlock\(|DIGlobalVariable\(name: "counter"|source: 
+//@ check: clean
+//=== an-optimised-build-says-so
+//@ source: blocks-and-globals-are-described
+//@ run: build {file} --emit llvm-ir -g -O2 --target x86_64-unknown-linux-gnu
+//@ view: grep isOptimized: 
+//@ check: clean
+//=== generic-instances-are-named-as-sable-writes-them
+//@ run: build {file} --emit llvm-ir -g --target x86_64-unknown-linux-gnu
+//@ view: grep DISubprogram\(name: "(Gen\.describe|Sable\.Collections\.Stack\.push)", linkageName: 
+//@ check: clean
+// A generic function's instance is linked by the name Sable writes, its type
+// arguments in brackets, and named as its generic (#183).
+module Gen
+import Sable.Collections
+
+@inline_layout
+struct Spot {
+    var x: I32
+    var y: I32
+}
+
+@inline_layout
+struct Order {
+    var id: U64
+    var at: Spot
+    var paid: Bool
+    var codes: U16[..8]
+}
+
+fn describe<T>(_ value: T) -> Int {
+    return 1
+}
+
+@main
+fn main() {
+    var stack = Stack<Int>()
+    let order = Order { id: 7, at: Spot { x: 3, y: -4 }, paid: true, codes: [1, 2] }
+    stack.push(describe(5) + describe("five")) // push
+    print(stack.count + Int(order.id))
+}
+//=== the-metadata-is-an-artificial-variable
+//@ run: build {file} --emit llvm-ir -g --target x86_64-unknown-linux-gnu
+//@ env: SABLE_GENERICS=unspecialised
+//@ view: grep DILocalVariable\(name: "\$metadata\.T"|name: "SableValue\$dynamic", size: 128|^!.*@opaque\(
+//@ check: clean
+// The metadata an unspecialised frame holds is there for a formatter to find,
+// in the IR, whatever debugger there is: artificial, and no argument; no
+// debug information names '@opaque(' (no metadata line may match it).
+module Gen
+
+protocol Named {
+    fn name() -> String
+}
+
+struct Point {
+    var x: Int
+    var y: Int
+}
+
+struct Dog: Named {
+    var breed: String
+    fn name() -> String { return breed }
+}
+
+struct Pair<A, B> {
+    var first: A
+    var second: B
+
+    fn swapped() -> Pair<B, A> {
+        let a = first
+        return Pair<B, A> { first: second, second: a } // in pair
+    }
+}
+
+union Reply<T> {
+    Ok(value: T)
+    Both(left: T, right: Int)
+}
+
+final class Box<T> {
+    var value: T
+    var count: Int
+    init(_ value: T) {
+        self.value = value
+        self.count = 1
+    }
+
+    fn replace(_ other: T) -> T {
+        let old = value
+        value = other
+        count = count + 1 // in box
+        return old
+    }
+}
+
+struct Holder<T> {
+    var items: T[>..]
+    mutating fn add(_ item: T) {
+        items.append(item)
+        print(items.count) // in holder
+    }
+}
+
+fn show<T>(_ value: T, _ list: T[>..], _ maybe: T?, _ other: inout T) -> Int {
+    let local = value
+    let pair = (value, 7)
+    let filled: T? = value
+    var nothing: T? = none
+    let box = Box<T>(value)
+    let st = Pair<T, Int> { first: value, second: 3 }
+    let ok = Reply<T>.Ok(value: value)
+    let both = Reply<T>.Both(left: value, right: 5)
+    let nested = Pair<Pair<T, Bool>, T?> { first: Pair<T, Bool> { first: value, second: true }, second: value }
+    let slice = list[1...]
+    let lists: T[>..][>..] = [list, list]
+    let dict: [String: T] = ["k": value]
+    other = value
+    print(list.count) // in show
+    nothing = local
+    return inner(st)
+}
+
+fn inner<U>(_ u: U) -> Int {
+    let many: U[>..] = [u, u]
+    let g = { () -> Int in
+        let first = u
+        print(many.count) // in closure
+        return 1
+    }
+    return g()
+}
+
+fn greet<P: Named>(_ p: P, _ e: any Named) {
+    print(e.name()) // in greet
+}
+
+async fn later<T>(_ value: T) -> T {
+    let copy = value
+    let r = await idle(copy)
+    print("z") // in async
+    return r
+}
+
+async fn idle<T>(_ v: T) -> T { return v }
+
+fn each<S: Sequence>(_ s: S) throws(S.Failure) -> Int {
+    var n = 0
+    for try x in s {
+        n = n + 1 // in each
+    }
+    return n
+}
+
+@main
+async fn main() {
+    var o = 5
+    print(show(4, [1, 2, 3], none, &o))
+    var q = Point { x: 0, y: 0 }
+    print(show(Point { x: 1, y: 2 }, [Point { x: 3, y: 4 }, Point { x: 5, y: 6 }], Point { x: 7, y: 8 }, &q))
+    var s = "s"
+    print(show("four", ["a", "b"], "c", &s))
+    let b = Box<String>("boxed")
+    print(b.replace("new"))
+    var h = Holder<String> { items: ["one"] }
+    h.add("two")
+    let p = Pair<Int, String> { first: 1, second: "two" }
+    print(p.swapped().second)
+    greet(Dog { breed: "a" }, Dog { breed: "collie" })
+    print(await later("async"))
+    print(each([10, 20]))
+}
+//=== inlined-code-is-placed-in-its-callee-inlined-at-the-call
+//@ run: build {file} --emit llvm-ir -g -O2 --target x86_64-unknown-linux-gnu
+//@ view: grep ^![0-9]+ = distinct !DISubprogram\(name: "Inl\.(main|triple|twice)"|DILocation\(line: (17, column: 13, scope|10, .*inlinedAt|9, .*inlinedAt|4, .*inlinedAt)
+//@ check: clean
+module Inl
+
+fn twice(_ n: Int) -> Int {
+    let doubled = n * 2
+    return doubled
+}
+
+fn triple(_ n: Int) -> Int {
+    let doubled = twice(n)
+    let tripled = doubled + n
+    return tripled
+}
+
+@main
+fn main() {
+    var total = blackBox(1)
+    let t = triple(total)
+    total = total + t
+    print(total)
+}
+// Code the SIL inliner copies (#183) keeps its own place in the callee,
+// inlined at the call, in the IR the SIL passes leave (LLVM's own inliner is
+// not what is tested): main's call to triple at 17:13; triple's lines 9 and
+// 10 inlined there; twice's line 4 inlined at triple's call to it (line 9),
+// inlined in turn.
+//=== an-instance-is-linked-by-its-own-name
+//@ run: build {file} --emit llvm-ir -g --target x86_64-unknown-linux-gnu
+//@ view: grep DISubprogram\(name: "Demo\.
+//@ check: clean
+// The generic's name is the subprogram's, the instance's its linkage name; a
+// function of no type arguments has none.
+module Demo
+
+struct Box<T> {
+    var item: T
+    fn get() -> T {
+        return item
+    }
+}
+
+fn describe<T>(_ value: T) -> Int {
+    let local = value
+    print("described")
+    return 1
+}
+
+@main
+fn main() {
+    var total = describe(3)
+    total = total + describe("three")
+    total = total + describe(true)
+    let box = Box<Int> { item: 4 }
+    total = total + box.get()
+    print(total)
+}
+//=== the-debug-command-writes-the-plugin-for-an-editor
+//@ steps
+//@ requires: git
+// What an editor's debugger loads: the plugin 'sable debug' itself would, in
+// a directory made for it.
+sable debug --write-plugin nested/sable_lldb.py
+$ git diff --no-index --exit-code {root}/tools/lldb/sable_lldb.py nested/sable_lldb.py

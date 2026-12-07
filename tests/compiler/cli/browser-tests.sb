@@ -1,10 +1,12 @@
+//=== node-runs-a-program-as-a-page-would
 //@ run: run -q --target wasm32-browser {file} -- "one two"
 //@ env: SABLE_GIVEN=yes
 //@ requires: node env:SABLE_WASI_TESTS
-// 'sable run' for the browser: Node runs the module with the arguments and
-// the variables, as a page would, its status what 'main' returns. Where
-// clang, a WASI sysroot and Node are, as in CI's WASI job.
-//=== node-runs-a-program-as-a-page-would
+// 'sable run' for the browser: Node runs the module with the arguments, as a
+// page would, its status what 'main' returns. A page gives a module only the
+// variables it is told of, and 'sable run' tells it of none: not this
+// process's SABLE_GIVEN. Where clang, a WASI sysroot and Node are, as in
+// CI's WASI job.
 module Main
 
 import Sable.IO
@@ -18,4 +20,71 @@ fn main() -> Int {
     var errors = StandardError()
     print("to the error", to: &errors)
     return 3
+}
+//=== the-canvas-is-called-back-each-frame-and-gives-the-page-its-pixels
+//@ steps
+//@ requires: node env:SABLE_WASI_TESTS
+// The example (examples/browser-canvas): main paints and asks for a frame;
+// each frame the page calls 'frame', which paints again into the global it
+// keeps, gives the page where the pixels are in its memory, and asks for the
+// next. The page reads them there. The build writes the loader the page
+// imports (sable.mjs) beside the module; Node stands in for the page, with
+// requestAnimationFrame played by a queue of callbacks run a frame at a time.
+sable build {root}/examples/browser-canvas/canvas.sb --target wasm32-browser -o program.wasm | -
+$ node page.mjs program.wasm
+//--- page.mjs
+import { readFile } from "node:fs/promises";
+import { load } from "./sable.mjs";
+
+const callbacks = [];
+const requestAnimationFrame = callback => callbacks.push(callback);
+const lines = [];
+const program = await load(await readFile(process.argv[2]), {
+    imports: program => ({
+        env: {
+            requestFrame: () => requestAnimationFrame(time => program.exports.frame(time)),
+            present: (pixels, count, width) => {
+                const bytes = program.bytes(pixels, count);
+                const at = (2 * width + 1) * 4;
+                lines.push(`present ${count} ${width} ${bytes[at]} ${bytes[at + 1]} ${bytes[at + 2]} ${bytes[at + 3]} ${pixels % 4 === 0 ? "aligned" : pixels}`);
+            },
+        },
+    }),
+});
+lines.push(`main ${program.main()}`);
+for (let frame = 1; frame <= 3; frame++) {
+    const due = callbacks.splice(0);
+    lines.push(`frame ${frame}: ${due.length} callback at ${frame * 16.5}`);
+    due.forEach(callback => callback(frame * 16.5));
+}
+process.stdout.write(lines.join("\n") + "\n");
+//=== the-module-imports-the-pages-functions-and-exports-what-it-calls
+//@ run: dump ir --target wasm32-browser
+//@ view: grep wasm-import-module|wasm-export-name|@llvm\.compiler\.used|call void @"sable\.\$globals\.(init|deinit)"
+//@ check: clean
+// The module's IR, without clang: each JavaScript function an import by its
+// module and name; each export, and main, a WebAssembly export kept through
+// link-time optimisation; and the globals, which the page's calls after main
+// use, initialised and never destroyed (no line may call their deinit).
+module Main
+
+@extern("js", "env.requestFrame")
+fn requestFrame()
+
+@extern("js")
+fn now() -> F64
+
+var frames: Int[>..] = []
+
+@export("js", "frame")
+public fn frame(_ milliseconds: F64) {
+    if now() >= milliseconds {
+        frames.append(frames.count)
+    }
+
+    requestFrame()
+}
+
+fn main() {
+    requestFrame()
 }

@@ -1,0 +1,187 @@
+module Main
+
+// src/Sable.Driver/Packages/LanguageProjects.cs: the packages under an
+// editor's folder, as the language server compiles them (#192): each member
+// of each workspace on its own, parsed with the features it is built with
+// by default, with every file of every package it depends on — path,
+// registry or vendored — as 'sable check' compiles it.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+struct LanguageProjects {
+    /// Directories never searched for manifests: build output, copies of
+    /// dependencies, hidden ones.
+    static fn skipped(_ name: String) -> Bool {
+        return name.hasPrefix(".") || name == "bin" || name == "obj" || name == "target" || name == "vendor" || name == "node_modules"
+    }
+
+    /// The packages of every workspace with a manifest under 'root', or
+    /// above it. A workspace that cannot be loaded or resolved is reported
+    /// to 'log' and left out: its files are then compiled as loose ones.
+    static fn of(_ root: String, _ log: (String) -> Void) -> LanguageProject[>..] {
+        var workspaces: Dictionary<String, Workspace> = [:]
+        for directory in LanguageProjects.manifestDirectories(root) {
+            do {
+                let workspace = try Workspace.load(directory)
+                if workspaces[workspace.root] == none {
+                    workspaces[workspace.root] = workspace
+                }
+            } catch {
+                log("\(directory): \(error.message)")
+            }
+        }
+
+        var roots: String[>..] = []
+        for (root, _) in workspaces {
+            roots.append(root)
+        }
+
+        roots.sort(by: { compareText($0, $1) < 0 })
+        var projects: LanguageProject[>..] = []
+        for root in roots {
+            do {
+                projects.append(contentsOf: try LanguageProjects.membersOf(workspaces[root]!))
+            } catch {
+                log("\(root): \(error.message.trimmedEnd())")
+            }
+        }
+
+        return projects
+    }
+
+    /// Every member of a workspace: its default features, and its
+    /// dependencies' files with theirs — what their generators wrote among
+    /// them. A member's own generators run as it is edited (docs/08 §8.7),
+    /// and its 'generators/' directory is a project of its own: the
+    /// generator program is not part of the package.
+    static fn membersOf(_ workspace: Workspace) throws(PackageError) -> LanguageProject[>..] {
+        // Resolved as 'sable check' resolves, so the editor and the command agree.
+        let graph = try PackageGraph.resolveCached(workspace, ResolveOptions())
+        var projects: LanguageProject[>..] = []
+        for member in workspace.members {
+            let own = graph.packages[member.name]!
+            let attributes = PackageGenerators.attributesFor(graph, own)
+            var dependencies: LanguageProjectFile[>..] = []
+            for pkg in LanguageProjects.dependencies(graph, member.name) {
+                let (types, members) = PackageGenerators.attributesFor(graph, pkg)
+                for path in pkg.pkg.librarySources() {
+                    dependencies.append(LanguageProjectFile(path, LanguageProjects.ordered(pkg.features), types, members))
+                }
+            }
+
+            let name = member.name
+            let project = LanguageProject(name, member.directory, LanguageProjects.ordered(own.features), dependencies)
+            project.lints = LintConfiguration.fromTable(member.manifest.lints.levels.map({ ($0.name, $0.level) })).configuration
+            project.generate = { trees, others in PackageGenerators.forEditor(graph, name, trees, others) }
+            project.generatorAttributes = attributes.types
+            project.generatorMemberAttributes = attributes.members
+            projects.append(project)
+
+            let generators = Path.join(member.directory, SourceGenerators.directoryName)
+            if Directory.exists(generators) {
+                // The generator program, checked against docs/08 §8.5 as it is edited.
+                let program = LanguageProject("\(name) generators", generators, [], [])
+                program.generate = { documents, _ in GeneratedTrees([], SourceGenerators.check(GeneratorSet.fromTrees(name, documents))) }
+                projects.append(program)
+
+                // Each snapshot case, compiled with what the package's generators write for it (§8.8).
+                let tests = GeneratorSet.testsDirectory(member.directory)
+                let set: GeneratorSet? = Directory.exists(tests) ? GeneratorSet.load(name, member.directory, { $0 }) : none
+                var cases: String[>..] = []
+                if Directory.exists(tests), let names = try? Directory.list(tests) {
+                    for each in names {
+                        let path = Path.join(tests, each)
+                        if Directory.exists(path) {
+                            cases.append(path)
+                        }
+                    }
+                }
+
+                cases.sort(by: { compareText($0, $1) < 0 })
+                for test in cases {
+                    let caseName = Path.fileName(test)
+                    let snapshot = LanguageProject("\(name) generator test \(caseName)", test, [], [])
+                    snapshot.generate = { documents, _ in PackageGenerators.forTestCase(set, name, caseName, documents, workspace) }
+                    if let known = set {
+                        let (types, members) = known.attributes
+                        snapshot.generatorAttributes = types
+                        snapshot.generatorMemberAttributes = members
+                    }
+
+                    projects.append(snapshot)
+                }
+            }
+        }
+
+        return projects
+    }
+
+    /// The names in ordinal order.
+    static fn ordered(_ names: String[>..]) -> String[>..] {
+        var sorted = names
+        sorted.sort(by: { compareText($0, $1) < 0 })
+        return sorted
+    }
+
+    /// What a member's files are compiled with: the closure of its
+    /// dependencies, and of its dev-dependencies, since its tests and
+    /// benches are among its files.
+    static fn dependencies(_ graph: PackageGraph, _ member: String) -> ResolvedPackage[>..] {
+        var seen = Set<String>([member])
+        var result: ResolvedPackage[>..] = []
+        var starts = graph.packages[member]!.dependencies
+        starts.append(contentsOf: graph.packages[member]!.devDependencies)
+        for start in starts {
+            for pkg in graph.closure(start) {
+                if seen.insert(pkg.name) {
+                    result.append(pkg)
+                }
+            }
+        }
+
+        return result
+    }
+
+    /// The directories with a manifest at or under the root, and the
+    /// nearest one above it.
+    static fn manifestDirectories(_ given: String) -> String[>..] {
+        let root = LspWorkspace.fullPath(given)
+        var found: String[>..] = []
+        if let enclosing = Workspace.findManifestDirectory(root) {
+            found.append(enclosing)
+        }
+
+        var pending: String[>..] = [root]
+        while !pending.isEmpty {
+            let directory = pending.removeLast()
+            if ManifestFiles.exists(directory) {
+                found.append(directory)
+            }
+
+            var children: String[>..] = []
+            do {
+                for name in try Directory.list(directory) {
+                    let path = Path.join(directory, name)
+                    if Directory.exists(path) {
+                        children.append(path)
+                    }
+                }
+            } catch {
+                continue
+            }
+
+            children.sort(by: { compareText($0, $1) < 0 })
+            children.reverse()
+            for child in children {
+                if !LanguageProjects.skipped(Path.fileName(child)) {
+                    pending.append(child)
+                }
+            }
+        }
+
+        return found
+    }
+}

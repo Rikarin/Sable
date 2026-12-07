@@ -1,0 +1,238 @@
+module Main
+
+// src/Sable.LanguageServer/Projects.cs: the packages of the workspace as the
+// server compiles them, which file is in which, what each file is parsed
+// with, and their dependencies' files, parsed once while their text stays
+// the same.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+/// What a package's generators wrote, as trees, and what they reported, by
+/// the tree it is about.
+struct GeneratedTrees {
+    let trees: SourceFile[>..]
+    let diagnostics: PlacedDiagnostic[>..]
+
+    init(_ trees: SourceFile[>..], _ diagnostics: PlacedDiagnostic[>..]) {
+        self.trees = trees
+        self.diagnostics = diagnostics
+    }
+
+    static var nothing: GeneratedTrees => GeneratedTrees([], [])
+}
+
+/// A dependency's file, and the features its package is built with.
+final class LanguageProjectFile {
+    let path: String
+    let features: String[>..]
+
+    /// The attributes its package's generators answer to on types (docs/08).
+    let generatorAttributes: String[>..]
+
+    /// The attributes its package's generators read on fields and cases.
+    let generatorMemberAttributes: String[>..]
+
+    init(_ path: String, _ features: String[>..], _ generatorAttributes: String[>..], _ generatorMemberAttributes: String[>..]) {
+        self.path = path
+        self.features = features
+        self.generatorAttributes = generatorAttributes
+        self.generatorMemberAttributes = generatorMemberAttributes
+    }
+}
+
+/// A package as the server compiles it, which the driver works out from its
+/// manifest as 'sable check' does (LanguageProjects.sb): the files under
+/// 'directory' parsed with 'features' on, and its dependencies' library
+/// files, each parsed with its own.
+final class LanguageProject {
+    /// The package's name, for the log.
+    let name: String
+
+    /// Its root: a file under it is its, unless a package nested deeper has it.
+    let directory: String
+
+    /// The features it is built with by default.
+    let features: String[>..]
+
+    /// Every file of every package it depends on, transitively, that a
+    /// build compiles with it.
+    let dependencies: LanguageProjectFile[>..]
+
+    /// Its manifest's '[lints]' table: the level each lint is reported at,
+    /// as 'sable check' reports it.
+    var lints: LintConfiguration = LintConfiguration.`default`
+
+    /// Runs the source generators (docs/08 §8.7) over the package's
+    /// documents and its dependencies' files, as they are: what they
+    /// write, and what they report about the documents. None for a package
+    /// with no generators in reach.
+    var generate: ((SourceFile[>..], SourceFile[>..]) -> GeneratedTrees)? = none
+
+    /// The attributes its generators answer to on types, which its files may write (docs/08).
+    var generatorAttributes: String[>..] = []
+
+    /// The attributes its generators read on fields and cases.
+    var generatorMemberAttributes: String[>..] = []
+
+    init(_ name: String, _ directory: String, _ features: String[>..], _ dependencies: LanguageProjectFile[>..]) {
+        self.name = name
+        self.directory = directory
+        self.features = features
+        self.dependencies = dependencies
+    }
+}
+
+/// The packages of the workspace folder, and which one a file is in: the
+/// one with the deepest directory holding it. A file in no package is
+/// compiled with the others like it, as a loose program.
+final class ProjectLayout {
+    static let empty: ProjectLayout = ProjectLayout([])
+
+    /// The key of the loose files' compilation.
+    static let loose: String = ""
+
+    let projects: LanguageProject[>..]
+    var entries: (root: String, project: LanguageProject, options: ParseOptions)[>..] = []
+
+    init(_ projects: LanguageProject[>..]) {
+        self.projects = projects
+        for project in projects {
+            let root = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(project.directory)) + LspWorkspace.separator
+            entries.append((root: root, project: project, options: ProjectLayout.optionsWith(project.features, project.generatorAttributes, project.generatorMemberAttributes)))
+        }
+
+        // The deepest first, the order of those as deep kept (LINQ's OrderByDescending).
+        var indexed: (index: Int, length: Int)[>..] = []
+        for (i, entry) in entries.enumerated() {
+            indexed.append((index: i, length: entry.root.utf8Count))
+        }
+
+        indexed.sort(by: { a, b in a.length != b.length ? a.length > b.length : a.index < b.index })
+        let unordered = entries
+        entries = indexed.map({ unordered[$0.index] })
+    }
+
+    fn projectOf(_ path: String?) -> LanguageProject? {
+        guard let given = path, !entries.isEmpty else {
+            return none
+        }
+
+        let full = LspWorkspace.fullPath(given)
+        for entry in entries {
+            if full.hasPrefix(entry.root) {
+                return entry.project
+            }
+        }
+
+        return none
+    }
+
+    /// Which compilation a file is in: its package's directory, or 'loose'.
+    fn keyOf(_ path: String?) -> String => projectOf(path)?.directory ?? ProjectLayout.loose
+
+    /// What a file is parsed with: its package's features.
+    fn optionsFor(_ path: String?) -> ParseOptions {
+        guard let given = path, !entries.isEmpty else {
+            return LspWorkspace.options
+        }
+
+        let full = LspWorkspace.fullPath(given)
+        for entry in entries {
+            if full.hasPrefix(entry.root) {
+                return entry.options
+            }
+        }
+
+        return LspWorkspace.options
+    }
+
+    /// What a package's file is parsed with: its features, and the
+    /// attributes its generators take (docs/08).
+    static fn optionsWith(_ features: String[>..], _ generatorAttributes: String[>..], _ generatorMemberAttributes: String[>..]) -> ParseOptions {
+        if features.isEmpty && generatorAttributes.isEmpty && generatorMemberAttributes.isEmpty {
+            return LspWorkspace.options
+        }
+
+        var options = LspWorkspace.options
+        options.features = Set<String>(features)
+        options.generatorAttributes = Set<String>(generatorAttributes)
+        options.generatorMemberAttributes = Set<String>(generatorMemberAttributes)
+        return options
+    }
+
+    /// Whether two parses of a file would give the same tree, and the same
+    /// compilation of it.
+    static fn sameFeatures(_ a: ParseOptions, _ b: ParseOptions) -> Bool {
+        return ProjectLayout.sameSet(a.features, b.features) && ProjectLayout.sameSet(a.generatorAttributes, b.generatorAttributes)
+            && ProjectLayout.sameSet(a.generatorMemberAttributes, b.generatorMemberAttributes)
+    }
+
+    static fn sameSet(_ a: Set<String>, _ b: Set<String>) -> Bool {
+        if a.count != b.count {
+            return false
+        }
+
+        for each in a {
+            if !b.contains(each) {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+/// The dependencies' files, parsed with their packages' features, kept
+/// while their text stays the same: a dependency is read from disk, or from
+/// the editor when it has the file open.
+final class DependencyTrees {
+    var trees: Dictionary<String, SourceFile> = [:]
+
+    init() { }
+
+    /// The trees of a project's dependencies, as of the snapshot. A file
+    /// the snapshot has, parsed with the same features, is that very tree,
+    /// so its declarations are the document's; any other is the file's text
+    /// parsed here.
+    fn of(_ project: LanguageProject, _ snapshot: LspSnapshot, _ log: (String) -> Void) -> SourceFile[>..] {
+        var found: SourceFile[>..] = []
+        for file in project.dependencies {
+            let options = ProjectLayout.optionsWith(file.features, file.generatorAttributes, file.generatorMemberAttributes)
+            let document = snapshot.documents[LspWorkspace.fullPath(file.path)]
+            if let known = document, ProjectLayout.sameFeatures(known.file.options, options) {
+                found.append(known.file)
+                continue
+            }
+
+            var text = ""
+            if let known = document {
+                text = known.text
+            } else {
+                do {
+                    text = try File.read(file.path)
+                } catch {
+                    log("cannot read \(file.path): \(error)")
+                    continue
+                }
+            }
+
+            var features = file.features
+            features.sort(by: { compareText($0, $1) < 0 })
+            let key = "\(file.path)\n\(features.joined(separator: ","));\(file.generatorAttributes.joined(separator: ","));\(file.generatorMemberAttributes.joined(separator: ","))"
+            if let kept = trees[key], kept.parsed.text == text {
+                found.append(kept)
+                continue
+            }
+
+            let tree = SourceFile(file.path, ParsedFile.parse(text, options))
+            tree.directory = LspWorkspace.directoryOf(file.path)
+            trees[key] = tree
+            found.append(tree)
+        }
+
+        return found
+    }
+}

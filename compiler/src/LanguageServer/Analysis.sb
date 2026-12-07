@@ -8,12 +8,9 @@ module Main
 // library the program has of its own standing in for the embedded one
 // (CoreLibrary.Brought), the library's trees parsed once.
 //
-// TODO(#496): not ported:
-// - member models: a file's diagnostics come from its whole model, bound at
-//   once, where the C# binds member by member, letting a completion in
-//   between (one thread here, so nothing waits on it);
-// - packages and their dependencies (Workspace.sb), so every file is
-//   linted at the default levels (no '[lints]' table).
+// TODO(#496): not ported: member models: a file's diagnostics come from its
+// whole model, bound at once, where the C# binds member by member, letting
+// a completion in between (one thread here, so nothing waits on it).
 
 import Compiler.SIL
 import Compiler.Symbols
@@ -174,11 +171,20 @@ fn byStart(_ all: SableDiagnostic[>..]) -> SableDiagnostic[>..] {
 }
 
 /// One compilation over one package of one workspace snapshot: its
-/// documents, and the library modules they import.
+/// documents, its dependencies' files, and the library modules they import,
+/// as 'sable check' compiles it. Files in no package are compiled together,
+/// as one loose program.
 final class Analysis {
     let snapshot: LspSnapshot
     let key: String
     let compilation: Compilation
+
+    /// The level of each lint in this package: its manifest's '[lints]'.
+    var lintConfiguration: LintConfiguration = LintConfiguration.`default`
+
+    /// The dependencies' files that are no document of the snapshot, what
+    /// the generators wrote among them.
+    var dependencies: SourceFile[>..] = []
 
     /// The snapshot's documents in this compilation, by URI.
     var documents: LspDocument[>..] = []
@@ -205,10 +211,13 @@ final class Analysis {
         self.compilation = compilation
     }
 
-    /// Builds the compilation of the loose files — their documents, what
-    /// the library's generators write for them, and the library they
-    /// import — and binds every signature.
-    static fn build(_ snapshot: LspSnapshot, _ key: String) -> Analysis {
+    /// Builds the compilation of one package — its documents, what its
+    /// generators write for them, then its dependencies' trees, and the
+    /// library they import — and binds every signature.
+    static fn build(
+        _ snapshot: LspSnapshot, _ key: String, _ given: SourceFile[>..], _ generate: ((SourceFile[>..], SourceFile[>..]) -> GeneratedTrees)?,
+        _ lints: LintConfiguration
+    ) -> Analysis {
         var trees: SourceFile[>..] = []
         for (_, document) in snapshot.documents {
             if snapshot.keyOf(document) == key {
@@ -218,13 +227,25 @@ final class Analysis {
 
         trees.sort(by: { compareText($0.path, $1.path) < 0 })
 
-        // What the library's generators write for the documents, as they
+        // What the package's generators write for its documents, as they
         // are now (docs/08 §8.7): compiled with them, as a dependency's
         // files are.
-        let (generatedFiles, generatedDiagnostics) = LibraryGenerators.forEditor(trees)
+        var generated = GeneratedTrees.nothing
+        if let run = generate {
+            generated = run(trees, given)
+        }
+
+        var dependencies = given
+        if !generated.trees.isEmpty {
+            dependencies = generated.trees
+            dependencies.append(contentsOf: given)
+        }
+
         var own = trees
-        for file in generatedFiles {
-            own.append(file)
+        for file in dependencies {
+            if !own.contains(where: { $0 === file }) {
+                own.append(file)
+            }
         }
 
         // A library file the workspace has its own of — the compiler's
@@ -283,9 +304,10 @@ final class Analysis {
 
         let compilation = Compilation(files, LspWorkspace.options)
         let analysis = Analysis(snapshot, key, compilation)
-        analysis.generated = true
-        analysis.generatedTrees = generatedFiles
-        for (diagnostic, tree) in generatedDiagnostics {
+        analysis.lintConfiguration = lints
+        analysis.generated = generate != none
+        analysis.generatedTrees = generated.trees
+        for (diagnostic, tree) in generated.diagnostics {
             analysis.generatorDiagnostics[tree, default: []].append(diagnostic)
         }
 
@@ -310,6 +332,11 @@ final class Analysis {
 
         documents.sort(by: { compareText($0.uri, $1.uri) < 0 })
         analysis.documents = documents
+        for tree in dependencies {
+            if analysis.documentsByRoot[tree.root] == none {
+                analysis.dependencies.append(tree)
+            }
+        }
 
         // Binding every signature reports the declarations' problems too.
         analysis.unplaced = compilation.getDeclarationDiagnosticsByFile()
@@ -350,25 +377,35 @@ final class Analysis {
 
     fn isLibrary(_ tree: SourceFile) -> Bool => library.contains(where: { $0 === tree })
 
-    /// Whether the tree is a dependency's file: with no packages, only what
-    /// the generators wrote, which the C# counts among the dependencies.
-    fn isDependencyFile(_ tree: SourceFile) -> Bool => generatedTrees.contains(where: { $0 === tree })
+    /// Whether the tree is a dependency's file read from disk, not a
+    /// document of the snapshot.
+    fn isDependencyFile(_ tree: SourceFile) -> Bool => dependencies.contains(where: { $0 === tree })
 
     /// Whether the tree is the package's own: a document, or what its
-    /// generators wrote.
-    fn isOwn(_ tree: SourceFile) -> Bool => !isLibrary(tree)
+    /// generators wrote — not the standard library's, nor a dependency's
+    /// file read from disk.
+    fn isOwn(_ tree: SourceFile) -> Bool => !isLibrary(tree) && (!isDependencyFile(tree) || generatedTrees.contains(where: { $0 === tree }))
 
     /// Whether this analysis is the one a later snapshot would build: the
-    /// same text for every file it compiles.
+    /// same packages, and the same text for every file it compiles — an
+    /// edit in another package does not make this one out of date. A
+    /// dependency's file read from disk is compared by text, as the
+    /// snapshot would give it.
     fn isCurrentIn(_ later: LspSnapshot) -> Bool {
         // What generators write depends on their programs too, which are
         // other files: such a package is built again.
-        if generated {
+        if generated || later.layout !== snapshot.layout {
             return false
         }
 
         for document in documents {
             guard let now = later.find(document.uri), now.file === document.file else {
+                return false
+            }
+        }
+
+        for tree in dependencies {
+            if let document = later.documents[LspWorkspace.fullPath(tree.path)], document.text != tree.parsed.text {
                 return false
             }
         }
@@ -381,15 +418,37 @@ final class Analysis {
             }
         }
 
-        return own == documents.count
+        var counted = 0
+        for document in documents {
+            if snapshot.keyOf(document) == key {
+                counted += 1
+            }
+        }
+
+        return own == counted
     }
 
-    /// Whether two snapshots have the same files of a package: the same
-    /// trees, none added and none removed (Analysis.cs SameSources; with no
-    /// packages, no layout or dependencies to compare).
+    /// Whether a package would be compiled from the same files in both
+    /// snapshots — its own documents and its dependencies' — so that a
+    /// build of it that failed in one would fail again in the other.
     static fn sameSources(_ before: LspSnapshot, _ now: LspSnapshot, _ key: String) -> Bool {
+        if before.layout !== now.layout {
+            return false
+        }
+
+        var dependencies = Set<String>()
+        if let project = now.layout.projects.first(where: { $0.directory == key }) {
+            if project.generate != none {
+                return false
+            }
+
+            for file in project.dependencies {
+                dependencies.insert(LspWorkspace.fullPath(file.path))
+            }
+        }
+
         for (path, document) in now.documents {
-            if now.keyOf(document) == key {
+            if now.keyOf(document) == key || dependencies.contains(path) {
                 guard let was = before.documents[path], was.file === document.file else {
                     return false
                 }
@@ -397,7 +456,7 @@ final class Analysis {
         }
 
         for (path, document) in before.documents {
-            if before.keyOf(document) == key && now.documents[path] == none {
+            if (before.keyOf(document) == key || dependencies.contains(path)) && now.documents[path] == none {
                 return false
             }
         }
@@ -405,8 +464,8 @@ final class Analysis {
         return true
     }
 
-    /// What the lints (docs/05 §5.7) report in a file, at their default
-    /// levels and the file's '@allow' / '@warn'. 'sable check' lints only a
+    /// What the lints (docs/05 §5.7) report in a file, at the levels the
+    /// package's '[lints]' and the file's '@allow' / '@warn' give them. 'sable check' lints only a
     /// program that type-checks; here a file is linted once it has no
     /// errors of its own, so its warnings do not wait for every other file
     /// to be right, while a lint over code that does not bind would only
@@ -420,8 +479,42 @@ final class Analysis {
             return known
         }
 
-        let found = Lints.run(compilation, LintConfiguration.`default`, [tree])
+        let found = Lints.run(compilation, lintConfiguration, [tree])
         lints[tree] = found
+        return found
+    }
+
+    /// Every member declaration of a file a member model can bind, in
+    /// document order: what binding the whole file binds.
+    static fn membersOf(_ container: SyntaxNode) -> SyntaxNode[>..] {
+        var members: SyntaxNode[>..] = []
+        if let unit = CompilationUnitSyntax.cast(container) {
+            members = LanguageServer.nodesOf(unit.members)
+        } else if let type = StructDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        } else if let type = ClassDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        } else if let type = ActorDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        } else if let type = ProtocolDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        } else if let type = UnionDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        } else if let type = EnumDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        } else if let type = ExtensionDeclarationSyntax.cast(container) {
+            members = LanguageServer.nodesOf(type.members)
+        }
+
+        var found: SyntaxNode[>..] = []
+        for member in members {
+            if SemanticModel.isBindableMember(member) {
+                found.append(member)
+            } else {
+                found.append(contentsOf: Analysis.membersOf(member))
+            }
+        }
+
         return found
     }
 
@@ -574,7 +667,7 @@ final class AnalysisCache {
     /// no one has. A build that panics is kept as failed and its panic
     /// raised again, for the request or the round to catch (Analysis.cs
     /// 509 rethrows the exception).
-    fn get(_ snapshot: LspSnapshot, _ key: String, _ log: (String) -> Void) -> Analysis {
+    fn get(_ snapshot: LspSnapshot, _ key: String, _ log: (String) -> Void, _ build: (LspSnapshot, String) -> Analysis) -> Analysis {
         if let known = latest[key], known.snapshot.generation == snapshot.generation || known.isCurrentIn(snapshot) {
             return known
         }
@@ -587,7 +680,7 @@ final class AnalysisCache {
         let started = Runtime.monotonicNanoseconds()
         var made: Analysis? = none
         do {
-            made = try Task.catchingPanic({ Analysis.build(snapshot, key) })
+            made = try Task.catchingPanic({ build(snapshot, key) })
         } catch {
             failed[key] = (snapshot: snapshot, panic: error)
             fatalError(error.message)
@@ -602,91 +695,5 @@ final class AnalysisCache {
 
         latest[key] = analysis
         return analysis
-    }
-}
-
-/// What the checks that run on SIL said of each file — moves,
-/// exclusivity, roots — for its diagnostics (InlayHints.cs RootSummaries).
-///
-/// TODO(#496): the roots root inference recorded on each function, which
-/// the inlay hints show, are not kept: the inlay hints are not ported.
-final class RootSummaries {
-    let generation: Int
-    let key: String
-    var checks: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
-
-    init(_ generation: Int, _ key: String) {
-        self.generation = generation
-        self.key = key
-    }
-
-    /// What the SIL checks reported in a file: none for a workspace with
-    /// type errors, which is not lowered for them.
-    fn checksOf(_ tree: SourceFile) -> SableDiagnostic[>..] => checks[tree] ?? []
-
-    /// Lowers a separate compilation of the same trees to SIL — the
-    /// library's lowered only where the program reaches, its bodies taken
-    /// to check cleanly, as the port's Pipeline takes them (Library.CheckFor
-    /// is not ported) — and keeps what the checks said, when the program
-    /// has no type errors.
-    static fn compute(_ analysis: Analysis, _ log: (String) -> Void) -> RootSummaries {
-        let started = Runtime.monotonicNanoseconds()
-        let summaries = RootSummaries(analysis.snapshot.generation, analysis.key)
-        let compilation = Compilation(analysis.compilation.syntaxTrees, LspWorkspace.options)
-        var own: SourceFile[>..] = []
-        for tree in compilation.syntaxTrees {
-            if analysis.isOwn(tree) {
-                own.append(tree)
-            }
-        }
-
-        // A program that can change how the library binds or lowers has
-        // the library lowered and checked whole.
-        let known = !compilation.reachesIntoLibrary(own)
-        let clean: ((SourceFile) -> Bool)? = known ? { tree in
-            !own.contains(where: { $0 === tree })
-        } : none
-
-        // The SIL checks are only the program's problems once its types
-        // are right: a broken tree lowers to whatever it can.
-        var errors = false
-        for tree in compilation.syntaxTrees {
-            if tree.diagnostics.contains(where: { $0.severity == .Error }) {
-                errors = true
-            }
-        }
-
-        for (diagnostic, _) in compilation.getDeclarationDiagnosticsByFile() {
-            if diagnostic.severity == .Error {
-                errors = true
-            }
-        }
-
-        if !errors {
-            for tree in compilation.syntaxTrees {
-                if let isClean = clean, isClean(tree) {
-                    continue
-                }
-
-                if compilation.getSemanticModel(tree).getDiagnostics().contains(where: { $0.severity == .Error }) {
-                    errors = true
-                    break
-                }
-            }
-        }
-
-        if !errors {
-            let (_, lowering) = SilGen.lowerByFile(compilation, onDemand: clean)
-            for placed in lowering {
-                guard let tree = placed.tree, placed.diagnostic.code != .ERR_NotLoweredYet else {
-                    continue
-                }
-
-                summaries.checks[tree, default: []].append(placed.diagnostic)
-            }
-        }
-
-        log("lowered \(analysis.key.isEmpty ? "the loose files" : analysis.key) for its checks in \((Runtime.monotonicNanoseconds() - started) / 1000000) ms\(known ? ", the library known to check cleanly" : "")")
-        return summaries
     }
 }

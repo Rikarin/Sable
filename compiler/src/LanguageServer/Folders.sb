@@ -1,14 +1,12 @@
 module Main
 
 // src/Sable.LanguageServer/Folders.cs: the workspace folders, read from
-// disk, kept as the editor adds and removes them; and the client's side of
-// it: its settings, the files it watches.
+// disk with their packages, kept as the editor adds and removes them; and
+// the client's side of it: its settings, the files it watches, the
+// progress it shows.
 //
-// TODO(#496): not ported: the packages under a folder (the driver's
-// LanguageProjects.For): a folder's files are all loose files, which the
-// server says once for a folder that holds a manifest; the warm-up
-// compilation (the C#'s first compilation is slower for the JIT; this
-// one's is not); the work done progress of loading.
+// Not ported, as not needed: the warm-up compilation (the C#'s first
+// compilation is slower for the JIT; this one's is not).
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -97,6 +95,7 @@ extension LanguageServer {
     /// asked to watch the files that change what is compiled, when it lets
     /// the server say so.
     fn clientInitialized() {
+        clientReady = true
         if registerWatchers {
             _ = sendRequest("client/registerCapability", object([member("registrations", array([object([
                 member("id", text("sable-watched-files")),
@@ -110,15 +109,54 @@ extension LanguageServer {
         }
     }
 
-    /// Reads the source files of 'added' into the workspace, as the C#
-    /// reads them after the packages of every folder. Diagnostics are then
-    /// due at once. Reading that panics is logged and adds nothing, as the
-    /// C# logs a load that throws (Folders.cs 193).
-    fn load(_ added: String[>..]) {
+    /// The packages under every folder, as the driver reads them. A folder
+    /// inside another is read with it, so a package is counted once. A
+    /// failure is logged, and leaves that folder's files loose.
+    fn readProjects(_ given: String[>..]) -> ProjectLayout {
+        var projects: LanguageProject[>..] = []
+        var seen = Set<String>()
+        for folder in given {
+            if !Directory.exists(folder) {
+                continue
+            }
+
+            do {
+                try Task.catchingPanic({ () -> Void in
+                    for project in LanguageProjects.of(folder, { self.log($0) }) {
+                        if !seen.insert(LspWorkspace.fullPath(project.directory)) {
+                            continue
+                        }
+
+                        self.log("package \(project.name) in \(project.directory): features [\(project.features.joined(separator: ", "))], \(project.dependencies.count) dependency file(s)")
+                        projects.append(project)
+                    }
+                })
+            } catch {
+                log("cannot read the packages under \(folder): \(error.message)")
+            }
+        }
+
+        return projects.isEmpty ? ProjectLayout.empty : ProjectLayout(projects)
+    }
+
+    /// Reads the packages of every folder again, then the source files of
+    /// 'added': the packages first, since each file is parsed with its
+    /// package's features. Reported as progress where the client shows it
+    /// and is ready for it (with 'report'). Diagnostics are then due at
+    /// once. Reading that panics is logged, as the C# logs a load that
+    /// throws (Folders.cs 193).
+    fn load(_ added: String[>..], report: Bool = true) {
         let started = Runtime.monotonicNanoseconds()
+        var token: String? = none
+        if report && progress && clientReady {
+            token = beginProgress(added.isEmpty ? "Reading the packages" : "Loading the workspace")
+        }
+
         var count = 0
+        var failed = false
         do {
             try Task.catchingPanic({ () -> Void in
+                self.workspace.setLayout(self.readProjects(self.folders))
                 var files: (path: String, file: SourceFile)[>..] = []
                 var seen = Set<String>()
                 for folder in added {
@@ -132,13 +170,7 @@ extension LanguageServer {
                             continue
                         }
 
-                        let name = Path.fileName(path)
-                        if name == "package.sb" || name == "workspace.sb" {
-                            self.showOnce("packages:\(folder)", "packages",
-                                "Packages are not ported to the compiler in Sable yet (#496): the files under \(folder) are compiled as loose files, without their packages' features and dependencies.")
-                        }
-
-                        files.append((path: path, file: LspWorkspace.parse(path, Library.source(path))))
+                        files.append((path: path, file: self.workspace.parseFor(path, Library.source(path))))
                     }
                 }
 
@@ -146,24 +178,44 @@ extension LanguageServer {
                 count = files.count
             })
 
-            if !added.isEmpty {
-                let names = TextBuilder()
-                for (i, folder) in added.enumerated() {
-                    if i > 0 {
-                        names.append(", ")
-                    }
-
-                    names.append(folder)
+            let names = TextBuilder()
+            for (i, folder) in added.enumerated() {
+                if i > 0 {
+                    names.append(", ")
                 }
 
-                log("loaded \(count) file(s) from \(names.build()) in \((Runtime.monotonicNanoseconds() - started) / 1000000) ms")
+                names.append(folder)
             }
+
+            log("loaded \(count) file(s) from \(names.build()) in \((Runtime.monotonicNanoseconds() - started) / 1000000) ms")
         } catch {
+            failed = true
             log("loading failed: \(error.description(backtrace: true))")
+        }
+
+        if let known = token {
+            notify("$/progress", object([member("token", text(known)), member("value", object([member("kind", text("end")), member("message", text(failed ? "failed" : "\(count) file(s)"))]))]))
         }
 
         loaded = true
         changed()
+    }
+
+    /// Work done progress, once the client has made the token: its token,
+    /// or none when the client refused or did not answer within ten
+    /// seconds. What arrives meanwhile is handled after the loading.
+    fn beginProgress(_ title: String) -> String? {
+        requests += 1
+        let token = "sable-progress-\(requests)"
+        let id = sendRequest("window/workDoneProgress/create", object([member("token", text(token))]))
+        guard let answer = answerTo(id, within: 10000000000), Lsp.get(answer, "error") == none else {
+            return none
+        }
+
+        notify("$/progress", object([
+            member("token", text(token)), member("value", object([member("kind", text("begin")), member("title", text(title)), member("cancellable", boolean(false))])),
+        ]))
+        return token
     }
 
     /// 'workspace/didChangeWorkspaceFolders': the files of a folder removed

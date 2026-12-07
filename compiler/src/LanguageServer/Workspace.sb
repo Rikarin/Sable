@@ -7,11 +7,6 @@ module Main
 // The C#'s snapshot is an ImmutableDictionary; a Sable dictionary is a
 // value, copied on write, so a snapshot here is a struct holding one. The
 // loop alone changes the workspace (LanguageServer.sb), so no lock.
-//
-// TODO(#496): packages (Projects.cs: ProjectLayout, LanguageProjects.For in
-// the driver): every file is a loose file here, parsed with no features and
-// compiled with the others like it. The server says so once for a folder
-// that holds a package (Folders.sb).
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -65,17 +60,21 @@ struct LspSnapshot {
     /// Counts changes: a later snapshot has a larger one.
     var generation: Int = 0
 
+    /// The packages the documents are in, which each was parsed for.
+    var layout: ProjectLayout = ProjectLayout.empty
+
     init() { }
 
-    init(documents: Dictionary<String, LspDocument>, generation: Int) {
+    init(documents: Dictionary<String, LspDocument>, generation: Int, layout: ProjectLayout) {
         self.documents = documents
         self.generation = generation
+        self.layout = layout
     }
 
     fn find(_ uri: String) -> LspDocument? => documents[LspWorkspace.keyOf(uri)]
 
-    /// Which compilation a document is in: the loose files' (ProjectLayout.Loose).
-    fn keyOf(_ _document: LspDocument) -> String => ""
+    /// Which compilation a document is in (ProjectLayout.keyOf).
+    fn keyOf(_ document: LspDocument) -> String => layout.keyOf(LspWorkspace.pathOf(document.uri))
 
     /// The documents ordered by URI, as the C# orders them.
     var byUri: LspDocument[>..] {
@@ -252,28 +251,53 @@ final class LspWorkspace {
         return String.fromUtf8Lossy(escaped)
     }
 
-    /// A file's text parsed as a loose file: no features.
-    static fn parse(_ path: String, _ text: String) -> SourceFile {
-        let file = SourceFile(path, ParsedFile.parse(text, LspWorkspace.options))
+    /// A file's text parsed with the options given: a loose file's, with
+    /// no features, unless said otherwise.
+    static fn parse(_ path: String, _ text: String, _ options: Compiler.Syntax.ParseOptions = LspWorkspace.options) -> SourceFile {
+        let file = SourceFile(path, ParsedFile.parse(text, options))
         file.directory = LspWorkspace.directoryOf(path)
         return file
     }
+
+    /// A file's text parsed as its package builds it: with its features.
+    fn parseFor(_ path: String, _ text: String) -> SourceFile => LspWorkspace.parse(path, text, current.layout.optionsFor(path))
 
     static fn directoryOf(_ path: String) -> String? {
         let directory = Path.directory(path)
         return directory.isEmpty ? none : directory
     }
 
-    /// Applies a change, counting it.
-    fn update(_ change: (inout Dictionary<String, LspDocument>) -> Void) {
+    /// Applies a change, counting it; with a layout, the packages are now those.
+    fn update(_ change: (inout Dictionary<String, LspDocument>) -> Void, _ layout: ProjectLayout? = none) {
         var documents = current.documents
         change(&documents)
-        current = LspSnapshot(documents: documents, generation: current.generation + 1)
+        current = LspSnapshot(documents: documents, generation: current.generation + 1, layout: layout ?? current.layout)
+    }
+
+    /// The packages are now these: every document is parsed again whose
+    /// package's features differ from what it was parsed with.
+    fn setLayout(_ layout: ProjectLayout) {
+        update({ documents in
+            var changed: (key: String, document: LspDocument)[>..] = []
+            for (key, document) in documents {
+                let options = layout.optionsFor(LspWorkspace.pathOf(document.uri))
+                if !ProjectLayout.sameFeatures(options, document.file.options) {
+                    let file = SourceFile(document.file.path, ParsedFile.parse(document.text, options))
+                    file.directory = document.file.directory
+                    changed.append((key: key, document: document.with(file: file, version: document.version)))
+                }
+            }
+
+            for (key, document) in changed {
+                documents[key] = document
+            }
+        }, layout)
     }
 
     /// Adds files read from disk, leaving any that are open as the editor
     /// has them.
     fn addFromDisk(_ files: (path: String, file: SourceFile)[>..]) {
+        let layout = current.layout
         update({ documents in
             for (path, file) in files {
                 let uri = LspWorkspace.uriOf(path)
@@ -282,13 +306,16 @@ final class LspWorkspace {
                     continue
                 }
 
-                documents[key] = LspDocument(uri, file, none, false)
+                // Parsed for an older layout, while the packages were read again.
+                let options = layout.optionsFor(path)
+                let parsed = ProjectLayout.sameFeatures(file.options, options) ? file : LspWorkspace.parse(path, file.parsed.text, options)
+                documents[key] = LspDocument(uri, parsed, none, false)
             }
         })
     }
 
     fn open(_ uri: String, _ text: String, _ version: Int?) {
-        let file = LspWorkspace.parse(LspWorkspace.pathOf(uri) ?? uri, text)
+        let file = LspWorkspace.parse(LspWorkspace.pathOf(uri) ?? uri, text, current.layout.optionsFor(LspWorkspace.pathOf(uri)))
         update({ documents in
             documents[LspWorkspace.keyOf(uri)] = LspDocument(uri, file, version, true)
         })
@@ -330,7 +357,7 @@ final class LspWorkspace {
     fn close(_ uri: String, _ folders: String[>..]) {
         let key = LspWorkspace.keyOf(uri)
         if let path = LspWorkspace.pathOf(uri), File.exists(path), LspWorkspace.isSource(path, folders) {
-            let file = LspWorkspace.parse(path, Library.source(path))
+            let file = parseFor(path, Library.source(path))
             update({ documents in
                 documents[key] = LspDocument(uri, file, none, false)
             })
@@ -390,7 +417,7 @@ final class LspWorkspace {
             return true
         }
 
-        let file = LspWorkspace.parse(path, Library.source(path))
+        let file = parseFor(path, Library.source(path))
         update({ documents in
             documents[key] = LspDocument(uri, file, none, false)
         })

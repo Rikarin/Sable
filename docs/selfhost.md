@@ -859,7 +859,16 @@ of a module (the library's index, `LibraryIndex.cs`, built the first time a
 fix asks) and a call's label, and `source.fixAll`; the `sable.fixAll`
 command, which waits for the client's `workspace/applyEdit` answer (what
 arrives meanwhile is handled after it, in order); code lenses and their
-resolve, document links, and formatting (whole, a range, on typing `}`).
+resolve, document links, and formatting (whole, a range, on typing `}`);
+inlay hints (inferred types, argument names, closures' types, and the
+roots root inference recorded, `RootSummaries`), implementation, the call
+and type hierarchies (`Hierarchy.sb`); the packages under a folder
+(`LanguageProjects.sb`, `Projects.sb`): each file parsed with its package's
+features, compiled with its dependencies' files and what the generators of
+each write (`PackageGenerators.forEditor`, `forTestCase`), linted at its
+`[lints]` levels; and the work done progress of reading them, which at
+`initialize` waits for `initialized` to be shown (the C# shows it if the
+reading is not over by then).
 A related location of a diagnostic is shown in the file of its anchor,
 as the C# shows it. `sable lsp` leaves at `exit` (`Process.exit`), its
 reader thread waiting on standard input abandoned as the C#'s read is. A panic in a handler, a
@@ -904,23 +913,17 @@ signature helps the same, none different.
 Not ported yet, each marked `TODO(#496)` or refused saying so (the
 capabilities announced are the C#'s, so an editor sees one server):
 
-- Inlay hints, implementation and the call and type hierarchies: answered
-  RequestFailed, "'<method>' is not ported to the compiler in Sable yet
-  (#496)".
-- Packages: a folder's files are all loose files, as if it had no
-  manifest; the server says so once for a folder that has one. The lints
-  run at their default levels (no `[lints]` table).
 - The speculative models of hover and the searches: those bind the whole
   file's model and wait for their snapshot's compilation, where the C#
   answers from an older compilation and the member being edited
   (`BodyEdit.cs`); the answers are the same, later. Completion and
   signature help have theirs (`Completion.sb`, `SemanticModel.getSpeculativeModel`,
   the binder's capture position).
-- The work done progress of loading; the warm-up compilation; the
-  library's index built in the background: it is built the first time a
-  fix asks, or the first time completion needs it once a round of
-  diagnostics has ended, when the C# starts building it on another
-  thread (whose completion reads it only once it is ready).
+- The warm-up compilation; the library's index built in the background:
+  it is built the first time a fix asks, or the first time completion
+  needs it once a round of diagnostics has ended, when the C# starts
+  building it on another thread (whose completion reads it only once it
+  is ready).
 
 ### `sable check` and `sable test`
 

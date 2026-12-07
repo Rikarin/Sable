@@ -17,17 +17,10 @@ module Main
 // '$/cancelRequest' names before it is handled is answered "cancelled".
 //
 // TODO(#496): not ported:
-// - inlay hints, implementation and the call and type hierarchies
-//   (InlayHints.cs, BodyEdit.cs, Hierarchy.cs
-//   but its type definition): each is refused with RequestFailed, saying
-//   it is not ported; the capabilities say what the C#'s say, so that an
-//   editor sees one server;
 // - the speculative member model a hover binds against the newest
 //   compilation (an analysis of the snapshot is built instead; completion
 //   and signature help have theirs, Completion.sb), and the warm analyses
-//   a search reuses (BodyEdits);
-// - the work done progress of loading a folder (Folders.cs
-//   ReportProgressAsync): the folders are read before the next message.
+//   a search reuses (BodyEdits).
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -85,6 +78,9 @@ final class LanguageServer {
     let workspace: LspWorkspace = LspWorkspace()
     let analyses: AnalysisCache = AnalysisCache()
 
+    /// The dependencies' files, parsed once while their text stays the same.
+    let dependencyTrees: DependencyTrees = DependencyTrees()
+
     var initialized: Bool = false
     var shutdown: Bool = false
 
@@ -99,6 +95,13 @@ final class LanguageServer {
 
     /// The client shows progress the server reports.
     var progress: Bool = false
+
+    /// The client said 'initialized': it is ready for the server's requests.
+    var clientReady: Bool = false
+
+    /// The folders 'initialize' gave, to be read once the client is ready
+    /// for the progress of reading them (Folders.sb load).
+    var deferredLoad: String[>..]? = none
 
     /// The client takes completions as snippets.
     var snippets: Bool = false
@@ -311,6 +314,13 @@ final class LanguageServer {
             return true
         }
 
+        // The folders 'initialize' gave are read before anything but
+        // 'initialized', after which their reading is shown as progress.
+        if let pending = deferredLoad, method != "initialized" {
+            deferredLoad = none
+            load(pending, report: false)
+        }
+
         let parameters = Lsp.get(message, "params")
         guard let id = Lsp.get(message, "id") else {
             if method == "exit" {
@@ -332,7 +342,14 @@ final class LanguageServer {
         if method == "initialize" {
             respond(id, initialize(parameters))
             if !folders.isEmpty {
-                load(folders)
+                // The C# reports the progress of this reading once the
+                // client is ready, if it is not over by then: the reading
+                // waits for 'initialized' here, to be shown.
+                if progress {
+                    deferredLoad = folders
+                } else {
+                    load(folders)
+                }
             }
 
             return true
@@ -502,12 +519,49 @@ final class LanguageServer {
             return try onTypeFormatting(snapshot, parameters)
         }
 
+        if method == "textDocument/inlayHint" {
+            return try inlayHints(snapshot, parameters)
+        }
+
+        if method == "textDocument/implementation" {
+            return try implementation(snapshot, parameters)
+        }
+
+        if method == "textDocument/prepareCallHierarchy" {
+            return try prepareCallHierarchy(snapshot, parameters)
+        }
+
+        if method == "callHierarchy/incomingCalls" {
+            return incomingCalls(snapshot, parameters)
+        }
+
+        if method == "callHierarchy/outgoingCalls" {
+            return outgoingCalls(snapshot, parameters)
+        }
+
+        if method == "textDocument/prepareTypeHierarchy" {
+            return try prepareTypeHierarchy(snapshot, parameters)
+        }
+
+        if method == "typeHierarchy/supertypes" {
+            return supertypesOf(snapshot, parameters)
+        }
+
+        if method == "typeHierarchy/subtypes" {
+            return subtypesOf(snapshot, parameters)
+        }
+
         throw LspError(LspError.requestFailed, "'\(method)' is not ported to the compiler in Sable yet (#496)")
     }
 
     fn handleNotification(_ method: String, _ parameters: JsonValue?) throws(LspError) {
         if method == "initialized" {
             clientInitialized()
+            if let pending = deferredLoad {
+                deferredLoad = none
+                load(pending)
+            }
+
             return
         }
 
@@ -715,22 +769,92 @@ final class LanguageServer {
 
     /// The analysis of a document's package in exactly a snapshot.
     fn analysisOf(_ snapshot: LspSnapshot, _ document: LspDocument) -> Analysis {
-        let analysis = analyses.get(snapshot, snapshot.keyOf(document), { self.log($0) })
+        let analysis = analyses.get(snapshot, snapshot.keyOf(document), { self.log($0) }, { known, key in self.buildAnalysis(known, key) })
         showFailures(analysis)
         return analysis
     }
 
-    /// Says, once, that a library file the package is compiled with does
-    /// not compile (#284): those files are no document's, so no diagnostic
-    /// would show it.
+    /// Builds the analysis of a package: its documents, its dependencies'
+    /// files and the workspace's own library, with its generators and at
+    /// its lint levels; the loose files with the library's generators.
+    fn buildAnalysis(_ snapshot: LspSnapshot, _ key: String) -> Analysis {
+        let project = snapshot.layout.projects.first(where: { $0.directory == key })
+        var dependencies: SourceFile[>..] = []
+        if let known = project {
+            dependencies = dependencyTrees.of(known, snapshot, { self.log($0) })
+        }
+
+        for tree in LanguageServer.workspaceLibrary(snapshot, key) {
+            if !dependencies.contains(where: { $0 === tree }) {
+                dependencies.append(tree)
+            }
+        }
+
+        var generate: ((SourceFile[>..], SourceFile[>..]) -> GeneratedTrees)? = none
+        if let known = project {
+            if let run = known.generate {
+                generate = { trees, others in self.generated(run, trees, others) }
+            }
+        } else {
+            generate = { trees, _ in
+                let (files, diagnostics) = LibraryGenerators.forEditor(trees)
+                return GeneratedTrees(files, diagnostics)
+            }
+        }
+
+        return Analysis.build(snapshot, key, dependencies, generate, project?.lints ?? LintConfiguration.`default`)
+    }
+
+    /// The standard library's files, when the workspace holds its package
+    /// (the compiler's repository, whose lib/ has a manifest): the other
+    /// packages and the loose files are compiled with those, as they are in
+    /// the editor, in place of the embedded ones.
+    static fn workspaceLibrary(_ snapshot: LspSnapshot, _ key: String) -> SourceFile[>..] {
+        guard let library = snapshot.layout.projects.first(where: { $0.name == LanguageServer.libraryPackage }), library.directory != key else {
+            return []
+        }
+
+        var trees: SourceFile[>..] = []
+        for (_, document) in snapshot.documents {
+            if snapshot.keyOf(document) == library.directory, let name = CoreLibrary.moduleOf(document.file), CoreLibrary.isStandardLibrary(name) {
+                trees.append(document.file)
+            }
+        }
+
+        trees.sort(by: { compareText($0.path, $1.path) < 0 })
+        return trees
+    }
+
+    /// The name 'lib/package.sb' gives the standard library.
+    static let libraryPackage: String = "sable"
+
+    /// The generators' output; a generator program that fails outright is
+    /// logged, and leaves the package without it.
+    fn generated(_ run: (SourceFile[>..], SourceFile[>..]) -> GeneratedTrees, _ trees: SourceFile[>..], _ others: SourceFile[>..]) -> GeneratedTrees {
+        var result = GeneratedTrees.nothing
+        do {
+            try Task.catchingPanic({ () -> Void in
+                result = run(trees, others)
+            })
+        } catch {
+            log("the source generators failed: \(error.message)")
+        }
+
+        return result
+    }
+
+    /// Says, once, that a library or dependency file the package is
+    /// compiled with does not compile (#284): those files are no
+    /// document's, so no diagnostic would show it.
     fn showFailures(_ analysis: Analysis) {
         var failing = Set<String>()
         for (tree, error) in analysis.failures {
             let file = tree.path
             failing.insert(file)
             let place = analysis.positionText(tree, error.span.start)
+            let what = analysis.isLibrary(tree) ? "The standard library" : "A dependency"
             showOnce("file:\(file)", "\(error.id) \(error.message)",
-                "The standard library does not compile: \(file):\(place): error \(error.id): \(error.message). If this sable is older than the code, rebuild it.")
+                "\(what) does not compile: \(file):\(place): error \(error.id): \(error.message). If this sable is older than the code, rebuild it.")
         }
 
         for tree in analysis.compilation.syntaxTrees {

@@ -1,0 +1,552 @@
+module Main
+
+// src/Sable.LanguageServer/InlayHints.cs: what root inference concluded
+// about the functions of a package, and what the checks that run on SIL
+// said of each file; and the inlay hints that show inferred types, the
+// parameters an argument is for, and inferred roots.
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Diagnostics
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+/// What root inference concluded about the functions of a package: for
+/// each one that returns a reference, the parameters its result may refer
+/// into (docs/02 §2.4, docs/04 §3.3) — the 'roots(0, 1)' of its SIL, by SIL
+/// name, with the parameter names the indices count. And, from the same
+/// lowering, what the checks that run on SIL said of each file — moves,
+/// exclusivity, roots — for its diagnostics.
+final class RootSummaries {
+    let generation: Int
+    let key: String
+    var checks: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
+
+    /// The functions root inference summarised, by SIL name, in the order
+    /// the lowering made them.
+    var functions: (name: String, roots: Int[>..], parameters: String[>..])[>..] = []
+    var functionIndex: Dictionary<String, Int> = [:]
+
+    /// Whether the package was lowered: a package with type errors is
+    /// lowered only when its roots are asked for (the inlay hints), as the
+    /// C# lowers every package it is asked about.
+    var lowered: Bool = false
+
+    init(_ generation: Int, _ key: String) {
+        self.generation = generation
+        self.key = key
+    }
+
+    /// What the SIL checks reported in a file: none for a workspace with
+    /// type errors, which is not lowered for them.
+    fn checksOf(_ tree: SourceFile) -> SableDiagnostic[>..] => checks[tree] ?? []
+
+    /// The names a function's result is rooted in, or none when root
+    /// inference said nothing about it.
+    fn rootsOf(_ function: FunctionSymbol) -> String[>..]? {
+        var owner: Symbol? = none
+        if let type = function.containingSymbol as? NamedTypeSymbol {
+            owner = type
+        } else if let extended = function.containingSymbol as? ExtensionSymbol {
+            owner = extended.extendedType
+        }
+
+        var name = ""
+        if let type = owner {
+            let owner = type.containingSymbol?.name ?? ""
+            name = "\(owner).\(type.name).\(function.name)"
+        } else {
+            let container = function.containingSymbol?.name ?? ""
+            name = "\(container).\(function.name)"
+        }
+
+        var parameters: String[>..] = []
+        for parameter in function.parameters {
+            parameters.append(parameter.name)
+        }
+
+        for summary in functions {
+            if summary.name != name && !summary.name.hasPrefix(name + "$") {
+                continue
+            }
+
+            // Overloads differ in their parameters; 'self' comes first in a method's.
+            var own = summary.parameters
+            if !summary.parameters.isEmpty && summary.parameters[0] == "self" && (parameters.isEmpty || parameters[0] != "self") {
+                own = []
+                for i in 1..<summary.parameters.count {
+                    own.append(summary.parameters[i])
+                }
+            }
+
+            if !RootSummaries.sameNames(own, parameters) {
+                continue
+            }
+
+            var names: String[>..] = []
+            for index in summary.roots {
+                if index < summary.parameters.count {
+                    names.append(summary.parameters[index])
+                }
+            }
+
+            return names
+        }
+
+        return none
+    }
+
+    static fn sameNames(_ a: String[>..], _ b: String[>..]) -> Bool {
+        if a.count != b.count {
+            return false
+        }
+
+        for i in 0..<a.count {
+            if a[i] != b[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Keeps what root inference recorded on the lowered functions.
+    fn record(_ lowered: SilModule) {
+        for function in lowered.functions {
+            guard let roots = function.resultRoots else {
+                continue
+            }
+
+            let entry = (name: function.name, roots: roots, parameters: function.parameterNames)
+            if let index = functionIndex[function.name] {
+                functions[index] = entry
+            } else {
+                functionIndex[function.name] = functions.count
+                functions.append(entry)
+            }
+        }
+    }
+
+    /// Lowers a separate compilation of the same trees to SIL — the
+    /// library's lowered only where the program reaches, its bodies taken
+    /// to check cleanly, as the port's Pipeline takes them (Library.CheckFor
+    /// is not ported) — and keeps what the checks said, when the program
+    /// has no type errors, and the summaries root inference recorded on its
+    /// functions. A program with type errors is lowered only for 'roots'.
+    static fn compute(_ analysis: Analysis, _ log: (String) -> Void, roots: Bool) -> RootSummaries {
+        let started = Runtime.monotonicNanoseconds()
+        let name = analysis.key.isEmpty ? "the loose files" : analysis.key
+        let summaries = RootSummaries(analysis.snapshot.generation, analysis.key)
+        let compilation = Compilation(analysis.compilation.syntaxTrees, LspWorkspace.options)
+        var own: SourceFile[>..] = []
+        for tree in compilation.syntaxTrees {
+            if analysis.isOwn(tree) {
+                own.append(tree)
+            }
+        }
+
+        // A program that can change how the library binds or lowers has
+        // the library lowered and checked whole.
+        let known = !compilation.reachesIntoLibrary(own)
+        let clean: ((SourceFile) -> Bool)? = known ? { tree in
+            !own.contains(where: { $0 === tree })
+        } : none
+
+        // The SIL checks are only the program's problems once its types
+        // are right: a broken tree lowers to whatever it can.
+        var errors = false
+        for tree in compilation.syntaxTrees {
+            if tree.diagnostics.contains(where: { $0.severity == .Error }) {
+                errors = true
+            }
+        }
+
+        for (diagnostic, _) in compilation.getDeclarationDiagnosticsByFile() {
+            if diagnostic.severity == .Error {
+                errors = true
+            }
+        }
+
+        if !errors {
+            for tree in compilation.syntaxTrees {
+                if let isClean = clean, isClean(tree) {
+                    continue
+                }
+
+                if compilation.getSemanticModel(tree).getDiagnostics().contains(where: { $0.severity == .Error }) {
+                    errors = true
+                    break
+                }
+            }
+        }
+
+        if !errors {
+            let (silModule, lowering) = SilGen.lowerByFile(compilation, onDemand: clean)
+            summaries.record(silModule)
+            summaries.lowered = true
+            for placed in lowering {
+                guard let tree = placed.tree, placed.diagnostic.code != .ERR_NotLoweredYet else {
+                    continue
+                }
+
+                summaries.checks[tree, default: []].append(placed.diagnostic)
+            }
+        } else if roots {
+            // A program the lowering cannot take yet has no summaries to show.
+            summaries.lowered = true
+            do {
+                try Task.catchingPanic({ () -> Void in
+                    let (silModule, _) = SilGen.lowerByFile(compilation, onDemand: clean)
+                    summaries.record(silModule)
+                })
+            } catch {
+                log("lowering \(name) for its checks failed: \(error.message)")
+            }
+        }
+
+        log("lowered \(name) for its checks in \((Runtime.monotonicNanoseconds() - started) / 1000000) ms\(known ? ", the library known to check cleanly" : "")")
+        return summaries
+    }
+}
+
+extension LanguageServer {
+    /// The root summaries of an analysis, computed once per analysis asked
+    /// about, and kept — the latest — for each package; lowered for its
+    /// roots too when 'roots' asks for them.
+    fn rootSummaries(_ analysis: Analysis, roots wanted: Bool = false) -> RootSummaries {
+        if let known = roots[analysis.key], known.analysis === analysis, known.summaries.lowered || !wanted {
+            return known.summaries
+        }
+
+        let summaries = RootSummaries.compute(analysis, { self.log($0) }, roots: wanted)
+        roots[analysis.key] = (analysis: analysis, summaries: summaries)
+        return summaries
+    }
+
+    /// Inlay hints over a range: the inferred type of each 'let' and 'var'
+    /// written without one, the parameter an argument is for, a closure's
+    /// inferred types, and the inferred roots — the parameters a function's
+    /// reference result may refer into, and what a local reference refers
+    /// into — where the borrow checker infers them.
+    fn inlayHints(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let document = try documentOf(snapshot, parameters)
+        if !inlayHints {
+            // Turned off by the editor's 'inlayHints' setting.
+            return array([])
+        }
+
+        let range: LspRange = Lsp.get(parameters, "range") != none ? Lsp.readRange(Lsp.get(parameters, "range")) : LspRange(LspPosition(0, 0), LspPosition(Int.max, 0))
+        let start = document.lines.offsetOf(range.start)
+        let end = document.lines.offsetOf(range.end)
+
+        let analysis = analysisOf(snapshot, document)
+        var members: SyntaxNode[>..] = []
+        for each in Analysis.membersOf(document.file.root) {
+            if each.span.end >= start && each.span.start <= end {
+                members.append(each)
+            }
+        }
+
+        // Root inference runs on SIL, and lowering the workspace is not
+        // free: only when something here returns a reference.
+        var summaries: RootSummaries? = none
+        if members.contains(where: { LanguageServer.returnsReference($0) }) || members.contains(where: { LanguageServer.takesAddress($0) }) {
+            summaries = rootSummaries(analysis, roots: true)
+        }
+
+        let model = analysis.model(document.file)
+        var hints: JsonValue[>..] = []
+        for each in members {
+            LanguageServer.addTypeHints(document, model, each, start, end, summaries, &hints)
+            LanguageServer.addCallAndClosureHints(document, model, each, start, end, &hints)
+            if let function = FunctionDeclarationSyntax.cast(each), let result = function.returnClause, let known = summaries,
+                let symbol = model.getSymbolOf(each) as? FunctionSymbol, let names = known.rootsOf(symbol) {
+                var tooltip = "'\(symbol.name)' returns a reference that may refer into "
+                if names.isEmpty {
+                    tooltip = tooltip + "nothing it is given: it is rooted in the heap or in static storage"
+                } else {
+                    tooltip = tooltip + LanguageServer.quotedNames(names) + "; the result must not outlive " + (names.count == 1 ? "it" : "them")
+                }
+
+                hints.append(LanguageServer.rootHint(document, result.node.span.end, names, tooltip))
+            }
+        }
+
+        return array(hints)
+    }
+
+    /// A function written to return a reference, or an optional one.
+    static fn returnsReference(_ member: SyntaxNode) -> Bool {
+        guard let function = FunctionDeclarationSyntax.cast(member), let result = function.returnClause else {
+            return false
+        }
+
+        let type = result.type.node
+        if ReferenceTypeSyntax.cast(type) != none {
+            return true
+        }
+
+        if let optional = OptionalTypeSyntax.cast(type), ReferenceTypeSyntax.cast(optional.elementType.node) != none {
+            return true
+        }
+
+        return false
+    }
+
+    /// A member that takes an address: '&x'.
+    static fn takesAddress(_ member: SyntaxNode) -> Bool {
+        for node in member.descendantNodes() {
+            if let unary = PrefixUnaryExpressionSyntax.cast(node), unary.operatorToken.kind == SableKind.AmpersandToken.raw {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// "'a' and 'b'".
+    static fn quotedNames(_ names: String[>..]) -> String => names.map({ "'\($0)'" }).joined(separator: " and ")
+
+    static fn addTypeHints(
+        _ document: LspDocument, _ model: SemanticModel, _ declaration: SyntaxNode, _ start: Int, _ end: Int, _ summaries: RootSummaries?, _ hints: inout JsonValue[>..]
+    ) {
+        var localRoots: (local: LocalSymbol, roots: Set<String>)[>..] = []
+        for node in declaration.descendantNodes() {
+            guard let statement = LocalDeclarationStatementSyntax.cast(node), let bound = model.getBoundNode(node) as? BoundLocalDeclaration else {
+                continue
+            }
+
+            let local = bound.local
+            let holdsReference = LanguageServer.holdsReference(local.type)
+            if holdsReference, let initializer = bound.initializer {
+                let found = LanguageServer.rootsOf(initializer, localRoots, summaries)
+                if let index = localRoots.firstIndex(where: { $0.local === local }) {
+                    localRoots[index] = (local: local, roots: found)
+                } else {
+                    localRoots.append((local: local, roots: found))
+                }
+            }
+
+            guard node.span.end >= start && node.span.start <= end, let binding = BindingPatternSyntax.cast(statement.declarator.pattern.node) else {
+                continue
+            }
+
+            if statement.declarator.typeAnnotation == none && !local.type.isError {
+                hints.append(object([
+                    member("position", Lsp.position(document.lines.positionOf(binding.identifier.span.end))),
+                    member("label", text(": " + SymbolDisplay.type(local.type))),
+                    member("kind", integer(1)),
+                ]))
+            }
+
+            if holdsReference, let rootedIn = localRoots.first(where: { $0.local === local }), !rootedIn.roots.isEmpty {
+                var names: String[>..] = []
+                for name in rootedIn.roots {
+                    names.append(name)
+                }
+
+                names.sort(by: { compareText($0, $1) < 0 })
+                hints.append(LanguageServer.rootHint(document, binding.identifier.span.end, names,
+                    "'\(local.name)' refers into \(LanguageServer.quotedNames(names)), and may not be used once " + (names.count == 1 ? "it is" : "they are") + " gone"))
+            }
+        }
+    }
+
+    /// The parameter an argument written without a label is for, before
+    /// it — where the call takes more than one and the argument does not
+    /// already say it; and a closure's parameter and result types, where
+    /// they are inferred.
+    static fn addCallAndClosureHints(_ document: LspDocument, _ model: SemanticModel, _ declaration: SyntaxNode, _ start: Int, _ end: Int, _ hints: inout JsonValue[>..]) {
+        for node in declaration.descendantNodes() {
+            if node.span.end < start || node.span.start > end {
+                continue
+            }
+
+            if let invocation = InvocationExpressionSyntax.cast(node), let list = invocation.argumentList {
+                guard let bound = model.getBoundNode(node), let call = SemanticModel.unconverted(bound) as? BoundCall else {
+                    continue
+                }
+
+                let function = call.function
+                if function.parameters.count < 2 {
+                    continue
+                }
+
+                var i = 0
+                while i < list.arguments.count && i < function.parameters.count {
+                    let argument = list.arguments[i]
+                    let parameter = function.parameters[i]
+                    i += 1
+
+                    // A label written puts the arguments after it by name, not place.
+                    if let label = argument.nameToken, label.text.count > 0 {
+                        break
+                    }
+
+                    let written = LanguageServer.written(argument.expression.node)
+                    if parameter.label != "_" || parameter.isVariadic || parameter.name.hasPrefix("_") || argument.node.span.length == 0
+                        || written == parameter.name || written.hasSuffix("." + parameter.name) {
+                        continue
+                    }
+
+                    hints.append(object([
+                        member("position", Lsp.position(document.lines.positionOf(argument.node.span.start))),
+                        member("label", text(parameter.name + ":")),
+                        member("kind", integer(2)),
+                        member("paddingRight", boolean(true)),
+                    ]))
+                }
+            } else if let closure = ClosureExpressionSyntax.cast(node) {
+                LanguageServer.addClosureHints(document, model, node, closure.signature.parameters, closure.signature.closeParenToken, closure.signature.returnType != none, &hints)
+            } else if let closure = BraceClosureExpressionSyntax.cast(node), let header = closure.header {
+                LanguageServer.addClosureHints(document, model, node, header.parameters, header.closeParenToken, false, &hints)
+            }
+        }
+    }
+
+    static fn addClosureHints(
+        _ document: LspDocument, _ model: SemanticModel, _ closure: SyntaxNode, _ parameters: SeparatedSyntaxList<ClosureParameterSyntax>, _ closeParen: SyntaxToken?,
+        _ writesResult: Bool, _ hints: inout JsonValue[>..]
+    ) {
+        guard let bound = model.getBoundNode(closure), let made = SemanticModel.unconverted(bound) as? BoundClosure else {
+            return
+        }
+
+        let function = made.symbol
+        var written: ClosureParameterSyntax[>..] = []
+        for parameter in parameters {
+            written.append(parameter)
+        }
+
+        var i = 0
+        while i < written.count && i < function.parameters.count {
+            let type = function.parameters[i].type
+            if written[i].type == none && !written[i].identifier.isMissing && !type.isError {
+                hints.append(object([
+                    member("position", Lsp.position(document.lines.positionOf(written[i].identifier.span.end))),
+                    member("label", text(": " + SymbolDisplay.type(type))),
+                    member("kind", integer(1)),
+                ]))
+            }
+
+            i += 1
+        }
+
+        // The result, after the parameters' closing parenthesis, or the last parameter.
+        var after = -1
+        if let paren = closeParen, !paren.isMissing {
+            after = paren.span.end
+        } else if !written.isEmpty {
+            after = written[written.count - 1].node.span.end
+        }
+
+        let result = function.returnType
+        if !writesResult && after >= 0 && !result.isError && result.toDisplayString() != "Void" {
+            hints.append(object([
+                member("position", Lsp.position(document.lines.positionOf(after))),
+                member("label", text("-> " + SymbolDisplay.type(result))),
+                member("kind", integer(1)),
+                member("paddingLeft", boolean(true)),
+            ]))
+        }
+    }
+
+    static fn rootHint(_ document: LspDocument, _ offset: Int, _ names: String[>..], _ tooltip: String) -> JsonValue {
+        return object([
+            member("position", Lsp.position(document.lines.positionOf(offset))),
+            member("label", text("roots(\(names.joined(separator: ", ")))")),
+            member("paddingLeft", boolean(true)),
+            member("tooltip", object([member("kind", text("markdown")), member("value", text(tooltip + "  \n*inferred by root inference*"))])),
+        ])
+    }
+
+    static fn holdsReference(_ type: TypeSymbol) -> Bool {
+        if type is ReferenceTypeSymbol {
+            return true
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return optional.underlyingType is ReferenceTypeSymbol
+        }
+
+        return false
+    }
+
+    /// What a reference-valued expression refers into, as root inference
+    /// would see it in the front end: the variable a place starts from,
+    /// through fields, joins, other references and — by their summaries —
+    /// calls.
+    static fn rootsOf(_ expression: BoundExpression, _ locals: (local: LocalSymbol, roots: Set<String>)[>..], _ summaries: RootSummaries?) -> Set<String> {
+        var roots = Set<String>()
+        LanguageServer.walkRoots(expression, locals, summaries, &roots)
+        return roots
+    }
+
+    static fn walkRoots(_ given: BoundExpression?, _ locals: (local: LocalSymbol, roots: Set<String>)[>..], _ summaries: RootSummaries?, _ roots: inout Set<String>) {
+        guard let node = given else {
+            return
+        }
+
+        if let conversion = node as? BoundConversion {
+            LanguageServer.walkRoots(conversion.operand, locals, summaries, &roots)
+        } else if let address = node as? BoundUnaryOperator {
+            if address.operatorKind == .AddressOf {
+                LanguageServer.walkRoots(address.operand, locals, summaries, &roots)
+            }
+        } else if let access = node as? BoundLocalAccess {
+            if let through = locals.first(where: { $0.local === access.local }) {
+                for name in through.roots {
+                    roots.insert(name)
+                }
+            } else {
+                roots.insert(access.local.name)
+            }
+        } else if let parameter = node as? BoundParameterAccess {
+            roots.insert(parameter.parameter.name)
+        } else if node is BoundSelfAccess {
+            roots.insert("self")
+        } else if let field = node as? BoundFieldAccess {
+            if let receiver = field.receiver {
+                if receiver.type.isReferenceType {
+                    roots.insert("heap")
+                } else {
+                    LanguageServer.walkRoots(receiver, locals, summaries, &roots)
+                }
+            } else {
+                roots.insert("self")
+            }
+        } else if let conditional = node as? BoundConditional {
+            LanguageServer.walkRoots(conditional.whenTrue, locals, summaries, &roots)
+            LanguageServer.walkRoots(conditional.whenFalse, locals, summaries, &roots)
+        } else if let call = node as? BoundCall {
+            var arguments: BoundExpression[>..] = []
+            var parameters: String[>..] = []
+            if let receiver = call.receiver {
+                arguments.append(receiver)
+                parameters.append("self")
+            }
+
+            arguments.append(contentsOf: call.arguments)
+            for parameter in call.function.parameters {
+                parameters.append(parameter.name)
+            }
+
+            if let named = summaries?.rootsOf(call.function) {
+                for name in named {
+                    if let index = parameters.firstIndex(of: name), index < arguments.count {
+                        LanguageServer.walkRoots(arguments[index], locals, summaries, &roots)
+                    }
+                }
+            } else {
+                for argument in arguments {
+                    if LanguageServer.holdsReference(argument.type) {
+                        LanguageServer.walkRoots(argument, locals, summaries, &roots)
+                    }
+                }
+            }
+        }
+    }
+}

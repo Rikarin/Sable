@@ -3,7 +3,7 @@
 scripted sessions and compares their answers, byte for byte (#496).
 
     python -I tools/selfhost/lspcmp.py --reference <sable.exe> --port <sable.exe>
-        [--positions N] [--files N] [--jobs N] [path...]
+        [--positions N] [--files N] [--jobs N] [--folder DIR] [path...]
 
 Run from the repository root. Each path (a .sb file or a directory; by
 default examples/ and a few of lib/'s files) is opened alone in both servers,
@@ -11,20 +11,30 @@ started with no workspace folder and the lints off (on with --lints), and
 asked the same requests: the outline, folding, selection ranges, semantic
 tokens, the pulled diagnostics, code lenses (the first few resolved),
 document links and formatting (whole, the first lines, on the last '}') of
-the file, the code actions of each
-diagnostic the C# reported and the file's source.fixAll; and, at N names
-spread over it, hover,
-definition, declaration, type definition, references, highlights and
-prepare-rename; and where it has diagnostics, the 'sable.fixAll' command
-and the edit it sends. Completion is asked first: after dots, a name's first
-letter, on import lines (and, after the edit, whole names, which the
-library's index answers too), the first items of each list resolved, and
-signature help after the '(' of calls. Then the file is edited — a line
-added at its top, sent as an incremental change — and the file's requests
-are asked again, against the reparsed text, completion first, which the
-port answers from a speculative model of the member over the older
-compilation. A workspace/symbol query ends the session, and 'shutdown' and 'exit' with
+the file, its inlay hints (whole, and the first lines), the code actions of
+each diagnostic the C# reported and the file's source.fixAll; and, at N
+names spread over it, hover, definition, declaration, type definition,
+implementation, references, highlights, prepare-rename, and the call and
+type hierarchies (prepared, then the incoming and outgoing calls, the
+supertypes and subtypes of the C#'s items); and where it has diagnostics,
+the 'sable.fixAll' command and the edit it sends. Completion is asked
+first: after dots, a name's first letter, on import lines (and, after the
+edit, whole names, which the library's index answers too), the first
+items of each list resolved, and signature help after the '(' of calls.
+Then the file is edited — a line added at its top, sent as an incremental
+change — and the file's requests are asked again, against the reparsed
+text, completion first, which the port answers from a speculative model
+of the member over the older compilation. A workspace/symbol query ends the session, and 'shutdown' and 'exit' with
 standard input left open, after which each server must have ended.
+
+With --folder, the servers are started with that folder as the workspace
+folder (its packages read, each file compiled with its package's features,
+dependencies and [lints]) and say they show work done progress; each
+session waits for the folder to be loaded (a workspace/symbol, which waits
+for it), and ends by saying a manifest of the folder changed and comparing
+the progress each server reports of reading the packages again. The
+sessions then run one at a time: servers resolving the same folder at once
+race on its target/resolution.txt.
 
 Each answer is compared as the JSON text it was sent as: the result, or
 the error's code and message. A method the port refuses as not ported is
@@ -56,6 +66,7 @@ class Server:
         self.log = []
         self.next = 1
         self.edits = []
+        self.progress = []
         threading.Thread(target=self.read, daemon=True).start()
         threading.Thread(target=self.drain, daemon=True).start()
 
@@ -112,6 +123,9 @@ class Server:
             message = json.loads(text)
             if message.get("id") == id and "method" not in message:
                 return text
+            if message.get("method") in ("$/progress", "window/workDoneProgress/create"):
+                # Work done progress, kept as its method and parameters.
+                self.progress.append(json.dumps({"method": message["method"], "params": message.get("params")}, ensure_ascii=False))
             if "method" in message and "id" in message:
                 # A request of the server's: an edit is kept, as its text
                 # less the id, and said to be applied; any other is
@@ -255,6 +269,8 @@ def file_requests(servers, comparison, path, uri, text, positions, actions, whol
         ("textDocument/diagnostic", document),
         ("textDocument/codeLens", document),
         ("textDocument/documentLink", document),
+        ("textDocument/inlayHint", dict(document, range={"start": {"line": 0, "character": 0}, "end": {"line": 100000, "character": 0}})),
+        ("textDocument/inlayHint", dict(document, range={"start": {"line": 0, "character": 0}, "end": {"line": 20, "character": 0}})),
         ("textDocument/formatting", dict(document, options={"tabSize": 4, "insertSpaces": True})),
         ("textDocument/rangeFormatting", dict(document, range={"start": {"line": 0, "character": 0}, "end": {"line": 20, "character": 0}},
                                               options={"tabSize": 4, "insertSpaces": True})),
@@ -270,7 +286,8 @@ def file_requests(servers, comparison, path, uri, text, positions, actions, whol
     for offset in chosen:
         at = {"textDocument": {"uri": uri}, "position": utf16_position(text, offset)}
         for method in ("textDocument/hover", "textDocument/definition", "textDocument/declaration", "textDocument/typeDefinition",
-                       "textDocument/documentHighlight", "textDocument/prepareRename"):
+                       "textDocument/implementation", "textDocument/documentHighlight", "textDocument/prepareRename",
+                       "textDocument/prepareCallHierarchy", "textDocument/prepareTypeHierarchy"):
             asked.append((method, at))
         asked.append(("textDocument/references", dict(at, context={"includeDeclaration": True})))
 
@@ -284,6 +301,14 @@ def file_requests(servers, comparison, path, uri, text, positions, actions, whol
         comparison.check(where, method, answers[0], answers[1])
         if method == "textDocument/diagnostic" and answers[0] is not None:
             diagnostics = (json.loads(answers[0]).get("result") or {}).get("items") or []
+        # The C#'s hierarchy items, asked for what is above and below them.
+        followUps = {"textDocument/prepareCallHierarchy": ("callHierarchy/incomingCalls", "callHierarchy/outgoingCalls"),
+                     "textDocument/prepareTypeHierarchy": ("typeHierarchy/supertypes", "typeHierarchy/subtypes")}
+        if method in followUps and answers[0] is not None:
+            for item in (json.loads(answers[0]).get("result") or [])[:1]:
+                for follow in followUps[method]:
+                    replies = [server.request(follow, {"item": item}) for server in servers]
+                    comparison.check(where, follow, replies[0], replies[1])
         if method == "textDocument/codeLens" and answers[0] is not None:
             # The first few lenses the C# gave, resolved.
             for lens in (json.loads(answers[0]).get("result") or [])[:4]:
@@ -324,6 +349,7 @@ def main():
     parser.add_argument("--shown", type=int, default=20, help="differences printed in full")
     parser.add_argument("--lints", action="store_true", help="start the servers with the lints on")
     parser.add_argument("--actions", type=int, default=20, help="diagnostics asked for their code actions per file")
+    parser.add_argument("--folder", help="the workspace folder the servers are started with (its packages read)")
     parser.add_argument("paths", nargs="*")
     arguments = parser.parse_args()
 
@@ -347,10 +373,18 @@ def main():
         servers = [Server(arguments.reference, root), Server(arguments.port, root)]
         try:
             initialize = {"processId": None, "rootUri": None, "capabilities": {}, "initializationOptions": {"lints": arguments.lints}}
+            if arguments.folder:
+                initialize["workspaceFolders"] = [{"uri": uri_of(arguments.folder), "name": os.path.basename(arguments.folder)}]
+                initialize["capabilities"] = {"window": {"workDoneProgress": True}}
             replies = [server.request("initialize", initialize, timeout=60) for server in servers]
             comparison.check(path, "initialize", replies[0], replies[1])
             for server in servers:
                 server.notify("initialized", {})
+            if arguments.folder:
+                # Waits for the folder to be read: a workspace/symbol waits for it.
+                replies = [server.request("workspace/symbol", {"query": ""}) for server in servers]
+                comparison.check(path + " (loaded)", "workspace/symbol", replies[0], replies[1])
+            for server in servers:
                 server.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sable", "version": 1, "text": text}})
 
             file_requests(servers, comparison, path, uri, text, arguments.positions, arguments.actions)
@@ -365,6 +399,24 @@ def main():
 
             replies = [server.request("workspace/symbol", {"query": os.path.basename(path)[:2]}) for server in servers]
             comparison.check(path, "workspace/symbol", replies[0], replies[1])
+
+            if arguments.folder:
+                # A manifest changed: the packages are read again, the
+                # reading shown as progress, which ends once it is over.
+                manifest = next((os.path.join(arguments.folder, n) for n in ("package.sb", "workspace.sb", "sable.toml")
+                                 if os.path.isfile(os.path.join(arguments.folder, n))), None)
+                if manifest:
+                    for server in servers:
+                        server.progress = []
+                        server.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": uri_of(manifest), "type": 2}]})
+                    for server in servers:
+                        for _ in range(50):
+                            server.request("workspace/symbol", {"query": "\u0000"})
+                            if any('"kind": "end"' in p for p in server.progress):
+                                break
+                            time.sleep(0.1)
+                    progress = [json.dumps(server.progress, ensure_ascii=False) for server in servers]
+                    comparison.check(path + " (manifest changed)", "$/progress", json.dumps({"result": progress[0]}), json.dumps({"result": progress[1]}))
         finally:
             ends = [server.close() for server in servers]
             comparison.check(path, "exit", json.dumps({"result": ends[0]}), json.dumps({"result": ends[1]}))
@@ -372,7 +424,8 @@ def main():
             done[0] += 1
             print(f"[{done[0]}/{len(files)}] {path}", flush=True)
 
-    with ThreadPoolExecutor(max_workers=max(1, arguments.jobs)) as pool:
+    jobs = 1 if arguments.folder else max(1, arguments.jobs)
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
         for _ in pool.map(session, files):
             pass
 

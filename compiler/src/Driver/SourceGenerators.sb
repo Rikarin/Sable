@@ -544,10 +544,22 @@ struct SourceGenerators {
             return CompiledGenerators(none, diagnostics)
         }
 
-        // The program's own bodies, and every signature, bound and checked.
-        // TODO(#496): the library's bodies, which the C# checks too until it
-        // knows them to check cleanly (Library.CheckFor, SourceGenerators.cs:366).
-        for file in program {
+        // The program's own bodies, and every signature, bound and checked;
+        // the standard library's too until it is known to check cleanly with
+        // a program that cannot change that (LibraryCheck), then they are
+        // neither checked again nor lowered beyond what the generators reach.
+        let check = LibraryCheck.checkFor(compilation, program)
+        let standard = check?.skipped
+        var checkedFiles = program
+        if standard == none {
+            for tree in compilation.syntaxTrees {
+                if !program.contains(where: { $0 === tree }) {
+                    checkedFiles.append(tree)
+                }
+            }
+        }
+
+        for file in checkedFiles {
             let own = generatorSet.files.contains(where: { $0 === file })
             for diagnostic in compilation.getSemanticModel(file).getDiagnostics() {
                 if diagnostic.severity != .Error {
@@ -573,14 +585,7 @@ struct SourceGenerators {
             return CompiledGenerators(none, diagnostics)
         }
 
-        // TODO(#496): the C# asks Library.CheckFor here (SourceGenerators.cs:366)
-        // and, until the library is known to check cleanly, checks its
-        // bodies with the generators'; the port takes it to check cleanly.
-        let onDemand: ((SourceFile) -> Bool)? = compilation.reachesIntoLibrary(program) ? none : { file in
-            !program.contains(where: { $0 === file })
-        }
-
-        let (silModule, lowering) = SilGen.lowerByFile(compilation, onDemand: onDemand)
+        let (silModule, lowering) = SilGen.lowerByFile(compilation, onDemand: standard)
         for placed in lowering {
             if placed.diagnostic.severity != .Error {
                 continue
@@ -603,6 +608,10 @@ struct SourceGenerators {
         let problems = SilVerifier.verify(silModule)
         if !problems.isEmpty {
             return CompiledGenerators(none, [(diagnostic: SableDiagnostic.error(.ERR_GeneratorRule, TextSpan(start: 0, length: 0), "internal error: SIL verification failed: \(problems[0])"), tree: generatorSet.files[0])])
+        }
+
+        if standard == none {
+            check?.passed()
         }
 
         // What the generators can reach, made quicker for the interpreter.

@@ -666,8 +666,8 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
   so a build declares the standard library from its source each time and
   only its lowering and compiling are kept; the check of the library's
   own bodies; a link's inputs from build scripts (`LinkInputs`).
-  `ResultCache` is ported but no command uses it (`sable check`, `test`
-  and `bench` of a package are not ported). The units' objects are
+  `ResultCache` keeps `sable check`'s answers in `target/check/` and
+  `sable test`'s harness in `target/harness/`. The units' objects are
   compiled by clang at once, as many as `-j` says (one a core by
   default), after the units are lowered one after another; the C# lowers
   them at once too.
@@ -941,13 +941,25 @@ Where it stands, on Windows x86_64, against the C# driver:
   summary, the LCOV file and Cobertura's XML the same, but for the
   timestamp.
 
+`--json` (a file, or `-` for the run as events), `--junit` and `--trx`
+(`TestReport.sb`, also on `--affected` runs), `--target`,
+`--vectorize-report`, a workspace's members each tested in turn, the
+harness kept in `target/harness/`, the checks' answers kept in
+`target/check/` and the manifest's `[lints]` levels are ported
+(`TestCommandMembers.sb`, `PackageCheck.sb`); a test harness and the
+generators' compile check the library's bodies until it is known to check
+cleanly (`Library.CheckFor`, `LibraryCheck.sb`). A TRX file's times are
+in the zone `TimeZone.system()` gives, UTC on Windows without `TZ`, where
+the C#'s are local.
+Run with a harness the C# built (this branch's front end cannot build
+one: `panic_catch` and `AnyObject` are not ported yet), the JUnit, TRX and
+JSON files and the `--json -` events are the C#'s but for times and GUIDs
+(the TRX test ids the same); a workspace's member headers and summary,
+and the several-members refusals, are the C#'s.
+
 Not ported yet, each marked `TODO(#496)` or refused saying so:
-`--json`, `--junit` and `--trx` (`TestEvents.cs`, `TestReport.cs`),
-`--target`, `--vectorize-report`, a workspace of several members,
-replaying what `sable fuzz` kept, the bench and fuzz
-harnesses (`sable bench`, `sable fuzz`), the checks' results kept in
-`target/check/` and a package's manifest lints. The
-library's bodies are taken to check cleanly (`Library.CheckFor`).
+replaying what `sable fuzz` kept, the bench and fuzz harnesses (`sable
+bench`, `sable fuzz`).
 
 A `tests/` directory has `lib/Sable.Core` (the tests'), so the port, which
 looks for the library from the current directory up, takes it for the

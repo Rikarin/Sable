@@ -8,9 +8,7 @@ module Main
 //
 // TODO(#496): not ported: bench and fuzz harnesses (TestKind.Bench's thunks
 // are written, as Write writes them, but no 'sable bench' builds them; the
-// rest of TestHarness.Fuzz.cs); a harness for another target; '-g' (debug
-// information) and '--vectorize-report'; '@test' functions kept apart
-// ('apart'). Library.CheckFor is taken as Pipeline.libraryChecked says.
+// rest of TestHarness.Fuzz.cs); '@test' functions kept apart ('apart').
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -56,7 +54,7 @@ struct TestHarness {
     /// Compiles the files for the test harness, with doc examples as tests
     /// if asked; 'documented' picks whose (every file's when none).
     /// TestHarness.Compile.
-    static fn compile(_ trees: SourceFile[>..], docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none) -> HarnessResult {
+    static fn compile(_ trees: SourceFile[>..], docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none, target: NativeTarget? = none) -> HarnessResult {
         var result = HarnessResult()
         var program = trees
         if docExamples {
@@ -109,7 +107,10 @@ struct TestHarness {
         var files = withHarness
         files.append(contentsOf: Library.forProgram(withHarness, primary.options))
         let compilation = Compilation(files, primary.options)
-        let standard = wholeLibrary ? none : Pipeline.libraryChecked(compilation, withHarness)
+        // Until the library is known to check cleanly, it is checked and
+        // lowered whole, and a build that succeeds says so (LibraryCheck).
+        let check = wholeLibrary ? none : LibraryCheck.checkFor(compilation, withHarness)
+        let standard = check?.skipped
         let harnessErrors = TestHarness.errors(compilation, primary, standard)
         if !harnessErrors.isEmpty {
             result.errors = harnessErrors.map { "internal error: the \(TestHarness.harnessModule) harness did not compile:\n\($0)" }
@@ -173,22 +174,30 @@ struct TestHarness {
             result.coverage = CoverageMap(counters, map.decisions)
         }
 
-        do {
-            // Over what the harness can reach, as a build's.
-            SilPassManager.removeUnreachable(silModule)
-            try SilPassManager.run(silModule, SilPassManager.defaultPasses)
-        } catch {
-            result.errors = ["internal error: \(error)"]
-            return result
+        // With debug information, the SIL passes are left out, so that the
+        // debugger sees what the source says.
+        if debugDirectory == none {
+            do {
+                // Over what the harness can reach, as a build's.
+                SilPassManager.removeUnreachable(silModule)
+                try SilPassManager.run(silModule, SilPassManager.defaultPasses)
+            } catch {
+                result.errors = ["internal error: \(error)"]
+                return result
+            }
         }
 
         silModule.checkExclusivity = checkExclusivity
         // With '-g', debug information for lldb, the files found from the
         // directory the program's are in.
         if let directory = debugDirectory {
-            result.llvmIr = LlvmEmitter.emitWithDebugInfo(silModule, directory, target: NativeTarget.host)
+            result.llvmIr = LlvmEmitter.emitWithDebugInfo(silModule, directory, target: target ?? NativeTarget.host, optimised: false, sources: Pipeline.embeddedSources(compilation.syntaxTrees, program))
         } else {
-            result.llvmIr = LlvmEmitter.emit(silModule, target: NativeTarget.host)
+            result.llvmIr = LlvmEmitter.emit(silModule, target: target ?? NativeTarget.host)
+        }
+
+        if standard == none {
+            check?.passed()
         }
 
         return result

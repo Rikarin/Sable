@@ -11,10 +11,11 @@ module Main
 //
 // Times are nanoseconds (Int) where the C# has TimeSpans.
 //
-// TODO(#496): not ported: the run as JSON events (TestEvents.cs, '--json
-// -') and the reports (TestReport.cs, '--junit', '--trx', '--json <path>'),
-// which TestCommand refuses; a process stopped is killed alone, not with
-// what it started (Process.Kill(entireProcessTree)).
+// The run as JSON events ('--json -') and the reports ('--junit', '--trx',
+// '--json <path>') are TestReport.sb's.
+//
+// TODO(#496): a process stopped is killed alone, not with what it started
+// (Process.Kill(entireProcessTree)).
 
 import Sable.Collections
 import Sable.Concurrency
@@ -77,6 +78,17 @@ struct TestSettings {
     let timeout: Int?
     let timeoutText: String?
     let environment: (String, String)[>..]
+
+    /// Whether to print the run as JSON, a line as each thing happens
+    /// (TestEvents), in place of text.
+    var events: Bool = false
+
+    /// Files to write the results to besides.
+    var reports: TestReport[>..] = []
+
+    /// Given each test's outcome once all have run: a workspace's run sums
+    /// its members' (TestRunner.Settings.Ended).
+    var log: Mutex<TestOutcome[>..]?>? = none
 }
 
 /// What a process says of the tests it runs, heard as it is said.
@@ -86,6 +98,10 @@ struct Heard {
     var since: Int = 0
     var told: Int? = none
     var announced: Int[>..] = []
+
+    /// The names of the tests whose beginning is said as an event, in
+    /// their order; none when it is not.
+    var announce: String[>..]? = none
 }
 
 /// The state of a run's tests, shared by its workers.
@@ -93,6 +109,9 @@ struct RunState {
     var outcomes: TestOutcome?[>..] = []
     var waiting: (batch: TestEntry[>..], serial: String[>..])[>..] = []
     var busy: String[>..] = []
+
+    /// Whether the run is printed as JSON events.
+    var events: Bool = false
 }
 
 struct TestRunner {
@@ -168,9 +187,16 @@ struct TestRunner {
         }
 
         let newline = Platform.newline
-        output.write("running \(chosen.count) test\(TestRunner.plural(chosen.count))\(header)\(newline)")
+        let begun = ZonedDateTime.now()
+        if settings.events {
+            TestEvents.print(TestEvents.begin(chosen.count))
+        } else {
+            output.write("running \(chosen.count) test\(TestRunner.plural(chosen.count))\(header)\(newline)")
+        }
+
         let started = TestRunner.now()
         var initial = RunState()
+        initial.events = settings.events
         for _ in chosen {
             initial.outcomes.append(none)
         }
@@ -235,7 +261,7 @@ struct TestRunner {
             }
         }
 
-        if !failures.isEmpty {
+        if !failures.isEmpty && !settings.events {
             output.write("\(newline)failures:\(newline)")
             for failure in failures {
                 output.write("\(newline)\(TestRunner.report(failure))\(newline)")
@@ -255,7 +281,22 @@ struct TestRunner {
             }
         }
 
+        if let log = settings.log {
+            log.withLock { (kept: inout TestOutcome[>..]?) in
+                kept = ended
+            }
+        }
+
+        for report in settings.reports {
+            report.write(ended, begun, took)
+        }
+
         let passed = chosen.count - failures.count - skipped
+        if settings.events {
+            TestEvents.print(TestEvents.end(passed, failures.count, skipped, filteredOut, took))
+            return failures.isEmpty ? 0 : 1
+        }
+
         let skippedText = skipped == 0 ? "" : "\(skipped) skipped; "
         output.write("\(newline)test result: \(failures.isEmpty ? "ok" : "FAILED"). \(passed) passed; \(failures.count) failed; \(skippedText)\(filteredOut) filtered out; finished in \(TestRunner.formatDuration(took))\(newline)")
         return failures.isEmpty ? 0 : 1
@@ -265,6 +306,11 @@ struct TestRunner {
     static fn note(_ state: Mutex<RunState>, _ outcome: TestOutcome, _ showOutput: Bool) {
         state.withLock { (run: inout RunState) in
             run.outcomes[outcome.test.index] = outcome
+            if run.events {
+                TestEvents.print(TestEvents.finished(outcome))
+                return
+            }
+
             var output = StandardOutput()
             let newline = Platform.newline
             if let reason = outcome.skipped {
@@ -526,6 +572,10 @@ struct TestRunner {
         let clock = TestRunner.now()
         var start = Heard()
         start.since = clock
+        if settings.events && attempt == 1 {
+            start.announce = tests.map { $0.name }
+        }
+
         let heard = Mutex<Heard>(start)
         let stopped = Mutex<Int?>(none)
         let captured = await TestRunner.captureAsync(executable, arguments, settings.environment, input, heard, { child in
@@ -573,7 +623,7 @@ struct TestRunner {
                     return await TestRunner.stop(child) ? 1 : 2
                 }
 
-                if let name = slow {
+                if let name = slow, !settings.events {
                     var output = StandardOutput()
                     output.write("test \(name) has been running for over 60 s\(Platform.newline)")
                 }
@@ -842,6 +892,10 @@ struct TestRunner {
             for piece in complete.split("\n", maxSplits: Int.max, omittingEmpty: false) {
                 let line = String(piece)
                 if line.hasPrefix(begun) {
+                    if let names = said.announce, said.begun < names.count {
+                        TestEvents.print(TestEvents.started(names[said.begun]))
+                    }
+
                     said.since = TestRunner.now()
                     said.begun += 1
                     said.told = none

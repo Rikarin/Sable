@@ -1,0 +1,618 @@
+module Main
+
+// src/Sable.Driver/TestEvents.cs and src/Sable.Driver/TestReport.cs: a
+// run's results as JSON, an object a line as each thing happens ('sable
+// test --json -'), and as files besides what is printed: JUnit's XML,
+// Visual Studio's TRX and the same JSON ('--junit', '--trx', '--json
+// <path>'). Written as .NET's Utf8JsonWriter (with
+// UnsafeRelaxedJsonEscaping) and XmlWriter (indented by two spaces, '\n'
+// for a line break) write them, by hand.
+//
+// TODO(#496): the TRX file's times are in the zone TimeZone.system() gives,
+// which on Windows without TZ is UTC; the C#'s are the system's local time.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.Crypto
+import Sable.IO
+import Sable.Text
+import Sable.Time
+
+/// What a run's results are written as, besides being printed.
+enum TestReportFormat {
+    /// JUnit's XML, as Ant wrote it and every CI reads it.
+    Junit
+
+    /// Visual Studio's test results (TRX), as 'dotnet test --logger trx'
+    /// writes them.
+    Trx
+
+    /// A JSON object a line, as TestEvents has them.
+    Json
+}
+
+/// A run as JSON, an object a line as each thing happens: what an editor
+/// follows a run by. TestEvents.cs.
+struct TestEvents {
+    static fn begin(_ count: Int) -> String => "{\"event\":\"run\",\"count\":\(count)}"
+
+    static fn started(_ name: String) -> String => "{\"event\":\"started\",\"name\":\(TestEvents.quote(name))}"
+
+    static fn finished(_ outcome: TestOutcome) -> String {
+        let failed = TestRunner.verdict(outcome) != none
+        let text = TextBuilder()
+        text.append("{\"event\":\"finished\",\"name\":\(TestEvents.quote(outcome.test.name)),\"location\":\(TestEvents.quote(outcome.test.location))")
+        let said = outcome.skipped != none ? "skipped" : failed ? "failed" : "passed"
+        text.append(",\"outcome\":\"\(said)\",\"duration\":\(TestEvents.seconds(outcome.took))")
+        if let reason = outcome.skipped {
+            text.append(",\"reason\":\(TestEvents.quote(reason))")
+        }
+
+        if outcome.attempts > 1 {
+            text.append(",\"attempts\":\(outcome.attempts)")
+        }
+
+        if failed {
+            text.append(",\"message\":\(TestEvents.quote(TestReport.trimmedLines(TestRunner.details(outcome))))")
+        }
+
+        if !outcome.output.isEmpty {
+            text.append(",\"output\":\(TestEvents.quote(outcome.output))")
+        }
+
+        let errors = TestRunner.said(outcome)
+        if !errors.isEmpty {
+            text.append(",\"errors\":\(TestEvents.quote(errors))")
+        }
+
+        if !outcome.attachments.isEmpty {
+            text.append(",\"attachments\":[")
+            for i in 0..<outcome.attachments.count {
+                text.append((i > 0 ? "," : "") + TestEvents.quote(outcome.attachments[i]))
+            }
+
+            text.append("]")
+        }
+
+        text.append("}")
+        return text.build()
+    }
+
+    static fn end(_ passed: Int, _ failed: Int, _ skipped: Int, _ filteredOut: Int, _ took: Int) -> String =>
+        "{\"event\":\"ended\",\"passed\":\(passed),\"failed\":\(failed),\"skipped\":\(skipped),\"filteredOut\":\(filteredOut),\"duration\":\(TestEvents.seconds(took))}"
+
+    /// An event on standard output, a line of its own.
+    static fn print(_ line: String) {
+        var output = StandardOutput()
+        output.write(line + Platform.newline)
+    }
+
+    /// Nanoseconds as seconds rounded to six places, as Utf8JsonWriter
+    /// writes a double: the shortest form, '1.2E-05' below 0.0001.
+    static fn seconds(_ nanoseconds: Int) -> String {
+        let micro = (nanoseconds + 500) / 1000
+        if micro <= 0 {
+            return "0"
+        }
+
+        if micro < 100 {
+            if micro < 10 {
+                return "\(micro)E-06"
+            }
+
+            return micro % 10 == 0 ? "\(micro / 10)E-05" : "\(micro / 10).\(micro % 10)E-05"
+        }
+
+        var fraction = "\(micro % 1_000_000)"
+        while fraction.count < 6 {
+            fraction = "0" + fraction
+        }
+
+        while fraction.hasSuffix("0") {
+            fraction = String(fraction.dropLast(1))
+        }
+
+        return fraction.isEmpty ? "\(micro / 1_000_000)" : "\(micro / 1_000_000).\(fraction)"
+    }
+
+    /// A string as JavaScriptEncoder.UnsafeRelaxedJsonEscaping escapes it:
+    /// '"' and '\' with a backslash, the controls (C0, DEL and C1) with
+    /// their short forms or as '\uXXXX', a scalar past the BMP as its
+    /// UTF-16 units, the line and paragraph separators and the private
+    /// use area as '\uXXXX'; the rest as it is.
+    static fn quote(_ value: String) -> String {
+        let built = TextBuilder()
+        built.append("\"")
+        for c in value {
+            let code = c.codePoint
+            if code == 0x22 {
+                built.append("\\\"")
+            } else if code == 0x5C {
+                built.append("\\\\")
+            } else if code == 0x0A {
+                built.append("\\n")
+            } else if code == 0x0D {
+                built.append("\\r")
+            } else if code == 0x09 {
+                built.append("\\t")
+            } else if code == 0x08 {
+                built.append("\\b")
+            } else if code == 0x0C {
+                built.append("\\f")
+            } else if code > 0xFFFF {
+                let rest = code - 0x10000
+                built.append("\\u" + TestReport.hex(0xD800 + (rest >> 10), 4).uppercased() + "\\u" + TestReport.hex(0xDC00 + (rest & 0x3FF), 4).uppercased())
+            } else if code < 0x20 || (code >= 0x7F && code <= 0x9F) || code == 0x2028 || code == 0x2029 || (code >= 0xE000 && code <= 0xF8FF) || code >= 0xFFFE {
+                built.append("\\u" + TestReport.hex(code, 4).uppercased())
+            } else {
+                built.append(c)
+            }
+        }
+
+        built.append("\"")
+        return built.build()
+    }
+}
+
+/// A file of a run's results: 'sable test --junit out.xml --trx out.trx'.
+/// A test's class, in both, is the module (or type) it is declared in; its
+/// name, the rest, a '@test(arguments:)' case's arguments among it. JUnit
+/// has no place for a test's tags, so its 'properties' hold one each.
+/// TestReport.cs.
+struct TestReport {
+    let format: TestReportFormat
+    let path: String
+
+    /// The GUID Visual Studio knows a unit test by, as a type of test.
+    static var unitTestType: String => "13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b"
+
+    /// The list tests are in that are in no other: Visual Studio's own.
+    static var resultsNotInAList: String => "8c84fa94-04c1-424b-9868-57a2d4851a1d"
+
+    /// Writes the results; a run whose file cannot be written has still
+    /// run. 'took' is in nanoseconds.
+    fn write(_ outcomes: TestOutcome[>..], _ begun: ZonedDateTime, _ took: Int) {
+        let directory = Path.directory(path)
+        if !directory.isEmpty {
+            _ = try? Directory.create(directory, recursive: true)
+        }
+
+        let text = match format {
+            case .Json  => TestReport.json(outcomes, took)
+            case .Junit => TestReport.junit(outcomes, begun, took)
+            case .Trx   => TestReport.trx(outcomes, begun, took)
+        }
+
+        do {
+            try File.write(path, text)
+        } catch {
+            var errors = StandardError()
+            errors.write("sable: cannot write '\(path)': \(error)\(Platform.newline)")
+        }
+    }
+
+    static fn json(_ outcomes: TestOutcome[>..], _ took: Int) -> String {
+        let text = TextBuilder()
+        text.append(TestEvents.begin(outcomes.count) + "\n")
+        var failed = 0
+        var skipped = 0
+        for outcome in outcomes {
+            text.append(TestEvents.finished(outcome) + "\n")
+            if TestRunner.verdict(outcome) != none {
+                failed += 1
+            }
+
+            if outcome.skipped != none {
+                skipped += 1
+            }
+        }
+
+        text.append(TestEvents.end(outcomes.count - failed - skipped, failed, skipped, 0, took) + "\n")
+        return text.build()
+    }
+
+    static fn junit(_ outcomes: TestOutcome[>..], _ begun: ZonedDateTime, _ took: Int) -> String {
+        let text = TextBuilder()
+        text.append("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+        text.append("<testsuites\(TestReport.counts(outcomes, took))")
+        // By class, in the order each first comes.
+        var suites: (name: String, tests: TestOutcome[>..])[>..] = []
+        for outcome in outcomes {
+            let suite = TestReport.split(outcome.test.name).0
+            if let at = suites.firstIndex(where: { $0.name == suite }) {
+                suites[at].tests.append(outcome)
+            } else {
+                suites.append((name: suite, tests: [outcome]))
+            }
+        }
+
+        if suites.isEmpty {
+            text.append(" />")
+            return text.build()
+        }
+
+        text.append(">\n")
+        let stamp = begun.withZone(TimeZone.utc).local
+        let timestamp = "\(TestReport.padded(stamp.year, 4))-\(TestReport.padded(stamp.month, 2))-\(TestReport.padded(stamp.day, 2))T\(TestReport.padded(stamp.hour, 2)):\(TestReport.padded(stamp.minute, 2)):\(TestReport.padded(stamp.second, 2))"
+        for suite in suites {
+            var sum = 0
+            for test in suite.tests {
+                sum += test.took
+            }
+
+            text.append("  <testsuite name=\(TestReport.attribute(suite.name))\(TestReport.counts(suite.tests, sum)) timestamp=\"\(timestamp)\">\n")
+            for test in suite.tests {
+                let (type, name) = TestReport.split(test.test.name)
+                let (file, line) = TestReport.place(test.test.location)
+                text.append("    <testcase classname=\(TestReport.attribute(type)) name=\(TestReport.attribute(TestReport.clean(name))) file=\(TestReport.attribute(file)) line=\(TestReport.attribute(line)) time=\"\(TestReport.fixedSeconds(test.took))\"")
+                let failed = TestRunner.verdict(test) != none
+                var attachments = ""
+                for attachment in test.attachments {
+                    attachments += "[[ATTACHMENT|\(NativeBuild.fullPath(attachment))]]\n"
+                }
+
+                let output = test.output + attachments
+                let errors = TestRunner.said(test)
+                if test.test.tags.isEmpty && test.skipped == none && !failed && output.isEmpty && errors.isEmpty {
+                    text.append(" />\n")
+                    continue
+                }
+
+                text.append(">\n")
+                if !test.test.tags.isEmpty {
+                    text.append("      <properties>\n")
+                    for tag in test.test.tags {
+                        text.append("        <property name=\"tag\" value=\(TestReport.attribute(tag)) />\n")
+                    }
+
+                    text.append("      </properties>\n")
+                }
+
+                if let reason = test.skipped {
+                    text.append("      <skipped message=\(TestReport.attribute(TestReport.clean(reason))) />\n")
+                }
+
+                if failed {
+                    text.append("      <failure message=\(TestReport.attribute(TestReport.message(test))) type=\"\(test.timedOut ? "timeout" : "failure")\">\(TestReport.content(TestReport.clean(TestReport.trimmedLines(TestRunner.details(test)))))</failure>\n")
+                }
+
+                if !output.isEmpty {
+                    text.append("      <system-out>\(TestReport.content(TestReport.clean(output)))</system-out>\n")
+                }
+
+                if !errors.isEmpty {
+                    text.append("      <system-err>\(TestReport.content(TestReport.clean(errors)))</system-err>\n")
+                }
+
+                text.append("    </testcase>\n")
+            }
+
+            text.append("  </testsuite>\n")
+        }
+
+        text.append("</testsuites>")
+        return text.build()
+    }
+
+    /// The counts JUnit's suites have, as attributes.
+    static fn counts(_ tests: TestOutcome[>..], _ took: Int) -> String {
+        var failures = 0
+        var skipped = 0
+        for test in tests {
+            if TestRunner.verdict(test) != none {
+                failures += 1
+            }
+
+            if test.skipped != none {
+                skipped += 1
+            }
+        }
+
+        return " tests=\"\(tests.count)\" failures=\"\(failures)\" errors=\"0\" skipped=\"\(skipped)\" time=\"\(TestReport.fixedSeconds(took))\""
+    }
+
+    static fn trx(_ outcomes: TestOutcome[>..], _ begun: ZonedDateTime, _ took: Int) -> String {
+        var entries: (outcome: TestOutcome, test: String, execution: String)[>..] = []
+        for outcome in outcomes {
+            entries.append((outcome: outcome, test: TestReport.id("test:" + outcome.test.name), execution: "\(UUID.random())"))
+        }
+
+        let finish = begun.adding(Duration.nanoseconds(took))
+        let local = begun.local
+        let text = TextBuilder()
+        text.append("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+        text.append("<TestRun id=\"\(UUID.random())\" name=\"sable test \(TestReport.padded(local.year, 4))-\(TestReport.padded(local.month, 2))-\(TestReport.padded(local.day, 2)) \(TestReport.padded(local.hour, 2)):\(TestReport.padded(local.minute, 2)):\(TestReport.padded(local.second, 2))\" xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\">\n")
+        let start = TestReport.roundTrip(begun)
+        text.append("  <Times creation=\"\(start)\" queuing=\"\(start)\" start=\"\(start)\" finish=\"\(TestReport.roundTrip(finish))\" />\n")
+        // Environment.MachineName: on Windows the NetBIOS name, upper case
+        // and at most 15 characters.
+        var machine = Platform.hostName
+        #if os(windows)
+        machine = machine.uppercased()
+        if machine.count > 15 {
+            machine = machine.slice(from: 0, to: 15)
+        }
+        #endif
+        if entries.isEmpty {
+            text.append("  <Results />\n")
+        } else {
+            text.append("  <Results>\n")
+            for entry in entries {
+                let test = entry.outcome
+                let failed = TestRunner.verdict(test) != none
+                let outcome = test.skipped != none ? "NotExecuted" : failed ? "Failed" : "Passed"
+                text.append("    <UnitTestResult executionId=\"\(entry.execution)\" testId=\"\(entry.test)\" testName=\(TestReport.attribute(TestReport.clean(test.test.name))) computerName=\(TestReport.attribute(machine)) duration=\"\(TestReport.timeSpan(test.took))\" testType=\"\(TestReport.unitTestType)\" outcome=\"\(outcome)\" testListId=\"\(TestReport.resultsNotInAList)\"")
+                let errors = TestRunner.said(test)
+                let hasOutput = failed || !test.output.isEmpty || !errors.isEmpty || test.skipped != none
+                if !hasOutput && test.attachments.isEmpty {
+                    text.append(" />\n")
+                    continue
+                }
+
+                text.append(">\n")
+                if hasOutput {
+                    text.append("      <Output>\n")
+                    if !test.output.isEmpty {
+                        text.append("        <StdOut>\(TestReport.content(TestReport.clean(test.output)))</StdOut>\n")
+                    }
+
+                    if !errors.isEmpty {
+                        text.append("        <StdErr>\(TestReport.content(TestReport.clean(errors)))</StdErr>\n")
+                    }
+
+                    if let reason = test.skipped {
+                        text.append("        <ErrorInfo>\n")
+                        text.append("          <Message>\(TestReport.content(TestReport.clean(reason)))</Message>\n")
+                        text.append("        </ErrorInfo>\n")
+                    }
+
+                    if failed {
+                        let (file, line) = TestReport.place(test.test.location)
+                        text.append("        <ErrorInfo>\n")
+                        text.append("          <Message>\(TestReport.content(TestReport.clean(TestReport.trimmedLines(TestRunner.details(test)))))</Message>\n")
+                        text.append("          <StackTrace>\(TestReport.content("at \(test.test.name) in \(file):line \(line)"))</StackTrace>\n")
+                        text.append("        </ErrorInfo>\n")
+                    }
+
+                    text.append("      </Output>\n")
+                }
+
+                if !test.attachments.isEmpty {
+                    text.append("      <ResultFiles>\n")
+                    for attachment in test.attachments {
+                        text.append("        <ResultFile path=\(TestReport.attribute(NativeBuild.fullPath(attachment))) />\n")
+                    }
+
+                    text.append("      </ResultFiles>\n")
+                }
+
+                text.append("    </UnitTestResult>\n")
+            }
+
+            text.append("  </Results>\n")
+        }
+
+        if entries.isEmpty {
+            text.append("  <TestDefinitions />\n")
+        } else {
+            text.append("  <TestDefinitions>\n")
+            for entry in entries {
+                let test = entry.outcome.test
+                let (type, name) = TestReport.split(test.name)
+                text.append("    <UnitTest name=\(TestReport.attribute(TestReport.clean(test.name))) id=\"\(entry.test)\">\n")
+                if !test.tags.isEmpty {
+                    text.append("      <TestCategory>\n")
+                    for tag in test.tags {
+                        text.append("        <TestCategoryItem TestCategory=\(TestReport.attribute(tag)) />\n")
+                    }
+
+                    text.append("      </TestCategory>\n")
+                }
+
+                text.append("      <Execution id=\"\(entry.execution)\" />\n")
+                text.append("      <TestMethod codeBase=\(TestReport.attribute(TestReport.place(test.location).0)) adapterTypeName=\"executor://sable/test\" className=\(TestReport.attribute(type)) name=\(TestReport.attribute(TestReport.clean(name))) />\n")
+                text.append("    </UnitTest>\n")
+            }
+
+            text.append("  </TestDefinitions>\n")
+        }
+
+        if entries.isEmpty {
+            text.append("  <TestEntries />\n")
+        } else {
+            text.append("  <TestEntries>\n")
+            for entry in entries {
+                text.append("    <TestEntry testId=\"\(entry.test)\" executionId=\"\(entry.execution)\" testListId=\"\(TestReport.resultsNotInAList)\" />\n")
+            }
+
+            text.append("  </TestEntries>\n")
+        }
+
+        text.append("  <TestLists>\n    <TestList name=\"Results Not in a List\" id=\"\(TestReport.resultsNotInAList)\" />\n  </TestLists>\n")
+        var failures = 0
+        var skips = 0
+        for outcome in outcomes {
+            if TestRunner.verdict(outcome) != none {
+                failures += 1
+            }
+
+            if outcome.skipped != none {
+                skips += 1
+            }
+        }
+
+        text.append("  <ResultSummary outcome=\"\(failures == 0 ? "Completed" : "Failed")\">\n    <Counters")
+        let counters: (String, Int)[>..] = [
+            ("total", outcomes.count), ("executed", outcomes.count - skips), ("passed", outcomes.count - failures - skips), ("failed", failures),
+            ("error", 0), ("timeout", 0), ("aborted", 0), ("inconclusive", 0), ("passedButRunAborted", 0), ("notRunnable", 0),
+            ("notExecuted", skips), ("disconnected", 0), ("warning", 0), ("completed", 0), ("inProgress", 0), ("pending", 0),
+        ]
+        for (name, count) in counters {
+            text.append(" \(name)=\"\(count)\"")
+        }
+
+        text.append(" />\n  </ResultSummary>\n</TestRun>")
+        return text.build()
+    }
+
+    /// The test's module and types, and its own name with a case's
+    /// arguments, whose dots are theirs. TestReport.Split.
+    static fn split(_ name: String) -> (String, String) {
+        var paren = -1
+        var dot = -1
+        var i = 0
+        for c in name {
+            if c == '(' && paren < 0 {
+                paren = i
+            } else if c == '.' && paren < 0 {
+                dot = i
+            }
+
+            i += 1
+        }
+
+        if dot < 0 {
+            return ("", name)
+        }
+
+        return (name.slice(from: 0, to: dot), name.slice(from: dot + 1, to: i))
+    }
+
+    /// A location's file and line: 'file.sb:12'. TestReport.Place.
+    static fn place(_ location: String) -> (String, String) {
+        var colon = -1
+        var i = 0
+        for c in location {
+            if c == ':' {
+                colon = i
+            }
+
+            i += 1
+        }
+
+        if colon < 0 {
+            return (location, "0")
+        }
+
+        return (location.slice(from: 0, to: colon), location.slice(from: colon + 1, to: i))
+    }
+
+    /// The first line of what went wrong. TestReport.Message.
+    static fn message(_ test: TestOutcome) -> String {
+        if let why = TestRunner.verdict(test), !why.isEmpty {
+            return TestReport.clean(why)
+        }
+
+        for line in test.errors.split("\n", maxSplits: Int.max, omittingEmpty: true) {
+            return TestReport.clean(String(line))
+        }
+
+        return TestReport.clean("the test failed")
+    }
+
+    /// Text with the line breaks at its ends taken off: .NET's Trim('\n').
+    static fn trimmedLines(_ text: String) -> String {
+        var trimmed = text
+        while trimmed.hasPrefix("\n") {
+            trimmed = String(trimmed.dropFirst(1))
+        }
+
+        while trimmed.hasSuffix("\n") {
+            trimmed = String(trimmed.dropLast(1))
+        }
+
+        return trimmed
+    }
+
+    /// Nanoseconds as seconds with six places: .NET's "F6".
+    static fn fixedSeconds(_ nanoseconds: Int) -> String {
+        let micro = (nanoseconds + 500) / 1000
+        return "\(micro / 1_000_000).\(TestReport.padded(micro % 1_000_000, 6))"
+    }
+
+    /// A duration as TimeSpan's "c" writes it: '[d.]hh:mm:ss[.fffffff]'.
+    static fn timeSpan(_ nanoseconds: Int) -> String {
+        let ticks = nanoseconds / 100
+        let seconds = ticks / 10_000_000
+        let fraction = ticks % 10_000_000
+        let days = seconds / 86400
+        var text = days > 0 ? "\(days)." : ""
+        text += "\(TestReport.padded(seconds / 3600 % 24, 2)):\(TestReport.padded(seconds / 60 % 60, 2)):\(TestReport.padded(seconds % 60, 2))"
+        if fraction > 0 {
+            text += ".\(TestReport.padded(fraction, 7))"
+        }
+
+        return text
+    }
+
+    /// A moment as DateTimeOffset's "o" writes it:
+    /// '2026-12-07T14:00:26.2844781+01:00'.
+    static fn roundTrip(_ at: ZonedDateTime) -> String {
+        let local = at.local
+        let offset = at.offset.totalSeconds
+        let sign = offset < 0 ? "-" : "+"
+        let magnitude = offset < 0 ? 0 - offset : offset
+        return "\(TestReport.padded(local.year, 4))-\(TestReport.padded(local.month, 2))-\(TestReport.padded(local.day, 2))T\(TestReport.padded(local.hour, 2)):\(TestReport.padded(local.minute, 2)):\(TestReport.padded(local.second, 2)).\(TestReport.padded(local.nanosecond / 100, 7))\(sign)\(TestReport.padded(magnitude / 3600, 2)):\(TestReport.padded(magnitude / 60 % 60, 2))"
+    }
+
+    /// An id that is the same for the same test in every run, as TRX's
+    /// readers match runs by: the first 16 bytes of the text's SHA-256, as
+    /// .NET's Guid of those bytes writes them. TestReport.Id.
+    static fn id(_ text: String) -> String {
+        let b = HashAlgorithm.Sha256.digest(of: text.utf8Bytes()).bytes
+        var hex = ""
+        for i in [3, 2, 1, 0, -1, 5, 4, -1, 7, 6, -1, 8, 9, -1, 10, 11, 12, 13, 14, 15] {
+            hex += i < 0 ? "-" : TestReport.hex(Int(b[i]), 2)
+        }
+
+        return hex
+    }
+
+    /// The text without what XML cannot hold: the controls but tab and the
+    /// line breaks, and U+FFFE and U+FFFF. TestReport.Clean.
+    static fn clean(_ text: String) -> String {
+        let built = TextBuilder()
+        for c in text {
+            let code = c.codePoint
+            if (code < 0x20 && code != 0x09 && code != 0x0A && code != 0x0D) || code == 0xFFFE || code == 0xFFFF {
+                built.append("\u{FFFD}")
+            } else {
+                built.append(c)
+            }
+        }
+
+        return built.build()
+    }
+
+    /// An attribute's value, quoted, as XmlWriter escapes it.
+    static fn attribute(_ text: String) -> String => "\"" + CoberturaReport.escape(text, attribute: true) + "\""
+
+    /// An element's text as XmlWriter escapes it, its line breaks '\n'.
+    static fn content(_ text: String) -> String => CoberturaReport.escape(text.replacing("\r\n", with: "\n").replacing("\r", with: "\n"), attribute: false)
+
+    static fn padded(_ value: Int, _ width: Int) -> String {
+        var text = "\(value)"
+        while text.count < width {
+            text = "0" + text
+        }
+
+        return text
+    }
+
+    /// Lower-case hexadecimal digits, at least 'width' of them.
+    static fn hex(_ value: Int, _ width: Int) -> String {
+        let digits: Char[:] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+        var n = value
+        var text = ""
+        while n > 0 {
+            text = "\(digits[n % 16])" + text
+            n /= 16
+        }
+
+        while text.count < width {
+            text = "0" + text
+        }
+
+        return text
+    }
+}

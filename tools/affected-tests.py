@@ -121,7 +121,7 @@ PATH_CLASSES = [
     ("tests/negative/", [("Symbols", "NegativeCorpusTests")]),
     ("tests/corpus/", [("Syntax", "CorpusTests"), ("Syntax", "RoundTripCorpusTests"),
                        ("Symbols", "CorpusSemanticTests"), ("SIL", "CorpusLoweringTests")]),
-    ("tests/sil/", [("SIL", "SilProgramTests")]),
+    ("tests/sil/", [("SIL", "VerifierTests")]),
 ]
 
 # Words too common in class and file names to say two things are related.

@@ -3,6 +3,7 @@
 
     python -I tools/compiler-tests.py [--sable <binary>] [--jobs N]
                                       [--filter <text>] [--bless] [<path>...]
+    python -I tools/compiler-tests.py --weigh <record>...
 
 A test file is Sable source under tests/compiler/ with directives in `//@`
 comments that say which command runs it, and its expected output in a sibling
@@ -22,6 +23,18 @@ Options:
     -v, --verbose     name each case as it passes
     --times           say how long each test file's runs took, the
                       slowest first (the time of the runs, added up)
+    --record <file>   write those times to the file, as --weigh reads them
+    --shard <i>/<n>   only the test files of the i-th of n shards (1 to n):
+                      each file in one shard, the same on every machine,
+                      the shards balanced by the files' weights
+                      (tools/ci/compiler-test-weights.txt)
+    --nightly <skip|only>
+                      leave out the cases marked '//@ nightly', or run only
+                      them (default: every case)
+    --list            name the cases selected, rather than run them
+    --weigh <record>...
+                      write tools/ci/compiler-test-weights.txt from the
+                      records of runs (--record): each file's most seconds
 
 The paths are test files or directories (every .sb file under one); the
 default is tests/compiler. Run from the repository root. Exits 0 when every
@@ -46,7 +59,10 @@ DEFAULT_PATHS = ["tests/compiler"]
 CASE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 DIRECTIVE = re.compile(r"^\s*//@\s*([a-z-]+)\s*(?::\s*(.*?))?\s*$")
 CLAIM = re.compile(r"//!\s*([A-Z]\d{4})(?:\s+([^/\n]*))?")
-KNOWN = {"no-final-newline", "run", "agree", "view", "check", "stdin", "env", "files", "cuts", "batch", "skip", "requires", "timeout", "source"}
+KNOWN = {"no-final-newline", "run", "agree", "view", "check", "stdin", "env", "files", "cuts", "batch", "skip", "requires", "timeout", "source",
+         "nightly"}
+WEIGHTS = os.path.join(ROOT, "tools", "ci", "compiler-test-weights.txt")
+RECORDED = re.compile(r"^\s*(\d+(?:\.\d*)?)s?\s+(\S+)\s*$")
 
 
 # ---------------------------------------------------------------------------
@@ -1351,6 +1367,56 @@ def test_files(paths):
     return sorted({f.replace("\\", "/") for f in found})
 
 
+def read_weights(paths):
+    """Seconds by test file, from lines '<seconds>[s] <file>' ('#' a comment):
+    the most of any line, as the shards must fit on every machine."""
+    weights = {}
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        for line in read_text(path).splitlines():
+            match = RECORDED.match(line)
+            if match and not line.lstrip().startswith("#"):
+                weights[match.group(2)] = max(weights.get(match.group(2), 0.0), float(match.group(1)))
+    return weights
+
+
+def shard_plan(tests, count):
+    """Each test file's shard (1..count), and each shard's weight. A file
+    weighs its seconds in tools/ci/compiler-test-weights.txt, or the median of
+    those listed when it is not; the heaviest goes first, each to the
+    shard weighing least so far (the first of those that tie). So the
+    assignment depends on the files and the weights alone, the same on
+    every machine, and each file is in exactly one shard."""
+    listed = read_weights([WEIGHTS])
+    known = sorted(listed.values())
+    otherwise = known[(len(known) - 1) // 2] if known else 1.0
+    weight = {test: listed.get(test, otherwise) for test in tests}
+    totals, plan = [0.0] * count, {}
+    for test in sorted(tests, key=lambda t: (-weight[t], t)):
+        best = min(range(count), key=lambda s: (totals[s], s))
+        totals[best] += weight[test]
+        plan[test] = best + 1
+    return plan, totals
+
+
+def weigh(records):
+    """tools/ci/compiler-test-weights.txt from the records of runs."""
+    weights = read_weights(records)
+    if not weights:
+        print("compiler-tests: the records name no test file", file=sys.stderr)
+        return 2
+    with open(WEIGHTS, "w", encoding="utf-8", newline="\n") as f:
+        f.write("# Seconds each test file's cases took in CI (their runs added up), the\n"
+                "# most of any OS, by which tools/compiler-tests.py --shard balances the\n"
+                "# shards. Written by 'tools/compiler-tests.py --weigh' from the records\n"
+                "# CI's shards upload; a file not listed weighs the median.\n")
+        for test, spent in sorted(weights.items(), key=lambda t: (-t[1], t[0])):
+            f.write(f"{round(spent)} {test}\n")
+    print(f"{len(weights)} files weighed into {os.path.relpath(WEIGHTS, ROOT)}")
+    return 0
+
+
 def default_sable():
     if os.environ.get("SABLE"):
         return os.environ["SABLE"]
@@ -1361,7 +1427,7 @@ def default_sable():
 def main(argv):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sable, jobs, filters, bless, keep, verbose, paths = default_sable(), os.cpu_count() or 4, [], False, False, False, []
-    times = False
+    times, record, shard, nightly, listing, weighing = False, None, None, None, False, None
     i = 0
     try:
         while i < len(argv):
@@ -1381,6 +1447,22 @@ def main(argv):
                 verbose = True
             elif a == "--times":
                 times = True
+            elif a == "--record":
+                record, i = argv[i + 1], i + 1
+            elif a == "--shard":
+                index, count = (int(n) for n in argv[i + 1].split("/"))
+                if not 1 <= index <= count:
+                    raise ValueError
+                shard, i = (index, count), i + 1
+            elif a == "--nightly":
+                nightly, i = argv[i + 1], i + 1
+                if nightly not in ("skip", "only"):
+                    raise ValueError
+            elif a == "--list":
+                listing = True
+            elif a == "--weigh":
+                weighing = argv[i + 1:]
+                break
             elif a in ("-h", "--help"):
                 print(__doc__)
                 return 0
@@ -1392,20 +1474,35 @@ def main(argv):
     except (IndexError, ValueError):
         print(__doc__, file=sys.stderr)
         return 2
+    if weighing is not None:
+        return weigh(weighing)
 
     command = [os.path.abspath(sable)] if os.path.exists(sable) else shlex.split(sable)
-    if not os.path.exists(command[0]) and not shutil.which(command[0]):
+    if not listing and not os.path.exists(command[0]) and not shutil.which(command[0]):
         print(f"compiler-tests: no such sable binary: {sable}", file=sys.stderr)
         return 2
 
     try:
         tests = test_files(paths or DEFAULT_PATHS)
+        if shard is not None:
+            plan, _ = shard_plan(tests, shard[1])
+            tests = [test for test in tests if plan[test] == shard[0]]
         cases = {test: read_test(test) for test in tests}
     except BadTest as e:
         print(f"compiler-tests: {e}", file=sys.stderr)
         return 2
 
     selected = [c for test in tests for c in cases[test] if not filters or any(f in c.id for f in filters)]
+    if nightly is not None:
+        # The cases too long for every push, which a nightly run takes.
+        left = [c for c in selected if ("nightly" in c.directives) == (nightly == "only")]
+        if nightly == "skip" and len(left) < len(selected) and not listing:
+            print(f"{len(selected) - len(left)} cases marked nightly left out")
+        selected = left
+    if listing:
+        for case in selected:
+            print(case.id)
+        return 0
     results = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         def timed(unit):
@@ -1470,6 +1567,9 @@ def main(argv):
     if times:
         for test, spent in sorted(seconds.items(), key=lambda t: -t[1]):
             print(f"{spent:8.1f}s  {test}")
+    if record:
+        with open(record, "w", encoding="utf-8", newline="\n") as f:
+            f.writelines(f"{spent:.1f} {test}\n" for test, spent in sorted(seconds.items(), key=lambda t: -t[1]))
 
     summary = f"{passed} passed, {failed} failed, {skipped} skipped"
     if bless:

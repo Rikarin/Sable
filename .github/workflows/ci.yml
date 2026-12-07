@@ -247,42 +247,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "11.0.x"
-
-      - name: Install clang
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang
-
-      # Building the port holds the C# compiler (about 7 GB) and clang on
-      # its largest unit (about 6 GB) at once, measured on Windows: with
-      # what else the runner holds, more than Linux's 16 GB, where the
-      # runner was shut down mid-build. macOS and Windows grow swap or a
-      # page file of their own; Linux's is a fixed 4 GB, so it gets more.
-      - name: More swap
-        if: runner.os == 'Linux'
-        run: |
-          sudo fallocate -l 16G /mnt/more-swap
-          sudo chmod 600 /mnt/more-swap
-          sudo mkswap /mnt/more-swap
-          sudo swapon /mnt/more-swap
-          free -h
-
-      - name: Build the C# compiler
-        run: dotnet build src/Sable.Driver -c Release
+      # The C# compiler, then the port with it, uploaded for the
+      # selfhost-tests job (.github/actions/build-port).
+      - uses: ./.github/actions/build-port
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-
-      # Even with the swap, Linux's runner was lost mid-build with a unit
-      # compiled on each of its four cores: two at a time there.
-      - name: Build the compiler in Sable
-        working-directory: compiler
-        run: ../src/Sable.Driver/bin/Release/net11.0/sable ${{ runner.os == 'Linux' && '-j 2' || '' }} build
 
       # The programs of the comparisons so far (docs/selfhost.md, Steps 2-4):
       # each file alone, not the packages under examples/.
@@ -294,6 +265,130 @@ jobs:
 
       - name: LLVM IR
         run: python -I tools/selfhost/compare.py ir --candidate "$CANDIDATE" --keep-going -O 0 --generics specialised tests/corpus/*.sb tests/programs/*.sb examples/*.sb
+
+  # tests/compiler (tools/compiler-tests.py, tests/compiler/README.md) run
+  # on the compiler in Sable the selfhost job built and uploaded: the tests
+  # of the compiler once the C# is gone. In shards, each test file in one
+  # of them (--shard: the same split on every OS, balanced by the files'
+  # weights, tools/ci/compiler-test-weights.txt), each runner's cores
+  # running its cases side by side. The cases marked '//@ nightly' are
+  # left to compiler-tests.yml. Each shard uploads its files' times, from
+  # which 'tools/compiler-tests.py --weigh' rewrites the weights. The
+  # shards wait for every OS's selfhost job; one whose comparisons failed
+  # still uploaded the port, and its tests still run.
+  #
+  # What the cases need: clang (Linux's from the archive, with clang++ and
+  # binutils' ar; macOS's with Xcode, ar beside it; Windows' from LLVM, with
+  # clang++ and llvm-ar). A case whose need a runner lacks is skipped and
+  # named ('requires:'); the browser case's Node and wasi-sdk are the
+  # selfhost-browser job's.
+  selfhost-tests:
+    name: Compiler tests on the compiler in Sable ${{ matrix.shard }} (${{ matrix.os }})
+    needs: selfhost
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+        # Eight shards on Linux and Windows, ten on macOS, whose runner has
+        # three cores to their four: SHARDS below says the same. Each is
+        # sized to take about half an hour, at most 40 minutes, with the
+        # CodeGen tests' M-Z cases in tests/compiler; add shards when one
+        # takes longer.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        exclude:
+          - { os: ubuntu-24.04, shard: 9 }
+          - { os: ubuntu-24.04, shard: 10 }
+          - { os: windows-2025, shard: 9 }
+          - { os: windows-2025, shard: 10 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      SHARDS: ${{ startsWith(matrix.os, 'macos') && '10' || '8' }}
+      SABLE: ${{ github.workspace }}/compiler/target/dev/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-${{ runner.os }}
+          path: compiler/target/dev
+
+      - name: The compiler in Sable and the C tools
+        run: |
+          chmod +x "$SABLE"
+          clang --version
+          clang++ --version
+          command -v ar || command -v llvm-ar
+
+      - name: Compiler tests (tests/compiler)
+        run: >-
+          python -I tools/compiler-tests.py --sable "$SABLE"
+          --shard "${{ matrix.shard }}/$SHARDS" --nightly skip
+          --times --record "$RUNNER_TEMP/compiler-test-times.txt"
+
+      - name: Upload the times
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-test-times-${{ matrix.os }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/compiler-test-times.txt
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # The browser case of tests/compiler (cli/browser-tests.sb) on the compiler
+  # in Sable: as the wasi job's, wasi-sdk's clang builds wasm32-browser and
+  # Node runs it, which SABLE_WASI_TESTS says this runner has.
+  selfhost-browser:
+    name: Compiler tests on the compiler in Sable (wasm32-browser under Node)
+    needs: selfhost
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      WASI_SDK_VERSION: "25"
+      CC: /opt/wasi-sdk/bin/clang
+      SABLE_WASI_TESTS: required
+      SABLE: ${{ github.workspace }}/compiler/target/dev/sable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install wasi-sdk
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/wasi-sdk.tar.gz"             "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION}/wasi-sdk-${WASI_SDK_VERSION}.0-x86_64-linux.tar.gz"
+          sudo mkdir -p /opt/wasi-sdk
+          sudo tar -xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C /opt/wasi-sdk --strip-components=1
+          "$CC" --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler-in-sable-Linux
+          path: compiler/target/dev
+
+      # -v: a skip names its reason, so that one that went missing shows.
+      - name: The browser case
+        run: |
+          chmod +x "$SABLE"
+          python -I tools/compiler-tests.py --sable "$SABLE" -v tests/compiler/cli/browser-tests.sb | tee "$RUNNER_TEMP/browser.log"
+          ! grep -q "^skip " "$RUNNER_TEMP/browser.log"
 
   # The compiler in Sable built by itself, with no C# (docs/selfhost.md,
   # "Bootstrapping"): compiler/ built by the released compiler

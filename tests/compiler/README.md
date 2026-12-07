@@ -14,8 +14,8 @@ python -I tools/compiler-tests.py --bless tests/compiler/syntax/lexer.sb   # wri
 
 `--jobs N` runs N cases at once (default: the processor count), `-v` names
 each case, `--keep` keeps each case's directory, `--times` says how long each
-test file's runs took, the slowest first. Run from the repository
-root. The directory names the compiler's layer: `syntax/`, `symbols/`,
+test file's runs took, the slowest first, `--list` names the cases it would
+run. Run from the repository root. The directory names the compiler's layer: `syntax/`, `symbols/`,
 `sil/`, `codegen/`, `lsp/`. Command-line behaviour is under `cli/`, packages
 (cases of several files with a `sable.toml`) under `packages/`.
 
@@ -25,6 +25,44 @@ what it allocates, and with `agree: interpret` runs it in the SIL interpreter
 too (`sable interpret`, an unoptimised debug build), which must print the
 same and end the same way: a trap is its report on standard error and exit
 status 134 from both.
+
+## In CI
+
+CI runs these tests on the compiler in Sable, as they will be its only
+tests once the C# is gone. `ci.yml`'s selfhost job builds it on Linux, macOS
+and Windows and uploads it; its selfhost-tests job runs the tests on it in
+shards, a job each, on each OS:
+
+```bash
+python -I tools/compiler-tests.py --sable compiler/target/dev/sable --shard 2/8 --nightly skip
+```
+
+`--shard i/n` runs the test files of the i-th of n shards. Each file is in
+exactly one, and the split depends only on the files and their weights, so
+it is the same on every machine: the heaviest file goes first, each to the
+shard weighing least so far. A file weighs the seconds its cases took in CI
+(`tools/ci/compiler-test-weights.txt`; one not listed weighs the median).
+Each shard uploads its files' times (`--record <file>`, the artifacts
+`compiler-test-times-<os>-<shard>`); to weigh the files again, each by its
+most on any OS:
+
+```bash
+gh run download <run> --pattern 'compiler-test-times-*' --dir <dir>
+python -I tools/compiler-tests.py --weigh <dir>/*/*.txt
+```
+
+The number of shards is the selfhost-tests job's matrix (`shard:` and
+`SHARDS`), sized so that a shard takes about half an hour; add one when they
+grow past 40 minutes.
+
+A case too long for every push, such as one that builds a package and runs
+it in the interpreter, or one run on every page of `docs/diagnostics`, says
+so with `//@ nightly: <reason>` (or a file's header, for all its cases).
+The shards leave it out (`--nightly skip`); `compiler-tests.yml` runs those
+cases alone (`--nightly only`) every night on each OS. Locally, without the
+option, every case runs. The browser case, which needs wasi-sdk and Node
+(`requires: node env:SABLE_WASI_TESTS`), runs in a job of its own,
+selfhost-browser.
 
 ## A test file
 
@@ -96,6 +134,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 | `//@ source: <case>` | the case runs on that earlier case's files, its own text being empty: a second command on one program (`dump sil` and `interpret`); the main file is still `<name>.sb` |
 | `//@ requires: <need>...` | skipped, with the need named, on a machine that lacks one: a program on `PATH` (`gdb`, `wasmtime`), `os:linux\|macos\|windows`, `arch:x64\|arm64`, or `env:NAME` (a variable set) |
 | `//@ skip: <reason>` | not run, and counted as skipped with the reason. What a runner may lack is a skip that says so, not a silent pass. |
+| `//@ nightly: <reason>` | too long for every push: left out with `--nightly skip` (CI's shards), run alone with `--nightly only` (the nightly workflow); run like any other case by default (below) |
 
 The command runs with `NO_COLOR=1` and the environment the runner was
 given (`sable run` and `build` find clang on `PATH`, as they do for a user).

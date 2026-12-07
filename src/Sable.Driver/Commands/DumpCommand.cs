@@ -24,8 +24,8 @@ public sealed class DumpCommand : Command {
                sable dump diagnostics <file.sb|directory>... [-O] [--target <triple>]
                sable dump roundtrip <file.sb|directory>... [-O] [--target <triple>]
                sable dump interface <Module>... [-O] [--target <triple>]
-               sable dump sil <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [--each-pass] [--target <triple>]
-               sable dump ir <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [--target <triple>]
+               sable dump sil <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [--each-pass] [--function <name>]... [--target <triple>]
+               sable dump ir <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [--function <name>]... [--target <triple>]
 
           tokens        each file's tokens as the lexer gives them, written as the tree
                         writes a token, then the lexer's diagnostics
@@ -52,6 +52,11 @@ public sealed class DumpCommand : Command {
                         lowering and after every pass, each headed '// after <pass>'
           ir            the program's LLVM IR, as 'sable build --emit llvm-ir' prints it
 
+        --function <name>   of 'sil' and 'ir', only the functions of that name (its SIL name,
+                            'Test.main'; in the IR, 'sable.Test.main' too), each to its
+                            closing brace, with --each-pass under each pass that has one;
+                            exit status 1 when there is none
+
         A directory stands for every .sb file under it, in ordinal order of their paths. Each
         file's dump is headed '=== <file>' when there are several. A file is parsed as a
         debug build's is ('DEBUG' defined), or with -O as a release build's ('RELEASE'), for the
@@ -69,11 +74,13 @@ public sealed class DumpCommand : Command {
         string? level = null;
         string? triple = null;
         var eachPass = false;
+        var functions = new List<string>();
         for (var i = 1; i < arguments.Count; i++) {
             switch (arguments[i]) {
                 case "-O": level = "2"; break;
                 case "-O0" or "-O1" or "-O2" or "-O3" or "-Os" or "-Oz": level = arguments[i][2..]; break;
                 case "--each-pass" when layer == "sil": eachPass = true; break;
+                case "--function" when layer is "sil" or "ir" && i + 1 < arguments.Count: functions.Add(arguments[++i]); break;
                 case "--target" when i + 1 < arguments.Count: triple = arguments[++i]; break;
                 case var input when !input.StartsWith('-') && layer != "interface" && Directory.Exists(input):
                     // A directory: every file under it, in order.
@@ -189,6 +196,7 @@ public sealed class DumpCommand : Command {
                     result = Compile();
                 }
 
+                var start = output.Length;
                 output.Append(passes);
                 if (!result.Succeeded) {
                     foreach (var error in result.Errors) {
@@ -204,6 +212,17 @@ public sealed class DumpCommand : Command {
                     output.Append(NativeBuild.WithTargetHeader(ir, target));
                 }
 
+                if (functions.Count > 0 && result.Succeeded) {
+                    var whole = output.ToString(start, output.Length - start);
+                    output.Length = start;
+                    var (kept, found) = OnlyFunctions(whole, layer == "ir", functions);
+                    output.Append(kept);
+                    foreach (var name in functions.Where(name => !found.Contains(name))) {
+                        Console.Error.WriteLine($"sable: no function '{name}' in the {(layer == "ir" ? "IR" : "SIL")}");
+                        status = 1;
+                    }
+                }
+
                 break;
             default:
                 return BadUsage();
@@ -213,6 +232,78 @@ public sealed class DumpCommand : Command {
         using var stdout = Console.OpenStandardOutput();
         stdout.Write(new UTF8Encoding(false).GetBytes(output.ToString()));
         return status;
+    }
+
+    /// <summary>
+    ///     Of a SIL or IR dump, the functions of the names given, each from its
+    ///     first line (<c>sil @name</c>, <c>define ... @name(</c>) to its closing
+    ///     brace and a blank line, with each <c>// after</c> line of
+    ///     <c>--each-pass</c>; and which names were found. An IR function is
+    ///     named as in SIL, or with the <c>sable.</c> its symbol has.
+    /// </summary>
+    static (string Kept, HashSet<string> Found) OnlyFunctions(string text, bool ir, IReadOnlyList<string> names) {
+        var kept = new StringBuilder();
+        var found = new HashSet<string>(StringComparer.Ordinal);
+        var lines = text.Split('\n');
+        for (var i = 0; i < lines.Length; i++) {
+            var line = lines[i];
+            if (line.StartsWith("// after ", StringComparison.Ordinal)) {
+                kept.Append(line).Append('\n');
+                continue;
+            }
+
+            if (FunctionName(line, ir) is not { } name || names.FirstOrDefault(n => n == name || (ir && "sable." + n == name)) is not { } wanted) {
+                continue;
+            }
+
+            found.Add(wanted);
+            for (; i < lines.Length; i++) {
+                kept.Append(lines[i]).Append('\n');
+                if (lines[i] == "}") {
+                    break;
+                }
+            }
+
+            kept.Append('\n');
+        }
+
+        return (kept.ToString(), found);
+    }
+
+    /// <summary>The name a line declares a function of: <c>sil @name :</c>, or <c>define ... @name(</c> or <c>@"name"(</c>; null for another line.</summary>
+    static string? FunctionName(string line, bool ir) {
+        if (!ir) {
+            if (!line.StartsWith("sil @", StringComparison.Ordinal)) {
+                return null;
+            }
+
+            var rest = line[5..];
+            if (rest.StartsWith('"')) {
+                var close = rest.IndexOf('"', 1);
+                return close < 0 ? null : rest[1..close];
+            }
+
+            var space = rest.IndexOf(' ');
+            return space < 0 ? rest : rest[..space];
+        }
+
+        if (!line.StartsWith("define ", StringComparison.Ordinal)) {
+            return null;
+        }
+
+        var at = line.IndexOf(" @", StringComparison.Ordinal);
+        if (at < 0) {
+            return null;
+        }
+
+        var symbol = line[(at + 2)..];
+        if (symbol.StartsWith('"')) {
+            var close = symbol.IndexOf('"', 1);
+            return close < 0 ? null : symbol[1..close];
+        }
+
+        var open = symbol.IndexOf('(');
+        return open < 0 ? null : symbol[..open];
     }
 
     static void Header(StringBuilder output, string input, int count) {

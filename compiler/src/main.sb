@@ -248,6 +248,7 @@ fn runCommand(_ arguments: String[:]) -> Int {
     var inputs: String[>..] = []
     var level: String? = none
     var eachPass = false
+    var functions: String[>..] = []
     var triple: String? = none
     var i = 2
     while i < arguments.count {
@@ -258,6 +259,9 @@ fn runCommand(_ arguments: String[:]) -> Int {
             level = String(argument.dropFirst(2))
         } else if argument == "--each-pass" && layer == "sil" {
             eachPass = true
+        } else if argument == "--function" && (layer == "sil" || layer == "ir") && i + 1 < arguments.count {
+            i += 1
+            functions.append(arguments[i])
         } else if argument == "--target" && i + 1 < arguments.count {
             i += 1
             triple = arguments[i]
@@ -399,12 +403,14 @@ fn runCommand(_ arguments: String[:]) -> Int {
         }
     } else if layer == "sil" && inputs.count == 1 {
         let (text, _, failed) = sil(inputs[0], options, eachPass, level ?? "0")
-        output.append(text)
         if failed {
+            output.append(text)
             var stdout = StandardOutput()
             stdout.write(output.build())
             return 1
         }
+
+        status = onlyFunctions(output, text, false, functions)
     } else if layer == "ir" && inputs.count == 1 {
         // The program's IR after the passes of its opt-level, as 'sable
         // build --emit llvm-ir' writes it: no debug information, the
@@ -415,7 +421,7 @@ fn runCommand(_ arguments: String[:]) -> Int {
         }
 
         if let silModule = compiled {
-            output.append(NativeBuild.withTargetHeader(LlvmEmitter.emit(silModule, target: target), target))
+            status = onlyFunctions(output, NativeBuild.withTargetHeader(LlvmEmitter.emit(silModule, target: target), target), true, functions)
         }
     } else {
         return ToolCommands.badUsage("dump")
@@ -593,6 +599,112 @@ fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool, _ optLevel: St
     let text = Library.source(path)
     let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options))
     return Pipeline.compile([tree], eachPass, optLevel: optLevel, printing: printing, again: true)
+}
+
+/// Of a SIL or IR dump, the functions of the names given, each from its
+/// first line ('sil @name', 'define ... @name(') to its closing brace and a
+/// blank line, with each '// after' line of '--each-pass'; or all of it when
+/// no name is given. An IR function is named as in SIL, or with the
+/// 'sable.' its symbol has. Returns the exit status: 1 when a name is of no
+/// function. DumpCommand.OnlyFunctions.
+fn onlyFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: String[>..]) -> Int {
+    if names.isEmpty {
+        output.append(text)
+        return 0
+    }
+
+    var found = Set<String>()
+    let lines = text.split("\n")
+    var i = 0
+    while i < lines.count {
+        let line = lines[i]
+        if line.hasPrefix("// after ") {
+            output.append(line)
+            output.append("\n")
+            i += 1
+            continue
+        }
+
+        var wanted: String? = none
+        if let name = functionName(line, ir) {
+            for given in names {
+                if wanted == none && (given == name || (ir && "sable." + given == name)) {
+                    wanted = given
+                }
+            }
+        }
+
+        guard let chosen = wanted else {
+            i += 1
+            continue
+        }
+
+        found.insert(chosen)
+        while i < lines.count {
+            output.append(lines[i])
+            output.append("\n")
+            if lines[i] == "}" {
+                break
+            }
+
+            i += 1
+        }
+
+        output.append("\n")
+        i += 1
+    }
+
+    var status = 0
+    for name in names {
+        if !found.contains(name) {
+            printFailure("sable: no function '\(name)' in the \(ir ? "IR" : "SIL")")
+            status = 1
+        }
+    }
+
+    return status
+}
+
+/// The name a line declares a function of: 'sil @name :', or 'define ...
+/// @name(' or '@"name"('; none for another line. DumpCommand.FunctionName.
+fn functionName(_ line: String, _ ir: Bool) -> String? {
+    var symbol = ""
+    if !ir {
+        if !line.hasPrefix("sil @") {
+            return none
+        }
+
+        symbol = String(line.dropFirst(5))
+    } else {
+        guard line.hasPrefix("define "), let at = line.firstRange(of: " @") else {
+            return none
+        }
+
+        symbol = String(line[at.upperBound...])
+    }
+
+    if symbol.hasPrefix("\"") {
+        let rest = String(symbol.dropFirst(1))
+        guard let close = rest.firstRange(of: "\"") else {
+            return none
+        }
+
+        return String(rest[..<close.lowerBound])
+    }
+
+    if !ir {
+        guard let space = symbol.firstRange(of: " ") else {
+            return symbol
+        }
+
+        return String(symbol[..<space.lowerBound])
+    }
+
+    guard let paren = symbol.firstRange(of: "(") else {
+        return none
+    }
+
+    return String(symbol[..<paren.lowerBound])
 }
 
 /// The diagnostics in the order 'sable dump' writes them: by place, then

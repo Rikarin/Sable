@@ -187,10 +187,11 @@ incremental reparse to give the tree and diagnostics a full parse gives.
   are `Lexer.cs`, `DirectiveCondition.cs`, `Parser.cs`, `IncrementalLexer.cs`
   and `IncrementalReuse.cs`, method for method. The text is UTF-8, so spans
   are in bytes, as the dumps write them already.
-- `UnicodeTables.sb` is `UnicodeTables.cs`: XID_Start and XID_Continue from
-  `UnicodeTables.g.sb`, which `tools/unicode-tables.py` writes beside the
-  C# table, and NFC from Sable.Text (`String.normalized(.NFC)`), where the
-  C# compiler, under invariant globalization, has its own.
+- `UnicodeTables.cs` has no port: `SyntaxFacts.isIdentifierStart` and
+  `isIdentifierContinue` ask Sable.Core's `Char.isXidStart` and
+  `isXidContinue` (of the same Unicode version as the C# table), and NFC is
+  Sable.Text's (`String.normalized(.NFC)`), where the C# compiler, under
+  invariant globalization, has its own.
 - A token's value and whether a statement ends after it are the green
   token's (`GreenNode.value`, `isFlagged`); a string's parts are scanned
   again from its text when asked for (`Lexer.partsOf`).

@@ -640,11 +640,16 @@ compiles again), its edits 21 s and 28 s, the C#'s 13 s, 2.8 s and
 4.9 s. The registry packages of `netpkgcmp.py` build and run as the
 C#'s do. `sable build --timings`,
 `sable cache list|prune|clean|warm` and `sable clean` are ported; `cache
-list` and `prune` print what the C#'s print. A small program's build
-(`examples/01-hello.sb`) takes 6.0 s rather than 7.2 s, against the C#
-Debug driver's 3.0 s: the library is still declared and bound from its
-source each time (no `LibraryInterface` yet), only its lowering and
-compiling are kept.
+list` and `prune` print what the C#'s print. A build that reuses
+the standard library's unit declares the library from the symbols kept
+beside its archive (`LibrarySymbols`; `std.symbols` is the same bytes as
+the C#'s) and parses only the library files whose bodies it binds: a
+second project of a hello program parses none and builds in 1.0 s, 9.6 s
+with `SABLE_LIBRARY_SYMBOLS=source` (the C#: none parsed);
+`examples/06-shop.sb` as a package in 13 s rather than 33 s (49 files
+parsed; the C#: 48, 5.1 s), `02-shapes.sb` in 26 s rather than 71 s (168;
+the C#: 383, 14.5 s). The library's files are loaded once a process for
+each module and options and shared by its compilations.
 
 `sable test --affected <base>` is ported (`Build/AffectedScopes`,
 `Build/AffectedTests`, `TestCommandAffected.sb`; `UnitGraph.direct` and
@@ -663,10 +668,11 @@ yet compile the standard library's `WeakKeyDictionary`.
 Not ported yet, each marked `TODO(#496)` or refused saying so:
 
 - Of separate and incremental builds (`compiler/src/Driver/Build`): a
-  library's interface and symbols (`LibraryInterface`, `LibrarySymbols`),
-  so a build declares the standard library from its source each time and
-  only its lowering and compiling are kept; the check of the library's
-  own bodies; a link's inputs from build scripts (`LinkInputs`).
+  library's interface (`.sbi`, `LibraryInterface`: the generics compiled
+  once, `LinkInlinable`, `Library.MarkChecked`; `SilParser`, which reads
+  its SIL, is ported) and a dependency's symbols, so only the standard
+  library's declarations come from symbols (`LibrarySymbols`); the check
+  of the library's own bodies.
   `ResultCache` keeps `sable check`'s answers in `target/check/` and
   `sable test`'s harness in `target/harness/`. The units' objects are
   compiled by clang at once, as many as `-j` says (one a core by

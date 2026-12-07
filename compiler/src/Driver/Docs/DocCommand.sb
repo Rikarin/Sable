@@ -5,10 +5,10 @@ module Main
 // declare, or of the standard library, as static HTML (HtmlDocWriter.sb),
 // or with '--json' as a symbol graph (JsonDocWriter.sb).
 //
-// TODO(#496): not ported: a package's documentation ('sable doc' in a
-// package, and '-p'), which needs the package's build graph
-// (PackageBuilder.Resolve and Program), and '--open' (Browser.Open). Both
-// are refused, saying so.
+// In a package, and given no paths, it documents the package as a build
+// sees it: its library's modules, compiled with its dependencies and its
+// default features, not its 'tests/', and not its dependencies' modules,
+// which are theirs to document. As the C#'s, it runs no generator.
 
 import Compiler.CodeGen
 import Compiler.Symbols
@@ -52,17 +52,33 @@ struct DocCommand {
             return ToolCommands.badUsage("doc")
         }
 
-        if opening {
-            Lines.error("sable doc: --open is not ported to the compiler in Sable yet (#496)")
-            return 1
-        }
-
         var set: DocSet? = none
         if standardLibrary {
             set = DocCommand.standardLibrary()
         } else if paths.isEmpty && Workspace.findManifestDirectory(NativeBuild.fullPath(".")) != none {
-            Lines.error("sable doc: documenting a package is not ported to the compiler in Sable yet (#496)")
-            return 1
+            var documented: DocSet? = none
+            let failed = PackageCommand.guard {
+                let workspace = try PackageCommand.loadWorkspace()
+                if output == none {
+                    output = FmtCommand.combine(workspace.targetDirectory, "doc")
+                }
+
+                let (built, errors) = try DocCommand.forPackage(workspace, try PackageOperations.member(workspace, member))
+                documented = built
+                for error in errors {
+                    Lines.error(error)
+                    Lines.error("")
+                }
+
+                DiagnosticDocs.writeHint(errors)
+                return built == none ? 1 : 0
+            }
+
+            if failed != 0 {
+                return failed
+            }
+
+            set = documented
         } else if member != none {
             Lines.error("sable doc: -p names a workspace member, and there is no package here")
             return 1
@@ -95,10 +111,11 @@ struct DocCommand {
         }
 
         let directory = output ?? FmtCommand.combine("target", "doc")
+        var written = ""
         do {
             try Directory.create(directory, recursive: true)
             if json {
-                let written = FmtCommand.combine(directory, "symbols.json")
+                written = FmtCommand.combine(directory, "symbols.json")
                 try File.write(written, JsonDocWriter.render(documented))
                 Lines.out("wrote \(written)")
             } else {
@@ -106,7 +123,7 @@ struct DocCommand {
                     try File.write(FmtCommand.combine(directory, name), text)
                 }
 
-                let written = FmtCommand.combine(directory, "index.html")
+                written = FmtCommand.combine(directory, "index.html")
                 Lines.out("wrote \(written): \(documented.modules.count) module(s), \(documented.entries.count) declaration(s)")
             }
         } catch {
@@ -114,7 +131,32 @@ struct DocCommand {
             return 1
         }
 
-        return 0
+        return opening ? Browser.open(NativeBuild.fullPath(written)) : 0
+    }
+
+    /// The documentation of a package: its library's modules (or, with no
+    /// library, its first binary's), compiled as a build compiles them;
+    /// none, with the errors, when they do not compile. DocCommand.ForPackage.
+    static fn forPackage(_ workspace: Workspace, _ member: LocalPackage) throws(PackageError) -> (DocSet?, String[>..]) {
+        var request = BuildRequest()
+        request.packageName = member.name
+        let graph = try PackageBuilder.resolve(workspace, request)
+        let bin = member.librarySources().isEmpty ? member.bins.first : none
+        let program = try PackageBuilder.program(graph, member.name, bin, GeneratedSources.nothing)
+        if program.isEmpty {
+            throw PackageError("package '\(member.name)' has no source files to document")
+        }
+
+        // A binary's entry file comes first, then the package's own library
+        // files. What its build script wrote is part of its library, and
+        // documented with it.
+        let own = bin != none ? 1 : graph.librarySources(graph.packages[member.name]!).count
+        var documented: SourceFile[>..] = []
+        for i in 0..<(own < program.count ? own : program.count) {
+            documented.append(program[i])
+        }
+
+        return DocCommand.forSources(program, documented: documented)
     }
 
     /// The documentation of the modules some files declare, compiled with
@@ -126,7 +168,7 @@ struct DocCommand {
     /// are taken to be free of errors, as the compiler's pipeline takes them
     /// (Pipeline.sb). One that has no file is formatted as Pipeline.Formatted
     /// places it.
-    static fn forSources(_ trees: SourceFile[>..]) -> (DocSet?, String[>..]) {
+    static fn forSources(_ trees: SourceFile[>..], documented: SourceFile[>..]? = none) -> (DocSet?, String[>..]) {
         var files = trees
         files.append(contentsOf: Library.forProgram(trees, FmtCommand.options))
         let compilation = Compilation(files, FmtCommand.options)
@@ -144,7 +186,7 @@ struct DocCommand {
         }
 
         var modules: String[>..] = []
-        for tree in trees {
+        for tree in documented ?? trees {
             if let name = tree.moduleName, !modules.contains(name) {
                 modules.append(name)
             }

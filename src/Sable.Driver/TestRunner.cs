@@ -96,6 +96,15 @@ internal static partial class TestRunner {
     /// <summary>After this long, a test with no time limit is said to be running long, once.</summary>
     static readonly TimeSpan SlowTest = TimeSpan.FromSeconds(60);
 
+    /// <summary>
+    ///     Whether what a run prints is to be the same whatever the time and the
+    ///     order the tests ended in (<c>SABLE_TEST_STABLE=1</c>, for the
+    ///     compiler's tests of <c>sable test</c>): no time is said, no test is
+    ///     said to run long, and each test's line comes, once all have run, in
+    ///     the order the tests were listed.
+    /// </summary>
+    static bool Stable => Environment.GetEnvironmentVariable("SABLE_TEST_STABLE") == "1";
+
     /// <summary>Whether the arguments ask for a run this runner does: not a listing, nor a run in one process.</summary>
     public static bool Handles(IReadOnlyList<string> harnessArguments) =>
         !harnessArguments.Any(static a => a is "--list" or "--describe" or "--in-process" or "--run-test" or "--run-tests");
@@ -135,6 +144,7 @@ internal static partial class TestRunner {
         var started = Stopwatch.GetTimestamp();
         var outcomes = new Dictionary<TestEntry, Outcome>(ReferenceEqualityComparer.Instance);
         var gate = new object();
+        var stable = Stable;
 
         void Note(Outcome outcome) {
             lock (gate) {
@@ -144,16 +154,22 @@ internal static partial class TestRunner {
                     return;
                 }
 
-                if (outcome.Skipped is { } reason) {
-                    output.WriteLine($"test {outcome.Test.Name} ... skipped: {reason}");
-                    return;
+                if (!stable) {
+                    Say(outcome);
                 }
+            }
+        }
 
-                var failed = Verdict(outcome) is not null;
-                output.WriteLine($"test {outcome.Test.Name} ... {(failed ? "FAILED" : "ok")} ({FormatDuration(outcome.Took)}){(outcome.Attempts > 1 && !failed ? $", on try {outcome.Attempts}" : "")}");
-                if (!failed && showOutput && outcome.Output.Length > 0) {
-                    output.WriteLine(Indented(outcome.Output));
-                }
+        void Say(Outcome outcome) {
+            if (outcome.Skipped is { } reason) {
+                output.WriteLine($"test {outcome.Test.Name} ... skipped: {reason}");
+                return;
+            }
+
+            var failed = Verdict(outcome) is not null;
+            output.WriteLine($"test {outcome.Test.Name} ... {(failed ? "FAILED" : "ok")}{(stable ? "" : $" ({FormatDuration(outcome.Took)})")}{(outcome.Attempts > 1 && !failed ? $", on try {outcome.Attempts}" : "")}");
+            if (!failed && showOutput && outcome.Output.Length > 0) {
+                output.WriteLine(Indented(outcome.Output));
             }
         }
 
@@ -172,7 +188,7 @@ internal static partial class TestRunner {
             },
             test => {
                 lock (gate) {
-                    if (events is null) {
+                    if (events is null && !stable) {
                         output.WriteLine($"test {test.Name} has been running for over {SlowTest.TotalSeconds:0} s");
                     }
                 }
@@ -182,6 +198,12 @@ internal static partial class TestRunner {
         Schedule(Batches([..chosen.Where(static t => t.Skip is null)], settings.Jobs), settings.Jobs, run.Run);
 
         var ended = chosen.Select(t => outcomes[t]).ToList();
+        if (stable && events is null) {
+            foreach (var outcome in ended) {
+                Say(outcome);
+            }
+        }
+
         var failures = ended.Where(static o => Verdict(o) is not null).ToList();
         if (failures.Count > 0 && events is null) {
             output.WriteLine();
@@ -209,7 +231,7 @@ internal static partial class TestRunner {
         if (events is null) {
             output.WriteLine();
             output.WriteLine(
-                $"test result: {(failures.Count == 0 ? "ok" : "FAILED")}. {passed} passed; {failures.Count} failed; {(skipped == 0 ? "" : $"{skipped} skipped; ")}{filteredOut} filtered out; finished in {FormatDuration(took)}");
+                $"test result: {(failures.Count == 0 ? "ok" : "FAILED")}. {passed} passed; {failures.Count} failed; {(skipped == 0 ? "" : $"{skipped} skipped; ")}{filteredOut} filtered out{(stable ? "" : $"; finished in {FormatDuration(took)}")}");
         } else {
             events.End(passed, failures.Count, skipped, filteredOut, took);
         }

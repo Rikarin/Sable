@@ -109,6 +109,10 @@ struct RunState {
 
     /// Whether the run is printed as JSON events.
     var events: Bool = false
+
+    /// Whether what the run prints is the same whatever the time and the
+    /// order the tests ended in (TestRunner.stable).
+    var stable: Bool = false
 }
 
 struct TestRunner {
@@ -118,6 +122,13 @@ struct TestRunner {
 
     /// After this long, a test with no time limit is said to be running long, once.
     static let slowTest: Int = 60_000_000_000
+
+    /// Whether what a run prints is to be the same whatever the time and the
+    /// order the tests ended in ('SABLE_TEST_STABLE=1', for the compiler's
+    /// tests of 'sable test'): no time is said, no test is said to run long,
+    /// and each test's line comes, once all have run, in the order the tests
+    /// were listed. TestRunner.Stable.
+    static fn stable() -> Bool => Environment.variable("SABLE_TEST_STABLE") == "1"
 
     /// How long a test past its time has to tear down, once told.
     static let testGrace: Int = 2_000_000_000
@@ -192,8 +203,10 @@ struct TestRunner {
         }
 
         let started = TestRunner.now()
+        let stable = TestRunner.stable()
         var initial = RunState()
         initial.events = settings.events
+        initial.stable = stable
         for _ in chosen {
             initial.outcomes.append(none)
         }
@@ -251,6 +264,12 @@ struct TestRunner {
             }
         }
 
+        if stable && !settings.events {
+            for outcome in ended {
+                TestRunner.say(outcome, showOutput, stable)
+            }
+        }
+
         var failures: TestOutcome[>..] = []
         for outcome in ended {
             if TestRunner.verdict(outcome) != none {
@@ -295,7 +314,8 @@ struct TestRunner {
         }
 
         let skippedText = skipped == 0 ? "" : "\(skipped) skipped; "
-        output.write("\(newline)test result: \(failures.isEmpty ? "ok" : "FAILED"). \(passed) passed; \(failures.count) failed; \(skippedText)\(filteredOut) filtered out; finished in \(TestRunner.formatDuration(took))\(newline)")
+        let finished = stable ? "" : "; finished in \(TestRunner.formatDuration(took))"
+        output.write("\(newline)test result: \(failures.isEmpty ? "ok" : "FAILED"). \(passed) passed; \(failures.count) failed; \(skippedText)\(filteredOut) filtered out\(finished)\(newline)")
         return failures.isEmpty ? 0 : 1
     }
 
@@ -308,19 +328,27 @@ struct TestRunner {
                 return
             }
 
-            var output = StandardOutput()
-            let newline = Platform.newline
-            if let reason = outcome.skipped {
-                output.write("test \(outcome.test.name) ... skipped: \(reason)\(newline)")
-                return
+            if !run.stable {
+                TestRunner.say(outcome, showOutput, false)
             }
+        }
+    }
 
-            let failed = TestRunner.verdict(outcome) != none
-            let retried = outcome.attempts > 1 && !failed ? ", on try \(outcome.attempts)" : ""
-            output.write("test \(outcome.test.name) ... \(failed ? "FAILED" : "ok") (\(TestRunner.formatDuration(outcome.took)))\(retried)\(newline)")
-            if !failed && showOutput && !outcome.output.isEmpty {
-                output.write("\(TestRunner.indented(outcome.output))\(newline)")
-            }
+    /// A test's line, and its output if asked for.
+    static fn say(_ outcome: TestOutcome, _ showOutput: Bool, _ stable: Bool) {
+        var output = StandardOutput()
+        let newline = Platform.newline
+        if let reason = outcome.skipped {
+            output.write("test \(outcome.test.name) ... skipped: \(reason)\(newline)")
+            return
+        }
+
+        let failed = TestRunner.verdict(outcome) != none
+        let retried = outcome.attempts > 1 && !failed ? ", on try \(outcome.attempts)" : ""
+        let took = stable ? "" : " (\(TestRunner.formatDuration(outcome.took)))"
+        output.write("test \(outcome.test.name) ... \(failed ? "FAILED" : "ok")\(took)\(retried)\(newline)")
+        if !failed && showOutput && !outcome.output.isEmpty {
+            output.write("\(TestRunner.indented(outcome.output))\(newline)")
         }
     }
 
@@ -620,7 +648,7 @@ struct TestRunner {
                     return await TestRunner.stop(child) ? 1 : 2
                 }
 
-                if let name = slow, !settings.events {
+                if let name = slow, !settings.events && !TestRunner.stable() {
                     var output = StandardOutput()
                     output.write("test \(name) has been running for over 60 s\(Platform.newline)")
                 }

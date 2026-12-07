@@ -14,7 +14,7 @@ struct ParenGroupType {
     let inner: GreenNode?
 
     fn asTuple() -> GreenNode {
-        return Green.tupleType(openToken, elements, close)
+        return TupleTypeSyntax.make(openParenToken: openToken, elements: elements, closeParenToken: close)
     }
 }
 
@@ -32,7 +32,7 @@ extension Parser {
         var left = parseIntersectionType(inExpression)
         while at(.PipeToken) {
             let pipe = eatToken()
-            left = Green.unionType(left, pipe, parseIntersectionType(inExpression))
+            left = UnionTypeSyntax.make(left: left, pipeToken: pipe, right: parseIntersectionType(inExpression))
         }
 
         return left
@@ -55,7 +55,7 @@ extension Parser {
         var left = parsePostfixType(inExpression)
         while at(.AmpersandToken) && Parser.canFollowCompositionAmpersand(peekKind(1)) {
             let ampersand = eatToken()
-            left = Green.compositionType(left, ampersand, parsePostfixType(inExpression))
+            left = CompositionTypeSyntax.make(left: left, ampersandToken: ampersand, right: parsePostfixType(inExpression))
         }
 
         return left
@@ -66,25 +66,25 @@ extension Parser {
         while true {
             let kind = currentKind
             if kind == .QuestionToken && isOptionalSuffix(inExpression) {
-                type = Green.optionalType(type, eatToken())
+                type = OptionalTypeSyntax.make(elementType: type, questionToken: eatToken())
             } else if kind == .QuestionQuestionToken && isOptionalSuffix(inExpression) {
                 // 'Int??' is an optional of an optional, lexed as one token.
-                type = Green.optionalType(type, splitLeadingCharacter(.QuestionToken, .QuestionToken))
+                type = OptionalTypeSyntax.make(elementType: type, questionToken: splitLeadingCharacter(.QuestionToken, .QuestionToken))
             } else if kind == .QuestionDotToken && (peekKind(1) == .SelfKeyword || (peekKind(1) == .IdentifierToken && peek(1).text == "Type")) {
                 // 'Int?.self': the '?' is the type's, the '.' the metatype's.
-                type = Green.optionalType(type, splitLeadingCharacter(.QuestionToken, .DotToken))
+                type = OptionalTypeSyntax.make(elementType: type, questionToken: splitLeadingCharacter(.QuestionToken, .DotToken))
             } else if kind == .BangToken && !atStatementStart {
-                type = Green.implicitlyUnwrappedType(type, eatToken())
+                type = ImplicitlyUnwrappedTypeSyntax.make(elementType: type, bangToken: eatToken())
             } else if kind == .AmpersandToken && !Parser.canFollowCompositionAmpersand(peekKind(1)) {
                 let ampersand = eatToken()
                 let spec: GreenNode? = at(.LessToken) ? parseRelativeReferenceSpec() : none
                 let question = tryEatToken(.QuestionToken)
-                type = Green.referenceType(type, ampersand, spec, question)
+                type = ReferenceTypeSyntax.make(elementType: type, ampersandToken: ampersand, relativeSpec: spec, questionToken: question)
             } else if kind == .OpenBracketToken && !atStatementStart {
                 type = parseArraySuffix(type)
             } else if kind == .DotToken && peekKind(1) != .SelfKeyword {
                 let dot = eatToken()
-                type = Green.qualifiedName(type, dot, parseSimpleNameType())
+                type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: parseSimpleNameType())
             } else {
                 return type
             }
@@ -97,7 +97,7 @@ extension Parser {
         let inKeyword = tryEatToken(.InKeyword)
         let pool: GreenNode? = inKeyword == none ? none : eatIdentifier()
         let greater = eatGreaterThan()
-        return Green.relativeReferenceSpec(less, width, inKeyword, pool, greater)
+        return RelativeReferenceSpecSyntax.make(lessThanToken: less, widthToken: width, inKeyword: inKeyword, poolToken: pool, greaterThanToken: greater)
     }
 
     fn parseArraySuffix(_ element: GreenNode) -> GreenNode {
@@ -105,37 +105,37 @@ extension Parser {
 
         // T[]
         if at(.CloseBracketToken) {
-            return Green.fixedSizeArrayType(element, openToken, none, eatToken())
+            return FixedSizeArrayTypeSyntax.make(elementType: element, openBracketToken: openToken, size: none, closeBracketToken: eatToken())
         }
 
         // T[:]
         if at(.ColonToken) {
             let colon = eatToken()
-            return Green.sliceType(element, openToken, colon, eatToken(.CloseBracketToken))
+            return SliceTypeSyntax.make(elementType: element, openBracketToken: openToken, colonToken: colon, closeBracketToken: eatToken(.CloseBracketToken))
         }
 
         // T[..] and T[..k]
         if at(.DotDotToken) {
             let dotDot = eatToken()
             let capacity: GreenNode? = at(.CloseBracketToken) ? none : parseExpression()
-            return Green.inlineArrayType(element, openToken, dotDot, capacity, eatToken(.CloseBracketToken))
+            return InlineArrayTypeSyntax.make(elementType: element, openBracketToken: openToken, dotDotToken: dotDot, capacity: capacity, closeBracketToken: eatToken(.CloseBracketToken))
         }
 
         // T[>..] and T[>..<]: the shrink form lexes '..<' as one token.
         if at(.GreaterToken) {
             let greater = eatToken()
             let range = currentKind == .DotDotToken || currentKind == .DotDotLessToken ? eatToken() : eatToken(.DotDotToken)
-            return Green.growArrayType(element, openToken, greater, range, eatToken(.CloseBracketToken))
+            return GrowArrayTypeSyntax.make(elementType: element, openBracketToken: openToken, greaterThanToken: greater, rangeToken: range, closeBracketToken: eatToken(.CloseBracketToken))
         }
 
         // T[k]
         let size = parseExpression()
-        return Green.fixedSizeArrayType(element, openToken, size, eatToken(.CloseBracketToken))
+        return FixedSizeArrayTypeSyntax.make(elementType: element, openBracketToken: openToken, size: size, closeBracketToken: eatToken(.CloseBracketToken))
     }
 
     fn parsePrimaryType() -> GreenNode {
         if tooDeep() {
-            return Green.simpleNameType(Tokens.missing(.IdentifierToken), none)
+            return SimpleNameTypeSyntax.make(identifier: Tokens.missing(.IdentifierToken), typeArgumentList: none)
         }
 
         nesting += 1
@@ -148,14 +148,14 @@ extension Parser {
 
     fn parsePrimaryTypeCore() -> GreenNode {
         match currentKind {
-            case .CapitalSelfKeyword => return Green.selfType(eatToken())
+            case .CapitalSelfKeyword => return SelfTypeSyntax.make(selfKeyword: eatToken())
             case .SomeKeyword => {
                 let someKeyword = eatToken()
-                return Green.opaqueType(someKeyword, parseIntersectionType())
+                return OpaqueTypeSyntax.make(someKeyword: someKeyword, constraintType: parseIntersectionType())
             }
             case .AnyKeyword => {
                 let anyKeyword = eatToken()
-                return Green.existentialType(anyKeyword, parseIntersectionType())
+                return ExistentialTypeSyntax.make(anyKeyword: anyKeyword, constraintType: parseIntersectionType())
             }
             // 'ref T' is not Sable: a reference is written after its type.
             case .RefKeyword => {
@@ -163,9 +163,9 @@ extension Parser {
                 return readAsReference(parsePostfixType(), keyword, "a reference is written after its type")
             }
             // '~Copyable': parsed wherever a type is, bound only as a constraint.
-            case .TildeToken => return Green.suppressedType(eatToken(), parsePostfixType())
+            case .TildeToken => return SuppressedTypeSyntax.make(tildeToken: eatToken(), constraintType: parsePostfixType())
             // 'region' names the region type too (docs/02 §2.8).
-            case .RegionKeyword => return Green.simpleNameType(eatToken(), none)
+            case .RegionKeyword => return SimpleNameTypeSyntax.make(identifier: eatToken(), typeArgumentList: none)
             case .AsyncKeyword => {
                 let asyncKeyword = eatToken()
                 return parseFunctionTypeTail(asyncKeyword)
@@ -175,7 +175,7 @@ extension Parser {
             default => {
                 if !at(.IdentifierToken) && !SyntaxFacts.isKeyword(currentKind) {
                     diagnostics.error(.ERR_ExpectedType, currentSpan, "expected a type but found '\(describeCurrent())'")
-                    return Green.simpleNameType(Tokens.missing(.IdentifierToken), none)
+                    return SimpleNameTypeSyntax.make(identifier: Tokens.missing(.IdentifierToken), typeArgumentList: none)
                 }
 
                 return parseSimpleNameType()
@@ -187,7 +187,7 @@ extension Parser {
         let group = parseParenGroupType()
         let throwsSpec = parseThrowsSpecOrNone()
         let arrow = eatToken(.ArrowToken)
-        return Green.functionType(asyncKeyword, group.asTuple(), throwsSpec, arrow, parseType())
+        return FunctionTypeSyntax.make(asyncKeyword: asyncKeyword, parameters: group.asTuple(), throwsSpec: throwsSpec, arrowToken: arrow, returnType: parseType())
     }
 
     fn parseParenthesizedOrTupleOrFunctionType(_ asyncKeyword: GreenNode?) -> GreenNode {
@@ -195,12 +195,12 @@ extension Parser {
         if at(.ArrowToken) || at(.ThrowsKeyword) || at(.RethrowsKeyword) {
             let throwsSpec = parseThrowsSpecOrNone()
             let arrow = eatToken(.ArrowToken)
-            return Green.functionType(asyncKeyword, group.asTuple(), throwsSpec, arrow, parseType())
+            return FunctionTypeSyntax.make(asyncKeyword: asyncKeyword, parameters: group.asTuple(), throwsSpec: throwsSpec, arrowToken: arrow, returnType: parseType())
         }
 
         if group.simple {
             if let inner = group.inner {
-                return Green.parenthesizedType(group.openToken, inner, group.close)
+                return ParenthesizedTypeSyntax.make(openParenToken: group.openToken, type: inner, closeParenToken: group.close)
             }
         }
 
@@ -232,7 +232,7 @@ extension Parser {
                 var type: GreenNode
                 if at(.AtToken) {
                     let attributes = parseAttributes(true)
-                    type = Green.attributedType(attributes, parseType())
+                    type = AttributedTypeSyntax.make(attributes: attributes, type: parseType())
                     simple = false
                 } else {
                     type = parseType()
@@ -242,7 +242,7 @@ extension Parser {
                     inner = type
                 }
 
-                items.append(Green.tupleTypeElement(name, colon, modifier, type))
+                items.append(TupleTypeElementSyntax.make(nameToken: name, colonToken: colon, modifierToken: modifier, type: type))
                 guard let comma = tryEatToken(.CommaToken) else {
                     break
                 }
@@ -267,13 +267,13 @@ extension Parser {
 
         let throwsKeyword = eatToken()
         if !at(.OpenParenToken) {
-            return Green.throwsSpec(throwsKeyword, none, none, none)
+            return ThrowsSpecSyntax.make(throwsKeyword: throwsKeyword, openParenToken: none, errorType: none, closeParenToken: none)
         }
 
         let openToken = eatToken()
         let errorType = parseType()
         let close = eatToken(.CloseParenToken)
-        return Green.throwsSpec(throwsKeyword, openToken, errorType, close)
+        return ThrowsSpecSyntax.make(throwsKeyword: throwsKeyword, openParenToken: openToken, errorType: errorType, closeParenToken: close)
     }
 
     fn parseDictionaryType() -> GreenNode {
@@ -282,13 +282,13 @@ extension Parser {
         let colon = eatToken(.ColonToken)
         let value = parseType()
         let close = eatToken(.CloseBracketToken)
-        return Green.dictionaryType(openToken, key, colon, value, close)
+        return DictionaryTypeSyntax.make(openBracketToken: openToken, keyType: key, colonToken: colon, valueType: value, closeBracketToken: close)
     }
 
     fn parseSimpleNameType() -> GreenNode {
         let identifier = eatIdentifier()
         let arguments: GreenNode? = at(.LessToken) ? parseTypeArgumentList() : none
-        return Green.simpleNameType(identifier, arguments)
+        return SimpleNameTypeSyntax.make(identifier: identifier, typeArgumentList: arguments)
     }
 
     /// A dotted type name without any suffixes.
@@ -296,7 +296,7 @@ extension Parser {
         var type = parseSimpleNameType()
         while at(.DotToken) && peekKind(1) == .IdentifierToken {
             let dot = eatToken()
-            type = Green.qualifiedName(type, dot, parseSimpleNameType())
+            type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: parseSimpleNameType())
         }
 
         return type
@@ -308,7 +308,7 @@ extension Parser {
         if !isTypeArgumentListEnd() {
             while true {
                 // 'Buf<Int, 4>': a value for a value generic parameter.
-                arguments.append(at(.IntegerLiteralToken) ? Green.literalType(eatToken()) : parseType())
+                arguments.append(at(.IntegerLiteralToken) ? LiteralTypeSyntax.make(token: eatToken()) : parseType())
                 guard let comma = tryEatToken(.CommaToken) else {
                     break
                 }
@@ -321,7 +321,7 @@ extension Parser {
         }
 
         let greater = eatGreaterThan()
-        return Green.typeArgumentList(less, GreenNode.list(arguments), greater)
+        return TypeArgumentListSyntax.make(lessThanToken: less, arguments: GreenNode.list(arguments), greaterThanToken: greater)
     }
 
     fn isTypeArgumentListEnd() -> Bool {
@@ -497,7 +497,7 @@ extension Parser {
         while at(.IdentifierToken) && peekKind(1) == .ColonToken && peekKind(2) == .OpenBraceToken && !noBrace && !atStatementStart {
             let name = eatToken()
             let colon = eatToken()
-            closures.append(Green.labeledClosure(name, colon, parseBraceClosure(none)))
+            closures.append(LabeledClosureSyntax.make(nameToken: name, colonToken: colon, closure: parseBraceClosure(none)))
         }
 
         return GreenNode.list(closures)
@@ -615,7 +615,7 @@ extension Parser {
             let openToken = self.eatToken(.OpenBracketToken)
             let items = self.parseSeparatedList(.CloseBracketToken, { self.parseCaptureItem() })
             let close = self.eatToken(.CloseBracketToken)
-            return Green.captureList(openToken, items, close)
+            return CaptureListSyntax.make(openBracketToken: openToken, items: items, closeBracketToken: close)
         })
     }
 
@@ -624,20 +624,20 @@ extension Parser {
         let identifier = at(.SelfKeyword) ? eatToken() : eatIdentifier()
         let equals = tryEatToken(.EqualsToken)
         let value: GreenNode? = equals == none ? none : parseExpression()
-        return Green.captureItem(specifier, identifier, equals, value)
+        return CaptureItemSyntax.make(specifierToken: specifier, identifier: identifier, equalsToken: equals, expression: value)
     }
 
     fn parseArrowClosure(_ captures: GreenNode?) -> GreenNode {
         let signature = parseClosureSignature()
         let arrow = eatToken(.FatArrowToken)
         let body = at(.OpenBraceToken) ? parseBlock() : withBracesAllowed({ self.parseExpression() })
-        return Green.closureExpression(captures, signature, arrow, body)
+        return ClosureExpressionSyntax.make(captureList: captures, signature: signature, arrowToken: arrow, body: body)
     }
 
     fn parseClosureSignature() -> GreenNode {
         if !at(.OpenParenToken) {
-            let parameter = Green.closureParameter(eatIdentifier(), none, none, none)
-            return Green.closureSignature(none, GreenNode.list([parameter]), none, none, none, none)
+            let parameter = ClosureParameterSyntax.make(identifier: eatIdentifier(), colonToken: none, modifierToken: none, type: none)
+            return ClosureSignatureSyntax.make(openParenToken: none, parameters: GreenNode.list([parameter]), closeParenToken: none, throwsSpec: none, arrowToken: none, returnType: none)
         }
 
         return withBracesAllowed({
@@ -652,7 +652,7 @@ extension Parser {
                 returnType = self.parseType()
             }
 
-            return Green.closureSignature(openToken, parameters, close, throwsSpec, arrow, returnType)
+            return ClosureSignatureSyntax.make(openParenToken: openToken, parameters: parameters, closeParenToken: close, throwsSpec: throwsSpec, arrowToken: arrow, returnType: returnType)
         })
     }
 
@@ -665,13 +665,13 @@ extension Parser {
         if colon != none {
             if at(.AtToken) {
                 let attributes = parseAttributes(true)
-                type = Green.attributedType(attributes, parseType())
+                type = AttributedTypeSyntax.make(attributes: attributes, type: parseType())
             } else {
                 type = parseType()
             }
         }
 
-        return Green.closureParameter(identifier, colon, modifier, type)
+        return ClosureParameterSyntax.make(identifier: identifier, colonToken: colon, modifierToken: modifier, type: type)
     }
 
     fn parseBraceClosure(_ captures: GreenNode?) -> GreenNode {
@@ -680,7 +680,7 @@ extension Parser {
             let header: GreenNode? = self.hasClosureHeader() ? self.parseClosureHeader() : none
             let statements = self.parseStatements([.CloseBraceToken])
             let close = self.eatToken(.CloseBraceToken)
-            return Green.braceClosureExpression(captures, openToken, header, statements, close)
+            return BraceClosureExpressionSyntax.make(captureList: captures, openBraceToken: openToken, header: header, statements: statements, closeBraceToken: close)
         })
     }
 
@@ -747,7 +747,7 @@ extension Parser {
         }
 
         let inKeyword = eatToken(.InKeyword)
-        return Green.closureHeader(openToken, GreenNode.list(items), close, throwsSpec, arrow, returnType, inKeyword)
+        return ClosureHeaderSyntax.make(openParenToken: openToken, parameters: GreenNode.list(items), closeParenToken: close, throwsSpec: throwsSpec, arrowToken: arrow, returnType: returnType, inKeyword: inKeyword)
     }
 
     // ---- match ------------------------------------------------------------
@@ -766,7 +766,7 @@ extension Parser {
         }
 
         let close = eatToken(.CloseBraceToken)
-        return Green.matchExpression(matchKeyword, subject, openToken, GreenNode.list(arms), close)
+        return MatchExpressionSyntax.make(matchKeyword: matchKeyword, expression: subject, openBraceToken: openToken, arms: GreenNode.list(arms), closeBraceToken: close)
     }
 
     fn parseMatchArm() -> GreenNode {
@@ -795,13 +795,13 @@ extension Parser {
         var whereClause: GreenNode? = none
         if at(.WhereKeyword) {
             let whereKeyword = eatToken()
-            whereClause = Green.patternWhereClause(whereKeyword, withArrowSuppressed({ self.parseExpression() }))
+            whereClause = PatternWhereClauseSyntax.make(whereKeyword: whereKeyword, condition: withArrowSuppressed({ self.parseExpression() }))
         }
 
         if at(.ColonToken) {
             let colon = eatToken()
             let statements = parseStatements([.CaseKeyword, .DefaultKeyword, .CloseBraceToken])
-            return Green.matchCaseBlock(keyword, patterns, whereClause, colon, statements)
+            return MatchCaseBlockSyntax.make(caseOrDefaultKeyword: keyword, patterns: patterns, whereClause: whereClause, colonToken: colon, statements: statements)
         }
 
         let arrow = eatToken(.FatArrowToken)
@@ -812,12 +812,12 @@ extension Parser {
             body = parseBlock()
         } else if at(.ReturnKeyword) || at(.BreakKeyword) || at(.ContinueKeyword) {
             let statement = parseStatement()
-            body = Green.block(Tokens.missing(.OpenBraceToken), GreenNode.list([statement]), Tokens.missing(.CloseBraceToken))
+            body = BlockSyntax.make(openBraceToken: Tokens.missing(.OpenBraceToken), statements: GreenNode.list([statement]), closeBraceToken: Tokens.missing(.CloseBraceToken))
         } else {
             body = parseExpression()
         }
 
-        return Green.matchArm(keyword, patterns, whereClause, arrow, body)
+        return MatchArmSyntax.make(caseOrDefaultKeyword: keyword, patterns: patterns, whereClause: whereClause, arrowToken: arrow, body: body)
     }
 
     // ---- Patterns ---------------------------------------------------------
@@ -827,7 +827,7 @@ extension Parser {
         var left = parsePatternWithRange()
         while at(.PipeToken) {
             let pipe = eatToken()
-            left = Green.orPattern(left, pipe, parsePatternWithRange())
+            left = OrPatternSyntax.make(left: left, pipeToken: pipe, right: parsePatternWithRange())
         }
 
         return left
@@ -836,7 +836,7 @@ extension Parser {
     fn parsePatternWithRange() -> GreenNode {
         if Parser.isRangeOperator(currentKind) {
             let prefixOp = eatToken()
-            return Green.rangePattern(none, prefixOp, parsePrimaryPattern())
+            return RangePatternSyntax.make(left: none, operatorToken: prefixOp, right: parsePrimaryPattern())
         }
 
         let pattern = parsePrimaryPattern()
@@ -852,12 +852,12 @@ extension Parser {
             diagnostics.error(.ERR_ExpectedPattern, currentSpan, "a half-openToken range needs an upper bound: write '5...' for one that runs to the end")
         }
 
-        return Green.rangePattern(pattern, op, right)
+        return RangePatternSyntax.make(left: pattern, operatorToken: op, right: right)
     }
 
     fn parsePrimaryPattern() -> GreenNode {
         if tooDeep() {
-            return Green.bindingPattern(none, Tokens.missing(.IdentifierToken))
+            return BindingPatternSyntax.make(letOrVarKeyword: none, identifier: Tokens.missing(.IdentifierToken))
         }
 
         nesting += 1
@@ -868,7 +868,7 @@ extension Parser {
         // 'let v?' is '.Some(let v)'.
         var pattern = parsePrimaryPatternCore()
         while at(.QuestionToken) {
-            pattern = Green.optionalPattern(pattern, eatToken())
+            pattern = OptionalPatternSyntax.make(pattern: pattern, questionToken: eatToken())
         }
 
         return pattern
@@ -876,43 +876,43 @@ extension Parser {
 
     fn parsePrimaryPatternCore() -> GreenNode {
         match currentKind {
-            case .UnderscoreToken => return Green.wildcardPattern(eatToken())
+            case .UnderscoreToken => return WildcardPatternSyntax.make(underscoreToken: eatToken())
             case .LetKeyword, .VarKeyword => {
                 let keyword = eatToken()
                 let identifier = at(.SelfKeyword) ? eatToken() : eatIdentifier()
                 if !at(.AsKeyword) {
-                    return Green.bindingPattern(keyword, identifier)
+                    return BindingPatternSyntax.make(letOrVarKeyword: keyword, identifier: identifier)
                 }
 
                 let asKeyword = eatToken()
-                return Green.bindingTypeTestPattern(keyword, identifier, asKeyword, parseType())
+                return BindingTypeTestPatternSyntax.make(letOrVarKeyword: keyword, identifier: identifier, asKeyword: asKeyword, type: parseType())
             }
             case .IsKeyword => {
                 let isKeyword = eatToken()
-                return Green.typeTestPattern(isKeyword, parseType())
+                return TypeTestPatternSyntax.make(isKeyword: isKeyword, type: parseType())
             }
             case .DotToken => {
                 let dot = eatToken()
                 let name = eatMemberName()
                 let arguments: GreenNode? = at(.OpenParenToken) ? parsePatternArgumentList() : none
-                return Green.unionCasePattern(none, dot, name, arguments)
+                return UnionCasePatternSyntax.make(qualifier: none, dotToken: dot, identifier: name, argumentList: arguments)
             }
             case .OpenParenToken   => return parseTupleOrParenthesizedPattern()
             case .OpenBracketToken => return parseArrayPattern()
             case .OpenBraceToken   => return parseRecordPattern(none)
             case .MinusToken => {
                 let minus = eatToken()
-                return Green.literalPattern(minus, eatNumericLiteral())
+                return LiteralPatternSyntax.make(minusToken: minus, token: eatNumericLiteral())
             }
-            case .IntegerLiteralToken, .FloatLiteralToken, .CharLiteralToken, .StringLiteralToken, .MultilineStringLiteralToken, .RawStringLiteralToken => return Green.literalPattern(none, eatToken())
-            case .TrueKeyword, .FalseKeyword, .NoneKeyword                                                                                              => return Green.literalPattern(none, eatToken())
+            case .IntegerLiteralToken, .FloatLiteralToken, .CharLiteralToken, .StringLiteralToken, .MultilineStringLiteralToken, .RawStringLiteralToken => return LiteralPatternSyntax.make(minusToken: none, token: eatToken())
+            case .TrueKeyword, .FalseKeyword, .NoneKeyword                                                                                              => return LiteralPatternSyntax.make(minusToken: none, token: eatToken())
             case .IdentifierToken                                                                                                                       => return parseNamedPattern()
             // 'for (_, set) in pairs': a contextual keyword is a name wherever
             // a pattern binds one (spec/lexical.md §5).
             case let other where SyntaxFacts.isContextualKeyword(other) => return parseNamedPattern()
             default => {
                 diagnostics.error(.ERR_ExpectedPattern, currentSpan, "expected a pattern but found '\(describeCurrent())'")
-                return Green.bindingPattern(none, Tokens.missing(.IdentifierToken))
+                return BindingPatternSyntax.make(letOrVarKeyword: none, identifier: Tokens.missing(.IdentifierToken))
             }
         }
     }
@@ -935,7 +935,7 @@ extension Parser {
         }
 
         if segments == 1 {
-            return Green.bindingPattern(none, eatToken())
+            return BindingPatternSyntax.make(letOrVarKeyword: none, identifier: eatToken())
         }
 
         // The last segment is the case name; everything before it qualifies it.
@@ -943,7 +943,7 @@ extension Parser {
         let dot = eatToken(.DotToken)
         let name = eatMemberName()
         let arguments: GreenNode? = at(.OpenParenToken) ? parsePatternArgumentList() : none
-        return Green.unionCasePattern(qualifier, dot, name, arguments)
+        return UnionCasePatternSyntax.make(qualifier: qualifier, dotToken: dot, identifier: name, argumentList: arguments)
     }
 
     /// Whether the brace 'offset' tokens ahead, after a name, opens a record
@@ -1000,10 +1000,10 @@ extension Parser {
     }
 
     fn parseTypeNameSegments(_ count: Int) -> GreenNode {
-        var type = Green.simpleNameType(eatIdentifier(), none)
+        var type = SimpleNameTypeSyntax.make(identifier: eatIdentifier(), typeArgumentList: none)
         for _ in 1..<count {
             let dot = eatToken(.DotToken)
-            type = Green.qualifiedName(type, dot, Green.simpleNameType(eatIdentifier(), none))
+            type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: SimpleNameTypeSyntax.make(identifier: eatIdentifier(), typeArgumentList: none))
         }
 
         return type
@@ -1014,7 +1014,7 @@ extension Parser {
             let openToken = self.eatToken(.OpenBraceToken)
             let fields = self.parseSeparatedList(.CloseBraceToken, { self.parseFieldPattern() })
             let close = self.eatToken(.CloseBraceToken)
-            return Green.recordPattern(type, openToken, fields, close)
+            return RecordPatternSyntax.make(type: type, openBraceToken: openToken, fields: fields, closeBraceToken: close)
         })
     }
 
@@ -1022,7 +1022,7 @@ extension Parser {
         let name = eatIdentifier()
         let colon = tryEatToken(.ColonToken)
         let pattern: GreenNode? = colon == none ? none : parsePattern()
-        return Green.fieldPattern(name, colon, pattern)
+        return FieldPatternSyntax.make(nameToken: name, colonToken: colon, pattern: pattern)
     }
 
     fn parseTupleOrParenthesizedPattern() -> GreenNode {
@@ -1052,11 +1052,11 @@ extension Parser {
         let close = eatToken(.CloseParenToken)
         if simple && items.count == 1 {
             if let only = only {
-                return Green.parenthesizedPattern(openToken, only, close)
+                return ParenthesizedPatternSyntax.make(openParenToken: openToken, pattern: only, closeParenToken: close)
             }
         }
 
-        return Green.tuplePattern(openToken, GreenNode.list(items), close)
+        return TuplePatternSyntax.make(openParenToken: openToken, elements: GreenNode.list(items), closeParenToken: close)
     }
 
     fn parseArrayPattern() -> GreenNode {
@@ -1064,7 +1064,7 @@ extension Parser {
             let openToken = self.eatToken(.OpenBracketToken)
             let elements = self.parseSeparatedList(.CloseBracketToken, { self.parseArrayPatternElement() })
             let close = self.eatToken(.CloseBracketToken)
-            return Green.arrayPattern(openToken, elements, close)
+            return ArrayPatternSyntax.make(openBracketToken: openToken, elements: elements, closeBracketToken: close)
         })
     }
 
@@ -1077,7 +1077,7 @@ extension Parser {
         let dots = eatToken()
         let letKeyword = tryEatToken(.LetKeyword)
         let identifier: GreenNode? = at(.IdentifierToken) || current.isContextualKeywordToken ? eatToken() : none
-        return Green.restPattern(dots, letKeyword, identifier)
+        return RestPatternSyntax.make(dotDotDotToken: dots, letKeyword: letKeyword, identifier: identifier)
     }
 
     fn parsePatternArgumentList() -> GreenNode {
@@ -1085,7 +1085,7 @@ extension Parser {
             let openToken = self.eatToken(.OpenParenToken)
             let arguments = self.parseSeparatedList(.CloseParenToken, { self.parseSubPattern() })
             let close = self.eatToken(.CloseParenToken)
-            return Green.patternArgumentList(openToken, arguments, close)
+            return PatternArgumentListSyntax.make(openParenToken: openToken, arguments: arguments, closeParenToken: close)
         })
     }
 
@@ -1097,7 +1097,7 @@ extension Parser {
             colon = eatToken(.ColonToken)
         }
 
-        return Green.subPattern(name, colon, parsePattern())
+        return SubPatternSyntax.make(nameToken: name, colonToken: colon, pattern: parsePattern())
     }
 
     static fn canStartPattern(_ kind: SableKind) -> Bool {

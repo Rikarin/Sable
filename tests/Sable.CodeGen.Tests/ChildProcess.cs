@@ -46,4 +46,40 @@ internal static class ChildProcess {
         Assert.True(Task.WaitAll([stdout, stderr], limit), $"{Path.GetFileName(start.FileName)} ended, but a process it started still holds its output open");
         return new(stdout.Result, stderr.Result, process.ExitCode);
     }
+
+    /// <summary>
+    ///     The next line a running process writes, within the limit; null at
+    ///     the end of its output. One that writes none in time is stopped,
+    ///     and fails the test: print holds back what a program writes to a
+    ///     pipe until it flushes, so a line it was to write may never come.
+    /// </summary>
+    public static string? ReadLine(Process process, TimeSpan limit) {
+        var line = process.StandardOutput.ReadLineAsync();
+        if (!line.Wait(limit)) {
+            var stopped = TestRunner.Stop(process);
+            Assert.Fail($"the program wrote no line within {limit.TotalSeconds:0} s, and {(stopped ? "was stopped" : "could not be stopped")}");
+        }
+
+        return line.Result;
+    }
+
+    /// <summary>
+    ///     A running process given its last input and its input closed, then
+    ///     waited for within <see cref="ProgramLimit" />: one that does not end
+    ///     is stopped, and fails the test. One that ended already, or was
+    ///     stopped, is not written to.
+    /// </summary>
+    public static void End(Process process, string input) {
+        try {
+            process.StandardInput.Write(input);
+            process.StandardInput.Close();
+        } catch (IOException) {
+            // It ended, or closed its input.
+        }
+
+        if (!process.WaitForExit(ProgramLimit)) {
+            var stopped = TestRunner.Stop(process);
+            Assert.Fail($"the program did not end within {ProgramLimit.TotalSeconds:0} s, and {(stopped ? "was stopped" : "could not be stopped")}");
+        }
+    }
 }

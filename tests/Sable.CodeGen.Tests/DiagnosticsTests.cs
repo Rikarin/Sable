@@ -137,7 +137,7 @@ public sealed class DiagnosticsTests {
             using var process = Process.Start(start)!;
             var errors = process.StandardError.ReadToEndAsync();
             try {
-                Assert.Equal("ready", process.StandardOutput.ReadLine());
+                Assert.Equal("ready", ChildProcess.ReadLine(process, ChildProcess.ProgramLimit));
                 var pid = (long)process.Id;
 
                 var counters = DiagnosticsClient.ParseCounters(DiagnosticsClient.Ask(pid, "counters")).ToDictionary(static c => c.Name, static c => c.Value);
@@ -197,9 +197,7 @@ public sealed class DiagnosticsTests {
                 Assert.Equal(2, new DiagCommand().Run(["counters", pid.ToString(), "--retained"]));
                 Assert.Equal(2, new DiagCommand().Run(["counters", pid.ToString(), "--duration", "1"]));
             } finally {
-                process.StandardInput.WriteLine("quit");
-                process.StandardInput.Close();
-                Assert.True(process.WaitForExit(ChildProcess.ProgramLimit), "the program did not end");
+                ChildProcess.End(process, "quit\n");
             }
 
             Assert.Equal(0, process.ExitCode);
@@ -260,7 +258,7 @@ public sealed class DiagnosticsTests {
             using var process = Process.Start(start)!;
             var errors = process.StandardError.ReadToEndAsync();
             try {
-                Assert.Equal("ready", process.StandardOutput.ReadLine());
+                Assert.Equal("ready", ChildProcess.ReadLine(process, ChildProcess.ProgramLimit));
                 List<DiagCommand.TaskLine> tasks = [];
                 for (var attempt = 0; attempt < 200; attempt++) {
                     tasks = DiagCommand.ParseTasks(DiagnosticsClient.Ask(process.Id, "tasks"));
@@ -298,9 +296,7 @@ public sealed class DiagnosticsTests {
 
                 Assert.Equal(1, new DiagCommand().Run(["analyze", dump]));
             } finally {
-                process.StandardInput.WriteLine();
-                process.StandardInput.Close();
-                Assert.True(process.WaitForExit(ChildProcess.ProgramLimit), "the program did not end");
+                ChildProcess.End(process, "\n");
             }
 
             Assert.Equal("7", (await process.StandardOutput.ReadToEndAsync()).Trim());
@@ -314,7 +310,9 @@ public sealed class DiagnosticsTests {
     ///     A trace with samples finds where a busy program spends its time: the
     ///     function it spins in is at the top of its thread's stack. The
     ///     samples are taken by the program's own clock; the test asks again,
-    ///     a bounded number of times, until one has landed there.
+    ///     a bounded number of times, until one has landed there. The program
+    ///     flushes "ready" itself: print holds it back in a pipe, and the
+    ///     reader thread's readLine, which flushes too, may have run first.
     /// </summary>
     [Fact]
     public async Task ATraceSamplesWhereTheProgramSpendsItsTime() {
@@ -326,6 +324,7 @@ public sealed class DiagnosticsTests {
             module Busy
 
             import Sable.Concurrency
+            import Sable.IO
 
             @inline(never)
             fn churn(_ seed: Int) -> Int {
@@ -346,6 +345,7 @@ public sealed class DiagnosticsTests {
                 }
 
                 print("ready")
+                Console.flush()
                 var total = 0
                 var round = 0
                 while !stop.load() {
@@ -368,7 +368,7 @@ public sealed class DiagnosticsTests {
             using var process = Process.Start(start)!;
             var errors = process.StandardError.ReadToEndAsync();
             try {
-                Assert.Equal("ready", process.StandardOutput.ReadLine());
+                Assert.Equal("ready", ChildProcess.ReadLine(process, ChildProcess.ProgramLimit));
                 TraceSamples samples = new(new Dictionary<string, string>(), []);
                 for (var attempt = 0; attempt < 20; attempt++) {
                     Assert.Equal("ok\n", DiagnosticsClient.Ask(process.Id, "trace-start 1000"));
@@ -387,9 +387,7 @@ public sealed class DiagnosticsTests {
                 using var file = JsonDocument.Parse(File.ReadAllText(output + ".speedscope.json"));
                 Assert.Equal("sampled", file.RootElement.GetProperty("profiles")[0].GetProperty("type").GetString());
             } finally {
-                process.StandardInput.WriteLine();
-                process.StandardInput.Close();
-                Assert.True(process.WaitForExit(ChildProcess.ProgramLimit), "the program did not end");
+                ChildProcess.End(process, "\n");
             }
 
             Assert.Equal("true", (await process.StandardOutput.ReadToEndAsync()).Trim());

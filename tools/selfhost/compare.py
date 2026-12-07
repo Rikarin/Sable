@@ -42,8 +42,9 @@ Options:
                           at the first difference
     --batch <n>           files given to one run of tokens, tree, symbols, bound or diagnostics
                           (default 200)
-    --jobs <n>            sil and ir: how many files are dumped at once, each by
-                          both compilers (default 1); the report is the same
+    --jobs <n>            sil, ir and interface: how many files (modules) are
+                          dumped at once, each by both compilers (default 1);
+                          the report is the same
 
 The paths are files or directories (every .sb file under one); the default
 corpus is lib/, tests/, examples/, benchmarks/ and tools/fuzz/ (for interface,
@@ -240,16 +241,20 @@ def main(argv):
             if not going:
                 break
     elif layer == "interface":
-        for mode in generics:
-            for module in paths or modules():
-                arguments = ["interface", module, *target]
-                _, a, _ = run(reference, arguments, mode)
-                _, b, _ = run(candidate, arguments, mode)
+        cases = [(mode, module) for mode in generics for module in (paths or modules())]
+
+        def interfaces(case):
+            mode, module = case
+            arguments = ["interface", module, *target]
+            _, a, _ = run(reference, arguments, mode)
+            _, b, _ = run(candidate, arguments, mode)
+            return a, b
+
+        # Dumped --jobs at once, reported in order.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            for (mode, module), (a, b) in zip(cases, pool.map(interfaces, cases)):
                 if not comparison.check(f"{module} ({mode})", a, b):
-                    going = False
                     break
-            if not going:
-                break
     else:
         names = files_of(paths or ["examples", "tests/programs", "tests/corpus", "benchmarks"])
         cases = [(mode, level, name) for mode in generics for level in levels for name in names]

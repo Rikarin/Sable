@@ -720,16 +720,67 @@ file written. Where it stands, on Windows x86_64:
   `--json` (several do not compile, and give the same errors in the same
   order), and five bad usages: 105 cases, none differing.
 
-Not ported yet, each marked `TODO(#496)` and refused saying so: `sable
-lint` and `sable fix` (`LintCommand.cs`, `FixCommand.cs`, `LintFixer.cs`
-and the lints of Sable.Symbols), `sable diag` (`DiagCommand.cs`,
-`DiagnosticsClient.cs`), `sable dump
-interface` and `dump diagnostics` (`LibraryInterface.cs`,
-`SymbolInterface.cs`), a package's documentation (`sable doc` in a
-package, `-p`) and `sable doc --open`, the global options (`-q`, `-v`,
-`--color`, `--message-format`, `-j`, `--offline`). `sable --version` gives the start of the
-compiler's identity where the C# gives the commit it was built from.
-`ConsoleOutput.cs` (colours) goes with `--color`.
+`sable lint` and `sable fix` (`LintCommand.cs`, `FixCommand.cs`,
+`LintFixer.cs`: `LintCommand.sb`; the lints of Sable.Symbols in
+`compiler/src/Symbols/Lints.sb` and the files beside it, with .NET's
+`List.Sort` in `NetSort.sb` where the order of equal diagnostics follows
+it), `sable diag` (`DiagCommand.cs`,
+`DiagnosticsClient.cs`: `DiagCommand.sb`), `sable dump interface`
+(`LibraryInterface.cs` and `SymbolInterface.cs`'s binary form:
+`InterfaceDump.sb`, `SymbolText.sb`), `sable dump diagnostics`, and the
+global options' colours and JSON (`ConsoleOutput.cs`: `ConsoleOutput.sb`,
+put in place by `GlobalOptions.sb`) are ported too:
+
+```
+tools/selfhost/toolscmp.py lint|fix|diag|options --candidate <sable> [--each] [<path>…]
+tools/selfhost/compare.py interface --jobs 12 [<module>…]
+```
+
+compare the two compilers' output as above; `compare.py interface` writes
+each module's interface with both. Where it stands, on Windows x86_64:
+
+- `lint`: every file of tests/negative and examples alone and each
+  directory, `--list`, levels and bad usages: 286 cases, none differing;
+  lib/ and tests/lib whole and each module's directory of them: 110 cases,
+  none differing. A directory of lib/ is the library's own files read from
+  disk, standing in for those the compiler carries (`CoreLibrary.Brought`,
+  in `Library.forProgram`).
+- `fix`: `sable fix` and `sable fix --check` on a copy of each file of
+  examples, tests/negative and tests/lib the lints find anything in:
+  42 files, 84 cases, none differing (what each says, its exit status
+  and the file it leaves).
+- `diag`: its usages, a pid nothing listens at, `analyze` of three dumps,
+  and `counters`, `tasks`, `heap` and `heap --retained` of a program run
+  with `SABLE_DIAGNOSTICS=1`: 27 cases, one differing (the program's
+  resident memory, which moves between the two asking); `diag dump` of it
+  writes the same file but for the time and the memory.
+- `dump interface`: every module of lib/ (`compare.py interface --jobs
+  12`): specialised, 51 of 51 identical. Unspecialised (not the default),
+  8 of 51; the other 43 differ in their SIL alone, where SilGen's
+  unspecialised mode is not held to the C# whole yet (step 3): a task's
+  deinit in a generic, and witnesses the port does not lower. Their
+  headers and symbol sections are the C#'s (looked at in Sable.Caching
+  and Sable.Validation).
+- `dump diagnostics`: tests/negative, examples, tests/corpus and
+  tests/programs at both levels (`compare.py diagnostics`): 320 of 320
+  identical.
+- the global options: `-q`, `--quiet`, `-v`, `--color always|never`,
+  `--color=always`, `--message-format json`, `--message-format=json`,
+  `-j 4`, `-j4`, `--offline` and colour with JSON, before and after the
+  command, on `build` (a good file and a bad one), `fmt --check`, `lint`
+  and `explain`, and seven bad options: 151 cases, two differing: `-v
+  build` names a different clang command, the port building the file
+  whole at -O0 where the C# builds it at -O2 (`sable build` above).
+  A build that fails now ends as the C#'s does (BuildCommand.Report): a
+  blank line after each error, its errors in the order of
+  `GetAllDiagnosticsByFile`, and the line pointing at `sable explain`.
+
+Not ported yet, each marked `TODO(#496)` and refused saying so: `sable diag
+trace` (the trace file's reader), a package's lints (`sable lint` and `sable
+fix` in a package, `-p`), `--plugin` lints, a package's documentation
+(`sable doc` in a package, `-p`) and `sable doc --open`. `sable --version`
+gives the start of the compiler's identity where the C# gives the commit it
+was built from.
 
 ### The language server
 

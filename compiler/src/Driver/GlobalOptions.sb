@@ -5,12 +5,12 @@ module Main
 // '--offline', from anywhere before a '--', as Cargo takes them. None of
 // them changes what a build produces.
 //
-// TODO(#496): not ported: coloured diagnostics ('--color always', and
-// 'auto' on a terminal: ColorWriter) and '--message-format json'
-// (JsonMessageWriter): each is refused, saying so. '-j' is taken and has
-// no effect: the port compiles on one thread.
+// What '--color' and '--message-format json' do to the output is
+// ConsoleOutput.sb's writers, put in place once the command is known
+// (install) and emptied when it is done (finish).
 
 import Compiler.CodeGen
+import Compiler.SIL
 import Sable.IO
 
 /// How much a command says about what it is doing.
@@ -116,26 +116,102 @@ struct GlobalOptions {
         return none
     }
 
-    /// What the options change about the output, for this process; why
-    /// not, for what is not ported yet.
-    static fn apply(_ options: GlobalOptions) -> String? {
-        if options.messageFormat == "json" {
-            return "--message-format json is not ported to this compiler yet (#496)"
+    /// '-generics=unspecialised|specialised' (#297), from anywhere before
+    /// '--': how generic functions are compiled. It changes what a build
+    /// produces, so it is not one of the global options; it is the
+    /// process's, and what the process runs inherits it. The arguments
+    /// without it, or why it is malformed.
+    static fn takeGenerics(_ arguments: String[>..]) -> (arguments: String[>..], error: String?) {
+        var left: String[>..] = []
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            if argument == "--" {
+                while i < arguments.count {
+                    left.append(arguments[i])
+                    i += 1
+                }
+
+                break
+            }
+
+            if argument.hasPrefix("-generics=") || argument.hasPrefix("--generics=") {
+                let bytes = argument.utf8Bytes()
+                var at = 0
+                while bytes[at] != 0x3D {
+                    at += 1
+                }
+
+                let mode = String.fromUtf8Lossy(bytes[(at + 1)...])
+                if SilGen.parseGenerics(mode) == none {
+                    return (arguments: [], error: "-generics takes unspecialised or specialised, not '\(mode)'")
+                }
+
+                unsafe {
+                    Environment.set("SABLE_GENERICS", mode)
+                }
+
+                i += 1
+                continue
+            }
+
+            left.append(argument)
+            i += 1
         }
 
-        if options.color == "always" {
-            return "--color always is not ported to this compiler yet (#496)"
-        }
+        return (arguments: left, error: none)
+    }
 
+    /// Whether to colour what goes to standard error: asked for, or a
+    /// terminal without NO_COLOR (https://no-color.org).
+    var colorsErrors: Bool {
+        get {
+            if color == "always" {
+                return true
+            }
+
+            if color == "never" {
+                return false
+            }
+
+            let noColor = Environment.variable("NO_COLOR") ?? ""
+            return messageFormat == "human" && noColor.isEmpty && Environment.variable("TERM") != "dumb" && Runtime.isTerminal(2)
+        }
+    }
+
+    /// The options of this process, from here on: '-v' logs the commands
+    /// run.
+    static fn apply(_ options: GlobalOptions) {
         GlobalOptions.current = options
         if options.verbosity == .Verbose {
-            NativeBuild.commandLog = { line in
-                var errors = StandardError()
-                errors.write(line + Platform.newline)
-            }
+            NativeBuild.commandLog = { Lines.error($0) }
+        }
+    }
+
+    /// What the options change about the output, as Program.cs sets it up
+    /// once the command is known: where it goes and how it looks.
+    static fn install() {
+        let options = GlobalOptions.current
+        if options.messageFormat == "json" {
+            Lines.errors = LineWriter(.Json, passThrough: false)
+            Lines.output = LineWriter(.Json, passThrough: true)
+        } else if options.colorsErrors {
+            Lines.errors = LineWriter(.Colour, passThrough: false)
+        }
+    }
+
+    /// What the writers hold back, written: the output's, then the errors'.
+    static fn finish() {
+        if let output = Lines.output {
+            output.flush()
         }
 
-        return none
+        if let errors = Lines.errors {
+            errors.flush()
+        }
+
+        Lines.output = none
+        Lines.errors = none
     }
 
     /// A status line ("Compiling …", "Finished …"), on standard error
@@ -145,7 +221,6 @@ struct GlobalOptions {
             return
         }
 
-        var errors = StandardError()
-        errors.write(line + Platform.newline)
+        Lines.error(line)
     }
 }

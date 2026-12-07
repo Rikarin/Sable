@@ -4,7 +4,8 @@ module Compiler.Symbols
 // written as SymbolInterface.WriteText writes it: a line for each
 // declaration in the table's order, '#index', the header's values, '|' and
 // the body's, each value as the bytes hold it. What 'sable dump symbols'
-// writes (#496).
+// writes (#496). And as SymbolInterface.Write writes it, the bytes of a
+// library's interface ('sable dump interface').
 
 import Compiler.Syntax
 import Sable.Collections
@@ -70,6 +71,11 @@ public final class SymbolWriter {
     /// Where the values go, a space before each.
     var text: TextBuilder = TextBuilder()
 
+    /// Whether the values go to 'bytes' instead, as SymbolInterface.Write
+    /// writes them.
+    var binary: Bool = false
+    var bytes: U8[>..] = []
+
     public init(_ modules: ModuleSymbol[>..], context: ModuleSymbol[>..]? = none, roots: Symbol[>..] = []) {
         self.modules = modules
         self.context = context
@@ -103,6 +109,34 @@ public final class SymbolWriter {
 
         return output.build()
     }
+
+    /// The table as SymbolInterface.Write writes it: its version, the
+    /// count of declarations, every header, then every body.
+    public static fn writeBytes(_ modules: ModuleSymbol[>..], context: ModuleSymbol[>..]? = none) -> U8[>..] {
+        let writer = SymbolWriter(modules, context: context)
+        return writer.writeBinary()
+    }
+
+    public fn writeBinary() -> U8[>..] {
+        declareAll()
+        binary = true
+        bytes = []
+        write(SymbolWriter.version)
+        write(table.count)
+        for symbol in table {
+            writeHeader(symbol)
+        }
+
+        for symbol in table {
+            writeBody(symbol)
+        }
+
+        binary = false
+        return bytes
+    }
+
+    /// SymbolInterface.Version: what the bytes' layout is.
+    static let version: Int = 4
 
     /// The table: every declaration written, in order.
     fn declareAll() {
@@ -336,15 +370,71 @@ public final class SymbolWriter {
 
     // ---- Values, as TextValueWriter writes them ---------------------------
 
+    // Or, writing the bytes (SymbolInterface.Write), as a BinaryWriter
+    // writes them: a bool a byte, an int four, a long eight, little-endian;
+    // a string its UTF-8 bytes after their count, seven bits a byte.
+
     fn write(_ value: Bool) {
+        if binary {
+            bytes.append(value ? 1 : 0)
+            return
+        }
+
         text.append(value ? " true" : " false")
     }
 
+    /// An int.
     fn write(_ value: Int) {
+        if binary {
+            littleEndian(value, 4)
+            return
+        }
+
         text.append(" \(value)")
     }
 
+    /// A byte.
+    fn writeByte(_ value: Int) {
+        if binary {
+            bytes.append(U8.truncating(value))
+            return
+        }
+
+        text.append(" \(value)")
+    }
+
+    /// A long.
+    fn writeLong(_ value: Int) {
+        if binary {
+            littleEndian(value, 8)
+            return
+        }
+
+        text.append(" \(value)")
+    }
+
+    fn littleEndian(_ value: Int, _ count: Int) {
+        var rest = value
+        for _ in 0..<count {
+            bytes.append(U8.truncating(rest & 0xFF))
+            rest = rest >> 8
+        }
+    }
+
     fn write(_ value: String) {
+        if binary {
+            let utf8 = value.utf8Bytes()
+            var count = utf8.count
+            while count >= 0x80 {
+                bytes.append(U8.truncating((count & 0x7F) | 0x80))
+                count = count >> 7
+            }
+
+            bytes.append(U8.truncating(count))
+            bytes.append(contentsOf: utf8)
+            return
+        }
+
         text.append(" ")
         SyntaxDump.quote(text, value)
     }
@@ -384,10 +474,10 @@ public final class SymbolWriter {
             fatalError("no entry for a \(symbol.kind)")
         }
 
-        write(Int(entry as U8))
+        writeByte(Int(entry as U8))
         write(symbol.name)
         write(symbol is ExtensionSymbol ? -1 : idOf(symbol.containingSymbol))
-        write(Int(symbol.declaredAccessibility as U8))
+        writeByte(Int(symbol.declaredAccessibility as U8))
         write(symbol.isSynthesized)
         write(symbol.isNonisolated)
         write(symbol.attributes.count)
@@ -399,18 +489,18 @@ public final class SymbolWriter {
 
         if let type = symbol as? NamedTypeSymbol {
             write(SymbolWriter.listed(type))
-            write(Int(type.typeKind as U8))
+            writeByte(Int(type.typeKind as U8))
             write(type.isVariableSize)
             write(SymbolWriter.flags([type.isOpen, type.isNoncopyable, type.isInlineLayout, type.isPacked, type.isReflectable, type.isFlags, type.isSealed, type.isFinal, type.isAbstract]))
             write(Int(type.alignment))
         } else if let parameter = symbol as? TypeParameterSymbol {
             write(parameter.ordinal)
-            write(Int(SymbolWriter.roleOf(parameter) as U8))
-            write(Int(parameter.variance as U8))
+            writeByte(Int(SymbolWriter.roleOf(parameter) as U8))
+            writeByte(Int(parameter.variance as U8))
             write(parameter.allowsNoncopyable)
         } else if let function = symbol as? FunctionSymbol {
-            write(Int(function.functionKind as U8))
-            write(Int(function.fixity as U8))
+            writeByte(Int(function.functionKind as U8))
+            writeByte(Int(function.fixity as U8))
             write(SymbolWriter.flags([function.isStatic, function.isAsync, function.isMutating, function.isPolymorphic, function.isOverride, function.isOpen, function.isFinal, function.isConst, function.isUnsafe, function.isRethrows, function.isAbstract, function.hasBody]))
             writeString(function.foreignName)
             writeString(function.exportName)
@@ -418,12 +508,12 @@ public final class SymbolWriter {
         } else if let parameter = symbol as? ParameterSymbol {
             writeString(parameter.label)
             write(parameter.ordinal)
-            write(Int(parameter.modifier as U8))
+            writeByte(Int(parameter.modifier as U8))
             write(SymbolWriter.flags([parameter.hasDefaultValue, parameter.isVariadic, parameter.isEscaping, parameter.isAutoclosure, parameter.isSendable]))
         } else if let field = symbol as? FieldSymbol {
             write(SymbolWriter.flags([field.isMutable, field.isAsyncGetter, field.isStatic, field.isLazy, field.isImmortal, field.isOverride, field.isFinal, field.isComputed, field.hasSetter, field.isAbstract, field.hasInitializer, field.isConstant]))
-            write(field.setterAccessibility.map { Int($0 as U8) } ?? 255)
-            write(Int(field.referenceKind as U8))
+            writeByte(field.setterAccessibility.map { Int($0 as U8) } ?? 255)
+            writeByte(Int(field.referenceKind as U8))
             writeString(field.exportName)
             writeString(field.builtin)
 
@@ -431,13 +521,13 @@ public final class SymbolWriter {
             if field.isConstant {
                 let value = field.integerValue
                 write(value != none)
-                write(Int(value ?? 0))
+                writeLong(Int(value ?? 0))
             }
         } else if let aliasDeclared = symbol as? AliasSymbol {
             write(SymbolWriter.listed(aliasDeclared))
         } else if let enumCase = symbol as? EnumCaseSymbol {
             write(enumCase.hasExplicitValue)
-            write(Int(enumCase.rawValue))
+            writeLong(Int(enumCase.rawValue))
         } else if let ext = symbol as? ExtensionSymbol {
             writeString(ext.declaringModule?.name)
             writeType(ext.extendedType.originalDefinition)
@@ -580,7 +670,7 @@ public final class SymbolWriter {
     }
 
     fn tag(_ tag: Tag) {
-        write(Int(tag as U8))
+        writeByte(Int(tag as U8))
     }
 
     fn writeType(_ written: TypeSymbol?) {
@@ -626,7 +716,7 @@ public final class SymbolWriter {
         } else if let array = type as? ArrayTypeSymbol {
             tag(.Array)
             writeType(array.elementType)
-            write(Int(array.arrayKind as U8))
+            writeByte(Int(array.arrayKind as U8))
             write(array.capacity.map { Int($0) } ?? -1)
             writeType(array.capacityParameter)
         } else if let optional = type as? OptionalTypeSymbol {
@@ -679,7 +769,7 @@ public final class SymbolWriter {
             write(error.name)
         } else if let value = type as? ValueTypeArgumentSymbol {
             tag(.Value)
-            write(Int(value.value))
+            writeLong(Int(value.value))
         } else if let composition = type as? CompositionTypeSymbol {
             tag(.Composition)
             writeTypes(composition.parts)
@@ -715,24 +805,24 @@ public final class SymbolWriter {
     fn writeNode(_ node: ValuePredicateNode) {
         match node {
             case .Number(let value) => {
-                write(0)
-                write(Int(value))
+                writeByte(0)
+                writeLong(Int(value))
             }
             case .Truth(let value) => {
-                write(1)
+                writeByte(1)
                 write(value)
             }
             case .Parameter(let parameterName) => {
-                write(2)
+                writeByte(2)
                 write(parameterName)
             }
             case .Unary(let op, let operand) => {
-                write(3)
+                writeByte(3)
                 write(op)
                 writeNode(operand)
             }
             case .Binary(let op, let left, let right) => {
-                write(4)
+                writeByte(4)
                 write(op)
                 writeNode(left)
                 writeNode(right)

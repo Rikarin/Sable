@@ -20,6 +20,11 @@ module Main
 // what 'sable check <file>' reports of each file, errors then warnings
 // (PipelineCheck.sb).
 //
+//     sable dump interface <module>... [-O]
+//
+// a module of the standard library's interface, as the C# compiler's
+// 'sable dump interface' writes it (InterfaceDump.sb).
+//
 //     sable dump reparse <file.sb|directory>... [-O]
 //
 // makes edits all over each file and reparses it incrementally after each,
@@ -58,11 +63,14 @@ module Main
 // Sable declarations for C (or C++) headers, as clang reads them
 // (Driver/Bindgen).
 //
-//     sable fmt|explain|completions|doc|tree ...
+//     sable fmt|explain|completions|doc|lint|fix|diag|tree ...
 //
-// the source tools and the package graph (ToolCommands.sb), and 'sable
-// --help', 'sable help <command>' and 'sable --version' as the C#'s
-// Program.cs answers them.
+// the source tools, the lints and their fixes (LintCommand.sb), a running
+// program's diagnostics (DiagCommand.sb) and the package graph
+// (ToolCommands.sb), and 'sable --help', 'sable help <command>' and 'sable
+// --version' as the C#'s Program.cs answers them. The options every
+// command takes (-q, -v, --color, --message-format, -j, --offline) are
+// taken first, from anywhere (GlobalOptions.sb, ConsoleOutput.sb).
 //
 //     sable lsp [--stdio]
 //
@@ -97,17 +105,28 @@ import Sable.Text
 fn main() -> Int {
     // The options every command takes, from anywhere before '--'
     // (GlobalOptions.sb).
-    let (global, arguments, badOption) = GlobalOptions.parse(Environment.arguments())
+    let (global, given, badOption) = GlobalOptions.parse(Environment.arguments())
     guard let globalOptions = global else {
         printFailure("sable: \(badOption ?? "")")
         return 2
     }
 
-    if let refused = GlobalOptions.apply(globalOptions) {
-        printFailure("sable: \(refused)")
-        return 1
+    let (arguments, badGenerics) = GlobalOptions.takeGenerics(given)
+    if let problem = badGenerics {
+        printFailure("sable: \(problem)")
+        return 2
     }
 
+    GlobalOptions.apply(globalOptions)
+
+    // What the options' writers hold back is written when the command is
+    // done.
+    let code = runCommand(arguments)
+    GlobalOptions.finish()
+    return code
+}
+
+fn runCommand(_ arguments: String[:]) -> Int {
     if let code = ToolCommands.dispatch(arguments) {
         return code
     }
@@ -200,7 +219,7 @@ fn main() -> Int {
             eachPass = true
         } else if argument.hasPrefix("-") {
             return usage()
-        } else if Directory.exists(argument) {
+        } else if layer != "interface" && Directory.exists(argument) {
             // A directory: every file under it, in ordinal order.
             var found: String[>..] = []
             do {
@@ -223,7 +242,7 @@ fn main() -> Int {
 
     let optimise = level != none && level != "0"
     for input in inputs {
-        if !File.exists(input) {
+        if layer != "interface" && !File.exists(input) {
             printFailure("sable: no such file '\(input)'")
             return 1
         }
@@ -231,6 +250,7 @@ fn main() -> Int {
 
     let options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set<String>([optimise ? "RELEASE" : "DEBUG"]))
     let output = TextBuilder()
+    var status = 0
     if layer == "tokens" {
         for input in inputs {
             if inputs.count > 1 {
@@ -265,6 +285,20 @@ fn main() -> Int {
         }
 
         return failed ? 1 : 0
+    } else if layer == "interface" {
+        for input in inputs {
+            if inputs.count > 1 {
+                output.append("=== " + input.replacing("\\", with: "/") + "\n")
+            }
+
+            guard let written = InterfaceDump.of(input, options) else {
+                Lines.error("sable: '" + input + "' is not a module of the standard library, or does not compile")
+                status = 1
+                continue
+            }
+
+            output.append(written)
+        }
     } else if layer == "symbols" {
         for input in inputs {
             if inputs.count > 1 {
@@ -324,7 +358,7 @@ fn main() -> Int {
 
     var stdout = StandardOutput()
     stdout.write(output.build())
-    return 0
+    return status
 }
 
 /// Edits all over the text, each reparsed incrementally from the tree
@@ -473,7 +507,7 @@ fn writeDiagnostics(_ output: TextBuilder, _ found: SableDiagnostic[>..], _ text
 }
 
 fn usage() -> Int {
-    printFailure("usage: sable dump tokens|tree|symbols|bound|diagnostics|reparse <file.sb|directory>... [-O] | sable dump sil <file.sb> [--each-pass] [-O<level>] | sable dump ir <file.sb> [-O<level>] | sable build|run [<file.sb>] ... | sable lsp [--stdio]")
+    printFailure("usage: sable dump tokens|tree|symbols|bound|diagnostics|reparse <file.sb|directory>... [-O] | sable dump interface <module>... | sable dump sil <file.sb> [--each-pass] [-O<level>] | sable dump ir <file.sb> [-O<level>] | sable build|run [<file.sb>] ... | sable lsp [--stdio]")
     return 2
 }
 

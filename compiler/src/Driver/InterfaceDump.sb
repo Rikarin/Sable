@@ -1,0 +1,228 @@
+module Main
+
+// 'sable dump interface <Module>': DumpCommand.cs's Interface and Write, and
+// the half of src/Sable.SIL/LibraryInterface.cs that builds one (Build, Of,
+// ExtensionsOf, SettingsOf, HashOf). A module of the standard library is
+// checked and lowered as a unit of its own, its generics compiled once, and
+// its interface written as text: the compiler's identity left out.
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Crypto
+import Sable.Text
+
+struct InterfaceDump {
+    /// The interface of a module of the standard library, as DumpCommand
+    /// writes it; none when there is no such module or it does not compile.
+    static fn of(_ name: String, _ options: ParseOptions) -> String? {
+        var files: SourceFile[>..] = []
+        if name == CoreLibrary.moduleName {
+            files = Library.module(CoreLibrary.moduleName, options)
+        } else {
+            let own = Library.module(name, options)
+            if own.isEmpty {
+                return none
+            }
+
+            // What 'import <name>' brings: the module, what it imports,
+            // and Sable.Core.
+            let importing = SourceFile("<dump>", ParsedFile.parse("import \(name)\n", options))
+            files = Library.forProgram([importing], options)
+        }
+
+        let compilation = Compilation(files, options)
+        let owns: (SourceFile) -> Bool = { tree in
+            CoreLibrary.moduleOf(tree) == name && tree.workspace == "sable"
+        }
+
+        for (diagnostic, tree) in compilation.getAllDiagnosticsByFile(bodiesOf: owns) {
+            if diagnostic.severity != .Error {
+                continue
+            }
+
+            if let file = tree, !owns(file) {
+                continue
+            }
+
+            return none
+        }
+
+        let unit = SilUnit(owns)
+        unit.compilesGenerics = true
+        let (silModule, lowering) = SilGen.lowerUnit(compilation, unit, program: SilProgram.index(compilation))
+        for diagnostic in lowering {
+            if diagnostic.severity == .Error {
+                return none
+            }
+        }
+
+        let output = TextBuilder()
+        output.append("unit \(name)\n")
+        output.append("settings \(InterfaceDump.settingsOf(options))\n")
+        var names = Set<String>()
+        for tree in compilation.syntaxTrees {
+            if owns(tree) {
+                output.append("source \(tree.path) \(InterfaceDump.hashOf(tree))\n")
+                if let declared = CoreLibrary.moduleOf(tree) {
+                    names.insert(declared)
+                }
+            }
+        }
+
+        var modules: ModuleSymbol[>..] = []
+        for candidate in compilation.modules {
+            if names.contains(candidate.name) {
+                modules.append(candidate)
+            }
+        }
+
+        modules.sort(by: { a, b in InterfaceDump.ordinalLess(a.name, b.name) })
+        for unitModule in modules {
+            output.append("module \(unitModule.name)\n")
+        }
+
+        for found in InterfaceDump.extensionsOf(modules) {
+            output.append("extension \(found)\n")
+        }
+
+        let info = silModule.unit ?? SilUnitInfo()
+        var generics: (name: String, writes: Bool)[>..] = []
+        for (function, writes) in info.generics {
+            generics.append((name: function, writes: writes))
+        }
+
+        generics.sort(by: { a, b in InterfaceDump.ordinalLess(a.name, b.name) })
+        for (function, writes) in generics {
+            output.append("generic \(function)\(writes ? " writes" : "")\n")
+        }
+
+        for (label, listed) in [("inlinable", info.inlinable), ("debug-describing", info.debugDescribing), ("prepared", info.prepared)] {
+            var sorted: String[>..] = []
+            for function in listed {
+                sorted.append(function)
+            }
+
+            sorted.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+            for function in sorted {
+                output.append("\(label) \(function)\n")
+            }
+        }
+
+        let symbols = SymbolWriter.writeBytes(modules, context: compilation.modules)
+        output.append("symbols \(symbols.count)\n")
+        var at = 0
+        while at < symbols.count {
+            let end = at + 32 < symbols.count ? at + 32 : symbols.count
+            output.append(InterfaceDump.hex(symbols, at, end))
+            output.append("\n")
+            at = end
+        }
+
+        let sil = SilPrinter.print(silModule, keepBlockOrder: true)
+        output.append("sil\n")
+        output.append(sil)
+        if !sil.hasSuffix("\n") {
+            output.append("\n")
+        }
+
+        return output.build()
+    }
+
+    /// LibraryInterface.SettingsOf: the files' target and profile, and the
+    /// generics mode when it is not the default.
+    static fn settingsOf(_ options: ParseOptions) -> String {
+        var target = options.targetOs
+        if let minimum = options.minimumOsVersion {
+            target += OsVersions.display(minimum)
+        }
+
+        let profile = options.isDefined("DEBUG") ? "DEBUG" : options.isDefined("RELEASE") ? "RELEASE" : ""
+        let unspecialised = SilGen.genericsMode == .Unspecialised ? "-unspecialised" : ""
+        return "\(target)-\(options.targetArch)-\(profile)\(unspecialised)"
+    }
+
+    /// LibraryInterface.HashOf: the SHA-256 of a file's text, in lowercase
+    /// hexadecimal.
+    static fn hashOf(_ tree: SourceFile) -> String {
+        let digest = HashAlgorithm.Sha256.digest(of: tree.parsed.text.utf8Bytes())
+        return "\(digest)"
+    }
+
+    /// LibraryInterface.ExtensionsOf: what extensions declared outside the
+    /// modules add to their types, each member as 'Module: Type.member' and
+    /// each conformance, sorted.
+    static fn extensionsOf(_ modules: ModuleSymbol[>..]) -> String[>..] {
+        var own = Set<Symbol>()
+        for unitModule in modules {
+            own.insert(unitModule)
+        }
+
+        var found = Set<String>()
+        var seen = Set<Symbol>()
+        for unitModule in modules {
+            if seen.contains(unitModule) {
+                continue
+            }
+
+            seen.insert(unitModule)
+            InterfaceDump.visit(unitModule.members, own, &found)
+        }
+
+        var sorted: String[>..] = []
+        for text in found {
+            sorted.append(text)
+        }
+
+        sorted.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+        return sorted
+    }
+
+    static fn visit(_ members: Symbol[>..], _ own: Set<Symbol>, _ found: inout Set<String>) {
+        for member in members {
+            if let extended = member.containingSymbol as? ExtensionSymbol, let declaring = extended.declaringModule, !own.contains(declaring) {
+                found.insert("\(declaring.name): \(extended.extendedType.qualifiedName).\(member.name)")
+            }
+
+            if let type = member as? NamedTypeSymbol {
+                for other in type.extensions {
+                    if let by = other.declaringModule, !own.contains(by) {
+                        for conformance in other.conformances {
+                            found.insert("\(by.name): \(type.qualifiedName): \(conformance.toDisplayString())")
+                        }
+                    }
+                }
+
+                InterfaceDump.visit(type.members, own, &found)
+            }
+        }
+    }
+
+    /// StringComparer.Ordinal: by UTF-16 code unit.
+    static fn ordinalLess(_ a: String, _ b: String) -> Bool {
+        let x = TextScan.utf16(a)
+        let y = TextScan.utf16(b)
+        let count = x.count < y.count ? x.count : y.count
+        for i in 0..<count {
+            if x[i] != y[i] {
+                return x[i] < y[i]
+            }
+        }
+
+        return x.count < y.count
+    }
+
+    /// Convert.ToHexStringLower of the bytes from 'start' to 'end'.
+    static fn hex(_ bytes: U8[>..], _ start: Int, _ end: Int) -> String {
+        let digits: U8[:] = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66]
+        var text: U8[>..] = []
+        for i in start..<end {
+            let b = Int(bytes[i])
+            text.append(digits[b >> 4])
+            text.append(digits[b & 15])
+        }
+
+        return String.fromUtf8Lossy(text)
+    }
+}

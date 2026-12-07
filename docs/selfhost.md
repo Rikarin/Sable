@@ -323,8 +323,8 @@ program's bodies. `sable dump diagnostics` is ported (`Driver/PipelineCheck.sb`,
 the C#'s `Pipeline.Diagnose`). Not ported yet, each marked `TODO(#496)` where
 it goes: the library checked once for the generators' own compile
 (`SourceGenerators.cs`, which asks `Library.CheckFor`; the port takes the
-library to check cleanly there); a generator's diagnostics kept by file;
-the editor's and test cases' generator runs (`ForEditor`, `ForTestCase`).
+library to check cleanly there); the editor's and test cases' generator
+runs (`ForEditor`, `ForTestCase`).
 Dependencies' generators run as the C#'s do: one `GeneratorEngine`, in
 `PackageGenerators.sb`, for a build's runs (kept) and the editor's.
 
@@ -688,7 +688,7 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
 - Packages: a build script with `[tools]` (refused); `install` and `uninstall`
   (they build with the release profile); `sable
   login` reads the token without asking for it on a terminal; the
-  registry server does not serialise its writes; the language server's
+  language server's
   projects (`LanguageProjects`); `ToolBuilder` (a package's `[tools]` are
   resolved and locked, not built).
 
@@ -832,10 +832,13 @@ each module's interface with both. Where it stands, on Windows x86_64:
   blank line after each error, its errors in the order of
   `GetAllDiagnosticsByFile`, and the line pointing at `sable explain`.
 
-Not ported yet, each marked `TODO(#496)` and refused saying so: `sable diag
-trace` (the trace file's reader), a package's lints (`sable lint` and `sable
-fix` in a package, `-p`), a package's documentation
-(`sable doc` in a package, `-p`) and `sable doc --open`. `sable --version`
+Not ported yet, each marked `TODO(#496)` and refused saying so: a
+package's lints (`sable lint` and `sable fix` in a package, `-p`).
+`sable diag trace` (`DiagTrace.sb`) reads the program's events and writes
+them again as `JsonDocument` and `Utf8JsonWriter` do. `sable doc` in a
+package (and `-p`) documents its library, or its binary's, compiled with
+its dependencies and no generator run, as the C#'s; `--open` is
+`Browser.sb`'s. `sable --version`
 gives the start of the compiler's identity where the C# gives the commit it
 was built from.
 
@@ -999,8 +1002,6 @@ uses the default encoder (the symbol graph, the result cache, the
 registry's files, the language server); `relaxedQuoted` was compared with
 the C#'s encoder on every Unicode scalar.
 
-One step is not ported (`TODO(#496)`): `--vectorize-report` of `sable bench`.
-
 A `tests/` directory has `lib/Sable.Core` (the tests'), so the port, which
 looks for the library from the current directory up, takes it for the
 library when run in `tests/` or below it; the comparisons ran from the
@@ -1018,8 +1019,9 @@ Sable.IO.Archives' tar), `--history`'s stamp and `--sil`/`--asm`
 (`Driver/FuzzCommand.sb`, `CodeGen/FuzzBuild.sb`,
 `Syntax/TokenDictionary.sb`) builds the `@fuzz` targets as a library
 (`TestHarness.writeFuzz`) with libFuzzer and the sanitizers, and `sable
-test` runs the inputs it kept (`FuzzReplays`). `--vectorize-report` is
-refused. Fuzzing itself runs on Linux and macOS only, as the C#'s does,
+test` runs the inputs it kept (`FuzzReplays`). `sable bench
+--vectorize-report` compiles the harness and says what LLVM's vectoriser
+made of it, as `sable test`'s does. Fuzzing itself runs on Linux and macOS only, as the C#'s does,
 and was compared on Windows only as far as it goes there.
 
 ### The other commands

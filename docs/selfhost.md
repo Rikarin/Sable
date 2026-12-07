@@ -987,6 +987,13 @@ one: `panic_catch` and `AnyObject` are not ported yet), the JUnit, TRX and
 JSON files and the `--json -` events are the C#'s but for times and GUIDs
 (the TRX test ids the same); a workspace's member headers and summary,
 and the several-members refusals, are the C#'s.
+Every JSON the port writes escapes strings in one of two ways, both in
+`JsonText` (`Docs/JsonDocWriter.sb`): `relaxedQuoted` where the C# uses
+`JavaScriptEncoder.UnsafeRelaxedJsonEscaping` (test events and reports,
+`--message-format json`, `--affected --list --json`), `quoted` where it
+uses the default encoder (the symbol graph, the result cache, the
+registry's files, the language server); `relaxedQuoted` was compared with
+the C#'s encoder on every Unicode scalar.
 
 One step is not ported (`TODO(#496)`): `--vectorize-report` of `sable bench`.
 

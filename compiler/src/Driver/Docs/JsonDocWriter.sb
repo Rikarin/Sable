@@ -109,9 +109,16 @@ final class JsonText {
     /// A string escaped as this writer escapes them.
     fn quote(_ value: String) -> String => relaxed ? JsonText.relaxedQuoted(value) : JsonText.quoted(value)
 
-    /// A string as JavaScriptEncoder.UnsafeRelaxedJsonEscaping escapes it:
-    /// '"' and '\' with a backslash, the controls (and DEL) as the default
-    /// encoder escapes them, the rest as it is.
+    /// A string as System.Text.Json writes it with
+    /// JavaScriptEncoder.UnsafeRelaxedJsonEscaping, the one escaping of every
+    /// writer whose C# uses that encoder ('sable test --json' and its
+    /// events, '--message-format json', 'sable test --affected --list
+    /// --json'): '"' and '\' with a backslash; '\b', '\t', '\n', '\f', '\r'
+    /// short; as '\uXXXX' (upper-case) the controls (C0, DEL, C1), the
+    /// characters Unicode leaves unassigned, the private use area, the line
+    /// and paragraph separators, every space but U+0020, the byte order mark,
+    /// and every scalar past the BMP (as its pair of surrogates); the rest as
+    /// it is. Compared with the C#'s encoder over every scalar.
     static fn relaxedQuoted(_ value: String) -> String {
         let built = TextBuilder()
         built.append("\"")
@@ -119,11 +126,25 @@ final class JsonText {
             let code = c.codePoint
             if code == 0x22 {
                 built.append("\\\"")
-            } else if code >= 0x20 && code != 0x5C && (code < 0x7F || code > 0x9F) {
-                built.append(c)
+            } else if code == 0x5C {
+                built.append("\\\\")
+            } else if code == 0x0A {
+                built.append("\\n")
+            } else if code == 0x0D {
+                built.append("\\r")
+            } else if code == 0x09 {
+                built.append("\\t")
+            } else if code == 0x08 {
+                built.append("\\b")
+            } else if code == 0x0C {
+                built.append("\\f")
+            } else if code > 0xFFFF {
+                let rest = code - 0x10000
+                built.append(JsonText.unit(0xD800 + (rest >> 10)) + JsonText.unit(0xDC00 + (rest & 0x3FF)))
+            } else if JsonText.relaxedEscapes(c) {
+                built.append(JsonText.unit(code))
             } else {
-                let escaped = JsonText.quoted("\(c)")
-                built.append(String(escaped.dropFirst(1).dropLast(1)))
+                built.append(c)
             }
         }
 
@@ -131,10 +152,40 @@ final class JsonText {
         return built.build()
     }
 
-    /// A string as JavaScriptEncoder.Default escapes it: printable ASCII
-    /// but '"', '&', ''', '+', '<', '>', '\' and '`' as it is, the rest as
-    /// '\uXXXX' of its UTF-16 units, short forms for the controls that have
-    /// them.
+    /// Whether the relaxed encoder escapes a character of the BMP that has
+    /// no short form: what its table of allowed characters leaves out.
+    static fn relaxedEscapes(_ c: Char) -> Bool {
+        let code = c.codePoint
+        if code < 0x20 {
+            return true
+        }
+
+        if code < 0x7F {
+            return false
+        }
+
+        let category = c.generalCategory
+        return category == .Control || category == .Unassigned || category == .PrivateUse || category == .Surrogate
+            || category == .LineSeparator || category == .ParagraphSeparator || category == .SpaceSeparator || code == 0xFEFF
+    }
+
+    /// A UTF-16 unit as '\uXXXX', upper-case.
+    static fn unit(_ code: Int) -> String {
+        var digits = DocText.hex(code).uppercased()
+        while digits.count < 4 {
+            digits = "0" + digits
+        }
+
+        return "\\u" + digits
+    }
+
+    /// A string as System.Text.Json writes it with its default encoder
+    /// (JavaScriptEncoder.Default), the one escaping of every writer whose
+    /// C# uses that encoder (the symbol graph, the result cache, the
+    /// registry's files, the language server's messages): printable ASCII
+    /// but '"', '&', ''', '+', '<', '>', '\' and '`' as it is, '\' doubled,
+    /// the rest as '\uXXXX' of its UTF-16 units, short forms for the
+    /// controls that have them.
     static fn quoted(_ value: String) -> String {
         let built = TextBuilder()
         built.append("\"")
@@ -154,12 +205,7 @@ final class JsonText {
             } else if unit >= 0x20 && unit < 0x7F && unit != 0x22 && unit != 0x26 && unit != 0x27 && unit != 0x2B && unit != 0x3C && unit != 0x3E && unit != 0x60 {
                 built.append(Char.fromCodePoint(value: Int(unit))!)
             } else {
-                var digits = DocText.hex(Int(unit)).uppercased()
-                while digits.count < 4 {
-                    digits = "0" + digits
-                }
-
-                built.append("\\u" + digits)
+                built.append(JsonText.unit(Int(unit)))
             }
         }
 

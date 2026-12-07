@@ -1,0 +1,87 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/ClassBound.cs: which types are class instances: what
+// has identity, compares with '===', is held 'weak' or 'unowned', and has an
+// 'ObjectIdentity' (#578).
+//
+// 'AnyObject' is met by what a type is, as 'Sendable' and 'PlainData' are: a
+// class or an actor. A type parameter is one when it is constrained to be —
+// to 'AnyObject', to a protocol that refines it, or to a class. An
+// existential ('any P') is not: it is a box, whatever it holds. A struct or
+// an enum that declares ': AnyObject' is not one (S3023).
+
+public struct ClassBound {
+    /// True for the core's 'AnyObject' protocol.
+    public static fn isAnyObjectProtocol(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol, named.name == "AnyObject", named.typeKind == .Protocol,
+            let home = named.containingSymbol as? ModuleSymbol else {
+            return false
+        }
+
+        return home.name == "Sable.Core"
+    }
+
+    /// A protocol that is AnyObject or refines it, or a composition with one.
+    public static fn refines(_ constraint: TypeSymbol) -> Bool {
+        var seen: TypeSymbol[>..] = []
+        return ClassBound.refines(constraint, &seen)
+    }
+
+    static fn refines(_ constraint: TypeSymbol, _ seen: inout TypeSymbol[>..]) -> Bool {
+        if ClassBound.isAnyObjectProtocol(constraint) {
+            return true
+        }
+
+        if let composition = constraint as? CompositionTypeSymbol {
+            for part in composition.parts {
+                if ClassBound.refines(part, &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        guard let proto = constraint as? NamedTypeSymbol, proto.typeKind == .Protocol, !seen.contains(where: { $0.equals(proto) }) else {
+            return false
+        }
+
+        seen.append(proto)
+        for baseType in proto.baseTypes {
+            if ClassBound.refines(baseType, &seen) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a value of the type is a reference to an object: a class or
+    /// an actor, or a type parameter (or an associated type) constrained to
+    /// be one. ('Is' in the C#.)
+    public static fn isClass(_ type: TypeSymbol, _ context: TypeEquivalence? = none) -> Bool {
+        if type is ErrorTypeSymbol {
+            return true
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            return named.typeKind == .Class || named.typeKind == .Actor
+        }
+
+        if type is TypeParameterSymbol || type is DependentMemberTypeSymbol {
+            for constraint in AssociatedTypes.constraintsOf(type, context) {
+                if !(constraint is TypeParameterSymbol) && (ClassBound.refines(constraint) || ClassBound.isClass(constraint, context)) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if let opaque = type as? OpaqueTypeSymbol {
+            return ClassBound.refines(opaque.constraint) || ClassBound.isClass(opaque.constraint, context)
+        }
+
+        return false
+    }
+}

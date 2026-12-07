@@ -689,10 +689,117 @@ extension Binder {
             ownerTypeParameters = bare.typeParameters
         }
 
-        let call = bindResolvedCall(syntax, group, arguments, labels, syntaxes, expectedType, outer)
+        // 'count<Int>()': the type arguments written are the function's
+        // own type parameters, given rather than inferred.
+        var called = group
+        var substitution = outer
+        if let written = Binder.explicitTypeArguments(group) {
+            guard let given = giveTypeArguments(group, written, outer) else {
+                for argumentSyntax in syntaxes {
+                    if Binder.isClosure(argumentSyntax) {
+                        _ = bindExpression(argumentSyntax)
+                    }
+                }
+
+                ownerTypeParameters = savedOwner
+                return BoundError(syntax, arguments)
+            }
+
+            called = given.0
+            substitution = given.1
+        }
+
+        let call = bindResolvedCall(syntax, called, arguments, labels, syntaxes, expectedType, substitution)
         checkLogTemplate(call)
         ownerTypeParameters = savedOwner
         return call
+    }
+
+    /// The type arguments written on the function a group names,
+    /// 'count<Int>' or 's.get<Int>'; none where none are, or where they are
+    /// a generic type's, whose initialisers the group holds: 'Stack<Int>()'.
+    static fn explicitTypeArguments(_ group: BoundFunctionGroup) -> TypeArgumentListSyntax? {
+        var written: TypeArgumentListSyntax? = none
+        let node = group.syntax
+        if let generic = GenericNameSyntax.cast(node) {
+            written = generic.typeArgumentList
+        } else if let member = MemberAccessExpressionSyntax.cast(node), let generic = GenericNameSyntax.cast(member.name.node) {
+            written = generic.typeArgumentList
+        } else if let member = ImplicitMemberAccessExpressionSyntax.cast(node), let generic = GenericNameSyntax.cast(member.name.node) {
+            written = generic.typeArgumentList
+        }
+
+        guard let list = written, group.candidates.allSatisfy({ $0.functionKind != .Initializer }) else {
+            return none
+        }
+
+        return list
+    }
+
+    /// The candidates of a group that take as many type parameters as were
+    /// written, and the substitution that binds each of theirs to what was
+    /// written, on top of the receiver's. What a type argument must meet is
+    /// checked with the arguments, as an inferred one's is (score). None,
+    /// and reported, where no candidate takes that many.
+    fn giveTypeArguments(_ group: BoundFunctionGroup, _ written: TypeArgumentListSyntax, _ outer: TypeSubstitution) -> (BoundFunctionGroup, TypeSubstitution)? {
+        var types: TypeSymbol[>..] = []
+        for argument in written.arguments {
+            types.append(sub(compilation.typeBinder.bindType(argument, containingSymbol, scope)))
+        }
+
+        var fitting: FunctionSymbol[>..] = []
+        for candidate in group.candidates {
+            if candidate.typeParameters.count == types.count {
+                fitting.append(candidate)
+            }
+        }
+
+        if fitting.isEmpty {
+            let name = group.candidates[0].name
+            var takes: Int[>..] = []
+            for candidate in group.candidates {
+                if !takes.contains(candidate.typeParameters.count) {
+                    takes.append(candidate.typeParameters.count)
+                }
+            }
+
+            takes.sort()
+            var counts: String
+            if takes.count == 1 {
+                counts = Binder.plural(takes[0], "type argument")
+            } else {
+                var first: String[>..] = []
+                for k in 0..<takes.count - 1 {
+                    first.append("\(takes[k])")
+                }
+
+                counts = "\(first.joined(separator: ", ")) or \(Binder.plural(takes[takes.count - 1], "type argument"))"
+            }
+
+            if takes.count == 1 && takes[0] == 0 {
+                error(.ERR_TypeArgumentsOnNonGeneric, written.node.span, "'\(name)' is not generic and takes no type arguments")
+            } else {
+                error(.ERR_WrongTypeArgumentCount, written.node.span, "'\(name)' takes \(counts), and \(types.count) \(types.count == 1 ? "is" : "are") given")
+            }
+
+            return none
+        }
+
+        if types.contains(where: { TypeSubstitution.containsError($0) }) {
+            return none
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for candidate in fitting {
+            for i in 0..<types.count {
+                map[candidate.typeParameters[i]] = types[i]
+            }
+        }
+
+        let given = BoundFunctionGroup(group.syntax, group.receiver, fitting)
+        given.substitution = group.substitution
+        given.isOptionalChain = group.isOptionalChain
+        return (given, Binder.combine(outer, TypeSubstitution(map)))
     }
 
     /// The parameters of a generic type made bare by an initialiser, which

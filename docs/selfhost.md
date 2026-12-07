@@ -248,7 +248,10 @@ identical to the C# compiler's at `-O0`, the library's generators
 path as the C#'s is. Quick fixes on diagnostics
 (`QuickFixes.sb`), the values of the program's own attributes
 (`Binder.bindAttribute`) and `@derive(BitPackable)` with `@bits`
-(`BinderBitPackable.sb`) are ported.
+(`BinderBitPackable.sb`) are ported, and so is what master's binder
+gained after 7dd90d42: `AnyObject` (`ClassBound.sb`), a call's written type
+arguments, `unsafe { }` as a value, a `@flags` enum's `Serializable`, and
+`unused_import` reading doc examples (`DocExampleBlocks.sb`).
 
 `sable dump bound` is ported: `BoundTree.sb`, `BoundDump.sb`,
 `SemanticModel.sb` (the roots and their order, parameter defaults, lazy and

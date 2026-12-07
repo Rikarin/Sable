@@ -11,22 +11,13 @@ module Main
 // once, as many as '-j' says, after them, and the runtime's after those,
 // where the C# runs them all at once.
 //
-// The standard library's unit keeps its symbols ('.symbols', LibrarySymbols)
-// beside its archive, and a build that reuses the unit declares the library
-// from them, parsing only the files whose bodies it binds (SymbolsOf).
-//
-// TODO(#496): not ported, each where the C# has it:
-// - a library's interface ('.sbi', LibraryInterface, written by
-//   InterfaceFiles): an unspecialised build lowers what it uses of the
-//   library's generic code rather than calling it compiled once
-//   (CompiledInterfaceOf); an optimised build copies in none of the
-//   library's inlinable generic code (LinkInlinable); and no build marks
-//   the library as checking cleanly (Library.MarkChecked);
-// - a dependency's symbols (LibrariesOf beyond the standard library's,
-//   ProgramSources.Deferred): a kept dependency is declared from source;
-// - the library's own bodies' check: a unit of the standard library
-//   compiled now is lowered, not checked, where the C# checks it as
-//   Pipeline.sb's compile does (LibraryCheck).
+// The library units keep their symbols ('.symbols', LibrarySymbols) and
+// their interfaces ('.sbi', LibraryInterface) beside their archives. A build
+// that reuses the standard library's unit, and the dependencies' after it,
+// declares them from their symbols, parsing only the files whose bodies it
+// binds (librariesOf); an unspecialised one calls the generic code their
+// archives compiled once (compiledInterfaceOf); an optimised one copies in
+// their inlinable generic code to specialise (linkInlinable).
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -393,6 +384,23 @@ final class ProgramSources {
         return trees[unit]
     }
 
+    /// A unit's trees over its source, each parsed only when something first
+    /// asks for its nodes: a kept library's, whose declarations come from
+    /// its symbols.
+    fn deferred(_ unit: Int) -> SourceFile[>..] {
+        var made: SourceFile[>..] = []
+        for j in 0..<plans[unit].files.count {
+            let file = plans[unit].files[j]
+            let tree = SourceFile(deferred: file.name, texts[unit][j], parseOptions(file), packageName: file.packageName, workspace: file.workspace)
+            tree.directory = file.directory
+            made.append(tree)
+        }
+
+        trees[unit] = made
+        fromInterface[unit] = false
+        return made
+    }
+
     /// The whole program from its sources.
     fn whole() -> SourceFile[>..] {
         for i in 0..<plans.count {
@@ -459,6 +467,14 @@ struct LoweredUnit {
 
     /// The other units' files whose bodies ordering the globals read.
     var readForOrder: Set<SourceFile> = Set<SourceFile>()
+
+    /// A library unit's SIL other units may copy, as lowering made it,
+    /// before the passes: what its interface keeps.
+    var sil: String? = none
+
+    /// What lowering said of the unit: among it, a library's generic code
+    /// compiled once.
+    var unit: SilUnitInfo? = none
 
     init(_ ir: String?, _ abi: String, _ errors: String[>..], alone: Bool = false) {
         self.ir = ir
@@ -1109,9 +1125,10 @@ struct IncrementalBuild {
 
         BuildTimings.end(timings, "parse (compiled units)", started)
 
-        // The standard library's declarations from its symbols, where its
-        // unit is kept.
-        let symbols = IncrementalBuild.symbolsOf(standard)
+        // The libraries' declarations from their symbols, where each is kept:
+        // the standard library's, then each dependency's after those it was
+        // compiled against — as far as each is kept and has them.
+        let symbols = IncrementalBuild.librariesOf(standard, own, sources)
         let program = sources.program
         let target = settings.native.targetOrHost
         var warnings = IncrementalBuild.unitWarnings(own, none)
@@ -1126,21 +1143,33 @@ struct IncrementalBuild {
             _ = compilation.getDiagnostics()
             BuildTimings.end(timings, "bind: signatures", signatures)
 
-            // TODO(#496): the library's own bodies are not checked (as
-            // Pipeline.sb's compile): only the program's units compiled now.
+            // Every unit compiled now is checked: a library's too, the
+            // standard library's among them.
             var checking = Set<SourceFile>()
             for unit in stale {
-                if !unit.isLibrary {
-                    for tree in unit.trees {
-                        checking.insert(tree)
-                    }
+                for tree in unit.trees {
+                    checking.insert(tree)
                 }
             }
 
             let errors = IncrementalBuild.diagnostics(compilation, all, program, checking, .Error)
-            // A unit of the workspace's is reused with those it had
-            // (unitWarnings).
-            let checked = checking
+            // The program's own: the standard library's are not the
+            // program's to act on. A unit of the workspace's is reused with
+            // those it had (unitWarnings).
+            var programFiles = Set<SourceFile>()
+            for tree in program {
+                programFiles.insert(tree)
+            }
+
+            var checkedFiles = Set<SourceFile>()
+            for tree in checking {
+                if programFiles.contains(tree) {
+                    checkedFiles.insert(tree)
+                }
+            }
+
+            let checked = checkedFiles
+
             warnings = IncrementalBuild.unitWarnings(own, { unit in
                 var mine = Set<SourceFile>()
                 for tree in unit.trees {
@@ -1173,7 +1202,22 @@ struct IncrementalBuild {
             let embedded = Pipeline.embeddedSources(libraryTrees, ownNonLibrary)
 
             // The libraries first — the standard library, then each
-            // dependency after those it depends on, which come after it.
+            // dependency after those it depends on, which come after it — so
+            // that each unit after calls their generic code compiled once in
+            // their archives rather than lowering it again (#297 stage 7). A
+            // kept library's is read from its interface.
+            var compiled: (unit: BuildUnit, face: LibraryInterface)[>..] = []
+            if SilGen.genericsMode == .Unspecialised {
+                let generics = BuildTimings.start(timings)
+                for unit in units {
+                    if unit.isLibrary && unit.cached, let found = IncrementalBuild.compiledInterfaceOf(unit) {
+                        compiled.append((unit: unit, face: found))
+                    }
+                }
+
+                BuildTimings.end(timings, "library generics", generics)
+            }
+
             var ordered: BuildUnit[>..] = []
             var k = stale.count - 1
             while k >= 0 {
@@ -1196,9 +1240,16 @@ struct IncrementalBuild {
                 // A plugin's units start with the plugin; a patch's sets up
                 // no global: the program's are live (#243, #324).
                 let leads = settings.library != none && entry && !settings.hotPatch
+                var before: LibraryInterface[>..] = []
+                for kept in compiled {
+                    if kept.unit !== unit {
+                        before.append(kept.face)
+                    }
+                }
+
                 let lowered = IncrementalBuild.lower(
                     compilation, index, unit.trees, unit.isLibrary, unit.isLibrary ? settings.forLibrary : settings, embedded, timings, written: entry ? sources : none,
-                    leads: leads, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none,
+                    leads: leads, libraries: before, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none,
                     hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary
                 )
                 if lowered.alone {
@@ -1235,11 +1286,16 @@ struct IncrementalBuild {
                     _ = try? File.write(unit.readsPath, text.build())
                 }
 
+                let built = unit.library == none ? none : IncrementalBuild.interfaceOf(compilation, unit.libraryName, unit.trees, lowered, settings, program[0].options)
+                if let face = built, !face.generics.isEmpty {
+                    compiled.append((unit: unit, face: face))
+                }
+
                 if let kept = unit.library {
                     let clang = BuildTimings.start(timings)
                     let ir = lowered.ir!
                     let native = settings.forLibrary.native
-                    let hook = unit === standard ? IncrementalBuild.interfaceFiles(kept, library, program[0].options) : none
+                    let hook = IncrementalBuild.interfaceFiles(kept, built, unit === standard ? library : none, program[0].options, dependency: unit === standard ? none : (compilation, unit.trees))
                     let result = kept.write(lowered.abi, { temporary in NativeObjects.compileIr(ir, temporary, native) }, target, hook)
                     BuildTimings.end(timings, "clang (units, summed)", clang)
                     if !result.succeeded {
@@ -1378,9 +1434,29 @@ struct IncrementalBuild {
         }
 
         timings?.count("library files parsed", by: parsed)
+        var keptParsed = 0
+        for unit in own {
+            if unit.isLibrary && unit.cached {
+                for tree in unit.trees {
+                    if tree.isParsed {
+                        keptParsed += 1
+                    }
+                }
+            }
+        }
+
+        timings?.count("kept dependencies' files parsed", by: keptParsed)
         started = BuildTimings.start(timings)
         IncrementalBuild.collect(objects, units)
         IncrementalBuild.collectInterfaces(interfaces, interfaceFiles)
+
+        // The standard library's entry, with its interface, for a program
+        // that extends nothing: proof that the library checks cleanly, which
+        // a fresh process then need not learn again.
+        if ownExtensions == "none", let kept = standard.library, File.exists(kept.interfacePath) {
+            LibraryCheck.markChecked(standard.trees, program[0].options, cache.root)
+        }
+
         BuildTimings.end(timings, "cache upkeep", started)
 
         var outcome = BuildOutcome(true, [], "incremental", stale.count, units.count - stale.count)
@@ -1532,11 +1608,13 @@ struct IncrementalBuild {
     /// 'library': a library's unit, whose debug information is relative to
     /// no program's directory. 'written': for the unit that sets up the
     /// globals, the program's sources, which give the files parsed from
-    /// their interfaces as written.
+    /// their interfaces as written. 'libraries': the library units lowered
+    /// or kept before this one, whose generic code compiled once it calls in
+    /// their archives.
     static fn lower(
         _ compilation: Compilation, _ index: SilProgram, _ trees: SourceFile[>..], _ library: Bool, _ settings: BuildSettings,
         _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, written: ProgramSources? = none,
-        leads: Bool = false, pluginUnit: String? = none, hot: String? = none, patch: Bool = false
+        leads: Bool = false, libraries: LibraryInterface[>..] = [], pluginUnit: String? = none, hot: String? = none, patch: Bool = false
     ) -> LoweredUnit {
         var owned = Set<SourceFile>()
         for tree in trees {
@@ -1546,6 +1624,10 @@ struct IncrementalBuild {
         var started = BuildTimings.start(timings)
         let unit = SilUnit({ tree in owned.contains(tree) })
         unit.compilesGenerics = library
+        for face in libraries {
+            unit.libraries.append(face.compiledGenerics())
+        }
+
         if let sources = written {
             unit.source = { tree in sources.writtenOf(tree) }
         }
@@ -1556,6 +1638,17 @@ struct IncrementalBuild {
         silModule.pluginUnit = pluginUnit
         silModule.hotManifest = hot
         silModule.hotPatch = patch
+        // A library's interface keeps the SIL other units may copy.
+        let sil = library && lowering.isEmpty ? LibraryInterface.inlinableSil(silModule, silModule.unit!) : none
+
+        // An optimised build copies in the libraries' inlinable generic code
+        // it calls, for the specialisation pass to make its copies of.
+        if settings.silLevel != "0" && lowering.isEmpty && Specialise.enabled {
+            for face in libraries {
+                face.linkInlinable(silModule)
+            }
+        }
+
         silModule.checkExclusivity = settings.exclusivity
         silModule.checkArc = settings.arcChecks
         if !settings.overflowChecks {
@@ -1615,6 +1708,8 @@ struct IncrementalBuild {
 
         var lowered = LoweredUnit(ir, abi.joined(separator: "\n"), [])
         lowered.readForOrder = unit.readForOrder
+        lowered.sil = sil
+        lowered.unit = silModule.unit
         return lowered
     }
 
@@ -1693,8 +1788,9 @@ struct IncrementalBuild {
         var all: SourceFile[>..] = [program]
         all.append(contentsOf: trees)
         let compilation = Compilation.create(all, options)
+        // Every body of it: what marks the library as checking cleanly.
         var errors: String[>..] = []
-        for diagnostic in compilation.getDiagnostics() {
+        for (diagnostic, _) in compilation.getAllDiagnosticsByFile() {
             if diagnostic.severity == .Error {
                 errors.append("error[\(diagnostic.id)]: \(diagnostic.message)")
             }
@@ -1711,12 +1807,13 @@ struct IncrementalBuild {
 
         let ir = lowered.ir!
         let native = settings.forLibrary.native
-        let face = IncrementalBuild.interfaceFiles(unit, trees, program.options)
+        let face = IncrementalBuild.interfaceFiles(unit, IncrementalBuild.interfaceOf(compilation, "std", trees, lowered, settings, program.options), trees, program.options)
         let written = unit.write(lowered.abi, { temporary in NativeObjects.compileIr(ir, temporary, native) }, target, face)
         if !written.succeeded {
             return BuildOutcome.failed(["internal error: compiling the standard library failed:\n\(written.output)"])
         }
 
+        LibraryCheck.markChecked(trees, program.options, cache.root)
         return BuildOutcome(true, [], "warm", 1, 1)
     }
 
@@ -1818,38 +1915,130 @@ struct IncrementalBuild {
         return none
     }
 
-    /// What writes the standard library unit's files beside its archive in
-    /// its entry, given the path of its '.sbi' there: its symbols, of the
-    /// library declared alone (InterfaceFiles). Worked out before the unit's
-    /// object is compiled. None when the library has none.
-    ///
-    /// TODO(#496): the interface itself ('.sbi', LibraryInterface.Write) is
-    /// not written, nor a dependency's symbols.
-    static fn interfaceFiles(_ unit: LibraryUnit, _ library: SourceFile[>..], _ options: ParseOptions) -> ((String) -> ())? {
-        guard let made = LibrarySymbols.of(library, options) else {
+    /// What a kept library unit's archive holds of its generic code
+    /// compiled once, as its interface records it; none when it has no
+    /// interface this compiler reads, or none of its generics are compiled
+    /// once — a unit lowered against it then lowers what it uses of them, as
+    /// it would of any other unit's.
+    static fn compiledInterfaceOf(_ unit: BuildUnit) -> LibraryInterface? {
+        guard let kept = unit.library, File.exists(kept.interfacePath), let bytes = try? File.readBytes(kept.interfacePath) else {
             return none
         }
 
-        let bytes = made.write()
-        let name = Path.fileName(unit.symbols)
-        return { path in
-            _ = try? File.writeBytes(Path.join(Path.directory(path), name), bytes)
+        guard let face = LibraryInterface.read(bytes, CompilerIdentity.current), !face.generics.isEmpty else {
+            return none
         }
+
+        var names = Set<String>()
+        for tree in unit.trees {
+            names.insert(tree.path)
+        }
+
+        var listed = Set<String>()
+        for source in face.sources {
+            listed.insert(source.file)
+        }
+
+        return names == listed ? face : none
     }
 
     /// What a program's declarations of the standard library are taken from
     /// (LibrarySymbols), when its unit is kept: the symbols its entry has.
     /// None when it is compiled now, or has none.
-    static fn symbolsOf(_ standard: BuildUnit) -> LibrarySymbols[>..] {
+    static fn symbolsOf(_ standard: BuildUnit) -> LibrarySymbols? {
         guard LibrarySymbols.mode != .Source, standard.cached, let kept = standard.library, File.exists(kept.symbols) else {
+            return none
+        }
+
+        guard let bytes = try? File.readBytes(kept.symbols) else {
+            return none
+        }
+
+        return LibrarySymbols.read(bytes, standard.trees)
+    }
+
+    /// The libraries whose declarations a compilation of the program takes
+    /// from their symbols (Compilation.create's 'libraries'): the standard
+    /// library's, then each kept dependency's after those it depends on
+    /// (which come after it in 'own'), its trees then over its source,
+    /// parsed only where something asks. As far as each is kept and has
+    /// symbols: one that is not is declared from source, and so is every one
+    /// after it, which may name it.
+    static fn librariesOf(_ standard: BuildUnit, _ own: BuildUnit[>..], _ sources: ProgramSources) -> LibrarySymbols[>..] {
+        guard let symbols = IncrementalBuild.symbolsOf(standard) else {
             return []
         }
 
-        guard let bytes = try? File.readBytes(kept.symbols), let read = LibrarySymbols.read(bytes, standard.trees) else {
-            return []
+        var libraries: LibrarySymbols[>..] = [symbols]
+        var i = own.count
+        while i > 0 {
+            i -= 1
+            let unit = own[i]
+            if !unit.isLibrary {
+                continue
+            }
+
+            guard unit.cached, let kept = unit.library, File.exists(kept.symbols), let bytes = try? File.readBytes(kept.symbols) else {
+                break
+            }
+
+            unit.trees = sources.deferred(i)
+            guard let read = LibrarySymbols.read(bytes, unit.trees) else {
+                break
+            }
+
+            libraries.append(read)
         }
 
-        return [read]
+        return libraries
+    }
+
+    /// What writes a library unit's interface in its entry, given the path
+    /// of its '.sbi' there, and its symbols: the standard library's,
+    /// declared alone ('library', the modules that come with the core), or
+    /// a dependency's, of the compilation it is compiled in ('dependency':
+    /// the compilation and the unit's files). Worked out here, before the
+    /// unit's object is compiled.
+    static fn interfaceFiles(
+        _ unit: LibraryUnit, _ built: LibraryInterface?, _ library: SourceFile[>..]?, _ options: ParseOptions, dependency: (Compilation, SourceFile[>..])? = none
+    ) -> ((String) -> ())? {
+        guard let made = built else {
+            return none
+        }
+
+        let face = made.write()
+        var symbols: U8[>..]? = none
+        if let trees = library {
+            symbols = LibrarySymbols.of(trees, options)?.write()
+        } else if let (compilation, trees) = dependency {
+            symbols = LibrarySymbols.of(compilation, trees)?.write()
+        }
+
+        let name = Path.fileName(unit.symbols)
+        let written = symbols
+        return { path in
+            _ = try? File.writeBytes(path, face)
+            if let bytes = written {
+                _ = try? File.writeBytes(Path.join(Path.directory(path), name), bytes)
+            }
+        }
+    }
+
+    /// A library unit's interface ('.sbi', #182), as the bytes its cache
+    /// entry keeps beside the archive: worked out here, before the unit's
+    /// object is compiled, since writing the symbols may bind what is not
+    /// bound yet. None when the unit kept no SIL for it.
+    static fn interfaceOf(_ compilation: Compilation, _ name: String, _ trees: SourceFile[>..], _ lowered: LoweredUnit, _ settings: BuildSettings, _ options: ParseOptions) -> LibraryInterface? {
+        guard let sil = lowered.sil else {
+            return none
+        }
+
+        var owned = Set<SourceFile>()
+        for tree in trees {
+            owned.insert(tree)
+        }
+
+        return LibraryInterface.of(compilation, name, { owned.contains($0) }, CompilerIdentity.current, LibraryInterface.settingsOf(options, settings.denyReflection), sil, lowered.unit)
     }
 
     /// The errors of the files being compiled, and the program's

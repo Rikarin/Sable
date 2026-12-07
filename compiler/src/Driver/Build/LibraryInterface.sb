@@ -1,0 +1,677 @@
+module Main
+
+// src/Sable.SIL/LibraryInterface.cs: a library unit's interface, the '.sbi'
+// file a build keeps beside the unit's archive — what IncrementalBuild uses
+// of it: Of, ExtensionsOf, SettingsOf, HashOf, Covers, CompiledGenerics,
+// InlinableSil, LinkInlinable, Write and Read. It is here, with the
+// driver, rather than in Compiler.SIL, for the binary form it shares with
+// InterfaceFile.sb (BinaryOut, BinaryIn: .NET's BinaryWriter's).
+//
+// What the C# has besides — Build, Mismatch, LinkInto and ReadSymbols, a
+// program compiled against the interface (Pipeline.CompileAgainst) — no
+// build uses; 'sable dump interface' (InterfaceDump.sb) builds one its own
+// way, as DumpCommand.cs does.
+//
+// The SIL section is compressed with Sable.IO.Compression's Brotli at the
+// quality .NET's CompressionLevel.Optimal is (4), whose encoder is not
+// Google's: the bytes of that section are not the C#'s, though they read
+// back as the same text. The compiler's identity is the port's own
+// (CompilerIdentity), as every key of the build cache is.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Crypto
+import Sable.IO.Compression
+import Sable.Text
+
+/// A library unit's interface, as the '.sbi' file a build keeps for it
+/// (docs/05 §5.4, #182): the unit's bound symbols, the generic functions
+/// its archive holds compiled once for every type (#297 stage 7), and the
+/// SIL of those other units may copy to specialise.
+///
+/// The file is binary: the bytes 'SBIL', the format's version, the
+/// payload, and the payload's SHA-256. The payload starts with the
+/// compiler's identity and the settings the unit was compiled with, so
+/// that an interface another build of the compiler wrote, or one built for
+/// another target or profile, is refused. Strings are length-prefixed UTF-8;
+/// the SIL is its text, as SilPrinter writes it and SilParser reads it,
+/// compressed with Brotli.
+final class LibraryInterface {
+    /// The format's version: bump when what is written, or what it means,
+    /// changes.
+    static var version: Int => 3
+
+    /// The unit's name: 'std', a package's library.
+    let unit: String
+
+    /// The identity of the compiler that wrote it (CompilerIdentity).
+    let compiler: String
+
+    /// What the unit was compiled for — target and profile (settingsOf).
+    let settings: String
+
+    /// The unit's files, by name, with the SHA-256 of each one's text, in
+    /// the order the compilation had them.
+    let sources: (file: String, hash: String)[>..]
+
+    /// The modules the unit declares.
+    let modules: String[>..]
+
+    /// What other units' extensions added to the unit's types in the
+    /// compilation it was lowered in (extensionsOf).
+    let extensions: String[>..]
+
+    /// The symbol section's bytes (SymbolWriter).
+    let symbolBytes: U8[>..]
+
+    /// The SIL other units may copy (inlinableSil), as text.
+    let silText: String
+
+    /// The generic functions of the unit compiled once for every type into
+    /// its archive, by name without '$generic', and whether each writes out
+    /// a value of a type it is given. Empty for a unit compiled
+    /// specialised.
+    let generics: SortedDictionary<String, Bool>
+
+    /// Of 'generics', those other units may copy to specialise.
+    let inlinable: SortedSet<String>
+
+    /// Of 'generics', those that write a value out with '?'.
+    let debugDescribing: SortedSet<String>
+
+    /// The instances of its generic functions kept copied that its archive
+    /// has.
+    let prepared: SortedSet<String>
+
+    var files: Set<String>? = none
+
+    init(
+        _ unit: String, _ compiler: String, _ settings: String, _ sources: (file: String, hash: String)[>..], _ modules: String[>..], _ extensions: String[>..],
+        _ symbolBytes: U8[>..], _ silText: String, _ generics: SortedDictionary<String, Bool>, _ inlinable: SortedSet<String>, _ debugDescribing: SortedSet<String>,
+        _ prepared: SortedSet<String>
+    ) {
+        self.unit = unit
+        self.compiler = compiler
+        self.settings = settings
+        self.sources = sources
+        self.modules = modules
+        self.extensions = extensions
+        self.symbolBytes = symbolBytes
+        self.silText = silText
+        self.generics = generics
+        self.inlinable = inlinable
+        self.debugDescribing = debugDescribing
+        self.prepared = prepared
+    }
+
+    /// What a unit lowered against this library is told of the generic
+    /// code its archive holds.
+    fn compiledGenerics() -> CompiledGenerics {
+        var functions: Dictionary<String, Bool> = [:]
+        for (name, describes) in generics {
+            functions[name] = describes
+        }
+
+        var copyable = Set<String>()
+        for name in inlinable {
+            copyable.insert(name)
+        }
+
+        var describing = Set<String>()
+        for name in debugDescribing {
+            describing.insert(name)
+        }
+
+        var kept = Set<String>()
+        for name in prepared {
+            kept.insert(name)
+        }
+
+        return CompiledGenerics({ tree in self.covers(tree) }, functions, copyable, debugDescribing: describing, prepared: kept)
+    }
+
+    /// The settings a unit is compiled with, as an interface records them:
+    /// its files' target and profile, whether reflection is denied, and
+    /// the generics mode when it is not the default.
+    static fn settingsOf(_ options: ParseOptions, _ denyReflection: Bool) -> String {
+        var target = options.targetOs
+        if let minimum = options.minimumOsVersion {
+            target += OsVersions.display(minimum)
+        }
+
+        let profile = options.isDefined("DEBUG") ? "DEBUG" : options.isDefined("RELEASE") ? "RELEASE" : ""
+        let denied = denyReflection ? "-deny-reflection" : ""
+        let unspecialised = SilGen.genericsMode == .Unspecialised ? "-unspecialised" : ""
+        return "\(target)-\(options.targetArch)-\(profile)\(denied)\(unspecialised)"
+    }
+
+    /// The SHA-256 of a file's text, in lowercase hexadecimal, as 'sources'
+    /// records it.
+    static fn hashOf(_ tree: SourceFile) -> String => "\(HashAlgorithm.Sha256.digest(of: tree.text.utf8Bytes()))"
+
+    /// The interface of a unit a build has lowered already: its files'
+    /// symbols, and 'sil', what of the unit's SIL other units may copy,
+    /// printed before the passes with each function's block order kept.
+    /// 'lowered': what lowering recorded of its generic code compiled once.
+    static fn of(_ compilation: Compilation, _ unit: String, _ owns: (SourceFile) -> Bool, _ compiler: String, _ settings: String, _ sil: String, _ lowered: SilUnitInfo?) -> LibraryInterface {
+        var sources: (file: String, hash: String)[>..] = []
+        var names = Set<String>()
+        for tree in compilation.syntaxTrees {
+            if owns(tree) {
+                sources.append((file: tree.path, hash: LibraryInterface.hashOf(tree)))
+                if let declared = CoreLibrary.moduleOf(tree) {
+                    names.insert(declared)
+                }
+            }
+        }
+
+        var modules: ModuleSymbol[>..] = []
+        for candidate in compilation.modules {
+            if names.contains(candidate.name) {
+                modules.append(candidate)
+            }
+        }
+
+        modules.sort(by: { a, b in InterfaceDump.ordinalLess(a.name, b.name) })
+        var moduleNames: String[>..] = []
+        for unitModule in modules {
+            moduleNames.append(unitModule.name)
+        }
+
+        let info = lowered ?? SilUnitInfo()
+        return LibraryInterface(
+            unit, compiler, settings, sources, moduleNames, LibraryInterface.extensionsOf(modules), SymbolWriter.writeBytes(modules, context: compilation.modules), sil,
+            info.generics, info.inlinable, info.debugDescribing, info.prepared
+        )
+    }
+
+    /// What extensions declared outside the modules add to their types:
+    /// each member, as 'Module: Type.member', and each conformance, sorted.
+    static fn extensionsOf(_ modules: ModuleSymbol[>..]) -> String[>..] {
+        var own = Set<Symbol>()
+        for unitModule in modules {
+            own.insert(unitModule)
+        }
+
+        var found = Set<String>()
+        var seen = Set<Symbol>()
+        for unitModule in modules {
+            if seen.contains(unitModule) {
+                continue
+            }
+
+            seen.insert(unitModule)
+            LibraryInterface.visit(unitModule.members, own, &found)
+        }
+
+        var sorted: String[>..] = []
+        for text in found {
+            sorted.append(text)
+        }
+
+        sorted.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+        return sorted
+    }
+
+    static fn visit(_ members: Symbol[>..], _ own: Set<Symbol>, _ found: inout Set<String>) {
+        for member in members {
+            if let extended = member.containingSymbol as? ExtensionSymbol, let declaring = extended.declaringModule, !own.contains(declaring) {
+                found.insert("\(declaring.name): \(extended.extendedType.qualifiedName).\(member.name)")
+            }
+
+            if let type = member as? NamedTypeSymbol {
+                for other in type.extensions {
+                    if let by = other.declaringModule, !own.contains(by) {
+                        for conformance in other.conformances {
+                            found.insert("\(by.name): \(type.qualifiedName): \(conformance.toDisplayString())")
+                        }
+                    }
+                }
+
+                LibraryInterface.visit(type.members, own, &found)
+            }
+        }
+    }
+
+    /// Whether a file of a compilation is one of the unit's, by name.
+    fn covers(_ tree: SourceFile) -> Bool {
+        if files == none {
+            var names = Set<String>()
+            for source in sources {
+                names.insert(source.file)
+            }
+
+            files = names
+        }
+
+        return files!.contains(tree.path)
+    }
+
+    // =========================================================================
+    // Inlinable code (#297 stage 7)
+    // =========================================================================
+
+    /// The SIL of a library unit that other units may copy, as its
+    /// interface keeps it: its generic functions compiled once that are
+    /// inlinable, and what they refer to that the unit's archive does not
+    /// define for every unit linked with it — closures, thunks, instances of
+    /// generic functions — each with what it refers to in turn; and, of each
+    /// class the code names, its vtable's and its deinit's code. Printed
+    /// before the passes, with each function's own block order.
+    static fn inlinableSil(_ silModule: SilModule, _ info: SilUnitInfo) -> String {
+        var kept = Set<String>()
+        var classes = Set<String>()
+        let pending = Stack<String>()
+        for name in info.inlinable {
+            pending.push(name + "$generic")
+        }
+
+        while let name = pending.pop() {
+            guard let function = silModule.find(name), kept.insert(name) else {
+                continue
+            }
+
+            for reference in LibraryInterface.references(function) {
+                if !info.owned.contains(reference.function) {
+                    pending.push(reference.function)
+                }
+            }
+
+            for type in LibraryInterface.nominalsOf(function) {
+                if let classType = type as? ClassType, classes.insert(classType.name) {
+                    for method in LibraryInterface.classCode(classType) {
+                        pending.push(method)
+                    }
+                }
+            }
+        }
+
+        if kept.isEmpty {
+            return ""
+        }
+
+        let chosen = kept
+        return SilPrinter.print(silModule, keepBlockOrder: true, include: { chosen.contains($0.name) })
+    }
+
+    static fn references(_ function: SilFunction) -> FunctionRefInst[>..] {
+        var found: FunctionRefInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let reference = instruction as? FunctionRefInst {
+                    found.append(reference)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The functions a class's metadata names: its vtable's, and its deinit.
+    static fn classCode(_ type: ClassType) -> String[>..] {
+        var names: String[>..] = []
+        for entry in type.vTable {
+            names.append(entry.function)
+        }
+
+        if let deinitName = type.deinitFunction {
+            names.append(deinitName)
+        }
+
+        return names
+    }
+
+    /// The named types a function's code mentions — in its signature, its
+    /// blocks' arguments and its instructions' types — and those they hold.
+    static fn nominalsOf(_ function: SilFunction) -> NominalType[>..] {
+        var seen = Set<Int>()
+        var found: NominalType[>..] = []
+        LibraryInterface.visitType(function.type, &seen, &found)
+        for block in function.blocks {
+            for argument in block.arguments {
+                LibraryInterface.visitType(argument.type, &seen, &found)
+            }
+
+            for instruction in block.instructions {
+                LibraryInterface.visitType(instruction.type, &seen, &found)
+            }
+        }
+
+        return found
+    }
+
+    /// The C#'s walk is by the type objects: 'seen' holds each one's serial.
+    static fn visitType(_ given: SilType?, _ seen: inout Set<Int>, _ found: inout NominalType[>..]) {
+        guard let type = given, seen.insert(type.serial) else {
+            return
+        }
+
+        if let nominal = type as? NominalType {
+            found.append(nominal)
+        }
+
+        if let classType = type as? ClassType {
+            LibraryInterface.visitType(classType.superclass, &seen, &found)
+            for field in classType.fields {
+                LibraryInterface.visitType(field.type, &seen, &found)
+            }
+        } else if let structType = type as? StructType {
+            for field in structType.fields {
+                LibraryInterface.visitType(field.type, &seen, &found)
+            }
+        } else if let enumType = type as? EnumType {
+            for enumCase in enumType.cases {
+                LibraryInterface.visitType(enumCase.payload, &seen, &found)
+            }
+        } else if let tuple = type as? TupleType {
+            for element in tuple.elements {
+                LibraryInterface.visitType(element, &seen, &found)
+            }
+        } else if let signature = type as? FunctionType {
+            for parameter in signature.parameters {
+                LibraryInterface.visitType(parameter, &seen, &found)
+            }
+
+            LibraryInterface.visitType(signature.result, &seen, &found)
+            LibraryInterface.visitType(signature.thrown, &seen, &found)
+        } else if let thick = type as? ThickFunctionType {
+            LibraryInterface.visitType(thick.signature, &seen, &found)
+        } else if let array = type as? ArrayType {
+            LibraryInterface.visitType(array.element, &seen, &found)
+        } else if let slice = type as? SliceType {
+            LibraryInterface.visitType(slice.element, &seen, &found)
+        } else if let inline = type as? InlineArrayType {
+            LibraryInterface.visitType(inline.element, &seen, &found)
+        } else if let fixed = type as? FixedArrayType {
+            LibraryInterface.visitType(fixed.element, &seen, &found)
+        } else if let address = type as? AddressType {
+            LibraryInterface.visitType(address.pointee, &seen, &found)
+        } else if let pointer = type as? InlinePointerType {
+            LibraryInterface.visitType(pointer.pointee, &seen, &found)
+        } else if let weakStorage = type as? WeakStorageType {
+            LibraryInterface.visitType(weakStorage.optional, &seen, &found)
+        } else if let unownedStorage = type as? UnownedStorageType {
+            LibraryInterface.visitType(unownedStorage.referent, &seen, &found)
+        }
+    }
+
+    /// Copies into a unit's module, lowered against the library, the
+    /// library's inlinable generic code it calls — and what that refers to
+    /// of inlinableSil — so that the specialisation pass makes copies of it
+    /// for the types the unit knows (#297 stage 7). What the copied code
+    /// refers to that the interface does not hold, the library's archive
+    /// defines: the unit declares it. A type the copied code names that the
+    /// unit has not made it takes from the interface, with its class's code.
+    /// Returns how many functions were copied.
+    @discardable
+    fn linkInlinable(_ silModule: SilModule) -> Int {
+        guard !inlinable.isEmpty, let info = silModule.unit else {
+            return 0
+        }
+
+        var roots: String[>..] = []
+        for (name, _) in info.external {
+            if name.hasSuffix("$generic") && inlinable.contains(String(name.dropLast("$generic".count))) {
+                roots.append(name)
+            }
+        }
+
+        if roots.isEmpty {
+            return 0
+        }
+
+        // Parsed afresh: each unit takes, and changes, a copy of its own.
+        var parsed: SilModule? = none
+        do {
+            parsed = try SilParser.parse(silText)
+        } catch {
+            fatalError("internal error: the inlinable SIL of '\(unit)' does not parse: \(error.message) (line \(error.line))")
+        }
+
+        let library = parsed!
+        var copied = 0
+        var globals = Set<String>()
+        for global in silModule.globals {
+            globals.insert(global.name)
+        }
+
+        // The C#'s Stack made of the roots: the last of them on top.
+        let pending = Stack<String>()
+        for root in roots {
+            pending.push(root)
+        }
+
+        // What copied code names: copied in turn from the interface, else
+        // declared, to be called in the archive.
+        let need = { (name: String, type: FunctionType?) in
+            if silModule.find(name) != none {
+                return
+            }
+
+            if library.find(name) != none {
+                pending.push(name)
+            } else if let foreign = library.foreign[name] {
+                if silModule.foreign[name] == none {
+                    silModule.foreign[name] = foreign
+                }
+
+                if let count = library.foreignVariadic[name], silModule.foreignVariadic[name] == none {
+                    silModule.foreignVariadic[name] = count
+                }
+            } else if let signature = type, silModule.foreign[name] == none, info.external[name] == none {
+                info.external[name] = signature
+            }
+        }
+
+        while let name = pending.pop() {
+            if silModule.find(name) != none {
+                continue
+            }
+
+            guard let function = library.find(name) else {
+                continue
+            }
+
+            _ = silModule.add(function)
+            _ = info.external.remove(name)
+            copied += 1
+            for reference in LibraryInterface.references(function) {
+                need(reference.function, reference.type as? FunctionType)
+            }
+
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let address = instruction as? GlobalAddrInst, globals.insert(address.global) {
+                        if let declared = library.globals.first(where: { $0.name == address.global }) {
+                            silModule.globals.append(declared)
+                        }
+                    }
+                }
+            }
+
+            // A type the unit has not made, the interface's; a class's with
+            // its code.
+            for type in LibraryInterface.nominalsOf(function) {
+                if silModule.findType(type.name) != none {
+                    continue
+                }
+
+                _ = silModule.addType(type)
+                if let classType = type as? ClassType {
+                    for method in LibraryInterface.classCode(classType) {
+                        need(method, none)
+                    }
+                }
+            }
+        }
+
+        return copied
+    }
+
+    // =========================================================================
+    // The file
+    // =========================================================================
+
+    /// The file's bytes.
+    fn write() -> U8[>..] {
+        var payload = BinaryOut()
+        payload.string(compiler)
+        payload.string(settings)
+        payload.string(unit)
+        payload.int(sources.count)
+        for source in sources {
+            payload.string(source.file)
+            payload.string(source.hash)
+        }
+
+        payload.list(modules)
+        payload.list(extensions)
+        payload.int(symbolBytes.count)
+        payload.bytes.append(contentsOf: symbolBytes)
+        // CompressionLevel.Optimal: .NET's quality 4, its window 22.
+        let sil = Brotli.compress(silText.utf8Bytes(), quality: 4, windowLog: 22)
+        payload.int(sil.count)
+        payload.bytes.append(contentsOf: sil)
+        var names: String[>..] = []
+        for (name, _) in generics {
+            names.append(name)
+        }
+
+        names.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+        payload.int(names.count)
+        for name in names {
+            payload.string(name)
+            var flags = generics[name]! ? 1 : 0
+            if inlinable.contains(name) {
+                flags |= 2
+            }
+
+            if debugDescribing.contains(name) {
+                flags |= 4
+            }
+
+            payload.bytes.append(U8(flags))
+        }
+
+        var kept: String[>..] = []
+        for name in prepared {
+            kept.append(name)
+        }
+
+        kept.sort(by: { a, b in InterfaceDump.ordinalLess(a, b) })
+        payload.list(kept)
+
+        var output = BinaryOut()
+        output.bytes.append(contentsOf: "SBIL".utf8Bytes())
+        output.int(LibraryInterface.version)
+        output.bytes.append(contentsOf: payload.bytes)
+        output.bytes.append(contentsOf: HashAlgorithm.Sha256.digest(of: payload.bytes).bytes)
+        return output.bytes
+    }
+
+    /// An interface from its file's bytes; none when they are not one this
+    /// compiler can use — another format or version, another compiler's,
+    /// cut short or corrupt — which a build answers by compiling the unit
+    /// again. 'compiler': the reading compiler's identity.
+    static fn read(_ bytes: U8[>..], _ compiler: String) -> LibraryInterface? {
+        let header = 8
+        let hash = 32
+        if bytes.count < header + hash || bytes[0] != 0x53 || bytes[1] != 0x42 || bytes[2] != 0x49 || bytes[3] != 0x4C {
+            return none
+        }
+
+        let end = bytes.count - hash
+        var reader = BinaryIn(bytes, 4, end)
+        guard let version = reader.int(), version == LibraryInterface.version else {
+            return none
+        }
+
+        let digest = HashAlgorithm.Sha256.digest(of: bytes[header..<end]).bytes
+        for k in 0..<hash {
+            if digest[k] != bytes[end + k] {
+                return none
+            }
+        }
+
+        guard let written = reader.string(), written == compiler, let settings = reader.string(), let unit = reader.string(), let count = reader.int(), count >= 0 else {
+            return none
+        }
+
+        var sources: (file: String, hash: String)[>..] = []
+        for _ in 0..<count {
+            guard let file = reader.string(), let text = reader.string() else {
+                return none
+            }
+
+            sources.append((file: file, hash: text))
+        }
+
+        guard let modules = reader.list(), let extensions = reader.list(), let symbols = LibraryInterface.take(&reader), let compressed = LibraryInterface.take(&reader) else {
+            return none
+        }
+
+        var generics = SortedDictionary<String, Bool>()
+        var inlinable = SortedSet<String>()
+        var debugDescribing = SortedSet<String>()
+        guard let listed = reader.int(), listed >= 0 else {
+            return none
+        }
+
+        for _ in 0..<listed {
+            guard let name = reader.string(), reader.at < reader.end else {
+                return none
+            }
+
+            let flags = Int(reader.bytes[reader.at])
+            reader.at += 1
+            if flags > 7 || generics[name] != none {
+                return none
+            }
+
+            generics[name] = (flags & 1) != 0
+            if (flags & 2) != 0 {
+                _ = inlinable.insert(name)
+            }
+
+            if (flags & 4) != 0 {
+                _ = debugDescribing.insert(name)
+            }
+        }
+
+        guard let keptList = reader.list(), reader.at == end else {
+            return none
+        }
+
+        var prepared = SortedSet<String>()
+        for name in keptList {
+            _ = prepared.insert(name)
+        }
+
+        // Brotli's output, refused past 1 GB: a corrupt length must not take
+        // the machine's memory.
+        guard let sil = try? Brotli.decompress(compressed, limits: DecompressionLimits(maximumLength: 1 << 30)) else {
+            return none
+        }
+
+        return LibraryInterface(unit, written, settings, sources, modules, extensions, symbols, String.fromUtf8Lossy(sil), generics, inlinable, debugDescribing, prepared)
+    }
+
+    /// A length, then so many bytes; none past the end.
+    static fn take(_ reader: inout BinaryIn) -> U8[>..]? {
+        guard let count = reader.int(), count >= 0, reader.at + count <= reader.end else {
+            return none
+        }
+
+        var taken: U8[>..] = []
+        taken.reserveCapacity(count)
+        for k in reader.at..<(reader.at + count) {
+            taken.append(reader.bytes[k])
+        }
+
+        reader.at += count
+        return taken
+    }
+}

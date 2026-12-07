@@ -650,7 +650,18 @@ with `SABLE_LIBRARY_SYMBOLS=source` (the C#: none parsed);
 `examples/06-shop.sb` as a package in 13 s rather than 33 s (49 files
 parsed; the C#: 48, 5.1 s), `02-shapes.sb` in 26 s rather than 71 s (168;
 the C#: 383, 14.5 s). The library's files are loaded once a process for
-each module and options and shared by its compilations.
+each module and options and shared by its compilations. A library unit
+writes its interface (`.sbi`, `LibraryInterface.sb`), and a dependency
+its symbols, beside its archive; a build reuses a dependency's from its
+symbols after the standard library's, the unspecialised build takes the
+generics compiled once from the `.sbi`, the optimised one links their
+inlinable SIL (`linkInlinable`), and a clean build marks the library as
+checked (`LibraryCheck.markChecked`); the library's bodies are checked
+with the program's. For a package with a git dependency, debug and
+release, specialised and not, the `.sbi` files hold what the C#'s hold
+(their SIL is compressed by Sable.IO's Brotli, so its bytes differ; with
+Google's at the same quality they are the same bytes), the `.symbols`
+are the same bytes, and each unit's IR and the program are the C#'s.
 
 `sable test --affected <base>` is ported (`Build/AffectedScopes`,
 `Build/AffectedTests`, `TestCommandAffected.sb`; `UnitGraph.direct` and
@@ -668,12 +679,7 @@ yet compile the standard library's `WeakKeyDictionary`.
 
 Not ported yet, each marked `TODO(#496)` or refused saying so:
 
-- Of separate and incremental builds (`compiler/src/Driver/Build`): a
-  library's interface (`.sbi`, `LibraryInterface`: the generics compiled
-  once, `LinkInlinable`, `Library.MarkChecked`; `SilParser`, which reads
-  its SIL, is ported) and a dependency's symbols, so only the standard
-  library's declarations come from symbols (`LibrarySymbols`); the check
-  of the library's own bodies.
+- Of separate and incremental builds (`compiler/src/Driver/Build`):
   `ResultCache` keeps `sable check`'s answers in `target/check/` and
   `sable test`'s harness in `target/harness/`. The units' objects are
   compiled by clang at once, as many as `-j` says (one a core by

@@ -187,6 +187,10 @@ extension Bindgen {
             return named
         }
 
+        if let imported = Bindgen.imported(spelled, context, unbindable, depth) {
+            return imported
+        }
+
         // A struct or union declared in a field: 'union (unnamed at webgpu.h:5:5)'.
         if let nestedRecord = context.recordBySpelling[spelled] {
             let nestedId = ClangJson.id(nestedRecord)
@@ -288,6 +292,137 @@ extension Bindgen {
         }
 
         return Mapped.no("'\(spelled)', which this header does not define")
+    }
+
+    /// A struct's, union's or enum's C spelling: 'struct VkExtent2D'.
+    static fn tagSpelling(_ node: ClangNode) -> String {
+        let tag = ClangJson.kind(node) == "EnumDecl" ? "enum" : ClangJson.string(node, "tagUsed") ?? "struct"
+        return tag + " " + Bindgen.nameOf(node)
+    }
+
+    /// An alias's number, or the type itself.
+    static fn scalar(_ type: String, _ context: BindgenContext) -> String => context.scalars[type] ?? type
+
+    /// Whether a Sable type is a number or a Bool: what a typedef of one is an alias of.
+    static fn isScalar(_ sable: String) -> Bool {
+        return Bindgen.isInteger(sable) || sable == "Bool" || sable == "CFloat" || sable == "CDouble" || sable == "F32" || sable == "F64"
+    }
+
+    /// A type of a header another module binds ('--import'): that module's,
+    /// by the name its binding gives it — a handle, an enum, a struct, a
+    /// function pointer's or a number's alias, or the '…Flags' alias of its
+    /// flags — or none where it binds none, and the type is mapped to what
+    /// it names.
+    static fn imported(_ spelled: String, _ context: BindgenContext, _ unbindable: [String: String], _ depth: Int) -> Mapped? {
+        var owner = ""
+        var known: Mapped? = none
+        if let cached = context.importedTypes[spelled] {
+            owner = (context.importedTypedefs[spelled] ?? context.importedTags[spelled]!).0
+            known = cached.sable == none ? none : cached
+        } else if let (tagModule, node) = context.importedTags[spelled] {
+            owner = tagModule
+            let name = "\(owner).\(Bindgen.identifier(Bindgen.nameOf(node)))"
+            let isEnum = ClangJson.kind(node) == "EnumDecl"
+            context.kinds[name] = isEnum ? (name.contains("FlagBits") ? .Flags : .Enum) : ClangJson.string(node, "tagUsed") == "union" ? .Union : .Struct
+            let mapped = Mapped.of(name).withPointer(!isEnum && Bindgen.hasPointer(node, context, 0))
+            context.importedTypes[spelled] = mapped
+            known = mapped
+        } else if let (typedefModule, node) = context.importedTypedefs[spelled] {
+            owner = typedefModule
+            context.importedTypes[spelled] = Mapped(sable: none, reason: none) // a typedef that names itself ends
+            known = Bindgen.importedTypedef(spelled, typedefModule, node, context, unbindable, depth)
+            context.importedTypes[spelled] = known ?? Mapped(sable: none, reason: none)
+        } else {
+            return none
+        }
+
+        if known != none {
+            _ = context.usedModules.insert(owner)
+        }
+
+        return known
+    }
+
+    /// What another owner binds a typedef of its headers as, by the rules this binding follows for its own.
+    static fn importedTypedef(_ typedefName: String, _ owner: String, _ node: ClangNode, _ context: BindgenContext, _ unbindable: [String: String], _ depth: Int) -> Mapped? {
+        let name = "\(owner).\(Bindgen.identifier(typedefName))"
+        let spelled = Bindgen.strip(Bindgen.qualType(node))
+
+        // A handle: a pointer to a struct nothing defines.
+        if spelled.hasPrefix("struct ") && spelled.hasSuffix("*") {
+            let pointee = spelled.slice(from: 0, to: spelled.utf8Count - 1)
+            if !pointee.contains(character: '*') && !context.definedTags.contains(pointee.trimmed()) {
+                context.kinds[name] = .Handle
+                return Mapped.of(name).withPointer()
+            }
+        }
+
+        // A struct, union or enum, by the name of its typedef, which is the type's or an alias of it.
+        let declared = Bindgen.taggedId(node)
+        if let id = declared, let record = context.records[id] {
+            context.kinds[name] = ClangJson.string(record, "tagUsed") == "union" ? .Union : .Struct
+            return Mapped.of(name).withPointer(Bindgen.hasPointer(record, context, 0))
+        }
+
+        if let id = declared, context.enumDecls.contains(id) {
+            context.kinds[name] = typedefName.contains("FlagBits") ? .Flags : .Enum
+            return Mapped.of(name)
+        }
+
+        // A function pointer's type.
+        let underlying = Bindgen.mapSpelling(spelled, context, unbindable, depth + 1)
+        if let sable = underlying.sable, sable.hasPrefix("CFunction<") {
+            let function = Mapped.of(name).withPointer()
+            context.named[name] = function
+            return function
+        }
+
+        // The '…Flags' alias of its flags.
+        let bits = typedefName.replacing("Flags", with: "FlagBits")
+        if bits != typedefName && !typedefName.contains("FlagBits") && context.definedTags.contains("enum " + bits) {
+            context.kinds[name] = .Flags
+            return Mapped.of(name)
+        }
+
+        // A number's alias.
+        if let of = underlying.sable, !underlying.pointer && Bindgen.isScalar(Bindgen.scalar(of, context)) {
+            context.scalars[name] = Bindgen.scalar(of, context)
+            return Mapped.of(name)
+        }
+
+        return none
+    }
+
+    /// Whether a struct of another module's has a pointer in it, or one of its structs has: C's to follow.
+    static fn hasPointer(_ record: ClangNode, _ context: BindgenContext, _ depth: Int) -> Bool {
+        if depth > 32 {
+            return true
+        }
+
+        for field in Bindgen.fields(record) {
+            let type = ClangJson.get(field, "type")
+            let given = Bindgen.strip(ClangJson.string(type, "desugaredQualType") ?? ClangJson.string(type, "qualType") ?? "")
+            if given.contains(character: '*') || given.contains(character: '(') {
+                return true
+            }
+
+            var element = given
+            if let (inner, _) = Bindgen.arrayType(given) {
+                element = Bindgen.strip(inner)
+            }
+
+            for (_, other) in context.records {
+                if !Bindgen.nameOf(other).isEmpty && Bindgen.tagSpelling(other) == element {
+                    if Bindgen.hasPointer(other, context, depth + 1) {
+                        return true
+                    }
+
+                    break
+                }
+            }
+        }
+
+        return false
     }
 
     /// What a typedef stands for, as clang spells it.
@@ -586,11 +721,11 @@ extension Bindgen {
     }
 
     /// The value a field of the type starts as: zero, null, none.
-    static fn zero(_ type: String, _ context: BindgenContext) -> String {
-        if type.hasSuffix("]") {
-            let openAt = type.lastIndex(of: "[")!.utf8Offset
-            let count = (try? Int.parse(type.slice(from: openAt + 1, to: type.utf8Count - 1))) ?? 0
-            let element = Bindgen.zero(type.slice(from: 0, to: openAt), context)
+    static fn zero(_ given: String, _ context: BindgenContext) -> String {
+        if given.hasSuffix("]") {
+            let openAt = given.lastIndex(of: "[")!.utf8Offset
+            let count = (try? Int.parse(given.slice(from: openAt + 1, to: given.utf8Count - 1))) ?? 0
+            let element = Bindgen.zero(given.slice(from: 0, to: openAt), context)
             var parts: String[>..] = []
             for _ in 0..<count {
                 parts.append(element)
@@ -599,10 +734,12 @@ extension Bindgen {
             return "[" + parts.joined(separator: ", ") + "]"
         }
 
-        if type.hasPrefix("RawPtr<") || type.hasPrefix("CFunction<") {
-            return "\(type).null"
+        if given.hasPrefix("RawPtr<") || given.hasPrefix("CFunction<") {
+            return "\(given).null"
         }
 
+        // An alias of a number starts as the number does.
+        let type = Bindgen.scalar(given, context)
         if type == "Bool" {
             return "false"
         }

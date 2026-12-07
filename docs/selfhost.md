@@ -661,7 +661,7 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
 
 `Bindgen.cs`, `Bindgen.Layouts.cs`, `Bindgen.Macros.cs`, `CppBindgen.cs`
 and `Commands/BindgenCommand.cs` are ported in `compiler/src/Driver/Bindgen`,
-C and Objective-C (`--objc`, `--bind-from`, `--dynamic`, `--internal`) and
+C and Objective-C (`--objc`, `--bind-from`, `--import`, `--dynamic`, `--internal`) and
 C++ (`--cpp`, `--shim`, `--bind`). As the C# does, clang reads the headers
 (`-ast-dump=json`, and a probe unit for what it works out of macros, static
 constants and records' layouts) and the dump is read with Sable.Serialize's
@@ -673,10 +673,11 @@ by a node's or a class's reference is keyed by its id or qualified name.
 Where it stands, on Windows x86_64 (`bindgencmp.py`: each case run by the
 C# driver and by the port in the same fresh directory, standard output,
 standard error, exit status and every file written compared byte for
-byte): all 54 cases agree but one, the headers the bindgen tests write
+byte): all 61 cases agree but one, the headers the bindgen tests write
 (`BindgenTests.cs`, `CliTests.cs`: SDL's umbrella with `--bind-from` and
 `--dynamic`, GL and EGL, OpenXR, WebGPU, packed records, JNI with a
-window header, Objective-C), `tests/cpp/shelf` with `--cpp` (with and
+window header, Objective-C, a header taking another module's types with
+`--import`), `tests/cpp/shelf` with `--cpp` (with and
 without exceptions, `--bind`, `--shim`), the runtime's headers, 13 of the
 UCRT's (`stdio.h`, `stdlib.h`, `math.h`, `corecrt_math.h`, …), and bad
 usage. The one: where `-o` names a directory that does not exist, the C#

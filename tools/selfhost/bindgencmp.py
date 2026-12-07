@@ -109,6 +109,16 @@ def cases(system_include):
     found.append(("mylib-no-bind-from", library, ["include/mylib/mylib.h"]))
     found.append(("mylib-two", library, ["include/mylib/mylib_core.h", "include/other/extra.h", "--module", "Two"]))
 
+    # --import: another module's types (#583).
+    imported = {p: v for p, v in writes(method(bindgen, "ATypeOfAHeaderAnotherModuleBindsIsThatModules")).items() if p.endswith(".h")}
+    found.append(("import-other", imported, ["other/other.h", "--module", "Other"]))
+    found.append(("import-lib", imported, ["lib/lib.h", "--module", "Lib", "--import", "Other=other", "-o", "lib.sb", "--", "-I", "other"]))
+    found.append(("import-lib-internal", imported, ["lib/lib.h", "--import", "Other=other/", "--internal", "--", "-I", "other"]))
+    found.append(("import-lib-alone", imported, ["lib/lib.h", "--module", "Lib", "--", "-I", "other"]))
+    found.append(("import-usage", imported, ["lib/lib.h", "--import", "other"]))
+    found.append(("import-usage-empty", imported, ["lib/lib.h", "--import", "=other"]))
+    found.append(("import-cpp", imported, ["--cpp", "lib/lib.h", "--import", "Other=other"]))
+
     gl = {p: v for p, v in writes(method(bindgen, "GlFoundByItsContextsLoader")).items() if p.startswith("include/")}
     found.append(("gl", gl, ["include/GL/gl.h", "--module", "Gl", "--bind-from", "include/KHR", "--dynamic", "GL"]))
     found.append(("egl", gl, ["include/EGL/egl.h", "--module", "Egl", "--dynamic", "EGL"]))

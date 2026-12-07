@@ -1,0 +1,280 @@
+module Sable.Math.Sparse
+
+import Sable.Concurrency
+
+/// A stationary iteration — Jacobi, Gauss–Seidel, SOR, SSOR, multicolour
+/// Gauss–Seidel — as a solver, as a smoother (for multigrid, or a few
+/// passes over a field) and as a preconditioner (`apply`: one sweep from
+/// 0, which for the symmetric sweep is the SSOR preconditioner).
+///
+/// A sweep updates row `i` by `ω·rᵢ/aᵢᵢ`, its residual summed in column
+/// order; a row whose diagonal is not above 1e-12 times its largest
+/// magnitude is left as it is.
+///
+/// ```sable
+/// let a = SparseMatrix<F64>(rows: 3, columns: 3, dense: [4, -1, 0, -1, 4, -1, 0, -1, 4])
+/// let gaussSeidel = Relaxation(a, method: .GaussSeidel)
+/// var x = F64[>..](repeating: 0, count: 3)
+/// let report = gaussSeidel.solve([3, 2, 3], &x, iterations: 100, tolerance: SolveTolerance(relative: 1e-12))
+/// assert(report.converged && (x[0] - 1).abs() < 1e-11 && (x[1] - 1).abs() < 1e-11)
+/// ```
+public final class Relaxation: Preconditioning {
+    /// The matrix relaxed.
+    public let matrix: SparseMatrix<F64>
+
+    /// The sweep.
+    public let method: RelaxationMethod
+
+    /// ω.
+    public let weight: F64
+
+    let inverseDiagonal: F64[>..]
+
+    // The rows of each colour, colour after colour (multicolour only).
+    let colorRows: Int[>..]
+    let colorStart: Int[>..]
+    var scratch: F64[>..]
+    var product: F64[>..]
+
+    /// The relaxation of a square matrix by a method, at a weight in
+    /// (0, 2).
+    public init(_ matrix: SparseMatrix<F64>, method: RelaxationMethod = .SymmetricGaussSeidel, weight: F64 = 1) {
+        precondition(matrix.isSquare, "a relaxation of a matrix of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        precondition(weight > 0 && weight < 2, "a weight of \(weight)")
+        self.matrix = matrix
+        self.method = method
+        self.weight = weight
+        var inverse = zeros(matrix.rowCount)
+        for row in 0..<matrix.rowCount {
+            let d = matrix.diagonal(row)
+            inverse[row] = d.abs() > relativeEpsilon * matrix.rowMagnitude(row) ? 1 / d : 0
+        }
+
+        inverseDiagonal = inverse
+        if method == .MulticolorGaussSeidel {
+            let colors = greedyColoring(matrix)
+            var counts = Int[>..](repeating: 0, count: colors.count + 1)
+            var largest = 0
+            for c in colors.colorOf {
+                counts[c + 1] += 1
+                largest = c + 1 > largest ? c + 1 : largest
+            }
+
+            var starts = Int[>..](repeating: 0, count: largest + 1)
+            for c in 0..<largest {
+                starts[c + 1] = starts[c] + counts[c + 1]
+            }
+
+            var cursor = starts
+            var rows = Int[>..](repeating: 0, count: matrix.rowCount)
+            for row in 0..<matrix.rowCount {
+                let c = colors.colorOf[row]
+                rows[cursor[c]] = row
+                cursor[c] += 1
+            }
+
+            colorRows = rows
+            colorStart = starts
+        } else {
+            colorRows = []
+            colorStart = []
+        }
+
+        scratch = zeros(matrix.rowCount)
+        product = zeros(matrix.rowCount)
+    }
+
+    /// How many colours a multicolour sweep relaxes, one after another (0
+    /// for another method).
+    ///
+    /// ```sable
+    /// // A path of four rows needs two colours.
+    /// let a = SparseMatrix<F64>(rows: 4, columns: 4, dense: [2, -1, 0, 0, -1, 2, -1, 0, 0, -1, 2, -1, 0, 0, -1, 2])
+    /// assert(Relaxation(a, method: .MulticolorGaussSeidel).colorCount == 2)
+    /// ```
+    public var colorCount: Int => colorStart.count == 0 ? 0 : colorStart.count - 1
+
+    /// `sweeps` sweeps from what `solution` holds. Jacobi's products and a
+    /// multicolour sweep's colours run on at most `degree` threads,
+    /// `grain` rows at a time, with the same bits for any of them; the
+    /// other sweeps are sequential by nature.
+    public fn smooth(_ right: F64[:], _ solution: inout F64[:], sweeps: Int, degree: Int = 0, grain: Int = 0) {
+        checkBudget(sweeps, degree, grain)
+        precondition(right.count == matrix.rowCount && solution.count == matrix.rowCount, "vectors of \(right.count) and \(solution.count) for \(matrix.rowCount) rows")
+        for _ in 0..<sweeps {
+            sweep(right, &solution, degree, grain)
+        }
+    }
+
+    /// Sweeps from what `solution` holds until the tolerance is met (one
+    /// residual a sweep, only then), or `iterations` sweeps have run.
+    public fn solve(_ right: F64[:], _ solution: inout F64[:], iterations: Int, tolerance: SolveTolerance = SolveTolerance(), recordingHistory: Bool = false, degree: Int = 0, grain: Int = 0) -> SolveReport {
+        checkBudget(iterations, degree, grain)
+        let n = matrix.rowCount
+        precondition(right.count == n && solution.count == n, "vectors of \(right.count) and \(solution.count) for \(n) rows")
+        let threshold = tolerance.threshold(forRightHandSideNorm: norm(right))
+        var history: F64[>..] = []
+        var ran = 0
+        var converged = false
+        while true {
+            if tolerance.isSet || recordingHistory {
+                residualOf(matrix, right, solution, &product, &scratch, degree, grain)
+                let residualNorm = norm(scratch)
+                if recordingHistory {
+                    history.append(residualNorm)
+                }
+
+                if tolerance.isSet && residualNorm <= threshold {
+                    converged = true
+                    break
+                }
+            }
+
+            if ran >= iterations {
+                break
+            }
+
+            sweep(right, &solution, degree, grain)
+            ran += 1
+        }
+
+        residualOf(matrix, right, solution, &product, &scratch, degree, grain)
+        return SolveReport(iterations: ran, preconditioner: .None, preconditionerFellBack: false, stoppedEarly: false, converged: converged, residual: norm(scratch), residualHistory: history)
+    }
+
+    /// One sweep from 0: `z ≈ A⁻¹r`, a preconditioner (SSOR's, for the
+    /// symmetric sweep).
+    public fn apply(_ r: F64[:], into z: inout F64[:]) {
+        precondition(r.count == matrix.rowCount && z.count == matrix.rowCount, "a residual of \(r.count) into \(z.count)")
+        for i in 0..<z.count {
+            z[i] = 0
+        }
+
+        sweep(r, &z, 1, 0)
+    }
+
+    fn sweep(_ right: F64[:], _ x: inout F64[:], _ degree: Int, _ grain: Int) {
+        let n = matrix.rowCount
+        if method == .Jacobi {
+            matrix.multiply(x, into: &product, degree: degree, grain: grain)
+            for i in 0..<n {
+                x[i] = x[i] + weight * (right[i] - product[i]) * inverseDiagonal[i]
+            }
+        } else if method == .MulticolorGaussSeidel {
+            sweepColors(right, &x, degree, grain)
+        } else {
+            // The arrays taken out once: read through `self` a row at a
+            // time, they would be retained a row at a time.
+            let forward = method != .BackwardGaussSeidel
+            let backward = method != .GaussSeidel
+            gaussSeidel(matrix.rowStart, matrix.columnIndex, matrix.value, inverseDiagonal, weight, right, &x, forward, backward)
+        }
+    }
+
+    // Each colour's rows relaxed at once: a colour's rows read only other
+    // colours', so Jacobi's update of them, which parallelUpdate makes, is
+    // Gauss–Seidel's, and one after another in place is too.
+    fn sweepColors(_ right: F64[:], _ x: inout F64[:], _ degree: Int, _ grain: Int) {
+        let a = matrix
+        let inverse = inverseDiagonal
+        let w = weight
+        for c in 0..<colorCount {
+            let rows = colorRows[colorStart[c]..<colorStart[c + 1]]
+            if degree == 1 || rows.count < SparseMatrix<F64>.parallelThreshold {
+                for i in rows {
+                    x[i] = relaxed(a, inverse, w, i, right, x)
+                }
+            } else {
+                x.parallelUpdate(at: rows, degree: degree, grain: grain > 0 ? grain : 256) { i, old in relaxed(a, inverse, w, i, right, old) }
+            }
+        }
+    }
+}
+
+// A forward sweep, a backward one, or both, in place.
+fn gaussSeidel(_ rowStart: Int[:], _ columnIndex: Int[:], _ value: F64[:], _ inverseDiagonal: F64[:], _ weight: F64, _ right: F64[:], _ x: inout F64[:], _ forward: Bool, _ backward: Bool) {
+    let n = inverseDiagonal.count
+    if forward {
+        for i in 0..<n {
+            relaxRow(rowStart, columnIndex, value, inverseDiagonal, weight, i, right, &x)
+        }
+    }
+
+    if backward {
+        var i = n - 1
+        while i >= 0 {
+            relaxRow(rowStart, columnIndex, value, inverseDiagonal, weight, i, right, &x)
+            i -= 1
+        }
+    }
+}
+
+@inline(always)
+fn relaxRow(_ rowStart: Int[:], _ columnIndex: Int[:], _ value: F64[:], _ inverseDiagonal: F64[:], _ weight: F64, _ i: Int, _ right: F64[:], _ x: inout F64[:]) {
+    let inverse = inverseDiagonal[i]
+    if inverse == 0 {
+        return
+    }
+
+    var sum = right[i]
+    for index in rowStart[i]..<rowStart[i + 1] {
+        sum = sum - value[index] * x[columnIndex[index]]
+    }
+
+    x[i] = x[i] + weight * sum * inverse
+}
+
+// Row i's new value from x, which this update does not change.
+fn relaxed(_ matrix: SparseMatrix<F64>, _ inverseDiagonal: F64[:], _ weight: F64, _ i: Int, _ right: F64[:], _ x: F64[:]) -> F64 {
+    let inverse = inverseDiagonal[i]
+    if inverse == 0 {
+        return x[i]
+    }
+
+    var sum = right[i]
+    for index in matrix.rowStart[i]..<matrix.rowStart[i + 1] {
+        sum = sum - matrix.value[index] * x[matrix.columnIndex[index]]
+    }
+
+    return x[i] + weight * sum * inverse
+}
+
+struct Coloring {
+    var colorOf: Int[>..]
+    var count: Int
+}
+
+// A greedy colouring of the graph of the pattern and its transpose: each
+// row, in order, the least colour no neighbour has.
+fn greedyColoring(_ matrix: SparseMatrix<F64>) -> Coloring {
+    let n = matrix.rowCount
+    let transpose = matrix.transposed()
+    var colorOf = Int[>..](repeating: -1, count: n)
+    var taken = Int[>..](repeating: -1, count: n + 1)
+    var count = 0
+    for row in 0..<n {
+        for index in matrix.rowStart[row]..<matrix.rowStart[row + 1] {
+            let c = colorOf[matrix.columnIndex[index]]
+            if c >= 0 {
+                taken[c] = row
+            }
+        }
+
+        for index in transpose.rowStart[row]..<transpose.rowStart[row + 1] {
+            let c = colorOf[transpose.columnIndex[index]]
+            if c >= 0 {
+                taken[c] = row
+            }
+        }
+
+        var c = 0
+        while taken[c] == row {
+            c += 1
+        }
+
+        colorOf[row] = c
+        count = c + 1 > count ? c + 1 : count
+    }
+
+    return Coloring(colorOf: colorOf, count: count)
+}

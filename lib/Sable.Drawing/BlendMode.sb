@@ -90,8 +90,28 @@ public enum BlendMode: Sendable {
     /// Cb + Cs - 2 × Cb × Cs.
     Exclusion
 
+    /// The source's hue, with the saturation and the luminosity of what is
+    /// there: a non-separable mode.
+    Hue
+
+    /// The source's saturation, with the hue and the luminosity of what is
+    /// there.
+    Saturation
+
+    /// The source's hue and saturation, with the luminosity of what is
+    /// there.
+    Color
+
+    /// The source's luminosity, with the hue and the saturation of what is
+    /// there.
+    Luminosity
+
     /// Whether it is one of the separable blend modes.
     public var isSeparable: Bool => separable(self)
+
+    /// Whether it is one of the non-separable blend modes, which blend the
+    /// three channels together.
+    public var isNonSeparable: Bool => self == .Hue || self == .Saturation || self == .Color || self == .Luminosity
 
     /// The source, premultiplied, put onto what is there, premultiplied, by
     /// the mode, rounded to 8 bits.
@@ -103,8 +123,60 @@ public enum BlendMode: Sendable {
 fn separable(_ mode: BlendMode) -> Bool {
     match mode {
         case .Clear, .Copy, .Destination, .SourceOver, .DestinationOver, .SourceIn, .DestinationIn, .SourceOut, .DestinationOut, .SourceAtop, .DestinationAtop, .Xor, .Lighter => return false
+        case .Hue, .Saturation, .Color, .Luminosity                                                                                                                            => return false
         case _                                                                                                                                                                 => return true
     }
+}
+
+/// B(Cb, Cs) of the non-separable mode, on straight colours.
+fn blendColor(_ mode: BlendMode, _ cb: (F32, F32, F32), _ cs: (F32, F32, F32)) -> (F32, F32, F32) {
+    match mode {
+        case .Hue        => return withLuminosity(withSaturation(cs, saturationOf(cb)), luminosityOf(cb))
+        case .Saturation => return withLuminosity(withSaturation(cb, saturationOf(cs)), luminosityOf(cb))
+        case .Color      => return withLuminosity(cs, luminosityOf(cb))
+        case _           => return withLuminosity(cb, luminosityOf(cs))
+    }
+}
+
+fn luminosityOf(_ c: (F32, F32, F32)) -> F32 => 0.3 * c.0 + 0.59 * c.1 + 0.11 * c.2
+
+fn saturationOf(_ c: (F32, F32, F32)) -> F32 => c.0.maximum(c.1).maximum(c.2) - c.0.minimum(c.1).minimum(c.2)
+
+/// The colour moved to the luminosity, brought back within 0 to 1 as
+/// tiny-skia (and so resvg) brings it: a channel over 1 pulls the colour
+/// toward its luminosity, one under 0 is clamped to 0 (W3C's ClipColor
+/// would pull it, but tiny-skia tests the largest channel against 0, not
+/// the smallest).
+fn withLuminosity(_ c: (F32, F32, F32), _ l: F32) -> (F32, F32, F32) {
+    let d = l - luminosityOf(c)
+    let r = c.0 + d
+    let g = c.1 + d
+    let b = c.2 + d
+    let lum = luminosityOf((r, g, b))
+    let n = r.minimum(g).minimum(b)
+    let x = r.maximum(g).maximum(b)
+    var k: F32 = 1
+    if x < 0 && lum - n != 0 {
+        k = lum / (lum - n)
+    }
+
+    if x > 1 && x - lum != 0 {
+        k *= (1 - lum) / (x - lum)
+    }
+
+    return ((lum + (r - lum) * k).maximum(0), (lum + (g - lum) * k).maximum(0), (lum + (b - lum) * k).maximum(0))
+}
+
+/// The colour with the saturation, its hue kept.
+fn withSaturation(_ c: (F32, F32, F32), _ s: F32) -> (F32, F32, F32) {
+    let n = c.0.minimum(c.1).minimum(c.2)
+    let x = c.0.maximum(c.1).maximum(c.2)
+    if !(x > n) {
+        return (0, 0, 0)
+    }
+
+    let k = s / (x - n)
+    return ((c.0 - n) * k, (c.1 - n) * k, (c.2 - n) * k)
 }
 
 /// B(Cb, Cs) of the separable mode, on straight colours.
@@ -205,6 +277,19 @@ fn composite(_ src: Rgba8, _ dst: Rgba8, _ coverage: Int, _ mode: BlendMode) -> 
         g = sg * keepS + dg * keepD + (both > 0 ? both * blendChannel(mode, dg / da, sg / sa) : 0)
         b = sb * keepS + db * keepD + (both > 0 ? both * blendChannel(mode, db / da, sb / sa) : 0)
         a = sa + da * keepD
+    } else if mode.isNonSeparable {
+        let both = sa * da
+        r = sr * (1 - da) + dr * (1 - sa)
+        g = sg * (1 - da) + dg * (1 - sa)
+        b = sb * (1 - da) + db * (1 - sa)
+        if both > 0 {
+            let (br, bg, bb) = blendColor(mode, (dr / da, dg / da, db / da), (sr / sa, sg / sa, sb / sa))
+            r += both * br
+            g += both * bg
+            b += both * bb
+        }
+
+        a = sa + da * (1 - sa)
     } else {
         let (fa, fb) = factors(mode, sa, da)
         r = sr * fa + dr * fb

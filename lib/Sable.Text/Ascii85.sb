@@ -1,0 +1,208 @@
+module Sable.Text
+
+/// ASCII base-85 as PDF has it (ISO 32000-1 §7.4.3, `/ASCII85Decode`), and
+/// PostScript before it: four bytes, as one number, are five digits from
+/// `!` to `u`, the most significant first; a group of four zero bytes is
+/// `z`; a last group of one to three bytes is two to four digits; and `~>`
+/// ends the data. Encoding writes no line breaks, and not the `<~` that
+/// Adobe's PostScript puts before; decoding takes it, ignores white space,
+/// and stops at `~>`, or at the end of the text where there is none.
+///
+/// ```sable
+/// let bytes = "Man is".utf8Bytes()
+/// assert(Ascii85.encode(bytes) == "9jqo^Bla~>")
+/// assert(try! Ascii85.decode("9jqo^ Bla\n~>") == bytes)
+/// assert(try! Ascii85.decode("<~9jqo^Bla~>") == bytes)
+/// assert(Ascii85.encode([0, 0, 0, 0, 0]) == "z!!~>")
+/// ```
+public struct Ascii85 {
+    private init() { }
+
+    /// The bytes as ASCII85 digits, then `~>`.
+    ///
+    /// ```sable
+    /// assert(Ascii85.encode([]) == "~>")
+    /// assert(Ascii85.encode([0xFF, 0xFF, 0xFF, 0xFF]) == "s8W-!~>")
+    /// ```
+    public static fn encode(_ bytes: U8[:]) -> String {
+        let most = Ascii85.encodedLength(bytes.count)
+        var text = U8[>..](repeating: 0, count: most)
+        text.removeLast(most - Ascii85.writeEncoded(bytes, to: &text, at: 0))
+        return asciiText(text)
+    }
+
+    /// The bytes' ASCII85 digits and `~>` written at the end of the buffer,
+    /// as ASCII bytes, with no String made.
+    ///
+    /// ```sable
+    /// var buffer = ByteBuffer()
+    /// Ascii85.encode([0, 0, 0, 0], into: &buffer)
+    /// assert(buffer.bytes == "z~>".utf8Bytes())
+    /// ```
+    public static fn encode(_ bytes: U8[:], into buffer: inout ByteBuffer) {
+        buffer.write(reserving: Ascii85.encodedLength(bytes.count)) { text, start in
+            return Ascii85.writeEncoded(bytes, to: &text, at: start)
+        }
+    }
+
+    /// The bytes ASCII85 text encodes: DecodeError, saying where, at a
+    /// character that is neither a digit, `z`, white space nor the `~>` that
+    /// ends the data; at a `z` inside a group; at a group worth more than four
+    /// bytes hold; or at a last group of one digit.
+    ///
+    /// ```sable
+    /// assert(try! Ascii85.decode("z!!") == [0, 0, 0, 0, 0])
+    /// do {
+    ///     _ = try Ascii85.decode("9jqo^B~>")
+    /// } catch {
+    ///     assert(error == .InvalidLength(at: 5))
+    /// }
+    /// ```
+    public static fn decode<S: StringProtocol>(_ text: S) throws(DecodeError) -> U8[>..] {
+        return try Ascii85.decode(bytes: textBytes(text))
+    }
+
+    /// The bytes that ASCII85 digits, as ASCII bytes, encode: what a PDF
+    /// stream's `/ASCII85Decode` holds.
+    ///
+    /// ```sable
+    /// assert(try! Ascii85.decode(bytes: "9`~>".utf8Bytes()) == [0x4D])
+    /// do {
+    ///     _ = try Ascii85.decode(bytes: "!!z!!".utf8Bytes())
+    /// } catch {
+    ///     assert(error == .InvalidCharacter(at: 2, byte: 0x7A))
+    /// }
+    /// ```
+    public static fn decode(bytes text: U8[:]) throws(DecodeError) -> U8[>..] {
+        let count = text.count
+        var bytes: U8[>..] = []
+        bytes.reserveCapacity(count / 5 * 4 + 4)
+        var at = 0
+        // Adobe's start, after any white space.
+        while at < count && isPdfWhiteSpace(text[at]) {
+            at += 1
+        }
+
+        if at + 1 < count && text[at] == 0x3C && text[at + 1] == 0x7E {
+            at += 2
+        }
+
+        var value: U64 = 0
+        var digits = 0
+        var groupStart = 0
+        while at < count {
+            let c = text[at]
+            if c >= 0x21 && c <= 0x75 {
+                if digits == 0 {
+                    groupStart = at
+                }
+
+                value = value &* 85 &+ U64(c &- 0x21)
+                digits += 1
+                if digits == 5 {
+                    if value > 0xFFFF_FFFF {
+                        throw DecodeError.GroupOverflow(at: groupStart)
+                    }
+
+                    bytes.append(U8(value >> 24))
+                    bytes.append(U8(value >> 16 & 0xFF))
+                    bytes.append(U8(value >> 8 & 0xFF))
+                    bytes.append(U8(value & 0xFF))
+                    value = 0
+                    digits = 0
+                }
+            } else if c == 0x7A && digits == 0 {
+                bytes.append(repeating: 0, count: 4)
+            } else if c == 0x7E && at + 1 < count && text[at + 1] == 0x3E {
+                break
+            } else if !isPdfWhiteSpace(c) {
+                throw DecodeError.InvalidCharacter(at: at, byte: c)
+            }
+
+            at += 1
+        }
+
+        if digits == 1 {
+            throw DecodeError.InvalidLength(at: groupStart)
+        }
+
+        if digits > 1 {
+            // The digits taken as followed by the greatest, 'u': what the
+            // encoder's zeros, cut off, round down from.
+            var k = digits
+            while k < 5 {
+                value = value * 85 + 84
+                k += 1
+            }
+
+            if value > 0xFFFF_FFFF {
+                throw DecodeError.GroupOverflow(at: groupStart)
+            }
+
+            var shift: U64 = 24
+            for _ in 0..<digits - 1 {
+                bytes.append(U8(value >> shift & 0xFF))
+                shift -= 8
+            }
+        }
+
+        return bytes
+    }
+
+    // The most characters so many bytes are encoded as: five a group, and
+    // the end-of-data marker.
+    static fn encodedLength(_ count: Int) -> Int {
+        return (count + 3) / 4 * 5 + 2
+    }
+
+    // The digits of the bytes and "~>" written in place from 'start': how
+    // many.
+    static fn writeEncoded(_ bytes: U8[:], to text: inout U8[>..], at start: Int) -> Int {
+        let count = bytes.count
+        var i = 0
+        var j = start
+        while i < count {
+            let taken = count - i < 4 ? count - i : 4
+            var value: U32 = 0
+            if taken == 4 {
+                value = bytes.readU32(at: i, endian: .Big)
+            } else {
+                for k in 0..<4 {
+                    value = value << 8 | (k < taken ? U32(bytes[i + k]) : 0)
+                }
+            }
+
+            if value == 0 && taken == 4 {
+                text[j] = 0x7A
+                j += 1
+            } else {
+                // All five digits, the last first; a last group of fewer
+                // bytes keeps one more digit than it has bytes.
+                var rest = value
+                var k = 4
+                while k >= 0 {
+                    if k <= taken {
+                        text[j + k] = U8(rest % 85) + 0x21
+                    }
+
+                    rest /= 85
+                    k -= 1
+                }
+
+                j += taken + 1
+            }
+
+            i += taken
+        }
+
+        text[j] = 0x7E
+        text[j + 1] = 0x3E
+        return j + 2 - start
+    }
+}
+
+// PDF's white space (ISO 32000-1 §7.2.2): NUL, tab, line feed, form feed,
+// carriage return and space.
+fn isPdfWhiteSpace(_ c: U8) -> Bool {
+    return c == 0x20 || c == 0x0A || c == 0x0D || c == 0x09 || c == 0x0C || c == 0x00
+}

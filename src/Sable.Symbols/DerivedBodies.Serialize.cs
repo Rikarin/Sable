@@ -12,7 +12,8 @@ namespace Sable.Symbols;
 /// </summary>
 /// <remarks>
 ///     A struct is an object of its fields, under their keys (<see cref="SerializeOptions" />);
-///     an enum, its case's name. A union's case is tagged as the type asks: by
+///     an enum, its case's name; a <c>@flags</c> enum, the integer it is,
+///     any set of its bits read back. A union's case is tagged as the type asks: by
 ///     default as <c>{"Case": payload}</c>, a case that carries nothing as its
 ///     bare name; untagged, it is the payload alone, or null, read back as the
 ///     first case it decodes as. Nothing here knows the format: the members are
@@ -85,6 +86,10 @@ internal sealed partial class DerivedBodies {
 
     List<BoundStatement>? Encode(NamedTypeSymbol type, NamedTypeSymbol self) {
         var options = SerializeOptions.Of(type);
+        if (type.IsFlags) {
+            return [EncodeValue(Raw(type, new BoundSelfAccess(_at, self)))];
+        }
+
         if (type.TypeKind == TypeKind.Enum) {
             var arms = type.Members.OfType<EnumCaseSymbol>()
                 .Select(c => new BoundMatchArm(
@@ -178,6 +183,12 @@ internal sealed partial class DerivedBodies {
         var substitution = TypeSubstitution.For(self);
         BoundExpression CaseName() => Try(Call(DecoderParameter(), Decoder, "caseName"));
         BoundExpression CasePayload() => Call(DecoderParameter(), Decoder, "casePayload");
+
+        // Any set of the bits is a value of a '@flags' enum's.
+        if (type.IsFlags) {
+            return [new BoundReturn(_at, new BoundConversion(_at, self, DecodeValue(compilation.EnumRawType(type), DecoderParameter()), ConversionKind.Explicit))];
+        }
+
         if (type.TypeKind == TypeKind.Enum) {
             var arms = type.Members.OfType<EnumCaseSymbol>()
                 .Select(c => new BoundMatchArm(
@@ -351,6 +362,10 @@ internal sealed partial class DerivedBodies {
         var options = SerializeOptions.Of(type);
         var substitution = TypeSubstitution.For(self);
         var generic = Literal(type.IsGenericDefinition);
+        if (type.IsFlags) {
+            return [DescribeType(compilation.EnumRawType(type))];
+        }
+
         if (type.TypeKind == TypeKind.Enum) {
             var names = type.Members.OfType<EnumCaseSymbol>().Select(c => Literal(options.MemberOf(c, c.Name).Key)).ToImmutableArray();
             return [Say("describeEnum", Literal(type.Name), new BoundArray(_at, new ArrayTypeSymbol(core.String, ArrayKind.Grow), names))];

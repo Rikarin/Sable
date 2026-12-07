@@ -14,9 +14,10 @@ sable init                         scaffold in the current directory
 sable build [--release] [--target] compile
 sable run [-- args...]             build and execute
 sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  run @test functions and doc examples
+sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json f]  run @bench functions; compare with a baseline, a commit or another build
 sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimise
-sable check                        type-check only, no codegen (fast)
+sable check [--deny-warnings]      type-check and lint, no codegen (fast)
 sable fix [--check]                apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
 sable doc [--open] [--json]        generate documentation + symbol graph
@@ -39,7 +40,7 @@ sable lsp                          language server (stdio)
 sable explain <S1234>              print the full documentation for a diagnostic
 sable diag <counters|trace|heap> <pid>  a running program's counters, events and heap (§6.4, "Runtime diagnostics")
 sable dump <layer> <file>          a layer's output as text — tree, diagnostics, interface, SIL, IR — for comparing compilers (#496)
-sable toolchain <install|list|pin>  manage toolchain versions
+sable toolchain <install|list|default|pin|uninstall>  manage toolchain versions
 sable target <add|list|remove>     provide another machine's C library (§5.2.14)
 sable completions <bash|zsh|fish>  print a shell completion script
 sable help <command>               a command's arguments, as <command> --help
@@ -52,6 +53,19 @@ object a line on standard output — `severity`, `code`, `message`, `file`,
 `line`, `column`, `rendered` — for editors and CI), `-j <n>` and
 `--offline`; and `sable -V` prints the version. None of them changes what a
 build produces.
+
+`sable check`, `sable build` and `sable test` also take `--deny-warnings`
+(#580), as `rustc -D warnings` and `dotnet build -warnaserror` do: any
+warning the command reports — a lint's at the `warn` level, the compiler's
+(`#warning`, unreachable code), a manifest's, a generator's — makes it exit
+with status 1, after `error: N warnings, and --deny-warnings makes any
+warning an error`. The warnings are still written as warnings, and nothing
+else about the build changes; `sable test` runs no test then. Only `sable
+check` runs the lints, so a lint alone fails `check`, not `build`; the
+`[lints]` table makes a lint an error everywhere it runs. A build that
+reuses what it compiled says that unit's warnings again — kept beside its
+object, and with the build's record — so a second build is denied as the
+first was.
 
 `sable test` of a package builds its executables first, as `sable build`
 does and incrementally (`target/dev/`, or `target/release/` with
@@ -124,7 +138,13 @@ reader passes over what it does not know. What a test attaches
 
 A run's property tests have the same cases each time, so that it fails for what
 was changed and not by chance. `--seed <n>`, or SABLE_TEST_SEED, makes them of
-another seed, as a failure gives it; `random` chooses one. `--bless`,
+another seed, as a failure gives it; `random` chooses one. `--cases-scale <f>`,
+or SABLE_TEST_CASES_SCALE, multiplies every property test's cases by f,
+rounded up and at least one: a nightly run's many more, from the same tests.
+The run's header says both (`running 12 tests (seed 1, cases scale 15)`), and
+a failure gives both to make its case again. SABLE_TEST_TRACE_CASES=1 says
+each case on standard error before it runs, for one that hangs or ends the
+process. `--bless`,
 or SABLE_UPDATE_SNAPSHOTS=1, writes the snapshots the tests compare with. The
 editor's Test Explorer shows each suite, its tests, and each case under its
 function, with their tags and why one is skipped. What a test is
@@ -315,7 +335,8 @@ clang lays it out, which a probe asks: as any struct (SDL 3's `pack(8)` on
 Windows), `@packed` or `@align(n)`, or left out where it is none of those. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
 `static const` values of a `…Flags` typedef), a typedef of a pointer to a
 struct C never defines a handle type of its own (and a typedef of one an
-alias), structs chained by `sType`/`pNext`, OpenXR's `type`/`next` or
+alias), a typedef of a number an alias of it (`typedef uint32_t VkBool32` is
+`alias VkBool32 = U32`), structs chained by `sType`/`pNext`, OpenXR's `type`/`next` or
 WebGPU's `nextInChain` `Chainable`, and each `…Get<Handle>ProcAddr` loads a
 table of that handle's functions, whether it returns the function or gives
 it through a pointer (OpenXR's `xrGetInstanceProcAddr`). An interface table, JNI's — a typedef `T` of a pointer to a struct
@@ -337,6 +358,11 @@ a constant of its type. A struct or union declared in a field
 (`union { ... } data`) is a type of its own, `<Struct>_<field>`.
 `--bind-from <dir>` binds too what the headers include from a directory, so
 that an umbrella of nothing but includes (SDL's `SDL.h`) binds its library;
+`--import <Module>=<dir>` says that what they include from a directory is
+another module's, which binds it: a type of it is that module's, by the name
+its binding gives it, and the binding imports the module and declares none
+of it again (`openxr_platform.h`, with `--import Vulkan=<include>/vulkan`,
+takes `Vulkan.VkInstance`; without it, `RawPtr<VkInstance_T>` of its own);
 `--dynamic <Table>`, for a library opened as the program runs, writes no
 `@extern` function but a struct `Table` of every function, looked up in a
 `DynamicLibrary` as it is made, or by a context's loader of a name alone
@@ -407,10 +433,22 @@ toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded
 from the GitHub release of that version for this platform and checked
 against its `SHA256SUMS` (or from `$SABLE_RELEASES`, a URL or a directory
 laid out the same way), or from a build (`--from <directory or archive>`);
-`tools/release/install.sh` does the same from a shell, and `pin`
-writes `sable-toolchain` at the workspace root, after which the `sable` on
-the path hands every command there to the pinned toolchain — or stops,
-naming how to install it.
+`tools/release/install.sh` does the same from a shell, and
+`tools/release/install.ps1` from PowerShell on Windows, which has the
+installed `sable` write its default. `default <version>`
+makes an installed toolchain the one `$SABLE_HOME/bin/sable` runs (with no
+version it prints it, and `list` marks it): on macOS and Linux that is a link
+to `../toolchains/<version>/sable`, written beside the old one and moved over
+it as `install.sh` writes it, so an interrupted switch leaves the old one. On
+Windows, where a link needs developer mode or an administrator, it is
+`bin\sable.cmd`, a script that never changes and runs the toolchain
+`$SABLE_HOME\default-toolchain` names, a file replaced the same way.
+`uninstall` refuses the default, which would leave `bin/sable` running
+nothing. `pin` writes `sable-toolchain` at the workspace root, after which
+the `sable` on the path hands every command there to the pinned toolchain —
+or stops, naming how to install it. A version that is not installed is an
+error naming `sable toolchain install <version>`, for `default` as for a
+pin.
 
 Design rules:
 - **No global state that changes the result of a build.** No environment
@@ -911,9 +949,12 @@ another minimum compiles anew.
 
 ### 5.2.13 Phones: iOS and Android
 
-Three targets are phones' (#316): `aarch64-apple-ios` (a device),
-`arm64-apple-ios-simulator` (the simulator on an Apple-silicon Mac) and
-`aarch64-linux-android`. `#if os(ios)` and `#if os(android)` are their
+Four targets are phones' (#316): `aarch64-apple-ios` (a device),
+`arm64-apple-ios-simulator` (the simulator on an Apple-silicon Mac),
+`aarch64-linux-android` (a device) and `x86_64-linux-android` (the
+emulator on an x86-64 host, whose hardware virtualisation runs an x86_64
+system image at its own speed; iOS's simulator is arm64 alone).
+`#if os(ios)` and `#if os(android)` are their
 own, as Swift has them: Android is not `os(linux)` nor iOS `os(macos)`,
 and the library's tests of those that hold for both say so
 (`#if os(linux) || os(android)`). `NativeTarget.Family` is what each builds
@@ -964,7 +1005,9 @@ directories named) run the program where it runs (`DeviceRun`):
 - Android: the executable is pushed to `/data/local/tmp` and run by `adb
   shell`, whose status is the program's, on `ANDROID_SERIAL` or the first
   device adb lists — an emulator booted with `emulator -avd <name>
-  -no-window`.
+  -no-window`. A device that does not run the target's ABI
+  (`ro.product.cpu.abilist`: `arm64-v8a`, `x86_64`) is said, with the
+  target that it does run.
 - WASI (not a phone, but run as one is): the module is run by wasmtime
   (`WASMTIME`, or on the path) with this directory (`--dir=.`), the network
   and name lookups (`-S inherit-network=y,allow-ip-name-lookup=y`), and
@@ -985,29 +1028,33 @@ has no Java of its own; its `ANativeActivity_onCreate` starts the runtime
 `main` on a thread of its own, finishing the activity when it returns,
 with standard output to logcat. Packaged by the SDK's build-tools —
 `aapt2 link` with the manifest and `android.jar`, the library under
-`lib/arm64-v8a/`, `zipalign`, `apksigner` with a debug key — and installed
-with `adb install`, started with `am start -W`; an AAB is `bundletool`'s.
-`tools/android/apk.sh <file.sb>` is that plan by hand, until the compiler
-does it: the file exports `sable_app_main`, which
-`tools/android/native_activity.c` runs; it made an APK that ran on the
-API 36.1 emulator. A JNI entry (`JNI_OnLoad`, `Java_<class>_<method>`) is for an app that has
-Java of its own and calls into Sable, the same library with more exports.
+`lib/<abi>/` (`arm64-v8a`, `x86_64`), `zipalign`, `apksigner` with a
+debug key — and installed with `adb install`, started with `am start -W`;
+an AAB is `bundletool`'s. `tools/android/apk.sh <file.sb>` is that plan by
+hand, until the compiler does it: the file exports `sable_app_main`, which
+`tools/android/native_activity.c` runs (`tools/android/hello.sb` is one),
+built for the ABI the device says it runs and against its API level's
+platform (an app built against a preview platform installs on that preview
+alone); its status is the app's. A JNI entry (`JNI_OnLoad`,
+`Java_<class>_<method>`) is for an app that has Java of its own and calls
+into Sable, the same library with more exports.
 
 *CI.* iOS needs a macOS runner with Xcode and an iOS simulator runtime,
 which GitHub's macOS images have: ci.yml's `ios` job boots one, runs
 MobileTests with `SABLE_MOBILE_TESTS=ios` (they fail rather than pass
 without a simulator) and `sable test tests/lib/Sable.Core --target
-arm64-apple-ios-simulator`. Android needs an arm64 emulator, which needs an
-arm64 host with hardware virtualisation: GitHub's x86-64 Linux runners have
-KVM, but run x86-64 system images only, and its arm64 macOS runners have no
-nested virtualisation. So ci.yml's `android` job builds — the runtime with
-the image's NDK, MobileTests' parts that need no device, a program — and
-runs nothing. Running there needs a self-hosted Apple-silicon runner with
-the SDK's command-line tools, the NDK r30, the emulator and an arm64 system
-image (`avdmanager create avd`, `emulator -avd <name> -no-window -no-audio
--gpu swiftshader_indirect`, `adb wait-for-device`), then
-`SABLE_MOBILE_TESTS=android`; or an `x86_64-linux-android` target, which
-the compiler does not build for yet, run on KVM.
+arm64-apple-ios-simulator`. An arm64 Android emulator needs an arm64 host
+with hardware virtualisation, which no hosted runner gives (the arm64 macOS
+runners have no nested virtualisation); GitHub's x86-64 Linux runners have
+KVM, which runs an x86_64 system image. So ci.yml's `android` job installs
+the emulator and an x86_64 image with the SDK's `sdkmanager`, makes a
+device with `avdmanager create avd`, boots it (`emulator -avd <name>
+-no-window -no-audio -gpu swiftshader_indirect`, then `adb wait-for-device`
+and `sys.boot_completed`), and runs MobileTests with
+`SABLE_MOBILE_TESTS=android`, `sable test tests/lib/Sable.Core --target
+x86_64-linux-android`, Sable.Math.Geometry's exact predicate and Delaunay
+tests (#320) and `tools/android/apk.sh`'s app there, with the
+image's NDK. `aarch64-linux-android` is built there, not run.
 
 ### 5.2.14 Sysroots: another machine's C library
 
@@ -1218,6 +1265,104 @@ compiler's (SableLang/Platform#13, #14, #16); a `wasm32-unknown-unknown`
 module without wasi-libc, whose runtime would need a C library of its own;
 and a JavaScript string or object crossing, which would need the
 component model or a loader that copies.
+
+### 5.2.17 Tests a change reaches: `sable test --affected`
+
+`sable test --affected <base>` runs only the tests that a change since
+`<base>` can reach (#629). Its use is a pull request's CI, whose runners
+start empty, so that a cache of results would not help: the tests are chosen
+from the change against the base branch, as Nx's `nx affected` chooses
+projects. Master and the nightly jobs still run everything, and catch what a
+selection misses.
+
+*The change* is what differs from the merge base of `HEAD` and `<base>`: the
+commits since, staged and unstaged edits, and new files git does not ignore.
+A rename is both of its paths, and a file deleted is the module it declared
+at the base. With no merge base (a shallow checkout: CI fetches with
+`fetch-depth: 0`) every test is selected, and the command says why.
+
+*Units.* Each changed file maps to the unit it is part of:
+
+- a module of a package's library, by the module its files under `src/`
+  declare; in a package of many (`modules:`, the standard library's), every
+  file under the module's directory, its generators' among them, so that a
+  change to a generator reaches every unit that uses its module;
+- an executable, which a package's tests may run, so its change selects
+  every test module of the package;
+- a test module: the files under `tests/` that declare it, all built into
+  the package's harness;
+- a test program of its own, a directory `[tests] programs` names: built and
+  run apart (`sable test <directory>`), every file under it its own.
+
+A unit depends on those declaring a module it imports or names in full
+(`UnitGraph.Direct`, as an incremental build finds them, §5.4), across a
+workspace's members too. Every library module is seen by every unit; a test
+module by the other test modules of its package; a program by nothing but
+itself. The units a change touches, and every unit that depends on one of
+them, directly or through others, are affected, by the whole of what they
+depend on and not by its interface: a change to a body changes behaviour,
+and inlining and specialisation carry bodies from one unit into another.
+
+*What runs.* The test modules and programs affected, and the library modules
+affected that declare `@test`s; with `--doc`, the doc examples of the
+library modules affected too. A package's are run in its harness, under a
+`--filter` of their files' names (put together with one given); a program,
+or a module of a package of many, by its directory. Nothing else is built.
+A harness all of whose tests are selected runs with no filter of files;
+otherwise the filter names the files selected or, shorter, excludes those
+not, and one still too long for a command line (Windows takes 32,767
+characters) gives way to running the whole harness.
+
+*What imports do not show* is declared in the manifest:
+
+```sable
+let manifest = Package {
+    name: "parser",
+    version: "0.1.0",
+    tests: TestSelection {
+        // A change to these selects every test.
+        inputs: [".github/workflows/", "../shared/schema.json"],
+        // Each a test program of its own.
+        programs: ["examples/*"],
+        // What a test module reads as it runs: a change selects it alone.
+        data: ["GrammarTests": ["tests/grammars/"]],
+    },
+}
+```
+
+Each is a pattern as `include` takes, relative to the package, which may go
+up out of it first (`../`). The global inputs are, besides those declared,
+the package's manifest, the workspace's, the lock file and the toolchain's
+pin (`sable-toolchain`): the toolchain, the standard library with it, is one
+input of a user's package. A file under a package that maps to no unit and
+no declared input is listed as *unmapped*: never selected, never passed over
+in silence.
+
+*Systems.* A file whose whole body, after its module and imports, is one
+`#if os(a) || os(b)` without an `#else` is built for those systems alone, and
+what it reaches is selected on them alone.
+
+*Output.* With `--list`, the selection and, for each test, the changed file
+that reached it; with `--list --json`, one object for CI: `count`, the
+`platforms` the whole needs (`["all"]`, or the systems named), the `tests`
+(each `name`, `package`, `kind` — `tests`, `program` or `library` —
+`directory`, `reason` and `platforms`), the `changed` files, the `unmapped`
+ones, and `everything`, why every test was selected, or null. An empty
+selection succeeds and says so.
+
+*In this repository* `lib/package.sb` declares the standard library's
+selection, run in `lib/`: each directory of `tests/lib/` is a program, and
+the compiler and the runtime (`../src/`, `../runtime/`) are inputs of every
+test, until the compiler is written in Sable and is units of the graph
+(#496). `tools/affected-tests.py` takes the library's part of its plan from
+`sable test --affected --list --json`, and CI's doc-examples job runs only
+the doc examples a pull request reaches.
+
+*Not done yet* (#629): CI's test and CodeGen jobs, whose shards and systems
+are not yet built from the selection — the library's tests are run by C#
+test classes there; the lock file diffed by package rather than as a whole;
+the self-hosted compiler's units (#496), with the end-to-end set run only
+for a change code generation depends on.
 
 ### Deliberate departures from Cargo
 
@@ -2460,6 +2605,8 @@ the declarations but cannot read, write or run anything.
 - `sable check` runs the lint set. Lints are in three tiers: `error` (always
   fatal), `warn` (default on), `allow` (opt in). Configured per-package in
   `[lints]`, with `@allow(...)` / `@warn(...)` attributes for local override.
+  `sable check --deny-warnings` fails on a warning too, a lint's or the
+  compiler's (§5.1): what a CI job runs to keep a package free of them.
 - Third-party lints are packages that implement a `Lint` protocol against the
   `SemanticModel` API, loaded as plugins by `sable check`. This only works
   because the semantic layer was designed as a product in Phase 1.

@@ -108,8 +108,15 @@ or update to it, with:
 curl -fsSL https://github.com/Rikarin/Sable/releases/latest/download/install.sh | sh
 ```
 
-It installs into `~/.sable/toolchains/<version>` (set `SABLE_HOME` to move it),
-points `~/.sable/bin/sable` at it, and checks the download against the release's
+On Windows (x64), from PowerShell:
+
+```powershell
+irm https://github.com/Rikarin/Sable/releases/latest/download/install.ps1 | iex
+```
+
+It installs into `~/.sable/toolchains/<version>` (`%USERPROFILE%\.sable` on
+Windows; set `SABLE_HOME` to move it), points `~/.sable/bin/sable` at it
+(`bin\sable.cmd` on Windows), and checks the download against the release's
 `SHA256SUMS`. Add `~/.sable/bin` to your `PATH`, then:
 
 ```bash
@@ -118,9 +125,12 @@ sable --version
 
 Sable compiles through `clang`, which it does not install: on macOS run
 `xcode-select --install`; on Linux install `clang` and `lld` with your package
-manager. You need `lldb` only for `sable debug`. `sable toolchain install
-<version>` installs other versions beside it, and `sable toolchain pin` picks one
-for a workspace.
+manager; on Windows install LLVM (`winget install LLVM.LLVM`) and Visual
+Studio's C++ build tools, whose Windows SDK and C runtime clang links with. You need `lldb` (or `gdb`, on Linux) only for `sable debug`. `sable
+toolchain install <version>` installs other versions beside it, `sable
+toolchain default <version>` makes one the default (the one
+`~/.sable/bin/sable` runs), and `sable toolchain pin` picks one for a
+workspace.
 
 The release is also a container image with clang included:
 
@@ -132,7 +142,7 @@ In GitHub Actions, the repository is an action that installs the toolchain your
 workspace pins (or the latest), puts `sable` on the path and caches builds:
 
 ```yaml
-- uses: Rikarin/Sable@v0.8.0
+- uses: Rikarin/Sable@v0.9.2
 - run: sable build
 ```
 
@@ -146,6 +156,12 @@ git clone https://github.com/Rikarin/Sable.git
 ```bash
 cd Sable && dotnet publish src/Sable.Driver -c Release -o ~/.sable/bin
 ```
+
+or, to keep it beside released toolchains, publish it elsewhere and install
+that build as a toolchain with `sable toolchain install <version> --from
+<directory>` and `sable toolchain default <version>`. On Windows the default
+is `~/.sable/bin/sable.cmd`, which runs the toolchain
+`~/.sable/default-toolchain` names.
 
 ### Your first program
 
@@ -212,7 +228,7 @@ features, build profiles and build scripts are all described in
 | `sable fmt` | format source; there are no options, by design |
 | `sable lint`, `sable fix` | run the lints, at the levels your manifest sets; apply their fixes |
 | `sable doc` | generate documentation |
-| `sable debug` | build with debug info and run under lldb, with Sable-aware formatters |
+| `sable debug` | build with debug info and run under lldb (or gdb with `--gdb`), with Sable-aware formatters |
 | `sable repl` | an interactive session |
 | `sable add`, `remove`, `update`, `tree`, `vendor` | manage dependencies |
 | `sable publish`, `yank`, `search`, `install` | work with a registry |

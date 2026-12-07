@@ -770,6 +770,25 @@ public sealed class IfExpressionSyntax : ExpressionSyntax
     public override void Accept(SyntaxVisitor visitor) => visitor.VisitIfExpression(this);
 }
 
+/// <summary>`unsafe { ... }` where a value is wanted: the block's last line is its value.</summary>
+public sealed class UnsafeExpressionSyntax : ExpressionSyntax
+{
+    private UnsafeStatementSyntax? _statement;
+
+    internal UnsafeExpressionSyntax(GreenNode green, SyntaxNode? parent, int position)
+        : base(green, parent, position) { }
+
+    public UnsafeStatementSyntax Statement => GetRed(ref _statement, 0);
+
+    internal override SyntaxNode? GetNodeSlot(int index) => index switch
+    {
+        0 => Statement,
+        _ => null,
+    };
+
+    public override void Accept(SyntaxVisitor visitor) => visitor.VisitUnsafeExpression(this);
+}
+
 /// <summary>`throw e` where a value is wanted, `case .Gap =&gt; throw e` or `x ?? throw e`: it never gives one, so its type is Never.</summary>
 public sealed class ThrowExpressionSyntax : ExpressionSyntax
 {
@@ -3694,6 +3713,7 @@ public abstract class SyntaxVisitor
     public virtual void VisitImplicitMemberAccessExpression(ImplicitMemberAccessExpressionSyntax node) => DefaultVisit(node);
     public virtual void VisitInvocationExpression(InvocationExpressionSyntax node) => DefaultVisit(node);
     public virtual void VisitIfExpression(IfExpressionSyntax node) => DefaultVisit(node);
+    public virtual void VisitUnsafeExpression(UnsafeExpressionSyntax node) => DefaultVisit(node);
     public virtual void VisitThrowExpression(ThrowExpressionSyntax node) => DefaultVisit(node);
     public virtual void VisitLabeledClosure(LabeledClosureSyntax node) => DefaultVisit(node);
     public virtual void VisitArgumentList(ArgumentListSyntax node) => DefaultVisit(node);

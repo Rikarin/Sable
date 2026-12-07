@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Sable.CodeGen;
 using Sable.SIL;
 using Sable.Symbols;
@@ -224,7 +225,11 @@ public sealed record BuildSettings(string Profile, bool Optimise, string? DebugD
 public sealed record BuildOutcome(bool Succeeded, IReadOnlyList<string> Errors, string Kind, int Compiled, int Reused) {
     public static BuildOutcome Failed(IReadOnlyList<string> errors) => new(false, errors, "failed", 0, 0);
 
-    /// <summary>The front end's warnings about the files it checked: none when nothing was compiled again.</summary>
+    /// <summary>
+    ///     The front end's warnings about the program's own files: those found
+    ///     now, and a unit's kept from when it was compiled, so that a build
+    ///     that reused it says them again (as <c>--deny-warnings</c> needs, #580).
+    /// </summary>
     public IReadOnlyList<string> Warnings { get; init; } = [];
 
     /// <summary>
@@ -328,8 +333,8 @@ public static class IncrementalBuild {
 
         var buildKey = Hash(settingsKey + "\n" + string.Join("\n", units.Select((u, i) => $"{u.Name}:{string.Join(",", fileHashes[i])}")));
         var record = Path.Combine(cacheDirectory, "builds", Sanitise(Path.GetFileName(executable)) + ".txt");
-        if (IsFresh(record, buildKey, executable)) {
-            return new(true, [], "fresh", 0, units.Count + 1);
+        if (IsFresh(record, buildKey, executable) is { } kept) {
+            return new(true, [], "fresh", 0, units.Count + 1) { Warnings = kept };
         }
 
         // ---- Parse, for the target ------------------------------------------
@@ -372,7 +377,7 @@ public static class IncrementalBuild {
 
         if (outcome.Succeeded) {
             using var _ = BuildTimings.Of(timings, "record");
-            Record(record, buildKey, executable);
+            Record(record, buildKey, executable, outcome.Warnings);
         }
 
         return outcome;
@@ -493,29 +498,39 @@ public static class IncrementalBuild {
     // An unchanged build
     // =======================================================================
 
-    static bool IsFresh(string record, string buildKey, string executable) {
+    /// <summary>The warnings the build that left <paramref name="executable" /> as it is reported, or null when it must be built again.</summary>
+    static IReadOnlyList<string>? IsFresh(string record, string buildKey, string executable) {
         if (!File.Exists(record) || !File.Exists(executable)) {
-            return false;
+            return null;
         }
 
         var lines = File.ReadAllLines(record);
-        if (lines is not [var key, var length, var written, var hash] || key != buildKey) {
-            return false;
+        if (lines is not [var key, var length, var written, var hash, var warned] || key != buildKey || ReadWarnings(warned) is not { } warnings) {
+            return null;
         }
 
         // The executable as it was left: its size and time, or failing those its content.
         var info = new FileInfo(executable);
         if (info.Length.ToString() == length && info.LastWriteTimeUtc.Ticks.ToString() == written) {
-            return true;
+            return warnings;
         }
 
-        return info.Length.ToString() == length && HashFile(executable) == hash;
+        return info.Length.ToString() == length && HashFile(executable) == hash ? warnings : null;
     }
 
-    static void Record(string record, string buildKey, string executable) {
+    static void Record(string record, string buildKey, string executable, IReadOnlyList<string> warnings) {
         Directory.CreateDirectory(Path.GetDirectoryName(record)!);
         var info = new FileInfo(executable);
-        File.WriteAllLines(record, [buildKey, info.Length.ToString(), info.LastWriteTimeUtc.Ticks.ToString(), HashFile(executable)]);
+        File.WriteAllLines(record, [buildKey, info.Length.ToString(), info.LastWriteTimeUtc.Ticks.ToString(), HashFile(executable), JsonSerializer.Serialize(warnings)]);
+    }
+
+    /// <summary>Warnings kept as a JSON array of strings, one line; null for anything else.</summary>
+    static IReadOnlyList<string>? ReadWarnings(string kept) {
+        try {
+            return JsonSerializer.Deserialize<string[]>(kept);
+        } catch (JsonException) {
+            return null;
+        }
     }
 
     // =======================================================================
@@ -566,6 +581,9 @@ public static class IncrementalBuild {
         ///     with its hash then (SilUnit.ReadForOrder, #522).
         /// </summary>
         public string ReadsPath => Path.ChangeExtension(ObjectPath, ".reads");
+
+        /// <summary>For a unit of the program's own, beside its object: the warnings about its files, as a JSON array.</summary>
+        public string WarningsPath => Path.ChangeExtension(ObjectPath, ".warnings");
 
         /// <summary>For a library's unit, where its object, archive and records are.</summary>
         public LibraryUnit? Library { get; set; }
@@ -659,7 +677,8 @@ public static class IncrementalBuild {
                 return new UnitFacts(
                     declared.Select(static d => d.Module).OfType<string>().ToHashSet(StringComparer.Ordinal),
                     declared.SelectMany(static d => d.Imports).ToHashSet(StringComparer.Ordinal),
-                    faces[i].SelectMany(static f => f.References).ToHashSet(StringComparer.Ordinal));
+                    faces[i].SelectMany(static f => f.References).ToHashSet(StringComparer.Ordinal),
+                    declared.SelectMany(static d => d.Aliased).ToHashSet(StringComparer.Ordinal));
             }).ToList();
             var dependencies = UnitGraph.Dependencies(facts);
             var unitInterfaces = own.Select((u, i) => Hash(string.Join("\n", u.Trees.Select((t, j) => t.Text.FileName + "=" + faces[i][j].Fingerprint)))).ToList();
@@ -712,7 +731,8 @@ public static class IncrementalBuild {
             } else {
                 unit.ObjectPath = Path.Combine(objects, unit.Key + ".o");
                 unit.AbiPath = Path.ChangeExtension(unit.ObjectPath, ".abi");
-                unit.Cached = File.Exists(unit.ObjectPath) && File.Exists(unit.AbiPath);
+                // Its warnings too, which a build that reuses it says again.
+                unit.Cached = File.Exists(unit.ObjectPath) && File.Exists(unit.AbiPath) && File.Exists(unit.WarningsPath);
             }
         }
 
@@ -760,7 +780,7 @@ public static class IncrementalBuild {
         var compiling = new List<(Unit Unit, Task<NativeBuildResult> Task)>();
         // '-j' bounds how many clang processes run at once.
         var throttle = new SemaphoreSlim(GlobalOptions.Current.Parallelism);
-        List<string> warnings = [];
+        var warnings = UnitWarnings(own, null);
         try {
             if (stale.Count > 0) {
                 Compilation compilation;
@@ -778,8 +798,9 @@ public static class IncrementalBuild {
                     errors = Diagnostics(compilation, program, checking, DiagnosticSeverity.Error);
 
                     // The program's own: the standard library's are not the program's to act on.
+                    // A unit of the workspace's is reused with those it had (UnitWarnings).
                     checking.IntersectWith(program);
-                    warnings = Diagnostics(compilation, program, checking, DiagnosticSeverity.Warning);
+                    warnings = UnitWarnings(own, unit => Diagnostics(compilation, program, [..unit.Trees.Where(checking.Contains)], DiagnosticSeverity.Warning));
                 }
 
                 if (errors.Count > 0) {
@@ -1368,6 +1389,7 @@ public static class IncrementalBuild {
         foreach (var marker in markers.OrderBy(static m => m.LastWriteTimeUtc).Take(markers.Length - limit)) {
             File.Delete(Path.ChangeExtension(marker.FullName, ".o"));
             File.Delete(Path.ChangeExtension(marker.FullName, ".reads"));
+            File.Delete(Path.ChangeExtension(marker.FullName, ".warnings"));
             marker.Delete();
         }
     }
@@ -1410,6 +1432,35 @@ public static class IncrementalBuild {
         }
 
         return null;
+    }
+
+    /// <summary>
+    ///     The warnings of the program's units, in its order: of a unit
+    ///     compiled again, what <paramref name="check" /> finds — kept beside
+    ///     its object, for a unit of the workspace's own — and of one reused,
+    ///     what was kept. A dependency's unit keeps none: its warnings are
+    ///     said as it is compiled, and its archive is every project's.
+    /// </summary>
+    static List<string> UnitWarnings(IReadOnlyList<Unit> own, Func<Unit, List<string>>? check) {
+        List<string> warnings = [];
+        foreach (var unit in own) {
+            if (!unit.Cached) {
+                if (check is null) {
+                    continue;
+                }
+
+                var found = check(unit);
+                if (!unit.IsLibrary) {
+                    File.WriteAllText(unit.WarningsPath, JsonSerializer.Serialize(found));
+                }
+
+                warnings.AddRange(found);
+            } else if (!unit.IsLibrary && File.Exists(unit.WarningsPath) && ReadWarnings(File.ReadAllText(unit.WarningsPath)) is { } kept) {
+                warnings.AddRange(kept);
+            }
+        }
+
+        return warnings;
     }
 
     /// <summary>

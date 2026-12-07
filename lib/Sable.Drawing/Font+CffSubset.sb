@@ -1,0 +1,616 @@
+module Sable.Drawing
+
+// A subset of a CFF font as a CID-keyed CFF (Adobe's Technical Note #5176,
+// and ISO 32000-2 9.9's CIDFontType0C): a Top DICT of its ROS (a name-keyed
+// font's made "Adobe" "Identity" 0), CIDCount and where the rest is; a
+// charset of each glyph's CID; an FDSelect and an FDArray of Font DICTs,
+// each with its Private DICT; and the kept glyphs' charstrings.
+//
+// Subroutines are inlined: each call is replaced by the subroutine's
+// charstring, without its return, so that the subset has neither global nor
+// local subroutines. It is larger than one whose subroutines were subset,
+// but it is simple, a glyph's charstring is all of it, and it removes the
+// one call a glyph cannot be read without (`seac`, below). A call's index
+// must be the number just before it, as every font's is; one computed by
+// the arithmetic operators is not inlined, and throws. Hints, hintmasks and
+// widths are copied as they are.
+//
+// A seac (an endchar of four operands: an accent drawn over a base, each
+// named by its StandardEncoding code) names glyphs a CID-keyed font cannot
+// find, so its glyph is drawn out: its outline written as a charstring of
+// moves, lines and curves, its width kept, its hints not.
+//
+// A DICT's numbers are written in the shortest of their encodings, a real
+// as packed BCD; an INDEX's offsets in as few bytes as fit. The offsets the
+// Top DICT and the Font DICTs hold are found by laying the table out until
+// they stop changing (twice, mostly), their operands as long as they need.
+
+extension Font {
+    /// The CID-keyed CFF table of the glyphs `order` lists (old ids, -1 for
+    /// one left empty, an endchar alone).
+    fn cffSubset(_ c: CffOutlines, _ order: Int[:], retained: Bool) throws(FontError) -> U8[>..] {
+        let base = c.base
+        let limit = c.limit
+        let names = try CffIndex(bytes, base + Int(bytes[base + 2]), limit)
+        let tops = try CffIndex(bytes, names.end, limit)
+        let (topStart, topEnd) = try tops.item(bytes, 0)
+        let top = try CffDict(bytes, topStart, topEnd)
+        let cidKeyed = c.ros != none
+        let charset: Int[>..] = cidKeyed ? try c.charsetValues(bytes) : []
+
+        // The charstrings, inlined.
+        var charStrings: U8[>..][>..] = []
+        var run = CharStringRun()
+        for g in order {
+            if g < 0 {
+                charStrings.append([14])
+                continue
+            }
+
+            let (start, end) = try c.charStrings.item(bytes, g)
+            var flat = CffFlattener()
+            let ended = try flat.inline(bytes, c.privateOf(g).subrs, c.globalSubrs, start, end, 0)
+            if !ended {
+                throw .Corrupt("glyph \(g)'s charstring without endchar")
+            }
+
+            if flat.seac {
+                if cidKeyed {
+                    throw .Corrupt("a seac in a CID-keyed font")
+                }
+
+                charStrings.append(try drawnOut(g, &run))
+            } else {
+                charStrings.append(flat.buffer)
+            }
+        }
+
+        // The strings: the ROS's.
+        var strings: U8[>..][>..] = []
+        var ros: F64[>..] = []
+        if let (registry, ordering, supplement) = c.ros {
+            for sid in [registry, ordering] {
+                if sid < 391 {
+                    ros.append(F64(sid))
+                } else {
+                    ros.append(F64(391 + strings.count))
+                    strings.append(cffStringBytes(c, sid, bytes))
+                }
+            }
+
+            ros.append(F64(supplement))
+        } else {
+            strings = ["Adobe".utf8.toArray(), "Identity".utf8.toArray()]
+            ros = [391, 392, 0]
+        }
+
+        // Each new glyph's CID, and Font DICT.
+        var cids: Int[>..] = []
+        var fds: Int[>..] = []
+        for (k, g) in order.enumerated() {
+            if cidKeyed {
+                let old = g >= 0 ? g : k
+                cids.append(charset[old])
+                fds.append(Int(c.fdSelect[old]))
+            } else {
+                // A converted font's CID is its glyph's new id.
+                cids.append(k)
+                fds.append(0)
+            }
+        }
+
+        // An empty glyph's Font DICT is the one before it, for fewer ranges.
+        for k in 1..<order.count {
+            if order[k] < 0 {
+                fds[k] = fds[k - 1]
+            }
+        }
+
+        // The Private DICTs, without their Subrs, and the Font DICTs'
+        // entries but Private and FontName.
+        var privates: U8[>..][>..] = []
+        var fontDicts: CffDict[>..] = []
+        var matrix: F64[>..]? = none
+        if cidKeyed {
+            let fdArrayAt = (try top.integers(1236, 1))![0]
+            let fonts = try CffIndex(bytes, base + fdArrayAt, limit)
+            for k in 0..<fonts.count {
+                let (a, b) = try fonts.item(bytes, k)
+                let fd = try CffDict(bytes, a, b)
+                fontDicts.append(fd)
+                privates.append(try privateBytes(fd, base, limit))
+            }
+        } else {
+            privates.append(try privateBytes(top, base, limit))
+            if c.fontMatrix != [0.001, 0, 0, 0.001, 0, 0] {
+                matrix = c.fontMatrix
+            }
+        }
+
+        // The charset (format 2) and FDSelect (format 3).
+        var charsetBytes: U8[>..] = [2]
+        var k = 1
+        while k < cids.count {
+            var left = 0
+            while k + left + 1 < cids.count && cids[k + left + 1] == cids[k] + left + 1 && left < 0xFFFF {
+                left += 1
+            }
+
+            fontPut16(&charsetBytes, cids[k])
+            fontPut16(&charsetBytes, left)
+            k += left + 1
+        }
+
+        var ranges: U8[>..] = []
+        var rangeCount = 0
+        for (g, fd) in fds.enumerated() {
+            if g == 0 || fd != fds[g - 1] {
+                fontPut16(&ranges, g)
+                ranges.append(U8(fd))
+                rangeCount += 1
+            }
+        }
+
+        var fdSelect: U8[>..] = [3]
+        fontPut16(&fdSelect, rangeCount)
+        fdSelect.append(contentsOf: ranges)
+        fontPut16(&fdSelect, order.count)
+
+        let (nameStart, nameEnd) = try names.item(bytes, 0)
+        let nameIndex = cffIndexBytes([U8[>..](bytes[nameStart..<nameEnd])])
+        let stringIndex = cffIndexBytes(strings)
+        let globalIndex = cffIndexBytes([])
+        let charStringIndex = cffIndexBytes(charStrings)
+        let cidCount = cidKeyed ? c.cidCount : order.count
+
+        // Laid out until the offsets stop changing.
+        var places = Int[>..](repeating: 0, count: 4 + privates.count)
+        var buffer: U8[>..] = []
+        for _ in 0..<8 {
+            var topDict = CffDictWriter()
+            topDict.entry(1230, ros)
+            for op in [5, 1201, 1202, 1203, 1204, 1205, 1208] {
+                if let (a, b) = top.find(op) {
+                    topDict.entry(op, top.operands[a..<b])
+                }
+            }
+
+            if cidKeyed {
+                if let (a, b) = top.find(1207) {
+                    topDict.entry(1207, top.operands[a..<b])
+                }
+            } else if let m = matrix {
+                topDict.entry(1207, m)
+            }
+
+            topDict.entry(1234, [F64(cidCount)])
+            topDict.entry(15, [F64(places[0])])
+            topDict.entry(1237, [F64(places[1])])
+            topDict.entry(17, [F64(places[2])])
+            topDict.entry(1236, [F64(places[3])])
+            let topIndex = cffIndexBytes([topDict.buffer])
+
+            var fdItems: U8[>..][>..] = []
+            for p in 0..<privates.count {
+                var fd = CffDictWriter()
+                if cidKeyed {
+                    let old = fontDicts[p]
+                    for e in 0..<old.operators.count {
+                        let op = old.operators[e]
+                        if op != 18 && op != 1238 {
+                            fd.entry(op, old.operands[old.starts[e]..<old.starts[e + 1]])
+                        }
+                    }
+                } else if matrix != none {
+                    fd.entry(1207, [1, 0, 0, 1, 0, 0])
+                }
+
+                fd.entry(18, [F64(privates[p].count), F64(places[4 + p])])
+                fdItems.append(fd.buffer)
+            }
+
+            let fdArray = cffIndexBytes(fdItems)
+            var now: Int[>..] = []
+            var at = 4 + nameIndex.count + topIndex.count + stringIndex.count + globalIndex.count
+            now.append(at)
+            at += charsetBytes.count
+            now.append(at)
+            at += fdSelect.count
+            now.append(at)
+            at += charStringIndex.count
+            now.append(at)
+            at += fdArray.count
+            for p in privates {
+                now.append(at)
+                at += p.count
+            }
+
+            if now == places {
+                buffer = [1, 0, 4, 4]
+                for part in [nameIndex, topIndex, stringIndex, globalIndex, charsetBytes, fdSelect, charStringIndex, fdArray] {
+                    buffer.append(contentsOf: part)
+                }
+
+                for p in privates {
+                    buffer.append(contentsOf: p)
+                }
+
+                return buffer
+            }
+
+            places = now
+        }
+
+        throw .Corrupt("a CFF whose offsets do not settle")
+    }
+
+    /// The Private DICT the DICT points at, written again without Subrs.
+    fn privateBytes(_ dict: CffDict, _ base: Int, _ limit: Int) throws(FontError) -> U8[>..] {
+        var writer = CffDictWriter()
+        guard let place = try dict.integers(18, 2) else { return writer.buffer }
+        let at = base + place[1]
+        if place[0] < 0 || place[1] < 0 || at > limit || place[0] > limit - at {
+            throw .Truncated
+        }
+
+        let p = try CffDict(bytes, at, at + place[0])
+        for e in 0..<p.operators.count {
+            if p.operators[e] != 19 {
+                writer.entry(p.operators[e], p.operands[p.starts[e]..<p.starts[e + 1]])
+            }
+        }
+
+        return writer.buffer
+    }
+
+    /// A seac glyph's charstring drawn out: its width, then its outline's
+    /// moves, lines and curves, and endchar.
+    fn drawnOut(_ g: Int, _ run: inout CharStringRun) throws(FontError) -> U8[>..] {
+        var path = Path2D()
+        try appendCharString(g, to: &path, scaleX: 1, scaleY: 1, x: 0, y: 0, using: &run)
+        var buffer: U8[>..] = []
+        if run.hasWidth {
+            cffCharStringNumber(&buffer, run.widthValue)
+        }
+
+        var x: F64 = 0
+        var y: F64 = 0
+        for e in path.elements {
+            match e {
+                case .MoveTo(let p) => {
+                    cffCharStringNumber(&buffer, F64(p.x) - x)
+                    cffCharStringNumber(&buffer, F64(p.y) - y)
+                    buffer.append(21)
+                    x = F64(p.x)
+                    y = F64(p.y)
+                }
+                case .LineTo(let p) => {
+                    cffCharStringNumber(&buffer, F64(p.x) - x)
+                    cffCharStringNumber(&buffer, F64(p.y) - y)
+                    buffer.append(5)
+                    x = F64(p.x)
+                    y = F64(p.y)
+                }
+                case .CubicTo(let a, let b, let p) => {
+                    cffCharStringNumber(&buffer, F64(a.x) - x)
+                    cffCharStringNumber(&buffer, F64(a.y) - y)
+                    cffCharStringNumber(&buffer, F64(b.x) - F64(a.x))
+                    cffCharStringNumber(&buffer, F64(b.y) - F64(a.y))
+                    cffCharStringNumber(&buffer, F64(p.x) - F64(b.x))
+                    cffCharStringNumber(&buffer, F64(p.y) - F64(b.y))
+                    buffer.append(8)
+                    x = F64(p.x)
+                    y = F64(p.y)
+                }
+                case _ => { }
+            }
+        }
+
+        buffer.append(14)
+        return buffer
+    }
+}
+
+/// The bytes of the string `sid` (391 and up) of the CFF's String INDEX.
+fn cffStringBytes(_ c: CffOutlines, _ sid: Int, _ bytes: U8[:]) -> U8[>..] {
+    let k = sid - 391
+    if k >= c.strings.count {
+        return []
+    }
+
+    guard let (a, b) = try? c.strings.item(bytes, k) else { return [] }
+    return U8[>..](bytes[a..<b])
+}
+
+/// A charstring with its subroutines inlined (Font+CffSubset.sb's opening
+/// comment): the bytes copied, each call replaced by what it calls, its
+/// stems counted for the hintmasks' bytes, and how deep the stack is, for
+/// the stems.
+struct CffFlattener {
+    var buffer: U8[>..] = []
+    var count: Int = 0
+    var stems: Int = 0
+
+    // Where the last number written starts, -1 where the last thing
+    // written is an operator, and its value.
+    var numberAt: Int = -1
+    var number: F64 = 0
+    var seac: Bool = false
+
+    init() { }
+
+    /// Copies the charstring from `start` to `end`, a subroutine `depth`
+    /// deep: whether it ended (endchar), rather than returned.
+    mutating fn inline(_ bytes: U8[:], _ subrs: CffIndex, _ gsubrs: CffIndex, _ start: Int, _ end: Int, _ depth: Int) throws(FontError) -> Bool {
+        if depth > 10 {
+            throw .Corrupt("subroutines nested more than 10 deep")
+        }
+
+        var at = start
+        while at < end {
+            let b = Int(bytes[at])
+            if b >= 32 || b == 28 {
+                // A number.
+                let size = b == 28 ? 3 : (b == 255 ? 5 : (b >= 247 ? 2 : 1))
+                if at + size > end {
+                    throw .Corrupt("a charstring's number past its end")
+                }
+
+                if b == 28 {
+                    number = F64(fontI16(bytes, at + 1))
+                } else if b == 255 {
+                    number = F64(fontI32(bytes, at + 1)) / 65536
+                } else if b >= 247 {
+                    let b1 = Int(bytes[at + 1])
+                    number = F64(b <= 250 ? (b - 247) * 256 + b1 + 108 : (251 - b) * 256 - b1 - 108)
+                } else {
+                    number = F64(b - 139)
+                }
+
+                numberAt = buffer.count
+                buffer.append(contentsOf: bytes[at..<(at + size)])
+                at += size
+                count += 1
+                if count > 48 {
+                    throw .Corrupt("a charstring's stack of more than 48")
+                }
+
+                continue
+            }
+
+            at += 1
+            if b == 10 || b == 29 {
+                // callsubr, callgsubr: its number taken off, what it calls
+                // copied in its place.
+                if numberAt < 0 {
+                    throw .Unsupported("a call of a subroutine whose number is computed")
+                }
+
+                let called = b == 10 ? subrs : gsubrs
+                let index = try charStringIndex(number) + cffBias(called.count)
+                if index < 0 || index >= called.count {
+                    throw .Corrupt("a call of subroutine \(index) of \(called.count)")
+                }
+
+                buffer.removeLast(buffer.count - numberAt)
+                count -= 1
+                numberAt = -1
+                let (a, z) = try called.item(bytes, index)
+                if try inline(bytes, subrs, gsubrs, a, z, depth + 1) {
+                    return true
+                }
+
+                continue
+            }
+
+            numberAt = -1
+            if b == 11 {
+                if depth == 0 {
+                    throw .Corrupt("a return from no subroutine")
+                }
+
+                return false
+            }
+
+            buffer.append(U8(b))
+            match b {
+                case 1, 3, 18, 23 => {
+                    stems += count / 2
+                    count = 0
+                }
+                case 19, 20 => {
+                    stems += count / 2
+                    count = 0
+                    let mask = (stems + 7) / 8
+                    if at + mask > end {
+                        throw .Corrupt("a hintmask past its charstring's end")
+                    }
+
+                    buffer.append(contentsOf: bytes[at..<(at + mask)])
+                    at += mask
+                }
+                case 14 => {
+                    // endchar, or a seac (four operands, with a width five).
+                    seac = count == 4 || count == 5
+                    return true
+                }
+                case 4, 5, 6, 7, 8, 21, 22, 24, 25, 26, 27, 30, 31 => {
+                    count = 0
+                }
+                case 12 => {
+                    if at >= end {
+                        throw .Corrupt("an escaped operator past its charstring's end")
+                    }
+
+                    let op = Int(bytes[at])
+                    at += 1
+                    buffer.append(U8(op))
+                    let change = match op {
+                        case 34, 35, 36, 37               => -count
+                        case 3, 4, 10, 11, 12, 15, 24, 18 => -1
+                        case 27, 23                       => 1
+                        case 30, 20                       => -2
+                        case 22                           => -3
+                        case _                            => 0
+                    }
+
+                    count += change
+                    if count < 0 {
+                        throw .Corrupt("charstring operator 12 \(op) of too few operands")
+                    }
+                }
+                case _ => throw .Corrupt("charstring operator \(b)")
+            }
+        }
+
+        // A subroutine's end returns as its return does; a glyph's
+        // charstring that ends without endchar is the caller's to refuse.
+        return false
+    }
+}
+
+/// A DICT, written: each entry's operands in the shortest of their
+/// encodings, then its operator.
+struct CffDictWriter {
+    var buffer: U8[>..] = []
+
+    init() { }
+
+    mutating fn entry(_ op: Int, _ operands: F64[:]) {
+        for v in operands {
+            cffDictNumber(&buffer, v)
+        }
+
+        if op >= 1200 {
+            buffer.append(12)
+            buffer.append(U8(op - 1200))
+        } else {
+            buffer.append(U8(op))
+        }
+    }
+}
+
+/// A DICT's number: an integer in the shortest of its five encodings, else
+/// a real as packed BCD of its shortest decimal form.
+fn cffDictNumber(_ buffer: inout U8[>..], _ v: F64) {
+    if v == v.truncated() && v >= -2147483648 && v <= 2147483647 {
+        let n = Int(v)
+        if n >= -107 && n <= 107 {
+            buffer.append(U8(n + 139))
+        } else if n >= 108 && n <= 1131 {
+            buffer.append(U8((n - 108) / 256 + 247))
+            buffer.append(U8((n - 108) % 256))
+        } else if n >= -1131 && n <= -108 {
+            buffer.append(U8((-n - 108) / 256 + 251))
+            buffer.append(U8((-n - 108) % 256))
+        } else if n >= -32768 && n <= 32767 {
+            buffer.append(28)
+            fontPut16(&buffer, n & 0xFFFF)
+        } else {
+            buffer.append(29)
+            fontPut32(&buffer, n & 0xFFFFFFFF)
+        }
+
+        return
+    }
+
+    var nibbles: U8[>..] = []
+    let text = "\(v)".utf8.toArray()
+    var k = 0
+    while k < text.count {
+        let ch = text[k]
+        if ch >= 0x30 && ch <= 0x39 {
+            nibbles.append(ch - 0x30)
+        } else if ch == 0x2E {
+            nibbles.append(10)
+        } else if ch == 0x2D {
+            nibbles.append(14)
+        } else if ch == 0x65 || ch == 0x45 {
+            if k + 1 < text.count && text[k + 1] == 0x2D {
+                nibbles.append(12)
+                k += 1
+            } else {
+                nibbles.append(11)
+                if k + 1 < text.count && text[k + 1] == 0x2B {
+                    k += 1
+                }
+            }
+        }
+
+        k += 1
+    }
+
+    nibbles.append(15)
+    if nibbles.count % 2 != 0 {
+        nibbles.append(15)
+    }
+
+    buffer.append(30)
+    var i = 0
+    while i < nibbles.count {
+        buffer.append(nibbles[i] << 4 | nibbles[i + 1])
+        i += 2
+    }
+}
+
+/// A charstring's number: an integer in the shortest of its encodings,
+/// else 16.16 fixed (255).
+fn cffCharStringNumber(_ buffer: inout U8[>..], _ v: F64) {
+    if v == v.truncated() && v >= -32768 && v <= 32767 {
+        let n = Int(v)
+        if n >= -107 && n <= 107 {
+            buffer.append(U8(n + 139))
+        } else if n >= 108 && n <= 1131 {
+            buffer.append(U8((n - 108) / 256 + 247))
+            buffer.append(U8((n - 108) % 256))
+        } else if n >= -1131 && n <= -108 {
+            buffer.append(U8((-n - 108) / 256 + 251))
+            buffer.append(U8((-n - 108) % 256))
+        } else {
+            buffer.append(28)
+            fontPut16(&buffer, n & 0xFFFF)
+        }
+
+        return
+    }
+
+    buffer.append(255)
+    fontPut32(&buffer, Int((v * 65536).rounded()) & 0xFFFFFFFF)
+}
+
+/// An INDEX of the items, its offsets in as few bytes as fit the last.
+fn cffIndexBytes(_ items: U8[>..][:]) -> U8[>..] {
+    var buffer: U8[>..] = []
+    fontPut16(&buffer, items.count)
+    if items.isEmpty {
+        return buffer
+    }
+
+    var total = 1
+    for item in items {
+        total += item.count
+    }
+
+    let size = total < 0x100 ? 1 : (total < 0x10000 ? 2 : (total < 0x1000000 ? 3 : 4))
+    buffer.append(U8(size))
+    var offset = 1
+    cffPutOffset(&buffer, offset, size)
+    for item in items {
+        offset += item.count
+        cffPutOffset(&buffer, offset, size)
+    }
+
+    for item in items {
+        buffer.append(contentsOf: item)
+    }
+
+    return buffer
+}
+
+fn cffPutOffset(_ buffer: inout U8[>..], _ v: Int, _ size: Int) {
+    var shift = 8 * (size - 1)
+    while shift >= 0 {
+        buffer.append(U8((v >> shift) & 0xFF))
+        shift -= 8
+    }
+}

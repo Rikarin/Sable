@@ -1538,6 +1538,67 @@ fn aPushThatBreaksTheRulesEndsTheConnection(_ what: String, _ maxPushes: Int, _ 
     expect(got?.code == expected, "\(what): \(got)")
 }
 
+/// A request that has found the connection sound and waits for a stream
+/// when the connection ends for the server's fault fails with that fault,
+/// as one already sent would: it is not sent again on a new connection.
+/// The server allows no request stream, so that the request waits for one,
+/// and breaks the rules once it does.
+@test
+fn aRequestWaitingForAStreamFailsWithTheServersFault() async {
+    let pki = TestPki()
+    var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
+    options.connection.maxInboundBidirectionalStreams = 0
+    let listener = try! QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let connected = Channel<Bool>(capacity: 1)
+    let gate = Channel<Bool>(capacity: 1)
+    let server = Task.spawn {
+        guard let connection = try? await listener.accept(), let control = try? await connection.openStream(bidirectional: false) else {
+            _ = await connected.send(false)
+            return
+        }
+
+        var head: U8[>..] = [0x00]
+        head.append(contentsOf: Http3Settings().frame().encoded())
+        _ = try? await control.write(head)
+        // The client's control stream and QPACK's come as it connects.
+        var theirs: QuicStream[>..] = []
+        for _ in 0..<3 {
+            if let stream = try? await connection.acceptStream() {
+                theirs.append(stream)
+            }
+        }
+
+        _ = await connected.send(true)
+        _ = await gate.receive()
+        _ = try? await control.write(Http3Frame.pushIdFrame(Http3Frame.maxPushId, 3).encoded())
+        // Until the client closes the connection.
+        _ = try? await connection.acceptStream()
+        _ = theirs.count
+    }
+
+    let connections = http3Handler(pki)
+    let url = "https://localhost:\(listener.localAddress.port)/"
+    let request = Task.spawn { () -> HttpError? in
+        do {
+            _ = try await HttpClient(connections).send(http3Request(.get, url))
+        } catch {
+            return error
+        }
+
+        return none
+    }
+
+    require(await connected.receive() == true)
+    // The request goes on until it waits for its stream.
+    await Task.settle()
+    _ = await gate.send(true)
+    let got = await request.value
+    expect(code(got) == .frameUnexpected, "\(got)")
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}
+
 @test
 fn pushesThisEndCannotTakeOrTheServerCancelsAreLetGo() async {
     let answer = Http3Frame(Http3Frame.headers, payload: statusSection("200"))

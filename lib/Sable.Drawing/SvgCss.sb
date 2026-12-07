@@ -1,0 +1,359 @@
+module Sable.Drawing
+
+import Sable.Text
+
+// The CSS of SVG documents: what design tools write in <style> and in
+// style attributes. Selectors of types, `*`, classes, ids, attributes and
+// `:first-child`, joined by descendant and child combinators; a selector
+// of anything else (another pseudo-class, a sibling combinator) is left
+// out, its rule kept for the others in its list. At-rules are skipped.
+
+/// A property and its value, as a declaration gives them.
+struct CssDeclaration {
+    var name: String
+    var value: String
+    var important: Bool
+}
+
+/// A rule of a style sheet, for one of its selectors.
+struct CssRule {
+    var selector: CssSelector
+    var declarations: CssDeclaration[>..]
+    var specificity: Int
+    var order: Int
+}
+
+/// Compound selectors, outermost first.
+struct CssSelector {
+    var compounds: CssCompound[>..]
+}
+
+/// What one element must be: of the type ("" or "*" for any), with the
+/// id, the classes and the attributes (of the value, where one is given).
+struct CssCompound {
+    var type: String = ""
+    var id: String = ""
+    var classes: String[>..] = []
+    var attributes: CssAttributeTest[>..] = []
+    var firstChild: Bool = false
+
+    /// Whether the combinator before it is `>`: the element's parent must be
+    /// what the compound before it says.
+    var child: Bool = false
+}
+
+struct CssAttributeTest {
+    var name: String
+    var value: String?
+}
+
+/// The bytes without their comments.
+fn cssWithoutComments(_ bytes: U8[>..]) -> U8[>..] {
+    var result: U8[>..] = []
+    var i = 0
+    while i < bytes.count {
+        if bytes[i] == 0x2F && i + 1 < bytes.count && bytes[i + 1] == 0x2A {
+            i += 2
+            while i + 1 < bytes.count && !(bytes[i] == 0x2A && bytes[i + 1] == 0x2F) {
+                i += 1
+            }
+
+            i += 2
+            continue
+        }
+
+        result.append(bytes[i])
+        i += 1
+    }
+
+    return result
+}
+
+fn isCssSpace(_ b: U8) -> Bool => b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C
+
+/// The style sheet's rules, added to those there are, their order after
+/// theirs.
+fn parseStyleSheet(_ text: String, into rules: inout CssRule[>..]) {
+    let bytes = cssWithoutComments(text.utf8Bytes())
+    var i = 0
+    while i < bytes.count {
+        while i < bytes.count && (isCssSpace(bytes[i]) || bytes[i] == 0x3C || bytes[i] == 0x21 || bytes[i] == 0x2D || bytes[i] == 0x3E) {
+            // Spaces, and the <!-- --> a sheet may be wrapped in.
+            i += 1
+        }
+
+        if i >= bytes.count {
+            return
+        }
+
+        if bytes[i] == 0x40 {
+            // An at-rule: to its ';', or over its block.
+            while i < bytes.count && bytes[i] != 0x3B && bytes[i] != 0x7B {
+                i += 1
+            }
+
+            if i < bytes.count && bytes[i] == 0x7B {
+                i = cssBlockEnd(bytes, i)
+            }
+
+            i += 1
+            continue
+        }
+
+        let start = i
+        while i < bytes.count && bytes[i] != 0x7B {
+            i += 1
+        }
+
+        if i >= bytes.count {
+            return
+        }
+
+        let prelude = String.fromUtf8Lossy(bytes[start..<i])
+        let end = cssBlockEnd(bytes, i)
+        let body = String.fromUtf8Lossy(bytes[i + 1..<(end < bytes.count ? end : bytes.count)])
+        i = end + 1
+        let declarations = parseDeclarations(body)
+        for part in prelude.split(",") {
+            if let (selector, specificity) = parseSelector(String(part)) {
+                rules.append(CssRule(selector: selector, declarations: declarations, specificity: specificity, order: rules.count))
+            }
+        }
+    }
+}
+
+/// Where the block that opens at `start` closes, nested blocks within it.
+fn cssBlockEnd(_ bytes: U8[>..], _ start: Int) -> Int {
+    var depth = 0
+    var i = start
+    while i < bytes.count {
+        if bytes[i] == 0x7B {
+            depth += 1
+        } else if bytes[i] == 0x7D {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+
+        i += 1
+    }
+
+    return bytes.count
+}
+
+/// The declarations of a block or a `style` attribute: `name: value`, each
+/// ended by `;`, a `;` in parentheses or quotes not an end. Names are made
+/// lower case; a value has `!important` taken off it.
+///
+/// ```sable
+/// let svg = try! SvgDocument.parse("<svg xmlns='http://www.w3.org/2000/svg'><rect width='2' height='2' style='FILL: blue ; stroke:none' fill='red'/></svg>")
+/// assert(svg.rasterize()[1, 1] == Rgba8(r: 0, g: 0, b: 255))
+/// ```
+fn parseDeclarations(_ text: String) -> CssDeclaration[>..] {
+    let bytes = text.utf8Bytes()
+    var found: CssDeclaration[>..] = []
+    var start = 0
+    var depth = 0
+    var quote: U8 = 0
+    var i = 0
+    while i <= bytes.count {
+        let end = i == bytes.count
+        if !end {
+            let b = bytes[i]
+            if quote != 0 {
+                if b == quote {
+                    quote = 0
+                }
+            } else if b == 0x22 || b == 0x27 {
+                quote = b
+            } else if b == 0x28 {
+                depth += 1
+            } else if b == 0x29 && depth > 0 {
+                depth -= 1
+            }
+        }
+
+        if end || (bytes[i] == 0x3B && depth == 0 && quote == 0) {
+            if let d = parseDeclaration(bytes[start..<i]) {
+                found.append(d)
+            }
+
+            start = i + 1
+        }
+
+        i += 1
+    }
+
+    return found
+}
+
+fn parseDeclaration(_ bytes: U8[:]) -> CssDeclaration? {
+    var colon = -1
+    for i in 0..<bytes.count {
+        if bytes[i] == 0x3A {
+            colon = i
+            break
+        }
+    }
+
+    if colon < 0 {
+        return none
+    }
+
+    let name = String.fromUtf8Lossy(bytes[0..<colon]).trimmed().lowercased()
+    var value = String.fromUtf8Lossy(bytes[colon + 1..<bytes.count]).trimmed()
+    var important = false
+    if let bang = value.firstIndex(of: "!") {
+        let rest = String(value[bang..<value.endIndex]).replacing(" ", with: "").lowercased()
+        if rest == "!important" {
+            important = true
+            value = String(value[value.startIndex..<bang]).trimmed()
+        }
+    }
+
+    if name == "" || value == "" {
+        return none
+    }
+
+    return CssDeclaration(name: name, value: value, important: important)
+}
+
+/// A selector and its specificity: ids × 10000 + classes, attributes and
+/// pseudo-classes × 100 + types; none for what is not supported.
+fn parseSelector(_ text: String) -> (CssSelector, Int)? {
+    let bytes = text.utf8Bytes()
+    var compounds: CssCompound[>..] = []
+    var current = CssCompound()
+    var empty = true
+    var child = false
+    var ids = 0
+    var classes = 0
+    var types = 0
+    var i = 0
+    while i < bytes.count {
+        let b = bytes[i]
+        if isCssSpace(b) || b == 0x3E {
+            if !empty {
+                compounds.append(current)
+                current = CssCompound()
+                empty = true
+            }
+
+            if b == 0x3E {
+                if compounds.isEmpty {
+                    return none
+                }
+
+                child = true
+            }
+
+            i += 1
+            continue
+        }
+
+        if b == 0x2B || b == 0x7E {
+            return none
+        }
+
+        if empty {
+            current.child = child
+            child = false
+            empty = false
+        }
+
+        if b == 0x2A {
+            current.type = "*"
+            i += 1
+        } else if b == 0x23 || b == 0x2E {
+            let (name, next) = cssName(bytes, i + 1)
+            if name == "" {
+                return none
+            }
+
+            if b == 0x23 {
+                current.id = name
+                ids += 1
+            } else {
+                current.classes.append(name)
+                classes += 1
+            }
+
+            i = next
+        } else if b == 0x5B {
+            var close = i + 1
+            while close < bytes.count && bytes[close] != 0x5D {
+                close += 1
+            }
+
+            if close >= bytes.count {
+                return none
+            }
+
+            let inner = String.fromUtf8Lossy(bytes[i + 1..<close])
+            if let (name, value) = inner.splitOnce("=") {
+                var v = String(value).trimmed()
+                if v.hasPrefix("\"") || v.hasPrefix("'") {
+                    v = String(v.utf8Bytes().count >= 2 ? String.fromUtf8Lossy(v.utf8Bytes()[1..<v.utf8Bytes().count - 1]) : "")
+                }
+
+                let n = String(name).trimmed()
+                if n.hasSuffix("~") || n.hasSuffix("|") || n.hasSuffix("^") || n.hasSuffix("$") || n.hasSuffix("*") {
+                    return none
+                }
+
+                current.attributes.append(CssAttributeTest(name: n, value: v))
+            } else {
+                current.attributes.append(CssAttributeTest(name: inner.trimmed(), value: none))
+            }
+
+            classes += 1
+            i = close + 1
+        } else if b == 0x3A {
+            let (name, next) = cssName(bytes, i + 1)
+            if name != "first-child" {
+                return none
+            }
+
+            current.firstChild = true
+            classes += 1
+            i = next
+        } else {
+            let (name, next) = cssName(bytes, i)
+            if name == "" {
+                return none
+            }
+
+            current.type = name
+            types += 1
+            i = next
+        }
+    }
+
+    if !empty {
+        compounds.append(current)
+    }
+
+    if compounds.isEmpty || child {
+        return none
+    }
+
+    return (CssSelector(compounds: compounds), ids * 10000 + classes * 100 + types)
+}
+
+/// A CSS identifier from `start`, and where it ends.
+fn cssName(_ bytes: U8[>..], _ start: Int) -> (String, Int) {
+    var i = start
+    while i < bytes.count {
+        let b = bytes[i]
+        let letter = (b | 0x20) >= 0x61 && (b | 0x20) <= 0x7A
+        let digit = b >= 0x30 && b <= 0x39
+        if letter || digit || b == 0x2D || b == 0x5F || b >= 0x80 {
+            i += 1
+        } else {
+            break
+        }
+    }
+
+    return (String.fromUtf8Lossy(bytes[start..<i]), i)
+}

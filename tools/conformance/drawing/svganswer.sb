@@ -1,0 +1,247 @@
+module SvgConformance
+
+// Answers what svg.py asks of Sable.Drawing's SVG renderer: a line of a
+// request, tabs between its words.
+//
+//     svg <file.svg> <resvg's file.png> <fonts directory> [<render.png>]
+//
+// The SVG is rendered as resvg's tests render it, 300 pixels wide, 12
+// pixels its root's font size, its fonts those of the directory, chosen
+// as fontdb chooses (Noto Sans for sans-serif, Noto Serif for serif, Noto
+// Mono for monospace, Yellowtail for cursive, Sedgwick Ave Display for
+// fantasy, and Noto Serif, resvg's default, where no family listed is
+// there; a character the font has not is drawn with the first font, in
+// the directory's order, that has it), and compared with resvg's
+// PNG, premultiplied. The answer is "<pixels> <off> <worst>": how many
+// pixels there are, how many are further from resvg's than 3 in a channel
+// (64 on an edge, where either image changes by more than 3 among a
+// pixel's neighbours: resvg finds an edge pixel's coverage from 4
+// supersampled scanlines, the canvas exactly), and the furthest a channel
+// is. What cannot be read is answered "error" and why. Where a fifth word
+// is given, the render is written to it, a PNG.
+
+import Sable.Drawing
+import Sable.IO
+import Sable.Text
+
+/// The fonts of the directory, read once.
+final class Fonts {
+    var directory: String = ""
+    var fonts: Font[>..] = []
+
+    fn load(_ path: String) {
+        if path == directory {
+            return
+        }
+
+        directory = path
+        fonts = []
+        do {
+            for entry in try Directory.list(path).sorted() {
+                let name = entry
+                if name.hasSuffix(".ttf") || name.hasSuffix(".otf") {
+                    if let font = try? Font.load("\(path)/\(name)") {
+                        fonts.append(font)
+                    }
+                }
+            }
+        } catch { }
+    }
+
+    /// Whether the face is italic or oblique.
+    fn slant(_ font: Font) -> Int {
+        let style = font.style.lowercased()
+        if style.contains("italic") {
+            return 1
+        }
+
+        return style.contains("oblique") || font.italicAngle != 0 ? 2 : 0
+    }
+
+    /// The face of the family the style and the weight match best, as
+    /// fontdb (CSS Fonts 3, 5.2) matches them.
+    fn find(_ family: String, _ weight: Int, _ italic: Bool) -> Font? {
+        var faces: Font[>..] = []
+        for font in fonts {
+            if font.family.lowercased() == family.lowercased() {
+                faces.append(font)
+            }
+        }
+
+        if faces.isEmpty {
+            return none
+        }
+
+        // The style: italic, then oblique, then normal; normal, then
+        // oblique, then italic.
+        let order = italic ? [1, 2, 0] : [0, 2, 1]
+        var styled: Font[>..] = []
+        for want in order {
+            for font in faces {
+                if slant(font) == want {
+                    styled.append(font)
+                }
+            }
+
+            if !styled.isEmpty {
+                break
+            }
+        }
+
+        // The weight: from it up to 500 for 400 to 500, then down, then up;
+        // down then up below 400; up then down above 500.
+        var best: Font? = none
+        var bestKey = Int.max
+        for font in styled {
+            let w = font.weight
+            var key = 0
+            if weight >= 400 && weight <= 500 {
+                key = w >= weight && w <= 500 ? w - weight : (w < weight ? 1000 + weight - w : 2000 + w)
+            } else if weight < 400 {
+                key = w <= weight ? weight - w : 1000 + w
+            } else {
+                key = w >= weight ? w - weight : 1000 + weight - w
+            }
+
+            if key < bestKey {
+                bestKey = key
+                best = font
+            }
+        }
+
+        return best
+    }
+
+    fn lookup(_ query: SvgFontQuery) -> Font? {
+        for family in query.families {
+            var name = family
+            match family.lowercased() {
+                case "serif"      => { name = "Noto Serif" }
+                case "sans-serif" => { name = "Noto Sans" }
+                case "monospace"  => { name = "Noto Mono" }
+                case "cursive"    => { name = "Yellowtail" }
+                case "fantasy"    => { name = "Sedgwick Ave Display" }
+                case _            => { }
+            }
+
+            if let font = find(name, query.weight, query.italic) {
+                return font
+            }
+        }
+
+        // usvg asks for serif after the families.
+        return find("Noto Serif", query.weight, query.italic)
+    }
+
+    /// The first font (in the directory's order) that has the character
+    /// and is none of those given, as usvg's fallback chooses.
+    fn fallback(_ c: Char, _ used: Font[>..]) -> Font? {
+        for font in fonts {
+            var taken = false
+            for u in used {
+                if u.family == font.family && u.style == font.style && u.weight == font.weight {
+                    taken = true
+                }
+            }
+
+            if !taken && font.glyph(for: c) != none {
+                return font
+            }
+        }
+
+        return none
+    }
+}
+
+fn channels(_ p: Rgba8) -> Int[4] => [Int(p.r), Int(p.g), Int(p.b), Int(p.a)]
+
+/// Whether the pixel differs from a neighbour by more than 3 in a channel.
+fn changes(_ image: Image<Rgba8>, _ x: Int, _ y: Int) -> Bool {
+    let p = channels(image[x, y])
+    for dy in -1...1 {
+        for dx in -1...1 {
+            let nx = x + dx
+            let ny = y + dy
+            if nx < 0 || ny < 0 || nx >= image.width || ny >= image.height {
+                continue
+            }
+
+            let q = channels(image[nx, ny])
+            for k in 0..<4 {
+                if (p[k] - q[k]).abs() > 3 {
+                    return true
+                }
+            }
+        }
+    }
+
+    return false
+}
+
+fn compare(_ request: String[>..], _ fonts: Fonts) throws -> String {
+    if request.count < 4 || request[0] != "svg" {
+        return "error a request of no kind known"
+    }
+
+    fonts.load(request[3])
+    let document = try SvgDocument.parse(bytes: try File.readBytes(request[1]))
+    let expected = (try Png.decode(try File.readBytes(request[2])) as Image<Rgba8>).premultiplied()
+    var options = SvgRenderOptions()
+    options.fontSize = 12
+    options.fonts = { query in fonts.lookup(query) }
+    options.fallbackFont = { c, used in fonts.fallback(c, used) }
+    var svgDirectory = "."
+    if let (head, _) = request[1].splitLastOnce("/") {
+        svgDirectory = String(head)
+    }
+
+    options.resources = { href in try? File.readBytes("\(svgDirectory)/\(href)") }
+    let image = document.rasterize(width: 300, options: options)
+    if request.count >= 5 {
+        try File.writeBytes(request[4], Png.encode(image))
+    }
+
+    let drawn = image.premultiplied()
+    if drawn.width != expected.width || drawn.height != expected.height {
+        return "error the image is \(drawn.width) by \(drawn.height), resvg's \(expected.width) by \(expected.height)"
+    }
+
+    var off = 0
+    var worst = 0
+    for y in 0..<drawn.height {
+        for x in 0..<drawn.width {
+            let p = channels(drawn[x, y])
+            let q = channels(expected[x, y])
+            var d = 0
+            for k in 0..<4 {
+                let e = (p[k] - q[k]).abs()
+                d = e > d ? e : d
+            }
+
+            if d <= 3 {
+                continue
+            }
+
+            if d <= 64 && (changes(expected, x, y) || changes(drawn, x, y)) {
+                continue
+            }
+
+            off += 1
+            worst = d > worst ? d : worst
+        }
+    }
+
+    return "\(drawn.width * drawn.height) \(off) \(worst)"
+}
+
+@main
+fn main() {
+    let fonts = Fonts()
+    while let line = Console.readLine() {
+        do {
+            print(try compare(line.split(separator: '\t').map { String($0) }, fonts))
+        } catch {
+            print("error \(error)")
+        }
+    }
+}

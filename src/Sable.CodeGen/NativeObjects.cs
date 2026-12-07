@@ -70,7 +70,7 @@ public static class NativeObjects {
             }
 
             if (DroppedDebugInfo(output)) {
-                return new(false, $"error: the compiler wrote debug information clang could not use, and clang dropped all of it from the object (a compiler bug):\n{output}");
+                return new(false, DroppedDebugInfoMessage(output));
             }
 
             File.Move(temporary, objectPath, overwrite: true);
@@ -88,8 +88,12 @@ public static class NativeObjects {
     ///     <c>-W</c> flag turns into an error, and goes on to write an object
     ///     with no debug information at all.
     /// </summary>
-    static bool DroppedDebugInfo(string clangOutput) =>
+    internal static bool DroppedDebugInfo(string clangOutput) =>
         clangOutput.Contains("warning: ignoring invalid debug info in ", StringComparison.Ordinal);
+
+    /// <summary>What a build that dropped its debug information fails with: that it is the compiler's fault, and clang's reason.</summary>
+    internal static string DroppedDebugInfoMessage(string clangOutput) =>
+        $"error: the compiler wrote debug information clang could not use, and clang dropped all of it from the object (a compiler bug):\n{clangOutput}";
 
     /// <summary>Compiles the runtime's C source to an object file for the options' target.</summary>
     public static NativeBuildResult CompileRuntime(string objectPath, NativeOptions options) {

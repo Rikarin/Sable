@@ -127,6 +127,26 @@ async fn fails() {
             forAll(Gen.arbitrary(Bool.self).filter { b in b && !b }) { (b: Bool) in expect(b) }
         case "flaky":
             forAll { (b: Bool) in expect(timesRun() != 1) }
+        case "grows":
+            // Each case keeps an array of n numbers: those of more than about
+            // 500 keep more than 4 KiB.
+            var kept: Int[>..][>..] = []
+            forAll(Gen.number(in: 0...4000), maxHeapGrowth: 4096) { (n: Int) in kept.append(Int[>..](repeating: 0, count: n)) }
+        case "grows later":
+            var kept: Int[>..][>..] = []
+            await forAll(Gen.number(in: 0...4000), maxHeapGrowth: 4096) { (n: Int) in
+                await Task.yield()
+                kept.append(Int[>..](repeating: 0, count: n))
+            }
+        case "scaled":
+            var count = 0
+            forAll(cases: 3) { (_: Bool) in count += 1 }
+            recordFailure("ran \(count) cases")
+            forAll(cases: 4) { (n: U16) in expect(n < 10) }
+        case "badly scaled":
+            forAll { (b: Bool) in expect(b) }
+        case "traced":
+            forAll(Gen.number(in: 0...9), cases: 3) { (n: Int) in expect(n < 0) }
         case "snapshot": assertSnapshot("x", function: "missing")
         case "snapshot differs": assertSnapshot("a\nc", named: "ab", function: "kept")
         default: break
@@ -174,6 +194,16 @@ fn timesRun() -> Int {
     ("seeded", "SABLE_TEST_SEED is 'none', which is neither a number nor 'random'"),
     ("filtered out", "expectation failed: too few values were let through"),
     ("flaky", "it held when it was run again"),
+    ("grows", "the case grew the heap by "),
+    ("grows", "bytes, more than the 4096 it may: "),
+    ("grows", "expectation failed: the property does not hold of "),
+    ("grows", "made simpler from "),
+    ("grows later", "the case grew the heap by "),
+    ("scaled", "expectation failed: ran 8 cases"),
+    ("scaled", " of 10, of seed 42, cases scale 2.5: 'sable test --seed 42 --cases-scale 2.5' runs it again"),
+    ("badly scaled", "SABLE_TEST_CASES_SCALE is 'none', which is not a number above 0"),
+    ("traced", ") case 1 of 3: "),
+    ("traced", ") shrinking: "),
     ("snapshot", "there is no snapshot '__snapshots__/HarnessTests.missing.snap'"),
     ("snapshot differs", "  a\n- b\n+ c"),
 ])
@@ -188,6 +218,8 @@ fn whatAFailureSays(_ which: String, _ said: String) {
         _ = Runtime.setEnvironment("SABLE_TESTING_FAILS", which)
         _ = Runtime.setEnvironment("SABLE_UPDATE_SNAPSHOTS", "0")
         _ = Runtime.setEnvironment("SABLE_TEST_SEED", which == "seeded" ? "none" : "42")
+        _ = Runtime.setEnvironment("SABLE_TEST_CASES_SCALE", which == "scaled" ? "2.5" : which == "badly scaled" ? "none" : "1")
+        _ = Runtime.setEnvironment("SABLE_TEST_TRACE_CASES", which == "traced" ? "1" : "0")
     }
 
     _ = require(Runtime.run(program, ["--run-test", "HarnessTests.fails"], ""))
@@ -215,6 +247,28 @@ async fn aProcessThatEndsIsSeenToEnd() {
     await expectExit(0) {
         await Task.yield()
         Runtime.exit(0)
+    }
+}
+
+// A case that keeps less than the limit, or nothing, passes; its arguments,
+// made before the body, are not its growth.
+@test
+async fn aCaseWithinItsHeapLimitPasses() {
+    var kept: Int[>..][>..] = []
+    forAll(Gen.number(in: 0...100), maxHeapGrowth: 4096) { (n: Int) in kept.append(Int[>..](repeating: 0, count: n)) }
+    forAll(Gen.number(in: 0...5000).map { Int[>..](repeating: 1, count: $0) }, maxHeapGrowth: 0) { (numbers: Int[>..]) in
+        expect(numbers.allSatisfy { $0 == 1 })
+    }
+
+    forAll(maxHeapGrowth: 0) { (a: Int, b: Bool) in expect(a == a || b) }
+    await forAll(Gen.number(in: 0...100), maxHeapGrowth: 0) { (n: Int) in
+        await Task.yield()
+        expect(n <= 100)
+    }
+
+    expect(!kept.isEmpty)
+    expectPanic("no fewer than 0 bytes") {
+        forAll(maxHeapGrowth: -1) { (b: Bool) in expect(b || !b) }
     }
 }
 

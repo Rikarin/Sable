@@ -1,0 +1,302 @@
+module DisjointWriteTests
+
+// Parallel writes to disjoint parts of arrays (Sable.Concurrency): the same
+// chunk of several arrays, columns, and parallelUpdate's scattered indices.
+// Each is the same, bit for bit, at every degree and grain.
+
+import Sable.Concurrency
+import Sable.Testing
+import ConcurrencySupport
+
+// Where an array's elements lie, which a change that copied it would move.
+fn address(_ xs: inout Int[:]) -> Int {
+    return xs.withMutablePointer { $0.address }
+}
+
+// A texel's value from its place, for every channel a different one.
+fn texel(_ i: Int, _ channel: Int) -> F64 {
+    return F64(i &* 31 &+ channel) * 0.37 + F64(channel)
+}
+
+@test(arguments: [0, 1, 2, 3, 8], [1, 3, 64])
+fn theRowsOfSeveralArraysAreTheSameAtEveryDegree(_ degree: Int, _ grain: Int) {
+    let width = 37
+    let height = 23
+    var red: F64[>..] = []
+    red.append(repeating: 0, count: width * height)
+    var green = red
+    var flags: Bool[>..] = []
+    flags.append(repeating: false, count: width * height)
+    var rows: Int[>..] = []
+    rows.append(repeating: -1, count: width * height)
+    let at = address(&rows)
+    parallelModifyChunks(of: width, in: &red, &green, &flags, &rows, degree: degree, grain: grain) { r, g, f, y in
+        let row = r.startIndex / width
+        expect(r.count == width && g.count == width && f.count == width && y.count == width)
+        expect(g.startIndex == r.startIndex && y.startIndex == r.startIndex && r.stride == 1)
+        for x in 0..<width {
+            let i = r.startIndex + x
+            r[x] = texel(i, 0)
+            g[x] = texel(i, 1) * r[x]
+            f[x] = (i % 3) == 0
+            y[x] = row
+        }
+    }
+
+    expect(address(&rows) == at, "the array was copied")
+    for i in 0..<width * height {
+        expect(red[i].bits == texel(i, 0).bits)
+        expect(green[i].bits == (texel(i, 1) * texel(i, 0)).bits)
+        expect(flags[i] == (i % 3 == 0))
+        expect(rows[i] == i / width)
+    }
+}
+
+@test(arguments: [0, 1, 2, 5])
+fn twoAndThreeArraysAreChangedAChunkAtATime(_ degree: Int) {
+    var a = (0..<100).toArray()
+    var b = (0..<100).map { "\($0)" }
+    parallelModifyChunks(of: 8, in: &a, &b, degree: degree) { x, s in
+        expect(x.count == 8 || (x.startIndex == 96 && x.count == 4))
+        for i in 0..<x.count {
+            x[i] = x[i] * 2
+            s[i] = s[i] + "!"
+        }
+    }
+
+    expect(a == (0..<100).map { $0 * 2 })
+    expect(b == (0..<100).map { "\($0)!" })
+    var c: U8[>..] = []
+    c.append(repeating: 0, count: 100)
+    parallelModifyChunks(of: 0, in: &a, &b, &c, degree: degree, grain: 7) { x, s, u in
+        expect(x.count >= 7 || x.startIndex + x.count == 100)
+        x.modifyEach { $0 += 1 }
+        s.modifyEach { $0 = "" }
+        u.modifyEach { $0 = 1 }
+    }
+
+    expect(a == (0..<100).map { $0 * 2 + 1 })
+    expect(b.allSatisfy { $0.isEmpty })
+    expect(c.allSatisfy { $0 == 1 })
+}
+
+@test
+fn anArrayThatIsNotThereHasEmptyChunks() {
+    var height = [1, 2, 3, 4, 5, 6]
+    var normal: Int[>..] = []
+    var occlusion: Int[>..] = []
+    parallelModifyChunks(of: 2, in: &height, &normal, &occlusion) { h, n, o in
+        expect(n.count == 0)
+        expect(o.count == 0)
+        expect(n.startIndex == h.startIndex)
+        h[0] = h[1]
+    }
+
+    expect(height == [2, 2, 4, 4, 6, 6])
+    expect(normal.isEmpty && occlusion.isEmpty)
+}
+
+@test
+fn emptyArraysHaveNoChunks() {
+    var a: Int[>..] = []
+    var b: Int[>..] = []
+    let calls = Atomic(0)
+    parallelModifyChunks(of: 4, in: &a, &b) { _, _ in calls.add(1) }
+    parallelModifyChunks(columnsOf: 4, in: &a, &b) { _, _ in calls.add(1) }
+    a.parallelModifyChunks(columnsOf: 3) { _ in calls.add(1) }
+    expect(calls.load() == 0)
+}
+
+@test(arguments: [0, 1, 2, 3, 8], [1, 2, 16])
+fn columnsAreTheSameAtEveryDegree(_ degree: Int, _ grain: Int) {
+    let width = 29
+    let height = 41
+    var image = (0..<width * height).map { F64($0 % 13) * 0.1 }
+    var sums: F64[>..] = []
+    sums.append(repeating: 0, count: width * height)
+    var marks = (0..<width * height).toArray()
+    var steps: Int[>..] = []
+    steps.append(repeating: 0, count: width * height)
+    let at = address(&marks)
+    image.parallelModifyChunks(columnsOf: width, degree: degree, grain: grain) { column in
+        expect(column.stride == width)
+        expect(column.count == height)
+        for i in 1..<column.count {
+            column[i] += column[i - 1] * 0.5
+        }
+    }
+
+    parallelModifyChunks(columnsOf: width, in: &image, &sums, &marks, degree: degree, grain: grain) { from, to, mark in
+        expect(mark[0] == from.startIndex)
+        var total = 0.0
+        for i in 0..<from.count {
+            total += from[i]
+            to[i] = total
+            mark[i] = -1
+        }
+    }
+
+    parallelModifyChunks(columnsOf: width, in: &image, &sums, &marks, &steps, degree: degree, grain: grain) { _, _, mark, step in
+        for i in 0..<step.count {
+            step[i] = mark[i] + mark.startIndex
+        }
+    }
+
+    expect(address(&marks) == at, "the array was copied")
+    for x in 0..<width {
+        var value = 0.0
+        var total = 0.0
+        for y in 0..<height {
+            let i = y * width + x
+            value = F64(i % 13) * 0.1 + value * 0.5
+            total += value
+            expect(image[i].bits == value.bits)
+            expect(sums[i].bits == total.bits)
+            expect(steps[i] == x - 1)
+        }
+    }
+
+    expect(marks.allSatisfy { $0 == -1 })
+}
+
+@test
+fn aColumnSwapsAndChangesEachInPlace() {
+    var grid = (0..<12).toArray()
+    grid.parallelModifyChunks(columnsOf: 4) { column in
+        column.swapAt(0, 2)
+        column.modifyEach { $0 *= 10 }
+    }
+
+    expect(grid == [80, 90, 100, 110, 40, 50, 60, 70, 0, 10, 20, 30])
+}
+
+@test
+fn anErrorFromSeveralArraysIsThrown() {
+    var a = (0..<1000).toArray()
+    var b = a
+    expectThrows(Bad(10)) {
+        try parallelModifyChunks(of: 10, in: &a, &b) { (x: ArrayChunk<Int>, y: ArrayChunk<Int>) throws -> Void in
+            if x.startIndex == 100 {
+                throw Bad(10)
+            }
+
+            y[0] = x[0]
+        }
+    }
+
+    var c = a
+    expectThrows(Bad(3)) {
+        try parallelModifyChunks(columnsOf: 10, in: &a, &b, &c) { (_: ArrayChunk<Int>, _: ArrayChunk<Int>, _: ArrayChunk<Int>) throws -> Void in
+            throw Bad(3)
+        }
+    }
+}
+
+// Colour-ordered Gauss–Seidel of a path's Laplacian, by colour classes: the
+// even places, then the odd ones, each reading only the other's.
+fn relaxed(_ i: Int, _ x: F64[:]) -> F64 {
+    let left = i > 0 ? x[i - 1] : 0
+    let right = i + 1 < x.count ? x[i + 1] : 0
+    return (F64(i % 7) + left + right) / 2.5
+}
+
+@test(arguments: [0, 1, 2, 3, 8], [1, 5, 100])
+fn scatteredUpdatesAreTheSameAtEveryDegree(_ degree: Int, _ grain: Int) {
+    let n = 2001
+    let evens = (0..<(n + 1) / 2).map { $0 * 2 }
+    let odds = (0..<n / 2).map { $0 * 2 + 1 }
+    var x: F64[>..] = []
+    x.append(repeating: 0, count: n)
+    var serial = x
+    let at = x.withMutablePointer { $0.address }
+    for _ in 0..<5 {
+        x.parallelUpdate(at: evens, degree: degree, grain: grain) { i, old in relaxed(i, old) }
+        x.parallelUpdate(at: odds, degree: degree, grain: grain) { i, old in relaxed(i, old) }
+        for i in evens {
+            serial[i] = relaxed(i, serial)
+        }
+
+        for i in odds {
+            serial[i] = relaxed(i, serial)
+        }
+    }
+
+    expect(x.withMutablePointer { $0.address } == at, "the array was copied")
+    for i in 0..<n {
+        expect(x[i].bits == serial[i].bits)
+    }
+}
+
+@test
+fn anUpdateReadsTheArrayAsItWas() {
+    // Each place made its left neighbour's, read before any is stored:
+    // Jacobi, whatever order the threads go in.
+    var xs = (0..<1000).toArray()
+    let shuffled = (0..<1000).map { ($0 &* 389) % 1000 }.filter { $0 > 0 }
+    xs.parallelUpdate(at: shuffled, degree: 4) { i, old in old[i - 1] }
+    expect(xs[0] == 0 && xs[1...] == (0..<999).toArray())
+    var texts = ["a", "b", "c"]
+    texts.parallelUpdate(at: [2, 0]) { i, old in old[2 - i] + old[i] }
+    expect(texts == ["ca", "b", "ac"])
+    texts.parallelUpdate(at: []) { _, _ in "x" }
+    expect(texts == ["ca", "b", "ac"])
+}
+
+@test
+fn anErrorLeavesTheArrayAsItWas() {
+    var xs = (0..<500).toArray()
+    expectThrows(Bad(250)) {
+        try xs.parallelUpdate(at: (0..<500).toArray()) { (i: Int, _: Int[:]) throws -> Int in
+            if i == 250 {
+                throw Bad(i)
+            }
+
+            return -i
+        }
+    }
+
+    expect(xs == (0..<500).toArray())
+}
+
+@test
+fn anIndexOutOfTheArrayTraps() {
+    expectPanic {
+        var xs = [1, 2, 3]
+        xs.parallelUpdate(at: [1, 3]) { i, _ in i }
+    }
+}
+
+@test
+fn anIndexGivenTwiceIsReportedWhereSharingIsChecked() {
+    // The check is SABLE_CHECK_SHARED's; elsewhere the last of the two is
+    // stored, as the indices are in order.
+    if Runtime.environment(name: "SABLE_CHECK_SHARED") != none {
+        expectPanic("index 0 is given twice") {
+            var xs = [1, 2, 3]
+            xs.parallelUpdate(at: [0, 2, 0]) { i, _ in i }
+        }
+    } else {
+        var xs = [1, 2, 3]
+        xs.parallelUpdate(at: [0, 2, 0]) { i, _ in i * 10 }
+        expect(xs == [0, 2, 20])
+    }
+}
+
+@test
+fn arraysOfOtherCountsTrap() {
+    expectPanic("arrays of 2 and 3 elements") {
+        var a = [1, 2, 3]
+        var b = [1, 2]
+        parallelModifyChunks(of: 1, in: &a, &b) { _, _ in }
+    }
+
+    expectPanic("5 elements are not rows of 2") {
+        var a = [1, 2, 3, 4, 5]
+        a.parallelModifyChunks(columnsOf: 2) { _ in }
+    }
+
+    expectPanic("columns of rows of 0 elements") {
+        var a = [1, 2]
+        a.parallelModifyChunks(columnsOf: 0) { _ in }
+    }
+}

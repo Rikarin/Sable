@@ -202,14 +202,18 @@ public static partial class NativeBuild {
     ///     inside this assembly so that a debug build can ship it beside the
     ///     program and <c>sable debug</c> can load it.
     /// </summary>
-    public static string LldbPluginSource {
-        get {
-            using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("Sable.CodeGen.sable_lldb.py")
-                ?? throw new InvalidOperationException("the lldb plugin is missing from Sable.CodeGen");
-            using var reader = new StreamReader(stream);
-            return reader.ReadToEnd();
-        }
-    }
+    public static string LldbPluginSource => Resource("Sable.CodeGen.sable_lldb.py");
+
+    /// <summary>
+    ///     gdb's pretty-printers (<c>tools/gdb/sable_gdb.py</c>), carried
+    ///     inside this assembly so that a debug build for Linux can carry them
+    ///     in its <c>.debug_gdb_scripts</c> section.
+    /// </summary>
+    public static string GdbPluginSource => GdbPlugin.Value;
+
+    // Its lines end as Python's on Linux do, whatever the checkout's: a
+    // section's text is not translated.
+    static readonly Lazy<string> GdbPlugin = new(static () => Resource("Sable.CodeGen.sable_gdb.py").ReplaceLineEndings("\n"));
 
     /// <summary>The platform this process runs on, which is the one built for unless a target says otherwise.</summary>
     public static NativePlatform Host => NativeTarget.Host.Platform;
@@ -339,6 +343,15 @@ public static partial class NativeBuild {
             arguments.AddRange([..target.IrFlags, irPath, ..host, runtime.Archive, "-o", outputPath, ..LinkFlags(options, target.Family), ..CrossLinkFlags(target, options)]);
 
             var (exitCode, output) = Run(CompilerPath, arguments);
+
+            // Compiled and linked in one step, by clang or, with link-time
+            // optimisation, by the linker's LLVM: either strips what its
+            // verifier rejects with only a warning (NativeObjects.CompileIr).
+            if (exitCode == 0 && NativeObjects.DroppedDebugInfo(output)) {
+                File.Delete(outputPath);
+                return new(false, NativeObjects.DroppedDebugInfoMessage(output));
+            }
+
             if (exitCode == 0 && options.DebugInfo) {
                 ShipLldbPlugin(outputPath);
             }
@@ -492,13 +505,27 @@ public static partial class NativeBuild {
     /// <summary>The functions of an assembly file, as clang writes one: each symbol, without the platform's underscore and read back as its SIL name (SymbolNames), and its lines.</summary>
     public static IEnumerable<(string Symbol, string Text)> FunctionsOf(string assembly) {
         string? symbol = null;
+        // A constant LLVM puts just before the function (COFF's
+        // __real@3f800000, from clang 20) is data under a label of its own:
+        // the function's label, which follows, replaces it.
+        var data = false;
+        var instructions = false;
         var text = new System.Text.StringBuilder();
         foreach (var line in assembly.Split('\n')) {
             // A label in the first column, quoted where its name needs it, starts one.
-            if (symbol is null && line.Length > 0 && line[0] is not (' ' or '\t' or '.' or '#' or ';' or '/') && line.LastIndexOf(':') is var colon and > 0) {
+            if ((symbol is null || data && !instructions) && line.Length > 0 && line[0] is not (' ' or '\t' or '.' or '#' or ';' or '/') && line.LastIndexOf(':') is var colon and > 0) {
                 var name = line[..colon].Trim('"');
                 symbol = name.StartsWith("_sable.", StringComparison.Ordinal) ? name[1..] : name;
                 symbol = symbol.StartsWith(LlvmEmitter.SymbolPrefix, StringComparison.Ordinal) ? LlvmEmitter.SymbolPrefix + SymbolNames.Demangle(symbol[LlvmEmitter.SymbolPrefix.Length..]) : symbol;
+                data = false;
+                text.Clear();
+            } else if (symbol is not null && !instructions) {
+                var trimmed = line.TrimStart();
+                if (DataDirectives.Any(d => trimmed.StartsWith(d, StringComparison.Ordinal))) {
+                    data = true;
+                } else if (trimmed.Length > 0 && trimmed[0] is not ('.' or '#' or ';' or '/' or '@') && !trimmed.Contains(':')) {
+                    instructions = true;
+                }
             }
 
             if (symbol is null) {
@@ -509,10 +536,14 @@ public static partial class NativeBuild {
             if (line.Contains(".cfi_endproc", StringComparison.Ordinal) || line.Contains(".seh_endproc", StringComparison.Ordinal) || line.Contains("-- End function", StringComparison.Ordinal)) {
                 yield return (symbol, text.ToString());
                 symbol = null;
+                data = false;
+                instructions = false;
                 text.Clear();
             }
         }
     }
+
+    static readonly string[] DataDirectives = [".long", ".quad", ".short", ".word", ".byte", ".ascii", ".asciz", ".zero", ".space"];
 
     /// <summary>
     ///     What makes a static library of <paramref name="objects" />: <c>$AR</c>

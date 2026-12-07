@@ -1280,6 +1280,12 @@ internal sealed class Parser {
             case SyntaxKind.IfKeyword:
                 return new IfExpressionGreen(ParseIfStatement());
 
+            // 'let p = unsafe { f() }': an 'unsafe' block gives its last
+            // line where a value is wanted, as an 'if' does. At the start of
+            // a statement it is the statement.
+            case SyntaxKind.UnsafeKeyword when Peek(1).Kind == SyntaxKind.OpenBraceToken:
+                return new UnsafeExpressionGreen(new UnsafeStatementGreen(EatToken(), ParseBlock()));
+
             // 'case .Gap => throw e', 'x ?? throw e': where a value is wanted,
             // a 'throw' leaves instead of giving one. It takes the whole
             // expression after it, as the statement does.
@@ -1322,8 +1328,11 @@ internal sealed class Parser {
             case SyntaxKind.OpenParenToken when !_noArrow && LooksLikeArrowClosure():
                 return ParseArrowClosure(null);
 
-            case SyntaxKind.IdentifierToken
-                when !_noArrow && Peek(1).Kind == SyntaxKind.FatArrowToken:
+            // 'set => set + 1': a contextual keyword names a parameter too.
+            case var kind
+                when (kind == SyntaxKind.IdentifierToken || SyntaxFacts.IsContextualKeyword(kind))
+                     && !_noArrow
+                     && Peek(1).Kind == SyntaxKind.FatArrowToken:
                 return ParseArrowClosure(null);
 
             case SyntaxKind.OpenParenToken:
@@ -1678,7 +1687,7 @@ internal sealed class Parser {
                 or SyntaxKind.CaretToken
                 or SyntaxKind.AmpersandToken => true,
             SyntaxKind.AwaitKeyword or SyntaxKind.MoveKeyword or SyntaxKind.TryKeyword => true,
-            SyntaxKind.MatchKeyword or SyntaxKind.IfKeyword or SyntaxKind.CapitalSelfKeyword => true,
+            SyntaxKind.MatchKeyword or SyntaxKind.IfKeyword or SyntaxKind.UnsafeKeyword => true,
             SyntaxKind.OpenBraceToken or SyntaxKind.DollarToken or SyntaxKind.BackslashToken => true,
             _ => IsSoftKeyword(kind),
         };
@@ -2595,6 +2604,8 @@ internal sealed class Parser {
                     return Peek(offset + 1).Kind != SyntaxKind.ColonToken;
 
                 case SyntaxKind.IdentifierToken:
+                // '{ set in ... }': a contextual keyword names a parameter.
+                case var kind when SyntaxFacts.IsContextualKeyword(kind):
                 case SyntaxKind.UnderscoreToken:
                 case SyntaxKind.CommaToken:
                 case SyntaxKind.ColonToken:
@@ -2857,7 +2868,10 @@ internal sealed class Parser {
             case SyntaxKind.NoneKeyword:
                 return new LiteralPatternGreen(null, EatToken());
 
+            // 'for (_, set) in pairs': a contextual keyword is a name wherever
+            // a pattern binds one (spec/lexical.md §5).
             case SyntaxKind.IdentifierToken:
+            case var kind when SyntaxFacts.IsContextualKeyword(kind):
                 return ParseNamedPattern();
 
             default:
@@ -3044,7 +3058,7 @@ internal sealed class Parser {
 
         var dots = EatToken();
         var letKeyword = TryEatToken(SyntaxKind.LetKeyword);
-        var identifier = At(SyntaxKind.IdentifierToken) ? EatToken() : null;
+        var identifier = At(SyntaxKind.IdentifierToken) || Current.IsContextualKeywordToken() ? EatToken() : null;
         return new RestPatternGreen(dots, letKeyword, identifier);
     }
 
@@ -3083,7 +3097,7 @@ internal sealed class Parser {
                 or SyntaxKind.MultilineStringLiteralToken
                 or SyntaxKind.RawStringLiteralToken => true,
             SyntaxKind.TrueKeyword or SyntaxKind.FalseKeyword or SyntaxKind.NoneKeyword => true,
-            _ => false,
+            _ => SyntaxFacts.IsContextualKeyword(kind),
         };
 
     // =======================================================================

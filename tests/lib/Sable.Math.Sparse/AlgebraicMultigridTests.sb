@@ -1,0 +1,131 @@
+module AlgebraicMultigridTests
+
+// AlgebraicMultigrid: its hierarchy, as a solver and as a preconditioner,
+// iterations that do not grow with the grid, and its bits.
+
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+@test
+fn theHierarchyShrinksLevelByLevel() {
+    let multigrid = AlgebraicMultigrid(poisson(40), coarsestSize: 20)
+    let sizes = multigrid.levelSizes
+    assertEqual(sizes[0], 1600)
+    expect(multigrid.levelCount >= 3, "levels \(sizes)")
+    for i in 1..<sizes.count {
+        expect(sizes[i] * 3 < sizes[i - 1], "levels \(sizes)")
+    }
+
+    expect(sizes[sizes.count - 1] <= 20 || multigrid.levelCount == 20)
+    expect(multigrid.operatorComplexity > 1 && multigrid.operatorComplexity < 2.5, "a complexity of \(multigrid.operatorComplexity)")
+}
+
+@test
+fn preconditionedConjugateGradientsTakeAboutAsManyIterationsOnAnyGrid() {
+    var counts: Int[>..] = []
+    for extent in [16, 32, 64] {
+        let a = poisson(extent)
+        let multigrid = AlgebraicMultigrid(a)
+        var x = F64[>..](repeating: 0, count: a.rowCount)
+        let report = ConjugateGradient(a as any LinearOperator, preconditioner: multigrid).solve(exactRight(a.rowCount), &x, iterations: 200, tolerance: SolveTolerance(relative: 1e-8))
+        expect(report.converged, "\(extent): \(report)")
+        counts.append(report.iterations)
+    }
+
+    expect(counts[2] <= counts[0] + 6, "iterations \(counts)")
+    expect(counts[2] < 30, "iterations \(counts)")
+}
+
+@test(arguments: [RelaxationMethod.SymmetricGaussSeidel, .GaussSeidel, .BackwardGaussSeidel, .Jacobi, .MulticolorGaussSeidel])
+fn vCyclesSolveWithAnySmoother(_ smoother: RelaxationMethod) {
+    let a = poisson(24)
+    let right = exactRight(a.rowCount)
+    let multigrid = AlgebraicMultigrid(a, smoother: smoother, sweeps: 2, coarsestSize: 30)
+    var x = F64[>..](repeating: 0, count: a.rowCount)
+    let report = multigrid.solve(right, &x, iterations: 100, tolerance: SolveTolerance(relative: 1e-9))
+    expect(report.converged, "\(smoother): \(report)")
+    var y = F64[>..](repeating: 0, count: a.rowCount)
+    SparseCholesky.factor(a)!.solve(right, into: &y)
+    assertClose(x, y, 1e-7)
+}
+
+@test
+fn aMatrixAlreadySmallIsOneLevelFactored() {
+    let a = poisson(5)
+    let multigrid = AlgebraicMultigrid(a)
+    assertEqual(multigrid.levelCount, 1)
+    var z = F64[>..](repeating: 0, count: 25)
+    multigrid.apply(product(a, exactRight(25)), into: &z)
+    assertClose(z, exactRight(25), 1e-12)
+}
+
+@test
+fn aSingularCoarsestLevelIsSmoothedInstead() {
+    // The Neumann Laplacian of a path: singular, its null space the
+    // constant. A right-hand side orthogonal to it is still solved.
+    let n = 300
+    var builder = SparseMatrixBuilder<F64>(rowCount: n, columnCount: n)
+    for i in 0..<n {
+        let ends = i == 0 || i == n - 1
+        builder.add(i, i, ends ? 1 : 2)
+        if i > 0 {
+            builder.add(i, i - 1, -1)
+        }
+
+        if i < n - 1 {
+            builder.add(i, i + 1, -1)
+        }
+    }
+
+    let a = builder.build()
+    var right = F64[>..](repeating: 0, count: n)
+    for i in 0..<n {
+        right[i] = F64.sin(F64(i) * 0.05)
+    }
+
+    var mean = 0.0
+    for v in right {
+        mean = mean + v
+    }
+
+    mean = mean / F64(n)
+    for i in 0..<n {
+        right[i] = right[i] - mean
+    }
+
+    let multigrid = AlgebraicMultigrid(a, coarsestSize: 8)
+    var x = F64[>..](repeating: 0, count: n)
+    let report = ConjugateGradient(a as any LinearOperator, preconditioner: multigrid).solve(right, &x, iterations: 300, tolerance: SolveTolerance(relative: 1e-8))
+    expect(report.residual <= 1e-6 * norm2(right), "\(report)")
+}
+
+@test
+fn aCycleIsTheSameBitsAtAnyDegreeAndGrain() {
+    let a = poisson(90)
+    let right = smoothRight(a.rowCount)
+    var serial = F64[>..](repeating: 0, count: a.rowCount)
+    AlgebraicMultigrid(a, smoother: .MulticolorGaussSeidel, degree: 1).apply(right, into: &serial)
+    for (degree, grain) in [(0, 0), (2, 1), (4, 37), (16, 512)] {
+        var z = F64[>..](repeating: 0, count: a.rowCount)
+        AlgebraicMultigrid(a, smoother: .MulticolorGaussSeidel, degree: degree, grain: grain).apply(right, into: &z)
+        assertSameBits(z, serial)
+    }
+}
+
+@test
+fn badSettingsAreRefused() {
+    expectPanic("not square") { _ = AlgebraicMultigrid(rectangular(3, 2)) }
+    expectPanic("a strength of 1") { _ = AlgebraicMultigrid(poisson(3), strength: 1) }
+    expectPanic("0 sweeps") { _ = AlgebraicMultigrid(poisson(3), sweeps: 0) }
+    expectPanic("a degree of -1") { _ = AlgebraicMultigrid(poisson(3), degree: -1) }
+    let multigrid = AlgebraicMultigrid(poisson(3))
+    expectPanic("a budget of -1") {
+        var x = F64[>..](repeating: 0, count: 9)
+        _ = multigrid.solve(F64[>..](repeating: 0, count: 9), &x, iterations: -1)
+    }
+
+    var x = F64[>..](repeating: 0, count: 9)
+    let report = multigrid.solve(exactRight(9), &x, iterations: 2)
+    assertEqual(report.iterations, 2)
+}

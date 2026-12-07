@@ -9,12 +9,14 @@ namespace Sable.Driver.Build;
 /// <param name="Modules">The modules its files declare.</param>
 /// <param name="Imports">The modules its files import, by the names written.</param>
 /// <param name="References">The dotted names its files write, any of which may start with a module's name.</param>
-public sealed record UnitFacts(IReadOnlySet<string> Modules, IReadOnlyCollection<string> Imports, IReadOnlyCollection<string> References) {
-    /// <summary>The modules a file declares and imports, read from its first lines.</summary>
-    public static (string? Module, IEnumerable<string> Imports) Of(SyntaxTree tree) =>
+/// <param name="Aliased">The imports written with <c>as</c>, whose alias reaches the modules under the one imported (<c>S.Math</c>).</param>
+public sealed record UnitFacts(IReadOnlySet<string> Modules, IReadOnlyCollection<string> Imports, IReadOnlyCollection<string> References, IReadOnlyCollection<string>? Aliased = null) {
+    /// <summary>The modules a file declares and imports, and the imports it gives an alias, read from its first lines.</summary>
+    public static (string? Module, IEnumerable<string> Imports, IEnumerable<string> Aliased) Of(SyntaxTree tree) =>
         tree.Root is CompilationUnitSyntax unit
-            ? (unit.Module is { } module ? Name(module.Name) : null, unit.Imports.Select(static i => Name(i.Name)))
-            : (null, []);
+            ? (unit.Module is { } module ? Name(module.Name) : null, unit.Imports.Select(static i => Name(i.Name)),
+                unit.Imports.Where(static i => i.Alias.Text.Length > 0).Select(static i => Name(i.Name)))
+            : (null, [], []);
 
     static string Name(SyntaxNode name) => string.Concat(name.DescendantTokens().Select(static t => t.Text));
 }
@@ -38,53 +40,7 @@ public sealed record UnitFacts(IReadOnlySet<string> Modules, IReadOnlyCollection
 public static class UnitGraph {
     /// <summary>For each unit, the others it depends on, directly or not, in order; the first unit is the program's entry.</summary>
     public static IReadOnlyList<IReadOnlyList<int>> Dependencies(IReadOnlyList<UnitFacts> units) {
-        var declaring = new Dictionary<string, List<int>>(StringComparer.Ordinal);
-        for (var i = 0; i < units.Count; i++) {
-            foreach (var module in units[i].Modules) {
-                if (!declaring.TryGetValue(module, out var list)) {
-                    declaring[module] = list = [];
-                }
-
-                list.Add(i);
-            }
-        }
-
-        var direct = new HashSet<int>[units.Count];
-        for (var i = 0; i < units.Count; i++) {
-            var found = direct[i] = [];
-            void Add(string module) {
-                if (declaring.TryGetValue(module, out var list)) {
-                    found.UnionWith(list);
-                }
-            }
-
-            foreach (var module in units[i].Modules) {
-                Add(module);
-            }
-
-            // An import names a module, or the start of one's name: an alias
-            // of 'Sable' reaches 'Sable.Math' as 'S.Math'.
-            foreach (var import in units[i].Imports) {
-                Add(import);
-                foreach (var (module, _) in declaring) {
-                    if (module.StartsWith(import + ".", StringComparison.Ordinal)) {
-                        Add(module);
-                    }
-                }
-            }
-
-            // A dotted name may start with a module's: each of its prefixes.
-            foreach (var reference in units[i].References) {
-                for (var dot = reference.IndexOf('.'); dot >= 0; dot = reference.IndexOf('.', dot + 1)) {
-                    Add(reference[..dot]);
-                }
-
-                Add(reference);
-            }
-
-            found.Remove(i);
-        }
-
+        var direct = Direct(units);
         if (units.Count > 0) {
             direct[0].UnionWith(Enumerable.Range(1, units.Count - 1));
         }
@@ -106,5 +62,71 @@ public static class UnitGraph {
         }
 
         return closure;
+    }
+
+    /// <summary>
+    ///     For each unit, the units it depends on directly: those declaring a
+    ///     module it declares, imports or names in full. With
+    ///     <paramref name="sees" />, only the units <c>sees(unit, other)</c>
+    ///     allows: a program's unit does not see another program's.
+    /// </summary>
+    public static HashSet<int>[] Direct(IReadOnlyList<UnitFacts> units, Func<int, int, bool>? sees = null) {
+        var declaring = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        for (var i = 0; i < units.Count; i++) {
+            foreach (var module in units[i].Modules) {
+                if (!declaring.TryGetValue(module, out var list)) {
+                    declaring[module] = list = [];
+                }
+
+                list.Add(i);
+            }
+        }
+
+        var direct = new HashSet<int>[units.Count];
+        for (var i = 0; i < units.Count; i++) {
+            var found = direct[i] = [];
+            var unit = i;
+            void Add(string module) {
+                if (declaring.TryGetValue(module, out var list)) {
+                    found.UnionWith(sees is null ? list : list.Where(other => sees(unit, other)));
+                }
+            }
+
+            foreach (var module in units[i].Modules) {
+                Add(module);
+            }
+
+            // An import names a module, and that module alone: 'import App'
+            // does not bring 'App.Geo' in scope, and 'App.Geo.x' written
+            // in full is a reference, below. An alias reaches the modules
+            // under the one imported: 'import Sable as S' writes
+            // 'Sable.Math' as 'S.Math', which no reference shows.
+            var aliased = units[i].Aliased ?? [];
+            foreach (var import in units[i].Imports) {
+                Add(import);
+                if (!aliased.Contains(import)) {
+                    continue;
+                }
+
+                foreach (var (module, _) in declaring) {
+                    if (module.StartsWith(import + ".", StringComparison.Ordinal)) {
+                        Add(module);
+                    }
+                }
+            }
+
+            // A dotted name may start with a module's: each of its prefixes.
+            foreach (var reference in units[i].References) {
+                for (var dot = reference.IndexOf('.'); dot >= 0; dot = reference.IndexOf('.', dot + 1)) {
+                    Add(reference[..dot]);
+                }
+
+                Add(reference);
+            }
+
+            found.Remove(i);
+        }
+
+        return direct;
     }
 }

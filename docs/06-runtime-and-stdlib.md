@@ -1229,8 +1229,9 @@ Sable.Text          UTF-8/16/32, ASCII and Latin-1 codecs, validated
                     replace in one vectorised pass; at parity with .NET's
                     StringBuilder); Base64 (standard and URL-safe, padded
                     or not, streamed by Base64Encoder/Base64Decoder),
-                    Base32 (and base32hex) and Hex, RFC 4648, strict, a
-                    DecodeError naming the offset, encoded in place
+                    Base32 (and base32hex) and Hex, RFC 4648, strict, and
+                    PDF's Ascii85, a DecodeError naming the offset,
+                    encoded in place
 Sable.Globalization Locale (BCP 47; current, invariant), numbers, money,
                     dates and times written and read by one, PluralRules,
                     ListFormatter, Collator (UCA, the CLDR's root and
@@ -1271,6 +1272,17 @@ Sable.Math.Geometry Vector2, Vector3, Vector4, Matrix3x2, Matrix3x3, Matrix4x4,
                     Vector3D (F64); Ray, BoundingBox, BoundingSphere,
                     BoundingFrustum and their tests; Half2, Half4, UNorm8x4
                     and the like, PackedQuaternion (below)
+Sable.Math.Sparse   SparseMatrix<T> (CSR; F32, F64, Complex),
+                    SparseMatrixBuilder (COO), SparseColumnMatrix (CSC),
+                    SymmetricSparseMatrix (one triangle), Matrix Market
+                    files; LinearOperator (matrix-free, shifted, products,
+                    transposes); ConjugateGradient, Minres, BiCgStab, Gmres,
+                    CGLS (LeastSquaresSolver), Lsqr, Lsmr; Chebyshev,
+                    Lanczos, Lobpcg; Jacobi, block Jacobi, IC(0), ILU(0),
+                    ICT, ILUT, relaxation (Jacobi, Gauss–Seidel, SOR, SSOR,
+                    multicolour); smoothed-aggregation AlgebraicMultigrid;
+                    supernodal SparseCholesky (LLᵀ, LDLᵀ) and SparseLU, with
+                    AMD, COLAMD and reverse Cuthill–McKee (below)
 Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     OpenOptions (positional reads and writes, metadata,
                     setLength, sync), BufferedReader BufferedWriter
@@ -1311,7 +1323,8 @@ Sable.IO.Ports      SerialPort (termios, a COM port's DCB: rate, frames,
 Sable.IO.Compression Deflate Zlib Gzip Zstd Brotli (below), all at once, as they come
                     (Compressor, Decompressor) and as readers and writers
                     that compress, async ones too, with limits on what is
-                    decompressed
+                    decompressed; PDF's and TIFF's Lzw and RunLength, all at
+                    once
 Sable.IO.Hashing    the non-cryptographic hashes, System.IO.Hashing's: Crc32
                     (IEEE 802.3 and Castagnoli), Crc64 (ECMA-182 and NVMe),
                     Adler32, XxHash32, XxHash64, XxHash3 and XxHash128, at
@@ -1371,11 +1384,11 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     WebSocket (RFC 6455), client and server, with
                     permessage-deflate (RFC 7692), fragments, a keep-alive
                     of pings on a Clock, its messages an AsyncSequence and
-                    a server's end over an HTTP/2 stream (RFC 8441);
-                    ServerSentEvent and ServerSentEventReader (HTML's
-                    text/event-stream, as an EventSource reads it). Not
-                    yet: QPACK's dynamic table, HTTP/3 server push,
-                    WebSocket over HTTP/3, a client's WebSocket over HTTP/2
+                    over a stream of HTTP/2 (RFC 8441), and a client's
+                    over HTTP/3's too (RFC 9220); ServerSentEvent and
+                    ServerSentEventReader (HTML's text/event-stream, as an
+                    EventSource reads it). Not yet: QPACK's dynamic table,
+                    HTTP/3 server push, a server's WebSocket over HTTP/3
 Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     and its connections, or any HttpHandler, as a
                     FakeHttpHandler in tests), GrpcCall (unary, a server's
@@ -1690,7 +1703,8 @@ Sable.Web.Grpc      gRPC services on Sable.Web (below): GrpcService (the
                     calls answered in their mode. Not yet: descriptor.proto
                     served by reflection
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
-                    Insecure.Md5 and Sha1; SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
+                    Insecure.Md5 and Sha1, and the cipher Insecure.Rc4;
+                    SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
                     AesCcm, ChaCha20Poly1305, XChaCha20Poly1305
                     (AuthenticatedCipher, SealedBox); AesKeyWrap;
@@ -1718,7 +1732,7 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     compiled, and `@logMessage` functions, whose
                     placeholders are their parameters, `@sensitive` ones
                     redacted),
-                    Backtrace, Panic, Debugger; tracing: Tracer (withSpan,
+                    Backtrace, Panic, Task.catchingPanic, Debugger; tracing: Tracer (withSpan,
                     startSpan), Span, SpanContext (W3C traceparent),
                     TextMapPropagator (TraceContextPropagator, B3Propagator,
                     JaegerPropagator, CompositePropagator), Baggage (W3C,
@@ -1935,6 +1949,12 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   arrays, dictionaries, sets, ranges and `Outcome` are Arbitrary; `Gen` is for
   anything else (`Gen.number(in: 0...9).array(count: 1...5)`). A body that
   traps is shrunk by running the test again, a process for each case.
+  `--cases-scale <f>` or SABLE_TEST_CASES_SCALE multiplies every `forAll`'s
+  `cases`, rounded up (a nightly run's 15×, with the same tests), and is said
+  beside the seed in the run's header and in a failure; `maxHeapGrowth:` fails,
+  and shrinks, a case whose body leaves more bytes alive than that
+  (`Heap.watch`'s `bytes`); SABLE_TEST_TRACE_CASES=1 says each case on
+  standard error before it runs. None of them uses the clock.
   `Choices(bytes:)` makes a fuzz target's values of its input, each choice
   of as many bytes as it needs: a `@fuzz` function may take any `Arbitrary`
   values (docs/05 §5.1).
@@ -1989,6 +2009,15 @@ room (`benchmarks/library/small-vec`).
   randomised hashing rather than SipHash's keyed-PRF guarantee, which costs
   about 40% on string-keyed maps (`map-string`, measured) and was not
   taken.
+- **Identity.** An object is a key by identity through `ObjectIdentity`
+  (`lib/Sable.Core/ObjectIdentity.sb`, #578): its address, the builtin
+  `object_address` (a `ptrtoint` natively; in the interpreter a number given
+  each object when first asked, 16 apart), equal exactly when `===` is and
+  hashed as an Int. It does not keep the object, so an address may be given
+  again once its object is gone. `WeakKeyDictionary` (Sable.Collections),
+  ConditionalWeakTable's role, keys an `[ObjectIdentity: …]` by it and holds
+  each key `weak`, checking the key is still the object on each lookup;
+  gone keys' values are swept out as adding doubles the table.
 
 `Sable.Core` reaches the runtime through `@builtin("name")`: a bodiless
 declaration, allowed only in the standard library (`Sable.Core` and the
@@ -2506,8 +2535,10 @@ as good as `zstd --train`'s.
 - **Tar** refuses sparse files, and a header's records of more than a
   megabyte. What ustar has no room for is written as pax's records, or as GNU
   tar's, as the format asks. Nothing is said of owners as files are made.
-- Not there: encryption, archives in parts, other methods of zip's, and
-  zlib-wrapped or brotli tars known by their bytes.
+- **Zip encryption** is WinZip's AES (128, 192 or 256 bits), read and
+  written, and PKWARE's ZipCrypto, read only (`ZipEncryption`).
+- Not there: archives in parts, other methods of zip's, and zlib-wrapped or
+  brotli tars known by their bytes.
 
 ### Syntax trees
 
@@ -2682,6 +2713,55 @@ default: it is uploaded as it is. .NET's Matrix4x4 is the same bytes.
   `benchmarks/library/{matrix-multiply,matrix-invert,transform-points,quaternion-blend,frustum-cull,vector-particles}`.
 - **Others' conformances.** Serializable is in Sable.Serialize and Arbitrary in
   Sable.Testing, so that a program of vectors has neither module.
+
+### Sparse linear algebra
+
+`Sable.Math.Sparse` solves the systems of meshes and grids: a Laplacian's
+(conjugate gradients, multigrid, Cholesky), a least-squares fit's (CGLS, LSQR,
+LSMR), and those that are neither symmetric nor definite (MINRES, BiCGSTAB,
+GMRES, LU); and finds a few eigenpairs of a symmetric operator (Lanczos,
+LOBPCG). The matrices are kept by rows (`SparseMatrix<T>`, of F32, F64 or
+Complex), by columns (`SparseColumnMatrix`) or as one triangle
+(`SymmetricSparseMatrix`), built from triplets (`SparseMatrixBuilder`) or read
+from a Matrix Market file; the solvers are of F64, and every iterative one
+takes a `LinearOperator`, so it also runs matrix-free.
+It began as the port of Vixen's solvers (`Vixen.Geometry.Uv/Solving`), whose
+contract it keeps: `tests/lib/Sable.Math.Sparse` has Vixen's tests, and the
+iterations and bits of its solves of the Poisson and Kershaw systems are the
+C#'s (`benchmarks/support/dotnet/VixenSolving.cs` is that C#).
+
+**Every result is the same bits at any degree of parallelism.** A reduction —
+a dot product, a norm, a row of a product — is summed by one thread in index
+order; threads split only work whose writes are apart: the rows of a product,
+and the rows of one colour of a multicolour Gauss–Seidel sweep. Sable does not
+contract `a * b + c` to a fused multiply-add on its own, which this relies on.
+`degree` and `grain` therefore change how long a solve takes and never its
+answer, on every target and with unspecialised generics;
+`SolverDeterminismTests` and each solver's tests hold every solver to it.
+
+A solve starts from what the solution vector holds (a warm start), runs at most
+its budget of iterations, stops early where its next step would divide by
+nothing (reported as `stoppedEarly`, not thrown), and reports the true
+residual; asked to, it records the residual of each iteration, and otherwise
+allocates nothing an iteration. Wrong shapes and negative budgets are a
+caller's bug and trap.
+
+The direct factorisations keep the analysis of a pattern apart from the
+arithmetic, so that one pattern is factored many times. `SparseCholesky` is
+supernodal and left-looking: columns that share a pattern (or nearly, by
+CHOLMOD's rules of relaxation) are factored as a dense block, four columns of
+each update at a time, in an AMD order postordered. `SparseLU` is Gilbert and
+Peierls's, with partial pivoting, its columns in COLAMD's order. Both are
+sequential, so both are the same bits on every run.
+
+`tools/conformance/sparse` solves matrices of the SuiteSparse Matrix
+Collection with each solver and with dense Gaussian elimination, every night
+(`sparse.yml`). The benchmarks `sparse-conjugate-gradient` and
+`sparse-least-squares` are Vixen's solves against its C#;
+`sparse-cholesky` (a 30 by 30 by 30 seven-point Poisson matrix) and
+`sparse-multigrid` (a million-unknown Poisson solve by multigrid-preconditioned
+CG) stand alone: no other language's standard library has an equal, and a
+third-party one (CHOLMOD) is neither built nor run here.
 
 ### Tensors
 
@@ -4658,7 +4738,8 @@ composes with generics (`@derive(Equatable)` on `Pair<T, U>` yields a
 conditional conformance `where T: Equatable, U: Equatable`).
 
 `Serializable` writes a struct as an object of its fields, an enum as its
-case's name, and a union's case tagged externally (`{"Circle": {"radius":
+case's name (a `@flags` enum as the integer it is, any set of its bits read
+back), and a union's case tagged externally (`{"Circle": {"radius":
 1}}`, a case that carries nothing as its bare name) unless the type says
 otherwise; a payload of one unlabelled value is that value, of labelled
 values an object, of several unlabelled ones an array. `@serialize` tunes
@@ -4782,9 +4863,16 @@ print `fatal error: ` and the message, the caller's place, a backtrace with
 `SABLE_BACKTRACE` set (each frame by its line in a `-g` build), and call `abort()` — or
 run the program's panic hook in place of the report (`Panic.setHook`, Sable.Diagnostics).
 An error that leaves `main` is reported the same way, as `uncaught error: `, and ends the
-program with status 1. Supervisors that need to survive a panic run the
-supervised code in a separate task on a separate stack with a guard page, and
-recover at the task boundary.
+program with status 1. Supervisors and test harnesses that must survive a
+panic run the code in `Task.catchingPanic { … }` (SYNTAX.md §18): the
+runtime's `sable_panic_catch` sets a place to go back to (`_setjmp`, or on
+Windows `setjmp` with the frame cleared so that `longjmp` unwinds nothing),
+and a trap with a place in the source goes back there instead of ending the
+program. The frames between are dropped, what they held leaked; the
+thread's exclusive accesses, release nesting and epoch pin are put back. A
+task's step, a parallel loop and a closure C calls are barriers a trap goes
+back past to no place set outside them. WASI has no such place: there the
+closure runs and a panic in it is reported as not caught.
 
 ## 6.7 Concurrency runtime
 

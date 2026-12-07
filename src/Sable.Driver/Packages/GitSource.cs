@@ -210,7 +210,9 @@ public sealed partial class GitSource(string cacheDirectory, TextWriter output, 
         return code == 0 ? output : null;
     }
 
-    static (int Code, string Output, string Error) Run(string? directory, string[] arguments) {
+    /// <summary>Runs git (in <paramref name="directory" />, if given) without a prompt: its exit code, its output trimmed, and its errors.</summary>
+    /// <exception cref="PackageException">There is no git to run.</exception>
+    internal static (int Code, string Output, string Error) Run(string? directory, string[] arguments) {
         var start = new ProcessStartInfo("git") {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
@@ -238,7 +240,7 @@ public sealed partial class GitSource(string cacheDirectory, TextWriter output, 
             process.WaitForExit();
             return (process.ExitCode, output.Trim(), error.Result);
         } catch (Win32Exception) {
-            throw new PackageException("git dependencies need git, and there is no 'git' on PATH");
+            throw new PackageException("this needs git, and there is no 'git' on PATH");
         }
     }
 }

@@ -103,6 +103,45 @@ public sealed class ExpressionFormTests {
             """
         );
 
+    // #542: 'unsafe { }' gives its last line, as an 'if' branch does, after
+    // its defers; the 'unsafe fn' called in it needs no 'unsafe' of its own.
+    [Fact]
+    public void AnUnsafeBlockGivesTheValueOfItsLastLine() =>
+        Prints(
+            "3\n4.0\nleaving\n11\nyes!no!\n42\n2\n",
+            """
+            unsafe fn twice(_ x: Int) -> Int { return x * 2 }
+
+            fn pick(_ c: Bool) -> String {
+                return unsafe {
+                    let s = c ? "yes" : "no"
+                    s + "!"
+                }
+            }
+
+            fn noisy() -> Int {
+                let t = unsafe {
+                    let a = twice(5)
+                    defer { print("leaving") }
+                    a + 1
+                }
+                return t
+            }
+            """,
+            """
+                let z = unsafe { 3 }
+                print(z)
+                let w: F64 = unsafe { 4 }
+                print(w)
+                print(noisy())
+                print(pick(true) + pick(false))
+                print(unsafe { twice(21) })
+                unsafe {
+                    print(twice(1))
+                }
+            """
+        );
+
     [Fact]
     public void AMethodWithItsReceiverIsAValue() =>
         // The receiver is taken when the method is: a struct's copy then,

@@ -9,15 +9,20 @@
 #
 # The toolchain goes into $SABLE_HOME/toolchains/<version> (SABLE_HOME is
 # ~/.sable by default), beside any installed before it, which is where `sable
-# toolchain` keeps them; $SABLE_HOME/bin/sable is pointed at it. A workspace
-# that pins another installed version (`sable toolchain pin`) is still built
-# with that one. The download is checked against the release's SHA256SUMS.
+# toolchain` keeps them; $SABLE_HOME/bin/sable is pointed at it, which makes
+# it the default (a link to ../toolchains/<version>/sable, written beside the
+# old one and moved over it: `sable toolchain default` reads and writes the
+# same link, and switches between installed versions without this script). A
+# workspace that pins another installed version (`sable toolchain pin`) is
+# still built with that one. The download is checked against the release's
+# SHA256SUMS.
 #
 # Options:
 #     --version <version>    install that version, not the latest
 #     --archive <file>       install a release archive already on disk, as
 #                            release.yml checks one (no download, no checksum)
-#     --no-link              install, but leave $SABLE_HOME/bin/sable as it is
+#     --no-link              install, but leave $SABLE_HOME/bin/sable (the
+#                            default) as it is
 #
 # sable compiles through clang, which is not part of the toolchain: the script
 # says how to install it when there is none.
@@ -45,6 +50,7 @@ done
 case "$(uname -s)" in
     Linux) os=linux ;;
     Darwin) os=osx ;;
+    MINGW* | MSYS* | CYGWIN*) fail "on Windows, install with install.ps1 from PowerShell: irm https://github.com/$repository/releases/latest/download/install.ps1 | iex" ;;
     *) fail "there is no release of sable for $(uname -s) yet: build it from source (CONTRIBUTING.md)" ;;
 esac
 case "$(uname -m)" in

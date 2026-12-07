@@ -4,6 +4,44 @@ namespace Sable.CodeGen.Tests;
 
 /// <summary>Generic functions and types, monomorphised: native and interpreted alike.</summary>
 public sealed class GenericTests {
+    /// <summary>
+    ///     A generic function's type arguments written at the call (#553):
+    ///     <c>width&lt;Int&gt;()</c> binds what no argument mentions, on a free
+    ///     function, a static method and an instance method, and where an
+    ///     argument mentions it too, the argument is of the type written.
+    /// </summary>
+    [Theory]
+    [InlineData(GenericsMode.Specialised)]
+    [InlineData(GenericsMode.Unspecialised)]
+    public void ExplicitTypeArgumentsBindAFunctionsTypeParameters(GenericsMode generics) {
+        using var _ = SilGen.UseGenerics(generics);
+        Assert.Equal(
+            "8 1 String\n4 14.0 Int\n2 8 Int String\nA\n",
+            AssertAgree(
+                Program(
+                    """
+                    protocol Named { fn name() -> String }
+                    struct A: Named { fn name() -> String { return "A" } }
+                    fn width<T>() -> Int { return MemoryLayout<T>.size }
+                    fn named<T>() -> String { return "\(T.self)" }
+                    fn twice<T: Numeric>(_ value: T) -> T { return value + value }
+                    fn nameOf<T: Named>(_ value: T) -> String { return value.name() }
+                    struct Sizes {
+                        static fn of<T>() -> Int { return MemoryLayout<T>.size }
+                        fn pair<T, U>(_ u: U) -> String { return "\(T.self) \(U.self)" }
+                    }
+                    """,
+                    """
+                        print("\(width<Int>()) \(width<U8>()) \(named<String>())")
+                        print("\(Sizes.of<I32>()) \(twice<F64>(7)) \(named<Int>())")
+                        print("\(Sizes.of<U16>()) \(Sizes.of<Int>()) \(Sizes().pair<Int, String>("x"))")
+                        print(nameOf<A>(A()))
+                    """
+                )
+            ).Stdout
+        );
+    }
+
     [Fact]
     public void GenericFunctionsTypesAndProtocolCalls() =>
         Assert.Equal(

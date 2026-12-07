@@ -1,0 +1,280 @@
+module Sable.Drawing
+
+/// The elements that are drawn only where something refers to them and
+/// that refer to others in turn: those a cycle of references goes through.
+let svgResources = ["clipPath", "mask", "pattern", "filter", "marker"]
+
+/// The shapes, which markers are drawn on.
+let svgShapes = ["rect", "circle", "ellipse", "line", "polyline", "polygon", "path"]
+
+/// A reference the cycle search follows: the attribute of an element, as
+/// the element is drawn through `<use>` elements from the resource it is
+/// in, and the resource it names.
+struct SvgReference {
+    var key: String
+    var target: Int
+}
+
+/// A resource the cycle search is in, its references, and how many of
+/// them it has followed.
+struct SvgCycleFrame {
+    var node: Int
+    var references: SvgReference[>..]
+    var at: Int = 0
+}
+
+extension SvgRender {
+    /// The references that resvg ignores as circular: from each resource
+    /// in document order, depth first, those to a resource whose search is
+    /// not done, each by `cycleKey`. A reference to a resource is ignored
+    /// everywhere it is made from there, not only within the cycle, so that
+    /// what is drawn does not depend on where the drawing started.
+    fn findCycles() -> [String: Bool] {
+        var found: [String: Bool] = [:]
+        var visits: [Int: Bool] = [:]
+        var budget = options.maxElementsDrawn
+        for i in 0..<doc.nodes.count {
+            if !svgResources.contains(doc.nodes[i].name) {
+                continue
+            }
+
+            let first = withContent(i)
+            if visits[first] != none {
+                continue
+            }
+
+            visits[first] = false
+            var stack: SvgCycleFrame[>..] = [SvgCycleFrame(node: first, references: resourceReferences(first, &budget))]
+            while !stack.isEmpty {
+                let top = stack.count - 1
+                if stack[top].at < stack[top].references.count {
+                    let r = stack[top].references[stack[top].at]
+                    stack[top].at += 1
+                    let content = withContent(r.target)
+                    if let done = visits[content] {
+                        if !done {
+                            found[r.key] = true
+                        }
+                    } else {
+                        visits[content] = false
+                        stack.append(SvgCycleFrame(node: content, references: resourceReferences(content, &budget)))
+                    }
+                } else {
+                    visits[stack[top].node] = true
+                    _ = stack.removeLast()
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The pattern or filter whose children a pattern or a filter draws:
+    /// the first in its `href` chain that has any.
+    fn withContent(_ index: Int) -> Int {
+        let name = doc.nodes[index].name
+        if name != "pattern" && name != "filter" {
+            return index
+        }
+
+        var at = index
+        var hops = 0
+        while hops < 16 {
+            if !doc.nodes[at].children.isEmpty {
+                return at
+            }
+
+            guard let next = referenced(at) else { return index }
+            if doc.nodes[next].name != name {
+                return index
+            }
+
+            at = next
+            hops += 1
+        }
+
+        return index
+    }
+
+    /// The references a resource's drawing (or an element's that
+    /// `feImage` draws) follows: its own and those of what it draws, nested
+    /// resources left to their own search.
+    fn resourceReferences(_ index: Int, _ budget: inout Int) -> SvgReference[>..] {
+        var found: SvgReference[>..] = []
+        let name = doc.nodes[index].name
+        if name == "clipPath" {
+            link(index, "", "clip-path", "clipPath", &found)
+            contentReferences(index, "", 0, true, &found, &budget)
+        } else if name == "mask" {
+            link(index, "", "mask", "mask", &found)
+            contentReferences(index, "", 0, false, &found, &budget)
+        } else if name == "pattern" || name == "marker" {
+            contentReferences(index, "", 0, false, &found, &budget)
+        } else if name == "filter" {
+            for c in doc.nodes[index].children {
+                if doc.nodes[c].name == "feImage" {
+                    if let target = referenced(c) {
+                        if isGraphic(doc.nodes[target].name) || ["g", "switch", "svg"].contains(doc.nodes[target].name) {
+                            found.append(SvgReference(key: cycleKey("", c, "href"), target: target))
+                        }
+                    }
+                }
+            }
+        } else {
+            // An element `feImage` refers to: its own references and those
+            // of what it draws.
+            elementReferences(index, "", &found)
+            contentReferences(index, "", 0, false, &found, &budget)
+        }
+
+        return found
+    }
+
+    /// The references of what the element draws, a `<use>` drawing what
+    /// it refers to: of clips alone within a clip path.
+    fn contentReferences(_ index: Int, _ chain: String, _ depth: Int, _ clipsOnly: Bool, _ found: inout SvgReference[>..], _ budget: inout Int) {
+        var kids = doc.nodes[index].children
+        var inner = chain
+        let isUse = doc.nodes[index].name == "use"
+        if isUse {
+            guard let target = referenced(index) else { return }
+            if depth >= options.maxNesting {
+                return
+            }
+
+            var at = index
+            while at >= 0 {
+                if at == target {
+                    return
+                }
+
+                at = doc.nodes[at].parent
+            }
+
+            kids = [target]
+            inner = "\(chain)\(index)/"
+        }
+
+        for c in kids {
+            if budget <= 0 {
+                return
+            }
+
+            budget -= 1
+            let name = doc.nodes[c].name
+            if name == "" || name == "defs" || svgResources.contains(name) || (name == "symbol" && !isUse) {
+                continue
+            }
+
+            if clipsOnly {
+                link(c, inner, "clip-path", "clipPath", &found)
+            } else {
+                elementReferences(c, inner, &found)
+            }
+
+            contentReferences(c, inner, isUse ? depth + 1 : depth, clipsOnly, &found, &budget)
+        }
+    }
+
+    /// The element's own references: its clip, mask and filters, the
+    /// patterns it paints with and the markers on it.
+    fn elementReferences(_ index: Int, _ chain: String, _ found: inout SvgReference[>..]) {
+        link(index, chain, "clip-path", "clipPath", &found)
+        link(index, chain, "mask", "mask", &found)
+        if let value = prop(index, "filter") {
+            for part in value.split(")") {
+                if let (id, _) = parseUrl(String(part).trimmed() + ")") {
+                    if let target = doc.ids[id] {
+                        if doc.nodes[target].name == "filter" {
+                            found.append(SvgReference(key: cycleKey(chain, index, "filter"), target: target))
+                        }
+                    }
+                }
+            }
+        }
+
+        for attribute in ["fill", "stroke"] {
+            if let value = inheritedProp(index, attribute) {
+                if let (id, _) = parseUrl(value) {
+                    if let target = doc.ids[id] {
+                        if doc.nodes[target].name == "pattern" {
+                            found.append(SvgReference(key: cycleKey(chain, index, attribute), target: target))
+                        }
+                    }
+                }
+            }
+        }
+
+        if !svgShapes.contains(doc.nodes[index].name) {
+            return
+        }
+
+        var at = doc.nodes[index].parent
+        while at >= 0 {
+            if doc.nodes[at].name == "clipPath" {
+                return
+            }
+
+            at = doc.nodes[at].parent
+        }
+
+        for attribute in ["marker-start", "marker-mid", "marker-end"] {
+            if let value = inheritedProp(index, attribute) {
+                if let (id, _) = parseUrl(value) {
+                    if let target = doc.ids[id] {
+                        if doc.nodes[target].name == "marker" {
+                            found.append(SvgReference(key: cycleKey(chain, index, attribute), target: target))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The element's reference by the attribute to an element of the name.
+    fn link(_ index: Int, _ chain: String, _ attribute: String, _ name: String, _ found: inout SvgReference[>..]) {
+        guard let value = prop(index, attribute) else { return }
+        guard let (id, _) = parseUrl(value) else { return }
+        guard let target = doc.ids[id] else { return }
+        if doc.nodes[target].name == name {
+            found.append(SvgReference(key: cycleKey(chain, index, attribute), target: target))
+        }
+    }
+
+    /// The property of the element or of the nearest ancestor that has it.
+    fn inheritedProp(_ index: Int, _ name: String) -> String? {
+        var at = index
+        while at >= 0 {
+            if let v = doc.nodes[at].props[name] {
+                return v
+            }
+
+            at = doc.nodes[at].parent
+        }
+
+        return none
+    }
+
+    /// Whether the element's reference by the attribute is one resvg
+    /// ignores as circular, as it is drawn here: through the `<use>`
+    /// elements since the resource it is in was entered, or since the
+    /// document's root outside any.
+    fn isCircular(_ index: Int, _ attribute: String) -> Bool {
+        if cycles.isEmpty {
+            return false
+        }
+
+        var chain = ""
+        var k = bases.isEmpty ? 0 : bases[bases.count - 1]
+        while k < uses.count {
+            chain += "\(uses[k])/"
+            k += 1
+        }
+
+        return cycles[cycleKey(chain, index, attribute)] != none
+    }
+}
+
+/// The key of a reference: the `<use>` elements it is drawn through, the
+/// element and the attribute.
+fn cycleKey(_ chain: String, _ index: Int, _ attribute: String) -> String => "\(chain)\(index):\(attribute)"

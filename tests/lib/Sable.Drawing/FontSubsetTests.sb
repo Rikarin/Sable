@@ -1,0 +1,435 @@
+module FontSubsetTests
+
+// Font.subset (Sable.Drawing's Font+Subset and Font+CffSubset): every subset
+// is read back with Font(_:), and each kept glyph's outline, advance and side
+// bearing must be the original's; the output is the same for the same input,
+// and its table checksums and checkSumAdjustment verify. Of TrueType, with
+// glyph ids retained and renumbered, composites' components kept and
+// renumbered, hinting kept and taken out, a cmap made; of CFF, a name-keyed
+// font converted to CID-keyed, a CID-keyed one kept so, a seac drawn out.
+
+import DrawingSupport
+import Sable.Drawing
+import Sable.IO
+import Sable.Testing
+
+let fonts: String = drawingData("fonts/")
+
+fn load(_ name: String) -> Font => try! Font.load(drawingData(name))
+
+fn sans() -> Font => load("fonts/SableTestSans.ttf")
+
+fn cff() -> Font => load("fonts/SableTestCff.otf")
+
+fn cid() -> Font => load("fonts/SableTestCid.otf")
+
+fn u16(_ b: U8[:], _ at: Int) -> Int => Int(b.readU16(at: at, endian: .Big))
+
+fn u32(_ b: U8[:], _ at: Int) -> Int => Int(b.readU32(at: at, endian: .Big))
+
+/// The glyphs of the text's characters.
+fn glyphsOf(_ font: Font, _ text: String) -> GlyphID[>..] {
+    var result: GlyphID[>..] = []
+    for c in text.scalars {
+        if let g = font.glyph(for: c) {
+            result.append(g)
+        }
+    }
+
+    return result
+}
+
+/// The sum of the bytes as big-endian words, zero-padded.
+fn checksum(_ b: U8[:]) -> U32 {
+    var sum: U32 = 0
+    var at = 0
+    while at < b.count {
+        var word: U32 = 0
+        for k in 0..<4 {
+            word = word << 8 | (at + k < b.count ? U32(b[at + k]) : 0)
+        }
+
+        sum = sum &+ word
+        at += 4
+    }
+
+    return sum
+}
+
+/// Whether every table's checksum is its record's (head's with its
+/// adjustment taken as 0), the whole font sums to 0xB1B0AFBA, and the
+/// directory's search fields and order are right.
+fn checksumsVerify(_ data: U8[>..]) -> Bool {
+    let n = u16(data, 4)
+    var power = 1
+    while power * 2 <= n {
+        power *= 2
+    }
+
+    if u16(data, 6) != 16 * power || u16(data, 10) != 16 * n - 16 * power {
+        return false
+    }
+
+    var previous = -1
+    for k in 0..<n {
+        let r = 12 + 16 * k
+        let tag = u32(data, r)
+        let at = u32(data, r + 8)
+        let length = u32(data, r + 12)
+        if tag <= previous || at % 4 != 0 {
+            return false
+        }
+
+        previous = tag
+        var table = data[at..<(at + length)].toArray()
+        if tag == 0x68656164 {
+            table.writeU32(0, at: 8, endian: .Big)
+        }
+
+        if checksum(table) != U32(u32(data, r + 4)) {
+            return false
+        }
+    }
+
+    return checksum(data) == 0xB1B0AFBA
+}
+
+/// Whether the subset's glyph `new` is the original's `old`: its outline,
+/// advance and side bearing.
+fn sameGlyph(_ subset: Font, _ new: Int, _ font: Font, _ old: Int) -> Bool {
+    let a = GlyphID(U16(new))
+    let b = GlyphID(U16(old))
+    return (try! subset.outline(of: a)) == (try! font.outline(of: b)) && subset.advance(of: a) == font.advance(of: b) && subset.leftSideBearing(of: a) == font.leftSideBearing(of: b)
+}
+
+let text = "The quick brown fox jumps over the lazy dog: 0123456789, éàüßœ ΑΒΓ Жж!"
+
+@test(arguments: [true, false])
+fn aTrueTypeSubsetReadsBackWithTheOriginalsGlyphs(_ retain: Bool) {
+    let font = sans()
+    var options = FontSubsetOptions()
+    options.retainGlyphIds = retain
+    let glyphs = glyphsOf(font, text)
+    let subset = try! font.subset(glyphs, options: options)
+    expect(subset.format == .TrueType && checksumsVerify(subset.data))
+    let again = try! Font(subset.data)
+    expect(again.tableTags == ["OS/2", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name", "post"], "\(again.tableTags)")
+    expect(again.family == font.family && again.metrics == font.metrics && again.header.unitsPerEm == font.header.unitsPerEm)
+    if retain {
+        expect(subset.glyphMap == none)
+        var largest = 0
+        for g in glyphs {
+            largest = Int(g.value) > largest ? Int(g.value) : largest
+            expect(sameGlyph(again, Int(g.value), font, Int(g.value)), "glyph \(g.value)")
+        }
+
+        // The largest kept, or a component of a composite kept.
+        expect(again.glyphCount >= largest + 1 && !(try! again.outline(of: GlyphID(U16(again.glyphCount - 1)))).isEmpty)
+        // A glyph not asked for is empty, of no advance.
+        let unused = font.glyph(for: 'Q')!
+        expect((try! again.outline(of: unused)).isEmpty && again.advance(of: unused) == 0)
+        expect(sameGlyph(again, 0, font, 0))
+    } else {
+        let map = subset.glyphMap!
+        expect(map[0] == GlyphID.notdef && map.count == again.glyphCount)
+        for (new, old) in map.enumerated() {
+            expect(sameGlyph(again, new, font, Int(old.value)), "glyph \(new), once \(old.value)")
+        }
+
+        for g in glyphs {
+            expect(map.contains(g))
+        }
+    }
+
+    expect(subset.data.count < font.data.count / 2)
+}
+
+@test
+fn theOutputIsTheSameEachTime() {
+    let font = sans()
+    let glyphs = glyphsOf(font, text)
+    expect((try! font.subset(glyphs)).data == (try! font.subset(glyphs)).data)
+    let c = cff()
+    expect((try! c.subset(glyphsOf(c, text))).data == (try! c.subset(glyphsOf(c, text))).data)
+}
+
+/// The font's first composite glyph, and its components.
+fn firstComposite(_ font: Font) -> (Int, Int[>..]) {
+    let glyf = font.table("glyf")!
+    let loca = font.table("loca")!
+    let long = loca.count >= 4 * (font.glyphCount + 1)
+    for g in 0..<font.glyphCount {
+        let start = long ? u32(loca, 4 * g) : 2 * u16(loca, 2 * g)
+        let end = long ? u32(loca, 4 * g + 4) : 2 * u16(loca, 2 * g + 2)
+        if end - start >= 10 && glyf.readI16(at: start, endian: .Big) < 0 {
+            var children: Int[>..] = []
+            var at = start + 10
+            while true {
+                let flags = u16(glyf, at)
+                children.append(u16(glyf, at + 2))
+                var size = 4 + ((flags & 1) != 0 ? 4 : 2)
+                size += (flags & 8) != 0 ? 2 : ((flags & 0x40) != 0 ? 4 : ((flags & 0x80) != 0 ? 8 : 0))
+                at += size
+                if (flags & 0x20) == 0 {
+                    break
+                }
+            }
+
+            return (g, children)
+        }
+    }
+
+    return (require(none as Int?, "no composite"), [])
+}
+
+@test(arguments: [true, false])
+fn aCompositesComponentsAreKept(_ retain: Bool) {
+    let font = sans()
+    let (composite, children) = firstComposite(font)
+    var options = FontSubsetOptions()
+    options.retainGlyphIds = retain
+    let subset = try! font.subset([GlyphID(U16(composite))], options: options)
+    let again = try! Font(subset.data)
+    if retain {
+        expect(sameGlyph(again, composite, font, composite))
+        for child in children {
+            expect(sameGlyph(again, child, font, child))
+        }
+    } else {
+        let map = subset.glyphMap!
+        expect(map.count >= 2 && map.count <= 2 + children.count)
+        let new = map.firstIndex(of: GlyphID(U16(composite)))!
+        expect(sameGlyph(again, new, font, composite))
+        for child in children {
+            expect(map.contains(GlyphID(U16(child))))
+        }
+    }
+}
+
+@test
+fn hintingIsTakenOutWhereAsked() {
+    // A font of instructions in its glyphs, cvt, fpgm, prep and gasp.
+    let font = load("shaping/df768b9c257e0c9c35786c47cae15c46571d56be.ttf")
+    var glyphs: GlyphID[>..] = []
+    for g in 0..<font.glyphCount {
+        glyphs.append(GlyphID(U16(g)))
+    }
+
+    var options = FontSubsetOptions()
+    options.keepHinting = false
+    let plain = try! font.subset(glyphs, options: options)
+    let hinted = try! font.subset(glyphs)
+    let a = try! Font(plain.data)
+    let b = try! Font(hinted.data)
+    expect(checksumsVerify(plain.data) && plain.data.count < hinted.data.count)
+    for tag in ["cvt ", "fpgm", "prep", "gasp"] {
+        expect(a.table(tag) == none && b.table(tag)!.toArray() == font.table(tag)!.toArray(), "\(tag)")
+    }
+
+    expect(b.table("glyf")!.toArray() == font.table("glyf")!.toArray())
+    for g in 0..<font.glyphCount {
+        expect(sameGlyph(a, g, font, g) && sameGlyph(b, g, font, g), "glyph \(g)")
+    }
+
+    // Of the composites too: each has no instructions left.
+    options.retainGlyphIds = false
+    let renumbered = try! Font((try! font.subset(glyphs, options: options)).data)
+    expect(renumbered.table("glyf")!.count == a.table("glyf")!.count)
+}
+
+@test(arguments: [true, false])
+fn aCmapOfTheKeptGlyphsIsMadeWhereAsked(_ retain: Bool) {
+    let font = sans()
+    var options = FontSubsetOptions()
+    options.cmap = true
+    options.retainGlyphIds = retain
+    let subset = try! font.subset(glyphsOf(font, text), options: options)
+    let again = try! Font(subset.data)
+    for c in text.scalars {
+        guard let g = font.glyph(for: c) else { continue }
+        let found = again.glyph(for: c)
+        if retain {
+            expect(found == g, "\(c)")
+        } else {
+            let f = require(found, "\(c)")
+            expect(subset.glyphMap![Int(f.value)] == g, "\(c)")
+        }
+    }
+
+    expect(again.glyph(for: 'Q') == none)
+    // Each character of a glyph kept, and no other.
+    var mapped = 0
+    for (c, g) in font.characters {
+        let kept = retain ? (Int(g.value) < again.glyphCount && (again.advance(of: g) != 0 || !(try! again.outline(of: g)).isEmpty)) : subset.glyphMap!.contains(g)
+        mapped += kept ? 1 : 0
+        expect((again.glyph(for: c) != none) == kept, "\(c)")
+    }
+
+    expect(again.characters.count == mapped)
+}
+
+@test
+fn aCmapOfCharactersPastTheBmpHasFormat12() {
+    let font = load("shaping/TestCMAP14.otf")
+    var options = FontSubsetOptions()
+    options.cmap = true
+    options.cffFormat = .OpenTypeCff
+    var glyphs: GlyphID[>..] = []
+    for (_, g) in font.characters {
+        glyphs.append(g)
+    }
+
+    let subset = try! font.subset(glyphs, options: options)
+    let again = try! Font(subset.data)
+    expect(again.characters.count == font.characters.count)
+    for (c, g) in font.characters {
+        expect(again.glyph(for: c) == g)
+    }
+}
+
+@test
+fn theNamesAreMinimalWhereAsked() {
+    let font = sans()
+    var options = FontSubsetOptions()
+    options.minimalNames = true
+    let again = try! Font((try! font.subset(glyphsOf(font, "Sable"), options: options)).data)
+    expect(again.family == font.family && again.style == font.style && again.fullName == font.fullName)
+    expect(again.names.count == 3 && again.names.allSatisfy { $0.language == "en-US" })
+}
+
+@test(arguments: [true, false])
+fn aNameKeyedCffBecomesCidKeyed(_ retain: Bool) {
+    let font = cff()
+    let glyphs = glyphsOf(font, text)
+    var options = FontSubsetOptions()
+    options.retainGlyphIds = retain
+    options.cffFormat = .OpenTypeCff
+    let subset = try! font.subset(glyphs, options: options)
+    expect(subset.format == .OpenTypeCff && checksumsVerify(subset.data))
+    let again = try! Font(subset.data)
+    expect(again.outlineFormat == .Cff && again.cidSystemInfo == CidSystemInfo(registry: "Adobe", ordering: "Identity", supplement: 0))
+    expect(again.tableTags == ["CFF ", "OS/2", "head", "hhea", "hmtx", "maxp", "name", "post"], "\(again.tableTags)")
+    expect(again.fontMatrix! == font.fontMatrix!)
+    for new in 0..<again.glyphCount {
+        let old = retain ? new : Int(subset.glyphMap![new].value)
+        // Its CID is its glyph id.
+        expect(again.cid(of: GlyphID(U16(new))) == new)
+        if !retain || new == 0 || glyphs.contains(GlyphID(U16(new))) {
+            expect(sameGlyph(again, new, font, old), "glyph \(new), once \(old)")
+        }
+    }
+
+    // The bare CFF is the OpenType font's CFF table.
+    options.cffFormat = .Cff
+    let bare = try! font.subset(glyphs, options: options)
+    expect(bare.format == .Cff && bare.data == again.table("CFF ")!.toArray())
+    expect(bare.data[0] == 1 && bare.data[2] == 4)
+}
+
+@test
+fn aCidKeyedCffKeepsItsCidsAndFontDicts() {
+    let font = cid()
+    let glyphs: GlyphID[>..] = [GlyphID(3), GlyphID(9), GlyphID(17), GlyphID(22)]
+    var options = FontSubsetOptions()
+    options.cffFormat = .OpenTypeCff
+    let subset = try! font.subset(glyphs, options: options)
+    let again = try! Font(subset.data)
+    expect(again.cidSystemInfo == font.cidSystemInfo && again.glyphCount == 23)
+    for g in 0..<again.glyphCount {
+        expect(again.cid(of: GlyphID(U16(g))) == font.cid(of: GlyphID(U16(g))))
+    }
+
+    for g in glyphs {
+        expect(sameGlyph(again, Int(g.value), font, Int(g.value)))
+    }
+
+    options.retainGlyphIds = false
+    let renumbered = try! font.subset(glyphs, options: options)
+    let small = try! Font(renumbered.data)
+    expect(small.glyphCount == 5)
+    for (new, old) in renumbered.glyphMap!.enumerated() {
+        expect(small.cid(of: GlyphID(U16(new))) == font.cid(of: old))
+        expect(sameGlyph(small, new, font, Int(old.value)))
+    }
+}
+
+@test
+fn everyGlyphOfEachFontSurvivesAWholeSubset() {
+    for font in [sans(), cff(), cid()] {
+        var all: GlyphID[>..] = []
+        for g in 0..<font.glyphCount {
+            all.append(GlyphID(U16(g)))
+        }
+
+        var options = FontSubsetOptions()
+        options.cffFormat = .OpenTypeCff
+        let again = try! Font((try! font.subset(all, options: options)).data)
+        expect(again.glyphCount == font.glyphCount)
+        for g in 0..<font.glyphCount {
+            expect(sameGlyph(again, g, font, g), "\(font.family) glyph \(g)")
+        }
+    }
+}
+
+@test
+fn aSeacIsDrawnOut() {
+    // The ops font's seac glyph (an accent over a base, by their
+    // StandardEncoding codes), drawn out as a CID-keyed font must have it.
+    let font = load("fonts/SableTestOps.otf")
+    var seacs: Int[>..] = []
+    for g in 0..<font.glyphCount {
+        let outline = try? font.outline(of: GlyphID(U16(g)))
+        if outline == none {
+            continue
+        }
+
+        let subset = try? font.subset([GlyphID(U16(g))], options: openType())
+        if let s = subset {
+            let again = try! Font(s.data)
+            expect(sameGlyph(again, g, font, g), "glyph \(g)")
+        } else {
+            seacs.append(g)
+        }
+    }
+
+    // Every glyph that outlines is subset.
+    expect(seacs.isEmpty, "\(seacs)")
+}
+
+fn openType() -> FontSubsetOptions {
+    var options = FontSubsetOptions()
+    options.cffFormat = .OpenTypeCff
+    return options
+}
+
+@test
+fn aCffFontCannotBeMadeTrueType() {
+    var options = FontSubsetOptions()
+    options.cffFormat = .TrueType
+    expectThrows(FontError.Unsupported("TrueType outlines from CFF ones")) { _ = try cff().subset([GlyphID(1)], options: options) }
+}
+
+@test
+fn glyphsPastTheCountAreLeftOut() {
+    let font = sans()
+    let subset = try! font.subset([GlyphID(60000), GlyphID(1)])
+    expect((try! Font(subset.data)).glyphCount == 2)
+}
+
+@test
+fn aCollectionsFaceIsWrittenAlone() {
+    let pair = load("fonts/SableTestPair.ttc")
+    let second = try! Font.load(fonts + "SableTestPair.ttc", index: 1)
+    let first = try! Font(pair.sfntData)
+    expect(checksumsVerify(pair.sfntData) && first.family == "Sable Test Sans" && first.tableTags == sans().tableTags)
+    for tag in first.tableTags {
+        if tag != "head" {
+            expect(first.table(tag)!.toArray() == sans().table(tag)!.toArray(), "\(tag)")
+        }
+    }
+
+    expect((try! Font(second.sfntData)).outlineFormat == .Cff)
+    expect(sans().sfntData == sans().data.toArray())
+    let subset = try! second.subset(glyphsOf(second, "Sable"), options: openType())
+    expect(checksumsVerify(subset.data))
+}

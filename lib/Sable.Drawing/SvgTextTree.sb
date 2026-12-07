@@ -1,0 +1,847 @@
+module Sable.Drawing
+
+import Sable.Math.Geometry
+import Sable.Text
+
+// The content of a `<text>`, as usvg reads it (svgtree/text.rs and
+// parser/text.rs): its elements and its text, white space handled, the
+// characters' positions and rotations, and the chunks and spans the text is
+// laid out by.
+
+/// An element of a text (`text`, `tspan` (`a` and `tref` read as one) or
+/// `textPath`) or a text in one, in document order: an element's own items
+/// follow it, up to `end`.
+struct SvgTextItem {
+    /// The element; the element a text is in.
+    var element: Int
+
+    /// Whether a text, and its scalars.
+    var isText: Bool = false
+    var scalars: Int[>..] = []
+
+    /// How deep in the `<text>` the element is (0 for its own text), and
+    /// the index after its items.
+    var depth: Int = 0
+    var end: Int = 0
+
+    /// The element's style.
+    var style: Int = 0
+}
+
+/// A character's position: absolute, relative, either none.
+struct SvgCharPosition {
+    var x: F32? = none
+    var y: F32? = none
+    var dx: F32? = none
+    var dy: F32? = none
+}
+
+/// A `baseline-shift` of a span or of an element it is in.
+union SvgBaselineShift {
+    Baseline,
+    Subscript,
+    Superscript,
+    Number(F32),
+}
+
+/// A run of a chunk's text of one style: its bytes from `start` to `end`.
+struct SvgTextSpanStyle {
+    var start: Int
+    var end: Int
+
+    /// The element it is in, and its style.
+    var element: Int
+    var style: SvgStyle
+
+    /// The font, among the layout's, or -1 for none.
+    var font: Int = -1
+
+    /// The shaping's key: the font's query, small caps and kerning.
+    var shapingKey: String = ""
+    var smallCaps: Bool = false
+    var kerning: Bool = true
+
+    /// The values of a variable font's axes, later over earlier.
+    var variations: (String, F32)[>..] = []
+
+    /// The elements whose fill and stroke underline, overline and
+    /// line-through are drawn with, -1 for none; their styles.
+    var decorations: Int[3] = [-1, -1, -1]
+    var decorationStyles: SvgStyle[>..] = []
+    var visible: Bool = true
+    var dominantBaseline: String = "auto"
+    var alignmentBaseline: String = "auto"
+    var baselineShift: SvgBaselineShift[>..] = []
+    var letterSpacing: F32 = 0
+    var wordSpacing: F32 = 0
+    var textLength: F32? = none
+    var spacingAndGlyphs: Bool = false
+}
+
+/// A text path: the path the chunk's characters are put along, and how
+/// far along it they start.
+struct SvgTextFlow {
+    var path: Path2D
+    var startOffset: F32
+}
+
+/// A run of a text laid out from one place: from a character given an `x`
+/// or a `y`, or the start of a `textPath` or what follows one.
+struct SvgTextChunk {
+    var x: F32?
+    var y: F32?
+
+    /// 0 start, 1 middle, 2 end.
+    var anchor: Int
+    var spans: SvgTextSpanStyle[>..]
+    var flow: SvgTextFlow?
+    var bytes: U8[>..]
+    var scalars: Int = 0
+}
+
+/// What the cursor of the chunk collection keeps.
+struct SvgChunkState {
+    var chars: Int = 0
+    var chunkBytes: Int = 0
+    var split: Bool = false
+    var flow: SvgTextFlow? = none
+    var chunks: SvgTextChunk[>..] = []
+}
+
+/// The names of SVG's elements, those a `tref` may take text from.
+let svgElementNames = ["a", "circle", "clipPath", "defs", "desc", "ellipse", "feBlend", "feColorMatrix", "feComponentTransfer",
+    "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap", "feDistantLight", "feDropShadow", "feFlood",
+    "feFuncA", "feFuncB", "feFuncG", "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology",
+    "feOffset", "fePointLight", "feSpecularLighting", "feSpotLight", "feTile", "feTurbulence", "filter", "g", "image", "line",
+    "linearGradient", "marker", "mask", "path", "pattern", "polygon", "polyline", "radialGradient", "rect", "stop", "style",
+    "svg", "switch", "symbol", "text", "textPath", "title", "tref", "tspan", "use"]
+
+extension SvgRender {
+    /// The property of the element or of the nearest ancestor that has
+    /// one other than `inherit`.
+    fn findInherited(_ index: Int, _ name: String) -> String? {
+        var at = index
+        while at >= 0 {
+            if let v = doc.nodes[at].props[name] {
+                if v.trimmed() != "inherit" {
+                    return v.trimmed()
+                }
+            }
+
+            at = doc.nodes[at].parent
+        }
+
+        return none
+    }
+
+    /// The attribute of the element, or of its parent where it has none:
+    /// where a property that is not inherited is taken from.
+    fn ownOrParent(_ index: Int, _ name: String) -> String? {
+        if let v = prop(index, name) {
+            return v.trimmed()
+        }
+
+        return parentOwn(index, name)
+    }
+
+    /// The parent's own value of a property.
+    fn parentOwn(_ index: Int, _ name: String) -> String? {
+        let parent = doc.nodes[index].parent
+        return parent >= 0 ? prop(parent, name)?.trimmed() : none
+    }
+
+    /// A list of numbers, or none where any of it is in error, as resvg
+    /// reads `rotate`.
+    fn numberList(_ text: String) -> F32[>..]? {
+        var reader = PathDataReader(bytes: text.utf8Bytes())
+        var found: F32[>..] = []
+        while let n = reader.number() {
+            found.append(n)
+        }
+
+        reader.skipSpace()
+        return reader.at >= reader.bytes.count ? found : none
+    }
+
+    /// Whether the element's `xml:space` preserves white space, or, where
+    /// it has none, the given.
+    fn xmlSpace(_ index: Int, _ preserve: Bool) -> Bool {
+        guard let v = prop(index, "xml:space") else { return preserve }
+        return v.trimmed() == "preserve"
+    }
+
+    /// The items of a `<text>`: its elements and their text, white space
+    /// collapsed as `xml:space` says and trimmed across them.
+    fn textItems(_ index: Int, _ style: SvgStyle, _ styles: inout SvgStyle[>..]) -> SvgTextItem[>..] {
+        // The `<text>`'s own `xml:space`, or its nearest ancestor's.
+        var preserve = false
+        var at = index
+        while at >= 0 {
+            if let v = prop(at, "xml:space") {
+                preserve = v.trimmed() == "preserve"
+                break
+            }
+
+            at = doc.nodes[at].parent
+        }
+
+        var items: SvgTextItem[>..] = []
+        var budget = 100000
+        styles.append(style)
+        items.append(SvgTextItem(element: index, depth: 0, style: 0))
+        addTextItems(index, true, preserve, 1, &items, &styles, &budget)
+        items[0].end = items.count
+        trimTextItems(&items, preserve)
+        return items
+    }
+
+    /// Adds the items of the element's content.
+    fn addTextItems(_ index: Int, _ isText: Bool, _ preserve: Bool, _ depth: Int, _ items: inout SvgTextItem[>..], _ styles: inout SvgStyle[>..], _ budget: inout Int) {
+        let parentStyle = styles[items[items.count - 1].style]
+        let own = items.count - 1
+        for c in doc.nodes[index].children {
+            if budget <= 0 || depth > options.maxNesting * 16 {
+                return
+            }
+
+            let node = doc.nodes[c]
+            if node.name == "" {
+                let scalars = collapsed(node.text, preserve)
+                budget -= scalars.count
+                items.append(SvgTextItem(element: index, isText: true, scalars: scalars, depth: depth - 1, end: items.count + 1, style: items[own].style))
+                continue
+            }
+
+            let name = node.name
+            if name != "tspan" && name != "a" && name != "tref" && name != "textPath" {
+                continue
+            }
+
+            if name == "textPath" && !isText {
+                continue
+            }
+
+            budget -= 1
+            let space = xmlSpace(c, preserve)
+            styles.append(parentStyle.child(node.props, diagonal))
+            let at = items.count
+            items.append(SvgTextItem(element: c, depth: depth, style: styles.count - 1))
+            if name == "tref" {
+                if let text = trefText(c) {
+                    let scalars = collapsed(text, space)
+                    budget -= scalars.count
+                    items.append(SvgTextItem(element: c, isText: true, scalars: scalars, depth: depth, end: items.count + 1, style: styles.count - 1))
+                }
+            } else {
+                addTextItems(c, false, space, depth + 1, &items, &styles, &budget)
+            }
+
+            items[at].end = items.count
+        }
+    }
+
+    /// The text of the element a `tref` names: all the text in it.
+    fn trefText(_ index: Int) -> String? {
+        guard let target = referenced(index) else { return none }
+        if !svgElementNames.contains(doc.nodes[target].name) {
+            return none
+        }
+
+        var text = ""
+        var stack: Int[>..] = [target]
+        var seen = 0
+        while !stack.isEmpty && seen < 100000 {
+            let at = stack.removeLast()
+            seen += 1
+            if doc.nodes[at].name == "" {
+                text += doc.nodes[at].text
+                continue
+            }
+
+            var k = doc.nodes[at].children.count - 1
+            while k >= 0 {
+                stack.append(doc.nodes[at].children[k])
+                k -= 1
+            }
+        }
+
+        return text.isEmpty ? none : text
+    }
+
+    /// The text's scalars, line breaks and tabs as spaces, and (unless
+    /// white space is preserved) a space after a space left out.
+    fn collapsed(_ text: String, _ preserve: Bool) -> Int[>..] {
+        var found: Int[>..] = []
+        var previous = 0x30
+        for s in text.scalars {
+            var c = s.codePoint
+            if c == 0x0D || c == 0x0A || c == 0x09 {
+                c = 0x20
+            }
+
+            if !preserve && c == 0x20 && c == previous {
+                continue
+            }
+
+            previous = c
+            found.append(c)
+        }
+
+        return found
+    }
+
+    /// Trims the spaces at the ends of the text and between its parts, as
+    /// usvg does: what one text ends with and the next starts with kept
+    /// once.
+    fn trimTextItems(_ items: inout SvgTextItem[>..], _ preserve: Bool) {
+        var texts: Int[>..] = []
+        for k in 0..<items.count {
+            if items[k].isText {
+                texts.append(k)
+            }
+        }
+
+        if texts.count == 1 {
+            if preserve {
+                return
+            }
+
+            let k = texts[0]
+            if items[k].scalars.count == 1 {
+                if items[k].scalars[0] == 0x20 {
+                    items[k].scalars = []
+                }
+            } else if items[k].scalars.count > 1 {
+                if items[k].scalars[0] == 0x20 {
+                    _ = items[k].scalars.remove(at: 0)
+                }
+
+                if items[k].scalars[items[k].scalars.count - 1] == 0x20 {
+                    _ = items[k].scalars.removeLast()
+                }
+            }
+
+            return
+        }
+
+        if texts.count < 2 {
+            return
+        }
+
+        let last = texts.count - 1
+        var lastNonEmpty = -1
+        for i in 0..<last {
+            var a = texts[i]
+            let b = texts[i + 1]
+            if items[a].scalars.isEmpty && lastNonEmpty >= 0 {
+                a = lastNonEmpty
+            }
+
+            let spaceA = xmlSpace(items[a].element, preserve)
+            let spaceB = xmlSpace(items[b].element, preserve)
+            let c1 = items[a].scalars.first
+            let c2 = items[a].scalars.last
+            let c3 = items[b].scalars.first
+            let c4 = items[b].scalars.last
+            if items[a].depth < items[b].depth {
+                if c3 == 0x20 && !spaceB {
+                    _ = items[b].scalars.remove(at: 0)
+                }
+            } else if c2 == 0x20 && c2 == c3 {
+                if !spaceA && !spaceB {
+                    _ = items[a].scalars.removeLast()
+                } else if spaceA && !spaceB {
+                    _ = items[b].scalars.remove(at: 0)
+                }
+            }
+
+            let isFirst = i == 0
+            let isLast = i == last - 1
+            if isFirst && c1 == 0x20 && !spaceA && !items[a].scalars.isEmpty {
+                _ = items[a].scalars.remove(at: 0)
+            } else if isLast && c4 == 0x20 && !items[b].scalars.isEmpty && !spaceB {
+                _ = items[b].scalars.removeLast()
+            }
+
+            if isLast && c2 == 0x20 && !items[a].scalars.isEmpty && items[b].scalars.isEmpty && items[a].scalars.last == 0x20 {
+                _ = items[a].scalars.removeLast()
+            }
+
+            var blank = true
+            for c in items[a].scalars {
+                if c != 0x20 {
+                    blank = false
+                    break
+                }
+            }
+
+            if !blank {
+                lastNonEmpty = a
+            }
+        }
+    }
+
+    /// How many scalars the item's text has, and its elements'.
+    fn charCount(_ items: SvgTextItem[>..], _ k: Int) -> Int {
+        if items[k].isText {
+            return items[k].scalars.count
+        }
+
+        var n = 0
+        for j in k + 1..<items[k].end {
+            if items[j].isText {
+                n += items[j].scalars.count
+            }
+        }
+
+        return n
+    }
+
+    /// Each character's `x`, `y`, `dx` and `dy`, the innermost element's
+    /// list over the others', a list giving no more than its element has.
+    fn textPositions(_ items: SvgTextItem[>..], _ styles: SvgStyle[>..], _ total: Int) -> SvgCharPosition[>..] {
+        var list: SvgCharPosition[>..] = []
+        list.reserveCapacity(total)
+        for _ in 0..<total {
+            list.append(SvgCharPosition())
+        }
+
+        var offset = 0
+        for k in 0..<items.count {
+            let item = items[k]
+            if item.isText {
+                offset += item.scalars.count
+                continue
+            }
+
+            if doc.nodes[item.element].name == "textPath" {
+                continue
+            }
+
+            let own = charCount(items, k)
+            let size = styles[item.style].fontSize
+            let xs = lengthList(item.element, "x", viewport.width, size)
+            let ys = lengthList(item.element, "y", viewport.height, size)
+            let dxs = lengthList(item.element, "dx", viewport.width, size)
+            let dys = lengthList(item.element, "dy", viewport.height, size)
+            for i in 0..<own {
+                if offset + i >= total {
+                    break
+                }
+
+                if i < xs.count {
+                    list[offset + i].x = xs[i]
+                }
+
+                if i < ys.count {
+                    list[offset + i].y = ys[i]
+                }
+
+                if i < dxs.count {
+                    list[offset + i].dx = dxs[i]
+                }
+
+                if i < dys.count {
+                    list[offset + i].dy = dys[i]
+                }
+            }
+        }
+
+        return list
+    }
+
+    /// Each character's rotation: its element's list's, the last of the
+    /// list where it has none for it.
+    fn textRotations(_ items: SvgTextItem[>..], _ total: Int) -> F32[>..] {
+        var list: F32[>..] = []
+        list.reserveCapacity(total)
+        for _ in 0..<total {
+            list.append(0)
+        }
+
+        var last: F32 = 0
+        var offset = 0
+        for k in 0..<items.count {
+            let item = items[k]
+            if item.isText {
+                offset += item.scalars.count
+                continue
+            }
+
+            guard let text = prop(item.element, "rotate") else { continue }
+            guard let rotations = numberList(text) else { continue }
+            let own = charCount(items, k)
+            for i in 0..<own {
+                if offset + i >= total {
+                    break
+                }
+
+                if i < rotations.count {
+                    list[offset + i] = rotations[i]
+                    last = rotations[i]
+                } else {
+                    list[offset + i] = last
+                }
+            }
+        }
+
+        return list
+    }
+
+    /// A list of lengths of an attribute of a text's element.
+    fn lengthList(_ index: Int, _ name: String, _ reference: F32, _ fontSize: F32) -> F32[>..] {
+        guard let text = prop(index, name) else { return [] }
+        var reader = PathDataReader(bytes: text.utf8Bytes())
+        var found: F32[>..] = []
+        while reader.at < reader.bytes.count && found.count < 100000 {
+            if let l = reader.length() {
+                found.append(l.resolved(relativeTo: reference, fontSize: fontSize))
+            } else {
+                // A length in error is left out.
+                reader.at += 1
+            }
+
+            reader.skipSpace()
+        }
+
+        return found
+    }
+
+    /// The text's chunks: its characters split where one is given an `x`
+    /// or a `y` and at the ends of a `textPath`, each run of one element's
+    /// characters a span.
+    fn textChunks(_ items: SvgTextItem[>..], _ styles: SvgStyle[>..], _ positions: SvgCharPosition[>..], _ fonts: inout SvgTextFonts) -> SvgTextChunk[>..] {
+        var state = SvgChunkState()
+        collectChunks(items, 0, styles, positions, &state, &fonts)
+        return state.chunks
+    }
+
+    fn collectChunks(_ items: SvgTextItem[>..], _ parent: Int, _ styles: SvgStyle[>..], _ positions: SvgCharPosition[>..], _ state: inout SvgChunkState, _ fonts: inout SvgTextFonts) {
+        var k = parent + 1
+        while k < items[parent].end {
+            let item = items[k]
+            if !item.isText {
+                let isPath = doc.nodes[item.element].name == "textPath"
+                if isPath {
+                    if let flow = textFlow(item.element, styles[item.style]) {
+                        state.flow = flow
+                    } else {
+                        // An invalid path: its characters are left out.
+                        state.chars += charCount(items, k)
+                        k = item.end
+                        continue
+                    }
+
+                    state.split = true
+                }
+
+                collectChunks(items, k, styles, positions, &state, &fonts)
+                state.flow = none
+                if isPath {
+                    state.split = true
+                }
+
+                k = item.end
+                continue
+            }
+
+            let element = item.element
+            let style = styles[item.style]
+            var shown = passesConditions(element)
+            if let display = prop(element, "display") {
+                if display.trimmed() == "none" {
+                    shown = false
+                }
+            }
+
+            if !shown || !(style.fontSize > 0) {
+                state.chars += item.scalars.count
+                k += 1
+                continue
+            }
+
+            let span = textSpan(element, style, &fonts)
+            var isNewSpan = true
+            for c in item.scalars {
+                var bytes: U8[>..] = []
+                appendUtf8(c, &bytes)
+                let length = bytes.count
+                let p = state.chars < positions.count ? positions[state.chars] : SvgCharPosition()
+                let isNewChunk = p.x != none || p.y != none || state.split || state.chunks.isEmpty
+                state.split = false
+                if isNewChunk {
+                    state.chunkBytes = 0
+                    var s = span
+                    s.start = 0
+                    s.end = length
+                    state.chunks.append(SvgTextChunk(x: p.x, y: p.y, anchor: style.textAnchor, spans: [s], flow: state.flow, bytes: bytes, scalars: 1))
+                } else if isNewSpan {
+                    var s = span
+                    s.start = state.chunkBytes
+                    s.end = state.chunkBytes + length
+                    let last = state.chunks.count - 1
+                    state.chunks[last].bytes.append(contentsOf: bytes)
+                    state.chunks[last].scalars += 1
+                    state.chunks[last].spans.append(s)
+                } else {
+                    let last = state.chunks.count - 1
+                    state.chunks[last].bytes.append(contentsOf: bytes)
+                    state.chunks[last].scalars += 1
+                    state.chunks[last].spans[state.chunks[last].spans.count - 1].end += length
+                }
+
+                isNewSpan = false
+                state.chars += 1
+                state.chunkBytes += length
+            }
+
+            k += 1
+        }
+    }
+
+    /// The path of a `textPath`: its `path`, or the shape its `href`
+    /// names, in its user space; none where there is none.
+    fn textFlow(_ index: Int, _ style: SvgStyle) -> SvgTextFlow? {
+        var found: Path2D? = none
+        if let data = prop(index, "path") {
+            var reader = PathDataReader(bytes: data.utf8Bytes())
+            reader.lenient = true
+            if let path = reader.read() {
+                if path.steps.count >= 2 {
+                    found = path
+                }
+            }
+        }
+
+        if found == none {
+            guard let target = referenced(index) else { return none }
+            if !svgShapes.contains(doc.nodes[target].name) {
+                return none
+            }
+
+            guard var path = shapePath(target, styleOf(target)) else { return none }
+            if path.steps.count < 2 {
+                return none
+            }
+
+            // The shape's transform, about its `transform-origin`; one that
+            // cannot be undone leaves no path.
+            guard let m = transformOf(target) else { return none }
+            path = path.transformed(by: m)
+
+            found = path
+        }
+
+        guard let path = found else { return none }
+        var offset: F32 = 0
+        if let text = prop(index, "startOffset") {
+            if let l = SvgLength.parse(text) {
+                if l.unit == .Percent {
+                    offset = F32(pathLength(path) * F64(l.value) / 100)
+                } else {
+                    offset = l.resolved(relativeTo: diagonal, fontSize: style.fontSize)
+                }
+            }
+        }
+
+        return SvgTextFlow(path: path, startOffset: offset)
+    }
+
+    /// The values a variable font's axes take for the element's text, as
+    /// resvg gives them: `opsz` its font size (unless `font-optical-sizing`
+    /// is `none`), then `font-variation-settings`, then those of the font's
+    /// properties it does not set: `wght` the weight, `wdth` the stretch
+    /// (where not 100%), `ital` 1 for italic and `slnt` -12 for oblique.
+    fn fontVariations(_ element: Int, _ style: SvgStyle) -> (String, F32)[>..] {
+        var list: (String, F32)[>..] = []
+        if findInherited(element, "font-optical-sizing")?.trimmed() != "none" {
+            list.append(("opsz", style.fontSize))
+        }
+
+        var set: String[>..] = []
+        if let text = findInherited(element, "font-variation-settings") {
+            for (tag, value) in fontVariationSettings(text) {
+                list.append((tag, value))
+                set.append(tag)
+            }
+        }
+
+        if !set.contains("wght") {
+            list.append(("wght", F32(style.fontWeight)))
+        }
+
+        if !set.contains("wdth") && style.fontStretch != 100 {
+            list.append(("wdth", style.fontStretch))
+        }
+
+        let slant = findInherited(element, "font-style")?.trimmed()
+        if !set.contains("ital") && slant == "italic" {
+            list.append(("ital", 1))
+        }
+
+        if !set.contains("slnt") && slant == "oblique" {
+            list.append(("slnt", -12))
+        }
+
+        return list
+    }
+
+    /// The span of the element's text: its style and what the layout
+    /// takes from its attributes.
+    fn textSpan(_ element: Int, _ style: SvgStyle, _ fonts: inout SvgTextFonts) -> SvgTextSpanStyle {
+        var span = SvgTextSpanStyle(start: 0, end: 0, element: element, style: style)
+        span.smallCaps = findInherited(element, "font-variant") == "small-caps"
+        if let k = findInherited(element, "kerning") {
+            if let l = SvgLength.parse(k) {
+                if l.value == 0 {
+                    span.kerning = false
+                }
+            }
+        }
+
+        if findInherited(element, "font-kerning") == "none" {
+            span.kerning = false
+        }
+
+        let query = SvgFontQuery(families: style.fontFamilies, weight: style.fontWeight, italic: style.italic, stretch: style.fontStretch)
+        span.variations = fontVariations(element, style)
+        span.font = fonts.font(query, options, span.variations)
+        span.shapingKey = "\(query.families)|\(query.weight)|\(query.italic)|\(query.stretch)|\(span.variations)|\(span.smallCaps)|\(span.kerning)"
+        span.visible = style.visible
+        var baseline = findInherited(element, "dominant-baseline") ?? "auto"
+        if baseline == "no-change" {
+            let parent = doc.nodes[element].parent
+            baseline = parent >= 0 ? (findInherited(parent, "dominant-baseline") ?? "auto") : "auto"
+        }
+
+        span.dominantBaseline = baseline
+        span.alignmentBaseline = ownOrParent(element, "alignment-baseline") ?? "auto"
+        span.baselineShift = baselineShifts(element)
+        span.letterSpacing = style.letterSpacing
+        span.wordSpacing = style.wordSpacing
+        // Its own only: resvg takes no `inherit` for it.
+        if let text = prop(element, "textLength") {
+            if let l = SvgLength.parse(text) {
+                let v = l.resolved(relativeTo: diagonal, fontSize: style.fontSize)
+                if v >= 0 {
+                    span.textLength = v
+                }
+            }
+        }
+
+        span.spacingAndGlyphs = ownOrParent(element, "lengthAdjust") == "spacingAndGlyphs"
+        // Each decoration's fill and stroke: those of the nearest element
+        // that asks for it, or of the `<text>`.
+        let names = ["underline", "overline", "line-through"]
+        for d in 0..<3 {
+            var asked = false
+            var at = element
+            while at >= 0 {
+                if hasDecoration(at, names[d]) {
+                    asked = true
+                    break
+                }
+
+                at = doc.nodes[at].parent
+            }
+
+            if !asked {
+                continue
+            }
+
+            at = element
+            while at >= 0 {
+                if hasDecoration(at, names[d]) || doc.nodes[at].name == "text" {
+                    break
+                }
+
+                at = doc.nodes[at].parent
+            }
+
+            if at >= 0 {
+                span.decorations[d] = span.decorationStyles.count
+                span.decorationStyles.append(styleOf(at))
+            }
+        }
+
+        return span
+    }
+
+    /// Whether the element's own `text-decoration` names the line.
+    fn hasDecoration(_ index: Int, _ line: String) -> Bool {
+        guard let v = prop(index, "text-decoration") else { return false }
+        for word in v.split(" ") {
+            if String(word) == line {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The `baseline-shift` of the element and of each element it is in,
+    /// up to the `<text>`; none where all of them are the baseline.
+    fn baselineShifts(_ element: Int) -> SvgBaselineShift[>..] {
+        var shifts: SvgBaselineShift[>..] = []
+        var at = element
+        var shifted = false
+        while at >= 0 && doc.nodes[at].name != "text" {
+            if let v = prop(at, "baseline-shift") {
+                let t = v.trimmed()
+                if let l = SvgLength.parse(t) {
+                    let size = styleOf(at).fontSize
+                    if l.unit == .Percent {
+                        shifts.append(.Number(size * l.value / 100))
+                    } else {
+                        shifts.append(.Number(l.resolved(relativeTo: 1, fontSize: size)))
+                    }
+
+                    shifted = true
+                } else if t == "sub" {
+                    shifts.append(.Subscript)
+                    shifted = true
+                } else if t == "super" {
+                    shifts.append(.Superscript)
+                    shifted = true
+                } else {
+                    shifts.append(.Baseline)
+                }
+            }
+
+            at = doc.nodes[at].parent
+        }
+
+        return shifted ? shifts : []
+    }
+}
+
+/// The axes and values of a `font-variation-settings`: a comma-separated
+/// list of a quoted four-letter tag and a number each, as resvg reads it
+/// (an item in error is left out); none for `normal`.
+///
+/// ```sable
+/// let list = fontVariationSettings("'wght' 700, \"wdth\" 75, 'bad' 1, 'opsz' x")
+/// assert(list.count == 2 && list[0].0 == "wght" && list[0].1 == 700 && list[1].0 == "wdth")
+/// assert(fontVariationSettings("normal").isEmpty)
+/// ```
+fn fontVariationSettings(_ text: String) -> (String, F32)[>..] {
+    var found: (String, F32)[>..] = []
+    let t = text.trimmed()
+    if t.isEmpty || t.lowercased() == "normal" {
+        return found
+    }
+
+    for part in t.split(separator: ',') {
+        let item = part.trimmed().utf8Bytes()
+        if item.count < 6 || (item[0] != 0x22 && item[0] != 0x27) || item[5] != item[0] {
+            continue
+        }
+
+        let tag = String.fromUtf8Lossy(item[1..<5])
+        let number = String.fromUtf8Lossy(item[6..<item.count]).trimmed()
+        guard let value = try? F32.parse(number) else { continue }
+        found.append((tag, value))
+    }
+
+    return found
+}

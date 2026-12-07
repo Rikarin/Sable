@@ -1,0 +1,398 @@
+module Sable.Math.Sparse
+
+/// The analysis of a symmetric matrix's pattern for `SparseCholesky`: its
+/// ordering, the elimination tree of the ordered matrix, how many entries
+/// each column of the factor has, and the factor's supernodes — runs of
+/// columns with one pattern (or nearly: a few zeros are stored to make
+/// them larger), factored as dense blocks. Made once for a
+/// pattern, it is used for every factorisation of a matrix of that pattern.
+///
+/// Made from a `SparseOrdering`, the order is that ordering's followed by a
+/// postorder of its elimination tree, which fills the same and keeps each
+/// supernode's columns together; an order of one's own is kept as given.
+///
+/// ```sable
+/// let a = SparseMatrix<F64>(rows: 3, columns: 3, dense: [2, 1, 1, 1, 2, 0, 1, 0, 2])
+/// let symbolic = SymbolicFactorization(a, ordering: .Natural)
+/// assert(symbolic.factorNonZeroCount == 3) // L's (1,0), (2,0) and its fill (2,1)
+/// assert(symbolic.supernodeCount == 1) // its columns all have one pattern
+/// ```
+public struct SymbolicFactorization: Sendable {
+    /// How many rows the matrix has.
+    public let size: Int
+
+    /// The ordering: `order[i]` is the matrix's row that the factor has
+    /// `i`th.
+    public let order: Int[>..]
+
+    /// How many entries the factor `L` has below its diagonal: the
+    /// matrix's lower triangle and its fill.
+    public let factorNonZeroCount: Int
+
+    let parent: Int[>..]
+    let patternStart: Int[>..]
+    let patternIndex: Int[>..]
+
+    // Supernode s has the factor's columns superStart[s]..<superStart[s+1]
+    // and the rows superRows[superRowStart[s]..<superRowStart[s+1]],
+    // ascending, its own columns first; its values are a dense block, by
+    // columns, from valueStart[s].
+    let superStart: Int[>..]
+    let superRowStart: Int[>..]
+    let superRows: Int[>..]
+    let valueStart: Int[>..]
+    let supernodeOf: Int[>..]
+
+    // Where each of the matrix's entries goes in the blocks; -1 for one
+    // whose mirror is read in its place.
+    let assembly: Int[>..]
+
+    /// The analysis of a square matrix's pattern, in an ordering.
+    public init(_ matrix: SparseMatrix<F64>, ordering: SparseOrdering = .ApproximateMinimumDegree) {
+        let order = ordering.permutation(of: matrix)
+        let first = eliminationTree(lowerPattern(matrix, order))
+        let post = postorder(first.parent)
+        var ordered = Int[>..](repeating: 0, count: order.count)
+        for k in 0..<order.count {
+            ordered[k] = order[post[k]]
+        }
+
+        self.init(matrix, order: ordered)
+    }
+
+    /// The analysis of a square matrix's pattern, in an order of one's own
+    /// (`order[i]` the row that comes `i`th).
+    public init(_ matrix: SparseMatrix<F64>, order: Int[>..]) {
+        precondition(matrix.isSquare, "a factorisation of a matrix of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        precondition(order.count == matrix.rowCount, "an order of \(order.count) rows for \(matrix.rowCount)")
+        let n = matrix.rowCount
+        size = n
+        self.order = order
+        patternStart = matrix.rowStart
+        patternIndex = matrix.columnIndex
+        let c = lowerPattern(matrix, order)
+        let tree = eliminationTree(c)
+        parent = tree.parent
+        let counts = tree.counts
+        var total = 0
+        for k in 0..<n {
+            total += counts[k]
+        }
+
+        factorNonZeroCount = total
+        // Fundamental supernodes: column j joins j − 1's where it is j − 1's
+        // only parent, has no other child, and has one entry fewer.
+        var children = Int[>..](repeating: 0, count: n)
+        for j in 0..<n {
+            if parent[j] >= 0 {
+                children[parent[j]] += 1
+            }
+        }
+
+        var fundamental: Int[>..] = [0]
+        for j in 1..<(n > 0 ? n : 1) {
+            if !(parent[j - 1] == j && children[j] == 1 && counts[j - 1] == counts[j] + 1) {
+                fundamental.append(j)
+            }
+        }
+
+        if n > 0 {
+            fundamental.append(n)
+        }
+
+        // Relaxed: a supernode joins the one before it, where that one's
+        // last column is its child, if the block grows by few zeros, as
+        // CHOLMOD's rules have it — always to 4 columns, to 16 below 80%
+        // zeros, to 48 below 10%, any width below 5%. Fewer, larger blocks
+        // do their arithmetic densely.
+        var nonZerosBefore = Int[>..](repeating: 0, count: n + 1)
+        for j in 0..<n {
+            nonZerosBefore[j + 1] = nonZerosBefore[j] + counts[j] + 1
+        }
+
+        var starts: Int[>..] = [0]
+        for s in 1..<(fundamental.count > 1 ? fundamental.count - 1 : 1) {
+            let first = fundamental[s]
+            let end = fundamental[s + 1]
+            let groupFirst = starts[starts.count - 1]
+            var join = parent[first - 1] >= first && parent[first - 1] < end
+            if join {
+                let width = end - groupFirst
+                let height = width + counts[end - 1]
+                let stored = width * height - width * (width - 1) / 2
+                let zeros = F64(stored - (nonZerosBefore[end] - nonZerosBefore[groupFirst])) / F64(stored)
+                join = width <= 4 || (width <= 16 && zeros < 0.8) || (width <= 48 && zeros < 0.1) || zeros < 0.05
+            }
+
+            if !join {
+                starts.append(first)
+            }
+        }
+
+        if n > 0 {
+            starts.append(n)
+        }
+
+        let count = starts.count - 1
+        var owner = Int[>..](repeating: 0, count: n)
+        for s in 0..<count {
+            for j in starts[s]..<starts[s + 1] {
+                owner[j] = s
+            }
+        }
+
+        // Each supernode's children, in ascending order.
+        var childStart = Int[>..](repeating: 0, count: count + 1)
+        for s in 0..<count {
+            let up = parent[starts[s + 1] - 1]
+            if up >= 0 {
+                childStart[owner[up] + 1] += 1
+            }
+        }
+
+        for s in 0..<count {
+            childStart[s + 1] += childStart[s]
+        }
+
+        var childList = Int[>..](repeating: 0, count: childStart[count])
+        var filled = Int[>..](repeating: 0, count: count)
+        for s in 0..<count {
+            let up = parent[starts[s + 1] - 1]
+            if up >= 0 {
+                let into = owner[up]
+                childList[childStart[into] + filled[into]] = s
+                filled[into] += 1
+            }
+        }
+
+        // A supernode's rows: its columns, then those below them of the
+        // matrix's lower columns and of its children's rows.
+        let lowerColumns = c.transposed()
+        var mark = Int[>..](repeating: -1, count: n)
+        var rowStarts: Int[>..] = [0]
+        var rows: Int[>..] = []
+        var values: Int[>..] = [0]
+        var below: Int[>..] = []
+        for s in 0..<count {
+            let f = starts[s]
+            let end = starts[s + 1]
+            for j in f..<end {
+                rows.append(j)
+            }
+
+            below.removeAll(keepingCapacity: true)
+            for j in f..<end {
+                for index in lowerColumns.rowStart[j]..<lowerColumns.rowStart[j + 1] {
+                    let k = lowerColumns.columnIndex[index]
+                    if k >= end && mark[k] != s {
+                        mark[k] = s
+                        below.append(k)
+                    }
+                }
+            }
+
+            for p in childStart[s]..<childStart[s + 1] {
+                let child = childList[p]
+                let width = starts[child + 1] - starts[child]
+                for q in (rowStarts[child] + width)..<rowStarts[child + 1] {
+                    let k = rows[q]
+                    if k >= end && mark[k] != s {
+                        mark[k] = s
+                        below.append(k)
+                    }
+                }
+            }
+
+            sortIndices(&below)
+            for k in below {
+                rows.append(k)
+            }
+
+            rowStarts.append(rows.count)
+            values.append(values[s] + (end - f) * (rowStarts[s + 1] - rowStarts[s]))
+        }
+
+        superStart = starts
+        superRowStart = rowStarts
+        superRows = rows
+        valueStart = values
+        supernodeOf = owner
+        // An entry in the ordered matrix's upper triangle is read as its
+        // mirror only where the lower one is missing.
+        var inverse = Int[>..](repeating: 0, count: n)
+        for k in 0..<n {
+            inverse[order[k]] = k
+        }
+
+        var targets = Int[>..](repeating: -1, count: matrix.nonZeroCount)
+        for row in 0..<n {
+            for index in matrix.rowStart[row]..<matrix.rowStart[row + 1] {
+                let column = matrix.columnIndex[index]
+                var i = inverse[row]
+                var j = inverse[column]
+                if i < j {
+                    if matrix.has(column, row) {
+                        continue
+                    }
+
+                    let swap = i
+                    i = j
+                    j = swap
+                }
+
+                let s = owner[j]
+                var low = rowStarts[s]
+                var high = rowStarts[s + 1]
+                while low < high {
+                    let middle = (low + high) / 2
+                    if rows[middle] < i {
+                        low = middle + 1
+                    } else {
+                        high = middle
+                    }
+                }
+
+                let height = rowStarts[s + 1] - rowStarts[s]
+                targets[index] = values[s] + (j - starts[s]) * height + low - rowStarts[s]
+            }
+        }
+
+        assembly = targets
+    }
+
+    /// How many supernodes the factor has: runs of columns factored as one
+    /// dense block.
+    public var supernodeCount: Int => superStart.count - 1
+
+    var valueCount: Int => valueStart[valueStart.count - 1]
+
+    fn isPattern(of matrix: SparseMatrix<F64>) -> Bool {
+        return matrix.rowCount == size && matrix.rowStart == patternStart && matrix.columnIndex == patternIndex
+    }
+}
+
+extension SparseMatrix where T == F64 {
+    // Whether the pattern has an entry at (row, column), explicit zeros
+    // counting.
+    fn has(_ row: Int, _ column: Int) -> Bool {
+        var low = rowStart[row]
+        var high = rowStart[row + 1]
+        while low < high {
+            let middle = (low + high) / 2
+            if columnIndex[middle] < column {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low < rowStart[row + 1] && columnIndex[low] == column
+    }
+}
+
+// The elimination tree of a lower triangle given by rows (Liu's, with
+// Davis's flags), and how many entries each column of L has below its
+// diagonal.
+fn eliminationTree(_ c: SparseMatrix<F64>) -> (parent: Int[>..], counts: Int[>..]) {
+    let n = c.rowCount
+    var tree = Int[>..](repeating: -1, count: n)
+    var flag = Int[>..](repeating: -1, count: n)
+    var counts = Int[>..](repeating: 0, count: n)
+    for k in 0..<n {
+        flag[k] = k
+        for index in c.rowStart[k]..<c.rowStart[k + 1] {
+            var i = c.columnIndex[index]
+            while flag[i] != k {
+                if tree[i] == -1 {
+                    tree[i] = k
+                }
+
+                counts[i] += 1
+                flag[i] = k
+                i = tree[i]
+            }
+        }
+    }
+
+    return (parent: tree, counts: counts)
+}
+
+// A postorder of a forest: each node after its children, children and roots
+// in ascending order. `post[k]` is the node that comes `k`th.
+fn postorder(_ parent: Int[:]) -> Int[>..] {
+    let n = parent.count
+    var head = Int[>..](repeating: -1, count: n)
+    var next = Int[>..](repeating: -1, count: n)
+    // Pushed in descending order, so each list ascends.
+    var j = n - 1
+    while j >= 0 {
+        if parent[j] >= 0 {
+            next[j] = head[parent[j]]
+            head[parent[j]] = j
+        }
+
+        j -= 1
+    }
+
+    var post: Int[>..] = []
+    post.reserveCapacity(n)
+    var stack: Int[>..] = []
+    for root in 0..<n {
+        if parent[root] >= 0 {
+            continue
+        }
+
+        stack.append(root)
+        while stack.count > 0 {
+            let top = stack[stack.count - 1]
+            let child = head[top]
+            if child < 0 {
+                _ = stack.removeLast()
+                post.append(top)
+            } else {
+                head[top] = next[child]
+                stack.append(child)
+            }
+        }
+    }
+
+    return post
+}
+
+// The lower triangle of PAPᵀ, the upper triangle's mirror filling in what
+// the lower lacks (a matrix given by one triangle reads as symmetric).
+fn lowerPattern(_ matrix: SparseMatrix<F64>, _ order: Int[:]) -> SparseMatrix<F64> {
+    let ordered = matrix.permuted(symmetric: order)
+    let lower = ordered.lowerTriangle()
+    let mirrored = ordered.upperTriangle(offset: -1).transposed()
+    // Where both triangles have an entry, the lower one's value is kept.
+    var starts = Int[>..](repeating: 0, count: lower.rowCount + 1)
+    var indices: Int[>..] = []
+    var values: F64[>..] = []
+    for row in 0..<lower.rowCount {
+        var i = lower.rowStart[row]
+        var j = mirrored.rowStart[row]
+        let iEnd = lower.rowStart[row + 1]
+        let jEnd = mirrored.rowStart[row + 1]
+        while i < iEnd || j < jEnd {
+            let left = i < iEnd ? lower.columnIndex[i] : Int.max
+            let right = j < jEnd ? mirrored.columnIndex[j] : Int.max
+            if left <= right {
+                indices.append(left)
+                values.append(lower.value[i])
+                i += 1
+                if left == right {
+                    j += 1
+                }
+            } else {
+                indices.append(right)
+                values.append(mirrored.value[j])
+                j += 1
+            }
+        }
+
+        starts[row + 1] = indices.count
+    }
+
+    return SparseMatrix<F64>(lower.rowCount, lower.columnCount, starts, indices, values)
+}

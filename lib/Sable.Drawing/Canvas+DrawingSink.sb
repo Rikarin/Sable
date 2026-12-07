@@ -1,0 +1,152 @@
+module Sable.Drawing
+
+import Sable.Math.Geometry
+
+extension Canvas: DrawingSink {
+    /// Saves, and moves what is drawn from now on by the transform before
+    /// `transform`.
+    ///
+    /// ```sable
+    /// var canvas = Canvas(width: 4, height: 4)
+    /// canvas.pushTransform(Matrix3x2(translation: Vector2(2, 0)))
+    /// canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 1, height: 1)), with: .Solid(Color.black))
+    /// canvas.popTransform()
+    /// assert(canvas.image[2, 0].a == 255 && canvas.image[0, 0].a == 0 && canvas.transform == Matrix3x2.identity)
+    /// ```
+    public mutating fn pushTransform(_ transform: Matrix3x2) {
+        save()
+        self.transform = transform * self.transform
+    }
+
+    /// Brings back what `pushTransform` saved.
+    public mutating fn popTransform() {
+        restore()
+    }
+
+    /// Saves, and clips as `clip` does.
+    ///
+    /// ```sable
+    /// var canvas = Canvas(width: 4, height: 1)
+    /// canvas.pushClip(Path2D.rect(RectF(x: 0, y: 0, width: 2, height: 1)), rule: .NonZero)
+    /// canvas.popClip()
+    /// assert(canvas.clip == none)
+    /// ```
+    public mutating fn pushClip(_ path: Path2D, rule: FillRule) {
+        save()
+        clip(path, rule: rule)
+    }
+
+    /// Brings back what `pushClip` saved.
+    public mutating fn popClip() {
+        restore()
+    }
+
+    /// Begins a layer, as `beginLayer` does.
+    public mutating fn pushLayer(opacity: F32, blend: BlendMode) {
+        beginLayer(opacity: opacity, blend: blend)
+    }
+
+    /// Ends the layer, as `endLayer` does.
+    public mutating fn popLayer() {
+        endLayer()
+    }
+
+    /// True: a canvas makes pixels.
+    ///
+    /// ```sable
+    /// assert(Canvas(width: 1, height: 1).drawsPixels())
+    /// ```
+    public fn drawsPixels() -> Bool => true
+
+    /// Sets `antialias`.
+    ///
+    /// ```sable
+    /// var canvas = Canvas(width: 1, height: 1)
+    /// canvas.setAntialias(false)
+    /// assert(!canvas.antialias)
+    /// ```
+    public mutating fn setAntialias(_ antialias: Bool) {
+        self.antialias = antialias
+    }
+
+    /// Begins a layer that the mask is drawn on.
+    ///
+    /// ```sable
+    /// var canvas = Canvas(width: 2, height: 1, background: Color.white)
+    /// canvas.pushMask(.Luminance)
+    /// canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 1, height: 1)), with: .Solid(Color.white))
+    /// canvas.beginMaskedContent()
+    /// canvas.fill(Path2D.rect(RectF(x: 0, y: 0, width: 2, height: 1)), with: .Solid(Color.black))
+    /// canvas.popMask()
+    /// assert(canvas.image[0, 0] == Rgba8(r: 0, g: 0, b: 0) && canvas.image[1, 0] == Rgba8(r: 255, g: 255, b: 255))
+    /// ```
+    public mutating fn pushMask(_ kind: MaskKind) {
+        beginLayer()
+        layers[layers.count - 1].maskKind = kind
+    }
+
+    /// Ends the mask's layer, keeping its coverage, and begins the layer
+    /// that is composited through it.
+    public mutating fn beginMaskedContent() {
+        precondition(!layers.isEmpty && layers[layers.count - 1].maskKind != none, "beginMaskedContent with no mask begun")
+        let kind = layers[layers.count - 1].maskKind!
+        let drawn = surface
+        let layer = layers.removeLast()
+        while saved.count >= layer.depth {
+            bringBack(saved.removeLast())
+        }
+
+        surface = layer.under
+        var values = U8[>..](repeating: 0, count: drawn.pixels.count)
+        for i in 0..<drawn.pixels.count {
+            let p = drawn.pixels[i]
+            if kind == .Alpha {
+                values[i] = p.a
+            } else {
+                // Premultiplied, so that the luminance is times the alpha.
+                let l = 0.2125 * F32(p.r) + 0.7154 * F32(p.g) + 0.0721 * F32(p.b)
+                values[i] = l >= 255 ? 255 : U8(l + 0.5)
+            }
+        }
+
+        var mask = Mask(width: drawn.width, height: drawn.height)
+        mask.values = values
+        beginLayer()
+        layers[layers.count - 1].mask = mask
+    }
+
+    /// Composites the masked layer through its mask.
+    public mutating fn popMask() {
+        endLayer()
+    }
+
+    /// Draws the image stretched over the rectangle (moved by `transform`),
+    /// read between its pixels as the filter says.
+    ///
+    /// ```sable
+    /// let image = Image<Rgba8>(width: 1, height: 1, fill: Rgba8(r: 255, g: 0, b: 0))
+    /// var canvas = Canvas(width: 4, height: 4)
+    /// canvas.drawImage(image, in: RectF(x: 1, y: 1, width: 2, height: 2), filter: .Nearest)
+    /// assert(canvas.image[1, 1] == Rgba8(r: 255, g: 0, b: 0) && canvas.image[0, 0].a == 0 && canvas.image[3, 3].a == 0)
+    /// ```
+    public mutating fn drawImage(_ image: Image<Rgba8>, in rect: RectF, filter: SamplingFilter = .Bilinear) {
+        if image.width == 0 || image.height == 0 || !(rect.width > 0) || !(rect.height > 0) {
+            return
+        }
+
+        let place = Matrix3x2(scale: Vector2(rect.width / F32(image.width), rect.height / F32(image.height))) * Matrix3x2(translation: Vector2(rect.x, rect.y))
+        fill(Path2D.rect(rect), with: .Pattern(ImagePattern(image, filter: filter, transform: place)))
+    }
+
+    /// Fills the run's outlines with the paint.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// var canvas = Canvas(width: 40, height: 20)
+    /// canvas.drawGlyphs(GlyphRun(text: "Hi", glyphs: OpenTypeShaper().shape("Hi", font: font), font: font, size: 16, origin: PointF(x: 2, y: 16)), with: .Solid(Color.black))
+    /// assert(canvas.image.pixels.contains { $0.a > 128 })
+    /// ```
+    public mutating fn drawGlyphs(_ run: GlyphRun, with paint: Paint) {
+        fill(run.path, with: paint)
+    }
+}

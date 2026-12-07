@@ -1,0 +1,325 @@
+module FontTableTests
+
+// What Font (Sable.Drawing's Font+Tables) says of a font beyond drawing:
+// its tables, names, head, hhea and OS/2 fields, CFF shape, the cmap read
+// the other way, collections and identity. The values are those of the
+// committed fonts as Python's struct reads them; fonts are then patched (a
+// table put in place of another) for what they have not.
+
+import DrawingSupport
+import Sable.Drawing
+import Sable.IO
+import Sable.Testing
+
+let fonts: String = drawingData("fonts/")
+
+fn bytesOf(_ name: String) -> U8[>..] => try! File.readBytes(fonts + name)
+
+fn sans() -> Font => try! Font.load(fonts + "SableTestSans.ttf")
+
+fn cff() -> Font => try! Font.load(fonts + "SableTestCff.otf")
+
+fn cid() -> Font => try! Font.load(fonts + "SableTestCid.otf")
+
+fn u16(_ v: Int) -> U8[>..] => [U8((v >> 8) & 0xFF), U8(v & 0xFF)]
+
+/// Where the table of the tag is in the font's directory: its record.
+fn recordOf(_ bytes: U8[:], _ tag: String) -> Int {
+    let count = Int(bytes.readU16(at: 4, endian: .Big))
+    let key = tag.utf8.toArray()
+    for k in 0..<count {
+        let at = 12 + 16 * k
+        if bytes[at] == key[0] && bytes[at + 1] == key[1] && bytes[at + 2] == key[2] && bytes[at + 3] == key[3] {
+            return at
+        }
+    }
+
+    return -1
+}
+
+/// The font with the table of the tag replaced by `data`, put at its end.
+fn withTable(_ bytes: U8[>..], _ tag: String, _ data: U8[:]) -> U8[>..] {
+    var result = bytes
+    while result.count % 4 != 0 {
+        result.append(0)
+    }
+
+    let record = recordOf(bytes, tag)
+    let at = result.count
+    result.append(contentsOf: data)
+    result.writeU32(U32(at), at: record + 8, endian: .Big)
+    result.writeU32(U32(data.count), at: record + 12, endian: .Big)
+    return result
+}
+
+/// The font with the table of the tag renamed.
+fn renamed(_ bytes: U8[>..], _ tag: String, _ to: String) -> U8[>..] {
+    var result = bytes
+    let record = recordOf(bytes, tag)
+    let key = to.utf8.toArray()
+    for k in 0..<4 {
+        result[record + k] = key[k]
+    }
+
+    return result
+}
+
+/// A name table of the records: platform, encoding, language, name ID and
+/// the text's bytes; of version 1, with the language tags after them.
+fn nameTable(_ records: (Int, Int, Int, Int, U8[>..])[:], tags: String[:] = []) -> U8[>..] {
+    var table: U8[>..] = []
+    let version = tags.isEmpty ? 0 : 1
+    let header = 6 + 12 * records.count + (version == 1 ? 2 + 4 * tags.count : 0)
+    table.append(contentsOf: u16(version))
+    table.append(contentsOf: u16(records.count))
+    table.append(contentsOf: u16(header))
+    var strings: U8[>..] = []
+    for (platform, encoding, language, id, text) in records {
+        for v in [platform, encoding, language, id, text.count, strings.count] {
+            table.append(contentsOf: u16(v))
+        }
+
+        strings.append(contentsOf: text)
+    }
+
+    if version == 1 {
+        table.append(contentsOf: u16(tags.count))
+        for tag in tags {
+            let text = utf16(tag)
+            table.append(contentsOf: u16(text.count))
+            table.append(contentsOf: u16(strings.count))
+            strings.append(contentsOf: text)
+        }
+    }
+
+    table.append(contentsOf: strings)
+    return table
+}
+
+fn utf16(_ text: String) -> U8[>..] {
+    var result: U8[>..] = []
+    for unit in text.utf16 {
+        result.append(contentsOf: u16(Int(unit)))
+    }
+
+    return result
+}
+
+@test
+fn theTablesAreTheDirectorysAndTheirBytesThem() {
+    let bytes = bytesOf("SableTestSans.ttf")
+    let font = sans()
+    expect(font.data.count == bytes.count && font.collectionIndex == 0)
+    let tags = font.tableTags
+    expect(tags == ["OS/2", "cmap", "glyf", "head", "hhea", "hmtx", "kern", "loca", "maxp", "name", "post"], "\(tags)")
+    for tag in tags {
+        let record = recordOf(bytes, tag)
+        let at = Int(bytes.readU32(at: record + 8, endian: .Big))
+        let length = Int(bytes.readU32(at: record + 12, endian: .Big))
+        let table = font.table(tag)!
+        expect(table.count == length && table.toArray() == bytes[at..<(at + length)].toArray(), "\(tag)")
+    }
+
+    expect(font.table("CFF ") == none && font.table("fvar") == none && !font.isVariable)
+    expect(cff().tableTags.contains("CFF ") && cff().table("CFF ")!.count > 1000)
+}
+
+@test
+fn headHheaAndOS2AreAsStored() {
+    let font = sans()
+    expect(font.header == font.header)
+    expect(font.header.unitsPerEm == 2048 && font.header.xMin == -1114 && font.header.yMin == -621 && font.header.xMax == 2666 && font.header.yMax == 2007)
+    expect(font.header.macStyle == 0 && !font.header.isBold && !font.header.isItalic && (font.header.fontRevision - 2.1).abs() < 0.001)
+    let hhea = font.horizontalHeader
+    expect(hhea.ascender == 1854 && hhea.descender == -434 && hhea.lineGap == 67 && hhea.advanceWidthMax == 2740)
+    expect(hhea.minLeftSideBearing == -1114 && hhea.minRightSideBearing == -1414 && hhea.xMaxExtent == 2666)
+    expect(hhea.caretSlopeRise == 1 && hhea.caretSlopeRun == 0 && hhea.metricCount == 300)
+    let os2 = font.os2!
+    expect(os2.version == 3 && os2.averageWidth == 1187 && os2.widthClass == 5 && os2.fsType == 0)
+    expect(os2.strikeoutSize == 102 && os2.strikeoutPosition == 530 && os2.familyClass == 2053)
+    expect(os2.panose == [2, 11, 6, 4, 2, 2, 2, 2, 2, 4] && os2.vendor == "1ASC" && os2.fsSelection == 0x40)
+    expect(os2.typoAscender == 1491 && os2.typoDescender == -431 && os2.typoLineGap == 307)
+    expect(os2.winAscent == 1854 && os2.winDescent == 434)
+    expect(!os2.isItalic && !os2.isBold && !os2.isOblique && !os2.usesTypographicMetrics)
+    expect(os2.mayEmbed && os2.maySubset && !os2.embedsBitmapsOnly)
+
+    let c = cid()
+    expect(c.header.xMin == -1002 && c.header.yMax == 1808 && c.horizontalHeader.advanceWidthMax == 3000)
+    expect(c.os2!.typoAscender == 880 && c.os2!.vendor == "ADBO")
+}
+
+@test(arguments: [(0x0002, false, true, false), (0x0100, true, false, false), (0x0200, true, true, true), (0x0302, false, false, true), (0x0008, true, true, false)])
+fn fsTypeSaysWhatMayBeEmbedded(_ fsType: Int, _ embed: Bool, _ subset: Bool, _ bitmaps: Bool) {
+    var os2 = sans().table("OS/2")!.toArray()
+    os2[8] = U8(fsType >> 8)
+    os2[9] = U8(fsType & 0xFF)
+    // Bold, italic, oblique and the typographic metrics.
+    os2[62] = 0x02
+    os2[63] = 0xA1
+    let font = try! Font(withTable(bytesOf("SableTestSans.ttf"), "OS/2", os2))
+    let o = font.os2!
+    expect(o.fsType == fsType && o.mayEmbed == embed && o.maySubset == subset && o.embedsBitmapsOnly == bitmaps)
+    expect(o.isItalic && o.isBold && o.isOblique && o.usesTypographicMetrics)
+    expect(font.metrics.ascender == 1491)
+}
+
+@test
+fn aFontWithoutOS2HasNone() {
+    let short: U8[>..] = [0, 0, 0, 0]
+    let font = try! Font(withTable(bytesOf("SableTestSans.ttf"), "OS/2", short))
+    expect(font.os2 == none && font.weight == 400)
+}
+
+@test
+fn theNamesAreEveryRecordInItsLanguage() {
+    let font = sans()
+    expect(font.postScriptName == none && font.fullName == "Sable Test Sans Regular")
+    let names = font.names
+    expect(names.count == 12)
+    let families = names.filter { $0.id == 1 }
+    expect(families.count == 2 && families.allSatisfy { $0.text == "Sable Test Sans" })
+    expect(families[0].platform == 1 && families[0].language == "en" && families[1].platform == 3 && families[1].language == "en-US" && families[1].languageID == 0x409)
+
+    // The Mac's Roman bytes past ASCII are read as Mac Roman: © is 0xA9.
+    expect(cff().names[0].text.hasPrefix("\u{A9} 2023 Adobe") && cff().names[6].text.hasPrefix("\u{A9} 2023 Adobe"))
+}
+
+@test
+fn aPostScriptNameAndLocalisedFamiliesAreRead() {
+    let records: (Int, Int, Int, Int, U8[>..])[>..] = [
+        (1, 0, 0, 6, "SableMac-Regular".utf8.toArray()),
+        (1, 0, 11, 1, [0x41, 0x8A]),
+        (3, 1, 0x409, 1, utf16("Sable")),
+        (3, 1, 0x411, 1, utf16("セーブル")),
+        (3, 1, 0x804, 16, utf16("黑貂")),
+        (3, 1, 0x7777, 17, utf16("Odd")),
+        (3, 1, 0x409, 6, utf16("Sable-Regular")),
+        (3, 1, 0x409, 4, utf16("Sable Regular")),
+        (0, 4, 0x8000, 2, utf16("Normal")),
+        (0, 4, 0x8005, 2, utf16("None")),
+        (2, 1, 0, 1, [0x41]),
+        (3, 1, 0x409, 1, utf16("Past")),
+    ]
+    var table = nameTable(records, tags: ["de-CH"])
+    // The last record's text moved past the table's end.
+    table[6 + 12 * 11 + 10] = 0x7F
+    let font = try! Font(withTable(bytesOf("SableTestSans.ttf"), "name", table))
+    expect(font.postScriptName == "Sable-Regular" && font.fullName == "Sable Regular")
+    expect(font.family == "黑貂" && font.style == "Odd")
+    let names = font.names
+    // The ISO record (platform 2) and the one past the end are left out.
+    expect(names.count == 10, "\(names.count)")
+    expect(names[1].id == 1 && names[1].platform == 1 && names[1].encoding == 0 && names[1].languageID == 11)
+    expect(names[1] == names[1] && names[1].language == "ja" && names[1].text == "A\u{E4}")
+    expect(names[3].language == "ja-JP" && names[3].text == "セーブル")
+    expect(names[4].language == "zh-CN" && names[5].language == "")
+    expect(names[8].language == "de-CH" && names[8].text == "Normal" && names[9].language == "")
+}
+
+@test
+fn theOutlineFormatAndTheCffsShape() {
+    expect(sans().outlineFormat == .TrueType && sans().fontMatrix == none && sans().cidSystemInfo == none)
+    expect(sans().cid(of: GlyphID(1)) == none)
+    let named = cff()
+    expect(named.outlineFormat == .Cff && named.cidSystemInfo == none && named.cid(of: GlyphID(3)) == none)
+    expect(named.fontMatrix! == [0.001, 0, 0, 0.001, 0, 0])
+
+    let c = cid()
+    expect(c.outlineFormat == .Cff)
+    let ros = c.cidSystemInfo!
+    expect(ros == CidSystemInfo(registry: "Adobe", ordering: "Identity", supplement: 0), "\(ros)")
+    expect(c.cid(of: GlyphID.notdef) == 0 && c.cid(of: GlyphID(U16(c.glyphCount))) == none)
+    var cids: Int[>..] = []
+    for g in 0..<c.glyphCount {
+        cids.append(c.cid(of: GlyphID(U16(g)))!)
+    }
+
+    // The charset as cff.py reads it.
+    expect(cids == [0, 24235, 15383, 1475, 1506, 1569, 1600, 20230, 20765, 37865, 1510, 20045, 23024, 40474, 1507, 20669, 1479, 34, 66, 72, 18, 1402, 1403], "\(cids)")
+}
+
+@test
+fn theCharactersAreTheCmapReadTheOtherWay() {
+    for font in [sans(), cff(), cid()] {
+        let mappings = font.characters
+        expect(mappings.count > 20)
+        var last = -1
+        for (c, g) in mappings {
+            expect(c.codePoint > last && font.glyph(for: c) == g, "U+\(c.codePoint)")
+            last = c.codePoint
+        }
+    }
+
+    // Every character that has a glyph is there.
+    let font = sans()
+    var count = 0
+    for code in 0..<0x10000 {
+        if let c = Char.fromCodePoint(value: code) {
+            if font.glyph(for: c) != none {
+                count += 1
+            }
+        }
+    }
+
+    expect(font.characters.count == count)
+}
+
+@test
+fn aCollectionsFacesAreReadByTheirIndex() {
+    let bytes = bytesOf("SableTestPair.ttc")
+    expect(try! Font.collectionCount(bytes) == 2)
+    expect(try! Font.collectionCount(bytesOf("SableTestSans.ttf")) == 1)
+    let first = try! Font(bytes, index: 0)
+    let second = try! Font.load(fonts + "SableTestPair.ttc", index: 1)
+    expect(first.family == "Sable Test Sans" && first.outlineFormat == .TrueType && first.collectionIndex == 0)
+    expect(second.family == "Sable Test Cff" && second.outlineFormat == .Cff && second.collectionIndex == 1)
+    expect(first.data.count == bytes.count && first.table("glyf")!.toArray() == sans().table("glyf")!.toArray())
+    expect(try! second.outline(of: second.glyph(for: 'c')!) == (try! cff().outline(of: cff().glyph(for: 'c')!)))
+    expect(first.fingerprint != second.fingerprint && first.fingerprint != sans().fingerprint)
+    let layout = try! OpenTypeLayout(second)
+    expect(!layout.hasSubstitutions)
+
+    expectThrows(FontError.Corrupt("face 2 of a collection of 2")) { _ = try Font(bytes, index: 2) }
+    expectThrows(FontError.Corrupt("face -1 of a collection of 2")) { _ = try Font(bytes, index: -1) }
+    expectThrows(FontError.Corrupt("face 1 of a font that is no collection")) { _ = try Font(bytesOf("SableTestSans.ttf"), index: 1) }
+}
+
+@test
+fn aMalformedCollectionThrows() {
+    let bytes = bytesOf("SableTestPair.ttc")
+    var version = bytes
+    version[5] = 3
+    expectThrows(FontError.Unsupported("collection version 3")) { _ = try Font.collectionCount(version) }
+    var empty = bytes
+    empty[11] = 0
+    expectThrows(FontError.Corrupt("a collection of no face")) { _ = try Font(empty) }
+    var many = bytes
+    many[10] = 0x7F
+    expectThrows(FontError.Truncated) { _ = try Font(many) }
+    var past = bytes
+    past.writeU32(U32(bytes.count), at: 16, endian: .Big)
+    expectThrows(FontError.Truncated) { _ = try Font(past, index: 1) }
+    var nested = bytes
+    nested.writeU32(0, at: 16, endian: .Big)
+    expectThrows(FontError.Corrupt("a collection's face that is a collection")) { _ = try Font(nested, index: 1) }
+    let short: U8[>..] = [0x74, 0x74, 0x63, 0x66, 0, 1]
+    expectThrows(FontError.Truncated) { _ = try Font.collectionCount(short) }
+    let tiny: U8[>..] = [0x74, 0x74]
+    expectThrows(FontError.Truncated) { _ = try Font.collectionCount(tiny) }
+    let other: U8[>..] = [0x89, 0x50, 0x4E, 0x47]
+    expectThrows(FontError.UnknownFormat) { _ = try Font.collectionCount(other) }
+}
+
+@test
+fn anFvarTableMakesItVariable() {
+    let font = try! Font(renamed(bytesOf("SableTestSans.ttf"), "kern", "fvar"))
+    expect(font.isVariable && !font.hasKerning)
+}
+
+@test
+fn theFingerprintIsTheFacesBytesAndIndex() {
+    let a = sans()
+    let b = try! Font(bytesOf("SableTestSans.ttf"))
+    expect(a.fingerprint == b.fingerprint && a.fingerprint.count == 32)
+    expect(a.fingerprint != cff().fingerprint)
+}

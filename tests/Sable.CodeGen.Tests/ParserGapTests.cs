@@ -206,4 +206,51 @@ public sealed class ParserGapTests {
                 print("\(convenience + 1) \(id(unchecked) + 1) \(associatedtype + 1) \(comptime + 1)")
             }
             """).Stdout);
+
+    /// <summary>
+    ///     A contextual keyword is a name wherever a pattern or a closure
+    ///     binds one: a for loop's tuple, a nested tuple, 'case let',
+    ///     'if case', a match arm and a closure's parameters (#582).
+    /// </summary>
+    [Fact]
+    public void AContextualKeywordIsBoundByAPattern() =>
+        Assert.Equal(
+            "3\n2\n4\n5\n6\n7\n8\n9\n10 11\n12\n",
+            Programs.AssertAgree("""
+            module Gaps.PatternWords
+
+            @main
+            fn main() {
+                let pairs: (Int, Int)[] = [(1, 2)]
+                let set = 3
+                print(set)
+                for (_, set) in pairs {
+                    print(set)
+                }
+                let nested: (Int, (Int, Int))[] = [(1, (2, 4))]
+                for (_, (_, get)) in nested {
+                    print(get)
+                }
+                let value: Int? = 5
+                if case let willSet? = value {
+                    print(willSet)
+                }
+                if case (didSet, _) = (6, 0) {
+                    print(didSet)
+                }
+                let arm = match (0, 7) {
+                    case (_, convenience) => convenience
+                }
+                print(arm)
+                let f: (Int) -> Int = { unchecked in unchecked + 7 }
+                print(f(1))
+                let g: (Int) -> Int = comptime => comptime + 7
+                print(g(2))
+                let h = (associatedtype: Int, set: Int) => "\(associatedtype) \(set)"
+                print(h(10, 11))
+                if case [_, ...let set] = [1, 2, 3] {
+                    print(set.count + 10)
+                }
+            }
+            """).Stdout);
 }

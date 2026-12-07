@@ -1,7 +1,7 @@
 # Releases the toolchain when a version tag is pushed: packages it on each
 # platform it ships for (tools/release/package.sh), checks each package
 # installs and builds a program in both profiles through
-# tools/release/install.sh, then publishes the archives and their SHA256SUMS
+# tools/release/install.sh (install.ps1 on Windows), then publishes the archives and their SHA256SUMS
 # on the GitHub release and the Linux ones as a container image on ghcr.io
 # (tools/release/Dockerfile).
 #
@@ -77,6 +77,9 @@ jobs:
           - { os: ubuntu-24.04, rid: linux-x64 }
           - { os: ubuntu-24.04-arm, rid: linux-arm64 }
           - { os: macos-15, rid: osx-arm64 }
+          # Packaged under Git Bash; the image has LLVM's clang and lld and
+          # Visual Studio's C runtime and Windows SDK, as ci.yml's Windows jobs use.
+          - { os: windows-2025, rid: win-x64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -104,6 +107,7 @@ jobs:
       # file instead of a download, into a home of its own, then a package
       # built, run and tested with what it installed.
       - name: Install and build a program
+        if: runner.os != 'Windows'
         env:
           SABLE_HOME: ${{ runner.temp }}/home
         run: |
@@ -117,6 +121,29 @@ jobs:
           grep -q "Hello, world!" output.txt
           "$sable" build --release
           ./target/release/hello | grep -q "Hello, world!"
+
+      # As a Windows user would: install.ps1 from PowerShell, then sable
+      # through the bin\sable.cmd it makes the default.
+      - name: Install and build a program (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SABLE_HOME: ${{ runner.temp }}\home
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Check([string] $what) { if ($LASTEXITCODE -ne 0) { throw "$what failed with exit code $LASTEXITCODE" } }
+          ./tools/release/install.ps1 -Archive "dist/$env:ARCHIVE"
+          $sable = Join-Path $env:SABLE_HOME "bin\sable.cmd"
+          & $sable --version; Check "sable --version"
+          Set-Location $env:RUNNER_TEMP
+          & $sable new hello; Check "sable new"
+          Set-Location hello
+          $output = & $sable run | Out-String; Check "sable run"
+          $output
+          if ($output -notmatch "Hello, world!") { throw "sable run did not print Hello, world!" }
+          & $sable build --release; Check "sable build --release"
+          $output = & .\target\release\hello.exe | Out-String; Check "hello.exe"
+          if ($output -notmatch "Hello, world!") { throw "the release build did not print Hello, world!" }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -150,7 +177,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          files=(dist/sable-*.tar.gz dist/SHA256SUMS tools/release/install.sh)
+          files=(dist/sable-*.tar.gz dist/SHA256SUMS tools/release/install.sh tools/release/install.ps1)
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             # Made on GitHub with its own notes: only the files go in, replacing
             # any an earlier run of this tag uploaded.
@@ -169,7 +196,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -180,6 +207,7 @@ jobs:
           version: ${{ needs.version.outputs.version }}
 
       - name: Build a program
+        if: runner.os != 'Windows'
         env:
           INSTALLED: ${{ steps.sable.outputs.version }}
           EXPECTED: ${{ needs.version.outputs.version }}
@@ -189,6 +217,22 @@ jobs:
           sable new hello
           cd hello
           sable run | grep -q "Hello, world!"
+
+      # PowerShell, a Windows job's own shell, finds sable.cmd on the path.
+      - name: Build a program (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          INSTALLED: ${{ steps.sable.outputs.version }}
+          EXPECTED: ${{ needs.version.outputs.version }}
+        run: |
+          if ($env:INSTALLED -ne $env:EXPECTED) { throw "the action installed $env:INSTALLED, not $env:EXPECTED" }
+          Set-Location $env:RUNNER_TEMP
+          sable new hello
+          if ($LASTEXITCODE -ne 0) { throw "sable new failed" }
+          Set-Location hello
+          $output = sable run | Out-String
+          if ($LASTEXITCODE -ne 0 -or $output -notmatch "Hello, world!") { throw "sable run did not print Hello, world!" }
 
   # ghcr.io/<owner>/sable:<version> and :latest, for linux/amd64 and
   # linux/arm64, from the Linux archives above: the image is the release, not

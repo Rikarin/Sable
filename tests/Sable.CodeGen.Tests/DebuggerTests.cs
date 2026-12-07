@@ -7,7 +7,12 @@ namespace Sable.CodeGen.Tests;
 ///     <c>-g</c> and driven through the real lldb: a breakpoint by file and
 ///     line, then the backtrace and the variables in two frames.
 /// </summary>
-/// <remarks>Needs clang and lldb; without them it passes vacuously.</remarks>
+/// <remarks>
+///     Needs clang and lldb; without them it passes vacuously. On Windows
+///     the program is described in CodeView and lldb reads the PDB: there
+///     the frames and values are the same, and a scalar shows by the C name
+///     CodeView gives it (<see cref="Scalar" />).
+/// </remarks>
 public sealed class DebuggerTests {
     const string Source = """
                           module Debug
@@ -47,9 +52,36 @@ public sealed class DebuggerTests {
         }
     }
 
-    /// <summary>The program built with -g, run under lldb with the commands given: what lldb printed. Null without clang, lldb or macOS.</summary>
+    /// <summary>
+    ///     The name lldb shows a Sable scalar by: its own where the program is
+    ///     described in DWARF, which keeps the typedef; on Windows, the C
+    ///     type CodeView describes it as — CodeView has a fixed set of basic
+    ///     types, and a variable's type is the typedef's target, not the
+    ///     typedef.
+    /// </summary>
+    static string Scalar(string sable) =>
+        !OperatingSystem.IsWindows() ? sable
+        : sable switch {
+            "Int" => "long long",
+            "F64" => "double",
+            "Bool" => "bool",
+            _ => throw new ArgumentException($"no CodeView name known for {sable}", nameof(sable)),
+        };
+
+    /// <summary>
+    ///     The program built with -g, run under lldb with the commands given:
+    ///     what lldb printed, then what the program printed. Null without
+    ///     clang or lldb, and on Linux, where an lldb may be unable to trace
+    ///     (in a container) and these sessions have no probe for it, as
+    ///     DebuggerFormatterTests has.
+    /// </summary>
+    /// <remarks>
+    ///     On Windows lldb runs a program with its own console, not lldb's
+    ///     output: <c>run</c> is a launch that writes it to a file, read
+    ///     after.
+    /// </remarks>
     static async Task<string?> UnderLldb(string source, string name, params string[] commands) {
-        if (!Programs.CanBuild || !OperatingSystem.IsMacOS() || !HasLldb()) {
+        if (!Programs.CanBuild || OperatingSystem.IsLinux() || !HasLldb()) {
             return null;
         }
 
@@ -61,27 +93,47 @@ public sealed class DebuggerTests {
             var result = Pipeline.Compile(new SourceText(source, $"{name}.sb"), directory.FullName);
             Assert.True(result.Succeeded, string.Join("\n", result.Errors));
 
-            var executable = Path.Combine(directory.FullName, name);
+            var executable = Path.Combine(directory.FullName, OperatingSystem.IsWindows() ? name + ".exe" : name);
             var build = NativeBuild.Build(result.LlvmIr!, executable, debug: true);
             Assert.True(build.Succeeded, build.Output);
 
-            var start = new ProcessStartInfo("lldb") { RedirectStandardOutput = true, RedirectStandardError = true };
+            var printed = Path.Combine(directory.FullName, "printed.txt");
+            var start = new ProcessStartInfo("lldb") { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
             start.ArgumentList.Add("--batch");
             foreach (var command in commands) {
                 start.ArgumentList.Add("-o");
-                start.ArgumentList.Add(command);
+                start.ArgumentList.Add(command == "run" && OperatingSystem.IsWindows() ? $"process launch -o \"{printed}\"" : command);
+            }
+
+            // There a breakpoint instruction is an exception, which ends a
+            // batch's commands as a crash does: let the program finish, so
+            // that what it printed is written.
+            if (OperatingSystem.IsWindows()) {
+                start.ArgumentList.Add("-k");
+                start.ArgumentList.Add("continue");
             }
 
             start.ArgumentList.Add("--");
             start.ArgumentList.Add(executable);
             start.Environment["SABLE_WORKERS"] = "0";
 
+            // With nothing to read once its commands are done: an lldb left
+            // the test host's input can wait on it.
             using var lldb = Process.Start(start)!;
+            lldb.StandardInput.Close();
             var output = lldb.StandardOutput.ReadToEndAsync();
-            _ = await lldb.StandardError.ReadToEndAsync();
+            var errors = lldb.StandardError.ReadToEndAsync();
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-            await lldb.WaitForExitAsync(timeout.Token);
-            return await output;
+            try {
+                await lldb.WaitForExitAsync(timeout.Token);
+            } catch (OperationCanceledException) {
+                lldb.Kill(entireProcessTree: true);
+                throw;
+            }
+
+            _ = await errors;
+            var text = (await output).ReplaceLineEndings("\n");
+            return File.Exists(printed) ? text + File.ReadAllText(printed).ReplaceLineEndings("\n") : text;
         } finally {
             directory.Delete(true);
         }
@@ -91,7 +143,7 @@ public sealed class DebuggerTests {
     ///     Debugger.break() under lldb: the program sees it is attached, and
     ///     stops on the line that asked, in its own frame, not the runtime's.
     /// </summary>
-    [PosixFact("it drives lldb with DWARF; a Windows build is described in CodeView, for the PDB its debuggers read, which no test here drives")]
+    [Fact]
     public async Task DebuggerBreakStopsOnTheLineThatAsked() {
         const string source = """
                               module Brk
@@ -112,7 +164,7 @@ public sealed class DebuggerTests {
         Assert.Contains("main at brk.sb:7", text, StringComparison.Ordinal);
     }
 
-    [PosixFact("it drives lldb with DWARF; a Windows build is described in CodeView, for the PDB its debuggers read, which no test here drives")]
+    [Fact]
     public async Task LldbShowsFramesLocalsAndTypes() {
         if (await UnderLldb(Source, "debug", "breakpoint set --file debug.sb --line 13", "run", "bt", "frame variable", "up", "frame variable", "kill") is not { } text) {
             return;
@@ -123,11 +175,11 @@ public sealed class DebuggerTests {
         Assert.Contains("main at debug.sb:24", text, StringComparison.Ordinal);
 
         // The locals, with Sable's names for their types.
-        Assert.Contains("(Int) t = 147", text, StringComparison.Ordinal);
-        Assert.Contains("(Int) x = 1071", text, StringComparison.Ordinal);
+        Assert.Contains($"({Scalar("Int")}) t = 147", text, StringComparison.Ordinal);
+        Assert.Contains($"({Scalar("Int")}) x = 1071", text, StringComparison.Ordinal);
         Assert.Contains("(Debug.Point) p = (x = 1071, y = 462)", text, StringComparison.Ordinal);
-        Assert.Contains("(F64) ratio = 2.5", text, StringComparison.Ordinal);
-        Assert.Contains("(Bool) flag = true", text, StringComparison.Ordinal);
+        Assert.Contains($"({Scalar("F64")}) ratio = 2.5", text, StringComparison.Ordinal);
+        Assert.Contains($"({Scalar("Bool")}) flag = true", text, StringComparison.Ordinal);
 
         // Not mistaken for Swift.
         Assert.DoesNotContain("Swift compiler", text, StringComparison.Ordinal);
@@ -138,7 +190,7 @@ public sealed class DebuggerTests {
     ///     parameters and locals in its frame, on its task's slab: lldb shows
     ///     them there, by their names, after the await as before it.
     /// </summary>
-    [PosixFact("it drives lldb with DWARF; a Windows build is described in CodeView, for the PDB its debuggers read, which no test here drives")]
+    [Fact]
     public async Task LldbShowsTheLocalsOfAnAsyncFunction() {
         const string source = """
                               module AsyncDebug
@@ -161,8 +213,8 @@ public sealed class DebuggerTests {
             return;
         }
 
-        Assert.Contains("(Int) n = 20", text, StringComparison.Ordinal);
-        Assert.Contains("(Int) base = 40", text, StringComparison.Ordinal);
-        Assert.Contains("(Int) total = 41", text, StringComparison.Ordinal);
+        Assert.Contains($"({Scalar("Int")}) n = 20", text, StringComparison.Ordinal);
+        Assert.Contains($"({Scalar("Int")}) base = 40", text, StringComparison.Ordinal);
+        Assert.Contains($"({Scalar("Int")}) total = 41", text, StringComparison.Ordinal);
     }
 }

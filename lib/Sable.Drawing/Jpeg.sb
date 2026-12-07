@@ -15,7 +15,9 @@ module Sable.Drawing
 /// `.Unsupported`.
 ///
 /// EXIF's orientation (APP1) is applied unless asked not to be; an ICC
-/// profile (APP2) is kept, and `ImageInfo.read` gives both.
+/// profile (APP2) is kept, and `ImageInfo.read` gives both, with its
+/// components, colour space, Adobe transform and coding (`JpegInfo`), of
+/// those it does not decode too.
 ///
 /// `encode` writes baseline JFIF, byte for byte as libjpeg-turbo's
 /// `cjpeg -dct int -baseline` does with the same options.
@@ -51,17 +53,6 @@ public struct Jpeg {
         let image: Image<P> = decoder.output()
         return applyOrientation ? image.oriented(decoder.orientation) : image
     }
-}
-
-/// A JPEG's colour space, as its components, its JFIF or Adobe marker and
-/// their identifiers say.
-@derive(Equatable)
-enum JpegColour {
-    Grey
-    YCbCr
-    Rgb
-    Cmyk
-    Ycck
 }
 
 /// A frame's component: its sampling, its tables, and where its samples are
@@ -208,6 +199,9 @@ struct JpegDecoder {
     var frameSeen: Bool = false
     var scans: Int = 0
     var progressive: Bool = false
+
+    /// The start-of-frame marker's second byte: 0xC0 to 0xCF.
+    var frameMarker: Int = 0xC0
 
     /// Four tables, each 64 steps in zigzag order.
     var quant: Int[>..] = Int[>..](repeating: 0, count: 256)
@@ -374,6 +368,7 @@ struct JpegDecoder {
         }
 
         progressive = marker == 0xC2
+        frameMarker = marker
         if marker == 0xC6 {
             unsupported = "hierarchical JPEG"
         } else if marker == 0xC3 || marker == 0xC7 || marker == 0xCB || marker == 0xCF {
@@ -636,6 +631,26 @@ struct JpegDecoder {
             }
 
             return .YCbCr
+        }
+    }
+
+    /// What the headers say of the coding and the colour.
+    var info: JpegInfo {
+        get {
+            // The marker's low bits: 0 baseline (SOF0 alone), 1 extended,
+            // 2 progressive, 3 lossless; its bit 2, a differential frame.
+            let process: JpegProcess = match frameMarker & 7 {
+                case 0 => .Baseline
+                case 1 => .Extended
+                case 2 => .Progressive
+                case 3 => .Lossless
+                case _ => .Hierarchical
+            }
+
+            // Of 2 components, or more than 4, libjpeg knows no colour.
+            let n = components.count
+            let colour: JpegColour = n == 1 || n == 3 || n == 4 ? self.colour : .YCbCr
+            return JpegInfo(components: n, colour: colour, adobeTransform: adobe ? adobeTransform : none, process: process, arithmetic: frameMarker >= 0xC9, decodable: unsupported == none)
         }
     }
 

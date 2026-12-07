@@ -1,0 +1,282 @@
+module Sable.Math.Sparse
+
+/// A sparse LU factorisation with partial pivoting, `PAQ = LU`, of a square
+/// matrix that need not be symmetric: `L` unit lower triangular, `U` upper
+/// triangular, `Q` a column order chosen to keep the fill small (COLAMD
+/// unless told otherwise) and `P` the rows partial pivoting picks.
+///
+/// Left-looking, column by column (Gilbert and Peierls): each column of
+/// `L` and `U` is a sparse triangular solve with the columns before it,
+/// whose pattern a depth-first search finds first, so the work is in
+/// proportion to the arithmetic. Each column's pivot is its entry of
+/// largest magnitude among the rows not yet pivoted, the diagonal's on a
+/// tie, the first on another. `factor` fails (gives none) where that is
+/// not above 1e-12 times the column's largest magnitude in the matrix: a
+/// matrix singular, or nearly.
+///
+/// Every step is sequential, so the answer is the same bits on every run.
+///
+/// ```sable
+/// // A cycle: no diagonal at all, so a symmetric factorisation could not
+/// // start, but a pivot is in every column.
+/// let a = SparseMatrix<F64>(rows: 3, columns: 3, dense: [0, 2, 0, 0, 0, 3, 4, 0, 0])
+/// let lu = SparseLU.factor(a)!
+/// var x = F64[>..](repeating: 0, count: 3)
+/// lu.solve([2, 6, 4], into: &x)
+/// assert(x == [1, 1, 2])
+/// ```
+public final class SparseLU {
+    /// How many rows and columns the matrix has.
+    public let size: Int
+
+    /// The column order: `columnOrder[k]` is the matrix's column that the
+    /// factors have `k`th.
+    public let columnOrder: Int[>..]
+
+    /// The row order partial pivoting picked: `rowOrder[k]` is the
+    /// matrix's row that the factors have `k`th.
+    public let rowOrder: Int[>..]
+
+    // L by columns, its diagonal of ones first in each; U by columns, its
+    // diagonal last in each. Rows are in the factors' order.
+    let lowerStart: Int[>..]
+    let lowerRow: Int[>..]
+    let lowerValue: F64[>..]
+    let upperStart: Int[>..]
+    let upperRow: Int[>..]
+    let upperValue: F64[>..]
+
+    init(_ size: Int, _ columnOrder: Int[>..], _ rowOrder: Int[>..], _ lowerStart: Int[>..], _ lowerRow: Int[>..], _ lowerValue: F64[>..], _ upperStart: Int[>..], _ upperRow: Int[>..], _ upperValue: F64[>..]) {
+        self.size = size
+        self.columnOrder = columnOrder
+        self.rowOrder = rowOrder
+        self.lowerStart = lowerStart
+        self.lowerRow = lowerRow
+        self.lowerValue = lowerValue
+        self.upperStart = upperStart
+        self.upperRow = upperRow
+        self.upperValue = upperValue
+    }
+
+    /// The factorisation of a square matrix, its columns in `ordering`
+    /// (a symmetric ordering orders them as it would the rows). None where
+    /// a column has no pivot.
+    public static fn factor(_ matrix: SparseMatrix<F64>, ordering: SparseOrdering = .ColumnApproximateMinimumDegree) -> SparseLU? {
+        precondition(matrix.isSquare, "an LU factorisation of a matrix of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        return factor(matrix, columnOrder: ordering.permutation(of: matrix))
+    }
+
+    /// The factorisation of a square matrix, its columns in an order of
+    /// one's own (`columnOrder[k]` the column that comes `k`th): another
+    /// matrix's, say, of the same pattern. None where a column has no pivot.
+    public static fn factor(_ matrix: SparseMatrix<F64>, columnOrder: Int[>..]) -> SparseLU? {
+        precondition(matrix.isSquare, "an LU factorisation of a matrix of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        precondition(columnOrder.count == matrix.columnCount, "a column order of \(columnOrder.count) for \(matrix.columnCount) columns")
+        let n = matrix.rowCount
+        let a = SparseColumnMatrix(matrix)
+        var lowerStart = Int[>..](repeating: 0, count: n + 1)
+        var upperStart = Int[>..](repeating: 0, count: n + 1)
+        var lowerRow: Int[>..] = []
+        var lowerValue: F64[>..] = []
+        var upperRow: Int[>..] = []
+        var upperValue: F64[>..] = []
+        lowerRow.reserveCapacity(a.nonZeroCount + n)
+        lowerValue.reserveCapacity(a.nonZeroCount + n)
+        upperRow.reserveCapacity(a.nonZeroCount + n)
+        upperValue.reserveCapacity(a.nonZeroCount + n)
+        // pivotOf[i]: the step at which row i was pivoted, or -1.
+        var pivotOf = Int[>..](repeating: -1, count: n)
+        var x = zeros(n)
+        var reach = Int[>..](repeating: 0, count: n)
+        var stack = Int[>..](repeating: 0, count: n)
+        var resume = Int[>..](repeating: 0, count: n)
+        var visited = Int[>..](repeating: -1, count: n)
+        for k in 0..<n {
+            lowerStart[k] = lowerRow.count
+            upperStart[k] = upperRow.count
+            let column = columnOrder[k]
+            precondition(column >= 0 && column < n, "a column order with \(column) for \(n) columns")
+            let top = sparseSolve(a, column, k, lowerStart, lowerRow, lowerValue, pivotOf, &x, &reach, &stack, &resume, &visited)
+            var best = -1
+            var largest = -1.0
+            for p in top..<n {
+                let i = reach[p]
+                if pivotOf[i] < 0 {
+                    let size = x[i].abs()
+                    if size > largest {
+                        largest = size
+                        best = i
+                    }
+                } else {
+                    upperRow.append(pivotOf[i])
+                    upperValue.append(x[i])
+                }
+            }
+
+            var magnitude = 0.0
+            for index in a.columnStart[column]..<a.columnStart[column + 1] {
+                let size = a.value[index].abs()
+                magnitude = size > magnitude ? size : magnitude
+            }
+
+            if best < 0 || !(largest > relativeEpsilon * magnitude) {
+                return none
+            }
+
+            if pivotOf[column] < 0 && visited[column] == k && x[column].abs() >= largest {
+                best = column
+            }
+
+            let pivot = x[best]
+            upperRow.append(k)
+            upperValue.append(pivot)
+            pivotOf[best] = k
+            lowerRow.append(best)
+            lowerValue.append(1)
+            for p in top..<n {
+                let i = reach[p]
+                if pivotOf[i] < 0 {
+                    lowerRow.append(i)
+                    lowerValue.append(x[i] / pivot)
+                }
+
+                x[i] = 0
+            }
+        }
+
+        lowerStart[n] = lowerRow.count
+        upperStart[n] = upperRow.count
+        // L's rows into the factors' order.
+        var rowOrder = Int[>..](repeating: 0, count: n)
+        for i in 0..<n {
+            rowOrder[pivotOf[i]] = i
+        }
+
+        for p in 0..<lowerRow.count {
+            lowerRow[p] = pivotOf[lowerRow[p]]
+        }
+
+        return SparseLU(n, columnOrder, rowOrder, lowerStart, lowerRow, lowerValue, upperStart, upperRow, upperValue)
+    }
+
+    /// How many entries `L` has below its diagonal.
+    public var lowerNonZeroCount: Int => lowerRow.count - size
+
+    /// How many entries `U` has, its diagonal's among them.
+    public var upperNonZeroCount: Int => upperRow.count
+
+    /// `L`, unit lower triangular, in the factors' order.
+    public var lower: SparseMatrix<F64> => SparseColumnMatrix<F64>(size, size, lowerStart, lowerRow, lowerValue).toRows()
+
+    /// `U`, upper triangular, in the factors' order.
+    public var upper: SparseMatrix<F64> => SparseColumnMatrix<F64>(size, size, upperStart, upperRow, upperValue).toRows()
+
+    /// Writes `A⁻¹b` into `x`; each has the matrix's size.
+    public fn solve(_ right: F64[:], into x: inout F64[:]) {
+        let n = size
+        precondition(right.count == n && x.count == n, "vectors of \(right.count) and \(x.count) for \(n) rows")
+        var work = zeros(n)
+        for k in 0..<n {
+            work[k] = right[rowOrder[k]]
+        }
+
+        substituteLU(lowerStart, lowerRow, lowerValue, upperStart, upperRow, upperValue, &work)
+        for k in 0..<n {
+            x[columnOrder[k]] = work[k]
+        }
+    }
+}
+
+// Ly = b, then Uz = y, in place, both by columns.
+fn substituteLU(_ lowerStart: Int[:], _ lowerRow: Int[:], _ lowerValue: F64[:], _ upperStart: Int[:], _ upperRow: Int[:], _ upperValue: F64[:], _ work: inout F64[>..]) {
+    let n = work.count
+    for j in 0..<n {
+        let wj = work[j]
+        for p in (lowerStart[j] + 1)..<lowerStart[j + 1] {
+            work[lowerRow[p]] = work[lowerRow[p]] - lowerValue[p] * wj
+        }
+    }
+
+    var j = n - 1
+    while j >= 0 {
+        let last = upperStart[j + 1] - 1
+        let wj = work[j] / upperValue[last]
+        work[j] = wj
+        for p in upperStart[j]..<last {
+            work[upperRow[p]] = work[upperRow[p]] - upperValue[p] * wj
+        }
+
+        j -= 1
+    }
+}
+
+// x = L⁻¹A(:, column) over the columns of L made so far, its pattern in
+// reach[top..<n] in topological order: CSparse's cs_spsolve and cs_reach.
+// L's rows are still the matrix's; a row pivoted at step J leads to L's
+// column J. `visited[i] == step` marks the rows reached this step.
+fn sparseSolve(_ a: SparseColumnMatrix<F64>, _ column: Int, _ step: Int, _ lowerStart: Int[:], _ lowerRow: Int[:], _ lowerValue: F64[:], _ pivotOf: Int[:], _ x: inout F64[>..], _ reach: inout Int[>..], _ stack: inout Int[>..], _ resume: inout Int[>..], _ visited: inout Int[>..]) -> Int {
+    let n = a.rowCount
+    var top = n
+    for index in a.columnStart[column]..<a.columnStart[column + 1] {
+        let start = a.rowIndex[index]
+        if visited[start] == step {
+            continue
+        }
+
+        // A depth-first search from `start` through L's columns.
+        var head = 0
+        stack[0] = start
+        while head >= 0 {
+            let i = stack[head]
+            let J = pivotOf[i]
+            if visited[i] != step {
+                visited[i] = step
+                resume[head] = J < 0 ? 0 : lowerStart[J] + 1
+            }
+
+            var done = true
+            let end = J < 0 ? 0 : lowerStart[J + 1]
+            var p = resume[head]
+            while p < end {
+                let child = lowerRow[p]
+                p += 1
+                if visited[child] != step {
+                    resume[head] = p
+                    head += 1
+                    stack[head] = child
+                    done = false
+                    break
+                }
+            }
+
+            if done {
+                head -= 1
+                top -= 1
+                reach[top] = i
+            }
+        }
+    }
+
+    for p in top..<n {
+        x[reach[p]] = 0
+    }
+
+    for index in a.columnStart[column]..<a.columnStart[column + 1] {
+        x[a.rowIndex[index]] = a.value[index]
+    }
+
+    for q in top..<n {
+        let i = reach[q]
+        let J = pivotOf[i]
+        if J < 0 {
+            continue
+        }
+
+        let xi = x[i]
+        for p in (lowerStart[J] + 1)..<lowerStart[J + 1] {
+            x[lowerRow[p]] = x[lowerRow[p]] - lowerValue[p] * xi
+        }
+    }
+
+    return top
+}

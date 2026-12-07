@@ -581,7 +581,9 @@ static bool loop_help(void) {
     SableTask *task = task_make(helper_start, helper_resume, helper_drop, NULL, loop->task->base_priority, loop->task);
     SableTask *previous = current_task;
     switch_to(task);
+    panic_barrier_enter();
     loop->run(loop->holder);
+    panic_barrier_leave();
     switch_to(previous);
 
     // None is left: no more need come. The task has finished once those it spawned have.
@@ -626,8 +628,12 @@ void sable_thread_loop(void (*run)(void *), void *holder, int64_t degree) {
         degree = worker_count + 1;
     }
 
+    // A trap in it goes back to no place set outside it (Task.catchingPanic):
+    // others may run it alongside, and the loop would be left open.
     if (degree <= 1 || worker_count <= 0) {
+        panic_barrier_enter();
         run(holder);
+        panic_barrier_leave();
         sable_release(holder);
         return;
     }
@@ -672,7 +678,9 @@ void sable_thread_loop(void (*run)(void *), void *holder, int64_t degree) {
         loop_wake((int32_t)degree - 1);
     }
 
+    panic_barrier_enter();
     run(holder);
+    panic_barrier_leave();
     unwoken_loop = outer;
     brief_loops = sable_time_monotonic() - loop->since < BRIEF ? brief_loops + (brief_loops < BRIEF_LOOPS) : 0;
 

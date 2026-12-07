@@ -368,7 +368,7 @@ internal sealed class UnusedParameterLint : Lint {
     }
 }
 
-/// <summary><c>unused_import</c>: an import nothing in the file names anything from.</summary>
+/// <summary><c>unused_import</c>: an import nothing in the file, or in its doc examples, names anything from.</summary>
 internal sealed class UnusedImportLint : Lint {
     public override string Name => "unused_import";
     public override ErrorCode Code => ErrorCode.LNT_UnusedImport;
@@ -389,6 +389,14 @@ internal sealed class UnusedImportLint : Lint {
             }
 
             written.Add(token.Text);
+        }
+
+        // And every name its doc examples write, which are compiled with
+        // the file's imports.
+        foreach (var example in DocExampleBlocks.In(context.Tree.Text.Text)) {
+            foreach (var token in Lexer.Tokenize(example)) {
+                written.Add(token.Text);
+            }
         }
 
         foreach (var import in unit.Imports) {

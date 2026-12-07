@@ -72,7 +72,7 @@ public sealed class TestRunnerTests {
 
         var run = Native(Suite);
         Assert.Equal(1, run.ExitCode);
-        Assert.StartsWith("running 6 tests\n", run.Stdout, StringComparison.Ordinal);
+        Assert.StartsWith("running 6 tests (seed 1, cases scale 1)\n", run.Stdout, StringComparison.Ordinal);
         Assert.Matches(@"test Suite\.doubling \.\.\. ok \(\d+\.\d\d (ns|µs|ms|s)\)\n", run.Stdout);
         Assert.Contains("test Suite.wrongAnswer ... FAILED (", run.Stdout, StringComparison.Ordinal);
         Assert.Contains("test Suite.outOfRange ... FAILED (", run.Stdout, StringComparison.Ordinal);
@@ -121,7 +121,7 @@ public sealed class TestRunnerTests {
 
         var run = Native(Suite, arguments: ["doubling", "Checks", "after"]);
         Assert.Equal(0, run.ExitCode);
-        Assert.Contains("running 3 tests\n", run.Stdout, StringComparison.Ordinal);
+        Assert.Contains("running 3 tests (seed 1, cases scale 1)\n", run.Stdout, StringComparison.Ordinal);
         Assert.Matches(@"test result: ok\. 3 passed; 0 failed; 3 filtered out; finished in ", run.Stdout);
         Assert.Equal("", run.Stderr);
     }
@@ -151,7 +151,7 @@ public sealed class TestRunnerTests {
 
         var none = Native(Suite, arguments: ["nothing matches this"]);
         Assert.Equal(0, none.ExitCode);
-        Assert.Contains("running 0 tests\n", none.Stdout, StringComparison.Ordinal);
+        Assert.Contains("running 0 tests (seed 1, cases scale 1)\n", none.Stdout, StringComparison.Ordinal);
         Assert.Contains("0 passed; 0 failed; 6 filtered out", none.Stdout, StringComparison.Ordinal);
     }
 
@@ -226,7 +226,7 @@ public sealed class TestRunnerTests {
         Assert.Equal("", errors);
         Assert.Equal(
             """
-            running 3 tests
+            running 3 tests (seed 1, cases scale 1)
             test Suite.doubling ... ok
             test Suite.Checks.inAType ... ok
             test Suite.afterTheTrap ... ok
@@ -239,7 +239,7 @@ public sealed class TestRunnerTests {
 
         // A failure stops a run in one process: there is nothing to isolate it.
         var (failedOutput, failedErrors, failedTrap) = Interpret(Suite, ["doubling", "wrong"]);
-        Assert.Equal("running 2 tests\ntest Suite.doubling ... ok\nthis output is shown, as the test failed\n", failedOutput);
+        Assert.Equal("running 2 tests (seed 1, cases scale 1)\ntest Suite.doubling ... ok\nthis output is shown, as the test failed\n", failedOutput);
         Assert.Equal("'try!' caught an error", failedTrap?.Message);
         Assert.StartsWith("assertion failed: the values differ (test.sb:18)\n", failedErrors, StringComparison.Ordinal);
 
@@ -380,7 +380,7 @@ public sealed class TestRunnerTests {
 
         var run = Native("module Empty\nfn helper() { }\n");
         Assert.Equal(0, run.ExitCode);
-        Assert.Contains("running 0 tests\n", run.Stdout, StringComparison.Ordinal);
+        Assert.Contains("running 0 tests (seed 1, cases scale 1)\n", run.Stdout, StringComparison.Ordinal);
     }
 
     [Fact]

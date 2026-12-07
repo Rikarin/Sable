@@ -1,0 +1,568 @@
+module ColorFontTests
+
+// Colour fonts (Font+Color.sb, Canvas.drawGlyphs): COLR versions 0 and 1
+// with CPAL, CBDT/CBLC, sbix and SVG, read from the fonts of fonts/ whose
+// licences are beside them; their glyphs drawn against the golden images of
+// golden/colour.txt, which tools/conformance/drawing/colour.py makes with a
+// reader of its own; and their tables cut short or damaged.
+
+import DrawingSupport
+import Sable.Drawing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+let colourFonts: String = drawingData("fonts/")
+
+fn load(_ name: String) -> Font => try! Font.load(colourFonts + name)
+
+fn bytesOf(_ name: String) -> U8[>..] => try! File.readBytes(colourFonts + name)
+
+fn int(_ text: String) -> Int => try! Int.parse(text)
+
+fn largest(_ a: Int, _ b: Int) -> Int => a > b ? a : b
+
+/// Where the table of the tag starts in the font's bytes.
+fn tableAt(_ bytes: U8[:], _ tag: String) -> Int {
+    let tagBytes = tag.utf8.toArray()
+    for k in 0..<Int(bytes.readU16(at: 4, endian: .Big)) {
+        let at = 12 + 16 * k
+        if bytes[at] == tagBytes[0] && bytes[at + 1] == tagBytes[1] && bytes[at + 2] == tagBytes[2] && bytes[at + 3] == tagBytes[3] {
+            return Int(bytes.readU32(at: at + 8, endian: .Big))
+        }
+    }
+
+    return -1
+}
+
+fn put16(_ bytes: inout U8[>..], _ at: Int, _ value: Int) {
+    bytes[at] = U8((value >> 8) & 0xFF)
+    bytes[at + 1] = U8(value & 0xFF)
+}
+
+fn put32(_ bytes: inout U8[>..], _ at: Int, _ value: Int) {
+    put16(&bytes, at, (value >> 16) & 0xFFFF)
+    put16(&bytes, at + 2, value & 0xFFFF)
+}
+
+/// Every paint of the graph, depth first.
+fn flattened(_ paint: ColorPaint) -> ColorPaint[>..] {
+    var all: ColorPaint[>..] = [paint]
+    match paint {
+        case .Layers(let layers) => {
+            for layer in layers {
+                all.append(contentsOf: flattened(layer))
+            }
+        }
+        case .Glyph(_, let child)     => all.append(contentsOf: flattened(child))
+        case .Transform(_, let child) => all.append(contentsOf: flattened(child))
+        case .Clip(_, let child)      => all.append(contentsOf: flattened(child))
+        case .Composite(let source, _, let backdrop) => {
+            all.append(contentsOf: flattened(source))
+            all.append(contentsOf: flattened(backdrop))
+        }
+        default => { }
+    }
+
+    return all
+}
+
+fn testGlyphs() -> Font => load("test_glyphs-glyf_colr_1.ttf")
+
+fn paintOf(_ font: Font, _ glyph: Int, foreground: Color = Color.black) -> ColorPaint {
+    return require(try! font.colorPaint(of: GlyphID(U16(glyph)), foreground: foreground), "glyph \(glyph) has a paint")
+}
+
+// The tables.
+
+@test
+fn aFontSaysWhichGlyphsAreColourGlyphs() {
+    let plain = load("SableTestSans.ttf")
+    expect(!plain.hasColorGlyphs && !plain.isColorGlyph(plain.glyph(for: 'A')!) && plain.paletteCount == 0)
+    expect(try! plain.colorPaint(of: GlyphID(1)) == none && try! plain.bitmap(of: GlyphID(1), size: 12) == none && try! plain.svgDocument(of: GlyphID(1)) == none)
+    for name in ["chromacheck-colr.ttf", "chromacheck-cbdt.ttf", "chromacheck-sbix.ttf", "chromacheck-svg.ttf"] {
+        let font = load(name)
+        expect(font.hasColorGlyphs && font.isColorGlyph(GlyphID(1)) && !font.isColorGlyph(GlyphID(0)), "\(name)")
+    }
+
+    let glyphs = testGlyphs()
+    var colour = 0
+    for g in 0..<glyphs.glyphCount {
+        if glyphs.isColorGlyph(GlyphID(U16(g))) {
+            colour += 1
+        }
+    }
+
+    // Glyphs 8 to 220 of the 221, but the outlines they are drawn with,
+    // 170 to 176, of which v0's circles are made, and 5.
+    expect(colour == 201, "\(colour) colour glyphs")
+    expect(!glyphs.isColorGlyph(GlyphID(500)))
+}
+
+@test
+fn cpalsPalettesAreReadAndAPaletteTheFontHasNotIsTheFirst() {
+    let font = testGlyphs()
+    expect(font.paletteCount == 3 && font.palette(0).count == 14 && font.palette(2).count == 14 && font.palette(3).isEmpty && font.palette(-1).isEmpty)
+    let first = font.colorLayers(of: GlyphID(168))
+    let third = font.colorLayers(of: GlyphID(168), palette: 2)
+    expect(first.count == 8 && third.count == 8)
+    expect(first.map { $0.glyph.value } == [176, 175, 174, 173, 172, 171, 170, 5])
+    expect(first.map { $0.color } != third.map { $0.color })
+    expect(font.colorLayers(of: GlyphID(168), palette: 7) == first)
+    expect(first[0].color == font.palette(0)[0] && third[1].color == font.palette(2)[1])
+}
+
+@test
+fn aLayerOfTheForegroundIsTheColourGiven() {
+    // chromacheck's one layer made the foreground's (0xFFFF).
+    var bytes = bytesOf("chromacheck-colr.ttf")
+    let colr = tableAt(bytes, "COLR")
+    let layers = Int(bytes.readU32(at: colr + 8, endian: .Big))
+    put16(&bytes, colr + layers + 2, 0xFFFF)
+    let font = try! Font(bytes)
+    let blue = Color.rgb(hex: 0x2A6FDB)
+    expect(font.colorLayers(of: GlyphID(1), foreground: blue) == [ColorLayer(glyph: GlyphID(1), color: blue, isForeground: true)])
+    expect(try! font.colorPaint(of: GlyphID(1), foreground: blue) == .Layers([.Glyph(GlyphID(1), .Fill(.Solid(blue)))]))
+    // An entry past the palette's is transparent.
+    put16(&bytes, colr + layers + 2, 9)
+    expect(try! Font(bytes).colorLayers(of: GlyphID(1))[0].color == Color.transparent)
+}
+
+@test
+fn colrVersion1sPaintGraphIsRead() {
+    let font = testGlyphs()
+    // linear_repeat_0_1: a glyph filled with a linear gradient, repeated.
+    let linear = paintOf(font, 8)
+    expect(font.colorClipBox(of: GlyphID(8)) == RectF(x: 100, y: 250, width: 800, height: 700))
+    expect(flattened(linear).contains { p in
+        if case .Fill(.Linear(let g)) = p {
+            return g.spread == .Repeat && g.stops.first!.offset == 0 && g.stops.last!.offset == 1
+        }
+
+        return false
+    })
+
+    // Composites, by their modes, of the backdrop and the source.
+    let modes: (Int, BlendMode)[>..] = [(120, .Clear), (121, .Copy), (132, .Lighter), (143, .Multiply), (144, .Hue), (145, .Saturation), (146, .Color), (147, .Luminosity)]
+    for (glyph, mode) in modes {
+        expect(flattened(paintOf(font, glyph)).contains { p in
+            if case .Composite(_, let m, _) = p {
+                return m == mode
+            }
+
+            return false
+        }, "glyph \(glyph): \(mode)")
+    }
+
+    // Radial and sweep gradients, and transforms.
+    expect(flattened(paintOf(font, 93)).contains { p in
+        if case .Fill(.Radial(_)) = p {
+            return true
+        }
+
+        return false
+    })
+
+    expect(flattened(paintOf(font, 12)).contains { p in
+        if case .Fill(.Conic(let g)) = p {
+            return g.startAngle == 0 && g.stops.first!.offset == 0 && g.stops.last!.offset == 1
+        }
+
+        return false
+    })
+
+    for glyph in [84, 99, 103, 109, 113] {
+        expect(flattened(paintOf(font, glyph)).contains { p in
+            if case .Transform(_, _) = p {
+                return true
+            }
+
+            return false
+        }, "glyph \(glyph)")
+    }
+}
+
+@test
+fn colrVersion1sForegroundIsTheColourGivenWithTheStopsAlpha() {
+    let font = testGlyphs()
+    let blue = Color.rgb(hex: 0x2A6FDB)
+    // foreground_color_solid_alpha_1 and _0.3.
+    expect(flattened(paintOf(font, 154, foreground: blue)).contains { $0 == .Fill(.Solid(blue)) })
+    expect(flattened(paintOf(font, 155, foreground: blue)).contains { p in
+        if case .Fill(.Solid(let c)) = p {
+            return c.r == blue.r && (c.a - 0.3).abs() < 0.001
+        }
+
+        return false
+    })
+}
+
+@test
+fn aCycleOfColrGlyphsPaintsNothingOfItsRepeat() {
+    let font = testGlyphs()
+    // paintcolrglyph_cycle_first names the second, which names the first.
+    let first = paintOf(font, 178)
+    expect(flattened(first).count < 64)
+    var canvas = Canvas(width: 30, height: 30, background: Color.white)
+    canvas.drawGlyphs([ShapedGlyph(glyph: GlyphID(178), cluster: 0, xAdvance: 1000)], at: PointF(x: 2, y: 26), font: font, size: 24, color: Color.black)
+}
+
+@test
+fn theStrikeIsTheSmallestAtLeastTheSizeElseTheLargest() {
+    let font = load("NotoColorEmoji.subset.multiple_size_tables.ttf")
+    let smile = GlyphID(1)
+    let sizes: (F32, Int)[>..] = [(8, 109), (109, 109), (110, 210), (210, 210), (400, 210)]
+    for (size, ppem) in sizes {
+        let bitmap = try! font.bitmap(of: smile, size: size)!
+        expect(bitmap.ppem == ppem, "\(size): \(bitmap.ppem)")
+        let image = try! bitmap.decode()
+        expect(image.width == bitmap.width && image.height == bitmap.height && bitmap.format == .Png)
+    }
+
+    expect(try! font.bitmap(of: GlyphID(0), size: 20) == none && !font.isColorGlyph(GlyphID(0)))
+    // A font of bitmaps alone has no outlines.
+    expect(try! font.outline(of: smile).isEmpty)
+}
+
+@test
+fn bitmapsArePlacedByTheirMetricsOrOrigin() {
+    let cbdt = try! load("chromacheck-cbdt.ttf").bitmap(of: GlyphID(1), size: 20)!
+    expect(cbdt.ppem == 80 && cbdt.left == 0 && cbdt.top == 80 && cbdt.width == 80 && cbdt.height == 80)
+    let sbix = try! load("noto_handwriting-sbix.ttf").bitmap(of: GlyphID(7), size: 20)!
+    expect(sbix.ppem == 109 && sbix.left == 4 && sbix.top == 101 && sbix.width == 128 && sbix.height == 128)
+}
+
+/// chromacheck-sbix's glyph 1, its graphic type made the tag's.
+fn sbixOfType(_ tag: String) -> Font {
+    var bytes = bytesOf("chromacheck-sbix.ttf")
+    let sbix = tableAt(bytes, "sbix")
+    let t = tag.utf8.toArray()
+    for s in 0..<Int(bytes.readU32(at: sbix + 4, endian: .Big)) {
+        let strike = sbix + Int(bytes.readU32(at: sbix + 8 + 4 * s, endian: .Big))
+        let glyph = strike + Int(bytes.readU32(at: strike + 8, endian: .Big))
+        for k in 0..<4 {
+            bytes[glyph + 4 + k] = t[k]
+        }
+    }
+
+    return try! Font(bytes)
+}
+
+@test
+fn sbixsGraphicTypesAreReadOrTyped() {
+    expect(try! sbixOfType("jpg ").bitmap(of: GlyphID(1), size: 20)!.format == .Jpeg)
+    expect(try! sbixOfType("tiff").bitmap(of: GlyphID(1), size: 20)!.format == .Tiff)
+    expectThrows(FontError.Unsupported("sbix graphic type mask")) { _ = try sbixOfType("mask").bitmap(of: GlyphID(1), size: 20) }
+    // A dupe names a glyph by the first two bytes of its data: here a PNG's,
+    // 0x8950, past the font's glyphs, so there is no image.
+    expect(try! sbixOfType("dupe").bitmap(of: GlyphID(1), size: 20) == none)
+}
+
+@test
+fn cbdtsOtherImageFormatsAreUnsupported() {
+    var bytes = bytesOf("chromacheck-cbdt.ttf")
+    let cblc = tableAt(bytes, "CBLC")
+    let array = cblc + Int(bytes.readU32(at: cblc + 8, endian: .Big))
+    let sub = array + Int(bytes.readU32(at: array + 4, endian: .Big))
+    put16(&bytes, sub + 2, 1)
+    expectThrows(FontError.Unsupported("CBDT image format 1")) { _ = try Font(bytes).bitmap(of: GlyphID(1), size: 20) }
+}
+
+@test
+fn svgDocumentsAreReadAndUnzipped() {
+    let plain = try! load("chromacheck-svg.ttf").svgDocument(of: GlyphID(1))!
+    expect(plain.text.contains("<svg") && plain.text.contains("id=\"glyph1\"") && plain.glyph == GlyphID(1) && plain.firstGlyph == GlyphID(1) && plain.lastGlyph == GlyphID(1))
+    let font = load("noto_handwriting-picosvgz.ttf")
+    let hand = try! font.svgDocument(of: GlyphID(9))!
+    expect(hand.text.contains("<svg") && hand.text.contains("id=\"glyph9\"") && hand.elementID == "glyph9")
+    expect(hand.firstGlyph == GlyphID(7) && hand.lastGlyph == GlyphID(12))
+}
+
+@test
+fn aDamagedSvgDocumentThrows() {
+    var bytes = bytesOf("chromacheck-svg.ttf")
+    let svg = tableAt(bytes, "SVG ")
+    let list = svg + Int(bytes.readU32(at: svg + 2, endian: .Big))
+    put32(&bytes, list + 2 + 8, 0x7FFF)
+    expectThrows(FontError.Corrupt("an SVG document past its table's end")) { _ = try Font(bytes).svgDocument(of: GlyphID(1)) }
+    var zipped = bytesOf("chromacheck-svg.ttf")
+    let at = list + Int(zipped.readU32(at: list + 2 + 4, endian: .Big))
+    zipped[at] = 0x1F
+    zipped[at + 1] = 0x8B
+    zipped[at + 2] = 0x08
+    expectThrows(FontError.self) { _ = try Font(zipped).svgDocument(of: GlyphID(1)) }
+}
+
+// Drawing against the goldens.
+
+/// How far a channel may be from the reference: FontTests' 4 for text,
+/// and as much again for a gradient, whose colour the canvas finds in F32
+/// at each pixel and the reference in double precision, and an image,
+/// sampled bilinear in F32.
+let colourTolerance = 8
+
+/// golden/colour.txt's lines.
+struct ColourScene {
+    var name: String
+    var width: Int
+    var height: Int
+    var crossings: Int
+    var font: String
+    var size: F32
+    var x: F32
+    var y: F32
+    var palette: Int
+    var foreground: Color
+    var glyphs: Int[>..]
+}
+
+fn colourScenes() -> ColourScene[>..] {
+    let text = try! File.read(drawingData("golden/colour.txt"))
+    var found: ColourScene[>..] = []
+    for line in text.split(separator: '\n') {
+        if line.isEmpty || line.hasPrefix("#") {
+            continue
+        }
+
+        let w = line.split(separator: ' ').map { String($0) }
+        var glyphs: Int[>..] = []
+        for part in w[10].split(separator: ',') {
+            let ends = part.split(separator: '-').map { int(String($0)) }
+            for g in ends[0]...ends[ends.count - 1] {
+                glyphs.append(g)
+            }
+        }
+
+        found.append(ColourScene(name: w[0], width: int(w[1]), height: int(w[2]), crossings: int(w[3]), font: w[4], size: try! F32.parse(w[5]), x: try! F32.parse(w[6]), y: try! F32.parse(w[7]), palette: int(w[8]), foreground: Color.parse(w[9])!, glyphs: glyphs))
+    }
+
+    return found
+}
+
+fn drawScene(_ scene: ColourScene) -> Canvas {
+    let font = load(scene.font)
+    var canvas = Canvas(width: scene.width, height: scene.height, background: Color.white)
+    let glyphs = scene.glyphs.map { ShapedGlyph(glyph: GlyphID(U16($0)), cluster: 0, xAdvance: font.advance(of: GlyphID(U16($0)))) }
+    canvas.drawGlyphs(glyphs, at: PointF(x: scene.x, y: scene.y), font: font, size: scene.size, color: scene.foreground, palette: scene.palette)
+    return canvas
+}
+
+@test(arguments: ["colr0", "colr0-palettes", "colr0-palette-2", "cbdt", "cbdt-noto", "sbix", "sbix-noto", "colr1-noto", "colr1-linear", "colr1-radial", "colr1-sweep-pad", "colr1-sweep-reflect", "colr1-sweep-repeat", "colr1-sweep-wide", "colr1-sweep-coincident", "colr1-sweep-coincident-stops", "colr1-scale-rotate-skew", "colr1-transform-translate", "colr1-composite", "colr1-composite-blend", "colr1-foreground", "colr1-clip", "colr1-nested-glyphs", "colr1-circles-cycles"])
+fn colourGlyphsMatchTheirGoldenImage(_ name: String) {
+    let scene = require(colourScenes().first { $0.name == name }, "colour.txt has no '\(name)'")
+    let drawn = drawScene(scene).premultipliedImage
+    let reference = (try! Png.decode(try! File.readBytes(drawingData("golden/colour-" + name + ".png"))) as Image<Rgba8>).premultiplied()
+    require(drawn.width == reference.width && drawn.height == reference.height)
+    var worst = 0
+    var over = 0
+    for i in 0..<drawn.pixels.count {
+        let p = drawn.pixels[i]
+        let q = reference.pixels[i]
+        var d = (Int(p.r) - Int(q.r)).abs()
+        d = largest(d, (Int(p.g) - Int(q.g)).abs())
+        d = largest(d, (Int(p.b) - Int(q.b)).abs())
+        d = largest(d, (Int(p.a) - Int(q.a)).abs())
+        worst = largest(worst, d)
+        if d > colourTolerance {
+            over += 1
+        }
+    }
+
+    expect(over <= scene.crossings, "\(name): \(over) pixels off by more than \(colourTolerance), the worst by \(worst)")
+}
+
+@test
+fn colourScenesAreAllTested() {
+    expect(colourScenes().count == 24)
+}
+
+@test
+fn textOfColourAndPlainGlyphsDrawsBoth() {
+    // A colour glyph between glyphs of outlines alone: chromacheck's glyph
+    // 0 is a box of outline.
+    let font = load("chromacheck-colr.ttf")
+    var canvas = Canvas(width: 80, height: 28, background: Color.white)
+    let glyphs = [0, 1, 0].map { ShapedGlyph(glyph: GlyphID(U16($0)), cluster: 0, xAdvance: 1024) }
+    canvas.transform = Matrix3x2(translation: Vector2(1, 0))
+    canvas.drawGlyphs(glyphs, at: PointF(x: 2, y: 25), font: font, size: 24, color: Color.black)
+    let image = canvas.image
+    expect(image[38, 14].r > 150 && image[38, 14].g < 60)
+    expect(canvas.transform == Matrix3x2(translation: Vector2(1, 0)))
+}
+
+/// The glyph drawn 40 pixels to the em.
+fn drawGlyph(_ font: Font, _ glyph: Int, foreground: Color = Color.black) -> Image<Rgba8> {
+    var canvas = Canvas(width: 56, height: 48, background: Color.white)
+    canvas.drawGlyphs([ShapedGlyph(glyph: GlyphID(U16(glyph)), cluster: 0, xAdvance: 0)], at: PointF(x: 4, y: 40), font: font, size: 40, color: foreground)
+    return canvas.image
+}
+
+/// How many pixels of the two images are more than 8 apart in a channel.
+fn pixelsApart(_ a: Image<Rgba8>, _ b: Image<Rgba8>) -> Int {
+    var over = 0
+    for i in 0..<a.pixels.count {
+        let p = a.pixels[i]
+        let q = b.pixels[i]
+        let d = largest(largest((Int(p.r) - Int(q.r)).abs(), (Int(p.g) - Int(q.g)).abs()), largest((Int(p.b) - Int(q.b)).abs(), (Int(p.a) - Int(q.a)).abs()))
+        if d > 8 {
+            over += 1
+        }
+    }
+
+    return over
+}
+
+@test
+fn svgGlyphsAreDrawnAsTheirColrTwins() {
+    // The fonts of each pair are made from one design, in SVG and in
+    // COLR: the SVG glyphs are checked against what the COLR goldens
+    // check.
+    let svg = load("noto_handwriting-picosvgz.ttf")
+    let colr = load("noto_handwriting-glyf_colr_1.ttf")
+    for g in 7...12 {
+        let drawn = drawGlyph(svg, g)
+        expect(pixelsApart(drawn, drawGlyph(colr, g)) == 0, "glyph \(g)")
+        expect(drawn.pixels.contains { $0.r != $0.g || $0.g != $0.b })
+    }
+
+    // ChromaCheck's SVG glyph is a square of #320000.
+    let check = drawGlyph(load("chromacheck-svg.ttf"), 1)
+    expect(check[24, 20] == Rgba8(r: 0x32, g: 0, b: 0))
+}
+
+@test(arguments: [("id=\"glyph1\"", "id=\"glyphX\""), ("<svg", "<svh")])
+fn anSvgGlyphNotDrawnIsItsOutline(_ from: String, _ to: String) {
+    // A document of no element of the glyph, and one that is not SVG: the
+    // glyph is filled in the colour given.
+    var bytes = bytesOf("chromacheck-svg.ttf")
+    let needle = from.utf8Bytes()
+    var at = -1
+    for i in 0...(bytes.count - needle.count) {
+        if at < 0 && bytes[i..<(i + needle.count)].toArray() == needle {
+            at = i
+        }
+    }
+
+    require(at >= 0, "no '\(from)' in the font")
+    for (k, b) in to.utf8Bytes().enumerated() {
+        bytes[at + k] = b
+    }
+
+    expect(drawGlyph(try! Font(bytes), 1, foreground: Color.blue)[24, 20] == Rgba8(r: 0, g: 0, b: 255))
+}
+
+// Malformed tables.
+
+/// Reads all a colour font gives of its first glyphs, and draws them.
+fn useAll(_ font: Font, step: Int = 1) {
+    var glyphs: ShapedGlyph[>..] = []
+    var g = 0
+    while g < font.glyphCount {
+        let id = GlyphID(U16(g))
+        _ = font.isColorGlyph(id)
+        _ = font.colorLayers(of: id, palette: 1)
+        _ = font.colorClipBox(of: id)
+        do {
+            _ = try font.colorPaint(of: id)
+            _ = try font.bitmap(of: id, size: 12)
+            _ = try font.svgDocument(of: id)
+        } catch { }
+
+        glyphs.append(ShapedGlyph(glyph: id, cluster: 0, xAdvance: font.advance(of: id)))
+        g += step
+    }
+
+    var canvas = Canvas(width: 24, height: 12)
+    canvas.drawGlyphs(glyphs, at: PointF(x: 0, y: 10), font: font, size: 8, color: Color.black)
+    _ = font.palette(0)
+}
+
+@test(arguments: ["chromacheck-colr.ttf", "chromacheck-cbdt.ttf", "chromacheck-sbix.ttf", "chromacheck-svg.ttf"])
+fn everyTruncationOfASmallColourFontIsReadOrThrown(_ name: String) {
+    let bytes = bytesOf(name)
+    var thrown = 0
+    for length in 0..<bytes.count {
+        do {
+            useAll(try Font(bytes[0..<length].toArray()))
+        } catch {
+            thrown += 1
+        }
+    }
+
+    expect(thrown > 0)
+}
+
+@test(arguments: ["chromacheck-colr.ttf", "chromacheck-cbdt.ttf", "chromacheck-sbix.ttf", "chromacheck-svg.ttf"])
+fn byteFlipsOfASmallColourFontNeverTrap(_ name: String) {
+    let bytes = bytesOf(name)
+    var read = 0
+    for at in 0..<bytes.count {
+        for flip in [0xFF, 0x80, 0x01] {
+            var damaged = bytes
+            damaged[at] ^= U8(flip)
+            do {
+                useAll(try Font(damaged))
+                read += 1
+            } catch { }
+        }
+    }
+
+    expect(read > 0)
+}
+
+@test(arguments: [("test_glyphs-glyf_colr_1.ttf", "COLR"), ("NotoColorEmoji.subset.ttf", "CBLC"), ("noto_handwriting-sbix.ttf", "sbix"), ("noto_handwriting-picosvgz.ttf", "SVG ")])
+fn byteFlipsOfAColourTableNeverTrap(_ name: String, _ tag: String) {
+    let bytes = bytesOf(name)
+    let start = tableAt(bytes, tag)
+    var read = 0
+    var refused = 0
+    // The first 256 bytes of the table, and every 53rd of the rest.
+    var at = start
+    while at < bytes.count && at < start + 8192 {
+        for flip in [0xFF, 0x80, 0x01] {
+            var damaged = bytes
+            damaged[at] ^= U8(flip)
+            do {
+                useAll(try Font(damaged), step: 17)
+                read += 1
+            } catch {
+                refused += 1
+            }
+        }
+
+        at += at < start + 256 ? 1 : 53
+    }
+
+    expect(read > 0, "\(read) read, \(refused) refused")
+}
+
+@test
+fn colourTableHeadersPastTheirEndThrow() {
+    var colr = bytesOf("chromacheck-colr.ttf")
+    put16(&colr, tableAt(colr, "COLR") + 2, 900)
+    expectThrows(FontError.Corrupt("COLR's records past its end")) { _ = try Font(colr) }
+    var cpal = bytesOf("chromacheck-colr.ttf")
+    put16(&cpal, tableAt(cpal, "CPAL") + 4, 900)
+    expectThrows(FontError.Corrupt("CPAL's palettes past its end")) { _ = try Font(cpal) }
+    var cblc = bytesOf("chromacheck-cbdt.ttf")
+    put32(&cblc, tableAt(cblc, "CBLC") + 4, 900)
+    expectThrows(FontError.Corrupt("CBLC's strikes past its end")) { _ = try Font(cblc) }
+    var sbix = bytesOf("chromacheck-sbix.ttf")
+    put32(&sbix, tableAt(sbix, "sbix") + 4, 900)
+    expectThrows(FontError.Corrupt("sbix's strikes past its end")) { _ = try Font(sbix) }
+    var svg = bytesOf("chromacheck-svg.ttf")
+    put32(&svg, tableAt(svg, "SVG ") + 2, 0x7FFFFF)
+    expectThrows(FontError.Corrupt("SVG's document list past its end")) { _ = try Font(svg) }
+}
+
+@test
+fn aPaintOfAFormatUnknownIsUnsupported() {
+    var bytes = bytesOf("test_glyphs-glyf_colr_1.ttf")
+    let colr = tableAt(bytes, "COLR")
+    let list = colr + Int(bytes.readU32(at: colr + 14, endian: .Big))
+    // The first base glyph's paint, its format made 99.
+    let paint = list + Int(bytes.readU32(at: list + 4 + 2, endian: .Big))
+    let glyph = Int(bytes.readU16(at: list + 4, endian: .Big))
+    bytes[paint] = 99
+    expectThrows(FontError.Unsupported("COLR paint format 99")) { _ = try Font(bytes).colorPaint(of: GlyphID(U16(glyph))) }
+}

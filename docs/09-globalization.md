@@ -65,6 +65,23 @@ The data is under the Unicode License V3, which allows copying it as long as
 its notice goes with it. Both generated files begin with the notice, and they
 are part of the compiler and its packages as source.
 
+`tools/locale-tables.py --cldr <dir>` writes `CalendarTables.sb` from the
+CLDR's JSON (the `cldr-json` release of the same CLDR, its full locales,
+downloaded as data into a directory of the developer's and never run): each
+calendar's names of eras, months and cyclic years, its date and time
+patterns, its skeletons (availableFormats) and appendItems, the names of the
+fields, which calendar each region keeps, the hours each writes first, and
+the Japanese eras. A record has only what is not its parent's, and a
+calendar only what is not the one it falls back to; the script checks every
+field against the CLDR's after leaving them out. `tools/calendar-tables.mjs`
+writes `LunarCalendarTables.sb` from Node's `Intl`: the lengths of the months
+of the Chinese and Korean calendars for 1600 to 2399, of the Islamic
+calendar by the moon for AH 1010 to 1830 and of Umm al-Qura for AH 1300 to
+1600, and the years where ICU's Persian calendar is not the 33-year rule's;
+astronomy that ICU computes and the library looks up. The two are 199 KB and
+12 KB of literals, read only by a program that writes a date in another
+calendar or by a skeleton.
+
 `tools/locale-tests.mjs` writes what Node's `Intl` — the same ICU, by another
 way than the tables — makes of 8,500 cases, to `tests/lib/Sable.Globalization/data/`,
 and the tests hold the library to it: 4,200 numbers (and read back), 2,000
@@ -78,8 +95,8 @@ as a space, which the tests allow for. The UCA's own conformance files
 - **`Locale`**: BCP 47 tags parsed and put in canonical form (case, order of
   variants, extensions and keywords, grandfathered and replaced codes);
   `fromPosix`; `current`, from `LC_ALL`, `LC_MESSAGES` and `LANG`, then what
-  macOS and Windows are set to; the `nu`, `co`, `kn`, `kf`, `ks` and `ka`
-  keywords.
+  macOS and Windows are set to; the `nu`, `ca`, `hc`, `co`, `kn`, `kf`, `ks`
+  and `ka` keywords.
 - **Numbers**: plain, percentages, scientific, money, for every integer and
   float, `Decimal` and `BigInt` (`LocalizableNumber`), by a `NumberFormat` or
   a `FormatSpec`. Digits and rounding are the library's own formatting (§6.4,
@@ -88,8 +105,16 @@ as a space, which the tests allow for. The UCA's own conformance files
   hands it to the type's own `parse`. It is lenient about which space or
   minus is typed and strict about where separators are: German `"1.5"` is an
   error, not 15.
-- **Dates and times** (Gregorian): full, long, medium, short, and CLDR
-  patterns, for Sable.Time's types, written and read.
+- **Dates and times**: full, long, medium, short, CLDR patterns and
+  skeletons (`DateTimeFormatter(skeleton:locale:)`: UTS #35's matching, as
+  ICU's DateTimePatternGenerator does it, with the fields' lengths adjusted
+  and what no pattern has appended), for Sable.Time's types, written and
+  read, in the locale's calendar (`Locale.calendar`: its `ca` keyword, else
+  the region's, the Persian in Iran and Afghanistan and the Buddhist in
+  Thailand): the Gregorian, Buddhist, Japanese, Republic of China, Chinese,
+  Korean, Hebrew (with its numerals), Islamic (by the moon, civil, tabular,
+  Umm al-Qura), Persian, Coptic, Ethiopic and Indian calendars
+  (`Calendar`), counted as ICU counts them.
 - **`PluralRules`** (cardinal and ordinal), interpreted from the CLDR's rule
   text; **`ListFormatter`** (and, or, unit; three widths; Spanish *e*/*u* and
   Hebrew's hyphen).
@@ -103,10 +128,20 @@ as a space, which the tests allow for. The UCA's own conformance files
 
 - Time zone names: a full or long time ends with the offset as the locale
   writes it ("GMT+1"), where ICU may write "CET".
-- Calendars other than the Gregorian (the default in Thai, Persian and some
-  Arabic locales is another); date patterns by skeleton; relative times and
-  intervals; compact notation ("1.2K"); names of currencies, languages and
-  regions.
+- Relative times and intervals; compact notation ("1.2K"); names of
+  currencies, languages and regions.
+- Quarters and weeks (`Q`, `q`, `w`, `W`, `Y`) in patterns and skeletons.
+- Days before 1582 in the Julian calendar, as ICU counts them: the library's
+  dates are the proleptic Gregorian's. The Chinese calendars' months outside
+  1600 to 2399 are reckoned by the mean new moon and solar terms, and the
+  Islamic calendar's by the moon outside AH 1010 to 1830 by the civil one,
+  which can differ from ICU's by a day.
+- A calendar's patterns are the CLDR's as it resolves them (a calendar's
+  missing field from the generic calendar's, then the Gregorian's, of the
+  same locale); ICU's data reaches some through the root instead, so that a
+  date and time joined in a calendar other than the Gregorian may be
+  punctuated otherwise. A Chinese year written only as its year of the
+  sixty is read as one of 1984 to 2043.
 - Han order: ideographs sort in UTS #10's implicit order, not by radical, and
   there is no pinyin, stroke, JIS or Hanja tailoring, each a table larger
   than all the rest.

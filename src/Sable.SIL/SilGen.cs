@@ -8370,6 +8370,9 @@ public sealed partial class SilGen {
                 case BoundIfExpression ifExpression:
                     return IfValue(ifExpression);
 
+                case BoundUnsafeExpression unsafeExpression:
+                    return UnsafeValue(unsafeExpression);
+
                 // 'throw e' where a value is wanted leaves; nothing after it runs.
                 case BoundThrowExpression throwExpression:
                     Statement(throwExpression.Body);
@@ -11956,49 +11959,74 @@ public sealed partial class SilGen {
                 }
             }
 
-            void Arm(BoundStatement body) {
-                if (_current is null || body is not BoundBlock block) {
-                    return;
-                }
+            void Arm(BoundStatement body) => ValueArm(body, after, resultType, producesValue);
+        }
 
-                _scopes.Add([]);
-                foreach (var statement in block.Statements) {
-                    if (_current is null) {
-                        break;
-                    }
-
-                    if (statement != block.Statements[^1] || statement is not BoundExpressionStatement last) {
-                        Statement(statement);
-                        continue;
-                    }
-
-                    var value = Expression(last.Expression);
-                    if (_current is null || value is null) {
-                        break;
-                    }
-
-                    RunDefers(_scopes.Count - 1);
-                    if (producesValue && value is not UnitValue && value.Type == resultType) {
-                        Branch(after, value);
-                    } else {
-                        Destroy(value);
-                        if (producesValue) {
-                            Jump(new UnreachableInst());
-                        } else {
-                            Branch(after);
-                        }
-                    }
-                }
-
-                // A branch that ends some other way leaves: by 'return' or
-                // 'throw', where it has run its defers already.
-                if (_current is not null) {
-                    RunDefers(_scopes.Count - 1);
-                    Jump(new UnreachableInst());
-                }
-
-                _scopes.RemoveAt(_scopes.Count - 1);
+        /// <summary>
+        ///     <c>unsafe { … }</c> as a value: its block runs where it is, and its
+        ///     last line goes to the join as the value, after its defers have run.
+        /// </summary>
+        SilValue? UnsafeValue(BoundUnsafeExpression unsafeExpression) {
+            if (LowerType(unsafeExpression.Type) is not { } resultType) {
+                return Missing(unsafeExpression, $"an 'unsafe' block of type '{unsafeExpression.Type.ToDisplayString()}'");
             }
+
+            var producesValue = resultType != SilType.Unit && !unsafeExpression.Type.Equals(Core.Never);
+            var after = function.AddBlock();
+            var result = producesValue ? after.AddArgument(resultType) : null;
+
+            ValueArm(unsafeExpression.Body.Body, after, resultType, producesValue);
+            _current = after;
+            return result ?? (SilValue)UnitValue.Instance;
+        }
+
+        /// <summary>
+        ///     A block that gives a value, an <c>if</c>'s branch or an
+        ///     <c>unsafe</c> block: its statements, then its last line, the
+        ///     value, branched to <paramref name="after" />.
+        /// </summary>
+        void ValueArm(BoundStatement body, SilBlock after, SilType resultType, bool producesValue) {
+            if (_current is null || body is not BoundBlock block) {
+                return;
+            }
+
+            _scopes.Add([]);
+            foreach (var statement in block.Statements) {
+                if (_current is null) {
+                    break;
+                }
+
+                if (statement != block.Statements[^1] || statement is not BoundExpressionStatement last) {
+                    Statement(statement);
+                    continue;
+                }
+
+                var value = Expression(last.Expression);
+                if (_current is null || value is null) {
+                    break;
+                }
+
+                RunDefers(_scopes.Count - 1);
+                if (producesValue && value is not UnitValue && value.Type == resultType) {
+                    Branch(after, value);
+                } else {
+                    Destroy(value);
+                    if (producesValue) {
+                        Jump(new UnreachableInst());
+                    } else {
+                        Branch(after);
+                    }
+                }
+            }
+
+            // A branch that ends some other way leaves: by 'return' or
+            // 'throw', where it has run its defers already.
+            if (_current is not null) {
+                RunDefers(_scopes.Count - 1);
+                Jump(new UnreachableInst());
+            }
+
+            _scopes.RemoveAt(_scopes.Count - 1);
         }
 
         /// <summary>
@@ -13940,6 +13968,22 @@ public sealed partial class SilGen {
                 });
                 EndAll(borrows);
                 return name == "addressEnd" ? UnitValue.Instance : made;
+            }
+
+            // Where an object is: its identity, for as long as it lives (ObjectIdentity, #578).
+            if (name == "objectAddress" && call.Arguments is [var identified]) {
+                if (Borrow(identified) is not { } held) {
+                    return null;
+                }
+
+                if (held.Type is not ClassType) {
+                    End(held);
+                    return Missing(call, $"the address of a '{held.Type}', which is not an object");
+                }
+
+                var objectAt = Emit(new BuiltinInst("object_address", SilType.Int, held));
+                End(held);
+                return objectAt;
             }
 
             if (name is "sliceAddress" or "sliceEnd" && call.Arguments is [var viewed]) {

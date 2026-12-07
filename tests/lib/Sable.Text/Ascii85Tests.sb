@@ -1,0 +1,102 @@
+module Ascii85Tests
+
+// Ascii85 (Sable.Text): PDF's rules (ISO 32000-1 §7.4.3), the start of its
+// EXAMPLE 3 of §7.4.1, every length of a last group, and every way of being
+// wrong. Run with
+//     tools/stdlib-coverage.sh Sable.Text
+
+import Sable.IO
+import Sable.Testing
+import Sable.Text
+import TextSupport
+
+@test(arguments: [
+    ([], "~>"),
+    ([0x4D], "9`~>"),
+    ([0x4D, 0x61], "9jn~>"),
+    ([0x4D, 0x61, 0x6E], "9jqo~>"),
+    ([0x4D, 0x61, 0x6E, 0x20], "9jqo^~>"),
+    ([0, 0, 0, 0], "z~>"),
+    ([0], "!!~>"),
+    ([0, 0, 0], "!!!!~>"),
+    ([0, 0, 0, 0, 0], "z!!~>"),
+    ([0, 0, 0, 0, 1, 0, 0, 0, 0], "z!<<*\"!!~>"),
+    ([0xFF, 0xFF, 0xFF, 0xFF], "s8W-!~>"),
+    ([0xFF], "rr~>"),
+])
+fn groupsAndTheirDigits(_ bytes: U8[>..], _ text: String) throws(DecodeError) {
+    assertEqual(Ascii85.encode(bytes), text)
+    assertBytes(try Ascii85.decode(text), bytes)
+}
+
+// The start of ISO 32000-1's EXAMPLE 3 of §7.4.1, a page's content stream
+// after LZW and ASCII85, as the standard prints it; what follows these 200
+// digits is printed damaged there.
+let example3 = #"J..)6T`?p&<!J9%_[umg"B7/Z7KNXbN'S+,*Q/&"OLT'FLIDK#!n`$"<Atdi`\Vn%b%)&'cA*VnK\CJY(sF>c!Jnl@RM]WM;jjH6Gnc75idkL5]+cPZKEBPWdR>FF(kj1_R%W_d&/jS!;iuad7h?[L-F$+]]0A3Ck*$I0KZ?;<)CJtqi65XbVc3\n5ua:Q/=0$W<#N3U"#
+
+@test
+fn thePdfStandardsExampleRoundTrips() throws(DecodeError) {
+    let bytes = try Ascii85.decode(example3)
+    assertEqual(bytes.count, 160)
+    assertBytes(bytes[..<12], try! Hex.decode("800c8404a100348454068bc8"))
+    assertEqual(Ascii85.encode(bytes), example3 + "~>")
+}
+
+@test
+fn everyLengthRoundTrips() {
+    let bytes = sample(300)
+    for count in 0..<bytes.count {
+        let piece = bytes[..<count]
+        let text = Ascii85.encode(piece)
+        assertEqual(text.utf8Count, (count / 4) * 5 + (count % 4 == 0 ? 0 : count % 4 + 1) + 2)
+        assertBytes(try! Ascii85.decode(text), piece)
+    }
+}
+
+@test
+fn whiteSpaceAndTheDelimitersAreTaken() {
+    let bytes = "Man is".utf8Bytes()
+    for text in ["9jqo^Bla~>", "9jqo^Bla", " 9j\tqo\r\n^B\u{0C}la \u{00}~>", "<~9jqo^Bla~>", "\n<~9jqo^Bla~>\n", "9jqo^Bla~>anything", "<~9jqo^Bla"] {
+        assertBytes(try! Ascii85.decode(text), bytes)
+    }
+
+    assertBytes(try! Ascii85.decode(bytes: " z ~>".utf8Bytes()), [0, 0, 0, 0])
+    assertBytes(try! Ascii85.decode(""), [])
+    assertBytes(try! Ascii85.decode("<~~>"), [])
+}
+
+@test
+fn encodingIntoABufferAppends() {
+    var buffer = ByteBuffer()
+    buffer.writeU8(0x2A)
+    Ascii85.encode("Man ".utf8Bytes(), into: &buffer)
+    Ascii85.encode([], into: &buffer)
+    assertBytes(buffer.bytes, "*9jqo^~>~>".utf8Bytes())
+}
+
+@test
+fn substringsAreDecoded() {
+    let text = "xx9jqo^~>"
+    assertBytes(try! Ascii85.decode(text[text.index(text.startIndex, offsetBy: 2)...]), "Man ".utf8Bytes())
+}
+
+@test(arguments: [
+    ("9jqo^B", .InvalidLength(at: 5)),
+    ("9jqo^B~>", .InvalidLength(at: 5)),
+    ("!", .InvalidLength(at: 0)),
+    ("!!z!!", .InvalidCharacter(at: 2, byte: 0x7A)),
+    ("9jqo^v", .InvalidCharacter(at: 5, byte: 0x76)),
+    ("9j{o^", .InvalidCharacter(at: 2, byte: 0x7B)),
+    ("9jqo^~", .InvalidCharacter(at: 5, byte: 0x7E)),
+    ("9jqo^~x", .InvalidCharacter(at: 5, byte: 0x7E)),
+    ("~~>", .InvalidCharacter(at: 0, byte: 0x7E)),
+    ("9jqo^w", .InvalidCharacter(at: 5, byte: 0x77)),
+    ("s8W-\"", .GroupOverflow(at: 0)),
+    ("!!!!!uuuuu", .GroupOverflow(at: 5)),
+    ("z s8W- \"~>", .GroupOverflow(at: 2)),
+    ("uuuu", .GroupOverflow(at: 0)),
+    ("uu", .GroupOverflow(at: 0)),
+])
+fn wrongTextIsSaidWhere(_ text: String, _ expected: DecodeError) {
+    expectThrows(expected) { _ = try Ascii85.decode(text) }
+}

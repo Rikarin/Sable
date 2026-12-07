@@ -404,3 +404,168 @@ fn aCommentDoesNotEndItself() {
     var writer = JsonWriter()
     writer.writeComment("a */ b")
 }
+
+// The bytes as a JSON string, quoted, a byte at a time: a quote, a
+// backslash and each control byte escaped, and, ASCII alone asked for, DEL
+// and each scalar past ASCII as \u (a pair of them past U+FFFF).
+fn referenceEscaped(_ bytes: U8[:], _ asciiOnly: Bool) -> U8[>..] {
+    let hex: U8[>..] = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66]
+    var made: U8[>..] = [0x22]
+    var i = 0
+    while i < bytes.count {
+        let byte = bytes[i]
+        var units: Int[>..] = []
+        var letter: U8 = 0
+        if byte == 0x22 || byte == 0x5C {
+            letter = byte
+        } else if byte == 0x08 {
+            letter = 0x62
+        } else if byte == 0x0C {
+            letter = 0x66
+        } else if byte == 0x0A {
+            letter = 0x6E
+        } else if byte == 0x0D {
+            letter = 0x72
+        } else if byte == 0x09 {
+            letter = 0x74
+        } else if byte < 0x20 || asciiOnly && byte == 0x7F {
+            units.append(Int(byte))
+        } else if asciiOnly && byte >= 0x80 {
+            let width = byte >= 0xF0 ? 4 : byte >= 0xE0 ? 3 : 2
+            var code = Int(byte) & [0, 0, 0x1F, 0x0F, 0x07][width]
+            for j in 1..<width {
+                code = code * 64 + Int(bytes[i + j] & 0x3F)
+            }
+
+            if code >= 0x10000 {
+                units.append(0xD800 + (code - 0x10000) / 1024)
+                units.append(0xDC00 + (code - 0x10000) % 1024)
+            } else {
+                units.append(code)
+            }
+
+            i += width - 1
+        } else {
+            made.append(byte)
+        }
+
+        if letter != 0 {
+            made.append(0x5C)
+            made.append(letter)
+        }
+
+        for unit in units {
+            made.append(0x5C)
+            made.append(0x75)
+            for shift in [12, 8, 4, 0] {
+                made.append(hex[unit >> shift & 15])
+            }
+        }
+
+        i += 1
+    }
+
+    made.append(0x22)
+    return made
+}
+
+fn sameBytes(_ a: U8[:], _ b: U8[:]) -> Bool {
+    if a.count != b.count {
+        return false
+    }
+
+    for i in 0..<a.count {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+
+    return true
+}
+
+@test
+fn everyByteToEscapeAtEveryPlaceFromEveryStartIsEscapedAsAByteLoopDoes() {
+    // (#229) The scan for what a string written from bytes must escape
+    // (sixteen bytes a step) and a String's (eight a step, with or without
+    // ASCII alone, which bytes take too) against referenceEscaped: 0 to 130
+    // bytes from 0 to 3 on, a quote past their end, with nothing to escape
+    // or one of each kind of byte that is (a quote, a backslash, a control
+    // byte), or one next to those or past ASCII (DEL, '/', '<', U+2028 and
+    // others, escaped only with ASCII alone), at each place. Each control
+    // byte and scalar taken in turn is at every place of some lengths. A
+    // String, which has no start of its own, is written at 0 only.
+    let kinds: U8[>..][>..] = [[0x22], [0x5C], [0x00], [0x1F], [0x0A], [0x7F], [0xFF], [0xFE], [0xFD]]
+    var controls: U8[>..] = []
+    for code in 0x01...0x1E {
+        controls.append(U8.truncating(code))
+    }
+
+    let nearMisses: U8[>..] = [0x7F, 0x20, 0x21, 0x23, 0x2F, 0x3C, 0x5B, 0x5D, 0x7E]
+    let wide: U8[>..][>..] = [[0xC3, 0xA9], [0xE2, 0x80, 0xA8], [0xF0, 0x9F, 0x98, 0x80], [0xEF, 0xBF, 0xBF], [0xDF, 0xBF], [0xE2, 0x80, 0xA9]]
+    let filler: U8[>..] = [0x61, 0x62, 0x30, 0x39, 0x2D, 0x20, 0x7A, 0x2E]
+    var writer = JsonWriter()
+    var ascii = JsonWriter(options: PrintOptions(asciiOnly: true))
+    for start in 0..<4 {
+        for n in 0...130 {
+            var bytes: U8[>..] = []
+            for i in 0..<start + n {
+                bytes.append(filler[i % 8])
+            }
+
+            bytes.append(0x22)
+            let original = bytes
+            for p in -1..<n {
+                for k in 0..<kinds.count {
+                    if p < 0 && k > 0 {
+                        break
+                    }
+
+                    // A control byte, a byte next to one escaped, and a
+                    // scalar past ASCII: each of a few taken in turn.
+                    var kind = kinds[k]
+                    if kind[0] == 0xFF {
+                        kind = [controls[(p + n + start) % controls.count]]
+                    } else if kind[0] == 0xFE {
+                        kind = [nearMisses[(p + n + start) % nearMisses.count]]
+                    } else if kind[0] == 0xFD {
+                        kind = wide[(p + n + start) % wide.count]
+                    }
+
+                    if p >= 0 && p + kind.count > n {
+                        continue
+                    }
+
+                    if p >= 0 {
+                        for j in 0..<kind.count {
+                            bytes[start + p + j] = kind[j]
+                        }
+                    }
+
+                    let slice = bytes[start..<start + n]
+                    let wanted = referenceEscaped(slice, false)
+                    writer.reset()
+                    writer.writeString(utf8: slice)
+                    require(sameBytes(writer.pending, wanted), "length \(n), start \(start), at \(p): \(kind) is \(writer.toString())")
+                    if start == 0 {
+                        let text = Runtime.decodeUtf8(bytes: slice)!
+                        writer.reset()
+                        writer.writeString(text)
+                        require(sameBytes(writer.pending, wanted), "length \(n), at \(p): \(kind) is \(writer.toString()) from a String")
+                        ascii.reset()
+                        ascii.writeString(utf8: slice)
+                        require(sameBytes(ascii.pending, referenceEscaped(slice, true)), "length \(n), at \(p): \(kind) is \(ascii.toString()) with ASCII alone")
+                        ascii.reset()
+                        ascii.writeString(text)
+                        require(sameBytes(ascii.pending, referenceEscaped(slice, true)), "length \(n), at \(p): \(kind) is \(ascii.toString()) from a String with ASCII alone")
+                    }
+
+                    if p >= 0 {
+                        for j in 0..<kind.count {
+                            bytes[start + p + j] = original[start + p + j]
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

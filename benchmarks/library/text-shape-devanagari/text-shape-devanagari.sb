@@ -1,0 +1,380 @@
+module TextShapeDevanagariBench
+
+// OpenTypeShaper's Indic shaper against .NET: a paragraph of Hindi of 1,500
+// characters or so shaped with the default features, in a font made here:
+// the Devanagari block, half forms of its consonants (GSUB `half`), the
+// reph (`rphf`), the Ra below a consonant (`blwf`), two conjuncts made of a
+// half form and a consonant (`pres`), all ligatures of format 1, and the
+// anusvara put on its base (GPOS `abvm`, mark-to-base). .NET has no shaper
+// of its own, so its port is the same algorithm in C#: the syllables found,
+// each consonant's position asked of the font, each syllable reordered
+// (its base found, the reph and the vowels written before it moved) and
+// its glyphs given the masks of its features, the lookups of each stage
+// applied to the glyphs of their masks, the syllables reordered again (the
+// vowels written before put after the half forms, the reph after the base
+// and its matras) with their clusters merged, and the anusvara attached.
+
+import Sable.Drawing
+import Sable.Testing
+
+fn put16(_ b: inout U8[>..], _ v: Int) {
+    b.append(U8((v >> 8) & 0xFF))
+    b.append(U8(v & 0xFF))
+}
+
+fn put32(_ b: inout U8[>..], _ v: Int) {
+    put16(&b, (v >> 16) & 0xFFFF)
+    put16(&b, v & 0xFFFF)
+}
+
+fn putTag(_ b: inout U8[>..], _ tag: String) {
+    for c in tag.utf8 {
+        b.append(c)
+    }
+}
+
+/// A ScriptList of `dev2`'s default language system with every feature, a
+/// FeatureList of the features (each with the lookup of its index), and
+/// the LookupList: a GSUB or GPOS table.
+fn layoutTable(_ features: String[:], _ lookups: U8[>..][:]) -> U8[>..] {
+    var scripts: U8[>..] = []
+    put16(&scripts, 1)
+    putTag(&scripts, "dev2")
+    put16(&scripts, 8)
+    put16(&scripts, 4)
+    put16(&scripts, 0)
+    put16(&scripts, 0)
+    put16(&scripts, 0xFFFF)
+    put16(&scripts, features.count)
+    for k in 0..<features.count {
+        put16(&scripts, k)
+    }
+
+    var list: U8[>..] = []
+    put16(&list, features.count)
+    for k in 0..<features.count {
+        putTag(&list, features[k])
+        put16(&list, 2 + 6 * features.count + 6 * k)
+    }
+
+    for k in 0..<features.count {
+        put16(&list, 0)
+        put16(&list, 1)
+        put16(&list, k)
+    }
+
+    var lookupList: U8[>..] = []
+    put16(&lookupList, lookups.count)
+    var next = 2 + 2 * lookups.count
+    for l in lookups {
+        put16(&lookupList, next)
+        next += l.count
+    }
+
+    for l in lookups {
+        lookupList.append(contentsOf: l)
+    }
+
+    var table: U8[>..] = []
+    put32(&table, 0x00010000)
+    put16(&table, 10)
+    put16(&table, 10 + scripts.count)
+    put16(&table, 10 + scripts.count + list.count)
+    table.append(contentsOf: scripts)
+    table.append(contentsOf: list)
+    table.append(contentsOf: lookupList)
+    return table
+}
+
+/// The lookup of the type with its one subtable, of no flag.
+fn lookup(_ type: Int, _ subtable: U8[>..]) -> U8[>..] {
+    var l: U8[>..] = []
+    put16(&l, type)
+    put16(&l, 0)
+    put16(&l, 1)
+    put16(&l, 8)
+    l.append(contentsOf: subtable)
+    return l
+}
+
+/// A Coverage table of format 1 of the glyphs, sorted.
+fn coverage(_ glyphs: Int[:]) -> U8[>..] {
+    var c: U8[>..] = []
+    put16(&c, 1)
+    put16(&c, glyphs.count)
+    for g in glyphs {
+        put16(&c, g)
+    }
+
+    return c
+}
+
+/// A ligature substitution of format 1: of each glyph of `firsts`
+/// (sorted), the ligature of it and `seconds`' glyph.
+fn ligatures(_ firsts: Int[:], _ seconds: Int[:], _ made: Int[:]) -> U8[>..] {
+    var s: U8[>..] = []
+    let sets = 6 + 2 * firsts.count
+    put16(&s, 1)
+    put16(&s, sets + 10 * firsts.count)
+    put16(&s, firsts.count)
+    for k in 0..<firsts.count {
+        put16(&s, sets + 10 * k)
+    }
+
+    for k in 0..<firsts.count {
+        // A set of one ligature: the ligature, two components, the second.
+        put16(&s, 1)
+        put16(&s, 4)
+        put16(&s, made[k])
+        put16(&s, 2)
+        put16(&s, seconds[k])
+    }
+
+    s.append(contentsOf: coverage(firsts))
+    return s
+}
+
+// Glyphs: 1 the space, 2 to 129 the Devanagari block (U+0900 to U+097F),
+// 130 the full stop, then the half forms of the consonants U+0915 to
+// U+0939, the reph, the Ra below, and the conjuncts k.ssa and j.nya.
+fn blockGlyph(_ c: Int) -> Int => 2 + c - 0x900
+
+let fullStop = 130
+let firstHalf = 131
+let consonantCount = 37
+let reph = 168
+let raBelow = 169
+let kssa = 170
+let jnya = 171
+let glyphCount = 172
+let halant = 0x94D
+let anusvara = 0x902
+
+fn makeFont() -> U8[>..] {
+    var tables: (String, U8[>..])[>..] = []
+
+    // cmap: format 4, segments for the space, the full stop and the block.
+    let segments: (Int, Int, Int)[>..] = [(0x20, 0x20, 1), (0x2E, 0x2E, fullStop), (0x900, 0x97F, 2), (0xFFFF, 0xFFFF, 0)]
+    var sub: U8[>..] = []
+    put16(&sub, 4)
+    put16(&sub, 16 + 8 * segments.count)
+    put16(&sub, 0)
+    put16(&sub, 2 * segments.count)
+    put16(&sub, 4)
+    put16(&sub, 1)
+    put16(&sub, 2 * segments.count - 4)
+    for (_, last, _) in segments {
+        put16(&sub, last)
+    }
+
+    put16(&sub, 0)
+    for (first, _, _) in segments {
+        put16(&sub, first)
+    }
+
+    for (first, _, glyph) in segments {
+        put16(&sub, first == 0xFFFF ? 1 : (glyph - first) & 0xFFFF)
+    }
+
+    for _ in segments {
+        put16(&sub, 0)
+    }
+
+    var cmap: U8[>..] = []
+    put16(&cmap, 0)
+    put16(&cmap, 1)
+    put16(&cmap, 3)
+    put16(&cmap, 1)
+    put32(&cmap, 12)
+    cmap.append(contentsOf: sub)
+    tables.append(("cmap", cmap))
+
+    // GDEF: the anusvara a mark, every other glyph a base.
+    let mark = blockGlyph(anusvara)
+    var gdef: U8[>..] = []
+    put32(&gdef, 0x00010000)
+    put16(&gdef, 12)
+    put16(&gdef, 0)
+    put16(&gdef, 0)
+    put16(&gdef, 0)
+    put16(&gdef, 2)
+    put16(&gdef, 3)
+    for (first, last, cls) in [(1, mark - 1, 1), (mark, mark, 3), (mark + 1, glyphCount - 1, 1)] {
+        put16(&gdef, first)
+        put16(&gdef, last)
+        put16(&gdef, cls)
+    }
+
+    tables.append(("GDEF", gdef))
+
+    let empty: U8[>..] = []
+    tables.append(("glyf", empty))
+    var head: U8[>..] = []
+    put32(&head, 0x00010000)
+    put32(&head, 0)
+    put32(&head, 0)
+    put32(&head, 0x5F0F3CF5)
+    put16(&head, 0)
+    put16(&head, 1000)
+    while head.count < 50 {
+        head.append(0)
+    }
+
+    put16(&head, 0)
+    put16(&head, 0)
+    tables.append(("head", head))
+    var hhea: U8[>..] = []
+    put32(&hhea, 0x00010000)
+    put16(&hhea, 800)
+    put16(&hhea, -200 & 0xFFFF)
+    put16(&hhea, 0)
+    while hhea.count < 34 {
+        hhea.append(0)
+    }
+
+    put16(&hhea, glyphCount)
+    tables.append(("hhea", hhea))
+    var hmtx: U8[>..] = []
+    for g in 0..<glyphCount {
+        put16(&hmtx, g == mark ? 0 : 300 + (g * 53) % 400)
+        put16(&hmtx, 0)
+    }
+
+    tables.append(("hmtx", hmtx))
+    var loca: U8[>..] = []
+    for _ in 0...glyphCount {
+        put16(&loca, 0)
+    }
+
+    tables.append(("loca", loca))
+    var maxp: U8[>..] = []
+    put32(&maxp, 0x00005000)
+    put16(&maxp, glyphCount)
+    tables.append(("maxp", maxp))
+
+    // GSUB: rphf, Ra and halant the reph; blwf, halant and Ra the Ra
+    // below; half, each consonant and halant its half form; pres, the half
+    // forms of ka and ja with ssa and nya.
+    var consonants: Int[>..] = []
+    var halves: Int[>..] = []
+    var halants: Int[>..] = []
+    for k in 0..<consonantCount {
+        consonants.append(blockGlyph(0x915 + k))
+        halves.append(firstHalf + k)
+        halants.append(blockGlyph(halant))
+    }
+
+    let ra = blockGlyph(0x930)
+    let presFirsts: Int[>..] = [firstHalf + 0x915 - 0x915, firstHalf + 0x91C - 0x915]
+    tables.append(("GSUB", layoutTable(["rphf", "blwf", "half", "pres"], [
+        lookup(4, ligatures([ra], [blockGlyph(halant)], [reph])), lookup(4, ligatures([blockGlyph(halant)], [ra], [raBelow])),
+        lookup(4, ligatures(consonants, halants, halves)), lookup(4, ligatures(presFirsts, [blockGlyph(0x937), blockGlyph(0x91E)], [kssa, jnya])),
+    ])))
+
+    // GPOS: abvm, the anusvara on every other glyph but the space.
+    var markBase: U8[>..] = []
+    let markCoverage = coverage([mark])
+    var baseGlyphs: Int[>..] = []
+    for g in 2..<glyphCount {
+        if g != mark {
+            baseGlyphs.append(g)
+        }
+    }
+
+    let baseCoverage = coverage(baseGlyphs)
+    let markArray = 12 + markCoverage.count + baseCoverage.count
+    put16(&markBase, 1)
+    put16(&markBase, 12)
+    put16(&markBase, 12 + markCoverage.count)
+    put16(&markBase, 1)
+    put16(&markBase, markArray)
+    put16(&markBase, markArray + 2 + 4 + 6)
+    markBase.append(contentsOf: markCoverage)
+    markBase.append(contentsOf: baseCoverage)
+    put16(&markBase, 1)
+    put16(&markBase, 0)
+    put16(&markBase, 6)
+    put16(&markBase, 1)
+    put16(&markBase, 60)
+    put16(&markBase, 640)
+    put16(&markBase, baseGlyphs.count)
+    for b in 0..<baseGlyphs.count {
+        put16(&markBase, 2 + 2 * baseGlyphs.count + 6 * b)
+    }
+
+    for b in 0..<baseGlyphs.count {
+        put16(&markBase, 1)
+        put16(&markBase, 100 + (b * 31) % 200)
+        put16(&markBase, 700 + (b * 7) % 50)
+    }
+
+    tables.append(("GPOS", layoutTable(["abvm"], [lookup(4, markBase)])))
+
+    var font: U8[>..] = []
+    put32(&font, 0x00010000)
+    put16(&font, tables.count)
+    put16(&font, 0)
+    put16(&font, 0)
+    put16(&font, 0)
+    var offset = 12 + 16 * tables.count
+    for (tag, data) in tables {
+        putTag(&font, tag)
+        put32(&font, 0)
+        put32(&font, offset)
+        put32(&font, data.count)
+        offset += (data.count + 3) / 4 * 4
+    }
+
+    for (_, data) in tables {
+        font.append(contentsOf: data)
+        while font.count % 4 != 0 {
+            font.append(0)
+        }
+    }
+
+    return font
+}
+
+/// The paragraph both shape: words of the list chosen by the sequence,
+/// with a full stop after every eleventh.
+fn paragraph() -> String {
+    let words = [
+        "\u{92D}\u{93E}\u{930}\u{924}", "\u{915}\u{93F}\u{924}\u{93E}\u{92C}", "\u{92A}\u{94D}\u{930}\u{915}\u{93E}\u{936}",
+        "\u{927}\u{930}\u{94D}\u{92E}", "\u{939}\u{93F}\u{928}\u{94D}\u{926}\u{940}", "\u{915}\u{94D}\u{937}\u{924}\u{94D}\u{930}\u{93F}\u{92F}",
+        "\u{938}\u{902}\u{938}\u{94D}\u{915}\u{943}\u{924}", "\u{935}\u{93F}\u{926}\u{94D}\u{92F}\u{93E}\u{930}\u{94D}\u{925}\u{940}",
+        "\u{91C}\u{94D}\u{91E}\u{93E}\u{928}", "\u{906}\u{92E}", "\u{907}\u{938}\u{92E}\u{947}\u{902}", "\u{909}\u{930}\u{94D}\u{926}\u{942}",
+        "\u{915}\u{930}\u{94D}\u{92E}", "\u{92E}\u{93F}\u{924}\u{94D}\u{930}", "\u{938}\u{942}\u{930}\u{94D}\u{92F}", "\u{917}\u{902}\u{917}\u{93E}",
+        "\u{926}\u{947}\u{936}", "\u{938}\u{924}\u{94D}\u{92F}", "\u{92A}\u{94D}\u{930}\u{947}\u{92E}", "\u{915}\u{94D}\u{937}\u{92E}\u{93E}",
+    ]
+    var state: U32 = 7
+    var text = ""
+    for k in 0..<240 {
+        state = state &* 1103515245 &+ 12345
+        if k > 0 {
+            text += k % 11 == 0 ? ". " : " "
+        }
+
+        text += words[Int(state >> 16) % words.count]
+    }
+
+    return text + "."
+}
+
+fn run(_ font: Font, _ text: String) -> String {
+    let glyphs = OpenTypeShaper().shape(text, font: font)
+    var check = 0
+    var x = 0
+    for (k, g) in glyphs.enumerated() {
+        check += Int(g.glyph.value) * (k % 7 + 1) + g.cluster
+        x += g.xAdvance + g.xOffset + g.yOffset
+    }
+
+    return "\(glyphs.count) \(check) \(x)"
+}
+
+@bench
+fn measure(_ b: Bencher) {
+    let font = try! Font(makeFont())
+    let text = paragraph()
+    b.check(b.iterate { run(font, text) })
+}

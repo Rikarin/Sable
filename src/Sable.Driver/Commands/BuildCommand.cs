@@ -16,13 +16,17 @@ public class BuildCommand : Command {
     public override string Summary => "compile to a native executable";
 
     public override string Usage => """
-        usage: sable build [--release] [--features <a,b>] [-p <package>] [--bin <name>]
+        usage: sable build [--release] [--features <a,b>] [-p <package>] [--bin <name>] [--deny-warnings]
                sable build <file.sb> [-o <output>] [--emit sil|llvm-ir|obj|staticlib|dylib|plugin|patch] [-O0|-O1|-O2|-O3|-Os|-Oz] [-g] [--exclusivity=checked|unchecked]
                                      [--target <triple>] [--min-os <version>] [--sysroot <dir>] [--runtime minimal|standard|full]
                                      [--deny-reflection] [--deny-unsafe] [--vectorize-report] [--shared <file>] [--plugin-host] [--hot]
-                                     [--profile-generate[=<file>] | --profile-use <file>]
+                                     [--profile-generate[=<file>] | --profile-use <file>] [--deny-warnings]
 
         Without a file, builds the package in this directory or the nearest above it (sable.toml).
+
+          --deny-warnings          fail (exit status 1) on any warning the build reports, as on an error: the
+                                   compiler's, a manifest's, a generator's (the lints are 'sable check''s);
+                                   with a file or a package
 
         """ + PackageCommand.BuildOptions + """
 
@@ -53,7 +57,7 @@ public class BuildCommand : Command {
           --target <triple>  build for another machine: aarch64-unknown-linux-gnu, x86_64-apple-darwin,
                              x86_64-pc-windows-msvc, wasm32-wasi, wasm32-browser (with sable.mjs, the
                              page's loader, beside it), arm64-apple-ios-simulator (also written out as
-                             <output>.app, signed ad hoc), aarch64-linux-android, ...
+                             <output>.app, signed ad hoc), aarch64-linux-android, x86_64-linux-android, ...
                              (default: this one)
           --min-os <v>       the oldest version of the target's system to build for, "14" or
                              "10.0.19041" (default: macOS 13, Windows 10; or the triple's own,
@@ -110,6 +114,8 @@ public class BuildCommand : Command {
     }
 
     protected virtual bool TakesProgramArguments => false;
+
+    public override bool TakesDenyWarnings => true;
 
     protected Options? Parse(IReadOnlyList<string> args) {
         string? input = null;
@@ -505,13 +511,16 @@ public sealed class RunCommand : BuildCommand {
           --hot              run it built for hot reload, and build a patch of the file each time it is
                              saved, which the program applies where it calls HotReload.applyPending()
           --target <triple>  build for a phone and run it there: arm64-apple-ios-simulator on a booted
-                             simulator (SABLE_IOS_SIMULATOR names one), aarch64-linux-android on the
+                             simulator (SABLE_IOS_SIMULATOR names one), aarch64- or x86_64-linux-android on the
                              device or emulator adb lists (ANDROID_SERIAL names one); or for WASI
                              (wasm32-wasi, wasm32-wasip1-threads, wasm32-wasip2), run by wasmtime;
                              or for the browser (wasm32-browser), run by Node in a page's stead
         """;
 
     protected override bool TakesProgramArguments => true;
+
+    // What the program prints is not the build's: 'sable build --deny-warnings' builds it so.
+    public override bool TakesDenyWarnings => false;
 
     public override int Run(IReadOnlyList<string> arguments) {
         if (PackageCommand.IsPackageMode(arguments)) {

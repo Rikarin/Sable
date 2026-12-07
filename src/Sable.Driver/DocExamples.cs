@@ -14,8 +14,8 @@ namespace Sable.Driver;
 ///         An example sees what the file it documents sees: the file's
 ///         imports are copied, and Sable.Testing's added, so it can
 ///         <c>assert</c>. It is a function of that module, so it reaches the
-///         module's internal declarations. A block whose info string says
-///         <c>ignore</c> (<c>```sable ignore</c>) is left out.
+///         module's internal declarations. Which blocks are examples is
+///         <see cref="DocExampleBlocks" />'s to say.
 ///     </para>
 ///     <para>
 ///         The file written for an example has the name of the file it came
@@ -56,14 +56,14 @@ public static partial class DocExamples {
 
         var files = new List<SyntaxTree>();
         for (var i = 0; i < lines.Length; i++) {
-            if (!IsDocLine(lines[i])) {
+            if (!DocExampleBlocks.IsDocLine(lines[i])) {
                 continue;
             }
 
             // A run of doc comment lines, and what it documents: the first
             // line after it that is not an attribute.
             var start = i;
-            while (i < lines.Length && IsDocLine(lines[i])) {
+            while (i < lines.Length && DocExampleBlocks.IsDocLine(lines[i])) {
                 i++;
             }
 
@@ -79,7 +79,7 @@ public static partial class DocExamples {
                 break;
             }
 
-            foreach (var (line, code) in Blocks(lines, start, end)) {
+            foreach (var (line, code) in DocExampleBlocks.Within(lines, start, end)) {
                 var n = counts[(moduleName, documented)] = counts.GetValueOrDefault((moduleName, documented)) + 1;
                 var name = $"doc_{documented}_{n}";
 
@@ -97,39 +97,6 @@ public static partial class DocExamples {
         }
 
         return files;
-    }
-
-    static bool IsDocLine(string line) {
-        var text = line.TrimStart();
-        return text.StartsWith("///", StringComparison.Ordinal) && !text.StartsWith("////", StringComparison.Ordinal);
-    }
-
-    /// <summary>The <c>sable</c> blocks among the doc lines: the 0-based line each one's code starts on, and the code.</summary>
-    static IEnumerable<(int Line, string Code)> Blocks(string[] lines, int start, int end) {
-        for (var i = start; i < end; i++) {
-            var text = Content(lines[i]).Trim();
-            if (!text.StartsWith("```", StringComparison.Ordinal)) {
-                continue;
-            }
-
-            var info = text[3..].Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            var wanted = info is ["sable", ..] && !info.Contains("ignore");
-            var code = new StringBuilder();
-            var first = i + 1;
-            for (i++; i < end && !Content(lines[i]).Trim().StartsWith("```", StringComparison.Ordinal); i++) {
-                code.Append(Content(lines[i])).Append('\n');
-            }
-
-            if (wanted) {
-                yield return (first + 1, code.ToString());
-            }
-        }
-    }
-
-    /// <summary>A doc line without its '///' and the one space after it.</summary>
-    static string Content(string line) {
-        var text = line.TrimStart()[3..].TrimEnd('\r');
-        return text.StartsWith(' ') ? text[1..] : text;
     }
 
     [GeneratedRegex(@"\b(fn|struct|class|union|enum|protocol|actor|extension|var|let|const|init|operator)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)")]

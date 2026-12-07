@@ -826,3 +826,310 @@ fn fieldsOfEveryLengthFromEveryStartAreQuotedAsAByteAtATime() throws {
         }
     }
 }
+
+// ---- Every stop at every place (#229) -----------------------------------------
+
+// The records of the bytes as a byte-at-a-time loop reads them, in a
+// dialect with no header, trimming or comments; none where they are not
+// CSV. A quote begins a quoted field only where the field begins.
+fn referenceRecords(_ bytes: U8[:], _ delimiter: U8, _ escape: Int) -> String[>..][>..]? {
+    var records: String[>..][>..] = []
+    var p = 0
+    let count = bytes.count
+    while p < count {
+        if bytes[p] == 0x0A || bytes[p] == 0x0D {
+            p += 1
+            continue
+        }
+
+        var record: String[>..] = []
+        while true {
+            var field: U8[>..] = []
+            if p < count && bytes[p] == 0x22 {
+                p += 1
+                while true {
+                    if p >= count {
+                        return none
+                    }
+
+                    let byte = bytes[p]
+                    if Int(byte) == escape {
+                        if p + 1 >= count {
+                            return none
+                        }
+
+                        field.append(bytes[p + 1])
+                        p += 2
+                        continue
+                    }
+
+                    if byte == 0x22 {
+                        if escape < 0 && p + 1 < count && bytes[p + 1] == 0x22 {
+                            field.append(0x22)
+                            p += 2
+                            continue
+                        }
+
+                        p += 1
+                        break
+                    }
+
+                    field.append(byte)
+                    p += 1
+                }
+
+                if p < count && bytes[p] != delimiter && bytes[p] != 0x0A && bytes[p] != 0x0D {
+                    return none
+                }
+            } else {
+                while p < count && bytes[p] != delimiter && bytes[p] != 0x0A && bytes[p] != 0x0D {
+                    field.append(bytes[p])
+                    p += 1
+                }
+            }
+
+            record.append(Runtime.decodeUtf8(bytes: field)!)
+            if p >= count {
+                break
+            }
+
+            let byte = bytes[p]
+            p += 1
+            if byte == delimiter {
+                continue
+            }
+
+            if byte == 0x0D && p < count && bytes[p] == 0x0A {
+                p += 1
+            }
+
+            break
+        }
+
+        records.append(record)
+    }
+
+    return records
+}
+
+// The records a CsvReader reads from the bytes; none for an error.
+fn readRecords(_ bytes: U8[:], _ dialect: CsvDialect) -> String[>..][>..]? {
+    var reader = CsvReader(bytes: bytes, dialect: dialect)
+    var records: String[>..][>..] = []
+    do {
+        while try reader.next() {
+            records.append(reader.record)
+        }
+    } catch {
+        return none
+    }
+
+    return records
+}
+
+// Records of any length, as a stop where it is not looked for makes.
+let flexible = CsvDialect(hasHeader: false, flexible: true)
+
+let csvFiller: U8[>..] = [0x61, 0x62, 0x20, 0x39, 0x78, 0x79, 0x2D, 0x2E]
+
+// The bytes of each kind in turn at each place of a field of 0 to 130
+// bytes, quoted or not, from 0 to 3 bytes on (after a field and a
+// delimiter), and none at all: what the dialect's reader reads against
+// referenceRecords. Where a kind's first byte is 0xFF, it is one of
+// 'turns', taken in turn.
+fn checkEveryStopIsRead(_ dialect: CsvDialect, quoted: Bool, _ kinds: U8[>..][>..], _ turns: U8[>..][>..]) {
+    let delimiter = dialect.delimiter
+    let escape = dialect.escape == none ? -1 : Int(dialect.escape!)
+    for start in 0..<4 {
+        for n in 0...130 {
+            var bytes: U8[>..] = []
+            for i in 0..<start - 1 {
+                bytes.append(csvFiller[i % 8])
+            }
+
+            if start > 0 {
+                bytes.append(delimiter)
+            }
+
+            if quoted {
+                bytes.append(0x22)
+            }
+
+            let base = bytes.count
+            for i in 0..<n {
+                bytes.append(csvFiller[(i + 3) % 8])
+            }
+
+            if quoted {
+                bytes.append(0x22)
+            }
+
+            bytes.append(delimiter)
+            bytes.append(0x7A)
+            bytes.append(0x0A)
+            let original = bytes
+            for p in -1..<n {
+                for k in 0..<kinds.count {
+                    if p < 0 && k > 0 {
+                        break
+                    }
+
+                    var kind = kinds[k]
+                    if kind[0] == 0xFF {
+                        kind = turns[(p + n + start) % turns.count]
+                    }
+
+                    if p >= 0 && p + kind.count > n {
+                        continue
+                    }
+
+                    if p >= 0 {
+                        for j in 0..<kind.count {
+                            bytes[base + p + j] = kind[j]
+                        }
+                    }
+
+                    let wanted = referenceRecords(bytes, delimiter, escape)
+                    let read = readRecords(bytes, dialect)
+                    require(read == wanted, "length \(n), start \(start), at \(p): \(kind) read as \(read), not \(wanted)")
+                    if p >= 0 {
+                        for j in 0..<kind.count {
+                            bytes[base + p + j] = original[base + p + j]
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn everyStopOfAFieldAtEveryPlaceFromEveryStartIsWhereAByteLoopFindsIt() {
+    // (#229) The scan for a record's delimiters and line breaks, 64 bytes a
+    // step, with each of them at each place, and a quote, a backslash and
+    // bytes next to the ones it looks for (a quote begins a quoted field
+    // only at the field's start, and is the field's byte elsewhere).
+    let turns: U8[>..][>..] = [[0x0B], [0x0C], [0x0E], [0x2B], [0x2D], [0x3B], [0x09], [0x09, 0x0A], [0x5C, 0x2C]]
+    checkEveryStopIsRead(flexible, quoted: false, [[0x2C], [0x0A], [0x0D], [0x0D, 0x0A], [0x22], [0x5C], [0xFF]], turns)
+}
+
+@test
+fn everyQuoteAndEscapeOfAQuotedFieldAtEveryPlaceFromEveryStartIsWhereAByteLoopFindsIt() {
+    // (#229) The scan for a quoted field's quotes and escapes, sixteen
+    // bytes a step: a quote written twice, a quote alone (which closes the
+    // field, so that what follows is an error, or doubles the closing one),
+    // and, with a backslash the escape, an escaped quote, backslash or
+    // letter; with delimiters, line breaks and the escape of the other
+    // dialect as bytes of the field, and bytes next to those it looks for.
+    let turns: U8[>..][>..] = [[0x2C], [0x3B], [0x0A], [0x0D], [0x0D, 0x0A], [0x21], [0x23], [0x5B], [0x5D], [0x5E]]
+    checkEveryStopIsRead(flexible, quoted: true, [[0x22, 0x22], [0x22], [0x5C], [0xFF]], turns)
+    let backslash = CsvDialect(delimiter: 0x3B, escape: 0x5C, hasHeader: false, flexible: true)
+    checkEveryStopIsRead(backslash, quoted: true, [[0x5C, 0x22], [0x5C, 0x5C], [0x5C, 0x61], [0x22], [0x22, 0x22], [0x5C], [0xFF]], turns)
+}
+
+// The field as a byte-at-a-time writer writes it: quoted where it holds a
+// delimiter, a quote, the escape or a line break, each quote and escape in
+// it after an escape (or a quote, without one).
+fn referenceField(_ field: U8[:], _ delimiter: U8, _ escape: Int) -> U8[>..] {
+    var needs = false
+    for byte in field {
+        if byte == delimiter || byte == 0x22 || Int(byte) == escape || byte == 0x0A || byte == 0x0D {
+            needs = true
+        }
+    }
+
+    var made: U8[>..] = []
+    if !needs {
+        made.append(contentsOf: field)
+        return made
+    }
+
+    made.append(0x22)
+    for byte in field {
+        if byte == 0x22 || Int(byte) == escape {
+            made.append(escape < 0 ? 0x22 : U8.truncating(escape))
+        }
+
+        made.append(byte)
+    }
+
+    made.append(0x22)
+    return made
+}
+
+fn sameCsvBytes(_ a: U8[:], _ b: U8[:]) -> Bool {
+    if a.count != b.count {
+        return false
+    }
+
+    for i in 0..<a.count {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+
+    return true
+}
+
+@test
+fn everyByteThatQuotesAFieldAtEveryPlaceFromEveryStartIsFoundAsAByteLoopFindsIt() {
+    // (#229) The writer's scans for what makes a field quoted and for the
+    // quotes and escapes in it, sixteen bytes a step: a field of 0 to 130
+    // bytes from 0 to 3 on (after a field and a delimiter), with nothing in
+    // it or a delimiter, a quote, a line break, a backslash (the escape of
+    // one dialect, a plain byte in the other) or a byte next to those, at
+    // each place, against referenceField.
+    let turns: U8[>..][>..] = [[0x0B], [0x0C], [0x0E], [0x2B], [0x2C], [0x3B], [0x09], [0x23], [0x21], [0x5D], [0x5B]]
+    let kinds: U8[>..][>..] = [[0x2C], [0x3B], [0x22], [0x0A], [0x0D], [0x5C], [0xFF]]
+    let dialects = [CsvDialect(hasHeader: false), CsvDialect(delimiter: 0x3B, escape: 0x5C, hasHeader: false)]
+    for dialect in dialects {
+        let delimiter = dialect.delimiter
+        let escape = dialect.escape == none ? -1 : Int(dialect.escape!)
+        for start in 0..<4 {
+            for n in 0...130 {
+                var first: U8[>..] = []
+                for i in 0..<start - 1 {
+                    first.append(csvFiller[i % 8])
+                }
+
+                var field: U8[>..] = []
+                for i in 0..<n {
+                    field.append(csvFiller[(i + 3) % 8])
+                }
+
+                let original = field
+                for p in -1..<n {
+                    for k in 0..<kinds.count {
+                        if p < 0 && k > 0 {
+                            break
+                        }
+
+                        let kind = kinds[k][0] == 0xFF ? turns[(p + n + start) % turns.count] : kinds[k]
+                        if p >= 0 {
+                            field[p] = kind[0]
+                        }
+
+                        var writer = CsvWriter(dialect: dialect)
+                        var wanted: U8[>..] = []
+                        if start > 0 {
+                            writer.writeField(Runtime.decodeUtf8(bytes: first)!)
+                            wanted.append(contentsOf: first)
+                            wanted.append(delimiter)
+                        }
+
+                        writer.writeField(Runtime.decodeUtf8(bytes: field)!)
+                        writer.writeField("z")
+                        writer.endRecord()
+                        wanted.append(contentsOf: referenceField(field, delimiter, escape))
+                        wanted.append(delimiter)
+                        wanted.append(contentsOf: [0x7A, 0x0D, 0x0A] as U8[>..])
+                        require(sameCsvBytes(writer.bytes, wanted), "length \(n), start \(start), at \(p): \(kind) written as \(writer.toString())")
+                        if p >= 0 {
+                            field[p] = original[p]
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

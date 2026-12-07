@@ -1,0 +1,275 @@
+module Sable.Math.Sparse
+
+/// The Lanczos process: a few extreme eigenvalues and eigenvectors of a
+/// symmetric operator from products alone — the spectrum's ends, which a
+/// Chebyshev iteration needs as its bounds and whose ratio estimates the
+/// condition number.
+///
+/// `steps` Lanczos vectors are kept and each new one is orthogonalised
+/// against them all (full reorthogonalisation: no spurious copies of an
+/// eigenvalue), so room is `steps` vectors. The tridiagonal matrix's
+/// eigenpairs are found by implicit QL and its Ritz vectors formed. The
+/// start vector is fixed, so the answer is the same bits on every run, for
+/// any `degree` and `grain`. The extreme values converge first: from
+/// inside, so `bounds` are within the spectrum.
+///
+/// ```sable
+/// // The 1-D Laplacian of 5 points: eigenvalues 2 − 2cos(kπ/6).
+/// var builder = SparseMatrixBuilder<F64>(rowCount: 5, columnCount: 5)
+/// for i in 0..<5 {
+///     builder.add(i, i, 2)
+///     if i > 0 { builder.add(i, i - 1, -1) }
+///     if i < 4 { builder.add(i, i + 1, -1) }
+/// }
+/// let (lower, upper) = Lanczos.bounds(of: builder.build(), steps: 5)
+/// assert((lower - (2 - 3.0.squareRoot())).abs() < 1e-12 && (upper - (2 + 3.0.squareRoot())).abs() < 1e-12)
+/// ```
+public struct Lanczos {
+    /// The `count` eigenvalues of the operator at one end of its spectrum
+    /// (the largest, or the smallest), as found in `steps` Lanczos steps
+    /// (at most its size), and their unit eigenvectors: the largest first,
+    /// or the smallest first. Fewer, where the process ended sooner on an
+    /// invariant space.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(diagonal: [1, 5, 3])
+    /// let (values, vectors) = Lanczos.eigenpairs(of: a, count: 1, largest: true, steps: 3)
+    /// assert((values[0] - 5).abs() < 1e-12 && (vectors[0][1].abs() - 1).abs() < 1e-12)
+    /// ```
+    public static fn eigenpairs(of matrix: any LinearOperator, count: Int, largest: Bool, steps: Int, degree: Int = 0, grain: Int = 0) -> (values: F64[>..], vectors: F64[>..][>..]) {
+        precondition(matrix.rowCount == matrix.columnCount, "eigenvalues of an operator of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        precondition(count >= 0 && steps >= 0, "\(count) eigenpairs in \(steps) steps")
+        let run = lanczosRun(matrix, steps, degree, grain)
+        let k = run.alpha.count
+        var diagonal = run.alpha
+        var off = zeros(k)
+        for i in 0..<(k > 0 ? k - 1 : 0) {
+            off[i] = run.beta[i]
+        }
+
+        var z = zeros(k * k)
+        for i in 0..<k {
+            z[i * k + i] = 1
+        }
+
+        tridiagonalEigen(&diagonal, &off, &z, k)
+        // Order the Ritz values, least first.
+        var order = Int[>..](0..<k)
+        order.sort(by: { diagonal[$0] < diagonal[$1] })
+        let n = matrix.rowCount
+        var values: F64[>..] = []
+        var vectors: F64[>..][>..] = []
+        let wanted = count < k ? count : k
+        for t in 0..<wanted {
+            let j = largest ? order[k - 1 - t] : order[t]
+            values.append(diagonal[j])
+            var vector = zeros(n)
+            for i in 0..<k {
+                let weight = z[i * k + j]
+                for row in 0..<n {
+                    vector[row] = vector[row] + weight * run.basis[i * n + row]
+                }
+            }
+
+            vectors.append(vector)
+        }
+
+        return (values: values, vectors: vectors)
+    }
+
+    /// The least and greatest Ritz values of `steps` Lanczos steps: within
+    /// the spectrum of a symmetric operator, and near its ends.
+    /// `upper / lower` estimates the condition number of a definite one.
+    /// The condition number `λmax / λmin` of a symmetric positive-definite
+    /// operator, estimated by `bounds`: from below, since both ends are
+    /// approached from inside. Infinity where the least Ritz value is not
+    /// above 0 — a singular or indefinite operator.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(diagonal: [1, 4, 100])
+    /// assert((Lanczos.conditionNumber(of: a, steps: 3) - 100).abs() < 1e-9)
+    /// assert(Lanczos.conditionNumber(of: SparseMatrix<F64>(diagonal: [1, 0]), steps: 2) == F64.infinity)
+    /// ```
+    public static fn conditionNumber(of matrix: any LinearOperator, steps: Int = 20, degree: Int = 0, grain: Int = 0) -> F64 {
+        let (lower, upper) = bounds(of: matrix, steps: steps, degree: degree, grain: grain)
+        return lower > 0 ? upper / lower : F64.infinity
+    }
+
+    public static fn bounds(of matrix: any LinearOperator, steps: Int = 20, degree: Int = 0, grain: Int = 0) -> (lower: F64, upper: F64) {
+        precondition(matrix.rowCount == matrix.columnCount, "eigenvalues of an operator of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        precondition(steps >= 1 || matrix.rowCount == 0, "bounds in \(steps) steps")
+        let run = lanczosRun(matrix, steps, degree, grain)
+        let k = run.alpha.count
+        if k == 0 {
+            return (lower: 0, upper: 0)
+        }
+
+        var diagonal = run.alpha
+        var off = zeros(k)
+        for i in 0..<(k - 1) {
+            off[i] = run.beta[i]
+        }
+
+        var z: F64[>..] = []
+        tridiagonalEigen(&diagonal, &off, &z, 0)
+        var lower = diagonal[0]
+        var upper = diagonal[0]
+        for value in diagonal {
+            lower = value < lower ? value : lower
+            upper = value > upper ? value : upper
+        }
+
+        return (lower: lower, upper: upper)
+    }
+}
+
+struct LanczosRun {
+    var alpha: F64[>..]
+    var beta: F64[>..]
+    var basis: F64[>..]
+}
+
+// A fixed start, which every eigenvector is likely to have a share of: the
+// numbers of a seeded generator, not a constant (a constant is an
+// eigenvector of too many operators).
+fn lanczosStart(_ n: Int) -> F64[>..] {
+    var random = SeededRandomNumberGenerator(seed: 0x5EED_1A4C_205)
+    var v = zeros(n)
+    for i in 0..<n {
+        v[i] = F64(random.next() >> 11) / 9007199254740992.0 - 0.5
+    }
+
+    return v
+}
+
+fn lanczosRun(_ matrix: any LinearOperator, _ steps: Int, _ degree: Int, _ grain: Int) -> LanczosRun {
+    let n = matrix.rowCount
+    let k = steps < n ? steps : n
+    var run = LanczosRun(alpha: [], beta: [], basis: zeros(k * n))
+    if k == 0 {
+        return run
+    }
+
+    var v = lanczosStart(n)
+    let first = norm(v)
+    for i in 0..<n {
+        v[i] = v[i] / first
+    }
+
+    var w = zeros(n)
+    for j in 0..<k {
+        for i in 0..<n {
+            run.basis[j * n + i] = v[i]
+        }
+
+        matrix.multiply(v, into: &w, degree: degree, grain: grain)
+        let alpha = dot(w, v)
+        run.alpha.append(alpha)
+        // Against every vector kept, twice ("twice is enough").
+        for _ in 0..<2 {
+            for p in 0...j {
+                var h = 0.0
+                for i in 0..<n {
+                    h = h + w[i] * run.basis[p * n + i]
+                }
+
+                for i in 0..<n {
+                    w[i] = w[i] - h * run.basis[p * n + i]
+                }
+            }
+        }
+
+        let beta = norm(w)
+        if j == k - 1 || !(beta > 1e-12 * (alpha.abs() + (run.beta.count > 0 ? run.beta[run.beta.count - 1] : 0))) {
+            break
+        }
+
+        run.beta.append(beta)
+        for i in 0..<n {
+            v[i] = w[i] / beta
+        }
+    }
+
+    return run
+}
+
+// The eigenvalues of a symmetric tridiagonal matrix (diagonal d, the one
+// below e, e[n−1] unused) by implicit QL, into d; with eigenvectors into
+// z (k by k, by rows) where k is not 0.
+fn tridiagonalEigen(_ d: inout F64[>..], _ e: inout F64[>..], _ z: inout F64[>..], _ k: Int) {
+    let n = d.count
+    if n == 0 {
+        return
+    }
+
+    e[n - 1] = 0
+    for l in 0..<n {
+        var turns = 0
+        while true {
+            var m = l
+            while m < n - 1 {
+                let scale = d[m].abs() + d[m + 1].abs()
+                if e[m].abs() <= 2.220446049250313e-16 * scale {
+                    break
+                }
+
+                m += 1
+            }
+
+            if m == l {
+                break
+            }
+
+            turns += 1
+            if turns > 60 {
+                break
+            }
+
+            var g = (d[l + 1] - d[l]) / (2 * e[l])
+            var r = (g * g + 1).squareRoot()
+            g = d[m] - d[l] + e[l] / (g + (g >= 0 ? r : -r))
+            var s = 1.0
+            var c = 1.0
+            var p = 0.0
+            var i = m - 1
+            var deflated = false
+            while i >= l {
+                let f = s * e[i]
+                let b = c * e[i]
+                r = (f * f + g * g).squareRoot()
+                e[i + 1] = r
+                if r == 0 {
+                    d[i + 1] = d[i + 1] - p
+                    e[m] = 0
+                    deflated = true
+                    break
+                }
+
+                s = f / r
+                c = g / r
+                g = d[i + 1] - p
+                r = (d[i] - g) * s + 2 * c * b
+                p = s * r
+                d[i + 1] = g + p
+                g = c * r - b
+                if k > 0 {
+                    for row in 0..<k {
+                        let upper = z[row * k + i + 1]
+                        z[row * k + i + 1] = s * z[row * k + i] + c * upper
+                        z[row * k + i] = c * z[row * k + i] - s * upper
+                    }
+                }
+
+                i -= 1
+            }
+
+            if deflated {
+                continue
+            }
+
+            d[l] = d[l] - p
+            e[l] = g
+            e[m] = 0
+        }
+    }
+}

@@ -1,0 +1,317 @@
+module FactorizationTests
+
+// AMD and COLAMD, the supernodal Cholesky's two forms and sparse LU, against
+// Gaussian elimination and the factors' own products.
+
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+// A random sparse matrix of so many entries a row off its diagonal,
+// symmetric or not, its diagonal dominant.
+fn randomSparse(_ random: inout SeededRandomNumberGenerator, _ size: Int, _ perRow: Int, symmetric: Bool) -> SparseMatrix<F64> {
+    var builder = SparseMatrixBuilder<F64>(rowCount: size, columnCount: size)
+    var sums = F64[>..](repeating: 0, count: size)
+    for row in 0..<size {
+        for _ in 0..<perRow {
+            let column = Int(random.next(upperBound: U64(size)))
+            if column != row {
+                let v = uniform(&random, -1, 1)
+                builder.add(row, column, v)
+                sums[row] = sums[row] + v.abs()
+                if symmetric {
+                    builder.add(column, row, v)
+                    sums[column] = sums[column] + v.abs()
+                }
+            }
+        }
+    }
+
+    for row in 0..<size {
+        builder.add(row, row, (symmetric || row % 2 == 0 ? 1.0 : -1.0) * (sums[row] + uniform(&random, 0.5, 2)))
+    }
+
+    return builder.build()
+}
+
+fn isPermutation(_ order: Int[:], _ count: Int) -> Bool {
+    var sorted = order.toArray()
+    sorted.sort()
+    return sorted == Int[>..](0..<count)
+}
+
+fn denseProduct(_ a: F64[:], _ b: F64[:], _ n: Int) -> F64[>..] {
+    var c = F64[>..](repeating: 0, count: n * n)
+    for i in 0..<n {
+        for k in 0..<n {
+            for j in 0..<n {
+                c[i * n + j] = c[i * n + j] + a[i * n + k] * b[k * n + j]
+            }
+        }
+    }
+
+    return c
+}
+
+@test
+fn amdFillsLessThanABandOnAGrid() {
+    let a = poisson(24)
+    let amd = SymbolicFactorization(a).factorNonZeroCount
+    let rcm = SymbolicFactorization(a, ordering: .ReverseCuthillMcKee).factorNonZeroCount
+    let natural = SymbolicFactorization(a, ordering: .Natural).factorNonZeroCount
+    expect(amd * 3 < rcm * 2 && rcm <= natural, "AMD \(amd), RCM \(rcm), natural \(natural)")
+    expect(isPermutation(SparseOrdering.ApproximateMinimumDegree.permutation(of: a), a.rowCount))
+    // A star: AMD eliminates the leaves first and the hub last.
+    var builder = SparseMatrixBuilder<F64>(rowCount: 30, columnCount: 30)
+    for i in 0..<30 {
+        builder.add(i, i, 40)
+        if i != 7 {
+            builder.add(7, i, -1)
+            builder.add(i, 7, -1)
+        }
+    }
+
+    let star = builder.build()
+    let order = SparseOrdering.ApproximateMinimumDegree.permutation(of: star)
+    // The last two, a leaf and the hub, are of one degree at the end.
+    expect(order[28] == 7 || order[29] == 7, "\(order)")
+    assertEqual(SymbolicFactorization(star).factorNonZeroCount, 29)
+}
+
+@test
+fn amdIsAPermutationOfAnyPattern() {
+    forAll(cases: 80) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 1 + Int(random.next(upperBound: U64(60)))
+        let a = randomSparse(&random, size, Int(random.next(upperBound: U64(5))), symmetric: seed % 2 == 0)
+        let order = SparseOrdering.ApproximateMinimumDegree.permutation(of: a)
+        expect(isPermutation(order, size), "\(order)")
+        assertEqual(SparseOrdering.ApproximateMinimumDegree.permutation(of: a.scaled(by: 3)), order)
+        expect(isPermutation(SparseOrdering.ColumnApproximateMinimumDegree.permutation(of: a), size))
+    }
+}
+
+@test
+fn aDenseRowIsOrderedLast() {
+    // A row and column full beside a grid: AMD and COLAMD both leave it out
+    // of the elimination and put it last.
+    let extent = 20
+    let n = extent * extent + 1
+    let grid = poisson(extent)
+    var builder = SparseMatrixBuilder<F64>(rowCount: n, columnCount: n)
+    for row in 0..<grid.rowCount {
+        for index in grid.rowStart[row]..<grid.rowStart[row + 1] {
+            builder.add(row, grid.columnIndex[index], grid.value[index])
+        }
+
+        builder.add(row, n - 1, 0.01)
+        builder.add(n - 1, row, 0.01)
+    }
+
+    builder.add(n - 1, n - 1, 10)
+    let a = builder.build()
+    assertEqual(SparseOrdering.ApproximateMinimumDegree.permutation(of: a)[n - 1], n - 1)
+    assertEqual(SparseOrdering.ColumnApproximateMinimumDegree.permutation(of: a)[n - 1], n - 1)
+    var x = F64[>..](repeating: 0, count: n)
+    SparseCholesky.factor(a)!.solve(product(a, exactRight(n)), into: &x)
+    assertClose(x, exactRight(n), 1e-10)
+}
+
+@test
+fn colamdOrdersTheColumnsOfAnyShape() {
+    let tall = rectangular(50, 20)
+    expect(isPermutation(SparseOrdering.ColumnApproximateMinimumDegree.permutation(of: tall), 20))
+    let wide = tall.transposed()
+    expect(isPermutation(SparseOrdering.ColumnApproximateMinimumDegree.permutation(of: wide), 50))
+    expect(SparseOrdering.ColumnApproximateMinimumDegree.permutation(of: SparseMatrix<F64>(rows: 0, columns: 0, dense: [])).isEmpty)
+    expectPanic("not square") { _ = SparseOrdering.ApproximateMinimumDegree.permutation(of: tall) }
+}
+
+@test(arguments: [CholeskyForm.LLT, .LDLT])
+fn bothFormsAgreeWithElimination(_ form: CholeskyForm) {
+    forAll(cases: 120) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 1 + Int(random.next(upperBound: U64(40)))
+        let a = randomSparse(&random, size, 1 + Int(random.next(upperBound: U64(4))), symmetric: true)
+        let right = randomVector(&random, size, -5, 5)
+        let ordering = [SparseOrdering.ApproximateMinimumDegree, .ReverseCuthillMcKee, .Natural][Int(seed % 3)]
+        let cholesky = SparseCholesky.factor(a, ordering: ordering, form: form)!
+        assertEqual(cholesky.form, form)
+        expect(cholesky.isPositiveDefinite)
+        var x = F64[>..](repeating: 0, count: size)
+        cholesky.solve(right, into: &x)
+        assertClose(x, solveDense(a.toDense(), right, size), 1e-9)
+    }
+}
+
+@test(arguments: [CholeskyForm.LLT, .LDLT])
+fn theFactorsMultiplyBackToTheOrderedMatrix(_ form: CholeskyForm) {
+    var random = SeededRandomNumberGenerator(seed: 5)
+    let a = randomSparse(&random, 30, 3, symmetric: true)
+    let cholesky = SparseCholesky.factor(a, form: form)!
+    let n = 30
+    let l = cholesky.lower.toDense()
+    var right = l
+    if form == .LDLT {
+        // L·D, column j of L scaled by D's j.
+        let d = cholesky.diagonal
+        for i in 0..<n {
+            for j in 0..<n {
+                right[i * n + j] = l[i * n + j] * d[j]
+            }
+        }
+    }
+
+    var lt = F64[>..](repeating: 0, count: n * n)
+    for i in 0..<n {
+        for j in 0..<n {
+            lt[i * n + j] = l[j * n + i]
+        }
+    }
+
+    assertClose(denseProduct(right, lt, n), a.permuted(symmetric: cholesky.symbolic.order).toDense(), 1e-12)
+    // The pattern counted is stored, and some zeros beside it.
+    let lower = cholesky.lower
+    expect(lower.nonZeroCount >= cholesky.symbolic.factorNonZeroCount + n)
+}
+
+@test
+fn supernodesGatherColumnsOfOnePattern() {
+    // A dense matrix is one supernode; a diagonal one has one a column.
+    var ones = F64[>..](repeating: 1, count: 36)
+    for i in 0..<6 {
+        ones[i * 6 + i] = 10
+    }
+
+    let full = SparseMatrix<F64>(rows: 6, columns: 6, dense: ones)
+    assertEqual(SymbolicFactorization(full).supernodeCount, 1)
+    let diagonal = SparseMatrix<F64>(rows: 4, columns: 4, dense: [1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4])
+    assertEqual(SymbolicFactorization(diagonal).supernodeCount, 4)
+    let grid = SymbolicFactorization(poisson(30))
+    expect(grid.supernodeCount < 900 / 2, "\(grid.supernodeCount) supernodes")
+}
+
+@test
+fn ldltFactorsAnIndefiniteMatrixLLTRefuses() {
+    forAll(cases: 60) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 2 + Int(random.next(upperBound: U64(12)))
+        let dense = indefiniteSymmetric(&random, size)
+        let a = SparseMatrix<F64>(rows: size, columns: size, dense: dense)
+        expect(SparseCholesky.factor(a, form: .LLT) == none)
+        expect(!a.isPositiveDefinite())
+        if let ldlt = SparseCholesky.factor(a) {
+            expect(!ldlt.isPositiveDefinite)
+            var x = F64[>..](repeating: 0, count: size)
+            let right = randomVector(&random, size, -3, 3)
+            ldlt.solve(right, into: &x)
+            assertClose(x, solveDense(dense, right, size), 1e-9)
+        }
+    }
+
+    expect(poisson(6).isPositiveDefinite())
+    expect(!rectangular(4, 3).isPositiveDefinite())
+}
+
+@test
+fn luAgreesWithEliminationOnNonSymmetricSystems() {
+    forAll(cases: 150) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 1 + Int(random.next(upperBound: U64(40)))
+        let a = randomSparse(&random, size, Int(random.next(upperBound: U64(5))), symmetric: false)
+        let right = randomVector(&random, size, -5, 5)
+        let ordering = [SparseOrdering.ColumnApproximateMinimumDegree, .ApproximateMinimumDegree, .Natural][Int(seed % 3)]
+        let lu = SparseLU.factor(a, ordering: ordering)!
+        var x = F64[>..](repeating: 0, count: size)
+        lu.solve(right, into: &x)
+        assertClose(x, solveDense(a.toDense(), right, size), 1e-9)
+        expect(isPermutation(lu.rowOrder, size) && isPermutation(lu.columnOrder, size))
+    }
+}
+
+@test
+fn luPivotsWhereTheDiagonalIsSmall() {
+    forAll(cases: 60) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 2 + Int(random.next(upperBound: U64(12)))
+        // A general dense matrix with a zero diagonal: no factorisation
+        // without pivoting.
+        var dense = randomVector(&random, size * size, -1, 1)
+        for i in 0..<size {
+            dense[i * size + i] = 0
+        }
+
+        let a = SparseMatrix<F64>(rows: size, columns: size, dense: dense)
+        let right = randomVector(&random, size, -3, 3)
+        guard let lu = SparseLU.factor(a, ordering: .Natural) else {
+            expect(false, "no factorisation of \(size)")
+            return
+        }
+
+        var x = F64[>..](repeating: 0, count: size)
+        lu.solve(right, into: &x)
+        let expected = solveDense(dense, right, size)
+        assertClose(x, expected, 1e-7 * (1 + norm2(expected)))
+        // |L| ≤ 1: partial pivoting's bound.
+        for v in lu.lower.value {
+            expect(v.abs() <= 1)
+        }
+    }
+}
+
+@test
+fn theLUFactorsMultiplyBackToThePermutedMatrix() {
+    var random = SeededRandomNumberGenerator(seed: 11)
+    let n = 25
+    let a = randomSparse(&random, n, 3, symmetric: false)
+    let lu = SparseLU.factor(a)!
+    let multiplied = denseProduct(lu.lower.toDense(), lu.upper.toDense(), n)
+    let dense = a.toDense()
+    var permuted = F64[>..](repeating: 0, count: n * n)
+    for i in 0..<n {
+        for j in 0..<n {
+            permuted[i * n + j] = dense[lu.rowOrder[i] * n + lu.columnOrder[j]]
+        }
+    }
+
+    assertClose(multiplied, permuted, 1e-12)
+    assertEqual(lu.lowerNonZeroCount + n, lu.lower.nonZeroCount)
+    assertEqual(lu.upperNonZeroCount, lu.upper.nonZeroCount)
+    assertEqual(lu.size, n)
+    // A column order of another matrix of the pattern serves this one.
+    let again = SparseLU.factor(a.scaled(by: -2), columnOrder: lu.columnOrder)!
+    var x = F64[>..](repeating: 0, count: n)
+    again.solve(product(a.scaled(by: -2), exactRight(n)), into: &x)
+    assertClose(x, exactRight(n), 1e-12)
+}
+
+@test
+fn colamdFillsLessThanNoOrder() {
+    // A grid's convection–diffusion operator, scrambled.
+    let extent = 20
+    let base = poisson(extent)
+    var shuffled = Int[>..](0..<base.rowCount)
+    var random = SeededRandomNumberGenerator(seed: 21)
+    shuffled.shuffle(using: &random)
+    let a = base.permuted(symmetric: shuffled)
+    let natural = SparseLU.factor(a, ordering: .Natural)!
+    let colamd = SparseLU.factor(a)!
+    let fillNatural = natural.lowerNonZeroCount + natural.upperNonZeroCount
+    let fillColamd = colamd.lowerNonZeroCount + colamd.upperNonZeroCount
+    expect(fillColamd * 2 < fillNatural, "COLAMD \(fillColamd), natural \(fillNatural)")
+}
+
+@test
+fn aSingularMatrixHasNoLU() {
+    expect(SparseLU.factor(SparseMatrix<F64>(rows: 2, columns: 2, dense: [1, 2, 2, 4])) == none)
+    expect(SparseLU.factor(SparseMatrix<F64>(rows: 3, columns: 3, dense: [1, 0, 0, 0, 0, 0, 0, 0, 1])) == none)
+    let empty = SparseLU.factor(SparseMatrix<F64>(rows: 0, columns: 0, dense: []))!
+    var x: F64[>..] = []
+    empty.solve([], into: &x)
+    expectPanic("not square") { _ = SparseLU.factor(rectangular(3, 2)) }
+    expectPanic("a column order of 1") { _ = SparseLU.factor(poisson(2), columnOrder: [0]) }
+    expectPanic("vectors of") {
+        var y = F64[>..](repeating: 0, count: 3)
+        SparseLU.factor(poisson(2))!.solve([1, 2, 3, 4], into: &y)
+    }
+}

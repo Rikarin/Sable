@@ -89,6 +89,92 @@ _Noreturn static void stop_with(int status) {
     _Exit(status);
 }
 
+// ---- Catching ---------------------------------------------------------------
+
+// Where a trap goes back to: Task.catchingPanic's call (io.c's
+// sable_panic_catch), innermost first, on each thread. A trap with a place in
+// the source — the compiled code's, or one the program asks for
+// (fatalError, precondition) — on a thread with one goes back there instead
+// of ending the program; one with no place (memory run out, every task
+// waiting, the runtime's own state broken) and an error main threw still end
+// it. Nothing is unwound: the frames between are dropped, and what they held
+// is leaked, a lock they held is still held. What the runtime keeps of the
+// thread that the frames between could have changed is put back as it was
+// (sable_panic_catch).
+typedef struct PanicCatch {
+    struct PanicCatch *previous;
+    int32_t barrier;              // panic_barrier as it was set
+#if SABLE_CAN_JUMP
+    PlatformJump place;
+#endif
+    // What the thread's runtime state was as it was set, to put back.
+    int64_t accesses;
+    int32_t release_nesting;
+    int32_t epoch_depth;
+    const char *trap_site;
+    // The trap, once caught: its message and place copied (they may be in
+    // the frames dropped), and the frames of the calls that led to it.
+    char *message;
+    int message_length;
+    char *site;
+    void *frames[BACKTRACE_DEPTH];
+    int frame_count, first_frame;
+} PanicCatch;
+
+static _Thread_local PanicCatch *panic_catches;
+
+// How many have been caught, on every thread: what SABLE_CHECK_LEAKS's
+// report says leaked by design (leaks.c).
+static int64_t panics_caught;
+
+// How deep the thread is in work of the runtime's own that runs compiled
+// code and keeps state of its own in the frames between — a task's step,
+// a parallel loop, a closure C calls — which a jump back past it would
+// leave broken: a trap goes back only to a place set inside the innermost
+// of them, never past one.
+static _Thread_local int32_t panic_barrier;
+
+static inline void panic_barrier_enter(void) {
+    panic_barrier++;
+}
+
+static inline void panic_barrier_leave(void) {
+    panic_barrier--;
+}
+
+// The trap, gone back to the innermost place to catch it at, if there is
+// one it can go back to; 'own' as for print_backtrace. Returns if not.
+__attribute__((noinline)) static void catch_trap(const char *message, int message_length, const char *site, int own) {
+#if SABLE_CAN_JUMP
+    PanicCatch *point = panic_catches;
+    if (point == NULL || point->barrier != panic_barrier) {
+        return;
+    }
+
+    char *copied = malloc((size_t)message_length + 1);
+    char *place = site == NULL ? NULL : strdup(site);
+    if (copied == NULL || (site != NULL && place == NULL)) {
+        free(copied);
+        free(place);
+        return;
+    }
+
+    memcpy(copied, message, (size_t)message_length);
+    copied[message_length] = 0;
+    point->message = copied;
+    point->message_length = message_length;
+    point->site = place;
+    point->frame_count = capture_frames(point->frames, BACKTRACE_DEPTH);
+    // catch_trap's frame stands where print_backtrace's would.
+    point->first_frame = own < point->frame_count ? own : point->frame_count;
+    panic_catches = point->previous;
+    __atomic_fetch_add(&panics_caught, 1, __ATOMIC_RELAXED);
+    platform_jump_back(point->place);
+#else
+    (void)message, (void)message_length, (void)site, (void)own;
+#endif
+}
+
 // The first trap ends the program: one on another thread at the same time
 // — a trap can happen on any of the pool's threads — waits for it to. The
 // thread saying a trap remembers it, so that a trap in the panic hook can
@@ -102,7 +188,16 @@ static int first_length;
 // for stop_with. The program's panic hook says it, if it set one; a trap
 // in the hook falls back to the default report, of the trap the hook was
 // given and then of its own.
-__attribute__((noinline)) _Noreturn static void trap_report(const char *message, int message_length, const char *site, int own, int status) {
+//
+// One that can be caught ('catchable') goes back to Task.catchingPanic's
+// call, if the thread is in one it can go back to (catch_trap), and is not
+// said. Under WASI, where there is no going back, it is said as ever, and
+// that it was not caught.
+__attribute__((noinline)) _Noreturn static void trap_report(const char *message, int message_length, const char *site, int own, int status, bool catchable) {
+    if (catchable && !trap_reporting) {
+        catch_trap(message, message_length, site, own);
+    }
+
     fflush(stdout);
     if (trap_reporting) {
         print_trap(first_message, first_length, first_site);
@@ -130,6 +225,10 @@ __attribute__((noinline)) _Noreturn static void trap_report(const char *message,
         print_backtrace(own);
     }
 
+    if (!SABLE_CAN_JUMP && catchable && panic_catches != NULL) {
+        fprintf(stderr, "note: not caught: Task.catchingPanic is unsupported under WASI\n");
+    }
+
     stop_with(status);
 }
 
@@ -137,7 +236,7 @@ __attribute__((noinline)) _Noreturn static void trap_report(const char *message,
 // or none: the message on one line, and the place on the next.
 __attribute__((noinline)) _Noreturn void sable_trap_at(const char *message, const char *site) {
     // print_backtrace (or run_trap_hook), trap_report and this one.
-    trap_report(message, (int)strlen(message), site, 3, 0);
+    trap_report(message, (int)strlen(message), site, 3, 0, site != NULL);
 }
 
 // A trap that has no place in the source: one the whole program reaches —

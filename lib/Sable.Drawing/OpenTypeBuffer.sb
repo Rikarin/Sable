@@ -15,18 +15,21 @@ struct LayoutGlyph {
     var glyph: Int
     var cluster: Int
 
-    // The class (bits 0 to 7), mark class (8 to 23), ligature (24 to 31),
-    // component (32 to 47) and components (48 to 63).
+    // The class (bits 0 to 7), mark class (8 to 15), ligature (16 to 23),
+    // component (24 to 31), components (32 to 39), and for the third
+    // tier's shapers the syllable (40 to 47), category (48 to 55) and
+    // position (56 to 63).
     var props: U64
 
     // Multiplied (bit 0), ignorable (bit 1), the space's kind (2 to 7),
-    // hidden (8), a zero width non-joiner (9), a zero width joiner (10), and
-    // what `stch` made it (11 and 12).
+    // hidden (8), a zero width non-joiner (9), a zero width joiner (10),
+    // what `stch` made it (11 and 12), the scalar a mark (13), substituted
+    // (14) and ligated (15).
     var flags: U16
     var mask: U16
     var code: I32
 
-    init(glyph: Int, cluster: Int, glyphClass: Int, markClass: Int, ligature: Int, component: Int, components: Int, multiplied: Bool, ignorable: Bool, space: Int, code: Int = 0) {
+    init(glyph: Int, cluster: Int, glyphClass: Int, markClass: Int, ligature: Int, component: Int, components: Int, multiplied: Bool, ignorable: Bool, space: Int, code: Int = 0, mark: Bool = false) {
         self.glyph = glyph
         self.cluster = cluster
         props = 0
@@ -41,6 +44,10 @@ struct LayoutGlyph {
         self.multiplied = multiplied
         self.ignorable = ignorable
         self.space = space
+        if mark {
+            flags |= 0x2000
+        }
+
         if ignorable {
             // HarfBuzz hides the Mongolian variation selectors, the tags
             // and the combining grapheme joiner: default ignorables that a
@@ -61,24 +68,59 @@ struct LayoutGlyph {
         set { props = (props & ~0xFF) | U64(newValue >= 0 && newValue <= 4 ? newValue : (newValue == removedGlyph ? removedGlyph : 0)) }
     }
 
+    /// GDEF's mark attachment class, of which a lookup's flag names eight
+    /// bits (as HarfBuzz keeps them).
     var markClass: Int {
-        get => Int((props >> 8) & 0xFFFF)
-        set { props = (props & ~(0xFFFF << 8)) | U64(newValue & 0xFFFF) << 8 }
+        get => Int((props >> 8) & 0xFF)
+        set { props = (props & ~(0xFF << 8)) | U64(newValue & 0xFF) << 8 }
     }
 
     var ligature: Int {
+        get => Int((props >> 16) & 0xFF)
+        set { props = (props & ~(0xFF << 16)) | U64(newValue & 0xFF) << 16 }
+    }
+
+    var component: Int {
         get => Int((props >> 24) & 0xFF)
         set { props = (props & ~(0xFF << 24)) | U64(newValue & 0xFF) << 24 }
     }
 
-    var component: Int {
-        get => Int((props >> 32) & 0xFFFF)
-        set { props = (props & ~(0xFFFF << 32)) | U64(newValue & 0xFFFF) << 32 }
+    var components: Int {
+        get => Int((props >> 32) & 0xFF)
+        set { props = (props & ~(0xFF << 32)) | U64(newValue & 0xFF) << 32 }
     }
 
-    var components: Int {
-        get => Int(props >> 48)
-        set { props = (props & 0xFFFF_FFFF_FFFF) | U64(newValue & 0xFFFF) << 48 }
+    /// The syllable a third tier's shaper found the glyph in: its serial
+    /// number (from 1) in the high four bits, its kind in the low; 0 for
+    /// none.
+    var syllable: Int {
+        get => Int((props >> 40) & 0xFF)
+        set { props = (props & ~(0xFF << 40)) | U64(newValue & 0xFF) << 40 }
+    }
+
+    /// The glyph's category for a third tier's shaper (HarfBuzz's numbers,
+    /// tools/shaping/).
+    var category: Int {
+        get => Int((props >> 48) & 0xFF)
+        set { props = (props & ~(0xFF << 48)) | U64(newValue & 0xFF) << 48 }
+    }
+
+    /// The glyph's position for the Indic and Myanmar shapers.
+    var position: Int {
+        get => Int(props >> 56)
+        set { props = (props & 0xFF_FFFF_FFFF_FFFF) | U64(newValue & 0xFF) << 56 }
+    }
+
+    /// Whether a substitution made the glyph (since the flags were last
+    /// cleared), and whether a ligature did.
+    var substituted: Bool {
+        get => (flags & 0x4000) != 0
+        set { flags = newValue ? flags | 0x4000 : flags & ~0x4000 }
+    }
+
+    var ligated: Bool {
+        get => (flags & 0x8000) != 0
+        set { flags = newValue ? flags | 0x8000 : flags & ~0x8000 }
     }
 
     var multiplied: Bool {
@@ -113,6 +155,10 @@ struct LayoutGlyph {
     }
 
     var joiner: Bool => (flags & 0x400) != 0
+
+    /// Whether the scalar the glyph is of (`code`) is a mark (Mn, Mc or
+    /// Me), found once when the glyph is made.
+    var markScalar: Bool => (flags & 0x2000) != 0
 }
 
 // The features that apply to some glyphs only, as LayoutGlyph.mask's bits:
@@ -133,6 +179,55 @@ let featureFraction: U16 = 256
 let featureNumerator: U16 = 512
 let featureDenominator: U16 = 1024
 let featureManualJoiners: U16 = 0x8000
+
+// A lookup's mask has `featurePerSyllable` too where its feature matches
+// within the syllable of the glyph it is applied at alone (HarfBuzz's
+// per-syllable features, of the third tier's shapers).
+let featurePerSyllable: U16 = 0x4000
+
+// A lookup's mask has `featureManualNonJoiners` too where its feature
+// passes over no non-joiner of its own accord, not even in the context
+// around its input (HarfBuzz's manual ZWNJ).
+let featureManualNonJoiners: U16 = 0x2000
+
+// A lookup's mask has `featureRandom` too where it is the `rand` feature's
+// as the shaper turns it on: an alternate substitution takes an alternate at
+// random, as HarfBuzz's generator picks it.
+let featureRandom: U16 = 0x1000
+
+/// How the font's units are made those of a size, `size` of them to the em
+/// (0: the font's own), as HarfBuzz scales a font's values: each by itself,
+/// `scaled` to the nearest unit (a half up), and `fractional` as a 32-bit
+/// float, which anchors are, rounded where they are taken from each other.
+struct LayoutScale {
+    let size: Int
+    let mult: Int
+    let multf: F32
+
+    init(size: Int, units: Int) {
+        self.size = size
+        mult = size == 0 ? 0 : Int(F32(size << 16) / F32(units))
+        multf = size == 0 ? 1 : F32(size) / F32(units)
+    }
+
+    /// The value scaled, as HarfBuzz's `em_scale`.
+    fn scaled(_ v: Int) -> Int => size == 0 ? v : (v * mult + 32768) >> 16
+
+    /// The value scaled, as HarfBuzz's `em_fscale`.
+    fn fractional(_ v: Int) -> F32 => F32(v) * multf
+
+    /// The extents scaled as HarfBuzz scales a glyph's: out to the whole
+    /// units around them.
+    fn extents(_ e: GlyphExtents) -> GlyphExtents {
+        if size == 0 {
+            return e
+        }
+
+        let x = Int(fractional(e.x).floor())
+        let y = Int(fractional(e.y).floor())
+        return GlyphExtents(x: x, y: y, width: Int(fractional(e.x + e.width).ceiling()) - x, height: Int(fractional(e.y + e.height).ceiling()) - y)
+    }
+}
 
 /// A glyph's position as it is made: its advance and offset, and the
 /// glyph it is attached to (`chain` from it, 0 none; `attachment` 1 a
@@ -263,7 +358,23 @@ struct LayoutEngine {
     /// left, which cursive attachment and marks' offsets follow.
     var lookupMask: U16
     var manualJoiners: Bool
+    var manualNonJoiners: Bool
     var rightToLeft: Bool
+
+    /// Whether the lookup being applied matches within a syllable, and the
+    /// syllable of the glyph it is applied at (0 for any).
+    var perSyllable: Bool
+    var lookupSyllable: Int
+
+    /// Whether the lookup being applied picks its alternates at random, and
+    /// the state of the generator that picks them (HarfBuzz's: the
+    /// "minimal standard" one of Park and Miller from 1, its product cut to
+    /// 32 bits).
+    var random: Bool
+    var randomState: Int
+
+    /// The size the positions are made at.
+    var scale: LayoutScale
 
     init(_ glyphs: LayoutGlyph[>..], gdef: GlyphDefinitions, table: LayoutTable) {
         self.glyphs = glyphs
@@ -279,7 +390,13 @@ struct LayoutEngine {
         matched = []
         lookupMask = 0
         manualJoiners = false
+        manualNonJoiners = false
         rightToLeft = false
+        random = false
+        randomState = 1
+        scale = LayoutScale(size: 0, units: 1)
+        perSyllable = false
+        lookupSyllable = 0
     }
 
     /// The table's lookups applied from here on: GPOS's after GSUB's.
@@ -352,8 +469,9 @@ struct LayoutEngine {
     /// Whether a default ignorable that is not the glyph wanted is passed
     /// over, as HarfBuzz's skipping iterator passes it: in a substitution
     /// a hidden one never is, a non-joiner only in the context around the
-    /// input, and a joiner not in the input of a feature that takes its
-    /// joiners as they are; in a positioning each is.
+    /// input of a feature that does not take its non-joiners as they are,
+    /// and a joiner not in the input of a feature that takes its joiners
+    /// as they are; in a positioning each is.
     @inline(always)
     fn passes(_ j: Int, context: Bool) -> Bool {
         let flags = glyphs[j].flags
@@ -362,7 +480,7 @@ struct LayoutEngine {
         }
 
         // Hidden (0x100), a non-joiner (0x200), a joiner (0x400).
-        if substituting && ((flags & 0x100) != 0 || ((flags & 0x200) != 0 && !context)) {
+        if substituting && ((flags & 0x100) != 0 || ((flags & 0x200) != 0 && (!context || manualNonJoiners))) {
             return false
         }
 
@@ -372,6 +490,11 @@ struct LayoutEngine {
     /// Whether the glyph has the mask of the lookup being applied.
     @inline(always)
     fn masked(_ i: Int) -> Bool => lookupMask == 0 || (glyphs[i].mask & lookupMask) != 0
+
+    /// Whether the glyph is in the syllable the lookup is applied in, where
+    /// it is applied in one.
+    @inline(always)
+    fn inSyllable(_ i: Int) -> Bool => lookupSyllable == 0 || glyphs[i].syllable == lookupSyllable
 
     /// Whether the glyph is the sequence's `k`th.
     fn matches(_ m: SequenceMatcher, _ k: Int, _ glyph: Int) -> Bool {
@@ -411,7 +534,7 @@ struct LayoutEngine {
                     continue
                 }
 
-                if masked(j) && matches(m, k, glyphs[j].glyph) {
+                if masked(j) && inSyllable(j) && matches(m, k, glyphs[j].glyph) {
                     found = true
                     break
                 }
@@ -447,7 +570,7 @@ struct LayoutEngine {
                     continue
                 }
 
-                if matches(m, k, glyphs[j].glyph) {
+                if inSyllable(j) && matches(m, k, glyphs[j].glyph) {
                     found = true
                     break
                 }
@@ -480,7 +603,7 @@ struct LayoutEngine {
                     continue
                 }
 
-                if matches(m, k, glyphs[j].glyph) {
+                if inSyllable(j) && matches(m, k, glyphs[j].glyph) {
                     found = true
                     break
                 }
@@ -555,8 +678,12 @@ struct LayoutEngine {
     mutating fn applyLookups(_ lookups: Int[:], masks: U16[:] = []) {
         for (n, index) in lookups.enumerated() {
             let given = n < masks.count ? masks[n] : 0
-            lookupMask = given & ~featureManualJoiners
+            lookupMask = given & ~(featureManualJoiners | featurePerSyllable | featureManualNonJoiners | featureRandom)
+            random = (given & featureRandom) != 0
             manualJoiners = (given & featureManualJoiners) != 0
+            manualNonJoiners = (given & featureManualNonJoiners) != 0
+            perSyllable = (given & featurePerSyllable) != 0
+            lookupSyllable = 0
             let lookup = table.lookup(index)
             if lookup.subtables.isEmpty {
                 continue
@@ -566,6 +693,10 @@ struct LayoutEngine {
                 var i = glyphs.count - 1
                 while i >= 0 {
                     if masked(i) && !skips(i, lookup.flag, lookup.markSet) {
+                        if perSyllable {
+                            lookupSyllable = glyphs[i].syllable
+                        }
+
                         for s in lookup.subtables {
                             if reverseSubstitute(s, i, lookup.flag, lookup.markSet) {
                                 break
@@ -589,6 +720,10 @@ struct LayoutEngine {
                 }
 
                 let before = glyphs.count
+                if perSyllable {
+                    lookupSyllable = glyphs[i].syllable
+                }
+
                 let next = applySubtables(lookup, i, 0)
                 if next < 0 || (next <= i && glyphs.count >= before) {
                     i += 1
@@ -602,6 +737,9 @@ struct LayoutEngine {
 
         lookupMask = 0
         manualJoiners = false
+        manualNonJoiners = false
+        perSyllable = false
+        lookupSyllable = 0
     }
 
     /// Applies the lookup's first subtable that applies at the glyph; the

@@ -1,0 +1,228 @@
+module ThresholdPreconditionerTests
+
+// ICT, ILUT and block Jacobi: exact where nothing is dropped, better than
+// IC(0), ILU(0) and Jacobi where something is, and falling back to Jacobi
+// where they break down.
+
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+fn applied(_ p: Preconditioner, _ r: F64[:]) -> F64[>..] {
+    var z = F64[>..](repeating: 0, count: r.count)
+    p.apply(r, into: &z)
+    return z
+}
+
+@test
+fn withNothingDroppedICTIsTheCholeskyFactor() {
+    forAll(cases: 60) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 2 + Int(random.next(upperBound: U64(12)))
+        let dense = dominantSymmetric(&random, size)
+        let right = randomVector(&random, size, -3, 3)
+        let p = Preconditioner(SparseMatrix<F64>(rows: size, columns: size, dense: dense), kind: .IncompleteCholeskyThreshold, dropTolerance: 0, fill: size)
+        expect(p.kind == .IncompleteCholeskyThreshold && !p.fellBack)
+        assertClose(applied(p, right), solveDense(dense, right, size), 1e-9)
+    }
+}
+
+@test
+fn withNothingDroppedILUTIsTheLUFactor() {
+    forAll(cases: 60) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = 2 + Int(random.next(upperBound: U64(12)))
+        let dense = dominantGeneral(&random, size)
+        let right = randomVector(&random, size, -3, 3)
+        let p = Preconditioner(SparseMatrix<F64>(rows: size, columns: size, dense: dense), kind: .IncompleteLUThreshold, dropTolerance: 0, fill: size)
+        expect(p.kind == .IncompleteLUThreshold && !p.fellBack)
+        assertClose(applied(p, right), solveDense(dense, right, size), 1e-9)
+    }
+}
+
+@test
+fn oneBlockIsTheInverseAndBlocksOfOneAreJacobi() {
+    var random = SeededRandomNumberGenerator(seed: 17)
+    let size = 9
+    let dense = dominantGeneral(&random, size)
+    let a = SparseMatrix<F64>(rows: size, columns: size, dense: dense)
+    let right = randomVector(&random, size, -3, 3)
+    assertClose(applied(Preconditioner(a, kind: .BlockJacobi, blockSize: size), right), solveDense(dense, right, size), 1e-10)
+    assertClose(applied(Preconditioner(a, kind: .BlockJacobi, blockSize: 100), right), solveDense(dense, right, size), 1e-10)
+    let ones = applied(Preconditioner(a, kind: .BlockJacobi, blockSize: 1), right)
+    let jacobi = applied(Preconditioner(a, kind: .Jacobi), right)
+    assertClose(ones, jacobi, 1e-15)
+    // Blocks of 4, 4 and 1: each its own block's solve.
+    let p = Preconditioner(a, kind: .BlockJacobi, blockSize: 4)
+    let z = applied(p, right)
+    var first = F64[>..](repeating: 0, count: 16)
+    for i in 0..<4 {
+        for j in 0..<4 {
+            first[i * 4 + j] = dense[i * size + j]
+        }
+    }
+
+    assertClose(z[0..<4].toArray(), solveDense(first, right[0..<4].toArray(), 4), 1e-12)
+    assertNear(z[8], right[8] / dense[8 * size + 8], 1e-15)
+}
+
+@test
+fn ictTakesFewerIterationsThanIC0() {
+    let a = poisson(30)
+    let right = exactRight(a.rowCount)
+    let tolerance = SolveTolerance(relative: 1e-10)
+    var x = F64[>..](repeating: 0, count: a.rowCount)
+    let ic0 = ConjugateGradient(a).solve(right, &x, iterations: 500, tolerance: tolerance)
+    var y = F64[>..](repeating: 0, count: a.rowCount)
+    let ict = ConjugateGradient(a, kind: .IncompleteCholeskyThreshold).solve(right, &y, iterations: 500, tolerance: tolerance)
+    expect(ic0.converged && ict.converged && ict.iterations < ic0.iterations, "IC(0) \(ic0.iterations), ICT \(ict.iterations)")
+    assertEqual(ict.preconditioner, .IncompleteCholeskyThreshold)
+    assertClose(x, y, 1e-7)
+}
+
+@test
+fn ilutTakesFewerIterationsThanILU0() {
+    // A convection–diffusion operator: not symmetric.
+    let extent = 24
+    let size = extent * extent
+    var builder = SparseMatrixBuilder<F64>(rowCount: size, columnCount: size)
+    for y in 0..<extent {
+        for x in 0..<extent {
+            let row = y * extent + x
+            builder.add(row, row, 4)
+            if x > 0 {
+                builder.add(row, row - 1, -1.6)
+            }
+
+            if x < extent - 1 {
+                builder.add(row, row + 1, -0.4)
+            }
+
+            if y > 0 {
+                builder.add(row, row - extent, -1)
+            }
+
+            if y < extent - 1 {
+                builder.add(row, row + extent, -1)
+            }
+        }
+    }
+
+    let a = builder.build()
+    let right = exactRight(size)
+    let tolerance = SolveTolerance(relative: 1e-10)
+    var x = F64[>..](repeating: 0, count: size)
+    let ilu0 = Gmres(a, preconditioner: Preconditioner(a, kind: .IncompleteLU)).solve(right, &x, iterations: 500, tolerance: tolerance)
+    var y = F64[>..](repeating: 0, count: size)
+    let ilut = Gmres(a, preconditioner: Preconditioner(a, kind: .IncompleteLUThreshold, dropTolerance: 1e-4, fill: 8)).solve(right, &y, iterations: 500, tolerance: tolerance)
+    expect(ilu0.converged && ilut.converged && ilut.iterations < ilu0.iterations, "ILU(0) \(ilu0.iterations), ILUT \(ilut.iterations)")
+    assertEqual(ilut.preconditioner, .IncompleteLUThreshold)
+    assertClose(x, y, 1e-7)
+}
+
+@test
+fn blockJacobiBeatsJacobiWhereUnknownsComeInGroups() {
+    // Three components at each grid point, strongly coupled to each other
+    // and weakly to the neighbours'.
+    let extent = 12
+    let points = extent * extent
+    let size = points * 3
+    var builder = SparseMatrixBuilder<F64>(rowCount: size, columnCount: size)
+    for p in 0..<points {
+        for c in 0..<3 {
+            for d in 0..<3 {
+                builder.add(p * 3 + c, p * 3 + d, c == d ? 10 : -4.5)
+            }
+        }
+
+        let x = p % extent
+        let y = p / extent
+        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let nx = x + dx
+            let ny = y + dy
+            if nx >= 0 && nx < extent && ny >= 0 && ny < extent {
+                for c in 0..<3 {
+                    builder.add(p * 3 + c, (ny * extent + nx) * 3 + c, -0.2)
+                }
+            }
+        }
+    }
+
+    let a = builder.build()
+    let right = exactRight(size)
+    let tolerance = SolveTolerance(relative: 1e-10)
+    var x = F64[>..](repeating: 0, count: size)
+    let jacobi = ConjugateGradient(a, kind: .Jacobi).solve(right, &x, iterations: 1000, tolerance: tolerance)
+    var y = F64[>..](repeating: 0, count: size)
+    let blocks = ConjugateGradient(a as any LinearOperator, preconditioner: Preconditioner(a, kind: .BlockJacobi, blockSize: 3)).solve(right, &y, iterations: 1000, tolerance: tolerance)
+    expect(jacobi.converged && blocks.converged && blocks.iterations * 3 < jacobi.iterations * 2, "Jacobi \(jacobi.iterations), blocks \(blocks.iterations)")
+    assertEqual(blocks.preconditioner, .BlockJacobi)
+}
+
+@test
+fn thresholdFactorsAndBlocksFallBackToJacobi() {
+    // No diagonal in the first row: neither factor has a pivot there.
+    let swap = SparseMatrix<F64>(rows: 2, columns: 2, dense: [0, 1, 1, 2])
+    for kind in [PreconditionerKind.IncompleteCholeskyThreshold, .IncompleteLUThreshold] {
+        let p = Preconditioner(swap, kind: kind)
+        expect(p.fellBack && p.kind == .Jacobi, "\(kind)")
+    }
+
+    // A singular block.
+    let singular = SparseMatrix<F64>(rows: 3, columns: 3, dense: [1, 1, 0, 1, 1, 0, 0, 0, 1])
+    let p = Preconditioner(singular, kind: .BlockJacobi, blockSize: 2)
+    expect(p.fellBack && p.kind == .Jacobi)
+    // Kershaw's matrix: IC(0) breaks down, ICT with its fill does not.
+    let kershawMatrix = SparseMatrix<F64>(rows: 4, columns: 4, dense: kershaw)
+    expect(Preconditioner(kershawMatrix, kind: .IncompleteCholesky).fellBack)
+    let ict = Preconditioner(kershawMatrix, kind: .IncompleteCholeskyThreshold, dropTolerance: 0, fill: 4)
+    expect(!ict.fellBack)
+    assertClose(applied(ict, [1, 2, 3, 4]), solveDense(kershaw, [1, 2, 3, 4], 4), 1e-10)
+}
+
+@test
+fn badOptionsAndShapesAreRefused() {
+    let a = poisson(2)
+    expectPanic("a block size of 0") { _ = Preconditioner(a, kind: .BlockJacobi, blockSize: 0) }
+    expectPanic("a drop tolerance of -1") { _ = Preconditioner(a, kind: .IncompleteLUThreshold, dropTolerance: -1) }
+    expectPanic("a fill of -1") { _ = Preconditioner(a, kind: .IncompleteCholeskyThreshold, fill: -1) }
+    for kind in [PreconditionerKind.IncompleteCholeskyThreshold, .IncompleteLUThreshold, .BlockJacobi] {
+        let p = Preconditioner(a, kind: kind)
+        expectPanic("a residual of 3") {
+            var v = F64[>..](repeating: 0, count: 3)
+            p.apply(&v)
+        }
+    }
+}
+
+@test
+fn thresholdFactorsDropWhatIsSmall() {
+    let a = poisson(16)
+    let loose = Preconditioner(a, kind: .IncompleteCholeskyThreshold, dropTolerance: 1e-1, fill: 0)
+    let tight = Preconditioner(a, kind: .IncompleteCholeskyThreshold, dropTolerance: 1e-6, fill: 20)
+    let right = exactRight(a.rowCount)
+    // The tighter factor is the nearer inverse.
+    let exact = solveDense(a.toDense(), right, a.rowCount)
+    var looseError = 0.0
+    var tightError = 0.0
+    let zl = applied(loose, right)
+    let zt = applied(tight, right)
+    for i in 0..<a.rowCount {
+        looseError = looseError + (zl[i] - exact[i]) * (zl[i] - exact[i])
+        tightError = tightError + (zt[i] - exact[i]) * (zt[i] - exact[i])
+    }
+
+    expect(tightError * 10 < looseError, "tight \(tightError), loose \(looseError)")
+    let ilutLoose = Preconditioner(a, kind: .IncompleteLUThreshold, dropTolerance: 1e-1, fill: 0)
+    let ilutTight = Preconditioner(a, kind: .IncompleteLUThreshold, dropTolerance: 1e-6, fill: 20)
+    var luLoose = 0.0
+    var luTight = 0.0
+    let ul = applied(ilutLoose, right)
+    let ut = applied(ilutTight, right)
+    for i in 0..<a.rowCount {
+        luLoose = luLoose + (ul[i] - exact[i]) * (ul[i] - exact[i])
+        luTight = luTight + (ut[i] - exact[i]) * (ut[i] - exact[i])
+    }
+
+    expect(luTight * 10 < luLoose, "tight \(luTight), loose \(luLoose)")
+}

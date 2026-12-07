@@ -17,7 +17,10 @@ must decode to the pixels that the small PNG reader below makes of it (with
 Python's zlib), as 16-bit RGBA, and come back the same from the PNG, QOI and
 BMP encoders. The reader is written from the specification, apart from
 Sable's, so that the two are not wrong the same way; it does nothing with
-gamma or colour profiles, as the decoder does not.
+gamma or colour profiles, as the decoder does not. Each good one's ImageInfo
+must give its colour type, interlacing and colour chunks (gAMA, cHRM, sRGB,
+iCCP's name and its profile decompressed), each the first well formed
+before PLTE and IDAT, and Png.imageData its IDAT chunks' data joined.
 
 <apng> holds the APNG tests' images, 000.png to 060.png. Each valid one's
 frames must be what the reader, putting them together as APNG says, makes
@@ -36,7 +39,15 @@ cjpeg's own scans, of test.scan's, and of the successive approximations of
 BITS below), and each decoded to exactly what djpeg makes of it; and
 testorig.ppm, and a PGM of its luma, are encoded by Jpeg.encode in each way
 ENCODINGS says, each of which must be byte for byte what `cjpeg -dct int
--baseline` writes with the same options.
+-baseline` writes with the same options. Each JPEG there, and each of
+tests/lib/Sable.Drawing/images/, must have the ImageInfo its markers give:
+its components, colour (as libjpeg guesses it), Adobe transform, process,
+coding and precision. testorig.ppm is also written by WebP.encode at
+QuestPDF's qualities (100, 90, 75, 50, 25, 10), each smaller than the one
+before; where dwebp or cwebp is on PATH, or else Pillow has libwebp, each
+must decode by libwebp to exactly what WebP.decode makes of it, and be of a
+PSNR at most 1 dB under, and a size at most a quarter over, libwebp's own
+encoding at the quality.
 
 <webp> is libwebp's test data (README.md says where it is from). Where
 libwebp's dwebp is on PATH, each WebP, lossless (VP8L) or lossy (VP8, with
@@ -59,6 +70,7 @@ it."""
 
 import configparser
 import lzma
+import math
 import pathlib
 import shutil
 import struct
@@ -647,6 +659,191 @@ def jpeg(program, data, tally, scratch):
         tally.check(part, len(made) == len(pixels) and worst == 0, f"{path.name}: {worst} from djpeg")
 
 
+def png_colour(data):
+    """What ImageInfo must say of a PNG's layout and colour chunks, as the
+    answer to pnginfo gives it, its ICC profile decompressed (empty where it
+    does not decompress), and its IDAT chunks' data joined. Of each colour
+    chunk, the first that is well formed and comes before PLTE and IDAT
+    counts (PNG §5.6), as libpng keeps it."""
+    late = False
+    colour = interlace = 0
+    gamma = chromaticities = intent = name = None
+    profile = idat = b""
+    for kind, body in chunks_of(data):
+        if kind == b"IHDR":
+            colour, interlace = body[9], body[12]
+        if kind in (b"PLTE", b"IDAT"):
+            late = True
+        if kind == b"IDAT":
+            idat += body
+        if late:
+            continue
+        if kind == b"gAMA" and gamma is None and len(body) == 4 and struct.unpack(">I", body)[0] != 0:
+            gamma = struct.unpack(">I", body)[0]
+        elif kind == b"cHRM" and chromaticities is None and len(body) == 32:
+            chromaticities = struct.unpack(">8I", body)
+        elif kind == b"sRGB" and intent is None and len(body) == 1 and body[0] <= 3:
+            intent = body[0]
+        elif kind == b"iCCP" and name is None and b"\0" in body:
+            label, rest = body.split(b"\0", 1)
+            if 1 <= len(label) <= 79 and rest[:1] == b"\0":
+                name = label.decode("latin-1")
+                try:
+                    profile = zlib.decompress(rest[1:])
+                except zlib.error:
+                    profile = b""
+    show = lambda v: "-" if v is None else str(v)
+    answer = f"{colour} {interlace} {show(gamma)} {'-' if chromaticities is None else ','.join(map(str, chromaticities))} {show(intent)} {show(name)}"
+    return answer, profile, idat
+
+
+def png_info(program, images, tally, scratch):
+    """Each good PngSuite image's ImageInfo against png_colour."""
+    good = [path for path in images if not path.name.startswith("x")]
+    replies = ask(program, [f"pnginfo\t{path}\t{scratch / path.stem}" for path in good])
+    for path, reply in zip(good, replies):
+        answer, profile, idat = png_colour(path.read_bytes())
+        same = reply == answer and (scratch / (path.stem + ".icc")).read_bytes() == profile and (scratch / (path.stem + ".idat")).read_bytes() == idat
+        tally.check("PNG colour chunks and data", same, f"{path.name}: {reply} where the chunks say {answer}")
+
+
+def jpeg_colour(data):
+    """What ImageInfo must say of a JPEG, as the answer to jpeginfo gives it:
+    its frame header's (T.81 B.2.2) components, process and precision, and
+    its colour as libjpeg's jdapimin.c guesses it, from JFIF's APP0, Adobe's
+    APP14 and the components' identifiers."""
+    at = 2
+    jfif = False
+    transform = None
+    frame = None
+    while at < len(data):
+        while data[at] != 0xFF:
+            at += 1
+        while data[at] == 0xFF:
+            at += 1
+        marker = data[at]
+        at += 1
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            continue
+        length = struct.unpack(">H", data[at:at + 2])[0]
+        segment = data[at + 2:at + length]
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            frame = (marker, segment)
+        elif marker == 0xE0 and segment[:5] == b"JFIF\0":
+            jfif = True
+        elif marker == 0xEE and len(segment) >= 12 and segment[:5] == b"Adobe" and transform is None:
+            transform = segment[11]
+        elif marker == 0xDA:
+            break
+        at += length
+    marker, segment = frame
+    precision, count = segment[0], segment[5]
+    ids = [segment[6 + 3 * i] for i in range(count)]
+    if count == 1:
+        colour = "Grey"
+    elif count == 4:
+        colour = "Ycck" if transform == 2 else "Cmyk"
+    elif jfif:
+        colour = "YCbCr"
+    elif transform is not None:
+        colour = "Rgb" if transform == 0 else "YCbCr"
+    else:
+        colour = "Rgb" if ids == [0x52, 0x47, 0x42] else "YCbCr"
+    process = "Hierarchical" if marker & 4 else ["Baseline", "Extended", "Progressive", "Lossless"][marker & 3]
+    arithmetic = marker >= 0xC9
+    decodable = not arithmetic and not marker & 4 and marker & 3 != 3 and precision == 8 and count in (1, 3, 4)
+    return f"{count} {colour} {'-' if transform is None else transform} {process} {int(arithmetic)} {int(decodable)} {precision}"
+
+
+def jpeg_info(program, paths, tally):
+    """Each JPEG's ImageInfo against jpeg_colour."""
+    for path, reply in zip(paths, ask(program, [f"jpeginfo\t{path}" for path in paths])):
+        answer = jpeg_colour(path.read_bytes())
+        tally.check("JPEG colour and coding", reply == answer, f"{path.name}: {reply} where its markers say {answer}")
+
+
+def reference_webp(path, scratch):
+    """A WebP decoded by dwebp, or else by Pillow's libwebp, as 8-bit RGBA;
+    and which: none without either."""
+    if shutil.which("dwebp"):
+        out = scratch / (path.stem + ".ref.pam")
+        subprocess.run(["dwebp", "-quiet", "-pam", str(path), "-o", str(out)], check=True)
+        pam = out.read_bytes()
+        return pam[pam.index(b"ENDHDR\n") + 7:], "dwebp"
+    try:
+        from PIL import Image, features
+    except ImportError:
+        return None, None
+    if not features.check("webp"):
+        return None, None
+    with Image.open(path) as image:
+        return image.convert("RGBA").tobytes(), f"libwebp {features.version('webp')} through Pillow"
+
+
+def reference_encode(ppm, quality, scratch):
+    """The PPM as cwebp, or else Pillow's libwebp, writes it at the quality,
+    of libwebp's defaults (method 4); none without either."""
+    out = scratch / f"cwebp-{quality}.webp"
+    if shutil.which("cwebp"):
+        subprocess.run(["cwebp", "-quiet", "-q", str(quality), str(ppm), "-o", str(out)], check=True)
+        return out.read_bytes()
+    try:
+        from PIL import Image, features
+    except ImportError:
+        return None
+    if not features.check("webp"):
+        return None
+    with Image.open(ppm) as image:
+        image.save(out, "WEBP", quality=quality, method=4)
+    return out.read_bytes()
+
+
+def psnr(a, b):
+    """Of two images of 8-bit RGBA, their colour's peak signal to noise, in dB."""
+    total = sum((x - y) ** 2 for i, (x, y) in enumerate(zip(a, b)) if i % 4 != 3)
+    count = len(a) // 4 * 3
+    return 99.0 if total == 0 else 10 * math.log10(255 * 255 * count / total)
+
+
+# The qualities QuestPDF writes images of (ImageCompressionQuality).
+QUALITIES = [100, 90, 75, 50, 25, 10]
+
+
+def webp_lossy(program, data, tally, scratch):
+    """testorig.ppm written by WebP.encode at QuestPDF's qualities: smaller
+    for each lower quality; decoded by libwebp (dwebp, or Pillow's) to what
+    WebP.decode makes of it; and against libwebp's own encoding at the
+    quality, of a size and a PSNR near it."""
+    ppm = data / "testorig.ppm"
+    original = netpbm(ppm.read_bytes())
+    rgba = bytes(v for i in range(0, len(original[2]), 3) for v in (*original[2][i:i + 3], 255))
+    paths = [scratch / f"lossy-{q}.webp" for q in QUALITIES]
+    replies = ask(program, [f"webplossy\t{ppm}\t{path}\t{q}" for path, q in zip(paths, QUALITIES)])
+    sizes = []
+    for q, path, reply in zip(QUALITIES, paths, replies):
+        if reply != f"{original[0]} {original[1]}":
+            tally.check("WebP lossy encoder", False, f"quality {q}: {reply}")
+            continue
+        sizes.append(path.stat().st_size)
+        made = (scratch / (path.name + ".rgba")).read_bytes()
+        decoded, by = reference_webp(path, scratch)
+        if decoded is None:
+            tally.skip("WebP lossy encoder, decoded by libwebp", "no dwebp on PATH, nor Pillow with WebP")
+        else:
+            tally.check("WebP lossy encoder, decoded by libwebp", decoded == made, f"quality {q}: other pixels from {by} than from WebP.decode")
+        theirs = reference_encode(ppm, q, scratch)
+        if theirs is None:
+            tally.skip("WebP lossy encoder, against libwebp's", "no cwebp on PATH, nor Pillow with WebP")
+            continue
+        (scratch / "theirs.webp").write_bytes(theirs)
+        their_pixels, _ = reference_webp(scratch / "theirs.webp", scratch)
+        ours, them = psnr(made, rgba), psnr(their_pixels, rgba)
+        size, their_size = path.stat().st_size, len(theirs)
+        print(f"WebP quality {q}: {size} bytes, {ours:.2f} dB; libwebp's {their_size} bytes, {them:.2f} dB")
+        tally.check("WebP lossy encoder, against libwebp's", ours >= them - 1.0 and size <= their_size * 1.25, f"quality {q}: {size} bytes and {ours:.2f} dB, where libwebp's are {their_size} and {them:.2f}")
+    tally.check("WebP lossy encoder, smaller for a lower quality", all(a > b for a, b in zip(sizes, sizes[1:])), f"sizes {sizes} of qualities {QUALITIES}")
+
+
 def webp_kind(data):
     """"lossless", "lossy" or "broken", by the image chunks the RIFF has."""
     if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
@@ -1071,10 +1268,15 @@ def main():
             apng(program, pathlib.Path(sys.argv[2]), tally, scratch)
         if jpeg_data is not None:
             jpeg(program, jpeg_data, tally, scratch)
+            fixtures = pathlib.Path(__file__).resolve().parents[3] / "tests" / "lib" / "Sable.Drawing" / "images"
+            jpeg_info(program, sorted(jpeg_data.glob("*.jpg")) + sorted(fixtures.glob("jpeg-*.jpg")), tally)
+            webp_lossy(program, jpeg_data, tally, scratch)
         if webp_data is not None:
             webp(program, webp_data, tally, scratch)
         if tiff_data is not None:
             tiff(program, tiff_data, tally, scratch)
+        if images:
+            png_info(program, images, tally, scratch)
         requests = [f"decode\t{path}\t{scratch / (path.stem + '.rgba')}" for path in images]
         for path, reply in zip(images, ask(program, requests)):
             if path.name.startswith("x"):

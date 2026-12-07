@@ -15,6 +15,13 @@ public abstract class Command {
     /// <summary>Its usage lines, printed by <c>sable &lt;Name&gt; --help</c> and on a bad argument.</summary>
     public abstract string Usage { get; }
 
+    /// <summary>
+    ///     Whether it takes <c>--deny-warnings</c> (#580): its warnings,
+    ///     any of them, then make it fail. The option is taken out of the
+    ///     arguments before <see cref="Run" /> sees them (<see cref="WarningCounter" />).
+    /// </summary>
+    public virtual bool TakesDenyWarnings => false;
+
     /// <summary>Runs it on the arguments after its name; returns the process's exit code.</summary>
     public abstract int Run(IReadOnlyList<string> arguments);
 

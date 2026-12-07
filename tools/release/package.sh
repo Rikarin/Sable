@@ -27,8 +27,11 @@
 # (sable compiles through it). ReadyToRun: compiled ahead of time where .NET
 # can, which halves a small `sable check` against JIT compiling it each run.
 #
+# On Windows it runs under Git Bash (as release.yml runs it), and the
+# toolchain's program is sable.exe.
+#
 # --rid is the .NET runtime identifier to publish for (linux-x64,
-# linux-arm64, osx-arm64, …); the host's by default. It must be one this
+# linux-arm64, osx-arm64, win-x64, …); the host's by default. It must be one this
 # machine can run, since the result warms its own cache.
 #
 # --archive also writes <file.tar.gz> holding the directory as
@@ -68,15 +71,25 @@ if [[ -z $rid ]]; then
         Linux-aarch64 | Linux-arm64) rid=linux-arm64 ;;
         Darwin-arm64) rid=osx-arm64 ;;
         Darwin-x86_64) rid=osx-x64 ;;
+        MINGW*-x86_64 | MSYS*-x86_64 | CYGWIN*-x86_64) rid=win-x64 ;;
         *) echo "$0: no .NET runtime identifier for $(uname -s) $(uname -m); pass --rid" >&2; exit 2 ;;
     esac
+fi
+
+# Git Bash's own tools (cp, tar) take its paths, not D:\... ones: tar reads
+# 'D:' as a remote host. Windows programs are given them converted back.
+if command -v cygpath >/dev/null 2>&1; then
+    output=$(cygpath -u "$output")
 fi
 
 rm -rf "$output"
 dotnet publish "$root/src/Sable.Driver" -c Release -r "$rid" --self-contained \
     -p:PublishReadyToRun=true -m:2 -o "$output" --nologo -v quiet
 
-sable="$output/sable"
+case $rid in
+    win-*) sable="$output/sable.exe" ;;
+    *) sable="$output/sable" ;;
+esac
 for profile in dev release; do
     "$sable" cache warm --profile "$profile" ${imports[@]+"${imports[@]}"} --into "$output/cache"
     for target in $targets; do
@@ -84,7 +97,8 @@ for profile in dev release; do
     done
 done
 
-version=$("$sable" --version | awk '{ print $2 }')
+# sable.exe ends its lines with \r\n.
+version=$("$sable" --version | tr -d '\r' | awk '{ print $2 }')
 echo "packaged $("$sable" --version) for $rid in $output"
 
 if [[ -n $archive ]]; then

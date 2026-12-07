@@ -10,9 +10,9 @@ public sealed class CheckCommand : PackageCommand {
     public override string Summary => "type-check the package (or a file) without generating code";
 
     public override string Usage => """
-        usage: sable check [--features <a,b>] [--no-default-features] [--all-features] [-p <package>] [--locked]
-               sable check <file.sb>
-               sable check <directory>
+        usage: sable check [--features <a,b>] [--no-default-features] [--all-features] [-p <package>] [--locked] [--deny-warnings]
+               sable check <file.sb> [--deny-warnings]
+               sable check <directory> [--deny-warnings]
 
         Without a file, checks each target of the package in this directory or the nearest
         above it: its library, its binaries, and the files under tests/ and benches/ as
@@ -20,7 +20,13 @@ public sealed class CheckCommand : PackageCommand {
         and the binaries. A file is checked alone, without the package; a directory, its
         files together, as one program: 'sable check lib/Sable.Core' checks the standard
         library's own files, read from disk, and reports their warnings.
+
+          --deny-warnings  fail (exit status 1) on any warning, as on an error: a lint's at the
+                           warn level, the compiler's, a manifest's (a lint at the error level
+                           fails without it; [lints] in the manifest sets each lint's level)
         """;
+
+    public override bool TakesDenyWarnings => true;
 
     public override int Run(IReadOnlyList<string> arguments) {
         if (arguments is [var file] && file.EndsWith(".sb", StringComparison.Ordinal)) {

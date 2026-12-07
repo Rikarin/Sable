@@ -1,0 +1,458 @@
+module Sable.Math.Sparse
+
+/// A preconditioner made from a square matrix — none, Jacobi's, block
+/// Jacobi's, IC(0), ILU(0), or their threshold forms ICT and ILUT — that
+/// writes `z ≈ A⁻¹r`.
+///
+/// An incomplete factorisation breaks down where a pivot is not above 1e-12
+/// times the matrix's own diagonal there (or its row's largest magnitude,
+/// for ILU), or the row has no diagonal: then Jacobi's is used, `kind` says
+/// `Jacobi` and `fellBack` is true, rather than a factor that divides by
+/// nothing. Every test is relative, so a matrix and that matrix times
+/// 1000 are decided alike.
+///
+/// ```sable
+/// // Kershaw's matrix: positive definite, and IC(0) breaks down on it.
+/// let kershaw = SparseMatrix<F64>(rows: 4, columns: 4, dense: [3, -2, 0, 2, -2, 3, -2, 0, 0, -2, 3, -2, 2, 0, -2, 3])
+/// let p = Preconditioner(kershaw, kind: .IncompleteCholesky)
+/// assert(p.fellBack && p.kind == .Jacobi)
+/// var z = F64[>..](repeating: 0, count: 4)
+/// p.apply([3, 6, 9, 12], into: &z)
+/// assert(z == [1, 2, 3, 4])
+/// ```
+public struct Preconditioner: Preconditioning, Sendable {
+    /// What was built, which is Jacobi where a factorisation broke down.
+    public let kind: PreconditionerKind
+
+    /// Whether a factorisation broke down and Jacobi's was built instead.
+    public let fellBack: Bool
+
+    let inverseDiagonal: F64[>..]
+
+    // The factor's rows: IC(0)'s lower triangle with its diagonal last in
+    // each row; ILU(0)'s whole pattern, L's below the diagonal (unit), U's
+    // on and above it.
+    let factorStart: Int[>..]
+    let factorColumn: Int[>..]
+    let factorValue: F64[>..]
+
+    // IC(0): the factor's diagonal. ILU(0): where each row's diagonal is.
+    let factorDiagonal: F64[>..]
+    let diagonalAt: Int[>..]
+
+    // Block Jacobi: each block's dense LU, row by row, one block after
+    // another, and the row each step swapped in.
+    let blockSize: Int
+    let blockFactor: F64[>..]
+    let blockPivot: Int[>..]
+
+    /// The preconditioner of a kind for a square matrix. `Custom` is not
+    /// one that can be built, and traps. `blockSize` is block Jacobi's;
+    /// `dropTolerance` and `fill` are ICT's and ILUT's: an entry of the
+    /// fill below `dropTolerance` times its row's 2-norm is dropped, and of
+    /// the rest a row keeps as many as the matrix's row has, plus `fill`.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(rows: 3, columns: 3, dense: [4, 1, 0, 1, 4, 1, 0, 1, 4])
+    /// // Blocks as large as the matrix: its inverse.
+    /// let exact = Preconditioner(a, kind: .BlockJacobi, blockSize: 3)
+    /// var z = F64[>..](repeating: 0, count: 3)
+    /// exact.apply([5, 6, 5], into: &z)
+    /// assert((z[0] - 1).abs() < 1e-15 && (z[1] - 1).abs() < 1e-15)
+    /// // No dropping and room for all the fill: the factor is exact too.
+    /// let full = Preconditioner(a, kind: .IncompleteCholeskyThreshold, dropTolerance: 0, fill: 3)
+    /// full.apply([5, 6, 5], into: &z)
+    /// assert((z[2] - 1).abs() < 1e-14)
+    /// ```
+    public init(_ matrix: SparseMatrix<F64>, kind: PreconditionerKind, blockSize: Int = 8, dropTolerance: F64 = 1e-3, fill: Int = 10) {
+        precondition(matrix.isSquare, "a preconditioner of a matrix of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        precondition(kind != .Custom, "a custom preconditioner is brought, not built")
+        precondition(blockSize >= 1 && dropTolerance >= 0 && fill >= 0, "a block size of \(blockSize), a drop tolerance of \(dropTolerance) and a fill of \(fill)")
+        var built = kind
+        var fell = false
+        var inverse: F64[>..] = []
+        var starts: Int[>..] = []
+        var columns: Int[>..] = []
+        var values: F64[>..] = []
+        var diagonal: F64[>..] = []
+        var at: Int[>..] = []
+        var blocks: F64[>..] = []
+        var pivots: Int[>..] = []
+        if kind == .IncompleteCholeskyThreshold {
+            if !incompleteCholeskyThreshold(matrix, dropTolerance, fill, &starts, &columns, &values, &diagonal) {
+                built = .Jacobi
+                fell = true
+            }
+        } else if kind == .IncompleteLUThreshold {
+            if !incompleteLUThreshold(matrix, dropTolerance, fill, &starts, &columns, &values, &at) {
+                built = .Jacobi
+                fell = true
+            }
+        } else if kind == .BlockJacobi {
+            if !blockFactors(matrix, blockSize, &blocks, &pivots) {
+                built = .Jacobi
+                fell = true
+            }
+        } else if kind == .IncompleteCholesky {
+            if !incompleteCholesky(matrix, &starts, &columns, &values, &diagonal) {
+                built = .Jacobi
+                fell = true
+            }
+        } else if kind == .IncompleteLU {
+            if !incompleteLU(matrix, &starts, &columns, &values, &at) {
+                built = .Jacobi
+                fell = true
+            }
+        }
+
+        if built == .Jacobi {
+            inverse = invertedDiagonal(matrix)
+        }
+
+        self.kind = built
+        fellBack = fell
+        inverseDiagonal = inverse
+        factorStart = starts
+        factorColumn = columns
+        factorValue = values
+        factorDiagonal = diagonal
+        diagonalAt = at
+        self.blockSize = blockSize
+        blockFactor = blocks
+        blockPivot = pivots
+    }
+
+    /// Writes the preconditioned residual into `z`.
+    public fn apply(_ r: F64[:], into z: inout F64[:]) {
+        precondition(r.count == z.count, "a residual of \(r.count) into \(z.count)")
+        for i in 0..<r.count {
+            z[i] = r[i]
+        }
+
+        apply(&z)
+    }
+
+    /// Preconditions the residual where it is: the same bits as `apply`
+    /// into another vector.
+    ///
+    /// ```sable
+    /// let p = Preconditioner(SparseMatrix<F64>(diagonal: [2, 4]), kind: .Jacobi)
+    /// var r: F64[>..] = [1, 1]
+    /// p.apply(&r)
+    /// assert(r == [0.5, 0.25])
+    /// ```
+    public fn apply(_ v: inout F64[:]) {
+        if kind == .Jacobi {
+            precondition(v.count == inverseDiagonal.count, "a residual of \(v.count) for \(inverseDiagonal.count) rows")
+            for row in 0..<v.count {
+                v[row] = v[row] * inverseDiagonal[row]
+            }
+        } else if kind == .IncompleteCholesky {
+            precondition(v.count == factorDiagonal.count, "a residual of \(v.count) for \(factorDiagonal.count) rows")
+            substituteCholesky(&v)
+        } else if kind == .IncompleteCholeskyThreshold {
+            precondition(v.count == factorDiagonal.count, "a residual of \(v.count) for \(factorDiagonal.count) rows")
+            substituteUpper(&v)
+        } else if kind == .BlockJacobi {
+            precondition(v.count == blockPivot.count, "a residual of \(v.count) for \(blockPivot.count) rows")
+            substituteBlocks(&v)
+        } else if kind == .IncompleteLU || kind == .IncompleteLUThreshold {
+            precondition(v.count == diagonalAt.count, "a residual of \(v.count) for \(diagonalAt.count) rows")
+            substituteLU(&v)
+        }
+    }
+
+    // L·Lᵀ·z = r: forward through L's rows, back through its columns.
+    fn substituteCholesky(_ z: inout F64[:]) {
+        let size = factorDiagonal.count
+        for row in 0..<size {
+            var sum = z[row]
+            var index = factorStart[row]
+            let end = factorStart[row + 1] - 1
+            while index < end {
+                sum = sum - factorValue[index] * z[factorColumn[index]]
+                index += 1
+            }
+
+            z[row] = sum / factorDiagonal[row]
+        }
+
+        var row = size - 1
+        while row >= 0 {
+            let scaled = z[row] / factorDiagonal[row]
+            z[row] = scaled
+            var index = factorStart[row]
+            let end = factorStart[row + 1] - 1
+            while index < end {
+                z[factorColumn[index]] = z[factorColumn[index]] - factorValue[index] * scaled
+                index += 1
+            }
+
+            row -= 1
+        }
+    }
+
+    // Uᵀ·D⁻¹·U·z = r, U's rows with their diagonal first: forward through
+    // Uᵀ by scattering U's rows, D, then back through U's rows.
+    fn substituteUpper(_ z: inout F64[:]) {
+        let size = factorDiagonal.count
+        for row in 0..<size {
+            let pivot = factorDiagonal[row]
+            let y = z[row] / pivot
+            z[row] = y
+            for index in (factorStart[row] + 1)..<factorStart[row + 1] {
+                z[factorColumn[index]] = z[factorColumn[index]] - factorValue[index] * y
+            }
+        }
+
+        for row in 0..<size {
+            z[row] = z[row] * factorDiagonal[row]
+        }
+
+        var row = size - 1
+        while row >= 0 {
+            var sum = z[row]
+            for index in (factorStart[row] + 1)..<factorStart[row + 1] {
+                sum = sum - factorValue[index] * z[factorColumn[index]]
+            }
+
+            z[row] = sum / factorDiagonal[row]
+            row -= 1
+        }
+    }
+
+    // Each block's P·L·U solved in place.
+    fn substituteBlocks(_ z: inout F64[:]) {
+        let size = blockPivot.count
+        var first = 0
+        var at = 0
+        while first < size {
+            let end = first + blockSize < size ? first + blockSize : size
+            let b = end - first
+            for k in 0..<b {
+                let swapWith = blockPivot[first + k]
+                if swapWith != k {
+                    let swap = z[first + k]
+                    z[first + k] = z[first + swapWith]
+                    z[first + swapWith] = swap
+                }
+            }
+
+            for i in 1..<b {
+                var sum = z[first + i]
+                for j in 0..<i {
+                    sum = sum - blockFactor[at + i * b + j] * z[first + j]
+                }
+
+                z[first + i] = sum
+            }
+
+            var i = b - 1
+            while i >= 0 {
+                var sum = z[first + i]
+                for j in (i + 1)..<b {
+                    sum = sum - blockFactor[at + i * b + j] * z[first + j]
+                }
+
+                z[first + i] = sum / blockFactor[at + i * b + i]
+                i -= 1
+            }
+
+            at += b * b
+            first = end
+        }
+    }
+
+    // L·U·z = r: L unit lower, U upper with its diagonal.
+    fn substituteLU(_ z: inout F64[:]) {
+        let size = diagonalAt.count
+        for row in 0..<size {
+            var sum = z[row]
+            var index = factorStart[row]
+            let end = diagonalAt[row]
+            while index < end {
+                sum = sum - factorValue[index] * z[factorColumn[index]]
+                index += 1
+            }
+
+            z[row] = sum
+        }
+
+        var row = size - 1
+        while row >= 0 {
+            var sum = z[row]
+            var index = diagonalAt[row] + 1
+            let end = factorStart[row + 1]
+            while index < end {
+                sum = sum - factorValue[index] * z[factorColumn[index]]
+                index += 1
+            }
+
+            z[row] = sum / factorValue[diagonalAt[row]]
+            row -= 1
+        }
+    }
+}
+
+let relativeEpsilon = 1e-12
+
+fn invertedDiagonal(_ matrix: SparseMatrix<F64>) -> F64[>..] {
+    var inverse = zeros(matrix.rowCount)
+    for row in 0..<matrix.rowCount {
+        let diagonal = matrix.diagonal(row)
+        let magnitude = matrix.rowMagnitude(row)
+        inverse[row] = diagonal.abs() > relativeEpsilon * magnitude ? 1 / diagonal : 1
+    }
+
+    return inverse
+}
+
+// IC(0) on the lower triangle's pattern, row by row; false where it breaks
+// down.
+fn incompleteCholesky(_ matrix: SparseMatrix<F64>, _ starts: inout Int[>..], _ columns: inout Int[>..], _ values: inout F64[>..], _ diagonal: inout F64[>..]) -> Bool {
+    let size = matrix.rowCount
+    // The lower triangle counted first, so its arrays are made to size.
+    let rowStart = matrix.rowStart
+    let columnIndex = matrix.columnIndex
+    starts = Int[>..](repeating: 0, count: size + 1)
+    for row in 0..<size {
+        var kept = 0
+        for index in rowStart[row]..<rowStart[row + 1] {
+            if columnIndex[index] <= row {
+                kept += 1
+            }
+        }
+
+        starts[row + 1] = starts[row] + kept
+    }
+
+    columns = Int[>..](repeating: 0, count: starts[size])
+    values = zeros(starts[size])
+    var written = 0
+    for row in 0..<size {
+        for index in rowStart[row]..<rowStart[row + 1] {
+            if columnIndex[index] <= row {
+                columns[written] = columnIndex[index]
+                values[written] = matrix.value[index]
+                written += 1
+            }
+        }
+    }
+
+    diagonal = zeros(size)
+    var accumulator = zeros(size)
+    for row in 0..<size {
+        let first = starts[row]
+        let end = starts[row + 1]
+        for index in first..<end {
+            accumulator[columns[index]] = values[index]
+        }
+
+        // A row with no diagonal has nothing to measure its pivot by: a
+        // breakdown, and an empty row is one.
+        let original = end > first && columns[end - 1] == row ? values[end - 1] : 0.0
+        var index = first
+        while index < end && columns[index] < row {
+            let column = columns[index]
+            let scaled = accumulator[column] / diagonal[column]
+            accumulator[column] = scaled
+            for later in (index + 1)..<end {
+                let target = columns[later]
+                // The row's own diagonal is the last column, and what it is
+                // owed is the factor entry just made, not the matrix's.
+                if target == row {
+                    accumulator[target] = accumulator[target] - scaled * scaled
+                    continue
+                }
+
+                let found = findIn(columns, starts[target], starts[target + 1], column)
+                if found >= 0 {
+                    accumulator[target] = accumulator[target] - scaled * values[found]
+                }
+            }
+
+            index += 1
+        }
+
+        let pivot = accumulator[row]
+        if !(pivot > relativeEpsilon * original) {
+            return false
+        }
+
+        let root = pivot.squareRoot()
+        diagonal[row] = root
+        accumulator[row] = root
+        for at in first..<end {
+            values[at] = accumulator[columns[at]]
+            accumulator[columns[at]] = 0
+        }
+    }
+
+    return true
+}
+
+// ILU(0) on the matrix's pattern (Saad's IKJ order); false where a pivot is
+// missing or too small.
+fn incompleteLU(_ matrix: SparseMatrix<F64>, _ starts: inout Int[>..], _ columns: inout Int[>..], _ values: inout F64[>..], _ diagonalAt: inout Int[>..]) -> Bool {
+    let size = matrix.rowCount
+    starts = matrix.rowStart
+    columns = matrix.columnIndex
+    values = matrix.value
+    diagonalAt = Int[>..](repeating: -1, count: size)
+    var position = Int[>..](repeating: -1, count: size)
+    for row in 0..<size {
+        let first = starts[row]
+        let end = starts[row + 1]
+        for index in first..<end {
+            position[columns[index]] = index
+        }
+
+        var index = first
+        while index < end && columns[index] < row {
+            let k = columns[index]
+            let factor = values[index] / values[diagonalAt[k]]
+            values[index] = factor
+            for kj in (diagonalAt[k] + 1)..<starts[k + 1] {
+                let at = position[columns[kj]]
+                if at >= 0 {
+                    values[at] = values[at] - factor * values[kj]
+                }
+            }
+
+            index += 1
+        }
+
+        for at in first..<end {
+            position[columns[at]] = -1
+        }
+
+        let magnitude = matrix.rowMagnitude(row)
+        if index == end || columns[index] != row || !(values[index].abs() > relativeEpsilon * magnitude) {
+            return false
+        }
+
+        diagonalAt[row] = index
+    }
+
+    return true
+}
+
+fn findIn(_ columns: Int[:], _ first: Int, _ end: Int, _ column: Int) -> Int {
+    var low = first
+    var high = end
+    while low < high {
+        let middle = low + (high - low) / 2
+        let here = columns[middle]
+        if here == column {
+            return middle
+        }
+
+        if here < column {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+
+    return -1
+}

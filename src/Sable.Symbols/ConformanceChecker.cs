@@ -102,6 +102,12 @@ internal static class ConformanceChecker {
             Report(diagnostics, ErrorCode.ERR_DeclaredSendableIsNot, type, notSendable);
         }
 
+        // AnyObject, likewise: only a class or an actor is one (#578).
+        if (type.TypeKind is not (TypeKind.Class or TypeKind.Actor or TypeKind.Protocol)
+            && type.BaseTypes.Any(static b => !b.IsError && ClassBound.Refines(b))) {
+            Report(diagnostics, ErrorCode.ERR_DoesNotConform, type, $"'{type.Name}' cannot be AnyObject: only a class or an actor is an object");
+        }
+
         // PlainData, likewise: what it asks is the type's layout.
         if (type.BaseTypes.Any(static b => !b.IsError && PlainData.Refines(b))
             && PlainData.WhyNotAsDeclared(type) is { } notPlain) {

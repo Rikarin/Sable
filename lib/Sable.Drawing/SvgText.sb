@@ -1,0 +1,1142 @@
+module Sable.Drawing
+
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Text
+
+// A text's layout, as usvg's (text/layout.rs): each chunk's clusters
+// spaced (letter-spacing, word-spacing, textLength), put in place (x, y,
+// dx, dy, rotate, text-anchor; along a textPath; vertical), each span
+// moved to its baseline and drawn with its decorations. The text's
+// bounding box is its clusters' (advance by ascent and descent), not its
+// glyphs' outlines.
+
+/// Glyphs of a span drawn as one run: in its own space, which `transform`
+/// takes to the text's user space.
+struct SvgPlacedRun {
+    var run: GlyphRun
+    var transform: Matrix3x2
+}
+
+/// A span laid out: its style, its runs and outline, and its lines.
+struct SvgLaidSpan {
+    var style: SvgStyle
+    var visible: Bool
+    var runs: SvgPlacedRun[>..]
+
+    /// Its glyphs' outlines, in the text's user space.
+    var path: Path2D
+
+    /// Underline, overline and line-through, as paths, and the styles
+    /// they are filled and stroked with.
+    var lines: Path2D?[3] = [none, none, none]
+    var lineStyles: SvgStyle[>..] = []
+    var lineStyleOf: Int[3] = [-1, -1, -1]
+}
+
+/// A text laid out: its spans, its bounding box, and whether drawn
+/// without anti-aliasing (`text-rendering: optimizeSpeed`).
+struct SvgTextLayout {
+    var spans: SvgLaidSpan[>..]
+    var box: RectF
+    var crisp: Bool
+}
+
+/// A decoration's run of clusters: as wide as their advances, where the
+/// first is.
+struct SvgDecorationSpan {
+    var width: F32
+    var transform: Matrix3x2
+}
+
+/// A point on a path and the angle of its normal, in degrees.
+struct SvgPathNormal {
+    var x: F32
+    var y: F32
+    var angle: F32
+}
+
+/// The bounds of the points, none for none.
+fn boundsOf(_ points: PointF[>..]) -> RectF? {
+    if points.isEmpty {
+        return none
+    }
+
+    var minX = points[0].x
+    var minY = points[0].y
+    var maxX = minX
+    var maxY = minY
+    for p in points {
+        minX = minX.minimum(p.x)
+        minY = minY.minimum(p.y)
+        maxX = maxX.maximum(p.x)
+        maxY = maxY.maximum(p.y)
+    }
+
+    return RectF(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+}
+
+/// The corners of the rectangle, transformed.
+fn cornersOf(_ r: RectF, _ m: Matrix3x2) -> PointF[>..] {
+    var found: PointF[>..] = []
+    for p in [PointF(x: r.x, y: r.y), PointF(x: r.x + r.width, y: r.y), PointF(x: r.x + r.width, y: r.y + r.height), PointF(x: r.x, y: r.y + r.height)] {
+        let v = m.transformPosition(Vector2(p.x, p.y))
+        found.append(PointF(x: v.x, y: v.y))
+    }
+
+    return found
+}
+
+/// The union of two boxes, either possibly none.
+fn unionOf(_ a: RectF?, _ b: RectF?) -> RectF? {
+    guard let x = a else { return b }
+    guard let y = b else { return a }
+    return x.union(y)
+}
+
+/// How far a chunk moves for its anchor.
+fn anchorOffset(_ anchor: Int, _ width: F32) -> F32 {
+    return anchor == 1 ? -width / 2 : (anchor == 2 ? -width : 0)
+}
+
+extension SvgRender {
+    /// The `<text>` laid out in its user space; none where it has nothing
+    /// to draw (no font, no characters).
+    fn layoutText(_ index: Int, _ style: SvgStyle) -> SvgTextLayout? {
+        var styles: SvgStyle[>..] = []
+        let items = textItems(index, style, &styles)
+        let total = charCount(items, 0)
+        let positions = textPositions(items, styles, total)
+        let rotations = textRotations(items, total)
+        var fonts = SvgTextFonts()
+        let chunks = textChunks(items, styles, positions, &fonts)
+        var vertical = false
+        if let mode = findInherited(index, "writing-mode") {
+            vertical = mode == "tb" || mode == "tb-rl" || mode == "vertical-rl" || mode == "vertical-lr"
+        }
+
+        let crisp = findInherited(index, "text-rendering") == "optimizeSpeed"
+        var spans: SvgLaidSpan[>..] = []
+        var charOffset = 0
+        var lastX: F32 = 0
+        var lastY: F32 = 0
+        var box: RectF? = none
+        for chunk in chunks {
+            var x: F32 = 0
+            var y: F32 = 0
+            if chunk.flow == none {
+                x = chunk.x ?? lastX
+                y = chunk.y ?? lastY
+            }
+
+            let glyphs = chunkGlyphs(chunk, &fonts)
+            var clusters = chunkClusters(chunk, glyphs, fonts)
+            if clusters.isEmpty {
+                charOffset += chunk.scalars
+                continue
+            }
+
+            // Each byte's scalar's index in the chunk.
+            var scalarAt: Int[>..] = []
+            var n = 0
+            var b = 0
+            while b < chunk.bytes.count {
+                let (_, length) = decodeUtf8(chunk.bytes, b)
+                for _ in 0..<length {
+                    scalarAt.append(n)
+                }
+
+                b += length
+                n += 1
+            }
+
+            if vertical {
+                applyWritingMode(&clusters)
+            }
+
+            applyLetterSpacing(chunk, &clusters)
+            applyWordSpacing(chunk, &clusters)
+            applyLengthAdjust(chunk, &clusters)
+            var position = (F32(0), F32(0))
+            if let flow = chunk.flow {
+                position = placeOnPath(chunk, flow, charOffset, scalarAt, positions, rotations, vertical, fonts, &clusters)
+            } else {
+                position = placeInLine(chunk, charOffset, scalarAt, positions, rotations, vertical, &clusters)
+            }
+
+            var textTs = Matrix3x2.identity
+            if vertical && chunk.flow == none {
+                textTs = preRotateAt(textTs, 90, x, y)
+            }
+
+            for span in chunk.spans {
+                if span.font < 0 {
+                    continue
+                }
+
+                let face = fonts.faces[span.font]
+                let size = span.style.fontSize
+                let decorationSpans = decorationSpansOf(span, clusters)
+                var spanTs = preTranslate(textTs, x, y)
+                if chunk.flow == none {
+                    // The span moved, not its clusters, which may be rotated.
+                    spanTs = preTranslate(spanTs, 0, baselineOf(span, face, vertical))
+                }
+
+                var laid = SvgLaidSpan(style: span.style, visible: span.visible, runs: [], path: Path2D())
+                laid.style.fillRule = .NonZero
+                laid.lineStyles = span.decorationStyles
+                laid.lineStyleOf = span.decorations
+                let offsets: F32[3] = [
+                    vertical ? face.heightAt(size) / 2 : -F32(face.underlinePosition) * face.scale(size),
+                    vertical ? -face.heightAt(size) / 2 : -face.ascentAt(size),
+                    vertical ? 0 : -F32(face.lineThrough) * face.scale(size),
+                ]
+                for d in 0..<3 {
+                    if span.decorations[d] < 0 {
+                        continue
+                    }
+
+                    if let path = decorationPath(offsets[d], face, size, decorationSpans, spanTs) {
+                        box = unionOf(box, path.bounds)
+                        laid.lines[d] = path
+                    }
+                }
+
+                if let spanBox = placeSpan(span, clusters, glyphs, fonts, spanTs, chunk.bytes, &laid) {
+                    box = unionOf(box, spanBox)
+                    spans.append(laid)
+                }
+            }
+
+            charOffset += chunk.scalars
+            if vertical && chunk.flow == none {
+                position = (position.1, position.0)
+            }
+
+            lastX = x + position.0
+            lastY = y + position.1
+        }
+
+        guard let found = box else { return none }
+        if !(found.width > 0) || !(found.height > 0) {
+            return none
+        }
+
+        return SvgTextLayout(spans: spans, box: found, crisp: crisp)
+    }
+
+    /// Sets clusters upright or turned for vertical text, as the
+    /// characters' Vertical_Orientation says.
+    fn applyWritingMode(_ clusters: inout SvgCluster[>..]) {
+        for i in 0..<clusters.count {
+            let c = clusters[i]
+            if isUpright(c.code) {
+                var ts = preTranslate(Matrix3x2.identity, 0, (c.ascent + c.descent) / 2)
+                ts = preRotateAt(ts, -90, c.width / 2, -(c.ascent + c.descent) / 2)
+                clusters[i].pathTransform = ts
+                clusters[i].ascent = c.width / 2
+                clusters[i].descent = -c.width / 2
+            } else {
+                clusters[i].transform = preTranslate(c.transform, 0, (c.ascent + c.descent) / 2)
+            }
+        }
+    }
+
+    /// Adds `letter-spacing` to the clusters of scripts that space letters,
+    /// but the last; a cluster it makes no wider than nothing is cleared.
+    fn applyLetterSpacing(_ chunk: SvgTextChunk, _ clusters: inout SvgCluster[>..]) {
+        var spaced = false
+        for s in chunk.spans {
+            if !nearZero(s.letterSpacing) {
+                spaced = true
+            }
+        }
+
+        if !spaced {
+            return
+        }
+
+        for i in 0..<clusters.count {
+            if !spacesLetters(clusters[i].code) {
+                continue
+            }
+
+            guard let span = spanAt(chunk, clusters[i].byteIndex) else { continue }
+            if i != clusters.count - 1 {
+                clusters[i].advance += span.letterSpacing
+            }
+
+            if !(clusters[i].advance > 0) || !clusters[i].advance.isFinite {
+                clusters[i].width = 0
+                clusters[i].advance = 0
+                clusters[i].count = 0
+            }
+        }
+    }
+
+    /// Adds `word-spacing` to the word separators.
+    fn applyWordSpacing(_ chunk: SvgTextChunk, _ clusters: inout SvgCluster[>..]) {
+        var spaced = false
+        for s in chunk.spans {
+            if !nearZero(s.wordSpacing) {
+                spaced = true
+            }
+        }
+
+        if !spaced {
+            return
+        }
+
+        for i in 0..<clusters.count {
+            if separatesWords(clusters[i].code) {
+                if let span = spanAt(chunk, clusters[i].byteIndex) {
+                    clusters[i].advance += span.wordSpacing
+                }
+            }
+        }
+    }
+
+    /// Fits each span with a `textLength` to it: the space between its
+    /// clusters, or (`spacingAndGlyphs`) them scaled.
+    fn applyLengthAdjust(_ chunk: SvgTextChunk, _ clusters: inout SvgCluster[>..]) {
+        var firstOf: [Int: Int] = [:]
+        for i in 0..<clusters.count {
+            if firstOf[clusters[i].byteIndex] == none {
+                firstOf[clusters[i].byteIndex] = i
+            }
+        }
+
+        for span in chunk.spans {
+            guard let target = span.textLength else { continue }
+            var indexes: Int[>..] = []
+            var seen: [Int: Bool] = [:]
+            for b in span.start..<span.end {
+                if let i = firstOf[b] {
+                    if seen[i] == none {
+                        seen[i] = true
+                        indexes.append(i)
+                    }
+                }
+            }
+
+            if indexes.isEmpty {
+                continue
+            }
+
+            indexes.sort()
+            var width: F32 = 0
+            for i in indexes {
+                width += clusters[i].width
+            }
+
+            if !span.spacingAndGlyphs {
+                let factor = indexes.count > 1 ? (target - width) / F32(indexes.count - 1) : 0
+                for i in indexes {
+                    clusters[i].advance = clusters[i].width + factor
+                    clusters[i].lengthSpacing = factor
+                }
+            } else {
+                let factor = target / width
+                if !(factor >= 0.001) {
+                    continue
+                }
+
+                for i in indexes {
+                    clusters[i].transform = preScale(clusters[i].transform, factor, 1)
+                    if chunk.flow != none {
+                        clusters[i].advance *= factor
+                        clusters[i].width *= factor
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each cluster's `dx` and `dy` summed in logical order (which a
+    /// right-to-left run reverses), and that order.
+    fn relativeShifts(_ chunk: SvgTextChunk, _ offset: Int, _ scalarAt: Int[>..], _ positions: SvgCharPosition[>..], _ clusters: SvgCluster[>..]) -> (Vector2[>..], Int[>..]) {
+        var order: Int[>..] = []
+        for i in 0..<clusters.count {
+            order.append(i)
+        }
+
+        order.sort { clusters[$0].byteIndex < clusters[$1].byteIndex }
+        var shifts: Vector2[>..] = []
+        for _ in 0..<clusters.count {
+            shifts.append(Vector2(0, 0))
+        }
+
+        var sx: F32 = 0
+        var sy: F32 = 0
+        for i in order {
+            let cp = offset + scalarAt[clusters[i].byteIndex]
+            if cp < positions.count {
+                sx += positions[cp].dx ?? 0
+                sy += positions[cp].dy ?? 0
+            }
+
+            shifts[i] = Vector2(sx, sy)
+        }
+
+        return (shifts, order)
+    }
+
+    /// Puts the chunk's clusters on a line from its start: anchored, moved
+    /// by `dx` and `dy`, rotated. The end of the line.
+    fn placeInLine(_ chunk: SvgTextChunk, _ offset: Int, _ scalarAt: Int[>..], _ positions: SvgCharPosition[>..], _ rotations: F32[>..], _ vertical: Bool, _ clusters: inout SvgCluster[>..]) -> (F32, F32) {
+        var (shifts, order) = relativeShifts(chunk, offset, scalarAt, positions, clusters)
+        let first = order[0]
+        let last = order[order.count - 1]
+        if vertical {
+            for i in 0..<shifts.count {
+                shifts[i] = Vector2(shifts[i].y, -shifts[i].x)
+            }
+        }
+
+        for i in 1..<clusters.count {
+            if shifts[i] != shifts[i - 1] {
+                clusters[i].relativeShift = true
+            }
+        }
+
+        var left = F32.infinity
+        var right = -F32.infinity
+        var advance: F32 = 0
+        for i in 0..<clusters.count {
+            let start = advance + shifts[i].x
+            let end = start + clusters[i].advance - clusters[i].lengthSpacing
+            left = left.minimum(start).minimum(end)
+            right = right.maximum(start).maximum(end)
+            advance += clusters[i].advance
+        }
+
+        var x = shifts[first].x - left + anchorOffset(chunk.anchor, right - left)
+        for i in 0..<clusters.count {
+            let cp = offset + scalarAt[clusters[i].byteIndex]
+            clusters[i].transform = preTranslate(clusters[i].transform, x + shifts[i].x, shifts[i].y)
+            if cp < rotations.count && !nearZero(rotations[cp]) {
+                clusters[i].transform = preRotate(clusters[i].transform, rotations[cp])
+                clusters[i].relativeShift = true
+            }
+
+            x += clusters[i].advance
+        }
+
+        return (x + shifts[last].x, shifts[last].y)
+    }
+
+    /// Puts the chunk's clusters along its path: each turned to the path's
+    /// normal at its middle, those past the path's ends hidden. The last
+    /// place.
+    fn placeOnPath(_ chunk: SvgTextChunk, _ flow: SvgTextFlow, _ offset: Int, _ scalarAt: Int[>..], _ positions: SvgCharPosition[>..], _ rotations: F32[>..], _ vertical: Bool, _ fonts: SvgTextFonts, _ clusters: inout SvgCluster[>..]) -> (F32, F32) {
+        let (shifts, _) = relativeShifts(chunk, offset, scalarAt, positions, clusters)
+        let chunkOffset = vertical ? (chunk.y ?? 0) : (chunk.x ?? 0)
+        var length: F32 = 0
+        for c in clusters {
+            length += c.advance
+        }
+
+        let start = chunkOffset + flow.startOffset + anchorOffset(chunk.anchor, length)
+        let normals = pathNormals(clusters, shifts, flow.path, start)
+        var lastX: F32 = 0
+        var lastY: F32 = 0
+        for i in 0..<clusters.count {
+            guard let normal = normals[i] else {
+                clusters[i].visible = false
+                continue
+            }
+
+            clusters[i].relativeShift = true
+            let original = clusters[i].transform
+            let half = clusters[i].width / 2
+            var t = preTranslate(Matrix3x2.identity, normal.x - half, normal.y)
+            t = preRotateAt(t, normal.angle, half, 0)
+            let cp = offset + scalarAt[clusters[i].byteIndex]
+            var shift: F32 = 0
+            if let span = spanAt(chunk, clusters[i].byteIndex) {
+                if span.font >= 0 {
+                    shift = -baselineOf(span, fonts.faces[span.font], vertical)
+                }
+            }
+
+            let dy = shifts[i].y
+            if !nearZero(dy) || !nearZero(shift) {
+                t = preTranslate(t, 0, dy - shift)
+            }
+
+            if cp < rotations.count && !nearZero(rotations[cp]) {
+                t = preRotate(t, rotations[cp])
+            }
+
+            clusters[i].transform = original * t
+            lastX = normal.x + clusters[i].advance
+            lastY = normal.y
+        }
+
+        return (lastX, lastY)
+    }
+
+    /// How far down a span's baseline is moved: by its `baseline-shift`
+    /// and, horizontally, by its alignment or dominant baseline.
+    fn baselineOf(_ span: SvgTextSpanStyle, _ face: SvgFontFace, _ vertical: Bool) -> F32 {
+        let size = span.style.fontSize
+        var shift: F32 = 0
+        var k = span.baselineShift.count - 1
+        while k >= 0 {
+            match span.baselineShift[k] {
+                case .Baseline      => { }
+                case .Subscript     => { shift -= F32(face.subscriptOffset) * face.scale(size) }
+                case .Superscript   => { shift += F32(face.superscriptOffset) * face.scale(size) }
+                case .Number(let n) => { shift += n }
+            }
+
+            k -= 1
+        }
+
+        var result = -shift
+        if !vertical {
+            if span.alignmentBaseline == "auto" || span.alignmentBaseline == "baseline" {
+                result += face.dominantShift(span.dominantBaseline, size)
+            } else {
+                result += face.alignmentShift(span.alignmentBaseline, size)
+            }
+        }
+
+        return result
+    }
+
+    /// The runs of the span's clusters a decoration is drawn under: broken
+    /// where a cluster is moved on its own.
+    fn decorationSpansOf(_ span: SvgTextSpanStyle, _ clusters: SvgCluster[>..]) -> SvgDecorationSpan[>..] {
+        var found: SvgDecorationSpan[>..] = []
+        var started = false
+        var width: F32 = 0
+        var transform = Matrix3x2.identity
+        for c in clusters {
+            if c.byteIndex >= span.start && c.byteIndex < span.end {
+                if started && c.relativeShift {
+                    started = false
+                    found.append(SvgDecorationSpan(width: width, transform: transform))
+                }
+
+                if !started {
+                    width = c.advance
+                    started = true
+                    transform = c.transform
+                } else {
+                    width += c.advance
+                }
+            } else if started {
+                found.append(SvgDecorationSpan(width: width, transform: transform))
+                started = false
+            }
+        }
+
+        if started {
+            found.append(SvgDecorationSpan(width: width, transform: transform))
+        }
+
+        return found
+    }
+
+    /// A decoration's rectangles, as thick as the font's underline, `dy`
+    /// below the baseline; none where there are none.
+    fn decorationPath(_ dy: F32, _ face: SvgFontFace, _ size: F32, _ spans: SvgDecorationSpan[>..], _ spanTs: Matrix3x2) -> Path2D? {
+        let thickness = F32(face.underlineThickness) * face.scale(size)
+        var path = Path2D()
+        for s in spans {
+            if !(s.width > 0) || !(thickness > 0) {
+                continue
+            }
+
+            let rect = Path2D.rect(RectF(x: 0, y: -thickness / 2, width: s.width, height: thickness))
+            path.append(rect.transformed(by: preTranslate(s.transform, 0, dy) * spanTs))
+        }
+
+        return path.isEmpty ? none : path
+    }
+
+    /// The span's runs and outline, into `laid`, and its box: that of all
+    /// the chunk's clusters shown (as usvg has it), each its advance wide
+    /// (1 where it has none) and its font's height tall.
+    fn placeSpan(_ span: SvgTextSpanStyle, _ clusters: SvgCluster[>..], _ glyphs: SvgShapedGlyph[>..], _ fonts: SvgTextFonts, _ spanTs: Matrix3x2, _ bytes: U8[>..], _ laid: inout SvgLaidSpan) -> RectF? {
+        var corners: PointF[>..] = []
+        var current: SvgPlacedRun? = none
+        var currentGlyphs: ShapedGlyph[>..] = []
+        var currentFont = -1
+        var currentLow = 0
+        var currentHigh = 0
+        var expected: F32 = 0
+        var scale: F32 = 0
+        for c in clusters {
+            if !c.visible {
+                continue
+            }
+
+            var advance = c.advance
+            if advance <= 0 {
+                advance = 1
+            }
+
+            if c.height > 0 {
+                if let r = boundsOf(cornersOf(RectF(x: 0, y: -c.ascent, width: advance, height: c.height), c.fullTransform)) {
+                    corners.append(contentsOf: cornersOf(r, spanTs))
+                }
+            }
+
+            if c.byteIndex < span.start || c.byteIndex >= span.end || c.count == 0 {
+                continue
+            }
+
+            let m = c.fullTransform * spanTs
+            var mixed = false
+            for k in 1..<c.count {
+                if glyphs[c.first + k].font != glyphs[c.first].font {
+                    mixed = true
+                }
+            }
+
+            var pen = 0
+            for k in 0..<c.count {
+                let g = glyphs[c.first + k]
+                let face = fonts.faces[g.font]
+                let s = face.scale(c.size)
+                let high = (c.byteIndex + g.clusterLength).max(c.byteIndex + 1)
+                // Joined to the run before where it carries on from it.
+                var joins = false
+                if let run = current {
+                    joins = !mixed && isTranslation(m) && run.transform.isIdentity && currentFont == g.font && scale == s
+                        && (run.run.origin.x + expected - (m.m31 + F32(pen) * s)).abs() < 0.001 && run.run.origin.y == m.m32
+                }
+
+                if !joins || mixed {
+                    if let run = current {
+                        finishRun(run, currentGlyphs, currentLow, currentHigh, bytes, &laid)
+                    }
+
+                    if isTranslation(m) {
+                        current = SvgPlacedRun(run: GlyphRun(text: "", glyphs: [], font: face.font, size: c.size, origin: PointF(x: m.m31 + F32(pen) * s, y: m.m32)), transform: Matrix3x2.identity)
+                    } else {
+                        current = SvgPlacedRun(run: GlyphRun(text: "", glyphs: [], font: face.font, size: c.size, origin: PointF(x: F32(pen) * s, y: 0)), transform: m)
+                    }
+
+                    currentGlyphs = []
+                    currentFont = g.font
+                    currentLow = c.byteIndex
+                    currentHigh = high
+                    expected = 0
+                    scale = s
+                }
+
+                currentGlyphs.append(ShapedGlyph(glyph: g.id, cluster: c.byteIndex, xAdvance: g.width, yAdvance: 0, xOffset: g.dx, yOffset: g.dy))
+                currentLow = currentLow.min(c.byteIndex)
+                currentHigh = currentHigh.max(high)
+                expected += F32(g.width) * s
+                pen += g.width
+                if !isTranslation(m) || mixed {
+                    if let run = current {
+                        finishRun(run, currentGlyphs, currentLow, currentHigh, bytes, &laid)
+                    }
+
+                    current = none
+                }
+            }
+        }
+
+        if let run = current {
+            finishRun(run, currentGlyphs, currentLow, currentHigh, bytes, &laid)
+        }
+
+        return boundsOf(corners)
+    }
+
+    /// Adds the run, its text the bytes its glyphs are of, to the span.
+    fn finishRun(_ placed: SvgPlacedRun, _ glyphs: ShapedGlyph[>..], _ low: Int, _ high: Int, _ bytes: U8[>..], _ laid: inout SvgLaidSpan) {
+        if glyphs.isEmpty {
+            return
+        }
+
+        let end = high.min(bytes.count)
+        var moved = glyphs
+        for k in 0..<moved.count {
+            moved[k].cluster -= low
+        }
+
+        var p = placed
+        p.run = GlyphRun(text: String.fromUtf8Lossy(bytes[low..<end].toArray()), glyphs: moved, font: placed.run.font, size: placed.run.size, origin: placed.run.origin)
+        let path = p.run.path
+        laid.path.append(p.transform.isIdentity ? path : path.transformed(by: p.transform))
+        laid.runs.append(p)
+    }
+
+    /// Where along the path each cluster's middle is, and the path's
+    /// normal there; none for one before or past the path.
+    fn pathNormals(_ clusters: SvgCluster[>..], _ shifts: Vector2[>..], _ path: Path2D, _ start: F32) -> SvgPathNormal?[>..] {
+        var offsets: F64[>..] = []
+        var normals: SvgPathNormal?[>..] = []
+        var advance = start
+        for i in 0..<clusters.count {
+            let offset = advance + shifts[i].x + clusters[i].width / 2
+            if offset < 0 {
+                normals.append(none)
+            }
+
+            offsets.append(F64(offset))
+            advance += clusters[i].advance
+        }
+
+        // kurbo's accuracy, finer where the text is scaled up.
+        let m = ctm
+        let sx = (m.m11 * m.m11 + m.m21 * m.m21).squareRoot()
+        let sy = (m.m12 * m.m12 + m.m22 * m.m22).squareRoot()
+        let accuracy = 0.5 / F64((sx * sy).squareRoot().maximum(1))
+        var length: F64 = 0
+        for curve in pathCubics(path) {
+            if normals.count >= offsets.count {
+                break
+            }
+
+            let curveLength = cubicLength(curve, accuracy)
+            var k = normals.count
+            while k < offsets.count {
+                let o = offsets[k]
+                if o >= length && o <= length + curveLength {
+                    let t = cubicAtLength(curve, o - length, accuracy).clamped(to: 0...1)
+                    let p = cubicPoint(curve, t)
+                    let d = cubicDerivative(curve, t)
+                    let angle = F64.atan2(y: d.0, x: -d.1) * 180 / F64.pi - 90
+                    normals.append(SvgPathNormal(x: F32(p.0), y: F32(p.1), angle: F32(angle)))
+                    if normals.count == offsets.count {
+                        break
+                    }
+                }
+
+                k += 1
+            }
+
+            length += curveLength
+        }
+
+        while normals.count < offsets.count {
+            normals.append(none)
+        }
+
+        return normals
+    }
+
+    // ---- Drawing ----------------------------------------------------------
+
+    /// The outlines of a text's glyphs and lines, for a clip.
+    fn textOutline(_ index: Int, _ style: SvgStyle) -> Path2D {
+        var path = Path2D()
+        guard let layout = layoutText(index, style) else { return path }
+        for span in layout.spans {
+            if !span.visible {
+                continue
+            }
+
+            for d in [1, 0] {
+                if let line = span.lines[d] {
+                    path.append(line)
+                }
+            }
+
+            path.append(span.path)
+            if let line = span.lines[2] {
+                path.append(line)
+            }
+        }
+
+        return path
+    }
+
+    /// The text's bounding box: its clusters', not its outlines'.
+    fn textBox(_ index: Int, _ style: SvgStyle) -> RectF? => layoutText(index, style)?.box
+
+    /// Draws a `<text>`: each span's overline and underline, its glyphs
+    /// (filled through the sink as glyph runs, which keep their text, and
+    /// stroked) and its line-through.
+    mutating fn text<S: DrawingSink>(_ sink: inout S, _ index: Int, _ style: SvgStyle) {
+        painting = index
+        guard let layout = layoutText(index, style) else { return }
+        let box = layout.box
+        for span in layout.spans {
+            if !span.visible {
+                continue
+            }
+
+            // Text is smoothed by its `text-rendering` alone, as resvg has
+            // it, not by `shape-rendering`.
+            var s = span.style
+            s.antialias = !layout.crisp
+
+            for d in [1, 0] {
+                drawLine(&sink, span, d, box, layout.crisp)
+            }
+
+            var strokeFirst = false
+            for k in 0..<3 {
+                if s.paintOrder[k] == 1 {
+                    strokeFirst = true
+                    break
+                }
+
+                if s.paintOrder[k] == 0 {
+                    break
+                }
+            }
+
+            if strokeFirst {
+                strokePath(&sink, span.path, s, box)
+            }
+
+            glyphRuns = span.runs
+            fillPath(&sink, span.path, s, box)
+            glyphRuns = []
+            if !strokeFirst {
+                strokePath(&sink, span.path, s, box)
+            }
+
+            drawLine(&sink, span, 2, box, layout.crisp)
+        }
+    }
+
+    /// Fills and strokes a span's line, as the element that asks for it
+    /// paints.
+    mutating fn drawLine<S: DrawingSink>(_ sink: inout S, _ span: SvgLaidSpan, _ which: Int, _ box: RectF, _ crisp: Bool) {
+        guard let path = span.lines[which] else { return }
+        if span.lineStyleOf[which] < 0 {
+            return
+        }
+
+        var s = span.lineStyles[span.lineStyleOf[which]]
+        s.fillRule = .NonZero
+        s.antialias = !crisp
+
+        fillPath(&sink, path, s, box)
+        strokePath(&sink, path, s, box)
+    }
+
+    /// Fills glyph runs with the paint, each moved into its own space.
+    mutating fn emitGlyphs<S: DrawingSink>(_ sink: inout S, _ runs: SvgPlacedRun[>..], _ paint: Paint, _ style: SvgStyle) {
+        if !style.antialias {
+            sink.setAntialias(false)
+        }
+
+        for r in runs {
+            if r.transform.isIdentity {
+                sink.drawGlyphs(r.run, with: paint)
+                continue
+            }
+
+            guard let inverse = r.transform.inverted() else { continue }
+            sink.pushTransform(r.transform)
+            sink.drawGlyphs(r.run, with: movedPaint(paint, inverse))
+            sink.popTransform()
+        }
+
+        if !style.antialias {
+            sink.setAntialias(true)
+        }
+    }
+}
+
+// ---- Path measuring, as kurbo measures it ------------------------------------
+
+/// A cubic Bézier curve: its four points' x and y.
+struct SvgCubic {
+    var x: F64[4]
+    var y: F64[4]
+}
+
+/// The path's segments as cubics: lines and closes made ones (their
+/// controls at 0.33 and 0.66), quadratics raised.
+fn pathCubics(_ path: Path2D) -> SvgCubic[>..] {
+    var found: SvgCubic[>..] = []
+    var startX: F64 = 0
+    var startY: F64 = 0
+    var x: F64 = 0
+    var y: F64 = 0
+    var first = true
+    for e in path.steps {
+        match e {
+            case .MoveTo(let p) => {
+                startX = F64(p.x)
+                startY = F64(p.y)
+                x = startX
+                y = startY
+                first = false
+            }
+            case .LineTo(let p) => {
+                found.append(lineCubic(x, y, F64(p.x), F64(p.y)))
+                x = F64(p.x)
+                y = F64(p.y)
+            }
+            case .QuadTo(let c, let p) => {
+                let cx = F64(c.x)
+                let cy = F64(c.y)
+                let px = F64(p.x)
+                let py = F64(p.y)
+                found.append(SvgCubic(x: [x, x + (2.0 / 3.0) * (cx - x), px + (2.0 / 3.0) * (cx - px), px], y: [y, y + (2.0 / 3.0) * (cy - y), py + (2.0 / 3.0) * (cy - py), py]))
+                x = px
+                y = py
+            }
+            case .CubicTo(let c1, let c2, let p) => {
+                found.append(SvgCubic(x: [x, F64(c1.x), F64(c2.x), F64(p.x)], y: [y, F64(c1.y), F64(c2.y), F64(p.y)]))
+                x = F64(p.x)
+                y = F64(p.y)
+            }
+            case .Close => {
+                found.append(lineCubic(x, y, startX, startY))
+                x = startX
+                y = startY
+            }
+        }
+    }
+
+    _ = first
+    return found
+}
+
+fn lineCubic(_ x0: F64, _ y0: F64, _ x1: F64, _ y1: F64) -> SvgCubic {
+    return SvgCubic(x: [x0, x0 + (x1 - x0) * 0.33, x0 + (x1 - x0) * 0.66, x1], y: [y0, y0 + (y1 - y0) * 0.33, y0 + (y1 - y0) * 0.66, y1])
+}
+
+/// The point at t, as kurbo evaluates it.
+fn cubicPoint(_ c: SvgCubic, _ t: F64) -> (F64, F64) {
+    let mt = 1 - t
+    let x = c.x[0] * (mt * mt * mt) + (c.x[1] * (mt * mt * 3) + (c.x[2] * (mt * 3) + c.x[3] * t) * t) * t
+    let y = c.y[0] * (mt * mt * mt) + (c.y[1] * (mt * mt * 3) + (c.y[2] * (mt * 3) + c.y[3] * t) * t) * t
+    return (x, y)
+}
+
+/// The derivative at t: the derivative's quadratic evaluated.
+fn cubicDerivative(_ c: SvgCubic, _ t: F64) -> (F64, F64) {
+    let mt = 1 - t
+    let x0 = 3 * (c.x[1] - c.x[0])
+    let x1 = 3 * (c.x[2] - c.x[1])
+    let x2 = 3 * (c.x[3] - c.x[2])
+    let y0 = 3 * (c.y[1] - c.y[0])
+    let y1 = 3 * (c.y[2] - c.y[1])
+    let y2 = 3 * (c.y[3] - c.y[2])
+    return (x0 * (mt * mt) + (x1 * (mt * 2) + x2 * t) * t, y0 * (mt * mt) + (y1 * (mt * 2) + y2 * t) * t)
+}
+
+/// The part of the curve from t0 to t1.
+fn cubicPart(_ c: SvgCubic, _ t0: F64, _ t1: F64) -> SvgCubic {
+    let p0 = cubicPoint(c, t0)
+    let p3 = cubicPoint(c, t1)
+    let d0 = cubicDerivative(c, t0)
+    let d1 = cubicDerivative(c, t1)
+    let scale = (t1 - t0) * (1.0 / 3.0)
+    return SvgCubic(x: [p0.0, p0.0 + scale * d0.0, p3.0 - scale * d1.0, p3.0], y: [p0.1, p0.1 + scale * d0.1, p3.1 - scale * d1.1, p3.1])
+}
+
+/// Gauss–Legendre weights and abscissae, as kurbo has them: eight (all,
+/// and their positive half), sixteen and twenty-four (halves).
+let gauss8: F64[>..] = [0.3626837833783620, -0.1834346424956498, 0.3626837833783620, 0.1834346424956498, 0.3137066458778873, -0.5255324099163290,
+    0.3137066458778873, 0.5255324099163290, 0.2223810344533745, -0.7966664774136267, 0.2223810344533745, 0.7966664774136267,
+    0.1012285362903763, -0.9602898564975363, 0.1012285362903763, 0.9602898564975363]
+
+let gauss8Half: F64[>..] = [0.3626837833783620, 0.1834346424956498, 0.3137066458778873, 0.5255324099163290, 0.2223810344533745, 0.7966664774136267,
+    0.1012285362903763, 0.9602898564975363]
+
+let gauss16Half: F64[>..] = [0.1894506104550685, 0.0950125098376374, 0.1826034150449236, 0.2816035507792589, 0.1691565193950025, 0.4580167776572274,
+    0.1495959888165767, 0.6178762444026438, 0.1246289712555339, 0.7554044083550030, 0.0951585116824928, 0.8656312023878318,
+    0.0622535239386479, 0.9445750230732326, 0.0271524594117541, 0.9894009349916499]
+
+let gauss24Half: F64[>..] = [0.1279381953467522, 0.0640568928626056, 0.1258374563468283, 0.1911188674736163, 0.1216704729278034, 0.3150426796961634,
+    0.1155056680537256, 0.4337935076260451, 0.1074442701159656, 0.5454214713888396, 0.0976186521041139, 0.6480936519369755,
+    0.0861901615319533, 0.7401241915785544, 0.0733464814110803, 0.8200019859739029, 0.0592985849154368, 0.8864155270044011,
+    0.0442774388174198, 0.9382745520027328, 0.0285313886289337, 0.9747285559713095, 0.0123412297999872, 0.9951872199970213]
+
+/// kurbo's quadrature of the speed, from the derivatives at the middle.
+fn arclenCore(_ coeffs: F64[>..], _ mx: F64, _ my: F64, _ m1x: F64, _ m1y: F64, _ m2x: F64, _ m2y: F64) -> F64 {
+    var sum: F64 = 0
+    var k = 0
+    while k < coeffs.count {
+        let w = coeffs[k]
+        let xi = coeffs[k + 1]
+        let dx = mx + m2x * (xi * xi)
+        let dy = my + m2y * (xi * xi)
+        let p = F64.hypot(dx + m1x * xi, dy + m1y * xi)
+        let m = F64.hypot(dx - m1x * xi, dy - m1y * xi)
+        sum += (1.5 * w) * (p + m)
+        k += 2
+    }
+
+    return sum
+}
+
+/// The curve's length within the accuracy, as kurbo finds it: a
+/// quadrature of eight, sixteen or twenty-four points as its error
+/// estimate allows, else the halves'.
+fn cubicLength(_ c: SvgCubic, _ accuracy: F64, _ depth: Int = 0) -> F64 {
+    let d03 = F64.hypot(c.x[3] - c.x[0], c.y[3] - c.y[0])
+    let d01x = c.x[1] - c.x[0]
+    let d01y = c.y[1] - c.y[0]
+    let d12x = c.x[2] - c.x[1]
+    let d12y = c.y[2] - c.y[1]
+    let d23x = c.x[3] - c.x[2]
+    let d23y = c.y[3] - c.y[2]
+    let lpLc = F64.hypot(d01x, d01y) + F64.hypot(d12x, d12y) + F64.hypot(d23x, d23y) - d03
+    let dd1x = d12x - d01x
+    let dd1y = d12y - d01y
+    let dd2x = d23x - d12x
+    let dd2y = d23y - d12y
+    let mx = 0.25 * (d01x + d23x) + 0.5 * d12x
+    let my = 0.25 * (d01y + d23y) + 0.5 * d12y
+    let m1x = 0.5 * (dd2x + dd1x)
+    let m1y = 0.5 * (dd2y + dd1y)
+    let m2x = 0.25 * (dd2x - dd1x)
+    let m2y = 0.25 * (dd2y - dd1y)
+    var est: F64 = 0
+    var k = 0
+    while k < gauss8.count {
+        let w = gauss8[k]
+        let xi = gauss8[k + 1]
+        let dx = mx + m1x * xi + m2x * (xi * xi)
+        let dy = my + m1y * xi + m2y * (xi * xi)
+        let ddx = m1x + m2x * (2 * xi)
+        let ddy = m1y + m2y * (2 * xi)
+        est += w * ((ddx * ddx + ddy * ddy) / (dx * dx + dy * dy))
+        k += 2
+    }
+
+    let est3 = est * est * est
+    if (est3 * 2.5e-6).minimum(3e-2) * lpLc < accuracy {
+        return arclenCore(gauss8Half, mx, my, m1x, m1y, m2x, m2y)
+    }
+
+    if (est3 * est3 * 1.5e-11).minimum(9e-3) * lpLc < accuracy {
+        return arclenCore(gauss16Half, mx, my, m1x, m1y, m2x, m2y)
+    }
+
+    if (est3 * est3 * est3 * 3.5e-16).minimum(3.5e-3) * lpLc < accuracy || depth >= 20 {
+        return arclenCore(gauss24Half, mx, my, m1x, m1y, m2x, m2y)
+    }
+
+    let pm = cubicPoint(c, 0.5)
+    let left = SvgCubic(x: [c.x[0], 0.5 * (c.x[0] + c.x[1]), (c.x[0] + c.x[1] * 2 + c.x[2]) * 0.25, pm.0], y: [c.y[0], 0.5 * (c.y[0] + c.y[1]), (c.y[0] + c.y[1] * 2 + c.y[2]) * 0.25, pm.1])
+    let right = SvgCubic(x: [pm.0, (c.x[1] + c.x[2] * 2 + c.x[3]) * 0.25, 0.5 * (c.x[2] + c.x[3]), c.x[3]], y: [pm.1, (c.y[1] + c.y[2] * 2 + c.y[3]) * 0.25, 0.5 * (c.y[2] + c.y[3]), c.y[3]])
+    return cubicLength(left, accuracy * 0.5, depth + 1) + cubicLength(right, accuracy * 0.5, depth + 1)
+}
+
+/// The t at which the curve is the length long, as kurbo's `inv_arclen`
+/// finds it: an ITP search, each step measuring the part since the last.
+fn cubicAtLength(_ c: SvgCubic, _ length: F64, _ accuracy: F64) -> F64 {
+    if length <= 0 {
+        return 0
+    }
+
+    let total = cubicLength(c, accuracy)
+    if length >= total {
+        return 1
+    }
+
+    var tLast: F64 = 0
+    var lengthLast: F64 = 0
+    let epsilon = accuracy / total
+    let n = 1 - F64.log2(epsilon).ceiling().minimum(0)
+    let inner = accuracy / n
+    var a: F64 = 0
+    var b: F64 = 1
+    var ya = -length
+    var yb = total - length
+    let n12 = (F64.log2((b - a) / epsilon).ceiling() - 1).maximum(0)
+    var scaled = epsilon * F64(1 << (1 + Int(n12)))
+    var rounds = 0
+    while b - a > 2 * epsilon && rounds < 200 {
+        rounds += 1
+        let half = 0.5 * (a + b)
+        let r = scaled - 0.5 * (b - a)
+        let xf = (yb * a - ya * b) / (yb - ya)
+        let sigma = half - xf
+        let delta = 0.2 * (b - a) * (b - a)
+        let xt = delta <= (half - xf).abs() ? xf + (sigma < 0 ? -delta : delta) : half
+        let x = (xt - half).abs() <= r ? xt : half - (sigma < 0 ? -r : r)
+        // f(x): the length to x, measured from the last t.
+        if x > tLast {
+            lengthLast += cubicLength(cubicPart(c, tLast, x), inner)
+        } else {
+            lengthLast -= cubicLength(cubicPart(c, x, tLast), inner)
+        }
+
+        tLast = x
+        let y = lengthLast - length
+        if y > 0 {
+            b = x
+            yb = y
+        } else if y < 0 {
+            a = x
+            ya = y
+        } else {
+            return x
+        }
+
+        scaled *= 0.5
+    }
+
+    return 0.5 * (a + b)
+}
+
+/// The path's length, as usvg measures it.
+fn pathLength(_ path: Path2D) -> F64 {
+    var sum: F64 = 0
+    for c in pathCubics(path) {
+        sum += cubicLength(c, 0.5)
+    }
+
+    return sum
+}
+
+/// OS/2's `yStrikeoutPosition`, where the font is one sfnt that has it.
+fn strikeoutPosition(_ font: Font) -> Int? {
+    let bytes = font.bytes
+    if bytes.count < 12 {
+        return none
+    }
+
+    let count = fontU16(bytes, 4)
+    var k = 0
+    while k < count {
+        let record = 12 + 16 * k
+        if record + 16 > bytes.count {
+            return none
+        }
+
+        if fontU32(bytes, record) == 0x4F532F32 {
+            let offset = fontU32(bytes, record + 8)
+            let length = fontU32(bytes, record + 12)
+            if length < 30 || offset + 30 > bytes.count {
+                return none
+            }
+
+            return fontI16(bytes, offset + 28)
+        }
+
+        k += 1
+    }
+
+    return none
+}
+
+/// Appends the code point's UTF-8.
+fn appendUtf8(_ code: Int, _ bytes: inout U8[>..]) {
+    if code < 0x80 {
+        bytes.append(U8(code))
+    } else if code < 0x800 {
+        bytes.append(U8(0xC0 | code >> 6))
+        bytes.append(U8(0x80 | code & 0x3F))
+    } else if code < 0x10000 {
+        bytes.append(U8(0xE0 | code >> 12))
+        bytes.append(U8(0x80 | code >> 6 & 0x3F))
+        bytes.append(U8(0x80 | code & 0x3F))
+    } else {
+        bytes.append(U8(0xF0 | code >> 18))
+        bytes.append(U8(0x80 | code >> 12 & 0x3F))
+        bytes.append(U8(0x80 | code >> 6 & 0x3F))
+        bytes.append(U8(0x80 | code & 0x3F))
+    }
+}

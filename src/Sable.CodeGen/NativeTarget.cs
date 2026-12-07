@@ -446,8 +446,9 @@ public sealed record NativeTarget {
             return null;
         }
 
-        if (platform is NativePlatform.IOS or NativePlatform.Android && arch != "arm64") {
-            error = $"the target '{triple}' is {OsName(platform.Value)} on {arch}: the compiler builds for {OsName(platform.Value)} on arm64 (aarch64) alone";
+        // Android is built for arm64 and x86_64, its emulator's on an x86-64 host's KVM.
+        if (platform == NativePlatform.IOS && arch != "arm64") {
+            error = $"the target '{triple}' is ios on {arch}: the compiler builds for ios on arm64 (aarch64) alone";
             return null;
         }
 

@@ -1,0 +1,168 @@
+module Sable.Math.Sparse
+
+/// An order of a matrix's rows and columns, for a factorisation: a good one
+/// keeps the factor's fill — the entries it has that the matrix had not —
+/// small. `permutation(of:)` gives `order`, where `order[i]` is the row of
+/// the matrix that comes `i`th, as `SparseMatrix.permuted` takes it. The
+/// symmetric orderings read the pattern of the matrix and its transpose;
+/// the column ordering, which `SparseLU` uses, orders a matrix's columns.
+///
+/// Each is a function of the pattern alone, the same on every run.
+///
+/// ```sable
+/// // An arrow: a full first row and column. First, it fills the factor
+/// // in; reversed Cuthill–McKee puts it after the other rows but one,
+/// // where it fills nothing.
+/// var builder = SparseMatrixBuilder<F64>(rowCount: 4, columnCount: 4)
+/// for i in 0..<4 {
+///     builder.add(i, i, 4)
+///     if i > 0 {
+///         builder.add(0, i, 1)
+///         builder.add(i, 0, 1)
+///     }
+/// }
+/// let arrow = builder.build()
+/// let order = SparseOrdering.ReverseCuthillMcKee.permutation(of: arrow)
+/// assert(order[2] == 0)
+/// assert(SymbolicFactorization(arrow, ordering: .Natural).factorNonZeroCount == 6)
+/// assert(SymbolicFactorization(arrow).factorNonZeroCount == 3)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum SparseOrdering {
+    /// The rows as they are.
+    Natural
+
+    /// Reverse Cuthill–McKee: a breadth-first numbering from a
+    /// pseudo-peripheral row (George and Liu's), neighbours by degree,
+    /// reversed. It narrows the band, which bounds the fill.
+    ReverseCuthillMcKee
+
+    /// Approximate minimum degree (Amestoy, Davis and Duff's AMD): each
+    /// step eliminates the row whose elimination would fill least, as far
+    /// as a bound on its degree tells. Far less fill than a narrow band on
+    /// most matrices; what `SparseCholesky` uses unless told otherwise.
+    ApproximateMinimumDegree
+
+    /// Column approximate minimum degree (COLAMD): an order of the
+    /// columns, minimum degree on `AᵀA` without forming it, so that the
+    /// columns of an LU factorisation fill little whatever rows partial
+    /// pivoting picks; what `SparseLU` uses unless told otherwise. Of a
+    /// matrix of any shape.
+    ColumnApproximateMinimumDegree
+
+    /// The order: `order[i]` is the row (for the column ordering, the
+    /// column) that comes `i`th. The same for the same pattern, whatever
+    /// the values. The matrix must be square but for the column ordering.
+    public fn permutation(of matrix: SparseMatrix<F64>) -> Int[>..] {
+        if self == .ColumnApproximateMinimumDegree {
+            return columnApproximateMinimumDegree(matrix)
+        }
+
+        precondition(matrix.isSquare, "an ordering of a matrix of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        return match self {
+            case .Natural             => Int[>..](0..<matrix.rowCount)
+            case .ReverseCuthillMcKee => reverseCuthillMcKee(matrix)
+            case _                    => approximateMinimumDegree(matrix)
+        }
+    }
+}
+
+// The pattern of A + Aᵀ off its diagonal, as rows.
+fn symmetricGraph(_ matrix: SparseMatrix<F64>) -> SparseMatrix<F64> {
+    return (matrix + matrix.transposed()).kept { (row, column) in row != column }
+}
+
+fn reverseCuthillMcKee(_ matrix: SparseMatrix<F64>) -> Int[>..] {
+    let graph = symmetricGraph(matrix)
+    let n = graph.rowCount
+    var degreeOf = Int[>..](repeating: 0, count: n)
+    for i in 0..<n {
+        degreeOf[i] = graph.rowStart[i + 1] - graph.rowStart[i]
+    }
+
+    var placed = Bool[>..](repeating: false, count: n)
+    var order: Int[>..] = []
+    order.reserveCapacity(n)
+    var level = Int[>..](repeating: -1, count: n)
+    var neighbours: Int[>..] = []
+    while order.count < n {
+        // The unplaced row of least degree starts the component's search.
+        var start = -1
+        for i in 0..<n {
+            if !placed[i] && (start < 0 || degreeOf[i] < degreeOf[start]) {
+                start = i
+            }
+        }
+
+        start = pseudoPeripheral(graph, degreeOf, start, &level)
+        let first = order.count
+        order.append(start)
+        placed[start] = true
+        var head = first
+        while head < order.count {
+            let row = order[head]
+            head += 1
+            neighbours.removeAll(keepingCapacity: true)
+            for index in graph.rowStart[row]..<graph.rowStart[row + 1] {
+                let column = graph.columnIndex[index]
+                if !placed[column] {
+                    placed[column] = true
+                    neighbours.append(column)
+                }
+            }
+
+            neighbours.sort(by: { degreeOf[$0] < degreeOf[$1] || (degreeOf[$0] == degreeOf[$1] && $0 < $1) })
+            for column in neighbours {
+                order.append(column)
+            }
+        }
+    }
+
+    order.reverse()
+    return order
+}
+
+// George and Liu: from a row, the last level of a breadth-first search,
+// its row of least degree, again while the search grows deeper.
+fn pseudoPeripheral(_ graph: SparseMatrix<F64>, _ degreeOf: Int[:], _ start: Int, _ level: inout Int[>..]) -> Int {
+    var root = start
+    var depth = -1
+    var queue: Int[>..] = []
+    while true {
+        queue.removeAll(keepingCapacity: true)
+        queue.append(root)
+        level[root] = 0
+        var head = 0
+        var deepest = 0
+        while head < queue.count {
+            let row = queue[head]
+            head += 1
+            for index in graph.rowStart[row]..<graph.rowStart[row + 1] {
+                let column = graph.columnIndex[index]
+                if level[column] < 0 {
+                    level[column] = level[row] + 1
+                    deepest = level[column]
+                    queue.append(column)
+                }
+            }
+        }
+
+        var candidate = root
+        for row in queue {
+            if level[row] == deepest && (candidate == root || degreeOf[row] < degreeOf[candidate]) {
+                candidate = row
+            }
+        }
+
+        for row in queue {
+            level[row] = -1
+        }
+
+        if deepest <= depth || candidate == root {
+            return root
+        }
+
+        depth = deepest
+        root = candidate
+    }
+}

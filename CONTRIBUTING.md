@@ -58,7 +58,7 @@ benchmarks/  the benchmark suite and its history
 tools/       Sable.Syntax.Generator  generates the node classes
                Sable.Visualiser        the syntax-tree visualiser
                and the scripts for benchmarks, fuzzing, Linux tests, the debugger
-               and releasing (release/: package.sh, install.sh, the Dockerfile)
+               and releasing (release/: package.sh, install.sh, install.ps1, the Dockerfile)
 tests/       the test suite
 action.yml   the GitHub Action that installs a released toolchain
 ```
@@ -68,18 +68,19 @@ action.yml   the GitHub Action that installs a released toolchain
 A release is a version tag. Set `<Version>` in
 `src/Sable.Driver/Sable.Driver.csproj` (what `sable --version` prints), merge
 it, then tag that commit: either make a release on GitHub with a new tag
-`v0.8.0`, writing its title and notes there, or push the tag, and the release is
+`v0.9.2`, writing its title and notes there, or push the tag, and the release is
 made with notes generated from the commits:
 
 ```bash
-git tag v0.8.0 && git push origin v0.8.0
+git tag v0.9.2 && git push origin v0.9.2
 ```
 
 [release.yml](.github/workflows/release.yml) then packages the toolchain on
-Linux x64, Linux arm64 and macOS arm64 (`tools/release/package.sh`: a
+Linux x64, Linux arm64, macOS arm64 and Windows x64 (`tools/release/package.sh`: a
 self-contained, ReadyToRun `sable` with the standard library's build cache
-prewarmed), installs each package with `tools/release/install.sh` and builds a
-program with it, and puts the archives, `SHA256SUMS` and `install.sh` on the
+prewarmed), installs each package with `tools/release/install.sh`
+(`install.ps1` on Windows) and builds a
+program with it, and puts the archives, `SHA256SUMS`, `install.sh` and `install.ps1` on the
 GitHub release and the Linux archives as `ghcr.io/rikarin/sable:<version>` and
 `:latest`. The tag must match the version, or nothing is published. Dispatched
 on a branch (`gh workflow run release.yml --ref <branch>`), it does everything

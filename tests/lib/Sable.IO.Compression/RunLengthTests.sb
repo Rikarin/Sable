@@ -1,0 +1,108 @@
+module RunLengthTests
+
+// RunLength: runs of every kind after ISO 32000-1 §7.4.5, TIFF 6.0's PackBits
+// example of §9, our encoding of every kind of bytes, what is cut short, and
+// what limits stop.
+
+import CompressionData
+import Sable.IO
+import Sable.IO.Compression
+import Sable.Testing
+
+@test
+fn runsOfEveryKindAreDecoded() throws(CompressionError) {
+    // A literal of one and of 128, a repeat of 2 and of 128, then the end.
+    var packed: U8[>..] = [0, 0x41, 127]
+    var expected: U8[>..] = [0x41]
+    for k in 0..<128 {
+        packed.append(U8(k))
+        expected.append(U8(k))
+    }
+
+    packed.append(contentsOf: [255, 0x42, 129, 0x43, 128])
+    expected.append(contentsOf: [0x42, 0x42])
+    expected.append(repeating: 0x43, count: 128)
+    expect((try RunLength.decode(packed)) == expected)
+    // What follows the end is not read; with no end, the data's end is it.
+    expect((try RunLength.decode(join(packed, [5, 1, 2]))) == expected)
+    packed.removeLast()
+    expect((try RunLength.decode(packed)) == expected)
+    expect((try RunLength.decode([])) == [])
+    expect((try RunLength.decode([128])) == [])
+}
+
+@test
+fn tiffsPackBitsExampleIsRead() throws(CompressionError) {
+    // TIFF 6.0 §9's example; it has no length of 128, so it is PDF's too.
+    let packed = hex("FEAA0280002AFDAA0380002A22F7AA")
+    let unpacked = hex("AAAAAA80002AAAAAAAAA80002A22AAAAAAAAAAAAAAAAAAAA")
+    var room = U8[>..](repeating: 0, count: 24)
+    expect(RunLength.decode(packed, into: &room, packBits: true) == 24)
+    expect(room == unpacked)
+    expect((try RunLength.decode(packed)) == unpacked)
+}
+
+@test
+fn packBitsPassesOver128() {
+    var room = U8[>..](repeating: 0, count: 5)
+    expect(RunLength.decode([128, 0xFF, 1, 128, 1, 2], into: &room, packBits: true) == 3)
+    expect(room == [1, 1, 2, 0, 0])
+    expect(RunLength.decode([128, 0xFF, 1, 128, 1, 2], into: &room) == 0)
+}
+
+@test
+fn aSliceTakesAsMuchAsItHolds() {
+    let packed: U8[>..] = [2, 1, 2, 3, 0xFD, 9, 128]
+    for (count, expected) in [(0, 0), (2, 2), (3, 3), (5, 5), (7, 7), (9, 7)] {
+        var room = U8[>..](repeating: 0xEE, count: count)
+        expect(RunLength.decode(packed, into: &room) == expected, "into \(count)")
+        let whole: U8[>..] = [1, 2, 3, 9, 9, 9, 9]
+        expect(room[..<expected].toArray() == whole[..<expected].toArray())
+    }
+
+    // Data that ends partway through a run: as much as there is.
+    var room = U8[>..](repeating: 0, count: 8)
+    expect(RunLength.decode([4, 1, 2], into: &room) == 2)
+    expect(RunLength.decode([0, 1, 0xFE], into: &room) == 1)
+}
+
+@test(arguments: [[3, 1, 2], [0], [0xFF], [0, 1, 0x81], [127]])
+fn aRunCutShortIsTruncated(_ packed: U8[>..]) {
+    expectThrows(CompressionError.Truncated) { _ = try RunLength.decode(packed) }
+}
+
+@test
+fn theEncoderWritesRepeatsAndLiterals() {
+    expect(RunLength.encode([]) == [128])
+    expect(RunLength.encode([7]) == [0, 7, 128])
+    expect(RunLength.encode([7, 7]) == [255, 7, 128])
+    expect(RunLength.encode([1, 2, 2, 3]) == [0, 1, 255, 2, 0, 3, 128])
+    expect(RunLength.encode(U8[>..](repeating: 5, count: 128)) == [129, 5, 128])
+    expect(RunLength.encode(U8[>..](repeating: 5, count: 129)) == [129, 5, 0, 5, 128])
+    // A literal of 128 at most.
+    var rising: U8[>..] = []
+    for k in 0..<200 {
+        rising.append(U8(k))
+    }
+
+    let packed = RunLength.encode(rising)
+    expect(packed.count == 200 + 2 + 1 && packed[0] == 127 && packed[129] == 71 && packed[202] == 128)
+}
+
+@test(arguments: seeds)
+fn everyKindOfBytesRoundTrips(_ seed: Int) throws(CompressionError) {
+    let bytes = sample(seed % 8, seed * 97, seed: U64(seed))
+    let packed = RunLength.encode(bytes)
+    expect((try RunLength.decode(packed)) == bytes)
+    // At worst a pair and a byte alone, over and over: four for three.
+    expect(packed.count <= bytes.count * 4 / 3 + 3)
+}
+
+@test
+fn limitsAreKept() throws(CompressionError) {
+    let bytes = U8[>..](repeating: 0, count: 100_000)
+    let packed = RunLength.encode(bytes)
+    expect((try RunLength.decode(packed, limits: DecompressionLimits(maximumLength: 100_000))) == bytes)
+    expectThrows(CompressionError.LimitExceeded) { _ = try RunLength.decode(packed, limits: DecompressionLimits(maximumLength: 99_999)) }
+    expectThrows(CompressionError.LimitExceeded) { _ = try RunLength.decode(packed, limits: DecompressionLimits(maximumRatio: 10)) }
+}

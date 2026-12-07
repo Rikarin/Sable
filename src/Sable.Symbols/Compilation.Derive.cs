@@ -382,12 +382,13 @@ public sealed partial class Compilation {
             }
 
             // A '@flags' enum's values are sets of its cases, the integer
-            // each is: compared, hashed and described as that, never ordered.
-            if (type.IsFlags && name is not ("Equatable" or "Hashable" or "Debug")) {
+            // each is: compared, hashed, described and stored as that, never
+            // ordered.
+            if (type.IsFlags && name is not ("Equatable" or "Hashable" or "Debug" or "Serializable")) {
                 ReportDeclaration(
                     ErrorCode.ERR_CannotDerive,
                     argument.Span,
-                    $"'{type.Name}' is a '@flags' enum, whose values are sets of its cases: it derives Equatable, Hashable and Debug, not '{name}'"
+                    $"'{type.Name}' is a '@flags' enum, whose values are sets of its cases: it derives Equatable, Hashable, Debug and Serializable, not '{name}'"
                 );
                 continue;
             }

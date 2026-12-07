@@ -1,0 +1,290 @@
+module KrylovTests
+
+// Minres, BiCgStab, Gmres and Lsqr against Gaussian elimination on random
+// symmetric positive-definite, symmetric indefinite, non-symmetric and
+// rectangular systems; their breakdowns; and their bits at any degree.
+
+import Sable.Math.Sparse
+import Sable.Testing
+import SparseSupport
+
+fn sizeOf(_ random: inout SeededRandomNumberGenerator) -> Int => 3 + Int(random.next(upperBound: U64(12)))
+
+@test
+fn minresAgreesWithEliminationOnDefiniteAndIndefiniteSystems() {
+    forAll(cases: 150) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = sizeOf(&random)
+        let dense = seed % 2 == 0 ? dominantSymmetric(&random, size) : indefiniteSymmetric(&random, size)
+        let right = randomVector(&random, size, -5, 5)
+        var x = F64[>..](repeating: 0, count: size)
+        let report = Minres(SparseMatrix<F64>(rows: size, columns: size, dense: dense)).solve(right, &x, iterations: size * 4)
+        expect(report.residual < 1e-8, "a residual of \(report.residual)")
+        assertClose(x, solveDense(dense, right, size), 1e-8)
+    }
+}
+
+@test
+fn minresWithAPreconditionerAgreesToo() {
+    forAll(cases: 100) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = sizeOf(&random)
+        let dense = dominantSymmetric(&random, size)
+        let matrix = SparseMatrix<F64>(rows: size, columns: size, dense: dense)
+        let right = randomVector(&random, size, -5, 5)
+        var x = F64[>..](repeating: 0, count: size)
+        let report = Minres(matrix, preconditioner: Preconditioner(matrix, kind: .IncompleteCholesky)).solve(right, &x, iterations: size * 4, tolerance: SolveTolerance(relative: 1e-13))
+        expect(report.preconditioner == .IncompleteCholesky || report.preconditionerFellBack)
+        assertClose(x, solveDense(dense, right, size), 1e-8)
+    }
+}
+
+@test
+fn bicgstabAndGmresAgreeWithEliminationOnGeneralSystems() {
+    forAll(cases: 150) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let size = sizeOf(&random)
+        let dense = seed % 3 == 0 ? indefiniteSymmetric(&random, size) : dominantGeneral(&random, size)
+        let matrix = SparseMatrix<F64>(rows: size, columns: size, dense: dense)
+        let right = randomVector(&random, size, -5, 5)
+        let expected = solveDense(dense, right, size)
+        let tolerance = SolveTolerance(relative: 1e-13)
+        var x = F64[>..](repeating: 0, count: size)
+        let gmres = Gmres(matrix, restart: size).solve(right, &x, iterations: size * 3, tolerance: tolerance)
+        expect(gmres.residual < 1e-9, "GMRES left \(gmres.residual)")
+        assertClose(x, expected, 1e-8)
+        var y = F64[>..](repeating: 0, count: size)
+        let preconditioner = Preconditioner(matrix, kind: .IncompleteLU)
+        let bicg = BiCgStab(matrix, preconditioner: preconditioner).solve(right, &y, iterations: size * 4, tolerance: tolerance)
+        expect(bicg.residual < 1e-8, "BiCGSTAB left \(bicg.residual)")
+        assertClose(y, expected, 1e-7)
+    }
+}
+
+@test
+fn restartedGmresStillConverges() {
+    let matrix = poisson(12)
+    let right = exactRight(matrix.rowCount)
+    var x = F64[>..](repeating: 0, count: matrix.rowCount)
+    let report = Gmres(matrix, preconditioner: Preconditioner(matrix, kind: .IncompleteLU), restart: 5).solve(right, &x, iterations: 2000, tolerance: SolveTolerance(relative: 1e-10))
+    expect(report.converged, "\(report)")
+    expect(report.residual <= 1e-10 * norm2(right) * 1.0001)
+    var y = F64[>..](repeating: 0, count: matrix.rowCount)
+    _ = ConjugateGradient(matrix).solve(right, &y, iterations: 500)
+    assertClose(x, y, 1e-8)
+}
+
+@test
+fn lsqrAgreesWithTheNormalEquations() {
+    forAll(cases: 150) { (seed: U64) in
+        var random = SeededRandomNumberGenerator(seed: seed)
+        let columns = 2 + Int(random.next(upperBound: U64(7)))
+        let rows = columns + Int(random.next(upperBound: U64(9)))
+        let dense = fullRank(&random, rows, columns)
+        let right = randomVector(&random, rows, -4, 4)
+        var x = F64[>..](repeating: 0, count: columns)
+        _ = Lsqr(SparseMatrix<F64>(rows: rows, columns: columns, dense: dense)).solve(right, &x, iterations: columns * 4)
+        assertClose(x, solveNormalEquations(dense, right, rows, columns), 1e-8)
+    }
+}
+
+@test(arguments: [0.1, 1.0, 10.0])
+fn dampedLsqrSolvesTheRegularisedNormalEquations(_ damping: F64) {
+    var random = SeededRandomNumberGenerator(seed: 41)
+    let rows = 12
+    let columns = 5
+    let dense = fullRank(&random, rows, columns)
+    let right = randomVector(&random, rows, -3, 3)
+    var x = F64[>..](repeating: 0, count: columns)
+    _ = Lsqr(SparseMatrix<F64>(rows: rows, columns: columns, dense: dense), damping: damping).solve(right, &x, iterations: 40, tolerance: SolveTolerance(relative: 1e-14))
+    assertClose(x, solveDampedNormalEquations(dense, right, rows, columns, damping), 1e-9)
+}
+
+// An operator whose transpose is the wrong shape.
+struct MisshapenTranspose: LinearOperator {
+    var rowCount: Int => 3
+
+    var columnCount: Int => 2
+
+    fn multiply(_ x: F64[:], into y: inout F64[:], degree: Int, grain: Int) { }
+
+    var transpose: (any LinearOperator)? => SparseMatrix<F64>.identity(3)
+}
+
+@test
+fn lsqrRunsOnAnOperatorAndItsTranspose() {
+    let a = rectangular(60, 25)
+    let at = a.transposed()
+    let free = MatrixFreeOperator(rowCount: 60, columnCount: 25, transpose: { (x, y) in at.multiply(x, into: &y, degree: 1) }) { (x, y) in a.multiply(x, into: &y, degree: 1) }
+    let right = exactRight(60)
+    var stored = F64[>..](repeating: 0, count: 25)
+    let storedReport = Lsqr(a).solve(right, &stored, iterations: 40)
+    var operated = F64[>..](repeating: 0, count: 25)
+    let operatedReport = Lsqr(free).solve(right, &operated, iterations: 40)
+    assertSameBits(operated, stored)
+    assertEqual(operatedReport, storedReport)
+    let columns = SparseColumnMatrix(a)
+    var fromColumns = F64[>..](repeating: 0, count: 25)
+    let columnsReport = Lsqr(columns).solve(right, &fromColumns, iterations: 40)
+    assertSameBits(fromColumns, stored)
+    assertEqual(columnsReport, storedReport)
+    let noTranspose = MatrixFreeOperator(rowCount: 60, columnCount: 25) { (x, y) in a.multiply(x, into: &y, degree: 1) }
+    expect(noTranspose.transpose == none)
+    expectPanic("with no transpose") { _ = Lsqr(noTranspose) }
+    expectPanic("a transpose of") { _ = Lsqr(MisshapenTranspose()) }
+}
+
+@test
+fn lsqrOfAConsistentSystemMeetsAResidualTolerance() {
+    let a = poisson(8)
+    let right = exactRight(64)
+    var x = F64[>..](repeating: 0, count: 64)
+    let report = Lsqr(a).solve(right, &x, iterations: 500, tolerance: SolveTolerance(relative: 1e-9))
+    expect(report.converged)
+    expect(report.residual <= 1e-9 * norm2(right) * 1.001, "a residual of \(report.residual)")
+}
+
+@test
+fn lsqrStopsWhereThereIsNothingToFit() {
+    var x = F64[>..](repeating: 0, count: 3)
+    let zero = Lsqr(rectangular(5, 3)).solve(F64[>..](repeating: 0, count: 5), &x, iterations: 10)
+    assertEqual(zero.iterations, 0)
+    expect(!zero.stoppedEarly)
+    // b orthogonal to A's columns: Aᵀb = 0 and x = 0 already fits best.
+    let a = SparseMatrix<F64>(rows: 2, columns: 1, dense: [1, 0])
+    var y: F64[>..] = [0]
+    let orthogonal = Lsqr(a).solve([0, 1], &y, iterations: 10)
+    expect(orthogonal.stoppedEarly)
+    assertEqual(y, [0])
+    assertEqual(orthogonal.residual, 1)
+    // A consistent system of one step ends the bidiagonalisation.
+    var z: F64[>..] = [0]
+    let exact = Lsqr(SparseMatrix<F64>(rows: 1, columns: 1, dense: [2])).solve([4], &z, iterations: 10)
+    expect(exact.stoppedEarly && exact.iterations == 1)
+    assertEqual(z, [2])
+}
+
+@test
+fn aZeroResidualFromTheStartRunsNoIterations() {
+    let matrix = poisson(4)
+    let right = exactRight(16)
+    var x = F64[>..](repeating: 0, count: 16)
+    _ = ConjugateGradient(matrix).solve(right, &x, iterations: 100)
+    let answer = product(matrix, x)
+    var a = x
+    let minres = Minres(matrix).solve(answer, &a, iterations: 10)
+    expect(minres.stoppedEarly || minres.iterations == 0)
+    var b = x
+    let bicg = BiCgStab(matrix).solve(answer, &b, iterations: 10)
+    expect(bicg.stoppedEarly && bicg.iterations == 0)
+    var c = x
+    let gmres = Gmres(matrix).solve(answer, &c, iterations: 10)
+    expect(gmres.stoppedEarly && gmres.iterations == 0)
+    var d = x
+    let met = Gmres(matrix).solve(answer, &d, iterations: 10, tolerance: SolveTolerance(absolute: 1))
+    expect(met.converged && met.iterations == 0)
+}
+
+@test
+fn breakdownsStopRatherThanProducingNaNs() {
+    // A zero matrix: every product is nothing.
+    let zero = SparseMatrix<F64>(rows: 3, columns: 3, dense: [0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let right: F64[>..] = [1, 2, 3]
+    var a = F64[>..](repeating: 0, count: 3)
+    let minres = Minres(zero).solve(right, &a, iterations: 10)
+    var b = F64[>..](repeating: 0, count: 3)
+    let bicg = BiCgStab(zero).solve(right, &b, iterations: 10)
+    var c = F64[>..](repeating: 0, count: 3)
+    let gmres = Gmres(zero).solve(right, &c, iterations: 10)
+    for report in [minres, bicg, gmres] {
+        expect(report.stoppedEarly && report.residual.isFinite, "\(report)")
+    }
+
+    for v in [a, b, c] {
+        for e in v {
+            expect(e.isFinite)
+        }
+    }
+
+    // A preconditioner that is not definite stops MINRES.
+    let flip = MatrixFreeOperator(rowCount: 3, columnCount: 3) { (x, y) in
+        y[0] = x[0]
+        y[1] = x[1]
+        y[2] = x[2]
+    }
+
+    var d = F64[>..](repeating: 0, count: 3)
+    let indefinite = Minres(flip, preconditioner: Preconditioner(SparseMatrix<F64>(diagonal: [1, -1, 1]), kind: .Jacobi)).solve(right, &d, iterations: 10)
+    expect(indefinite.stoppedEarly)
+}
+
+struct Halving: Preconditioning {
+    fn apply(_ r: F64[:], into z: inout F64[:]) {
+        for i in 0..<r.count {
+            z[i] = r[i] / 2
+        }
+    }
+}
+
+@test
+fn aPreconditionerBroughtAlongIsReportedAsCustom() {
+    let matrix = poisson(4)
+    var x = F64[>..](repeating: 0, count: 16)
+    let report = Gmres(matrix, preconditioner: Halving()).solve(exactRight(16), &x, iterations: 40, tolerance: SolveTolerance(relative: 1e-12))
+    assertEqual(report.preconditioner, .Custom)
+    expect(report.converged)
+    var y = F64[>..](repeating: 0, count: 16)
+    assertEqual(ConjugateGradient(matrix as any LinearOperator, preconditioner: Halving()).solve(exactRight(16), &y, iterations: 40).preconditioner, .Custom)
+    // A built preconditioner that fell back says so through any solver.
+    let k = SparseMatrix<F64>(rows: 4, columns: 4, dense: kershaw)
+    var z = F64[>..](repeating: 0, count: 4)
+    let fell = BiCgStab(k, preconditioner: Preconditioner(k, kind: .IncompleteCholesky)).solve([1, 2, 3, 4], &z, iterations: 20, tolerance: SolveTolerance(relative: 1e-12))
+    expect(fell.preconditionerFellBack && fell.preconditioner == .Jacobi && fell.converged)
+    assertClose(z, solveDense(kershaw, [1, 2, 3, 4], 4), 1e-10)
+}
+
+@test
+fn emptyAndWrongShapedSystems() {
+    let empty = SparseMatrixBuilder<F64>(rowCount: 0, columnCount: 0).build()
+    var x: F64[>..] = []
+    expect(Minres(empty).solve([], &x, iterations: 5).iterations == 0)
+    expectPanic("not square") { _ = Minres(rectangular(3, 2)) }
+    expectPanic("not square") { _ = BiCgStab(rectangular(3, 2)) }
+    expectPanic("not square") { _ = Gmres(rectangular(3, 2)) }
+    expectPanic("a restart of 0") { _ = Gmres(poisson(2), restart: 0) }
+    expectPanic("a damping of") { _ = Lsqr(poisson(2), damping: -1) }
+    expectPanic("vectors of") {
+        var y = F64[>..](repeating: 0, count: 3)
+        _ = Gmres(poisson(2)).solve(F64[>..](repeating: 0, count: 4), &y, iterations: 1)
+    }
+}
+
+let configurations: (Int, Int)[>..] = [(0, 0), (2, 1), (4, 37), (16, 512), (2, 0), (4, 1), (16, 37)]
+
+@test
+fn everyKrylovSolverIsTheSameBitsAtAnyDegreeAndGrain() {
+    let matrix = poisson(70)
+    let right = smoothRight(matrix.rowCount)
+    let tall = rectangular(9000, 3000)
+    let tallRight = exactRight(9000)
+    fn run(_ degree: Int, _ grain: Int) -> (F64[>..], F64[>..], F64[>..], F64[>..]) {
+        var a = F64[>..](repeating: 0, count: matrix.rowCount)
+        _ = Minres(matrix).solve(right, &a, iterations: 12, degree: degree, grain: grain)
+        var b = F64[>..](repeating: 0, count: matrix.rowCount)
+        _ = BiCgStab(matrix).solve(right, &b, iterations: 6, degree: degree, grain: grain)
+        var c = F64[>..](repeating: 0, count: matrix.rowCount)
+        _ = Gmres(matrix, restart: 5).solve(right, &c, iterations: 12, degree: degree, grain: grain)
+        var d = F64[>..](repeating: 0, count: 3000)
+        _ = Lsqr(tall).solve(tallRight, &d, iterations: 12, degree: degree, grain: grain)
+        return (a, b, c, d)
+    }
+
+    let serial = run(1, 0)
+    for (degree, grain) in configurations {
+        let other = run(degree, grain)
+        assertSameBits(other.0, serial.0)
+        assertSameBits(other.1, serial.1)
+        assertSameBits(other.2, serial.2)
+        assertSameBits(other.3, serial.3)
+    }
+}

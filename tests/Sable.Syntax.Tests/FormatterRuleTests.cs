@@ -38,6 +38,18 @@ public sealed class FormatterRuleTests {
             "let s = if x > 3 {\n    let y = x\n    y\n} else {\n    0\n}\n",
             "let s = if x > 3 {\n    let y = x\n    y\n} else {\n    0\n}\n");
 
+    // #542: an 'unsafe' block that gives a value stays where the value goes.
+    [Theory]
+    [InlineData("let z = unsafe { 3 }\n")]
+    [InlineData("let p = f(unsafe { g() }) + 1\n")]
+    [InlineData("let s = unsafe {\n    let y = g()\n    y + 1\n}\n")]
+    [InlineData("fn f() -> Int {\n    return unsafe {\n        g()\n    }\n}\n")]
+    public void AnUnsafeThatGivesAValueStaysWhereTheValueGoes(string text) => AssertFormats(text, text);
+
+    [Fact]
+    public void TheUnsafeStatementTakesItsOwnLinesAsBefore() =>
+        AssertFormats("fn f() {\n    unsafe { g() }\n}\n", "fn f() {\n    unsafe {\n        g()\n    }\n}\n");
+
     // A colon-form case's statements are indented from its 'case', as a
     // block's are from its '{'; they were left at the case's own level.
     [Theory]

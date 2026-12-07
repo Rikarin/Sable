@@ -111,7 +111,7 @@ public sealed class TestRunnerMoreTests {
         Assert.Equal("", errors);
         Assert.Equal(
             """
-            running 3 tests
+            running 3 tests (seed 1, cases scale 1)
             test Suite.awaits ... ok
             test Suite.outOfRange ... ignored (it must trap, which only a process of its own can)
             test Suite.outOfRangeSaid ... ignored (it must trap, which only a process of its own can)
@@ -134,7 +134,7 @@ public sealed class TestRunnerMoreTests {
             """
             {"name":"Suite.outOfRange","file":"test.sb","line":24,"suite":"Suite","tags":[],"traps":""}
             {"name":"Suite.outOfRangeSaid","file":"test.sb","line":30,"suite":"Suite","tags":[],"traps":"out of range"}
-            {"filteredOut":5}
+            {"filteredOut":5,"seed":1,"casesScale":"1"}
 
             """,
             run.Stdout);
@@ -172,7 +172,7 @@ public sealed class TestRunnerMoreTests {
 
         // The driver's lines end as the platform's do; the harness's in '\n'.
         var text = output.ToString().ReplaceLineEndings("\n");
-        Assert.StartsWith("running 8 tests\n", text, StringComparison.Ordinal);
+        Assert.StartsWith("running 8 tests (seed 1, cases scale 1)\n", text, StringComparison.Ordinal);
         AssertTheSuitesVerdicts(text);
         Assert.Contains("test Suite.hangs ... FAILED (", text, StringComparison.Ordinal);
         Assert.True(text.Contains("---- Suite.hangs (test.sb:51) ----\n", StringComparison.Ordinal), text);
@@ -205,7 +205,7 @@ public sealed class TestRunnerMoreTests {
             directory.Delete(true);
         }
 
-        Assert.Contains("running 2 tests\n", output.ToString().ReplaceLineEndings("\n"), StringComparison.Ordinal);
+        Assert.Contains("running 2 tests (seed 1, cases scale 1)\n", output.ToString().ReplaceLineEndings("\n"), StringComparison.Ordinal);
         Assert.Contains("test result: ok. 2 passed; 0 failed; 5 filtered out;", output.ToString(), StringComparison.Ordinal);
     }
 

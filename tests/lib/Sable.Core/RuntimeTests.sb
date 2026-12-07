@@ -41,3 +41,129 @@ fn aByteOfAnyRangeIsFoundWhereverItIs(_ ranges: String) {
 fn noByteIsFoundInNoText() {
     expect(Runtime.findAnyUtf8("a", 1, 1, "aa") == -1)
 }
+
+// Whether the byte is in one of the ranges, each two characters.
+fn inRanges(_ byte: U8, _ ranges: String) -> Bool {
+    var k = 0
+    while k < ranges.utf8Count {
+        if byte >= ranges.utf8[k] && byte <= ranges.utf8[k + 1] {
+            return true
+        }
+
+        k += 2
+    }
+
+    return false
+}
+
+// Where the first scalar is that is ASCII and in one of the ranges, walking
+// the text a scalar at a time: its UTF-8 offset, or -1.
+fn firstScalarInRanges(_ text: String, _ from: Int, _ to: Int, _ ranges: String) -> Int {
+    var offset = 0
+    for scalar in text {
+        let code = scalar.codePoint
+        if offset >= from && offset < to && code < 0x80 && inRanges(U8(code), ranges) {
+            return offset
+        }
+
+        offset += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+    }
+
+    return -1
+}
+
+// Texts of exactly 0 to 130 bytes of one- to four-byte scalars, none in the
+// ranges: the ASCII ones those just outside them.
+fn fillers(_ ranges: String) -> String[>..] {
+    var outside: Char[>..] = []
+    var k = 0
+    while k < ranges.utf8Count {
+        for edge in [Int(ranges.utf8[k]) - 1, Int(ranges.utf8[k + 1]) + 1] as Int[>..] {
+            if edge >= 0 && edge < 0x80 && !inRanges(U8(edge), ranges) {
+                outside.append(Char.fromCodePoint(edge)!)
+            }
+        }
+
+        k += 2
+    }
+
+    for code in [0x7E, 0x20, 0x7F, 0x1] as Int[>..] {
+        if !inRanges(U8(code), ranges) {
+            outside.append(Char.fromCodePoint(code)!)
+        }
+    }
+
+    let wide: Char[>..] = ['é', '€', '😀', '\u{7FF}', '\u{FFFF}', '\u{10FFFF}']
+    var texts: String[>..] = []
+    for n in 0...130 {
+        var text = ""
+        var size = 0
+        var i = n
+        while size < n {
+            let scalar = i % 3 == 0 ? outside[i % outside.count] : wide[i % wide.count]
+            let width = String.fromChar(scalar).utf8Count
+            let fits = size + width <= n
+            text += String.fromChar(fits ? scalar : outside[i % outside.count])
+            size += fits ? width : 1
+            i += 1
+        }
+
+        texts.append(text)
+    }
+
+    return texts
+}
+
+// Runtime.findAnyUtf8, sixteen bytes a vector, against a scalar at a time:
+// every length from 0 to 130 bytes of mixed scalars, from four starts, with
+// a byte of the ranges at every position (an edge or the middle of one) and
+// with none; what is before the start and past the end is in the ranges and
+// must not be seen (#229).
+@test(arguments: ["", "aa", "\u{7F}\u{7F}", "az", "AZ09", "\u{0}\u{1F}", "aabbAZ", "aabbccdd", "!!##%%''", "aabbccddee", "!~"])
+fn aByteOfTheRangesInEveryLengthFromEveryStart(_ ranges: String) {
+    var wanted: String[>..] = []
+    var k = 0
+    while k < ranges.utf8Count {
+        let low = Int(ranges.utf8[k])
+        let high = Int(ranges.utf8[k + 1])
+        for code in [low, (low + high) / 2, high] as Int[>..] {
+            wanted.append(String.fromChar(Char.fromCodePoint(code)!))
+        }
+
+        k += 2
+    }
+
+    let fill = fillers(ranges)
+    let edge = wanted.count > 0 ? wanted[wanted.count - 1] : "a"
+    var tail = ""
+    for _ in 0..<20 {
+        tail += edge
+    }
+
+    for start in 0..<4 {
+        var before = ""
+        for _ in 0..<start {
+            before += wanted.count > 0 ? wanted[0] : "a"
+        }
+
+        for n in 0...130 {
+            let plain = before + fill[n] + tail
+            let absent = Runtime.findAnyUtf8(plain, start, start + n, ranges)
+            if absent != -1 || firstScalarInRanges(plain, start, start + n, ranges) != -1 {
+                fail("\(n) bytes from \(start): \(absent), none wanted")
+            }
+
+            if wanted.count == 0 || n == 0 {
+                continue
+            }
+
+            for at in 0..<n {
+                let text = before + fill[at] + wanted[(at + n) % wanted.count] + fill[n - at - 1] + tail
+                let found = Runtime.findAnyUtf8(text, start, start + n, ranges)
+                if found != start + at || firstScalarInRanges(text, start, start + n, ranges) != start + at {
+                    fail("\(n) bytes from \(start), at \(at): \(found)")
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,229 @@
+module Sable.Math.Sparse
+
+/// The Chebyshev iteration for a symmetric positive-definite `A` whose
+/// eigenvalues (of `M⁻¹A`, with a preconditioner) lie in `[lower, upper]`:
+/// the error damped by the Chebyshev polynomial of that interval, which is
+/// as fast as conjugate gradients where the bounds are tight. It takes no
+/// inner product, so each step is a product and elementwise updates — all
+/// of it parallel, and deterministic by construction.
+///
+/// The same object is three things:
+///
+/// - a solver, `solve`, to a budget or a tolerance;
+/// - a smoother for multigrid or relaxation, `smooth`: a few steps over
+///   `[upper / 30, upper]`, which damp the high frequencies (`smoothing`
+///   builds one);
+/// - a polynomial preconditioner, `apply`: `steps` steps from 0, a fixed
+///   polynomial in `A` that conjugate gradients can use.
+///
+/// Bounds too wide are slower; a `lower` above the least eigenvalue lets
+/// that mode grow, and the iteration diverges. `Lanczos.bounds` estimates
+/// them, from inside: `estimating` widens its upper one by 5% and takes the
+/// lower as given.
+///
+/// ```sable
+/// let a = SparseMatrix<F64>(diagonal: [1, 2, 3, 4])
+/// let chebyshev = Chebyshev(a, lower: 1, upper: 4)
+/// var x = F64[>..](repeating: 0, count: 4)
+/// let report = chebyshev.solve([1, 2, 3, 4], &x, iterations: 60)
+/// assert(report.residual < 1e-10 && (x[3] - 1).abs() < 1e-10)
+/// ```
+public final class Chebyshev: Preconditioning {
+    /// The operator.
+    public let matrix: any LinearOperator
+
+    /// The least eigenvalue the polynomial is fitted to.
+    public let lower: F64
+
+    /// The greatest.
+    public let upper: F64
+
+    /// How many steps `apply` takes from 0.
+    public let steps: Int
+
+    let preconditioner: (any Preconditioning)?
+    let kind: PreconditionerKind
+    let fellBack: Bool
+    var r: F64[>..]
+    var d: F64[>..]
+    var z: F64[>..]
+    var product: F64[>..]
+    var x: F64[>..]
+    var recording = false
+    var history: F64[>..] = []
+
+    /// The iteration of an operator over its eigenvalues' interval (of
+    /// `M⁻¹A`, with a preconditioner), `0 < lower ≤ upper`.
+    public init(_ matrix: any LinearOperator, lower: F64, upper: F64, preconditioner: (any Preconditioning)? = none, steps: Int = 4) {
+        precondition(matrix.rowCount == matrix.columnCount, "a Chebyshev iteration of an operator of \(matrix.rowCount) by \(matrix.columnCount), which is not square")
+        precondition(lower > 0 && upper >= lower, "eigenvalues in [\(lower), \(upper)]")
+        precondition(steps >= 1, "a polynomial of \(steps) steps")
+        self.matrix = matrix
+        self.lower = lower
+        self.upper = upper
+        self.steps = steps
+        self.preconditioner = preconditioner
+        let described = describe(preconditioner)
+        kind = described.0
+        fellBack = described.1
+        let n = matrix.rowCount
+        r = zeros(n)
+        d = zeros(n)
+        z = zeros(n)
+        product = zeros(n)
+        x = zeros(n)
+    }
+
+    /// A smoother of the operator: the interval `[upper / 30, upper]`, its
+    /// upper end found by `Lanczos.bounds` in `lanczosSteps` steps and
+    /// widened by 5%, and `steps` steps a smoothing.
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(rows: 3, columns: 3, dense: [2, -1, 0, -1, 2, -1, 0, -1, 2])
+    /// let smoother = Chebyshev.smoothing(a, steps: 2)
+    /// assert(smoother.upper > 3.41 && smoother.lower == smoother.upper / 30)
+    /// ```
+    public static fn smoothing(_ matrix: any LinearOperator, preconditioner: (any Preconditioning)? = none, steps: Int = 2, lanczosSteps: Int = 10) -> Chebyshev {
+        let upper = 1.05 * spectrumTop(matrix, preconditioner, lanczosSteps)
+        return Chebyshev(matrix, lower: upper / 30, upper: upper, preconditioner: preconditioner, steps: steps)
+    }
+
+    /// A solver of the operator whose interval is estimated: `Lanczos`'s
+    /// in `lanczosSteps` steps, its upper end widened by 5% and its lower
+    /// end taken as given (a lower too high diverges: give it room with
+    /// `lowerShare`, the share of the estimate kept).
+    ///
+    /// ```sable
+    /// let a = SparseMatrix<F64>(diagonal: [1, 2, 3, 4])
+    /// let chebyshev = Chebyshev.estimating(a, lanczosSteps: 4)
+    /// var x = F64[>..](repeating: 0, count: 4)
+    /// _ = chebyshev.solve([1, 1, 1, 1], &x, iterations: 80)
+    /// assert((x[0] - 1).abs() < 1e-8)
+    /// ```
+    public static fn estimating(_ matrix: any LinearOperator, preconditioner: (any Preconditioning)? = none, lanczosSteps: Int = 20, lowerShare: F64 = 1, steps: Int = 4) -> Chebyshev {
+        precondition(lowerShare > 0 && lowerShare <= 1, "a lower share of \(lowerShare)")
+        if let p = preconditioner {
+            let scaled = OperatorProduct(MatrixFreeOperator(rowCount: matrix.rowCount, columnCount: matrix.rowCount) { (x, y) in p.apply(x, into: &y) }, matrix)
+            let (lower, upper) = Lanczos.bounds(of: scaled, steps: lanczosSteps)
+            return Chebyshev(matrix, lower: lower * lowerShare, upper: 1.05 * upper, preconditioner: preconditioner, steps: steps)
+        }
+
+        let (lower, upper) = Lanczos.bounds(of: matrix, steps: lanczosSteps)
+        return Chebyshev(matrix, lower: lower * lowerShare, upper: 1.05 * upper, preconditioner: preconditioner, steps: steps)
+    }
+
+    /// Solves `Ax = b` from what `solution` holds, in at most `iterations`
+    /// steps, stopping once `‖b − Ax‖` meets the tolerance (one norm a
+    /// step, only then). Never stops early otherwise: there is nothing it
+    /// divides by.
+    public fn solve(_ right: F64[:], _ solution: inout F64[:], iterations: Int, tolerance: SolveTolerance = SolveTolerance(), recordingHistory: Bool = false, degree: Int = 0, grain: Int = 0) -> SolveReport {
+        checkBudget(iterations, degree, grain)
+        let n = matrix.rowCount
+        precondition(right.count == n && solution.count == n, "vectors of \(right.count) and \(solution.count) for \(n) rows")
+        let threshold = tolerance.threshold(forRightHandSideNorm: norm(right))
+        recording = recordingHistory
+        history = []
+        let ran = iterate(right, &solution, iterations, tolerance.isSet, threshold, degree, grain)
+        recording = false
+        residualOf(matrix, right, solution, &product, &r, degree, grain)
+        let met = tolerance.isSet && norm(r) <= threshold
+        return SolveReport(iterations: ran, preconditioner: kind, preconditionerFellBack: fellBack, stoppedEarly: false, converged: met, residual: norm(r), residualHistory: history)
+    }
+
+    /// `sweeps` steps of the iteration from what `solution` holds, as a
+    /// smoother: no norm, no report.
+    public fn smooth(_ right: F64[:], _ solution: inout F64[:], sweeps: Int, degree: Int = 0, grain: Int = 0) {
+        checkBudget(sweeps, degree, grain)
+        precondition(right.count == matrix.rowCount && solution.count == matrix.rowCount, "vectors of \(right.count) and \(solution.count) for \(matrix.rowCount) rows")
+        _ = iterate(right, &solution, sweeps, false, 0, degree, grain)
+    }
+
+    /// The polynomial preconditioner: `steps` steps from 0 toward `A⁻¹r`.
+    public fn apply(_ residual: F64[:], into result: inout F64[:]) {
+        precondition(residual.count == matrix.rowCount && result.count == matrix.rowCount, "a residual of \(residual.count) into \(result.count)")
+        for i in 0..<result.count {
+            x[i] = 0
+        }
+
+        _ = iterate(residual, &x, steps, false, 0, 1, 0)
+        for i in 0..<result.count {
+            result[i] = x[i]
+        }
+    }
+
+    // The three-term recurrence (Saad, Algorithm 12.1), preconditioned.
+    fn iterate(_ right: F64[:], _ solution: inout F64[:], _ count: Int, _ checking: Bool, _ threshold: F64, _ degree: Int, _ grain: Int) -> Int {
+        let n = matrix.rowCount
+        if n == 0 {
+            return 0
+        }
+
+        let theta = (upper + lower) / 2
+        let delta = (upper - lower) / 2
+        matrix.multiply(solution, into: &product, degree: degree, grain: grain)
+        for i in 0..<n {
+            r[i] = right[i] - product[i]
+        }
+
+        preconditioned(preconditioner, r, &z)
+        for i in 0..<n {
+            d[i] = z[i] / theta
+        }
+
+        // An interval of one point: the iteration is Richardson's, d = z/θ.
+        let sigma = delta > 0 ? theta / delta : 0.0
+        var rho = delta > 0 ? 1 / sigma : 0.0
+        var ran = 0
+        while ran < count {
+            if recording {
+                history.append(norm(r))
+            }
+
+            if checking && norm(r) <= threshold {
+                break
+            }
+
+            for i in 0..<n {
+                solution[i] = solution[i] + d[i]
+            }
+
+            matrix.multiply(d, into: &product, degree: degree, grain: grain)
+            for i in 0..<n {
+                r[i] = r[i] - product[i]
+            }
+
+            preconditioned(preconditioner, r, &z)
+            if delta > 0 {
+                let next = 1 / (2 * sigma - rho)
+                let carry = next * rho
+                let pull = 2 * next / delta
+                for i in 0..<n {
+                    d[i] = carry * d[i] + pull * z[i]
+                }
+
+                rho = next
+            } else {
+                for i in 0..<n {
+                    d[i] = z[i] / theta
+                }
+            }
+
+            ran += 1
+        }
+
+        if recording && ran == count {
+            history.append(norm(r))
+        }
+
+        return ran
+    }
+}
+
+fn spectrumTop(_ matrix: any LinearOperator, _ preconditioner: (any Preconditioning)?, _ steps: Int) -> F64 {
+    if let p = preconditioner {
+        let scaled = OperatorProduct(MatrixFreeOperator(rowCount: matrix.rowCount, columnCount: matrix.rowCount) { (x, y) in p.apply(x, into: &y) }, matrix)
+        return Lanczos.bounds(of: scaled, steps: steps).upper
+    }
+
+    return Lanczos.bounds(of: matrix, steps: steps).upper
+}

@@ -1,0 +1,180 @@
+module Sable.Drawing
+
+// The Thai and Lao shaper, as HarfBuzz's (hb-ot-shaper-thai.cc): a SARA AM
+// split into its NIKHAHIT and SARA AA, and for a Thai font without Thai's
+// GSUB the marks moved by the private-use glyphs older fonts have.
+
+/// Whether the scalar is Thai's or Lao's SARA AM.
+fn isSaraAm(_ code: Int) -> Bool => (code & ~0x80) == 0xE33
+
+/// Whether the scalar is one of Thai's or Lao's marks above a base that a
+/// SARA AM's NIKHAHIT goes before.
+fn isAboveBaseMark(_ code: Int) -> Bool {
+    let c = code & ~0x80
+    return (c >= 0xE34 && c <= 0xE37) || (c >= 0xE47 && c <= 0xE4E) || c == 0xE31 || c == 0xE3B
+}
+
+extension OpenTypeShaper {
+    /// Each SARA AM made its NIKHAHIT and SARA AA, the NIKHAHIT moved back
+    /// over the marks above the base before it, as Uniscribe does (and
+    /// HarfBuzz); the glyphs moved, and the cluster before where none
+    /// moves, one cluster.
+    fn decomposeSaraAm(_ glyphs: inout LayoutGlyph[>..], _ gdef: GlyphDefinitions, _ font: Font) {
+        var output: LayoutGlyph[>..] = []
+        output.reserveCapacity(glyphs.count + 4)
+        for g in glyphs {
+            if !isSaraAm(Int(g.code)) {
+                output.append(g)
+                continue
+            }
+
+            output.append(remapped(g, Int(g.code) - 0xE33 + 0xE4D, gdef, font))
+            output.append(remapped(g, Int(g.code) - 1, gdef, font))
+            let end = output.count
+            var start = end - 2
+            while start > 0 && isAboveBaseMark(Int(output[start - 1].code)) {
+                start -= 1
+            }
+
+            if start + 2 < end {
+                mergeGlyphClusters(&output, start, end)
+                let nikhahit = output[end - 2]
+                var j = end - 2
+                while j > start {
+                    output[j] = output[j - 1]
+                    j -= 1
+                }
+
+                output[start] = nikhahit
+            } else if start > 0 {
+                mergeGlyphClusters(&output, start - 1, end)
+            }
+        }
+
+        glyphs = output
+    }
+}
+
+// PUA fallback: the glyphs of fonts without Thai's GSUB, at Windows's or
+// the Mac's private-use code points, as HarfBuzz picks them.
+
+/// A Thai consonant's kind: 0 normal, 1 ascending, 2 with a removable
+/// descender, 3 with a strict one, 4 none (not a consonant).
+fn thaiConsonant(_ u: Int) -> Int {
+    if u == 0xE1B || u == 0xE1D || u == 0xE1F {
+        return 1
+    }
+
+    if u == 0xE0D || u == 0xE10 {
+        return 2
+    }
+
+    if u == 0xE0E || u == 0xE0F {
+        return 3
+    }
+
+    return u >= 0xE01 && u <= 0xE2E ? 0 : 4
+}
+
+/// A Thai mark's kind: 0 above a vowel, 1 below one, 2 a tone, 3 none.
+fn thaiMark(_ u: Int) -> Int {
+    if u == 0xE31 || (u >= 0xE34 && u <= 0xE37) || u == 0xE47 || u == 0xE4D || u == 0xE4E {
+        return 0
+    }
+
+    if u >= 0xE38 && u <= 0xE3A {
+        return 1
+    }
+
+    return u >= 0xE48 && u <= 0xE4C ? 2 : 3
+}
+
+// The machines' edges, by state and mark kind: the action (0 none, 1 down,
+// 2 left, 3 down-left, 4 the descender removed) times 4, plus the next
+// state.
+let thaiAbove: Int[>..] = [0 + 3, 0 + 0, 4 + 3, 8 + 2, 0 + 1, 12 + 2, 0 + 3, 0 + 2, 8 + 3, 0 + 3, 0 + 3, 0 + 3]
+let thaiBelow: Int[>..] = [0 + 0, 0 + 2, 0 + 0, 0 + 1, 16 + 2, 0 + 1, 0 + 2, 4 + 2, 0 + 2]
+let thaiAboveStart: Int[>..] = [0, 1, 0, 0, 3]
+let thaiBelowStart: Int[>..] = [0, 0, 1, 2, 2]
+
+// The private-use forms, a row of the scalar and its Windows and Mac forms,
+// for each action.
+let thaiDown: Int[>..] = [0xE48, 0xF70A, 0xF88B, 0xE49, 0xF70B, 0xF88E, 0xE4A, 0xF70C, 0xF891, 0xE4B, 0xF70D, 0xF894, 0xE4C, 0xF70E, 0xF897, 0xE38, 0xF718, 0xF89B, 0xE39, 0xF719, 0xF89C, 0xE3A, 0xF71A, 0xF89D]
+let thaiDownLeft: Int[>..] = [0xE48, 0xF705, 0xF88C, 0xE49, 0xF706, 0xF88F, 0xE4A, 0xF707, 0xF892, 0xE4B, 0xF708, 0xF895, 0xE4C, 0xF709, 0xF898]
+
+let thaiLeft: Int[>..] = [
+    0xE48, 0xF713, 0xF88A, 0xE49, 0xF714, 0xF88D, 0xE4A, 0xF715, 0xF890, 0xE4B, 0xF716, 0xF893, 0xE4C, 0xF717, 0xF896, 0xE31, 0xF710, 0xF884,
+    0xE34, 0xF701, 0xF885, 0xE35, 0xF702, 0xF886, 0xE36, 0xF703, 0xF887, 0xE37, 0xF704, 0xF888, 0xE47, 0xF712, 0xF889, 0xE4D, 0xF711, 0xF899,
+]
+
+let thaiDescender: Int[>..] = [0xE0D, 0xF70F, 0xF89A, 0xE10, 0xF700, 0xF89E]
+
+/// The scalar's private-use form for the action, Windows's or else the
+/// Mac's, whichever the font has; the scalar where it has neither.
+fn thaiPuaForm(_ u: Int, _ action: Int, _ font: Font) -> Int {
+    let forms = match action {
+        case 1 => thaiDown
+        case 2 => thaiLeft
+        case 3 => thaiDownLeft
+        case 4 => thaiDescender
+        case _ => return u
+    }
+
+    var k = 0
+    while k < forms.count {
+        if forms[k] == u {
+            for form in [forms[k + 1], forms[k + 2]] {
+                if font.glyph(for: Char.fromCodePoint(value: form)!) != none {
+                    return form
+                }
+            }
+
+            return u
+        }
+
+        k += 3
+    }
+
+    return u
+}
+
+extension OpenTypeShaper {
+    /// Thai's marks moved down or left, and the descenders of the base
+    /// they are on removed, by drawing them with the private-use glyphs
+    /// older fonts have for that, for a font without Thai's GSUB.
+    fn thaiPuaShape(_ glyphs: inout LayoutGlyph[>..], _ gdef: GlyphDefinitions, _ font: Font) {
+        var above = thaiAboveStart[4]
+        var below = thaiBelowStart[4]
+        var base = 0
+        for i in 0..<glyphs.count {
+            let u = Int(glyphs[i].code)
+            let mark = thaiMark(u)
+            if mark == 3 {
+                let consonant = thaiConsonant(u)
+                above = thaiAboveStart[consonant]
+                below = thaiBelowStart[consonant]
+                base = i
+                continue
+            }
+
+            let aboveEdge = thaiAbove[3 * above + mark]
+            let belowEdge = thaiBelow[3 * below + mark]
+            above = aboveEdge & 3
+            below = belowEdge & 3
+            let action = aboveEdge >= 4 ? aboveEdge >> 2 : belowEdge >> 2
+            let at = action == 4 ? base : i
+            let form = thaiPuaForm(Int(glyphs[at].code), action, font)
+            if form != Int(glyphs[at].code) {
+                // Drawn by the form's glyph, still the mark (or base) the
+                // scalar is.
+                let glyph = Int(font.glyph(for: Char.fromCodePoint(value: form)!)!.value)
+                glyphs[at].glyph = glyph
+                glyphs[at].code = I32(form)
+                if gdef.hasClasses {
+                    glyphs[at].glyphClass = gdef.glyphClass(glyph)
+                    glyphs[at].markClass = gdef.markClass(glyph)
+                }
+            }
+        }
+    }
+}

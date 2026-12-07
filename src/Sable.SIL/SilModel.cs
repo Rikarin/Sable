@@ -816,6 +816,18 @@ public sealed class ClassType(string name) : NominalType(name) {
     public HashSet<int> LetFields { get; } = [];
 
     /// <summary>
+    ///     A closure context's fields that hold what was captured without
+    ///     owning it (<see cref="BorrowCaptures" />): stored without a copy,
+    ///     only read by the closure's code, and never destroyed with the
+    ///     object — what the frame that made it lends lives longer than it.
+    ///     <c>sil_class … unmanaged(0, 2)</c>.
+    /// </summary>
+    public SortedSet<int> UnmanagedFields { get; } = [];
+
+    /// <summary>Whether a field is destroyed with the object: not trivial, and owned by it.</summary>
+    public bool OwnsField(int field) => !Fields[field].Type.IsTrivial && !UnmanagedFields.Contains(field);
+
+    /// <summary>
     ///     The first field that may be left empty when the object is made —
     ///     all zeros, holding nothing — or null when every field must be
     ///     stored first: a generator's frame, whose slots fill as its body runs.
@@ -1419,6 +1431,15 @@ public sealed class StrongCopyWeakValueInst(SilValue value) : SilInstruction(val
 /// <summary><c>strong_copy_unowned_value %0</c>: the object an unowned value holds, retained; a trap if it is gone.</summary>
 public sealed class StrongCopyUnownedValueInst(SilValue value) : SilInstruction(value) {
     public SilValue Value => Operands[0];
+
+    /// <summary>
+    ///     <c>strong_copy_unowned_value [borrowed]</c>, of an
+    ///     <c>unowned(unsafe)</c> value only: the object read without a retain,
+    ///     borrowed and never destroyed. What it is used for ends before
+    ///     anything could release the object (ForwardCopies), which the
+    ///     program promised was alive where it read it.
+    /// </summary>
+    public bool Borrowed { get; set; }
     public override SilType Type => (Value.Type as UnownedStorageType)?.Value ?? Value.Type;
     public override string Opcode => "strong_copy_unowned_value";
 }
@@ -2838,6 +2859,11 @@ public static class SilBuiltins {
             return operands is [var value] ? new([value], SilType.Unit) : null;
         }
 
+        // 'ObjectIdentity(object)': where the object is, as an Int (#578).
+        if (name == "object_address") {
+            return operands is [ClassType] ? new([operands[0]], SilType.Int) : null;
+        }
+
         // 'a === b': whether two references are to the one object.
         if (name == "ref_identical") {
             return operands is [ClassType, ClassType] ? new([operands[0], operands[1]], SilType.Bool) : null;
@@ -3613,6 +3639,9 @@ public static class SilBuiltins {
         var trapHook = new ThickFunctionType(new FunctionType([SilType.String, SilType.String, new ArrayType(SilType.String)], SilType.Unit));
         Add("trap_hook_set", SilType.Unit, trapHook);
         Add("trap_hook_take", trapHook, trapHook);
+        // Task.catchingPanic: the closure run, and a trap in it caught — none
+        // if there was none, its message, place and frames if there was.
+        Add("panic_catch", new ArrayType(SilType.String), new ThickFunctionType(new FunctionType([], SilType.Unit)));
         // That a trap is expected from now on: no crash for the system to report.
         Add("trap_expected", SilType.Unit);
         // Whether a debugger is attached; and stopping for it, if one is.

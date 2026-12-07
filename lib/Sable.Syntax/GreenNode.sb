@@ -188,6 +188,9 @@ public final class GreenNode: Sendable {
     /// Whether it is elastic trivia.
     public var isElastic: Bool => marks.contains(.Elastic)
 
+    // Whether it is a node with a node in a slot.
+    var hasNodeSlots: Bool => marks.contains(.Nodes)
+
     /// Whether it is, or a token or node with, structured trivia.
     public var containsStructuredTrivia: Bool => marks.contains(.Structured) || marks.contains(.ContainsStructured)
 
@@ -216,6 +219,9 @@ public final class GreenNode: Sendable {
                 precondition(!child.isTrivia, "a node's child is a node or a token, not trivia")
                 width += child.width
                 marks = marks | child.inherited
+                if child.isNode {
+                    marks = marks | .Nodes
+                }
             }
         }
 
@@ -331,7 +337,7 @@ public final class GreenNode: Sendable {
         }
 
         var marks: GreenMarks = all.isEmpty ? [] : .Annotations
-        let kept: GreenMarks[>..] = [.Missing, .ContainsMissing, .Diagnostics, .ContainsDiagnostics, .ContainsAnnotations, .Elastic, .Structured, .ContainsStructured, .Flagged]
+        let kept: GreenMarks[>..] = [.Missing, .ContainsMissing, .Diagnostics, .ContainsDiagnostics, .ContainsAnnotations, .Elastic, .Structured, .ContainsStructured, .Flagged, .Nodes]
         for flag in kept {
             if self.marks.contains(flag) {
                 marks = marks | flag
@@ -396,6 +402,11 @@ public final class GreenNode: Sendable {
     /// What is in a slot of a node: none when it is empty.
     public fn slot(_ index: Int) -> GreenNode? {
         return children[index]
+    }
+
+    // Whether a slot has a node, asked without the node bound.
+    fn hasNode(inSlot index: Int) -> Bool {
+        return children[index]?.isNode ?? false
     }
 
     /// A token's trivia before its text.
@@ -493,66 +504,50 @@ public final class GreenNode: Sendable {
 
     /// How many bytes of trivia it starts with: a token's leading trivia, or
     /// a node's first token's.
-    public var leadingWidth: Int {
-        get {
-            guard let token = edgeToken(last: false) else {
-                return 0
-            }
-
-            var width = 0
-            for piece in token.leading {
-                width += piece.width
-            }
-
-            return width
-        }
-    }
+    public var leadingWidth: Int => edgeTriviaWidth(last: false)
 
     /// How many bytes of trivia it ends with.
-    public var trailingWidth: Int {
-        get {
-            guard let token = edgeToken(last: true) else {
-                return 0
-            }
+    public var trailingWidth: Int => edgeTriviaWidth(last: true)
 
+    // The trivia of the first token (or the last) that takes a byte: found
+    // by going down a node at a time, past the slots that take none, each
+    // node borrowed from the one above. A missing token that takes no byte
+    // is passed over, so a node that ends with one, as 'var x: Int => y'
+    // ends with its accessor list's missing '}', ends where the token before
+    // it does, before that token's trivia.
+    fn edgeTriviaWidth(last: Bool) -> Int {
+        if shape == .Token {
             var width = 0
-            for piece in token.trailing {
-                width += piece.width
+            if last {
+                for piece in trailing {
+                    width += piece.width
+                }
+            } else {
+                for piece in leading {
+                    width += piece.width
+                }
             }
 
             return width
         }
-    }
 
-    // The first token (or the last) that takes a byte, for its trivia:
-    // found by going down a node at a time, past the slots that take none,
-    // in a loop. A missing token that takes no byte is passed over, so a
-    // node that ends with one, as 'var x: Int => y' ends with its accessor
-    // list's missing '}', ends where the token before it does, before that
-    // token's trivia.
-    fn edgeToken(last: Bool) -> GreenNode? {
-        var node = self
-        while node.shape == .Node {
-            let count = node.children.count
-            var next: GreenNode? = none
-            var i = 0
-            while i < count {
-                if let child = node.children[last ? count - 1 - i : i], child.width > 0 {
-                    next = child
-                    break
-                }
-
-                i += 1
-            }
-
-            guard let down = next else {
-                return none
-            }
-
-            node = down
+        if shape != .Node {
+            return 0
         }
 
-        return node.shape == .Token ? node : none
+        let count = children.count
+        var i = 0
+        while i < count {
+            if let child = children[last ? count - 1 - i : i] {
+                if child.width > 0 {
+                    return child.edgeTriviaWidth(last: last)
+                }
+            }
+
+            i += 1
+        }
+
+        return 0
     }
 
     // ---- Its text ---------------------------------------------------------
@@ -739,6 +734,9 @@ enum GreenMarks: U16 {
     Structured = 128
     ContainsStructured = 256
     Flagged = 512
+
+    // A node with a node in a slot, whose red node keeps its children.
+    Nodes = 1024
 }
 
 // What few GreenNodes carry.

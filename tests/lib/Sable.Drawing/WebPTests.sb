@@ -1,7 +1,7 @@
 module WebPTests
 
 // WebP (Sable.Drawing): WebP.decode (lossless and lossy, with ALPH),
-// decodeAnimation and the encoders, and
+// decodeAnimation and the encoders (lossless and lossy), and
 // WebP in ImageFormat and ImageInfo. images/webp-*.webp are libwebp's, and
 // their .pam beside them dwebp's decoding, made by
 // tools/conformance/drawing/webp-fixtures.py; the rest are built here.
@@ -162,7 +162,7 @@ fn encodedImagesReadBackExactly() throws(ImageError) {
     }
 
     let grey = Image<L8>(width: 20, height: 9) { x, y in L8(value: U8(x * y)) }
-    expect(try Image<L8>.decode(grey.encoded(as: .WebP)) == grey)
+    expect(try Image<L8>.decode(WebP.encode(grey)) == grey)
     // Premultiplied pixels are written straight.
     let straight = Image<Rgba8>(width: 2, height: 1, fill: Rgba8(r: 200, g: 100, b: 50, a: 255))
     expect(try WebP.decode(WebP.encode(straight.premultiplied())) as Image<Rgba8> == straight)
@@ -213,8 +213,8 @@ fn webpIsAFormatOfImage() throws(ImageError) {
     expect(ImageFormat.detect([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]) == none)
     let img = samples()[3]
     let dir = try! Temp.directory()
-    try img.save(dir.path.appending("stripes.webp"))
-    expect(try Image<Rgba8>.load(dir.path.appending("stripes.webp")) == img)
+    try img.save(dir.path.appending("stripes.webp"), quality: 60)
+    expect(try Image<Rgba8>.load(dir.path.appending("stripes.webp")) == WebP.decode(WebP.encode(img, quality: 60)))
     expect(try ImageInfo.load(dir.path.appending("stripes.webp")).format == .WebP)
 }
 
@@ -581,4 +581,135 @@ fn damagedWebPsAreTypedErrorsOrImages() {
     }
 
     expect(true)
+}
+
+fn gap(_ a: U8, _ b: U8) -> Int => a > b ? Int(a - b) : Int(b - a)
+
+/// The mean of the squared differences of the colour channels.
+fn squaredError(_ a: Image<Rgba8>, _ b: Image<Rgba8>) -> F64 {
+    var total = 0
+    for i in 0..<a.pixels.count {
+        let p = a.pixels[i]
+        let q = b.pixels[i]
+        for (x, y) in [(p.r, q.r), (p.g, q.g), (p.b, q.b)] {
+            let d = Int(x) - Int(y)
+            total += d * d
+        }
+    }
+
+    return F64(total) / F64(3 * a.pixels.count)
+}
+
+/// A photograph's worth of detail: libwebp's own lossy fixture, decoded.
+fn photograph() -> Image<Rgba8> => pam("webp-lossy-opaque.pam")
+
+// Each quality's error at most a tenth more than libwebp's own at it (cwebp
+// -q, of method 4, through libwebp 1.6.0): 26.1, 32.4, 48.0, 101.4, 233.1,
+// 301.5 and 339.1.
+@test(arguments: [(100, 28.7), (90, 35.7), (75, 52.8), (50, 111.6), (25, 256.4), (10, 331.7), (0, 373.0)])
+fn lossyImagesAreNearTheirSource(_ quality: Int, _ most: F64) throws(ImageError) {
+    let img = photograph()
+    let bytes = WebP.encode(img, quality: quality)
+    let read = try WebP.decode(bytes) as Image<Rgba8>
+    expect(read.width == img.width && read.height == img.height)
+    expect(squaredError(img, read) <= most, "quality \(quality): \(squaredError(img, read))")
+    expect(try ImageInfo.read(bytes) == ImageInfo(width: 37, height: 23, format: .WebP, bitDepth: 8, hasAlpha: false))
+    // A simple file: RIFF, WEBP, and its VP8 chunk.
+    expect(bytes[12] == 0x56 && bytes[13] == 0x50 && bytes[14] == 0x38 && bytes[15] == 0x20)
+    expect(WebP.encode(img, quality: quality) == bytes)
+}
+
+@test
+fn lossyImagesAreSmallerOfALowerQuality() {
+    let img = photograph().resized(to: Size(width: 111, height: 69))
+    var last = Int.max
+    for quality in [100, 90, 75, 50, 25, 10] {
+        let size = WebP.encode(img, quality: quality).count
+        expect(size < last, "quality \(quality): \(size) bytes, not fewer than \(last)")
+        last = size
+    }
+
+    // Outside 0 to 100, as the nearest.
+    expect(WebP.encode(img, quality: 140) == WebP.encode(img, quality: 100))
+    expect(WebP.encode(img, quality: -3) == WebP.encode(img, quality: 0))
+}
+
+@test
+fn lossyAlphaIsKeptExactly() throws(ImageError) {
+    for (k, img) in samples().enumerated() {
+        let bytes = WebP.encode(img, quality: 80)
+        let read = try WebP.decode(bytes) as Image<Rgba8>
+        let alpha = img.pixels.contains { $0.a != 255 }
+        expect(read.pixels.map { $0.a } == img.pixels.map { $0.a }, "sample \(k)")
+        expect(try ImageInfo.read(bytes).hasAlpha == alpha, "sample \(k)")
+        // VP8X and ALPH before VP8 where there is alpha.
+        expect((bytes[12] == 0x56 && bytes[15] == 0x58) == alpha, "sample \(k)")
+    }
+}
+
+@test
+fn lossyImagesOfEverySizeRoundTrip() {
+    forAll(Gen<Int>.number(in: 1...40), Gen<Int>.number(in: 1...40), Gen<Int>.number(in: 0...100)) { (w: Int, h: Int, quality: Int) in
+        let img = Image<Rgb8>(width: w, height: h) { x, y in Rgb8(r: U8(x * 6), g: U8(y * 6), b: U8((x ^ y) * 4)) }
+        guard let read = try? WebP.decode(WebP.encode(img, quality: quality)) as Image<Rgb8> else {
+            expect(false, "\(w) by \(h) at \(quality) is not read")
+            return
+        }
+
+        expect(read.width == w && read.height == h, "\(w) by \(h) at \(quality)")
+        var worst = 0
+        for i in 0..<img.pixels.count {
+            let p = img.pixels[i]
+            let q = read.pixels[i]
+            worst = worst.max(gap(p.r, q.r)).max(gap(p.g, q.g)).max(gap(p.b, q.b))
+        }
+
+        expect(worst <= (quality >= 50 ? 96 : 160), "\(w) by \(h) at \(quality): \(worst) apart")
+    }
+}
+
+@test
+fn lossyGreyAndFlatImagesAreAsTheyWere() throws(ImageError) {
+    // Flat: each macroblock predicted, nothing left to code.
+    let flat = Image<Rgb8>(width: 50, height: 40, fill: Rgb8(r: 90, g: 90, b: 90))
+    let bytes = WebP.encode(flat, quality: 75)
+    expect(bytes.count < 120)
+    let read = try WebP.decode(bytes) as Image<Rgb8>
+    expect(read.pixels.allSatisfy { ($0.r == 90 || $0.r == 89 || $0.r == 91) && $0.r == $0.g && $0.g == $0.b })
+    let grey = Image<L8>(width: 33, height: 21) { x, y in L8(value: U8(x * 7 + y)) }
+    let back = try WebP.decode(WebP.encode(grey, quality: 95)) as Image<L8>
+    var worst = 0
+    for i in 0..<grey.pixels.count {
+        worst = worst.max(gap(grey.pixels[i].value, back.pixels[i].value))
+    }
+
+    expect(worst <= 4, "\(worst) apart")
+}
+
+@test
+fn lossyImagesKeepTheirIccProfile() throws(ImageError) {
+    let profile: U8[>..] = [7, 6, 5, 4, 3]
+    let opaque = WebP.encode(photograph(), quality: 50, iccProfile: profile)
+    let info = try ImageInfo.read(opaque)
+    expect(info.iccProfile == profile && !info.hasAlpha)
+    let clear = WebP.encode(samples()[3], quality: 50, iccProfile: profile)
+    expect(try ImageInfo.read(clear).iccProfile == profile && ImageInfo.read(clear).hasAlpha)
+    expect(try WebP.decode(clear) as Image<Rgba8> == WebP.decode(WebP.encode(samples()[3], quality: 50)))
+}
+
+@test
+fn encodedAsWebPIsLossyOfTheQuality() throws(ImageError) {
+    let img = photograph()
+    expect(img.encoded(as: .WebP) == WebP.encode(img, quality: 75))
+    expect(img.encoded(as: .WebP, quality: 20) == WebP.encode(img, quality: 20))
+    expect(img.encoded(as: .WebP, quality: 20).count < img.encoded(as: .WebP, quality: 90).count)
+}
+
+@test
+fn whatVp8CannotHoldIsWrittenLosslessly() throws(ImageError) {
+    // VP8's size is of 14 bits: 16384 is VP8L's alone.
+    let wide = Image<Rgb8>(width: 16384, height: 1) { x, _ in Rgb8(r: U8(x & 255), g: U8(x >> 6 & 255), b: 9) }
+    let bytes = WebP.encode(wide, quality: 50)
+    expect(bytes[12] == 0x56 && bytes[15] == 0x4C)
+    expect(try WebP.decode(bytes) as Image<Rgb8> == wide)
 }

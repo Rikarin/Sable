@@ -8,8 +8,8 @@ namespace Sable.CodeGen.Tests;
 ///     depend on it.
 /// </summary>
 public sealed class UnitGraphTests {
-    static UnitFacts Unit(string[] modules, string[]? imports = null, string[]? references = null) =>
-        new(modules.ToHashSet(), imports ?? [], references ?? []);
+    static UnitFacts Unit(string[] modules, string[]? imports = null, string[]? references = null, string[]? aliased = null) =>
+        new(modules.ToHashSet(), imports ?? [], references ?? [], aliased ?? []);
 
     static IReadOnlyList<IReadOnlyList<int>> Graph(params UnitFacts[] units) => UnitGraph.Dependencies(units);
 
@@ -38,10 +38,20 @@ public sealed class UnitGraphTests {
     }
 
     [Fact]
-    public void AnImportReachesTheModulesBelowIt() {
-        // 'import Sable as S' then 'S.Math.f()'.
-        var graph = Graph(Unit(["App"]), Unit(["Lib"], ["Outer"]), Unit(["Outer.Inner"]), Unit(["Other"]));
-        Assert.Equal([2], graph[1]);
+    public void AnAliasReachesTheModulesBelowTheOneImported() {
+        // 'import Outer as O' then 'O.Inner.f()', which no reference shows.
+        var graph = Graph(Unit(["App"]), Unit(["Lib"], ["Outer"], aliased: ["Outer"]), Unit(["Outer.Inner"]), Unit(["Outer"]), Unit(["Other"]));
+        Assert.Equal([2, 3], graph[1]);
+    }
+
+    [Fact]
+    public void APlainImportIsTheModuleAlone() {
+        // 'import Outer' does not bring 'Outer.Inner' in scope: 'Outer.Inner.f()'
+        // written in full is a reference, and 'Lib' depends on 'Outer' alone.
+        var graph = Graph(Unit(["App"]), Unit(["Lib"], ["Outer"]), Unit(["Outer.Inner"]), Unit(["Outer"]));
+        Assert.Equal([3], graph[1]);
+        var full = Graph(Unit(["App"]), Unit(["Lib"], ["Outer"], ["Outer.Inner.f"]), Unit(["Outer.Inner"]), Unit(["Outer"]));
+        Assert.Equal([2, 3], full[1]);
     }
 
     [Fact]

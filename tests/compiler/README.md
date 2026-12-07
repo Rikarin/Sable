@@ -182,6 +182,11 @@ Views:
   section alone (`after=lowering`: the SIL as lowered, before any pass).
   Lowering keeps what the entry point reaches, so a function to look at is
   one `main` calls.
+- `grep <regex>`: each distinct text the (Python) regular expression
+  matches, a line each, in the order first found, the rest of the view
+  being the expression, spaces and all: for `--emit llvm-ir` or `dump sil`,
+  whether the instruction a case is about is there, rather than the whole
+  dump, which changes with every change to the library or the registers.
 - `none`: nothing is compared; the checks are the test.
 - `claims`: the `//!` claims of the case's files are compared with the
   diagnostics it reported (below).

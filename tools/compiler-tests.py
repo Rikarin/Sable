@@ -751,6 +751,17 @@ def view_lsp(out, _):
     return out
 
 
+def view_grep(out, arguments):
+    """Each distinct text the regular expression (the rest of the view, spaces
+    and all) matches in the output, a line each, in the order first found:
+    whether '--emit llvm-ir' or 'dump sil' has the instruction a case is
+    about, not the whole dump nor the registers around it."""
+    pattern, found = re.compile(" ".join(arguments)), {}
+    for match in pattern.finditer(out):
+        found.setdefault(match.group(0), None)
+    return "".join(text + "\n" for text in found)
+
+
 SIL_ITEM = re.compile(r"^(sil\w*) [@$\"]?([^\s\"]+)")
 
 
@@ -796,7 +807,7 @@ def view_sil(out, arguments):
 
 
 VIEWS = {"file": view_stdout, "stdout": view_stdout, "shape": view_shape, "diagnostics": view_diagnostics, "last": view_last,
-         "lsp": view_lsp, "sil": view_sil}
+         "lsp": view_lsp, "sil": view_sil, "grep": view_grep}
 
 
 # ---------------------------------------------------------------------------

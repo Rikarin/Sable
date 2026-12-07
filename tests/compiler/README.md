@@ -16,7 +16,15 @@ python -I tools/compiler-tests.py --bless tests/compiler/syntax/lexer.sb   # wri
 each case, `--keep` keeps each case's directory, `--times` says how long each
 test file's runs took, the slowest first. Run from the repository
 root. The directory names the compiler's layer: `syntax/`, `symbols/`,
-`sil/`, `codegen/`, `lsp/`.
+`sil/`, `codegen/`, `lsp/`. Command-line behaviour is under `cli/`, packages
+(cases of several files with a `sable.toml`) under `packages/`.
+
+A program's test builds it natively and runs it (`sable run`, an optimised
+build, as a user's is), with `env: SABLE_CHECK_LEAKS=1` so that it must free
+what it allocates, and with `agree: interpret` runs it in the SIL interpreter
+too (`sable interpret`, an unoptimised debug build), which must print the
+same and end the same way: a trap is its report on standard error and exit
+status 134 from both.
 
 ## A test file
 
@@ -72,6 +80,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 | Directive | Meaning |
 | --- | --- |
 | `//@ run: <arguments>` | the `sable` command line (required). `{file}` is the case's main file, appended when not written and no argument names a directory (`run: check .` checks a case's files as one program, `run: check {root}/tests/corpus` a directory of the repository); `{case}` the case's directory, `{root}` the repository's. Split as a POSIX shell splits it. |
+| `//@ agree: <arguments>` | a second command line, run on its own copy of the case, that must give the same output, standard error and exit status as `run:` (the interpreter beside the native program: `run: run`, `agree: interpret`) |
 | `//@ view: <view>` | what of standard output is compared (below; default `stdout`) |
 | `//@ check: <check>...` | properties checked besides the output (below) |
 | `//@ stdin` | the main file is given on standard input rather than as an argument (`run: fmt -`) |
@@ -85,6 +94,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 | `//@ no-final-newline` | the case's main file without its last newline |
 | `//@ timeout: <seconds>` | default 300 |
 | `//@ source: <case>` | the case runs on that earlier case's files, its own text being empty: a second command on one program (`dump sil` and `interpret`); the main file is still `<name>.sb` |
+| `//@ requires: <need>...` | skipped, with the need named, on a machine that lacks one: a program on `PATH` (`gdb`, `wasmtime`), `os:linux\|macos\|windows`, `arch:x64\|arm64`, or `env:NAME` (a variable set) |
 | `//@ skip: <reason>` | not run, and counted as skipped with the reason. What a runner may lack is a skip that says so, not a silent pass. |
 
 The command runs with `NO_COLOR=1` and the environment the runner was

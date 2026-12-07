@@ -46,7 +46,7 @@ DEFAULT_PATHS = ["tests/compiler"]
 CASE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 DIRECTIVE = re.compile(r"^\s*//@\s*([a-z-]+)\s*(?::\s*(.*?))?\s*$")
 CLAIM = re.compile(r"//!\s*([A-Z]\d{4})(?:\s+([^/\n]*))?")
-KNOWN = {"no-final-newline", "run", "view", "check", "stdin", "env", "files", "cuts", "batch", "skip", "timeout", "source"}
+KNOWN = {"no-final-newline", "run", "agree", "view", "check", "stdin", "env", "files", "cuts", "batch", "skip", "requires", "timeout", "source"}
 
 
 # ---------------------------------------------------------------------------
@@ -80,7 +80,7 @@ def read_directives(lines, start, into):
         key, value = match.group(1), match.group(2) or ""
         if key not in KNOWN:
             raise BadTest(f"line {i + 1}: unknown directive '{key}'")
-        if key in ("check", "env"):
+        if key in ("check", "env", "requires"):
             into[key] = into.get(key, []) + value.split()
         else:
             into[key] = value
@@ -234,6 +234,25 @@ def run_unit(unit, sable, keep):
     d = first.directives
     if "skip" in d:
         return [Result(c, skipped=d["skip"] or "skipped") for c in unit]
+    lacking = missing(d.get("requires", []))
+    if lacking:
+        return [Result(c, skipped=f"this machine lacks {lacking}") for c in unit]
+    if "agree" in d:
+        # The same output from a second command (the interpreter, for a
+        # program 'run' builds natively): each run on its own copy of the case.
+        def alike(case, run):
+            own = {k: v for k, v in case.directives.items() if k != "agree"}
+            if run is not None:
+                own["run"] = run
+            return Case(case.test, case.name, own, case.files, case.text, case.repository_file)
+        results = run_unit([alike(c, None) for c in unit], sable, keep)
+        others = run_unit([alike(c, d["agree"]) for c in unit], sable, keep)
+        for result, other in zip(results, others):
+            problems = [p for p in (result.failure, other.failure and f"'{d['agree']}': {other.failure}") if p]
+            if result.actual != other.actual:
+                problems.append(f"'{d['agree']}' gives other output:\n" + diff(result.actual or "", other.actual or ""))
+            result.failure = "\n".join(problems) or None
+        return results
 
     directory = tempfile.mkdtemp(prefix="sable-test-")
     slash = directory.replace("\\", "/")
@@ -358,6 +377,29 @@ def run_unit(unit, sable, keep):
             print(f"kept {first.id}: {directory}", file=sys.stderr)
         else:
             shutil.rmtree(directory, ignore_errors=True)
+
+
+def missing(requirements):
+    """The first of a case's `requires:` this machine lacks, or None: a
+    program on PATH (`gdb`), `os:<linux|macos|windows>`, `arch:<x64|arm64>`,
+    or `env:<NAME>` (a variable set, as CI sets one for what it installs)."""
+    import platform
+    systems = {"linux": "linux", "darwin": "macos", "win32": "windows"}
+    machine = platform.machine().lower()
+    arch = "arm64" if machine in ("arm64", "aarch64") else "x64" if machine in ("x86_64", "amd64") else machine
+    for need in requirements:
+        kind, _, value = need.partition(":")
+        if kind == "os" and value:
+            ok = systems.get(sys.platform, sys.platform) in value.split("|")
+        elif kind == "arch" and value:
+            ok = arch in value.split("|")
+        elif kind == "env" and value:
+            ok = bool(os.environ.get(value))
+        else:
+            ok = shutil.which(need) is not None
+        if not ok:
+            return need
+    return None
 
 
 def split_sections(out, paths):

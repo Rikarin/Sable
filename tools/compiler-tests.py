@@ -60,7 +60,7 @@ CASE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 DIRECTIVE = re.compile(r"^\s*//@\s*([a-z-]+)\s*(?::\s*(.*?))?\s*$")
 CLAIM = re.compile(r"//!\s*([A-Z]\d{4})(?:\s+([^/\n]*))?")
 KNOWN = {"no-final-newline", "run", "agree", "view", "check", "stdin", "env", "files", "cuts", "batch", "skip", "requires", "timeout", "source",
-         "nightly"}
+         "nightly", "stderr"}
 WEIGHTS = os.path.join(ROOT, "tools", "ci", "compiler-test-weights.txt")
 RECORDED = re.compile(r"^\s*(\d+(?:\.\d*)?)s?\s+(\S+)\s*$")
 
@@ -205,6 +205,8 @@ def files_cases(test, case):
     return cases
 
 
+PACKAGE_MANIFESTS = ("sable.toml", "package.sb", "workspace.sb")
+
 SKIPPED = {".git", ".claude", "node_modules", "bin", "obj", "target", "artifacts", "TestResults"}
 
 
@@ -324,10 +326,12 @@ def run_unit(unit, sable, keep):
             stdin = text.encode("utf-8")
         elif len(unit) > 1:
             arguments += [path for _, path, _ in inputs]
-        elif not any("{file}" in a for a in written) and not any(os.path.isdir(os.path.join(cwd, a)) for a in arguments[1:]):
+        elif not any("{file}" in a for a in written) and not any(os.path.isdir(os.path.join(cwd, a)) for a in arguments[1:]) \
+                and not any(p in PACKAGE_MANIFESTS for p, _ in first.files):
             # An argument that names a directory stands in place of the main
             # file: '.' the case's, with all its files ('run: check .'), or
-            # one of the repository's ('run: check {root}/tests/corpus').
+            # one of the repository's ('run: check {root}/tests/corpus'); a
+            # package's case runs on the package in its directory.
             arguments.append(main)
 
         env = dict(os.environ)
@@ -469,6 +473,12 @@ def evaluate(case, out, err, status, main, main_text, context):
         if view[0] not in VIEWS:
             raise BadTest(f"{case.name}: unknown view '{view[0]}'")
         actual = VIEWS[view[0]](out, view[1:])
+        if "stderr" in d:
+            # What of standard error is compared: 'none', or 'grep <regex>' as the view.
+            how = d["stderr"].split()
+            if how[:1] not in (["none"], ["grep"]):
+                raise BadTest(f"{case.name}: stderr is 'none' or 'grep <regex>'")
+            err = "" if how[:1] == ["none"] else view_grep(err, how[1:])
         if err:
             actual = terminated(actual) + "//--- stderr\n" + err
         if status != 0:

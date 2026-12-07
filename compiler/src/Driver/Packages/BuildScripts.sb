@@ -1,0 +1,635 @@
+module Main
+
+// src/Sable.Driver/Packages/BuildScripts.cs: runs packages' build scripts
+// (docs/05 §5.6): 'build.sb', an ordinary program, run before its package
+// compiles, by the SIL interpreter, as a manifest is (§5.2.6), so that what
+// it may touch is enforced at every call that touches anything
+// (BuildSandbox). What it writes under '$OUT_DIR' is compiled into its
+// package's library, and what it prints as 'sable:link-lib=',
+// 'sable:link-search=', 'sable:rerun-if-changed=' and 'sable:warning='
+// reaches the link, the stamp that says when it runs again, and the user.
+//
+// TODO(#496): not ported: the tools a script's allowExec names, built for
+// this machine first (ToolBuilder.ToolsOf and Build): a package with tools
+// and a build script is refused, saying so.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Crypto
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+struct BuildScripts {
+    /// A bound on a script's work, as a manifest has: large, since a
+    /// script may generate a lot, but not endless.
+    static let stepLimit: Int = 1_000_000_000
+
+    /// Runs, or reuses the outcome of, the build script of each package in
+    /// the graph that has one, for 'profile': what each left, by package.
+    /// Each package's build-dependencies' scripts run before its own.
+    static fn run(_ graph: PackageGraph, _ profile: Profile) throws(PackageError) -> Dictionary<String, BuildScriptOutput> {
+        var outputs = graph.buildOutputs
+        var visited = Set<String>()
+        var names: String[>..] = []
+        for (name, _) in graph.packages {
+            names.append(name)
+        }
+
+        names.sort()
+        for name in names {
+            try BuildScripts.visit(graph, graph.packages[name]!, profile, &visited, &outputs)
+        }
+
+        return outputs
+    }
+
+    static fn visit(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ profile: Profile, _ visited: inout Set<String>, _ outputs: inout Dictionary<String, BuildScriptOutput>) throws(PackageError) {
+        if visited.contains(pkg.name) {
+            return
+        }
+
+        visited.insert(pkg.name)
+        for dependency in graph.buildClosure(pkg.name) {
+            try BuildScripts.visit(graph, dependency, profile, &visited, &outputs)
+        }
+
+        if pkg.pkg.manifest.build != none {
+            // A script compiled with a build-dependency's library has what
+            // that one's script wrote.
+            graph.buildOutputs = outputs
+            outputs[pkg.name] = try BuildScripts.runOne(graph, pkg, profile)
+            graph.buildOutputs = outputs
+        }
+    }
+
+    static fn runOne(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ profile: Profile) throws(PackageError) -> BuildScriptOutput {
+        let workspace = graph.workspace
+        let spec = pkg.pkg.manifest.build!
+        let directory = pkg.pkg.directory
+        let script = BuildScripts.fullPath(spec.script, directory)
+        if !script.hasPrefix(BuildScripts.withoutTrailingSeparator(directory) + Workspace.separator) || !File.exists(script) {
+            throw PackageError("\(pkg.name): the build script '\(spec.script)' is not a file in the package")
+        }
+
+        // TODO(#496): ToolBuilder: the tools its allowExec names.
+        if !pkg.tools.isEmpty {
+            throw PackageError("\(pkg.name): a build script with tools ([tools]) is not run by this compiler yet (#496)")
+        }
+
+        let buildDirectory = Path.join(Path.join(Path.join(workspace.targetDirectory, profile.name), "build"), "\(pkg.name.replacing("/", with: "~"))-\(pkg.version.description)")
+        let outDirectory = Path.join(buildDirectory, "out")
+        let stampPath = Path.join(buildDirectory, "stamp.json")
+        let features = pkg.features
+        let text = Library.source(script)
+
+        // Its build-dependencies' libraries, as a debug build parses them:
+        // part of what it is.
+        var libraries: SourceFile[>..] = []
+        for dependency in graph.buildClosure(pkg.name) {
+            for file in graph.librarySources(dependency) {
+                libraries.append(try PackageBuilder.parse(graph, dependency, file, false))
+            }
+        }
+
+        let host = NativeTarget.host
+        let target = graph.target ?? BuildTargetName(os: host.os, arch: host.arch)
+        let librariesText = TextBuilder()
+        for library in libraries {
+            librariesText.append("\(library.path)\n\(library.parsed.text)\n")
+        }
+
+        let key = CacheKey.checksum([
+            CacheKey.checksum(librariesText.build()),
+            "",
+            "\(target.os)/\(target.arch)",
+            CompilerIdentity.version,
+            text,
+            ManifestFiles.text(directory),
+            profile.name,
+            features.joined(separator: ","),
+            outDirectory,
+        ].joined(separator: "\n"))
+
+        if let (kept, written) = BuildScripts.fresh(stampPath, key) {
+            return BuildScripts.output(outDirectory, kept, written)
+        }
+
+        if Directory.exists(outDirectory) {
+            _ = try? Directory.remove(outDirectory, recursive: true)
+        }
+
+        _ = try? Directory.create(outDirectory, recursive: true)
+        GlobalOptions.status("     Running build script of \(pkg.name) v\(pkg.version.description)")
+        var shown: String[>..] = []
+        for feature in features {
+            if feature != "default" {
+                shown.append(feature)
+            }
+        }
+
+        let variables: Dictionary<String, String> = [
+            "OUT_DIR": outDirectory,
+            "SABLE_PACKAGE_DIR": directory,
+            "SABLE_PACKAGE_NAME": pkg.name,
+            "SABLE_PACKAGE_VERSION": pkg.version.description,
+            "SABLE_PROFILE": profile.name,
+            "SABLE_FEATURES": shown.joined(separator: ","),
+            "SABLE_TARGET_OS": target.os,
+            "SABLE_TARGET_ARCH": target.arch,
+        ]
+        let name = "\(pkg.name)/\(spec.script)"
+        let sandbox = BuildSandbox(name, directory, outDirectory, spec, variables)
+        let printed = try BuildScripts.interpret(script, text, name, features, libraries, sandbox, pkg.name)
+
+        // What it printed for the build, a line each.
+        var link: String[>..] = []
+        var rerun: String[>..] = []
+        for raw in SemVersion.splitAll(printed, '\n') {
+            var line = raw
+            while line.hasSuffix("\r") {
+                line = line.slice(from: 0, to: line.utf8Count - 1)
+            }
+
+            if !line.hasPrefix("sable:") {
+                continue
+            }
+
+            // Up to the first '=', and after it.
+            let parts = SemVersion.splitAll(line.slice(from: 6, to: line.utf8Count), '=')
+            let directive = parts[0]
+            var rest: String[>..] = []
+            for i in 1..<parts.count {
+                rest.append(parts[i])
+            }
+
+            let value = rest.joined(separator: "=")
+
+            if directive == "link-lib" && !value.isEmpty && BuildScripts.isLibraryName(value) {
+                link.append("-l" + value)
+            } else if directive == "link-search" && !value.isEmpty {
+                link.append("-L" + BuildScripts.fullPath(value, directory))
+            } else if directive == "rerun-if-changed" && !value.isEmpty {
+                rerun.append(BuildScripts.fullPath(value, directory))
+            } else if directive == "warning" {
+                Lines.writeError("warning: \(pkg.name): \(value)\(Platform.newline)")
+            } else {
+                throw PackageError("\(name) printed '\(line)', which the build does not understand: it takes sable:link-lib=, sable:link-search=, sable:rerun-if-changed= and sable:warning= (docs/05 §5.6)")
+            }
+        }
+
+        // What it depends on: every file it read and directory it listed
+        // (but its own output), and what it named.
+        let realOut = BuildSandbox.realPath(outDirectory)
+        var inputs: Dictionary<String, String> = [:]
+        var read = sandbox.read
+        read.append(contentsOf: rerun)
+        for path in read {
+            if !BuildScripts.isUnder(path, realOut) {
+                inputs[path] = BuildScripts.fingerprint(path)
+            }
+        }
+
+        let output = BuildScripts.outputFingerprint(outDirectory)
+        BuildScripts.writeStamp(stampPath, key, inputs, link, output)
+        return BuildScripts.output(outDirectory, link, output)
+    }
+
+    /// Compiles and interprets the script; what it printed. A failure is
+    /// the package's error, with the script's own output.
+    static fn interpret(_ path: String, _ text: String, _ name: String, _ features: String[>..], _ libraries: SourceFile[>..], _ sandbox: BuildSandbox, _ pkg: String) throws(PackageError) -> String {
+        let host = NativeTarget.host
+        let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"]), features: Set<String>(features))
+        let tree = SourceFile(name, ParsedFile.parse(text, options))
+        var program: SourceFile[>..] = [tree]
+        program.append(contentsOf: libraries)
+        var files = program
+        files.append(contentsOf: Library.forProgram(program, options))
+        let compilation = Compilation(files, options)
+        var errors: String[>..] = []
+        for (diagnostic, placed) in compilation.getAllDiagnosticsByFile() {
+            if diagnostic.severity != .Error {
+                continue
+            }
+
+            if let file = placed {
+                errors.append(LibraryGenerators.format(diagnostic, file))
+            } else {
+                errors.append("error[\(diagnostic.id)]: \(diagnostic.message)")
+            }
+        }
+
+        if !errors.isEmpty {
+            throw PackageError("the build script of \(pkg) does not compile:\n\n\(errors.joined(separator: "\n\n"))")
+        }
+
+        let (silModule, lowering) = SilGen.lower(compilation)
+        for diagnostic in lowering {
+            if diagnostic.severity == .Error {
+                throw PackageError("the build script of \(pkg) does not compile: \(diagnostic.message)")
+            }
+        }
+
+        guard let entry = silModule.entryPoint else {
+            throw PackageError("the build script of \(pkg) has no 'fn main()' to run")
+        }
+
+        let problems = SilVerifier.verify(silModule)
+        if !problems.isEmpty {
+            throw PackageError("internal error: the build script of \(pkg) lowers to SIL that does not verify: \(problems[0])")
+        }
+
+        let interpreter = SilInterpreter(silModule, BuildScripts.stepLimit)
+        interpreter.sandbox = sandbox
+        do {
+            _ = try interpreter.run(entry)
+        } catch {
+            if !(error.exits && error.exitStatus == 0) {
+                let written = interpreter.errorOutput.build()
+                let said = written.isEmpty ? "" : "\nIt wrote to standard error:\n\(written.trimmedEnd())"
+                let reason = error.message.contains("step limit") ? "it ran for more than \(SourceGenerators.grouped(BuildScripts.stepLimit)) steps" : error.message
+                throw PackageError("the build script of \(pkg) (\(path)) failed: \(reason)\(said)")
+            }
+        }
+
+        return interpreter.output.build()
+    }
+
+    /// The link arguments and output a stamp kept, when everything the
+    /// script depended on is as it was.
+    static fn fresh(_ stampPath: String, _ key: String) -> (String[>..], String)? {
+        guard File.exists(stampPath), let text = try? File.read(stampPath) else {
+            return none
+        }
+
+        var reader = JsonStrings(text)
+        if !reader.take(0x7B) {
+            return none
+        }
+
+        var keptKey: String? = none
+        var link: String[>..]? = none
+        var output: String? = none
+        var inputs: (String, String)[>..] = []
+        while true {
+            guard let field = reader.string(), reader.take(0x3A) else {
+                return none
+            }
+
+            if field == "inputs" {
+                if !reader.take(0x7B) {
+                    return none
+                }
+
+                if !reader.take(0x7D) {
+                    while true {
+                        guard let path = reader.string(), reader.take(0x3A), let fingerprint = reader.string() else {
+                            return none
+                        }
+
+                        inputs.append((path, fingerprint))
+                        if reader.take(0x7D) {
+                            break
+                        }
+
+                        if !reader.take(0x2C) {
+                            return none
+                        }
+                    }
+                }
+            } else if field == "link" {
+                if !reader.take(0x5B) {
+                    return none
+                }
+
+                var items: String[>..] = []
+                if !reader.take(0x5D) {
+                    while true {
+                        guard let item = reader.string() else {
+                            return none
+                        }
+
+                        items.append(item)
+                        if reader.take(0x5D) {
+                            break
+                        }
+
+                        if !reader.take(0x2C) {
+                            return none
+                        }
+                    }
+                }
+
+                link = items
+            } else {
+                guard let value = reader.string() else {
+                    return none
+                }
+
+                if field == "key" {
+                    keptKey = value
+                } else if field == "output" {
+                    output = value
+                }
+            }
+
+            if reader.take(0x7D) {
+                break
+            }
+
+            if !reader.take(0x2C) {
+                return none
+            }
+        }
+
+        guard keptKey == key, let kept = link, let written = output else {
+            return none
+        }
+
+        for (path, fingerprint) in inputs {
+            if BuildScripts.fingerprint(path) != fingerprint {
+                return none
+            }
+        }
+
+        return (kept, written)
+    }
+
+    /// The stamp, as System.Text.Json writes it indented.
+    static fn writeStamp(_ stampPath: String, _ key: String, _ inputs: Dictionary<String, String>, _ link: String[>..], _ output: String) {
+        let text = TextBuilder()
+        text.append("{\n  \"key\": \(ResultCache.quoted(key)),\n  \"inputs\": {")
+        var paths: String[>..] = []
+        for (path, _) in inputs {
+            paths.append(path)
+        }
+
+        paths.sort()
+        for (i, path) in paths.enumerated() {
+            text.append("\(i > 0 ? "," : "")\n    \(ResultCache.quoted(path)): \(ResultCache.quoted(inputs[path]!))")
+        }
+
+        text.append(paths.isEmpty ? "}" : "\n  }")
+        text.append(",\n  \"link\": [")
+        for (i, argument) in link.enumerated() {
+            text.append("\(i > 0 ? "," : "")\n    \(ResultCache.quoted(argument))")
+        }
+
+        text.append(link.isEmpty ? "]" : "\n  ]")
+        text.append(",\n  \"output\": \(ResultCache.quoted(output))\n}\n")
+        _ = try? File.write(stampPath, text.build())
+    }
+
+    static fn output(_ outDirectory: String, _ link: String[>..], _ fingerprint: String) -> BuildScriptOutput {
+        var sources: String[>..] = []
+        if Directory.exists(outDirectory) {
+            for file in BuildScripts.filesUnder(outDirectory) {
+                if file.hasSuffix(".sb") {
+                    sources.append(file)
+                }
+            }
+        }
+
+        sources.sort()
+        return BuildScriptOutput(outDirectory: outDirectory, sources: sources, linkArguments: link, fingerprint: fingerprint)
+    }
+
+    /// Every file under a directory, at any depth, by its full path.
+    static fn filesUnder(_ directory: String) -> String[>..] {
+        var files: String[>..] = []
+        do {
+            for try entry in try Directory.glob(directory, "**/*") {
+                let path = BuildScripts.systemSeparators(entry.path.string ?? "")
+                if File.exists(path) {
+                    files.append(path)
+                }
+            }
+        } catch {
+            return files
+        }
+
+        return files
+    }
+
+    /// A hash of every file under '$OUT_DIR', by name and content.
+    static fn outputFingerprint(_ outDirectory: String) -> String {
+        var files = BuildScripts.filesUnder(outDirectory)
+        files.sort()
+        var lines: String[>..] = []
+        for file in files {
+            let relative = BuildScripts.systemSeparators(Path.relative(file, to: outDirectory) ?? file)
+            lines.append("\(relative)=\(BuildScripts.fingerprint(file))")
+        }
+
+        return CacheKey.checksum(lines.joined(separator: "\n"))
+    }
+
+    /// What a path holds, as a hash: a file's bytes, a directory's names,
+    /// or that there is nothing there.
+    static fn fingerprint(_ path: String) -> String {
+        if File.exists(path) {
+            guard let bytes = try? File.readBytes(path) else {
+                return "unreadable"
+            }
+
+            return "file:\(HashAlgorithm.Sha256.digest(of: bytes))"
+        }
+
+        if Directory.exists(path) {
+            guard var names = try? Directory.list(path) else {
+                return "unreadable"
+            }
+
+            names.sort()
+            return "directory:" + CacheKey.checksum(names.joined(separator: "\n"))
+        }
+
+        return "missing"
+    }
+
+    /// A 'sable:link-lib=' name: letters, digits, '_', '-', '.' and '+'.
+    static fn isLibraryName(_ value: String) -> Bool {
+        for c in value {
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '+'
+            if !ok {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn isUnder(_ path: String, _ root: String) -> Bool =>
+        path == root || path.hasPrefix(BuildScripts.withoutTrailingSeparator(root) + Workspace.separator)
+
+    /// Path.GetFullPath(path, base): 'path' taken from 'base' unless it is
+    /// absolute, normalised, with this system's separators.
+    static fn fullPath(_ path: String, _ base: String) -> String =>
+        BuildScripts.systemSeparators(Path.normalized(Path.isAbsolute(path) ? path : Path.join(base, path)))
+
+    static fn systemSeparators(_ path: String) -> String {
+        #if os(windows)
+        return path.replacing("/", with: "\\")
+        #else
+        return path
+        #endif
+    }
+
+    /// Path.TrimEndingDirectorySeparator.
+    static fn withoutTrailingSeparator(_ path: String) -> String {
+        var trimmed = path
+        while trimmed.count > 1 && (trimmed.hasSuffix("/") || trimmed.hasSuffix(Workspace.separator)) && !trimmed.hasSuffix(":\\") {
+            trimmed = trimmed.slice(from: 0, to: trimmed.utf8Count - 1)
+        }
+
+        return trimmed
+    }
+}
+
+/// A build script's powers, as its manifest declares them (BuildSandbox):
+/// read under allowRead and allowWrite and its own '$OUT_DIR', write under
+/// allowWrite and '$OUT_DIR', run the programs allowExec names; paths taken
+/// from the package's directory, links followed, so a link cannot lead
+/// out. It sees only the variables the build gives it.
+final class BuildSandbox: SilSandbox {
+    let script: String
+    let packageDirectory: String
+    let spec: BuildSpec
+    let readable: String[>..]
+    let writable: String[>..]
+    let variables: Dictionary<String, String>
+    var directory: String
+
+    /// Every path it read or listed, as it found it, in order, each once:
+    /// what decides whether it must run again.
+    var read: String[>..] = []
+    var seen: Set<String> = Set<String>()
+
+    init(_ script: String, _ packageDirectory: String, _ outDirectory: String, _ spec: BuildSpec, _ variables: Dictionary<String, String>) {
+        self.script = script
+        self.packageDirectory = packageDirectory
+        self.spec = spec
+        self.variables = variables
+        self.directory = packageDirectory
+        let output = BuildSandbox.realPath(outDirectory)
+        var writable: String[>..] = [output]
+        for entry in spec.allowWrite {
+            writable.append(BuildSandbox.realPath(BuildScripts.fullPath(entry.replacing("$OUT_DIR", with: outDirectory), packageDirectory)))
+        }
+
+        var readable = writable
+        for entry in spec.allowRead {
+            readable.append(BuildSandbox.realPath(BuildScripts.fullPath(entry.replacing("$OUT_DIR", with: outDirectory), packageDirectory)))
+        }
+
+        self.writable = writable
+        self.readable = readable
+        super.init()
+    }
+
+    public override var currentDirectory: String {
+        get {
+            return directory
+        }
+        set {
+            directory = newValue
+        }
+    }
+
+    public override var programEnvironment: Dictionary<String, String> => variables
+
+    public override fn environment(_ name: String) -> String? => variables[name]
+
+    public override var environmentNames: String[>..] {
+        get {
+            var names: String[>..] = []
+            for (name, _) in variables {
+                names.append(name)
+            }
+
+            return names
+        }
+    }
+
+    public override fn check(_ path: String, _ access: SilAccess) throws(SilTrap) -> String {
+        let full = BuildSandbox.realPath(BuildScripts.fullPath(path, directory))
+        let roots = access == .Write ? writable : readable
+        if !roots.contains(where: { BuildScripts.isUnder(full, $0) }) {
+            let verb = access == .Write ? "write" : "read"
+            var list = spec.allowWrite
+            var field = "allowWrite"
+            if access != .Write {
+                list = spec.allowRead
+                list.append(contentsOf: spec.allowWrite)
+                field = "allowRead"
+            }
+
+            var listed = ""
+            for entry in list {
+                listed += ", " + entry
+            }
+
+            throw SilTrap("\(script) may not \(verb) '\(path)': it \(verb)s only under $OUT_DIR\(listed); if it needs to, add the path to \(field) in its manifest's build script (docs/05 §5.6)")
+        }
+
+        if access == .Read && !seen.contains(full) {
+            seen.insert(full)
+            read.append(full)
+        }
+
+        return full
+    }
+
+    public override fn checkProgram(_ program: String) throws(SilTrap) -> String {
+        var allowed = false
+        if program.contains("/") || program.contains(Workspace.separator) {
+            let wanted = BuildScripts.fullPath(program, directory)
+            allowed = spec.allowExec.contains(where: { ($0.contains("/") || $0.contains(Workspace.separator)) && BuildScripts.fullPath($0, packageDirectory) == wanted })
+        } else {
+            allowed = spec.allowExec.contains(program)
+        }
+
+        if !allowed {
+            let runs = spec.allowExec.isEmpty ? "nothing" : spec.allowExec.joined(separator: ", ")
+            throw SilTrap("\(script) may not run '\(program)': it runs only \(runs); if it needs to, add it to allowExec in its manifest's build script (docs/05 §5.6)")
+        }
+
+        return program
+    }
+
+    /// 'path' with every link in it followed: where it really is, so that
+    /// a link inside an allowed directory cannot lead out of it. The part
+    /// that does not exist yet is kept as written.
+    static fn realPath(_ path: String) -> String {
+        let full = BuildScripts.systemSeparators(Path.normalized(path))
+        var existing = full
+        var rest: String[>..] = []
+        while !existing.isEmpty && !File.exists(existing) && !Directory.exists(existing) {
+            let parent = Path.directory(existing)
+            if parent == existing || parent.isEmpty {
+                return full
+            }
+
+            rest.insert(Path.fileName(existing), at: 0)
+            existing = parent
+        }
+
+        guard let resolved = try? FilePath(existing).canonical(), var real = resolved.string else {
+            return full
+        }
+
+        // Windows gives a handle's final path as '\\?\C:\...'.
+        if real.hasPrefix("\\\\?\\") && !real.hasPrefix("\\\\?\\UNC\\") {
+            real = real.slice(from: 4, to: real.utf8Count)
+        }
+
+        for part in rest {
+            real = BuildScripts.systemSeparators(Path.join(real, part))
+        }
+
+        return real
+    }
+}

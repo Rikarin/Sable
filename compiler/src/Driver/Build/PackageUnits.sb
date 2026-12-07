@@ -4,8 +4,6 @@ module Main
 // SourceOf and SettingsFor: a binary's units of separate compilation, and
 // the settings its profile builds them with.
 //
-// TODO(#496): the link's inputs (PackageGraph.LinkInputs), as build scripts
-// are refused.
 
 import Sable.IO
 
@@ -16,31 +14,43 @@ struct PackageUnits {
     static fn of(_ graph: PackageGraph, _ memberName: String, _ bin: BinTarget, _ generated: GeneratedSources) throws(PackageError) -> UnitPlan[>..] {
         let own = graph.packages[memberName]!
         var units: UnitPlan[>..] = [UnitPlan("bin \(memberName)/\(bin.name)", try PackageUnits.withGenerated(graph, own, bin.path, generated))]
+        units.append(contentsOf: try PackageUnits.libraryUnits(graph, memberName, generated))
+        return units
+    }
+
+    /// A library's units (LibraryUnits): the member's own library first,
+    /// which leads it, then each dependency's.
+    static fn libraryUnits(_ graph: PackageGraph, _ memberName: String, _ generated: GeneratedSources) throws(PackageError) -> UnitPlan[>..] {
+        var units: UnitPlan[>..] = []
         for pkg in graph.closure(memberName) {
-            var files: PlannedFile[>..] = []
-            for file in graph.librarySources(pkg) {
-                files.append(contentsOf: try PackageUnits.withGenerated(graph, pkg, file, generated))
-            }
-
-            var unit = UnitPlan(PackageUnits.unitName(pkg), files)
-            // A registry or git dependency's — when all it depends on is
-            // too — kept in the shared build cache, built once for every
-            // project that uses it; a workspace package's, in the
-            // workspace's 'target/'.
-            let closure = graph.closure(pkg.name)
-            if !closure.contains(where: { $0.isLocal }) {
-                var dependencies: String[>..] = []
-                for i in 1..<closure.count {
-                    dependencies.append(PackageUnits.unitName(closure[i]))
-                }
-
-                unit.packageUnit = PackageUnit(name: pkg.name, version: pkg.version.description, dependencies: dependencies)
-            }
-
-            units.append(unit)
+            units.append(try PackageUnits.unitOf(graph, pkg, generated))
         }
 
         return units
+    }
+
+    /// A package's library as a unit (UnitOf): a registry or git
+    /// dependency's, when all it depends on is too, kept in the shared
+    /// build cache, built once for every project that uses it; a workspace
+    /// package's, in the workspace's 'target/'.
+    static fn unitOf(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ generated: GeneratedSources) throws(PackageError) -> UnitPlan {
+        var files: PlannedFile[>..] = []
+        for file in graph.librarySources(pkg) {
+            files.append(contentsOf: try PackageUnits.withGenerated(graph, pkg, file, generated))
+        }
+
+        var unit = UnitPlan(PackageUnits.unitName(pkg), files)
+        let closure = graph.closure(pkg.name)
+        if !closure.contains(where: { $0.isLocal }) {
+            var dependencies: String[>..] = []
+            for i in 1..<closure.count {
+                dependencies.append(PackageUnits.unitName(closure[i]))
+            }
+
+            unit.packageUnit = PackageUnit(name: pkg.name, version: pkg.version.description, dependencies: dependencies)
+        }
+
+        return unit
     }
 
     static fn unitName(_ pkg: ResolvedPackage) -> String => "lib \(pkg.name)-\(pkg.version.description)"
@@ -72,7 +82,7 @@ struct PackageUnits {
         let own = "\(pkg.name)-\(pkg.version.description)"
         let name = pkg.isLocal ? graph.workspace.relative(file) : "\(own)/\(Workspace.relativePath(file, pkg.pkg.directory))"
         var source = PlannedFile(file, name, pkg.features.sorted(), workspace: pkg.isLocal ? none : own, packageName: pkg.name)
-        let (types, members) = PackageGenerators.attributesFor(graph.workspace, pkg.pkg)
+        let (types, members) = PackageGenerators.attributesFor(graph, pkg)
         source.generatorTypes = types
         source.generatorMembers = members
         return source
@@ -85,6 +95,7 @@ struct PackageUnits {
         native.target = request.target
         native.sysroot = request.sysroot
         native.linkArguments = graph.linkArguments(member)
+        native.linkInputs = graph.linkInputs(member)
         native.runtime = PackageBuilder.runtimeProfileOf(graph.workspace, request)
         settings.nativeGiven = native
         settings.whole = profile.codegenUnits == 1 || !profile.incremental

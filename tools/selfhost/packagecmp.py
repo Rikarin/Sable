@@ -6,11 +6,12 @@
 Writes each case's packages (manifests, sources, workspaces) twice, in
 directories of the same shape, and runs the same package commands in them
 with the reference compiler and with the candidate: `sable tree`, `sable
-build`, `sable run`, with the options each case gives. Compared: each
+build`, `sable run`, `lint`, `fix`, `publish --dry-run` and the rest, with
+the options each case gives. Compared: each
 command's standard output, standard error and exit status (the directory
 the case is in written as <root> and the one above it as <work>, the
 build's time and its profile's settings left out), the lock files each
-command leaves, and the canonical TOML each compiler made of the cases'
+command leaves, the sources after `sable fix`, and the canonical TOML each compiler made of the cases'
 package.sb manifests (in a $SABLE_HOME of its own). The registry is one
 that is not there, so a case that needs one fails the same way in both.
 
@@ -242,20 +243,102 @@ case("workspace-sb", {
 }, [("ws", ["tree"]), ("ws", ["run"])])
 
 
+# A package's lints and fixes (LintCommand.LintPackage, PackageBuilder.Fix).
+LINTED = 'module App\n\nimport Sable.IO\n\nfn main() {\n    let spare = 1\n    print(helper())\n}\n'
+LINTED_LIB = 'module App\n\nimport Sable.Text\n\npublic fn helper() -> Int {\n    var result = 2\n    result = result\n    return result\n}\n'
+case("lint-package", {**under("util", UTIL), **under("app", package("app", "1.0.0", '[dependencies]\nutil = { path = "../util" }\n', {"src/main.sb": LINTED, "src/lib.sb": LINTED_LIB}))},
+     [("app", ["lint"]), ("app", ["lint", "--error", "unused_local"]), ("app", ["lint", "--allow", "unused_local", "--allow", "unused_import"]), ("app", ["lint", "-p", "app"]), ("app", ["lint", "-p", "nobody"])])
+case("lint-levels", {**under("app", package("app", "1.0.0", '[lints]\nunused_local = "error"\n', {"src/main.sb": LINTED, "src/lib.sb": LINTED_LIB}))},
+     [("app", ["lint"]), ("app", ["lint", "--warn", "unused_local"]), ("app", ["check"])])
+case("lint-broken", {**under("app", package("app", "1.0.0", "", {"src/main.sb": 'module App\n\nfn main() {\n    let x: Int = "no"\n}\n'}))}, [("app", ["lint"]), ("app", ["fix"])])
+case("fix-package", {**under("app", package("app", "1.0.0", "", {"src/main.sb": LINTED, "src/lib.sb": LINTED_LIB}))},
+     [("app", ["fix", "--check"]), ("app", ["fix"]), ("app", ["fix"]), ("app", ["lint"]), ("app", ["check"])])
+case("fix-levels", {**under("app", package("app", "1.0.0", '[lints]\nunused_import = "allow"\n', {"src/lib.sb": LINTED_LIB}))}, [("app", ["fix"]), ("app", ["fix", "--check"])])
+case("fix-features", {**under("app", package("app", "1.0.0", '[features]\nfancy = []\n', {"src/lib.sb": 'module App\n\npublic fn value() -> Int {\n#if feature(fancy)\n    var fancy = 3\n    return fancy\n#else\n    return 1\n#endif\n}\n'}))},
+     [("app", ["fix", "--check"]), ("app", ["fix", "--features", "fancy", "--check"]), ("app", ["fix", "-F", "fancy"]), ("app", ["fix", "--features"])])
+
+# '[lib] kind': the library built as one C links (BuildNativeLibrary).
+NATIVE_LIB = {"src/lib.sb": 'module Native\n\n@export("c", "native_answer")\npublic fn nativeAnswer() -> Int {\n    return 42\n}\n'}
+case("native-static", {**under("native", package("native-lib", "1.0.0", '[lib]\nkind = "static"\n', NATIVE_LIB))}, [("native", ["build"]), ("native", ["build"])])
+case("native-dynamic", {**under("native", package("native-lib", "1.0.0", '[lib]\nkind = "dynamic"\n', {**NATIVE_LIB, "src/main.sb": "module Native\n\nimport Sable.IO\n\nfn main() {\n    print(nativeAnswer())\n}\n"}))},
+     [("native", ["build"]), ("native", ["run"]), ("native", ["build", "--bin", "native-lib"])])
+case("native-error", {**under("native", package("native-lib", "1.0.0", '[lib]\nkind = "static"\n', {"src/lib.sb": 'module Native\n\npublic fn broken() -> Int {\n    return "no"\n}\n'}))}, [("native", ["build"])])
+
+# Build scripts (BuildScripts, docs/05 §5.6).
+GENERATOR = 'module Build\n\nimport Sable.IO\n\nfn main() {\n    let outDir = Environment.variable("OUT_DIR")!\n    let table = try! File.read("data/table.txt")\n    var code = "module Generated\\n\\n"\n    for line in table.split(\'\\n\') {\n        let parts = line.split(\'=\')\n        if parts.count == 2 {\n            code = code + "public fn \\(parts[0])() -> Int {\\n    return \\(parts[1])\\n}\\n\\n"\n        }\n    }\n    try! File.write(Path.join(outDir, "generated.sb"), code)\n    print("sable:warning=profile \\(Environment.variable("SABLE_PROFILE")!) features \\(Environment.variable("SABLE_FEATURES")!) home \\(Environment.variable("HOME") == none ? "hidden" : "seen")")\n}\n'
+GENERATED_MAIN = "module Main\n\nimport Generated\nimport Sable.IO\n\nfn main() {\n    print(answer() + seven())\n}\n"
+def generated(build, script=GENERATOR, more=None):
+    return package("gen", "0.1.0", f'[build]\nscript = "build.sb"\n{build}', {"build.sb": script, "data/table.txt": "answer=42\nseven=7\n", "src/main.sb": GENERATED_MAIN, **(more or {})})
+case("build-script", {**under("gen", generated('allow-read = ["data/"]\n[features]\ndefault = ["fast"]\nfast = []\n'))},
+     [("gen", ["check"]), ("gen", ["check"]), ("gen", ["run"]), ("gen", ["run", "--release"])])
+case("build-script-read-denied", {**under("gen", generated(""))}, [("gen", ["build"])])
+case("build-script-write-denied", {**under("gen", generated('allow-read = ["data/"]\n', 'module Build\n\nimport Sable.IO\n\nfn main() {\n    try! File.write("src/sneaky.sb", "module Sneaky\\n")\n}\n'))}, [("gen", ["check"])])
+case("build-script-directives", {**under("gen", generated("", 'module Build\n\nfn main() {\n    print("sable:link-search=native")\n    print("ordinary output")\n    print("sable:rerun-if-changed=data/table.txt")\n    print("sable:frobnicate=yes")\n}\n'))}, [("gen", ["check"])])
+case("build-script-errors", {**under("gen", generated("", 'module Build\n\nfn main() {\n    let x: Int = "no"\n}\n')), **under("gen2", package("gen2", "0.1.0", '[build]\nscript = "build.sb"\n', {"build.sb": 'module Build\n\nfn main() {\n    fatalError("stopped")\n}\n', "src/lib.sb": "module Gen2\n"})), **under("gen3", package("gen3", "0.1.0", '[build]\nscript = "missing.sb"\n', LIB))},
+     [("gen", ["check"]), ("gen2", ["check"]), ("gen3", ["check"])])
+case("build-dependencies", {
+    **under("helpers", package("helpers", "1.0.0", "", {"src/lib.sb": 'module Helpers\n\npublic fn constant(_ name: String, _ value: Int) -> String {\n    return "public fn \\(name)() -> Int {\\n    return \\(value)\\n}\\n"\n}\n'})),
+    **under("gen", package("gen", "0.1.0", '[build]\nscript = "build.sb"\n[build-dependencies]\nhelpers = { path = "../helpers" }\n', {
+        "build.sb": 'module Build\n\nimport Helpers\nimport Sable.IO\n\nfn main() {\n    let outDir = Environment.variable("OUT_DIR")!\n    try! File.write(Path.join(outDir, "generated.sb"), "module Generated\\n\\n" + constant("answer", 42) + constant("seven", 7))\n}\n',
+        "src/main.sb": GENERATED_MAIN})),
+}, [("gen", ["tree"]), ("gen", ["run"])])
+
+# The tests run before publishing (PackageOperations.Test).
+TESTED = {"src/lib.sb": "module Tested\n\npublic fn double(_ x: Int) -> Int {\n    return x * 2\n}\n", "tests/double.sb": "module TestedTests\n\nimport Sable.Testing\nimport Tested\n\n@test\nfn doubles() {\n    expect(double(2) == 4)\n}\n"}
+FAILING = {**TESTED, "tests/double.sb": "module TestedTests\n\nimport Sable.Testing\nimport Tested\n\n@test\nfn doubles() {\n    expect(double(2) == 5)\n}\n"}
+PUBLISH = ["publish", "--dry-run", "--allow-dirty", "--allow-untagged"]
+case("publish-tests", {**under("tested", package("tested", "1.0.0", 'description = "d"\nlicense = "MIT"\n', TESTED)), **under("failing", package("failing", "1.0.0", 'description = "d"\nlicense = "MIT"\n', FAILING)),
+                       **under("broken", package("broken", "1.0.0", 'description = "d"\nlicense = "MIT"\n', {**TESTED, "tests/double.sb": "module BrokenTests\n\n@test\nfn doubles() {\n    let x: Int = \"no\"\n}\n"}))},
+     [("tested", PUBLISH), ("failing", PUBLISH), ("failing", [*PUBLISH, "--no-verify"]), ("broken", PUBLISH)])
+
+# Git dependencies (GitSource), from repositories on disk: each directory
+# GIT_REPOSITORIES names is made a repository, committed and tagged v1.0.0
+# at a fixed time, so that both compilers see the same commit; a file's
+# {ROOT_URL} is the case's directory as a file:// URL.
+GIT_REPOSITORIES = {}
+
+
+def git_case(name, files, repositories, steps):
+    GIT_REPOSITORIES[name] = repositories
+    case(name, files, steps)
+
+
+git_case("git-dependency", {**under("repo", UTIL), **under("app", app().copy() | {"sable.toml": '[package]\nname = "app"\nversion = "1.0.0"\n[dependencies]\nutil = { git = "{ROOT_URL}/repo" }\n'})},
+         ["repo"], [("app", ["tree"]), ("app", ["run"]), ("app", ["build"]), ("app", ["lint"])])
+git_case("git-reference", {**under("repo", UTIL), **under("app", app().copy() | {"sable.toml": '[package]\nname = "app"\nversion = "1.0.0"\n[dependencies]\nutil = { git = "{ROOT_URL}/repo", tag = "v1.0.0" }\n'}),
+                           **under("other", app().copy() | {"sable.toml": '[package]\nname = "other"\nversion = "1.0.0"\n[dependencies]\nutil = { git = "{ROOT_URL}/repo", branch = "main" }\n'})},
+         ["repo"], [("app", ["tree"]), ("other", ["tree"])])
+git_case("git-in-workspace", {**under("repo", {"sable.toml": '[workspace]\nmembers = ["util"]\n', **under("util", UTIL)}), **under("app", app().copy() | {"sable.toml": '[package]\nname = "app"\nversion = "1.0.0"\n[dependencies]\nutil = { git = "{ROOT_URL}/repo" }\n'})},
+         ["repo"], [("app", ["tree"]), ("app", ["build"])])
+git_case("git-errors", {**under("repo", UTIL),
+                        **under("wrong", package("wrong", "1.0.0", '[dependencies]\nother = { git = "{ROOT_URL}/repo" }\n', MAIN)),
+                        **under("tagless", package("tagless", "1.0.0", '[dependencies]\nutil = { git = "{ROOT_URL}/repo", tag = "v9" }\n', MAIN)),
+                        **under("nowhere", package("nowhere", "1.0.0", '[dependencies]\nutil = { git = "{ROOT_URL}/missing" }\n', MAIN))},
+         ["repo"], [("wrong", ["tree"]), ("tagless", ["tree"]), ("nowhere", ["tree"])])
+
+
 def write_case(directory, files):
+    url = "file:///" + directory.replace("\\", "/").lstrip("/")
     for path, text in files.items():
+        text = text.replace("{ROOT_URL}", url)
         target = os.path.join(directory, *path.split("/"))
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with open(target, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
 
 
-def normalise(text, root):
+def normalise(text, root, home=None):
     text = text.replace("\r\n", "\n")
-    for directory, name in ((root, "<root>"), (os.path.dirname(root), "<work>")):
+    for directory, name in ((root, "<root>"), (os.path.dirname(root), "<work>"), *(((home, "<home>"),) if home else ())):
         for form in (directory, directory.replace("\\", "/"), os.path.realpath(directory), os.path.realpath(directory).replace("\\", "/")):
             text = text.replace(form, name)
     text = re.sub(r"(Finished `[^`]*` profile) \[[^\]]*\] target\(s\) in [0-9.]+s", r"\1 target(s)", text)
+    text = re.sub(r"Finished checking in [0-9.]+s", "Finished checking", text)
+    # A test run's times (publish's tests).
+    text = re.sub(r" \([0-9.]+ ?(ns|µs|us|ms|s)\)", " (<time>)", text)
+    text = re.sub(r"finished in [0-9.]+ ?(ns|µs|us|ms|s)", "finished in <time>", text)
+    # A git repository's directory in the cache is named with a hash of its URL, which has the case's directory in it.
+    text = re.sub(r"-[0-9a-f]{16}([\\/])", r"-<hash>\1", text)
     return text
 
 
@@ -263,9 +346,18 @@ def run_case(compiler, name, workdir):
     files, steps = CASES[name]
     root = os.path.join(workdir, name)
     home = os.path.join(workdir, "home-" + name)
+    if name in GIT_REPOSITORIES:
+        # Short, as a checkout's paths are long and Windows' are not.
+        home = tempfile.mkdtemp(prefix="sg")
     shutil.rmtree(root, ignore_errors=True)
     shutil.rmtree(home, ignore_errors=True)
     write_case(root, files)
+    for repository in GIT_REPOSITORIES.get(name, []):
+        where = os.path.join(root, repository)
+        fixed = dict(os.environ, GIT_AUTHOR_NAME="sable", GIT_AUTHOR_EMAIL="sable@localhost", GIT_COMMITTER_NAME="sable", GIT_COMMITTER_EMAIL="sable@localhost",
+                     GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
+        for command in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "first"], ["tag", "v1.0.0"]):
+            subprocess.run(["git", "-c", "core.autocrlf=false", *command], cwd=where, env=fixed, check=True, capture_output=True)
     environment = dict(os.environ)
     environment["SABLE_HOME"] = home
     environment["SABLE_REGISTRY"] = os.path.join(workdir, "no-registry")
@@ -276,7 +368,7 @@ def run_case(compiler, name, workdir):
         try:
             done = subprocess.run([compiler, *arguments], cwd=cwd, env=environment, capture_output=True, timeout=1200)
             outputs.append((f"{directory}$ sable {' '.join(arguments)}", done.returncode,
-                            normalise(done.stdout.decode("utf-8", "replace"), root), normalise(done.stderr.decode("utf-8", "replace"), root)))
+                            normalise(done.stdout.decode("utf-8", "replace"), root, home), normalise(done.stderr.decode("utf-8", "replace"), root, home)))
         except subprocess.TimeoutExpired:
             outputs.append((f"{directory}$ sable {' '.join(arguments)}", "timeout", "", ""))
         locks = {}
@@ -287,8 +379,20 @@ def run_case(compiler, name, workdir):
                 if file == "sable.lock":
                     path = os.path.join(here, file)
                     with open(path, encoding="utf-8", newline="") as f:
-                        locks[os.path.relpath(path, root).replace("\\", "/")] = f.read()
+                        locks[os.path.relpath(path, root).replace("\\", "/")] = normalise(f.read(), root)
         outputs.append(("lock files", locks))
+        # What 'sable fix' changed: the sources, but what a build wrote.
+        if arguments[:1] == ["fix"]:
+            sources = {}
+            for here, _, names in os.walk(root):
+                if "target" in os.path.relpath(here, root).split(os.sep):
+                    continue
+                for file in names:
+                    if file.endswith(".sb"):
+                        path = os.path.join(here, file)
+                        with open(path, encoding="utf-8", newline="") as f:
+                            sources[os.path.relpath(path, root).replace("\\", "/")] = f.read()
+            outputs.append(("sources", sources))
     manifests = []
     cached = os.path.join(home, "manifests")
     if os.path.isdir(cached):

@@ -4,10 +4,8 @@ module Main
 // dependencies resolved, the lock file brought up to date, and every
 // package's source on disk — what a build compiles. Features are packages
 // of their own to the resolver ('name[feature]'), so PubGrub resolves and
-// unifies them like anything else.
-//
-// TODO(#496): not ported: git dependencies (GitSource: refused, saying
-// so).
+// unifies them like anything else. Git dependencies are fetched by
+// GitCheckouts (GitSource.sb) as the packages on disk are found.
 
 import Compiler.CodeGen
 import Sable.Collections
@@ -85,6 +83,9 @@ final class ResolvedPackage {
 
     /// The packages whose executables it runs as tools.
     var tools: String[>..] = []
+
+    /// The repository and commit it came from, for a git dependency.
+    var git: GitCheckout? = none
 
     init(_ pkg: LocalPackage, _ isLocal: Bool, _ checksum: String?, _ features: String[>..], _ dependencies: String[>..], _ devDependencies: String[>..]) {
         self.pkg = pkg
@@ -174,16 +175,30 @@ final class PackageGraph {
         return arguments
     }
 
+    /// What the build scripts of 'member' and its dependencies wrote, as
+    /// their fingerprints: what a build that links them is keyed by.
+    fn linkInputs(_ member: String) -> String {
+        var fingerprints: String[>..] = []
+        for pkg in closure(member) {
+            if let output = buildOutputs[pkg.name], !output.fingerprint.isEmpty {
+                fingerprints.append(output.fingerprint)
+            }
+        }
+
+        return fingerprints.joined(separator: ",")
+    }
+
     /// Resolves a workspace: brings 'sable.lock' up to date (writing it when
     /// it changed), chooses the features to build with, and finds each
     /// package's source.
     static fn resolve(_ workspace: Workspace, _ options: ResolveOptions = ResolveOptions()) throws(PackageError) -> PackageGraph {
         let previous = try LockFile.load(workspace.lockPath)
-        let locals = try workspace.localPackages()
-        try PackageGraph.refuseGit(workspace, locals)
+        let git = GitCheckouts(PackageEnvironment.cacheDirectory, previous, options.update)
+        let locals = try workspace.localPackages(git: git)
         let registry = try PackageEnvironment.registryFor(workspace)
         let store = SourceStore(workspace, registry, previous)
         let source = GraphSource(workspace, locals.packages, registry, previous, store)
+        source.git = git.checkouts
 
         // The lock file holds what every feature of every member could need.
         var preferred: Dictionary<String, SemVersion> = [:]
@@ -259,26 +274,6 @@ final class PackageGraph {
         let build = try PackageGraph.resolveWithWeakFeatures(source, root, rootVersion, locked)
         let target = options.target ?? BuildTargetName(os: Library.hostOs(), arch: Library.hostArch())
         return PackageGraph(workspace, try source.packages(build, target, lockFile), lockFile, options.target, store: store)
-    }
-
-    /// A git dependency of any package on disk: refused, saying so.
-    static fn refuseGit(_ workspace: Workspace, _ locals: (names: String[>..], packages: Dictionary<String, LocalPackage>)) throws(PackageError) {
-        for name in locals.names {
-            let pkg = locals.packages[name]!
-            let manifest = pkg.manifest
-            var dependencies = manifest.dependencies
-            if workspace.members.contains(where: { $0.name == name }) {
-                dependencies.append(contentsOf: manifest.devDependencies)
-            }
-
-            dependencies.append(contentsOf: manifest.buildDependencies)
-            dependencies.append(contentsOf: manifest.tools)
-            for dependency in dependencies {
-                if let url = dependency.git {
-                    throw PackageError("\(pkg.manifestPath):\(dependency.line): dependency '\(dependency.name)': git dependencies (\(url)) are not fetched by this compiler yet (#496)")
-                }
-            }
-        }
     }
 
     /// Resolves, then turns on what weak features ('dep?/feature') ask of
@@ -408,6 +403,9 @@ final class GraphSource: PackageSource {
     let registry: any PackageRegistry
     let previous: LockFile?
     let store: SourceStore
+
+    /// The packages that came from git, by name (GitCheckouts.checkouts).
+    var git: Dictionary<String, GitCheckout> = [:]
     var entryCache: Dictionary<String, IndexEntry[>..]> = [:]
     var members = Set<String>()
     var root: String = ""
@@ -749,7 +747,9 @@ final class GraphSource: PackageSource {
                 dependencies.append("\(dependency) \(decisions[dependency]!.description)")
             }
 
-            if let local = locals[name] {
+            if let checkout = git[name] {
+                packages.append(LockedPackage(name: name, version: version, source: checkout.source, checksum: none, dependencies: dependencies))
+            } else if let local = locals[name] {
                 packages.append(LockedPackage(name: name, version: version, source: "path+\(workspace.relative(local.directory))", checksum: none, dependencies: dependencies))
             } else {
                 var lockedChecksum: String? = none
@@ -910,9 +910,12 @@ final class GraphSource: PackageSource {
                 continue
             }
 
-            let pkg = ResolvedPackage(local, true, none, features, normal, dev)
+            // A package from git is, like a registry package, a workspace of its own.
+            let checkout = git[name]
+            let pkg = ResolvedPackage(local, checkout == none, none, features, normal, dev)
             pkg.buildDependencies = build
             pkg.tools = tools
+            pkg.git = checkout
             result[name] = pkg
         }
 

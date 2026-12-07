@@ -4,19 +4,34 @@ module Main
 // 'sable fix'; and LintFixer.cs, the loop of 'sable fix'. The lints
 // themselves are compiler/src/Symbols/Lints.sb and the files beside it.
 //
-// TODO(#496): not ported:
-// - a package's lints ('sable lint' and 'sable fix' in a package with no
-//   paths, '-p', and fix's '--features' and the other package options):
-//   the manifest's '[lints]' table is not read by the port yet
-//   (Manifest.Lints), so a package is refused, saying so;
-// - '--plugin <dll>': lints from a .NET assembly (Lints.LoadPlugin),
-//   refused, saying so.
+// A package's lints are LintCommand.LintPackage, and its fixes
+// PackageBuilder.Fix (PackageCheck.sb).
+//
+// TODO(#496): not ported: '--plugin <dll>', lints from a .NET assembly
+// (Lints.LoadPlugin), refused, saying so.
 
 import Compiler.CodeGen
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 import Sable.IO
+
+extension ManifestLints {
+    /// The levels as a lint configuration (Manifest.Lints): the default
+    /// set, each lint the table names at its level.
+    var configuration: LintConfiguration {
+        get {
+            var configuration = LintConfiguration.`default`
+            for (name, level) in levels {
+                if let parsed = LintConfiguration.parseLevel(level), let leveled = configuration.with(name, parsed) {
+                    configuration = leveled
+                }
+            }
+
+            return configuration
+        }
+    }
+}
 
 struct LintCommand {
     /// The options 'sable lint' and 'sable fix' refuse: '--plugin', and a
@@ -119,10 +134,7 @@ struct LintCommand {
         }
 
         if paths.isEmpty && Workspace.findManifestDirectory(".") != none {
-            // TODO(#496): LintPackage, the package's own files at its
-            // [lints] levels.
-            Lines.error("sable lint: a package's lints are not ported to the compiler in Sable yet (#496); name the files")
-            return 1
+            return PackageCommand.guard({ try LintCommand.lintPackage(member, levels) })
         }
 
         if member != none {
@@ -151,6 +163,59 @@ struct LintCommand {
         }
 
         return LintCommand.summarise(outcome.0, outcome.1)
+    }
+
+    /// The lints of each selected member, over its own files, compiled
+    /// with its dependencies, at its '[lints]' levels with the command
+    /// line's over them. LintCommand.LintPackage.
+    static fn lintPackage(_ packageName: String?, _ levels: (name: String, level: LintLevel)[>..]) throws(PackageError) -> Int {
+        let workspace = try PackageCommand.loadWorkspace()
+        var request = BuildRequest()
+        request.packageName = packageName
+        let graph = try PackageBuilder.resolve(workspace, request)
+        var found = 0
+        var failed = 0
+        for member in try PackageBuilder.selected(workspace, packageName) {
+            var configuration = member.manifest.lints.configuration
+            for (name, level) in levels {
+                if let leveled = configuration.with(name, level) {
+                    configuration = leveled
+                }
+            }
+
+            var targets: BinTarget?[>..] = []
+            if !member.librarySources().isEmpty {
+                targets.append(none)
+            }
+
+            for bin in member.bins {
+                targets.append(bin)
+            }
+
+            // As 'sable check' lints: the library's files with the library,
+            // a binary's entry file with the binary, each file once. What
+            // their generators write is compiled with them, and not linted.
+            let generated = PackageGenerators.run(graph, member.name, optimise: false)
+            for target in targets {
+                let program = try PackageBuilder.program(graph, member.name, target, generated)
+                let written = try PackageBuilder.program(graph, member.name, target, GeneratedSources.nothing)
+                let count = target == none ? member.librarySources().count : 1
+                var own = Set<String>()
+                for i in 0..<(count < written.count ? count : written.count) {
+                    own.insert(written[i].path)
+                }
+
+                guard let outcome = LintCommand.lint(program, program.filter { own.contains($0.path) }, configuration) else {
+                    Lines.error("error: could not lint \(member.name): it does not compile; fix the errors first")
+                    return 1
+                }
+
+                found += outcome.0
+                failed += outcome.1
+            }
+        }
+
+        return LintCommand.summarise(found, failed)
     }
 
     /// A file parsed as SyntaxTree.Parse parses it: ParseOptions.Default,
@@ -240,12 +305,18 @@ struct FixCommand {
         }
 
         let packageOptions = ["-p", "--package", "--features", "-F", "--no-default-features", "--all-features", "--locked"]
-        for argument in rest {
-            if packageOptions.contains(argument) {
-                // TODO(#496): PackageBuilder.Fix.
-                Lines.error("sable fix: a package's fixes are not ported to the compiler in Sable yet (#496); name the files")
-                return 1
+        if rest.contains(where: { packageOptions.contains($0) }) {
+            var ignored: String[>..] = []
+            let (parsed, refused) = PackageCommand.parseBuildRequest(rest, &ignored, takesProgramArguments: false)
+            if let code = refused {
+                return code
             }
+
+            guard let selected = parsed else {
+                return ToolCommands.badUsage("fix")
+            }
+
+            return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), selected, check) })
         }
 
         var paths: String[>..] = []
@@ -256,9 +327,7 @@ struct FixCommand {
 
         // Paths, or lint options only loose files take, or no package here: loose files.
         if paths.isEmpty && rest.isEmpty && Workspace.findManifestDirectory(".") != none {
-            // TODO(#496): PackageBuilder.Fix.
-            Lines.error("sable fix: a package's fixes are not ported to the compiler in Sable yet (#496); name the files")
-            return 1
+            return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), BuildRequest(), check) })
         }
 
         var files: String[>..] = []
@@ -337,8 +406,18 @@ struct LintFixer {
         _ linted: (SourceFile[>..]) -> SourceFile[>..],
         _ pathOf: (SourceFile) -> String,
         _ configuration: LintConfiguration,
-        _ check: Bool
+        _ check: Bool,
+        toError: Bool = false
     ) -> Int {
+        // What the C# writes to its 'output': standard error for a package's fixes.
+        let say = { (line: String) in
+            if toError {
+                Lines.error(line)
+            } else {
+                Lines.out(line)
+            }
+        }
+
         var fixedNames: String[>..] = []
         var fixedCount: Dictionary<String, Int> = [:]
         var beforePaths: String[>..] = []
@@ -404,14 +483,14 @@ struct LintFixer {
 
                 let path = pathOf(tree)
                 if check {
-                    Lines.out("\(tree.path): \(applied) fix(es) to make")
+                    say("\(tree.path): \(applied) fix(es) to make")
                     for diagnostic in diagnostics {
                         if diagnostic.fixes.isEmpty {
                             continue
                         }
 
                         let line = LintFixer.lineOf(original, diagnostic.span.start)
-                        Lines.out("  \(line): \(diagnostic.fixes[0].title) (\(diagnostic.message))")
+                        say("  \(line): \(diagnostic.fixes[0].title) (\(diagnostic.message))")
                     }
                 } else {
                     if before[path] == none {
@@ -443,7 +522,7 @@ struct LintFixer {
         for file in fixedNames {
             total += fixedCount[file]!
             if !check {
-                Lines.out("    Fixed \(fixedCount[file]!) in \(file)")
+                say("    Fixed \(fixedCount[file]!) in \(file)")
             }
         }
 
@@ -451,7 +530,7 @@ struct LintFixer {
             return total > 0 ? 1 : 0
         }
 
-        Lines.out(total == 0 ? "    Nothing to fix" : "    Fixed \(total) lint(s) in \(fixedNames.count) file(s)")
+        say(total == 0 ? "    Nothing to fix" : "    Fixed \(total) lint(s) in \(fixedNames.count) file(s)")
         return 0
     }
 

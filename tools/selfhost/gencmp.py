@@ -9,7 +9,9 @@ generators, the library's (examples/06-shop, built twice: the
 second takes what the first kept), a generator's error, a package generator with generator
 inputs, an input that is missing, types resolved, a generator that
 breaks the rules, attributes in the wrong places, and generator
-snapshot cases), runs the same commands in a copy of each for each
+snapshot cases, and a dependency's generators: given to the packages
+that depend on it, not to theirs, its types resolved), runs the same
+commands in a copy of each (in WHERE's directory of it) for each
 compiler ('sable run', 'sable test', 'sable test --bless'), and compares
 what each wrote to standard output and standard error, its exit status,
 and the files under 'target/generated/' and 'generators/tests/'.
@@ -54,6 +56,18 @@ def packages():
 
     def manifest(name, more=""):
         return '[package]\nname = "%s"\nversion = "1.0.0"\n%s' % (name, more)
+
+    def dependents(main=None):
+        """SourceGeneratorTests.Packages: 'describe', with the generator, 'app', which depends on it, and 'top', which depends on 'app'."""
+        return {
+            "describe/sable.toml": manifest("describe"),
+            "describe/src/lib.sb": "module Describe\n\npublic fn version() -> Int { return 1 }\n",
+            "describe/generators/describe.sb": describer,
+            "app/sable.toml": manifest("app", '[dependencies]\ndescribe = { path = "../describe" }\n'),
+            "app/src/lib.sb": "module App\n\n@describe\npublic struct Point {\n    public var x: Int\n    public var y: Int\n}\n\npublic fn origin() -> String { return Point(x: 0, y: 0).describe() }\n",
+            "top/sable.toml": manifest("top", '[dependencies]\napp = { path = "../app" }\n'),
+            "top/src/main.sb": main or "module Top\n\nimport App\n\nfn main() {\n    print(origin())\n}\n",
+        }
 
     strict = 'module Strict\n\nimport Sable.Generators\n\n@generator("strict")\nfn strict(_ d: Declaration, into output: inout Output) {\n    output.error("no fields")\n}\n'
     bad = 'module Bad\n\nimport Sable.Generators\n\n@generator("bad")\nfn bad(_ d: Declaration, into output: inout Output) {\n    output.add(file: "\\(d.name).bad.sb", "fn broken() -> Int { return \\"text\\" }\\n")\n}\n'
@@ -107,6 +121,16 @@ def packages():
             "generators/tests/basic/model.sb": "module Model\n\n@describe\nstruct Point {\n    var x: Int\n    @hidden var y: Int\n}\n",
             "generators/tests/inputs/model.sb": "module Model\n\n@describe(label: \"in\")\nstruct Q {\n    var a: String\n}\n",
         },
+        "dependents": dependents(),
+        "transitive": dependents("module Top\n\nimport App\n\n@describe\nstruct Local { var a: Int }\n\nfn main() {\n    print(Local(a: 1).describe())\n}\n"),
+        "dependency-types": {
+            "gen/sable.toml": manifest("gen"),
+            "gen/generators/types.sb": types,
+            "base/sable.toml": manifest("base", '[dependencies]\ngen = { path = "../gen" }\n'),
+            "base/src/lib.sb": "module Base\n\n@types\npublic struct Id {\n    public var value: Int\n}\n",
+            "app/sable.toml": manifest("app", '[dependencies]\ngen = { path = "../gen" }\nbase = { path = "../base" }\n'),
+            "app/src/lib.sb": "module App\n\nimport Base\n\n@types\npublic struct User {\n    public var id: Id\n}\n",
+        },
         "broken-snapshot": {
             "sable.toml": manifest("broken"),
             "generators/bad.sb": bad,
@@ -119,7 +143,13 @@ COMMANDS = {
     "library": [["run"], ["run"]],
     "snapshots": [["test"], ["test", "--bless"], ["test"]],
     "broken-snapshot": [["test", "--bless"], ["test"]],
+    "dependents": [["check"], ["run"]],
+    "transitive": [["check"]],
+    "dependency-types": [["check"]],
 }
+
+# Where a case's commands run, when not in its top directory.
+WHERE = {"dependents": "top", "transitive": "top", "dependency-types": "app"}
 
 
 def normalise(text):
@@ -170,9 +200,10 @@ def main():
                 with open(full, "w", encoding="utf-8", newline="\n") as f:
                     f.write(text)
             said = []
+            where = os.path.join(directory, WHERE.get(name, ""))
             for arguments in COMMANDS.get(name, [["run"]]):
-                said.append((arguments, run(compiler, directory, arguments)))
-            outcomes.append((said, files_under(directory)))
+                said.append((arguments, run(compiler, where, arguments)))
+            outcomes.append((said, files_under(where)))
         (reference, reference_files), (candidate, candidate_files) = outcomes
         problems = []
         for (arguments, a), (_, b) in zip(reference, candidate):

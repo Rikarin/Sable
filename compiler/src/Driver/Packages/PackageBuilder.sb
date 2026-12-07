@@ -5,10 +5,8 @@ module Main
 //
 // TODO(#496): not ported:
 // - its dependencies' generators (PackageGenerators: a dependency with
-//   any is refused), build scripts (BuildScripts: a graph with one is
-//   refused), native libraries ('[lib] kind': refused), registry and git
-//   dependencies (refused when resolving, PackageGraph.sb) and 'sable
-//   fix'.
+//   any is refused). 'sable fix' is PackageCheck.sb's; the build scripts,
+//   BuildScripts.sb; git dependencies, GitSource.sb.
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -55,6 +53,10 @@ struct BuildRequest {
 
     /// '--timings': where the build's time went (BuildTimings).
     var timings: Bool = false
+
+    /// The binaries alone, not a '[lib] kind' library beside them: what
+    /// 'sable test' builds for its tests to run.
+    var binariesOnly: Bool = false
 }
 
 /// A binary built: its package's name and its own, its path, and the
@@ -97,11 +99,10 @@ struct PackageBuilder {
     }
 
     /// What a request builds, resolved (PackageBuilder.Resolve): the
-    /// manifests' warnings said first, and each package held to its
-    /// platforms' oldest versions.
-    ///
-    /// TODO(#496): the build scripts run (BuildScripts.Run): a graph with
-    /// a build script is refused.
+    /// manifests' warnings said first, each package held to its platforms'
+    /// oldest versions, and the build scripts of the packages that have
+    /// one run (docs/05 §5.6) for the request's profile: what they write is
+    /// part of the program every command compiles.
     static fn resolve(_ workspace: Workspace, _ request: BuildRequest) throws(PackageError) -> PackageGraph {
         try PackageBuilder.reportManifestWarnings(workspace)
         var names: String[>..] = []
@@ -127,12 +128,7 @@ struct PackageBuilder {
             }
         }
 
-        for (name, pkg) in graph.packages {
-            if pkg.pkg.manifest.build != none {
-                throw PackageError("\(name) has a build script, which this compiler does not run yet (#496)")
-            }
-        }
-
+        graph.buildOutputs = try BuildScripts.run(graph, try workspace.rootManifest.profileNamed(request.profile))
         return graph
     }
 
@@ -254,24 +250,31 @@ struct PackageBuilder {
         }
 
         guard let on = target else {
-            return PackageGenerators.parse(graph.workspace, pkg, file, optimise)
+            return PackageGenerators.parse(graph, pkg, file, optimise)
         }
 
-        var options = PackageGenerators.optionsFor(graph.workspace, pkg, optimise)
+        var options = PackageGenerators.optionsFor(graph, pkg, optimise)
         options.targetOs = on.os
         options.targetArch = on.arch
         options.minimumOs = on.minimumOs
-        let tree = SourceFile(graph.workspace.relative(file), ParsedFile.parse(Library.source(file), options), packageName: pkg.name)
+        let tree = SourceFile(PackageGenerators.fileName(graph, pkg, file), ParsedFile.parse(Library.source(file), options), packageName: pkg.name)
         tree.directory = Path.directory(file)
         return tree
     }
 
-    /// A package as 'Compiling' names it.
-    ///
-    /// TODO(#496): a git one's '(<url>#<commit>)', when git dependencies
-    /// are fetched.
-    static fn describe(_ pkg: ResolvedPackage, _ workspace: Workspace) -> String =>
-        pkg.isLocal ? "\(pkg.name) v\(pkg.version.description) (\(workspace.relative(pkg.pkg.directory)))" : "\(pkg.name) v\(pkg.version.description)"
+    /// A package as 'Compiling' names it: where a workspace's is, the
+    /// repository and commit a git one's came from.
+    static fn describe(_ pkg: ResolvedPackage, _ workspace: Workspace) -> String {
+        if pkg.isLocal {
+            return "\(pkg.name) v\(pkg.version.description) (\(workspace.relative(pkg.pkg.directory)))"
+        }
+
+        if let git = pkg.git {
+            return "\(pkg.name) v\(pkg.version.description) (\(git.url)#\(git.shortCommit))"
+        }
+
+        return "\(pkg.name) v\(pkg.version.description)"
+    }
 
     /// Errors or warnings, each followed by an empty line (Report).
     static fn report(_ lines: String[>..]) {
@@ -404,9 +407,15 @@ struct PackageBuilder {
             }
 
             // '[lib] kind': the library, as one C links, beside the binaries.
-            // TODO(#496): NativeLibrary, not ported.
-            if request.bin == none && member.manifest.libKind != none && member.libraryFile != none {
-                throw PackageError("\(member.name): '[lib] kind' (a library C links) is not built by this compiler yet (#496)")
+            if request.bin == none && !request.binariesOnly, let libraryKind = member.manifest.libKind, member.libraryFile != none {
+                if !(try PackageBuilder.buildNativeLibrary(graph, member, libraryKind, profile, request, generated, output, timings)) {
+                    Lines.writeError("error: could not compile \(member.name)\n")
+                    return none
+                }
+
+                if bins.isEmpty {
+                    continue
+                }
             }
 
             if bins.isEmpty {
@@ -475,6 +484,39 @@ struct PackageBuilder {
         }
 
         return built
+    }
+
+    /// A member's library built as a native one ('[lib] kind'), to
+    /// 'target/<profile>/', named for the package with '-' made '_', as C's
+    /// linkers take names: the library and its dependencies, with no entry
+    /// point, linked with the runtime. Built as a binary is
+    /// (IncrementalBuild): each package a unit, cached, where the profile
+    /// compiles separately, the member's own unit setting up the globals
+    /// as the library loads, and else whole. False, having said why, when
+    /// it failed. BuildNativeLibrary.
+    static fn buildNativeLibrary(_ graph: PackageGraph, _ member: LocalPackage, _ kind: LibraryKind, _ profile: Profile, _ request: BuildRequest, _ generated: GeneratedSources, _ output: String, _ timings: BuildTimings?) throws(PackageError) -> Bool {
+        if !NativeObjects.compilerAvailable {
+            Lines.writeError("error: \(NativeBuild.missingCompilerMessage)\n")
+            return false
+        }
+
+        _ = try? Directory.create(output, recursive: true)
+        let path = Path.join(output, NativeBuild.libraryFileName(member.name.replacing("-", with: "_"), kind, request.target ?? NativeTarget.host))
+        var settings = PackageUnits.settingsFor(graph, member.name, profile, request, profile.debug ? member.directory : none)
+        settings.library = kind
+        var native = settings.native
+        native.positionIndependent = true
+        settings.nativeGiven = native
+        let outcome = IncrementalBuild.build(try PackageUnits.libraryUnits(graph, member.name, generated), settings, path, Path.join(output, "cache"), timings: timings)
+        PackageBuilder.report(outcome.warnings)
+        if !outcome.succeeded {
+            PackageBuilder.report(outcome.errors)
+            DiagnosticDocs.writeHint(outcome.errors)
+            return false
+        }
+
+        GlobalOptions.status(timings == none ? "       Built \(Path.fileName(path))" : "       Built \(Path.fileName(path)): \(outcome.kind), \(outcome.compiled) unit(s) compiled, \(outcome.reused) reused")
+        return true
     }
 
     /// Milliseconds as seconds, as .NET's "0.00" writes them.

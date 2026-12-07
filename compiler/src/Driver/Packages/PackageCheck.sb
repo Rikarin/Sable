@@ -3,7 +3,8 @@ module Main
 // src/Sable.Driver/Packages/PackageBuilder.cs, Check and CheckTests: 'sable
 // check' of a package, each target type-checked and linted, no code made,
 // at the levels the manifest's '[lints]' gives; what each check said kept
-// in 'target/check/' (ResultCache), read again for unchanged sources.
+// in 'target/check/' (ResultCache), read again for unchanged sources;
+// and Fix, 'sable fix' of a package.
 
 import Compiler.CodeGen
 import Compiler.Symbols
@@ -54,6 +55,9 @@ extension PackageBuilder {
         let own = graph.packages[memberName]!
         for file in PackageBuilder.testFiles(own.pkg) {
             trees.append(try PackageBuilder.parse(graph, own, file, optimise))
+            for path in generated.forOrigin(file) {
+                trees.append(try PackageBuilder.parse(graph, own, path, optimise))
+            }
         }
 
         return trees
@@ -92,12 +96,10 @@ extension PackageBuilder {
                 targets.append(bin)
             }
 
+            // What the generators wrote is not linted: nobody wrote it by hand.
             var ownLibrary = Set<String>()
             for file in library {
                 ownLibrary.insert(workspace.relative(file))
-                for path in generated.forOrigin(file) {
-                    ownLibrary.insert(workspace.relative(path))
-                }
             }
 
             for target in targets {
@@ -111,7 +113,7 @@ extension PackageBuilder {
 
                 // Unchanged sources, the same lints: the same answer, read
                 // rather than worked out again.
-                let lints = PackageBuilder.lintsOf(member)
+                let lints = member.manifest.lints.configuration
                 let key = ResultCache.key(trees, "check|\(lints.fingerprint)|\(linted.map { $0.path }.joined(separator: ","))")
                 let cached = Path.join(Path.join(workspace.targetDirectory, "check"), ResultCache.fileName("\(member.name)-\(target?.name ?? "lib")") + ".json")
                 var found: String[>..] = []
@@ -133,7 +135,7 @@ extension PackageBuilder {
                 failed = failed || !found.isEmpty
             }
 
-            if !(try PackageBuilder.checkTests(workspace, graph, member, generated, &reported)) {
+            if !(try PackageBuilder.checkTests(workspace, graph, member, &reported)) {
                 failed = true
             }
         }
@@ -149,12 +151,20 @@ extension PackageBuilder {
     }
 
     /// The member's tests and benches, checked as 'sable test' builds them,
-    /// with Sable.Testing whether or not a file imports it; what the
-    /// library's files say was reported with the library. False when there
-    /// are errors. PackageBuilder.CheckTests.
-    static fn checkTests(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ reported: inout String[>..]) throws(PackageError) -> Bool {
+    /// with its dev-dependencies, their generators, and Sable.Testing
+    /// whether or not a file imports it; what the library's files say was
+    /// reported with the library. False when there are errors.
+    /// PackageBuilder.CheckTests.
+    static fn checkTests(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ reported: inout String[>..]) throws(PackageError) -> Bool {
         if PackageBuilder.testFiles(member).isEmpty {
             return true
+        }
+
+        let generated = PackageGenerators.run(graph, member.name, dev: true, optimise: false)
+        CheckCommand.write(generated.errors)
+        reported.append(contentsOf: generated.errors)
+        if !generated.errors.isEmpty {
+            return false
         }
 
         var trees = try PackageBuilder.testProgram(graph, member.name, generated)
@@ -167,7 +177,7 @@ extension PackageBuilder {
             found = hit.errors
             warnings = hit.warnings
         } else {
-            let checked = Pipeline.checkAndLint(trees, PackageBuilder.lintsOf(member), [])
+            let checked = Pipeline.checkAndLint(trees, member.manifest.lints.configuration, [])
             found = checked.errors
             warnings = checked.warnings
             ResultCache.write(cached, key, found, warnings)
@@ -184,16 +194,60 @@ extension PackageBuilder {
         return clean
     }
 
-    /// The lints at the levels the member's manifest gives ('[lints]'),
-    /// over each lint's default. Manifest.Lints.
-    static fn lintsOf(_ member: LocalPackage) -> LintConfiguration {
-        var configuration = LintConfiguration.`default`
-        for (name, level) in member.manifest.lints.levels {
-            if let parsed = LintConfiguration.parseLevel(level), let changed = configuration.with(name, parsed) {
-                configuration = changed
+    /// 'sable fix': applies what the lints of 'sable check' say how to
+    /// fix, at the levels of each member's '[lints]' table, to the member's
+    /// own files, never a dependency's, nor what the generators wrote.
+    /// With 'check', says what it would change instead, and fails if
+    /// anything. The exit code. PackageBuilder.Fix.
+    static fn fix(_ workspace: Workspace, _ given: BuildRequest, _ check: Bool) throws(PackageError) -> Int {
+        let request = try PackageBuilder.withMinimumOs(workspace, given)
+        let graph = try PackageBuilder.resolve(workspace, request)
+        var failed = false
+        for member in try PackageBuilder.selected(workspace, request.packageName) {
+            let resolved = graph.packages[member.name]!
+            Lines.error("    Fixing \(PackageBuilder.describe(resolved, workspace))")
+            var targets: BinTarget?[>..] = []
+            if !member.librarySources().isEmpty {
+                targets.append(none)
+            }
+
+            for bin in member.bins {
+                targets.append(bin)
+            }
+
+            let generated = PackageGenerators.run(graph, member.name, optimise: false)
+            PackageBuilder.report(generated.warnings)
+            if !generated.errors.isEmpty {
+                PackageBuilder.report(generated.errors)
+                failed = true
+                continue
+            }
+
+            var own: Dictionary<String, String> = [:]
+            for file in member.librarySources() {
+                own[workspace.relative(file)] = FixCommand.fullPath(file)
+            }
+
+            for target in targets {
+                var files = own
+                if let bin = target {
+                    files = [workspace.relative(bin.path): FixCommand.fullPath(bin.path)]
+                }
+
+                // The files are there (the program is read once first, to
+                // say which is not); each round reads them again.
+                _ = try PackageBuilder.program(graph, member.name, target, generated, target: request.target)
+                let code = LintFixer.run(
+                    { (try? PackageBuilder.program(graph, member.name, target, generated, target: request.target)) ?? [] },
+                    { $0.filter { files[$0.path] != none } },
+                    { files[$0.path]! },
+                    member.manifest.lints.configuration,
+                    check,
+                    toError: true)
+                failed = failed || code != 0
             }
         }
 
-        return configuration
+        return failed ? 1 : 0
     }
 }

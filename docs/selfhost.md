@@ -325,8 +325,9 @@ it goes: the library checked once for the generators' own compile
 library to check cleanly there); a generator's effects checked (`CheckEffects`, whose
 `SemanticModel.getSymbolOf` and `ManifestEvaluator.effectOf` are ported
 with the package model); a generator's diagnostics kept by file;
-dependencies' generators (a dependency with any is refused, saying so);
 the editor's and test cases' generator runs (`ForEditor`, `ForTestCase`).
+Dependencies' generators run as the C#'s do (`GeneratorEngine`, in
+`PackageGenerators.sb`).
 
 The interpreter is ported whole: its tasks, threads, files, file system,
 processes, signals and network (`SilInterpreter*.sb`, one file to each C#
@@ -599,9 +600,9 @@ dependencies into `package.sb` and `sable.toml` laid out several ways and
 `remove`, `update`, `vendor`, builds that fetch, `--offline` from the
 cache and from `vendor/`, `-q`, and over HTTP: tokens, `login`, `logout`,
 namespaces, publishing, searching, yanking and changing owners, the
-server's log the same. The one that differs is a package with files under
-`tests/`, which the port refuses to publish (its `sable check` does not
-check tests yet).
+server's log the same. The one that differed, a package with files under
+`tests/`, is published now: its tests are checked, then built and run
+first (`PackageOperations.test`), unless `--no-verify`.
 
 The port builds itself: in `compiler/`, the port the C# driver built
 (stage 1, copied aside) runs `sable build`, which wrote stage 2 to
@@ -673,17 +674,30 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
   them at once too.
 - Coloured diagnostics and `--message-format json` are refused. The
   compiler's warnings are not written.
-- Packages: git dependencies (`GitSource`, refused); dependencies'
-  generators (a dependency with any is refused), build scripts (a graph
-  with one is refused), native libraries (`[lib] kind`, refused), lint
-  plugins (refused); running a package's tests before publishing
-  (refused unless `--no-verify`), `sable fix`, `install` and `uninstall`
+- Packages: a build script with `[tools]` (refused), lint plugins
+  (`--plugin`, refused); `install` and `uninstall`
   (they build with the release profile); `sable
   login` reads the token without asking for it on a terminal; the
   registry server does not serialise its writes; the language server's
   projects (`LanguageProjects`); `ToolBuilder` (a package's `[tools]` are
-  resolved and locked, not built); the prebuilt entries a release
-  carries (`sable cache warm --into`).
+  resolved and locked, not built).
+
+Ported since: a package's `sable lint` and `sable fix` (no paths, `-p`,
+`--features`; `LintCommand.lintPackage`, `PackageBuilder.fix`), build
+scripts run in the interpreter's sandbox (`Packages/BuildScripts.sb`,
+their stamps and link inputs), `[lib] kind` native libraries, git
+dependencies from `file://` repositories (`Packages/GitSource.sb`: fetched
+into `$SABLE_HOME/cache/git`, locked by commit, named
+`(<url>#<commit>)`), a package's tests run before publishing, and the
+prebuilt cache entries a release carries (`sable cache warm --into`, read
+from `cache/` beside the compiler). `tools/selfhost/packagecmp.py` has
+cases for each (`lint-*`, `fix-*`, `native-*`, `build-script*`,
+`build-dependencies`, `publish-tests`, `git-*`), and `gencmp.py` for
+dependencies' generators (`dependents`, `transitive`, `dependency-types`).
+On Windows x86_64, 73 of packagecmp's 74 cases agree; `publish-tests`
+differs only because the port's binder does not yet take master's
+`WeakKeyDictionary` (a `weak var` of a class-bound generic), which the
+tests' check of the library reaches. gencmp's 13 agree.
 
 ### `sable bindgen`
 

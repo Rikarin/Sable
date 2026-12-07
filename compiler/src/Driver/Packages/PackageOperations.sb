@@ -4,11 +4,6 @@ module Main
 // that are not building: add, remove, update, publish, yank, vendor ('tree'
 // is PackageTree.sb's). What 'sable publish' checks first is 'sable check'
 // of the package (PackageBuilder.check, PackageCheck.sb).
-//
-// TODO(#496): not ported:
-// - running the tests before publishing (PublishCommand's verify, which
-//   needs the test harness): a package with tests is refused unless
-//   '--no-verify' is given, saying so.
 
 import Compiler.CodeGen
 import Sable.Collections
@@ -420,7 +415,7 @@ struct PackageOperations {
 
         var plan = try PackageOperations.plan(workspace, pkg)
         if verify {
-            try PackageOperations.test(pkg)
+            try PackageOperations.test(workspace, pkg)
         }
 
         Lines.write(PackageOperations.describe(plan).replacing("\n", with: Platform.newline))
@@ -435,20 +430,53 @@ struct PackageOperations {
         return plan
     }
 
-    /// The package's tests, run before it is published.
-    ///
-    /// TODO(#496): the test harness is not ported: a package without tests
-    /// passes, as the C#'s does; one with tests is refused.
-    static fn test(_ pkg: LocalPackage) throws(PackageError) {
-        var hasTests = !PackageBuilder.testFiles(pkg).isEmpty
-        for file in pkg.librarySources() {
-            if Library.source(file).contains("@test") {
-                hasTests = true
-            }
+    /// Builds and runs the package's tests, as 'sable test' does;
+    /// refuses the publish when they fail (docs/05 §5.5). A package
+    /// without tests passes.
+    static fn test(_ workspace: Workspace, _ pkg: LocalPackage) throws(PackageError) {
+        var request = BuildRequest()
+        request.packageName = pkg.name
+        let graph = try PackageBuilder.resolve(workspace, request)
+        var result = TestHarness.compile(try PackageBuilder.testProgram(graph, pkg.name, GeneratedSources.nothing))
+        if !result.succeeded {
+            throw PackageError("the tests of \(pkg.name) do not compile, so it is not published:\n\n\(result.errors.joined(separator: "\n\n"))")
         }
 
-        if hasTests {
-            throw PackageError("the tests of \(pkg.name) are not run by this compiler yet (#496): pass --no-verify to publish without them")
+        if result.testCount == 0 {
+            return
+        }
+
+        if !NativeObjects.compilerAvailable {
+            throw PackageError("cannot run the tests of \(pkg.name): there is no '\(NativeBuild.compilerPath)' to build them; set CC, or pass --no-verify")
+        }
+
+        let directory = Path.join("\(Environment.temporaryDirectory)", "sable-publish-\("\(UUID.random())".replacing("-", with: ""))")
+        _ = try? Directory.create(directory, recursive: true)
+        defer {
+            _ = try? Directory.remove(directory, recursive: true)
+        }
+
+        let executable = Path.join(directory, "tests" + NativeTarget.host.executableSuffix)
+        var options = NativeOptions.of(false, false)
+        options.linkArguments = graph.linkArguments(pkg.name)
+        let build = NativeBuild.build(result.llvmIr!, executable, options)
+        result.llvmIr = none
+        if !build.succeeded {
+            throw PackageError("internal error: the tests of \(pkg.name) did not build:\n\(build.output)")
+        }
+
+        GlobalOptions.status("     Testing \(pkg.name) v\(pkg.version.description): \(result.testCount) test(s)")
+        var completed: Completed? = none
+        do {
+            completed = try Thread.blockOn {
+                try await Command(executable).output()
+            }
+        } catch {
+            throw PackageError("could not run the tests of \(pkg.name)")
+        }
+
+        if let ran = completed, !ran.succeeded {
+            throw PackageError("the tests of \(pkg.name) fail, so it is not published (--no-verify skips them):\n\(ran.output)\(ran.errors)".trimmedEnd())
         }
     }
 

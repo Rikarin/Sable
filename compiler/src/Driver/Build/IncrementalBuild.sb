@@ -23,10 +23,7 @@ module Main
 // - the library's own bodies' check: a unit of the standard library
 //   compiled now is lowered, not checked, where the C# checks it as
 //   Pipeline.sb's compile does (LibraryCheck);
-// - deferred trees;
-// - '--emit staticlib|dylib' (a unit leading a library C links: only a
-//   plugin's or a patch's unit leads one here): its setting is kept, and
-//   refused before a build.
+// - deferred trees.
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -797,7 +794,13 @@ struct IncrementalBuild {
             : LlvmEmitter.emit(silModule, target: target)
         _ = try? Directory.create(Path.directory(NativeBuild.fullPath(executable)), recursive: true)
         let clang = BuildTimings.start(timings)
-        let native = NativeBuild.build(llvmIr, executable, settings.native, cache: cache)
+        var native = NativeBuildResult(false, "")
+        if let kind = settings.library {
+            native = NativeBuild.buildLibrary(llvmIr, executable, kind, settings.native, cache: cache)
+        } else {
+            native = NativeBuild.build(llvmIr, executable, settings.native, cache: cache)
+        }
+
         BuildTimings.end(timings, "clang", clang)
         if !native.succeeded {
             return BuildOutcome.failed([native.report], warnings: warnings)
@@ -1332,8 +1335,31 @@ struct IncrementalBuild {
             linked.append(object)
         }
 
-        linked.append(runtime.archive)
-        let link = NativeObjects.link(linked, executable, options: settings.native, thinLtoCache: Path.join(cacheDirectory, "thinlto"))
+        // A library C links: a static one carries the units' objects and the
+        // runtime's, a dynamic one links them as an executable does.
+        var link = NativeBuildResult(false, "")
+        if let kind = settings.library {
+            var parts: String[>..] = []
+            if kind == .Static {
+                for unit in units {
+                    parts.append(unit.objectPath)
+                }
+
+                parts.append(contentsOf: runtime.objects)
+            } else {
+                for unit in units {
+                    parts.append(unit.linked)
+                }
+
+                parts.append(runtime.archive)
+            }
+
+            link = NativeObjects.linkLibrary(parts, executable, kind, settings.native, thinLtoCache: Path.join(cacheDirectory, "thinlto"))
+        } else {
+            linked.append(runtime.archive)
+            link = NativeObjects.link(linked, executable, options: settings.native, thinLtoCache: Path.join(cacheDirectory, "thinlto"))
+        }
+
         BuildTimings.end(timings, "link", started)
         if !link.succeeded {
             return IncrementalBuild.fallBack("the units did not link (\(IncrementalBuild.firstError(link.output)))", link.output, sources, settings, executable, cache, timings)

@@ -9,8 +9,9 @@ module Compiler.CodeGen
 // longer than the build of a small program. A compiler rebuilt is written
 // anew, and so is another compiler still.
 //
-// TODO(#496): not ported: the prebuilt entries a release carries beside
-// the compiler ('sable cache warm --into').
+// A release of the compiler can carry entries prebuilt for its host ('sable
+// cache warm --into') in a 'cache/' directory beside it, which are read but
+// never written.
 
 import Sable.Collections
 import Sable.Crypto
@@ -167,23 +168,55 @@ public final class BuildCache {
     public let root: String
     public let identity: String
 
+    /// Further roots, read but never written: a release's prebuilt entries.
+    public let prebuilt: String[>..]
+
     /// 'root' is where entries are written: by default '$SABLE_HOME/cache'.
-    public init(_ root: String, identity: String? = none) {
+    public init(_ root: String, identity: String? = none, prebuilt: String[>..] = []) {
         self.root = NativeBuild.fullPath(root)
         self.identity = identity ?? CompilerIdentity.current
+        self.prebuilt = prebuilt
     }
 
-    /// The user's cache, '$SABLE_HOME/cache'.
-    public static var standard: BuildCache => BuildCache(Path.join(NativeBuild.sableHome, "cache"))
+    /// The user's cache, '$SABLE_HOME/cache', with what the release carries
+    /// beside the compiler.
+    public static var standard: BuildCache {
+        get {
+            var prebuilt: String[>..] = []
+            if let executable = Environment.executablePath {
+                prebuilt.append(Path.join(Path.directory("\(executable)"), "cache"))
+            }
+
+            return BuildCache(Path.join(NativeBuild.sableHome, "cache"), prebuilt: prebuilt)
+        }
+    }
 
     /// A key whose compiler is this cache's.
     public fn key(_ kind: String, _ packageName: String, _ version: String, _ sourceChecksum: String, _ target: String, _ options: String[>..], features: String[>..] = [], dependencies: String[>..] = []) -> CacheKey {
         return CacheKey(kind, packageName, version, sourceChecksum, identity, target, options, features, dependencies)
     }
 
-    /// Where the entry for 'key' is.
+    /// Where the entry for 'key' is: a prebuilt one when there is one,
+    /// else where this cache writes it.
     public fn directoryFor(_ key: CacheKey) -> String {
+        for directory in prebuilt {
+            let candidate = Path.join(directory, key.hash)
+            if BuildCache.isEntry(candidate, key) {
+                return candidate
+            }
+        }
+
         return Path.join(root, key.hash)
+    }
+
+    /// Whether 'directory' holds the entry 'key' names.
+    static fn isEntry(_ directory: String, _ key: CacheKey) -> Bool {
+        let file = Path.join(directory, BuildCache.entryFile)
+        guard File.exists(file), let text = try? File.read(file) else {
+            return false
+        }
+
+        return text.hasPrefix(key.text + "\n")
     }
 
     /// The entry for 'key', made by 'make' in an empty directory when it is

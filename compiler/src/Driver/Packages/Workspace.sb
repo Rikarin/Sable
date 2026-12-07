@@ -4,10 +4,8 @@ module Main
 // workspace a command works on — the package in a directory, or the
 // workspace it belongs to (docs/05 §5.2 '[workspace]'). Members share one
 // 'sable.lock' and one 'target/', at the workspace's root.
-//
-// TODO(#496): not ported: git dependencies (LocalPackages with a
-// GitSource, GitPackageDirectory); without one, as the C# does without
-// one, they are left out here, and the graph refuses them.
+// Git dependencies are fetched as LocalPackages finds them, given a
+// GitCheckouts (GitSource.sb); without one, they are left out.
 
 import Compiler.CodeGen
 import Sable.Collections
@@ -351,7 +349,7 @@ final class Workspace {
 
     /// Every package on disk the workspace uses: its members and,
     /// transitively, their path dependencies — by name, in the order found.
-    fn localPackages() throws(PackageError) -> (names: String[>..], packages: Dictionary<String, LocalPackage>) {
+    fn localPackages(git: GitCheckouts? = none) throws(PackageError) -> (names: String[>..], packages: Dictionary<String, LocalPackage>) {
         var locals: Dictionary<String, LocalPackage> = [:]
         var order: String[>..] = []
         var pending: (pkg: LocalPackage, member: Bool)[>..] = []
@@ -377,14 +375,34 @@ final class Workspace {
 
             dependencies.append(contentsOf: manifest.buildDependencies)
             dependencies.append(contentsOf: manifest.tools)
+            // A path dependency of a package from git comes from the same commit.
+            var from: GitCheckout? = none
+            if let fetcher = git {
+                from = fetcher.checkouts[pkg.name]
+            }
+
             for dependency in dependencies {
-                guard let dependencyPath = dependency.path else {
+                if dependency.path == none && (dependency.git == none || git == none) {
                     continue
                 }
 
-                let directory = NativeBuild.fullPath(Path.join(pkg.directory, dependencyPath))
-                if !ManifestFiles.exists(directory) {
-                    throw PackageError("\(pkg.manifestPath):\(dependency.line): dependency '\(dependency.name)': there is no \(ManifestFiles.packageFile) in '\(directory)'")
+                var directory = ""
+                var checkout: GitCheckout? = none
+                if let url = dependency.git, let fetcher = git {
+                    let made = try fetcher.checkout(dependency.name, url, dependency.reference)
+                    guard let found = try Workspace.gitPackageDirectory(made.directory, dependency.name) else {
+                        throw PackageError("\(pkg.manifestPath):\(dependency.line): dependency '\(dependency.name)': the git repository \(url) at \(made.shortCommit) has no package called '\(dependency.name)'")
+                    }
+
+                    directory = found
+                    checkout = made
+                } else {
+                    directory = NativeBuild.fullPath(Path.join(pkg.directory, dependency.path!))
+                    if !ManifestFiles.exists(directory) {
+                        throw PackageError("\(pkg.manifestPath):\(dependency.line): dependency '\(dependency.name)': there is no \(ManifestFiles.packageFile) in '\(directory)'")
+                    }
+
+                    checkout = from
                 }
 
                 if let known = locals[dependency.name] {
@@ -397,7 +415,12 @@ final class Workspace {
 
                 let local = try LocalPackage.of(directory, try ManifestFiles.load(directory))
                 if local.name != dependency.name {
-                    throw PackageError("\(pkg.manifestPath):\(dependency.line): dependency '\(dependency.name)': the package at '\(dependencyPath)' is called '\(local.name)'")
+                    throw PackageError("\(pkg.manifestPath):\(dependency.line): dependency '\(dependency.name)': the package at '\(dependency.path ?? dependency.git ?? "")' is called '\(local.name)'")
+                }
+
+                if var made = checkout, let fetcher = git {
+                    made.directory = directory
+                    fetcher.record(local.name, made)
                 }
 
                 locals[local.name] = local

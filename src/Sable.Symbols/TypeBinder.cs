@@ -30,6 +30,7 @@ internal sealed class TypeBinder(Compilation compilation) {
     readonly DiagnosticBag _diagnostics = new();
     readonly List<Action> _forcers = [];
     readonly List<Action> _late = [];
+    readonly CycleChecker _cycles = new();
 
     public IReadOnlyList<Diagnostic> Diagnostics => _diagnostics.ToList();
 
@@ -766,6 +767,7 @@ internal sealed class TypeBinder(Compilation compilation) {
 
     public void BindTypeDeclaration(NamedTypeSymbol type, SyntaxNode declaration) {
         var scope = compilation.CurrentScope;
+        _cycles.Declare(type);
 
         // Bound when the base types are first asked for — whether the type
         // conforms to something may be asked before this deferred work runs —
@@ -798,7 +800,7 @@ internal sealed class TypeBinder(Compilation compilation) {
         DeferLate(() => ConformanceChecker.Check(type, _diagnostics, compilation.Core));
         DeferLate(() => VarianceChecker.Check(type, _diagnostics));
         DeferLate(() => LayoutChecker.Check(type, _diagnostics));
-        DeferLate(() => CycleChecker.Check(type, _diagnostics));
+        DeferLate(() => _cycles.Check(type, _diagnostics));
     }
 
     /// <summary>An array extension's constraints: on its parameters, and in its <c>where</c> clause.</summary>

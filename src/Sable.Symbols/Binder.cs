@@ -346,6 +346,7 @@ public sealed partial class Binder {
         if (function.ContainingSymbol is not FunctionSymbol) {
             EscapeChecker.Check(body, function, _diagnostics);
             ScopeChecker.Check(body, function, _diagnostics);
+            CycleChecker.CheckClosures(body, _diagnostics);
         }
     }
 

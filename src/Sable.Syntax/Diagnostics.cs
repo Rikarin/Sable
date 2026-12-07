@@ -261,10 +261,6 @@ public enum ErrorCode {
     LNT_SelfAssignment = 3391,
     LNT_UnusedPrivate = 3392,
     LNT_ConstantArithmetic = 3394,
-
-    // A lint a plugin adds (docs/05 §5.7), and one that failed as it ran.
-    LNT_PluginLint = 3397,
-    LNT_PluginFailed = 3398,
     LNT_UnknownLint = 3399,
 
     // ---- Reflection and the runtime's profiles (S3450-S3459) ---------------

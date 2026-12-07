@@ -15,7 +15,7 @@ public sealed class FixCommand : PackageCommand {
 
     public override string Usage => """
         usage: sable fix [--check] [-p <package>] [--features <a,b>]
-               sable fix <paths...> [--check] [--allow <lint>] [--warn <lint>] [--error <lint>] [--plugin <dll>]
+               sable fix <paths...> [--check] [--allow <lint>] [--warn <lint>] [--error <lint>]
 
           In a package, its own files are fixed, at the levels of its [lints] table.
           With paths (.sb files, or directories of them), those files are, as 'sable lint' sees them.

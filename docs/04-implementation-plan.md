@@ -3147,14 +3147,10 @@ loaded in any test.
   files, with `sable lint`'s options), compiling and linting again after
   each round until nothing is left, putting the files back if a round ever
   broke the program; `--check` says what it would do. The language server
-  offers each lint's fix as its preferred quick fix. **Plugins**: a .NET
-  assembly whose public `Lint` subclasses are lints, loaded beside the
-  compiler by `[lints] plugins = ["path.dll"]` or `sable lint --plugin`;
-  their lints report as S3397, take levels and `@allow` like built-in
-  ones, and one that throws is reported (S3398) while the rest run. Not
-  yet: plugins written in Sable (they would need the semantic model exposed
-  to Sable code), and `_ = f()` (SYNTAX.md's discard) does not parse, so
-  the fix writes `_ =`.
+  offers each lint's fix as its preferred quick fix. Plugins (.NET
+  assemblies of lints, S3397 and S3398) were removed with the C# compiler
+  (#496): the lints are built in. Not yet: `_ = f()` (SYNTAX.md's discard)
+  does not parse, so the fix writes `_ =`.
 
 ### Debugging, as implemented
 

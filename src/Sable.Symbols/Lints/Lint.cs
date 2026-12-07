@@ -17,21 +17,12 @@ public enum LintLevel {
 ///     that of <c>@allow(name)</c> / <c>@warn(name)</c> on the declarations
 ///     around it.
 /// </summary>
-/// <remarks>
-///     Third-party lints implement this against the same API, in a .NET
-///     assembly that <c>sable check</c> and <c>sable lint</c> load as a
-///     plugin (<see cref="Lints.LoadPlugin" />): each public, concrete
-///     subclass with a constructor that takes nothing is one lint.
-/// </remarks>
 public abstract class Lint {
     /// <summary>What configuration and attributes call it: <c>unused_local</c>. Lower-case letters, digits and '_'.</summary>
     public abstract string Name { get; }
 
-    /// <summary>
-    ///     Its diagnostic code, in S3300-S3399. A plugin's lints share
-    ///     S3397, and are told apart by the name each report ends with.
-    /// </summary>
-    public virtual ErrorCode Code => ErrorCode.LNT_PluginLint;
+    /// <summary>Its diagnostic code, in S3300-S3399.</summary>
+    public abstract ErrorCode Code { get; }
 
     public abstract LintLevel DefaultLevel { get; }
 

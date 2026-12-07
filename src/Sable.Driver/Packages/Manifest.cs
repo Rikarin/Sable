@@ -612,20 +612,8 @@ public sealed partial class Manifest {
 
             var lints = Sable.Symbols.LintConfiguration.Default;
             if (Table(root, "lints", "lints") is { } lintTable) {
-                // 'plugins' names assemblies of more lints (docs/05 §5.7),
-                // relative to the manifest: loaded first, so the levels
-                // below may name their lints too.
-                foreach (var plugin in Strings(lintTable, "plugins", "lints.plugins") ?? []) {
-                    var path = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(file)) ?? ".", plugin);
-                    try {
-                        lints = lints.WithPlugin(Sable.Symbols.Lints.LoadPlugin(path));
-                    } catch (Exception e) when (e is Sable.Symbols.LintPluginException or ArgumentException) {
-                        Error(lintTable, "plugins", "lints.plugins", e.Message);
-                    }
-                }
-
                 var levels = new List<KeyValuePair<string, string>>();
-                foreach (var key in lintTable.Keys.Where(static k => k != "plugins")) {
+                foreach (var key in lintTable.Keys) {
                     if (String(lintTable, key, $"lints.{key}") is { } level) {
                         levels.Add(new(key, level));
                     }

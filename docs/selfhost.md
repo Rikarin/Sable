@@ -687,8 +687,7 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
   them at once too.
 - Coloured diagnostics and `--message-format json` are refused. The
   compiler's warnings are not written.
-- Packages: a build script with `[tools]` (refused), lint plugins
-  (`--plugin`, refused); `install` and `uninstall`
+- Packages: a build script with `[tools]` (refused); `install` and `uninstall`
   (they build with the release profile); `sable
   login` reads the token without asking for it on a terminal; the
   registry server does not serialise its writes; the language server's
@@ -837,7 +836,7 @@ each module's interface with both. Where it stands, on Windows x86_64:
 
 Not ported yet, each marked `TODO(#496)` and refused saying so: `sable diag
 trace` (the trace file's reader), a package's lints (`sable lint` and `sable
-fix` in a package, `-p`), `--plugin` lints, a package's documentation
+fix` in a package, `-p`), a package's documentation
 (`sable doc` in a package, `-p`) and `sable doc --open`. `sable --version`
 gives the start of the compiler's identity where the C# gives the commit it
 was built from.
@@ -1276,7 +1275,6 @@ LLVM is used as text: IR is written and `clang`/`lld` run as processes.
 | `GetManifestResourceNames/Stream`, `<EmbeddedResource>` | 7 files: `Driver/Library.cs`, `CodeGen/NativeBuild.cs`, `Symbols/CoreLibrary.cs`, `Symbols/LibraryTiers.cs`, `Driver/DiagnosticDocs.cs`, `CodeGen/BuildCache.cs` | the standard library's source, its generators and `package.sb`; the runtime's C, `runtime/browser/*.mjs`, `sable_lldb.py`; `docs/diagnostics/*.md`; all hashed into the compiler's identity | `#embed` (above; was gap 1) |
 | `AssemblyInformationalVersion`, `ModuleVersionId` | 7 files: `CodeGen/BuildCache.cs`, `Driver/Toolchains.cs`, `Driver/Packages/*`, `SIL/LibraryInterface.cs` | the compiler's version and build identity, keying every cache | A hash of the version and the executable's bytes (`CompilerIdentity`), worked out once per executable and kept under `$SABLE_HOME/cache/compiler-identity/` by its path, size and time (was gap 2) |
 | `Assembly.GetTypes`, `Activator.CreateInstance` | `Driver/Commands/Command.cs` | finding the commands | Sable.Core `Type.callableSubtypes()` with `@reflectable(callable)`, or a list |
-| `AssemblyLoadContext` | `Symbols/Lints/Lints.cs` | lint plugins as .NET assemblies | Sable.Interop `PluginContext` |
 | `GetProperty().GetValue`, `Enum.GetValues/Parse` | `Driver/Repl/ReplSession.cs`, `SIL/SilParser.cs`, `Syntax/SyntaxFacts.cs` | a node's identifier; an enum's cases by name | Sable.Core `Reflect`, `Mirror`; listing an enum's cases is a small gap (6) |
 | `JsonSerializer` (reflection) | `Driver/Build/ResultCache.cs`, `Driver/Generators/GeneratorRuns.cs`, `LanguageServer/JsonRpc.cs` | cache entries, LSP responses | Sable.Serialize `Json` with `@derive(Serializable)` |
 

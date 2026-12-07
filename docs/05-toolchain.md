@@ -2628,10 +2628,8 @@ the declarations but cannot read, write or run anything.
   `[lints]`, with `@allow(...)` / `@warn(...)` attributes for local override.
   `sable check --deny-warnings` fails on a warning too, a lint's or the
   compiler's (§5.1): what a CI job runs to keep a package free of them.
-- Third-party lints are packages that implement a `Lint` protocol against the
-  `SemanticModel` API, loaded as plugins by `sable check`. This only works
-  because the semantic layer was designed as a product in Phase 1.
-  Today a plugin is a .NET assembly of `Sable.Symbols.Lint` subclasses,
-  named by `[lints] plugins = [...]` or `sable lint --plugin`.
+- The lints are built into the compiler. Third-party lints, as packages
+  implementing a `Lint` protocol against the `SemanticModel` API, are not
+  offered: the .NET plugins the C# compiler loaded went with it (#496).
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
   removed, ...), and `sable fix --check` says what it would change.

@@ -1,0 +1,349 @@
+module Compiler.Symbols
+
+// Not in the C#, whose collector frees a compilation's symbols together:
+// under reference counting the compilation owns them, and lets go of what
+// they hold of one another as it goes (Compilation's deinit).
+//
+// A compilation's symbols name one another every way: a type its members,
+// each member the types of its signature, which name the type again; a
+// type parameter its constraints, a function the closures that bind its
+// signature, which capture it. No single reference of these can be weak,
+// since the same field holds a type the compilation owns in one symbol and
+// one made for that symbol alone in the next. So nothing in the graph holds
+// the compilation (what points back at it is 'unowned'), and the
+// compilation, as it goes, empties each symbol it reaches of its references:
+// what is left holds nothing in a cycle, and goes with it.
+//
+// A symbol of a compilation is not to be used once its compilation has
+// gone: whoever keeps symbols keeps their compilation (SemanticModel,
+// LanguageServer's Analysis, Docs' DocModel).
+
+import Sable.Collections
+
+extension Compilation {
+    /// Every symbol the compilation reaches, emptied of its references to
+    /// other symbols, types and closures: its modules and what they
+    /// declare, down to parameters and locals' types, and the symbols it
+    /// keeps on the side.
+    fn letGoOfSymbols() {
+        let release = SymbolRelease()
+        for moduleSymbol in moduleOrder {
+            release.reach(moduleSymbol)
+        }
+
+        for (_, symbol) in symbolsBySyntax {
+            release.reach(symbol)
+        }
+
+        for (field, accessors) in lazyAccessors {
+            release.reach(field)
+            release.reach(accessors.getter)
+            release.reach(accessors.setter)
+        }
+
+        for (field, accessors) in observedAccessors {
+            release.reach(field)
+            release.reach(accessors.getter)
+            release.reach(accessors.setter)
+        }
+
+        for (type, _) in inlineLayouts {
+            release.reach(type)
+        }
+
+        for (type, _, _) in derivations {
+            release.reach(type)
+        }
+
+        for derivation in derived {
+            release.reach(derivation.function)
+            release.reach(derivation.type)
+            release.reach(derivation.proto)
+        }
+
+        for (function, initializer) in inheritedInits {
+            release.reach(function)
+            release.reach(initializer.inherited)
+            release.reach(initializer.superclass)
+            release.reach(initializer.type)
+        }
+
+        for type in arrayExtensions {
+            release.reach(type)
+        }
+
+        for generator in generatorList {
+            release.reach(generator.function)
+            for parameter in generator.typeParameters {
+                release.reach(parameter)
+            }
+
+            for parameter in generator.bodyTypeParameters {
+                release.reach(parameter)
+            }
+
+            release.reach(generator.sequenceType)
+        }
+
+        for (_, model) in semanticModels {
+            for (_, accessor) in model.accessors.functions {
+                release.reach(accessor)
+            }
+
+            for (_, accessor) in model.requirementAccessors {
+                release.reach(accessor)
+            }
+
+            for (_, block) in model.comptime {
+                release.reach(block.function)
+            }
+
+            for (_, function) in model.constantFunctions {
+                release.reach(function)
+            }
+        }
+
+        for pending in extensions {
+            release.reach(pending.container)
+        }
+
+        if let types = coreTypes {
+            release.reach(types.unit)
+        }
+
+        release.run()
+
+        // The binder's queues capture it, and the symbols they bind.
+        if let held = binder {
+            held.letGo()
+        }
+    }
+}
+
+/// The walk 'letGoOfSymbols' makes: each symbol reached once, emptied
+/// after what it leads to is known.
+final class SymbolRelease {
+    var seen: Set<Symbol> = Set<Symbol>()
+    var pending: Symbol[>..] = []
+
+    init() { }
+
+    fn reach(_ symbol: Symbol?) {
+        guard let found = symbol else {
+            return
+        }
+
+        if seen.insert(found) {
+            pending.append(found)
+        }
+    }
+
+    fn reach(_ symbols: Symbol[>..]) {
+        for symbol in symbols {
+            reach(symbol)
+        }
+    }
+
+    fn reach(_ types: TypeSymbol[>..]) {
+        for type in types {
+            reach(type)
+        }
+    }
+
+    fn run() {
+        while !pending.isEmpty {
+            letGo(pending.removeLast())
+        }
+    }
+
+    /// What the symbol leads to reached, then its references let go of.
+    fn letGo(_ symbol: Symbol) {
+        symbol.attributesKnown = none
+        if let typed = symbol as? TypedSymbol {
+            reach(typed.resolved)
+            typed.resolved = none
+            typed.typeResolver = none
+        }
+
+        if let moduleSymbol = symbol as? ModuleSymbol {
+            reach(moduleSymbol.memberList)
+            moduleSymbol.memberList = []
+            moduleSymbol.byName = none
+            moduleSymbol.imports = []
+        } else if let type = symbol as? NamedTypeSymbol {
+            reach(type.definition)
+            reach(type.typeArguments)
+            reach(type.memberStore.members)
+            type.memberStore.members = []
+            type.memberStore.byName = none
+            for parameter in type.typeParameters {
+                reach(parameter)
+            }
+
+            type.typeParameters = []
+            reach(type.ownSelfTypeParameter)
+            type.ownSelfTypeParameter = none
+            for parameter in type.ownAssociatedTypes {
+                reach(parameter)
+            }
+
+            type.ownAssociatedTypes = []
+            reach(type.ownBaseTypes)
+            type.ownBaseTypes = []
+            type.pendingBaseTypes = none
+            reach(type.extendedArray)
+            type.extendedArray = none
+            for conformer in type.arrayConformers {
+                reach(conformer)
+            }
+
+            type.arrayConformers = []
+            type.arrayMembersNamed = none
+            for conformance in type.optionalConformances {
+                reach(conformance)
+            }
+
+            type.optionalConformances = []
+            reach(type.extendedOptional)
+            type.extendedOptional = none
+            type.sameTypeRequirements = []
+            type.conformanceRequirements = []
+            type.valuePredicates = []
+            for conformance in type.derivedConformances {
+                reach(conformance)
+            }
+
+            type.derivedConformances = []
+            for ext in type.extensions {
+                reach(ext)
+            }
+
+            type.extensions = []
+        } else if let parameter = symbol as? TypeParameterSymbol {
+            reach(parameter.constraintsKnown)
+            parameter.constraintsKnown = []
+            parameter.constraintsResolver = none
+            reach(parameter.opaqueParameter)
+            parameter.opaqueParameter = none
+            reach(parameter.defaultTypeKnown)
+            parameter.defaultTypeKnown = none
+            parameter.defaultTypeResolver = none
+            reach(parameter.valueType)
+            parameter.valueType = none
+            reach(parameter.openedFrom)
+            parameter.openedFrom = none
+        } else if let function = symbol as? FunctionSymbol {
+            for parameter in function.typeParameters {
+                reach(parameter)
+            }
+
+            function.typeParameters = []
+            for parameter in function.parameters {
+                reach(parameter)
+            }
+
+            function.parameters = []
+            reach(function.localTypes)
+            function.localTypes = []
+            reach(function.rethrownAlsoKnown)
+            function.rethrownAlsoKnown = none
+            function.rethrownAlsoResolver = none
+            function.sameTypeRequirements = []
+            function.conformanceRequirements = []
+            reach(function.explicitProtocolKnown)
+            function.explicitProtocolKnown = none
+            function.explicitProtocolResolver = none
+            reach(function.returnTypeKnown)
+            function.returnTypeKnown = none
+            function.returnTypeResolver = none
+            reach(function.hiddenResultType)
+            function.hiddenResultType = none
+            reach(function.thrownTypeKnown)
+            function.thrownTypeKnown = none
+            function.thrownTypeResolver = none
+            if let opaques = function.opaqueTypeParametersKnown {
+                for parameter in opaques {
+                    reach(parameter)
+                }
+            }
+
+            function.opaqueTypeParametersKnown = none
+        } else if let field = symbol as? FieldSymbol {
+            field.valueResolver = none
+            reach(field.backingField)
+            field.backingField = none
+            reach(field.hiddenType)
+            field.hiddenType = none
+            reach(field.backedProperty)
+            field.backedProperty = none
+        } else if let aliasSymbol = symbol as? AliasSymbol {
+            for parameter in aliasSymbol.typeParameters {
+                reach(parameter)
+            }
+
+            aliasSymbol.typeParameters = []
+        } else if let unionCase = symbol as? UnionCaseSymbol {
+            for parameter in unionCase.payload {
+                reach(parameter)
+            }
+
+            unionCase.payload = []
+        } else if let local = symbol as? LocalSymbol {
+            reach(local.asyncLetThrownType)
+            local.asyncLetThrownType = none
+            reach(local.hiddenType)
+            local.hiddenType = none
+        } else if let ext = symbol as? ExtensionSymbol {
+            for aliasOfParameter in ext.typeParameterAliases {
+                reach(aliasOfParameter)
+            }
+
+            ext.typeParameterAliases = []
+            ext.sameTypeRequirements = []
+            ext.conformanceRequirements = []
+            reach(ext.conformances)
+            ext.conformances = []
+        } else if let recursive = symbol as? RecursiveUnionTypeSymbol {
+            reach(recursive.aliasSymbol)
+            reach(recursive.structural)
+            recursive.structural = none
+        } else {
+            // A type made of others holds them by 'let': nothing of it
+            // is let go of, but what it is made of is reached.
+            reachParts(symbol)
+        }
+    }
+
+    /// The types a structural type is made of.
+    fn reachParts(_ symbol: Symbol) {
+        if let array = symbol as? ArrayTypeSymbol {
+            reach(array.elementType)
+            reach(array.capacityParameter)
+        } else if let optional = symbol as? OptionalTypeSymbol {
+            reach(optional.underlyingType)
+        } else if let reference = symbol as? ReferenceTypeSymbol {
+            reach(reference.referencedType)
+        } else if let tuple = symbol as? TupleTypeSymbol {
+            reach(tuple.elementTypes)
+        } else if let function = symbol as? FunctionTypeSymbol {
+            reach(function.parameterTypes)
+            reach(function.returnType)
+            reach(function.thrownType)
+        } else if let structural = symbol as? StructuralUnionTypeSymbol {
+            reach(structural.cases)
+        } else if let existential = symbol as? ExistentialTypeSymbol {
+            reach(existential.constraint)
+        } else if let opaque = symbol as? OpaqueTypeSymbol {
+            reach(opaque.constraint)
+            reach(opaque.origin)
+            reach(opaque.arguments)
+        } else if let metatype = symbol as? MetatypeTypeSymbol {
+            reach(metatype.instanceType)
+        } else if let composition = symbol as? CompositionTypeSymbol {
+            reach(composition.parts)
+        } else if let dependent = symbol as? DependentMemberTypeSymbol {
+            reach(dependent.baseType)
+            reach(dependent.associated)
+        }
+    }
+}

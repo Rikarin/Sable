@@ -344,7 +344,7 @@ the port reports it as the C#'s `sable build` does, byte for byte.
 What differs from the C#, each marked `TODO(#496)`: the system is reached
 through Sable.Core's `Runtime` calls (`runtime/fs.c`, `process.c`,
 `net.c`, `watch.c`), where the C# calls libc or .NET; with no readiness
-call (gap 6) sockets, pipes, watches and signals are polled, every
+call (gap 7) sockets, pipes, watches and signals are polled, every
 millisecond while nothing else can run; a child's inherited output is a
 pipe the interpreter copies to the program's; `net_send_file` and
 `net_adopt` say unsupported.
@@ -1356,7 +1356,18 @@ casts: in Sable a `union` of value kinds.
    keep it alive after a bug in analysis. `Task.catchingPanic`
    (Sable.Diagnostics, #579) catches a panic on the calling thread; the
    port's language server uses it where the C# catches.
-6. Smaller: regexes compiled at build time, an enum's cases listed,
+6. **A collector**: the C#'s symbol graph is cyclic (a type its members,
+   each member the types that name it again, signatures bound by closures
+   that capture what they bind). Under ARC the compilation owns its symbols:
+   nothing in the graph holds it (`unowned` containers and captured
+   `self`), and as it goes it empties each symbol it reaches
+   (`CompilationRelease.sb`); a control-flow graph, a SIL function and the
+   interpreter unlink their own cycles the same way, and the constants'
+   table holds its compilation `weak`. A symbol is not used once its
+   compilation is gone. `sable dump symbols` of 20 files peaks at 0.65 GB,
+   as one does (8.5 GB before), and leaves nothing behind
+   (`SABLE_CHECK_LEAKS`).
+7. Smaller: regexes compiled at build time, an enum's cases listed,
    redirecting the console, socket readiness (the interpreter polls), a
    dynamic library's symbol as an address (`DynamicLibrary` calls it but
    does not give it).

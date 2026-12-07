@@ -1202,10 +1202,33 @@ static PlatformSocket socket_connect(const PlatformAddress *address) {
 }
 
 static int socket_connected(PlatformSocket socket) {
+    // Asked first, not last: Windows names the peer of a connection still
+    // being made, and sets SO_ERROR only once select has seen it fail. A
+    // caller that does not wait for the reactor (the compiler's
+    // interpreter) would otherwise find a refused connection made.
+    fd_set writable, failed;
+    FD_ZERO(&writable);
+    FD_ZERO(&failed);
+    FD_SET((SOCKET)socket, &writable);
+    FD_SET((SOCKET)socket, &failed);
+    struct timeval now = { 0, 0 };
+    int ready = select(0, NULL, &writable, &failed, &now);
+    if (ready == SOCKET_ERROR) {
+        return socket_fail();
+    }
+
+    if (ready == 0) {
+        return IO_WOULD_BLOCK;
+    }
+
     int error = 0;
     int length = sizeof error;
     if (getsockopt((SOCKET)socket, SOL_SOCKET, SO_ERROR, (char *)&error, &length) != 0) {
         return socket_fail();
+    }
+
+    if (error == 0 && FD_ISSET((SOCKET)socket, &failed)) {
+        error = WSAECONNREFUSED;
     }
 
     if (error != 0) {
@@ -1215,18 +1238,11 @@ static int socket_connected(PlatformSocket socket) {
 
     struct sockaddr_storage peer;
     int peer_length = sizeof peer;
-    if (getpeername((SOCKET)socket, (struct sockaddr *)&peer, &peer_length) == 0) {
-        return 0;
+    if (getpeername((SOCKET)socket, (struct sockaddr *)&peer, &peer_length) != 0) {
+        return socket_fail();
     }
 
-    int code = WSAGetLastError();
-    WSAPOLLFD now = { .fd = (SOCKET)socket, .events = POLLWRNORM };
-    if (WSAPoll(&now, 1, 0) == 0) {
-        return IO_WOULD_BLOCK;
-    }
-
-    WSASetLastError(code);
-    return socket_fail();
+    return 0;
 }
 
 static PlatformSocket socket_datagram(const PlatformAddress *address, int flags) {

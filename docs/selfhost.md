@@ -504,7 +504,8 @@ with P-256 keys (Sable.Crypto) and its archives in .NET's ustar layout
 keys and archives and the same files make the same checksum; registry
 packages fetched into `$SABLE_HOME/cache` or read from `vendor/`,
 `--offline` and `-q`; and `sable new`, `init`, `add`, `remove`, `update`,
-`vendor`, `publish`, `yank`, `search`, `owner`, `login`, `logout` and
+`vendor`, `publish`, `yank`, `search`, `owner`, `login` (asking for the
+token on a terminal), `logout`, `install`, `uninstall` and
 `registry serve|token`, `package.sb` edited through its syntax tree and
 `sable.toml` as text, as the C#'s are.
 
@@ -685,12 +686,7 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
   them at once too.
 - Coloured diagnostics and `--message-format json` are refused. The
   compiler's warnings are not written.
-- Packages: a build script with `[tools]` (refused); `install` and `uninstall`
-  (they build with the release profile); `sable
-  login` reads the token without asking for it on a terminal; the
-  language server's
-  projects (`LanguageProjects`); `ToolBuilder` (a package's `[tools]` are
-  resolved and locked, not built).
+- Packages: the language server's projects (`LanguageProjects`).
 
 Ported since: a package's `sable lint` and `sable fix` (no paths, `-p`,
 `--features`; `LintCommand.lintPackage`, `PackageBuilder.fix`), build
@@ -700,7 +696,13 @@ dependencies from `file://` repositories (`Packages/GitSource.sb`: fetched
 into `$SABLE_HOME/cache/git`, locked by commit, named
 `(<url>#<commit>)`), a package's tests run before publishing, and the
 prebuilt cache entries a release carries (`sable cache warm --into`, read
-from `cache/` beside the compiler). `tools/selfhost/packagecmp.py` has
+from `cache/` beside the compiler), a package's tools (`ToolBuilder.sb`:
+built for this machine with the release profile into `target/tools/`, run
+by `sable tool` and by the build scripts whose `allowExec` names them;
+`tests/compiler/packages/tool-tests.sb`), `sable install` and
+`uninstall` (`Installer.sb`; `tests/compiler/cli/install-tests.sb`), the
+generators' `--timings`, and `sable -V`'s commit (`compiler/build.sb`
+writes what `git rev-parse HEAD` says). `tools/selfhost/packagecmp.py` has
 cases for each (`lint-*`, `fix-*`, `native-*`, `build-script*`,
 `build-dependencies`, `publish-tests`, `git-*`), and `gencmp.py` for
 dependencies' generators (`dependents`, `transitive`, `dependency-types`).

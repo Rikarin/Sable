@@ -15,6 +15,7 @@ whatever the machine, the time, the cache or the order anything ran in:
 |---|---|---|
 | `tokens <file>…` | each file's tokens as the lexer gives them, then the lexer's diagnostics | `Sable.Syntax.SyntaxDump` |
 | `tree <file>…` | each file's green tree, then its syntax diagnostics | `Sable.Syntax.SyntaxDump` |
+| `roundtrip <file>…` | nothing for each file whose tree gives back its text and whose nodes and tokens tile it; the first place where that fails, and exit status 1 (`tests/compiler/syntax/roundtrip-corpus.sb`) | the driver |
 | `symbols <file>…` | what declaring makes of each file: its module's symbol table as the interface holds it, a line each, then the diagnostics of declaring and binding signatures; no body is bound | `Sable.Symbols.SymbolInterface.WriteText` |
 | `diagnostics <file>…` | what `sable check <file>` reports, errors then warnings, as printed | the driver |
 | `interface <Module>…` | a standard library module's interface (docs/05 §5.4) | the driver |

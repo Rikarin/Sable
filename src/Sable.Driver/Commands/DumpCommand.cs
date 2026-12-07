@@ -22,6 +22,7 @@ public sealed class DumpCommand : Command {
                sable dump symbols <file.sb|directory>... [-O] [--target <triple>]
                sable dump bound <file.sb|directory>... [-O] [--target <triple>]
                sable dump diagnostics <file.sb|directory>... [-O] [--target <triple>]
+               sable dump roundtrip <file.sb|directory>... [-O] [--target <triple>]
                sable dump interface <Module>... [-O] [--target <triple>]
                sable dump sil <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [--each-pass] [--target <triple>]
                sable dump ir <file.sb> [-O0|-O1|-O2|-O3|-Os|-Oz] [--target <triple>]
@@ -40,6 +41,9 @@ public sealed class DumpCommand : Command {
                         binding the bodies report
           diagnostics   what 'sable check <file>' reports of each file, errors then
                         warnings, as the command line prints them
+          roundtrip     nothing for each file whose tree gives back its text, each node's
+                        children and each token's trivia and text taking it from end to
+                        end; the first place where that fails, and exit status 1
           interface     a standard library module's interface (docs/05 §5.4): its files'
                         hashes, settings, modules, extensions, generics, the symbol
                         section's bytes in hexadecimal and its SIL, the compiler's identity
@@ -125,6 +129,16 @@ public sealed class DumpCommand : Command {
                 }
 
                 break;
+            case "roundtrip":
+                foreach (var input in inputs) {
+                    Header(output, input, inputs.Count);
+                    if (RoundTrip(Parse(input, optimise, target)) is { } problem) {
+                        output.Append(problem).Append('\n');
+                        status = 1;
+                    }
+                }
+
+                break;
             case "symbols":
                 foreach (var input in inputs) {
                     Header(output, input, inputs.Count);
@@ -205,6 +219,54 @@ public sealed class DumpCommand : Command {
         if (count > 1) {
             output.Append("=== ").Append(input.Replace('\\', '/')).Append('\n');
         }
+    }
+
+    /// <summary>
+    ///     Whether a file's tree gives back its text, and each node's children
+    ///     and each token's trivia and text cover it from end to end
+    ///     (docs/04 §0.5): null, or the first place where not, in UTF-8 bytes.
+    ///     What the compiler's tests hold every file of the repository to,
+    ///     cut short too, without writing its tree out (tests/compiler).
+    /// </summary>
+    static string? RoundTrip(SyntaxTree tree) {
+        var text = tree.Text.Text;
+        var bytes = new SyntaxDump.Utf8Offsets(text);
+        var full = tree.ToFullString();
+        if (full != text) {
+            var at = 0;
+            while (at < full.Length && at < text.Length && full[at] == text[at]) {
+                at++;
+            }
+
+            return $"the tree's text differs from the file's at byte {bytes.Of(at)}";
+        }
+
+        var nodes = new Stack<SyntaxNode>([tree.Root]);
+        while (nodes.TryPop(out var node)) {
+            var expected = node.FullSpan.Start;
+            foreach (var child in node.ChildNodesAndTokens()) {
+                if (child.FullSpan.Start != expected) {
+                    return $"{node.Kind} {bytes.Of(node.FullSpan.Start)}..{bytes.Of(node.FullSpan.End)}: a child at {bytes.Of(child.FullSpan.Start)} where {bytes.Of(expected)} was expected";
+                }
+
+                expected = child.FullSpan.End;
+                if (child.AsNode() is { } inner) {
+                    nodes.Push(inner);
+                } else {
+                    var token = child.AsToken();
+                    var width = token.Span.Length + token.LeadingTrivia.Sum(static t => t.Width) + token.TrailingTrivia.Sum(static t => t.Width);
+                    if (width != token.FullSpan.Length) {
+                        return $"{token.Kind} at {bytes.Of(token.FullSpan.Start)}: its trivia and text take {width} of its {token.FullSpan.Length}";
+                    }
+                }
+            }
+
+            if (expected != node.FullSpan.End) {
+                return $"{node.Kind} {bytes.Of(node.FullSpan.Start)}..{bytes.Of(node.FullSpan.End)}: its children end at {bytes.Of(expected)}";
+            }
+        }
+
+        return null;
     }
 
     /// <summary>

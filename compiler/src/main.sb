@@ -20,6 +20,11 @@ module Main
 // what 'sable check <file>' reports of each file, errors then warnings
 // (PipelineCheck.sb).
 //
+//     sable dump roundtrip <file.sb|directory>... [-O]
+//
+// nothing for each file whose tree gives back its text and whose spans
+// tile it; the first place where not, and exit status 1.
+//
 //     sable dump interface <module>... [-O]
 //
 // a module of the standard library's interface, as the C# compiler's
@@ -301,6 +306,17 @@ fn runCommand(_ arguments: String[:]) -> Int {
             let file = ParsedFile.parse(Library.source(input), options)
             output.append(SyntaxDump.tree(file.root, file.diagnostics))
         }
+    } else if layer == "roundtrip" {
+        for input in inputs {
+            if inputs.count > 1 {
+                output.append("=== \(input.replacing("\\", with: "/"))\n")
+            }
+
+            if let problem = roundTrip(Library.source(input), options) {
+                output.append(problem + "\n")
+                status = 1
+            }
+        }
     } else if layer == "reparse" {
         // A line as each file is done: a large corpus takes a while.
         var failed = false
@@ -390,6 +406,62 @@ fn runCommand(_ arguments: String[:]) -> Int {
     var stdout = StandardOutput()
     stdout.write(output.build())
     return status
+}
+
+/// Whether the file's tree gives back its text, and each node's slots and
+/// each token's trivia and text take its width from end to end (docs/04
+/// §0.5): none, or the first place where not. DumpCommand.RoundTrip.
+fn roundTrip(_ text: String, _ options: ParseOptions) -> String? {
+    let file = ParsedFile.parse(text, options)
+    let full = file.root.fullText
+    if full != text {
+        let a = full.utf8Bytes()
+        let b = text.utf8Bytes()
+        var at = 0
+        while at < a.count && at < b.count && a[at] == b[at] {
+            at += 1
+        }
+
+        return "the tree's text differs from the file's at byte \(at)"
+    }
+
+    var nodes: GreenNode[>..] = [file.root]
+    var positions: Int[>..] = [0]
+    while !nodes.isEmpty {
+        let node = nodes.removeLast()
+        let position = positions.removeLast()
+        if node.isToken {
+            var width = node.text.utf8Count
+            for piece in node.leadingTrivia {
+                width += piece.width
+            }
+
+            for piece in node.trailingTrivia {
+                width += piece.width
+            }
+
+            if width != node.width {
+                return "\(SyntaxDump.kindName(node.kind)) at \(position): its trivia and text take \(width) of its \(node.width)"
+            }
+
+            continue
+        }
+
+        var at = position
+        for i in 0..<node.slotCount {
+            if let slot = node.slot(i) {
+                nodes.append(slot)
+                positions.append(at)
+                at += slot.width
+            }
+        }
+
+        if at != position + node.width {
+            return "\(SyntaxDump.kindName(node.kind)) \(position)..\(position + node.width): its children end at \(at)"
+        }
+    }
+
+    return none
 }
 
 /// Edits all over the text, each reparsed incrementally from the tree
@@ -538,7 +610,7 @@ fn writeDiagnostics(_ output: TextBuilder, _ found: SableDiagnostic[>..], _ text
 }
 
 fn usage() -> Int {
-    printFailure("usage: sable dump tokens|tree|symbols|bound|diagnostics|reparse <file.sb|directory>... [-O] | sable dump interface <module>... | sable dump sil <file.sb> [--each-pass] [-O<level>] | sable dump ir <file.sb> [-O<level>] | sable build|run [<file.sb>] ... | sable lsp [--stdio]")
+    printFailure("usage: sable dump tokens|tree|symbols|bound|diagnostics|roundtrip|reparse <file.sb|directory>... [-O] | sable dump interface <module>... | sable dump sil <file.sb> [--each-pass] [-O<level>] | sable dump ir <file.sb> [-O<level>] | sable build|run [<file.sb>] ... | sable lsp [--stdio]")
     return 2
 }
 

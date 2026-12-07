@@ -13,7 +13,8 @@ python -I tools/compiler-tests.py --bless tests/compiler/syntax/lexer.sb   # wri
 ```
 
 `--jobs N` runs N cases at once (default: the processor count), `-v` names
-each case, `--keep` keeps each case's directory. Run from the repository
+each case, `--keep` keeps each case's directory, `--times` says how long each
+test file's runs took, the slowest first. Run from the repository
 root. The directory names the compiler's layer: `syntax/`, `symbols/`,
 `sil/`, `codegen/`, `lsp/`.
 
@@ -80,7 +81,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 | `//@ files: <glob>...` | the case runs on each repository file the globs match (from the root, `**` for any depth; `.git`, `bin`, `obj`, `target` left out), a case each named by its path, rather than on its own text; the command's directory is the root. A Markdown file gives each of its ```` ```sable ```` blocks, a case each named `<path>#<n>` |
 | `//@ files: ... !<glob>` | leaves out the files the glob matches |
 | `//@ cuts: <n>` | with `files:`, each file also cut short at 1/n .. (n-1)/n of its length (in characters), a case each named `<path>@k/n`, as an editor sees a file being typed |
-| `//@ batch: <n>` | with `files:`, n files to one run of the command, which must head each file's output with `=== <file>` as `sable dump` does; the checks and the output are still each file's |
+| `//@ batch: <n>` | n cases to one run of the command, which must head each file's output with `=== <file>` as `sable dump` does, or write each file in place (`view: file`); the checks and the output are still each case's. With `files:`, n files to a run; otherwise the cases of the test file with one file, no `stdin` and the same directives, each written as `<n>.sb` in the run's directory. Standard error and the exit status are the whole run's, so a batch suits cases whose command does not fail. |
 | `//@ no-final-newline` | the case's main file without its last newline |
 | `//@ timeout: <seconds>` | default 300 |
 | `//@ skip: <reason>` | not run, and counted as skipped with the reason. What a runner may lack is a skip that says so, not a silent pass. |
@@ -113,6 +114,8 @@ Views:
   `let x: <type>` with `shape TypeAnnotation/*` a type a line.
 - `diagnostics`: for `dump tree` and `dump tokens`, only the diagnostics.
 - `lsp`: a language server's messages, a line of JSON each, keys sorted.
+- `file`: the case's main file as the command left it, for a command that
+  writes it in place (`run: fmt`).
 - `none`: nothing is compared; the checks are the test.
 - `claims`: the `//!` claims of the case's files are compared with the
   diagnostics it reported (below).
@@ -126,11 +129,16 @@ Checks:
   start, which reading a file takes off).
 - `tiles`: for `dump tree`, each node's children, and each token's trivia
   and text, cover it from end to end with no gap or overlap.
-- `fixpoint`: with `stdin`, the command given its own output gives it back
-  (`fmt -` of formatted text changes nothing).
-- `same-tree`: with `stdin`, the output parses (`dump tree`) with no error
-  to the input's tree: the same shape, tokens and comments (what `fmt -`
-  must keep).
+- `fixpoint`: the command given its own output gives it back (`fmt` of
+  formatted text changes nothing): with `stdin`, its standard output; with
+  `view: file`, the file, run again in place.
+- `same-tree`: the output (with `stdin`) or the file (with `view: file`)
+  parses (`dump tree`) with no error to the input's tree: the same shape,
+  tokens and comments (what `fmt` must keep).
+- `empty`: the command printed nothing and exited 0. With
+  `run: dump roundtrip`, which prints nothing for a file whose tree gives
+  back its text and tiles, this is `roundtrip` and `tiles` checked by the
+  compiler itself, without writing the tree out (`roundtrip-corpus.sb`).
 
 ### Claims
 

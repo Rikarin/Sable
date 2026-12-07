@@ -20,6 +20,8 @@ Options:
                       comparing with it
     --keep            keep each case's directory (printed) for a look
     -v, --verbose     name each case as it passes
+    --times           say how long each test file's runs took, the
+                      slowest first (the time of the runs, added up)
 
 The paths are test files or directories (every .sb file under one); the
 default is tests/compiler. Run from the repository root. Exits 0 when every
@@ -37,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_PATHS = ["tests/compiler"]
@@ -197,12 +200,15 @@ def markdown_blocks(markdown):
 # Running a case
 
 def units(cases):
-    """The runs to make: a case each, or for `batch: N`, N files of one `files:` case to a run."""
+    """The runs to make: a case each, or for `batch: N`, up to N cases of a file
+    that are run alike (one file each, not on standard input) to a run."""
     found, batches = [], {}
     for case in cases:
-        size = int(case.directives.get("batch") or 0)
-        if size and case.text is not None:
-            group = batches.setdefault((case.test, id(case.directives)), [[]])
+        d = case.directives
+        size = int(d.get("batch") or 0)
+        if size and (case.text is not None or len(case.files) == 1) and "stdin" not in d and d.get("view") != "claims":
+            alike = tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in d.items()))
+            group = batches.setdefault((case.test, alike), [[]])
             if len(group[-1]) == size:
                 group.append([])
             group[-1].append(case)
@@ -223,7 +229,16 @@ def run_unit(unit, sable, keep):
     slash = directory.replace("\\", "/")
     try:
         inputs = []  # (case, the path given, its text)
-        if first.text is not None:
+        if len(unit) > 1:
+            # A batch: each file written out under a short name, so that
+            # thousands fit on a command line.
+            cwd = directory
+            for n, case in enumerate(unit):
+                text = case.text if case.text is not None else case.files[0][1]
+                with open(os.path.join(directory, f"{n}.sb"), "w", encoding="utf-8", newline="") as f:
+                    f.write(text)
+                inputs.append((case, f"{n}.sb", text))
+        elif first.text is not None:
             cwd = ROOT
             for n, case in enumerate(unit):
                 if case.repository_file:
@@ -285,9 +300,31 @@ def run_unit(unit, sable, keep):
 
         out = stdout.decode("utf-8", errors="replace")
         err = clean(stderr.decode("utf-8", errors="replace"))
-        sections = split_sections(out, [path for _, path, _ in inputs]) if len(unit) > 1 else [out]
+        paths = [path for _, path, _ in inputs]
+        sections = split_sections(out, paths) if len(unit) > 1 else [out]
         context = Context(sable, arguments, cwd, env, stdin)
-        return [evaluate(case, clean(section), err, status, path, text, context)
+        checks = d.get("check", [])
+        if d.get("view", "").split()[:1] == ["file"] or ("stdin" not in d and {"fixpoint", "same-tree"} & set(checks)):
+            # The output is each file as the command left it ('sable fmt'):
+            # the checks run once for the whole batch too.
+            context.after = {path: read_text(os.path.join(cwd, path)) for path in paths}
+            if "same-tree" in checks:
+                os.makedirs(os.path.join(directory, "before"), exist_ok=True)
+                for _, path, text in inputs:
+                    with open(os.path.join(directory, "before", path), "w", encoding="utf-8", newline="") as f:
+                        f.write(text)
+                befores = ["before/" + path for path in paths]
+                dumped = again(sable, ["dump", "tree", *befores], directory, env, None)
+                before = split_sections(dumped, befores) if len(paths) > 1 else [dumped]
+                dumped = again(sable, ["dump", "tree", *paths], cwd, env, None)
+                after = split_sections(dumped, paths) if len(paths) > 1 else [dumped]
+                context.trees = dict(zip(paths, zip(before, after)))
+            if "fixpoint" in checks:
+                again(sable, arguments, cwd, env, None)
+                context.again = {path: read_text(os.path.join(cwd, path)) for path in paths}
+            sections = [context.after[path] for path in paths]
+        # A file is compared as it is; what a command printed, with its paths named.
+        return [evaluate(case, section if context.after is not None else clean(section), err, status, path, text, context)
                 for (case, path, text), section in zip(inputs, sections)]
     finally:
         if keep:
@@ -312,11 +349,15 @@ class Context:
 
     def __init__(self, sable, arguments, cwd, env, stdin):
         self.sable, self.arguments, self.cwd, self.env, self.stdin = sable, arguments, cwd, env, stdin
+        # With 'view: file': each file after the command, after a second
+        # run, and its trees before and after ('dump tree'), by path.
+        self.after, self.again, self.trees, self.path = None, None, None, None
 
 
 def evaluate(case, out, err, status, main, main_text, context):
     d = case.directives
     failures = []
+    context.path = main
     for check in d.get("check", []):
         problem = CHECKS.get(check)
         if problem is None:
@@ -596,7 +637,7 @@ def view_lsp(out, _):
     return "".join(line + "\n" for line in lines)
 
 
-VIEWS = {"stdout": view_stdout, "shape": view_shape, "diagnostics": view_diagnostics, "lsp": view_lsp}
+VIEWS = {"file": view_stdout, "stdout": view_stdout, "shape": view_shape, "diagnostics": view_diagnostics, "lsp": view_lsp}
 
 
 def frame_lsp(text):
@@ -616,6 +657,13 @@ def check_clean(out, err, status, *_):
     lines = [l for l in (out + err).split("\n") if re.match(r"^error(\[| S\d)", l)]
     if status != 0 or lines:
         return f"exit {status}" + "".join("\n    " + l for l in lines[:5])
+    return None
+
+
+def check_empty(out, err, *_):
+    """The command printed nothing for the file (`dump roundtrip`'s "all is well")."""
+    if out or err:
+        return "".join("\n    " + line for line in (out + err).splitlines()[:5])
     return None
 
 
@@ -682,9 +730,12 @@ def again(sable, arguments, cwd, env, data):
 
 def check_fixpoint(out, err, status, source, c):
     """The command, given its own output as the input, gives it back."""
-    if c.stdin is None:
-        return "fixpoint needs the case on standard input (//@ stdin)"
-    second = again(c.sable, c.arguments, c.cwd, c.env, out.encode("utf-8"))
+    if c.again is not None:
+        second = c.again[c.path]
+    elif c.stdin is None:
+        return "fixpoint needs the case on standard input (//@ stdin) or 'view: file'"
+    else:
+        second = again(c.sable, c.arguments, c.cwd, c.env, out.encode("utf-8"))
     if second != out:
         return f"a second run changed the output:\n{diff(out, second)}"
     return None
@@ -692,36 +743,46 @@ def check_fixpoint(out, err, status, source, c):
 
 def check_same_tree(out, err, status, source, c):
     """The output, parsed, is the input's tree: its shape, its tokens and its comments."""
+    if c.trees is not None:
+        return same_tree(*c.trees[c.path])
     if c.stdin is None:
-        return "same-tree needs the case on standard input (//@ stdin)"
+        return "same-tree needs the case on standard input (//@ stdin) or 'view: file'"
     directory = tempfile.mkdtemp(prefix="sable-test-")
     try:
-        trees = []
+        dumps = []
         for name, text in (("before.sb", c.stdin.decode("utf-8")), ("after.sb", out)):
             with open(os.path.join(directory, name), "w", encoding="utf-8", newline="") as f:
                 f.write(text)
-            root, items, diagnostics = read_dump(again(c.sable, ["dump", "tree", name], directory, c.env, None))
-            if root is None:
-                return f"'dump tree' of the {name[:-3]} text printed no tree"
-            tokens = [i.text for i in items if i.token]
-            comments = [t[3].rstrip() for i in items if i.token for t in i.leading + i.trailing if "Comment" in t[0]]
-            trees.append((shape(root), tokens, comments, [d for d in diagnostics if d.startswith("error")]))
-        (shape_before, tokens_before, comments_before, _), (shape_after, tokens_after, comments_after, errors) = trees
-        if errors:
-            return "the output does not parse:\n    " + "\n    ".join(errors[:5])
-        if tokens_before != tokens_after:
-            return "the tokens changed " + first_difference(" ".join(tokens_before), " ".join(tokens_after))
-        if shape_before != shape_after:
-            return "the tree changed " + first_difference(shape_before, shape_after)
-        if comments_before != comments_after:
-            return "the comments changed " + first_difference("\n".join(comments_before), "\n".join(comments_after))
-        return None
+            dumps.append(again(c.sable, ["dump", "tree", name], directory, c.env, None))
+        return same_tree(*dumps)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
 
 
+def same_tree(before, after):
+    """Two trees' dumps: the same shape, tokens and comments, and no error in the second."""
+    trees = []
+    for name, dump in (("input", before), ("output", after)):
+        root, items, diagnostics = read_dump(dump)
+        if root is None:
+            return f"'dump tree' of the {name} printed no tree"
+        tokens = [i.text for i in items if i.token]
+        comments = [t[3].rstrip() for i in items if i.token for t in i.leading + i.trailing if "Comment" in t[0]]
+        trees.append((shape(root), tokens, comments, [d for d in diagnostics if d.startswith("error")]))
+    (shape_before, tokens_before, comments_before, _), (shape_after, tokens_after, comments_after, errors) = trees
+    if errors:
+        return "the output does not parse:\n    " + "\n    ".join(errors[:5])
+    if tokens_before != tokens_after:
+        return "the tokens changed " + first_difference(" ".join(tokens_before), " ".join(tokens_after))
+    if shape_before != shape_after:
+        return "the tree changed " + first_difference(shape_before, shape_after)
+    if comments_before != comments_after:
+        return "the comments changed " + first_difference("\n".join(comments_before), "\n".join(comments_after))
+    return None
+
+
 CHECKS = {"clean": check_clean, "roundtrip": check_roundtrip, "tiles": check_tiles, "fixpoint": check_fixpoint,
-          "same-tree": check_same_tree}
+          "same-tree": check_same_tree, "empty": check_empty}
 
 
 # ---------------------------------------------------------------------------
@@ -844,6 +905,7 @@ def default_sable():
 def main(argv):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sable, jobs, filters, bless, keep, verbose, paths = default_sable(), os.cpu_count() or 4, [], False, False, False, []
+    times = False
     i = 0
     try:
         while i < len(argv):
@@ -861,6 +923,8 @@ def main(argv):
                 keep = True
             elif a in ("-v", "--verbose"):
                 verbose = True
+            elif a == "--times":
+                times = True
             elif a in ("-h", "--help"):
                 print(__doc__)
                 return 0
@@ -888,7 +952,14 @@ def main(argv):
     selected = [c for test in tests for c in cases[test] if not filters or any(f in c.id for f in filters)]
     results = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = {pool.submit(run_unit, u, command, keep): u for u in units(selected)}
+        def timed(unit):
+            started = time.monotonic()
+            done = run_unit(unit, command, keep)
+            seconds[unit[0].test] = seconds.get(unit[0].test, 0) + time.monotonic() - started
+            return done
+
+        seconds = {}
+        futures = {pool.submit(timed, u): u for u in units(selected)}
         for future in concurrent.futures.as_completed(futures):
             unit = futures[future]
             try:
@@ -939,6 +1010,10 @@ def main(argv):
             names = [c.name if several else None for c in cases[test]]
             # A section of a case that no longer exists goes; one not run stays.
             write_expected(test, several, {k: v for k, v in updated.items() if k in names}, names)
+
+    if times:
+        for test, spent in sorted(seconds.items(), key=lambda t: -t[1]):
+            print(f"{spent:8.1f}s  {test}")
 
     summary = f"{passed} passed, {failed} failed, {skipped} skipped"
     if bless:

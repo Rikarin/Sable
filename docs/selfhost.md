@@ -133,42 +133,37 @@ difference. A difference of line endings alone (`\r\n`, as .NET's
 such, and does not hide another. The report is a table, command by option,
 then the totals and the commands the candidate refuses entirely.
 
-Where it stands, on Windows x86_64, the port built at 69d83731: the C#'s 40
-commands, 419 (command, option) pairs in 778 cases, every pair covered. The
-reference against itself: all 776 run the same (two skipped: a live
-program's `diag`, and a test harness run as a program). The port against
-the reference: 40 cases the same, 55 differ, 681 refused as not ported, 2
-skipped; by pair, 15 the same (`bindgen`'s options, `dump`'s `--each-pass`,
-`run -g`), 33 with a difference, 370 not ported. The port lacks entirely
-every command but `build`, `run`, `test`, `dump` and `bindgen` (and
-`interpret`, which the C# has not), all the global options, `-V`,
-`-generics=`, `--help` and `help`. The differences in what it does port:
+Where it stands, on Windows x86_64, the port at 55ef18fb with the
+command-line fixes (and `panic_catch` in the builtins' table, without which
+nothing that compiles the library compiles): the C#'s 40 commands, 419
+(command, option) pairs in 778 cases; 9 pairs new on master have no case
+yet (`--deny-warnings` of `build`, `check` and `test`, `test --affected`
+and `--cases-scale`, `debug --gdb`, `--lldbinit` and `-g`, `bindgen
+--import`). The port against the reference: 444 cases the same, 214
+differ, 117 refused as not ported, 1 not run (the loopback registry did
+not start in time), 2 skipped; by pair, 193 the same, 135 with a
+difference, 12 partly ported, 78 not ported. It refuses entirely `bench`,
+`fuzz`, `install` and `uninstall`. What differs is, but for a few, what
+master brought that other parts of the port have still to take:
 
-- `<command> --help` and `-h` print the port's own usage to standard error
-  and exit 2; the C# prints the command's usage to standard output and
-  exits 0 (`build`, `run`, `bindgen`).
-- `build` and `run` with what they do not take (`--emit` without a value,
-  `-O9`, `-o` in `run`, `--release` with a file, an unknown option) answer
-  with the port's shorter usage, not the C#'s.
-- `build <file>` without `-O` is the C#'s `-O2` and the port's `-O0`: its
-  `--emit llvm-ir` differs, where it should refuse as not ported.
-- `build <file> --emit sil` (and `-O0`) orders the `sil_class`es
-  differently (`Box$of$$U8$` against a closure's box first), and
-  `--emit llvm-ir` at `-O0` the trap messages' constants (the port
-  compiles the library with the file).
-- `dump sil <file>`, at every level but with `--each-pass`, lowers a
-  store into a shared reference as `store … [assign]` where the C# has
-  `builtin "share_into"` (at `loc 53:19`, in a function of the library).
-- `dump interface` is taken for a file (`no such file 'Sable.RateLimiting'`)
-  instead of refused.
-- A package's `build`/`run` says `[unoptimised]` where the C# says
-  `[unoptimised + debuginfo]`; `build -p nosuch` builds instead of saying
-  the workspace has no such member.
-- A diagnostic is not followed by the C#'s `note: 'sable explain …'` line.
-- The C# leaves `prog.exe.<pid>.pdb` beside an unoptimised build; the
-  port does not.
-- Every line the C# writes with `WriteLine` ends `\r\n` on Windows, the
-  port's `\n` (8 cases differ in that alone, 25 in that too).
+- the standard library's `WeakKeyDictionary` (a `weak` generic key) does
+  not bind, so every package test, check and publish, and `test <file>`,
+  fail (65 cases);
+- `--deny-warnings`, `debug --gdb`, `bindgen --import`, `toolchain
+  default`, `test --cases-scale` and the Android targets are in the C#'s
+  usages and not the port's (66);
+- an unoptimised `-g` build on Windows writes the library's files under
+  `$SABLE_HOME/sources/` for the PDB (34); `--emit llvm-ir` lacks
+  `sable_panic_catch`'s declaration and the lifetimes of scratch slots
+  (14); `--each-pass` lacks the `borrow-captures` pass (2);
+- the build cache's entries in `-v`'s commands, `target/resolution.txt`'s
+  key and `$SABLE_HOME/manifests/` are named by each compiler's own build:
+  masks now (26);
+- `cache list` and `cache prune` see the entries the reference made in the
+  set-up as another compiler's (2); `registry serve --listen bogus` is an
+  unhandled exception in the C# (1);
+- fixed since that run: `toolchain`'s version and `win-x64` platform (3)
+  and `build --timings`' resolve and generate phases (1).
 
 ## The port
 

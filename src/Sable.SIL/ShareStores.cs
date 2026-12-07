@@ -152,6 +152,7 @@ static class ShareStores {
         void Follow(Root root) {
             var pending = new Stack<(SilValue Value, bool Direct)>([(root.Address, true)]);
             var seen = new HashSet<SilValue>(ReferenceEqualityComparer.Instance) { root.Address };
+            var projected = new List<SilInstruction>();
 
             void Holds(SilValue value) {
                 if (MayHold(value.Type) && seen.Add(value)) {
@@ -231,8 +232,17 @@ static class ShareStores {
                         // A call, or a builtin, that may store there. What it
                         // returns does not hold the address: an inout parameter
                         // and a closure that does not escape are not returned.
+                        // But an address it returns may be inside it: a
+                        // 'modify' accessor's (a dictionary's value for a key)
+                        // is a part of the storage it was given, which what is
+                        // done through it changes, and is followed as the
+                        // root's own.
                         default:
                             After(use, root);
+                            if (direct && use is ApplyInst { Type: AddressType { Pointee.IsTrivial: false } } && seen.Add(use)) {
+                                projected.Add(use);
+                            }
+
                             break;
                     }
                 }
@@ -244,6 +254,10 @@ static class ShareStores {
                         }
                     }
                 }
+            }
+
+            foreach (var address in projected) {
+                Follow(new Root(address, root.Owner, root.IsLet));
             }
         }
 

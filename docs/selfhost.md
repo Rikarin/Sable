@@ -971,14 +971,28 @@ JSON files and the `--json -` events are the C#'s but for times and GUIDs
 (the TRX test ids the same); a workspace's member headers and summary,
 and the several-members refusals, are the C#'s.
 
-Not ported yet, each marked `TODO(#496)` or refused saying so:
-replaying what `sable fuzz` kept, the bench and fuzz harnesses (`sable
-bench`, `sable fuzz`).
+One step is not ported (`TODO(#496)`): `--vectorize-report` of `sable bench`.
 
 A `tests/` directory has `lib/Sable.Core` (the tests'), so the port, which
 looks for the library from the current directory up, takes it for the
 library when run in `tests/` or below it; the comparisons ran from the
 repository's root and `examples/`.
+
+### `sable bench` and `sable fuzz`
+
+`sable bench` (`Driver/BenchCommand.sb`, with `HarnessProgram.sb`: the
+files or the package a harness is built from) builds the `@bench`
+functions into a harness at the level asked (`-O2` by default), keeps a
+package's in `target/harness/<package>/bench` (`ResultCache`), and runs
+it; `--job`, `--compare <ref>` (`git archive`, read with
+Sable.IO.Archives' tar), `--history`'s stamp and `--sil`/`--asm`
+(`CodeGen/NativeAssembly.sb`) are the driver's. `sable fuzz`
+(`Driver/FuzzCommand.sb`, `CodeGen/FuzzBuild.sb`,
+`Syntax/TokenDictionary.sb`) builds the `@fuzz` targets as a library
+(`TestHarness.writeFuzz`) with libFuzzer and the sanitizers, and `sable
+test` runs the inputs it kept (`FuzzReplays`). `--vectorize-report` is
+refused. Fuzzing itself runs on Linux and macOS only, as the C#'s does,
+and was compared on Windows only as far as it goes there.
 
 ### The other commands
 

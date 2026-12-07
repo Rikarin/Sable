@@ -1,0 +1,746 @@
+module Main
+
+// src/Sable.Driver/Commands/BenchCommand.cs, and the part of
+// HarnessCommand.cs 'sable bench' takes: build the '@bench' functions,
+// optimised, into a harness (TestHarness.sb) that runs each in a process of
+// its own, and compares with a saved baseline, another way to build or run
+// them ('--job'), or another commit ('--compare'). What is measured, and
+// how it is compared, is the harness's own (Sable.Testing's runBenchmarks);
+// a package's harness is kept in 'target/harness/<package>/bench'
+// (ResultCache).
+//
+// TODO(#496): not ported, refused saying so: '--vectorize-report'.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Archives
+import Sable.Process
+import Sable.Time
+
+/// What 'sable bench' was asked for. HarnessCommand.Options.
+struct BenchOptions {
+    var files: String[>..] = []
+    var harnessArguments: String[>..] = []
+    var optimise: Bool = true
+    var debug: Bool = false
+    var exclusivity: Bool? = none
+    var output: String? = none
+    var optLevel: String? = none
+    var vectorizeReport: Bool = false
+    var packageName: String? = none
+
+    /// What clang is asked for.
+    var native: NativeOptions {
+        get {
+            guard let level = optLevel else {
+                return NativeOptions.of(optimise, debug)
+            }
+
+            var options = NativeOptions()
+            options.optLevel = level
+            options.debugInfo = debug
+            return options
+        }
+    }
+}
+
+/// A way to build and run the benchmarks: '--job name=words'.
+struct BenchJob {
+    let name: String
+    let buildFlags: String[>..]
+    let variables: String[>..]
+    let reference: String?
+    let compiler: String?
+}
+
+struct BenchCommand {
+    static var usage: String => Commands.find("bench")!.usage
+
+    /// The harness's options passed on as they are, and whether each takes
+    /// a value. BenchCommand.HarnessOptions.
+    static let harnessOptions: (String, Bool)[>..] = [
+        ("--list", false), ("--describe", false), ("--exact", false), ("--in-process", false), ("--filter", true),
+        ("--save-baseline", true), ("--baseline", true), ("--baseline-dir", true), ("--quick", false), ("--samples", true),
+        ("--sample-ms", true), ("--warm-up-ms", true), ("--budget-ms", true), ("--metric", true), ("--outliers", true),
+        ("--launches", true), ("--counters", false), ("--threshold", true), ("--fail-on-regression", false), ("--markdown", true),
+        ("--csv", true), ("--json", true), ("--history", true),
+        // The command's own: what a history's rows begin with.
+        ("--stamp", true),
+    ]
+
+    /// '--sil' and '--asm': what the benchmarks chosen were compiled to, in
+    /// place of a run.
+    static var sil: Bool = false
+    static var asm: Bool = false
+
+    /// The harness just built, for '--sil' and '--asm'; none for one kept
+    /// from before.
+    static var built: HarnessResult? = none
+    static var native: NativeOptions = NativeOptions()
+
+    static fn badUsage() -> Int {
+        Lines.error(BenchCommand.usage)
+        return 2
+    }
+
+    /// Whether a package's harness built before may be run again: not when
+    /// the build itself is wanted, each benchmark in it a function of its
+    /// own.
+    static var keepsHarness: Bool => !BenchCommand.sil && !BenchCommand.asm
+
+    /// BenchCommand.Run.
+    static fn run(_ arguments: String[>..]) -> Int {
+        var jobs: BenchJob[>..] = []
+        BenchCommand.sil = false
+        BenchCommand.asm = false
+        var rest: String[>..] = []
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            if argument == "--sil" {
+                BenchCommand.sil = true
+            } else if argument == "--asm" {
+                BenchCommand.asm = true
+            } else if argument == "--job" && i + 1 < arguments.count {
+                i += 1
+                guard let job = BenchCommand.parseJob(arguments[i]) else {
+                    return BenchCommand.badUsage()
+                }
+
+                jobs.append(job)
+            } else if argument == "--compare" && i + 1 < arguments.count {
+                i += 1
+                let with = arguments[i]
+                if File.exists(with) {
+                    rest.append(contentsOf: ["--baseline", NativeBuild.fullPath(with)])
+                } else {
+                    jobs.append(BenchJob(name: with, buildFlags: [], variables: [], reference: with, compiler: none))
+                    jobs.append(BenchJob(name: "this", buildFlags: [], variables: [], reference: none, compiler: none))
+                }
+            } else if argument == "--job" || argument == "--compare" {
+                return BenchCommand.badUsage()
+            } else if argument == "--history" {
+                rest.append(contentsOf: ["--stamp", BenchCommand.stamp(), argument])
+            } else {
+                rest.append(argument)
+            }
+
+            i += 1
+        }
+
+        if jobs.isEmpty {
+            return BenchCommand.runHarness(rest)
+        }
+
+        for at in 0..<jobs.count {
+            for before in 0..<at {
+                if jobs[before].name == jobs[at].name {
+                    Lines.error("sable: there are two jobs named '\(jobs[at].name)'")
+                    return 2
+                }
+            }
+        }
+
+        return BenchCommand.runJobs(rest, jobs)
+    }
+
+    /// '--job name=words'. BenchCommand.ParseJob.
+    static fn parseJob(_ text: String) -> BenchJob? {
+        let parts = text.split("=", maxSplits: 1, omittingEmpty: false)
+        if parts.count != 2 || parts[0].isEmpty {
+            return none
+        }
+
+        var flags: String[>..] = []
+        var variables: String[>..] = []
+        var at: String? = none
+        var compiler: String? = none
+        for piece in String(parts[1]).split(separator: ' ') {
+            let word = String(piece)
+            if word.isEmpty {
+                continue
+            }
+
+            if word.hasPrefix("-") {
+                flags.append(word)
+            } else if word.hasPrefix("ref=") {
+                at = String(word.dropFirst(4))
+            } else if word.hasPrefix("sable=") {
+                compiler = NativeBuild.fullPath(String(word.dropFirst(6)))
+            } else if word.contains("=") && !word.hasPrefix("=") {
+                variables.append(word)
+            } else {
+                return none
+            }
+        }
+
+        return BenchJob(name: String(parts[0]), buildFlags: flags, variables: variables, reference: at, compiler: compiler)
+    }
+
+    /// The date and the commit, and '+' for changes not committed: a
+    /// history's first two columns. BenchCommand.Stamp.
+    static fn stamp() -> String {
+        let commit = BenchCommand.git(".", ["rev-parse", "--short", "HEAD"]) ?? "-"
+        let changed = !(BenchCommand.git(".", ["status", "--porcelain"]) ?? "").isEmpty
+        let today = Date.today()
+        return "\(BenchCommand.padded(today.year, 4))-\(BenchCommand.padded(today.month, 2))-\(BenchCommand.padded(today.day, 2))\t\(commit)\(changed ? "+" : "")"
+    }
+
+    static fn padded(_ value: Int, _ width: Int) -> String {
+        var text = "\(value)"
+        while text.count < width {
+            text = "0" + text
+        }
+
+        return text
+    }
+
+    /// The command line, for bench: HarnessCommand.Parse; none for one that
+    /// is not one.
+    static fn parse(_ arguments: String[>..]) -> BenchOptions? {
+        var options = BenchOptions()
+        var level: String? = none
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            if argument == "--" {
+                i += 1
+                while i < arguments.count {
+                    options.harnessArguments.append(arguments[i])
+                    i += 1
+                }
+
+                break
+            } else if argument == "-O0" {
+                options.optimise = false
+                level = "0"
+            } else if argument == "-O1" || argument == "-O2" || argument == "-O3" || argument == "-Os" || argument == "-Oz" {
+                options.optimise = true
+                level = String(argument.dropFirst(2))
+            } else if argument == "--release" {
+                options.optimise = true
+            } else if argument == "--vectorize-report" {
+                options.vectorizeReport = true
+                options.optimise = true
+            } else if argument == "-g" {
+                options.debug = true
+            } else if argument == "-p" || argument == "--package" {
+                if i + 1 >= arguments.count {
+                    return none
+                }
+
+                i += 1
+                options.packageName = arguments[i]
+            } else if argument == "--exclusivity=checked" {
+                options.exclusivity = true
+            } else if argument == "--exclusivity=unchecked" {
+                options.exclusivity = false
+            } else if argument == "--harness-out" {
+                if i + 1 >= arguments.count {
+                    return none
+                }
+
+                i += 1
+                options.output = NativeBuild.fullPath(arguments[i])
+            } else if let option = BenchCommand.harnessOptions.first(where: { $0.0 == argument }) {
+                options.harnessArguments.append(argument)
+                if option.1 {
+                    if i + 1 >= arguments.count {
+                        return none
+                    }
+
+                    i += 1
+                    options.harnessArguments.append(arguments[i])
+                }
+            } else if argument.hasPrefix("-") {
+                return none
+            } else if argument.hasSuffix(".sb") {
+                options.files.append(argument)
+            } else if Directory.exists(argument) {
+                // A directory stands for every source file under it, as one program.
+                let under = TestCommand.filesUnder(argument)
+                if under.isEmpty {
+                    Lines.error("sable: no .sb files under '\(argument)'")
+                    return none
+                }
+
+                options.files.append(contentsOf: under)
+            } else {
+                // Anything else selects benchmarks by name.
+                options.harnessArguments.append(argument)
+            }
+
+            i += 1
+        }
+
+        // A benchmark is of the code 'sable build' makes: every pass of its level.
+        options.optLevel = level ?? (options.optimise && !options.debug ? "2" : "0")
+        return options
+    }
+
+    /// HarnessCommand.Run: the files named, or the package (one: a
+    /// benchmark is of one package).
+    static fn runHarness(_ arguments: String[>..]) -> Int {
+        guard let options = BenchCommand.parse(arguments) else {
+            return BenchCommand.badUsage()
+        }
+
+        if options.vectorizeReport {
+            return BuildCommand.unported("--vectorize-report")
+        }
+
+        if !options.files.isEmpty {
+            guard let program = HarnessPrograms.ofFiles(options.files, optimise: options.optimise) else {
+                return 1
+            }
+
+            return BenchCommand.runProgram(options, program)
+        }
+
+        do {
+            let workspace = try PackageCommand.loadWorkspace()
+            let members = try PackageBuilder.selected(workspace, options.packageName)
+            if members.count > 1 {
+                throw PackageError(HarnessPrograms.severalMembers(workspace))
+            }
+
+            if members.isEmpty {
+                return 0
+            }
+
+            guard let program = try HarnessPrograms.ofPackage(members[0], optimise: options.optimise) else {
+                return 1
+            }
+
+            return BenchCommand.runProgram(options, program)
+        } catch {
+            return PackageCommand.report(error)
+        }
+    }
+
+    /// Builds the harness and runs it, or writes it to '--harness-out'.
+    /// HarnessCommand.Run.
+    static fn runProgram(_ options: BenchOptions, _ program: HarnessProgram) -> Int {
+        // Built to be run here, and then gone; or, with '--harness-out',
+        // written there and kept.
+        let executable = options.output ?? HarnessPrograms.temporaryExecutable("bench")
+        defer {
+            if options.output == none {
+                HarnessPrograms.removeExecutable(executable)
+            }
+        }
+
+        if let failed = BenchCommand.build(options, program, executable) {
+            return failed
+        }
+
+        if options.output != none {
+            return 0
+        }
+
+        return BenchCommand.execute(executable, options.harnessArguments)
+    }
+
+    /// Builds the harness; none when built, else the exit code to fail
+    /// with. A package's harness is kept, with the key of what it was built
+    /// from: run again on unchanged sources with the same options, it is
+    /// copied from there rather than compiled again. HarnessCommand.Build.
+    static fn build(_ options: BenchOptions, _ program: HarnessProgram, _ executable: String) -> Int? {
+        var kept: String? = none
+        var record = ""
+        var key = ""
+        BenchCommand.built = none
+        if let cache = program.cache, !options.debug && BenchCommand.keepsHarness {
+            let file = Path.join(cache, "bench")
+            kept = file
+            record = file + ".json"
+            let exclusivity = options.exclusivity == none ? "" : (options.exclusivity! ? "True" : "False")
+            key = ResultCache.key(program.trees, "bench|Bench|doc=False|opt=\(options.optimise ? "True" : "False")\(options.optLevel ?? "")|exclusivity=\(exclusivity)|link=\(program.link.joined(separator: " "))|")
+            if File.exists(file), let hit = ResultCache.read(record, key) {
+                for warning in hit.warnings {
+                    Lines.error(warning)
+                    Lines.error("")
+                }
+
+                do {
+                    try File.copy(from: file, to: executable)
+                    return none
+                } catch {
+                    // Built again below.
+                }
+            }
+        }
+
+        let own = program.own
+        var result = TestHarness.compile(program.trees, kind: .Bench, documented: { (file: String) -> Bool in own.contains(file) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug ? program.directory : none, optLevel: options.optLevel, apart: !BenchCommand.keepsHarness)
+        BenchCommand.native = options.native
+        for warning in result.warnings {
+            Lines.error(warning)
+            Lines.error("")
+        }
+
+        if !result.succeeded {
+            for error in result.errors {
+                Lines.error(error)
+                Lines.error("")
+            }
+
+            DiagnosticDocs.writeHint(result.errors)
+            return 1
+        }
+
+        if !NativeBuild.isAvailable() {
+            Lines.error("sable: \(NativeBuild.missingCompilerMessage)")
+            return 1
+        }
+
+        var native = options.native
+        native.linkArguments = program.link
+        let build = NativeBuild.build(result.llvmIr!, executable, native)
+        if !build.succeeded {
+            Lines.error(build.setup ? "sable: \(build.output)" : "internal error: the native build failed:")
+            if !build.setup {
+                Lines.writeError(build.output)
+            }
+
+            return 1
+        }
+
+        if BenchCommand.keepsHarness {
+            result.silModule = none
+            result.llvmIr = none
+        }
+
+        BenchCommand.built = result
+        if let file = kept {
+            do {
+                try Directory.create(Path.directory(file), recursive: true)
+                try File.copy(from: executable, to: file)
+                ResultCache.write(record, key, [], result.warnings)
+            } catch {
+                // A cache that cannot be written is only slower next time.
+            }
+        }
+
+        return none
+    }
+
+    /// Runs the built harness; with '--sil' or '--asm', what the benchmarks
+    /// chosen were compiled to, in place of a run. BenchCommand.Execute.
+    static fn execute(_ executable: String, _ arguments: String[>..]) -> Int {
+        if !BenchCommand.sil && !BenchCommand.asm {
+            return HarnessPrograms.execute(executable, arguments)
+        }
+
+        var described = ""
+        var code = 0
+        do {
+            var adding = arguments
+            adding.append("--describe")
+            let asked = adding
+            let done = try Thread.blockOn {
+                try await Command(executable).arguments(asked).stderr(Stdio.Inherit).output()
+            }
+
+            described = done.output
+            code = done.status.shellStatus
+        } catch {
+            BuildCommand.fail("sable: cannot run '\(executable)': \(error)")
+            return 1
+        }
+
+        guard code == 0, let built = BenchCommand.built, let silModule = built.silModule, let llvmIr = built.llvmIr else {
+            return code
+        }
+
+        // A name is 'Module.function' or 'Module.function(arguments)': the
+        // function's symbol, and those of its closures, 'Module.function$…'.
+        var chosen = Set<String>()
+        for line in described.split(separator: '\n') {
+            if line.isEmpty {
+                continue
+            }
+
+            let first = String(line).split("\t", maxSplits: Int.max, omittingEmpty: false)[0]
+            let name = String(first.split("(", maxSplits: Int.max, omittingEmpty: false)[0])
+            if name != "filtered out" {
+                chosen.insert(name)
+            }
+        }
+
+        let wanted = { (symbol: String) -> Bool in
+            chosen.contains(String(symbol.split("$", maxSplits: Int.max, omittingEmpty: false)[0]))
+        }
+
+        if BenchCommand.sil {
+            for function in silModule.functions {
+                if !function.blocks.isEmpty && wanted(function.name) {
+                    Lines.out(SilPrinter.print(function))
+                }
+            }
+        }
+
+        if BenchCommand.asm {
+            let assembly = NativeBuild.compileToAssembly(llvmIr, BenchCommand.native)
+            if !assembly.succeeded {
+                Lines.writeError(assembly.output)
+                return 1
+            }
+
+            for (symbol, text) in NativeBuild.functionsOf(assembly.output) {
+                if symbol.hasPrefix("sable.") && wanted(String(symbol.dropFirst(6))) {
+                    Lines.out(text)
+                }
+            }
+        }
+
+        return 0
+    }
+
+    /// A harness built for each job, by this compiler or the one it names,
+    /// and the last of them run with the others to start.
+    /// BenchCommand.RunJobs.
+    static fn runJobs(_ arguments: String[>..], _ jobs: BenchJob[>..]) -> Int {
+        guard let options = BenchCommand.parse(arguments), options.output == none else {
+            return BenchCommand.badUsage()
+        }
+
+        guard let temporary = try? Temp.directory(startingWith: "sable-bench-") else {
+            BuildCommand.fail("sable: cannot make a temporary directory")
+            return 1
+        }
+
+        let directory = "\(temporary.path)"
+        var harness = options.harnessArguments
+        var first = ""
+        var builds: Dictionary<String, String> = [:]
+        let current = NativeBuild.fullPath(".")
+        for i in 0..<jobs.count {
+            let job = jobs[i]
+            // Jobs that differ in what they are run with alone share a harness.
+            var keyParts = job.buildFlags
+            keyParts.append(contentsOf: ["", job.reference ?? "", job.compiler ?? ""])
+            for variable in job.variables {
+                if variable.hasPrefix("SABLE_GENERICS") || variable.hasPrefix("CC=") {
+                    keyParts.append(variable)
+                }
+            }
+
+            let key = keyParts.joined(separator: "\n")
+            let isBuilt = builds[key] != none
+            let executable = builds[key] ?? Path.join(directory, "job\(i)\(NativeTarget.host.executableSuffix)")
+            builds[key] = executable
+            var place = current
+            if !isBuilt, let at = job.reference {
+                guard let extracted = BenchCommand.extract(at, Path.join(directory, "ref\(i)")) else {
+                    return 2
+                }
+
+                place = extracted
+            }
+
+            var build: String[>..] = ["bench"]
+            for file in options.files {
+                build.append(job.reference == none ? file : (Path.relative(NativeBuild.fullPath(file), to: current) ?? file))
+            }
+
+            build.append(contentsOf: BenchCommand.buildArguments(options))
+            build.append(contentsOf: job.buildFlags)
+            build.append(contentsOf: ["--harness-out", executable])
+            if !isBuilt {
+                let failed = BenchCommand.runSable(job.compiler, build, place, job.variables)
+                if failed != 0 {
+                    Lines.error("sable: the job '\(job.name)' could not be built")
+                    return failed
+                }
+            }
+
+            first = i == jobs.count - 1 ? executable : first
+            var described: String[>..] = [job.name, executable]
+            described.append(contentsOf: job.variables)
+            harness.append(contentsOf: ["--job", described.joined(separator: "\t")])
+        }
+
+        return HarnessPrograms.execute(first, harness)
+    }
+
+    static fn buildArguments(_ options: BenchOptions) -> String[>..] {
+        var arguments: String[>..] = []
+        if let level = options.optLevel {
+            arguments.append("-O" + level)
+        }
+
+        if options.debug {
+            arguments.append("-g")
+        }
+
+        if let kept = options.exclusivity {
+            arguments.append(kept ? "--exclusivity=checked" : "--exclusivity=unchecked")
+        }
+
+        return arguments
+    }
+
+    /// This compiler, or the one given, run in a process of its own: each
+    /// job's environment is its own. BenchCommand.RunSable.
+    static fn runSable(_ compiler: String?, _ arguments: String[>..], _ directory: String, _ variables: String[>..]) -> Int {
+        let program = compiler ?? "\(Environment.executablePath!)"
+        do {
+            let status = try Thread.blockOn {
+                var command = Command(program).arguments(arguments).workingDirectory(directory)
+                for variable in variables {
+                    let parts = variable.split("=", maxSplits: 1, omittingEmpty: false)
+                    command = command.environment(String(parts[0]), String(parts[1]))
+                }
+
+                return try await command.status()
+            }
+
+            return status.shellStatus
+        } catch {
+            BuildCommand.fail("sable: cannot run '\(program)': \(error)")
+            return 1
+        }
+    }
+
+    /// The repository's files as they are at a commit, written to a
+    /// directory; gives where this directory is among them, or none,
+    /// having said why. BenchCommand.Extract.
+    static fn extract(_ reference: String, _ directory: String) -> String? {
+        let within = BenchCommand.git(".", ["rev-parse", "--show-prefix"])
+        let root = BenchCommand.git(".", ["rev-parse", "--show-toplevel"])
+        guard let top = root, let commit = BenchCommand.git(".", ["rev-parse", "--verify", "--quiet", "--end-of-options", reference + "^{commit}"]) else {
+            Lines.error("sable: '\(reference)' is neither a file nor a commit of a git repository here")
+            return none
+        }
+
+        _ = try? Directory.create(directory, recursive: true)
+        let archive = directory + ".tar"
+        if BenchCommand.git(top, ["archive", "--format=tar", "-o", archive, commit]) == none {
+            Lines.error("sable: 'git archive \(reference)' failed")
+            return none
+        }
+
+        BenchCommand.extractTree(archive, directory)
+        _ = try? File.remove(archive)
+        let inner = within ?? ""
+        let here = inner.isEmpty ? directory : Path.join(directory, inner)
+        if !Directory.exists(here) {
+            Lines.error("sable: there is no '\(within ?? "")' at '\(reference)'")
+            return none
+        }
+
+        return here
+    }
+
+    /// A tar's files and directories written under a directory, with each
+    /// symbolic link as a copy of what it names: Windows lets few users
+    /// make links, and a build reads through them alike. A link to outside
+    /// the tree, or to nothing in it, is left out. BenchCommand.ExtractTree.
+    static fn extractTree(_ archive: String, _ directory: String) {
+        let root = NativeBuild.fullPath(directory)
+        var links: (path: String, target: String)[>..] = []
+        guard let bytes = try? File.readBytes(archive) else {
+            return
+        }
+
+        var reader = TarReader(MemoryStream(bytes))
+        while true {
+            var next: TarEntry? = none
+            do {
+                next = try reader.next()
+            } catch {
+                break
+            }
+
+            guard let entry = next else {
+                break
+            }
+
+            let path = NativeBuild.fullPath(Path.join(root, entry.name))
+            if !BenchCommand.inside(root, path) {
+                continue
+            }
+
+            if entry.kind == .Directory {
+                _ = try? Directory.create(path, recursive: true)
+            } else if entry.kind == .File {
+                _ = try? Directory.create(Path.directory(path), recursive: true)
+                if let content = try? reader.readToEnd() {
+                    _ = try? File.writeBytes(path, content)
+                }
+            } else if entry.kind == .Symlink {
+                links.append((path: path, target: NativeBuild.fullPath(Path.join(Path.directory(path), entry.linkTarget))))
+            } else if entry.kind == .HardLink {
+                links.append((path: path, target: NativeBuild.fullPath(Path.join(root, entry.linkTarget))))
+            }
+        }
+
+        // A link may name another: copied over again while one more is made.
+        var made = true
+        while made && !links.isEmpty {
+            made = false
+            var left: (path: String, target: String)[>..] = []
+            for link in links {
+                if !BenchCommand.inside(root, link.target) || !(File.exists(link.target) || Directory.exists(link.target)) {
+                    left.append(link)
+                    continue
+                }
+
+                _ = try? Directory.create(Path.directory(link.path), recursive: true)
+                if Directory.exists(link.target) {
+                    BenchCommand.copyDirectory(link.target, link.path)
+                } else {
+                    _ = try? File.copy(from: link.target, to: link.path)
+                }
+
+                made = true
+            }
+
+            links = left
+        }
+    }
+
+    static fn inside(_ root: String, _ path: String) -> Bool {
+        #if os(windows)
+        return path.hasPrefix(root + "\\")
+        #else
+        return path.hasPrefix(root + "/")
+        #endif
+    }
+
+    static fn copyDirectory(_ from: String, _ to: String) {
+        _ = try? Directory.create(to, recursive: true)
+        guard let names = try? Directory.list(from) else {
+            return
+        }
+
+        for name in names {
+            let source = Path.join(from, name)
+            if Directory.exists(source) {
+                BenchCommand.copyDirectory(source, Path.join(to, name))
+            } else {
+                _ = try? File.copy(from: source, to: Path.join(to, name))
+            }
+        }
+    }
+
+    /// What git prints, trimmed, or none when it fails or is not there.
+    /// BenchCommand.Git.
+    static fn git(_ directory: String, _ arguments: String[>..]) -> String? {
+        do {
+            let completed = try Thread.blockOn {
+                try await Command("git").arguments(arguments).workingDirectory(NativeBuild.fullPath(directory)).output()
+            }
+
+            return completed.succeeded ? completed.output.trimmed() : none
+        } catch {
+            return none
+        }
+    }
+}

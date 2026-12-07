@@ -1,0 +1,153 @@
+module Main
+
+// The part of src/Sable.Driver/Commands/HarnessCommand.cs that 'sable bench'
+// and 'sable fuzz' share: what a harness is built from (Program), the files
+// named or a package, and where what is built of it goes. 'sable test' has
+// its own (TestCommand.sb).
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+/// What a harness is built from: the program's files, its directory, where
+/// a package's harness is kept ('target/harness/<package>/'), what its
+/// build scripts add to the link, its 'target/' directory, and the names of
+/// the files that are the package's own (every file, for files named).
+/// HarnessCommand.HarnessProgram.
+struct HarnessProgram {
+    let trees: SourceFile[>..]
+    let directory: String
+    let cache: String?
+    let link: String[>..]
+    let targetDirectory: String
+    let own: Set<String>
+}
+
+struct HarnessPrograms {
+    /// What a command that takes one package says at the root of a
+    /// workspace of several. HarnessCommand.SeveralMembers.
+    static fn severalMembers(_ workspace: Workspace) -> String {
+        return "this is a workspace of several packages (\(workspace.members.map { $0.name }.joined(separator: ", "))): say which with -p <package>, or run it in the member's directory"
+    }
+
+    /// The files named or, with none, the package in this directory or the
+    /// nearest one above it (or '-p''s); none, having said why, when there
+    /// is nothing to build, or this is the root of a workspace of several
+    /// packages and none was named. HarnessCommand.Program(Options).
+    static fn of(_ files: String[>..], _ packageName: String?, optimise: Bool) -> HarnessProgram? {
+        if !files.isEmpty {
+            return HarnessPrograms.ofFiles(files, optimise: optimise)
+        }
+
+        do {
+            let workspace = try PackageCommand.loadWorkspace()
+            let members = try PackageBuilder.selected(workspace, packageName)
+            if members.count != 1 {
+                throw PackageError(HarnessPrograms.severalMembers(workspace))
+            }
+
+            return try HarnessPrograms.ofPackage(members[0], optimise: optimise)
+        } catch {
+            _ = PackageCommand.report(error)
+            return none
+        }
+    }
+
+    /// The files named, each by its name from the first one's directory.
+    static fn ofFiles(_ files: String[>..], optimise: Bool) -> HarnessProgram? {
+        for file in files {
+            if !File.exists(file) {
+                BuildCommand.fail("sable: no such file '\(file)'")
+                return none
+            }
+        }
+
+        let parseOptions = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set<String>([optimise ? "RELEASE" : "DEBUG"]))
+        let directory = Path.directory(NativeBuild.fullPath(files[0]))
+        var trees: SourceFile[>..] = []
+        var own = Set<String>()
+        for file in files {
+            let name = (Path.relative(NativeBuild.fullPath(file), to: directory) ?? file).replacing("\\", with: "/")
+            let tree = SourceFile(name, ParsedFile.parse(Library.source(file), parseOptions))
+            tree.directory = BuildCommand.directoryOf(file)
+            trees.append(tree)
+            own.insert(name)
+        }
+
+        return HarnessProgram(trees: trees, directory: directory, cache: none, link: [], targetDirectory: Path.join(directory, "target"), own: own)
+    }
+
+    /// A package's library with its 'tests/' and 'benches/' files, and its
+    /// dependencies'; none, having said why, when it does not compile.
+    static fn ofPackage(_ member: LocalPackage, optimise: Bool) throws(PackageError) -> HarnessProgram? {
+        let workspace = try Workspace.load(member.directory)
+        var request = BuildRequest()
+        request.packageName = member.name
+        let graph = try PackageBuilder.resolve(workspace, request)
+        // The tests' generators too: those of the dev-dependencies.
+        let generated = PackageGenerators.run(graph, member.name, optimise: optimise)
+        PackageBuilder.report(generated.warnings)
+        if !generated.errors.isEmpty {
+            PackageBuilder.report(generated.errors)
+            BuildCommand.fail("error: could not compile \(member.name)")
+            return none
+        }
+
+        let trees = try PackageBuilder.testProgram(graph, member.name, generated, optimise: optimise)
+        if trees.isEmpty {
+            BuildCommand.fail("sable: package '\(member.name)' has no source files")
+            return none
+        }
+
+        // Its own files are parsed as its package's.
+        var own = Set<String>()
+        for tree in trees {
+            if tree.packageName == member.name {
+                own.insert(tree.path)
+            }
+        }
+
+        let cache = Path.join(Path.join(workspace.targetDirectory, "harness"), ResultCache.fileName(member.name))
+        return HarnessProgram(trees: trees, directory: workspace.root, cache: cache, link: graph.linkArguments(member.name), targetDirectory: workspace.targetDirectory, own: own)
+    }
+
+    /// The temporary path a harness is built to and run from, and then
+    /// gone.
+    static fn temporaryExecutable(_ command: String) -> String {
+        let unique = "\(UUID.random())".replacing("-", with: "")
+        return Path.join("\(Environment.temporaryDirectory)", "sable-\(command)-\(unique)\(NativeTarget.host.executableSuffix)")
+    }
+
+    /// Removes a temporary harness, with the debug information the linker
+    /// wrote beside it on Windows.
+    static fn removeExecutable(_ executable: String) {
+        _ = try? File.remove(executable)
+        #if os(windows)
+        _ = try? File.remove(Path.withoutExtension(executable) + ".pdb")
+        #endif
+    }
+
+    /// Runs a program to its end, its output this command's; its exit code.
+    /// HarnessCommand.Execute.
+    static fn execute(_ executable: String, _ arguments: String[>..], _ environment: (String, String)[>..] = []) -> Int {
+        do {
+            let status = try Thread.blockOn {
+                var command = Command(executable).arguments(arguments)
+                for (name, value) in environment {
+                    command = command.environment(name, value)
+                }
+
+                return try await command.status()
+            }
+
+            return status.shellStatus
+        } catch {
+            BuildCommand.fail("sable: cannot run '\(executable)': \(error)")
+            return 1
+        }
+    }
+}

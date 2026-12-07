@@ -1,0 +1,147 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/NativeBuild.cs's CompileToAssembly and FunctionsOf: a
+// program's IR as assembly, and the functions of an assembly file, for
+// 'sable bench --asm'.
+
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+extension NativeBuild {
+    /// The program's IR as assembly, optimised as the options say; in what
+    /// is given back where it succeeded. NativeBuild.CompileToAssembly.
+    public static fn compileToAssembly(_ llvmIr: String, _ options: NativeOptions) -> NativeBuildResult {
+        let target = options.targetOrHost
+        guard let directory = try? Temp.directory(startingWith: "sable-assembly-") else {
+            return NativeBuildResult(false, "cannot make a temporary directory")
+        }
+
+        let root = "\(directory.path)"
+        let irPath = Path.join(root, "program.ll")
+        let output = Path.join(root, "program.s")
+        do {
+            try File.write(irPath, NativeBuild.forTarget(llvmIr, target))
+        } catch {
+            return NativeBuildResult(false, "\(error)")
+        }
+
+        var arguments: String[>..] = []
+        arguments.append(contentsOf: target.clangFlags)
+        arguments.append(contentsOf: NativeBuild.sysrootFlags(options))
+        arguments.append("-O\(options.optLevel)")
+        arguments.append(contentsOf: target.irFlags)
+        arguments.append(contentsOf: ["-S", irPath, "-o", output])
+        guard let (exitCode, said) = NativeBuild.run(NativeBuild.compilerPath, arguments) else {
+            return NativeBuildResult(false, "could not start \(NativeBuild.compilerPath)")
+        }
+
+        if exitCode != 0 {
+            return NativeBuildResult(false, said)
+        }
+
+        guard let text = try? File.read(output) else {
+            return NativeBuildResult(false, "cannot read \(output)")
+        }
+
+        return NativeBuildResult(true, text)
+    }
+
+    /// The functions of an assembly file, as clang writes one: each symbol,
+    /// without the platform's underscore and read back as its SIL name
+    /// (SymbolNames), and its lines. NativeBuild.FunctionsOf.
+    public static fn functionsOf(_ assembly: String) -> (symbol: String, text: String)[>..] {
+        var functions: (symbol: String, text: String)[>..] = []
+        var symbol: String? = none
+        // A constant LLVM puts just before the function (COFF's
+        // __real@3f800000, from clang 20) is data under a label of its own:
+        // the function's label, which follows, replaces it.
+        var data = false
+        var instructions = false
+        let text = TextBuilder()
+        let symbolPrefix = LlvmEmitter.symbolPrefix
+        for line in assembly.split("\n", maxSplits: Int.max, omittingEmpty: false) {
+            // A label in the first column, quoted where its name needs it, starts one.
+            let colon = NativeBuild.lastColon(line)
+            if (symbol == none || (data && !instructions)) && !line.isEmpty && !NativeBuild.startsAside(line) && colon > 0 {
+                var name = NativeBuild.trimQuotes(String(line.dropLast(line.count - colon)))
+                if name.hasPrefix("_sable.") {
+                    name = String(name.dropFirst(1))
+                }
+
+                if name.hasPrefix(symbolPrefix) {
+                    name = symbolPrefix + SymbolNames.demangle(String(name.dropFirst(symbolPrefix.count)))
+                }
+
+                symbol = name
+                data = false
+                text.clear()
+            } else if symbol != none && !instructions {
+                let trimmed = line.trimmedStart()
+                if NativeBuild.dataDirectives.contains(where: { trimmed.hasPrefix($0) }) {
+                    data = true
+                } else if !trimmed.isEmpty && !NativeBuild.startsDirective(trimmed) && !trimmed.contains(":") {
+                    instructions = true
+                }
+            }
+
+            guard let named = symbol else {
+                continue
+            }
+
+            text.append(line)
+            text.append("\n")
+            if line.contains(".cfi_endproc") || line.contains(".seh_endproc") || line.contains("-- End function") {
+                functions.append((symbol: named, text: text.build()))
+                symbol = none
+                data = false
+                instructions = false
+                text.clear()
+            }
+        }
+
+        return functions
+    }
+
+    static var dataDirectives: String[>..] => [".long", ".quad", ".short", ".word", ".byte", ".ascii", ".asciz", ".zero", ".space"]
+
+    /// Where the last ':' of a line is, in characters; -1 for none.
+    static fn lastColon(_ line: String) -> Int {
+        var at = -1
+        var i = 0
+        for c in line {
+            if c == ':' {
+                at = i
+            }
+
+            i += 1
+        }
+
+        return at
+    }
+
+    /// Whether a line starts with what no label does: a space, a tab, or a
+    /// directive's or a comment's first character.
+    static fn startsAside(_ line: String) -> Bool {
+        return line.hasPrefix(" ") || line.hasPrefix("\t") || line.hasPrefix(".") || line.hasPrefix("#") || line.hasPrefix(";") || line.hasPrefix("/")
+    }
+
+    /// Whether a trimmed line is a directive or a comment, not an instruction.
+    static fn startsDirective(_ trimmed: String) -> Bool {
+        return trimmed.hasPrefix(".") || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") || trimmed.hasPrefix("/") || trimmed.hasPrefix("@")
+    }
+
+    /// A name with the quotes at either end taken off, as .NET's Trim('"').
+    static fn trimQuotes(_ text: String) -> String {
+        var name = text
+        while name.hasPrefix("\"") {
+            name = String(name.dropFirst(1))
+        }
+
+        while name.hasSuffix("\"") {
+            name = String(name.dropLast(1))
+        }
+
+        return name
+    }
+}

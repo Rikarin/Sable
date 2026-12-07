@@ -2,13 +2,12 @@ module Main
 
 // src/Sable.Driver/TestHarness.cs: a test build (docs/05 §5.1), the
 // program's files with an entry point the compiler writes in place of the
-// program's own: a table of the '@test' functions, handed to Sable.Testing's
-// 'runTests'. Its replays of the fuzz targets' saved inputs are
-// TestHarness.Fuzz.cs's WriteReplays, FuzzModules and FuzzThunk.
-//
-// TODO(#496): not ported: bench and fuzz harnesses (TestKind.Bench's thunks
-// are written, as Write writes them, but no 'sable bench' builds them; the
-// rest of TestHarness.Fuzz.cs); '@test' functions kept apart ('apart').
+// program's own: a table of the '@test' (or '@bench') functions, handed to
+// Sable.Testing's 'runTests' (or 'runBenchmarks'). A fuzz build has no entry
+// point: it is a library, whose '@export' functions C calls once an input
+// (FuzzBuild.sb). The fuzz targets' part, and a test build's replays of
+// their saved inputs, are TestHarness.Fuzz.cs's WriteFuzz, WriteReplays,
+// FuzzModules and FuzzThunk.
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -28,8 +27,12 @@ struct HarnessResult {
     var warnings: String[>..] = []
     var coverage: CoverageMap? = none
 
+    /// What the harness lists, in its order: the tests, benchmarks or fuzz
+    /// targets of the kind built.
+    var tests: TestFunction[>..] = []
+
     /// How many tests the program has (Compile's 'tests').
-    var testCount: Int = 0
+    var testCount: Int => tests.count
 
     var succeeded: Bool => errors.isEmpty && llvmIr != none
 }
@@ -54,10 +57,12 @@ struct TestHarness {
     static let skipsName: String = "sableHarnessSkips"
     static let makeName: String = "sableHarnessMake"
 
-    /// Compiles the files for the test harness, with doc examples as tests
+    /// Compiles the files for 'kind''s harness, with doc examples as tests
     /// if asked; 'documented' picks whose (every file's when none).
-    /// TestHarness.Compile.
-    static fn compile(_ trees: SourceFile[>..], docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none, target: NativeTarget? = none) -> HarnessResult {
+    /// 'optLevel' is the level whose SIL passes are run (every one of them
+    /// when none); 'apart' keeps each test a function of its own, inlined
+    /// nowhere, to look at what it became. TestHarness.Compile.
+    static fn compile(_ trees: SourceFile[>..], kind: TestKind = .Test, docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none, optLevel: String? = none, apart: Bool = false, target: NativeTarget? = none) -> HarnessResult {
         var result = HarnessResult()
         var program = trees
         if docExamples {
@@ -102,10 +107,10 @@ struct TestHarness {
             return result
         }
 
-        let tests = checkedAlone.getTestFunctions(.Test)
-        result.testCount = tests.count
+        let tests = checkedAlone.getTestFunctions(kind)
+        result.tests = tests
         // A test build replays the fuzz targets' saved inputs too.
-        let harness = TestHarness.write(tests, .Test, options, checkedAlone.getTestFunctions(.Fuzz))
+        let harness = TestHarness.write(tests, kind, options, kind == .Test ? checkedAlone.getTestFunctions(.Fuzz) : [])
         var withHarness = program
         withHarness.append(contentsOf: harness)
         var files = withHarness
@@ -113,7 +118,9 @@ struct TestHarness {
         let compilation = Compilation(files, primary.options)
         // Until the library is known to check cleanly, it is checked and
         // lowered whole, and a build that succeeds says so (LibraryCheck).
-        let check = wholeLibrary ? none : LibraryCheck.checkFor(compilation, withHarness)
+        // A fuzz harness is a library, lowered whole: the standard library's
+        // bodies are checked with it.
+        let check = wholeLibrary || kind == .Fuzz ? none : LibraryCheck.checkFor(compilation, withHarness)
         let standard = check?.skipped
         let harnessErrors = TestHarness.errors(compilation, primary, standard)
         if !harnessErrors.isEmpty {
@@ -121,18 +128,27 @@ struct TestHarness {
             return result
         }
 
-        var entry: FunctionSymbol? = none
-        for node in harness[harness.count - 1].root.descendantNodes() {
-            if let function = FunctionDeclarationSyntax.cast(node), function.identifier.text == TestHarness.entryName {
-                entry = compilation.getDeclaredSymbol(node) as? FunctionSymbol
-                break
+        var lowered: (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..])? = none
+        if kind == .Fuzz {
+            // A library: libFuzzer's main, or the replay one, is the C side's.
+            lowered = SilGen.lowerLibraryByFile(compilation)
+        } else {
+            var entry: FunctionSymbol? = none
+            for node in harness[harness.count - 1].root.descendantNodes() {
+                if let function = FunctionDeclarationSyntax.cast(node), function.identifier.text == TestHarness.entryName {
+                    entry = compilation.getDeclaredSymbol(node) as? FunctionSymbol
+                    break
+                }
             }
+
+            // Measured, the decisions are marked as they are lowered, for
+            // branch coverage.
+            lowered = SilGen.lowerByFile(compilation, entryPoint: entry!, markDecisions: coverage != none, onDemand: standard)
         }
 
-        // Measured, the decisions are marked as they are lowered, for
-        // branch coverage.
-        let (silModule, lowering) = SilGen.lowerByFile(compilation, entryPoint: entry!, markDecisions: coverage != none, onDemand: standard)
+        let (silModule, lowering) = lowered!
         result.silModule = silModule
+        silModule.checkExclusivity = checkExclusivity
         if !lowering.isEmpty {
             for (diagnostic, tree) in lowering {
                 if let file = tree {
@@ -149,6 +165,19 @@ struct TestHarness {
         if !problems.isEmpty {
             result.errors = problems.map { "internal error: SIL verification failed: \($0)" }
             return result
+        }
+
+        if apart {
+            var names = Set<String>()
+            for test in tests {
+                names.insert(test.qualifiedName)
+            }
+
+            for function in silModule.functions {
+                if names.contains(function.name) {
+                    function.inline = .Never
+                }
+            }
         }
 
         // Counted where the program's own code is, before any pass: the
@@ -178,24 +207,24 @@ struct TestHarness {
             result.coverage = CoverageMap(counters, map.decisions)
         }
 
-        // With debug information, the SIL passes are left out, so that the
-        // debugger sees what the source says.
-        if debugDirectory == none {
+        // Unoptimised with '-g', as a debug build is: every variable where
+        // the debugger looks.
+        let optimised = optLevel != none && optLevel != "0"
+        if debugDirectory == none || optimised {
             do {
                 // Over what the harness can reach, as a build's.
                 SilPassManager.removeUnreachable(silModule)
-                try SilPassManager.run(silModule, SilPassManager.defaultPasses)
+                try SilPassManager.run(silModule, optLevel == none ? SilPassManager.defaultPasses : SilPassManager.forLevel(optLevel!))
             } catch {
                 result.errors = ["internal error: \(error)"]
                 return result
             }
         }
 
-        silModule.checkExclusivity = checkExclusivity
         // With '-g', debug information for lldb, the files found from the
         // directory the program's are in.
         if let directory = debugDirectory {
-            result.llvmIr = LlvmEmitter.emitWithDebugInfo(silModule, directory, target: target ?? NativeTarget.host, optimised: false, sources: Pipeline.embeddedSources(compilation.syntaxTrees, program))
+            result.llvmIr = LlvmEmitter.emitWithDebugInfo(silModule, directory, target: target ?? NativeTarget.host, optimised: optimised, sources: Pipeline.embeddedSources(compilation.syntaxTrees, program))
         } else {
             result.llvmIr = LlvmEmitter.emit(silModule, target: target ?? NativeTarget.host)
         }
@@ -383,6 +412,10 @@ struct TestHarness {
     /// The harness's files: one per module with tests, then the entry
     /// point's. TestHarness.Write.
     static fn write(_ tests: TestFunction[>..], _ kind: TestKind, _ options: ParseOptions, _ replayed: TestFunction[>..] = []) -> SourceFile[>..] {
+        if kind == .Fuzz {
+            return TestHarness.writeFuzz(tests, options)
+        }
+
         var files: SourceFile[>..] = []
         let main = TextBuilder()
         main.append("module \(TestHarness.harnessModule)\n\nimport Sable.Testing\n")
@@ -828,6 +861,81 @@ struct TestHarness {
     }
 
     static fn quote(_ text: String) -> String => "\"\(TestHarness.escape(text))\""
+
+    /// A fuzz build's harness: in each module with targets, a function
+    /// listing a closure per target, as a test build's; then what C calls
+    /// (FuzzBuild.shim): 'sable_harness_fuzz_begin', then
+    /// 'sable_harness_fuzz_push' for each byte of an input, since only
+    /// integers cross to C, then 'sable_harness_fuzz_run' with the number of
+    /// the target, in 'targets'' order, to run on it. When a target has a
+    /// mutator, 'sable_harness_fuzz_mutate' makes another input of the one
+    /// pushed, and gives its length (-1 for a target with none), and
+    /// 'sable_harness_fuzz_mutated' its bytes. TestHarness.Fuzz.cs, WriteFuzz.
+    static fn writeFuzz(_ targets: TestFunction[>..], _ options: ParseOptions) -> SourceFile[>..] {
+        var files: SourceFile[>..] = []
+        let main = TextBuilder()
+        main.append("module \(TestHarness.harnessModule)\n\n")
+        let run = TextBuilder()
+        let mutate = TextBuilder()
+        for (list, named) in TestHarness.fuzzModules(targets, &files, options) {
+            let mutates = named.contains(where: { $0.target.mutator != none })
+            main.append("import \(named[0].target.moduleName).{ \(list)\(mutates ? ", \(list)Mutators" : "") }\n")
+            var mutators = 0
+            for i in 0..<named.count {
+                let target = named[i].target
+                let number = named[i].number
+                run.append("    if target == \(number) {\n        \(list)()[\(i)](sableFuzzInput)\n        return\n    }\n")
+                if target.mutator != none {
+                    mutate.append("    if target == \(number) {\n        sableFuzzMutated = \(list)Mutators()[\(mutators)](sableFuzzInput, seed)\n        return sableFuzzMutated.count\n    }\n")
+                    mutators += 1
+                }
+            }
+        }
+
+        main.append("""
+
+            // Written by the compiler for 'sable fuzz': the input, a byte at a time, and the target to run on it.
+            var sableFuzzInput: U8[>..] = []
+
+            @export("c", "sable_harness_fuzz_begin")
+            fn sableFuzzBegin() {
+                sableFuzzInput = []
+            }
+
+            @export("c", "sable_harness_fuzz_push")
+            fn sableFuzzPush(_ byte: U8) {
+                sableFuzzInput.append(byte)
+            }
+
+            @export("c", "sable_harness_fuzz_run")
+            fn sableFuzzRun(_ target: Int) {
+
+            """)
+        main.append(run.build())
+        main.append("}\n")
+        let mutations = mutate.build()
+        if !mutations.isEmpty {
+            main.append("""
+
+                // Another input made of the one given: how long it is, and its bytes.
+                var sableFuzzMutated: U8[>..] = []
+
+                @export("c", "sable_harness_fuzz_mutated")
+                fn sableFuzzMutatedByte(_ at: Int) -> U8 {
+                    return sableFuzzMutated[at]
+                }
+
+                @export("c", "sable_harness_fuzz_mutate")
+                fn sableFuzzMutate(_ target: Int, _ seed: U64) -> Int {
+
+                """)
+            main.append(mutations)
+            main.append("    return -1\n}\n")
+        }
+
+        files.append(TestHarness.parse(main.build(), "<harness>", options))
+        return files
+    }
 
     /// The fuzz targets' saved inputs, replayed as tests of their names:
     /// the imports of the lists, and the statements that add the cases.

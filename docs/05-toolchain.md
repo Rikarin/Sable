@@ -1307,6 +1307,10 @@ affected that declare `@test`s; with `--doc`, the doc examples of the
 library modules affected too. A package's are run in its harness, under a
 `--filter` of their files' names (put together with one given); a program,
 or a module of a package of many, by its directory. Nothing else is built.
+A harness all of whose tests are selected runs with no filter of files;
+otherwise the filter names the files selected or, shorter, excludes those
+not, and one still too long for a command line (Windows takes 32,767
+characters) gives way to running the whole harness.
 
 *What imports do not show* is declared in the manifest:
 

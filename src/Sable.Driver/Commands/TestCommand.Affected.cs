@@ -40,7 +40,14 @@ public sealed partial class TestCommand {
     }
 
     /// <summary>What one run of the selection builds: a package's harness, filtered, or a directory of files.</summary>
-    sealed record AffectedRun(string Label, IReadOnlyList<string> Arguments);
+    internal sealed record AffectedRun(string Label, IReadOnlyList<string> Arguments);
+
+    /// <summary>
+    ///     The longest file filter a harness is given: Windows starts no
+    ///     process whose command line is past 32,767 characters, and the
+    ///     harness's path, the user's filter and options share it.
+    /// </summary>
+    internal const int AffectedFilterBudget = 8192;
 
     int Affected(IReadOnlyList<string> arguments) {
         string? since = null;
@@ -81,6 +88,7 @@ public sealed partial class TestCommand {
         }
 
         AffectedSelection selection;
+        AffectedSelection every;
         IReadOnlyList<LocalPackage> members;
         IReadOnlyList<AffectedChange> changes;
         string root;
@@ -98,6 +106,7 @@ public sealed partial class TestCommand {
             // the members tested are those selected.
             var scope = AffectedScopes.Of(root, workspace.Root, workspace.Members);
             selection = AffectedTests.Select(scope, changes, problem is null ? null : $"{problem}; every test is selected");
+            every = selection.Everything is null ? AffectedTests.Select(scope, [], "every test") : selection;
         } catch (Exception e) when (PackageCommand.IsPackageError(e)) {
             PackageCommand.Report(e);
             return 1;
@@ -115,7 +124,7 @@ public sealed partial class TestCommand {
             return 0;
         }
 
-        var runs = AffectedRuns(root, members, tests, doc, filter, passed);
+        var runs = AffectedRuns(root, members, [..every.Tests(doc)], tests, doc, filter, passed);
         WriteAffected(since!, changes, selection, tests, doc, briefly: true);
         if (runs.Count == 0) {
             return 0;
@@ -139,9 +148,15 @@ public sealed partial class TestCommand {
     /// <summary>
     ///     The runs that test the selection: each member's harness, filtered
     ///     to the files of its selected units; each program's directory; each
-    ///     module of a package of many, by its directory.
+    ///     module of a package of many, by its directory. A harness whose
+    ///     units are all selected runs with no file filter. Otherwise the
+    ///     filter names the selected files or, where shorter, excludes those
+    ///     not selected; where even that is past <paramref name="budget" />
+    ///     characters, the harness runs every test: more than was selected,
+    ///     never fewer, and a command line Windows starts.
     /// </summary>
-    static List<AffectedRun> AffectedRuns(string root, IReadOnlyList<LocalPackage> members, IReadOnlyList<AffectedEntry> tests, bool doc, string? filter, IReadOnlyList<string> passed) {
+    /// <param name="all">Every test unit of the scope; <paramref name="tests" /> are those selected.</param>
+    internal static List<AffectedRun> AffectedRuns(string root, IReadOnlyList<LocalPackage> members, IReadOnlyList<AffectedEntry> all, IReadOnlyList<AffectedEntry> tests, bool doc, string? filter, IReadOnlyList<string> passed, int budget = AffectedFilterBudget) {
         var runs = new List<AffectedRun>();
         IReadOnlyList<string> Filter(string? selected) =>
             (selected, filter) switch {
@@ -153,14 +168,31 @@ public sealed partial class TestCommand {
 
         foreach (var member in members) {
             var own = tests.Where(e => e.Unit.Package == member.Name).ToList();
-            var harness = own.Where(static e => e.Unit.Directory is null).SelectMany(static e => e.Unit.Files).ToList();
-            if (harness.Count > 0) {
+            var selected = own.Where(static e => e.Unit.Directory is null).Select(static e => e.Unit).ToList();
+            if (selected.Count > 0) {
+                // A unit is known by its name within its package.
+                var chosen = selected.Select(static u => u.Name).ToHashSet(StringComparer.Ordinal);
+                var unselected = all.Where(e => e.Unit.Package == member.Name && e.Unit.Directory is null && !chosen.Contains(e.Unit.Name))
+                    .Select(static e => e.Unit).ToList();
                 // A test's file is named from the workspace's root, as the
                 // harness's files are: matched whole, by a pattern.
                 var workspaceRoot = AffectedScopes.Relative(root, Workspace.Load(member.Directory).Root);
-                var terms = harness.Select(f => $"file:\"{AffectedTests.Relative(workspaceRoot, f)}*\"");
-                runs.Add(new($"{member.Name}: {own.Count(static e => e.Unit.Directory is null)} selected", [
-                    ..doc ? ["--doc"] : Array.Empty<string>(), "-p", member.Name, ..Filter(string.Join(" | ", terms)), ..passed,
+                string Terms(IEnumerable<AffectedUnit> units) =>
+                    string.Join(" | ", units.SelectMany(static u => u.Files).Select(f => $"file:\"{AffectedTests.Relative(workspaceRoot, f)}*\""));
+                string? files = null;
+                var label = $"{member.Name}: {selected.Count} selected";
+                if (unselected.Count > 0) {
+                    var named = Terms(selected);
+                    var excluded = $"!({Terms(unselected)})";
+                    files = excluded.Length < named.Length ? excluded : named;
+                    if (files.Length > budget) {
+                        files = null;
+                        label += ", every test run: the filter would be too long for a command line";
+                    }
+                }
+
+                runs.Add(new(label, [
+                    ..doc ? ["--doc"] : Array.Empty<string>(), "-p", member.Name, ..Filter(files), ..passed,
                 ]));
             }
 

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using Sable.Driver.Build;
+using Sable.Driver.Commands;
 using Sable.Driver.Packages;
 
 namespace Sable.CodeGen.Tests;
@@ -372,6 +373,64 @@ public sealed class AffectedTestsTests {
         Assert.Contains("not from files named", errors, StringComparison.Ordinal);
     }
 
+    // The harness runs the selection makes, from every test of the scope and
+    // those the change selects.
+    static List<TestCommand.AffectedRun> Runs(PackageFixture fixture, AffectedSelection selection, string? filter = null, int budget = TestCommand.AffectedFilterBudget) {
+        var workspace = fixture.Load("app");
+        var root = AffectedScopes.Root(workspace.Root)!;
+        var every = AffectedTests.Select(AffectedScopes.Of(root, workspace.Root, workspace.Members), [], "every test");
+        return TestCommand.AffectedRuns(root, workspace.Members, [..every.Tests(false)], [..selection.Tests(false)], false, filter, ["--seed", "1"], budget);
+    }
+
+    /// <summary>Every test selected (#656): the harness runs with no filter of files, only the one given.</summary>
+    [Fact]
+    public void EveryTestSelectedRunsTheHarnessUnfiltered() {
+        using var fixture = Repository();
+        Edit(fixture, "ci/build.sh", "sable test", "sable test --doc");
+        var selection = Select(fixture);
+        Assert.NotNull(selection.Everything);
+        var run = Assert.Single(Runs(fixture, selection));
+        Assert.Equal(["-p", "app", "--seed", "1"], run.Arguments);
+        run = Assert.Single(Runs(fixture, selection, "tag:fast"));
+        Assert.Equal(["-p", "app", "--filter", "tag:fast", "--seed", "1"], run.Arguments);
+    }
+
+    /// <summary>Every test of the harness reached by a change, though not as a global input: no filter either.</summary>
+    [Fact]
+    public void EveryHarnessUnitReachedRunsTheHarnessUnfiltered() {
+        using var fixture = Repository();
+        Edit(fixture, "src/lexer.sb", "return 1", "return 2 - 1");
+        Edit(fixture, "src/format.sb", "return 0", "return 1 - 1");
+        var selection = Select(fixture);
+        Assert.Null(selection.Everything);
+        var run = Assert.Single(Runs(fixture, selection));
+        Assert.DoesNotContain("--filter", run.Arguments);
+    }
+
+    /// <summary>Few selected: their files are named; most selected: those not are excluded, the shorter.</summary>
+    [Fact]
+    public void TheFilterIsTheShorterOfTheSelectedAndTheRest() {
+        using var fixture = Repository();
+        Edit(fixture, "src/format.sb", "return 0", "return 1 - 1");
+        var run = Assert.Single(Runs(fixture, Select(fixture)));
+        Assert.Equal(["-p", "app", "--filter", "file:\"tests/FormatTests.sb*\"", "--seed", "1"], run.Arguments);
+
+        Edit(fixture, "src/format.sb", "return 1 - 1", "return 0");
+        Edit(fixture, "src/lexer.sb", "return 1", "return 2 - 1");
+        run = Assert.Single(Runs(fixture, Select(fixture), "tag:fast"));
+        Assert.Equal(["-p", "app", "--filter", "(tag:fast) & (!(file:\"tests/FormatTests.sb*\"))", "--seed", "1"], run.Arguments);
+    }
+
+    /// <summary>A filter past the budget gives way to the whole harness: more than selected, never a command line too long.</summary>
+    [Fact]
+    public void AFilterTooLongRunsTheWholeHarness() {
+        using var fixture = Repository();
+        Edit(fixture, "src/lexer.sb", "return 1", "return 2 - 1");
+        var run = Assert.Single(Runs(fixture, Select(fixture), budget: 10));
+        Assert.Equal(["-p", "app", "--seed", "1"], run.Arguments);
+        Assert.Contains("every test run", run.Label, StringComparison.Ordinal);
+    }
+
     /// <summary>The selection run: only the selected test modules' tests, in the package's harness.</summary>
     [Fact]
     public void TheSelectionRunsAlone() {
@@ -386,5 +445,21 @@ public sealed class AffectedTestsTests {
         Assert.Equal(1, code);
         Assert.Contains("FormatTests.holds", output + errors, StringComparison.Ordinal);
         Assert.DoesNotContain("LexerTests.holds", output + errors, StringComparison.Ordinal);
+    }
+
+    /// <summary>Most of the harness selected: the rest excluded by the filter, and the harness takes it.</summary>
+    [Fact]
+    public void TheRestExcludedRunsTheSelectionAlone() {
+        if (!NativeBuild.IsAvailable()) {
+            return;
+        }
+
+        using var fixture = Repository();
+        Edit(fixture, "src/lexer.sb", "return 1", "return 2 - 1");
+        var (output, errors, code) = Sable(fixture, Path.Combine(fixture.Root, "app"), "test", "--affected", "main", "--", "--list");
+        Assert.True(code == 0, output + errors);
+        Assert.Contains("LexerTests.holds", output, StringComparison.Ordinal);
+        Assert.Contains("CheckerTests.holds", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("FormatTests.holds", output, StringComparison.Ordinal);
     }
 }

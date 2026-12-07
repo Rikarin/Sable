@@ -71,7 +71,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 
 | Directive | Meaning |
 | --- | --- |
-| `//@ run: <arguments>` | the `sable` command line (required). `{file}` is the case's main file, appended when not written; `{case}` the case's directory, `{root}` the repository's. Split as a POSIX shell splits it. |
+| `//@ run: <arguments>` | the `sable` command line (required). `{file}` is the case's main file, appended when not written and no argument names a directory (`run: check .` checks a case's files as one program, `run: check {root}/tests/corpus` a directory of the repository); `{case}` the case's directory, `{root}` the repository's. Split as a POSIX shell splits it. |
 | `//@ view: <view>` | what of standard output is compared (below; default `stdout`) |
 | `//@ check: <check>...` | properties checked besides the output (below) |
 | `//@ stdin` | the main file is given on standard input rather than as an argument (`run: fmt -`) |
@@ -112,7 +112,13 @@ Views:
   `shape EqualsValueClause/*` give an expression a line,
   `fn f() { <statements> }` with `shape Block/*` a statement a line, and
   `let x: <type>` with `shape TypeAnnotation/*` a type a line.
-- `diagnostics`: for `dump tree` and `dump tokens`, only the diagnostics.
+- `diagnostics`: for `dump tree`, `dump tokens`, `dump bound` and `dump symbols`, only the diagnostics.
+- `last <Kind>...`: for `dump bound`, the line of the first child of the last
+  node of a kind, without its indentation; the kinds are tried in order, and
+  the first whose last node has a child gives it. `last LocalDeclaration
+  ExpressionStatement` is the last local's initializer, or else the last
+  expression statement's expression: its kind, span, type and what it settled
+  (`BinaryOperator 38..43 : U8 Add`).
 - `lsp`: a language server's messages, a line of JSON each, keys sorted.
 - `file`: the case's main file as the command left it, for a command that
   writes it in place (`run: fmt`).

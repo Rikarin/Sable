@@ -206,7 +206,7 @@ def units(cases):
     for case in cases:
         d = case.directives
         size = int(d.get("batch") or 0)
-        if size and (case.text is not None or len(case.files) == 1) and "stdin" not in d and d.get("view") != "claims":
+        if size and (case.text is not None or len(case.files) == 1) and "stdin" not in d:
             alike = tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in d.items()))
             group = batches.setdefault((case.test, alike), [[]])
             if len(group[-1]) == size:
@@ -274,7 +274,10 @@ def run_unit(unit, sable, keep):
             stdin = frame_lsp(text) if lsp else text.encode("utf-8")
         elif len(unit) > 1:
             arguments += [path for _, path, _ in inputs]
-        elif not any("{file}" in a for a in written):
+        elif not any("{file}" in a for a in written) and not any(os.path.isdir(os.path.join(cwd, a)) for a in arguments[1:]):
+            # An argument that names a directory stands in place of the main
+            # file: '.' the case's, with all its files ('run: check .'), or
+            # one of the repository's ('run: check {root}/tests/corpus').
             arguments.append(main)
 
         env = dict(os.environ)
@@ -620,10 +623,40 @@ def view_shape(out, arguments):
     return "".join(line + "\n" for line in lines + diagnostics)
 
 
+DIAGNOSTIC = re.compile(r"^(error|warning|info|hidden) ")
+
+
 def view_diagnostics(out, _):
-    """Only the dump's diagnostics (and their related places)."""
+    """Only the dump's diagnostics (and their related places), which follow what it dumped."""
+    if out.startswith(("body ", "initializer ", "#")) or "\nbody " in out or "\ninitializer " in out:
+        # 'dump bound' or 'dump symbols': a line a node or a symbol, none of them a diagnostic's.
+        lines = out.split("\n")
+        start = next((i for i, line in enumerate(lines) if DIAGNOSTIC.match(line)), len(lines))
+        return "".join(line + "\n" for line in lines[start:] if line)
     _, _, diagnostics = read_dump(out)
     return "".join(line + "\n" for line in diagnostics)
+
+
+def view_last(out, kinds):
+    """For 'dump bound': the line of the first child of the last node of a kind, without its indentation.
+
+    The kinds are tried in order, and the first whose last node has a child
+    gives the line: `last LocalDeclaration ExpressionStatement` is the last
+    local's initializer, or else the last expression statement's expression,
+    with its type and what it settled.
+    """
+    lines = [line for line in out.split("\n") if line.startswith("  ")]
+    for kind in kinds:
+        for i in range(len(lines) - 1, -1, -1):
+            line = lines[i]
+            depth = len(line) - len(line.lstrip(" "))
+            if line.lstrip(" ").split(" ", 1)[0] != kind:
+                continue
+            following = lines[i + 1] if i + 1 < len(lines) else ""
+            if len(following) - len(following.lstrip(" ")) == depth + 2:
+                return following.strip() + "\n"
+            break
+    return ""
 
 
 def view_lsp(out, _):
@@ -637,7 +670,8 @@ def view_lsp(out, _):
     return "".join(line + "\n" for line in lines)
 
 
-VIEWS = {"file": view_stdout, "stdout": view_stdout, "shape": view_shape, "diagnostics": view_diagnostics, "lsp": view_lsp}
+VIEWS = {"file": view_stdout, "stdout": view_stdout, "shape": view_shape, "diagnostics": view_diagnostics, "last": view_last,
+         "lsp": view_lsp}
 
 
 def frame_lsp(text):

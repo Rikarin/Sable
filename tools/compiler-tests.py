@@ -342,7 +342,9 @@ def run_unit(unit, sable, keep):
             text = data.replace("\r\n", "\n")
             for path in (directory, os.path.realpath(directory)):
                 text = text.replace(path, "{case}").replace(path.replace("\\", "/"), "{case}")
-            return text.replace(ROOT, "{root}").replace(ROOT.replace("\\", "/"), "{root}")
+            text = text.replace(ROOT, "{root}").replace(ROOT.replace("\\", "/"), "{root}")
+            # A path under them as Windows writes it, with '\': as the others do.
+            return SEPARATED.sub(lambda m: m.group(1) + m.group(2).replace("\\", "/"), text)
 
         out = stdout.decode("utf-8", errors="replace")
         err = clean(stderr.decode("utf-8", errors="replace"))
@@ -400,6 +402,9 @@ def missing(requirements):
         if not ok:
             return need
     return None
+
+
+SEPARATED = re.compile(r"(\{case\}|\{root\})((?:\\[^\s\\:'\"`]+)+)")
 
 
 def split_sections(out, paths):

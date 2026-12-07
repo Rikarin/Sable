@@ -1048,6 +1048,28 @@ src/, and what it writes becomes source, edited by hand:
    `compiler/src/Syntax/Sable.sb`" (nothing needs running: the build
    generates).
 
+### When src/ is deleted: the tools
+
+Ready now:
+
+- The scripts find `sable` through one helper, `tools/sable_executable.py`
+  (Python) or `tools/sable-executable.sh` (shell): `$SABLE`, else the C#
+  driver while src/ is there, else `compiler/target/<profile>/sable`
+  (release for a Release build, dev for Debug). Once src/ is gone only the
+  last matters; drop the helpers' C# branch (and `build=`/`--build`, which
+  only build the C# driver) when deleting it.
+- The language server's benchmark is `tools/lsp-bench.py` (standard
+  library Python, was `tools/Sable.LspBench`), which `baseline.py --lsp`
+  and the Benchmarks workflow's `compiler` job run.
+
+Still C#, and deleted or rewritten with src/: `tools/fuzz/Sable.Fuzz` and
+`tools/fuzz/coverage.sh` (SharpFuzz instruments the C# assemblies),
+`tools/lowering-probe`, `tools/Sable.Visualiser`, `tools/release/package.sh`
+(publishes the C# driver), `tools/fuzz/overnight.sh`,
+`tools/ci/codegen-shard.sh` and `tools/linux/test.sh` (the C# test
+projects), and the workflows, which build `src/Sable.Driver` and set
+`SABLE` to it.
+
 ## The library inside the compiler
 
 The C# driver carries lib/, the runtime's C and the diagnostics' docs as .NET

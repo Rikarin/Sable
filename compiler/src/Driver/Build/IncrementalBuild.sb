@@ -11,19 +11,22 @@ module Main
 // once, as many as '-j' says, after them, and the runtime's after those,
 // where the C# runs them all at once.
 //
+// The standard library's unit keeps its symbols ('.symbols', LibrarySymbols)
+// beside its archive, and a build that reuses the unit declares the library
+// from them, parsing only the files whose bodies it binds (SymbolsOf).
+//
 // TODO(#496): not ported, each where the C# has it:
-// - a library's interface ('.sbi', LibraryInterface) and symbols
-//   (LibrarySymbols, Compilation.Interface.cs): a library unit's entry has
-//   its archive and '.abi' alone, so every build declares the standard
-//   library from its source, and an unspecialised build lowers what it
-//   uses of the library's generic code rather than calling it compiled
-//   once (CompiledInterfaceOf); an optimised build copies in none of the
+// - a library's interface ('.sbi', LibraryInterface, written by
+//   InterfaceFiles): an unspecialised build lowers what it uses of the
+//   library's generic code rather than calling it compiled once
+//   (CompiledInterfaceOf); an optimised build copies in none of the
 //   library's inlinable generic code (LinkInlinable); and no build marks
 //   the library as checking cleanly (Library.MarkChecked);
+// - a dependency's symbols (LibrariesOf beyond the standard library's,
+//   ProgramSources.Deferred): a kept dependency is declared from source;
 // - the library's own bodies' check: a unit of the standard library
 //   compiled now is lowered, not checked, where the C# checks it as
-//   Pipeline.sb's compile does (LibraryCheck);
-// - deferred trees.
+//   Pipeline.sb's compile does (LibraryCheck).
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -874,7 +877,7 @@ struct IncrementalBuild {
         var naming = ownTrees
         if !extendedNames.isEmpty {
             for tree in standard.trees {
-                if extendedNames.contains(where: { InterfaceFingerprint.mentionsWord(tree.parsed.text, $0) }) {
+                if extendedNames.contains(where: { InterfaceFingerprint.mentionsWord(tree.text, $0) }) {
                     naming.append(tree)
                 }
             }
@@ -1106,6 +1109,9 @@ struct IncrementalBuild {
 
         BuildTimings.end(timings, "parse (compiled units)", started)
 
+        // The standard library's declarations from its symbols, where its
+        // unit is kept.
+        let symbols = IncrementalBuild.symbolsOf(standard)
         let program = sources.program
         let target = settings.native.targetOrHost
         var warnings = IncrementalBuild.unitWarnings(own, none)
@@ -1114,7 +1120,7 @@ struct IncrementalBuild {
             all.append(contentsOf: library)
             started = BuildTimings.start(timings)
             let declare = BuildTimings.start(timings)
-            let compilation = Compilation(all, program[0].options)
+            let compilation = Compilation.create(all, program[0].options, libraries: symbols)
             BuildTimings.end(timings, "bind: declare", declare)
             let signatures = BuildTimings.start(timings)
             _ = compilation.getDiagnostics()
@@ -1233,9 +1239,8 @@ struct IncrementalBuild {
                     let clang = BuildTimings.start(timings)
                     let ir = lowered.ir!
                     let native = settings.forLibrary.native
-                    // TODO(#496): the library's interface and symbols beside
-                    // its archive (InterfaceFiles; LibraryInterface).
-                    let result = kept.write(lowered.abi, { temporary in NativeObjects.compileIr(ir, temporary, native) }, target)
+                    let hook = unit === standard ? IncrementalBuild.interfaceFiles(kept, library, program[0].options) : none
+                    let result = kept.write(lowered.abi, { temporary in NativeObjects.compileIr(ir, temporary, native) }, target, hook)
                     BuildTimings.end(timings, "clang (units, summed)", clang)
                     if !result.succeeded {
                         return BuildOutcome.failed(["internal error: compiling unit '\(unit.name)' failed:\n\(result.output)"])
@@ -1365,7 +1370,14 @@ struct IncrementalBuild {
             return IncrementalBuild.fallBack("the units did not link (\(IncrementalBuild.firstError(link.output)))", link.output, sources, settings, executable, cache, timings)
         }
 
-        timings?.count("library files parsed", by: standard.trees.count)
+        var parsed = 0
+        for tree in standard.trees {
+            if tree.isParsed {
+                parsed += 1
+            }
+        }
+
+        timings?.count("library files parsed", by: parsed)
         started = BuildTimings.start(timings)
         IncrementalBuild.collect(objects, units)
         IncrementalBuild.collectInterfaces(interfaces, interfaceFiles)
@@ -1631,7 +1643,7 @@ struct IncrementalBuild {
     static fn standardLibraryKey(_ cache: BuildCache, _ settings: BuildSettings, _ trees: SourceFile[>..], _ extensions: String) -> CacheKey {
         var named: (name: String, text: String)[>..] = []
         for tree in trees {
-            named.append((name: tree.path, text: tree.parsed.text))
+            named.append((name: tree.path, text: tree.text))
         }
 
         named.sort(by: { EmbeddedFiles.ordinalLess($0.name, $1.name) })
@@ -1680,7 +1692,7 @@ struct IncrementalBuild {
 
         var all: SourceFile[>..] = [program]
         all.append(contentsOf: trees)
-        let compilation = Compilation(all, options)
+        let compilation = Compilation.create(all, options)
         var errors: String[>..] = []
         for diagnostic in compilation.getDiagnostics() {
             if diagnostic.severity == .Error {
@@ -1699,7 +1711,8 @@ struct IncrementalBuild {
 
         let ir = lowered.ir!
         let native = settings.forLibrary.native
-        let written = unit.write(lowered.abi, { temporary in NativeObjects.compileIr(ir, temporary, native) }, target)
+        let face = IncrementalBuild.interfaceFiles(unit, trees, program.options)
+        let written = unit.write(lowered.abi, { temporary in NativeObjects.compileIr(ir, temporary, native) }, target, face)
         if !written.succeeded {
             return BuildOutcome.failed(["internal error: compiling the standard library failed:\n\(written.output)"])
         }
@@ -1805,6 +1818,40 @@ struct IncrementalBuild {
         return none
     }
 
+    /// What writes the standard library unit's files beside its archive in
+    /// its entry, given the path of its '.sbi' there: its symbols, of the
+    /// library declared alone (InterfaceFiles). Worked out before the unit's
+    /// object is compiled. None when the library has none.
+    ///
+    /// TODO(#496): the interface itself ('.sbi', LibraryInterface.Write) is
+    /// not written, nor a dependency's symbols.
+    static fn interfaceFiles(_ unit: LibraryUnit, _ library: SourceFile[>..], _ options: ParseOptions) -> ((String) -> ())? {
+        guard let made = LibrarySymbols.of(library, options) else {
+            return none
+        }
+
+        let bytes = made.write()
+        let name = Path.fileName(unit.symbols)
+        return { path in
+            _ = try? File.writeBytes(Path.join(Path.directory(path), name), bytes)
+        }
+    }
+
+    /// What a program's declarations of the standard library are taken from
+    /// (LibrarySymbols), when its unit is kept: the symbols its entry has.
+    /// None when it is compiled now, or has none.
+    static fn symbolsOf(_ standard: BuildUnit) -> LibrarySymbols[>..] {
+        guard LibrarySymbols.mode != .Source, standard.cached, let kept = standard.library, File.exists(kept.symbols) else {
+            return []
+        }
+
+        guard let bytes = try? File.readBytes(kept.symbols), let read = LibrarySymbols.read(bytes, standard.trees) else {
+            return []
+        }
+
+        return [read]
+    }
+
     /// The errors of the files being compiled, and the program's
     /// declarations', each formatted against its file, in program order —
     /// or, asked for warnings, those of the files being compiled alone.
@@ -1812,7 +1859,7 @@ struct IncrementalBuild {
         var found: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
         var parse = Set<String>()
         for tree in all {
-            if severity == .Error || checking.contains(tree) {
+            if (severity == .Error || checking.contains(tree)) && !compilation.isFromInterface(tree) {
                 for diagnostic in tree.diagnostics {
                     let placed: SourceFile? = tree
                     found.append((diagnostic: diagnostic, tree: placed))

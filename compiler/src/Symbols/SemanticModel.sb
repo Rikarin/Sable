@@ -80,6 +80,40 @@ public final class SemanticModel {
         return accessors[accessor]
     }
 
+    /// The function an accessor declares, without binding the file's bodies
+    /// when they are not bound yet: none for one with no body, but a plain
+    /// accessor of a property kept in 'field' (GetAccessorDeclaration).
+    public fn getAccessorDeclaration(_ accessor: AccessorSyntax) -> FunctionSymbol? {
+        if let known = accessors[accessor.node] {
+            return known
+        }
+
+        if bodiesBound {
+            return none
+        }
+
+        guard let list = Compilation.syntaxParent(accessor.node), let owner = Compilation.syntaxParent(list) else {
+            return none
+        }
+
+        let field = FieldDeclarationSyntax.cast(owner).flatMap { self.compilation.getDeclaredSymbol($0.node) as? FieldSymbol }
+        if accessor.body == none && accessor.expressionBody == none {
+            guard let property = field, SemanticModel.isPlainAccessor(accessor, property) else {
+                return none
+            }
+        }
+
+        if let property = field {
+            return accessorFunction(accessor, property, property.type)
+        }
+
+        if let declaration = SubscriptDeclarationSyntax.cast(owner), declaration.expressionBody == none, let subscriptFunction = compilation.getDeclaredSymbol(owner) as? FunctionSymbol {
+            return accessorFunction(accessor, subscriptFunction, subscriptFunction.returnType)
+        }
+
+        return none
+    }
+
     /// A protocol's property or subscript requirement's accessor, which has
     /// no body: the function a witness table's entry for it stands for,
     /// which unspecialised generic code calls (#297). Made once, apart from
@@ -854,12 +888,29 @@ public final class SemanticModel {
     }
 
     /// An accessor's function, made the first time it is asked for.
-    ///
-    /// TODO(#496): a library's accessors read from its interface
-    /// (InterfaceAccessors): no unit's interface is read yet.
     fn accessorFunction(_ accessor: AccessorSyntax, _ owner: Symbol, _ valueType: TypeSymbol, requirement: Bool = false) -> FunctionSymbol {
         if let existing = requirement ? requirementAccessors[accessor.node] : accessors[accessor.node] {
             return existing
+        }
+
+        // A library's, read from its interface: its file, parsed since, has the same one.
+        var read: FunctionSymbol[>..] = []
+        if let field = owner as? FieldSymbol {
+            read = field.interfaceAccessors
+        } else if let subscriptFunction = owner as? FunctionSymbol {
+            read = subscriptFunction.interfaceAccessors
+        }
+
+        for declared in read {
+            if let at = declared.source, at.start == accessor.node.span.start {
+                if requirement {
+                    requirementAccessors[accessor.node] = declared
+                } else {
+                    accessors[accessor.node] = declared
+                }
+
+                return declared
+            }
         }
 
         let isGetter = accessor.keyword.kind == SableKind.GetKeyword.raw

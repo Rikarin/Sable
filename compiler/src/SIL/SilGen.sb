@@ -30,10 +30,6 @@ module Compiler.SIL
 // What is not ported yet, each marked TODO(#496) where the C# has it:
 // - Parts of FunctionLowering (SilGen.cs:4979 on) and the other parts of
 //   SilGen, each listed in its own file's header.
-// - A library's declarations read from its interface
-//   (src/Sable.Symbols/Compilation.Interface.cs): no file of the port's
-//   compilations comes from one, so TakesInterface is false and
-//   AddFromInterface (SilGen.cs:466-515) is not ported.
 // - Binding only the members lowering reaches of a file it does not check
 //   (SemanticModel.GetMemberModel, GetAccessorDeclaration): the port binds
 //   such a file whole, which gives the same symbols.
@@ -993,13 +989,96 @@ public final class SilGen {
     /// the compilation took them from: those of a file whose functions this
     /// lowering only declares. One it lowers has what is declared in its
     /// bodies too, which only its syntax says.
-    ///
-    /// TODO(#496): no file of the port's compilations comes from an
-    /// interface (Compilation.IsFromInterface,
-    /// src/Sable.Symbols/Compilation.Interface.cs:29), so none is taken
-    /// from one, and AddFromInterface (src/Sable.SIL/SilGen.cs:466) is not
-    /// ported.
-    fn takesInterface(_ _tree: SourceFile) -> Bool => false
+    fn takesInterface(_ tree: SourceFile) -> Bool {
+        if !compilation.isFromInterface(tree) {
+            return false
+        }
+
+        if evaluation != none {
+            return uncheckedFiles?(tree) == true
+        }
+
+        guard let owner = unit else {
+            return false
+        }
+
+        return !owner.owns(tree)
+    }
+
+    /// The functions of a library's file whose declarations came from its
+    /// interface: those its outline has (SilProgram), in the same order,
+    /// without reading the file.
+    fn addFromInterface(_ tree: SourceFile, _ model: SemanticModel, _ functions: inout FunctionSource[>..]) {
+        let declared = compilation.interfaceDeclarations(tree)
+        for symbol in declared {
+            if let function = symbol as? FunctionSymbol, function.functionKind == .Ordinary || function.functionKind == .Initializer
+                || function.functionKind == .Deinitializer || function.functionKind == .Operator, SilGen.isLowerable(function) {
+                functions.append(FunctionSource(function, none, model))
+            }
+        }
+
+        for symbol in declared {
+            guard let field = symbol as? FieldSymbol else {
+                continue
+            }
+
+            for (accessor, isRequirement) in compilation.interfaceAccessors(field) {
+                // An abstract class's abstract property, as one from source.
+                if isRequirement, let owner = field.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Class {
+                    if accessor.isMutating {
+                        setters[field] = accessor
+                    } else {
+                        getters[field] = accessor
+                    }
+
+                    functions.append(FunctionSource(accessor, none, model))
+                } else if isRequirement {
+                    if accessor.isMutating {
+                        setters[field] = accessor
+                    }
+                } else if SilGen.isLowerable(accessor) {
+                    if accessor.isMutating {
+                        setters[field] = accessor
+                    } else {
+                        getters[field] = accessor
+                    }
+
+                    functions.append(FunctionSource(accessor, none, model))
+                }
+            }
+        }
+
+        for symbol in declared {
+            guard let indexer = symbol as? FunctionSymbol, indexer.functionKind == .Subscript, !indexer.isStatic, SilGen.isLowerable(indexer) else {
+                continue
+            }
+
+            let accessors = compilation.interfaceAccessors(indexer)
+            if indexer.isExpressionBodied {
+                subscriptGetters[indexer] = indexer
+                functions.append(FunctionSource(indexer, none, model))
+                continue
+            }
+
+            for (accessor, isRequirement) in accessors {
+                if isRequirement {
+                    if accessor.isMutating {
+                        subscriptSetters[indexer] = accessor
+                    }
+                } else {
+                    if SemanticModel.isModify(accessor) {
+                        subscriptModifies[indexer] = accessor
+                    } else if accessor.isMutating {
+                        subscriptSetters[indexer] = accessor
+                    } else {
+                        subscriptGetters[indexer] = accessor
+                    }
+
+                    functions.append(FunctionSource(accessor, none, model))
+                }
+            }
+        }
+    }
 
     /// A file's declarations that lowering looks at — and perhaps other
     /// nodes, which each use filters out.
@@ -1055,6 +1134,7 @@ public final class SilGen {
         for tree in compilation.syntaxTrees {
             let model = compilation.getSemanticModel(tree)
             if takesInterface(tree) {
+                addFromInterface(tree, model, &functions)
                 continue
             }
 
@@ -1244,9 +1324,23 @@ public final class SilGen {
         // Which classes something inherits from: their methods dispatch
         // (and, compiled separately, those anything may: isInherited).
         for tree in compilation.syntaxTrees {
-            for node in declarations(tree) {
-                guard ClassDeclarationSyntax.cast(node) != none, let type = compilation.getDeclaredSymbol(node) as? NamedTypeSymbol,
-                    let superclass = SilGen.superclassOf(type) else {
+            var classes: NamedTypeSymbol[>..] = []
+            if takesInterface(tree) {
+                for declared in compilation.interfaceDeclarations(tree) {
+                    if let type = declared as? NamedTypeSymbol, type.typeKind == .Class {
+                        classes.append(type)
+                    }
+                }
+            } else {
+                for node in declarations(tree) {
+                    if ClassDeclarationSyntax.cast(node) != none, let type = compilation.getDeclaredSymbol(node) as? NamedTypeSymbol {
+                        classes.append(type)
+                    }
+                }
+            }
+
+            for type in classes {
+                guard let superclass = SilGen.superclassOf(type) else {
                     continue
                 }
 
@@ -1579,13 +1673,17 @@ public final class SilGen {
 
         // LowerBody makes nothing of a declaration without a body, nor of
         // one the compiler writes none for. The C#'s
-        // Compilation.GetWrittenBody is the model's here. No file of the
-        // port's compilations comes from an interface, so the C#'s
-        // questions of one (GetDerivation, InheritedInitializers) are not
-        // asked.
-        if !symbol.hasBody && compilation.getDerivedBody(symbol) == none && source.model.getWrittenBody(symbol) == none
-            && compilation.getInheritedInitializerBody(symbol) == none {
-            return
+        // Compilation.GetWrittenBody is the model's here. Of a file taken
+        // from an interface, which is not bound, only what the interface
+        // says is asked.
+        if !symbol.hasBody {
+            let written = compilation.isFromInterface(source.model.tree)
+                ? compilation.getDerivation(symbol) != none || compilation.inheritedInitializers[symbol] != none
+                : compilation.getDerivedBody(symbol) != none || source.model.getWrittenBody(symbol) != none
+                || compilation.getInheritedInitializerBody(symbol) != none
+            if !written {
+                return
+            }
         }
 
         // As the first loop would: no signature, nothing lowered.

@@ -8,8 +8,13 @@ import Sable.Collections
 import Sable.Syntax
 import Sable.Text
 
-/// One parsed file of a compilation: its path, its tree and what parsing it
-/// reported. Equal only to itself, as the C# trees are.
+/// One file of a compilation: its path, its text, its tree and what parsing
+/// it reported. Equal only to itself, as the C# trees are.
+///
+/// A file made 'deferred' is parsed only once something asks for its nodes
+/// or diagnostics (SyntaxTree.Deferred): a file of the standard library, of
+/// which a build against its interface reads few (docs/05 §5.4). What it is
+/// to its module is known without parsing it (header).
 public final class SourceFile: Hashable {
     static var made: Int = 0
 
@@ -17,8 +22,13 @@ public final class SourceFile: Hashable {
 
     /// The path it was read from, as the compilation was given it.
     public let path: String
-    public let parsed: ParsedFile
-    let tree: SyntaxTree
+
+    /// Its text, whether or not it is parsed yet.
+    public let text: String
+    let parseOptions: ParseOptions
+    var parsedKnown: ParsedFile? = none
+    var treeKnown: SyntaxTree? = none
+    var headerKnown: SourceHeader? = none
 
     /// The package it belongs to, when it is a package's.
     public let packageName: String?
@@ -35,10 +45,66 @@ public final class SourceFile: Hashable {
         SourceFile.made += 1
         serial = SourceFile.made
         self.path = path
-        self.parsed = parsed
+        self.text = parsed.text
+        self.parseOptions = parsed.options
         self.packageName = packageName
         self.workspace = workspace
-        tree = SyntaxTree(parsed.text, parsed.root, path: path)
+        parsedKnown = parsed
+    }
+
+    /// A file parsed when first asked for (SyntaxTree.Deferred).
+    public init(deferred path: String, _ text: String, _ options: ParseOptions, packageName: String? = none, workspace: String? = none) {
+        SourceFile.made += 1
+        serial = SourceFile.made
+        self.path = path
+        self.text = text
+        self.parseOptions = options
+        self.packageName = packageName
+        self.workspace = workspace
+    }
+
+    /// The parsed file, parsed now if it was not yet.
+    public var parsed: ParsedFile {
+        get {
+            if let known = parsedKnown {
+                return known
+            }
+
+            let made = ParsedFile.parse(text, parseOptions)
+            parsedKnown = made
+            return made
+        }
+    }
+
+    /// Whether its text has been parsed: a deferred file's is when something
+    /// first asks for its nodes.
+    public var isParsed: Bool => parsedKnown != none
+
+    var tree: SyntaxTree {
+        get {
+            if let known = treeKnown {
+                return known
+            }
+
+            let file = parsed
+            let made = SyntaxTree(file.text, file.root, path: path)
+            treeKnown = made
+            return made
+        }
+    }
+
+    /// The module the file declares and the modules it imports, without
+    /// parsing a file not parsed yet (SyntaxTree.Header).
+    public var header: SourceHeader {
+        get {
+            if let known = headerKnown {
+                return known
+            }
+
+            let made = isParsed ? SourceHeader.of(root) : SourceHeader.scan(text) ?? SourceHeader.of(root)
+            headerKnown = made
+            return made
+        }
     }
 
     public operator == (lhs: SourceFile, rhs: SourceFile) -> Bool {
@@ -51,13 +117,13 @@ public final class SourceFile: Hashable {
 
     public var root: SyntaxNode => tree.root
 
-    public var options: ParseOptions => parsed.options
+    public var options: ParseOptions => parseOptions
 
     /// What parsing it reported.
     public var diagnostics: SableDiagnostic[>..] => parsed.diagnostics
 
     /// Its length in bytes: a span past it is another file's.
-    public var length: Int => parsed.text.utf8Count
+    public var length: Int => text.utf8Count
 
     /// Its name without its directories: 'Int.sb' for 'lib/Sable.Core/Int.sb'.
     public var fileName: String {
@@ -75,16 +141,9 @@ public final class SourceFile: Hashable {
         }
     }
 
-    /// The module its 'module' declaration names, if it has one.
-    public var moduleName: String? {
-        get {
-            guard let unit = CompilationUnitSyntax.cast(root), let declaration = unit.moduleName else {
-                return none
-            }
-
-            return Compilation.nameOf(declaration.name)
-        }
-    }
+    /// The module its 'module' declaration names, if it has one: read off
+    /// its header, without parsing a file not parsed yet.
+    public var moduleName: String? => header.moduleName
 }
 
 /// What one file can see: the module it declares, and what it imports.
@@ -107,5 +166,132 @@ public final class FileScope {
     init(_ tree: SourceFile, _ moduleSymbol: ModuleSymbol) {
         self.tree = tree
         self.moduleSymbol = moduleSymbol
+    }
+}
+
+/// What a file says before its declarations (src/Sable.Syntax/SourceHeader.cs):
+/// the module it is in, and the modules it imports, as written.
+public struct SourceHeader {
+    /// The module the file declares, or none when it declares none.
+    public let moduleName: String?
+
+    /// The modules it imports, in order.
+    public let imports: String[>..]
+
+    public init(_ moduleName: String?, _ imports: String[>..]) {
+        self.moduleName = moduleName
+        self.imports = imports
+    }
+
+    /// A parsed file's header.
+    public static fn of(_ root: SyntaxNode) -> SourceHeader {
+        guard let unit = CompilationUnitSyntax.cast(root) else {
+            return SourceHeader(none, [])
+        }
+
+        var imports: String[>..] = []
+        for importing in unit.imports {
+            imports.append(Compilation.nameOf(importing.name))
+        }
+
+        guard let declaration = unit.moduleName else {
+            return SourceHeader(none, imports)
+        }
+
+        return SourceHeader(Compilation.nameOf(declaration.name), imports)
+    }
+
+    /// The header read off the text without parsing it, or none where the
+    /// lines before the first declaration do not plainly say: where one of
+    /// them is anything but blank, a line comment, or a whole 'module' or
+    /// 'import' declaration of a dotted name.
+    public static fn scan(_ text: String) -> SourceHeader? {
+        var moduleName: String? = none
+        var imports: String[>..] = []
+        let lines = text.split(separator: '\n')
+        for k in 0..<lines.count {
+            let line = lines[k].trimmed()
+            if line.isEmpty || line.hasPrefix("//") {
+                continue
+            }
+
+            if let declared = SourceHeader.declaration(line, "module") {
+                // One, and before any import.
+                if moduleName != none || !imports.isEmpty || !SourceHeader.isDottedName(declared) {
+                    return none
+                }
+
+                moduleName = declared
+            } else if let imported = SourceHeader.declaration(line, "import") {
+                if !SourceHeader.isDottedName(imported) {
+                    return none
+                }
+
+                imports.append(imported)
+            } else if line.hasPrefix("#") && moduleName != none && !SourceHeader.importFollows(lines, k + 1) {
+                // Declarations under an '#if', with no import among them.
+                break
+            } else if line.hasPrefix("#") || line.hasPrefix("/") || moduleName == none {
+                return none
+            } else {
+                break
+            }
+        }
+
+        return SourceHeader(moduleName, imports)
+    }
+
+    /// Whether "import " is anywhere in the lines from 'start' on.
+    static fn importFollows(_ lines: String[>..], _ start: Int) -> Bool {
+        for k in start..<lines.count {
+            if lines[k].contains("import ") {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn declaration(_ line: String, _ keyword: String) -> String? {
+        guard line.hasPrefix(keyword), line.utf8Count > keyword.utf8Count else {
+            return none
+        }
+
+        let after = line.slice(from: keyword.count, to: keyword.count + 1)
+        if after != " " && after != "\t" {
+            return none
+        }
+
+        let rest = line.slice(from: keyword.count, to: line.count).trimmed()
+        guard let (before, _) = rest.splitOnce("//") else {
+            return rest
+        }
+
+        return before.trimmed()
+    }
+
+    static fn isDottedName(_ name: String) -> Bool {
+        for part in name.split(separator: '.') {
+            var first = true
+            var seen = false
+            for c in part {
+                seen = true
+                let digit = c >= '0' && c <= '9'
+                if first && digit {
+                    return false
+                }
+
+                first = false
+                if !(digit || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+                    return false
+                }
+            }
+
+            if !seen {
+                return false
+            }
+        }
+
+        return true
     }
 }

@@ -45,9 +45,10 @@ public struct PendingExtension {
 /// declaration does not bind the program.
 ///
 /// The C# compilation adds Sable.Core's files to those it is given; here
-/// whoever makes it gives them, after the program's (main.sb). The
-/// interface path (docs/05 §5.4) is not ported: everything is declared from
-/// source.
+/// whoever makes it gives them, after the program's (main.sb). A
+/// compilation given the standard library's symbols (LibrarySymbols,
+/// docs/05 §5.4) takes the library's declarations from them
+/// (CompilationInterface.sb).
 public final class Compilation {
     var moduleTable: Dictionary<String, ModuleSymbol> = [:]
 
@@ -71,6 +72,17 @@ public final class Compilation {
 
     /// The parsed files by their roots: which file a node is in.
     var treesByRoot: Dictionary<SyntaxNode, SourceFile> = [:]
+
+    /// The files not parsed when treesByRoot was last added to.
+    var unparsedTrees: SourceFile[>..] = []
+
+    /// The libraries whose declarations were taken from their symbols
+    /// (Compilation.Interface.cs's _interface).
+    var interfaceLibrary: InterfaceLibrary? = none
+
+    /// The program extends a type of the library's: its symbols are then
+    /// declared from source.
+    var extendsInterface: Bool = false
 
     public let syntaxTrees: SourceFile[>..]
     public let options: ParseOptions
@@ -134,19 +146,71 @@ public final class Compilation {
     var generatorList: GeneratorSymbols[>..] = []
 
     /// The files, the program's first and the libraries' after, Sable.Core's
-    /// last; each parsed.
-    public init(_ syntaxTrees: SourceFile[>..], _ options: ParseOptions) {
+    /// last. Given the libraries' symbols — the standard library's, then
+    /// each library's after those it was compiled against — it takes their
+    /// declarations from them, and leaves the libraries' files alone until
+    /// something asks for what only they say, as far as it has each
+    /// library's files (create says when it does not take them at all).
+    public init(_ syntaxTrees: SourceFile[>..], _ options: ParseOptions, libraries: LibrarySymbols[>..] = []) {
         self.syntaxTrees = syntaxTrees
         self.options = options
-        for tree in syntaxTrees {
-            treesByRoot[tree.root] = tree
+        unparsedTrees = syntaxTrees
+        var covered: LibrarySymbols[>..] = []
+        for library in libraries {
+            if !library.covers(syntaxTrees) {
+                break
+            }
+
+            covered.append(library)
         }
 
-        let coreModule = ModuleSymbol(CoreLibrary.moduleName)
+        if !covered.isEmpty && covered[0].modules.contains(CoreLibrary.moduleName) {
+            interfaceLibrary = InterfaceLibrary.read(covered)
+        }
+
+        var coreModule = ModuleSymbol(CoreLibrary.moduleName)
+        if let library = interfaceLibrary {
+            for read in library.modules {
+                if read.name == CoreLibrary.moduleName {
+                    coreModule = read
+                }
+            }
+        }
+
         addModule(coreModule)
+        for read in interfaceLibrary?.modules ?? [] {
+            if moduleTable[read.name] == none {
+                addModule(read)
+            }
+        }
+
         coreTypes = CoreTypes(coreModule)
         binder = TypeBinder(self)
+        if let library = interfaceLibrary, !library.attach(self) {
+            fatalError("the standard library's symbols do not read into the compilation")
+        }
+
         declareAll()
+    }
+
+    /// A compilation of the files, taking the libraries' declarations from
+    /// their symbols where it can: unless the program brings a file of one,
+    /// or extends one of their types, when they are declared from the
+    /// source as ever (Compilation.Create).
+    public static fn create(_ syntaxTrees: SourceFile[>..], _ options: ParseOptions, libraries given: LibrarySymbols[>..] = []) -> Compilation {
+        var libraries = given
+        if libraries.isEmpty, let forced = LibrarySymbols.forced(syntaxTrees, options) {
+            libraries = [forced]
+        }
+
+        if !libraries.isEmpty {
+            let compilation = Compilation(syntaxTrees, options, libraries: libraries)
+            if compilation.isAgainstInterface && !compilation.extendsInterface {
+                return compilation
+            }
+        }
+
+        return Compilation(syntaxTrees, options)
     }
 
     public var core: CoreTypes => coreTypes!
@@ -192,26 +256,44 @@ public final class Compilation {
     }
 
     public fn getFileScope(_ tree: SourceFile) -> FileScope {
-        guard let scope = fileScopes[tree] else {
+        if let scope = fileScopes[tree] {
+            return scope
+        }
+
+        guard let scope = interfaceLibrary?.scopeOf(tree, self) else {
             fatalError("no file scope for '\(tree.path)'")
         }
 
         return scope
     }
 
+    /// Whether a file has a scope: one declared, or one of the library's
+    /// whose declarations were taken from its interface.
+    public fn hasFileScope(_ tree: SourceFile) -> Bool {
+        return fileScopes[tree] != none || isFromInterface(tree)
+    }
+
     /// The scope of the file a node was parsed from, if it is one of this
     /// compilation's.
     public fn fileScopeOf(_ node: SyntaxNode) -> FileScope? {
-        guard let tree = treeOf(node) else {
+        guard let tree = treeOf(node), hasFileScope(tree) else {
             return none
         }
 
-        return fileScopes[tree]
+        return getFileScope(tree)
     }
 
     /// The symbol a declaration introduced, if it introduced one.
     public fn getDeclaredSymbol(_ declaration: SyntaxNode) -> Symbol? {
-        return symbolsBySyntax[declaration]
+        if let known = symbolsBySyntax[declaration] {
+            return known
+        }
+
+        if let library = interfaceLibrary, library.record(declaration, self) {
+            return symbolsBySyntax[declaration]
+        }
+
+        return none
     }
 
     /// The semantic model for a file, which binds its bodies on demand.
@@ -230,7 +312,9 @@ public final class Compilation {
     public fn getDiagnostics() -> SableDiagnostic[>..] {
         var all: SableDiagnostic[>..] = []
         for tree in syntaxTrees {
-            all.append(contentsOf: tree.diagnostics)
+            if !isFromInterface(tree) {
+                all.append(contentsOf: tree.diagnostics)
+            }
         }
 
         // Signatures bind lazily, and binding one can add to the declaration
@@ -331,8 +415,29 @@ public final class Compilation {
     }
 
     /// The file a node was parsed from, if it is one of this compilation's.
+    /// No file is parsed to tell.
     public fn treeOf(_ node: SyntaxNode) -> SourceFile? {
-        return treesByRoot[node.root]
+        let root = node.root
+        if let known = treesByRoot[root] {
+            return known
+        }
+
+        // A node's file is parsed: one parsed since the last time.
+        if unparsedTrees.isEmpty {
+            return none
+        }
+
+        var still: SourceFile[>..] = []
+        for tree in unparsedTrees {
+            if tree.isParsed {
+                treesByRoot[tree.root] = tree
+            } else {
+                still.append(tree)
+            }
+        }
+
+        unparsedTrees = still
+        return treesByRoot[root]
     }
 
     // -----------------------------------------------------------------------
@@ -364,6 +469,10 @@ public final class Compilation {
     fn declareAll() {
         var modulePackages: Dictionary<ModuleSymbol, String> = [:]
         for tree in syntaxTrees {
+            if isFromInterface(tree) {
+                continue
+            }
+
             guard let unit = CompilationUnitSyntax.cast(tree.root) else {
                 continue
             }
@@ -429,6 +538,10 @@ public final class Compilation {
 
         // Imports resolve against the finished module set.
         for tree in syntaxTrees {
+            if isFromInterface(tree) {
+                continue
+            }
+
             guard let unit = CompilationUnitSyntax.cast(tree.root) else {
                 continue
             }
@@ -1991,6 +2104,7 @@ public final class Compilation {
             currentScope = scope
 
             if isArrayExtension(declaration) {
+                extendsInterface = extendsInterface || isAgainstInterface
                 attachArrayExtension(declaration, scope)
                 continue
             }
@@ -2010,6 +2124,10 @@ public final class Compilation {
 
             guard let extended = resolveExtendedType(declaration, pending.container, scope) else {
                 continue
+            }
+
+            if let library = interfaceLibrary, library.declares(extended) {
+                extendsInterface = true
             }
 
             let ext = ExtensionSymbol(extended, declaration.node, declaringModule: scope?.moduleSymbol)

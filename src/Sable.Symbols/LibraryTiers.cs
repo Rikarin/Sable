@@ -72,8 +72,6 @@ public static class LibraryTiers {
     }
 
     static IReadOnlyList<KeyValuePair<string, ModuleTier>> Load() {
-        using var stream = typeof(LibraryTiers).Assembly.GetManifestResourceStream(Resource)!;
-        using var reader = new StreamReader(stream);
-        return Read(reader.ReadToEnd(), Resource);
+        return Read(LibrarySource.ReadOne(typeof(LibraryTiers).Assembly, Resource), Resource);
     }
 }

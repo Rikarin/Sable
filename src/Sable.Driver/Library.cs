@@ -1,4 +1,3 @@
-using System.Reflection;
 using Sable.Driver.Build;
 using Sable.SIL;
 using Sable.Symbols;
@@ -17,16 +16,19 @@ public static class Library {
 
     static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Os, string Arch, string Profile, string Module), Lazy<IReadOnlyList<SyntaxTree>>> Loaded = new();
 
-    /// <summary>The embedded files of each module but Sable.Core, by the module's name, in order: the resources they are.</summary>
-    static readonly Lazy<IReadOnlyDictionary<string, IReadOnlyList<string>>> Files = new(static () =>
+    /// <summary>
+    ///     The embedded files of each module but Sable.Core, by the module's
+    ///     name, in order: the resources they are, or the checkout's files
+    ///     that stand in for them (<see cref="LibrarySource" />).
+    /// </summary>
+    static readonly Lazy<IReadOnlyDictionary<string, IReadOnlyList<(string Name, Func<Stream> Open)>>> Files = new(static () =>
         // Named lib/<Module>/<File>.sb everywhere: built on Windows, the
         // resource's name has MSBuild's '\\' between module and file. A
         // module's directory is its name.
-        typeof(Library).Assembly.GetManifestResourceNames()
-            .Where(static n => n.StartsWith("lib/", StringComparison.Ordinal))
-            .Order(StringComparer.Ordinal)
-            .GroupBy(static n => n.Replace('\\', '/').Split('/')[1], StringComparer.Ordinal)
-            .ToDictionary(static g => g.Key, static g => (IReadOnlyList<string>)[..g], StringComparer.Ordinal));
+        LibrarySource.Resources(typeof(Library).Assembly)
+            .Where(static r => r.Name.StartsWith("lib/", StringComparison.Ordinal))
+            .GroupBy(static r => r.Name.Replace('\\', '/').Split('/')[1], StringComparer.Ordinal)
+            .ToDictionary(static g => g.Key, static g => (IReadOnlyList<(string, Func<Stream>)>)[..g], StringComparer.Ordinal));
 
     /// <summary>The library modules there are, by name.</summary>
     public static IReadOnlyCollection<string> ModuleNames => [..Files.Value.Keys];
@@ -38,13 +40,8 @@ public static class Library {
     public static IReadOnlyDictionary<string, IReadOnlyList<(string Name, string Text)>> Generators => GeneratorFiles.Value;
 
     static readonly Lazy<IReadOnlyDictionary<string, IReadOnlyList<(string Name, string Text)>>> GeneratorFiles = new(static () =>
-        typeof(Library).Assembly.GetManifestResourceNames()
-            .Where(static n => n.StartsWith("generators/", StringComparison.Ordinal))
-            .Order(StringComparer.Ordinal)
-            .Select(static n => {
-                using var reader = new StreamReader(typeof(Library).Assembly.GetManifestResourceStream(n)!);
-                return (Name: "lib/" + n.Replace('\\', '/')["generators/".Length..], Text: reader.ReadToEnd());
-            })
+        LibrarySource.Read(typeof(Library).Assembly, "generators/")
+            .Select(static r => (Name: "lib/" + r.Name.Replace('\\', '/')["generators/".Length..], r.Text))
             .GroupBy(static f => f.Name.Split('/')[1], StringComparer.Ordinal)
             .ToDictionary(static g => g.Key, static g => (IReadOnlyList<(string, string)>)[..g], StringComparer.Ordinal));
 
@@ -70,9 +67,8 @@ public static class Library {
         var options = ParseOptions.Default.ForTarget(os, arch) with { Workspace = "sable" };
         var plain = profile.Length > 0 ? ModuleFor(module, options) : null;
         var trees = new List<SyntaxTree>();
-        foreach (var resource in Files.Value[module]) {
-            using var stream = typeof(Library).Assembly.GetManifestResourceStream(resource)!;
-            using var reader = new StreamReader(stream);
+        foreach (var (resource, open) in Files.Value[module]) {
+            using var reader = new StreamReader(open());
             var index = trees.Count;
             trees.Add(CoreLibrary.ParseForProfile(reader.ReadToEnd(), resource.Replace('\\', '/'), options, profile, plain is null ? null : () => plain[index]));
         }

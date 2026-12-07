@@ -47,7 +47,8 @@ public static class CompilerIdentity {
     ///     compiler's assemblies its file — or, where it has none on disk (a
     ///     single-file build), its module's id, which a deterministic build
     ///     derives from all that went into it — and every resource it embeds,
-    ///     by name: <c>lib/</c>'s source and the runtime's among them.
+    ///     by name: <c>lib/</c>'s source and the runtime's among them, read
+    ///     from a checkout under <c>SABLE_LIBRARY_SOURCE</c> (<see cref="Symbols.LibrarySource" />).
     /// </summary>
     static IEnumerable<(string, byte[])> Parts() {
         yield return ("version", Encoding.UTF8.GetBytes(Version));
@@ -60,12 +61,19 @@ public static class CompilerIdentity {
             yield return (name, assembly.Location is { Length: > 0 } location && File.Exists(location)
                 ? File.ReadAllBytes(location)
                 : assembly.ManifestModule.ModuleVersionId.ToByteArray());
-            foreach (var resource in assembly.GetManifestResourceNames().Order(StringComparer.Ordinal)) {
-                using var stream = assembly.GetManifestResourceStream(resource);
+            foreach (var (resource, open) in Symbols.LibrarySource.Resources(assembly)) {
+                using var stream = open();
                 using var content = new MemoryStream();
-                stream?.CopyTo(content);
+                stream.CopyTo(content);
                 yield return ($"{name}:{resource}", content.ToArray());
             }
+        }
+
+        // A library read from a checkout: its files are hashed above, in
+        // place of the embedded ones, and this marks the identity as one
+        // that reads them, so it shares no entry with the embedded library's.
+        if (Symbols.LibrarySource.Root is not null) {
+            yield return ("library-source", []);
         }
     }
 

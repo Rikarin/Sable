@@ -2277,6 +2277,27 @@ Of a body edit, parsing fell from 0.37–0.59 s to 0.15–0.30 s (496 of the
 501 files are parsed from interfaces) and binding from 1.1–2.3 s to
 0.5–0.9 s. `IncrementalTests` counts the units each kind of edit compiles.
 
+### The library of a checkout: `SABLE_LIBRARY_SOURCE`
+
+A compiler carries its standard library and runtime: the C#'s as resources
+of its assemblies, the compiler in Sable's as `#embed` constants. With
+`SABLE_LIBRARY_SOURCE=<root>` set, both compilers read a checkout's instead:
+`<root>/lib/**` (the library's source, `lib/package.sb` among it, and its
+generators) and `<root>/runtime/*` (the C, and `runtime/browser/`'s modules),
+from disk, under the names the embedded copies have. One place in each
+decides where they come from, and every reader goes through it
+(`LibrarySource`, in Sable.Symbols and in `compiler/src/Symbols`). A library
+read so is used as source, never as a built interface or `std.symbols`
+(as `SABLE_LIBRARY_SYMBOLS=source`), and its files, by name and content,
+are hashed into the compiler's identity, with a mark that it reads a
+checkout: nothing the build cache holds from the embedded library is used
+with it, and two runs over the same files share their entries. A root that
+is not a directory, has no `lib/package.sb`, `lib/Sable.Core` or
+`runtime/sable_runtime.c`, or cannot be read is an error (exit status 2),
+never the embedded library instead. It is what lets a released compiler
+build `compiler/` against the checkout's library (docs/selfhost.md,
+Bootstrapping).
+
 ### Dependencies by name (#182, stage 9)
 
 Keying a unit by the whole interfaces of the units it depends on compiles

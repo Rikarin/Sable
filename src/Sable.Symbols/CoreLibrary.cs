@@ -61,18 +61,13 @@ public static class CoreLibrary {
             : SyntaxTree.Deferred(new SourceText(text, fileName), profile.Length > 0 ? plain.WithSymbols(profile) : plain);
 
     static IReadOnlyList<SyntaxTree> Load(string os, string arch, string profile) {
-        var assembly = typeof(CoreLibrary).Assembly;
         var trees = new List<SyntaxTree>();
         // The standard library is one workspace, with the modules beside this one (the driver's Library).
         var options = ParseOptions.Default.ForTarget(os, arch) with { Workspace = "sable" };
         var plain = profile.Length > 0 ? TreesFor(options) : null;
-        foreach (var resource in assembly.GetManifestResourceNames()
-                     .Where(static n => n.StartsWith("lib/Sable.Core/", StringComparison.Ordinal))
-                     .Order(StringComparer.Ordinal)) {
-            using var stream = assembly.GetManifestResourceStream(resource)!;
-            using var reader = new StreamReader(stream);
+        foreach (var (resource, text) in LibrarySource.Read(typeof(CoreLibrary).Assembly, "lib/Sable.Core/")) {
             var index = trees.Count;
-            trees.Add(ParseForProfile(reader.ReadToEnd(), resource, options, profile, plain is null ? null : () => plain[index]));
+            trees.Add(ParseForProfile(text, resource, options, profile, plain is null ? null : () => plain[index]));
         }
 
         return trees;

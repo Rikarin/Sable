@@ -32,7 +32,12 @@ stages   builds compiler/ with the bootstrap compiler (stage 1; by default
          compare compares them, and a difference fails. Each stage starts
          from no compiler/target/, deleting it (only with --clean if it is
          there before the first). --stages 1 or 2 stops early (nothing is
-         compared). --lock runs each build through a command that takes the
+         compared). Stage 1 runs with SABLE_LIBRARY_SOURCE set to this
+         checkout when the bootstrap compiler reads it (releases after
+         0.9.2 do; it is asked, by --version under a checkout that is not
+         there, which such a compiler refuses), so it
+         builds compiler/ against the checkout's lib/ and runtime/, not its
+         own; stages 2 and 3, which embed them, run without it. --lock runs each build through a command that takes the
          build's command line after it (e.g. a machine-wide build lock; its
          paths written with forward slashes).
 
@@ -337,7 +342,17 @@ def same_program(first, second):
     return None
 
 
-def stages(bootstrap, count, into, lock, clean):
+def reads_library_source(bootstrap):
+    """Whether the bootstrap compiler reads SABLE_LIBRARY_SOURCE (releases
+    after 0.9.2 do): asked by naming a checkout that is not there, which
+    such a compiler refuses before anything else, and an older one ignores."""
+    environment = dict(os.environ)
+    environment["SABLE_LIBRARY_SOURCE"] = os.path.join(ROOT, "target", "no-such-checkout")
+    result = subprocess.run([bootstrap, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=environment)
+    return result.returncode != 0 and "SABLE_LIBRARY_SOURCE" in result.stderr
+
+
+def stages(bootstrap, count, into, lock, clean, library_source):
     compiler = os.path.join(ROOT, "compiler")
     target = os.path.join(compiler, "target")
     built = os.path.join(target, "dev", "sable" + EXE)
@@ -352,6 +367,9 @@ def stages(bootstrap, count, into, lock, clean):
         # it: of another length, it moves what follows it in .rdata, and
         # the code that refers to that. A fixed name keeps the layout.
         environment["LINK"] = (environment.get("LINK", "") + " /PDBALTPATH:sable.pdb").strip()
+    # Only stage 1's compiler may read the checkout's library: the later
+    # ones embed it.
+    environment.pop("SABLE_LIBRARY_SOURCE", None)
     kept = []
     for stage in range(1, count + 1):
         # Each stage from nothing: the target directory's build cache is
@@ -361,7 +379,11 @@ def stages(bootstrap, count, into, lock, clean):
         command = shlex.split(lock) + [previous, "build"] if lock else [previous, "build"]
         say(f"stage {stage}: {' '.join(command)} (in compiler/)")
         started = time.monotonic()
-        result = subprocess.run(command, cwd=compiler, env=environment)
+        run_with = dict(environment)
+        if stage == 1 and library_source:
+            run_with["SABLE_LIBRARY_SOURCE"] = ROOT
+            say(f"stage 1: SABLE_LIBRARY_SOURCE={ROOT}")
+        result = subprocess.run(command, cwd=compiler, env=run_with)
         seconds = time.monotonic() - started
         if result.returncode != 0 or not os.path.isfile(built):
             fail(f"stage {stage} did not build (exit status {result.returncode}, {seconds:.0f} s)")
@@ -408,7 +430,8 @@ def main():
             fail(difference)
         say(f"{arguments.first} and {arguments.second} are the same program")
     else:
-        stages(arguments.bootstrap or fetch(DEFAULT_INTO), arguments.stages, os.path.abspath(arguments.into), arguments.lock, arguments.clean)
+        bootstrap = arguments.bootstrap or fetch(DEFAULT_INTO)
+        stages(bootstrap, arguments.stages, os.path.abspath(arguments.into), arguments.lock, arguments.clean, reads_library_source(bootstrap))
 
 
 if __name__ == "__main__":

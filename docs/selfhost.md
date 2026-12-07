@@ -1145,22 +1145,23 @@ are the same program. ci.yml's `bootstrap` job runs it on Linux, macOS and
 Windows.
 
 The released compiler carries its own library and runtime (the C#'s as
-.NET resources, the port's as `#embed` constants) and neither can be told
-to read the repository's instead, so stage 1 is compiler/ built against
-the pinned release's lib/: compiler/ can use only the library and the
-language of that release, and a change that needs something newer waits
-for a release that has it, then pins it. Stages 2 and 3 are not limited
-so: stage 1 embeds the checkout's lib/ and runtime/, and builds with them.
-The smallest change that lifts the library limit (not the language's): an
-environment variable naming a checkout, `SABLE_LIBRARY_SOURCE=<root>`, under
-which the C# reads `<root>/lib/**` and `<root>/runtime/*` from disk, under
-the names the resources have, where it now reads resources (`Library.cs`,
-`CoreLibrary.cs`, `LibraryTiers.cs`, `NativeBuild.cs`), uses the library's
-source rather than its built interface (`SABLE_LIBRARY_SYMBOLS=source`),
-and hashes those files into the compiler's identity (`BuildCache.cs`), so
-nothing cached from the bundled library is used; and the port does the
-same where it reads its `#embed`s (`Library.sb`, `NativeBuild.sb`,
-`LibraryTiers.sb`, `CompilerIdentity`), for the release after the switch.
+.NET resources, the port's as `#embed` constants). Up to 0.9.2 neither can
+be told to read the repository's instead, so stage 1 is compiler/ built
+against the pinned release's lib/: compiler/ can use only the library and
+the language of that release. After 0.9.2 both compilers take
+`SABLE_LIBRARY_SOURCE=<root>` (docs/05 §5.4, "The library of a checkout"):
+they read `<root>/lib/**` and `<root>/runtime/*` from disk, under the names
+the embedded copies have, in place of those (one place decides it in each,
+`LibrarySource`: `src/Sable.Symbols/LibrarySource.cs`,
+`compiler/src/Symbols/LibrarySource.sb`), use the library's source rather
+than its built interface (as `SABLE_LIBRARY_SYMBOLS=source`), and hash those
+files into the compiler's identity, so nothing cached from the bundled
+library is used. `bootstrap.py stages` sets it to the checkout for stage 1
+when the bootstrap compiler reads it (it asks: `sable --version` under a
+root that is not there fails on one that does, 0.9.2 ignores it), which lifts the library limit
+(not the language's): compiler/ is then built against the checkout's lib/.
+Stages 2 and 3 run without it: stage 1 embeds the checkout's lib/ and
+runtime/, and builds with them.
 
 Stages 2 and 3 are not compared byte for byte, because two builds of one
 program never are, nor as LLVM IR, which a package's build does not keep

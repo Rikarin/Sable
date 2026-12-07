@@ -61,6 +61,13 @@ for (var i = 0; i < rest.Length && rest[i] != "--"; i++) {
     }
 }
 
+// 'SABLE_LIBRARY_SOURCE=<root>': the library and runtime of a checkout,
+// read from disk; one that cannot be is an error, never the embedded ones.
+if (Sable.Symbols.LibrarySource.Problem is { } noLibrary) {
+    Console.Error.WriteLine($"sable: {noLibrary}");
+    return 2;
+}
+
 if (rest is ["-V" or "--version", ..]) {
     Console.WriteLine($"sable {Toolchains.RunningVersion} ({Toolchains.RunningBuild})");
     return 0;

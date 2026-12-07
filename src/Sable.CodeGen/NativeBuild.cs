@@ -163,15 +163,7 @@ public static partial class NativeBuild {
 
     static readonly Lazy<IReadOnlyList<(string Name, string Text)>> RuntimeFileList = new(static () => {
         const string prefix = "Sable.CodeGen.runtime/";
-        var assembly = Assembly.GetExecutingAssembly();
-        var files = assembly.GetManifestResourceNames()
-            .Where(static name => name.StartsWith(prefix, StringComparison.Ordinal))
-            .Order(StringComparer.Ordinal)
-            .Select(name => {
-                using var reader = new StreamReader(assembly.GetManifestResourceStream(name)!);
-                return (name[prefix.Length..], reader.ReadToEnd());
-            })
-            .ToList();
+        var files = Symbols.LibrarySource.Read(Assembly.GetExecutingAssembly(), prefix).Select(static f => (f.Name[prefix.Length..], f.Text)).ToList();
         return files.Any(static f => f.Item1 == RuntimeMain) ? files : throw new InvalidOperationException("the runtime source is missing from Sable.CodeGen");
     });
 
@@ -856,12 +848,7 @@ public static partial class NativeBuild {
         }
     }
 
-    static string Resource(string name) {
-        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(name)
-            ?? throw new InvalidOperationException($"{name} is missing from Sable.CodeGen");
-        using var reader = new StreamReader(stream);
-        return reader.ReadToEnd();
-    }
+    static string Resource(string name) => Symbols.LibrarySource.ReadOne(Assembly.GetExecutingAssembly(), name);
 
     /// <summary>Whether the link for <paramref name="target" /> takes LLVM bitcode: this machine's answer, or lld's for another's Linux.</summary>
     public static bool LinksBitcodeFor(NativeTarget target) =>

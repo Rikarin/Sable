@@ -64,9 +64,10 @@ public sealed class LibrarySymbols {
     ///     declarations: from its source — the default — or, with
     ///     <c>SABLE_LIBRARY_SYMBOLS=interface</c>, from symbols made of it in
     ///     this process, which is what the tests run to hold the two to the same
-    ///     answers. <c>SABLE_LIBRARY_SYMBOLS=source</c> has none used at all.
+    ///     answers. <c>SABLE_LIBRARY_SYMBOLS=source</c> has none used at all,
+    ///     and nor does a library read from a checkout (<see cref="LibrarySource" />).
     /// </summary>
-    public static LibrarySymbolsMode Mode { get; } = Environment.GetEnvironmentVariable("SABLE_LIBRARY_SYMBOLS") switch {
+    public static LibrarySymbolsMode Mode { get; } = LibrarySource.Root is not null ? LibrarySymbolsMode.Source : Environment.GetEnvironmentVariable("SABLE_LIBRARY_SYMBOLS") switch {
         "interface" => LibrarySymbolsMode.Interface,
         "source" => LibrarySymbolsMode.Source,
         _ => LibrarySymbolsMode.Given,

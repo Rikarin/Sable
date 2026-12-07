@@ -8538,11 +8538,18 @@ public sealed partial class Binder {
     ///     for a <c>(String, TypeSymbol)</c>. Null for anything else.
     /// </summary>
     ImmutableArray<TypeSymbol>? WrittenTuple(BoundExpression expression, TypeSymbol target) =>
-        expression is BoundTuple { Syntax: TupleExpressionSyntax } tuple && Expand(target) is TupleTypeSymbol { ElementTypes: var parts }
+        expression is BoundTuple { Syntax: TupleExpressionSyntax } tuple && Expand(target) is TupleTypeSymbol { ElementTypes: var parts } wanted
         && parts.Length == tuple.Elements.Length
+        && SameLabels(tuple.Type as TupleTypeSymbol, wanted)
+        && tuple.Elements.All(static e => !TypeSubstitution.ContainsError(e.Type))
         && tuple.Elements.Zip(parts).All(p => _conversions.Classify(p.First.Type, p.Second, IsLiteral(p.First)) is not null || WrittenTuple(p.First, p.Second) is not null)
             ? parts
             : null;
+
+    /// <summary>Whether a tuple literal's labels are the wanted tuple's, where both name an element: '(x: 1, y: 2)' is no '(a: Int, b: Int)'.</summary>
+    static bool SameLabels(TupleTypeSymbol? written, TupleTypeSymbol wanted) =>
+        written is null || written.ElementNames.IsDefaultOrEmpty || wanted.ElementNames.IsDefaultOrEmpty
+        || written.ElementNames.Zip(wanted.ElementNames).All(static p => p.First is null || p.Second is null || p.First == p.Second);
 
     /// <summary>What a tuple literal taken element by element (<see cref="WrittenTuple" />) costs a call: its elements' conversions together.</summary>
     int WrittenTupleCost(BoundTuple tuple, ImmutableArray<TypeSymbol> parts) =>

@@ -1,0 +1,959 @@
+module Main
+
+// src/Sable.Driver/TestRunner.cs: how 'sable test' runs a native test
+// harness, the tests in processes of their own, several at once, each
+// within a time limit. The harness says what the tests its filters select
+// are with '--describe', a JSON object a line, and runs those named on its
+// standard input with '--run-tests', one after another, saying of each on
+// standard error when it begins and how it ended. What this prints is what
+// the harness's own runner prints; a test's line is printed as it ends, so
+// with several at once they come in the order they end.
+//
+// Times are nanoseconds (Int) where the C# has TimeSpans.
+//
+// TODO(#496): not ported: the run as JSON events (TestEvents.cs, '--json
+// -') and the reports (TestReport.cs, '--junit', '--trx', '--json <path>'),
+// which TestCommand refuses; a process stopped is killed alone, not with
+// what it started (Process.Kill(entireProcessTree)).
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Serialize
+import Sable.Text
+import Sable.Time
+
+/// One test, as '--describe' gives it. 'index': its place in the run.
+struct TestEntry {
+    let index: Int
+    let name: String
+    let location: String
+    let traps: String?
+
+    /// The time limit it was declared with, if it was.
+    let limit: Int?
+    let tags: String[>..]
+    let suite: String
+    let skip: String?
+    let group: String?
+    let serial: String?
+    let retries: Int
+}
+
+/// How one test ended. TestRunner.Outcome.
+struct TestOutcome {
+    let test: TestEntry
+    let started: Bool
+    let status: Int
+    let output: String
+    let errors: String
+    let took: Int
+    let limit: Int?
+    let stuck: Bool
+    var saidFailed: Bool = false
+    var skipped: String? = none
+    var attempts: Int = 1
+    var attachments: String[>..] = []
+
+    var timedOut: Bool => limit != none
+}
+
+/// How a harness's process ended, and what it wrote. TestRunner.Captured.
+struct Captured {
+    let started: Bool
+    let status: Int
+    let output: String
+    let errors: String
+    let timedOut: Bool
+    var stuck: Bool = false
+}
+
+/// What a run is asked, besides which tests. TestRunner.Settings.
+struct TestSettings {
+    let jobs: Int
+
+    /// The run's time limit for a test, in nanoseconds, and as given.
+    let timeout: Int?
+    let timeoutText: String?
+    let environment: (String, String)[>..]
+}
+
+/// What a process says of the tests it runs, heard as it is said.
+struct Heard {
+    var text: U8[>..] = []
+    var begun: Int = 0
+    var since: Int = 0
+    var told: Int? = none
+    var announced: Int[>..] = []
+}
+
+/// The state of a run's tests, shared by its workers.
+struct RunState {
+    var outcomes: TestOutcome?[>..] = []
+    var waiting: (batch: TestEntry[>..], serial: String[>..])[>..] = []
+    var busy: String[>..] = []
+}
+
+struct TestRunner {
+    /// The markers a failed assertion's and a failed expectation's reports
+    /// start with.
+    static let failureMarkers: String[>..] = ["assertion failed: ", "expectation failed: "]
+
+    /// After this long, a test with no time limit is said to be running long, once.
+    static let slowTest: Int = 60_000_000_000
+
+    /// How long a test past its time has to tear down, once told.
+    static let testGrace: Int = 2_000_000_000
+
+    /// How much longer its process has to tell it.
+    static let tellGrace: Int = 3_000_000_000
+
+    /// How long a process told to stop is given to be gone.
+    static let stopGrace: Int = 10_000_000_000
+
+    static let begunMark: String = "\n\u{1}test begun "
+    static let endedMark: String = "\n\u{1}test ended "
+    static let timedOutMark: String = "\n\u{1}test timed out\n"
+    static let attachmentMark: String = "\n\u{1}attachment "
+
+    static fn isTestAssertion(_ errors: String) -> Bool {
+        for marker in TestRunner.failureMarkers {
+            if errors.hasPrefix(marker) || errors.contains("\n" + marker) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether the arguments ask for a run this runner does: not a
+    /// listing, nor a run in one process. TestRunner.Handles.
+    static fn handles(_ harnessArguments: String[>..]) -> Bool {
+        return !harnessArguments.contains(where: { $0 == "--list" || $0 == "--describe" || $0 == "--in-process" || $0 == "--run-test" || $0 == "--run-tests" })
+    }
+
+    static fn now() -> Int => Instant.now().durationSince(Instant.origin).totalNanoseconds
+
+    /// Runs the tests the arguments select; returns the exit code, as the
+    /// harness's runner would. TestRunner.Run.
+    static fn run(_ executable: String, _ harnessArguments: String[>..], _ settings: TestSettings) -> Int {
+        var output = StandardOutput()
+        var errorOutput = StandardError()
+        let showOutput = harnessArguments.contains("--show-output")
+
+        // The tests the filters select, as the harness selects them.
+        var describing: String[>..] = ["--describe"]
+        describing.append(contentsOf: harnessArguments)
+        let described = TestRunner.capture(executable, describing, settings.environment, none)
+        if !described.started || described.status != 0 {
+            errorOutput.write(described.errors)
+            return described.started && described.status > 0 ? described.status : 1
+        }
+
+        let (chosen, filteredOut) = TestRunner.parse(described.output)
+
+        // The seed the run's property tests make their cases from.
+        var seed: String[>..] = []
+        if let at = harnessArguments.firstIndex(of: "--seed") {
+            seed.append(harnessArguments[at])
+            if at + 1 < harnessArguments.count {
+                seed.append(harnessArguments[at + 1])
+            }
+        }
+
+        let newline = Platform.newline
+        output.write("running \(chosen.count) test\(TestRunner.plural(chosen.count))\(newline)")
+        let started = TestRunner.now()
+        var initial = RunState()
+        for _ in chosen {
+            initial.outcomes.append(none)
+        }
+
+        let state = Mutex<RunState>(initial)
+        for test in chosen {
+            if let reason = test.skip {
+                var skipped = TestOutcome(test: test, started: true, status: 0, output: "", errors: "", took: 0, limit: none, stuck: false)
+                skipped.skipped = reason
+                TestRunner.note(state, skipped, showOutput)
+            }
+        }
+
+        var runnable: TestEntry[>..] = []
+        for test in chosen {
+            if test.skip == none {
+                runnable.append(test)
+            }
+        }
+
+        let batches = TestRunner.batches(runnable, settings.jobs)
+        state.withLock { (run: inout RunState) in
+            for batch in batches {
+                var serial: String[>..] = []
+                for test in batch {
+                    if let name = test.serial, !serial.contains(name) {
+                        serial.append(name)
+                    }
+                }
+
+                run.waiting.append((batch: batch, serial: serial))
+            }
+        }
+
+        // A worker each, so many at once.
+        let workers = TestRunner.clamp(settings.jobs, 1, batches.count > 0 ? batches.count : 1)
+        let seeded = seed
+        Thread.blockOn {
+            var tasks: Task<Void>[>..] = []
+            for _ in 0..<workers {
+                tasks.append(Task.spawn {
+                    await TestRunner.work(state, executable, seeded, settings, showOutput)
+                })
+            }
+
+            for task in tasks {
+                await task.value
+            }
+        }
+
+        var ended: TestOutcome[>..] = []
+        state.withLock { (run: inout RunState) in
+            for outcome in run.outcomes {
+                ended.append(outcome!)
+            }
+        }
+
+        var failures: TestOutcome[>..] = []
+        for outcome in ended {
+            if TestRunner.verdict(outcome) != none {
+                failures.append(outcome)
+            }
+        }
+
+        if !failures.isEmpty {
+            output.write("\(newline)failures:\(newline)")
+            for failure in failures {
+                output.write("\(newline)\(TestRunner.report(failure))\(newline)")
+            }
+
+            output.write("\(newline)failed:\(newline)")
+            for failure in failures {
+                output.write("    \(failure.test.name)\(newline)")
+            }
+        }
+
+        let took = TestRunner.now() - started
+        var skipped = 0
+        for outcome in ended {
+            if outcome.skipped != none {
+                skipped += 1
+            }
+        }
+
+        let passed = chosen.count - failures.count - skipped
+        let skippedText = skipped == 0 ? "" : "\(skipped) skipped; "
+        output.write("\(newline)test result: \(failures.isEmpty ? "ok" : "FAILED"). \(passed) passed; \(failures.count) failed; \(skippedText)\(filteredOut) filtered out; finished in \(TestRunner.formatDuration(took))\(newline)")
+        return failures.isEmpty ? 0 : 1
+    }
+
+    /// A test's end, said as the harness's runner says it.
+    static fn note(_ state: Mutex<RunState>, _ outcome: TestOutcome, _ showOutput: Bool) {
+        state.withLock { (run: inout RunState) in
+            run.outcomes[outcome.test.index] = outcome
+            var output = StandardOutput()
+            let newline = Platform.newline
+            if let reason = outcome.skipped {
+                output.write("test \(outcome.test.name) ... skipped: \(reason)\(newline)")
+                return
+            }
+
+            let failed = TestRunner.verdict(outcome) != none
+            let retried = outcome.attempts > 1 && !failed ? ", on try \(outcome.attempts)" : ""
+            output.write("test \(outcome.test.name) ... \(failed ? "FAILED" : "ok") (\(TestRunner.formatDuration(outcome.took)))\(retried)\(newline)")
+            if !failed && showOutput && !outcome.output.isEmpty {
+                output.write("\(TestRunner.indented(outcome.output))\(newline)")
+            }
+        }
+    }
+
+    /// Runs batches while there are any: the first whose tests are not
+    /// run at once with one running. TestRunner.Schedule.
+    static fn work(_ state: Mutex<RunState>, _ executable: String, _ seed: String[>..], _ settings: TestSettings, _ showOutput: Bool) async {
+        while true {
+            var next: (batch: TestEntry[>..], serial: String[>..])? = none
+            var done = false
+            state.withLock { (run: inout RunState) in
+                if run.waiting.isEmpty {
+                    done = true
+                    return
+                }
+
+                for i in 0..<run.waiting.count {
+                    let candidate = run.waiting[i]
+                    if !candidate.serial.contains(where: { run.busy.contains($0) }) {
+                        next = candidate
+                        _ = run.waiting.remove(at: i)
+                        run.busy.append(contentsOf: candidate.serial)
+                        return
+                    }
+                }
+            }
+
+            if done {
+                return
+            }
+
+            guard let taken = next else {
+                // Each waits for one that is running.
+                _ = try? await MonotonicClock().sleep(for: Duration.milliseconds(5))
+                continue
+            }
+
+            await TestRunner.runBatch(taken.batch, executable, seed, settings, state, showOutput)
+            state.withLock { (run: inout RunState) in
+                run.busy = run.busy.filter { !taken.serial.contains($0) }
+            }
+        }
+    }
+
+    /// The tests of each process (Sable.Testing's 'batches'): those of a
+    /// group together, its suites apart; a suite's cases so many to a
+    /// process. TestRunner.Batches.
+    static fn batches(_ tests: TestEntry[>..], _ jobs: Int) -> TestEntry[>..][>..] {
+        var counts: Dictionary<String, Int> = [:]
+        for test in tests {
+            if let group = test.group {
+                counts[group] = (counts[group] ?? 0) + 1
+            }
+        }
+
+        var batches: TestEntry[>..][>..] = []
+        var groups: Dictionary<String, Int> = [:]
+        for test in tests {
+            guard let group = test.group else {
+                batches.append([test])
+                continue
+            }
+
+            let size = TestRunner.clamp(((counts[group] ?? 0) + jobs - 1) / (jobs > 1 ? jobs : 1), 8, 64)
+            if let at = groups[group], !group.hasPrefix("cases ") || batches[at].count < size {
+                batches[at].append(test)
+            } else {
+                groups[group] = batches.count
+                batches.append([test])
+            }
+        }
+
+        // Each by its tests' suites, stably.
+        var sorted: TestEntry[>..][>..] = []
+        for batch in batches {
+            var indexed: (at: Int, test: TestEntry)[>..] = []
+            for i in 0..<batch.count {
+                indexed.append((at: i, test: batch[i]))
+            }
+
+            indexed.sort(by: { a, b in a.test.suite != b.test.suite ? a.test.suite < b.test.suite : a.at < b.at })
+            sorted.append(indexed.map { $0.test })
+        }
+
+        return sorted
+    }
+
+    static fn clamp(_ value: Int, _ low: Int, _ high: Int) -> Int => value < low ? low : value > high ? high : value
+
+    /// The tests '--describe' printed, a JSON object a line, and how many
+    /// the filters left out. TestRunner.Parse.
+    static fn parse(_ described: String) -> (TestEntry[>..], Int) {
+        var tests: TestEntry[>..] = []
+        var filteredOut = 0
+        for piece in described.split("\n", maxSplits: Int.max, omittingEmpty: false) {
+            let line = String(piece)
+            if !line.hasPrefix("{") {
+                continue
+            }
+
+            guard let test = try? Sable.Serialize.parse(line) else {
+                continue
+            }
+
+            if let left = field(test, "filteredOut"), let count = asNumber(left) {
+                filteredOut = Int.clamping(count)
+                continue
+            }
+
+            let text = { (name: String) -> String? in
+                guard let value = field(test, name) else {
+                    return none
+                }
+
+                return asText(value)
+            }
+
+            var tags: String[>..] = []
+            if let written = field(test, "tags") {
+                for tag in itemsOf(written) {
+                    tags.append(asText(tag) ?? "")
+                }
+            }
+
+            var limit: Int? = none
+            if let given = field(test, "timeout"), let nanoseconds = asNumber(given) {
+                // TimeSpan.FromTicks(nanoseconds / 100).
+                limit = Int.clamping(nanoseconds) / 100 * 100
+            }
+
+            var retries = 0
+            if let given = field(test, "retries"), let count = asNumber(given) {
+                retries = Int.clamping(count)
+            }
+
+            var lineNumber = 0
+            if let given = field(test, "line"), let number = asNumber(given) {
+                lineNumber = Int.clamping(number)
+            }
+
+            tests.append(TestEntry(index: tests.count, name: text("name") ?? "", location: "\(text("file") ?? ""):\(lineNumber)", traps: text("traps"), limit: limit, tags: tags, suite: text("suite") ?? "", skip: text("skip"), group: text("group"), serial: text("serial"), retries: retries))
+        }
+
+        return (tests, filteredOut)
+    }
+
+    /// The tests of a batch, each tried again while it fails as often as
+    /// it may be. TestRunner.BatchRun.Run.
+    static fn runBatch(_ batch: TestEntry[>..], _ executable: String, _ seed: String[>..], _ settings: TestSettings, _ state: Mutex<RunState>, _ showOutput: Bool) async {
+        var left = batch
+        while !left.isEmpty {
+            let ended = await TestRunner.runSome(left, 1, executable, seed, settings)
+            var rest: TestEntry[>..] = []
+            for i in ended.count..<left.count {
+                rest.append(left[i])
+            }
+
+            left = rest
+            for first in ended {
+                var outcome = first
+                var attempt = 2
+                while attempt <= first.test.retries + 1 && TestRunner.verdict(outcome) != none {
+                    outcome = (await TestRunner.runSome([first.test], attempt, executable, seed, settings))[0]
+                    outcome.attempts = attempt
+                    attempt += 1
+                }
+
+                TestRunner.note(state, outcome, showOutput)
+            }
+        }
+    }
+
+    /// A process for the tests: what came of as many as it ran, at least
+    /// the first. TestRunner.BatchRun.RunSome.
+    static fn runSome(_ tests: TestEntry[>..], _ attempt: Int, _ executable: String, _ seed: String[>..], _ settings: TestSettings) async -> TestOutcome[>..] {
+        var arguments: String[>..] = ["--run-tests", "--grace", "60000000000"]
+        arguments.append(contentsOf: seed)
+        if attempt > 1 {
+            arguments.append(contentsOf: ["--attempt", "\(attempt)"])
+        }
+
+        if let all = settings.timeoutText {
+            arguments.append(contentsOf: ["--timeout", all])
+        }
+
+        var input = ""
+        for test in tests {
+            input += test.name + "\n"
+        }
+
+        let limits: Int?[>..] = tests.map { $0.limit ?? settings.timeout }
+        let clock = TestRunner.now()
+        var start = Heard()
+        start.since = clock
+        let heard = Mutex<Heard>(start)
+        let stopped = Mutex<Int?>(none)
+        let captured = await TestRunner.captureAsync(executable, arguments, settings.environment, input, heard, { child in
+            var noticed = -1
+            while true {
+                // How long to wait before looking again.
+                var wait = 200_000_000
+                heard.withLock { (said: inout Heard) in
+                    let current = TestRunner.clamp(said.begun - 1, 0, tests.count - 1)
+                    var due = said.since + TestRunner.slowTest
+                    if let at = said.told {
+                        due = at + TestRunner.testGrace
+                    } else if let within = limits[current] {
+                        due = said.since + within + TestRunner.tellGrace
+                    }
+
+                    wait = TestRunner.clamp(due - TestRunner.now(), 5_000_000, 200_000_000)
+                }
+
+                let ended = await Task.limited(nanoseconds: wait) { (try? await child.wait()) != none }
+                if ended == true {
+                    return 0
+                }
+
+                var over: Int? = none
+                var slow: String? = none
+                heard.withLock { (said: inout Heard) in
+                    let current = TestRunner.clamp(said.begun - 1, 0, tests.count - 1)
+                    let now = TestRunner.now()
+                    if let within = limits[current] {
+                        if (said.told != none && now >= said.told! + TestRunner.testGrace) || now >= said.since + within + TestRunner.tellGrace {
+                            over = within
+                        }
+                    } else if noticed != current && now - said.since >= TestRunner.slowTest {
+                        noticed = current
+                        slow = tests[current].name
+                    }
+                }
+
+                if let within = over {
+                    stopped.withLock { (at: inout Int?) in
+                        at = within
+                    }
+
+                    return await TestRunner.stop(child) ? 1 : 2
+                }
+
+                if let name = slow {
+                    var output = StandardOutput()
+                    output.write("test \(name) has been running for over 60 s\(Platform.newline)")
+                }
+            }
+        })
+
+        var stoppedAt: Int? = none
+        stopped.withLock { (at: inout Int?) in
+            stoppedAt = at
+        }
+
+        return TestRunner.read(tests, captured, stoppedAt, settings.timeout, TestRunner.now() - clock)
+    }
+
+    /// What a process said of the tests it was started for, as far as it
+    /// got: at least the first. TestRunner.Read.
+    static fn read(_ tests: TestEntry[>..], _ captured: Captured, _ stoppedAt: Int?, _ timeout: Int?, _ took: Int) -> TestOutcome[>..] {
+        let outputs = TestRunner.sections(captured.output)
+        let said = TestRunner.sections(captured.errors)
+        var outcomes: TestOutcome[>..] = []
+        var i = 0
+        while i < tests.count && (i == 0 || i < said.count) {
+            let isLast = i + 1 >= said.count || i + 1 == tests.count
+            var time = isLast && said.count <= 1 ? took : 0
+            var ended: String? = none
+            var skipped: String? = none
+            var attachments: String[>..] = []
+            var errors = i < said.count ? said[i] : captured.errors
+
+            if let how = TestRunner.take(&errors, TestRunner.endedMark) {
+                let parts = how.split(" ", maxSplits: 2, omittingEmpty: false).map { String($0) }
+                ended = parts[0]
+                if parts.count > 1, let nanoseconds = parts[1].toInt() {
+                    time = nanoseconds / 100 * 100
+                }
+
+                if ended == "skipped" {
+                    skipped = parts.count > 2 ? parts[2] : ""
+                }
+            }
+
+            var timedOut = false
+            while TestRunner.take(&errors, TestRunner.timedOutMark) != none {
+                timedOut = true
+            }
+
+            while let attachment = TestRunner.take(&errors, TestRunner.attachmentMark) {
+                attachments.append(attachment)
+            }
+
+            var limit: Int? = none
+            if timedOut {
+                limit = tests[i].limit ?? timeout ?? stoppedAt
+            } else if isLast {
+                limit = stoppedAt
+            }
+
+            var outcome = TestOutcome(test: tests[i], started: captured.started, status: isLast ? captured.status : 0, output: i < outputs.count ? outputs[i] : "", errors: errors, took: time, limit: limit, stuck: isLast && captured.stuck)
+            outcome.saidFailed = ended == "failed"
+            // What ended its process after it said so is a failure.
+            outcome.skipped = isLast && captured.status != 0 ? none : skipped
+            outcome.attachments = attachments
+            outcomes.append(outcome)
+            i += 1
+        }
+
+        return outcomes
+    }
+
+    /// A mark, with what is on its line after it, taken out of the errors.
+    static fn take(_ errors: inout String, _ mark: String) -> String? {
+        let bytes = errors.utf8Bytes()
+        let marked = mark.utf8Bytes()
+        guard let at = TestRunner.find(bytes, marked, 0) else {
+            return none
+        }
+
+        let start = at + marked.count
+        var end = start
+        if !mark.hasSuffix("\n") {
+            end = bytes.count
+            var j = start
+            while j < bytes.count {
+                if bytes[j] == 0x0A {
+                    end = j + 1
+                    break
+                }
+
+                j += 1
+            }
+        }
+
+        var rest = TestRunner.slice(bytes, start, end)
+        while rest.hasSuffix("\n") || rest.hasSuffix("\r") {
+            rest = String(rest.dropLast(1))
+        }
+
+        errors = TestRunner.slice(bytes, 0, at) + TestRunner.slice(bytes, end, bytes.count)
+        return rest
+    }
+
+    static fn find(_ bytes: U8[>..], _ sought: U8[>..], _ from: Int) -> Int? {
+        if sought.isEmpty {
+            return from
+        }
+
+        var i = from
+        while i + sought.count <= bytes.count {
+            var same = true
+            for j in 0..<sought.count {
+                if bytes[i + j] != sought[j] {
+                    same = false
+                    break
+                }
+            }
+
+            if same {
+                return i
+            }
+
+            i += 1
+        }
+
+        return none
+    }
+
+    static fn slice(_ bytes: U8[>..], _ from: Int, _ to: Int) -> String {
+        var piece: U8[>..] = []
+        for i in from..<to {
+            piece.append(bytes[i])
+        }
+
+        return String.fromUtf8Lossy(piece)
+    }
+
+    /// What was written in each test, in order: what came before the first
+    /// is the first's. TestRunner.Sections.
+    static fn sections(_ text: String) -> String[>..] {
+        let bytes = text.utf8Bytes()
+        let mark = TestRunner.begunMark.utf8Bytes()
+        var parts: String[>..] = []
+        var at = 0
+        while let found = TestRunner.find(bytes, mark, at) {
+            parts.append(TestRunner.slice(bytes, at, found))
+            at = found + mark.count
+        }
+
+        parts.append(TestRunner.slice(bytes, at, bytes.count))
+        var sections: String[>..] = []
+        for i in 1..<parts.count {
+            let part = parts[i].utf8Bytes()
+            var own = ""
+            if let newline = TestRunner.find(part, [0x0A], 0) {
+                own = TestRunner.slice(part, newline + 1, part.count)
+            }
+
+            sections.append(i == 1 ? parts[0] + own : own)
+        }
+
+        return sections
+    }
+
+    /// The tests there are as the harness lists them ('--describe'), for
+    /// 'sable test --list --json -'. TestRunner.List.
+    static fn list(_ executable: String, _ harnessArguments: String[>..]) -> Int {
+        var arguments: String[>..] = ["--describe"]
+        for argument in harnessArguments {
+            if argument != "--list" {
+                arguments.append(argument)
+            }
+        }
+
+        let described = TestRunner.capture(executable, arguments, [], none)
+        var errors = StandardError()
+        var output = StandardOutput()
+        errors.write(described.errors)
+        output.write(described.output)
+        return described.started ? described.status : 1
+    }
+
+    /// Runs the harness to its end, keeping what it wrote; not started,
+    /// with why in its errors, when it could not be. TestRunner.Capture.
+    static fn capture(_ executable: String, _ arguments: String[>..], _ environment: (String, String)[>..], _ input: String?) -> Captured {
+        return Thread.blockOn {
+            await TestRunner.captureAsync(executable, arguments, environment, input, Mutex<Heard>(Heard()), { child in
+                _ = try? await child.wait()
+                return 0
+            })
+        }
+    }
+
+    /// 'wait' waits for the child to end, or stops it: 0 when it ended by
+    /// itself, 1 when it was stopped, 2 when it would not be (Ending).
+    static fn captureAsync(_ executable: String, _ arguments: String[>..], _ environment: (String, String)[>..], _ input: String?, _ heard: Mutex<Heard>, _ wait: @escaping @Sendable async (Child) -> Int) async -> Captured {
+        var command = Command(executable).arguments(arguments).stdin(.Piped).stdout(.Piped).stderr(.Piped)
+        for (name, value) in environment {
+            command = command.environment(name, value)
+        }
+
+        var spawned: Child? = none
+        var failure = ""
+        do {
+            spawned = try command.spawn()
+        } catch {
+            failure = "\(error)"
+        }
+
+        guard let child = spawned else {
+            return Captured(started: false, status: -1, output: "", errors: failure, timedOut: false)
+        }
+
+        let output = Task.spawn { () -> U8[>..] in
+            (try? await child.stdout!.readAll()) ?? []
+        }
+
+        let errors = Task.spawn { () -> U8[>..] in
+            var all: U8[>..] = []
+            while true {
+                guard let read = try? await child.stderr!.read(upTo: 4096), !read.isEmpty else {
+                    break
+                }
+
+                all.append(contentsOf: read)
+                TestRunner.hear(heard, read)
+            }
+
+            return all
+        }
+
+        _ = try? await child.stdin!.write(input ?? "")
+        child.stdin!.close()
+        let ending = await wait(child)
+        let grace = ending == 2 ? 0 : TestRunner.stopGrace
+        let outputBytes = await Task.limited(nanoseconds: grace > 0 ? grace : 1) { await output.value }
+        let errorBytes = await Task.limited(nanoseconds: grace > 0 ? grace : 1) { await errors.value }
+        let gone = outputBytes != none && errorBytes != none
+        let status = ending == 2 ? -1 : TestRunner.statusOf((try? await child.wait()))
+        return Captured(started: true, status: status, output: String.fromUtf8Lossy(outputBytes ?? []), errors: String.fromUtf8Lossy(errorBytes ?? []), timedOut: ending != 0, stuck: !gone)
+    }
+
+    /// What a test process says on standard error, as it says it: when each
+    /// test begins, and when one is told it is out of time.
+    static fn hear(_ heard: Mutex<Heard>, _ read: U8[>..]) {
+        heard.withLock { (said: inout Heard) in
+            said.text.append(contentsOf: read)
+            var last = -1
+            for i in 0..<said.text.count {
+                if said.text[i] == 0x0A {
+                    last = i
+                }
+            }
+
+            if last < 0 {
+                return
+            }
+
+            let complete = TestRunner.slice(said.text, 0, last)
+            var rest: U8[>..] = []
+            for i in (last + 1)..<said.text.count {
+                rest.append(said.text[i])
+            }
+
+            said.text = rest
+            let begun = String(TestRunner.begunMark.dropFirst(1))
+            let timedOut = String(TestRunner.timedOutMark.dropFirst(1).dropLast(1))
+            for piece in complete.split("\n", maxSplits: Int.max, omittingEmpty: false) {
+                let line = String(piece)
+                if line.hasPrefix(begun) {
+                    said.since = TestRunner.now()
+                    said.begun += 1
+                    said.told = none
+                } else if line == timedOut && said.told == none {
+                    said.told = TestRunner.now()
+                }
+            }
+        }
+    }
+
+    /// The exit status as .NET's Process.ExitCode gives it.
+    static fn statusOf(_ status: ExitStatus?) -> Int {
+        guard let ended = status else {
+            return -1
+        }
+
+        return ended.code ?? ended.shellStatus
+    }
+
+    /// Stops a process, a bounded number of times; whether it is gone.
+    /// TestRunner.Stop.
+    static fn stop(_ child: Child) async -> Bool {
+        for _ in 0..<3 {
+            _ = child.kill(tree: true)
+            let gone = await Task.limited(nanoseconds: TestRunner.stopGrace) { (try? await child.wait()) != none }
+            if gone == true {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// None when the test's process ended as it should have; otherwise why
+    /// not ("" when what it wrote says it all). TestRunner.Verdict.
+    static fn verdict(_ outcome: TestOutcome) -> String? {
+        if outcome.skipped != none {
+            return none
+        }
+
+        if let limit = outcome.limit {
+            let how = outcome.stuck ? "could not be stopped" : "was stopped"
+            return "the test did not finish within \(TestRunner.oneDecimal(limit, 1_000_000_000)) s, and \(how)"
+        }
+
+        if outcome.stuck {
+            return "the test ended, but a process it started still holds its output open"
+        }
+
+        if outcome.saidFailed {
+            return ""
+        }
+
+        guard let expected = outcome.test.traps else {
+            return outcome.status == 0 ? none : ""
+        }
+
+        if outcome.status == 0 {
+            return "the test was to trap\(expected.isEmpty ? "" : " with '\(expected)'"), and it returned"
+        }
+
+        if !outcome.started || TestRunner.isTestAssertion(outcome.errors) {
+            return ""
+        }
+
+        return !expected.isEmpty && !outcome.errors.contains(expected) ? "the test trapped, but not with '\(expected)'" : none
+    }
+
+    /// What a failed test's process said, and how it ended. TestRunner.Report.
+    static fn report(_ outcome: TestOutcome) -> String => "---- \(outcome.test.name) (\(outcome.test.location)) ----\(TestRunner.details(outcome))"
+
+    static fn details(_ outcome: TestOutcome) -> String {
+        if !outcome.started {
+            return "\nthe test's process could not be started"
+        }
+
+        var report = ""
+        if !outcome.output.isEmpty {
+            report += "\nstdout:\n" + TestRunner.indented(outcome.output)
+        }
+
+        let assertion = TestRunner.isTestAssertion(outcome.errors)
+        let shown = TestRunner.said(outcome)
+        if !shown.isEmpty {
+            report += "\n" + TestRunner.indented(shown)
+        }
+
+        if let why = TestRunner.verdict(outcome), !why.isEmpty {
+            report += "\n    " + why
+        }
+
+        if !assertion && !outcome.timedOut {
+            report += "\n    (exit status \(outcome.status))"
+        }
+
+        return report
+    }
+
+    /// What the test wrote to standard error, without the trap a failed
+    /// assertion ends with: the line "fatal error: 'try!' caught an error"
+    /// and the "  at" line after it. TestRunner.Said.
+    static fn said(_ outcome: TestOutcome) -> String {
+        if !TestRunner.isTestAssertion(outcome.errors) {
+            return outcome.errors
+        }
+
+        let lines = outcome.errors.split("\n", maxSplits: Int.max, omittingEmpty: false).map { String($0) }
+        var kept: String[>..] = []
+        var i = 0
+        while i < lines.count {
+            // A line with a line break after it.
+            let complete = i + 1 < lines.count
+            var line = lines[i]
+            if line.hasSuffix("\r") {
+                line = String(line.dropLast(1))
+            }
+
+            if complete && line == "fatal error: 'try!' caught an error" {
+                i += 1
+                if i + 1 < lines.count && lines[i].hasPrefix("  at ") {
+                    i += 1
+                }
+
+                continue
+            }
+
+            kept.append(lines[i])
+            i += 1
+        }
+
+        return kept.joined(separator: "\n")
+    }
+
+    static fn indented(_ text: String) -> String {
+        var lines = text.split("\n", maxSplits: Int.max, omittingEmpty: false).map { String($0) }
+        // The harness's 'lines' drops the empty one after a final line break.
+        if lines.count > 1 && lines[lines.count - 1].isEmpty {
+            _ = lines.removeLast()
+        }
+
+        return lines.map { "    " + $0 }.joined(separator: "\n")
+    }
+
+    static fn plural(_ count: Int) -> String => count == 1 ? "" : "s"
+
+    /// A number of parts of 'unit', as .NET's "0.#" writes it.
+    static fn oneDecimal(_ value: Int, _ unit: Int) -> String {
+        let tenths = (value * 10 + unit / 2) / unit
+        return tenths % 10 == 0 ? "\(tenths / 10)" : "\(tenths / 10).\(tenths % 10)"
+    }
+
+    /// A time in the unit that reads best, as the harness prints one:
+    /// '850 ns', '12.40 µs', '3.05 ms', '1.20 s'. TestRunner.FormatDuration.
+    static fn formatDuration(_ nanoseconds: Int) -> String {
+        if nanoseconds < 1000 {
+            return "\(nanoseconds) ns"
+        }
+
+        if nanoseconds < 1_000_000 {
+            return "\(TestRunner.twoDecimals(nanoseconds, 1000)) µs"
+        }
+
+        if nanoseconds < 1_000_000_000 {
+            return "\(TestRunner.twoDecimals(nanoseconds, 1_000_000)) ms"
+        }
+
+        return "\(TestRunner.twoDecimals(nanoseconds, 1_000_000_000)) s"
+    }
+
+    static fn twoDecimals(_ value: Int, _ unit: Int) -> String {
+        let hundredths = (value * 100 + unit / 2) / unit
+        let fraction = hundredths % 100
+        return "\(hundredths / 100).\(fraction < 10 ? "0" : "")\(fraction)"
+    }
+}

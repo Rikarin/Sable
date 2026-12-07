@@ -1,0 +1,176 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/Lints/Lint.cs: a lint, and one file as a lint sees it.
+//
+// TODO(#496): third-party lints, which the C# loads from a .NET assembly
+// (Lints.LoadPlugin), are not ported: every lint here is built in.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// A lint's tier (docs/05 §5.7): fatal, reported, or off unless asked for.
+public enum LintLevel {
+    Allow
+    Warn
+    Error
+
+    /// Its name as the C# enum spells it, which a configuration's
+    /// fingerprint holds.
+    public var name: String {
+        get {
+            return match self {
+                case .Allow => "Allow"
+                case .Warn  => "Warn"
+                case .Error => "Error"
+            }
+        }
+    }
+}
+
+/// A check over a file's SemanticModel for something legal but likely
+/// wrong (docs/05 §5.7). A lint finds; whether what it finds is an error, a
+/// warning or nothing is the configuration's business and that of
+/// '@allow(name)' / '@warn(name)' on the declarations around it.
+public abstract class Lint {
+    /// What configuration and attributes call it: 'unused_local'.
+    /// Lower-case letters, digits and '_'.
+    public abstract var name: String { get }
+
+    /// Its diagnostic code, in S3300-S3399. A plugin's lints share S3397,
+    /// and are told apart by the name each report ends with.
+    public open var code: ErrorCode => .LNT_PluginLint
+
+    public abstract var defaultLevel: LintLevel { get }
+
+    /// One line on what it reports.
+    public abstract var description: String { get }
+
+    /// Reports what it finds in one file through LintContext.report.
+    public abstract fn check(_ context: LintContext)
+}
+
+/// A body a lint can look into: the declaration, its function, and the
+/// bound body.
+public struct LintBody {
+    public let declaration: SyntaxNode
+    public let function: FunctionSymbol?
+    public let body: BoundBlock
+
+    public init(_ declaration: SyntaxNode, _ function: FunctionSymbol?, _ body: BoundBlock) {
+        self.declaration = declaration
+        self.function = function
+        self.body = body
+    }
+}
+
+/// One thing a lint reported: where, what, and the fix it offers.
+public struct LintReport {
+    public let node: SyntaxNode
+    public let message: String
+    public let fix: DiagnosticFix?
+}
+
+/// One file, as a lint sees it.
+public final class LintContext {
+    public let compilation: Compilation
+    public let tree: SourceFile
+    public let model: SemanticModel
+
+    var reports: LintReport[>..] = []
+    var foundBodies: LintBody[>..]? = none
+
+    /// What BodyFacts found in each body, found once: the C# keeps them in
+    /// a table weakly keyed by the body, here they live as long as the file's
+    /// context.
+    var facts: Dictionary<BoundNode, BodyFacts> = [:]
+
+    init(_ compilation: Compilation, _ tree: SourceFile) {
+        self.compilation = compilation
+        self.tree = tree
+        model = compilation.getSemanticModel(tree)
+    }
+
+    /// Every bound body in the file: functions, initialisers, operators,
+    /// subscripts and accessors, the methods of local types among them. A
+    /// local function's body is part of the body around it.
+    public var bodies: LintBody[>..] {
+        get {
+            if let found = foundBodies {
+                return found
+            }
+
+            let found = findBodies()
+            foundBodies = found
+            return found
+        }
+    }
+
+    public fn report(_ node: SyntaxNode, _ message: String) {
+        reports.append(LintReport(node: node, message: message, fix: none))
+    }
+
+    /// Reports something with the edits that would fix it, which 'sable
+    /// fix' applies and an editor offers.
+    public fn report(_ node: SyntaxNode, _ message: String, _ fix: DiagnosticFix) {
+        reports.append(LintReport(node: node, message: message, fix: fix))
+    }
+
+    /// A fix made of some edits.
+    public static fn fix(_ title: String, _ changes: TextChange[>..]) -> DiagnosticFix {
+        return DiagnosticFix(title, changes)
+    }
+
+    /// The whole lines a node is on, from the start of the first through its
+    /// line break: what deleting a statement or an import removes, so no
+    /// blank line is left behind. None when something else shares them.
+    public fn wholeLinesOf(_ node: SyntaxNode) -> TextSpan? {
+        let text = tree.parsed.text.utf8
+        let length = text.count
+        var start = node.span.start
+        while start > 0 && (text[start - 1] == 0x20 || text[start - 1] == 0x09) {
+            start -= 1
+        }
+
+        var end = node.span.end
+        while end < length && (text[end] == 0x20 || text[end] == 0x09 || text[end] == 0x0D) {
+            end += 1
+        }
+
+        if (start > 0 && text[start - 1] != 0x0A) || (end < length && text[end] != 0x0A) {
+            return none
+        }
+
+        return TextSpan(from: start, to: length.min(other: end + 1))
+    }
+
+    fn takeReports() -> LintReport[>..] {
+        let taken = reports
+        reports = []
+        return taken
+    }
+
+    fn findBodies() -> LintBody[>..] {
+        var found: LintBody[>..] = []
+        for node in tree.root.descendantNodes() {
+            if FunctionDeclarationSyntax.cast(node) != none, let parent = Compilation.syntaxParent(node), DeclarationStatementSyntax.cast(parent) != none {
+                continue
+            }
+
+            let isAccessor = AccessorSyntax.cast(node) != none
+            if !isAccessor && FunctionDeclarationSyntax.cast(node) == none && InitDeclarationSyntax.cast(node) == none && DeinitDeclarationSyntax.cast(node) == none
+                && OperatorDeclarationSyntax.cast(node) == none && SubscriptDeclarationSyntax.cast(node) == none {
+                continue
+            }
+
+            guard let body = model.getBoundNode(node) as? BoundBlock else {
+                continue
+            }
+
+            let function = isAccessor ? model.getAccessorSymbol(node) : compilation.getDeclaredSymbol(node) as? FunctionSymbol
+            found.append(LintBody(node, function, body))
+        }
+
+        return found
+    }
+}

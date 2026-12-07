@@ -105,12 +105,21 @@ struct Library {
 
     /// The library's files a program needs: every module it imports,
     /// transitively, then Sable.Core's, which every compilation has.
+    ///
+    /// A file of the library the program brings of its own ('lib/' read
+    /// from disk, as 'sable check lib/Sable.Text' does) stands in for the
+    /// one of its module and name (Library.Brought, CoreLibrary.IsBrought).
     static fn forProgram(_ program: SourceFile[>..], _ options: ParseOptions) -> SourceFile[>..] {
+        let brought = Library.brought(program, options)
         var needed: SourceFile[>..] = []
         var seen = Set<String>([CoreLibrary.moduleName])
         var pending: String[>..] = []
         for file in program {
             pending.append(contentsOf: Library.importsOf(file))
+        }
+
+        for (named, _) in brought {
+            pending.append(named)
         }
 
         var next = 0
@@ -123,13 +132,68 @@ struct Library {
 
             seen.insert(name)
             for file in Library.module(name, options) {
+                if Library.isBrought(file, brought) {
+                    continue
+                }
+
                 needed.append(file)
                 pending.append(contentsOf: Library.importsOf(file))
             }
         }
 
-        needed.append(contentsOf: Library.module(CoreLibrary.moduleName, options))
+        for file in Library.module(CoreLibrary.moduleName, options) {
+            if !Library.isBrought(file, brought) {
+                needed.append(file)
+            }
+        }
+
         return needed
+    }
+
+    /// The files of the standard library the program brings of its own,
+    /// by module and file name; a module none of whose files the program
+    /// has under a name of the library's own is brought whole, as "*".
+    /// CoreLibrary.Brought.
+    static fn brought(_ program: SourceFile[>..], _ options: ParseOptions) -> (String, String)[>..] {
+        var brought: (String, String)[>..] = []
+        var modules: String[>..] = []
+        for tree in program {
+            if let named = CoreLibrary.moduleOf(tree), CoreLibrary.isStandardLibrary(named) {
+                brought.append((named, Library.fileName(tree.path)))
+                if !modules.contains(named) {
+                    modules.append(named)
+                }
+            }
+        }
+
+        for named in modules {
+            var names = Set<String>()
+            for file in Library.module(named, options) {
+                names.insert(Library.fileName(file.path))
+            }
+
+            if !brought.contains(where: { $0.0 == named && names.contains($0.1) }) {
+                brought.append((named, "*"))
+            }
+        }
+
+        return brought
+    }
+
+    /// Whether a file of the library is one the program brings its own of.
+    static fn isBrought(_ file: SourceFile, _ brought: (String, String)[>..]) -> Bool {
+        guard let named = CoreLibrary.moduleOf(file) else {
+            return false
+        }
+
+        let name = Library.fileName(file.path)
+        return brought.contains(where: { $0.0 == named && ($0.1 == name || $0.1 == "*") })
+    }
+
+    /// A path's last part: 'Int.sb' for 'lib/Sable.Core/Int.sb'.
+    static fn fileName(_ path: String) -> String {
+        let parts = path.replacing("\\", with: "/").split(separator: '/')
+        return parts.isEmpty ? path : String(parts[parts.count - 1])
     }
 
     /// The modules a file imports, in order.

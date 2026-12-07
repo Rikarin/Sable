@@ -1,79 +1,605 @@
 module Main
 
-// src/Sable.Driver/Commands/HarnessCommand.cs, as 'sable test' runs in a
-// package: its generator snapshot cases first (docs/08 §8.8,
-// GeneratorSnapshots), and, for a package of generators alone, nothing
-// else (HarnessCommand.Run).
+// src/Sable.Driver/Commands/TestCommand.cs and the part of
+// src/Sable.Driver/Commands/HarnessCommand.cs 'sable test' takes: build the
+// '@test' functions into a harness (TestHarness.sb), natively, and run it,
+// each test in a process of its own (TestRunner.sb); and the coverage
+// report (CoberturaReport.sb).
 //
-//     sable test [--bless]
-//
-// TODO(#496): not ported: the test harness itself (building and running a
-// package's tests and benches, files named on the command line, every
-// other option and a workspace of several members), refused saying so
-// once the snapshot cases have run.
+// TODO(#496): not ported, each refused saying so: '--target',
+// '--vectorize-report', '--json', '--junit' and '--trx' (TestEvents.cs,
+// TestReport.cs), a workspace of several members and the replays of what
+// 'sable fuzz' kept
+// (FuzzReplays: a 'fuzz/' directory is refused). The harness of a package
+// is built again each time, not kept in 'target/harness/' (ResultCache).
 
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
+import Sable.Process
+
+/// What 'sable test' was asked for.
+struct TestOptions {
+    var files: String[>..] = []
+    var harnessArguments: String[>..] = []
+    var docExamples: Bool = false
+    var optimise: Bool = false
+    var debug: Bool = false
+    var exclusivity: Bool? = none
+    var bless: Bool = false
+    var output: String? = none
+    var packageName: String? = none
+
+    // The runner's own options.
+    var jobs: Int = 1
+    var timeout: Int? = none
+    var timeoutText: String? = none
+    var coverage: Bool = false
+    var covered: String[>..] = []
+    var lcov: String? = none
+    var cobertura: String? = none
+    var attachments: String? = none
+}
 
 struct TestCommand {
-    static fn run(_ args: String[>..]) -> Int {
-        var bless = false
-        for argument in args {
-            if argument == "--bless" {
-                bless = true
+    static var usage: String => """
+        usage: sable test [<file.sb>|<directory>...] [filter...] [--filter <expression>] [--doc] [--bless] [--list] [--exact] [--show-output] [--release] [-g] [-- <harness options>]
+
+        Without a file, tests the package in this directory or the nearest above it: its
+        library with the files under tests/, and its dependencies. Its executables are built
+        first, as 'sable build' builds them (with --release, the release profile's), for a test
+        to run: TestContext.executable("name") is the path of one. At the root of a workspace,
+        tests every member in turn, and says at the end how each did. A directory stands for
+        every .sb file under it, built as one program.
+
+          -p, --package <n>  test this workspace member only
+
+          filter             run the tests whose names (Module.function) contain it; a case of a
+                             @test(arguments:) test is named Module.function(arguments)
+          --filter <expr>    run the tests it selects: 'tag:fast & !name:*Slow*', 'file:Parser | parse' —
+                             tag:, name: and file: terms, with & | ! ( ) between them, '*' for any text
+          --doc              also run the ```sable examples in doc comments, as tests: the package's
+                             own, not its dependencies' (which testing each of them runs)
+          --bless            write the snapshots the tests compare with (as SABLE_UPDATE_SNAPSHOTS=1 does),
+                             and each generator snapshot case's expected/ (docs/08 §8.8), from what they are now
+          --list             list the tests instead of running them
+          --exact            a filter is a whole name, not part of one
+          --show-output      show what passing tests print, too
+          --release          build optimised (tests build without the optimiser by default)
+          -g                 build with debug information
+          --exclusivity=...  keep or drop the dynamic exclusivity checks (kept by default)
+          --explicit         run the tests marked explicit too (a test named with --exact is run anyway)
+          -j, --jobs <n>     run n tests at once (default: one per processor); --max-parallel is the same
+          --timeout <secs>   stop a test that runs longer, and fail it (default: none; one running
+                             over 60 s is said to be); a test's own @test(timeout:) wins
+          --seed <n>         make the property tests' cases from this seed, as a failure's report gives it,
+                             or from one chosen, with 'random' (default: the same each run)
+          --junit <path>     write the results there too, as JUnit's XML
+          --trx <path>       write the results there too, as Visual Studio's TRX
+          --json <path>      write the results there too, a JSON object a line; with '-', print the run
+                             so as it goes, in place of its text (and with --list, the tests)
+          --attachments <d>  keep the files tests attach in d (default: target/test-attachments)
+          --in-process       run the tests one after another in one process, the first failure ending it
+          --harness-out <p>  build the harness to p, with '-g' to debug it ('<p> --run-test <name>'), and run nothing
+          --target <triple>  build the files' harness for a phone and run it there: arm64-apple-ios-simulator
+                             on a booted simulator, in one process (as --in-process), aarch64-linux-android
+                             on the device or emulator adb lists; or for WASI (wasm32-wasi,
+                             wasm32-wasip1-threads, wasm32-wasip2), run by wasmtime in one process; or
+                             for the browser (wasm32-browser), run by Node in a page's stead, in one process
+          --vectorize-report say, for each loop of the optimised harness (the library's too), whether LLVM
+                             vectorised it, and if not, why not, as 'sable build --vectorize-report' does; run nothing
+          --coverage         count the lines and branches of the package's code the tests run: a
+                             summary per file, and target/coverage/lcov.info for a coverage viewer
+          --cover <module>   count coverage in a standard library module instead (implies --coverage):
+                             a name (Sable.Collections), its directory (lib/Sable.Collections) or one
+                             file of it (lib/Sable.Collections/Stack.sb); may be given more than once
+          --lcov <path>      write the LCOV file there instead
+          --cobertura <path> write Cobertura's XML there too
+        """
+
+    /// The harness's options passed on as they are, and whether each takes a value.
+    static let harnessOptions: (String, Bool)[>..] = [("--list", false), ("--exact", false), ("--show-output", false), ("--in-process", false), ("--explicit", false), ("--filter", true), ("--seed", true)]
+
+    static fn badUsage() -> Int {
+        var errors = StandardError()
+        errors.write("\(TestCommand.usage)\(Platform.newline)")
+        return 2
+    }
+
+    static fn run(_ arguments: String[>..]) -> Int {
+        var options = TestOptions()
+        options.jobs = Platform.processorCount
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            let hasValue = i + 1 < arguments.count
+            if (argument == "-j" || argument == "--jobs" || argument == "--max-parallel") && hasValue, let jobs = arguments[i + 1].toInt(), jobs > 0 {
+                options.jobs = jobs
+                i += 1
+            } else if argument == "--timeout" && hasValue, let seconds = try? F64.parse(arguments[i + 1]), seconds > 0 {
+                options.timeout = Int.clamping(seconds * 10_000_000.0) * 100
+                options.timeoutText = TestCommand.decimal(seconds, 6)
+                i += 1
+            } else if argument == "--coverage" {
+                options.coverage = true
+            } else if argument == "--cover" && hasValue {
+                i += 1
+                guard let covered = TestCommand.libraryFiles(arguments[i]) else {
+                    return 2
+                }
+
+                options.covered.append(covered)
+                options.coverage = true
+            } else if argument == "--lcov" && hasValue {
+                i += 1
+                options.lcov = NativeBuild.fullPath(arguments[i])
+            } else if argument == "--cobertura" && hasValue {
+                i += 1
+                options.cobertura = NativeBuild.fullPath(arguments[i])
+                options.coverage = true
+            } else if argument == "--attachments" && hasValue {
+                i += 1
+                options.attachments = NativeBuild.fullPath(arguments[i])
+            } else if argument == "-g" {
+                options.debug = true
+            } else if argument == "--exclusivity=checked" || argument == "--exclusivity=unchecked" {
+                options.exclusivity = argument == "--exclusivity=checked"
+            } else if argument == "--json" || argument == "--junit" || argument == "--trx" || argument == "--target" || argument == "--vectorize-report" {
+                return BuildCommand.unported(argument)
+            } else if argument == "-j" || argument == "--jobs" || argument == "--max-parallel" || argument == "--timeout" || argument == "--cover" || argument == "--lcov" || argument == "--cobertura" || argument == "--attachments" {
+                return TestCommand.badUsage()
+            } else if argument == "--" {
+                i += 1
+                while i < arguments.count {
+                    options.harnessArguments.append(arguments[i])
+                    i += 1
+                }
+
+                break
+            } else if argument == "--doc" {
+                options.docExamples = true
+            } else if argument == "--bless" {
+                options.bless = true
+            } else if argument == "-O0" {
+                options.optimise = false
+            } else if argument == "--release" {
+                options.optimise = true
+            } else if argument == "-p" || argument == "--package" {
+                if !hasValue {
+                    return TestCommand.badUsage()
+                }
+
+                i += 1
+                options.packageName = arguments[i]
+            } else if argument == "--harness-out" {
+                if !hasValue {
+                    return TestCommand.badUsage()
+                }
+
+                i += 1
+                options.output = NativeBuild.fullPath(arguments[i])
+            } else if let option = TestCommand.harnessOptions.first(where: { $0.0 == argument }) {
+                options.harnessArguments.append(argument)
+                if option.1 {
+                    if !hasValue {
+                        return TestCommand.badUsage()
+                    }
+
+                    i += 1
+                    options.harnessArguments.append(arguments[i])
+                }
+            } else if argument.hasPrefix("-") {
+                return TestCommand.badUsage()
+            } else if argument.hasSuffix(".sb") {
+                options.files.append(argument)
+            } else if Directory.exists(argument) {
+                // A directory stands for every source file under it, as one program.
+                let under = TestCommand.filesUnder(argument)
+                if under.isEmpty {
+                    var errors = StandardError()
+                    errors.write("sable: no .sb files under '\(argument)'\(Platform.newline)")
+                    return TestCommand.badUsage()
+                }
+
+                options.files.append(contentsOf: under)
             } else {
-                BuildCommand.fail("sable: 'sable test \(argument)' is not ported to this compiler yet (#496)")
+                // Anything else selects tests by name.
+                options.harnessArguments.append(argument)
+            }
+
+            i += 1
+        }
+
+        if !options.files.isEmpty {
+            return TestCommand.runFiles(options)
+        }
+
+        do {
+            let workspace = try PackageCommand.loadWorkspace()
+            let members = try PackageBuilder.selected(workspace, options.packageName)
+            // TODO(#496): the members of a workspace, each tested in turn.
+            if members.count != 1 {
+                return BuildCommand.unported("a workspace of several members")
+            }
+
+            // A package's generator snapshots run first; a package of
+            // generators alone has nothing else to test.
+            let member = members[0]
+            if let outcome = GeneratorSnapshots.run(member.name, member.directory, options.bless), !TestCommand.hasFilesToTest(member) {
+                return outcome.failed == 0 ? 0 : 1
+            }
+
+            return try TestCommand.runPackage(options, workspace, member)
+        } catch {
+            return PackageCommand.report(error)
+        }
+    }
+
+    /// Every '.sb' file under a directory, in the order .NET's
+    /// Directory.GetFiles gives them, as the path it gives.
+    static fn filesUnder(_ directory: String) -> String[>..] {
+        var found: (key: String, path: String)[>..] = []
+        do {
+            for try entry in try Directory.glob(directory, "**/*.sb") {
+                let path = entry.path.string ?? ""
+                #if os(windows)
+                found.append((key: path.replacing("/", with: "\\"), path: path))
+                #else
+                found.append((key: path, path: path))
+                #endif
+            }
+        } catch {
+            return []
+        }
+
+        found.sort(by: { $0.key < $1.key })
+        return found.map { $0.path }
+    }
+
+    /// What '--cover' names, as the prefix of the names the library's files
+    /// are carried with: 'lib/Sable.Collections/' for the module, or one
+    /// file's whole name. TestCommand.LibraryFiles.
+    static fn libraryFiles(_ named: String) -> String? {
+        var path = named.replacing("\\", with: "/")
+        while path.hasSuffix("/") {
+            path = String(path.dropLast(1))
+        }
+
+        var within = path
+        if path.hasPrefix("lib/") {
+            within = String(path.dropFirst(4))
+        } else {
+            let parts = path.split("/lib/", maxSplits: Int.max, omittingEmpty: false)
+            if parts.count > 1 {
+                within = String(parts[parts.count - 1])
+            }
+        }
+
+        let parts = within.split(separator: '/').map { String($0) }
+        let named = parts.isEmpty ? "" : parts[0]
+        let known = Directory.exists(Library.root + "lib/" + named) && named.hasPrefix("Sable")
+        if !known || parts.count > 2 || (parts.count == 2 && !parts[1].hasSuffix(".sb")) {
+            var errors = StandardError()
+            errors.write("sable: --cover: '\(named)' is not a module of the standard library, or a file of one\(Platform.newline)")
+            return none
+        }
+
+        return parts.count == 2 ? "lib/\(named)/\(parts[1])" : "lib/\(named)/"
+    }
+
+    /// The files named, built as one program with the harness, from the
+    /// first one's directory. HarnessCommand.Program.
+    static fn runFiles(_ options: TestOptions) -> Int {
+        var errors = StandardError()
+        for file in options.files {
+            if !File.exists(file) {
+                errors.write("sable: no such file '\(file)'\(Platform.newline)")
                 return 1
             }
         }
 
-        var members: LocalPackage[>..] = []
-        do {
-            members = try PackageBuilder.selected(try PackageCommand.loadWorkspace(), none)
-        } catch {
-            return PackageCommand.report(error)
+        let parseOptions = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set<String>([options.optimise ? "RELEASE" : "DEBUG"]))
+        let directory = Path.directory(NativeBuild.fullPath(options.files[0]))
+        var trees: SourceFile[>..] = []
+        var own = Set<String>()
+        for file in options.files {
+            let name = (Path.relative(NativeBuild.fullPath(file), to: directory) ?? file).replacing("\\", with: "/")
+            let tree = SourceFile(name, ParsedFile.parse(Library.source(file), parseOptions))
+            tree.directory = BuildCommand.directoryOf(file)
+            trees.append(tree)
+            own.insert(name)
         }
 
-        // TODO(#496): the members of a workspace, each tested in turn.
-        if members.count != 1 {
-            BuildCommand.fail("sable: 'sable test' of several members is not ported to this compiler yet (#496)")
+        return TestCommand.runHarness(options, trees, directory, Path.join(directory, "target"), own, [])
+    }
+
+    /// The package's library with its 'tests/' and 'benches/' files, its
+    /// executables built first. HarnessCommand.Program and Run.
+    static fn runPackage(_ options: TestOptions, _ workspace: Workspace, _ member: LocalPackage) throws(PackageError) -> Int {
+        var request = BuildRequest()
+        request.packageName = member.name
+        request.profile = options.optimise ? "release" : "dev"
+        let graph = try PackageBuilder.resolve(workspace, request)
+        let generated = PackageGenerators.run(graph, member.name, optimise: options.optimise)
+        PackageBuilder.report(generated.warnings)
+        if !generated.errors.isEmpty {
+            PackageBuilder.failed(generated.errors, member.name)
             return 1
         }
 
-        let member = members[0]
-        // A package's generator snapshots run first; a package of
-        // generators alone has nothing else to test.
-        if let outcome = GeneratorSnapshots.run(member.name, member.directory, bless), !TestCommand.hasFilesToTest(member) {
-            return outcome.failed == 0 ? 0 : 1
+        let trees = try PackageBuilder.testProgram(graph, member.name, generated, optimise: options.optimise)
+        if trees.isEmpty {
+            BuildCommand.fail("sable: package '\(member.name)' has no source files")
+            return 1
         }
 
-        BuildCommand.fail("sable: the test harness is not ported to this compiler yet (#496): 'sable test' runs only the generator snapshot cases of a package of generators alone")
-        return 1
+        var own = Set<String>()
+        for tree in trees {
+            if tree.packageName == member.name {
+                own.insert(tree.path)
+            }
+        }
+
+        var executables: BuiltBinary[>..] = []
+        if options.output == none && !options.harnessArguments.contains("--list") && !member.bins.isEmpty {
+            guard let built = try PackageBuilder.build(workspace, request) else {
+                return 1
+            }
+
+            executables = built
+        }
+
+        return TestCommand.runHarness(options, trees, workspace.root, workspace.targetDirectory, own, executables)
     }
 
     /// Whether a package has a library or 'tests/' or 'benches/' files:
     /// something a harness can be built of.
     static fn hasFilesToTest(_ member: LocalPackage) -> Bool {
-        if !member.librarySources().isEmpty {
-            return true
+        return !member.librarySources().isEmpty || !PackageBuilder.testFiles(member).isEmpty
+    }
+
+    /// Builds the harness and runs it, then says what the coverage was.
+    /// HarnessCommand.Run, Build and TestCommand.Execute.
+    static fn runHarness(_ options: TestOptions, _ trees: SourceFile[>..], _ directory: String, _ targetDirectory: String, _ own: Set<String>, _ executables: BuiltBinary[>..]) -> Int {
+        var errors = StandardError()
+        for saved in [Path.join(directory, "fuzz"), Path.join(targetDirectory, "fuzz")] {
+            if Directory.exists(saved) {
+                return BuildCommand.unported("replaying the inputs 'sable fuzz' kept in '\(saved)'")
+            }
         }
 
-        for name in ["tests", "benches"] {
-            let directory = Path.join(member.directory, name)
-            if !Directory.exists(directory) {
-                continue
+        // What the compiler wrote ('<...>') is no one's to measure.
+        var coverage: CoverageRequest? = none
+        if options.coverage {
+            if options.covered.isEmpty {
+                coverage = CoverageRequest(measured: { file in !file.hasPrefix("<") && own.contains(file) }, library: none)
+            } else {
+                let covered = options.covered
+                coverage = CoverageRequest(measured: { _ in false }, library: { file in
+                    covered.contains(where: { file == $0 || ($0.hasSuffix("/") && file.hasPrefix($0)) })
+                })
+            }
+        }
+
+        var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug ? directory : none)
+
+        for warning in result.warnings {
+            errors.write("\(warning)\(Platform.newline)\(Platform.newline)")
+        }
+
+        if !result.succeeded {
+            for error in result.errors {
+                errors.write("\(error)\(Platform.newline)\(Platform.newline)")
             }
 
-            do {
-                for try entry in try Directory.glob(directory, "**/*.sb") {
-                    if entry.isFile {
-                        return true
-                    }
+            DiagnosticDocs.writeHint(result.errors)
+            return 1
+        }
+
+        if !NativeObjects.compilerAvailable {
+            errors.write("sable: \(NativeBuild.missingCompilerMessage)\(Platform.newline)")
+            return 1
+        }
+
+        let target = NativeTarget.host
+        let unique = "\(UUID.random())".replacing("-", with: "")
+        let executable = options.output ?? Path.join("\(Environment.temporaryDirectory)", "sable-test-\(unique)\(target.executableSuffix)")
+        defer {
+            if options.output == none {
+                _ = try? File.remove(executable)
+                #if os(windows)
+                _ = try? File.remove(Path.withoutExtension(executable) + ".pdb")
+                #endif
+            }
+        }
+
+        let build = NativeBuild.build(result.llvmIr!, executable, NativeOptions.of(options.optimise, options.debug))
+        result.llvmIr = none
+        if !build.succeeded {
+            errors.write(build.setup ? "sable: \(build.output)\(Platform.newline)" : "internal error: the native build failed:\(Platform.newline)")
+            if !build.setup {
+                errors.write(build.output)
+            }
+
+            return 1
+        }
+
+        if options.output != none {
+            return 0
+        }
+
+        // Where a snapshot's file is: beside the test's.
+        var environment: (String, String)[>..] = [("SABLE_TEST_ROOT", directory), ("SABLE_TEST_ATTACHMENTS", options.attachments ?? Path.join(Path.join(directory, "target"), "test-attachments"))]
+        if options.bless {
+            environment.append(("SABLE_UPDATE_SNAPSHOTS", "1"))
+        }
+
+        if !executables.isEmpty {
+            environment.append(("SABLE_TEST_EXECUTABLES", executables.map { "\($0.name)=\(NativeBuild.fullPath($0.path))" }.joined(separator: "\n")))
+        }
+
+        guard let counters = result.coverage else {
+            return TestCommand.execute(executable, options, environment)
+        }
+
+        // Each test process appends its counts to one file, which is then read.
+        let counts = Path.join("\(Environment.temporaryDirectory)", "sable-coverage-\("\(UUID.random())".replacing("-", with: "")).txt")
+        defer {
+            _ = try? File.remove(counts)
+        }
+
+        environment.append(("SABLE_COVERAGE", counts))
+        let code = TestCommand.execute(executable, options, environment)
+        if !options.harnessArguments.contains("--list") {
+            TestCommand.report(options, directory, counters, Coverage.readCounts(counts))
+        }
+
+        return code
+    }
+
+    static fn execute(_ executable: String, _ options: TestOptions, _ environment: (String, String)[>..]) -> Int {
+        if TestRunner.handles(options.harnessArguments) {
+            return TestRunner.run(executable, options.harnessArguments, TestSettings(jobs: options.jobs, timeout: options.timeout, timeoutText: options.timeoutText, environment: environment))
+        }
+
+        do {
+            let status = try Thread.blockOn {
+                var command = Command(executable).arguments(options.harnessArguments)
+                for (name, value) in environment {
+                    command = command.environment(name, value)
                 }
-            } catch {
-                continue
+
+                return try await command.status()
+            }
+
+            return status.shellStatus
+        } catch {
+            BuildCommand.fail("sable: cannot run '\(executable)': \(error)")
+            return 1
+        }
+    }
+
+    /// The lines and branches of each measured file the tests ran: the
+    /// share of each, what never ran, and the LCOV file (and Cobertura's,
+    /// if asked). TestCommand.Report, WriteCoverage and Summarise.
+    static fn report(_ options: TestOptions, _ directory: String, _ counters: CoverageMap, _ counts: Dictionary<Int, Int>) {
+        let files = counters.lines(counts)
+        let branches = counters.branches(counts)
+        let lcov = options.lcov ?? Path.join(Path.join(Path.join(directory, "target"), "coverage"), "lcov.info")
+        _ = try? Directory.create(Path.directory(lcov), recursive: true)
+        _ = try? File.write(lcov, Coverage.lcov(files, branches))
+        if let cobertura = options.cobertura {
+            _ = try? Directory.create(Path.directory(cobertura), recursive: true)
+            _ = try? File.write(cobertura, CoberturaReport.write(directory, files, branches))
+        }
+
+        var output = StandardOutput()
+        let newline = Platform.newline
+        var total = 0
+        var hit = 0
+        for file in files {
+            total += file.lines.count
+            hit += file.lines.filter { $0.count > 0 }.count
+        }
+
+        var outcomes = 0
+        var happened = 0
+        for file in branches {
+            for decision in file.decisions {
+                outcomes += decision.outcomes.count
+                happened += decision.outcomes.filter { $0.count > 0 }.count
             }
         }
 
-        return false
+        let shown = (Path.relative(lcov, to: NativeBuild.fullPath(".")) ?? lcov)
+        output.write("\(newline)coverage: \(TestCommand.percent(hit, total)) of lines (\(hit) of \(total)), \(TestCommand.percent(happened, outcomes)) of branches (\(happened) of \(outcomes)); \(shown)\(newline)")
+        for file in files {
+            var ran = 0
+            var missed: Int[>..] = []
+            for (line, count) in file.lines {
+                if count > 0 {
+                    ran += 1
+                } else {
+                    missed.append(line)
+                }
+            }
+
+            let decisions = branches.first(where: { $0.file == file.file })?.decisions ?? []
+            var fileOutcomes = 0
+            var fileHappened = 0
+            for decision in decisions {
+                fileOutcomes += decision.outcomes.count
+                fileHappened += decision.outcomes.filter { $0.count > 0 }.count
+            }
+
+            let name = Path.isAbsolute(file.file) ? (Path.relative(file.file, to: directory) ?? file.file) : file.file
+            let notRun = missed.isEmpty ? "" : ", not run: \(TestCommand.ranges(missed))"
+            output.write("  \(name): \(TestCommand.percent(ran, file.lines.count)) (\(ran) of \(file.lines.count))\(notRun); branches \(TestCommand.percent(fileHappened, fileOutcomes)) (\(fileHappened) of \(fileOutcomes))\(newline)")
+            // A decision made but not every way.
+            for decision in decisions {
+                if decision.reached && !decision.missed.isEmpty {
+                    output.write("    \(decision.line):\(decision.column) '\(decision.kind)' never: \(decision.missed.joined(separator: ", "))\(newline)")
+                }
+            }
+        }
+    }
+
+    /// A share as .NET's "0.#" writes it, rounded half away from zero; 100%
+    /// of nothing.
+    static fn percent(_ part: Int, _ whole: Int) -> String {
+        if whole == 0 {
+            return "100%"
+        }
+
+        let tenths = (2 * part * 1000 + whole) / (2 * whole)
+        return tenths % 10 == 0 ? "\(tenths / 10)%" : "\(tenths / 10).\(tenths % 10)%"
+    }
+
+    /// Line numbers as runs: '3, 7-9, 12'. TestCommand.Ranges.
+    static fn ranges(_ lines: Int[>..]) -> String {
+        var parts: String[>..] = []
+        var i = 0
+        while i < lines.count {
+            let start = lines[i]
+            while i + 1 < lines.count && lines[i + 1] == lines[i] + 1 {
+                i += 1
+            }
+
+            parts.append(start == lines[i] ? "\(start)" : "\(start)-\(lines[i])")
+            i += 1
+        }
+
+        return parts.joined(separator: ", ")
+    }
+
+    /// A number with at most 'places' decimals, as .NET's "0.######" writes it.
+    static fn decimal(_ value: F64, _ places: Int) -> String {
+        var scale = 1
+        for _ in 0..<places {
+            scale *= 10
+        }
+
+        let scaled = Int.clamping(value * F64.converting(scale) + 0.5)
+        var fraction = scaled % scale
+        var digits = places
+        while digits > 0 && fraction % 10 == 0 {
+            fraction /= 10
+            digits -= 1
+        }
+
+        if digits == 0 {
+            return "\(scaled / scale)"
+        }
+
+        var text = "\(fraction)"
+        while text.count < digits {
+            text = "0" + text
+        }
+
+        return "\(scaled / scale).\(text)"
     }
 }

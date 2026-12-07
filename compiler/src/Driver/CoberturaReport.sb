@@ -1,0 +1,167 @@
+module Main
+
+// src/Sable.Driver/CoberturaReport.cs: a run's coverage as Cobertura's XML
+// ('sable test --cobertura'), which GitLab, Azure Pipelines and
+// ReportGenerator read: a package per directory, a class per file, its lines
+// with how often each ran and how many of its decisions' outcomes happened.
+// Written as .NET's XmlWriter writes it, indented by two spaces, by hand:
+// Sable.Serialize.Xml's XmlWriter declares 'UTF-8' where .NET writes
+// 'utf-8', and the two compilers' reports are held to be the same bytes.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.IO
+import Sable.Time
+
+struct CoberturaReport {
+    /// 'directory' is what the files' names are from.
+    static fn write(_ directory: String, _ files: CoverageLines[>..], _ branches: CoverageBranches[>..]) -> String {
+        var text = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        text += "<!DOCTYPE coverage SYSTEM \"http://cobertura.sourceforge.net/xml/coverage-04.dtd\">\n"
+        text += "<coverage\(CoberturaReport.counts(files, branches, totals: true)) version=\"1\" timestamp=\"\(UtcDateTime.now().secondsSinceEpoch)\">\n"
+        text += "  <sources>\n    <source>\(CoberturaReport.escape(directory, attribute: false))</source>\n  </sources>\n"
+
+        // A package per directory, by ordinal name; its files in the order given.
+        var packages: (name: String, files: CoverageLines[>..])[>..] = []
+        for file in files {
+            let name = CoberturaReport.directoryOf(CoberturaReport.name(file.file, directory))
+            if let at = packages.firstIndex(where: { $0.name == name }) {
+                packages[at].files.append(file)
+            } else {
+                packages.append((name: name, files: [file]))
+            }
+        }
+
+        packages.sort(by: { $0.name < $1.name })
+        if packages.isEmpty {
+            text += "  <packages />\n"
+        } else {
+            text += "  <packages>\n"
+            for group in packages {
+                text += "    <package name=\"\(CoberturaReport.escape(group.name, attribute: true))\"\(CoberturaReport.counts(group.files, branches)) complexity=\"0\">\n"
+                text += "      <classes>\n"
+                for file in group.files {
+                    let name = CoberturaReport.name(file.file, directory)
+                    let className = Path.withoutExtension(Path.fileName(name))
+                    text += "        <class name=\"\(CoberturaReport.escape(className, attribute: true))\" filename=\"\(CoberturaReport.escape(name, attribute: true))\"\(CoberturaReport.counts([file], branches)) complexity=\"0\">\n"
+                    text += "          <methods />\n"
+                    if file.lines.isEmpty {
+                        text += "          <lines />\n"
+                    } else {
+                        text += "          <lines>\n"
+                        let decisions = branches.first(where: { $0.file == file.file })?.decisions ?? []
+                        for (line, count) in file.lines {
+                            var outcomes = 0
+                            var happened = 0
+                            for decision in decisions {
+                                if decision.line == line {
+                                    outcomes += decision.outcomes.count
+                                    happened += decision.outcomes.filter { $0.count > 0 }.count
+                                }
+                            }
+
+                            text += "            <line number=\"\(line)\" hits=\"\(count)\" branch=\"\(outcomes > 0 ? "true" : "false")\""
+                            if outcomes > 0 {
+                                text += " condition-coverage=\"\(100 * happened / outcomes)% (\(happened)/\(outcomes))\""
+                            }
+
+                            text += " />\n"
+                        }
+
+                        text += "          </lines>\n"
+                    }
+
+                    text += "        </class>\n"
+                }
+
+                text += "      </classes>\n"
+                text += "    </package>\n"
+            }
+
+            text += "  </packages>\n"
+        }
+
+        text += "</coverage>"
+        return text
+    }
+
+    /// The rates of some files, and with 'totals' their counts.
+    static fn counts(_ files: CoverageLines[>..], _ branches: CoverageBranches[>..], totals: Bool = false) -> String {
+        var lines = 0
+        var ran = 0
+        var outcomes = 0
+        var happened = 0
+        for file in files {
+            lines += file.lines.count
+            ran += file.lines.filter { $0.count > 0 }.count
+            for decision in branches.first(where: { $0.file == file.file })?.decisions ?? [] {
+                outcomes += decision.outcomes.count
+                happened += decision.outcomes.filter { $0.count > 0 }.count
+            }
+        }
+
+        var text = " line-rate=\"\(CoberturaReport.rate(ran, lines))\" branch-rate=\"\(CoberturaReport.rate(happened, outcomes))\""
+        if totals {
+            text += " lines-covered=\"\(ran)\" lines-valid=\"\(lines)\" branches-covered=\"\(happened)\" branches-valid=\"\(outcomes)\" complexity=\"0\""
+        }
+
+        return text
+    }
+
+    /// A share as .NET's "0.####" writes it: at most four decimals, rounded
+    /// half away from zero; 1 for a share of nothing.
+    static fn rate(_ part: Int, _ whole: Int) -> String {
+        if whole == 0 {
+            return "1"
+        }
+
+        let scaled = (2 * part * 10000 + whole) / (2 * whole)
+        var fraction = scaled % 10000
+        if fraction == 0 {
+            return "\(scaled / 10000)"
+        }
+
+        var digits = 4
+        while fraction % 10 == 0 {
+            fraction /= 10
+            digits -= 1
+        }
+
+        var shown = "\(fraction)"
+        while shown.count < digits {
+            shown = "0" + shown
+        }
+
+        return "\(scaled / 10000).\(shown)"
+    }
+
+    static fn name(_ file: String, _ directory: String) -> String {
+        let named = Path.isAbsolute(file) ? (Path.relative(file, to: directory) ?? file) : file
+        return named.replacing("\\", with: "/")
+    }
+
+    static fn directoryOf(_ file: String) -> String {
+        let parts = file.split("/", maxSplits: Int.max, omittingEmpty: false).map { String($0) }
+        if parts.count < 2 {
+            return "."
+        }
+
+        var directory = parts[0]
+        for i in 1..<(parts.count - 1) {
+            directory += "/" + parts[i]
+        }
+
+        return directory
+    }
+
+    /// Text as XmlWriter escapes it: '&', '<' and '>', and in an attribute
+    /// '"' and the line breaks and tab too.
+    static fn escape(_ text: String, attribute: Bool) -> String {
+        var escaped = text.replacing("&", with: "&amp;").replacing("<", with: "&lt;").replacing(">", with: "&gt;")
+        if attribute {
+            escaped = escaped.replacing("\"", with: "&quot;").replacing("\n", with: "&#xA;").replacing("\r", with: "&#xD;").replacing("\t", with: "&#x9;")
+        }
+
+        return escaped
+    }
+}

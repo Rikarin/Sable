@@ -1,14 +1,389 @@
 module Compiler.SIL
 
-// src/Sable.SIL/Coverage.cs, its builtin's name alone: what the code
-// generator lowers.
+// src/Sable.SIL/Coverage.cs: line and branch coverage for 'sable test
+// --coverage', by counters in the code. Each block of a function from a
+// file being measured begins with 'coverage_hit(n)', as does each block
+// that stands for an outcome of one of its decisions (lowering marks them,
+// SilDecision). The runtime counts them and writes the counts out when the
+// program ends, to the file SABLE_COVERAGE names.
 //
-// TODO(#496): the rest of Coverage.cs (instrumenting a module with a
-// counter per block, its profile tables and the report's lines): no build
-// the port makes asks for coverage yet.
+// The C#'s sorted dictionaries are arrays here, kept in the order the C#
+// enumerates them in: files by ordinal name, lines by number.
+
+import Sable.Collections
+import Sable.IO
+
+/// One counter: a block of code, and the lines of its file it covers
+/// (none, for a branch's).
+public struct CoverageCounter {
+    public let file: String
+    public let lines: Int[>..]
+
+    public init(_ file: String, _ lines: Int[>..]) {
+        self.file = file
+        self.lines = lines
+    }
+}
+
+/// One outcome of a decision: its name, and the counters whose counts add
+/// up to how often it happened.
+public struct CoverageOutcome {
+    public let label: String
+    public let counters: Int[>..]
+
+    public init(_ label: String, _ counters: Int[>..]) {
+        self.label = label
+        self.counters = counters
+    }
+}
+
+/// A decision of the measured code, where it is written, and its outcomes.
+public struct CoverageDecision {
+    public let file: String
+    public let line: Int
+    public let column: Int
+    public let kind: String
+    public let outcomes: CoverageOutcome[>..]
+
+    public init(_ file: String, _ line: Int, _ column: Int, _ kind: String, _ outcomes: CoverageOutcome[>..]) {
+        self.file = file
+        self.line = line
+        self.column = column
+        self.kind = kind
+        self.outcomes = outcomes
+    }
+}
+
+/// A decision as a run took it: how many times each outcome happened.
+public struct CoverageBranch {
+    public let line: Int
+    public let column: Int
+    public let kind: String
+    public let outcomes: (label: String, count: Int)[>..]
+
+    public init(_ line: Int, _ column: Int, _ kind: String, _ outcomes: (label: String, count: Int)[>..]) {
+        self.line = line
+        self.column = column
+        self.kind = kind
+        self.outcomes = outcomes
+    }
+
+    /// Whether the decision was made at all: one of its outcomes happened.
+    public var reached: Bool => outcomes.contains(where: { $0.count > 0 })
+
+    /// The outcomes that never happened.
+    public var missed: String[>..] {
+        get {
+            var missed: String[>..] = []
+            for outcome in outcomes {
+                if outcome.count == 0 {
+                    missed.append(outcome.label)
+                }
+            }
+
+            return missed
+        }
+    }
+}
+
+/// How many times each line of a file ran, by line.
+public struct CoverageLines {
+    public let file: String
+    public var lines: (line: Int, count: Int)[>..]
+
+    public init(_ file: String, _ lines: (line: Int, count: Int)[>..]) {
+        self.file = file
+        self.lines = lines
+    }
+}
+
+/// A file's decisions as a run took them.
+public struct CoverageBranches {
+    public let file: String
+    public let decisions: CoverageBranch[>..]
+
+    public init(_ file: String, _ decisions: CoverageBranch[>..]) {
+        self.file = file
+        self.decisions = decisions
+    }
+}
+
+/// What Coverage.instrument put in a module: its counters, by number, and
+/// the decisions they count.
+public struct CoverageMap {
+    public let counters: CoverageCounter[>..]
+    public let decisions: CoverageDecision[>..]
+
+    public init(_ counters: CoverageCounter[>..], _ decisions: CoverageDecision[>..] = []) {
+        self.counters = counters
+        self.decisions = decisions
+    }
+
+    /// How many times each line of each file ran, from the counts a run
+    /// wrote: a line runs as often as the most-run block it is in, and a
+    /// line of code whose blocks never ran is there with 0. Files by
+    /// ordinal name, lines by number. CoverageMap.Lines.
+    public fn lines(_ counts: Dictionary<Int, Int>) -> CoverageLines[>..] {
+        var byFile: Dictionary<String, Dictionary<Int, Int>> = [:]
+        for id in 0..<counters.count {
+            let counter = counters[id]
+            if counter.lines.isEmpty {
+                continue
+            }
+
+            var byLine = byFile[counter.file] ?? [:]
+            let count = counts[id] ?? 0
+            for line in counter.lines {
+                let known = byLine[line] ?? 0
+                byLine[line] = known > count ? known : count
+            }
+
+            byFile[counter.file] = byLine
+        }
+
+        var files: CoverageLines[>..] = []
+        for (file, byLine) in byFile {
+            var lines: (line: Int, count: Int)[>..] = []
+            for (line, count) in byLine {
+                lines.append((line: line, count: count))
+            }
+
+            lines.sort(by: { $0.line < $1.line })
+            files.append(CoverageLines(file, lines))
+        }
+
+        files.sort(by: { $0.file < $1.file })
+        return files
+    }
+
+    /// Each file's decisions, in the order they are written, with how often
+    /// each outcome happened. A decision lowered more than once is one
+    /// decision of the source, its counts added up. CoverageMap.Branches.
+    public fn branches(_ counts: Dictionary<Int, Int>) -> CoverageBranches[>..] {
+        // By file, then by place and kind, each in the order first met.
+        var files: (file: String, groups: (line: Int, column: Int, kind: String, same: CoverageDecision[>..])[>..])[>..] = []
+        for decision in decisions {
+            var at = files.firstIndex(where: { $0.file == decision.file }) ?? -1
+            if at < 0 {
+                let empty: (line: Int, column: Int, kind: String, same: CoverageDecision[>..])[>..] = []
+                files.append((file: decision.file, groups: empty))
+                at = files.count - 1
+            }
+
+            if let group = files[at].groups.firstIndex(where: { $0.line == decision.line && $0.column == decision.column && $0.kind == decision.kind }) {
+                files[at].groups[group].same.append(decision)
+            } else {
+                files[at].groups.append((line: decision.line, column: decision.column, kind: decision.kind, same: [decision]))
+            }
+        }
+
+        var made: CoverageBranches[>..] = []
+        for (file, unordered) in files {
+            var groups = unordered
+            // Stable: those of one place keep the order they were met in.
+            var indexed: (index: Int, line: Int, column: Int)[>..] = []
+            for i in 0..<groups.count {
+                indexed.append((index: i, line: groups[i].line, column: groups[i].column))
+            }
+
+            indexed.sort(by: { a, b in
+                if a.line != b.line {
+                    return a.line < b.line
+                }
+
+                if a.column != b.column {
+                    return a.column < b.column
+                }
+
+                return a.index < b.index
+            })
+
+            var branches: CoverageBranch[>..] = []
+            for entry in indexed {
+                let group = groups[entry.index]
+                let first = group.same[0]
+                var outcomes: (label: String, count: Int)[>..] = []
+                for index in 0..<first.outcomes.count {
+                    var total = 0
+                    for decision in group.same {
+                        if index < decision.outcomes.count {
+                            for counter in decision.outcomes[index].counters {
+                                total += counts[counter] ?? 0
+                            }
+                        }
+                    }
+
+                    outcomes.append((label: first.outcomes[index].label, count: total))
+                }
+
+                branches.append(CoverageBranch(first.line, first.column, first.kind, outcomes))
+            }
+
+            groups = []
+            made.append(CoverageBranches(file, branches))
+        }
+
+        made.sort(by: { $0.file < $1.file })
+        return made
+    }
+}
 
 /// Line and branch coverage (docs/09): a counter at the start of each block.
 public struct Coverage {
     /// The builtin that counts a block.
     public static var builtin: String => "coverage_hit"
+
+    /// Puts a counter at the start of each block, and of each block
+    /// standing for a decision's outcome, of the functions whose file
+    /// 'measured' takes — but those '@derive' made. Coverage.Instrument.
+    public static fn instrument(_ silModule: SilModule, _ measured: (String) -> Bool) -> CoverageMap {
+        var counters: CoverageCounter[>..] = []
+        var decisions: CoverageDecision[>..] = []
+        for function in silModule.functions {
+            guard let file = function.sourceFile else {
+                continue
+            }
+
+            if !measured(file) || function.derived {
+                continue
+            }
+
+            for block in function.blocks {
+                var lines: Int[>..] = []
+                for instruction in block.instructions {
+                    if let at = instruction.location, instruction.inlinedSite == none, at.line > 0, !lines.contains(at.line) {
+                        lines.append(at.line)
+                    }
+                }
+
+                if lines.isEmpty {
+                    continue
+                }
+
+                lines.sort()
+                Coverage.count(block, counters.count, SilLocation(lines[0], 1))
+                counters.append(CoverageCounter(file, lines))
+            }
+
+            // An outcome's counter goes before its block's line counter:
+            // both count the same entries.
+            var byDecision: Int[>..][>..][>..] = []
+            for decision in function.decisions {
+                var byOutcome: Int[>..][>..] = []
+                for _ in decision.outcomes {
+                    byOutcome.append([])
+                }
+
+                byDecision.append(byOutcome)
+            }
+
+            for block in function.blocks {
+                guard let marked = block.outcome, let index = function.decisions.firstIndex(where: { $0 === marked.decision }) else {
+                    continue
+                }
+
+                Coverage.count(block, counters.count, marked.decision.at)
+                byDecision[index][marked.outcome].append(counters.count)
+                counters.append(CoverageCounter(file, []))
+            }
+
+            for index in 0..<function.decisions.count {
+                let decision = function.decisions[index]
+                var outcomes: CoverageOutcome[>..] = []
+                for i in 0..<decision.outcomes.count {
+                    outcomes.append(CoverageOutcome(decision.outcomes[i], byDecision[index][i]))
+                }
+
+                decisions.append(CoverageDecision(file, decision.at.line, decision.at.column, decision.kind, outcomes))
+            }
+        }
+
+        return CoverageMap(counters, decisions)
+    }
+
+    /// Starts a block with counter 'id'.
+    static fn count(_ block: SilBlock, _ id: Int, _ location: SilLocation) {
+        let number = IntegerLiteralInst(SilType.int, id)
+        number.block = block
+        number.location = location
+        let hit = BuiltinInst(Coverage.builtin, SilType.unit, [number])
+        hit.block = block
+        hit.location = location
+        block.instructions.insert(hit, at: 0)
+        block.instructions.insert(number, at: 0)
+    }
+
+    /// The counts written by every run of a program, each line 'counter
+    /// count', added together: several test processes append to one file.
+    /// Coverage.ReadCounts.
+    public static fn readCounts(_ path: String) -> Dictionary<Int, Int> {
+        var counts: Dictionary<Int, Int> = [:]
+        guard File.exists(path), let text = try? File.read(path) else {
+            return counts
+        }
+
+        for line in text.split(separator: '\n') {
+            var parts: String[>..] = []
+            for part in String(line).trimmedEnd().split(separator: ' ') {
+                if !part.isEmpty {
+                    parts.append(String(part))
+                }
+            }
+
+            if parts.count == 2, let id = parts[0].toInt(), let count = parts[1].toInt() {
+                counts[id] = (counts[id] ?? 0) + count
+            }
+        }
+
+        return counts
+    }
+
+    /// The lines and branches as LCOV writes them. Coverage.Lcov.
+    public static fn lcov(_ files: CoverageLines[>..], _ branches: CoverageBranches[>..]) -> String {
+        var text = ""
+        for file in files {
+            text += "SF:\(file.file)\n"
+            var hit = 0
+            for (line, count) in file.lines {
+                text += "DA:\(line),\(count)\n"
+                if count > 0 {
+                    hit += 1
+                }
+            }
+
+            text += "LF:\(file.lines.count)\n"
+            text += "LH:\(hit)\n"
+            if let found = branches.first(where: { $0.file == file.file }), !found.decisions.isEmpty {
+                var outcomes = 0
+                var happened = 0
+                var i = 0
+                while i < found.decisions.count {
+                    // The decisions of a line, numbered among themselves.
+                    let line = found.decisions[i].line
+                    var number = 0
+                    while i < found.decisions.count && found.decisions[i].line == line {
+                        let decision = found.decisions[i]
+                        for outcome in 0..<decision.outcomes.count {
+                            let count = decision.outcomes[outcome].count
+                            text += "BRDA:\(decision.line),\(number),\(outcome),\(decision.reached ? "\(count)" : "-")\n"
+                            outcomes += 1
+                            if count > 0 {
+                                happened += 1
+                            }
+                        }
+
+                        number += 1
+                        i += 1
+                    }
+                }
+
+                text += "BRF:\(outcomes)\n"
+                text += "BRH:\(happened)\n"
+            }
+
+            text += "end_of_record\n"
+        }
+
+        return text
+    }
 }

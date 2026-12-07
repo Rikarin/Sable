@@ -406,8 +406,7 @@ plugin host manifest) are ported, and give the C#'s text for the IR of
 `tests/programs/json`, on Windows and Linux; but no driver path reaches
 them yet: `--emit plugin`, `--plugin-host`, `--hot` and patches need
 separate units (`IncrementalBuild`) and `PluginManifest` (an interface's
-fingerprint), not ported. Not ported yet, marked `TODO(#496)`: the rest of
-`Coverage.cs`. `-O1` and above
+fingerprint), not ported. `-O1` and above
 are as Step 3 says. Building and linking are Step 5.
 The C# keeps each aggregate's layout in a weak table by the type object;
 the port keeps it by a serial each SilType has, for as long as the
@@ -629,12 +628,9 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
 - Packages: git dependencies (`GitSource`, refused); dependencies'
   generators (a dependency with any is refused), build scripts (a graph
   with one is refused), native libraries (`[lib] kind`, refused), lint
-  plugins (refused), the compiler's warnings of a package of only a
-  library; `sable check` (publishing type-checks the package's
-  library and binaries, without the lints, and refuses a package with
-  tests or benches), `test` (but for generator snapshots; publishing
-  refuses a package with tests unless `--no-verify`), `fix`, `install`
-  and `uninstall` (they build with the release profile); `sable
+  plugins (refused); running a package's tests before publishing
+  (refused unless `--no-verify`), `sable fix`, `install` and `uninstall`
+  (they build with the release profile); `sable
   login` reads the token without asking for it on a terminal; the
   registry server does not serialise its writes; the language server's
   projects (`LanguageProjects`); `ToolBuilder` (a package's `[tools]` are
@@ -778,6 +774,52 @@ capabilities announced are the C#'s, so an editor sees one server):
   on the branch this port was made on; a panic ends the server.
 - Related locations of a diagnostic are taken to be in its own file; the
   work done progress of loading; the warm-up compilation.
+
+### `sable check` and `sable test`
+
+`sable check` (`Driver/CheckCommand.sb`, `PipelineCheck.sb`,
+`Packages/PackageCheck.sb`) checks a file, a directory or the package, with
+the lints (`Symbols/Lint*.sb`) and the `sable explain` note;
+`Compilation.getAllDiagnosticsByFile` places each diagnostic in its file as
+the C# does, and a file of the library the program brings of its own stands
+in for the library's (`Library.brought`). `sable test` (`TestCommand.sb`,
+`TestHarness.sb`, `TestRunner.sb`, `DocExamples.sb`) builds the `@test`
+functions and, with `--doc`, the doc comments' examples into a harness,
+natively, and runs each test in a process of its own, so many at once;
+`--coverage`, `--cover`, `--lcov` and `--cobertura` (`SIL/Coverage.sb`,
+`CoberturaReport.sb`) count lines and branches.
+
+Where it stands, on Windows x86_64, against the C# driver:
+
+- `sable check` of each of the 110 files of `tests/negative`: the same
+  output, byte for byte, and exit status. Of `lib/Sable.Text`,
+  `Sable.Core`, `Sable.Collections`, `Sable.Serialize`, `Sable.IO`,
+  `Sable.Testing`, `tests/lib/Sable.Text` and `tests/lib/Sable.Collections`
+  as directories: the same (all clean). A package of a library, a binary
+  and a test file, checked clean (a warning) and with an error: the same.
+- `sable test` of `tests/lib/Sable.Text` (850 tests), `Sable.Collections`
+  and `--doc lib/Sable.Text` and `lib/Sable.Collections`: the same lines,
+  in the order the tests finished, and counts. `tests/lib/Sable.Core`
+  (2,422) and `--doc lib/Sable.Core` (493) fail 4 and 3 tests the C#'s
+  pass, all reading an attribute's arguments by reflection, which the
+  port does not keep yet (`userAttributesOf`, `CompilationAttributes.sb`).
+  The package's `sable test --doc`: the same.
+- `sable test tests/lib/Sable.Text --cover Sable.Text --cobertura`: the
+  summary, the LCOV file and Cobertura's XML the same, but for the
+  timestamp.
+
+Not ported yet, each marked `TODO(#496)` or refused saying so:
+`--json`, `--junit` and `--trx` (`TestEvents.cs`, `TestReport.cs`),
+`--target`, `--vectorize-report`, a workspace of several members,
+replaying what `sable fuzz` kept, the bench and fuzz
+harnesses (`sable bench`, `sable fuzz`), the checks' results kept in
+`target/check/` and a package's manifest lints. The
+library's bodies are taken to check cleanly (`Library.CheckFor`).
+
+A `tests/` directory has `lib/Sable.Core` (the tests'), so the port, which
+looks for the library from the current directory up, takes it for the
+library when run in `tests/` or below it; the comparisons ran from the
+repository's root and `examples/`.
 
 ## The library inside the compiler
 

@@ -1,0 +1,900 @@
+module Main
+
+// src/Sable.Driver/TestHarness.cs: a test build (docs/05 §5.1), the
+// program's files with an entry point the compiler writes in place of the
+// program's own: a table of the '@test' functions, handed to Sable.Testing's
+// 'runTests'. Its replays of the fuzz targets' saved inputs are
+// TestHarness.Fuzz.cs's WriteReplays, FuzzModules and FuzzThunk.
+//
+// TODO(#496): not ported: bench and fuzz harnesses (TestKind.Bench's thunks
+// are written, as Write writes them, but no 'sable bench' builds them; the
+// rest of TestHarness.Fuzz.cs); a harness for another target; '-g' (debug
+// information) and '--vectorize-report'; '@test' functions kept apart
+// ('apart'). Library.CheckFor is taken as Pipeline.libraryChecked says.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Diagnostics
+import Sable.Syntax
+import Sable.Text
+
+/// What a test build made: its SIL and IR, or why it stopped; the
+/// program's warnings, and the counters of a build measured for coverage.
+struct HarnessResult {
+    var silModule: SilModule? = none
+    var llvmIr: String? = none
+    var errors: String[>..] = []
+    var warnings: String[>..] = []
+    var coverage: CoverageMap? = none
+
+    var succeeded: Bool => errors.isEmpty && llvmIr != none
+}
+
+/// What a build measured for coverage counts: the program's own files
+/// 'measured' takes (never its tests'), and the standard library's files
+/// 'library' takes, by the names they are carried with.
+struct CoverageRequest {
+    let measured: (String) -> Bool
+    let library: ((String) -> Bool)?
+}
+
+struct TestHarness {
+    /// The module the entry point is written in.
+    static let harnessModule: String = "SableHarness"
+
+    static let entryName: String = "sableHarnessMain"
+
+    static let casesName: String = "sableHarnessCases"
+    static let runName: String = "sableHarnessRun"
+    static let lifetimesName: String = "sableHarnessLifetimes"
+    static let skipsName: String = "sableHarnessSkips"
+    static let makeName: String = "sableHarnessMake"
+
+    /// Compiles the files for the test harness, with doc examples as tests
+    /// if asked; 'documented' picks whose (every file's when none).
+    /// TestHarness.Compile.
+    static fn compile(_ trees: SourceFile[>..], docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none) -> HarnessResult {
+        var result = HarnessResult()
+        var program = trees
+        if docExamples {
+            var shown: SourceFile[>..] = []
+            for tree in program {
+                if documented == none || documented(tree.path) {
+                    shown.append(tree)
+                }
+            }
+
+            program.append(contentsOf: DocExamples.extract(shown))
+        }
+
+        let (expanded, reported, warned) = LibraryGenerators.expand(program)
+        result.warnings.append(contentsOf: warned)
+        if !reported.isEmpty {
+            result.errors = reported
+            return result
+        }
+
+        program = expanded
+
+        // Every test build has Sable.Testing, whether or not a file imports
+        // it. What the compiler writes is parsed as the program is.
+        let primary = program[0]
+        let options = TestHarness.harnessOptions(primary)
+        let testing = TestHarness.testingImport(primary)
+
+        // The standard library's bodies, once it is known to check cleanly,
+        // are neither checked again nor lowered beyond what the program
+        // reaches — unless its coverage is measured.
+        let wholeLibrary = coverage?.library != none
+        var alone = program
+        var importing = program
+        importing.append(testing)
+        alone.append(contentsOf: Library.forProgram(importing, primary.options))
+        let checkedAlone = Compilation(alone, primary.options)
+        result.warnings.append(contentsOf: Pipeline.warningsOf(checkedAlone, program))
+        let errors = TestHarness.errors(checkedAlone, primary, wholeLibrary ? none : Pipeline.libraryChecked(checkedAlone, program))
+        if !errors.isEmpty {
+            result.errors = errors
+            return result
+        }
+
+        let tests = checkedAlone.getTestFunctions(.Test)
+        // A test build replays the fuzz targets' saved inputs too.
+        let harness = TestHarness.write(tests, .Test, options, checkedAlone.getTestFunctions(.Fuzz))
+        var withHarness = program
+        withHarness.append(contentsOf: harness)
+        var files = withHarness
+        files.append(contentsOf: Library.forProgram(withHarness, primary.options))
+        let compilation = Compilation(files, primary.options)
+        let standard = wholeLibrary ? none : Pipeline.libraryChecked(compilation, withHarness)
+        let harnessErrors = TestHarness.errors(compilation, primary, standard)
+        if !harnessErrors.isEmpty {
+            result.errors = harnessErrors.map { "internal error: the \(TestHarness.harnessModule) harness did not compile:\n\($0)" }
+            return result
+        }
+
+        var entry: FunctionSymbol? = none
+        for node in harness[harness.count - 1].root.descendantNodes() {
+            if let function = FunctionDeclarationSyntax.cast(node), function.identifier.text == TestHarness.entryName {
+                entry = compilation.getDeclaredSymbol(node) as? FunctionSymbol
+                break
+            }
+        }
+
+        // Measured, the decisions are marked as they are lowered, for
+        // branch coverage.
+        let (silModule, lowering) = SilGen.lowerByFile(compilation, entryPoint: entry!, markDecisions: coverage != none, onDemand: standard)
+        result.silModule = silModule
+        if !lowering.isEmpty {
+            for (diagnostic, tree) in lowering {
+                if let file = tree {
+                    result.errors.append(LibraryGenerators.format(diagnostic, file))
+                } else {
+                    result.errors.append(TestHarness.format(diagnostic, primary))
+                }
+            }
+
+            return result
+        }
+
+        let problems = SilVerifier.verify(silModule)
+        if !problems.isEmpty {
+            result.errors = problems.map { "internal error: SIL verification failed: \($0)" }
+            return result
+        }
+
+        // Counted where the program's own code is, before any pass: the
+        // tests' files are not measured, nor the library's — unless the
+        // library's are what was asked for ('--cover').
+        if let wanted = coverage {
+            var own = Set<String>()
+            for tree in trees {
+                own.insert(tree.path)
+            }
+
+            var measuredFiles = Set<String>()
+            for file in own {
+                if wanted.measured(file) && !TestHarness.isTestFile(file) {
+                    measuredFiles.insert(file)
+                }
+            }
+
+            let library = wanted.library
+            let measured = { (file: String) -> Bool in
+                measuredFiles.contains(file) || (library != none && !own.contains(file) && library(file))
+            }
+
+            let map = Coverage.instrument(silModule, measured)
+            var counters = map.counters
+            counters.append(contentsOf: TestHarness.neverLowered(compilation, measured, map))
+            result.coverage = CoverageMap(counters, map.decisions)
+        }
+
+        do {
+            // Over what the harness can reach, as a build's.
+            SilPassManager.removeUnreachable(silModule)
+            try SilPassManager.run(silModule, SilPassManager.defaultPasses)
+        } catch {
+            result.errors = ["internal error: \(error)"]
+            return result
+        }
+
+        silModule.checkExclusivity = checkExclusivity
+        // With '-g', debug information for lldb, the files found from the
+        // directory the program's are in.
+        if let directory = debugDirectory {
+            result.llvmIr = LlvmEmitter.emitWithDebugInfo(silModule, directory, target: NativeTarget.host)
+        } else {
+            result.llvmIr = LlvmEmitter.emit(silModule, target: NativeTarget.host)
+        }
+
+        return result
+    }
+
+    /// What the harness's own files are parsed with: as the program's
+    /// first file is. TestHarness.HarnessOptions.
+    static fn harnessOptions(_ primary: SourceFile) -> ParseOptions {
+        let options = primary.options
+        return ParseOptions(targetOs: options.targetOs, targetArch: options.targetArch, symbols: options.symbols, minimumOs: options.minimumOs)
+    }
+
+    /// The file that gives every test build Sable.Testing, whether or not a
+    /// file of it imports it. TestHarness.TestingImport.
+    static fn testingImport(_ primary: SourceFile) -> SourceFile {
+        return SourceFile("<harness>", ParsedFile.parse("module \(TestHarness.harnessModule)\nimport Sable.Testing\n", TestHarness.harnessOptions(primary)))
+    }
+
+    /// The compilation's errors, each against its own file, the first
+    /// file's first; the library's bodies left out when 'standard' says.
+    /// TestHarness.Errors.
+    static fn errors(_ compilation: Compilation, _ primary: SourceFile, _ standard: ((SourceFile) -> Bool)?) -> String[>..] {
+        let all = compilation.getAllDiagnosticsByFile(Pipeline.bodiesOf(standard))
+        var found: (first: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
+        for (diagnostic, tree) in all {
+            if diagnostic.severity != .Error {
+                continue
+            }
+
+            var first = 1
+            if let file = tree, file === primary {
+                first = 0
+            }
+
+            found.append((first: first, start: diagnostic.span.start, index: found.count, diagnostic: diagnostic, tree: tree))
+        }
+
+        found.sort(by: { a, b in
+            if a.first != b.first {
+                return a.first < b.first
+            }
+
+            if a.start != b.start {
+                return a.start < b.start
+            }
+
+            return a.index < b.index
+        })
+
+        var errors: String[>..] = []
+        for error in found {
+            if let file = error.tree {
+                errors.append(LibraryGenerators.format(error.diagnostic, file))
+            } else {
+                errors.append(TestHarness.format(error.diagnostic, primary))
+            }
+        }
+
+        return errors
+    }
+
+    static fn format(_ diagnostic: SableDiagnostic, _ source: SourceFile) -> String {
+        if diagnostic.span.end <= source.length {
+            return LibraryGenerators.format(diagnostic, source)
+        }
+
+        return "error[\(diagnostic.id)] in the standard library: \(diagnostic.message)"
+    }
+
+    /// Counters, never counted, for the code of measured files that was not
+    /// lowered at all: a method of a generic type no test calls has no SIL
+    /// to put a counter in. A declaration with no counter on a line within
+    /// it contributes the first line of each of its statements (or of its
+    /// expression body). TestHarness.NeverLowered.
+    static fn neverLowered(_ compilation: Compilation, _ measured: (String) -> Bool, _ map: CoverageMap) -> CoverageCounter[>..] {
+        var lowered: Dictionary<String, Set<Int>> = [:]
+        for counter in map.counters {
+            var lines = lowered[counter.file] ?? Set<Int>()
+            for line in counter.lines {
+                lines.insert(line)
+            }
+
+            lowered[counter.file] = lines
+        }
+
+        var counters: CoverageCounter[>..] = []
+        for tree in compilation.syntaxTrees {
+            if !measured(tree.path) {
+                continue
+            }
+
+            let text = SourceText(tree.parsed.text)
+            let ran = lowered[tree.path] ?? Set<Int>()
+            for declaration in tree.root.descendantNodes() {
+                var body: SyntaxNode? = none
+                if let function = FunctionDeclarationSyntax.cast(declaration) {
+                    body = function.body?.node ?? function.expressionBody?.node
+                } else if let initializer = InitDeclarationSyntax.cast(declaration) {
+                    body = initializer.body?.node
+                } else if let deinitializer = DeinitDeclarationSyntax.cast(declaration) {
+                    body = deinitializer.body?.node
+                } else if let op = OperatorDeclarationSyntax.cast(declaration) {
+                    body = op.body?.node ?? op.expressionBody?.node
+                } else if let accessor = AccessorSyntax.cast(declaration) {
+                    body = accessor.body?.node ?? accessor.expressionBody?.node
+                } else if let subscripted = SubscriptDeclarationSyntax.cast(declaration) {
+                    body = subscripted.expressionBody?.node
+                }
+
+                // A function inside another's body is that one's code.
+                guard let code = body else {
+                    continue
+                }
+
+                if TestHarness.insideABody(declaration) {
+                    continue
+                }
+
+                let first = SilGen.linePosition(text, declaration.span.start).line
+                let last = SilGen.linePosition(text, declaration.span.end).line
+                if ran.contains(where: { $0 >= first && $0 <= last }) {
+                    continue
+                }
+
+                var lines: Int[>..] = []
+                if BlockSyntax.cast(code) != none {
+                    for node in code.descendantNodes() {
+                        if StatementSyntax.cast(node) != none && BlockSyntax.cast(node) == none {
+                            let line = SilGen.linePosition(text, node.span.start).line
+                            if !lines.contains(line) {
+                                lines.append(line)
+                            }
+                        }
+                    }
+
+                    lines.sort()
+                } else {
+                    lines.append(SilGen.linePosition(text, code.span.start).line)
+                }
+
+                if !lines.isEmpty {
+                    counters.append(CoverageCounter(tree.path, lines))
+                }
+            }
+        }
+
+        return counters
+    }
+
+    static fn insideABody(_ node: SyntaxNode) -> Bool {
+        var parent = node.parent
+        while let at = parent {
+            if BlockSyntax.cast(at) != none {
+                return true
+            }
+
+            parent = at.parent
+        }
+
+        return false
+    }
+
+    /// A file of a package's tests/ directory.
+    static fn isTestFile(_ path: String) -> Bool {
+        let parts = path.replacing("\\", with: "/").split(separator: '/')
+        for i in 0..<(parts.count - 1) {
+            if String(parts[i]) == "tests" {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn parse(_ text: String, _ name: String, _ options: ParseOptions) -> SourceFile {
+        return SourceFile(name, ParsedFile.parse(text, options))
+    }
+
+    /// The harness's files: one per module with tests, then the entry
+    /// point's. TestHarness.Write.
+    static fn write(_ tests: TestFunction[>..], _ kind: TestKind, _ options: ParseOptions, _ replayed: TestFunction[>..] = []) -> SourceFile[>..] {
+        var files: SourceFile[>..] = []
+        let main = TextBuilder()
+        main.append("module \(TestHarness.harnessModule)\n\nimport Sable.Testing\n")
+
+        // The tests by module, in the order each module first comes.
+        var modules: (name: String, tests: TestFunction[>..])[>..] = []
+        for test in tests {
+            if let at = modules.firstIndex(where: { $0.name == test.moduleName }) {
+                modules[at].tests.append(test)
+            } else {
+                modules.append((name: test.moduleName, tests: [test]))
+            }
+        }
+
+        for m in 0..<modules.count {
+            let named = modules[m]
+            let list = "sableHarnessList\(m)"
+            let thunks = TextBuilder()
+            var closure = "async (FixtureScope) throws -> Void"
+            if kind == .Bench {
+                // Each is run with a Bencher: given it, if it takes one, or
+                // timed whole by it, if not.
+                thunks.append("module \(named.name)\n\nimport Sable.Testing\n\n")
+                closure = "async (Bencher) -> Void"
+            } else {
+                // A test's closure is async, so an async test can be awaited,
+                // and is given the fixtures there are.
+                thunks.append("module \(named.name)\n\nimport Sable.Testing.{ FixtureScope }\n\n")
+            }
+
+            thunks.append("// Written by the compiler for '\(kind == .Test ? "sable test" : "sable bench")'.\npublic fn \(list)() -> (\(closure))[>..] {\n    return [\n")
+            for test in named.tests {
+                thunks.append("        \(TestHarness.thunk(test)),\n")
+            }
+
+            thunks.append("    ]\n}\n")
+            files.append(TestHarness.parse(thunks.build(), "<harness:\(named.name)>", options))
+            main.append("import \(named.name).{ \(list) }\n")
+
+            // What is written with a test's own names is in a file with its
+            // imports.
+            for i in 0..<named.tests.count {
+                let test = named.tests[i]
+                if !TestHarness.needsFile(test) {
+                    continue
+                }
+
+                let suffix = TestHarness.suffix(m, i)
+                files.append(TestHarness.parse(TestHarness.writeTest(test, suffix), "<harness:\(test.qualifiedName)>", options))
+                if !test.arguments.isEmpty {
+                    main.append("import \(named.name).{ \(TestHarness.casesName)\(suffix) }\n")
+                }
+
+                if !test.fixtures.isEmpty && test.arguments.isEmpty {
+                    main.append("import \(named.name).{ \(TestHarness.runName)\(suffix) }\n")
+                }
+
+                if !test.fixtures.isEmpty || (test.suite?.parameters.count ?? 0) > 0 {
+                    main.append("import \(named.name).{ \(TestHarness.lifetimesName)\(suffix) }\n")
+                }
+
+                if TestHarness.hasCondition(test) {
+                    main.append("import \(named.name).{ \(TestHarness.skipsName)\(suffix) }\n")
+                }
+            }
+        }
+
+        // How each suite is made, and each fixture that is made from others.
+        var written = Set<String>()
+        if kind == .Test {
+            var makings: TestMaking[>..] = []
+            for test in tests {
+                for fixture in test.fixtures {
+                    makings.append(fixture.making)
+                }
+
+                if let suite = test.suite {
+                    makings.append(suite)
+                }
+            }
+
+            for making in makings {
+                let isSuite = tests.contains(where: { $0.suite != none && $0.suite!.type === making.type })
+                TestHarness.writeMaking(making, isSuite, &written, &files, options)
+            }
+        }
+
+        let (replayImports, replays) = TestHarness.writeReplays(replayed, &files, options)
+        main.append(replayImports)
+        let caseType = kind == .Test ? "TestCase" : "BenchCase"
+        let run = kind == .Test ? "runTests" : "runBenchmarks"
+        // The entry point is async: 'runTests' and 'runBenchmarks' await each one.
+        main.append("\n@main\nasync fn \(TestHarness.entryName)() -> Int {\n    var all: \(caseType)[>..] = []\n")
+        for m in 0..<modules.count {
+            main.append("    let list\(m) = sableHarnessList\(m)()\n")
+            for i in 0..<modules[m].tests.count {
+                let test = modules[m].tests[i]
+                let suffix = TestHarness.suffix(m, i)
+                if kind == .Test {
+                    let runWith = !test.fixtures.isEmpty && test.arguments.isEmpty ? TestHarness.runName + suffix : "list\(m)[\(i)]"
+                    main.append("    if wantsTest(\(TestHarness.quote(test.qualifiedName))) {\n        all.append(TestCase(\(TestHarness.describeCase(test, runWith, suffix))))\n    }\n")
+                } else {
+                    let cases = test.arguments.isEmpty ? "none" : TestHarness.casesName + suffix
+                    let tags = test.tags.map { TestHarness.quote($0) }.joined(separator: ", ")
+                    main.append("    all.append(\(caseType) { name: \(TestHarness.quote(test.qualifiedName)), location: \(TestHarness.quote(test.location)), run: list\(m)[\(i)], tags: [\(tags)], cases: \(cases) })\n")
+                }
+            }
+        }
+
+        main.append(replays)
+        main.append("    return await \(run)(all)\n}\n")
+        files.append(TestHarness.parse(main.build(), "<harness>", options))
+        return files
+    }
+
+    static fn suffix(_ named: Int, _ test: Int) -> String => "\(named)_\(test)"
+
+    static fn hasCondition(_ test: TestFunction) -> Bool => test.skips.contains(where: { $0.condition != none })
+
+    static fn needsFile(_ test: TestFunction) -> Bool {
+        return !test.arguments.isEmpty || (test.kind == .Test && (!test.fixtures.isEmpty || TestHarness.hasCondition(test) || (test.suite?.parameters.count ?? 0) > 0))
+    }
+
+    /// A test as the entry point lists it. TestHarness.Case.
+    static fn describeCase(_ test: TestFunction, _ run: String, _ suffix: String) -> String {
+        let text = TextBuilder()
+        text.append("name: \(TestHarness.quote(test.qualifiedName)), location: \(TestHarness.quote(test.location)), run: \(run)")
+        if let trap = test.expectedTrap {
+            text.append(", traps: \(TestHarness.quote(trap))")
+        }
+
+        if !test.tags.isEmpty {
+            text.append(", tags: [\(test.tags.map { TestHarness.quote($0) }.joined(separator: ", "))]")
+        }
+
+        if let timeout = test.timeout {
+            // TimeSpan.FromSeconds's ticks, as nanoseconds.
+            text.append(", timeLimit: \(Int.clamping(timeout * 10_000_000.0) * 100)")
+        }
+
+        if !test.arguments.isEmpty {
+            text.append(", cases: \(TestHarness.casesName)\(suffix)")
+        }
+
+        text.append(", suite: \(TestHarness.quote(test.suiteName))")
+        if !test.collection.isEmpty {
+            text.append(", collection: \(TestHarness.quote(test.collection))")
+        }
+
+        if test.isSerialized {
+            text.append(", isSerialized: true")
+        }
+
+        if test.isExplicit {
+            text.append(", isExplicit: true")
+        }
+
+        if test.retries > 0 {
+            text.append(", retries: \(test.retries)")
+        }
+
+        let skips = test.skips
+        if !skips.isEmpty {
+            text.append(", skips: ")
+            text.append(TestHarness.hasCondition(test) ? TestHarness.skipsName + suffix : "{ \(TestHarness.quote(skips[0].reason)) }")
+        }
+
+        if !test.fixtures.isEmpty || (test.suite?.parameters.count ?? 0) > 0 {
+            text.append(", fixtures: \(TestHarness.lifetimesName)\(suffix)")
+        }
+
+        return text.build()
+    }
+
+    /// The expression that gives a fixture. TestHarness.Give.
+    static fn give(_ fixture: TestFixture) -> String {
+        if !fixture.making.parameters.isEmpty {
+            return "try await \(fixture.written).\(TestHarness.makeName)(scope)"
+        }
+
+        return "try await scope.fixture(\(fixture.written).self, named: \(TestHarness.quote(fixture.making.qualifiedName)), { (scope: FixtureScope) in \(TestHarness.make(fixture.making, fixture.written)) })"
+    }
+
+    /// A call of the initialiser, with its fixtures given. TestHarness.Make.
+    static fn make(_ making: TestMaking, _ type: String) -> String {
+        let tries = making.isThrowing || !making.parameters.isEmpty ? "try " : ""
+        let awaits = making.isAsync || !making.parameters.isEmpty ? "await " : ""
+        return "\(tries)\(awaits)\(type)(\(TestHarness.passed(making.parameters)))"
+    }
+
+    static fn passed(_ fixtures: TestFixture[>..]) -> String {
+        var parts: String[>..] = []
+        for fixture in fixtures {
+            let label = fixture.label != none ? "\(fixture.label!): " : ""
+            parts.append("\(label)\(TestHarness.give(fixture))")
+        }
+
+        return parts.joined(separator: ", ")
+    }
+
+    /// A body that says how long each of the fixtures lives. TestHarness.Lifetimes.
+    static fn lifetimes(_ own: String?, _ fixtures: TestFixture[>..]) -> String {
+        let body = TextBuilder()
+        body.append("    var all: FixtureLifetime[>..] = \(own ?? "[]")\n")
+        for fixture in fixtures {
+            if !fixture.making.parameters.isEmpty {
+                body.append("    all.append(contentsOf: \(fixture.written).\(TestHarness.lifetimesName)())\n")
+            } else {
+                body.append("    all.append(\(fixture.written).lifetime)\n")
+            }
+        }
+
+        body.append("    return all\n")
+        return body.build()
+    }
+
+    /// The file that makes a suite, or a fixture, from the fixtures its
+    /// initialiser takes. TestHarness.WriteMaking.
+    static fn writeMaking(_ making: TestMaking, _ isSuite: Bool, _ written: inout Set<String>, _ files: inout SourceFile[>..], _ options: ParseOptions) {
+        for parameter in making.parameters {
+            TestHarness.writeMaking(parameter.making, false, &written, &files, options)
+        }
+
+        guard let tree = making.tree else {
+            return
+        }
+
+        if !isSuite && making.parameters.isEmpty {
+            return
+        }
+
+        if written.contains(making.qualifiedName) {
+            return
+        }
+
+        written.insert(making.qualifiedName)
+        let access = making.isPublic ? "public " : ""
+        let made = isSuite ? TestHarness.make(making, making.path) : "try await scope.fixture(\(making.path).self, named: \(TestHarness.quote(making.qualifiedName)), { (scope: FixtureScope) in \(TestHarness.make(making, making.path)) })"
+        let lifetimes = TestHarness.lifetimes(isSuite ? none : "[\(making.path).lifetime]", making.parameters)
+        let members = "    \(access)static async fn \(TestHarness.makeName)(_ scope: FixtureScope) throws -> \(making.path) {\n        return \(made)\n    }\n\n    \(access)static fn \(TestHarness.lifetimesName)() -> FixtureLifetime[>..] {\n    \(lifetimes)\n    }\n"
+        let text = "\(TestHarness.header(making.moduleName, tree))import Sable.Testing.{ FixtureScope, FixtureLifetime, Fixture }\n\nextension \(making.path) {\n\(members)}\n"
+        files.append(TestHarness.parse(text, "<harness:\(making.qualifiedName)>", options))
+    }
+
+    /// The module, and the imports of the file. TestHarness.Header.
+    static fn header(_ named: String, _ tree: SourceFile) -> String {
+        var imports: String[>..] = []
+        if let unit = CompilationUnitSyntax.cast(tree.root) {
+            for importing in unit.imports {
+                imports.append(importing.node.text.trimmed())
+            }
+        }
+
+        return "module \(named)\n\n\(imports.joined(separator: "\n"))\n"
+    }
+
+    /// What is written with a test's own names, in a file with the imports
+    /// of the one it is in. TestHarness.WriteTest.
+    static fn writeTest(_ test: TestFunction, _ suffix: String) -> String {
+        var type: String? = none
+        let segments = test.callPath.split(separator: '.')
+        if segments.count > 1 {
+            var parts: String[>..] = []
+            for i in 0..<(segments.count - 1) {
+                parts.append(String(segments[i]))
+            }
+
+            type = parts.joined(separator: ".")
+        }
+
+        var functions: (signature: String, name: String, pass: String, body: String)[>..] = []
+        if !test.arguments.isEmpty {
+            let arguments = test.kind == .Bench ? "BenchArguments" : "TestArguments"
+            functions.append((signature: "fn {0}() -> \(arguments)[>..]", name: TestHarness.casesName, pass: "()", body: TestHarness.writeCases(test)))
+        }
+
+        if !test.fixtures.isEmpty && test.arguments.isEmpty {
+            functions.append((signature: "async fn {0}(_ scope: FixtureScope) throws", name: TestHarness.runName, pass: "(scope)", body: "    \(TestHarness.call(test, TestHarness.passed(test.fixtures)))\n"))
+        }
+
+        if !test.fixtures.isEmpty || (test.suite?.parameters.count ?? 0) > 0 {
+            var own: String? = none
+            if let suite = test.suite, !suite.parameters.isEmpty {
+                own = "\(suite.path).\(TestHarness.lifetimesName)()"
+            }
+
+            functions.append((signature: "fn {0}() -> FixtureLifetime[>..]", name: TestHarness.lifetimesName, pass: "()", body: TestHarness.lifetimes(own, test.fixtures)))
+        }
+
+        if TestHarness.hasCondition(test) {
+            let body = TextBuilder()
+            for skip in test.skips {
+                let condition = skip.condition?.node.text.trimmed() ?? "true"
+                body.append("    if \(condition) {\n        return \(TestHarness.quote(skip.reason))\n    }\n")
+            }
+
+            body.append("    return none\n")
+            functions.append((signature: "fn {0}() -> String?", name: TestHarness.skipsName, pass: "()", body: body.build()))
+        }
+
+        let text = TextBuilder()
+        text.append(TestHarness.header(test.moduleName, test.tree))
+        if test.kind == .Bench {
+            text.append("import Sable.Testing.{ BenchArguments, Bencher, describeArgument }\n\n// Written by the compiler for 'sable bench'.\n")
+        } else {
+            text.append("import Sable.Testing.{ TestArguments, describeArgument, FixtureScope, FixtureLifetime, Fixture }\n\n// Written by the compiler for 'sable test'.\n")
+        }
+
+        for (signature, name, pass, body) in functions {
+            let function = signature.replacing("{0}", with: name + suffix)
+            if let owner = type {
+                var waits = ""
+                if signature.hasPrefix("async") {
+                    waits = "try await "
+                } else if signature.contains("->") {
+                    waits = "return "
+                }
+
+                text.append("public \(function) {\n    \(waits)\(owner).\(name)\(suffix)\(pass)\n}\n\nextension \(owner) {\n    static \(function) {\n\(body)    }\n}\n")
+            } else {
+                text.append("public \(function) {\n\(body)}\n")
+            }
+        }
+
+        return text.build()
+    }
+
+    /// The body that gives a '@test(arguments:)' test's cases. TestHarness.WriteCases.
+    static fn writeCases(_ test: TestFunction) -> String {
+        let parameters = test.argumentParameters
+        let type = test.kind == .Bench ? "BenchArguments" : "TestArguments"
+        var types: String[>..] = []
+        let written = test.syntax.parameters.parameters
+        let skip = test.takesBencher ? 1 : 0
+        var at = skip
+        while at < written.count && types.count < parameters.count {
+            types.append(written[at].type.node.text.trimmed())
+            at += 1
+        }
+
+        let arrays = test.arguments.map { $0.node.text.trimmed() }
+        var values: String[>..] = []
+        for i in 0..<parameters.count {
+            values.append("sableValue\(i)")
+        }
+
+        let body = TextBuilder()
+        body.append("    var sableCases: \(type)[>..] = []\n")
+        if arrays.count == 1 && parameters.count > 1 {
+            body.append("    let sableValues: (\(types.joined(separator: ", ")))[>..] = \(arrays[0])\n    for (\(values.joined(separator: ", "))) in sableValues {\n")
+        } else {
+            for i in 0..<arrays.count {
+                body.append("    let sableValues\(i): (\(types[i]))[>..] = \(arrays[i])\n")
+            }
+
+            for i in 0..<arrays.count {
+                body.append("    for \(values[i]) in sableValues\(i) {\n")
+            }
+        }
+
+        var passing: String[>..] = []
+        for i in 0..<parameters.count {
+            let parameter = parameters[i]
+            if parameter.label == "_" {
+                passing.append(values[i])
+            } else {
+                passing.append("\(parameter.label ?? parameter.name): \(values[i])")
+            }
+        }
+
+        let fixtures = TestHarness.passed(test.fixtures)
+        if !fixtures.isEmpty {
+            passing.append(fixtures)
+        }
+
+        let call = passing.joined(separator: ", ")
+        let described = values.map { "\\(describeArgument(\($0)))" }.joined(separator: ", ")
+        let made = test.kind == .Bench ? TestHarness.benchThunk(test, call) : "(scope: FixtureScope) => { \(TestHarness.call(test, call)) }"
+        body.append("        sableCases.append(\(type)(\"\(described)\", \(made)))\n")
+        for _ in 0..<arrays.count {
+            body.append("    }\n")
+        }
+
+        body.append("    return sableCases\n")
+        return body.build()
+    }
+
+    /// The test called: of a suite made for it, for a method of one.
+    /// TestHarness.Call.
+    static fn call(_ test: TestFunction, _ arguments: String) -> String {
+        let call = "\(test.isThrowing ? "try " : "")\(TestHarness.awaits(test))"
+        guard let suite = test.suite else {
+            return "\(call)\(test.callPath)(\(arguments))"
+        }
+
+        return "var sableSuite = try await scope.suite(try await \(suite.path).\(TestHarness.makeName)(scope)); \(call)sableSuite.\(test.symbol.name)(\(arguments))"
+    }
+
+    /// The closure that runs one test from inside its module. TestHarness.Thunk.
+    static fn thunk(_ test: TestFunction) -> String {
+        if test.kind == .Test {
+            if !test.arguments.isEmpty || !test.fixtures.isEmpty {
+                return "(scope: FixtureScope) => { }"
+            }
+
+            return "(scope: FixtureScope) => { \(TestHarness.call(test, "")) }"
+        }
+
+        if !test.arguments.isEmpty {
+            return "(b: Bencher) => { }"
+        }
+
+        return TestHarness.benchThunk(test, "")
+    }
+
+    /// The closure that measures one benchmark. TestHarness.BenchThunk.
+    static fn benchThunk(_ test: TestFunction, _ arguments: String) -> String {
+        if test.takesBencher {
+            return "(sableBencher: Bencher) => { \(TestHarness.awaits(test))\(test.callPath)(\(TestHarness.bencherArgument(test))\(arguments.isEmpty ? "" : ", ")\(arguments)) }"
+        }
+
+        if test.isAsync {
+            return "(b: Bencher) => { await b.iterateAsync(() => { await \(test.callPath)(\(arguments)) }) }"
+        }
+
+        return "(b: Bencher) => { b.iterate(() => \(test.callPath)(\(arguments))) }"
+    }
+
+    static fn bencherArgument(_ test: TestFunction) -> String {
+        let first = test.symbol.parameters[0]
+        if first.label == "_" {
+            return "sableBencher"
+        }
+
+        return "\(first.label ?? first.name): sableBencher"
+    }
+
+    static fn awaits(_ test: TestFunction) -> String => test.isAsync ? "await " : ""
+
+    /// Text for inside a string literal: its quotes and backslashes escaped.
+    static fn escape(_ text: String) -> String {
+        return text.replacing("\\", with: "\\\\").replacing("\"", with: "\\\"").replacing("\n", with: "\\n").replacing("\t", with: "\\t")
+    }
+
+    static fn quote(_ text: String) -> String => "\"\(TestHarness.escape(text))\""
+
+    /// The fuzz targets' saved inputs, replayed as tests of their names:
+    /// the imports of the lists, and the statements that add the cases.
+    /// TestHarness.Fuzz.cs, WriteReplays.
+    static fn writeReplays(_ targets: TestFunction[>..], _ files: inout SourceFile[>..], _ options: ParseOptions) -> (String, String) {
+        let imports = TextBuilder()
+        let statements = TextBuilder()
+        // How long a target's saved failure, or its corpus, may take: 120 s.
+        let replayLimit = 120 * 1_000_000_000
+        for (list, named) in TestHarness.fuzzModules(targets, &files, options) {
+            imports.append("import \(named[0].target.moduleName).{ \(list) }\n")
+            for i in 0..<named.count {
+                let target = named[i].target
+                let name = TestHarness.quote(target.qualifiedName)
+                statements.append("    if wantsTest(\(name)) {\n        all.append(TestCase(name: \(name), location: \(TestHarness.quote(target.location)), run: { scope in }, tags: [\"fuzz\"], timeLimit: \(replayLimit), cases: () => fuzzReplays(\(name), \(list)()[\(i)]), suite: \(TestHarness.quote(target.moduleName))))\n    }\n")
+            }
+        }
+
+        return (imports.build(), statements.build())
+    }
+
+    /// For each module with targets, a file of it listing a closure per
+    /// target, and one per mutator. TestHarness.Fuzz.cs, FuzzModules.
+    static fn fuzzModules(_ targets: TestFunction[>..], _ files: inout SourceFile[>..], _ options: ParseOptions) -> (list: String, targets: (target: TestFunction, number: Int)[>..])[>..] {
+        var grouped: (name: String, targets: (target: TestFunction, number: Int)[>..])[>..] = []
+        for i in 0..<targets.count {
+            let target = targets[i]
+            if let at = grouped.firstIndex(where: { $0.name == target.moduleName }) {
+                grouped[at].targets.append((target: target, number: i))
+            } else {
+                grouped.append((name: target.moduleName, targets: [(target: target, number: i)]))
+            }
+        }
+
+        var modules: (list: String, targets: (target: TestFunction, number: Int)[>..])[>..] = []
+        for named in grouped {
+            let list = "sableHarnessFuzz\(modules.count)"
+            let thunks = TextBuilder()
+            thunks.append("module \(named.name)\n\nimport Sable.Testing.{ fuzzCall }\n\n// Written by the compiler for 'sable fuzz'.\npublic fn \(list)() -> ((U8[:]) -> Void)[>..] {\n    return [\n")
+            for (target, _) in named.targets {
+                thunks.append("        \(TestHarness.fuzzThunk(target)),\n")
+            }
+
+            thunks.append("    ]\n}\n")
+            var mutators: String[>..] = []
+            for (target, _) in named.targets {
+                if let mutator = target.mutator {
+                    mutators.append(mutator)
+                }
+            }
+
+            if !mutators.isEmpty {
+                thunks.append("\npublic fn \(list)Mutators() -> ((U8[:], U64) -> U8[>..])[>..] {\n    return [\n")
+                for mutator in mutators {
+                    thunks.append("        (input: U8[:], seed: U64) => \(mutator)(input, seed),\n")
+                }
+
+                thunks.append("    ]\n}\n")
+            }
+
+            files.append(TestHarness.parse(thunks.build(), "<harness:fuzz:\(named.name)>", options))
+            modules.append((list: list, targets: named.targets))
+        }
+
+        return modules
+    }
+
+    /// The closure that runs a target on an input. TestHarness.Fuzz.cs, FuzzThunk.
+    static fn fuzzThunk(_ target: TestFunction) -> String {
+        let name = TestHarness.escape(target.qualifiedName)
+        let parameters = target.symbol.parameters
+        if !target.takesBytes {
+            return "(data: U8[:]) => { fuzzCall(\"\(name)\", data, \(target.callPath)) }"
+        }
+
+        let data = parameters[0].label == "_" ? "data" : "\(parameters[0].label ?? parameters[0].name): data"
+        if target.isThrowing {
+            return "(data: U8[:]) => {\n            do { try \(target.callPath)(\(data)) } catch { fatalError(\"\(name) threw: \\(error)\") }\n        }"
+        }
+
+        return "(data: U8[:]) => { \(target.callPath)(\(data)) }"
+    }
+}

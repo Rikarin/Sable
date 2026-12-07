@@ -2,14 +2,10 @@ module Main
 
 // src/Sable.Driver/Packages/PackageOperations.cs: the package commands
 // that are not building: add, remove, update, publish, yank, vendor ('tree'
-// is PackageTree.sb's); and what 'sable publish' checks first, 'sable
-// check' of the package (PackageBuilder.Check).
+// is PackageTree.sb's). What 'sable publish' checks first is 'sable check'
+// of the package (PackageBuilder.check, PackageCheck.sb).
 //
 // TODO(#496): not ported:
-// - 'sable check' is the publish's only: the lints and their cache
-//   (Pipeline.CheckAndLint, ResultCache), and the tests' and benches'
-//   check (CheckTests): a package with files under 'tests/' or 'benches/'
-//   is refused, saying so;
 // - running the tests before publishing (PublishCommand's verify, which
 //   needs the test harness): a package with tests is refused unless
 //   '--no-verify' is given, saying so.
@@ -240,81 +236,6 @@ struct PackageOperations {
         return changes
     }
 
-    /// The files under a package's 'tests/' and 'benches/'.
-    static fn testFiles(_ directory: String) -> String[>..] {
-        var files: String[>..] = []
-        for name in ["tests", "benches"] {
-            let root = Path.join(directory, name)
-            if !Directory.exists(root) {
-                continue
-            }
-
-            do {
-                for try entry in try Directory.glob(root, "**/*.sb") {
-                    files.append(entry.path.string ?? "")
-                }
-            } catch { }
-        }
-
-        files.sort()
-        return files
-    }
-
-    /// 'sable check' of one member, as publishing runs it: type-checks
-    /// each of its targets. The exit code.
-    static fn check(_ workspace: Workspace, _ request: BuildRequest) throws(PackageError) -> Int {
-        let clock = Stopwatch(clock: MonotonicClock())
-        let graph = try PackageBuilder.resolve(workspace, request)
-        var failed = false
-        var reported: String[>..] = []
-        for member in try PackageBuilder.selected(workspace, request.packageName) {
-            let resolved = graph.packages[member.name]!
-            GlobalOptions.status("    Checking \(PackageBuilder.describe(resolved, workspace))")
-            if !PackageOperations.testFiles(member.directory).isEmpty {
-                throw PackageError("\(member.name) has tests or benches, which this compiler does not check yet (#496)")
-            }
-
-            let generated = PackageGenerators.run(graph, member.name, optimise: false)
-            PackageBuilder.report(generated.warnings)
-            if !generated.errors.isEmpty {
-                PackageBuilder.report(generated.errors)
-                reported.append(contentsOf: generated.errors)
-                failed = true
-                continue
-            }
-
-            var targets: BinTarget?[>..] = []
-            if !member.librarySources().isEmpty {
-                targets.append(none)
-            }
-
-            for bin in member.bins {
-                targets.append(bin)
-            }
-
-            for target in targets {
-                let trees = try PackageBuilder.program(graph, member.name, target, generated)
-                if trees.isEmpty {
-                    continue
-                }
-
-                let errors = PackageBuilder.diagnose(trees)
-                PackageBuilder.report(errors)
-                reported.append(contentsOf: errors)
-                failed = failed || !errors.isEmpty
-            }
-        }
-
-        DiagnosticDocs.writeHint(reported)
-        if failed {
-            Lines.error("error: could not check the package: it has errors")
-            return 1
-        }
-
-        GlobalOptions.status("    Finished checking in \(PackageBuilder.twoPlaces(clock.elapsed.totalMilliseconds))s")
-        return 0
-    }
-
     /// What 'sable publish' uploads: the package's files in a deterministic
     /// archive, and its index entry. Refuses a package that does not
     /// type-check, or whose dependencies the registry could not hold.
@@ -347,7 +268,7 @@ struct PackageOperations {
         }
 
         // It must type-check.
-        if try PackageOperations.check(workspace, BuildRequest(packageName: pkg.name)) != 0 {
+        if try PackageBuilder.check(workspace, BuildRequest(packageName: pkg.name)) != 0 {
             throw PackageError("\(pkg.name) has errors, so it cannot be published")
         }
 
@@ -519,7 +440,7 @@ struct PackageOperations {
     /// TODO(#496): the test harness is not ported: a package without tests
     /// passes, as the C#'s does; one with tests is refused.
     static fn test(_ pkg: LocalPackage) throws(PackageError) {
-        var hasTests = !PackageOperations.testFiles(pkg.directory).isEmpty
+        var hasTests = !PackageBuilder.testFiles(pkg).isEmpty
         for file in pkg.librarySources() {
             if Library.source(file).contains("@test") {
                 hasTests = true

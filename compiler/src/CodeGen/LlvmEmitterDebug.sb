@@ -102,12 +102,16 @@ extension LlvmEmitter {
 /// (Visual Studio, WinDbg, lldb) read, and ignores DWARF. The nodes are the
 /// same; LLVM writes them as the module's flag asks. 'optimised': whether
 /// the compile unit says it was optimised. 'sources': the files whose text
-/// the line table carries, by name.
+/// the line table carries, by name. 'gdbScripts': carry gdb's printers
+/// ('tools/gdb/sable_gdb.py') in the program's '.debug_gdb_scripts'
+/// section, where gdb finds them once it trusts the program's directory: an
+/// ELF program's.
 final class DebugInfo {
     let directory: String
     let codeView: Bool
     let optimised: Bool
     let sources: Dictionary<String, String>?
+    let gdbScripts: Bool
 
     var nodes: String[>..] = []
     var unique: Dictionary<String, String> = [:]
@@ -131,11 +135,16 @@ final class DebugInfo {
 
     var globals: String[>..] = []
 
-    init(_ directory: String, codeView: Bool = false, optimised: Bool = false, sources: Dictionary<String, String>? = none) {
+    /// Each '@inline_layout' struct's 'inlineValue', reserved before it is
+    /// described: an array of it may be in it.
+    var inlineValues: Dictionary<String, (node: String, bytes: Int)> = [:]
+
+    init(_ directory: String, codeView: Bool = false, optimised: Bool = false, sources: Dictionary<String, String>? = none, gdbScripts: Bool = false) {
         self.directory = directory
         self.codeView = codeView
         self.optimised = optimised
         self.sources = sources
+        self.gdbScripts = gdbScripts
     }
 
     /// A metadata node; identical bodies share one, unless it is distinct.
@@ -222,13 +231,18 @@ final class DebugInfo {
 
         // DWARF 5 can carry a file's text in the line table
         // (DW_LNCT_LLVM_source), where lldb reads it; CodeView has no
-        // place for it.
+        // place for it, and names the file written out instead.
         var source = ""
-        if !codeView, let texts = sources, let text = texts[fileName] {
-            source = ", source: \(DebugInfo.quote(text))"
+        var fileDirectory = directory
+        if let texts = sources, let text = texts[fileName] {
+            if !codeView {
+                source = ", source: \(DebugInfo.quote(text))"
+            } else if let written = LibrarySourceFiles.place(fileName, text) {
+                fileDirectory = written
+            }
         }
 
-        let made = node("!DIFile(filename: \(DebugInfo.quote(fileName)), directory: \(DebugInfo.quote(directory))\(source))")
+        let made = node("!DIFile(filename: \(DebugInfo.quote(fileName)), directory: \(DebugInfo.quote(fileDirectory))\(source))")
         files[fileName] = made
         if firstFile == none {
             firstFile = made
@@ -705,14 +719,22 @@ final class DebugInfo {
 
         // The block that holds its bytes (runtime/inline_layout.c), as
         // '$inline' — which the plugin shows as its fields — the fixed-size
-        // ones at the start of the bytes.
+        // ones at the start of the bytes, then the variable-size ones the
+        // plugin walks to ('inlineVarying').
         if let inline = type as? StructType, inline.isInline {
             let prefixBytes = InlineLayout.of(inline).prefixSize
             let header = member("$header", objectHeader, 16, 0, artificial: true)
             let length = member("length", int64, 8, 16)
             let capacity = member("capacity", int64, 8, 24)
             let fields = member("fields", inlineFields(inline), prefixBytes, 32)
-            let block = structure(DebugInfo.displayName(inline) + "$block", 32 + prefixBytes, [header, length, capacity, fields])
+            var blockMembers: String[>..] = [header, length, capacity, fields]
+            var blockBytes = 32 + prefixBytes
+            if let varying = inlineVarying(inline) {
+                blockMembers.append(member("$varying", varying.node, varying.bytes, blockBytes, artificial: true))
+                blockBytes += varying.bytes
+            }
+
+            let block = structure(DebugInfo.displayName(inline) + "$block", blockBytes, blockMembers)
             return typedef(DebugInfo.displayName(inline), structure(DebugInfo.displayName(inline) + "$inline", 8, [member("$block", pointer(block), 8, 0)]))
         }
 
@@ -850,14 +872,18 @@ final class DebugInfo {
             enumerators.append(node("!DIEnumerator(name: \(DebugInfo.quote(enumType.cases[i].name)), value: \(i))"))
         }
 
+        let (count, areaUnit) = LlvmEmitter.area(enumType)
+
+        // An enumeration that is the whole value is, in CodeView, named as
+        // the enum is: no typedef of a variable's type is kept there.
+        let tagName = DebugInfo.displayName(enumType) + (codeView && count == 0 ? "" : "$tag")
         let tag = node(
-            "!DICompositeType(tag: DW_TAG_enumeration_type, name: \(DebugInfo.quote(DebugInfo.displayName(enumType) + "$tag")), size: \(tagBits), "
+            "!DICompositeType(tag: DW_TAG_enumeration_type, name: \(DebugInfo.quote(tagName)), size: \(tagBits), "
             + "baseType: \(tagBase), "
             + "elements: !{\(enumerators.joined(separator: ", "))})"
         )
 
         // Nothing but cases: the enumeration is the whole value.
-        let (count, areaUnit) = LlvmEmitter.area(enumType)
         if count == 0 {
             return typedef(DebugInfo.displayName(enumType), tag)
         }
@@ -900,7 +926,7 @@ final class DebugInfo {
     /// InlineLayout packs them at, little-endian as the target is: scalars
     /// as themselves, a nested struct as its own fields, a relative
     /// reference as the signed offset it stores. A variable-size field has
-    /// no offset known here, and is left out.
+    /// no offset known here: it is in 'inlineVarying'.
     fn inlineFields(_ type: StructType) -> String {
         let layout = InlineLayout.of(type)
         var members: String[>..] = []
@@ -923,6 +949,93 @@ final class DebugInfo {
         }
 
         return structure(DebugInfo.displayName(type) + "$fields", layout.prefixSize, members)
+    }
+
+    /// An '@inline_layout' struct's variable-size fields, in the order they
+    /// are stored after the fixed ones: a union, named 'S$varying', with a
+    /// member for each, whose type says how to read it and walk past it
+    /// (runtime/inline_layout.c). None has an offset known here; the plugin
+    /// finds each where the one before it ends. None when every field is of
+    /// a fixed size.
+    ///
+    /// A member's type is a nested struct's 'inlineValue', or an array's
+    /// 'S.f$inline_bounded<w>' — its count in the w bytes first — or
+    /// 'S.f$inline_grow' — its count a LEB128 varint — whose one member,
+    /// 'elements', is of its element's type: a scalar, a fixed-size
+    /// struct's fields, or a variable-size struct's value. Each is named for
+    /// its field, so that a debugger merging types of one name merges no two
+    /// of them.
+    ///
+    /// Each is given a size, one element's, and the union is a member after
+    /// the fixed fields, as if it were that big: lldb reading a PDB leaves
+    /// out a member of no size, and makes members that overlap an anonymous
+    /// union.
+    fn inlineVarying(_ type: StructType) -> (node: String, bytes: Int)? {
+        var members: String[>..] = []
+        var largest = 0
+        for slot in InlineLayout.of(type).slots {
+            if slot.isFixed {
+                continue
+            }
+
+            let described = slot.kind == InlineLayout.structKind ? inlineValue(slot.layout!) : inlineArray(type, slot)
+            members.append(member(slot.name, described.node, described.bytes, 0))
+            largest = largest.max(other: described.bytes)
+        }
+
+        if members.isEmpty {
+            return none
+        }
+
+        return (node: structure(DebugInfo.displayName(type) + "$varying", largest, members, tag: "DW_TAG_union_type"), bytes: largest)
+    }
+
+    /// A variable-size field's inline array, as 'inlineVarying' describes
+    /// it, and the bytes it is said to take: one element's.
+    fn inlineArray(_ owner: StructType, _ slot: InlineLayout.Slot) -> (node: String, bytes: Int) {
+        let element = (slot.type as! InlineArrayType).element
+        var described: String? = none
+        var bytes = 1
+        if let nested = element as? StructType, nested.isInline, InlineLayout.of(nested).fixedSize == none {
+            let value = inlineValue(nested)
+            described = value.node
+            bytes = value.bytes
+        } else if let nested = element as? StructType, nested.isInline {
+            described = inlineFields(nested)
+            bytes = 1.max(other: InlineLayout.of(nested).prefixSize)
+        } else {
+            described = self.type(element)
+            bytes = InlineLayout.fixedSizeOf(element) ?? 1
+        }
+
+        let kind = slot.kind == InlineLayout.boundedKind ? "bounded\(slot.width)" : "grow"
+        return (node: structure("\(DebugInfo.displayName(owner)).\(slot.name)$inline_\(kind)", bytes, [member("elements", described, bytes, 0)]), bytes: bytes)
+    }
+
+    /// A variable-size '@inline_layout' struct where it is stored within
+    /// another's bytes: 'S$inline_value', its fixed fields and then its
+    /// 'inlineVarying' ones; and the bytes it is said to take, enough for
+    /// each of its members (never its size: the plugin walks its bytes).
+    fn inlineValue(_ type: StructType) -> (node: String, bytes: Int) {
+        let prefixBytes = InlineLayout.of(type).prefixSize
+        if let known = inlineValues[type.name] {
+            return known
+        }
+
+        // Within its own description — an array of it in it — it is said
+        // to take its fixed fields' bytes.
+        let value = reserve()
+        inlineValues[type.name] = (node: value, bytes: 1.max(other: prefixBytes))
+        var members: String[>..] = [member("fields", inlineFields(type), prefixBytes, 0)]
+        var bytes = 1.max(other: prefixBytes)
+        if let varying = inlineVarying(type) {
+            members.append(member("$varying", varying.node, varying.bytes, prefixBytes, artificial: true))
+            bytes = prefixBytes + varying.bytes
+        }
+
+        define(value, "!DICompositeType(tag: DW_TAG_structure_type, name: \(DebugInfo.quote(DebugInfo.displayName(type) + "$inline_value")), size: \(bytes * 8), elements: !{\(members.joined(separator: ", "))})")
+        inlineValues[type.name] = (node: value, bytes: bytes)
+        return (node: value, bytes: bytes)
     }
 
     fn subroutine(_ function: FunctionType) -> String {
@@ -1042,7 +1155,18 @@ final class DebugInfo {
         let expression = node("!DIGlobalVariableExpression(var: \(variable), expr: !DIExpression())")
         allGlobals.append(expression)
         output.append("\n@\"sable.debug.types\" = internal constant [\(kept.count + 1) x i64] zeroinitializer, !dbg \(expression)\n")
-        output.append("@llvm.used = appending global [1 x ptr] [ptr @\"sable.debug.types\"], section \"llvm.metadata\"\n")
+        if gdbScripts {
+            // gdb's inline script (SECTION_SCRIPT_ID_PYTHON_TEXT, 4): the
+            // line of its name, then its text, then a NUL; one copy in the
+            // program, however many of its units carry it.
+            var script = ("\u{04}sable_gdb.py\n" + NativeBuild.gdbPluginSource).utf8Bytes()
+            script.append(0)
+            output.append("$\"sable.debug.gdb_scripts\" = comdat any\n")
+            output.append("@\"sable.debug.gdb_scripts\" = linkonce_odr constant [\(script.count) x i8] c\"\(LlvmEmitter.escape(script))\", section \".debug_gdb_scripts\", comdat, align 1\n")
+            output.append("@llvm.used = appending global [2 x ptr] [ptr @\"sable.debug.types\", ptr @\"sable.debug.gdb_scripts\"], section \"llvm.metadata\"\n")
+        } else {
+            output.append("@llvm.used = appending global [1 x ptr] [ptr @\"sable.debug.types\"], section \"llvm.metadata\"\n")
+        }
 
         // The unit is C's: lldb 18 and Xcode 16's give a unit of a language
         // they do not know, as one of DWARF's user range would be, no type

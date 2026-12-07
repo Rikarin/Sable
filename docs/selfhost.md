@@ -416,7 +416,10 @@ Debug information (`LlvmEmitter.Debug.cs`, `LlvmEmitterDebug.sb`) is
 ported: `sable build <file> --emit llvm-ir -g` prints the IR with it, as
 the C# driver does (at `-O0` no SIL pass runs, so every local stays in its
 slot), CodeView on Windows and DWARF 5 elsewhere; `tools/selfhost/compare.py
-ir-debug` holds it to the C#'s.
+ir-debug` holds it to the C#'s. With it: gdb's printers in a Linux
+program's `.debug_gdb_scripts`, the library's files written out for a PDB
+to name (`LibrarySourceFiles.sb`), and an `@inline_layout` struct's
+variable-size fields; and `sable debug --gdb` and `--lldbinit`.
 
 A plugin unit's imports (`LlvmEmitterPlugins.sb`) and the host object of
 its symbols (`NativeBuildPlugins.sb`, linked when the options carry a

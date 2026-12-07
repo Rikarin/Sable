@@ -6,8 +6,10 @@ module Main
 // a list its elements, a union its case. Given a file, just that file with
 // '-g'.
 //
-// lldb is '$LLDB' when it is set, otherwise 'lldb' on the path. '--batch'
-// and '-o' are handed to it, for scripts and tests:
+// lldb is '$LLDB' when it is set, otherwise 'lldb' on the path; with
+// '--gdb', gdb ('$GDB', else 'gdb'), which loads its printers from the
+// program's '.debug_gdb_scripts' section once told to trust the program.
+// '--batch' and '-o' are handed to it, for scripts and tests:
 // 'sable debug x.sb --batch -o "b x.sb:3" -o run -o "frame variable"'.
 //
 // TODO(#496): not ported: the warnings of a file's compile, which the
@@ -33,22 +35,40 @@ struct DebugCommand {
         }
     }
 
-    static fn run(_ arguments: String[>..]) -> Int {
-        if arguments.count == 2 && arguments[0] == "--write-plugin" {
-            let pluginPath = arguments[1]
-            _ = try? Directory.create(Path.directory(NativeBuild.fullPath(pluginPath)), recursive: true)
-            do {
-                try File.write(pluginPath, NativeBuild.lldbPluginSource)
-            } catch {
-                Lines.error("sable: cannot write \(pluginPath): \(error)")
-                return 1
+    static var gdbPath: String {
+        get {
+            if let gdb = Environment.variable("GDB"), !gdb.isEmpty {
+                return gdb
             }
 
+            return "gdb"
+        }
+    }
+
+    static fn run(_ arguments: String[>..]) -> Int {
+        let writePlugin = arguments.count == 2 && arguments[0] == "--write-plugin"
+            || arguments.count == 3 && arguments[0] == "--write-plugin" && arguments[2] == "--gdb"
+            || arguments.count == 3 && arguments[0] == "--gdb" && arguments[1] == "--write-plugin"
+        if writePlugin {
+            let gdbFirst = arguments[0] == "--gdb"
+            return DebugCommand.writePlugin(arguments[gdbFirst ? 2 : 1], arguments.count == 3 ? NativeBuild.gdbPluginSource : NativeBuild.lldbPluginSource)
+        }
+
+        if arguments.count == 1 && arguments[0] == "--lldbinit" {
+            // Written again each time, so that the line keeps loading this compiler's plugin.
+            let kept = Path.join(Path.join(NativeBuild.sableHome, "lldb"), "sable_lldb.py")
+            let written = DebugCommand.writePlugin(kept, NativeBuild.lldbPluginSource)
+            if written != 0 {
+                return written
+            }
+
+            Lines.out("command script import \"\(kept)\"")
             return 0
         }
 
         var input: String? = none
         var batch = false
+        var gdb = false
         var commands: String[>..] = []
         var programArguments: String[>..] = []
         var packageOptions: String[>..] = []
@@ -67,6 +87,8 @@ struct DebugCommand {
 
             if argument == "--batch" {
                 batch = true
+            } else if argument == "--gdb" {
+                gdb = true
             } else if argument == "-o" && i + 1 < arguments.count {
                 i += 1
                 commands.append(arguments[i])
@@ -110,7 +132,7 @@ struct DebugCommand {
                 return built
             }
 
-            return DebugCommand.launch(program, batch, commands, programArguments)
+            return DebugCommand.launch(program, gdb, batch, commands, programArguments)
         }
 
         if !packageOptions.isEmpty {
@@ -155,7 +177,7 @@ struct DebugCommand {
             return 1
         }
 
-        return DebugCommand.launch(executable, batch, commands, programArguments)
+        return DebugCommand.launch(executable, gdb, batch, commands, programArguments)
     }
 
     /// The one binary the request names, built: none when the build
@@ -219,8 +241,25 @@ struct DebugCommand {
         return arguments
     }
 
-    /// Starts lldb on 'executable' with the formatters, and waits for it.
-    static fn launch(_ executable: String, _ batch: Bool, _ commands: String[>..], _ programArguments: String[>..]) -> Int {
+    /// Writes a plugin to 'path', making its directory: 0, or 1 having said why not.
+    static fn writePlugin(_ path: String, _ text: String) -> Int {
+        _ = try? Directory.create(Path.directory(NativeBuild.fullPath(path)), recursive: true)
+        do {
+            try File.write(path, text)
+        } catch {
+            Lines.error("sable: cannot write \(path): \(error)")
+            return 1
+        }
+
+        return 0
+    }
+
+    /// Starts lldb, or gdb, on 'executable' with the formatters, and waits for it.
+    static fn launch(_ executable: String, _ gdb: Bool, _ batch: Bool, _ commands: String[>..], _ programArguments: String[>..]) -> Int {
+        if gdb {
+            return DebugCommand.launchGdb(executable, batch, commands, programArguments)
+        }
+
         guard let directory = try? Temp.directory(startingWith: "sable-debug-plugin-") else {
             Lines.error("sable: cannot make a temporary directory")
             return 1
@@ -242,6 +281,44 @@ struct DebugCommand {
             return status.shellStatus
         } catch {
             Lines.error("sable: cannot run '\(lldb)'; install lldb or set LLDB to it")
+            return 1
+        }
+    }
+
+    /// The arguments gdb is started with: told to trust the program, so that
+    /// it loads the printers its '.debug_gdb_scripts' section carries, the
+    /// commands, then the program and its arguments.
+    static fn gdbArguments(_ executable: String, _ batch: Bool, _ commands: String[>..], _ programArguments: String[>..]) -> String[>..] {
+        var arguments: String[>..] = []
+        if batch {
+            arguments.append("-batch")
+        }
+
+        arguments.append("-iex")
+        arguments.append("add-auto-load-safe-path \(NativeBuild.fullPath(executable))")
+        for command in commands {
+            arguments.append("-ex")
+            arguments.append(command)
+        }
+
+        arguments.append("--args")
+        arguments.append(executable)
+        arguments.append(contentsOf: programArguments)
+        return arguments
+    }
+
+    /// Starts gdb on 'executable', trusting it, and waits for it.
+    static fn launchGdb(_ executable: String, _ batch: Bool, _ commands: String[>..], _ programArguments: String[>..]) -> Int {
+        let gdb = DebugCommand.gdbPath
+        let command = Command(gdb).arguments(DebugCommand.gdbArguments(executable, batch, commands, programArguments))
+        do {
+            let status = try Thread.blockOn {
+                try await command.status()
+            }
+
+            return status.shellStatus
+        } catch {
+            Lines.error("sable: cannot run '\(gdb)'; install gdb or set GDB to it")
             return 1
         }
     }

@@ -24,9 +24,14 @@ import Sable.Text
 /// Worked out from the function as written, so that what is folded into a
 /// later instruction or written in an edge block of its own is where it is
 /// used. A slot's uses are the lines naming it or an address made from it
-/// (a 'getelementptr', or what a call that was given it returns). One whose
-/// address goes anywhere else — is stored, passed through a 'phi', made an
-/// integer — gets no markers: it stays live throughout, as before.
+/// (a 'getelementptr', or what a call that was given it returns, or what is
+/// loaded from a slot it is written to whole when that slot is only loaded
+/// from and written to: an object in the frame that a variable holds). One
+/// whose address goes anywhere else — is stored elsewhere, passed through a
+/// 'phi', made an integer — gets no markers: it stays live throughout, as
+/// before. The slots marked are the SIL stack slots, the frame's scratch
+/// (objects, arrays and blocks in the frame) and the storage of values in
+/// memory (a struct a call returns, or one passed by value).
 ///
 /// Over the blocks, a slot is live into a block reachable from a use that
 /// can reach a use. It starts before the first use of a block it is not
@@ -276,6 +281,7 @@ public struct LlvmLifetimes {
     static fn uses(_ slot: String, _ lines: String[>..], _ users: Dictionary<String, Int[>..]>, _ defined: String?[>..]) -> Int[>..]? {
         var uses: Int[>..] = []
         var followed = Set<String>([slot])
+        var holders = Set<String>()
         var pending: String[>..] = [slot]
         while !pending.isEmpty {
             let value = pending.removeLast()
@@ -290,12 +296,28 @@ public struct LlvmLifetimes {
                     continue
                 }
 
-                if operation == "load" || operation == "icmp" {
+                if operation == "load" && holders.contains(value) {
+                    // What a slot that holds the address gives back is the address.
+                    if let loaded = defined[i], followed.insert(loaded) {
+                        pending.append(loaded)
+                    }
+                } else if operation == "load" || operation == "icmp" {
                     // Read: a use.
                 } else if operation == "store" || operation == "atomicrmw" || operation == "cmpxchg" {
-                    // Only as where it is written: the address itself written is escaping.
+                    // Only as where it is written, or written whole to a slot
+                    // that is only loaded from and written to (a variable that
+                    // holds an object in the frame): the address goes where it
+                    // is loaded from there.
                     if !LlvmLifetimes.onlyAsPointer(line, value, operation) {
-                        return none
+                        guard operation == "store" && !holders.contains(value), let holder = LlvmLifetimes.storedInto(line, value),
+                            LlvmLifetimes.onlyLoadedAndWritten(holder, lines, users) else {
+                            return none
+                        }
+
+                        if followed.insert(holder) {
+                            holders.insert(holder)
+                            pending.append(holder)
+                        }
                     }
                 } else if operation == "getelementptr" {
                     guard let element = defined[i] else {
@@ -333,6 +355,40 @@ public struct LlvmLifetimes {
 
         uses.sort()
         return uses
+    }
+
+    /// The slot a store writes the value to, whole, as a pointer: 'store ptr %value, ptr %slot'.
+    static fn storedInto(_ line: String, _ value: String) -> String? {
+        guard let store = LlvmLifetimes.storeOfPointer(line), store.0 == value else {
+            return none
+        }
+
+        return store.1
+    }
+
+    /// True when a slot made where the function starts is only loaded
+    /// from and written to, so what is written to it goes nowhere but
+    /// where it is loaded.
+    static fn onlyLoadedAndWritten(_ holder: String, _ lines: String[>..], _ users: Dictionary<String, Int[>..]>) -> Bool {
+        guard let lineNumbers = users[holder] else {
+            return false
+        }
+
+        for i in lineNumbers {
+            let operation = LlvmLifetimes.operation(lines[i])
+            if !(operation == "load" || operation == "store" && LlvmLifetimes.onlyAsPointer(lines[i], holder, operation)) {
+                return false
+            }
+        }
+
+        let made = "  %\(holder) = alloca "
+        for line in lines {
+            if line.hasPrefix(made) {
+                return true
+            }
+        }
+
+        return false
     }
 
     /// The instruction's operation, past a name it defines and words that qualify it.
@@ -629,6 +685,31 @@ public struct LlvmLifetimes {
 
         // The bare name may give back characters before a '(' it holds none of.
         return end < bytes.count && bytes[end] == 0x28
+    }
+
+    /// '^\s+store ptr %("[^"]*"|[-a-zA-Z$._0-9]+), ptr %("[^"]*"|[-a-zA-Z$._0-9]+)(?:,|$)', its groups.
+    static fn storeOfPointer(_ line: String) -> (String, String)? {
+        let bytes = line.utf8
+        var i = 0
+        while i < bytes.count && LlvmLifetimes.isSpace(bytes[i]) {
+            i += 1
+        }
+
+        if i == 0 || LlvmLifetimes.find(line, "store ptr %", i) != i {
+            return none
+        }
+
+        let valueStart = i + 11
+        guard let valueEnd = LlvmLifetimes.nameEnd(bytes, valueStart), LlvmLifetimes.find(line, ", ptr %", valueEnd) == valueEnd else {
+            return none
+        }
+
+        let slotStart = valueEnd + 7
+        guard let slotEnd = LlvmLifetimes.nameEnd(bytes, slotStart), slotEnd == bytes.count || bytes[slotEnd] == 0x2C else {
+            return none
+        }
+
+        return (LlvmLifetimes.piece(line, valueStart, valueEnd), LlvmLifetimes.piece(line, slotStart, slotEnd))
     }
 
     /// '^\s+%\S+ = phi '.

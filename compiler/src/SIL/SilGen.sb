@@ -30,9 +30,6 @@ module Compiler.SIL
 // What is not ported yet, each marked TODO(#496) where the C# has it:
 // - Parts of FunctionLowering (SilGen.cs:4979 on) and the other parts of
 //   SilGen, each listed in its own file's header.
-// - Binding only the members lowering reaches of a file it does not check
-//   (SemanticModel.GetMemberModel, GetAccessorDeclaration): the port binds
-//   such a file whole, which gives the same symbols.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -186,6 +183,12 @@ public final class SilGen {
     /// What each function reads and calls, worked out once for every global
     /// that reaches it.
     var referencesForOrder: Dictionary<FunctionSymbol, GlobalReferences> = [:]
+
+    /// Another unit's members as written, bound speculatively over the
+    /// declarations of its interface, by the member; 'writtenMembersTried'
+    /// holds those tried too, found or not ('asWritten').
+    var writtenMembers: Dictionary<SyntaxNode, SemanticModel> = [:]
+    var writtenMembersTried: Set<SyntaxNode> = Set<SyntaxNode>()
 
     /// The globals of other units' files that this unit has not yet named,
     /// each declared when its code first does ('globalOf').
@@ -911,12 +914,27 @@ public final class SilGen {
     /// program that instantiates one generic method of 'Dictionary' binds
     /// that method, not the whole of 'Dictionary.sb'. A file whose bodies
     /// are bound already is read from as it is.
-    ///
-    /// TODO(#496): SemanticModel's member models (Member, BodiesBound,
-    /// IsBindableMember, GetMemberModel,
-    /// src/Sable.Symbols/SemanticModel.Tooling.cs:53-164) are not ported: the
-    /// file's own model binds it whole, which gives the same bodies.
-    fn bodyModel(_ model: SemanticModel, _ _syntax: SyntaxNode) -> SemanticModel => model
+    fn bodyModel(_ model: SemanticModel, _ syntax: SyntaxNode) -> SemanticModel {
+        if model.memberDeclaration != none || model.bodiesBound || !isUnchecked(model.tree) {
+            return model
+        }
+
+        var member: SyntaxNode? = none
+        var at: SyntaxNode? = syntax
+        while let node = at {
+            if SemanticModel.isBindableMember(node) {
+                member = node
+            }
+
+            at = node.parent
+        }
+
+        guard let found = member else {
+            return model
+        }
+
+        return model.getMemberModel(found)
+    }
 
     /// A method of a class or an actor, or of an extension of one: its
     /// vtable is built from the methods lowered by then, so these are never
@@ -1191,11 +1209,9 @@ public final class SilGen {
                     continue
                 }
 
-                // TODO(#496): a file lowering does not check names its
-                // accessors from their declarations alone
-                // (SemanticModel.GetAccessorDeclaration,
-                // src/Sable.SIL/SilGen.cs:578): the port binds it.
-                guard let function = model.getAccessorSymbol(accessor.node), let field = function.containingSymbol as? FieldSymbol, SilGen.isLowerable(function) else {
+                // A file lowering does not check names its accessors from
+                // their declarations alone.
+                guard let function = isUnchecked(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node), let field = function.containingSymbol as? FieldSymbol, SilGen.isLowerable(function) else {
                     continue
                 }
 
@@ -1242,9 +1258,7 @@ public final class SilGen {
                         continue
                     }
 
-                    // TODO(#496): GetAccessorDeclaration for a file lowering
-                    // does not check (src/Sable.SIL/SilGen.cs:617).
-                    guard let function = model.getAccessorSymbol(accessor.node) else {
+                    guard let function = isUnchecked(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node) else {
                         continue
                     }
 

@@ -6,10 +6,6 @@ module Compiler.SIL
 // is a stable sort, kept stable by the place each need was found at.
 //
 // Not ported yet, each marked TODO(#496) where the C# has it:
-// - Another unit's member read as written (AsWritten, GetSpeculativeModel):
-//   the port's SemanticModel has no speculative model, so a member of a
-//   unit compiled elsewhere is read from the declarations the compilation
-//   has, with its file noted as read for the order.
 // - Compilation.GetWrittenBody is the declaring file's model's here, as in
 //   lowerBody (SilGenGlobals.sb).
 
@@ -405,9 +401,12 @@ extension SilGen {
 
     /// A declaration, and the model to read its body with, as it is written.
     /// Separately compiled, the unit that sets up the globals has the units
-    /// it does not compile from their interfaces; such a declaration is read
-    /// from its file as written (#522), and every other unit's file read is
-    /// noted, as what the order holds only while it is unchanged.
+    /// it does not compile from their interfaces, with every body that is
+    /// not interface blanked (docs/05 §5.4): a function there seems to read
+    /// nothing. Such a declaration is read from its file as written, bound
+    /// as the declaration the compilation has (#522); and every other
+    /// unit's file read is noted, as what the order holds only while it is
+    /// unchanged.
     fn asWritten(_ syntax: SyntaxNode, _ model: SemanticModel) -> (syntax: SyntaxNode, model: SemanticModel) {
         let tree = model.tree
         guard let compiled = unit, !compiled.owns(tree) else {
@@ -415,11 +414,60 @@ extension SilGen {
         }
 
         _ = compiled.readForOrder.insert(tree)
-        // TODO(#496): the member read from its file as written, bound over
-        // the declarations the compilation has (GetSpeculativeModel,
-        // src/Sable.SIL/SilGen.Globals.cs:283-310): the port's SemanticModel
-        // has no speculative model, so the member is read as declared.
+        var member: SyntaxNode? = none
+        var at: SyntaxNode? = syntax
+        while let node = at {
+            if SemanticModel.isBindableMember(node) {
+                member = node
+            }
+
+            at = node.parent
+        }
+
+        guard let own = member, let source = compiled.source, let written = source(tree) else {
+            return (syntax: syntax, model: bodyModel(model, syntax))
+        }
+
+        if !writtenMembersTried.contains(own) {
+            writtenMembersTried.insert(own)
+            if let replacement = SilGen.counterpart(written.root, own) {
+                writtenMembers[own] = compilation.getSemanticModel(tree).getSpeculativeModel(own, replacement)
+            }
+        }
+
+        if let speculative = writtenMembers[own], let bound = speculative.memberDeclaration, let found = SilGen.counterpart(bound, syntax) {
+            return (syntax: found, model: speculative)
+        }
+
         return (syntax: syntax, model: bodyModel(model, syntax))
+    }
+
+    /// The node of another parse of the same file that is 'node': of its
+    /// kind, where it starts. A blanked body keeps its length and its line
+    /// breaks, so every declaration starts where it does as written.
+    static fn counterpart(_ root: SyntaxNode, _ node: SyntaxNode) -> SyntaxNode? {
+        let at = node.span.start
+        var current = root
+        while true {
+            if current.kind == node.kind && current.span.start == at {
+                return current
+            }
+
+            var next: SyntaxNode? = none
+            for child in current.childNodes {
+                let span = child.fullSpan
+                if span.start <= at && at < span.end {
+                    next = child
+                    break
+                }
+            }
+
+            guard let found = next else {
+                return none
+            }
+
+            current = found
+        }
     }
 
     fn referencesOf(_ roots: BoundNode[>..]) -> GlobalReferences {

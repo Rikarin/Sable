@@ -1079,7 +1079,7 @@ succeeds.
 `-O2` with the library known, a first build in an empty cache and the next,
 a body edit and an interface edit in a 30-package workspace
 (tools/incremental), and with `--lsp` the language server's latencies
-(tools/Sable.LspBench, `--server` for any compiler's). By default it measures
+(tools/lsp-bench.py, `--server` for any compiler's). By default it measures
 the C# driver as it is released (Release, ReadyToRun, self-contained), and
 `--record` appends to `benchmarks/selfhost/history.tsv`, where the Sable
 compiler's rows are compared with the C# one's of the same platform. The

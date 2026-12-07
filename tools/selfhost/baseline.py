@@ -19,7 +19,7 @@ resident set, or working set on Windows) on what a user waits for:
                         30-package workspace (tools/incremental/genworkspace.py),
                         rebuilt
     incremental-api     a public function added to it, rebuilt
-    lsp-*               with --lsp, tools/Sable.LspBench's latencies, from its
+    lsp-*               with --lsp, tools/lsp-bench.py's latencies, from its
                         output (milliseconds only)
 
 The compiler is the one given, or the C# driver published as it is released
@@ -181,7 +181,7 @@ def measure_all(measures, scratch, lsp):
         target.write_text(original, encoding="utf-8")
 
     if lsp and measures.wanted("lsp"):
-        done = subprocess.run(["dotnet", "run", "-c", "Release", "--project", str(ROOT / "tools" / "Sable.LspBench"), "--", "--files", "60", "--server", measures.sable],
+        done = subprocess.run([sys.executable, str(ROOT / "tools" / "lsp-bench.py"), "--files", "60", "--server", measures.sable],
                               cwd=ROOT, capture_output=True, text=True)
         print(done.stdout)
         # Its report's lines: '  <name> n=<count>  p50 <ms> ms  p95 <ms> ms  p99 ...'.
@@ -198,7 +198,7 @@ def main():
     parser.add_argument("--compiler", help="the sable to measure (default: the C# driver published as released)")
     parser.add_argument("--name", help="what the compiler is called in the record (default: csharp-r2r, or the file's name)")
     parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--lsp", action="store_true", help="also measure the language server with tools/Sable.LspBench")
+    parser.add_argument("--lsp", action="store_true", help="also measure the language server with tools/lsp-bench.py")
     parser.add_argument("--record", action="store_true", help="append the results to benchmarks/selfhost/history.tsv")
     parser.add_argument("names", nargs="*", help="measures to run, by prefix (default: all)")
     options = parser.parse_args()

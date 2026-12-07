@@ -2968,7 +2968,7 @@ with the most files already bound — with each edited member bound again
 speculatively and the rest of its file moved by the edits (a body cannot
 change what anything outside it means); any other edit waits for a
 compilation of exactly the current text.
-`tools/Sable.LspBench` writes a 205,180-line project (180 files, nine modules
+`tools/lsp-bench.py` writes a 205,180-line project (180 files, nine modules
 importing one another), starts `sable lsp` as a process, and types statements
 into function bodies a key at a time (40–120 ms apart), asking for completion
 after each and pausing so the server rebuilds in the background (two dozen rebuilds
@@ -3651,7 +3651,7 @@ a deployment.
   graph above; an edit to an interface still rebuilds every unit, 5.8 s)
 - [x] LSP responds to completion in < 50 ms at p95 on a 200k-line project —
       p95 5.2–9.4 ms on 205k lines, typing into function bodies while the
-      server rebuilds in the background (`tools/Sable.LspBench`)
+      server rebuilds in the background (`tools/lsp-bench.py`)
 - [ ] A third party publishes a package without talking to the team — the
       tooling is there (`sable new`, `login`, `publish`, a signed network
       registry and its server, `explain`, `doc`), and a test runs the whole

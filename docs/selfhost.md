@@ -1125,6 +1125,99 @@ Still C#, and deleted or rewritten with src/: `tools/fuzz/Sable.Fuzz` and
 projects), and the workflows, which build `src/Sable.Driver` and set
 `SABLE` to it.
 
+## Bootstrapping
+
+With no C#, compiler/ is built by a released compiler: the version
+`tools/bootstrap/release.txt` pins, with the checksum of each of its
+archives (`python -I tools/bootstrap/bootstrap.py pin <version>` writes it
+from the release's SHA256SUMS; an archive that no longer matches is
+refused). `bootstrap.py fetch` downloads this machine's archive from the
+GitHub release into `target/bootstrap/` and checks it; `bootstrap.py
+stages` builds compiler/ with it (stage 1, a dev build), then with stage 1
+(stage 2), then with stage 2 (stage 3), and fails unless stages 2 and 3
+are the same program. ci.yml's `bootstrap` job runs it on Linux, macOS and
+Windows.
+
+The released compiler carries its own library and runtime (the C#'s as
+.NET resources, the port's as `#embed` constants) and neither can be told
+to read the repository's instead, so stage 1 is compiler/ built against
+the pinned release's lib/: compiler/ can use only the library and the
+language of that release, and a change that needs something newer waits
+for a release that has it, then pins it. Stages 2 and 3 are not limited
+so: stage 1 embeds the checkout's lib/ and runtime/, and builds with them.
+The smallest change that lifts the library limit (not the language's): an
+environment variable naming a checkout, `SABLE_LIBRARY_SOURCE=<root>`, under
+which the C# reads `<root>/lib/**` and `<root>/runtime/*` from disk, under
+the names the resources have, where it now reads resources (`Library.cs`,
+`CoreLibrary.cs`, `LibraryTiers.cs`, `NativeBuild.cs`), uses the library's
+source rather than its built interface (`SABLE_LIBRARY_SYMBOLS=source`),
+and hashes those files into the compiler's identity (`BuildCache.cs`), so
+nothing cached from the bundled library is used; and the port does the
+same where it reads its `#embed`s (`Library.sb`, `NativeBuild.sb`,
+`LibraryTiers.sb`, `CompilerIdentity`), for the release after the switch.
+
+Stages 2 and 3 are not compared byte for byte, because two builds of one
+program never are, nor as LLVM IR, which a package's build does not keep
+(each unit's `.ll` is a temporary file, compiled and deleted;
+`--emit llvm-ir` is for a file). What differs is the linker's record of
+the link, measured on Windows by building one package twice with one
+compiler: the link's time, the PDB's GUID and its path, which holds the
+linking process's id (`hello.exe.<pid>.pdb`); a path of another length
+moves what follows it in `.rdata`, and the code referring to it, so
+`stages` links with `LINK=/PDBALTPATH:sable.pdb` (lld-link reads `LINK`).
+On Linux the ELF symbol table names each unit by its temporary `.ll` file
+(the IR has no `source_filename`) and the build ID hashes that; on macOS
+the debug map names each object by its path in the build cache, which is
+keyed by the compiler that built it, and its time, and the UUID and code
+signature hash those. `bootstrap.py compare` therefore compares what the
+loader maps: every loaded section, at its address, with the debug
+directory zeroed (PE) or outside it (ELF's notes, Mach-O's load commands
+and `__LINKEDIT`). Debug information is not compared.
+
+Where it stands, on Windows x86_64: 0.9.2 stops in 30 s at stage 1, on
+`@syntax`'s S3232 for every slot of `SyntaxNode` (nodes made by `@syntax`'s
+`make` came after it), and compiler/ uses `Char.isXidStart`, which came
+after it too. With the C# at 6728c924 as stage 1's compiler instead
+(`--bootstrap src/Sable.Driver/bin/Release/net11.0/sable.exe`), stage 1
+took 702 s, stage 2 (the port building itself) 2,213 s and stage 3
+4,856 s, on a loaded machine; stages 2 and 3 are the same program by
+`compare` (12 bytes of 169,503,232 differ: the link's time and the PDB's
+GUID), and so are stages 1 and 2. Linux and macOS have not been run.
+
+### Switching to the compiler in Sable
+
+The last C# release is 0.9.3. Then:
+
+1. `python -I tools/bootstrap/bootstrap.py pin 0.9.3`, and commit
+   `tools/bootstrap/release.txt`.
+2. In ci.yml's `bootstrap` job, delete `continue-on-error: true` and the
+   comment above it: the job is required from then on.
+3. In release.yml, release the compiler in Sable by default:
+
+   ```diff
+          compiler:
+            description: "The compiler released: csharp (src/) or sable (compiler/, built by the pinned release)"
+            type: choice
+            options: [csharp, sable]
+   -        default: csharp
+   +        default: sable
+   ...
+   -  COMPILER: ${{ inputs.compiler || 'csharp' }}
+   +  COMPILER: ${{ inputs.compiler || 'sable' }}
+   ...
+   -    timeout-minutes: ${{ (inputs.compiler || 'csharp') == 'sable' && 240 || 90 }}
+   +    timeout-minutes: ${{ (inputs.compiler || 'sable') == 'sable' && 240 || 90 }}
+   ```
+
+   and set the version in `CompilerIdentity.version`
+   (`compiler/src/CodeGen/BuildCache.sb`), which the tag must match.
+4. When src/ is deleted, the `csharp` choice goes with it: the input, the
+   `COMPILER` variable and the `if:`s on it, `setup-dotnet`, the csproj
+   branch of the version job, and `package.sh`'s `dotnet publish` and
+   `cache warm` branch (`--sable` becomes the only way; warming comes back
+   when the port reads prebuilt entries, TODO(#496) in
+   `CacheCommand.sb`).
+
 ## The library inside the compiler
 
 The C# driver carries lib/, the runtime's C and the diagnostics' docs as .NET

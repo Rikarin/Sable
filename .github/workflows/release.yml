@@ -16,6 +16,15 @@
 # The tag must be the version in src/Sable.Driver/Sable.Driver.csproj, which is
 # what `sable --version` prints: the version is written in one place.
 #
+# The release is the C# compiler (src/, `dotnet publish`) unless dispatched
+# with `-f compiler=sable`: then it is the compiler in Sable (compiler/,
+# #496), built by the released compiler tools/bootstrap/release.txt pins
+# (stage 1), which then builds compiler/ with --release, the program
+# shipped, in the same archive layout; its version is
+# CompilerIdentity.version in compiler/src/CodeGen/BuildCache.sb.
+# docs/selfhost.md ("Switching to the compiler in Sable") gives the edit
+# that makes it the default.
+#
 # Dispatched on a branch (`gh workflow run release.yml --ref <branch>`), it
 # packages and checks everything and publishes nothing.
 name: Release
@@ -24,6 +33,12 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      compiler:
+        description: "The compiler released: csharp (src/) or sable (compiler/, built by the pinned release)"
+        type: choice
+        options: [csharp, sable]
+        default: csharp
 
 concurrency:
   group: release-${{ github.ref }}
@@ -39,6 +54,8 @@ defaults:
 env:
   DOTNET_NOLOGO: "1"
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  # The dispatch's choice; a pushed tag has no inputs, and releases the C#.
+  COMPILER: ${{ inputs.compiler || 'csharp' }}
 
 jobs:
   version:
@@ -52,10 +69,17 @@ jobs:
 
       - id: version
         run: |
-          version=$(sed -n 's|.*<Version>\(.*\)</Version>.*|\1|p' src/Sable.Driver/Sable.Driver.csproj)
+          if [[ $COMPILER == sable ]]; then
+            file=compiler/src/CodeGen/BuildCache.sb
+            version=$(sed -n 's|.*static var version: String => "\(.*\)".*|\1|p' "$file")
+          else
+            file=src/Sable.Driver/Sable.Driver.csproj
+            version=$(sed -n 's|.*<Version>\(.*\)</Version>.*|\1|p' "$file")
+          fi
+          [[ -n $version ]] || { echo "::error::no version in $file"; exit 1; }
           if [[ $GITHUB_REF_TYPE == tag ]]; then
             if [[ $GITHUB_REF_NAME != "v$version" ]]; then
-              echo "::error::the tag is $GITHUB_REF_NAME, but Sable.Driver.csproj's version is $version: tag v$version, or change the version first"
+              echo "::error::the tag is $GITHUB_REF_NAME, but $file's version is $version: tag v$version, or change the version first"
               exit 1
             fi
             echo "publish=true" >> "$GITHUB_OUTPUT"
@@ -81,7 +105,8 @@ jobs:
           # Visual Studio's C runtime and Windows SDK, as ci.yml's Windows jobs use.
           - { os: windows-2025, rid: win-x64 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # The compiler in Sable is two builds of compiler/, one of them optimised.
+    timeout-minutes: ${{ (inputs.compiler || 'csharp') == 'sable' && 240 || 90 }}
     env:
       ARCHIVE: sable-${{ needs.version.outputs.version }}-${{ matrix.rid }}.tar.gz
     steps:
@@ -91,6 +116,7 @@ jobs:
           fetch-depth: 1
 
       - uses: actions/setup-dotnet@v4
+        if: env.COMPILER == 'csharp'
         with:
           dotnet-version: "11.0.x"
 
@@ -100,8 +126,40 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld
 
+      # The compiler in Sable: compiler/ built by the pinned release (stage
+      # 1, as ci.yml's bootstrap job builds it), then by stage 1 with
+      # --release. A build holds the compiler and clang on its largest unit
+      # at once: more than Linux's 4 GB of swap allows (ci.yml's selfhost job).
+      - uses: actions/setup-python@v5
+        if: env.COMPILER == 'sable'
+        with:
+          python-version: "3.13"
+
+      - uses: actions/cache@v4
+        if: env.COMPILER == 'sable'
+        with:
+          path: target/bootstrap
+          key: bootstrap-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/bootstrap/release.txt') }}
+
+      - name: More swap
+        if: env.COMPILER == 'sable' && runner.os == 'Linux'
+        run: |
+          sudo fallocate -l 16G /mnt/more-swap
+          sudo chmod 600 /mnt/more-swap
+          sudo mkswap /mnt/more-swap
+          sudo swapon /mnt/more-swap
+
+      - name: Build the compiler in Sable
+        if: env.COMPILER == 'sable'
+        run: |
+          python -I tools/bootstrap/bootstrap.py stages --stages 1 --into target/stages
+          cd compiler
+          ../target/stages/stage1/sable build --release
+
       - name: Package
-        run: tools/release/package.sh "$RUNNER_TEMP/sable" --rid ${{ matrix.rid }} --archive "dist/$ARCHIVE"
+        env:
+          BUILT: ${{ env.COMPILER == 'sable' && format('compiler/target/release/sable{0}', runner.os == 'Windows' && '.exe' || '') || '' }}
+        run: tools/release/package.sh "$RUNNER_TEMP/sable" --rid ${{ matrix.rid }} --archive "dist/$ARCHIVE" ${BUILT:+--sable "$BUILT"}
 
       # From the archive alone, as a user would: the install script given the
       # file instead of a download, into a home of its own, then a package

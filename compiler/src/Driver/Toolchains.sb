@@ -90,6 +90,12 @@ struct Toolchains {
             #else
             return none
             #endif
+            #elseif os(windows)
+            #if arch(x86_64)
+            return "win-x64"
+            #else
+            return none
+            #endif
             #else
             return none
             #endif
@@ -393,15 +399,171 @@ struct Toolchains {
         return target
     }
 
-    /// Removes an installed toolchain.
+    /// Removes an installed toolchain. The default one is refused: removing
+    /// it would leave '$SABLE_HOME/bin/sable' running nothing, which every
+    /// command outside a pinned workspace would then fail on.
     static fn uninstall(_ home: String, _ version: String) throws(PackageError) {
         let target = Path.join(Toolchains.directory(home), version)
         if !Directory.exists(target) {
             throw PackageError("toolchain \(version) is not installed")
         }
 
+        if Toolchains.defaultVersion(home) == version {
+            let entry = Toolchains.defaultEntry(home)
+            throw PackageError("toolchain \(version) is the default, which \(entry) runs, so it was not removed: make another the default first with 'sable toolchain default <version>', or remove \(entry)")
+        }
+
         do {
             try Directory.remove(target, recursive: true)
+        } catch {
+            throw PackageError("\(error)")
+        }
+    }
+
+    /// On Windows, the file naming the default toolchain, which
+    /// 'bin\sable.cmd' reads (see 'setDefault').
+    static let defaultFile: String = "default-toolchain"
+
+    /// What runs the default toolchain: '$SABLE_HOME/bin/sable', a link; on
+    /// Windows 'bin\sable.cmd', a script that reads 'defaultFile'.
+    static fn defaultEntry(_ home: String) -> String {
+        #if os(windows)
+        return Path.join(Path.join(home, "bin"), "sable.cmd")
+        #else
+        return Path.join(Path.join(home, "bin"), "sable")
+        #endif
+    }
+
+    /// The default toolchain (Toolchains.Default): the one 'defaultEntry'
+    /// runs, by version, whether or not it is still installed; none when
+    /// there is none, or when 'bin/sable' is not a link to a toolchain.
+    static fn defaultVersion(_ home: String) -> String? {
+        #if os(windows)
+        let file = Path.join(home, Toolchains.defaultFile)
+        if !File.exists(file) || !File.exists(Toolchains.defaultEntry(home)) {
+            return none
+        }
+
+        for line in (try? File.readLines(file)) ?? [] {
+            let text = line.trimmed()
+            if !text.isEmpty {
+                return text
+            }
+        }
+
+        return none
+        #else
+        let link = Toolchains.defaultEntry(home)
+        guard let target = try? File.readLink(link) else {
+            return none
+        }
+
+        // install.sh writes ../toolchains/<version>/sable; an absolute link is read too.
+        let resolved = NativeBuild.fullPath(Path.join(Path.directory(link), "\(target)"))
+        let directory = Path.directory(resolved)
+        if !directory.isEmpty && Path.fileName(resolved) == "sable" && Path.directory(directory) == NativeBuild.fullPath(Toolchains.directory(home)) {
+            return Path.fileName(directory)
+        }
+
+        return none
+        #endif
+    }
+
+    /// Makes the installed toolchain 'version' the one 'defaultEntry' runs.
+    /// On macOS and Linux that is a link, 'bin/sable' ->
+    /// '../toolchains/<version>/sable', as tools/release/install.sh writes
+    /// it: written beside the old one and moved over it, so an interrupted
+    /// switch leaves the old one. On Windows, where a link needs developer
+    /// mode or an administrator, 'bin\sable.cmd' is a script that never
+    /// changes and runs the toolchain 'defaultFile' names; that file is
+    /// replaced the same way. (Rewriting the script itself could break a
+    /// 'sable' running from it, as cmd.exe reads a script while it runs it.)
+    static fn setDefault(_ home: String, _ version: String) throws(PackageError) {
+        try Toolchains.checkVersion(version)
+        let directory = Path.join(Toolchains.directory(home), version)
+        if !Directory.exists(directory) || Toolchains.entry(directory) == none {
+            throw PackageError("toolchain \(version) is not installed: 'sable toolchain install \(version)' installs it")
+        }
+
+        #if os(windows)
+        let native = "sable.exe"
+        #else
+        let native = "sable"
+        #endif
+        if !File.exists(Path.join(directory, native)) {
+            throw PackageError("toolchain \(version) has no \(native) to run, only sable.dll, so it cannot be the default")
+        }
+
+        let bin = Path.join(home, "bin")
+        do {
+            try Directory.create(bin, recursive: true)
+        } catch {
+            throw PackageError("\(error)")
+        }
+
+        let entry = Toolchains.defaultEntry(home)
+        #if os(windows)
+        // A sable.exe beside it (a build published into bin) is found first.
+        let published = Path.join(bin, "sable.exe")
+        if File.exists(published) {
+            throw PackageError("\(published) is not a toolchain's, and it runs before \(entry) would: move it away, or install it as a toolchain with 'sable toolchain install <version> --from <its directory>'")
+        }
+
+        let shim = Toolchains.windowsShim
+        if !File.exists(entry) || ((try? File.read(entry)) ?? "") != shim {
+            try Toolchains.replace(entry, { path in try File.write(path, shim) })
+        }
+
+        try Toolchains.replace(Path.join(home, Toolchains.defaultFile), { path in try File.write(path, version + "\r\n") })
+        #else
+        if let metadata = try? File.metadata(entry, followLinks: false), metadata.kind != .SymbolicLink {
+            throw PackageError("\(entry) is not a link to a toolchain (a build published there?), so it was left as it is: move it away, or install it as a toolchain with 'sable toolchain install <version> --from <its directory>'")
+        }
+
+        try Toolchains.replace(entry, { path in try File.createSymlink(at: path, to: "../toolchains/\(version)/sable") })
+        #endif
+    }
+
+    /// 'bin\sable.cmd' on Windows: runs the toolchain 'defaultFile' names,
+    /// with the arguments it was given.
+    static var windowsShim: String {
+        get {
+            let lines = [
+                "@echo off",
+                "rem Runs the default Sable toolchain, which ..\\default-toolchain names: 'sable toolchain default <version>' sets it.",
+                "setlocal",
+                "set \"SABLE_DEFAULT_TOOLCHAIN=\"",
+                "if exist \"%~dp0..\\default-toolchain\" set /p SABLE_DEFAULT_TOOLCHAIN=<\"%~dp0..\\default-toolchain\"",
+                "if not defined SABLE_DEFAULT_TOOLCHAIN (",
+                "    >&2 echo error: there is no default toolchain: 'sable toolchain default ^<version^>' sets one",
+                "    exit /b 1",
+                ")",
+                "if not exist \"%~dp0..\\toolchains\\%SABLE_DEFAULT_TOOLCHAIN%\\sable.exe\" (",
+                "    >&2 echo error: the default toolchain %SABLE_DEFAULT_TOOLCHAIN% is not installed",
+                "    exit /b 1",
+                ")",
+                "\"%~dp0..\\toolchains\\%SABLE_DEFAULT_TOOLCHAIN%\\sable.exe\" %*",
+            ]
+            var text = ""
+            for line in lines {
+                text += line + "\r\n"
+            }
+
+            return text
+        }
+    }
+
+    /// Writes 'path' beside it with 'write' and moves it over it, so that
+    /// it is the old or the new, never half of one.
+    static fn replace(_ path: String, _ write: (String) throws(IoError) -> Void) throws(PackageError) {
+        let temporary = path + ".tmp"
+        do {
+            if (try? File.metadata(temporary, followLinks: false)) != none {
+                try File.remove(temporary)
+            }
+
+            try write(temporary)
+            try File.move(from: temporary, to: path, overwrite: true)
         } catch {
             throw PackageError("\(error)")
         }

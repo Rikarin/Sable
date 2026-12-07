@@ -153,17 +153,22 @@ struct TestRunner {
 
         let (chosen, filteredOut) = TestRunner.parse(described.output)
 
-        // The seed the run's property tests make their cases from.
-        var seed: String[>..] = []
-        if let at = harnessArguments.firstIndex(of: "--seed") {
-            seed.append(harnessArguments[at])
-            if at + 1 < harnessArguments.count {
-                seed.append(harnessArguments[at + 1])
-            }
+        // The seed the run's property tests make their cases from, and what
+        // their cases are scaled by, as the harness chose them: every process
+        // is given the same, a seed of 'random' chosen once.
+        let (seed, scale) = TestRunner.propertySettings(described.output)
+        var properties: String[>..] = []
+        var header = ""
+        if let chosenSeed = seed, let chosenScale = scale {
+            properties = ["--seed", chosenSeed, "--cases-scale", chosenScale]
+            header = " (seed \(chosenSeed), cases scale \(chosenScale))"
+        } else {
+            properties.append(contentsOf: TestRunner.valued(harnessArguments, "--seed"))
+            properties.append(contentsOf: TestRunner.valued(harnessArguments, "--cases-scale"))
         }
 
         let newline = Platform.newline
-        output.write("running \(chosen.count) test\(TestRunner.plural(chosen.count))\(newline)")
+        output.write("running \(chosen.count) test\(TestRunner.plural(chosen.count))\(header)\(newline)")
         let started = TestRunner.now()
         var initial = RunState()
         for _ in chosen {
@@ -202,7 +207,7 @@ struct TestRunner {
 
         // A worker each, so many at once.
         let workers = TestRunner.clamp(settings.jobs, 1, batches.count > 0 ? batches.count : 1)
-        let seeded = seed
+        let seeded = properties
         Thread.blockOn {
             var tasks: Task<Void>[>..] = []
             for _ in 0..<workers {
@@ -363,6 +368,61 @@ struct TestRunner {
 
     /// The tests '--describe' printed, a JSON object a line, and how many
     /// the filters left out. TestRunner.Parse.
+    /// The seed and the cases' scale the harness's property tests use, as
+    /// '--describe''s last line gives them; none where it does not.
+    /// TestRunner.PropertySettings.
+    static fn propertySettings(_ described: String) -> (String?, String?) {
+        for piece in described.split("\n", maxSplits: Int.max, omittingEmpty: false) {
+            let line = String(piece)
+            if !line.hasPrefix("{\"filteredOut\"") {
+                continue
+            }
+
+            guard let settings = try? Sable.Serialize.parse(line) else {
+                return (none, none)
+            }
+
+            // The seed as written: GetRawText.
+            var seed: String? = none
+            if field(settings, "seed") != none, let at = line.firstRange(of: "\"seed\":") {
+                let rest = String(line[at.upperBound...])
+                var raw = ""
+                for c in rest {
+                    if c == ',' || c == '}' {
+                        break
+                    }
+
+                    raw += String.fromChar(character: c)
+                }
+
+                seed = raw.trimmed()
+            }
+
+            var scale: String? = none
+            if let factor = field(settings, "casesScale") {
+                scale = asText(factor)
+            }
+
+            return (seed, scale)
+        }
+
+        return (none, none)
+    }
+
+    /// An option and its value, as the arguments give it; nothing where
+    /// they do not.
+    static fn valued(_ arguments: String[>..], _ option: String) -> String[>..] {
+        var found: String[>..] = []
+        if let at = arguments.firstIndex(of: option) {
+            found.append(arguments[at])
+            if at + 1 < arguments.count {
+                found.append(arguments[at + 1])
+            }
+        }
+
+        return found
+    }
+
     static fn parse(_ described: String) -> (TestEntry[>..], Int) {
         var tests: TestEntry[>..] = []
         var filteredOut = 0

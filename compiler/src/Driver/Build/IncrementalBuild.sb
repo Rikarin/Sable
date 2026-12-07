@@ -258,7 +258,9 @@ struct BuildOutcome {
     let compiled: Int
     let reused: Int
 
-    /// The front end's warnings about the files it checked.
+    /// The front end's warnings about the program's own files: those found
+    /// now, and a unit's kept from when it was compiled, so that a build
+    /// that reused it says them again (as '--deny-warnings' needs, #580).
     var warnings: String[>..] = []
 
     /// Why a program that could be compiled in units was compiled whole
@@ -437,6 +439,10 @@ final class BuildUnit {
     /// hash then (#522).
     var readsPath: String => Path.withoutExtension(objectPath) + ".reads"
 
+    /// For a unit of the program's own, beside its object: the warnings
+    /// about its files, as a JSON array.
+    var warningsPath: String => Path.withoutExtension(objectPath) + ".warnings"
+
     /// What a program links: an ordinary unit's object, or a library's
     /// archive.
     var linked: String => library?.archive ?? objectPath
@@ -560,8 +566,10 @@ struct IncrementalBuild {
 
         let buildKey = IncrementalBuild.hash(settingsKey + "\n" + keyed.joined(separator: "\n"))
         let record = Path.join(Path.join(cacheDirectory, "builds"), IncrementalBuild.sanitise(Path.fileName(executable)) + ".txt")
-        if IncrementalBuild.isFresh(record, buildKey, executable) {
-            return BuildOutcome(true, [], "fresh", 0, units.count + 1)
+        if let kept = IncrementalBuild.isFresh(record, buildKey, executable) {
+            var fresh = BuildOutcome(true, [], "fresh", 0, units.count + 1)
+            fresh.warnings = kept
+            return fresh
         }
 
         // ---- Parse, for the target --------------------------------------------
@@ -620,7 +628,7 @@ struct IncrementalBuild {
 
         if outcome.succeeded {
             started = BuildTimings.start(timings)
-            IncrementalBuild.record(record, buildKey, executable)
+            IncrementalBuild.record(record, buildKey, executable, outcome.warnings)
             BuildTimings.end(timings, "record", started)
         }
 
@@ -662,31 +670,69 @@ struct IncrementalBuild {
     /// since 0001-01-01.
     static fn ticks(_ time: UtcDateTime) -> Int => time.secondsSinceEpoch * 10000000 + time.nanosecond / 100 + 621355968000000000
 
-    static fn isFresh(_ record: String, _ buildKey: String, _ executable: String) -> Bool {
+    /// The warnings the build that left 'executable' as it is reported, or
+    /// none when it must be built again.
+    static fn isFresh(_ record: String, _ buildKey: String, _ executable: String) -> String[>..]? {
         if !File.exists(record) || !File.exists(executable) {
-            return false
+            return none
         }
 
-        guard let lines = try? File.readLines(record), lines.count == 4, lines[0] == buildKey, let info = try? File.metadata(executable) else {
-            return false
+        guard let lines = try? File.readLines(record), lines.count == 5, lines[0] == buildKey, let warnings = IncrementalBuild.readWarnings(lines[4]), let info = try? File.metadata(executable) else {
+            return none
         }
 
         // The executable as it was left: its size and time, or failing those
         // its content.
         if "\(info.size)" == lines[1] && "\(IncrementalBuild.ticks(info.modified))" == lines[2] {
-            return true
+            return warnings
         }
 
-        return "\(info.size)" == lines[1] && IncrementalBuild.hashFile(executable) == lines[3]
+        return "\(info.size)" == lines[1] && IncrementalBuild.hashFile(executable) == lines[3] ? warnings : none
     }
 
-    static fn record(_ record: String, _ buildKey: String, _ executable: String) {
+    static fn record(_ record: String, _ buildKey: String, _ executable: String, _ warnings: String[>..]) {
         _ = try? Directory.create(Path.directory(record), recursive: true)
         guard let info = try? File.metadata(executable) else {
             return
         }
 
-        _ = try? File.write(record, "\(buildKey)\(Platform.newline)\(info.size)\(Platform.newline)\(IncrementalBuild.ticks(info.modified))\(Platform.newline)\(IncrementalBuild.hashFile(executable))\(Platform.newline)")
+        _ = try? File.write(record, "\(buildKey)\(Platform.newline)\(info.size)\(Platform.newline)\(IncrementalBuild.ticks(info.modified))\(Platform.newline)\(IncrementalBuild.hashFile(executable))\(Platform.newline)\(IncrementalBuild.writeWarnings(warnings))\(Platform.newline)")
+    }
+
+    /// Warnings kept as a JSON array of strings, one line.
+    static fn writeWarnings(_ warnings: String[>..]) -> String => RegistryJson.compact(RegistryJson.strings(warnings))
+
+    /// Warnings kept as a JSON array of strings; none for anything else.
+    static fn readWarnings(_ kept: String) -> String[>..]? {
+        let (parsed, _) = RegistryJson.parse(kept)
+        return RegistryJson.stringsOf(parsed)
+    }
+
+    /// The warnings of the program's units, in its order: of a unit
+    /// compiled again, what 'check' finds — kept beside its object, for a
+    /// unit of the workspace's own — and of one reused, what was kept. A
+    /// dependency's unit keeps none: its warnings are said as it is
+    /// compiled, and its archive is every project's.
+    static fn unitWarnings(_ own: BuildUnit[>..], _ check: ((BuildUnit) -> String[>..])?) -> String[>..] {
+        var warnings: String[>..] = []
+        for unit in own {
+            if !unit.cached {
+                guard let checking = check else {
+                    continue
+                }
+
+                let found = checking(unit)
+                if !unit.isLibrary {
+                    _ = try? File.write(unit.warningsPath, IncrementalBuild.writeWarnings(found))
+                }
+
+                warnings.append(contentsOf: found)
+            } else if !unit.isLibrary, let text = try? File.read(unit.warningsPath), let kept = IncrementalBuild.readWarnings(text) {
+                warnings.append(contentsOf: kept)
+            }
+        }
+
+        return warnings
     }
 
     /// Each unit's LLVM IR compiled to its object, at most '-j' (one a core
@@ -736,11 +782,13 @@ struct IncrementalBuild {
     static fn whole(_ program: SourceFile[>..], _ settings: BuildSettings, _ executable: String, _ cache: BuildCache, _ timings: BuildTimings?) -> BuildOutcome {
         let started = BuildTimings.start(timings)
         // Pipeline.compile writes the errors as it finds them, each a
-        // paragraph, and the hint after.
-        let (_, compiled, failed) = Pipeline.compile(program, false, optLevel: settings.silLevel, printing: false, debug: settings.debug, checkExclusivity: settings.exclusivity, checkOverflow: settings.overflowChecks, checkArc: settings.arcChecks, denyReflection: settings.denyReflection, library: settings.library != none, paragraphs: true)
+        // paragraph, and the hint after; the warnings go with the outcome.
+        // TODO(#496): so where there are errors too, the warnings are said
+        // after them, where the C# says them before.
+        let (_, compiled, failed, warnings) = Pipeline.compileWarned(program, false, optLevel: settings.silLevel, printing: false, debug: settings.debug, checkExclusivity: settings.exclusivity, checkOverflow: settings.overflowChecks, checkArc: settings.arcChecks, denyReflection: settings.denyReflection, library: settings.library != none, paragraphs: true)
         BuildTimings.end(timings, "compile", started)
         guard !failed, let silModule = compiled else {
-            return BuildOutcome.failed([])
+            return BuildOutcome.failed([], warnings: warnings)
         }
 
         let target = settings.native.targetOrHost
@@ -752,10 +800,12 @@ struct IncrementalBuild {
         let native = NativeBuild.build(llvmIr, executable, settings.native, cache: cache)
         BuildTimings.end(timings, "clang", clang)
         if !native.succeeded {
-            return BuildOutcome.failed([native.report])
+            return BuildOutcome.failed([native.report], warnings: warnings)
         }
 
-        return BuildOutcome(true, [], "whole", 1, 0)
+        var outcome = BuildOutcome(true, [], "whole", 1, 0)
+        outcome.warnings = warnings
+        return outcome
     }
 
     // =========================================================================
@@ -1002,7 +1052,8 @@ struct IncrementalBuild {
             } else {
                 unit.objectPath = Path.join(objects, unit.key + ".o")
                 unit.abiPath = Path.withoutExtension(unit.objectPath) + ".abi"
-                unit.cached = File.exists(unit.objectPath) && File.exists(unit.abiPath)
+                // Its warnings too, which a build that reuses it says again.
+                unit.cached = File.exists(unit.objectPath) && File.exists(unit.abiPath) && File.exists(unit.warningsPath)
             }
         }
 
@@ -1054,7 +1105,7 @@ struct IncrementalBuild {
 
         let program = sources.program
         let target = settings.native.targetOrHost
-        var warnings: String[>..] = []
+        var warnings = IncrementalBuild.unitWarnings(own, none)
         if !stale.isEmpty {
             var all = program
             all.append(contentsOf: library)
@@ -1078,7 +1129,20 @@ struct IncrementalBuild {
             }
 
             let errors = IncrementalBuild.diagnostics(compilation, all, program, checking, .Error)
-            warnings = IncrementalBuild.diagnostics(compilation, all, program, checking, .Warning)
+            // A unit of the workspace's is reused with those it had
+            // (unitWarnings).
+            let checked = checking
+            warnings = IncrementalBuild.unitWarnings(own, { unit in
+                var mine = Set<SourceFile>()
+                for tree in unit.trees {
+                    if checked.contains(tree) {
+                        mine.insert(tree)
+                    }
+                }
+
+                return IncrementalBuild.diagnostics(compilation, all, program, mine, .Warning)
+            })
+
             BuildTimings.end(timings, "bind", started)
             if !errors.isEmpty {
                 return BuildOutcome.failed(errors, warnings: warnings)
@@ -1638,6 +1702,7 @@ struct IncrementalBuild {
             let stem = Path.withoutExtension(marker)
             _ = try? File.remove(stem + ".o")
             _ = try? File.remove(stem + ".reads")
+            _ = try? File.remove(stem + ".warnings")
             _ = try? File.remove(marker)
         })
     }

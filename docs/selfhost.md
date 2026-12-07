@@ -880,7 +880,24 @@ in for the library's (`Library.brought`). `sable test` (`TestCommand.sb`,
 functions and, with `--doc`, the doc comments' examples into a harness,
 natively, and runs each test in a process of its own, so many at once;
 `--coverage`, `--cover`, `--lcov` and `--cobertura` (`SIL/Coverage.sb`,
-`CoberturaReport.sb`) count lines and branches.
+`CoberturaReport.sb`) count lines and branches. `--deny-warnings` of
+`check`, `build` and `test` (`WarningCounter.sb`) counts the warnings
+written through `Lines` to standard error, a unit's kept beside its object
+(`.warnings`) and the build's in its record, as the C#'s do; `test` takes
+`--cases-scale`, and its header gives the seed and the scale the harness's
+`--describe` chose.
+
+Compared with `tools/selfhost/clicmp.py` (the `warned` fixture) and by hand
+on a package with `#warning`s and a lint: `check`, `build` (a file, a
+package, a build that reuses a unit and one that reuses everything) and
+`run` with and without `--deny-warnings` say the same and exit the same.
+`sable test` of the package could not be compared: the port's check of
+Sable.Testing fails on `WeakKeyDictionary` (S3009, `===` on `Key?`), as it
+does without the option; nor, for that reason, `--cases-scale` and the
+run's header. A file built optimised (`sable build <file>`, the default
+-O2) now says the compiler's warnings, as the C#'s does; a package compiled
+whole says them after its errors, where the C# says them before
+(`IncrementalBuild.whole`, `TODO(#496)`).
 
 Where it stands, on Windows x86_64, against the C# driver:
 
@@ -932,7 +949,7 @@ Where it stands, on Windows x86_64 (`tools/selfhost/cmdcmp.py`: each
 scenario's commands run by the C# driver and by the port in the same fresh
 directory, with `SABLE_HOME` a fresh directory too, standard output,
 standard error, exit status and the files left compared, temporary names
-normalised): 18 scenarios of 90 commands — `--help`, `help` and `-h` of
+normalised): 19 scenarios of 109 commands — `--help`, `help` and `-h` of
 each command; the REPL given entries on standard input (values,
 declarations, entries over several lines, `:type`, `:reset`, `:help`,
 imports, errors, traps, the depth limit), the end of input, bad usages,
@@ -940,10 +957,13 @@ and in a package (importing its library, `-p`, a package that does not
 compile); `toolchain list`, `install` from a directory, a `.tar` and a
 `.tar.gz`, bad sources and versions, a release that is not there,
 `uninstall`, `pin` and the redirect to a pinned toolchain (installed, not
-installed, already active); `target list`, `add` (bad triples, one with no
-pin, a mirror whose packages fail their checksums) and `remove`; `tool`
-in a package and outside one; `debug` of a file up to lldb's command line
-(with `--batch`, `-o` and arguments, lldb missing, a file with errors,
+installed, already active); `default` (none, not installed, a toolchain of
+`sable.dll` alone, set, printed, marked by `list`, refused by `uninstall`,
+with `bin\sable.cmd` and `default-toolchain` compared byte for byte);
+`target list`, `add` (bad triples, one with no pin, a mirror whose
+packages fail their checksums) and `remove`; `tool` in a package and
+outside one; `debug` of a file up to lldb's command line (with `--batch`,
+`-o` and arguments, lldb missing, a file with errors,
 `--write-plugin`). 76 of the 90 give the same; 13 others are what is
 not ported (below): `sable debug` of a package (4), and the lock file and
 `target/resolution.txt` that `sable repl` (5) and `sable tool` (4) leave in

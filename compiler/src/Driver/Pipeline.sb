@@ -113,12 +113,40 @@ struct Pipeline {
         paragraphs: Bool = false,
         profile: (any SilPass)? = none
     ) -> (String, SilModule?, Bool) {
-        var result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile)
+        var result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, none)
         if result.3 && !result.2 {
-            result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile)
+            result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, none)
         }
 
         return (result.0, result.1, result.2)
+    }
+
+    /// 'compile', and the warnings about the program's own files (the
+    /// generators', then the compiler's), as Pipeline.Compile's result
+    /// carries them: with 'reportingWarnings', written first, before any
+    /// error, as BuildCommand reports them.
+    static fn compileWarned(
+        _ given: SourceFile[>..],
+        _ eachPass: Bool,
+        optLevel: String = "0",
+        printing: Bool = true,
+        debug: Bool = false,
+        checkExclusivity: Bool = true,
+        checkOverflow: Bool = true,
+        checkArc: Bool = false,
+        denyReflection: Bool = false,
+        library: Bool = false,
+        paragraphs: Bool = false,
+        profile: (any SilPass)? = none,
+        reportingWarnings: Bool = false
+    ) -> (String, SilModule?, Bool, String[>..]) {
+        var result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, reportingWarnings)
+        if result.3 && !result.2 {
+            // The same program again: its warnings were said the first time.
+            result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, false)
+        }
+
+        return (result.0, result.1, result.2, result.4)
     }
 
     /// One compile of 'compile''s — its output, module and whether it
@@ -136,8 +164,12 @@ struct Pipeline {
         _ denyReflection: Bool,
         _ library: Bool,
         _ paragraphs: Bool,
-        _ profile: (any SilPass)?
-    ) -> (String, SilModule?, Bool, Bool) {
+        _ profile: (any SilPass)?,
+        _ warning: Bool?
+    ) -> (String, SilModule?, Bool, Bool, String[>..]) {
+        // 'warning': none, the warnings are not wanted; true, they are
+        // written first; false, only returned.
+        let reportingWarnings = warning == true
         // Each error a line, as 'sable dump' writes them; or a paragraph, as
         // a build reports them (BuildCommand.Report).
         let end = paragraphs ? Platform.newline + Platform.newline : Platform.newline
@@ -152,10 +184,14 @@ struct Pipeline {
         let output = TextBuilder()
         // What the library's generators write for it is compiled with it
         // (Pipeline.Compile).
-        let (program, reported, _) = LibraryGenerators.expand(given)
+        let (program, reported, generatorWarnings) = LibraryGenerators.expand(given)
         if !reported.isEmpty {
+            if reportingWarnings {
+                Pipeline.report(generatorWarnings, paragraphs)
+            }
+
             Pipeline.report(reported, paragraphs)
-            return ("", none, true, false)
+            return ("", none, true, false, generatorWarnings)
         }
 
         var files = program
@@ -179,10 +215,19 @@ struct Pipeline {
             compilation.getAllDiagnosticsByFile(bodiesOf: { !skipped($0) })
         }) ?? compilation.getAllDiagnosticsByFile()
 
+        var warnings = generatorWarnings
+        if warning != none {
+            warnings.append(contentsOf: Pipeline.warningsOf(compilation, program))
+        }
+
+        if reportingWarnings {
+            Pipeline.report(warnings, paragraphs)
+        }
+
         let checkErrors = Pipeline.formatted(checked, program)
         if !checkErrors.isEmpty {
             Pipeline.report(checkErrors, paragraphs)
-            return ("", none, true, checkedWhole)
+            return ("", none, true, checkedWhole, warnings)
         }
 
         let (silModule, diagnostics) = library ? SilGen.lowerLibraryByFile(compilation, denyReflection: denyReflection) : SilGen.lowerByFile(compilation, denyReflection: denyReflection, onDemand: standard)
@@ -195,7 +240,7 @@ struct Pipeline {
         let loweringErrors = Pipeline.formatted(diagnostics, program)
         if !loweringErrors.isEmpty {
             Pipeline.report(loweringErrors, paragraphs)
-            return ("", none, true, checkedWhole)
+            return ("", none, true, checkedWhole, warnings)
         }
 
         let problems = SilVerifier.verify(silModule)
@@ -204,12 +249,12 @@ struct Pipeline {
                 Lines.writeError("internal error: SIL verification failed: \(problem)\(end)")
             }
 
-            return ("", none, true, checkedWhole)
+            return ("", none, true, checkedWhole, warnings)
         }
 
         if silModule.entryPoint == none && !library {
             Pipeline.report(["error: no entry point: mark a function '@main' or name one 'main'"], paragraphs)
-            return ("", none, true, checkedWhole)
+            return ("", none, true, checkedWhole, warnings)
         }
 
         // The SIL passes the opt-level asks for, over what the program can
@@ -225,7 +270,7 @@ struct Pipeline {
                 check?.passed()
             }
 
-            return (output.build(), silModule, false, checkedWhole)
+            return (output.build(), silModule, false, checkedWhole, warnings)
         }
 
         SilPassManager.removeUnreachable(silModule)
@@ -241,7 +286,7 @@ struct Pipeline {
             } : none)
         } catch {
             Lines.writeError("internal error: \(error)\(end)")
-            return (output.build(), none, true, checkedWhole)
+            return (output.build(), none, true, checkedWhole, warnings)
         }
 
         if !eachPass && printing {
@@ -254,7 +299,7 @@ struct Pipeline {
             check?.passed()
         }
 
-        return (output.build(), silModule, false, checkedWhole)
+        return (output.build(), silModule, false, checkedWhole, warnings)
     }
 
     /// The files of the last compile with debug information whose text

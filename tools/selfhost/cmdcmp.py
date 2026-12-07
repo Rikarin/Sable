@@ -130,6 +130,10 @@ def fixtures(reference):
     os.makedirs(nobuild)
     with open(os.path.join(nobuild, "readme.txt"), "w") as f:
         f.write("x")
+    dll = os.path.join(FIX, "dllonly")
+    os.makedirs(dll)
+    with open(os.path.join(dll, "sable.dll"), "w") as f:
+        f.write("x")
     with tarfile.open(os.path.join(FIX, "tc3.tar"), "w") as t:
         t.add(ECHO, arcname="sable-3.0.0/sable" + EXE)
     with tarfile.open(os.path.join(FIX, "tc4.tar.gz"), "w:gz") as t:
@@ -178,9 +182,22 @@ def scenarios():
         (["target", "list"], None, {}),
         (["repl"], "1\n", {"SABLE_TOOLCHAIN_ACTIVE": "2.0.0"}),
         (["toolchain", "pin", "9.9.9"], None, {}), (["repl"], "1\n", {}),
-        (["toolchain", "pin", "0.8.0"], None, {}), (["repl"], "1\n", {}),
+        (["toolchain", "pin", "0.9.2"], None, {}), (["repl"], "1\n", {}),
         (["toolchain", "uninstall", "3.0.0"], None, {}), (["toolchain", "list"], None, {}),
         (["toolchain", "install", "1.0.0"], None, {"SABLE_RELEASES": os.path.join(FIX, "releases")}),
+    ]))
+    s.append(("toolchain-default", None, [
+        (["toolchain", "default"], None, {}), (["toolchain", "default", "2.0.0"], None, {}),
+        (["toolchain", "default", "x/y"], None, {}), (["toolchain", "default", "a", "b"], None, {}),
+        (["toolchain", "install", "2.0.0", "--from", os.path.join(FIX, "build2")], None, {}),
+        (["toolchain", "default", "2.0.0"], None, {}), (["toolchain", "default"], None, {}),
+        (["toolchain", "list"], None, {}), (["toolchain", "uninstall", "2.0.0"], None, {}),
+        (["toolchain", "install", "3.0.0", "--from", os.path.join(FIX, "tc3.tar")], None, {}),
+        (["toolchain", "install", "5.0.0", "--from", os.path.join(FIX, "dllonly")], None, {}),
+        (["toolchain", "default", "5.0.0"], None, {}), (["toolchain", "default", "3.0.0"], None, {}),
+        (["toolchain", "list"], None, {}), (["toolchain", "uninstall", "2.0.0"], None, {}),
+        (["toolchain", "pin", "2.0.0"], None, {}), (["toolchain", "list"], None, {}),
+        (["toolchain", "pin", "3.0.0"], None, {}), (["toolchain", "list"], None, {}),
     ]))
     mirror = {"SABLE_SYSROOT_MIRROR": os.path.join(FIX, "mirror")}
     s.append(("target", "sysroots", [
@@ -262,8 +279,17 @@ def run(driver, scenario):
         for directory, names, found in os.walk(WORK):
             for name in found:
                 files.append(os.path.relpath(os.path.join(directory, name), WORK).replace("\\", "/"))
-        transcript.append("$ %s\n[exit %d]\n--stdout--\n%s--stderr--\n%s--files--\n%s\n" % (
-            " ".join(arguments), done.returncode, normalise(done.stdout), normalise(done.stderr), sorted(files)))
+        # What 'toolchain default' writes under SABLE_HOME: bin/ and the
+        # file naming the default, with what is in them.
+        home = []
+        for directory, names, found in os.walk(HOME):
+            for name in found:
+                path = os.path.relpath(os.path.join(directory, name), HOME).replace("\\", "/")
+                if path.startswith("bin/") or path == "default-toolchain":
+                    with open(os.path.join(directory, name), "rb") as f:
+                        home.append("%s: %r" % (path, f.read()))
+        transcript.append("$ %s\n[exit %d]\n--stdout--\n%s--stderr--\n%s--files--\n%s\n--home--\n%s\n" % (
+            " ".join(arguments), done.returncode, normalise(done.stdout), normalise(done.stderr), sorted(files), sorted(home)))
     return transcript
 
 

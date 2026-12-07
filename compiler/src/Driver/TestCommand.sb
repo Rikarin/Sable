@@ -46,68 +46,10 @@ struct TestOptions {
 }
 
 struct TestCommand {
-    static var usage: String => """
-        usage: sable test [<file.sb>|<directory>...] [filter...] [--filter <expression>] [--doc] [--bless] [--list] [--exact] [--show-output] [--release] [-g] [-- <harness options>]
-               sable test --affected <base> [--list [--json]] [--doc] [-p <package>] [filter...] [options]
-
-        Without a file, tests the package in this directory or the nearest above it: its
-        library with the files under tests/, and its dependencies. Its executables are built
-        first, as 'sable build' builds them (with --release, the release profile's), for a test
-        to run: TestContext.executable("name") is the path of one. At the root of a workspace,
-        tests every member in turn, and says at the end how each did. A directory stands for
-        every .sb file under it, built as one program.
-
-          -p, --package <n>  test this workspace member only
-          --affected <base>  run only the tests a change since the merge base of HEAD and <base> can
-                             reach (docs/05 §5.2.17): the test modules, programs ([tests] programs) and,
-                             with --doc, doc examples of the units changed and of those depending on them;
-                             with --list, say which and why instead, and with --list --json, as JSON
-
-          filter             run the tests whose names (Module.function) contain it; a case of a
-                             @test(arguments:) test is named Module.function(arguments)
-          --filter <expr>    run the tests it selects: 'tag:fast & !name:*Slow*', 'file:Parser | parse' —
-                             tag:, name: and file: terms, with & | ! ( ) between them, '*' for any text
-          --doc              also run the ```sable examples in doc comments, as tests: the package's
-                             own, not its dependencies' (which testing each of them runs)
-          --bless            write the snapshots the tests compare with (as SABLE_UPDATE_SNAPSHOTS=1 does),
-                             and each generator snapshot case's expected/ (docs/08 §8.8), from what they are now
-          --list             list the tests instead of running them
-          --exact            a filter is a whole name, not part of one
-          --show-output      show what passing tests print, too
-          --release          build optimised (tests build without the optimiser by default)
-          -g                 build with debug information
-          --exclusivity=...  keep or drop the dynamic exclusivity checks (kept by default)
-          --explicit         run the tests marked explicit too (a test named with --exact is run anyway)
-          -j, --jobs <n>     run n tests at once (default: one per processor); --max-parallel is the same
-          --timeout <secs>   stop a test that runs longer, and fail it (default: none; one running
-                             over 60 s is said to be); a test's own @test(timeout:) wins
-          --seed <n>         make the property tests' cases from this seed, as a failure's report gives it,
-                             or from one chosen, with 'random' (default: the same each run)
-          --junit <path>     write the results there too, as JUnit's XML
-          --trx <path>       write the results there too, as Visual Studio's TRX
-          --json <path>      write the results there too, a JSON object a line; with '-', print the run
-                             so as it goes, in place of its text (and with --list, the tests)
-          --attachments <d>  keep the files tests attach in d (default: target/test-attachments)
-          --in-process       run the tests one after another in one process, the first failure ending it
-          --harness-out <p>  build the harness to p, with '-g' to debug it ('<p> --run-test <name>'), and run nothing
-          --target <triple>  build the files' harness for a phone and run it there: arm64-apple-ios-simulator
-                             on a booted simulator, in one process (as --in-process), aarch64-linux-android
-                             on the device or emulator adb lists; or for WASI (wasm32-wasi,
-                             wasm32-wasip1-threads, wasm32-wasip2), run by wasmtime in one process; or
-                             for the browser (wasm32-browser), run by Node in a page's stead, in one process
-          --vectorize-report say, for each loop of the optimised harness (the library's too), whether LLVM
-                             vectorised it, and if not, why not, as 'sable build --vectorize-report' does; run nothing
-          --coverage         count the lines and branches of the package's code the tests run: a
-                             summary per file, and target/coverage/lcov.info for a coverage viewer
-          --cover <module>   count coverage in a standard library module instead (implies --coverage):
-                             a name (Sable.Collections), its directory (lib/Sable.Collections) or one
-                             file of it (lib/Sable.Collections/Stack.sb); may be given more than once
-          --lcov <path>      write the LCOV file there instead
-          --cobertura <path> write Cobertura's XML there too
-        """
+    static var usage: String => Commands.find("test")!.usage
 
     /// The harness's options passed on as they are, and whether each takes a value.
-    static let harnessOptions: (String, Bool)[>..] = [("--list", false), ("--exact", false), ("--show-output", false), ("--in-process", false), ("--explicit", false), ("--filter", true), ("--seed", true)]
+    static let harnessOptions: (String, Bool)[>..] = [("--list", false), ("--exact", false), ("--show-output", false), ("--in-process", false), ("--explicit", false), ("--filter", true), ("--seed", true), ("--cases-scale", true)]
 
     static fn badUsage() -> Int {
         var errors = StandardError()
@@ -399,7 +341,7 @@ struct TestCommand {
         var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug ? directory : none)
 
         for warning in result.warnings {
-            errors.write("\(warning)\(Platform.newline)\(Platform.newline)")
+            Lines.writeError("\(warning)\(Platform.newline)\(Platform.newline)")
         }
 
         if !result.succeeded {
@@ -437,6 +379,18 @@ struct TestCommand {
             }
 
             return 1
+        }
+
+        // A build with warnings, under '--deny-warnings', fails as one with
+        // errors does, running nothing; what the tests print is theirs.
+        if WarningCounter.active && WarningCounter.count > 0 {
+            Lines.error(WarningCounter.denied(WarningCounter.count))
+            return 1
+        }
+
+        WarningCounter.paused += 1
+        defer {
+            WarningCounter.paused -= 1
         }
 
         if options.output != none {

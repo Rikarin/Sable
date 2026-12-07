@@ -3,11 +3,15 @@ module Compiler.CodeGen
 // src/Sable.CodeGen/BuildCache.cs: which compiler this is, what a cache
 // entry is keyed by, and the build cache under '$SABLE_HOME/cache'.
 //
-// The compiler's identity (gap 2 in docs/selfhost.md) is its version and
-// its executable's path, size and time of writing, not a hash of its
-// bytes: hashing the executable, a hundred megabytes in a dev build, took
-// longer than the build of a small program. A compiler rebuilt is written
-// anew, and so is another compiler still.
+// The compiler's identity is, as the C#'s, a hash of its version and of
+// what it is made of: here its executable's bytes, which hold the
+// library's source and the runtime's ('#embed') as the C#'s assemblies hold
+// them as resources. So two copies of one compiler share a cache, and a
+// release's prebuilt entries match wherever it is unpacked. Hashing the
+// executable (a hundred megabytes in a dev build: ~0.2 s) is done once per
+// executable, not per process: what it gave is kept in
+// '$SABLE_HOME/cache/compiler-identity/', under a name made of the
+// executable's path, size and time of writing.
 //
 // A release of the compiler can carry entries prebuilt for its host ('sable
 // cache warm --into') in a 'cache/' directory beside it, which are read but
@@ -20,10 +24,10 @@ import Sable.IO
 import Sable.Text
 import Sable.Time
 
-/// Which compiler this is: a hash of its version and its executable, so
-/// that a compiler rebuilt with any change, even under the same version
-/// number, is another compiler, and uses nothing an earlier build of it put
-/// in the 'BuildCache'.
+/// Which compiler this is: a hash of its version and its executable's
+/// content, so that a compiler rebuilt with any change, even under the same
+/// version number, is another compiler, and uses nothing an earlier build of
+/// it put in the 'BuildCache'; and a copy of it, wherever it is, is the same.
 public struct CompilerIdentity {
     static var computed: String? = none
 
@@ -34,7 +38,19 @@ public struct CompilerIdentity {
                 return known
             }
 
-            let made = CompilerIdentity.of(CompilerIdentity.parts())
+            var made = CompilerIdentity.find()
+            // A library read from a checkout (LibrarySource.identityParts):
+            // its files, by path and text, on top of the executable's.
+            let library = LibrarySource.identityParts()
+            if library.count > 0 {
+                var parts: (name: String, content: String)[>..] = [(name: "sable", content: made)]
+                for part in library {
+                    parts.append(part)
+                }
+
+                made = CompilerIdentity.of(parts)
+            }
+
             CompilerIdentity.computed = made
             return made
         }
@@ -46,36 +62,81 @@ public struct CompilerIdentity {
     /// The identity of a compiler made of 'parts', each a name and its
     /// content, in order.
     public static fn of(_ parts: (name: String, content: String)[>..]) -> String {
-        let text = TextBuilder()
-        text.append("sable-compiler-identity-1\n")
+        var hash = CompilerIdentity.begin()
         for part in parts {
-            text.append("\(part.name)\n\(part.content.utf8Count)\n")
-            text.append(part.content)
+            hash.update(utf8: "\(part.name)\n\(part.content.utf8Count)\n")
+            hash.update(utf8: part.content)
         }
 
-        return CacheKey.checksum(text.build())
+        return "\(hash.finalize())"
     }
 
-    /// What the identity is a hash of: the version, then the executable's
-    /// path, size and time of writing, and the library's files when they are
-    /// read from a checkout (LibrarySource.identityParts).
-    static fn parts() -> (name: String, content: String)[>..] {
-        var parts: (name: String, content: String)[>..] = [(name: "version", content: CompilerIdentity.version)]
-        if let executable = Environment.executablePath {
-            var content = "\(executable)"
-            if let metadata = try? File.metadata(executable) {
-                content += "\n\(metadata.size)\n\(metadata.modified)"
+    static fn begin() -> Sha256 {
+        var hash = Sha256()
+        hash.update(utf8: "sable-compiler-identity-1\n")
+        return hash
+    }
+
+    /// The identity: the one kept for this executable as it is now, else
+    /// worked out from its content and kept.
+    static fn find() -> String {
+        guard let executable = Environment.executablePath, let metadata = try? File.metadata(executable) else {
+            return CompilerIdentity.of([(name: "version", content: CompilerIdentity.version)])
+        }
+
+        let path = "\(executable)"
+        let place = CacheKey.checksum("\(CompilerIdentity.version)\n\(path)\n\(metadata.size)\n\(metadata.modified)").slice(from: 0, to: 32)
+        let kept = Path.join(Path.join(Path.join(NativeBuild.sableHome, "cache"), "compiler-identity"), place)
+        if let text = try? File.read(kept), CompilerIdentity.isIdentity(text) {
+            return text
+        }
+
+        guard let made = CompilerIdentity.ofExecutable(path, metadata.size) else {
+            // Unreadable: its place stands for its content, never shared.
+            return CompilerIdentity.of([(name: "version", content: CompilerIdentity.version), (name: "sable", content: "\(path)\n\(metadata.size)\n\(metadata.modified)")])
+        }
+
+        _ = try? Directory.create(Path.directory(kept), recursive: true)
+        let temporary = AtomicDirectory.temporaryFor(kept)
+        do {
+            try File.write(temporary, made)
+            try File.move(from: temporary, to: kept, overwrite: true)
+        } catch {
+            _ = try? File.remove(temporary)
+        }
+
+        return made
+    }
+
+    /// The identity of the version and the executable at 'path', 'size'
+    /// bytes long: 'of' with the executable's bytes as the part 'sable',
+    /// read a piece at a time. None when it cannot be read whole.
+    static fn ofExecutable(_ path: String, _ size: Int) -> String? {
+        var hash = CompilerIdentity.begin()
+        let version = CompilerIdentity.version
+        hash.update(utf8: "version\n\(version.utf8Count)\n\(version)")
+        hash.update(utf8: "sable\n\(size)\n")
+        guard let handle = try? File.open(path) else {
+            return none
+        }
+
+        var read = 0
+        while read < size {
+            guard let piece = try? handle.read(upTo: 1 << 20), piece.count > 0 else {
+                return none
             }
 
-            parts.append((name: "sable", content: content))
+            hash.update(piece)
+            read += piece.count
         }
 
-        // A library read from a checkout, its files by path and text.
-        for part in LibrarySource.identityParts() {
-            parts.append(part)
-        }
+        return read == size ? "\(hash.finalize())" : none
+    }
 
-        return parts
+    /// Whether 'text' is an identity: 64 hexadecimal digits.
+    static fn isIdentity(_ text: String) -> Bool {
+        let bytes = text.utf8Bytes()
+        return bytes.count == 64 && bytes.allSatisfy({ b in (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66) })
     }
 }
 

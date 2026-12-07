@@ -1274,7 +1274,7 @@ LLVM is used as text: IR is written and `clang`/`lld` run as processes.
 | .NET | Where | For | Sable |
 |---|---|---|---|
 | `GetManifestResourceNames/Stream`, `<EmbeddedResource>` | 7 files: `Driver/Library.cs`, `CodeGen/NativeBuild.cs`, `Symbols/CoreLibrary.cs`, `Symbols/LibraryTiers.cs`, `Driver/DiagnosticDocs.cs`, `CodeGen/BuildCache.cs` | the standard library's source, its generators and `package.sb`; the runtime's C, `runtime/browser/*.mjs`, `sable_lldb.py`; `docs/diagnostics/*.md`; all hashed into the compiler's identity | `#embed` (above; was gap 1) |
-| `AssemblyInformationalVersion`, `ModuleVersionId` | 7 files: `CodeGen/BuildCache.cs`, `Driver/Toolchains.cs`, `Driver/Packages/*`, `SIL/LibraryInterface.cs` | the compiler's version and build identity, keying every cache | **Gap 2**: no build identity; the port's is its version and its executable's path, size and time (`CompilerIdentity`) |
+| `AssemblyInformationalVersion`, `ModuleVersionId` | 7 files: `CodeGen/BuildCache.cs`, `Driver/Toolchains.cs`, `Driver/Packages/*`, `SIL/LibraryInterface.cs` | the compiler's version and build identity, keying every cache | A hash of the version and the executable's bytes (`CompilerIdentity`), worked out once per executable and kept under `$SABLE_HOME/cache/compiler-identity/` by its path, size and time (was gap 2) |
 | `Assembly.GetTypes`, `Activator.CreateInstance` | `Driver/Commands/Command.cs` | finding the commands | Sable.Core `Type.callableSubtypes()` with `@reflectable(callable)`, or a list |
 | `AssemblyLoadContext` | `Symbols/Lints/Lints.cs` | lint plugins as .NET assemblies | Sable.Interop `PluginContext` |
 | `GetProperty().GetValue`, `Enum.GetValues/Parse` | `Driver/Repl/ReplSession.cs`, `SIL/SilParser.cs`, `Syntax/SyntaxFacts.cs` | a node's identifier; an enum's cases by name | Sable.Core `Reflect`, `Mirror`; listing an enum's cases is a small gap (6) |
@@ -1351,10 +1351,13 @@ casts: in Sable a `union` of value kinds.
 
 1. **Embedding files in a program**: the library's source, the runtime's C,
    the diagnostics' docs. Closed by `#embed`, above.
-2. **A build identity** for cache keys: hashing the executable would do,
-   but takes longer than building a small program (a dev build of the port
-   is 100 MB). The port's identity is its version and its executable's
-   path, size and time of writing (`CompilerIdentity`).
+2. **A build identity** for cache keys: closed. The port's identity hashes
+   its version and its executable's bytes, as the C#'s hashes its
+   assemblies' (the executable holds `lib/` and the runtime by `#embed`), so
+   copies of one compiler share a cache and a release's prebuilt `cache/`
+   matches wherever it is unpacked. Hashing a dev build (~165 MB) takes
+   ~0.2 s, so it is done once per executable and kept in
+   `$SABLE_HOME/cache/compiler-identity/<hash of its path, size and time>`.
 3. **Hashing by identity**: ~170 `ReferenceEqualityComparer` uses key maps
    and sets by object. Nothing in Sable hashes a class reference by address
    (#578).

@@ -1,0 +1,150 @@
+//@ env: SABLE_VERIFY_PASSES=1
+//@ check: clean
+// From tests/Sable.SIL.Tests/PassTests.cs: the passes of -O0 (the C#'s
+// SilPassManager.Default) promote slots to block arguments and read in
+// place what nothing writes meanwhile, and the program computes what it
+// did. The tests' programs are one here, their declarations renamed apart;
+// each C# probe is a call 'main' prints, labelled.
+//
+// slots-sil, what each test holds the SIL to:
+// - ALoopsLocalsBecomeBlockArguments: no alloc_stack, load or store in
+//   M.gcd (slots-lowered: as lowered, it has alloc_stack);
+// - AStructBuiltFieldByFieldStaysInMemory: one alloc_stack in M.Pair.init,
+//   its 'self' written through struct_element_addr;
+// - AnElementReadAcrossAChoiceBorrowsTheArray: no copy_value or load [copy]
+//   in M.pick, and a load_borrow; M.picked has a copy;
+// - AnOptionalElementUnwrappedIsReadInPlace: no copy_value, destroy_value
+//   or builtin "array_get" in M.value and M.keyCount, and no copy_value in
+//   M.keyAfterCall;
+// - ADictionaryUpdatedInPlaceIsNotCopied (its -O0 half): no load [copy]
+//   and no copy_value in M.bump.
+
+//=== slots
+//@ run: interpret
+module M
+
+// ALoopsLocalsBecomeBlockArguments.
+fn gcd(_ a: Int, _ b: Int) -> Int {
+    var x = a
+    var y = b
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+// AStructBuiltFieldByFieldStaysInMemory: the initialiser's 'self' is
+// written through struct_element_addr, so its address escapes into other
+// instructions: not promotable.
+struct Pair {
+    var a: Int
+    var b: Int
+    init(a: Int) {
+        self.a = a
+        self.b = a * 2
+    }
+}
+fn made() -> Int { return Pair(a: 4).b }
+
+// AnElementReadAcrossAChoiceBorrowsTheArray: an array read whose index is
+// chosen by '?:' is borrowed across the choice, not copied, unless
+// something on the way can write it, as a call given the array inout can.
+// In 'picked' the array is read before 'grow' appends to it, and the read
+// is of it as it was.
+fn grow(_ values: inout Int[>..]) -> Int {
+    values.append(40)
+    return 0
+}
+fn pick(_ c: Bool, _ i: Int, _ j: Int) -> Int {
+    var values: Int[>..] = [10, 20, 30]
+    values[0] = 5
+    return values[c ? i : j]
+}
+fn picked(_ c: Bool, _ j: Int) -> Int {
+    var values: Int[>..] = [10, 20, 30]
+    values[0] = 5
+    let old = values
+    return values[c ? grow(&values) : j] + old.count
+}
+
+// AnOptionalElementUnwrappedIsReadInPlace: an optional element unwrapped,
+// a dictionary's entry, is read in place: the copy of its payload pairs
+// with the element's release, sunk past what only looks at it, and the
+// element itself is borrowed across the switch. The array is the
+// caller's, and stays as it is for the call: the key is read where it is
+// even across another call, its slot unowned.
+struct Entry {
+    var key: String
+    var value: Int
+}
+fn value(_ entries: Entry?[>..], _ i: Int) -> Int { return entries[i]!.value }
+fn keyCount(_ entries: Entry?[>..], _ i: Int) -> Int { return entries[i]!.key.count }
+fn touch() -> Int { return 1 }
+fn keyAfterCall(_ entries: Entry?[>..], _ i: Int) -> Int {
+    let key = entries[i]!.key
+    let n = touch()
+    return key.count + n
+}
+fn entries() -> Entry?[>..] { return [Entry { key: "ab", value: 1 }, none, Entry { key: "cde", value: 3 }] }
+fn unwrapped() -> Int { return value(entries(), 2) * 100 + keyCount(entries(), 0) * 10 + keyAfterCall(entries(), 2) }
+
+// ADictionaryUpdatedInPlaceIsNotCopied: a dictionary updated through an
+// inout parameter is read without a copy, though the read calls out:
+// exclusivity keeps the callee from the parameter's storage. Nor does the
+// loop copy the array it walks, which the caller lends.
+fn bump(_ counts: inout [String: Int], _ words: String[>..]) {
+    for word in words {
+        counts[word] = (counts[word] ?? 0) + 1
+    }
+}
+fn counted() -> Int {
+    var counts: [String: Int] = [:]
+    bump(&counts, ["a", "b", "a"])
+    return (counts["a"] ?? 0) * 10 + (counts["b"] ?? 0)
+}
+
+// AMethodOfOtherLabelsIsNotTheDefaultItSharesANameWith: a method an
+// extension gives a type under a requirement's name, with other labels,
+// does not stand in for the protocol's own default. (The C# ran it as
+// lowered, with no pass.)
+protocol Scalable {
+    fn scaled(byPowerOfTwo power: Int) -> Int
+}
+
+extension Scalable {
+    fn scaled(byPowerOfTwo power: Int) -> Int { return 1 << power }
+}
+
+struct One: Scalable { }
+
+extension One {
+    fn scaled(places: Int) -> String { return "\(places)" }
+}
+
+fn through<T: Scalable>(_ x: T) -> Int { return x.scaled(byPowerOfTwo: 4) }
+
+fn labels() -> Int { return through(One()) * 100 + One().scaled(byPowerOfTwo: 5) + One().scaled(places: 1234).count }
+
+fn main() {
+    print("gcd(1071, 462) = \(gcd(1071, 462))")
+    print("made() = \(made())")
+    print("pick(true, 0, 2) = \(pick(true, 0, 2))")
+    print("pick(false, 0, 2) = \(pick(false, 0, 2))")
+    print("picked(true, 2) = \(picked(true, 2))")
+    print("picked(false, 2) = \(picked(false, 2))")
+    print("unwrapped() = \(unwrapped())")
+    print("counted() = \(counted())")
+    print("labels() = \(labels())")
+}
+
+//=== slots-sil
+//@ source: slots
+//@ run: dump sil
+//@ view: sil sil:M.gcd sil:M.Pair.init sil:M.pick sil:M.picked sil:M.value sil:M.keyCount sil:M.keyAfterCall sil:M.bump
+
+//=== slots-lowered
+//@ source: slots
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil:M.gcd

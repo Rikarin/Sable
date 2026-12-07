@@ -46,7 +46,7 @@ DEFAULT_PATHS = ["tests/compiler"]
 CASE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 DIRECTIVE = re.compile(r"^\s*//@\s*([a-z-]+)\s*(?::\s*(.*?))?\s*$")
 CLAIM = re.compile(r"//!\s*([A-Z]\d{4})(?:\s+([^/\n]*))?")
-KNOWN = {"no-final-newline", "run", "view", "check", "stdin", "env", "files", "cuts", "batch", "skip", "timeout"}
+KNOWN = {"no-final-newline", "run", "view", "check", "stdin", "env", "files", "cuts", "batch", "skip", "timeout", "source"}
 
 
 # ---------------------------------------------------------------------------
@@ -137,6 +137,16 @@ def read_test(test):
             end = starts[n + 1] if n + 1 < len(starts) else len(lines)
             cases.append(Case(test, name, own, split_files(name, lines[body:end])))
 
+    by_name = {case.name: case for case in cases}
+    for case in cases:
+        if "source" in case.directives:
+            # Another command on an earlier case's files: its own text is empty.
+            other = by_name.get(case.directives["source"])
+            if other is None or other is case or "source" in other.directives:
+                raise BadTest(f"{case.name}: 'source:' names no earlier case of its own text")
+            if any(text.strip() for _, text in case.files):
+                raise BadTest(f"{case.name}: a case with 'source:' has no text of its own")
+            case.files = [(f"{case.name}.sb", other.files[0][1])] + other.files[1:]
     for case in cases:
         if "run" not in case.directives:
             raise BadTest(f"{case.name}: no '//@ run:' directive")
@@ -670,8 +680,52 @@ def view_lsp(out, _):
     return "".join(line + "\n" for line in lines)
 
 
+SIL_ITEM = re.compile(r"^(sil\w*) [@$\"]?([^\s\"]+)")
+
+
+def view_sil(out, arguments):
+    """Of a SIL dump (`dump sil`), the items whose names a glob matches.
+
+    An item is a declaration at the start of a line, `sil @<name>` (a
+    function, to its closing brace), `sil_global @<name>`, `sil_class <name>`,
+    `sil_witness_table $<type>` and the rest, named by the word after its
+    keyword; a glob of the form `<keyword>:<glob>` matches that kind of item
+    only (`sil:M.*`, the module's functions). `--each-pass`'s `// after
+    <pass>` lines are kept, so each pass's items follow the pass's name;
+    `after=<pass>` keeps that pass's section alone (`after=lowering`, the SIL
+    as lowered), and may be given more than once.
+    """
+    passes = [a[6:] for a in arguments if a.startswith("after=")]
+    arguments = [a for a in arguments if not a.startswith("after=")]
+    if not arguments:
+        raise BadTest("view sil needs a glob of the items to keep: 'view: sil M.*'")
+    globs = [a.partition(":")[::2] if ":" in a else ("", a) for a in arguments]
+    lines, keeping, section = [], False, True
+    for line in out.splitlines(keepends=True):
+        if line.startswith("// after "):
+            section = not passes or line[9:].strip() in passes
+            if section:
+                lines.append(line)
+            keeping = False
+            continue
+        if not section:
+            continue
+        match = SIL_ITEM.match(line)
+        if match:
+            keyword, name = match.group(1), match.group(2)
+            keeping = any((not k or k == keyword) and fnmatch.fnmatchcase(name, g) for k, g in globs)
+        elif not line.strip():
+            if keeping and lines and lines[-1].rstrip("\n") == "}":
+                lines.append(line)
+            keeping = False
+            continue
+        if keeping:
+            lines.append(line)
+    return "".join(lines)
+
+
 VIEWS = {"file": view_stdout, "stdout": view_stdout, "shape": view_shape, "diagnostics": view_diagnostics, "last": view_last,
-         "lsp": view_lsp}
+         "lsp": view_lsp, "sil": view_sil}
 
 
 def frame_lsp(text):

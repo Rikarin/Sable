@@ -1,0 +1,622 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// Slices as programs compute them (SYNTAX.md §11): each kind of array passed
+// where a 'T[:]' is wanted, a range of an array's elements read out with
+// 'xs[a..<b]' and its one-sided forms, counted from the end, lent inout, and
+// written through in place (SliceLoweringTests). The interpreter reports a
+// leak on stderr. The C# tests' counts of the interpreter's allocations are
+// not here: no command shows them.
+//=== values
+//@ run: interpret
+//@ check: clean
+// Each line is a C# test's name, the call and what it gives.
+module M
+
+fn sum(_ xs: Int[:]) -> Int {
+    var total = 0
+    for x in xs { total = total + x }
+    return total
+}
+fn first<T>(_ xs: T[:]) -> T { return xs[0] }
+
+// ---- EachKindOfArrayIsASlice
+
+fn grow() -> Int {
+    let xs: Int[>..] = [1, 2, 3]
+    return sum(xs)
+}
+fn fixed() -> Int {
+    let xs: Int[] = [10, 20]
+    return sum(xs)
+}
+fn shrink() -> Int {
+    var xs: Int[>..<] = [7]
+    xs.append(8)
+    return sum(xs)
+}
+fn generic() -> String {
+    let names: String[>..] = ["ann", "bo"]
+    return first(names)
+}
+
+// ---- ARangeOfElementsIsASlice
+
+fn halfOpen(_ a: Int, _ b: Int) -> Int {
+    let xs: Int[>..] = [1, 2, 3, 4, 5]
+    return sum(xs[a..<b])
+}
+fn closed(_ a: Int, _ b: Int) -> Int {
+    let xs: Int[>..] = [1, 2, 3, 4, 5]
+    return sum(xs[a...b])
+}
+fn fromStart() -> Int {
+    let xs: Int[] = [1, 2, 3, 4, 5]
+    return sum(xs[..<2]) * 100 + sum(xs[...1])
+}
+fn toEnd() -> Int {
+    let xs: Int[] = [1, 2, 3, 4, 5]
+    return sum(xs[2...])
+}
+fn byValue() -> Int {
+    let xs: Int[] = [1, 2, 3, 4, 5]
+    let r = 1..<4
+    let c = 0...1
+    return sum(xs[r]) * 100 + sum(xs[c])
+}
+fn strings() -> String {
+    let words: String[>..] = ["a", "b", "c"]
+    return first(words[1...])
+}
+
+// ---- AnArrayIsReadAndSlicedFromTheEnd: 'xs[^n]' and a range with a bound
+// counted from the end (#291): the collection protocols' subscripts, an
+// array's as any collection's.
+
+fn last(_ n: Int) -> Int {
+    let xs = [10, 20, 30]
+    return xs[^n]
+}
+fn inner() -> Int {
+    let xs = [1, 2, 3, 4, 5]
+    return sum(xs[1..<^1])
+}
+fn tail(_ n: Int) -> Int {
+    let xs: Int[>..] = [1, 2, 3, 4, 5]
+    return sum(xs[^n...])
+}
+fn lastTwo() -> Int {
+    let xs: Int[] = [1, 2, 3, 4, 5]
+    return sum(xs[^2...^1]) * 100 + sum(xs[..<^3]) * 10 + sum(xs[...^5])
+}
+fn held(_ a: Int, _ b: Int) -> Int {
+    let xs = [1, 2, 3, 4, 5]
+    let r = a..<^b
+    return sum(xs[r])
+}
+
+// ---- AnExtensionsSubscriptIsNotAConformersMethodOfTheSameName: the
+// subscripts the collection protocols' extensions give are no requirements,
+// so a conformer's own method that happens to share their getter's name, a
+// 'get(_:)', is not called in their place.
+
+struct Bag: RandomAccessCollection {
+    var items: Int[>..]
+    fn makeIterator() -> ArrayIterator<Int> { return items.makeIterator() }
+    var startIndex: Int => 0
+    var endIndex: Int => items.count
+    var count: Int => items.count
+    fn index(after position: Int) -> Int => position + 1
+    fn index(before position: Int) -> Int => position - 1
+    fn index(_ position: Int, offsetBy distance: Int) -> Int => position + distance
+    fn distance(from start: Int, to end: Int) -> Int => end - start
+    subscript(position: Int) -> Int { get => items[position] }
+    fn get(_ key: String) -> Int? { return none }
+}
+fn bagLast() -> Int {
+    let bag = Bag { items: [4, 5, 6] }
+    return bag[^1] * 10 + bag[^3]
+}
+
+// ---- ASliceIsAViewOfItsOwnType: a slice is a type of its own, '[T:]' (a
+// view of an array's buffer); an array passed where one is wanted is viewed
+// with 'slice_of', and a range is taken with 'array_slice', of an array or
+// of a slice, with no copy.
+
+fn views() -> Int {
+    let xs: Int[>..] = [1, 2, 3, 4, 5]
+    let s = xs[1..<4]
+    return sum(xs) * 100 + sum(s[1...])
+}
+
+// ---- AMutatingSliceMemberViewsTheArrayAndPutsItBack: a mutating member of
+// 'Element[:]' called on an array is given the array, made the only reference
+// to its buffer, moved into a view of the whole of it ('slice_of_take'), and
+// the array is moved back after the call ('array_of_slice_take').
+
+extension<Element> Element[:] {
+    mutating fn swapPair(_ i: Int, _ j: Int) {
+        let held = self[i]
+        self[i] = self[j]
+        self[j] = held
+    }
+}
+
+fn swapped() -> Int {
+    var xs: Int[>..] = [1, 2, 3]
+    var k = 0
+    while k < 5 {
+        xs.swapPair(0, xs.count - 1)
+        k = k + 1
+    }
+    return xs[0] * 100 + xs[2]
+}
+
+fn main() {
+    print("EachKindOfArrayIsASlice: grow = \(grow()), fixed = \(fixed()), shrink = \(shrink()), generic = \(generic())")
+    print("ARangeOfElementsIsASlice: halfOpen(1, 3) = \(halfOpen(1, 3)), halfOpen(2, 2) = \(halfOpen(2, 2)), closed(1, 3) = \(closed(1, 3)), fromStart = \(fromStart()), toEnd = \(toEnd()), byValue = \(byValue()), strings = \(strings())")
+    print("AnArrayIsReadAndSlicedFromTheEnd: last(1) = \(last(1)), last(3) = \(last(3)), inner = \(inner()), tail(3) = \(tail(3)), tail(5) = \(tail(5)), lastTwo = \(lastTwo()), held(1, 2) = \(held(1, 2))")
+    print("AnExtensionsSubscriptIsNotAConformersMethodOfTheSameName: last = \(bagLast())")
+    print("ASliceIsAViewOfItsOwnType: views = \(views())")
+    print("AMutatingSliceMemberViewsTheArrayAndPutsItBack: swapped = \(swapped())")
+}
+
+// The next case, views, is this program's SIL. ASliceIsAViewOfItsOwnType:
+// 'sil @M.sum : $([Int:]) -> Int'; a 'slice_of' (or 'slice_of_borrowed'), an
+// 'array_slice' and a value of type '[Int:]' in the module (M.views).
+// AMutatingSliceMemberViewsTheArrayAndPutsItBack: 'array_make_unique',
+// 'slice_of_take' and 'array_of_slice_take' in M.swapped, and no
+// 'array_of_slice'.
+//=== views
+//@ source: values
+//@ run: dump sil
+//@ view: sil sil:M.sum sil:M.views sil:M.swapped
+//@ check: clean
+
+//=== range-out-of-range-traps
+//@ run: interpret
+// ARangeOfElementsIsASlice: halfOpen(3, 9) traps with 'array slice out of
+// range'.
+module M
+fn sum(_ xs: Int[:]) -> Int {
+    var total = 0
+    for x in xs { total = total + x }
+    return total
+}
+fn halfOpen(_ a: Int, _ b: Int) -> Int {
+    let xs: Int[>..] = [1, 2, 3, 4, 5]
+    return sum(xs[a..<b])
+}
+fn main() {
+    print(halfOpen(3, 9))
+}
+
+//=== from-end-past-the-start-traps
+//@ run: interpret
+// AnArrayIsReadAndSlicedFromTheEnd: last(4) traps with 'index ^4 is out of
+// range for count 3', and with no site: Runtime.trap with none says none,
+// as the native trap does, not the library's line.
+module M
+fn last(_ n: Int) -> Int {
+    let xs = [10, 20, 30]
+    return xs[^n]
+}
+fn main() {
+    print(last(4))
+}
+
+//=== from-end-zero-traps
+//@ run: interpret
+// AnArrayIsReadAndSlicedFromTheEnd: last(0) traps with 'index ^0 is out of
+// range for count 3'.
+module M
+fn last(_ n: Int) -> Int {
+    let xs = [10, 20, 30]
+    return xs[^n]
+}
+fn main() {
+    print(last(0))
+}
+
+//=== from-end-range-past-the-start-traps
+//@ run: interpret
+// AnArrayIsReadAndSlicedFromTheEnd: tail(6) traps with 'range ^6..<^0 is
+// out of range for count 5'.
+module M
+fn sum(_ xs: Int[:]) -> Int {
+    var total = 0
+    for x in xs { total = total + x }
+    return total
+}
+fn tail(_ n: Int) -> Int {
+    let xs: Int[>..] = [1, 2, 3, 4, 5]
+    return sum(xs[^n...])
+}
+fn main() {
+    print(tail(6))
+}
+
+//=== from-end-range-crossed-traps
+//@ run: interpret
+// AnArrayIsReadAndSlicedFromTheEnd: held(4, 2) traps with 'range 4..<^2 is
+// out of range for count 5'.
+module M
+fn sum(_ xs: Int[:]) -> Int {
+    var total = 0
+    for x in xs { total = total + x }
+    return total
+}
+fn held(_ a: Int, _ b: Int) -> Int {
+    let xs = [1, 2, 3, 4, 5]
+    let r = a..<^b
+    return sum(xs[r])
+}
+fn main() {
+    print(held(4, 2))
+}
+
+//=== lent
+//@ run: interpret
+//@ check: clean
+// Ranges and inline arrays passed inout, lent where they are rather than
+// copied. Each line is a C# test's name, the call and what it gives.
+module M
+
+fn touch(_ bytes: inout Int[:]) { bytes[0] = 1 }
+
+fn copyTouchDrop(_ bytes: inout Int[:]) -> Int {
+    let kept = bytes
+    bytes[0] = 9
+    return kept[0]
+}
+
+fn replace(_ bytes: inout Int[:]) {
+    let other: Int[>..] = [5, 6]
+    bytes = other[0...]
+}
+
+// ---- ARangePassedInoutIsLentAndGivenBack (#354): the array made the only
+// reference to its buffer and viewed over the range ('array_lend_range'),
+// the view's reference the array's own for the call, and given back after
+// ('array_return_range'). A write through it changes the array where it
+// is; a buffer another array shares is copied once, the other's kept.
+
+fn inPlaceArray() -> Int {
+    var xs: Int[>..] = [0, 0, 0, 0]
+    var k = 0
+    while k < 5 {
+        touch(&xs[1..<3])
+        k = k + 1
+    }
+    return xs[0] * 10 + xs[1]
+}
+
+fn keptArray() -> Int {
+    var xs: Int[>..] = [1, 2, 3, 4]
+    let old = copyTouchDrop(&xs[2..<4])
+    replace(&xs[0..<2])
+    return old * 10000 + xs[0] * 1000 + xs[1] * 100 + xs[2] * 10 + xs[3]
+}
+
+fn sharedArray() -> Int {
+    var xs: Int[>..] = [1, 2, 3, 4]
+    let other = xs
+    touch(&xs[2..<4])
+    return xs[2] * 10 + other[2]
+}
+
+// ---- ARangeOfASlicePassedInoutIsLentAndGivenBack: lent as a range of an
+// array is ('slice_lend_range', 'slice_return_range').
+
+fn inner(_ bytes: inout Int[:]) { touch(&bytes[1..<2]) }
+
+fn outer(_ bytes: inout Int[:]) { inner(&bytes[1..<3]) }
+
+fn both(_ bytes: inout Int[:]) -> Int {
+    let old = copyTouchDrop(&bytes[1..<3])
+    replace(&bytes[0..<2])
+    return old
+}
+
+fn inPlaceSlice() -> Int {
+    var xs: Int[>..] = [0, 0, 0, 0]
+    var k = 0
+    while k < 5 {
+        outer(&xs[0..<4])
+        k = k + 1
+    }
+    return xs[1] * 10 + xs[2]
+}
+
+// [1, 2, 3, 4]: 'both' gets [2, 3, 4]; copyTouchDrop sees 3 and writes 9
+// over it, then replace puts [5, 6] over [2, 9].
+fn keptSlice() -> Int {
+    var xs: Int[>..] = [1, 2, 3, 4]
+    let old = both(&xs[1..<4])
+    return old * 10000 + xs[0] * 1000 + xs[1] * 100 + xs[2] * 10 + xs[3]
+}
+
+fn sharedSlice() -> Int {
+    let xs: Int[>..] = [1, 2, 3, 4]
+    var view = xs[0...]
+    touch(&view[2..<4])
+    return view[2] * 10 + xs[2]
+}
+
+// ---- ARangeOfAnInlineArrayPassedInoutIsLent (#355): lent where it is
+// ('fixed_lend_mut' of the range), as the whole is; a view of one given to a
+// callee that slices its parameter, or writes its bytes, and keeps nothing is
+// lent too. A callee that keeps the view gets a copy.
+
+fn stamp(_ bytes: inout U8[:]) { bytes.writeU32(7, at: 0, endian: .Little) }
+
+fn tail(_ xs: Int[:]) -> Int { return head(xs[1...]) }
+
+fn head(_ xs: Int[:]) -> Int { return xs[0] }
+
+var keptView: Int[:] = []
+
+fn keep(_ bytes: inout Int[:]) { keptView = bytes }
+
+fn inPlaceInline() -> Int {
+    var xs: Int[4] = [0, 0, 0, 0]
+    var bytes: U8[..8] = [0, 0, 0, 0, 0, 0]
+    var k = 0
+    while k < 3 {
+        touch(&xs[1..<3])
+        stamp(&bytes[2..<6])
+        k = k + 1
+    }
+    return xs[0] * 100 + xs[1] * 10 + Int(bytes[2]) + tail(xs[1...])
+}
+
+fn keptInline() -> Int {
+    var xs: Int[..4] = [1, 2, 3, 4]
+    keep(&xs[2..<4])
+    xs[2] = 9
+    return xs[2] * 10 + keptView[0]
+}
+
+// ---- AnInlineArrayFilledFromRawMemoryIsLent: a callee that copies raw
+// memory over its bytes ('bytes_from_raw') and keeps nothing.
+
+fn fill(_ bytes: inout U8[:]) {
+    unsafe {
+        let memory = NativeMemory.allocate(byteCount: 4)
+        defer { NativeMemory.deallocate(memory) }
+        NativeMemory.copy(from: [5, 6, 7, 8], to: memory)
+        NativeMemory.copy(from: memory, to: &bytes, at: 1, byteCount: 4)
+    }
+}
+
+fn filled() -> Int {
+    var bytes: U8[..8] = [0, 0, 0, 0, 0, 0]
+    fill(&bytes)
+    return Int(bytes[1]) * 10 + Int(bytes[4])
+}
+
+// ---- AnInlineArrayFieldIsLent (#356): an inline array that is a field, of
+// a struct through 'self', 'mutating' or not, of a struct passed inout, of a
+// class, is lent to a callee that keeps nothing, as a local is, also as an
+// argument read beside a field passed inout, and when its elements are
+// appended to another array. A write to the class's field during the call is
+// not seen by the view.
+
+fn total(_ xs: Int[:]) -> Int {
+    var t = 0
+    for x in xs { t = t + x }
+    return t
+}
+
+fn pair(_ xs: Int[:], _ sink: inout Int[:]) -> Int {
+    sink[0] = xs[0] + xs[1]
+    return xs.count
+}
+
+fn bump(_ xs: inout Int[:]) { xs[0] = xs[0] + 1 }
+
+fn change(_ holder: Holder, _ xs: Int[:], _ sink: inout Int[:]) -> Int {
+    holder.xs[0] = 100
+    sink[0] = 1
+    return xs[0]
+}
+
+struct Box {
+    var xs: Int[4] = [1, 2, 3, 4]
+    var ys: Int[2] = [0, 0]
+
+    fn read() -> Int { return total(xs[1..<3]) + total(xs) }
+
+    mutating fn write() -> Int {
+        bump(&xs[1..<3])
+        var all: Int[>..] = []
+        all.reserveCapacity(8)
+        all.append(contentsOf: xs)
+        return pair(xs, &ys) + all.count
+    }
+}
+
+fn viaInout(_ box: inout Box) -> Int {
+    bump(&box.xs)
+    return pair(box.xs[0..<2], &box.ys) + total(box.xs)
+}
+
+class Holder {
+    var xs: Int[4] = [1, 2, 3, 4]
+    var ys: Int[2] = [0, 0]
+
+    init() {}
+
+    fn read() -> Int { return total(xs[1..<3]) + total(xs) }
+
+    fn write() -> Int { return pair(xs, &ys) }
+}
+
+fn run(_ box: inout Box, _ holder: Holder) -> Int {
+    return box.read() + box.write() + viaInout(&box) + holder.read() + holder.write()
+}
+
+fn fields() -> Int {
+    var box = Box()
+    let holder = Holder()
+    let lent = run(&box, holder)
+    let seen = change(holder, holder.xs, &holder.ys)
+    return lent * 1000 + seen
+}
+
+fn main() {
+    print("ARangePassedInoutIsLentAndGivenBack: inPlace = \(inPlaceArray()), kept = \(keptArray()), shared = \(sharedArray())")
+    print("ARangeOfASlicePassedInoutIsLentAndGivenBack: inPlace = \(inPlaceSlice()), kept = \(keptSlice()), shared = \(sharedSlice())")
+    print("ARangeOfAnInlineArrayPassedInoutIsLent: inPlace = \(inPlaceInline()), kept = \(keptInline())")
+    print("AnInlineArrayFilledFromRawMemoryIsLent: filled = \(filled())")
+    print("AnInlineArrayFieldIsLent: fields = \(fields())")
+}
+
+// The next case, lent-sil, is this program's SIL.
+// ARangePassedInoutIsLentAndGivenBack: 'array_lend_range' and
+// 'array_return_range' in M.inPlaceArray, and no 'array_slice' or
+// 'array_store_slice'. ARangeOfASlicePassedInoutIsLentAndGivenBack:
+// 'slice_lend_range' and 'slice_return_range' in M.inner, and no
+// 'array_slice' or 'array_store_slice'. ARangeOfAnInlineArrayPassedInoutIsLent:
+// 'fixed_lend_mut' and 'fixed_lend_slice' in M.inPlaceInline, and no
+// 'fixed_lend_mut_copy', 'array_slice' or 'array_store_slice'; a
+// 'fixed_lend_mut_copy' in M.keptInline. AnInlineArrayFilledFromRawMemoryIsLent:
+// 'fixed_lend_mut' in M.filled, and no 'fixed_lend_mut_copy'.
+// AnInlineArrayFieldIsLent: no 'slice_of', 'array_slice' or
+// 'fixed_lend_mut_copy' in M.Box.read, M.Box.write, M.viaInout, M.Holder.read,
+// M.Holder.write and M.fields.
+//=== lent-sil
+//@ source: lent
+//@ run: dump sil
+//@ view: sil sil:M.inPlaceArray sil:M.inner sil:M.inPlaceInline sil:M.keptInline sil:M.filled sil:M.Box.read sil:M.Box.write sil:M.viaInout sil:M.Holder.read sil:M.Holder.write sil:M.fields
+//@ check: clean
+
+//=== from-end-optimised
+//@ run: interpret -O2
+// CountingFromTheEndOfAnArrayIsArithmeticOnItsCount and
+// WritingFromTheEndOfAnArrayIsArithmeticOnItsCount (#293), optimised: what
+// run() and runWrite() give, then pastTheStart(4) traps with 'index ^4 is out
+// of range for count 3'. Writing from the end is MutableCollection's
+// subscript, which a store chooses over RandomAccessCollection's read-only
+// one.
+module M
+
+fn last(_ xs: Int[:]) -> Int { return xs[^1] }
+fn back(_ xs: Int[:], _ n: Int) -> Int { return xs[^n] }
+fn inner(_ xs: Int[:]) -> Int[:] { return xs[1..<^1] }
+fn tail(_ xs: Int[>..], _ n: Int) -> Int[:] { return xs[^n...] }
+fn lastTwo(_ xs: Int[:]) -> Int[:] { return xs[^2...^1] }
+fn run() -> Int {
+    let xs: Int[>..] = [1, 2, 3, 4, 5]
+    return last(xs) * 1000 + back(xs, 5) * 100 + inner(xs).count * 10 + tail(xs, 2)[0] + lastTwo(xs).count
+}
+
+fn setLast(_ xs: inout Int[>..], _ v: Int) { xs[^1] = v }
+fn bumpBack(_ xs: inout Int[>..], _ n: Int) { xs[^n] += 1 }
+fn runWrite() -> Int {
+    var xs: Int[>..] = [1, 2, 3]
+    setLast(&xs, 9)
+    bumpBack(&xs, 3)
+    return xs[0] * 100 + xs[1] * 10 + xs[^1]
+}
+fn pastTheStart(_ n: Int) {
+    var xs: Int[>..] = [1, 2, 3]
+    bumpBack(&xs, n)
+}
+
+fn main() {
+    print("CountingFromTheEndOfAnArrayIsArithmeticOnItsCount: run = \(run())")
+    print("WritingFromTheEndOfAnArrayIsArithmeticOnItsCount: run = \(runWrite())")
+    pastTheStart(4)
+}
+
+// The next case, from-end-optimised-sil, is this program's SIL after the
+// optimising passes: an array pays nothing for counting from the end. In
+// M.last, M.back, M.inner, M.tail and M.lastTwo: no 'struct' of a FromEnd or
+// a RelativeRange, no 'alloc_ref' or 'alloc_stack', no 'function_ref' but to
+// an '.outOfRange', an 'array_count', and an 'array_get' or 'array_slice'.
+// In M.setLast and M.bumpBack: no 'struct' of a FromEnd, no 'alloc_ref' or
+// 'alloc_stack', no 'function_ref' but to an '.outOfRange', an 'array_count'
+// and an 'array_set'.
+//=== from-end-optimised-sil
+//@ source: from-end-optimised
+//@ run: dump sil -O2
+//@ view: sil sil:M.last sil:M.back sil:M.inner sil:M.tail sil:M.lastTwo sil:M.setLast sil:M.bumpBack
+//@ check: clean
+
+//=== bytes-optimised
+//@ run: interpret -O2
+//@ check: clean
+// WritesThroughAnInlinedViewOfAUniqueArrayStoreInPlace and
+// ALoopOfBytesReadAndWrittenMakesNoViews, optimised: what they give.
+module M
+
+// The member inlined, a write through the view of an array made unique and
+// moved into it stores in place, with no check of its own; a view that is
+// copied, which shares the buffer, keeps its checks.
+fn put(_ bytes: inout U8[>..], _ value: U64) {
+    bytes.writeU64(value, at: 0, endian: .Little)
+    bytes.swapAt(0, 1)
+}
+
+fn kept(_ bytes: inout U8[>..]) -> U8[:] {
+    return bytes.keep()
+}
+
+extension U8[:] {
+    mutating fn keep() -> U8[:] {
+        self[0] = 7
+        return self
+    }
+}
+
+fn wrote() -> Int {
+    var bytes: U8[>..] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let before = bytes
+    put(&bytes, 0x0102)
+    let view = kept(&bytes)
+    return Int(bytes[0]) * 1000 + Int(bytes[1]) * 100 + Int(before[0]) * 10 + Int(view[0])
+}
+
+// A loop that reads and writes integers of an array's bytes makes it unique
+// once, before the loop, and views it nowhere; one that shares the array in
+// the loop keeps its checks.
+fn run() -> Int {
+    var bytes: U8[>..] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let before = bytes
+    var at = 0
+    while at + 8 <= bytes.count {
+        bytes.writeU32(U32(at + 7), at: at, endian: .Little)
+        bytes.writeU16(bytes.readU16(at: at, endian: .Little) + 1, at: at + 4, endian: .Big)
+        at = at + 8
+    }
+    return Int(bytes[0]) * 1000 + Int(bytes[5]) * 100 + Int(bytes[13]) * 10 + Int(before[0])
+}
+
+fn shares() -> Int {
+    var bytes: U8[>..] = [1, 1, 1, 1]
+    var kept: U8[>..] = []
+    var at = 0
+    while at < 2 {
+        kept = bytes
+        bytes.writeU16(0x0909, at: at * 2, endian: .Little)
+        at = at + 1
+    }
+    return Int(kept[0]) * 100 + Int(kept[2]) * 10 + Int(bytes[2])
+}
+
+fn main() {
+    print("WritesThroughAnInlinedViewOfAUniqueArrayStoreInPlace: wrote = \(wrote())")
+    print("ALoopOfBytesReadAndWrittenMakesNoViews: run = \(run()), shares = \(shares())")
+}
+
+// The next case, bytes-optimised-sil, is this program's SIL after the
+// optimising passes. WritesThroughAnInlinedViewOfAUniqueArrayStoreInPlace:
+// one store of an integer is of the array where it is, with no view: a
+// 'bytes_store_array_U64' in M.put. ALoopOfBytesReadAndWrittenMakesNoViews:
+// 'bytes_store_array_unique_U32', 'bytes_store_array_unique_U16' and
+// 'bytes_load_array_U16' in M.run, no 'slice_of', and one
+// 'array_make_unique'; a 'bytes_store_array_U16' in M.shares.
+//=== bytes-optimised-sil
+//@ source: bytes-optimised
+//@ run: dump sil -O2
+//@ view: sil sil:M.put sil:M.run sil:M.shares
+//@ check: clean

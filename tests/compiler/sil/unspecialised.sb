@@ -1,0 +1,498 @@
+//@ env: SABLE_VERIFY_PASSES=1 SABLE_GENERICS=unspecialised
+// Unspecialised generic code (#297): a generic function compiled once,
+// taking its values by address, metadata and witness tables, as lowering
+// writes it and as the interpreter runs it, with the same answers as the
+// specialised program (UnspecialisedLoweringTests). The C# tests looked at
+// the SIL as lowered, before any pass: here 'dump sil --each-pass' with
+// 'after=lowering'. They also printed the SIL, parsed it back to the same
+// text and ran what was parsed: no command does that yet.
+//=== programs
+//@ run: interpret
+//@ check: clean
+// The programs of the C# tests, each after a line naming it, run
+// unspecialised, with no object leaked; programs-specialised runs the same
+// program specialised, and must print the same.
+//
+// programs-sil, the same program's SIL as lowered, unspecialised:
+// - AUnionHoldingAnArrayOfItselfIsLookedThroughOnce: M.count$generic.
+// - AGenericFunctionIsLoweredOnce: one function M.describe*, M.describe$generic;
+//   no M.*$of$* (and programs-specialised-sil has M.describe$of$M.Square and
+//   M.describe$of$M.Circle, and no *$generic of the module's).
+// - TheGenericCallingConventionTakesValuesByAddressMetadataAndWitnessTables:
+//   M.describe$generic is '(@opaque(S), Metadata, WitnessTable) -> String',
+//   calls 'witness_generic:0' and 'witness_generic:1', and no M.Square
+//   function; M.twice$generic passes its own arguments to
+//   M.describe$generic; M.main has no alloc_ref, an 'opaque_cast' of an
+//   'alloc_stack $M.Square', 'metadata $M.Square' and
+//   'witness_table_known:M.Shape'; M.Square's table for M.Shape has "area"
+//   and "name" in that order, "area" '(@opaque(Self), Metadata) -> Int'.
+// - UnspecialisedCodeRoundTripsThroughTextAndRunsAsSpecialisedCodeDoes: a
+//   table entry '  "area": @'.
+// - StaticRequirementsMetatypesAndDescriptionsAreAskedAtRunTime:
+//   M.make$generic is '(Metadata, *@opaque(T), Metadata, WitnessTable) ->
+//   ()', its one apply's last argument its bb0's third argument (%2);
+//   M.sum$generic; 'metadata_equal' in M.isInt$generic, 'opaque_type' in
+//   M.kind$generic, 'generic_describe' in M.show$generic; a describer for
+//   M.Meters; M.Meters's table for M.Zero, '(*@opaque(Self), Metadata) ->
+//   ()' then '(@opaque(Self), @opaque(Self), *@opaque(Self), Metadata) ->
+//   ()'.
+// - ClosuresOverATypeParametersValuesTakeTheGenericConvention:
+//   M.apply$generic is '(@opaque(T), @thick (@opaque(T), *@opaque(U)) ->
+//   (), *@opaque(U), Metadata, Metadata) -> ()'; a $reabstract$* function;
+//   an unspecialised M.matching$generic$closure* ('same' in the C#).
+// - ARequirementThatChangesItsValueChangesItWhereItIs: M.bumped$generic;
+//   M.Clicks's table for M.Counter, '(*@opaque(Self), Metadata) -> ()'
+//   first, its witness with an 'opaque_cast'.
+// - OperatorsOfOneProtocolHaveWitnessesOfTheirOwn: M.difference$generic;
+//   Int's table for Sable.Core.AdditiveArithmetic names a witness of its
+//   own for each entry.
+// - AnArrayOfATypeParametersValuesIsABufferOfThem: M.doubled$generic ('twice'
+//   in the C#) is '(@opaque(T), Metadata) -> [@opaque(T)]';
+//   'metadata_array' in M.nest$generic.
+// - AnOptionalOrATupleOfATypeParametersValuesIsHeldByAddress:
+//   M.firstItem$generic ('firstOf' in the C#) is '([@opaque(T)],
+//   *Optional$$opaque$T$, Metadata) -> ()', M.swapped$generic is
+//   '((@opaque(T), @opaque(U)), *(@opaque(U), @opaque(T)), Metadata,
+//   Metadata) -> ()'; 'metadata $Optional$$opaque$T$' in
+//   M.wrappedName$generic.
+// - AssociatedTypesAreFoundFromTheTablesAndTheirErrorsWrittenWhereTheCallerSays:
+//   M.firstOf$generic is '(@opaque(S), *Optional$$opaque$S.Element$,
+//   *@opaque(S.Failure), Metadata, WitnessTable)
+//   throws(*@opaque(S.Failure)) -> ()', its associated metadata
+//   'associated("S.Iter", "S", "Sable.Core.Sequence", 2,
+//   "$witnesses.S.Sequence")', an 'opaque_metadata:S.Iter';
+//   M.joined$generic; M.CountdownIterator's table for Sable.Core.Iterator,
+//   '(*@opaque(Self), *Optional$$opaque$Self.Element$,
+//   *@opaque(Self.Failure), Metadata) throws(*@opaque(Self.Failure)) -> ()'.
+// - ArgumentsAreLentToUnspecialisedCodeWithoutACopy: two calls of
+//   M.same$generic in M.lend; the first lends 'local' from its own slot
+//   (an 'opaque_cast' of 'alloc_stack ..., var "local"', not unmanaged)
+//   and the parameter from an 'alloc_stack [unmanaged]' with no name; the
+//   second each of the pair's fields where it is (an 'opaque_cast' of a
+//   'struct_element_addr'); the receiver of 'hasPrefix' a 'load_borrow'
+//   through an unmanaged slot; one 'copy_value' of an argument in M.lend;
+//   no 'destroy_addr' of an unmanaged slot.
+// - ARangeIsMadeACollectionsIndicesOnceForEveryType:
+//   Sable.Core.{Range, ClosedRange, PartialRangeFrom, PartialRangeUpTo,
+//   PartialRangeThrough}.relative$generic, a 'metadata_equal' in
+//   Sable.Core.Range.relative$generic.
+module M
+
+// AUnionHoldingAnArrayOfItselfIsLookedThroughOnce: a union that holds
+// itself in an array is a cycle of types; looking through a generic
+// function's values for the associated types they name goes round it once,
+// not for ever.
+union Node {
+    Leaf(code: Int)
+    Many(items: Node[>..])
+}
+
+fn count<T: Equatable>(_ value: T) -> Int {
+    let node = Node.Many(items: [.Leaf(code: 1), .Many(items: [])])
+    if case .Many(let items) = node {
+        return items.count
+    }
+    return 0
+}
+
+// AGenericFunctionIsLoweredOnce, TheGenericCallingConvention... and
+// UnspecialisedCodeRoundTrips...: a generic function used with two types is
+// lowered once, and nothing is specialised for either. A value of a type
+// parameter's type is opaque, borrowed where its caller holds it, and after
+// the function's own parameters come each type parameter's metadata and its
+// witness tables. A requirement is called through the table's generic
+// entry, given the value and Self's metadata; a call from code that knows
+// the type passes the address of a slot holding the value (no allocation),
+// the constant metadata and the table made for the type, referred to as a
+// constant.
+protocol Shape {
+    fn area() -> Int
+    fn name() -> String
+}
+
+struct Square: Shape {
+    var side: Int
+    fn area() -> Int => side * side
+    fn name() -> String => "square"
+}
+
+class Circle: Shape {
+    var r: Int
+    init(r: Int) { self.r = r }
+    fn area() -> Int => 3 * r * r
+    fn name() -> String => "circle"
+}
+
+fn describe<S: Shape>(_ shape: S) -> String {
+    return shape.name() + " \(shape.area())"
+}
+
+fn twice<S: Shape>(_ shape: S) -> String {
+    return describe(shape) + ", " + describe(shape)
+}
+
+// StaticRequirementsMetatypesAndDescriptionsAreAskedAtRunTime: a static
+// requirement through a T.Type takes the metatype's value as Self's
+// metadata; a result of Self is written where the caller says; 'T.self ==
+// Int.self' is asked of the metadata at run time; 'type(of:)' asks the
+// metadata, or an object; a value is written out by its type's describer.
+protocol Zero {
+    static fn zero() -> Self
+    operator + (a: Self, b: Self) -> Self
+}
+
+struct Meters: Zero {
+    var value: Int
+    static fn zero() -> Meters => Meters { value: 0 }
+    operator + (a: Meters, b: Meters) -> Meters => Meters { value: a.value + b.value }
+}
+
+fn make<T: Zero>(_ type: T.Type) -> T { return type.zero() }
+
+fn sum<T: Zero>(_ a: T, _ b: T) -> T { return a + b + T.zero() }
+
+fn isInt<T>(_ value: T) -> Bool { return T.self == Int.self }
+
+fn kind<T>(_ value: T) -> Type { return type(of: value) }
+
+fn show<T>(_ value: T) -> String { return "<\(value)>" }
+
+// ClosuresOverATypeParametersValuesTakeTheGenericConvention: a closure over
+// a type parameter's values is called in the generic convention, its value
+// of the type parameter's borrowed where the caller holds it, its result
+// written where the caller says. One made where the types are known is
+// given through a thunk that converts; one made in unspecialised code is
+// compiled with it, and finds its metadata, its tables and what it captures
+// in its context. ('same' is 'matching' here.)
+fn apply<T, U>(_ value: T, _ change: (T) -> U) -> U { return change(value) }
+
+fn matching<T: Equatable>(_ items: T[], _ wanted: T) -> Bool[>..] {
+    var result: Bool[>..] = []
+    for item in items {
+        result.append(apply(item, { $0 == wanted }))
+    }
+    return result
+}
+
+// ARequirementThatChangesItsValueChangesItWhereItIs: a requirement that
+// changes its value is given the address of the generic code's own copy,
+// which it changes where it is: the caller's value is left as it was.
+protocol Counter {
+    mutating fn bump()
+    fn count() -> Int
+}
+
+struct Clicks: Counter {
+    var n: Int
+    mutating fn bump() { n = n + 1 }
+    fn count() -> Int => n
+}
+
+fn bumped<C: Counter>(_ counter: C) -> C {
+    var copy = counter
+    copy.bump()
+    copy.bump()
+    return copy
+}
+
+// OperatorsOfOneProtocolHaveWitnessesOfTheirOwn: each requirement has a
+// witness of its own, though two operators' names are written alike in SIL.
+// ('sum' is 'total' here.)
+fn total<T: AdditiveArithmetic>(_ a: T, _ b: T) -> T { return a + b }
+
+fn difference<T: AdditiveArithmetic>(_ a: T, _ b: T) -> T { return a - b }
+
+// AnArrayOfATypeParametersValuesIsABufferOfThem: an array of a type
+// parameter's values is an array of opaque values, passed as any array is;
+// an array of one passed as a type argument (polymorphic recursion) has its
+// metadata made at run time. ('twice' is 'doubled' here.)
+fn doubled<T>(_ value: T) -> T[>..] { return [value, value] }
+
+fn nest<T>(_ value: T, _ depth: Int) -> Int {
+    if depth == 0 {
+        return 0
+    }
+    return 1 + nest([value], depth - 1)
+}
+
+// AnOptionalOrATupleOfATypeParametersValuesIsHeldByAddress: an optional or
+// a tuple of a type parameter's values is held as the value itself is, by
+// address, and returned through one; as a type argument its metadata is
+// made at run time from its parts'. ('firstOf' is 'firstItem' here.)
+fn firstItem<T>(_ items: T[]) -> T? {
+    if items.count == 0 {
+        return none
+    }
+    return items[0]
+}
+
+fn swapped<T, U>(_ pair: (T, U)) -> (U, T) => (pair.1, pair.0)
+
+fn named<T>(_ value: T) -> String => "\(type(of: value))"
+
+fn wrappedName<T>(_ value: T) -> String => named(firstItem([value]))
+
+// AssociatedTypesAreFoundFromTheTablesAndTheirErrorsWrittenWhereTheCallerSays:
+// an associated type read through a type parameter, S.Element, is opaque
+// too: its metadata is found where the function starts, from the table of
+// its base's conformance the function is given, or from the registry
+// ('associated(...)'); an error of one, 'throws(S.Failure)', is written
+// where the caller says, and the address is thrown.
+enum Stop: Error {
+    Early
+}
+
+struct Countdown: Sequence {
+    let from: Int
+    fn makeIterator() -> CountdownIterator => CountdownIterator { left: from }
+}
+
+struct CountdownIterator: Iterator {
+    var left: Int
+    mutating fn next() throws(Stop) -> Int? {
+        if left == 0 {
+            throw Stop.Early
+        }
+        left -= 1
+        return left
+    }
+}
+
+fn firstOf<S: Sequence>(_ s: S) throws(S.Failure) -> S.Element? {
+    var it = s.makeIterator()
+    return try it.next()
+}
+
+fn joined<S: Sequence>(_ s: S) -> String where S.Failure == Never {
+    var text = ""
+    for x in s {
+        text += "\(x);"
+    }
+    return text
+}
+
+// ArgumentsAreLentToUnspecialisedCodeWithoutACopy: a call from code that
+// knows the type lends an unspecialised callee its arguments without a
+// copy: a local, or a stored field of one, where it is, when nothing the
+// call evaluates or passes can change it; a parameter, or anything else
+// borrowed, from a slot that holds it unowned ('alloc_stack [unmanaged]'),
+// never destroyed. An argument evaluated after one that could change it is
+// passed as it was when it was evaluated, as the specialised program passes
+// it.
+struct Pair {
+    var left: String
+    var right: String
+
+    mutating fn swapIn(_ other: String) -> String {
+        let was = left
+        left = other
+        return was
+    }
+}
+
+fn same<T: Equatable>(_ a: T, _ b: T) -> Bool {
+    return a == b
+}
+
+fn keep<T>(_ value: T, _ also: T) -> T {
+    return value
+}
+
+fn touch(_ text: inout String) -> String {
+    text = text + "!"
+    return text
+}
+
+fn lend(_ given: String) -> String {
+    var local = "a" + given
+    let pair = Pair { left: local, right: given }
+    var result = "\(same(local, given)) \(same(pair.left, pair.right)) \(given.hasPrefix("b"))"
+    // Arguments that change the local are evaluated first: the call sees each as it was.
+    result += " " + keep(local, touch(&local)) + " " + local
+    var changed = pair
+    result += " " + keep(changed.swapIn(changed.right), changed.left)
+    return result
+}
+
+// ARangeIsMadeACollectionsIndicesOnceForEveryType: a range's bounds made a
+// collection's indices, 'lowerBound as! C.Index', are compiled once: the
+// same value when the bound's metadata is the index's (a trap when not:
+// a-range-of-the-wrong-index-traps); and the range of them made, a generic
+// struct. ('show' is 'showRange' here.)
+fn showRange(_ r: Range<Int>) {
+    print("\(r.lowerBound)..<\(r.upperBound)")
+}
+
+// Apart, so that main makes no object (the thunks' contexts are made here).
+fn closures() {
+    print(apply(1, { x in x * 2 }))
+    print(apply("a", { x in x + "b" }))
+    print(matching(["a", "b", "a"], "a"))
+}
+
+fn main() {
+    print("-- AUnionHoldingAnArrayOfItselfIsLookedThroughOnce")
+    print(count(3))
+    print("-- Shapes")
+    print(describe(Square { side: 4 }))
+    print(twice(Circle(r: 2)))
+    print("-- StaticRequirementsMetatypesAndDescriptionsAreAskedAtRunTime")
+    print(make(Meters.self).value)
+    print(sum(Meters { value: 2 }, Meters { value: 3 }).value)
+    print(isInt(1))
+    print(isInt("one"))
+    print(kind(Meters { value: 1 }))
+    print(show(7) + show("seven") + show(Meters { value: 7 }))
+    print("-- ClosuresOverATypeParametersValuesTakeTheGenericConvention")
+    closures()
+    print("-- ARequirementThatChangesItsValueChangesItWhereItIs")
+    let start = Clicks { n: 1 }
+    let after = bumped(start)
+    print(start.count())
+    print(after.count())
+    print("-- OperatorsOfOneProtocolHaveWitnessesOfTheirOwn")
+    print(total(10, 3))
+    print(difference(10, 3))
+    print(difference(1.0, 0.25))
+    print("-- AnArrayOfATypeParametersValuesIsABufferOfThem")
+    print(doubled("a").count)
+    print(nest(1, 3))
+    print("-- AnOptionalOrATupleOfATypeParametersValuesIsHeldByAddress")
+    print(firstItem([3]) ?? 0)
+    print(swapped((1, "a")).0)
+    print(wrappedName("s"))
+    print("-- AssociatedTypesAreFoundFromTheTablesAndTheirErrorsWrittenWhereTheCallerSays")
+    print(try! firstOf(Countdown(from: 2)) ?? -1)
+    print(joined(1...3))
+    do {
+        _ = try firstOf(Countdown(from: 0))
+    } catch {
+        print("stopped")
+    }
+    print("-- ArgumentsAreLentToUnspecialisedCodeWithoutACopy")
+    print(lend("b"))
+    print("-- ARangeIsMadeACollectionsIndicesOnceForEveryType")
+    let xs = [10, 20, 30, 40]
+    showRange((1..<2).relative(to: xs))
+    showRange((1...2).relative(to: xs))
+    showRange((2...).relative(to: xs))
+    showRange((..<1).relative(to: xs))
+    showRange((...1).relative(to: xs))
+}
+//=== programs-specialised
+//@ source: programs
+//@ run: interpret
+//@ env: SABLE_GENERICS=specialised
+//@ check: clean
+//=== programs-sil
+//@ source: programs
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil:M.count* sil:M.describe* sil:M.twice* sil:M.main sil_witness_table:M.Square sil:M.make* sil:M.sum* sil:M.isInt* sil:M.kind* sil:M.show* sil_describer:M.Meters sil_witness_table:M.Meters sil:M.apply* sil:$reabstract$* sil:M.matching* sil:M.bumped* sil_witness_table:M.Clicks sil:$generic$witness$M.Clicks$M.Counter$0$bump sil:M.total* sil:M.difference* sil_witness_table:Int sil:M.doubled* sil:M.nest* sil:M.firstItem* sil:M.swapped* sil:M.wrappedName* sil:M.firstOf* sil:M.joined* sil_witness_table:M.CountdownIterator sil:M.lend sil:Sable.Core.*.relative$generic
+//@ check: clean
+//=== programs-specialised-sil
+//@ source: programs
+//@ run: dump sil --each-pass
+//@ env: SABLE_GENERICS=specialised
+//@ view: sil after=lowering sil:M.describe* sil:M.*$generic
+//@ check: clean
+//=== what-stays-specialised
+//@ run: interpret
+//@ check: clean
+// What an unspecialised program still specialises, apart from the other
+// programs since it is a choice made of each function. The output, with no
+// object leaked: [1], ["a"], [3] (WhatUnspecialisedCodeCannotServeIsStillSpecialised);
+// 4, true, false, 3 (ForwardersStaySpecialisedAndAnEnumsEqualityIsItsCases).
+//
+// what-stays-specialised-sil, the SIL as lowered:
+// - WhatUnspecialisedCodeCannotServeIsStillSpecialised: a function whose
+//   type parameter is used in a way unspecialised code does not serve
+//   (docs/06 §6.2), a value made of it written out, is specialised, for
+//   each type it is used with, in a program that is otherwise
+//   unspecialised: M.pass$generic, no M.first$generic, two M.first$of$*
+//   (closures aside).
+// - ForwardersStaySpecialisedAndAnEnumsEqualityIsItsCases: a function that
+//   only hands its parameters to a requirement stays specialised, its
+//   copies the witness called directly (no M.twice$generic); an enum's
+//   generic '==' compares cases, as code that knows the enum does; and a
+//   trivial result written again where a loop's call left the last one is
+//   no store over a live value (M.same$generic).
+module M
+
+// WhatUnspecialisedCodeCannotServeIsStillSpecialised.
+fn first<T>(_ value: T) -> String { return "\([value])" }
+
+fn pass<T>(_ value: T) -> T { return value }
+
+// ForwardersStaySpecialisedAndAnEnumsEqualityIsItsCases.
+enum Suit: Equatable { Hearts, Spades }
+
+protocol Doubling {
+    static fn twice(_ x: Self) -> Self
+}
+
+struct Count: Doubling {
+    var n: Int
+    static fn twice(_ x: Count) -> Count => Count { n: x.n * 2 }
+}
+
+fn twice<T: Doubling>(_ x: T) -> T => T.twice(x)
+
+fn same<T: Equatable>(_ a: T, _ b: T) -> Bool { return a == b }
+
+fn main() {
+    print(first(1))
+    print(first("a"))
+    print(pass(first(3)))
+    print(twice(Count { n: 2 }).n)
+    print(same(Suit.Hearts, Suit.Hearts))
+    print(same(Suit.Hearts, Suit.Spades))
+    var total = 0
+    for i in 0..<3 {
+        total = total + pass(i)
+    }
+    print(total)
+}
+//=== what-stays-specialised-sil
+//@ source: what-stays-specialised
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil:M.first* sil:M.pass* sil:M.twice* sil:M.same*
+//@ check: clean
+//=== a-range-of-the-wrong-index-traps
+//@ run: interpret
+// ARangeIsMadeACollectionsIndicesOnceForEveryType: a range of Int made the
+// indices of a String, whose bound's metadata is not the index's, traps:
+// "cast to 'C.Index' failed".
+module M
+fn wrong() {
+    _ = (0..<1).relative(to: "abc")
+}
+fn main() {
+    wrong()
+}
+//=== an-async-function-compiled-once
+//@ run: interpret
+//@ check: clean
+// AnAsyncFunctionsFrameKeepsItsMetadataAndBuffers: an async function
+// compiled once is split as any is, its resume and drop functions reading
+// its metadata from the frame, its slot of a type parameter's type a buffer
+// after the frame's fixed part; the interpreter runs it as the specialised
+// program runs (an-async-function-specialised). The C# also looked at the
+// split function's frame ('$metadata.T', its tail slots): async lowering is
+// after the passes 'dump sil' shows, so no command shows it yet.
+module M
+fn later<T>(_ value: T) async -> T {
+    var kept = value
+    await Task.yield()
+    kept = value
+    return kept
+}
+
+fn main() async {
+    print(await later(3))
+    print(await later("three"))
+}
+//=== an-async-function-specialised
+//@ source: an-async-function-compiled-once
+//@ run: interpret
+//@ env: SABLE_GENERICS=specialised
+//@ check: clean

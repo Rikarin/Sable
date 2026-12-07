@@ -1,0 +1,352 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// Bounds and overflow checks in counted loops, at -O2 (PassTests, second
+// half): an index's step under its test checks no overflow, and a loop's
+// indices, of a field's array or through a byte, are checked once before
+// it where they can be, the loop as written kept for where they cannot,
+// with the traps it had.
+//=== index-step-and-byte-index
+//@ run: interpret -O2
+//@ check: clean
+// AnIndexsStepUnderItsTestChecksNoOverflow: run() = 20, far(4, 0) = 2.
+// AnIndexOfAByteIsCheckedOnceAgainstTheArraysCount: runPaint(256) = 22,
+// runPaint(8) = 22, runWide(65536, 65535) = 3, runWide(4, 1) = 3.
+// Its SIL at -O2 (the next case): walk: no 'add_Int' or 'sub_Int' of a literal; a 'wrapping_sub_Int' of
+// one; a 'builtin [no_overflow] "wrapping_' (add or sub). far: one
+// 'add_Int' of a literal. paint: four 'array_get', two of them
+// [in_bounds], and an 'integer_literal $Int, 256'. wide: two [in_bounds]
+// 'array_get', and an 'integer_literal $Int, 65536'.
+module M
+@inline(never)
+fn note(_ x: Int) -> Int { return x }
+fn walk(_ a: Int[:]) -> Int {
+    var s = 0
+    var i = 0
+    while i < a.count {
+        s = s + note(a[i])
+        i = i + 1
+    }
+    var j = a.count
+    while j > 0 {
+        s = s + note(a[j - 1] * j)
+        j = j - 1
+    }
+    return s
+}
+fn far(_ n: Int, _ k: Int) -> Int {
+    var i = k
+    var s = 0
+    while i < n {
+        s = s + note(1)
+        i = i + 2
+    }
+    return s
+}
+fn run() -> Int { return walk([1, 2, 3]) }
+fn paint(_ indices: U8[:], _ colours: Int[:], _ row: inout Int[:]) {
+    for k in 0..<row.count {
+        row[k] = colours[Int(indices[k])]
+    }
+}
+fn wide(_ codes: U16[:], _ table: Int[:]) -> Int {
+    var sum = 0
+    for k in 0..<codes.count {
+        sum = sum &+ table[Int(codes[k])]
+    }
+    return sum
+}
+fn runPaint(_ size: Int) -> Int {
+    var colours: Int[>..] = []
+    for c in 0..<size {
+        colours.append(c * 2)
+    }
+    var row: Int[>..] = [0, 0, 0]
+    paint([1, 7, 3], colours, &row)
+    return row[0] + row[1] + row[2]
+}
+fn runWide(_ size: Int, _ code: Int) -> Int {
+    let table = Int[>..](repeating: 1, count: size)
+    return wide([U16(code), 2, 3], table)
+}
+fn main() {
+    print("run() = \(run())")
+    print("far(4, 0) = \(far(4, 0))")
+    print("runPaint(256) = \(runPaint(256))")
+    print("runPaint(8) = \(runPaint(8))")
+    print("runWide(65536, 65535) = \(runWide(65536, 65535))")
+    print("runWide(4, 1) = \(runWide(4, 1))")
+}
+//=== index-step-and-byte-index-sil
+//@ source: index-step-and-byte-index
+//@ run: dump sil -O2
+//@ view: sil sil:M.walk sil:M.far sil:M.paint sil:M.wide
+//@ check: clean
+//=== index-step-overflow-traps
+//@ run: interpret -O2
+// A step of two under a bound that is no count still checks overflow, and
+// traps where it did: far(Int.max, Int.max - 1).
+module M
+@inline(never)
+fn note(_ x: Int) -> Int { return x }
+fn far(_ n: Int, _ k: Int) -> Int {
+    var i = k
+    var s = 0
+    while i < n {
+        s = s + note(1)
+        i = i + 2
+    }
+    return s
+}
+fn main() {
+    print("far = \(far(Int.max, Int.max - 1))")
+}
+//=== byte-index-fewer-colours-traps
+//@ run: interpret -O2
+// Fewer colours than the byte's indices reach: each index checked as
+// written, and one out of range traps as it did ('array index out of range').
+module M
+fn paint(_ indices: U8[:], _ colours: Int[:], _ row: inout Int[:]) {
+    for k in 0..<row.count {
+        row[k] = colours[Int(indices[k])]
+    }
+}
+fn main() {
+    var colours: Int[>..] = []
+    for c in 0..<7 {
+        colours.append(c * 2)
+    }
+    var row: Int[>..] = [0, 0, 0]
+    paint([1, 7, 3], colours, &row)
+    print("row = \(row[0] + row[1] + row[2])")
+}
+//=== u16-index-out-of-range-traps
+//@ run: interpret -O2
+// A U16 index past a table of fewer than 2^16 traps as written.
+module M
+fn wide(_ codes: U16[:], _ table: Int[:]) -> Int {
+    var sum = 0
+    for k in 0..<codes.count {
+        sum = sum &+ table[Int(codes[k])]
+    }
+    return sum
+}
+fn main() {
+    let table = Int[>..](repeating: 1, count: 4)
+    print("wide = \(wide([U16(4), 2, 3], table))")
+}
+//=== field-loop
+//@ run: interpret -O2
+//@ check: clean
+// ALoopOverAFieldChecksItsIndicesOnceBeforeIt: a loop that reads an array
+// kept in a field of an object, and writes no field, checks its indices
+// once before it, as one over a local does; one at an offset ('a[from + j]')
+// checks the offset with them, and adds it without an overflow check where
+// all is in range. A loop that writes a field keeps every check.
+// rising(5) = true, rising(7) = false, mixed(1) = 19, total() = 18,
+// counted() = 18, same(2, 0, 3) = true, same(1, 0, 2) = false.
+// Its SIL at -O2 (the next case): Pool.total: two 'array_get', one
+// [in_bounds]; Pool.counted: none [in_bounds]; Pool.same: four
+// 'array_get', two [in_bounds], two 'wrapping_add_Int' without
+// [no_overflow] (the offsets in the copy checked once) and an 'add_Int'
+// (in the other); Pool.rising: two [in_bounds] 'array_get' and a
+// 'wrapping_sub_Int'; Pool.mixed: none [in_bounds].
+module M
+class Pool {
+    var bytes: U8[>..] = []
+    var starts: Int[>..] = []
+    var seen = 0
+
+    fn total() -> Int {
+        var sum = 0
+        var i = 0
+        while i < starts.count {
+            sum = sum &+ starts[i]
+            i += 1
+        }
+        return sum
+    }
+
+    // Writes a field each time round: what it reads is checked each time.
+    fn counted() -> Int {
+        var sum = 0
+        var i = 0
+        while i < starts.count {
+            sum = sum &+ starts[i]
+            seen += 1
+            i += 1
+        }
+        return sum
+    }
+
+    fn rising() -> Bool {
+        var i = 1
+        while i < starts.count {
+            if starts[i] < starts[i - 1] {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+
+    // Another index, checked each time round: no copy, for a comparison saved of two.
+    fn mixed(_ k: Int) -> Int {
+        var sum = 0
+        var j = 0
+        while j < 2 {
+            sum = sum &+ Int(bytes[j + 1]) &+ starts[k]
+            j += 1
+        }
+        return sum
+    }
+
+    fn same(_ from: Int, _ other: U8[>..], _ start: Int, _ count: Int) -> Bool {
+        var j = 0
+        while j < count {
+            if bytes[from + j] != other[start + j] {
+                return false
+            }
+            j += 1
+        }
+        return true
+    }
+}
+fn make() -> Pool {
+    let pool = Pool()
+    pool.bytes = [3, 4, 3, 4, 3]
+    pool.starts = [5, 6, 7]
+    return pool
+}
+fn total() -> Int { return make().total() }
+fn counted() -> Int { return make().counted() }
+fn rising(_ first: Int) -> Bool {
+    let pool = make()
+    pool.starts[0] = first
+    return pool.rising()
+}
+fn mixed(_ k: Int) -> Int { return make().mixed(k) }
+fn same(_ from: Int, _ start: Int, _ count: Int) -> Bool { return make().same(from, [3, 4, 3], start, count) }
+fn main() {
+    print("rising(5) = \(rising(5))")
+    print("rising(7) = \(rising(7))")
+    print("mixed(1) = \(mixed(1))")
+    print("total() = \(total())")
+    print("counted() = \(counted())")
+    print("same(2, 0, 3) = \(same(2, 0, 3))")
+    print("same(1, 0, 2) = \(same(1, 0, 2))")
+}
+//=== field-loop-sil
+//@ source: field-loop
+//@ run: dump sil -O2
+//@ view: sil sil:M.Pool.total sil:M.Pool.counted sil:M.Pool.same sil:M.Pool.rising sil:M.Pool.mixed
+//@ check: clean
+//=== field-loop-mixed-traps
+//@ run: interpret -O2
+// mixed(3): an index past 'starts', checked each time round, traps as written.
+module M
+class Pool {
+    var bytes: U8[>..] = []
+    var starts: Int[>..] = []
+
+    fn mixed(_ k: Int) -> Int {
+        var sum = 0
+        var j = 0
+        while j < 2 {
+            sum = sum &+ Int(bytes[j + 1]) &+ starts[k]
+            j += 1
+        }
+        return sum
+    }
+}
+fn make() -> Pool {
+    let pool = Pool()
+    pool.bytes = [3, 4, 3, 4, 3]
+    pool.starts = [5, 6, 7]
+    return pool
+}
+fn main() {
+    print("mixed(3) = \(make().mixed(3))")
+}
+//=== field-loop-same-past-both-traps
+//@ run: interpret -O2
+// same(2, 0, 4): past the end of both arrays: the trap of the loop as written.
+module M
+class Pool {
+    var bytes: U8[>..] = []
+    var starts: Int[>..] = []
+
+    fn same(_ from: Int, _ other: U8[>..], _ start: Int, _ count: Int) -> Bool {
+        var j = 0
+        while j < count {
+            if bytes[from + j] != other[start + j] {
+                return false
+            }
+            j += 1
+        }
+        return true
+    }
+}
+fn make() -> Pool {
+    let pool = Pool()
+    pool.bytes = [3, 4, 3, 4, 3]
+    pool.starts = [5, 6, 7]
+    return pool
+}
+fn main() {
+    print("same(2, 0, 4) = \(make().same(2, [3, 4, 3], 0, 4))")
+}
+//=== field-loop-same-past-other-traps
+//@ run: interpret -O2
+// same(0, 0, 4): past the end of the other array: the trap of the loop as written.
+module M
+class Pool {
+    var bytes: U8[>..] = []
+    var starts: Int[>..] = []
+
+    fn same(_ from: Int, _ other: U8[>..], _ start: Int, _ count: Int) -> Bool {
+        var j = 0
+        while j < count {
+            if bytes[from + j] != other[start + j] {
+                return false
+            }
+            j += 1
+        }
+        return true
+    }
+}
+fn make() -> Pool {
+    let pool = Pool()
+    pool.bytes = [3, 4, 3, 4, 3]
+    pool.starts = [5, 6, 7]
+    return pool
+}
+fn main() {
+    print("same(0, 0, 4) = \(make().same(0, [3, 4, 3], 0, 4))")
+}
+//=== field-loop-same-before-start-traps
+//@ run: interpret -O2
+// same(-1, 0, 2): before the start of the field's array: the trap of the loop as written.
+module M
+class Pool {
+    var bytes: U8[>..] = []
+    var starts: Int[>..] = []
+
+    fn same(_ from: Int, _ other: U8[>..], _ start: Int, _ count: Int) -> Bool {
+        var j = 0
+        while j < count {
+            if bytes[from + j] != other[start + j] {
+                return false
+            }
+            j += 1
+        }
+        return true
+    }
+}
+fn make() -> Pool {
+    let pool = Pool()
+    pool.bytes = [3, 4, 3, 4, 3]
+    pool.starts = [5, 6, 7]
+    return pool
+}
+fn main() {
+    print("same(-1, 0, 2) = \(make().same(-1, [3, 4, 3], 0, 2))")
+}

@@ -1,0 +1,215 @@
+//@ env: SABLE_VERIFY_PASSES=1
+//@ check: clean
+// From tests/Sable.SIL.Tests/PassTests.cs: at -O2 a closure is inlined
+// where it is made, a function given closures with no context is copied
+// for their code, and a struct parameter only read fields of is passed as
+// them; the program computes what it did. In 'closures' the tests'
+// programs are one, their declarations renamed apart; 'explode' is the
+// C#'s own program, which had a 'main'. Each C# probe is a call 'main'
+// prints, labelled. An indirect call is an apply or try_apply whose callee
+// is a function value (a thick function type).
+//
+// closures-sil, what each test holds the SIL to:
+// - ASmallClosureCalledWhereItIsMadeIsInlinedAndItsContextGoes: no
+//   partial_apply and no alloc_ref in M.captured and M.looping;
+// - ALoopGivenAClosureIsCopiedForItsCode: two functions
+//   M.sumOf$closures$*, neither with an indirect call; M.sumOf has one;
+// - AClosurePassedOnIsGivenToCopiesAllTheWayDown: a copy
+//   M.split$closures$*, which calls itself and not M.split; no
+//   $closures$ copy has an indirect call; M.leaf has one;
+// - AConversionOfAClosureWithNoContextIsUnboxed: no alloc_ref in M.added;
+//   M.fold$closures$* copies, none with an indirect call;
+// - ClosuresHeldInAStructArgumentAreCalledDirectly: one
+//   M.ruledTotal$closures$* and one *.reduce$*$closures$*, each with no
+//   apply or try_apply at all, and a load of a ref_element_addr (the
+//   captured divisor, read once from the context before the loop) in its
+//   entry block.
+//
+// explode-sil (AStructOnlyReadFieldsOfIsPassedAsThem): the signatures
+// M.Big.ends '(Int, Int) -> Int', M.outer '(Int, Int, Int, Int) -> Int'
+// with the parameters big.a, big.c, big.f and k, M.valued '(Int) -> Int'
+// and its thunk M.valued$thunk '(M.Big, Object) -> Int', M.whole
+// '(M.Big) -> Int'.
+
+//=== closures
+//@ run: interpret -O2
+module M
+
+// ASmallClosureCalledWhereItIsMadeIsInlinedAndItsContextGoes: a closure
+// only called where it is made, not marked inline(always), is inlined
+// there when small, and its context taken apart (#350): nothing is
+// allocated, and what it captured is not copied. One called once is
+// inlined even with a loop.
+@inline(never)
+fn sink(_ s: String) -> Int { return s.utf8Count }
+fn with(_ v: Int, _ body: (Int) -> Int) -> Int { return body(v) }
+fn captured(_ s: String, _ k: Int) -> Int {
+    return with(k) { $0 + k + sink(s) }
+}
+fn looping(_ n: Int, _ k: Int) -> Int {
+    return with(n) { (count: Int) -> Int in
+        var t = 0
+        var i = 0
+        while i < count {
+            t = t + i * k
+            i = i + 1
+        }
+        return t
+    }
+}
+
+// ALoopGivenAClosureIsCopiedForItsCode: a loop given a closure with no
+// context calls a copy of itself made for that code, which calls it
+// directly and inlines it; one given the same code elsewhere calls the
+// same copy; a closure with a context given as the argument itself is
+// still called through.
+fn sumOf(_ n: Int, _ f: (Int) -> Int) -> Int {
+    var total = 0
+    var i = 0
+    while i < n {
+        total += f(i)
+        i += 1
+    }
+    return total
+}
+fn double(_ x: Int) -> Int { return x * 2 }
+fn literalSum() -> Int { return sumOf(10) { $0 * 3 } }
+fn named() -> Int { return sumOf(4, double) + sumOf(5, double) }
+fn capturedSum(_ k: Int) -> Int { return sumOf(3) { $0 * k } }
+
+// AClosurePassedOnIsGivenToCopiesAllTheWayDown: a closure with no context
+// passed on, down a recursion and into the helpers it calls, as a sort's
+// comparison is (#444): each is copied for the code, the recursion calls
+// its own copy, and none calls through a function value; the function as
+// written is left as it was.
+fn leaf(_ low: Int, _ high: Int, _ f: (Int) throws -> Int) rethrows -> Int {
+    var total = 0
+    var i = low
+    while i < high {
+        total += try f(i)
+        i += 1
+    }
+    return total
+}
+fn split(_ low: Int, _ high: Int, _ f: (Int) throws -> Int) rethrows -> Int {
+    if high - low <= 4 {
+        return try leaf(low, high, f)
+    }
+    let middle = (low + high) / 2
+    return try split(low, middle, f) + split(middle, high, f)
+}
+fn total(_ n: Int, by f: (Int) throws -> Int) rethrows -> Int {
+    return try split(0, n, f)
+}
+fn literalTotal() -> Int { return total(100) { $0 * 3 } }
+fn capturedTotal(_ k: Int) -> Int { return total(10) { $0 * k } }
+
+// AConversionOfAClosureWithNoContextIsUnboxed: a closure that does not
+// throw, given where one that throws is wanted, is a conversion thunk's:
+// specialised for its code, it needs no box, and the loop's copy calls it
+// inlined. One that does throw still throws through the loop.
+enum Odd: Error { Found }
+fn fold(_ n: Int, _ f: (Int, Int) throws -> Int) rethrows -> Int {
+    var total = 0
+    var i = 0
+    while i < n {
+        total = try f(total, i)
+        i += 1
+    }
+    return total
+}
+fn added() -> Int { return fold(5) { $0 + $1 } }
+fn thrown() -> Int {
+    do {
+        return try fold(5) { a, b in
+            if b == 3 {
+                throw Odd.Found
+            }
+            return a + b
+        }
+    } catch {
+        return -1
+    }
+}
+
+// ClosuresHeldInAStructArgumentAreCalledDirectly: closures a loop is
+// given as fields of a struct, its own or a lazy filter's and map's, are
+// called directly in the copy made for them, and inlined: what they
+// captured is read from their contexts once, before the loop, and the
+// chain is one loop that calls nothing.
+struct Rule {
+    let keep: (Int) -> Bool
+    let scale: (Int) -> Int
+}
+fn ruledTotal(_ n: Int, _ rule: Rule) -> Int {
+    var total = 0
+    var i = 0
+    while i < n {
+        if rule.keep(i) {
+            total += rule.scale(i)
+        }
+        i += 1
+    }
+    return total
+}
+fn ruled(_ m: Int) -> Int { return ruledTotal(10, Rule(keep: { $0 % m != 0 }, scale: { $0 * 2 })) }
+fn chained(_ values: Int[>..], _ m: Int) -> Int {
+    return values.lazy.filter { $0 % m != 0 }.map { $0 * 2 }.reduce(0) { $0 + $1 }
+}
+fn chainedRun(_ m: Int) -> Int { return chained([1, 2, 3, 4, 5, 6], m) }
+
+fn main() {
+    print("looping(4, 3) = \(looping(4, 3))")
+    print("captured(\"abcd\", 7) = \(captured("abcd", 7))")
+    print("literalSum() = \(literalSum())")
+    print("named() = \(named())")
+    print("capturedSum(5) = \(capturedSum(5))")
+    print("literalTotal() = \(literalTotal())")
+    print("capturedTotal(2) = \(capturedTotal(2))")
+    print("added() = \(added())")
+    print("thrown() = \(thrown())")
+    print("ruled(3) = \(ruled(3))")
+    print("chainedRun(3) = \(chainedRun(3))")
+    print("chainedRun(4) = \(chainedRun(4))")
+}
+
+//=== closures-sil
+//@ source: closures
+//@ run: dump sil -O2
+//@ view: sil sil:M.captured sil:M.looping sil:M.sumOf sil:M.sumOf$closures$* sil:M.leaf sil:M.split sil:*$closures$* sil:M.added
+
+//=== explode
+//@ run: interpret -O2
+// AStructOnlyReadFieldsOfIsPassedAsThem: a struct parameter only read
+// fields of is passed as those fields: a method's self too, and one passed
+// on to such a callee, which is changed first; the code of a function used
+// as a value keeps its signature (it is called by a thunk, which keeps the
+// signature a closure's code has), and one that reads every field does;
+// what each computes is the same (132).
+module M
+struct Big {
+    var a: Int
+    var b: Int
+    var c: Int
+    var d: Int
+    var e: Int
+    var f: Int
+    @inline(never) fn ends() -> Int { return a * 10 + f }
+}
+@inline(never) fn outer(_ big: Big, _ k: Int) -> Int { return big.ends() + big.c * k }
+@inline(never) fn valued(_ big: Big) -> Int { return big.b }
+@inline(never) fn whole(_ big: Big) -> Int { return big.a + big.b + big.c + big.d + big.e + big.f }
+@inline(never) fn call(_ f: (Big) -> Int, _ big: Big) -> Int { return f(big) }
+fn main() {
+    var total = 0
+    for i in 0..<3 {
+        let big = Big(a: i, b: 2, c: 3, d: 4, e: 5, f: 6)
+        total += outer(big, i) + call(valued, big) + valued(big) + whole(big)
+    }
+    print(total)
+}
+
+//=== explode-sil
+//@ source: explode
+//@ run: dump sil -O2
+//@ view: sil sil:M.Big.ends sil:M.outer sil:M.valued sil:M.valued$thunk sil:M.whole

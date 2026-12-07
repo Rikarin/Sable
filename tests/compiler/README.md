@@ -84,6 +84,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 | `//@ batch: <n>` | n cases to one run of the command, which must head each file's output with `=== <file>` as `sable dump` does, or write each file in place (`view: file`); the checks and the output are still each case's. With `files:`, n files to a run; otherwise the cases of the test file with one file, no `stdin` and the same directives, each written as `<n>.sb` in the run's directory. Standard error and the exit status are the whole run's, so a batch suits cases whose command does not fail. |
 | `//@ no-final-newline` | the case's main file without its last newline |
 | `//@ timeout: <seconds>` | default 300 |
+| `//@ source: <case>` | the case runs on that earlier case's files, its own text being empty: a second command on one program (`dump sil` and `interpret`); the main file is still `<name>.sb` |
 | `//@ skip: <reason>` | not run, and counted as skipped with the reason. What a runner may lack is a skip that says so, not a silent pass. |
 
 The command runs with `NO_COLOR=1` and the environment the runner was
@@ -122,6 +123,16 @@ Views:
 - `lsp`: a language server's messages, a line of JSON each, keys sorted.
 - `file`: the case's main file as the command left it, for a command that
   writes it in place (`run: fmt`).
+- `sil <glob>...`: of `dump sil`, the items whose names a glob matches, in
+  the dump's order: a function (`sil @<name>`, to its closing brace), a
+  global, a type (`sil_class <name>`, `sil_struct`, `sil_enum`), a witness
+  table and the rest, each named by the word after its keyword.
+  `<keyword>:<glob>` matches that kind of item only (`sil:M.*`, the
+  functions of module `M`). With `--each-pass`, each `// after <pass>` line
+  is kept, the items following it; `after=<pass>` keeps that pass's
+  section alone (`after=lowering`: the SIL as lowered, before any pass).
+  Lowering keeps what the entry point reaches, so a function to look at is
+  one `main` calls.
 - `none`: nothing is compared; the checks are the test.
 - `claims`: the `//!` claims of the case's files are compared with the
   diagnostics it reported (below).

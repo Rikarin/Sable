@@ -1,0 +1,187 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// docs/04 §3.7: an object that does not outlive its frame is made in it.
+// Escape is decided by uses, and across calls by each function's summary of
+// which parameters escape, computed for the whole module (EscapeTests). The
+// SIL is after the default passes (-O0).
+//=== escape
+//@ run: interpret
+//@ check: clean
+// Tests on one program, each its own functions:
+// - An object used only here is made on the stack: M.local's one alloc_ref
+//   is '[stack]' (the allocating initialiser made where it is called).
+//   local = 42.
+// - What escapes stays on the heap: M.returned's and M.passedOn's one
+//   alloc_ref each is not '[stack]'; nor is M.keptFromTurnToTurn's made in
+//   the loop (not in the entry block), still held when the loop comes round
+//   to it again.
+// - An object gone each turn of a loop (every copy and slot holding it
+//   emptied in the same block) is made on the stack, one place in the frame
+//   reused turn after turn: M.inALoop's one alloc_ref is '[stack]'.
+//   inALoop = 3.
+// - A closure only called has its context on the stack, made in the frame
+//   when the closure is only called, here or by a callee that only calls
+//   it; what it captures that cannot change is held in it by value, with no
+//   box of its own: M.sumClosures's one alloc_ref is '[stack]', M.kept's is
+//   not. sumClosures = 20.
+// - An array literal that does not escape is made in the frame, its
+//   elements with it: M.localArrays's two array literals are both
+//   'array_literal_stack'; M.returnedArray's one is 'array_literal'.
+//   localArrays(3) = 21.
+// - An inline value built and read here is made on the stack: M.build's
+//   'inline_new*' builtins are two 'inline_new_stack'; M.escaping's one is
+//   'inline_new'. build = 1.
+// - Inline layout and promotion in SIL text (the C# test also parsed the
+//   text back): the dump has 'alloc_ref [stack]' (M.buildTree), '@inline'
+//   and '$@relative_optional(M.Node, 2)' (M.Node). buildTree = 3.
+module M
+class Counter {
+    var count: Int
+    init(_ count: Int) {
+        self.count = count
+    }
+}
+
+fn read(_ c: Counter) -> Int {
+    return c.count
+}
+
+fn keep(_ c: Counter) -> Counter {
+    return c
+}
+
+fn local() -> Int {
+    let c = Counter(41)
+    c.count = c.count + 1
+    return read(c)
+}
+
+fn returned() -> Counter {
+    let c = Counter(1)
+    return c
+}
+
+fn passedOn() -> Int {
+    let c = Counter(2)
+    return keep(c).count
+}
+
+fn keptFromTurnToTurn() -> Int {
+    var last = Counter(0)
+    var total = 0
+    for i in 0..<3 {
+        let c = Counter(i)
+        total = total + read(c)
+        last = c
+    }
+    return total + last.count
+}
+
+fn inALoop() -> Int {
+    var total = 0
+    for i in 0..<3 {
+        let c = Counter(i)
+        total = total + read(c)
+    }
+    return total
+}
+
+fn apply(_ f: (Int) -> Int, _ x: Int) -> Int {
+    return f(x) + f(1)
+}
+
+fn sumClosures() -> Int {
+    var total = 0
+    for i in 0..<4 {
+        total = total + apply({ x in x * i }, i)
+    }
+    return total
+}
+
+fn kept(_ n: Int) -> (Int) -> Int {
+    return { x in x + n }
+}
+
+fn sum(_ values: Int[]) -> Int {
+    var total = 0
+    for v in values {
+        total = total + v
+    }
+    return total
+}
+
+fn localArrays(_ n: Int) -> Int {
+    var total = 0
+    for i in 0..<n {
+        var grown: Int[>..] = [i, i + 1]
+        grown.append(i)
+        total = total + sum([i, n]) + grown.count
+    }
+    return total
+}
+
+fn returnedArray(_ n: Int) -> Int[] {
+    return [n, n]
+}
+
+@inline_layout
+struct Line { var sku: U8[..8], var qty: U16 }
+
+@inline_layout
+struct Order { var id: U64, var lines: Line[>..] }
+
+fn count(_ order: Order) -> Int {
+    return order.lines.count
+}
+
+fn build() -> Int {
+    var order = Order { id: 1, lines: [] }
+    order.lines.append(Line { sku: "a", qty: 1 })
+    return count(order)
+}
+
+fn escaping() -> Order {
+    return Order { id: 2, lines: [] }
+}
+
+@inline_layout
+struct Node { var value: I32, var parent: Node&<u16>?, var tag: U8[..4] }
+
+@inline_layout
+struct Tree { var nodes: Node[>..], var weight: F32 }
+
+class Small {
+    var count: U16
+    init(_ count: U16) { self.count = count }
+}
+
+fn buildTree() -> Int {
+    var tree = Tree { nodes: [], weight: 1.5 }
+    tree.nodes.append(Node { value: -1, parent: none, tag: "a" })
+    let c = Small(3)
+    var total = Int(c.count)
+    for node in tree.nodes {
+        total = total + Int(node.value) + node.tag.count
+    }
+    return total
+}
+
+fn main() {
+    print("local = \(local())")
+    _ = returned()
+    print("passedOn = \(passedOn())")
+    print("keptFromTurnToTurn = \(keptFromTurnToTurn())")
+    print("inALoop = \(inALoop())")
+    print("sumClosures = \(sumClosures())")
+    print("kept(1)(2) = \(kept(1)(2))")
+    print("localArrays(3) = \(localArrays(3))")
+    print("returnedArray(1) = \(returnedArray(1).count)")
+    print("build = \(build())")
+    print("escaping = \(escaping().id)")
+    print("buildTree = \(buildTree())")
+}
+
+//=== escape-sil
+//@ source: escape
+//@ run: dump sil
+//@ view: sil sil:M.local sil:M.returned sil:M.passedOn sil:M.keptFromTurnToTurn sil:M.inALoop sil:M.sumClosures sil:M.kept sil:M.localArrays sil:M.returnedArray sil:M.build sil:M.escaping sil:M.buildTree M.Node
+//@ check: clean

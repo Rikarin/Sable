@@ -1,0 +1,616 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// What the ARC passes borrow rather than copy (PassTests, second half): a
+// global 'let', a field's payload, a field's array lent to a callee that
+// writes no field, an array a loop iterates, an element bound by 'let'
+// across a call that cannot write its array; and where they must still
+// copy, make unique or share. Each program computes what it did before.
+//=== borrows-O2
+//@ run: interpret -O2
+//@ check: clean
+// Several tests' programs, their functions independent of one another.
+// AGlobalLetIsBorrowedAcrossCalls: a global 'let''s value is borrowed where
+// it is read, across calls, as nothing can write it: M.readGlobals has a
+// 'load_borrow' of 'global_addr @M.shared' and no 'load [copy]' of it.
+// AFieldsPayloadHeldUnretainedIsStoredWhileItIsBorrowed: 'let cells =
+// self.cells!', the field of a lent object, held unretained: M.Series.total
+// has an 'alloc_stack [unmanaged]'; seriesRun(5) = 5.
+// ALoopOverALentArrayIteratesItWithoutACopy: 'for s in a' over an array a
+// caller lends: in M.total the loop's array slot is [unmanaged], with no
+// 'copy_value' of an array and no 'destroy_addr' of an array's slot;
+// lentRun() = 30.
+// ALoopOverALocalArrayIteratesItWithoutACopy: M.names has an
+// 'alloc_stack [unmanaged]' of an array and no 'load [copy]' of an array;
+// M.grows, whose array changes in the loop, has one; names("ab") = 5,
+// grows("ab") = 34.
+// AnObjectJustMadeHasItsFieldsInitialised: in M.make, the stores into the
+// object just made are '[init]' (the first two stores into a
+// 'ref_element_addr'), and one stored again is '[assign]'; nodeRun() = 2.
+// AFieldsArrayIsLentToACalleeThatWritesNoField: no 'copy_value' or
+// 'load [copy]' in M.lent, one in M.copied; poolRun() = 660.
+// AFieldIsBorrowedAcrossAnInlinedPrecondition: no 'copy_value' or
+// 'load [copy]' in M.tagSum; treeRun() = 10.
+// AnArrayViewedWholeIsBorrowed: no 'slice_of' in M.empty; emptyRun() = 2.
+// Their SIL at -O2: borrows-O2-sil.
+module M
+
+// AGlobalLetIsBorrowedAcrossCalls
+final class Box {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    fn get() -> Int { return n }
+}
+let shared = Box(3)
+var changing = Box(4)
+@inline(never)
+fn other() -> Int { return 1 }
+fn readGlobals() -> Int {
+    return shared.get() + other() + shared.n + changing.get()
+}
+
+// AFieldsPayloadHeldUnretainedIsStoredWhileItIsBorrowed
+final class Cells {
+    let base: Int[>..]
+    init(count: Int) { base = Int[>..](repeating: 1, count: count) }
+    fn load(_ i: Int) -> Int { return base[i] }
+}
+final class Series {
+    let cells: Cells?
+    init(_ on: Bool) { cells = on ? Cells(count: 8) : none }
+    fn total(_ limit: Int) -> Int {
+        let cells = self.cells!
+        var seen: Int[>..] = []
+        for c in 0..<8 {
+            let n = cells.load(c)
+            if n == 0 {
+                continue
+            }
+            seen.append(n)
+        }
+        if seen.isEmpty {
+            return 0
+        }
+        var t = 0
+        for (i, v) in seen.enumerated() {
+            t += i < limit ? v : 0
+        }
+        return t
+    }
+}
+fn seriesRun(_ limit: Int) -> Int { return Series(true).total(limit) }
+
+// ALoopOverALentArrayIteratesItWithoutACopy
+fn total(_ a: String[>..], _ b: String[>..]) -> Int {
+    if a.count != b.count {
+        return -1
+    }
+    var n = 0
+    for s in a {
+        if !b.contains(s) {
+            return -2
+        }
+        n = n + s.count
+    }
+    return n
+}
+fn lentRun() -> Int {
+    let a: String[>..] = ["ab", "c"]
+    return total(a, ["c", "ab"]) * 10 + total(a, ["x", "y"]) + 2
+}
+
+// ALoopOverALocalArrayIteratesItWithoutACopy
+fn names(_ s: String) -> Int {
+    let a: String[>..] = [s, "c", s]
+    var n = 0
+    for x in a {
+        n = n + x.count
+    }
+    return n
+}
+fn grows(_ s: String) -> Int {
+    var b: String[>..] = [s, "c"]
+    var n = 0
+    for x in b {
+        b.append(x)
+        n = n + x.count
+    }
+    return n * 10 + b.count
+}
+
+// AnObjectJustMadeHasItsFieldsInitialised
+class Node {
+    var name: String
+    var next: Node?
+    init(_ name: String, _ next: Node?) {
+        self.name = name
+        self.next = next
+    }
+}
+fn keep(_ node: Node) -> Int { return node.name.count }
+fn make(_ next: Node?) -> Node {
+    let node = Node("a", next)
+    node.name = "bc"
+    return node
+}
+fn nodeRun() -> Int { return keep(make(make(none))) }
+
+// AFieldsArrayIsLentToACalleeThatWritesNoField
+class Pool {
+    var bytes: U8[>..] = []
+    var seen = 0
+}
+@inline(never)
+fn sum(_ a: U8[>..]) -> Int {
+    var total = 0
+    for b in a {
+        total += Int(b)
+    }
+    return total
+}
+@inline(never)
+fn replace(_ a: U8[>..], _ pool: Pool) -> Int {
+    pool.bytes = []
+    return sum(a)
+}
+@inline(never)
+fn lent(_ pool: Pool) -> Int { return sum(pool.bytes) }
+@inline(never)
+fn copied(_ pool: Pool) -> Int { return replace(pool.bytes, pool) }
+fn poolRun() -> Int {
+    let pool = Pool()
+    pool.bytes = [1, 2, 3]
+    let first = lent(pool)
+    return first * 100 + copied(pool) * 10 + lent(pool)
+}
+
+// AFieldIsBorrowedAcrossAnInlinedPrecondition
+final class Tree {
+    var tags: Int[>..] = []
+    @inline(always)
+    fn slot(_ node: Int) -> Int {
+        precondition(node >= 0 && node < tags.count, "an element of this tree")
+        return node
+    }
+    fn tag(of node: Int) -> Int => tags[slot(node)]
+}
+@inline(never)
+fn tagSum(_ tree: Tree) -> Int {
+    return tree.tag(of: 0) + tree.tag(of: 2)
+}
+fn treeRun() -> Int {
+    let tree = Tree()
+    tree.tags = [4, 5, 6]
+    return tagSum(tree)
+}
+
+// AnArrayViewedWholeIsBorrowed
+fn empty(_ xs: Int[>..]) -> Bool { return xs.isEmpty }
+fn emptyRun() -> Int { return empty([1]) ? 1 : 2 }
+
+fn main() {
+    print("readGlobals() = \(readGlobals())")
+    print("seriesRun(5) = \(seriesRun(5))")
+    print("lentRun() = \(lentRun())")
+    print("names(\"ab\") = \(names("ab"))")
+    print("grows(\"ab\") = \(grows("ab"))")
+    print("nodeRun() = \(nodeRun())")
+    print("poolRun() = \(poolRun())")
+    print("treeRun() = \(treeRun())")
+    print("emptyRun() = \(emptyRun())")
+}
+//=== borrows-O2-sil
+//@ source: borrows-O2
+//@ run: dump sil -O2
+//@ view: sil sil:M.readGlobals sil:M.Series.total sil:M.total sil:M.names sil:M.grows sil:M.make sil:M.lent sil:M.copied sil:M.tagSum sil:M.empty
+//@ check: clean
+//=== element-let
+//@ run: interpret -O2
+//@ check: clean
+// AnElementBoundByLetStaysBorrowedAcrossACallThatCannotWriteItsArray:
+// 'let h = tree.items[i]' with calls before its last use (#526): held where
+// the array holds it, as with no call, while what is called writes no
+// object, only reads the array, or writes another field. Copied, and
+// destroyed, where a callee may write the field (itself, or through the
+// class that declares it) and the copy is what is read after. An element
+// of plain data is read as it was, with nothing to copy or destroy.
+// probe() = 22021 (issue: 5 + 5 + 3 + 9; calls: 4 + 3 + 3 + 11).
+// At -O2 (element-let-sil): localArray, objectArray, objectArrayNoCall,
+// readsItems and writesOther each have one 'alloc_stack' of "h", it
+// [unmanaged], an 'array_get_borrowed', and no 'array_get', 'destroy_addr'
+// or 'copy_value'; objectPlain has no 'alloc_stack', 'copy_value',
+// 'destroy_value' or 'destroy_addr'; writesItems and writesInherited have an
+// 'array_get' and a 'destroy_addr' or 'destroy_value'.
+module M
+struct Heavy {
+    var a: F32 = 0
+    var b: F32 = 0
+    var list: Int[>..] = []
+}
+
+struct Plain {
+    var a: F32 = 0
+    var b: F32 = 0
+}
+
+final class Tree {
+    var items: Heavy[>..] = []
+    var plains: Plain[>..] = []
+}
+
+open class Base {
+    var items: Heavy[>..] = []
+    init() {}
+}
+
+final class Derived: Base {}
+
+@inline(never)
+fn opaque(_ x: F32) -> F32 { return x + 1 }
+
+@inline(never)
+fn localArray(_ items: Heavy[>..], _ i: Int) -> F32 {
+    let h = items[i]
+    let x = opaque(h.a)
+    return x + opaque(h.b)
+}
+
+@inline(never)
+fn objectArray(_ tree: Tree, _ i: Int) -> F32 {
+    let h = tree.items[i]
+    let x = opaque(h.a)
+    return x + opaque(h.b)
+}
+
+@inline(never)
+fn objectArrayNoCall(_ tree: Tree, _ i: Int) -> F32 {
+    let h = tree.items[i]
+    return h.a + h.b
+}
+
+@inline(never)
+fn objectPlain(_ tree: Tree, _ i: Int) -> F32 {
+    let h = tree.plains[i]
+    let x = opaque(h.a)
+    return x + opaque(h.b)
+}
+
+@inline(never)
+fn counted(_ tree: Tree) -> F32 { return F32(tree.items.count) }
+
+@inline(never)
+fn grow(_ tree: Tree) -> F32 {
+    tree.plains.append(Plain(a: 5, b: 6))
+    return 0
+}
+
+@inline(never)
+fn replace(_ tree: Tree, _ i: Int) -> F32 {
+    tree.items[i] = Heavy(a: 100, b: 200, list: [])
+    return 0
+}
+
+@inline(never)
+fn clear(_ base: Base) -> F32 {
+    base.items = []
+    return 0
+}
+
+@inline(never)
+fn readsItems(_ tree: Tree, _ i: Int) -> F32 {
+    let h = tree.items[i]
+    let x = counted(tree)
+    return x + h.a + F32(h.list.count)
+}
+
+@inline(never)
+fn writesOther(_ tree: Tree, _ i: Int) -> F32 {
+    let h = tree.items[i]
+    let x = grow(tree)
+    return x + h.a + F32(h.list.count)
+}
+
+@inline(never)
+fn writesItems(_ tree: Tree, _ i: Int) -> F32 {
+    let h = tree.items[i]
+    let x = replace(tree, i)
+    return x + h.a + F32(h.list.count)
+}
+
+@inline(never)
+fn writesInherited(_ derived: Derived, _ i: Int) -> F32 {
+    let h = derived.items[i]
+    let x = clear(derived)
+    return x + h.a + F32(h.list.count)
+}
+
+fn probe() -> F32 {
+    let t = Tree()
+    t.items.append(Heavy(a: 1, b: 2, list: [7, 8]))
+    t.plains.append(Plain(a: 3, b: 4))
+    let d = Derived()
+    d.items.append(Heavy(a: 10, b: 20, list: [9]))
+    let issue = localArray(t.items, 0) + objectArray(t, 0) + objectArrayNoCall(t, 0) + objectPlain(t, 0)
+    let calls = readsItems(t, 0) + writesOther(t, 0) + writesItems(t, 0) + writesInherited(d, 0)
+    return issue * 1000 + calls
+}
+
+fn main() {
+    print("probe() = \(probe())")
+}
+//=== element-let-sil
+//@ source: element-let
+//@ run: dump sil -O2
+//@ view: sil sil:M.localArray sil:M.objectArray sil:M.objectArrayNoCall sil:M.objectPlain sil:M.readsItems sil:M.writesOther sil:M.writesItems sil:M.writesInherited
+//@ check: clean
+//=== element-of-struct-let
+//@ run: interpret -O2
+//@ check: clean
+// AnElementOfAnObjectInAStructsLetStaysBorrowedAcrossACallThatCannotWriteItsArray:
+// 'let style = tree.styles[i]', the tree reached through a 'let' of a
+// struct (#568): 'self.tree' in a method, or a local copied out of a struct
+// parameter, is held where the array holds it across a call that writes no
+// object, as with the tree a parameter (#526); an element of plain data is
+// read as a value. Copied where the callee may write the array: through the
+// same object, through another parameter that may be it, or through a
+// global; and where the local may hold an object the function made.
+// probe() = 139222 (issue: 4 + 4 + 8 + 8 + 4 + 111; each write follows the
+// read, so each reads b = 2).
+// At -O2 (element-of-struct-let-sil): Pass.viaPure and viaLocal each have
+// one 'alloc_stack' of "style", it [unmanaged], an 'array_get_borrowed',
+// and no 'array_get', 'destroy_addr' or 'copy_value'; Pass.plainPure and
+// plainLocal have no 'alloc_stack' of "style", no 'copy_value',
+// 'destroy_value' or 'destroy_addr'; Pass.viaWrite, Pass.viaAlias,
+// Pass.viaGlobal and viaMade have an 'array_get' and a 'destroy_addr' or
+// 'destroy_value'.
+module M
+struct Heavy {
+    var a: F32 = 0
+    var b: F32 = 0
+    var list: Int[>..] = []
+}
+
+struct Plain {
+    var a: F32 = 0
+    var b: F32 = 0
+}
+
+final class Tree {
+    var styles: Heavy[>..] = []
+    var plains: Plain[>..] = []
+}
+
+var shared: Tree? = none
+
+@inline(never)
+fn opaque(_ x: F32) -> F32 { return x + 1 }
+
+@inline(never)
+fn restyle(_ tree: Tree, _ i: Int) -> F32 {
+    tree.styles[i] = Heavy(a: 100, b: 200, list: [])
+    return 0
+}
+
+@inline(never)
+fn restyleShared(_ i: Int) -> F32 {
+    if let tree = shared {
+        tree.styles[i] = Heavy(a: 300, b: 400, list: [])
+    }
+    return 0
+}
+
+struct Pass {
+    let tree: Tree
+
+    @inline(never)
+    fn viaPure(_ i: Int) -> F32 {
+        let style = tree.styles[i]
+        let x = opaque(style.a)
+        return x + style.b
+    }
+
+    @inline(never)
+    fn plainPure(_ i: Int) -> F32 {
+        let style = tree.plains[i]
+        let x = opaque(style.a)
+        return x + style.b
+    }
+
+    @inline(never)
+    fn viaWrite(_ i: Int) -> F32 {
+        let style = tree.styles[i]
+        let x = restyle(tree, i)
+        return x + style.b
+    }
+
+    @inline(never)
+    fn viaAlias(_ other: Tree, _ i: Int) -> F32 {
+        let style = tree.styles[i]
+        let x = restyle(other, i)
+        return x + style.b
+    }
+
+    @inline(never)
+    fn viaGlobal(_ i: Int) -> F32 {
+        let style = tree.styles[i]
+        let x = restyleShared(i)
+        return x + style.b
+    }
+}
+
+@inline(never)
+fn viaLocal(_ p: Pass, _ i: Int) -> F32 {
+    let tree = p.tree
+    let style = tree.styles[i]
+    let x = opaque(style.a)
+    return x + style.b
+}
+
+@inline(never)
+fn plainLocal(_ p: Pass, _ i: Int) -> F32 {
+    let tree = p.tree
+    let style = tree.plains[i]
+    let x = opaque(style.a)
+    return x + style.b
+}
+
+@inline(never)
+fn viaMade(_ p: Pass, _ i: Int) -> F32 {
+    var tree = p.tree
+    if i > 0 {
+        tree = Tree()
+        tree.styles.append(Heavy(a: 50, b: 60, list: [1]))
+    }
+    let style = tree.styles[0]
+    let x = opaque(style.a)
+    return x + style.b
+}
+
+fn probe() -> F32 {
+    let t = Tree()
+    t.styles.append(Heavy(a: 1, b: 2, list: [7]))
+    t.plains.append(Plain(a: 3, b: 4))
+    let p = Pass(tree: t)
+    let issue = p.viaPure(0) + viaLocal(p, 0) + p.plainPure(0) + plainLocal(p, 0) + viaMade(p, 0) + viaMade(p, 1)
+    let w = p.viaWrite(0)
+    t.styles[0] = Heavy(a: 1, b: 2, list: [7])
+    let a = p.viaAlias(t, 0)
+    t.styles[0] = Heavy(a: 1, b: 2, list: [7])
+    shared = t
+    let g = p.viaGlobal(0)
+    return issue * 1000 + w + a * 10 + g * 100
+}
+
+fn main() {
+    print("probe() = \(probe())")
+}
+//=== element-of-struct-let-sil
+//@ source: element-of-struct-let
+//@ run: dump sil -O2
+//@ view: sil sil:M.Pass.viaPure sil:M.viaLocal sil:M.Pass.plainPure sil:M.plainLocal sil:M.Pass.viaWrite sil:M.Pass.viaAlias sil:M.Pass.viaGlobal sil:M.viaMade
+//@ check: clean
+//=== borrowed-across-stopping-call
+//@ run: interpret -O0
+//@ check: clean
+// AFieldIsBorrowedAcrossACallThatWritesOnlyToStop: a field's array is
+// borrowed across a call that writes a field only on its way to stopping
+// the program, a precondition's failure, as nothing after the call then
+// runs (#407). Given the array itself, the callee could read it after the
+// write, and it is copied; one that writes and returns is a call that
+// writes, and it is copied too. run() = 897.
+// After borrow-loads (borrowed-across-stopping-call-sil, at -O0, where it
+// follows ReadElementReferences, PromoteSlots, InitFields and
+// ForwardCopies; the C# ran it alone): 'copy_value' and 'load [copy]'
+// together: none in M.stopping, one in M.given, one in M.writing.
+module M
+class Pool {
+    var bytes: U8[>..] = []
+}
+@inline(never)
+fn checked(_ i: Int, _ pool: Pool) -> Int {
+    if i < 0 {
+        pool.bytes = []
+        preconditionFailure("negative")
+    }
+    return i
+}
+@inline(never)
+fn checkedWith(_ bytes: U8[>..], _ i: Int, _ pool: Pool) -> Int {
+    if i < 0 {
+        pool.bytes = []
+        preconditionFailure("negative, of \(bytes.count)")
+    }
+    return Int(bytes[i])
+}
+@inline(never)
+fn written(_ i: Int, _ pool: Pool) -> Int {
+    if i < 0 {
+        pool.bytes = []
+    }
+    return 0
+}
+fn stopping(_ pool: Pool, _ i: Int) -> Int { return Int(pool.bytes[checked(i, pool)]) }
+fn given(_ pool: Pool, _ i: Int) -> Int { return checkedWith(pool.bytes, i, pool) }
+fn writing(_ pool: Pool, _ i: Int) -> Int { return Int(pool.bytes[written(i, pool)]) }
+fn run() -> Int {
+    let pool = Pool()
+    pool.bytes = [7, 8, 9]
+    return stopping(pool, 1) * 100 + given(pool, 2) * 10 + writing(pool, 5)
+}
+fn main() {
+    print("run() = \(run())")
+}
+//=== borrowed-across-stopping-call-sil
+//@ source: borrowed-across-stopping-call
+//@ run: dump sil -O0 --each-pass
+//@ view: sil after=borrow-loads sil:M.stopping sil:M.given sil:M.writing
+//@ check: clean
+//=== default-passes
+//@ run: interpret -O0
+//@ check: clean
+// The Default passes (-O0).
+// ALetFieldIsBorrowedAcrossACall: a 'let' field of an object a caller
+// lends is borrowed across a call; a 'var' field, which the call could
+// change, is copied, and so is one of an object that goes before the copy
+// does: no 'load [copy]' or 'copy_value' in M.ofLet, one or more in M.ofVar
+// and in M.outliving; letRun() = 23.
+// AnElementsFieldIsStoredWhereItIs: 'a[i].x = v' stores the field where it
+// is: the element is not read out and written back, and in a loop the
+// array is made unique once. A copy made before keeps what it had: M.bump
+// has 'array_element_addr_unique' and 'array_make_unique', and no
+// 'array_set' or 'array_set_unique'; pointRun() = 231.
+// Their SIL: default-passes-sil.
+module M
+class Item { var n: Int = 1 }
+class Box {
+    let fixed: Item
+    var changing: Item
+    init() {
+        fixed = Item()
+        changing = Item()
+    }
+}
+fn touch(_ box: Box) -> Int {
+    box.changing = Item()
+    return 1
+}
+fn ofLet(_ box: Box) -> Int {
+    let item = box.fixed
+    let n = touch(box)
+    return item.n + n
+}
+fn ofVar(_ box: Box) -> Int {
+    let item = box.changing
+    let n = touch(box)
+    return item.n + n
+}
+fn outliving() -> Item {
+    return Box().fixed
+}
+fn letRun() -> Int { return ofLet(Box()) * 10 + ofVar(Box()) + outliving().n }
+
+struct Point {
+    var x: Int
+    var name: String
+}
+fn bump(_ points: Point[>..]) -> Point[>..] {
+    var moved = points
+    var i = 0
+    while i < moved.count {
+        moved[i].x = moved[i].x + i
+        i = i + 1
+    }
+    return moved
+}
+fn pointRun() -> Int {
+    let points: Point[>..] = [Point { x: 1, name: "a" }, Point { x: 2, name: "b" }]
+    let moved = bump(points)
+    return points[1].x * 100 + moved[1].x * 10 + moved[0].name.count
+}
+fn main() {
+    print("letRun() = \(letRun())")
+    print("pointRun() = \(pointRun())")
+}
+//=== default-passes-sil
+//@ source: default-passes
+//@ run: dump sil -O0
+//@ view: sil sil:M.ofLet sil:M.ofVar sil:M.outliving sil:M.bump
+//@ check: clean

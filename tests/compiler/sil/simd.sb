@@ -1,0 +1,105 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// 'SIMD<T, N>' and 'SIMDMask<N>' lowered: a vector, '@simd(T, N)', whose
+// operations are the SIMD builtins in place, each checked against its
+// declaration where it is used (SimdLoweringTests).
+//=== simd
+//@ run: interpret
+//@ check: clean
+// - A vector is its lanes and its arithmetic the builtins: M.axpy is
+//   '(@simd(F32, 4), @simd(F32, 4), @simd(F32, 4)) -> @simd(F32, 4)', its
+//   builtins 'simd_mul' then 'simd_add', and it has no apply; M.mask gives
+//   '@simd(Bool, 8)', and has a 'simd_cmp_lt' of that type.
+// - The interpreter computes each lane as the scalar builtin: probe = 70.0.
+// - A lane-wise builtin follows its operands (the C# theory looked the
+//   builtin up by its operand types; here the library's declarations are
+//   lowered on those types): 'simd_add' of two @simd(I8, 16) gives
+//   @simd(I8, 16) (M.addI8); 'simd_cmp_eq' of two @simd(F64, 2) gives
+//   @simd(Bool, 2) (M.equalF64); 'simd_and' of two @simd(Bool, 4) gives
+//   @simd(Bool, 4) (M.andMask); 'simd_concat' of two @simd(U16, 4) gives
+//   @simd(U16, 8) (M.concatU16); 'simd_zip_low' of two @simd(F32, 4) gives
+//   @simd(F32, 4) (SIMD.zip$of$F32$4).
+module M
+fn axpy(_ a: SIMD<F32, 4>, _ x: SIMD<F32, 4>, _ y: SIMD<F32, 4>) -> SIMD<F32, 4> {
+    return a * x + y
+}
+fn mask(_ a: SIMD<I32, 8>) -> SIMDMask<8> {
+    return a.lanesLess(than: SIMD<I32, 8>())
+}
+fn dot(_ x: F64[:], _ y: F64[:]) -> F64 {
+    var sum = SIMD<F64, 2>()
+    var i = 0
+    while i + 2 <= x.count {
+        sum = SIMD<F64, 2>.load(from: x, at: i).fusedMultiplyAdd(SIMD<F64, 2>.load(from: y, at: i), sum)
+        i += 2
+    }
+    return sum.reduceAdd()
+}
+fn probe() -> F64 {
+    return dot([1, 2, 3, 4], [5, 6, 7, 8])
+}
+fn addI8(_ a: SIMD<I8, 16>, _ b: SIMD<I8, 16>) -> SIMD<I8, 16> { return a + b }
+fn equalF64(_ a: SIMD<F64, 2>, _ b: SIMD<F64, 2>) -> SIMDMask<2> { return a.lanesEqual(b) }
+fn andMask(_ a: SIMDMask<4>, _ b: SIMDMask<4>) -> SIMDMask<4> { return a & b }
+fn concatU16(_ a: SIMD<U16, 4>, _ b: SIMD<U16, 4>) -> SIMD<U16, 8> { return SIMD<U16, 8>.concat(a, b) }
+fn zipF32(_ a: SIMD<F32, 4>, _ b: SIMD<F32, 4>) -> SIMD<F32, 4> { return SIMD<F32, 4>.zip(a, b).low }
+fn main() {
+    _ = addI8(SIMD<I8, 16>(), SIMD<I8, 16>())
+    _ = equalF64(SIMD<F64, 2>(), SIMD<F64, 2>())
+    _ = andMask(SIMDMask<4>(), SIMDMask<4>())
+    _ = concatU16(SIMD<U16, 4>(), SIMD<U16, 4>())
+    _ = zipF32(SIMD<F32, 4>(), SIMD<F32, 4>())
+    _ = axpy(SIMD<F32, 4>(), SIMD<F32, 4>(), SIMD<F32, 4>())
+    _ = mask(SIMD<I32, 8>())
+    print("probe = \(probe())")
+}
+
+//=== simd-sil
+//@ source: simd
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil:M.axpy sil:M.mask sil:M.addI8 sil:M.equalF64 sil:M.andMask sil:M.concatU16 sil:*SIMD.zip$of$F32$4
+//@ check: clean
+//=== result-other-than-declared
+//@ run: check
+//@ view: claims
+// A builtin that gives other than its declaration says is reported where it
+// is used. A file of Sable.Core stands for the library.
+module Sable.Core
+public struct SIMD<Scalar, N: Int> {
+    @builtin("simd_reduce_add")
+    public fn misdeclared() -> Bool
+}
+fn probe(_ v: SIMD<I32, 4>) -> Bool {
+    return v.misdeclared()   //! S7002 'simd_reduce_add' gives I32 here, where its declaration says Bool
+}
+
+//=== builtin-not-for-the-lanes
+//@ run: check
+//@ view: claims
+// A builtin that does not apply to the lanes is reported; a theory of what
+// has no meaning for the lanes (the C# looked each up by its operand types):
+// 'simd_sqrt' of @simd(I32, 4), 'simd_and' of @simd(F32, 4),
+// 'simd_reduce_and' of @simd(F64, 2), 'simd_unzip_even' of two
+// @simd(I32, 3).
+module Sable.Core
+public struct SIMD<Scalar, N: Int> {
+    @builtin("simd_sqrt")
+    public fn root() -> SIMD<Scalar, N>
+    @builtin("simd_and")
+    public fn and(_ other: SIMD<Scalar, N>) -> SIMD<Scalar, N>
+    @builtin("simd_reduce_and")
+    public fn all() -> Scalar
+    @builtin("simd_unzip_even")
+    public fn unzipEven(_ other: SIMD<Scalar, N>) -> SIMD<Scalar, N>
+}
+fn probe(_ v: SIMD<I32, 4>) -> SIMD<I32, 4> {
+    return v.root()   //! S7002 'simd_sqrt' does not apply
+}
+fn both(_ v: SIMD<F32, 4>) -> SIMD<F32, 4> {
+    return v.and(v)   //! S7002 'simd_and' does not apply
+}
+fn every(_ v: SIMD<F64, 2>) -> F64 {
+    return v.all()   //! S7002 'simd_reduce_and' does not apply
+}
+fn evens(_ v: SIMD<I32, 3>) -> SIMD<I32, 3> {
+    return v.unzipEven(v)   //! S7002 'simd_unzip_even' does not apply
+}

@@ -1,0 +1,246 @@
+//@ env: SABLE_VERIFY_PASSES=1
+// Type metadata in SIL (docs/06 §6.2, #297): 'metadata $T' and the builtins
+// over it, as lowering writes them and as the interpreter runs them
+// (MetadataLoweringTests, the SIL as lowered, before any pass, but where a
+// test asks what the passes keep). The C# also printed the SIL and parsed
+// it back to the same text: no command does that yet.
+//=== types
+//@ run: interpret
+//@ check: clean
+// The programs of several C# tests, run with no object leaked:
+// - MetadataRoundTripsThroughTextAndRuns: 16, M.Point, a.
+// - StaticMetatypeCodeHasNoRuntimeCost: 0, true, false.
+// - TypeOfReadsAnObjectsClassAndAnExistentialsBox: M.Dog, M.Dog, M.Point,
+//   true, true.
+// - TypeArgumentsAndConformancesRoundTripThroughText: holderpair.
+// - AnExistentialParameterTheBodyChangesLivesInASlot: x!.
+//
+// types-sil, the same program's SIL as lowered:
+// - ATypesMetadataIsAnInstructionOfItsOwn: in M.layout (the C#'s main),
+//   'metadata $M.Point', 'metadata_size' and 'value_witness_copy'.
+//   MetadataRoundTripsThroughTextAndRuns: 'metadata $M.Point'.
+// - StaticMetatypeCodeHasNoRuntimeCost (#297, specialised): a metatype whose
+//   type is known costs nothing at run time (SYNTAX.md "Metatypes"): a
+//   static member reached through a T.Type is called directly, without
+//   reading the value, and 'T.self == Int.self' is a constant in each
+//   instance; the value is the type's metadata, a constant that nothing
+//   reads. No 'metadata' instruction nor builtin naming metadata in the
+//   M.make* and M.isInt* functions, and M.make$of$M.Meters's Metadata
+//   parameter not used.
+// - TypeOfReadsAnObjectsClassAndAnExistentialsBox: 'type(of:)' reads an
+//   object's own class from its header ('object_metadata' in M.main), and
+//   what an existential's box holds ('box_metadata'); any other value's
+//   type is a constant ('metadata $M.Point').
+// - TypeArgumentsAndConformancesRoundTripThroughText: a generic instance's
+//   type arguments and Sable name, and the protocols a type's records name,
+//   are in its declaration in SIL text: 'type_arguments($Int)',
+//   'type_arguments($Int, $String)', 'conforms("M.Titled")' ('M.Named' in
+//   the C#) on M.Holder$of$Int and M.Pair$of$Int$String.
+// - AnExistentialParameterTheBodyChangesLivesInASlot (#485): a by-value
+//   existential parameter the body stores through, or calls a mutating
+//   requirement on, is copied into a slot of its own at the entry (an
+//   'alloc_stack ..., var "value"' in M.rename's bb0; none in M.read's): the
+//   setter and the requirement take its box where it is, and the copy is
+//   destroyed with the slot.
+module M
+
+// ATypesMetadataIsAnInstructionOfItsOwn, MetadataRoundTripsThroughTextAndRuns.
+struct Point {
+    var x: Int
+    var name: String
+}
+
+fn layout() {
+    let m: Type = Point.self
+    print(m.size)
+    print(m.name)
+    let p = Point { x: 1, name: "a" }
+    print(m.copy(p).name)
+}
+
+// StaticMetatypeCodeHasNoRuntimeCost.
+protocol Zero {
+    static fn zero() -> Self
+}
+
+struct Meters: Zero {
+    var value: Int
+    static fn zero() -> Meters { return Meters { value: 0 } }
+}
+
+fn make<T: Zero>(_ type: T.Type) -> T { return type.zero() }
+
+fn isInt<T>(_ value: T) -> Bool { return T.self == Int.self }
+
+// TypeOfReadsAnObjectsClassAndAnExistentialsBox.
+protocol Named {
+    fn name() -> String
+}
+
+class Animal {}
+
+class Dog: Animal, Named {
+    fn name() -> String => "dog"
+}
+
+// TypeArgumentsAndConformancesRoundTripThroughText ('Named' is 'Titled'
+// here).
+protocol Titled {
+    fn name() -> String
+}
+
+class Holder<T>: Titled {
+    var item: T
+    init(item: T) { self.item = item }
+    fn name() -> String => "holder"
+}
+
+struct Pair<A, B>: Titled {
+    var a: A
+    var b: B
+    fn name() -> String => "pair"
+}
+
+// AnExistentialParameterTheBodyChangesLivesInASlot ('Named' is 'Renamed'
+// here).
+protocol Renamed {
+    var name: String { get set }
+    mutating fn bump()
+}
+
+class Ref: Renamed {
+    var name: String = "a"
+    init() {}
+    fn bump() { name = name + "!" }
+}
+
+fn rename(_ value: any Renamed) {
+    value.name = "x"
+    value.bump()
+}
+
+fn read(_ value: any Renamed) -> String => value.name
+
+fn main() {
+    print("-- MetadataRoundTripsThroughTextAndRuns")
+    layout()
+    print("-- StaticMetatypeCodeHasNoRuntimeCost")
+    print(make(Meters.self).value)
+    print(isInt(1))
+    print(isInt("one"))
+    print("-- TypeOfReadsAnObjectsClassAndAnExistentialsBox")
+    let animal: Animal = Dog()
+    let named: any Named = Dog()
+    print(type(of: animal))
+    print(type(of: named))
+    print(type(of: Point { x: 1, name: "a" }))
+    print(Dog.self.isSubtype(of: (any Named).self))
+    print(Animal.self.isInstance(animal))
+    print("-- TypeArgumentsAndConformancesRoundTripThroughText")
+    let h: any Titled = Holder<Int>(item: 1)
+    let p: any Titled = Pair<Int, String> { a: 1, b: "b" }
+    print(h.name() + p.name())
+    print("-- AnExistentialParameterTheBodyChangesLivesInASlot")
+    let r = Ref()
+    rename(r)
+    print(read(r))
+}
+//=== types-sil
+//@ source: types
+//@ run: dump sil --each-pass
+//@ view: sil after=lowering sil:M.layout sil:M.main sil:M.make* sil:M.isInt* sil_class:M.Holder* sil_struct:M.Pair* sil:M.rename sil:M.read
+//@ check: clean
+//=== witness-tables
+//@ run: interpret
+//@ check: clean
+// WitnessTablesRoundTripThroughTextAndRun: 2, no object leaked.
+//
+// witness-tables-sil, the same program's SIL after the passes (specialised):
+// - AConformanceHasAWitnessTableWithItsAssociatedTypes: a conformance an
+//   existential needs has a witness table: its requirements' witnesses in
+//   declaration order, its associated types as the conformance binds them
+//   and what each must conform to (M.Shelf's for M.Holder: the one entry
+//   "count", 'associated "Item": $M.Tag', 'conforms 0: "M.Named"'); M.Tag
+//   has a table for M.Named; M.Shelf's declaration conforms to M.Holder; a
+//   cast to a protocol looks it up in the registry rather than trying each
+//   type ($cast$to$any$M.Named has 'box_metadata' and
+//   'witness_table:M.Named', no 'class_is:*').
+//   WitnessTablesRoundTripThroughTextAndRun: 'sil_witness_table $M.Shelf :
+//   "M.Holder" {', '  associated "Item": $M.Tag' then '  conforms 0:
+//   "M.Named"'.
+// - AWitnessTablesWitnessesAreReachedWithItsConformer: a witness table's
+//   witnesses are kept while its conformer can be made or boxed, and dropped
+//   with it, in a specialised build: M.Shelf's witness of "count" is kept,
+//   M.Tag's of "name" is not.
+module M
+protocol Named {
+    fn name() -> String
+}
+
+protocol Holder {
+    associatedtype Item: Named
+    fn count() -> Int
+}
+
+struct Tag: Named {
+    var text: String
+    fn name() -> String => text
+}
+
+struct Shelf: Holder {
+    alias Item = Tag
+    var n: Int
+    fn count() -> Int => n
+}
+
+fn main() {
+    let h: any Holder = Shelf { n: 2 }
+    if let named = h as? any Named {
+        print(named.name())
+    } else {
+        print(h.count())
+    }
+}
+//=== witness-tables-sil
+//@ source: witness-tables
+//@ run: dump sil
+//@ view: sil sil_struct:M.Shelf sil_witness_table:M.Shelf sil_witness_table:M.Tag sil:$generic$witness$M.* sil:$cast$to$any$M.Named*
+//@ check: clean
+//=== a-structural-types-table-is-reached-with-its-element
+//@ run: dump sil
+//@ env: SABLE_GENERICS=unspecialised
+//@ view: sil sil_witness_table:[[]Int] sil:$generic$witness$$Int$$Sable.Core.Sequence$*
+//@ check: clean
+// AStructuralTypesTableIsReachedWithItsElementInCodeCompiledOnce: code
+// compiled once for every type asks for the table of 'T[]' it makes of a
+// 'T' it is given, which the registry finds by T's metadata: the table an
+// array of a type whose metadata is reached has keeps its witnesses, though
+// nothing names that array type (the SIL after the passes, unspecialised:
+// the table of '[Int]' for Sable.Core.Sequence, its witnesses kept).
+module M
+fn listed<T: Comparable>(_ all: T[]) -> T[>..] => all.sorted(by: { $0 < $1 })
+
+@main
+fn main() {
+    print(listed([3, 1, 2])[0])
+}
+//=== layout-by-kind
+//@ run: interpret
+//@ check: clean
+// LayoutByKind: the layout metadata reports, by kind, TypeLayout's, which
+// the code generator lays values out by (a 64-bit host): kind, size,
+// alignment, stride. The C# read 'metadata $T' from SIL text; here each
+// type's metadata is asked from Sable, through the same metadata.
+module M
+fn show(_ label: String, _ t: Type) {
+    print("\(label): \(t.kind) \(t.size) \(t.alignment) \(t.stride)")
+}
+fn main() {
+    show("Int", Int.self)
+    show("Bool", Bool.self)
+    show("String", String.self)
+    show("(Int, Bool)", (Int, Bool).self)
+    show("[Int]", Int[].self)
+    show("@thick (Int) -> Int", ((Int) -> Int).self)
+    show("Metadata", Type.self)
+}

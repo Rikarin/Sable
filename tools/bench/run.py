@@ -21,6 +21,8 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import sable_executable  # noqa: E402
 HISTORY = ROOT / "benchmarks" / "history.tsv"
 HEADER = "date\tcommit\tbenchmark\tms\tallocations\tretains\treleases\n"
 
@@ -35,15 +37,6 @@ def commit():
     head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     return head + ("+" if dirty else "")
-
-
-def build_compiler(directory):
-    subprocess.run(
-        ["dotnet", "build", str(ROOT / "src" / "Sable.Driver"), "-c", "Release", "-o", str(directory), "-v", "quiet", "-nologo"],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
-    return directory / "sable"
 
 
 def stats(executable):
@@ -74,7 +67,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="sable-bench-") as scratch:
         scratch = pathlib.Path(scratch)
-        sable = build_compiler(scratch / "compiler")
+        sable = pathlib.Path(sable_executable.sable("Release", build=True, output=scratch / "compiler"))
 
         rows = []
         for source in benchmarks():

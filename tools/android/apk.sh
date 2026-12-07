@@ -29,7 +29,8 @@ ndk=${ANDROID_NDK_HOME:-$(ls -d "$sdk"/ndk/* | sort -V | tail -1)}
 tools=$(ls -d "$sdk"/build-tools/* | sort -V | tail -1)
 host=$(uname -s | tr 'A-Z' 'a-z')-x86_64
 clang=$ndk/toolchains/llvm/prebuilt/$host/bin/clang
-sable=${SABLE:-$root/src/Sable.Driver/bin/Debug/net11.0/sable}
+. "$root/tools/sable-executable.sh"
+sable=$(sable_executable Debug --missing-ok)
 api=${SABLE_ANDROID_API:-28}
 adb=$sdk/platform-tools/adb
 abi=${SABLE_ANDROID_ABI:-$("$adb" shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r' || true)}

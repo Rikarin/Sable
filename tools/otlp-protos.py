@@ -46,7 +46,10 @@ FILES = [
     "collector/logs/v1/logs_service.proto",
 ]
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SABLE = ROOT / "src" / "Sable.Driver" / "bin" / "Debug" / "net11.0" / "sable"
+sys.path.append(str(ROOT / "tools"))
+import sable_executable  # noqa: E402
+
+SABLE = sable_executable.sable("Debug", missing_ok=True)
 OUT = ROOT / "lib" / "Sable.Diagnostics.OpenTelemetry" / "OtlpProto.sb"
 
 MANIFEST = """import Sable.Build

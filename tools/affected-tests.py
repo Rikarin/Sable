@@ -52,6 +52,8 @@ from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.append(str(ROOT / "tools"))
+import sable_executable  # noqa: E402
 PROJECTS = ["Syntax", "Symbols", "SIL", "CodeGen", "LanguageServer"]
 # The test projects that can see a compiler project's types: its own and those
 # built on it.
@@ -63,7 +65,7 @@ DOWNSTREAM = {
     "LanguageServer": ["LanguageServer"],
     "Driver": ["CodeGen"],
 }
-SABLE = ROOT / "src/Sable.Driver/bin/Debug/net11.0/sable"
+SABLE = Path(sable_executable.sable("Debug", missing_ok=True))
 EXCLUDE = "Category!=Fuzz&Category!=Timing"
 MODES = {
     "default": {},
@@ -225,10 +227,9 @@ def library_selection(base: str | None) -> dict[str, set[str]] | None:
     files, inputs of every test there, are left to this script's own rules.
     None when the driver is not built or the command fails."""
     base = base or default_base()
-    sable = next((p for p in (SABLE, SABLE.with_suffix(".exe")) if p.exists()), None)
-    if base is None or sable is None:
+    if base is None or not SABLE.exists():
         return None
-    result = subprocess.run([str(sable), "test", "--affected", base, "--list", "--json"],
+    result = subprocess.run([str(SABLE), "test", "--affected", base, "--list", "--json"],
                             cwd=ROOT / "lib", capture_output=True, text=True, encoding="utf-8")
     if result.returncode != 0:
         print(f"sable test --affected failed; using the library's imports instead:\n{result.stderr}", file=sys.stderr)

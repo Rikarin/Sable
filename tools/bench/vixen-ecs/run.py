@@ -12,6 +12,9 @@ import re
 import subprocess
 import sys
 
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+import sable_executable  # noqa: E402
+
 LIMIT = 1.2
 
 
@@ -31,7 +34,7 @@ def main():
     ).stdout
     theirs = {int(c): float(t) for c, t in re.findall(r"^(\d+)\t(\d+)", out, re.M)}
 
-    sable = os.path.join("src", "Sable.Driver", "bin", "Debug", "net11.0", "sable")
+    sable = sable_executable.sable("Debug", missing_ok=True)
     out = subprocess.run([sable, "bench", os.path.join(here, "ecs.sb")], capture_output=True, text=True, encoding="utf-8", check=True).stdout
     ours = {int(c): nanoseconds(t, u) for c, t, u in re.findall(r"pass\((\d+)\) .*?median ([\d.]+) (ns|µs|us|ms|s)", out)}
 

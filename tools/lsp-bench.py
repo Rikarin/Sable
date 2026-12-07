@@ -13,7 +13,8 @@ Latency is measured at the client: from writing the request to reading its
 response, so framing, JSON and the pipe are in it.
 
 '--server <sable>' is another compiler's server, such as one written in
-Sable (tools/selfhost/baseline.py); by default, the C# driver built Release.
+Sable (tools/selfhost/baseline.py); by default, tools/sable_executable.py's
+Release one, built.
 Exits 0 when the completions' p95 is under 50 ms, 1 otherwise.
 """
 
@@ -30,6 +31,8 @@ import time
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.append(str(ROOT / "tools"))
+import sable_executable  # noqa: E402
 
 
 def argument(name, fallback):
@@ -271,13 +274,6 @@ class Client:
             time.sleep(0.02)
 
 
-def default_server():
-    executable = ROOT / "src" / "Sable.Driver" / "bin" / "Release" / "net11.0" / ("sable.exe" if os.name == "nt" else "sable")
-    subprocess.run(["dotnet", "build", str(ROOT / "src" / "Sable.Driver"), "-c", "Release", "-v", "quiet", "-nologo"],
-                   check=True, stdout=subprocess.DEVNULL)
-    return str(executable)
-
-
 def forward(stream):
     for line in stream:
         line = line.decode("utf-8", "replace").rstrip("\r\n")
@@ -300,7 +296,7 @@ def main():
     sites = int(argument("--sites", 24))
     seed = int(argument("--seed", 1))
     keep = "--keep" in sys.argv
-    server_path = argument("--server", None) or default_server()
+    server_path = argument("--server", None) or sable_executable.sable("Release", build=True)
 
     root = pathlib.Path(tempfile.gettempdir()) / "sable-lsp-bench" / uuid.uuid4().hex
     lines = generate(root, files)

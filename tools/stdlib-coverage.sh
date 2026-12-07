@@ -11,12 +11,12 @@
 # checked against tools/stdlib-coverage.thresholds. A module with no tests yet
 # is measured all the same, with nothing run (a program that only imports it).
 #
-# Exits 1 if a test fails or a file is under its threshold. SABLE names the
-# `sable` to use; without it, src/Sable.Driver is built (Debug) and its build
-# used. The LCOV of each module is left in target/stdlib-coverage/, with
-# report.tsv, a row a file, which tools/ci/coverage-report.py makes tables of:
-# module, file, lines run, lines, branches run, branches, least lines, least
-# branches, verdict (ok or UNDER), and a row of the module alone, its verdict
+# Exits 1 if a test fails or a file is under its threshold. The `sable` is
+# tools/sable-executable.sh's (Debug, built; $SABLE if set). The LCOV of
+# each module is left in target/stdlib-coverage/, with report.tsv, a row a
+# file, which tools/ci/coverage-report.py makes tables of: module, file,
+# lines run, lines, branches run, branches, least lines, least branches,
+# verdict (ok or UNDER), and a row of the module alone, its verdict
 # FAILED, where its tests failed.
 set -euo pipefail
 
@@ -24,12 +24,9 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 thresholds="tools/stdlib-coverage.thresholds"
 
-if [[ -n "${SABLE:-}" ]]; then
-    sable=("$SABLE")
-else
-    dotnet build src/Sable.Driver -c Debug -v quiet --nologo > /dev/null
-    sable=(dotnet "$root/src/Sable.Driver/bin/Debug/net11.0/sable.dll")
-fi
+. tools/sable-executable.sh
+executable=$(sable_executable Debug --build)
+sable=("$executable")
 
 if [[ $# -gt 0 ]]; then
     modules=("$@")

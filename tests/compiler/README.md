@@ -1,0 +1,173 @@
+# The compiler's tests
+
+Each test here runs a `sable` binary and compares what it prints with what is
+expected. The tests are the compiler's specification, not one compiler's:
+they hold the C# driver (`src/`) and the compiler written in Sable
+(`compiler/`) to the same text (#496).
+
+```bash
+python -I tools/compiler-tests.py                         # all, with the C# Debug driver
+python -I tools/compiler-tests.py --sable compiler/target/dev/sable.exe tests/compiler/syntax
+python -I tools/compiler-tests.py --filter expressions    # cases whose name holds the text
+python -I tools/compiler-tests.py --bless tests/compiler/syntax/lexer.sb   # write the .out
+```
+
+`--jobs N` runs N cases at once (default: the processor count), `-v` names
+each case, `--keep` keeps each case's directory. Run from the repository
+root. The directory names the compiler's layer: `syntax/`, `symbols/`,
+`sil/`, `codegen/`, `lsp/`.
+
+## A test file
+
+A test file is a `.sb` file: Sable source, with `//@` directives at the top
+that say how it is run.
+
+```sable
+//@ run: dump tree
+//@ view: shape EqualsValueClause/*
+//@ check: clean
+let x = 1 + 2 * 3
+let x = a ?? b ?? c
+```
+
+Its expected output is the sibling `.out` file (`expressions.sb`,
+`expressions.out`): what the command printed, through the view.
+`--bless` writes it; read the diff before committing it, since it is what
+the compiler is held to from then on.
+
+### Cases
+
+A file's directives are its first lines, before anything else, a comment
+included. A file of one case is run as it is (its comments too), named after
+the file. A file of several has a `//=== <name>` line before each; the directives above the first apply
+to every case, and directives just after a case's line apply to it alone
+(they replace the file's, except `check` and `env`, which add to them).
+
+```sable
+//@ run: dump tree
+//@ view: shape
+//=== unclosed-paren
+fn f( {
+//=== missing-name
+//@ view: diagnostics
+let = 1
+```
+
+The `.out` of such a file has the same `//=== <name>` lines, each followed by
+that case's output. A case's text is what follows its line and its
+directives up to the next case's line, blank lines included (so a blank line
+between cases is the first case's last line; `//@ no-final-newline` takes the
+case's last newline off), written to `<name>.sb` in a directory of its own, the command's
+working directory: the line and the offset an output gives are within the
+case, and paths are `<name>.sb`. A case of several files has a
+`//--- <path>` line before each file after the first (`//--- sable.toml`,
+`//--- src/other.sb`); the first file stays `<name>.sb`.
+
+Names are letters, digits and `_ . + -`. A case's name is what `--filter`
+matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
+
+### Directives
+
+| Directive | Meaning |
+| --- | --- |
+| `//@ run: <arguments>` | the `sable` command line (required). `{file}` is the case's main file, appended when not written; `{case}` the case's directory, `{root}` the repository's. Split as a POSIX shell splits it. |
+| `//@ view: <view>` | what of standard output is compared (below; default `stdout`) |
+| `//@ check: <check>...` | properties checked besides the output (below) |
+| `//@ stdin` | the main file is given on standard input rather than as an argument (`run: fmt -`) |
+| `//@ stdin: <path>` | that file of the case is given on standard input |
+| `//@ stdin: lsp <path>` | each line of that file is a JSON message, framed as a language server reads it (`run: lsp`); a line starting `//` is a comment |
+| `//@ env: NAME=value...` | variables for the command |
+| `//@ files: <glob>...` | the case runs on each repository file the globs match (from the root, `**` for any depth; `.git`, `bin`, `obj`, `target` left out), a case each named by its path, rather than on its own text; the command's directory is the root. A Markdown file gives each of its ```` ```sable ```` blocks, a case each named `<path>#<n>` |
+| `//@ files: ... !<glob>` | leaves out the files the glob matches |
+| `//@ cuts: <n>` | with `files:`, each file also cut short at 1/n .. (n-1)/n of its length (in characters), a case each named `<path>@k/n`, as an editor sees a file being typed |
+| `//@ batch: <n>` | with `files:`, n files to one run of the command, which must head each file's output with `=== <file>` as `sable dump` does; the checks and the output are still each file's |
+| `//@ no-final-newline` | the case's main file without its last newline |
+| `//@ timeout: <seconds>` | default 300 |
+| `//@ skip: <reason>` | not run, and counted as skipped with the reason. What a runner may lack is a skip that says so, not a silent pass. |
+
+The command runs with `NO_COLOR=1` and the environment the runner was
+given (`sable run` and `build` find clang on `PATH`, as they do for a user).
+
+### The output compared
+
+The output is standard output through the view; then, if the command wrote
+to standard error, a line `//--- stderr` and what it wrote; then, if it did
+not exit 0, `//--- exit <status>`. Output not ending in a newline is followed
+by `//--- no newline at end`. Newlines are compared as `\n`; the case's
+directory is written `{case}` and the repository `{root}`.
+
+Views:
+
+- `stdout`: all of it.
+- `shape [<Kind> | <Kind>/*]`: for `dump tree`, the tree as S-expressions,
+  then its diagnostics. A node is `(<Kind> <child>...)`, with `Expression`
+  dropped from the end of an expression's kind; a token is its text, or
+  `<missing>`; a list's elements stand in its place; parentheses, brackets,
+  braces, commas, colons and the end of the file are left out. With no
+  argument, the whole tree on one line (a token's text is written as it is,
+  so a multi-line string takes several lines); with a kind, each outermost node of
+  that kind, a line each; with `<Kind>/*`, the nodes inside each outermost
+  node of that kind, a line each. So `let x = <expression>` lines with
+  `shape EqualsValueClause/*` give an expression a line,
+  `fn f() { <statements> }` with `shape Block/*` a statement a line, and
+  `let x: <type>` with `shape TypeAnnotation/*` a type a line.
+- `diagnostics`: for `dump tree` and `dump tokens`, only the diagnostics.
+- `lsp`: a language server's messages, a line of JSON each, keys sorted.
+- `none`: nothing is compared; the checks are the test.
+- `claims`: the `//!` claims of the case's files are compared with the
+  diagnostics it reported (below).
+
+Checks:
+
+- `clean`: exit status 0 and no error, rendered (`error[S1234]`) or dumped
+  (`error S1234 …`).
+- `roundtrip`: for `dump tree` (or `dump tokens`), the tokens and trivia,
+  in order, are the file's text exactly (but for one byte order mark at its
+  start, which reading a file takes off).
+- `tiles`: for `dump tree`, each node's children, and each token's trivia
+  and text, cover it from end to end with no gap or overlap.
+- `fixpoint`: with `stdin`, the command given its own output gives it back
+  (`fmt -` of formatted text changes nothing).
+- `same-tree`: with `stdin`, the output parses (`dump tree`) with no error
+  to the input's tree: the same shape, tokens and comments (what `fmt -`
+  must keep).
+
+### Claims
+
+With `view: claims`, a case says what it reports beside the lines that
+report it, as `tests/negative` does:
+
+```sable
+//@ run: check
+//@ view: claims
+module M
+let x: Int = "s"   //! S3004 expected 'Int'
+```
+
+`//! <code> [fragment]` claims a diagnostic of that code on that line, whose
+message holds the fragment. Rendered diagnostics (`check`, `build`) and
+dumped ones (`dump tree`, `dump tokens`) are both read. The match is exact
+both ways: a diagnostic no claim names fails the case as a claim nothing
+reported does. A case of `view: claims` has no `.out` section.
+
+A case's text may hold `{{repeat N "text"}}`, which is the text N times
+(`
+`, `\"` and `\` escaped in it): a nesting 20,000 deep is a line, not
+megabytes.
+
+## Writing tests
+
+- One case a behaviour, named for it; cases of one table (an `[InlineData]`
+  theory) are lines of one case where the command's output keeps them apart
+  (one `let` a line under `shape EqualsValueClause/*`, one token a line under
+  `dump tokens`), and separate cases where one could change another (error
+  recovery).
+- A comment says what the case holds the compiler to, when the name does
+  not; the output says the rest. Add `check: clean` when a case must have no
+  error, so a bless cannot accept one.
+- Prefer the narrowest output that shows the behaviour: a `shape` over the
+  whole tree's dump, `diagnostics` over the tree when only those matter. A
+  full dump also holds the offsets and trivia; use it where they are the
+  point.
+- No test depends on the clock, the network or the machine. A case runs in a
+  directory of its own; a command that writes files writes there.

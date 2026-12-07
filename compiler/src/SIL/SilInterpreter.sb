@@ -1973,257 +1973,7 @@ extension SilInterpreter {
                     throw SilTrap("interrupted")
                 }
 
-                if let literal = instruction as? IntegerLiteralInst {
-                    let type = literal.type
-                    if type == SilType.bool {
-                        frame.values[literal] = literal.value != 0
-                    } else if type == SilType.char {
-                        frame.values[literal] = Char.fromCodePoint(value: literal.value)!
-                    } else if type == SilType.u64 || type == SilType.uInt {
-                        frame.values[literal] = U64.truncating(literal.value)
-                    } else if type == SilType.i128 {
-                        frame.values[literal] = literal.wideValue
-                    } else if type == SilType.u128 {
-                        frame.values[literal] = U128.truncating(literal.wideValue)
-                    } else {
-                        frame.values[literal] = literal.value
-                    }
-                } else if let literal = instruction as? FloatLiteralInst {
-                    let type = literal.type
-                    if type == SilType.f32 {
-                        frame.values[literal] = F32(literal.value)
-                    } else if type == SilType.f16 {
-                        frame.values[literal] = F16(literal.value)
-                    } else if type == SilType.bf16 {
-                        frame.values[literal] = BF16(literal.value)
-                    } else {
-                        frame.values[literal] = literal.value
-                    }
-                } else if let metadata = instruction as? MetadataInst {
-                    frame.values[metadata] = try metadataOf(SilType.mentionsOpaque(metadata.described) ? try concrete(metadata.described) : metadata.described)
-                } else if let literal = instruction as? StringLiteralInst {
-                    var immortal: HeapString
-                    if let made = literals[literal] {
-                        immortal = made
-                    } else {
-                        immortal = HeapString(literal.value)
-                        immortal.immortal = true
-                        literals[literal] = immortal
-                    }
-
-                    frame.values[literal] = immortal
-                } else if let builtin = instruction as? BuiltinInst, builtin.name.hasPrefix("print_") {
-                    output.append(try SilInterpreter.format(frame.get(builtin.operands[0])))
-                    output.append("\n")
-                } else if let builtin = instruction as? BuiltinInst {
-                    var operands: AnyValue[>..] = []
-                    for operand in builtin.operands {
-                        operands.append(frame.get(operand))
-                    }
-
-                    frame.values[builtin] = try perform(builtin, operands, depth)
-                } else if let alloc = instruction as? AllocStackInst {
-                    frame.values[alloc] = Slot()
-                } else if let dealloc = instruction as? DeallocStackInst {
-                    if let deallocated = dealloc.address as? AllocStackInst, !deallocated.unmanaged, !deallocated.elementType.isTrivial,
-                        SilInterpreter.holds(deallocated.elementType, try SilInterpreter.reference(frame.get(dealloc.address)).peek()) {
-                        throw SilTrap("dealloc_stack of storage still holding a value")
-                    }
-                } else if let load = instruction as? LoadInst {
-                    let address = SilInterpreter.reference(frame.get(load.address))
-
-                    // Empty storage for an array is the empty array — and so
-                    // for a type parameter's value, which may be one (#297).
-                    // A struct with no fields is whole before anything is
-                    // stored: an initialiser's self.
-                    var loaded: AnyValue
-                    if let structType = load.type as? StructType, structType.fields.isEmpty {
-                        let empty: AnyValue[>..] = []
-                        loaded = try address.peek() ?? empty
-                    } else if load.type is ArrayType || load.type is OpaqueType || load.type == SilType.unit || SilInterpreter.isFrameStorage(address) {
-                        loaded = try address.peek()
-                    } else {
-                        loaded = try address.get()
-                    }
-
-                    if load.kind == .Copy {
-                        try retain(load.type, loaded)
-                    } else if load.kind == .Take {
-                        try address.set(none)
-                    }
-
-                    frame.values[load] = loaded
-                } else if let store = instruction as? StoreInst {
-                    let address = SilInterpreter.reference(frame.get(store.address))
-                    let old = try address.peek()
-                    var unmanaged = false
-                    if let slot = store.address as? AllocStackInst, slot.unmanaged {
-                        unmanaged = true
-                    }
-
-                    if !store.value.type.isTrivial && store.kind == .Init && old != none && !SilInterpreter.isFrameStorage(address)
-                        // A slot that holds without owning (borrow-lets' in a
-                        // loop, stored each turn and never destroyed) has
-                        // nothing to leak: the store takes nothing, as the
-                        // verifier has it, and natively writes over the last
-                        // borrow.
-                        && !unmanaged
-                        // An opaque value of a trivial type, written where its
-                        // caller left one: bits over bits, as natively.
-                        && !(SilType.mentionsOpaque(store.value.type) && (try concrete(store.value.type)).isTrivial) {
-                        throw SilTrap("store [init] into storage that holds a value")
-                    }
-
-                    try address.set(frame.get(store.value))
-                    if store.kind == .Assign && !unmanaged {
-                        try release(store.value.type, old, depth)
-                    }
-                } else if let weakInst = instruction as? LoadWeakInst {
-                    let optional = weakInst.type as! EnumType
-                    if let entry = try SilInterpreter.reference(frame.get(weakInst.address)).peek() as? WeakEntry, let target = entry.target {
-                        try retain(SilType.object, target)
-                        frame.values[weakInst] = EnumValue(optional.caseIndex("Some"), target)
-                    } else {
-                        frame.values[weakInst] = EnumValue(optional.caseIndex("None"), none)
-                    }
-                } else if let weakInst = instruction as? StoreWeakInst {
-                    let address = SilInterpreter.reference(frame.get(weakInst.address))
-                    let storage = (weakInst.address.type as! AddressType).pointee as! WeakStorageType
-                    var entry: WeakEntry? = none
-                    if let given = frame.get(weakInst.value) as? EnumValue, let target = given.payload as? HeapObject {
-                        entry = SilInterpreter.sideOf(target)
-                        entry!.count += 1
-                    }
-
-                    let old = try address.peek()
-                    try address.set(SilInterpreter.boxed(entry))
-                    try release(storage, old, depth)
-                } else if let weakInst = instruction as? WeakCopyValueInst {
-                    var entry: WeakEntry? = none
-                    if let given = frame.get(weakInst.value) as? EnumValue, let target = given.payload as? HeapObject {
-                        entry = SilInterpreter.sideOf(target)
-                        entry!.count += 1
-                    }
-
-                    frame.values[weakInst] = SilInterpreter.boxed(entry)
-                } else if let unsafeCopy = instruction as? UnownedCopyValueInst, let storage = unsafeCopy.storage, storage.isUnsafe {
-                    // An unsafe one is the value itself, counted by nothing;
-                    // read, it is retained, and reading an object that is gone
-                    // traps here, as natively it would be undefined.
-                    frame.values[unsafeCopy] = frame.get(unsafeCopy.value)
-                } else if let unsafeRead = instruction as? StrongCopyUnownedValueInst, SilInterpreter.isUnsafeUnowned(unsafeRead.value.type) {
-                    frame.values[unsafeRead] = try unsafeUnowned(unsafeRead.type, frame.get(unsafeRead.value), retain: !unsafeRead.borrowed)
-                } else if let unsafeLoad = instruction as? LoadUnownedInst, SilInterpreter.isUnsafeUnownedAddress(unsafeLoad.address.type) {
-                    frame.values[unsafeLoad] = try unsafeUnowned(unsafeLoad.type, try SilInterpreter.reference(frame.get(unsafeLoad.address)).get())
-                } else if let unsafeStore = instruction as? StoreUnownedInst, SilInterpreter.isUnsafeUnownedAddress(unsafeStore.address.type) {
-                    try SilInterpreter.reference(frame.get(unsafeStore.address)).set(frame.get(unsafeStore.value))
-                } else if let unownedInst = instruction as? UnownedCopyValueInst {
-                    let held = frame.get(unownedInst.value)! as! HeapObject
-                    held.unownedCount += 1
-                    frame.values[unownedInst] = held
-                } else if let weakInst = instruction as? StrongCopyWeakValueInst {
-                    let optional = weakInst.type as! EnumType
-                    if let entry = frame.get(weakInst.value) as? WeakEntry, let target = entry.target {
-                        try retain(SilType.object, target)
-                        frame.values[weakInst] = EnumValue(optional.caseIndex("Some"), target)
-                    } else {
-                        frame.values[weakInst] = EnumValue(optional.caseIndex("None"), none)
-                    }
-                } else if let unownedInst = instruction as? StrongCopyUnownedValueInst {
-                    let held = frame.get(unownedInst.value)! as! HeapObject
-                    if held.deinited || held.deferred {
-                        throw SilTrap("read an unowned reference to an object that is gone")
-                    }
-
-                    try retain(SilType.object, held)
-                    frame.values[unownedInst] = held
-                } else if let unownedInst = instruction as? LoadUnownedInst {
-                    let held = try SilInterpreter.reference(frame.get(unownedInst.address)).get()! as! HeapObject
-                    if held.deinited || held.deferred {
-                        throw SilTrap("read an unowned reference to an object that is gone")
-                    }
-
-                    try retain(SilType.object, held)
-                    frame.values[unownedInst] = held
-                } else if let unownedInst = instruction as? StoreUnownedInst {
-                    let address = SilInterpreter.reference(frame.get(unownedInst.address))
-                    let storage = (unownedInst.address.type as! AddressType).pointee as! UnownedStorageType
-                    let held = frame.get(unownedInst.value)! as! HeapObject
-                    held.unownedCount += 1
-                    let old = try address.peek()
-                    try address.set(held)
-                    try release(storage, old, depth)
-                } else if let borrow = instruction as? LoadBorrowInst {
-                    // Borrowed: no count changes; the storage keeps it alive.
-                    let address = SilInterpreter.reference(frame.get(borrow.address))
-                    if let structType = borrow.type as? StructType, structType.fields.isEmpty {
-                        let empty: AnyValue[>..] = []
-                        frame.values[borrow] = try address.peek() ?? empty
-                    } else if borrow.type is ArrayType || borrow.type is OpaqueType {
-                        frame.values[borrow] = try address.peek()
-                    } else {
-                        frame.values[borrow] = try address.get()
-                    }
-                } else if instruction is EndBorrowInst {
-                    // Nothing: a borrow changes no count.
-                } else if let destroy = instruction as? DestroyAddrInst {
-                    let address = SilInterpreter.reference(frame.get(destroy.address))
-                    let old = try address.peek()
-                    try address.set(none)
-                    if let slot = destroy.address as? AllocStackInst, slot.unmanaged {
-                        continue
-                    }
-
-                    try release((destroy.address.type as! AddressType).pointee, old, depth, uncounted: destroy.uncounted)
-                } else if let copy = instruction as? CopyValueInst {
-                    try retain(copy.type, frame.get(copy.value))
-                    frame.values[copy] = frame.get(copy.value)
-                } else if let destroy = instruction as? DestroyValueInst {
-                    try release(destroy.value.type, frame.get(destroy.value), depth, uncounted: destroy.uncounted)
-                } else if let alloc = instruction as? AllocRefInst {
-                    // A generic class of types only metadata knows (#297): the
-                    // class it is for the types the function was given.
-                    if alloc.classType.isCoroutineFrame {
-                        frame.values[alloc] = try pushFrame(alloc.classType)
-                    } else {
-                        var type = alloc.classType
-                        if type.isGenericInstance && SilType.mentionsOpaque(type) {
-                            type = try concrete(type) as! ClassType
-                        }
-
-                        frame.values[alloc] = allocate(HeapObject(type), onStack: alloc.onStack)
-                    }
-                } else if let element = instruction as? RefElementAddrInst {
-                    frame.values[element] = Field(try SilInterpreter.alive(frame.get(element.reference)! as! HeapObject), element.fieldIndex)
-                } else if instruction is StructInst || instruction is TupleInst {
-                    var parts: AnyValue[>..] = []
-                    for operand in instruction.operands {
-                        parts.append(frame.get(operand))
-                    }
-
-                    frame.values[instruction] = parts
-                } else if let extract = instruction as? StructExtractInst {
-                    frame.values[extract] = (frame.get(extract.value)! as! AnyValue[>..])[extract.fieldIndex]
-                } else if let take = instruction as? StructTakeInst {
-                    frame.values[take] = (frame.get(take.value)! as! AnyValue[>..])[take.fieldIndex]
-                } else if let extract = instruction as? TupleExtractInst {
-                    frame.values[extract] = (frame.get(extract.value)! as! AnyValue[>..])[extract.element]
-                } else if let element = instruction as? StructElementAddrInst {
-                    let structType = (element.address.type as! AddressType).pointee as! StructType
-                    frame.values[element] = Element(SilInterpreter.reference(frame.get(element.address)), element.fieldIndex, structType.fields.count)
-                } else if let element = instruction as? TupleElementAddrInst {
-                    let tupleType = (element.address.type as! AddressType).pointee as! TupleType
-                    frame.values[element] = Element(SilInterpreter.reference(frame.get(element.address)), element.element, tupleType.elements.count)
-                } else if let payloadAddress = instruction as? EnumPayloadAddrInst {
-                    frame.values[payloadAddress] = EnumPayload(SilInterpreter.reference(frame.get(payloadAddress.address)), payloadAddress.caseIndex)
-                } else if let enumInst = instruction as? EnumInst {
-                    var payload: AnyValue = none
-                    if let given = enumInst.payload {
-                        payload = frame.get(given)
-                    }
-
-                    frame.values[enumInst] = EnumValue(enumInst.caseIndex, payload)
-                } else if let switchEnum = instruction as? SwitchEnumInst {
+                if let switchEnum = instruction as? SwitchEnumInst {
                     // Storage that was never written reads as the first case,
                     // as zeroed memory does natively.
                     guard let scrutinee = frame.get(switchEnum.value) as? EnumValue else {
@@ -2249,10 +1999,6 @@ extension SilInterpreter {
                         next = fallback
                         incoming = []
                     }
-                } else if let condFail = instruction as? CondFailInst {
-                    if frame.get(condFail.condition)! as! Bool {
-                        throw SilTrap(condFail.message)
-                    }
                 } else if let throwInst = instruction as? ThrowInst {
                     return Thrown(frame.get(throwInst.error))
                 } else if let tryApply = instruction as? TryApplyInst {
@@ -2270,46 +2016,6 @@ extension SilInterpreter {
                         next = tryApply.normal
                         incoming = tryApply.normal.arguments.isEmpty ? [] : [result]
                     }
-                } else if let reference = instruction as? FunctionRefInst {
-                    frame.values[reference] = reference.function
-                } else if let global = instruction as? GlobalAddrInst {
-                    var globalSlot: Slot
-                    if let made = state.globals[global.global] {
-                        globalSlot = made
-                    } else {
-                        globalSlot = Slot()
-                        state.globals[global.global] = globalSlot
-                    }
-
-                    // A session's global is set up as it is first reached.
-                    if carried != none && state.initialised.insert(global.global), let setUp = silModule.find(SilGen.globalInitPrefix + global.global) {
-                        _ = try call(setUp, [], depth + 1)
-                    }
-
-                    frame.values[global] = globalSlot
-                } else if let partial = instruction as? PartialApplyInst {
-                    var context: AnyValue = none
-                    if let given = partial.context {
-                        context = frame.get(given)
-                    }
-
-                    frame.values[partial] = ClosureValue(frame.get(partial.function)! as! String, context)
-                } else if let cast = instruction as? UncheckedRefCastInst {
-                    frame.values[cast] = frame.get(cast.value)
-                } else if let upcast = instruction as? UpcastInst {
-                    frame.values[upcast] = frame.get(upcast.value)
-                } else if let owned = instruction as? OwnedUpcastInst {
-                    frame.values[owned] = frame.get(owned.value)
-                } else if let method = instruction as? ClassMethodInst {
-                    // The method for the class the object is, not the one it
-                    // is seen as.
-                    let instance = try SilInterpreter.alive(frame.get(method.reference)! as! HeapObject)
-                    let slot = instance.type.methodIndex(method.method)
-                    if slot < 0 {
-                        throw SilTrap("no method #\(method.method)")
-                    }
-
-                    frame.values[method] = instance.type.vTable[slot].function
                 } else if let apply = instruction as? ApplyInst {
                     var passing: AnyValue[>..] = []
                     for argument in apply.arguments {
@@ -2351,6 +2057,8 @@ extension SilInterpreter {
                     return frame.get(value)
                 } else if instruction is UnreachableInst {
                     throw SilTrap("reached 'unreachable'")
+                } else {
+                    try execute(instruction, frame, depth)
                 }
             }
 
@@ -2359,6 +2067,310 @@ extension SilInterpreter {
             }
 
             block = following
+        }
+    }
+
+    /// What an instruction that neither calls nor leaves its block does.
+    /// Not part of run, whose frame is on the native stack once for each
+    /// SIL call: an unoptimised build gives a function a slot for every
+    /// value any of its branches makes, and these would make run's frame
+    /// a hundred kilobytes, so that a few thousand nested calls used up
+    /// the interpreter's stack.
+    fn execute(_ instruction: SilInstruction, _ frame: InterpretedFrame, _ depth: Int) throws(SilTrap) {
+        if let literal = instruction as? IntegerLiteralInst {
+            let type = literal.type
+            if type == SilType.bool {
+                frame.values[literal] = literal.value != 0
+            } else if type == SilType.char {
+                frame.values[literal] = Char.fromCodePoint(value: literal.value)!
+            } else if type == SilType.u64 || type == SilType.uInt {
+                frame.values[literal] = U64.truncating(literal.value)
+            } else if type == SilType.i128 {
+                frame.values[literal] = literal.wideValue
+            } else if type == SilType.u128 {
+                frame.values[literal] = U128.truncating(literal.wideValue)
+            } else {
+                frame.values[literal] = literal.value
+            }
+        } else if let literal = instruction as? FloatLiteralInst {
+            let type = literal.type
+            if type == SilType.f32 {
+                frame.values[literal] = F32(literal.value)
+            } else if type == SilType.f16 {
+                frame.values[literal] = F16(literal.value)
+            } else if type == SilType.bf16 {
+                frame.values[literal] = BF16(literal.value)
+            } else {
+                frame.values[literal] = literal.value
+            }
+        } else if let metadata = instruction as? MetadataInst {
+            frame.values[metadata] = try metadataOf(SilType.mentionsOpaque(metadata.described) ? try concrete(metadata.described) : metadata.described)
+        } else if let literal = instruction as? StringLiteralInst {
+            var immortal: HeapString
+            if let made = literals[literal] {
+                immortal = made
+            } else {
+                immortal = HeapString(literal.value)
+                immortal.immortal = true
+                literals[literal] = immortal
+            }
+
+            frame.values[literal] = immortal
+        } else if let builtin = instruction as? BuiltinInst, builtin.name.hasPrefix("print_") {
+            output.append(try SilInterpreter.format(frame.get(builtin.operands[0])))
+            output.append("\n")
+        } else if let builtin = instruction as? BuiltinInst {
+            var operands: AnyValue[>..] = []
+            for operand in builtin.operands {
+                operands.append(frame.get(operand))
+            }
+
+            frame.values[builtin] = try perform(builtin, operands, depth)
+        } else if let alloc = instruction as? AllocStackInst {
+            frame.values[alloc] = Slot()
+        } else if let dealloc = instruction as? DeallocStackInst {
+            if let deallocated = dealloc.address as? AllocStackInst, !deallocated.unmanaged, !deallocated.elementType.isTrivial,
+                SilInterpreter.holds(deallocated.elementType, try SilInterpreter.reference(frame.get(dealloc.address)).peek()) {
+                throw SilTrap("dealloc_stack of storage still holding a value")
+            }
+        } else if let load = instruction as? LoadInst {
+            let address = SilInterpreter.reference(frame.get(load.address))
+
+            // Empty storage for an array is the empty array — and so
+            // for a type parameter's value, which may be one (#297).
+            // A struct with no fields is whole before anything is
+            // stored: an initialiser's self.
+            var loaded: AnyValue
+            if let structType = load.type as? StructType, structType.fields.isEmpty {
+                let empty: AnyValue[>..] = []
+                loaded = try address.peek() ?? empty
+            } else if load.type is ArrayType || load.type is OpaqueType || load.type == SilType.unit || SilInterpreter.isFrameStorage(address) {
+                loaded = try address.peek()
+            } else {
+                loaded = try address.get()
+            }
+
+            if load.kind == .Copy {
+                try retain(load.type, loaded)
+            } else if load.kind == .Take {
+                try address.set(none)
+            }
+
+            frame.values[load] = loaded
+        } else if let store = instruction as? StoreInst {
+            let address = SilInterpreter.reference(frame.get(store.address))
+            let old = try address.peek()
+            var unmanaged = false
+            if let slot = store.address as? AllocStackInst, slot.unmanaged {
+                unmanaged = true
+            }
+
+            if !store.value.type.isTrivial && store.kind == .Init && old != none && !SilInterpreter.isFrameStorage(address)
+                // A slot that holds without owning (borrow-lets' in a
+                // loop, stored each turn and never destroyed) has
+                // nothing to leak: the store takes nothing, as the
+                // verifier has it, and natively writes over the last
+                // borrow.
+                && !unmanaged
+                // An opaque value of a trivial type, written where its
+                // caller left one: bits over bits, as natively.
+                && !(SilType.mentionsOpaque(store.value.type) && (try concrete(store.value.type)).isTrivial) {
+                throw SilTrap("store [init] into storage that holds a value")
+            }
+
+            try address.set(frame.get(store.value))
+            if store.kind == .Assign && !unmanaged {
+                try release(store.value.type, old, depth)
+            }
+        } else if let weakInst = instruction as? LoadWeakInst {
+            let optional = weakInst.type as! EnumType
+            if let entry = try SilInterpreter.reference(frame.get(weakInst.address)).peek() as? WeakEntry, let target = entry.target {
+                try retain(SilType.object, target)
+                frame.values[weakInst] = EnumValue(optional.caseIndex("Some"), target)
+            } else {
+                frame.values[weakInst] = EnumValue(optional.caseIndex("None"), none)
+            }
+        } else if let weakInst = instruction as? StoreWeakInst {
+            let address = SilInterpreter.reference(frame.get(weakInst.address))
+            let storage = (weakInst.address.type as! AddressType).pointee as! WeakStorageType
+            var entry: WeakEntry? = none
+            if let given = frame.get(weakInst.value) as? EnumValue, let target = given.payload as? HeapObject {
+                entry = SilInterpreter.sideOf(target)
+                entry!.count += 1
+            }
+
+            let old = try address.peek()
+            try address.set(SilInterpreter.boxed(entry))
+            try release(storage, old, depth)
+        } else if let weakInst = instruction as? WeakCopyValueInst {
+            var entry: WeakEntry? = none
+            if let given = frame.get(weakInst.value) as? EnumValue, let target = given.payload as? HeapObject {
+                entry = SilInterpreter.sideOf(target)
+                entry!.count += 1
+            }
+
+            frame.values[weakInst] = SilInterpreter.boxed(entry)
+        } else if let unsafeCopy = instruction as? UnownedCopyValueInst, let storage = unsafeCopy.storage, storage.isUnsafe {
+            // An unsafe one is the value itself, counted by nothing;
+            // read, it is retained, and reading an object that is gone
+            // traps here, as natively it would be undefined.
+            frame.values[unsafeCopy] = frame.get(unsafeCopy.value)
+        } else if let unsafeRead = instruction as? StrongCopyUnownedValueInst, SilInterpreter.isUnsafeUnowned(unsafeRead.value.type) {
+            frame.values[unsafeRead] = try unsafeUnowned(unsafeRead.type, frame.get(unsafeRead.value), retain: !unsafeRead.borrowed)
+        } else if let unsafeLoad = instruction as? LoadUnownedInst, SilInterpreter.isUnsafeUnownedAddress(unsafeLoad.address.type) {
+            frame.values[unsafeLoad] = try unsafeUnowned(unsafeLoad.type, try SilInterpreter.reference(frame.get(unsafeLoad.address)).get())
+        } else if let unsafeStore = instruction as? StoreUnownedInst, SilInterpreter.isUnsafeUnownedAddress(unsafeStore.address.type) {
+            try SilInterpreter.reference(frame.get(unsafeStore.address)).set(frame.get(unsafeStore.value))
+        } else if let unownedInst = instruction as? UnownedCopyValueInst {
+            let held = frame.get(unownedInst.value)! as! HeapObject
+            held.unownedCount += 1
+            frame.values[unownedInst] = held
+        } else if let weakInst = instruction as? StrongCopyWeakValueInst {
+            let optional = weakInst.type as! EnumType
+            if let entry = frame.get(weakInst.value) as? WeakEntry, let target = entry.target {
+                try retain(SilType.object, target)
+                frame.values[weakInst] = EnumValue(optional.caseIndex("Some"), target)
+            } else {
+                frame.values[weakInst] = EnumValue(optional.caseIndex("None"), none)
+            }
+        } else if let unownedInst = instruction as? StrongCopyUnownedValueInst {
+            let held = frame.get(unownedInst.value)! as! HeapObject
+            if held.deinited || held.deferred {
+                throw SilTrap("read an unowned reference to an object that is gone")
+            }
+
+            try retain(SilType.object, held)
+            frame.values[unownedInst] = held
+        } else if let unownedInst = instruction as? LoadUnownedInst {
+            let held = try SilInterpreter.reference(frame.get(unownedInst.address)).get()! as! HeapObject
+            if held.deinited || held.deferred {
+                throw SilTrap("read an unowned reference to an object that is gone")
+            }
+
+            try retain(SilType.object, held)
+            frame.values[unownedInst] = held
+        } else if let unownedInst = instruction as? StoreUnownedInst {
+            let address = SilInterpreter.reference(frame.get(unownedInst.address))
+            let storage = (unownedInst.address.type as! AddressType).pointee as! UnownedStorageType
+            let held = frame.get(unownedInst.value)! as! HeapObject
+            held.unownedCount += 1
+            let old = try address.peek()
+            try address.set(held)
+            try release(storage, old, depth)
+        } else if let borrow = instruction as? LoadBorrowInst {
+            // Borrowed: no count changes; the storage keeps it alive.
+            let address = SilInterpreter.reference(frame.get(borrow.address))
+            if let structType = borrow.type as? StructType, structType.fields.isEmpty {
+                let empty: AnyValue[>..] = []
+                frame.values[borrow] = try address.peek() ?? empty
+            } else if borrow.type is ArrayType || borrow.type is OpaqueType {
+                frame.values[borrow] = try address.peek()
+            } else {
+                frame.values[borrow] = try address.get()
+            }
+        } else if instruction is EndBorrowInst {
+            // Nothing: a borrow changes no count.
+        } else if let destroy = instruction as? DestroyAddrInst {
+            let address = SilInterpreter.reference(frame.get(destroy.address))
+            let old = try address.peek()
+            try address.set(none)
+            if let slot = destroy.address as? AllocStackInst, slot.unmanaged {
+                return
+            }
+
+            try release((destroy.address.type as! AddressType).pointee, old, depth, uncounted: destroy.uncounted)
+        } else if let copy = instruction as? CopyValueInst {
+            try retain(copy.type, frame.get(copy.value))
+            frame.values[copy] = frame.get(copy.value)
+        } else if let destroy = instruction as? DestroyValueInst {
+            try release(destroy.value.type, frame.get(destroy.value), depth, uncounted: destroy.uncounted)
+        } else if let alloc = instruction as? AllocRefInst {
+            // A generic class of types only metadata knows (#297): the
+            // class it is for the types the function was given.
+            if alloc.classType.isCoroutineFrame {
+                frame.values[alloc] = try pushFrame(alloc.classType)
+            } else {
+                var type = alloc.classType
+                if type.isGenericInstance && SilType.mentionsOpaque(type) {
+                    type = try concrete(type) as! ClassType
+                }
+
+                frame.values[alloc] = allocate(HeapObject(type), onStack: alloc.onStack)
+            }
+        } else if let element = instruction as? RefElementAddrInst {
+            frame.values[element] = Field(try SilInterpreter.alive(frame.get(element.reference)! as! HeapObject), element.fieldIndex)
+        } else if instruction is StructInst || instruction is TupleInst {
+            var parts: AnyValue[>..] = []
+            for operand in instruction.operands {
+                parts.append(frame.get(operand))
+            }
+
+            frame.values[instruction] = parts
+        } else if let extract = instruction as? StructExtractInst {
+            frame.values[extract] = (frame.get(extract.value)! as! AnyValue[>..])[extract.fieldIndex]
+        } else if let take = instruction as? StructTakeInst {
+            frame.values[take] = (frame.get(take.value)! as! AnyValue[>..])[take.fieldIndex]
+        } else if let extract = instruction as? TupleExtractInst {
+            frame.values[extract] = (frame.get(extract.value)! as! AnyValue[>..])[extract.element]
+        } else if let element = instruction as? StructElementAddrInst {
+            let structType = (element.address.type as! AddressType).pointee as! StructType
+            frame.values[element] = Element(SilInterpreter.reference(frame.get(element.address)), element.fieldIndex, structType.fields.count)
+        } else if let element = instruction as? TupleElementAddrInst {
+            let tupleType = (element.address.type as! AddressType).pointee as! TupleType
+            frame.values[element] = Element(SilInterpreter.reference(frame.get(element.address)), element.element, tupleType.elements.count)
+        } else if let payloadAddress = instruction as? EnumPayloadAddrInst {
+            frame.values[payloadAddress] = EnumPayload(SilInterpreter.reference(frame.get(payloadAddress.address)), payloadAddress.caseIndex)
+        } else if let enumInst = instruction as? EnumInst {
+            var payload: AnyValue = none
+            if let given = enumInst.payload {
+                payload = frame.get(given)
+            }
+
+            frame.values[enumInst] = EnumValue(enumInst.caseIndex, payload)
+        } else if let condFail = instruction as? CondFailInst {
+            if frame.get(condFail.condition)! as! Bool {
+                throw SilTrap(condFail.message)
+            }
+        } else if let reference = instruction as? FunctionRefInst {
+            frame.values[reference] = reference.function
+        } else if let global = instruction as? GlobalAddrInst {
+            var globalSlot: Slot
+            if let made = state.globals[global.global] {
+                globalSlot = made
+            } else {
+                globalSlot = Slot()
+                state.globals[global.global] = globalSlot
+            }
+
+            // A session's global is set up as it is first reached.
+            if carried != none && state.initialised.insert(global.global), let setUp = silModule.find(SilGen.globalInitPrefix + global.global) {
+                _ = try call(setUp, [], depth + 1)
+            }
+
+            frame.values[global] = globalSlot
+        } else if let partial = instruction as? PartialApplyInst {
+            var context: AnyValue = none
+            if let given = partial.context {
+                context = frame.get(given)
+            }
+
+            frame.values[partial] = ClosureValue(frame.get(partial.function)! as! String, context)
+        } else if let cast = instruction as? UncheckedRefCastInst {
+            frame.values[cast] = frame.get(cast.value)
+        } else if let upcast = instruction as? UpcastInst {
+            frame.values[upcast] = frame.get(upcast.value)
+        } else if let owned = instruction as? OwnedUpcastInst {
+            frame.values[owned] = frame.get(owned.value)
+        } else if let method = instruction as? ClassMethodInst {
+            // The method for the class the object is, not the one it
+            // is seen as.
+            let instance = try SilInterpreter.alive(frame.get(method.reference)! as! HeapObject)
+            let slot = instance.type.methodIndex(method.method)
+            if slot < 0 {
+                throw SilTrap("no method #\(method.method)")
+            }
+
+            frame.values[method] = instance.type.vTable[slot].function
         }
     }
 

@@ -1,0 +1,1203 @@
+//@ env: SABLE_CHECK_LEAKS=1
+//=== native
+//@ run: run
+module C
+import Sable.IO
+import Sable.IO.Compression
+
+struct Walk {
+    var state: U64
+    mutating fn next(_ below: Int) -> Int {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        return Int(state % U64(below))
+    }
+}
+
+fn sample(_ count: Int, _ seed: U64) -> U8[>..] {
+    var walk = Walk(state: seed)
+    var bytes: U8[>..] = []
+    while bytes.count < count {
+        if bytes.count > 40 && walk.next(3) > 0 {
+            let back = 1 + walk.next(bytes.count)
+            var left = 3 + walk.next(60)
+            while left > 0 && bytes.count < count {
+                bytes.append(bytes[bytes.count - back])
+                left -= 1
+            }
+        } else {
+            bytes.append(U8(walk.next(walk.next(2) == 0 ? 256 : 4)))
+        }
+    }
+    return bytes
+}
+
+fn sum(_ bytes: U8[>..]) -> Int {
+    var sum = 0
+    for byte in bytes {
+        sum = (sum * 31 + Int(byte)) % 1_000_003
+    }
+    return sum
+}
+
+fn damaged(_ bytes: U8[>..], _ seed: U64) -> U8[>..] {
+    var walk = Walk(state: seed)
+    var changed = bytes
+    let at = walk.next(changed.count)
+    changed[at] = changed[at] ^ U8(1 << walk.next(8))
+    if walk.next(4) == 0 {
+        changed.removeLast(walk.next(changed.count))
+    }
+    return changed
+}
+
+// DeflateStaysInItsMemory
+fn deflate() {
+    var whole = true
+    for level in [0, 1, 2, 5, 8, 9] {
+        let bytes = sample(700 + level * 211, U64(level) + 7)
+        whole = whole && (try! Gzip.decompress(Gzip.compress(bytes, level: level))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(3000, 99)
+    var packed = ByteBuffer()
+    let encoder = ZlibEncoder(level: 6)
+    encoder.compress(bytes[..<1000], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[1000...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = ZlibDecoder()
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    var refused = 0
+    var seed: U64 = 1
+    while seed < 13 {
+        do {
+            _ = try Zlib.decompress(damaged(Zlib.compress(sample(400, seed), level: Int(seed) % 10), seed))
+        } catch {
+            refused += 1
+        }
+        seed += 1
+    }
+    print("refused \(refused)")
+}
+
+// ZstdStaysInItsMemory
+fn zstd() {
+    var whole = true
+    for level in [1, 3, 5, 19] {
+        let bytes = sample(700 + level * 31, U64(level + 7))
+        whole = whole && (try! Zstd.decompress(Zstd.compress(bytes, level: level))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(2500, 98)
+    let known = try! ZstdDictionary(bytes[..<400])
+    var packed = ByteBuffer()
+    let encoder = ZstdEncoder(level: 5, dictionary: known)
+    encoder.compress(bytes[..<1000], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[1000...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = ZstdDecoder(limits: DecompressionLimits(), dictionary: known)
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    var refused = 0
+    var seed: U64 = 1
+    while seed < 13 {
+        do {
+            _ = try Zstd.decompress(damaged(Zstd.compress(sample(400, seed), level: 1 + Int(seed) % 6), seed))
+        } catch {
+            refused += 1
+        }
+        seed += 1
+    }
+    print("refused \(refused)")
+}
+
+// BrotliStaysInItsMemory
+fn brotli() {
+    var whole = true
+    for quality in [1, 5, 11] {
+        let bytes = sample(600 + quality * 31, U64(quality + 7))
+        whole = whole && (try! Brotli.decompress(Brotli.compress(bytes, quality: quality))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(1500, 98)
+    var packed = ByteBuffer()
+    let encoder = BrotliEncoder(quality: 5, windowLog: 10)
+    encoder.compress(bytes[..<700], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[700...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = BrotliDecoder()
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    // There is no checksum: that it stops is enough.
+    var seed: U64 = 1
+    while seed < 13 {
+        let limits = DecompressionLimits(maximumLength: 5000)
+        _ = try? Brotli.decompress(damaged(Brotli.compress(sample(300, seed), quality: 1 + Int(seed) % 5), seed), limits: limits)
+        seed += 1
+    }
+    print("stopped true")
+}
+
+// DeflateIsWhatDotNetReadsAndReadsWhatItWrites: what .NET's GZipStream wrote
+// (CompressionLevel.SmallestSize) of 5000 bytes, (i * i / 13) & 0xFF, is read
+// back to them (their count and sum, as .NET gave them, in the .out); what
+// Gzip.compress writes of them is read back here, not by .NET.
+fn dotNet() {
+    var packed: U8[>..] = []
+    var high = 0
+    var isHigh = true
+    for digit in "1f8b080000000000020aedd58d4b130d00c7f13bdb52394ae5ae9848c734964a2b955e98dc8ad3582ad139b98a4914d363a944be50c9e42876c652393a95ae9844c734e60b517af4c2a415d3b654a29c543291627acc175aea61c54492279ee7cf78f6fbf1fd1b3e0000002018b74db13d3e11da919402ef56a5a1e99a2c6dee619d1e379410a4e9225553779d665a38fe41cf80e8f68e0782a12579230e42d0cc3ccc505a4ed55a6f715dae21cff8e75024aa4c41f7eb4e92157537d8aebe97be4ff33298accec58de67aa6b3e7996f7a7103da9353405eb2b282e80f4600244b6fb434718fdc1fa58d240d565675937f3c3a2327a875c66a9b439c98df440e1655d0f70627a42dd521a2c6eef4047f266b8b2d8cf02af81bce2bbdc20e8c2d28f61656304e6f0850e366a67b5452ec2baa619f4ccaf051132d8c8413b4c66b0e4f48994d5c75bc911273ced2dd632b0856d92606812ca3d5392ea7165ee6df2ca66096f66169a78ee286c3c9fa6ade1b51191a84f7d17d2433f815caafbaef5bcf28638642c978bd3300e655def5fdce2c675fafa693b7dddfd132bb3ba23ed3ea59d394736fa307a9ae4925d6d0f70d39d53c2c67991d8104dc2a2e679ce73fc617d02f56b3292108136d7e406f7dbea6ad76cda1e71dd37059fb07a8a4e59de244f30888dbbcc0dfc082e6b78a932d13d0e9f629f89c6316ad702d69eb9f47f5367f227137885203ab47e89178829fcda811a3786b4065ee97f39bdf2317fb64cc3e994a3d8d9ee06634f59e8433ce88ce3e855e766f27bb578fb133998d3eb852048dce35bc2394cb4c655cf5edae1a862e0c82646ff494201b1c119c5fd27784f33949c749f9ed61ac73f138ffbdb04b2e76468dfd80494cac7c85d48ea5d35f72daa4e38e75624069f6a8ae05b4ade10261d3f4126e983cc02e17f52aa8d17426843b01b357cdcc153e525c1acb667f948a7063101340cbb8b6e3a7c9a3b62f13cf5437a592c15df45cd153849e2f1155b625a35bdd2a978feee7b7aaa63057529344b8f7721b9680be1fb1454cfe3c01b22e9023390fa1a6c573be433d29cc9a39800fa93bc08679d277b42f95fd533747bed33d463b95d688f973b127d795ca6db3ae5033a57e4ccc141036ae49ae0e9902c55e9d98dd93c6ef6c01e95f75cbd437d32762c2e0d5bb0f0f69fb35dde803d57db833e90ed4167f5b712b8e016dc0bf0799b85b8adbf16dd09da44ef8beea01daade9d70e1d76ebbd8609e293e91bb55cf78b065b76f2693dd9a2ce5b1c3085aae5a63816113245cc5f3a43ad58b771a9ae5c4ff16773c4aaec441febde9173757fd8d4bea33e72be01ec500fe101f31a93d273c8776eb1097a9833422e582121cf6f8ad8907e7dc0b2c1ed75135253920b9baadae2f78f96cbad6ab771c9a6124be669e469d11cbd6bb044baa97a462cdbd51ed3cf0eedb80514b060232c96fe60b3c72e291e15ce316aaf1970e221267d9452f4162db307261be097a64da120dcaa0d5c5379ccca0162dd715c6acbf942a78fd522af2a134513d06f8c3a8be5aec2effcf1c54e2cdc9e2f713a89cb0f77e897783ce230c8c2a9682f090e5e8086ab76fbae664c31b9a10e7ccd6904c54ad8d79839c31e5bed26b7bb2fa353765dc47926c153af99e14e449f52a993764ceebb88bc6fce97fbcdaa402b1e156b326679227e843eb23a40a1c1bb44a2dfa68f3eafd72eb92ad059c73978aafd3434d17252f1b6b900f4da70e06fe048f309c5bb9612e8437b193ced388fceb9aab56bcfad7ac0df46c04181ca5e7d4117c47fe4cf672c8b563c21e03067c9c3cda7906f7d0d9872b28b3a187dcb956bd63cad67d411b7bd0cfdeebe4da6afbe66cb337ffbee56e68101673d9e1c1a62ca32d67df7abf2a1af830cb92ffa5e6830a8225ebe5a9f1c1ee628dd4e69b8dd82a52cbee12f17a6cae34eab310b088a6d9518b232d64d9fcd4994de38ae12d9ca90c771cda84d088f08b4e9282c4f3e616b8af629a4d16ec68cab8190d7c95414ee552c8c0db0574af3e0dfc157026329d626ff0c7a9cf61ae2906a4b9a18bc4757141d4436e7274487addaa85327c833a38ff99b556598266943fae87ec435598cfa2c048804fda2c05a2f9105397ba08dc569dfb39e4ea6de6cc473d5c9a03cffc9f7b2af8bbd5157419ed4ed475394d148e8f3b867c8d5c5ddb2d652e5a5062c2f1345a0b80d7929140c8c7bdde240cf039e6b61e8eb7535d4451349941870bdee70ae364b938ea6a976c329493ba0c4f8ed8a6d712008fcb7983f317f62fec4fc89f913f327e64fcc9f983f317f62fec4fcf93ff9f30f23a23a5a88130000".utf8Bytes() {
+        let value = Int(digit) < 0x3A ? Int(digit) - 0x30 : Int(digit) - 0x57
+        if isHigh {
+            high = value
+        } else {
+            packed.append(U8(high * 16 + value))
+        }
+        isHigh = !isHigh
+    }
+    let bytes = try! Gzip.decompress(packed)
+    print("\(bytes.count) \(sum(bytes))")
+    print("again \((try! Gzip.decompress(Gzip.compress(bytes))) == bytes)")
+}
+
+@main
+fn main() {
+    deflate()
+    zstd()
+    brotli()
+    dotNet()
+}
+//=== native-portable
+//@ run: run
+//@ env: SABLE_PORTABLE=1
+// Natively, with the processor's instructions left unused.
+module C
+import Sable.IO
+import Sable.IO.Compression
+
+struct Walk {
+    var state: U64
+    mutating fn next(_ below: Int) -> Int {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        return Int(state % U64(below))
+    }
+}
+
+fn sample(_ count: Int, _ seed: U64) -> U8[>..] {
+    var walk = Walk(state: seed)
+    var bytes: U8[>..] = []
+    while bytes.count < count {
+        if bytes.count > 40 && walk.next(3) > 0 {
+            let back = 1 + walk.next(bytes.count)
+            var left = 3 + walk.next(60)
+            while left > 0 && bytes.count < count {
+                bytes.append(bytes[bytes.count - back])
+                left -= 1
+            }
+        } else {
+            bytes.append(U8(walk.next(walk.next(2) == 0 ? 256 : 4)))
+        }
+    }
+    return bytes
+}
+
+fn sum(_ bytes: U8[>..]) -> Int {
+    var sum = 0
+    for byte in bytes {
+        sum = (sum * 31 + Int(byte)) % 1_000_003
+    }
+    return sum
+}
+
+fn damaged(_ bytes: U8[>..], _ seed: U64) -> U8[>..] {
+    var walk = Walk(state: seed)
+    var changed = bytes
+    let at = walk.next(changed.count)
+    changed[at] = changed[at] ^ U8(1 << walk.next(8))
+    if walk.next(4) == 0 {
+        changed.removeLast(walk.next(changed.count))
+    }
+    return changed
+}
+
+// DeflateStaysInItsMemory
+fn deflate() {
+    var whole = true
+    for level in [0, 1, 2, 5, 8, 9] {
+        let bytes = sample(700 + level * 211, U64(level) + 7)
+        whole = whole && (try! Gzip.decompress(Gzip.compress(bytes, level: level))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(3000, 99)
+    var packed = ByteBuffer()
+    let encoder = ZlibEncoder(level: 6)
+    encoder.compress(bytes[..<1000], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[1000...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = ZlibDecoder()
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    var refused = 0
+    var seed: U64 = 1
+    while seed < 13 {
+        do {
+            _ = try Zlib.decompress(damaged(Zlib.compress(sample(400, seed), level: Int(seed) % 10), seed))
+        } catch {
+            refused += 1
+        }
+        seed += 1
+    }
+    print("refused \(refused)")
+}
+
+// ZstdStaysInItsMemory
+fn zstd() {
+    var whole = true
+    for level in [1, 3, 5, 19] {
+        let bytes = sample(700 + level * 31, U64(level + 7))
+        whole = whole && (try! Zstd.decompress(Zstd.compress(bytes, level: level))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(2500, 98)
+    let known = try! ZstdDictionary(bytes[..<400])
+    var packed = ByteBuffer()
+    let encoder = ZstdEncoder(level: 5, dictionary: known)
+    encoder.compress(bytes[..<1000], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[1000...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = ZstdDecoder(limits: DecompressionLimits(), dictionary: known)
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    var refused = 0
+    var seed: U64 = 1
+    while seed < 13 {
+        do {
+            _ = try Zstd.decompress(damaged(Zstd.compress(sample(400, seed), level: 1 + Int(seed) % 6), seed))
+        } catch {
+            refused += 1
+        }
+        seed += 1
+    }
+    print("refused \(refused)")
+}
+
+// BrotliStaysInItsMemory
+fn brotli() {
+    var whole = true
+    for quality in [1, 5, 11] {
+        let bytes = sample(600 + quality * 31, U64(quality + 7))
+        whole = whole && (try! Brotli.decompress(Brotli.compress(bytes, quality: quality))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(1500, 98)
+    var packed = ByteBuffer()
+    let encoder = BrotliEncoder(quality: 5, windowLog: 10)
+    encoder.compress(bytes[..<700], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[700...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = BrotliDecoder()
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    // There is no checksum: that it stops is enough.
+    var seed: U64 = 1
+    while seed < 13 {
+        let limits = DecompressionLimits(maximumLength: 5000)
+        _ = try? Brotli.decompress(damaged(Brotli.compress(sample(300, seed), quality: 1 + Int(seed) % 5), seed), limits: limits)
+        seed += 1
+    }
+    print("stopped true")
+}
+
+// DeflateIsWhatDotNetReadsAndReadsWhatItWrites: what .NET's GZipStream wrote
+// (CompressionLevel.SmallestSize) of 5000 bytes, (i * i / 13) & 0xFF, is read
+// back to them (their count and sum, as .NET gave them, in the .out); what
+// Gzip.compress writes of them is read back here, not by .NET.
+fn dotNet() {
+    var packed: U8[>..] = []
+    var high = 0
+    var isHigh = true
+    for digit in "1f8b080000000000020aedd58d4b130d00c7f13bdb52394ae5ae9848c734964a2b955e98dc8ad3582ad139b98a4914d363a944be50c9e42876c652393a95ae9844c734e60b517af4c2a415d3b654a29c543291627acc175aea61c54492279ee7cf78f6fbf1fd1b3e0000002018b74db13d3e11da919402ef56a5a1e99a2c6dee619d1e379410a4e9225553779d665a38fe41cf80e8f68e0782a12579230e42d0cc3ccc505a4ed55a6f715dae21cff8e75024aa4c41f7eb4e92157537d8aebe97be4ff33298accec58de67aa6b3e7996f7a7103da9353405eb2b282e80f4600244b6fb434718fdc1fa58d240d565675937f3c3a2327a875c66a9b439c98df440e1655d0f70627a42dd521a2c6eef4047f266b8b2d8cf02af81bce2bbdc20e8c2d28f61656304e6f0850e366a67b5452ec2baa619f4ccaf051132d8c8413b4c66b0e4f48994d5c75bc911273ced2dd632b0856d92606812ca3d5392ea7165ee6df2ca66096f66169a78ee286c3c9fa6ade1b51191a84f7d17d2433f815caafbaef5bcf28638642c978bd3300e655def5fdce2c675fafa693b7dddfd132bb3ba23ed3ea59d394736fa307a9ae4925d6d0f70d39d53c2c67991d8104dc2a2e679ce73fc617d02f56b3292108136d7e406f7dbea6ad76cda1e71dd37059fb07a8a4e59de244f30888dbbcc0dfc082e6b78a932d13d0e9f629f89c6316ad702d69eb9f47f5367f227137885203ab47e89178829fcda811a3786b4065ee97f39bdf2317fb64cc3e994a3d8d9ee06634f59e8433ce88ce3e855e766f27bb578fb133998d3eb852048dce35bc2394cb4c655cf5edae1a862e0c82646ff494201b1c119c5fd27784f33949c749f9ed61ac73f138ffbdb04b2e76468dfd80494cac7c85d48ea5d35f72daa4e38e75624069f6a8ae05b4ade10261d3f4126e983cc02e17f52aa8d17426843b01b357cdcc153e525c1acb667f948a7063101340cbb8b6e3a7c9a3b62f13cf5437a592c15df45cd153849e2f1155b625a35bdd2a978feee7b7aaa63057529344b8f7721b9680be1fb1454cfe3c01b22e9023390fa1a6c573be433d29cc9a39800fa93bc08679d277b42f95fd533747bed33d463b95d688f973b127d795ca6db3ae5033a57e4ccc141036ae49ae0e9902c55e9d98dd93c6ef6c01e95f75cbd437d32762c2e0d5bb0f0f69fb35dde803d57db833e90ed4167f5b712b8e016dc0bf0799b85b8adbf16dd09da44ef8beea01daade9d70e1d76ebbd8609e293e91bb55cf78b065b76f2693dd9a2ce5b1c3085aae5a63816113245cc5f3a43ad58b771a9ae5c4ff16773c4aaec441febde9173757fd8d4bea33e72be01ec500fe101f31a93d273c8776eb1097a9833422e582121cf6f8ad8907e7dc0b2c1ed75135253920b9baadae2f78f96cbad6ab771c9a6124be669e469d11cbd6bb044baa97a462cdbd51ed3cf0eedb80514b060232c96fe60b3c72e291e15ce316aaf1970e221267d9452f4162db307261be097a64da120dcaa0d5c5379ccca0162dd715c6acbf942a78fd522af2a134513d06f8c3a8be5aec2effcf1c54e2cdc9e2f713a89cb0f77e897783ce230c8c2a9682f090e5e8086ab76fbae664c31b9a10e7ccd6904c54ad8d79839c31e5bed26b7bb2fa353765dc47926c153af99e14e449f52a993764ceebb88bc6fce97fbcdaa402b1e156b326679227e843eb23a40a1c1bb44a2dfa68f3eafd72eb92ad059c73978aafd3434d17252f1b6b900f4da70e06fe048f309c5bb9612e8437b193ced388fceb9aab56bcfad7ac0df46c04181ca5e7d4117c47fe4cf672c8b563c21e03067c9c3cda7906f7d0d9872b28b3a187dcb956bd63cad67d411b7bd0cfdeebe4da6afbe66cb337ffbee56e68101673d9e1c1a62ca32d67df7abf2a1af830cb92ffa5e6830a8225ebe5a9f1c1ee628dd4e69b8dd82a52cbee12f17a6cae34eab310b088a6d9518b232d64d9fcd4994de38ae12d9ca90c771cda84d088f08b4e9282c4f3e616b8af629a4d16ec68cab8190d7c95414ee552c8c0db0574af3e0dfc157026329d626ff0c7a9cf61ae2906a4b9a18bc4757141d4436e7274487addaa85327c833a38ff99b556598266943fae87ec435598cfa2c048804fda2c05a2f9105397ba08dc569dfb39e4ea6de6cc473d5c9a03cffc9f7b2af8bbd5157419ed4ed475394d148e8f3b867c8d5c5ddb2d652e5a5062c2f1345a0b80d7929140c8c7bdde240cf039e6b61e8eb7535d4451349941870bdee70ae364b938ea6a976c329493ba0c4f8ed8a6d712008fcb7983f317f62fec4fc89f913f327e64fcc9f983f317f62fec4fcf93ff9f30f23a23a5a88130000".utf8Bytes() {
+        let value = Int(digit) < 0x3A ? Int(digit) - 0x30 : Int(digit) - 0x57
+        if isHigh {
+            high = value
+        } else {
+            packed.append(U8(high * 16 + value))
+        }
+        isHigh = !isHigh
+    }
+    let bytes = try! Gzip.decompress(packed)
+    print("\(bytes.count) \(sum(bytes))")
+    print("again \((try! Gzip.decompress(Gzip.compress(bytes))) == bytes)")
+}
+
+@main
+fn main() {
+    deflate()
+    zstd()
+    brotli()
+    dotNet()
+}
+//=== interpreted-deflate
+//@ run: interpret --steps 400000000
+//@ timeout: 900
+// The interpreter, which checks every access, prints what the native
+// program does of the same function.
+module C
+import Sable.IO
+import Sable.IO.Compression
+
+struct Walk {
+    var state: U64
+    mutating fn next(_ below: Int) -> Int {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        return Int(state % U64(below))
+    }
+}
+
+fn sample(_ count: Int, _ seed: U64) -> U8[>..] {
+    var walk = Walk(state: seed)
+    var bytes: U8[>..] = []
+    while bytes.count < count {
+        if bytes.count > 40 && walk.next(3) > 0 {
+            let back = 1 + walk.next(bytes.count)
+            var left = 3 + walk.next(60)
+            while left > 0 && bytes.count < count {
+                bytes.append(bytes[bytes.count - back])
+                left -= 1
+            }
+        } else {
+            bytes.append(U8(walk.next(walk.next(2) == 0 ? 256 : 4)))
+        }
+    }
+    return bytes
+}
+
+fn sum(_ bytes: U8[>..]) -> Int {
+    var sum = 0
+    for byte in bytes {
+        sum = (sum * 31 + Int(byte)) % 1_000_003
+    }
+    return sum
+}
+
+fn damaged(_ bytes: U8[>..], _ seed: U64) -> U8[>..] {
+    var walk = Walk(state: seed)
+    var changed = bytes
+    let at = walk.next(changed.count)
+    changed[at] = changed[at] ^ U8(1 << walk.next(8))
+    if walk.next(4) == 0 {
+        changed.removeLast(walk.next(changed.count))
+    }
+    return changed
+}
+
+// DeflateStaysInItsMemory
+fn deflate() {
+    var whole = true
+    for level in [0, 1, 2, 5, 8, 9] {
+        let bytes = sample(700 + level * 211, U64(level) + 7)
+        whole = whole && (try! Gzip.decompress(Gzip.compress(bytes, level: level))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(3000, 99)
+    var packed = ByteBuffer()
+    let encoder = ZlibEncoder(level: 6)
+    encoder.compress(bytes[..<1000], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[1000...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = ZlibDecoder()
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    var refused = 0
+    var seed: U64 = 1
+    while seed < 13 {
+        do {
+            _ = try Zlib.decompress(damaged(Zlib.compress(sample(400, seed), level: Int(seed) % 10), seed))
+        } catch {
+            refused += 1
+        }
+        seed += 1
+    }
+    print("refused \(refused)")
+}
+
+// ZstdStaysInItsMemory
+fn zstd() {
+    var whole = true
+    for level in [1, 3, 5, 19] {
+        let bytes = sample(700 + level * 31, U64(level + 7))
+        whole = whole && (try! Zstd.decompress(Zstd.compress(bytes, level: level))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(2500, 98)
+    let known = try! ZstdDictionary(bytes[..<400])
+    var packed = ByteBuffer()
+    let encoder = ZstdEncoder(level: 5, dictionary: known)
+    encoder.compress(bytes[..<1000], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[1000...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = ZstdDecoder(limits: DecompressionLimits(), dictionary: known)
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    var refused = 0
+    var seed: U64 = 1
+    while seed < 13 {
+        do {
+            _ = try Zstd.decompress(damaged(Zstd.compress(sample(400, seed), level: 1 + Int(seed) % 6), seed))
+        } catch {
+            refused += 1
+        }
+        seed += 1
+    }
+    print("refused \(refused)")
+}
+
+// BrotliStaysInItsMemory
+fn brotli() {
+    var whole = true
+    for quality in [1, 5, 11] {
+        let bytes = sample(600 + quality * 31, U64(quality + 7))
+        whole = whole && (try! Brotli.decompress(Brotli.compress(bytes, quality: quality))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(1500, 98)
+    var packed = ByteBuffer()
+    let encoder = BrotliEncoder(quality: 5, windowLog: 10)
+    encoder.compress(bytes[..<700], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[700...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = BrotliDecoder()
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    // There is no checksum: that it stops is enough.
+    var seed: U64 = 1
+    while seed < 13 {
+        let limits = DecompressionLimits(maximumLength: 5000)
+        _ = try? Brotli.decompress(damaged(Brotli.compress(sample(300, seed), quality: 1 + Int(seed) % 5), seed), limits: limits)
+        seed += 1
+    }
+    print("stopped true")
+}
+
+// DeflateIsWhatDotNetReadsAndReadsWhatItWrites: what .NET's GZipStream wrote
+// (CompressionLevel.SmallestSize) of 5000 bytes, (i * i / 13) & 0xFF, is read
+// back to them (their count and sum, as .NET gave them, in the .out); what
+// Gzip.compress writes of them is read back here, not by .NET.
+fn dotNet() {
+    var packed: U8[>..] = []
+    var high = 0
+    var isHigh = true
+    for digit in "1f8b080000000000020aedd58d4b130d00c7f13bdb52394ae5ae9848c734964a2b955e98dc8ad3582ad139b98a4914d363a944be50c9e42876c652393a95ae9844c734e60b517af4c2a415d3b654a29c543291627acc175aea61c54492279ee7cf78f6fbf1fd1b3e0000002018b74db13d3e11da919402ef56a5a1e99a2c6dee619d1e379410a4e9225553779d665a38fe41cf80e8f68e0782a12579230e42d0cc3ccc505a4ed55a6f715dae21cff8e75024aa4c41f7eb4e92157537d8aebe97be4ff33298accec58de67aa6b3e7996f7a7103da9353405eb2b282e80f4600244b6fb434718fdc1fa58d240d565675937f3c3a2327a875c66a9b439c98df440e1655d0f70627a42dd521a2c6eef4047f266b8b2d8cf02af81bce2bbdc20e8c2d28f61656304e6f0850e366a67b5452ec2baa619f4ccaf051132d8c8413b4c66b0e4f48994d5c75bc911273ced2dd632b0856d92606812ca3d5392ea7165ee6df2ca66096f66169a78ee286c3c9fa6ade1b51191a84f7d17d2433f815caafbaef5bcf28638642c978bd3300e655def5fdce2c675fafa693b7dddfd132bb3ba23ed3ea59d394736fa307a9ae4925d6d0f70d39d53c2c67991d8104dc2a2e679ce73fc617d02f56b3292108136d7e406f7dbea6ad76cda1e71dd37059fb07a8a4e59de244f30888dbbcc0dfc082e6b78a932d13d0e9f629f89c6316ad702d69eb9f47f5367f227137885203ab47e89178829fcda811a3786b4065ee97f39bdf2317fb64cc3e994a3d8d9ee06634f59e8433ce88ce3e855e766f27bb578fb133998d3eb852048dce35bc2394cb4c655cf5edae1a862e0c82646ff494201b1c119c5fd27784f33949c749f9ed61ac73f138ffbdb04b2e76468dfd80494cac7c85d48ea5d35f72daa4e38e75624069f6a8ae05b4ade10261d3f4126e983cc02e17f52aa8d17426843b01b357cdcc153e525c1acb667f948a7063101340cbb8b6e3a7c9a3b62f13cf5437a592c15df45cd153849e2f1155b625a35bdd2a978feee7b7aaa63057529344b8f7721b9680be1fb1454cfe3c01b22e9023390fa1a6c573be433d29cc9a39800fa93bc08679d277b42f95fd533747bed33d463b95d688f973b127d795ca6db3ae5033a57e4ccc141036ae49ae0e9902c55e9d98dd93c6ef6c01e95f75cbd437d32762c2e0d5bb0f0f69fb35dde803d57db833e90ed4167f5b712b8e016dc0bf0799b85b8adbf16dd09da44ef8beea01daade9d70e1d76ebbd8609e293e91bb55cf78b065b76f2693dd9a2ce5b1c3085aae5a63816113245cc5f3a43ad58b771a9ae5c4ff16773c4aaec441febde9173757fd8d4bea33e72be01ec500fe101f31a93d273c8776eb1097a9833422e582121cf6f8ad8907e7dc0b2c1ed75135253920b9baadae2f78f96cbad6ab771c9a6124be669e469d11cbd6bb044baa97a462cdbd51ed3cf0eedb80514b060232c96fe60b3c72e291e15ce316aaf1970e221267d9452f4162db307261be097a64da120dcaa0d5c5379ccca0162dd715c6acbf942a78fd522af2a134513d06f8c3a8be5aec2effcf1c54e2cdc9e2f713a89cb0f77e897783ce230c8c2a9682f090e5e8086ab76fbae664c31b9a10e7ccd6904c54ad8d79839c31e5bed26b7bb2fa353765dc47926c153af99e14e449f52a993764ceebb88bc6fce97fbcdaa402b1e156b326679227e843eb23a40a1c1bb44a2dfa68f3eafd72eb92ad059c73978aafd3434d17252f1b6b900f4da70e06fe048f309c5bb9612e8437b193ced388fceb9aab56bcfad7ac0df46c04181ca5e7d4117c47fe4cf672c8b563c21e03067c9c3cda7906f7d0d9872b28b3a187dcb956bd63cad67d411b7bd0cfdeebe4da6afbe66cb337ffbee56e68101673d9e1c1a62ca32d67df7abf2a1af830cb92ffa5e6830a8225ebe5a9f1c1ee628dd4e69b8dd82a52cbee12f17a6cae34eab310b088a6d9518b232d64d9fcd4994de38ae12d9ca90c771cda84d088f08b4e9282c4f3e616b8af629a4d16ec68cab8190d7c95414ee552c8c0db0574af3e0dfc157026329d626ff0c7a9cf61ae2906a4b9a18bc4757141d4436e7274487addaa85327c833a38ff99b556598266943fae87ec435598cfa2c048804fda2c05a2f9105397ba08dc569dfb39e4ea6de6cc473d5c9a03cffc9f7b2af8bbd5157419ed4ed475394d148e8f3b867c8d5c5ddb2d652e5a5062c2f1345a0b80d7929140c8c7bdde240cf039e6b61e8eb7535d4451349941870bdee70ae364b938ea6a976c329493ba0c4f8ed8a6d712008fcb7983f317f62fec4fc89f913f327e64fcc9f983f317f62fec4fcf93ff9f30f23a23a5a88130000".utf8Bytes() {
+        let value = Int(digit) < 0x3A ? Int(digit) - 0x30 : Int(digit) - 0x57
+        if isHigh {
+            high = value
+        } else {
+            packed.append(U8(high * 16 + value))
+        }
+        isHigh = !isHigh
+    }
+    let bytes = try! Gzip.decompress(packed)
+    print("\(bytes.count) \(sum(bytes))")
+    print("again \((try! Gzip.decompress(Gzip.compress(bytes))) == bytes)")
+}
+
+@main
+fn main() {
+    deflate()
+}
+//=== interpreted-zstd
+//@ run: interpret --steps 400000000
+//@ timeout: 900
+// The interpreter, which checks every access, prints what the native
+// program does of the same function.
+module C
+import Sable.IO
+import Sable.IO.Compression
+
+struct Walk {
+    var state: U64
+    mutating fn next(_ below: Int) -> Int {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        return Int(state % U64(below))
+    }
+}
+
+fn sample(_ count: Int, _ seed: U64) -> U8[>..] {
+    var walk = Walk(state: seed)
+    var bytes: U8[>..] = []
+    while bytes.count < count {
+        if bytes.count > 40 && walk.next(3) > 0 {
+            let back = 1 + walk.next(bytes.count)
+            var left = 3 + walk.next(60)
+            while left > 0 && bytes.count < count {
+                bytes.append(bytes[bytes.count - back])
+                left -= 1
+            }
+        } else {
+            bytes.append(U8(walk.next(walk.next(2) == 0 ? 256 : 4)))
+        }
+    }
+    return bytes
+}
+
+fn sum(_ bytes: U8[>..]) -> Int {
+    var sum = 0
+    for byte in bytes {
+        sum = (sum * 31 + Int(byte)) % 1_000_003
+    }
+    return sum
+}
+
+fn damaged(_ bytes: U8[>..], _ seed: U64) -> U8[>..] {
+    var walk = Walk(state: seed)
+    var changed = bytes
+    let at = walk.next(changed.count)
+    changed[at] = changed[at] ^ U8(1 << walk.next(8))
+    if walk.next(4) == 0 {
+        changed.removeLast(walk.next(changed.count))
+    }
+    return changed
+}
+
+// DeflateStaysInItsMemory
+fn deflate() {
+    var whole = true
+    for level in [0, 1, 2, 5, 8, 9] {
+        let bytes = sample(700 + level * 211, U64(level) + 7)
+        whole = whole && (try! Gzip.decompress(Gzip.compress(bytes, level: level))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(3000, 99)
+    var packed = ByteBuffer()
+    let encoder = ZlibEncoder(level: 6)
+    encoder.compress(bytes[..<1000], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[1000...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = ZlibDecoder()
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    var refused = 0
+    var seed: U64 = 1
+    while seed < 13 {
+        do {
+            _ = try Zlib.decompress(damaged(Zlib.compress(sample(400, seed), level: Int(seed) % 10), seed))
+        } catch {
+            refused += 1
+        }
+        seed += 1
+    }
+    print("refused \(refused)")
+}
+
+// ZstdStaysInItsMemory
+fn zstd() {
+    var whole = true
+    for level in [1, 3, 5, 19] {
+        let bytes = sample(700 + level * 31, U64(level + 7))
+        whole = whole && (try! Zstd.decompress(Zstd.compress(bytes, level: level))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(2500, 98)
+    let known = try! ZstdDictionary(bytes[..<400])
+    var packed = ByteBuffer()
+    let encoder = ZstdEncoder(level: 5, dictionary: known)
+    encoder.compress(bytes[..<1000], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[1000...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = ZstdDecoder(limits: DecompressionLimits(), dictionary: known)
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    var refused = 0
+    var seed: U64 = 1
+    while seed < 13 {
+        do {
+            _ = try Zstd.decompress(damaged(Zstd.compress(sample(400, seed), level: 1 + Int(seed) % 6), seed))
+        } catch {
+            refused += 1
+        }
+        seed += 1
+    }
+    print("refused \(refused)")
+}
+
+// BrotliStaysInItsMemory
+fn brotli() {
+    var whole = true
+    for quality in [1, 5, 11] {
+        let bytes = sample(600 + quality * 31, U64(quality + 7))
+        whole = whole && (try! Brotli.decompress(Brotli.compress(bytes, quality: quality))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(1500, 98)
+    var packed = ByteBuffer()
+    let encoder = BrotliEncoder(quality: 5, windowLog: 10)
+    encoder.compress(bytes[..<700], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[700...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = BrotliDecoder()
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    // There is no checksum: that it stops is enough.
+    var seed: U64 = 1
+    while seed < 13 {
+        let limits = DecompressionLimits(maximumLength: 5000)
+        _ = try? Brotli.decompress(damaged(Brotli.compress(sample(300, seed), quality: 1 + Int(seed) % 5), seed), limits: limits)
+        seed += 1
+    }
+    print("stopped true")
+}
+
+// DeflateIsWhatDotNetReadsAndReadsWhatItWrites: what .NET's GZipStream wrote
+// (CompressionLevel.SmallestSize) of 5000 bytes, (i * i / 13) & 0xFF, is read
+// back to them (their count and sum, as .NET gave them, in the .out); what
+// Gzip.compress writes of them is read back here, not by .NET.
+fn dotNet() {
+    var packed: U8[>..] = []
+    var high = 0
+    var isHigh = true
+    for digit in "1f8b080000000000020aedd58d4b130d00c7f13bdb52394ae5ae9848c734964a2b955e98dc8ad3582ad139b98a4914d363a944be50c9e42876c652393a95ae9844c734e60b517af4c2a415d3b654a29c543291627acc175aea61c54492279ee7cf78f6fbf1fd1b3e0000002018b74db13d3e11da919402ef56a5a1e99a2c6dee619d1e379410a4e9225553779d665a38fe41cf80e8f68e0782a12579230e42d0cc3ccc505a4ed55a6f715dae21cff8e75024aa4c41f7eb4e92157537d8aebe97be4ff33298accec58de67aa6b3e7996f7a7103da9353405eb2b282e80f4600244b6fb434718fdc1fa58d240d565675937f3c3a2327a875c66a9b439c98df440e1655d0f70627a42dd521a2c6eef4047f266b8b2d8cf02af81bce2bbdc20e8c2d28f61656304e6f0850e366a67b5452ec2baa619f4ccaf051132d8c8413b4c66b0e4f48994d5c75bc911273ced2dd632b0856d92606812ca3d5392ea7165ee6df2ca66096f66169a78ee286c3c9fa6ade1b51191a84f7d17d2433f815caafbaef5bcf28638642c978bd3300e655def5fdce2c675fafa693b7dddfd132bb3ba23ed3ea59d394736fa307a9ae4925d6d0f70d39d53c2c67991d8104dc2a2e679ce73fc617d02f56b3292108136d7e406f7dbea6ad76cda1e71dd37059fb07a8a4e59de244f30888dbbcc0dfc082e6b78a932d13d0e9f629f89c6316ad702d69eb9f47f5367f227137885203ab47e89178829fcda811a3786b4065ee97f39bdf2317fb64cc3e994a3d8d9ee06634f59e8433ce88ce3e855e766f27bb578fb133998d3eb852048dce35bc2394cb4c655cf5edae1a862e0c82646ff494201b1c119c5fd27784f33949c749f9ed61ac73f138ffbdb04b2e76468dfd80494cac7c85d48ea5d35f72daa4e38e75624069f6a8ae05b4ade10261d3f4126e983cc02e17f52aa8d17426843b01b357cdcc153e525c1acb667f948a7063101340cbb8b6e3a7c9a3b62f13cf5437a592c15df45cd153849e2f1155b625a35bdd2a978feee7b7aaa63057529344b8f7721b9680be1fb1454cfe3c01b22e9023390fa1a6c573be433d29cc9a39800fa93bc08679d277b42f95fd533747bed33d463b95d688f973b127d795ca6db3ae5033a57e4ccc141036ae49ae0e9902c55e9d98dd93c6ef6c01e95f75cbd437d32762c2e0d5bb0f0f69fb35dde803d57db833e90ed4167f5b712b8e016dc0bf0799b85b8adbf16dd09da44ef8beea01daade9d70e1d76ebbd8609e293e91bb55cf78b065b76f2693dd9a2ce5b1c3085aae5a63816113245cc5f3a43ad58b771a9ae5c4ff16773c4aaec441febde9173757fd8d4bea33e72be01ec500fe101f31a93d273c8776eb1097a9833422e582121cf6f8ad8907e7dc0b2c1ed75135253920b9baadae2f78f96cbad6ab771c9a6124be669e469d11cbd6bb044baa97a462cdbd51ed3cf0eedb80514b060232c96fe60b3c72e291e15ce316aaf1970e221267d9452f4162db307261be097a64da120dcaa0d5c5379ccca0162dd715c6acbf942a78fd522af2a134513d06f8c3a8be5aec2effcf1c54e2cdc9e2f713a89cb0f77e897783ce230c8c2a9682f090e5e8086ab76fbae664c31b9a10e7ccd6904c54ad8d79839c31e5bed26b7bb2fa353765dc47926c153af99e14e449f52a993764ceebb88bc6fce97fbcdaa402b1e156b326679227e843eb23a40a1c1bb44a2dfa68f3eafd72eb92ad059c73978aafd3434d17252f1b6b900f4da70e06fe048f309c5bb9612e8437b193ced388fceb9aab56bcfad7ac0df46c04181ca5e7d4117c47fe4cf672c8b563c21e03067c9c3cda7906f7d0d9872b28b3a187dcb956bd63cad67d411b7bd0cfdeebe4da6afbe66cb337ffbee56e68101673d9e1c1a62ca32d67df7abf2a1af830cb92ffa5e6830a8225ebe5a9f1c1ee628dd4e69b8dd82a52cbee12f17a6cae34eab310b088a6d9518b232d64d9fcd4994de38ae12d9ca90c771cda84d088f08b4e9282c4f3e616b8af629a4d16ec68cab8190d7c95414ee552c8c0db0574af3e0dfc157026329d626ff0c7a9cf61ae2906a4b9a18bc4757141d4436e7274487addaa85327c833a38ff99b556598266943fae87ec435598cfa2c048804fda2c05a2f9105397ba08dc569dfb39e4ea6de6cc473d5c9a03cffc9f7b2af8bbd5157419ed4ed475394d148e8f3b867c8d5c5ddb2d652e5a5062c2f1345a0b80d7929140c8c7bdde240cf039e6b61e8eb7535d4451349941870bdee70ae364b938ea6a976c329493ba0c4f8ed8a6d712008fcb7983f317f62fec4fc89f913f327e64fcc9f983f317f62fec4fcf93ff9f30f23a23a5a88130000".utf8Bytes() {
+        let value = Int(digit) < 0x3A ? Int(digit) - 0x30 : Int(digit) - 0x57
+        if isHigh {
+            high = value
+        } else {
+            packed.append(U8(high * 16 + value))
+        }
+        isHigh = !isHigh
+    }
+    let bytes = try! Gzip.decompress(packed)
+    print("\(bytes.count) \(sum(bytes))")
+    print("again \((try! Gzip.decompress(Gzip.compress(bytes))) == bytes)")
+}
+
+@main
+fn main() {
+    zstd()
+}
+//=== interpreted-brotli
+//@ run: interpret --steps 400000000
+//@ timeout: 900
+// The interpreter, which checks every access, prints what the native
+// program does of the same function.
+module C
+import Sable.IO
+import Sable.IO.Compression
+
+struct Walk {
+    var state: U64
+    mutating fn next(_ below: Int) -> Int {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        return Int(state % U64(below))
+    }
+}
+
+fn sample(_ count: Int, _ seed: U64) -> U8[>..] {
+    var walk = Walk(state: seed)
+    var bytes: U8[>..] = []
+    while bytes.count < count {
+        if bytes.count > 40 && walk.next(3) > 0 {
+            let back = 1 + walk.next(bytes.count)
+            var left = 3 + walk.next(60)
+            while left > 0 && bytes.count < count {
+                bytes.append(bytes[bytes.count - back])
+                left -= 1
+            }
+        } else {
+            bytes.append(U8(walk.next(walk.next(2) == 0 ? 256 : 4)))
+        }
+    }
+    return bytes
+}
+
+fn sum(_ bytes: U8[>..]) -> Int {
+    var sum = 0
+    for byte in bytes {
+        sum = (sum * 31 + Int(byte)) % 1_000_003
+    }
+    return sum
+}
+
+fn damaged(_ bytes: U8[>..], _ seed: U64) -> U8[>..] {
+    var walk = Walk(state: seed)
+    var changed = bytes
+    let at = walk.next(changed.count)
+    changed[at] = changed[at] ^ U8(1 << walk.next(8))
+    if walk.next(4) == 0 {
+        changed.removeLast(walk.next(changed.count))
+    }
+    return changed
+}
+
+// DeflateStaysInItsMemory
+fn deflate() {
+    var whole = true
+    for level in [0, 1, 2, 5, 8, 9] {
+        let bytes = sample(700 + level * 211, U64(level) + 7)
+        whole = whole && (try! Gzip.decompress(Gzip.compress(bytes, level: level))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(3000, 99)
+    var packed = ByteBuffer()
+    let encoder = ZlibEncoder(level: 6)
+    encoder.compress(bytes[..<1000], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[1000...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = ZlibDecoder()
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    var refused = 0
+    var seed: U64 = 1
+    while seed < 13 {
+        do {
+            _ = try Zlib.decompress(damaged(Zlib.compress(sample(400, seed), level: Int(seed) % 10), seed))
+        } catch {
+            refused += 1
+        }
+        seed += 1
+    }
+    print("refused \(refused)")
+}
+
+// ZstdStaysInItsMemory
+fn zstd() {
+    var whole = true
+    for level in [1, 3, 5, 19] {
+        let bytes = sample(700 + level * 31, U64(level + 7))
+        whole = whole && (try! Zstd.decompress(Zstd.compress(bytes, level: level))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(2500, 98)
+    let known = try! ZstdDictionary(bytes[..<400])
+    var packed = ByteBuffer()
+    let encoder = ZstdEncoder(level: 5, dictionary: known)
+    encoder.compress(bytes[..<1000], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[1000...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = ZstdDecoder(limits: DecompressionLimits(), dictionary: known)
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    var refused = 0
+    var seed: U64 = 1
+    while seed < 13 {
+        do {
+            _ = try Zstd.decompress(damaged(Zstd.compress(sample(400, seed), level: 1 + Int(seed) % 6), seed))
+        } catch {
+            refused += 1
+        }
+        seed += 1
+    }
+    print("refused \(refused)")
+}
+
+// BrotliStaysInItsMemory
+fn brotli() {
+    var whole = true
+    for quality in [1, 5, 11] {
+        let bytes = sample(600 + quality * 31, U64(quality + 7))
+        whole = whole && (try! Brotli.decompress(Brotli.compress(bytes, quality: quality))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(1500, 98)
+    var packed = ByteBuffer()
+    let encoder = BrotliEncoder(quality: 5, windowLog: 10)
+    encoder.compress(bytes[..<700], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[700...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = BrotliDecoder()
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    // There is no checksum: that it stops is enough.
+    var seed: U64 = 1
+    while seed < 13 {
+        let limits = DecompressionLimits(maximumLength: 5000)
+        _ = try? Brotli.decompress(damaged(Brotli.compress(sample(300, seed), quality: 1 + Int(seed) % 5), seed), limits: limits)
+        seed += 1
+    }
+    print("stopped true")
+}
+
+// DeflateIsWhatDotNetReadsAndReadsWhatItWrites: what .NET's GZipStream wrote
+// (CompressionLevel.SmallestSize) of 5000 bytes, (i * i / 13) & 0xFF, is read
+// back to them (their count and sum, as .NET gave them, in the .out); what
+// Gzip.compress writes of them is read back here, not by .NET.
+fn dotNet() {
+    var packed: U8[>..] = []
+    var high = 0
+    var isHigh = true
+    for digit in "1f8b080000000000020aedd58d4b130d00c7f13bdb52394ae5ae9848c734964a2b955e98dc8ad3582ad139b98a4914d363a944be50c9e42876c652393a95ae9844c734e60b517af4c2a415d3b654a29c543291627acc175aea61c54492279ee7cf78f6fbf1fd1b3e0000002018b74db13d3e11da919402ef56a5a1e99a2c6dee619d1e379410a4e9225553779d665a38fe41cf80e8f68e0782a12579230e42d0cc3ccc505a4ed55a6f715dae21cff8e75024aa4c41f7eb4e92157537d8aebe97be4ff33298accec58de67aa6b3e7996f7a7103da9353405eb2b282e80f4600244b6fb434718fdc1fa58d240d565675937f3c3a2327a875c66a9b439c98df440e1655d0f70627a42dd521a2c6eef4047f266b8b2d8cf02af81bce2bbdc20e8c2d28f61656304e6f0850e366a67b5452ec2baa619f4ccaf051132d8c8413b4c66b0e4f48994d5c75bc911273ced2dd632b0856d92606812ca3d5392ea7165ee6df2ca66096f66169a78ee286c3c9fa6ade1b51191a84f7d17d2433f815caafbaef5bcf28638642c978bd3300e655def5fdce2c675fafa693b7dddfd132bb3ba23ed3ea59d394736fa307a9ae4925d6d0f70d39d53c2c67991d8104dc2a2e679ce73fc617d02f56b3292108136d7e406f7dbea6ad76cda1e71dd37059fb07a8a4e59de244f30888dbbcc0dfc082e6b78a932d13d0e9f629f89c6316ad702d69eb9f47f5367f227137885203ab47e89178829fcda811a3786b4065ee97f39bdf2317fb64cc3e994a3d8d9ee06634f59e8433ce88ce3e855e766f27bb578fb133998d3eb852048dce35bc2394cb4c655cf5edae1a862e0c82646ff494201b1c119c5fd27784f33949c749f9ed61ac73f138ffbdb04b2e76468dfd80494cac7c85d48ea5d35f72daa4e38e75624069f6a8ae05b4ade10261d3f4126e983cc02e17f52aa8d17426843b01b357cdcc153e525c1acb667f948a7063101340cbb8b6e3a7c9a3b62f13cf5437a592c15df45cd153849e2f1155b625a35bdd2a978feee7b7aaa63057529344b8f7721b9680be1fb1454cfe3c01b22e9023390fa1a6c573be433d29cc9a39800fa93bc08679d277b42f95fd533747bed33d463b95d688f973b127d795ca6db3ae5033a57e4ccc141036ae49ae0e9902c55e9d98dd93c6ef6c01e95f75cbd437d32762c2e0d5bb0f0f69fb35dde803d57db833e90ed4167f5b712b8e016dc0bf0799b85b8adbf16dd09da44ef8beea01daade9d70e1d76ebbd8609e293e91bb55cf78b065b76f2693dd9a2ce5b1c3085aae5a63816113245cc5f3a43ad58b771a9ae5c4ff16773c4aaec441febde9173757fd8d4bea33e72be01ec500fe101f31a93d273c8776eb1097a9833422e582121cf6f8ad8907e7dc0b2c1ed75135253920b9baadae2f78f96cbad6ab771c9a6124be669e469d11cbd6bb044baa97a462cdbd51ed3cf0eedb80514b060232c96fe60b3c72e291e15ce316aaf1970e221267d9452f4162db307261be097a64da120dcaa0d5c5379ccca0162dd715c6acbf942a78fd522af2a134513d06f8c3a8be5aec2effcf1c54e2cdc9e2f713a89cb0f77e897783ce230c8c2a9682f090e5e8086ab76fbae664c31b9a10e7ccd6904c54ad8d79839c31e5bed26b7bb2fa353765dc47926c153af99e14e449f52a993764ceebb88bc6fce97fbcdaa402b1e156b326679227e843eb23a40a1c1bb44a2dfa68f3eafd72eb92ad059c73978aafd3434d17252f1b6b900f4da70e06fe048f309c5bb9612e8437b193ced388fceb9aab56bcfad7ac0df46c04181ca5e7d4117c47fe4cf672c8b563c21e03067c9c3cda7906f7d0d9872b28b3a187dcb956bd63cad67d411b7bd0cfdeebe4da6afbe66cb337ffbee56e68101673d9e1c1a62ca32d67df7abf2a1af830cb92ffa5e6830a8225ebe5a9f1c1ee628dd4e69b8dd82a52cbee12f17a6cae34eab310b088a6d9518b232d64d9fcd4994de38ae12d9ca90c771cda84d088f08b4e9282c4f3e616b8af629a4d16ec68cab8190d7c95414ee552c8c0db0574af3e0dfc157026329d626ff0c7a9cf61ae2906a4b9a18bc4757141d4436e7274487addaa85327c833a38ff99b556598266943fae87ec435598cfa2c048804fda2c05a2f9105397ba08dc569dfb39e4ea6de6cc473d5c9a03cffc9f7b2af8bbd5157419ed4ed475394d148e8f3b867c8d5c5ddb2d652e5a5062c2f1345a0b80d7929140c8c7bdde240cf039e6b61e8eb7535d4451349941870bdee70ae364b938ea6a976c329493ba0c4f8ed8a6d712008fcb7983f317f62fec4fc89f913f327e64fcc9f983f317f62fec4fcf93ff9f30f23a23a5a88130000".utf8Bytes() {
+        let value = Int(digit) < 0x3A ? Int(digit) - 0x30 : Int(digit) - 0x57
+        if isHigh {
+            high = value
+        } else {
+            packed.append(U8(high * 16 + value))
+        }
+        isHigh = !isHigh
+    }
+    let bytes = try! Gzip.decompress(packed)
+    print("\(bytes.count) \(sum(bytes))")
+    print("again \((try! Gzip.decompress(Gzip.compress(bytes))) == bytes)")
+}
+
+@main
+fn main() {
+    brotli()
+}
+//=== interpreted-dot-net
+//@ run: interpret --steps 400000000
+//@ timeout: 900
+// The interpreter, which checks every access, prints what the native
+// program does of the same function.
+module C
+import Sable.IO
+import Sable.IO.Compression
+
+struct Walk {
+    var state: U64
+    mutating fn next(_ below: Int) -> Int {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        return Int(state % U64(below))
+    }
+}
+
+fn sample(_ count: Int, _ seed: U64) -> U8[>..] {
+    var walk = Walk(state: seed)
+    var bytes: U8[>..] = []
+    while bytes.count < count {
+        if bytes.count > 40 && walk.next(3) > 0 {
+            let back = 1 + walk.next(bytes.count)
+            var left = 3 + walk.next(60)
+            while left > 0 && bytes.count < count {
+                bytes.append(bytes[bytes.count - back])
+                left -= 1
+            }
+        } else {
+            bytes.append(U8(walk.next(walk.next(2) == 0 ? 256 : 4)))
+        }
+    }
+    return bytes
+}
+
+fn sum(_ bytes: U8[>..]) -> Int {
+    var sum = 0
+    for byte in bytes {
+        sum = (sum * 31 + Int(byte)) % 1_000_003
+    }
+    return sum
+}
+
+fn damaged(_ bytes: U8[>..], _ seed: U64) -> U8[>..] {
+    var walk = Walk(state: seed)
+    var changed = bytes
+    let at = walk.next(changed.count)
+    changed[at] = changed[at] ^ U8(1 << walk.next(8))
+    if walk.next(4) == 0 {
+        changed.removeLast(walk.next(changed.count))
+    }
+    return changed
+}
+
+// DeflateStaysInItsMemory
+fn deflate() {
+    var whole = true
+    for level in [0, 1, 2, 5, 8, 9] {
+        let bytes = sample(700 + level * 211, U64(level) + 7)
+        whole = whole && (try! Gzip.decompress(Gzip.compress(bytes, level: level))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(3000, 99)
+    var packed = ByteBuffer()
+    let encoder = ZlibEncoder(level: 6)
+    encoder.compress(bytes[..<1000], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[1000...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = ZlibDecoder()
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    var refused = 0
+    var seed: U64 = 1
+    while seed < 13 {
+        do {
+            _ = try Zlib.decompress(damaged(Zlib.compress(sample(400, seed), level: Int(seed) % 10), seed))
+        } catch {
+            refused += 1
+        }
+        seed += 1
+    }
+    print("refused \(refused)")
+}
+
+// ZstdStaysInItsMemory
+fn zstd() {
+    var whole = true
+    for level in [1, 3, 5, 19] {
+        let bytes = sample(700 + level * 31, U64(level + 7))
+        whole = whole && (try! Zstd.decompress(Zstd.compress(bytes, level: level))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(2500, 98)
+    let known = try! ZstdDictionary(bytes[..<400])
+    var packed = ByteBuffer()
+    let encoder = ZstdEncoder(level: 5, dictionary: known)
+    encoder.compress(bytes[..<1000], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[1000...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = ZstdDecoder(limits: DecompressionLimits(), dictionary: known)
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    var refused = 0
+    var seed: U64 = 1
+    while seed < 13 {
+        do {
+            _ = try Zstd.decompress(damaged(Zstd.compress(sample(400, seed), level: 1 + Int(seed) % 6), seed))
+        } catch {
+            refused += 1
+        }
+        seed += 1
+    }
+    print("refused \(refused)")
+}
+
+// BrotliStaysInItsMemory
+fn brotli() {
+    var whole = true
+    for quality in [1, 5, 11] {
+        let bytes = sample(600 + quality * 31, U64(quality + 7))
+        whole = whole && (try! Brotli.decompress(Brotli.compress(bytes, quality: quality))) == bytes
+    }
+    print("whole \(whole)")
+    let bytes = sample(1500, 98)
+    var packed = ByteBuffer()
+    let encoder = BrotliEncoder(quality: 5, windowLog: 10)
+    encoder.compress(bytes[..<700], into: &packed)
+    encoder.flush(into: &packed)
+    encoder.compress(bytes[700...], into: &packed)
+    encoder.finish(into: &packed)
+    let decoder = BrotliDecoder()
+    var back = ByteBuffer()
+    var at = 0
+    while at < packed.count {
+        let end = at + 200 < packed.count ? at + 200 : packed.count
+        let step = try! decoder.decompress(packed.bytes[at..<end], into: &back, limit: 300)
+        at += step.consumed
+    }
+    while !decoder.isFinished {
+        _ = try! decoder.decompress([], into: &back, limit: 300)
+    }
+    print("pieces \(back.bytes == bytes)")
+    // There is no checksum: that it stops is enough.
+    var seed: U64 = 1
+    while seed < 13 {
+        let limits = DecompressionLimits(maximumLength: 5000)
+        _ = try? Brotli.decompress(damaged(Brotli.compress(sample(300, seed), quality: 1 + Int(seed) % 5), seed), limits: limits)
+        seed += 1
+    }
+    print("stopped true")
+}
+
+// DeflateIsWhatDotNetReadsAndReadsWhatItWrites: what .NET's GZipStream wrote
+// (CompressionLevel.SmallestSize) of 5000 bytes, (i * i / 13) & 0xFF, is read
+// back to them (their count and sum, as .NET gave them, in the .out); what
+// Gzip.compress writes of them is read back here, not by .NET.
+fn dotNet() {
+    var packed: U8[>..] = []
+    var high = 0
+    var isHigh = true
+    for digit in "1f8b080000000000020aedd58d4b130d00c7f13bdb52394ae5ae9848c734964a2b955e98dc8ad3582ad139b98a4914d363a944be50c9e42876c652393a95ae9844c734e60b517af4c2a415d3b654a29c543291627acc175aea61c54492279ee7cf78f6fbf1fd1b3e0000002018b74db13d3e11da919402ef56a5a1e99a2c6dee619d1e379410a4e9225553779d665a38fe41cf80e8f68e0782a12579230e42d0cc3ccc505a4ed55a6f715dae21cff8e75024aa4c41f7eb4e92157537d8aebe97be4ff33298accec58de67aa6b3e7996f7a7103da9353405eb2b282e80f4600244b6fb434718fdc1fa58d240d565675937f3c3a2327a875c66a9b439c98df440e1655d0f70627a42dd521a2c6eef4047f266b8b2d8cf02af81bce2bbdc20e8c2d28f61656304e6f0850e366a67b5452ec2baa619f4ccaf051132d8c8413b4c66b0e4f48994d5c75bc911273ced2dd632b0856d92606812ca3d5392ea7165ee6df2ca66096f66169a78ee286c3c9fa6ade1b51191a84f7d17d2433f815caafbaef5bcf28638642c978bd3300e655def5fdce2c675fafa693b7dddfd132bb3ba23ed3ea59d394736fa307a9ae4925d6d0f70d39d53c2c67991d8104dc2a2e679ce73fc617d02f56b3292108136d7e406f7dbea6ad76cda1e71dd37059fb07a8a4e59de244f30888dbbcc0dfc082e6b78a932d13d0e9f629f89c6316ad702d69eb9f47f5367f227137885203ab47e89178829fcda811a3786b4065ee97f39bdf2317fb64cc3e994a3d8d9ee06634f59e8433ce88ce3e855e766f27bb578fb133998d3eb852048dce35bc2394cb4c655cf5edae1a862e0c82646ff494201b1c119c5fd27784f33949c749f9ed61ac73f138ffbdb04b2e76468dfd80494cac7c85d48ea5d35f72daa4e38e75624069f6a8ae05b4ade10261d3f4126e983cc02e17f52aa8d17426843b01b357cdcc153e525c1acb667f948a7063101340cbb8b6e3a7c9a3b62f13cf5437a592c15df45cd153849e2f1155b625a35bdd2a978feee7b7aaa63057529344b8f7721b9680be1fb1454cfe3c01b22e9023390fa1a6c573be433d29cc9a39800fa93bc08679d277b42f95fd533747bed33d463b95d688f973b127d795ca6db3ae5033a57e4ccc141036ae49ae0e9902c55e9d98dd93c6ef6c01e95f75cbd437d32762c2e0d5bb0f0f69fb35dde803d57db833e90ed4167f5b712b8e016dc0bf0799b85b8adbf16dd09da44ef8beea01daade9d70e1d76ebbd8609e293e91bb55cf78b065b76f2693dd9a2ce5b1c3085aae5a63816113245cc5f3a43ad58b771a9ae5c4ff16773c4aaec441febde9173757fd8d4bea33e72be01ec500fe101f31a93d273c8776eb1097a9833422e582121cf6f8ad8907e7dc0b2c1ed75135253920b9baadae2f78f96cbad6ab771c9a6124be669e469d11cbd6bb044baa97a462cdbd51ed3cf0eedb80514b060232c96fe60b3c72e291e15ce316aaf1970e221267d9452f4162db307261be097a64da120dcaa0d5c5379ccca0162dd715c6acbf942a78fd522af2a134513d06f8c3a8be5aec2effcf1c54e2cdc9e2f713a89cb0f77e897783ce230c8c2a9682f090e5e8086ab76fbae664c31b9a10e7ccd6904c54ad8d79839c31e5bed26b7bb2fa353765dc47926c153af99e14e449f52a993764ceebb88bc6fce97fbcdaa402b1e156b326679227e843eb23a40a1c1bb44a2dfa68f3eafd72eb92ad059c73978aafd3434d17252f1b6b900f4da70e06fe048f309c5bb9612e8437b193ced388fceb9aab56bcfad7ac0df46c04181ca5e7d4117c47fe4cf672c8b563c21e03067c9c3cda7906f7d0d9872b28b3a187dcb956bd63cad67d411b7bd0cfdeebe4da6afbe66cb337ffbee56e68101673d9e1c1a62ca32d67df7abf2a1af830cb92ffa5e6830a8225ebe5a9f1c1ee628dd4e69b8dd82a52cbee12f17a6cae34eab310b088a6d9518b232d64d9fcd4994de38ae12d9ca90c771cda84d088f08b4e9282c4f3e616b8af629a4d16ec68cab8190d7c95414ee552c8c0db0574af3e0dfc157026329d626ff0c7a9cf61ae2906a4b9a18bc4757141d4436e7274487addaa85327c833a38ff99b556598266943fae87ec435598cfa2c048804fda2c05a2f9105397ba08dc569dfb39e4ea6de6cc473d5c9a03cffc9f7b2af8bbd5157419ed4ed475394d148e8f3b867c8d5c5ddb2d652e5a5062c2f1345a0b80d7929140c8c7bdde240cf039e6b61e8eb7535d4451349941870bdee70ae364b938ea6a976c329493ba0c4f8ed8a6d712008fcb7983f317f62fec4fc89f913f327e64fcc9f983f317f62fec4fcf93ff9f30f23a23a5a88130000".utf8Bytes() {
+        let value = Int(digit) < 0x3A ? Int(digit) - 0x30 : Int(digit) - 0x57
+        if isHigh {
+            high = value
+        } else {
+            packed.append(U8(high * 16 + value))
+        }
+        isHigh = !isHigh
+    }
+    let bytes = try! Gzip.decompress(packed)
+    print("\(bytes.count) \(sum(bytes))")
+    print("again \((try! Gzip.decompress(Gzip.compress(bytes))) == bytes)")
+}
+
+@main
+fn main() {
+    dotNet()
+}

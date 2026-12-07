@@ -1,0 +1,817 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//=== the-json-program-passes-its-own-tests
+//@ files: tests/programs/json.sb
+//=== the-suite-passes-against-sable-serialize
+// The suite of tests/programs/json.sb (docs/04 §2.5's exit program) against
+// Sable.Serialize, the library the program became: its text helpers and its
+// tests, with the JSON itself imported.
+module Json
+import Sable.Serialize
+
+// ===========================================================================
+// Text utilities
+// ===========================================================================
+
+// Strings are joined in a balanced tree, so that building a long text from
+// many small pieces costs n log n rather than n squared.
+public struct TextBuilder {
+    var parts: String[>..]
+
+    public mutating fn add(_ piece: String) {
+        parts.append(piece)
+    }
+
+    public mutating fn addChar(_ c: Char) {
+        parts.append(String.fromChar(c))
+    }
+
+    public fn build() -> String {
+        return joinRange(parts, 0, parts.count)
+    }
+
+    public fn isEmpty() -> Bool {
+        return parts.count == 0
+    }
+}
+
+public fn newBuilder() -> TextBuilder {
+    return TextBuilder { parts: [] }
+}
+
+fn joinRange(_ parts: String[>..], _ from: Int, _ to: Int) -> String {
+    let count = to - from
+    if count <= 0 {
+        return ""
+    }
+
+    if count == 1 {
+        return parts[from]
+    }
+
+    if count == 2 {
+        return parts[from] + parts[from + 1]
+    }
+
+    let middle = from + count / 2
+    return joinRange(parts, from, middle) + joinRange(parts, middle, to)
+}
+
+public fn join(_ parts: String[>..], _ separator: String) -> String {
+    var builder = newBuilder()
+    var first = true
+    for part in parts {
+        if !first {
+            builder.add(separator)
+        }
+
+        builder.add(part)
+        first = false
+    }
+
+    return builder.build()
+}
+
+public fn repeated(_ piece: String, _ times: Int) -> String {
+    var builder = newBuilder()
+    var i = 0
+    while i < times {
+        builder.add(piece)
+        i = i + 1
+    }
+
+    return builder.build()
+}
+
+public fn hexDigit(_ value: Int) -> String {
+    let digits = "0123456789abcdef"
+    return String.fromChar(digits.at(value % 16))
+}
+
+public fn hex4(_ value: Int) -> String {
+    return hexDigit(value / 4096) + hexDigit(value / 256 % 16) + hexDigit(value / 16 % 16) + hexDigit(value % 16)
+}
+
+public fn hexValue(_ c: Char) -> Int? {
+    let code = c.codePoint
+    if code >= 48 && code <= 57 {
+        return code - 48
+    }
+
+    if code >= 97 && code <= 102 {
+        return code - 87
+    }
+
+    if code >= 65 && code <= 70 {
+        return code - 55
+    }
+
+    return none
+}
+
+public fn charsOf(_ s: String) -> Char[>..] {
+    var result: Char[>..] = []
+    var i = 0
+    let n = s.count
+    while i < n {
+        result.append(s.at(i))
+        i = i + 1
+    }
+
+    return result
+}
+
+// Orders strings by Unicode scalar, as JSON's sorted-key output wants.
+public fn compareText(_ a: String, _ b: String) -> Int {
+    let n = a.count.min(b.count)
+    var i = 0
+    while i < n {
+        let x = a.at(i).codePoint
+        let y = b.at(i).codePoint
+        if x != y {
+            return x < y ? -1 : 1
+        }
+
+        i = i + 1
+    }
+
+    if a.count == b.count {
+        return 0
+    }
+
+    return a.count < b.count ? -1 : 1
+}
+
+// A stable merge sort, for anything with an order.
+public fn sorted<T>(_ items: T[>..], _ before: (T, T) -> Bool) -> T[>..] {
+    if items.count <= 1 {
+        return items
+    }
+
+    let middle = items.count / 2
+    var left: T[>..] = []
+    var right: T[>..] = []
+    var i = 0
+    for item in items {
+        if i < middle {
+            left.append(item)
+        } else {
+            right.append(item)
+        }
+
+        i = i + 1
+    }
+
+    return merge(sorted(left, before), sorted(right, before), before)
+}
+
+fn merge<T>(_ left: T[>..], _ right: T[>..], _ before: (T, T) -> Bool) -> T[>..] {
+    var result: T[>..] = []
+    var i = 0
+    var j = 0
+    while i < left.count && j < right.count {
+        // Taking from the left on ties keeps the sort stable.
+        if before(right[j], left[i]) {
+            result.append(right[j])
+            j = j + 1
+        } else {
+            result.append(left[i])
+            i = i + 1
+        }
+    }
+
+    while i < left.count {
+        result.append(left[i])
+        i = i + 1
+    }
+
+    while j < right.count {
+        result.append(right[j])
+        j = j + 1
+    }
+
+    return result
+}
+
+// ===========================================================================
+// The test suite
+// ===========================================================================
+
+// Counts what passed and failed, says what failed, and prints one line per
+// group, so that a run's output is short when everything works and specific
+// when something does not.
+public class Suite {
+    var passed: Int
+    var failed: Int
+    var group: String
+    var groupFailed: Int
+    var groupChecks: Int
+
+    init() {
+        self.passed = 0
+        self.failed = 0
+        self.group = ""
+        self.groupFailed = 0
+        self.groupChecks = 0
+    }
+
+    fn begin(_ name: String) {
+        group = name
+        groupFailed = 0
+        groupChecks = 0
+    }
+
+    fn end() {
+        if groupFailed == 0 {
+            print("ok   \(group) (\(groupChecks))")
+        } else {
+            print("FAIL \(group): \(groupFailed) of \(groupChecks)")
+        }
+    }
+
+    fn check(_ label: String, _ ok: Bool) {
+        groupChecks = groupChecks + 1
+        if ok {
+            passed = passed + 1
+            return
+        }
+
+        failed = failed + 1
+        groupFailed = groupFailed + 1
+        print("  failed: \(label)")
+    }
+
+    fn equal(_ label: String, _ actual: String, _ expected: String) {
+        check(label, actual == expected)
+        if actual != expected {
+            print("    expected: \(expected)")
+            print("    actual:   \(actual)")
+        }
+    }
+
+    fn equalInt(_ label: String, _ actual: Int, _ expected: Int) {
+        equal(label, "\(actual)", "\(expected)")
+    }
+
+    // Parses, and renders compactly; or says why it would not parse.
+    fn parsesTo(_ input: String, _ expected: String) {
+        equal(input, outcome(input, strict()), expected)
+    }
+
+    fn parsesWith(_ input: String, _ options: ParseOptions, _ expected: String) {
+        equal(input, outcome(input, options), expected)
+    }
+
+    fn rejects(_ input: String, _ expected: String) {
+        equal(input, outcome(input, strict()), "error: " + expected)
+    }
+
+    fn summary() -> Int {
+        print("")
+        print("\(passed) passed, \(failed) failed")
+        return failed
+    }
+}
+
+public fn outcome(_ input: String, _ options: ParseOptions) -> String {
+    do {
+        return render(try parseWith(input, options))
+    } catch {
+        return "error: " + describeError(error)
+    }
+}
+
+fn mustParse(_ input: String) -> JsonValue {
+    do {
+        return try parse(input)
+    } catch {
+        print("could not parse a test document: " + describeError(error))
+        return JsonValue.Null
+    }
+}
+
+fn pointerOutcome(_ document: JsonValue, _ pointer: String) -> String {
+    do {
+        return render(try resolve(document, pointer))
+    } catch {
+        return "error: " + describePointerError(error)
+    }
+}
+
+fn replacedOutcome(_ document: JsonValue, _ pointer: String, _ value: JsonValue) -> String {
+    do {
+        return render(try replacing(document, pointer, value))
+    } catch {
+        return "error: " + describePointerError(error)
+    }
+}
+
+// ---- Values ---------------------------------------------------------------
+
+fn testLiterals(_ t: Suite) {
+    t.begin("literals")
+    t.parsesTo("null", "null")
+    t.parsesTo("true", "true")
+    t.parsesTo("false", "false")
+    t.parsesTo("  \t\r\n true \n", "true")
+    t.parsesTo("\"\"", "\"\"")
+    t.parsesTo(#""hello""#, #""hello""#)
+    t.rejects("nul", "line 1, column 4: the text ends where 'null' was expected")
+    t.rejects("tru e", "line 1, column 4: found ' ' where 'true' was expected")
+    t.rejects("True", "line 1, column 1: found 'T' where a value was expected")
+    t.rejects("", "line 1, column 1: the text ends where a value was expected")
+    t.rejects("   ", "line 1, column 4: the text ends where a value was expected")
+    t.end()
+}
+
+fn testNumbers(_ t: Suite) {
+    t.begin("numbers")
+    t.parsesTo("0", "0")
+    t.parsesTo("-0", "-0")
+    t.parsesTo("42", "42")
+    t.parsesTo("-17", "-17")
+    t.parsesTo("1.5", "1.5")
+    t.parsesTo("0.1", "0.1")
+    t.parsesTo("-0.25", "-0.25")
+    t.parsesTo("1e2", "100")
+    t.parsesTo("1E2", "100")
+    t.parsesTo("1e+2", "100")
+    t.parsesTo("1E-2", "0.01")
+    t.parsesTo("2.5e-3", "0.0025")
+    t.parsesTo("-12.5e+3", "-12500")
+    t.parsesTo("1e100", "1e+100")
+    t.parsesTo("123456789", "123456789")
+    t.parsesTo("9007199254740991", "9007199254740991")
+    t.parsesTo("[1, 2.0, 3.25]", "[1,2,3.25]")
+    t.equal("whole", formatNumber(7.0), "7")
+    t.equal("third", formatNumber(1.0 / 3.0), "0.3333333333333333")
+    t.equal("large", formatNumber(1.0e21), "1e+21")
+    t.equal("small", formatNumber(0.000001), "1e-06")
+    t.end()
+}
+
+fn testInvalidNumbers(_ t: Suite) {
+    t.begin("invalid numbers")
+    t.rejects("01", "line 1, column 1: invalid number: a leading zero")
+    t.rejects("-01", "line 1, column 1: invalid number: a leading zero")
+    t.rejects("1.", "line 1, column 1: invalid number: no digits after the point")
+    t.rejects("1.e3", "line 1, column 1: invalid number: no digits after the point")
+    t.rejects(".5", "line 1, column 1: found '.' where a value was expected")
+    t.rejects("+1", "line 1, column 1: found '+' where a value was expected")
+    t.rejects("-", "line 1, column 1: invalid number: no digits")
+    t.rejects("--1", "line 1, column 1: invalid number: no digits")
+    t.rejects("1e", "line 1, column 1: invalid number: no digits in the exponent")
+    t.rejects("1e+", "line 1, column 1: invalid number: no digits in the exponent")
+    t.rejects("0x10", "line 1, column 2: text after the value")
+    t.rejects("NaN", "line 1, column 1: found 'N' where a value was expected")
+    t.rejects("Infinity", "line 1, column 1: found 'I' where a value was expected")
+    t.rejects("1e999", "line 1, column 1: invalid number: out of range")
+    t.end()
+}
+
+fn testStrings(_ t: Suite) {
+    t.begin("strings and escapes")
+    t.parsesTo(#""a\"b""#, #""a\"b""#)
+    t.parsesTo(#""a\\b""#, #""a\\b""#)
+    t.parsesTo(#""a\/b""#, #""a/b""#)
+    t.parsesTo(#""\b\f\n\r\t""#, #""\b\f\n\r\t""#)
+    t.parsesTo(#""\u0041\u00e9""#, #""Aé""#)
+    t.parsesTo(#""\u20AC""#, #""€""#)
+    t.parsesTo(#""\ud83d\ude00""#, #""😀""#)
+    t.parsesTo(#""\u0000""#, #""\u0000""#)
+    t.parsesTo(#""\u001f""#, #""\u001f""#)
+    t.parsesTo(#""héllo wörld""#, #""héllo wörld""#)
+    t.rejects(#""\x""#, #"line 1, column 2: \x is not an escape"#)
+    t.rejects(#""\u12""#, "line 1, column 6: found '\"' where a hex digit was expected")
+    t.rejects(#""\u12g4""#, "line 1, column 6: found 'g' where a hex digit was expected")
+    t.rejects(#""\ud83d""#, #"line 1, column 2: invalid \u escape: a high surrogate with no low one after it"#)
+    t.rejects(#""\ud83dx""#, #"line 1, column 2: invalid \u escape: a high surrogate with no low one after it"#)
+    t.rejects(#""\ud83d\u0041""#, #"line 1, column 2: invalid \u escape: a high surrogate followed by something else"#)
+    t.rejects(#""\ude00""#, #"line 1, column 2: invalid \u escape: a low surrogate with no high one before it"#)
+    t.rejects("\"a\tb\"", "line 1, column 3: control character U+0009 must be escaped")
+    t.rejects("\"a\nb\"", "line 1, column 3: control character U+000a must be escaped")
+    t.rejects(#""abc"#, "line 1, column 5: the text ends where the end of the string was expected")
+    t.end()
+}
+
+// ---- Structure ------------------------------------------------------------
+
+fn testArrays(_ t: Suite) {
+    t.begin("arrays")
+    t.parsesTo("[]", "[]")
+    t.parsesTo("[ ]", "[]")
+    t.parsesTo("[1]", "[1]")
+    t.parsesTo("[1,2,3]", "[1,2,3]")
+    t.parsesTo(" [ 1 , \"two\" , [ 3 ] , { } ] ", #"[1,"two",[3],{}]"#)
+    t.parsesTo("[[[[]]]]", "[[[[]]]]")
+    t.parsesTo("[null,true,false]", "[null,true,false]")
+    t.rejects("[", "line 1, column 2: the text ends where a value was expected")
+    t.rejects("[1", "line 1, column 3: the text ends where ',' or ']' was expected")
+    t.rejects("[1,", "line 1, column 4: the text ends where a value was expected")
+    t.rejects("[1 2]", "line 1, column 4: found '2' where ',' or ']' was expected")
+    t.rejects("[1,]", "line 1, column 4: found ']' where a value was expected")
+    t.rejects("[,1]", "line 1, column 2: found ',' where a value was expected")
+    t.rejects("[1]]", "line 1, column 4: text after the value")
+    t.end()
+}
+
+fn testObjects(_ t: Suite) {
+    t.begin("objects")
+    t.parsesTo("{}", "{}")
+    t.parsesTo(#"{"a":1}"#, #"{"a":1}"#)
+    t.parsesTo(#"{ "a" : 1 , "b" : [ true ] }"#, #"{"a":1,"b":[true]}"#)
+    t.parsesTo(#"{"b":1,"a":2}"#, #"{"b":1,"a":2}"#)
+    t.parsesTo(#"{"a":{"b":{"c":{}}}}"#, #"{"a":{"b":{"c":{}}}}"#)
+    t.parsesTo(#"{"":0}"#, #"{"":0}"#)
+    t.parsesTo(#"{"a":1,"a":2}"#, #"{"a":1,"a":2}"#)
+    t.rejects("{", "line 1, column 2: the text ends where a key was expected")
+    t.rejects("{a:1}", "line 1, column 2: found 'a' where a key was expected")
+    t.rejects(#"{"a" 1}"#, "line 1, column 6: found '1' where ':' was expected")
+    t.rejects(#"{"a":}"#, "line 1, column 6: found '}' where a value was expected")
+    t.rejects(#"{"a":1,}"#, "line 1, column 8: found '}' where a key was expected")
+    t.rejects(#"{"a":1 "b":2}"#, "line 1, column 8: found '\"' where ',' or '}' was expected")
+    t.rejects(#"{1:2}"#, "line 1, column 2: found '1' where a key was expected")
+    t.end()
+}
+
+fn testPositions(_ t: Suite) {
+    t.begin("error positions")
+    let document = "{\n  \"name\": \"Sable\",\n  \"tags\": [\"fast\" \"safe\"]\n}"
+    t.equal("a missing comma", outcome(document, strict()), "error: line 3, column 19: found '\"' where ',' or ']' was expected")
+
+    let deep = "[\n[\n[\n  tru\n]\n]\n]"
+    t.equal("a bad literal", outcome(deep, strict()), "error: line 4, column 6: found U+000a where 'true' was expected")
+
+    let trailing = "{}\n\n   x"
+    t.equal("trailing text", outcome(trailing, strict()), "error: line 3, column 4: text after the value")
+    t.end()
+}
+
+fn testOptions(_ t: Suite) {
+    t.begin("options")
+    let commented = "// settings\n{\n  \"a\": 1, /* the first */\n  \"b\": [2, 3,],\n}"
+    t.equal("strict rejects comments", outcome(commented, strict()), "error: line 1, column 1: found '/' where a value was expected")
+    t.parsesWith(commented, relaxed(), #"{"a":1,"b":[2,3]}"#)
+    t.parsesWith("[1, 2,]", relaxed(), "[1,2]")
+    t.parsesWith("/* only */ 7", relaxed(), "7")
+    t.parsesWith("[1 /* unclosed", relaxed(), "error: line 1, column 15: the text ends where the end of the comment was expected")
+
+    var unique = strict()
+    unique.rejectDuplicateKeys = true
+    t.parsesWith(#"{"a":1,"b":2}"#, unique, #"{"a":1,"b":2}"#)
+    t.parsesWith(#"{"a":1,"a":2}"#, unique, #"error: line 1, column 8: the key "a" appears twice"#)
+
+    var shallow = strict()
+    shallow.maxDepth = 3
+    t.parsesWith("[[[1]]]", shallow, "[[[1]]]")
+    t.parsesWith("[[[[1]]]]", shallow, "error: line 1, column 4: nested more than 3 deep")
+    t.parsesWith(#"{"a":{"b":{"c":{}}}}"#, shallow, "error: line 1, column 16: nested more than 3 deep")
+    t.end()
+}
+
+fn testDeepNesting(_ t: Suite) {
+    t.begin("deep nesting")
+    let depth = 400
+    let text = repeated("[", depth) + "0" + repeated("]", depth)
+    let value = mustParse(text)
+    t.equalInt("depth", measure(value).depth, depth + 1)
+    t.equal("round trip", render(value), text)
+    t.equal("too deep", outcome(repeated("[", 600) + repeated("]", 600), strict()), "error: line 1, column 513: nested more than 512 deep")
+    t.end()
+}
+
+// ---- Printing -------------------------------------------------------------
+
+fn testPretty(_ t: Suite) {
+    t.begin("pretty printing")
+    let value = mustParse(#"{"name":"Sable","version":2,"tags":["fast","safe"],"meta":{},"list":[],"nested":{"x":[1,{"y":null}]}}"#)
+    let two = "{\n  \"name\": \"Sable\",\n  \"version\": 2,\n  \"tags\": [\n    \"fast\",\n    \"safe\"\n  ],\n  \"meta\": {},\n  \"list\": [],\n  \"nested\": {\n    \"x\": [\n      1,\n      {\n        \"y\": null\n      }\n    ]\n  }\n}"
+    t.equal("indent 2", renderWith(value, pretty(2)), two)
+
+    let four = renderWith(mustParse("[1,[2]]"), pretty(4))
+    t.equal("indent 4", four, "[\n    1,\n    [\n        2\n    ]\n]")
+
+    var spaced = compact()
+    spaced.spaced = true
+    t.equal("spaced", renderWith(value, spaced), #"{"name": "Sable", "version": 2, "tags": ["fast", "safe"], "meta": {}, "list": [], "nested": {"x": [1, {"y": null}]}}"#)
+    t.equal("scalars ignore indent", renderWith(mustParse("3"), pretty(2)), "3")
+    t.end()
+}
+
+fn testSortedAndAscii(_ t: Suite) {
+    t.begin("sorted keys and ASCII output")
+    let value = mustParse(#"{"zeta":1,"alpha":{"b":2,"a":1},"Mid":3,"é":4,"":5}"#)
+    var sortedOptions = compact()
+    sortedOptions.sortKeys = true
+    t.equal("sorted", renderWith(value, sortedOptions), #"{"":5,"Mid":3,"alpha":{"a":1,"b":2},"zeta":1,"é":4}"#)
+    t.equal("canonical", renderWith(value, canonical()), #"{"":5,"Mid":3,"alpha":{"a":1,"b":2},"zeta":1,"\u00e9":4}"#)
+    t.equal("astral", quote("😀", true), #""\ud83d\ude00""#)
+    t.equal("astral kept", quote("😀", false), #""😀""#)
+    t.equal("controls", quote("\u{1}\u{1f}", false), #""\u0001\u001f""#)
+    t.equal("delete in ASCII", quote("\u{7f}", true), #""\u007f""#)
+    t.equal("quotes", quote("say \"hi\" \\ bye", false), #""say \"hi\" \\ bye""#)
+    t.end()
+}
+
+fn testRoundTrips(_ t: Suite) {
+    t.begin("round trips")
+    let documents: String[>..] = [
+        "null",
+        "[1,2.5,-3e-7,1e+300]",
+        #"{"a":[true,false,null],"b":{"c":"d"}}"#,
+        #"["\u0000","\n","😀","é","\\","\""]"#,
+        #"[{},[],"",0,{"":{"":[]}}]"#,
+        #"{"numbers":[0.1,0.2,0.30000000000000004,1.7976931348623157e+308,5e-324]}"#,
+    ]
+    for document in documents {
+        let value = mustParse(document)
+        t.check("compact " + document, same(mustParse(render(value)), value))
+        t.check("pretty " + document, same(mustParse(renderWith(value, pretty(3))), value))
+        t.check("canonical " + document, same(mustParse(renderWith(value, canonical())), value))
+    }
+
+    t.equal("shortest", render(mustParse("[0.1,0.2,0.30000000000000004]")), "[0.1,0.2,0.30000000000000004]")
+    t.end()
+}
+
+// ---- Queries --------------------------------------------------------------
+
+fn rfc6901() -> JsonValue {
+    return mustParse(#"{"foo": ["bar", "baz"], "": 0, "a/b": 1, "c%d": 2, "e^f": 3, "g|h": 4, "i\\j": 5, "k\"l": 6, " ": 7, "m~n": 8}"#)
+}
+
+fn testPointers(_ t: Suite) {
+    t.begin("JSON pointer (RFC 6901)")
+    let doc = rfc6901()
+    t.equal("whole", pointerOutcome(doc, ""), render(doc))
+    t.equal("/foo", pointerOutcome(doc, "/foo"), #"["bar","baz"]"#)
+    t.equal("/foo/0", pointerOutcome(doc, "/foo/0"), #""bar""#)
+    t.equal("/", pointerOutcome(doc, "/"), "0")
+    t.equal("/a~1b", pointerOutcome(doc, "/a~1b"), "1")
+    t.equal("/c%d", pointerOutcome(doc, "/c%d"), "2")
+    t.equal("/e^f", pointerOutcome(doc, "/e^f"), "3")
+    t.equal("/g|h", pointerOutcome(doc, "/g|h"), "4")
+    t.equal("/i\\j", pointerOutcome(doc, "/i\\j"), "5")
+    t.equal("/k\"l", pointerOutcome(doc, "/k\"l"), "6")
+    t.equal("/ ", pointerOutcome(doc, "/ "), "7")
+    t.equal("/m~0n", pointerOutcome(doc, "/m~0n"), "8")
+    t.equal("missing", pointerOutcome(doc, "/foo/2"), "error: '/foo/2' finds nothing at '/foo/2'")
+    t.equal("leading zero", pointerOutcome(doc, "/foo/01"), "error: '/foo/01' finds nothing at '/foo/01'")
+    t.equal("through a scalar", pointerOutcome(doc, "/foo/0/x"), "error: '/foo/0/x' finds nothing at '/foo/0/x'")
+    t.equal("no slash", pointerOutcome(doc, "foo"), "error: 'foo' is not a JSON pointer")
+    t.equal("bad tilde", pointerOutcome(doc, "/m~2n"), "error: '/m~2n' is not a JSON pointer")
+    t.equal("lone tilde", pointerOutcome(doc, "/m~"), "error: '/m~' is not a JSON pointer")
+    t.end()
+}
+
+fn testReplacing(_ t: Suite) {
+    t.begin("replacing by pointer")
+    let doc = mustParse(#"{"a":{"b":[1,2,3]},"c":true}"#)
+    t.equal("replace", replacedOutcome(doc, "/a/b/1", text("two")), #"{"a":{"b":[1,"two",3]},"c":true}"#)
+    t.equal("append", replacedOutcome(doc, "/a/b/-", integer(4)), #"{"a":{"b":[1,2,3,4]},"c":true}"#)
+    t.equal("add key", replacedOutcome(doc, "/a/d", null()), #"{"a":{"b":[1,2,3],"d":null},"c":true}"#)
+    t.equal("whole", replacedOutcome(doc, "", integer(1)), "1")
+    t.equal("missing parent", replacedOutcome(doc, "/x/y", integer(1)), "error: '/x/y' finds nothing at '/x'")
+    t.equal("past the end", replacedOutcome(doc, "/a/b/3", integer(1)), "error: '/a/b/3' finds nothing at '/a/b/3'")
+    t.equal("the original is unchanged", render(doc), #"{"a":{"b":[1,2,3]},"c":true}"#)
+    t.end()
+}
+
+fn testMergePatch(_ t: Suite) {
+    t.begin("merge patch (RFC 7386)")
+    let cases: String[>..] = [
+        #"{"a":"b"}"#, #"{"a":"c"}"#, #"{"a":"c"}"#,
+        #"{"a":"b"}"#, #"{"b":"c"}"#, #"{"a":"b","b":"c"}"#,
+        #"{"a":"b"}"#, #"{"a":null}"#, #"{}"#,
+        #"{"a":"b","b":"c"}"#, #"{"a":null}"#, #"{"b":"c"}"#,
+        #"{"a":["b"]}"#, #"{"a":"c"}"#, #"{"a":"c"}"#,
+        #"{"a":"c"}"#, #"{"a":["b"]}"#, #"{"a":["b"]}"#,
+        #"{"a":{"b":"c"}}"#, #"{"a":{"b":"d","c":null}}"#, #"{"a":{"b":"d"}}"#,
+        #"{"a":[{"b":"c"}]}"#, #"{"a":[1]}"#, #"{"a":[1]}"#,
+        #"["a","b"]"#, #"["c","d"]"#, #"["c","d"]"#,
+        #"{"a":"b"}"#, #"["c"]"#, #"["c"]"#,
+        #"{"a":"foo"}"#, "null", "null",
+        #"{"a":"foo"}"#, #""bar""#, #""bar""#,
+        #"{"e":null}"#, #"{"a":1}"#, #"{"e":null,"a":1}"#,
+        #"[1,2]"#, #"{"a":"b","c":null}"#, #"{"a":"b"}"#,
+        #"{}"#, #"{"a":{"bb":{"ccc":null}}}"#, #"{"a":{"bb":{}}}"#,
+    ]
+    var i = 0
+    while i + 2 < cases.count {
+        let merged = mergePatch(mustParse(cases[i]), mustParse(cases[i + 1]))
+        t.equal(cases[i] + " + " + cases[i + 1], render(merged), cases[i + 2])
+        i = i + 3
+    }
+
+    t.end()
+}
+
+fn testComparing(_ t: Suite) {
+    t.begin("comparing")
+    t.check("same objects in another order", same(mustParse(#"{"a":1,"b":[2]}"#), mustParse(#"{"b":[2],"a":1}"#)))
+    t.check("arrays keep their order", !same(mustParse("[1,2]"), mustParse("[2,1]")))
+    t.check("numbers by value", same(mustParse("1.0"), mustParse("1")))
+    t.check("kinds differ", !same(mustParse("0"), mustParse("false")))
+    t.check("missing member", !same(mustParse(#"{"a":1}"#), mustParse(#"{"a":1,"b":2}"#)))
+    t.check("null is null", same(null(), mustParse("null")))
+    t.equal("differences",
+        join(differences(mustParse(#"{"a":[1,2,3],"b":{"c":1},"d":"x"}"#), mustParse(#"{"a":[1,5],"b":{"c":1,"e/f":2},"d":3,"g":0}"#)), " "),
+        "/a/1 /a/2 /b/e~1f /d /g")
+    t.equal("no differences", join(differences(rfc6901(), rfc6901()), " "), "")
+    t.end()
+}
+
+// ---- Measuring and transforming -------------------------------------------
+
+fn testStatistics(_ t: Suite) {
+    t.begin("statistics")
+    let stats = measure(mustParse(#"{"a":[1,"two",null,true,{"b":"three!"}],"c":{}}"#))
+    t.equalInt("values", stats.values, 9)
+    t.equalInt("depth", stats.depth, 4)
+    t.equalInt("nulls", stats.nulls, 1)
+    t.equalInt("booleans", stats.booleans, 1)
+    t.equalInt("numbers", stats.numbers, 1)
+    t.equalInt("strings", stats.strings, 2)
+    t.equalInt("arrays", stats.arrays, 1)
+    t.equalInt("objects", stats.objects, 3)
+    t.equalInt("longest string", stats.longestString, 6)
+    t.end()
+}
+
+fn doubleNumbers(_ value: JsonValue) -> JsonValue {
+    if let n = asNumber(value) {
+        return number(n * 2.0)
+    }
+
+    return value
+}
+
+fn testTransforming(_ t: Suite) {
+    t.begin("transforming")
+    let doc = mustParse(#"{"a":1,"secret":2,"b":[3,{"secret":4,"c":5}]}"#)
+    t.equal("double", render(transform(doc, doubleNumbers)), #"{"a":2,"secret":4,"b":[6,{"secret":8,"c":10}]}"#)
+    t.equal("filter", render(filterKeys(doc, (key: String) => key != "secret")), #"{"a":1,"b":[3,{"c":5}]}"#)
+
+    var seen = 0
+    let counted = transform(doc, (v: JsonValue) => {
+        seen = seen + 1
+        return v
+    })
+
+    t.equalInt("visits every value", seen, 8)
+    t.check("unchanged", same(counted, doc))
+
+    t.equal("flatten", join(flatten(doc), "; "), "/a = 1; /secret = 2; /b/0 = 3; /b/1/secret = 4; /b/1/c = 5")
+    t.equal("flatten empties", join(flatten(mustParse(#"{"x":[],"y":{}}"#)), "; "), "/x = []; /y = {}")
+    t.end()
+}
+
+fn testBuilding(_ t: Suite) {
+    t.begin("building")
+    let built = object([
+        member("name", text("Sable")),
+        member("tags", array([text("fast"), text("safe")])),
+        member("stable", boolean(false)),
+        member("version", integer(2)),
+        member("ratio", number(0.5)),
+        member("parent", null())
+    ])
+    t.equal("rendered", render(built), #"{"name":"Sable","tags":["fast","safe"],"stable":false,"version":2,"ratio":0.5,"parent":null}"#)
+    t.equal("kind", kindOf(built), "object")
+    t.equalInt("count", countOf(built), 6)
+    t.equal("keys", join(keysOf(built), ","), "name,tags,stable,version,ratio,parent")
+    t.equal("field", asText(field(built, "name") ?? null()) ?? "?", "Sable")
+    t.check("no field", field(built, "nope") == none)
+    t.equal("element", asText(element(field(built, "tags") ?? null(), 1) ?? null()) ?? "?", "safe")
+    t.check("no element", element(field(built, "tags") ?? null(), 2) == none)
+    t.check("negative element", element(field(built, "tags") ?? null(), -1) == none)
+    t.end()
+}
+
+// ---- The pieces underneath -----------------------------------------------
+
+fn testText(_ t: Suite) {
+    t.begin("text utilities")
+    t.equal("hex", hex4(0) + " " + hex4(255) + " " + hex4(0xBEEF), "0000 00ff beef")
+    t.equalInt("hex value", (hexValue('7') ?? -1) + (hexValue('a') ?? -1) + (hexValue('F') ?? -1), 7 + 10 + 15)
+    t.check("not hex", hexValue('g') == none)
+    t.equalInt("less", compareText("abc", "abd"), -1)
+    t.equalInt("greater", compareText("b", "abc"), 1)
+    t.equalInt("prefix", compareText("ab", "abc"), -1)
+    t.equalInt("equal", compareText("é", "é"), 0)
+    t.equal("join", join(["a", "b", "c"], ", "), "a, b, c")
+    t.equal("join one", join(["a"], ", "), "a")
+    let nothing: String[>..] = []
+    t.equal("join none", join(nothing, ", "), "")
+    t.equal("repeat", repeated("ab", 3), "ababab")
+
+    var builder = newBuilder()
+    var i = 0
+    while i < 1000 {
+        builder.add("\(i % 10)")
+        i = i + 1
+    }
+
+    let long = builder.build()
+    t.equalInt("builder length", long.count, 1000)
+    t.equal("builder end", long.slice(from: 995, to: 1000), "56789")
+    t.end()
+}
+
+fn testSorting(_ t: Suite) {
+    t.begin("sorting")
+    let numbers: Int[>..] = [5, 3, 9, 1, 5, 7, 2, 8, 0, 6, 4]
+    let ascending = sorted(numbers, (a: Int, b: Int) => a < b)
+    var line = ""
+    for n in ascending {
+        line = line + "\(n)"
+    }
+
+    t.equal("ints", line, "01234556789")
+
+    let words: String[>..] = ["pear", "Apple", "fig", "apple", "banana"]
+    t.equal("strings", join(sorted(words, (a: String, b: String) => compareText(a, b) < 0), " "), "Apple apple banana fig pear")
+    t.equal("by length, stable", join(sorted(words, (a: String, b: String) => a.count < b.count), " "), "fig pear Apple apple banana")
+
+    let empty: Int[>..] = []
+    t.equalInt("empty", sorted(empty, (a: Int, b: Int) => a < b).count, 0)
+    t.end()
+}
+
+// ---- A larger document ----------------------------------------------------
+
+fn makeRecords(_ count: Int) -> JsonValue {
+    var records: JsonValue[>..] = []
+    var i = 0
+    while i < count {
+        records.append(object([
+            member("id", integer(i)),
+            member("name", text("record \(i)")),
+            member("score", number((i * 37 % 101) as F64 / 4.0)),
+            member("active", boolean(i % 3 == 0)),
+            member("tags", array([text("t\(i % 5)"), text("t\(i % 7)")]))
+        ]))
+        i = i + 1
+    }
+
+    return object([member("records", array(records)), member("count", integer(count))])
+}
+
+fn testLargeDocument(_ t: Suite) {
+    t.begin("a larger document")
+    let doc = makeRecords(300)
+    let compactText = render(doc)
+    let prettyText = renderWith(doc, pretty(2))
+    let back = mustParse(prettyText)
+    t.check("pretty round trip", same(back, doc))
+    t.check("compact round trip", same(mustParse(compactText), doc))
+    t.equal("same compact text", render(back), compactText)
+
+    let stats = measure(doc)
+    t.equalInt("values", stats.values, 3 + 300 * 8)
+    t.equalInt("depth", stats.depth, 5)
+
+    var active = 0
+    var total = 0.0
+    for record in itemsOf(field(doc, "records") ?? null()) {
+        if asBool(field(record, "active") ?? null()) ?? false {
+            active = active + 1
+        }
+
+        total = total + (asNumber(field(record, "score") ?? null()) ?? 0.0)
+    }
+
+    t.equalInt("active", active, 100)
+    t.equal("score total", formatNumber(total), "3742")
+    t.equal("pointer", pointerOutcome(doc, "/records/123/tags/1"), #""t4""#)
+    t.end()
+}
+
+@main
+fn main() -> Int {
+    let t = Suite()
+    testLiterals(t)
+    testNumbers(t)
+    testInvalidNumbers(t)
+    testStrings(t)
+    testArrays(t)
+    testObjects(t)
+    testPositions(t)
+    testOptions(t)
+    testDeepNesting(t)
+    testPretty(t)
+    testSortedAndAscii(t)
+    testRoundTrips(t)
+    testPointers(t)
+    testReplacing(t)
+    testMergePatch(t)
+    testComparing(t)
+    testStatistics(t)
+    testTransforming(t)
+    testBuilding(t)
+    testText(t)
+    testSorting(t)
+    testLargeDocument(t)
+    return t.summary()
+}

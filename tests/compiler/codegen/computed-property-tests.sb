@@ -1,0 +1,275 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//=== program-1
+// getters-are-read-every-way, any-error-reaches-errors-requirements: a function each, run in turn.
+module Test
+// getters-are-read-every-way
+protocol Named {
+    var name: String { get }
+    fn label() -> String {
+        return "plain " + name
+    }
+}
+
+struct Rect {
+    var w: Int
+    var h: Int
+    var area: Int { get => w * h }
+}
+
+class Counter {
+    var count: Int
+    init(_ count: Int) {
+        self.count = count
+    }
+    var doubled: Int {
+        get {
+            return count * 2
+        }
+    }
+}
+
+struct Box<T> {
+    var items: T[>..]
+    var summary: String { get => "box of \(items.count)" }
+}
+
+struct Circle: Named {
+    var name: String { get => "circle" }
+    fn label() -> String { return "round " + name }
+}
+
+struct Square: Named {
+    var name: String { get => "square" }
+}
+
+fn gettersAreReadEveryWay() {
+    print(Rect { w: 2, h: 3 }.area)
+    print(Counter(6).doubled)
+    print(Box<Int> { items: [1, 2, 3] }.summary)
+    let named: (any Named)[>..] = [Circle {}, Square {}]
+    for n in named {
+        print(n.name + ": " + n.label())
+    }
+}
+
+// any-error-reaches-errors-requirements
+union Boom: Error {
+    Bang
+    Fizzle(Int)
+}
+
+struct Context: Error {
+    var cause: any Error
+    var doing: String
+    var source: (any Error)? => cause
+    fn description() -> String { return "while \(doing)" }
+}
+
+union NotAnError { Odd(Int) }
+
+fn fail(_ error: Boom) throws { throw error }
+
+fn failWithContext() throws {
+    do {
+        try fail(.Fizzle(2))
+    } catch {
+        throw Context(cause: error, doing: "fizzling")
+    }
+}
+
+fn failWithAnything() throws { throw NotAnError.Odd(3) }
+
+fn told<E: Error>(_ error: E) -> String { return error.description() }
+
+fn anyErrorReachesErrorsRequirements() {
+    do {
+        try failWithContext()
+    } catch {
+        print(error.description())
+        print(error.source?.description() ?? "")
+        print(error.source?.source == none)
+        print(error.debugDescription())
+    }
+    do {
+        try fail(.Bang)
+    } catch {
+        let debug: any Debug = error
+        print(debug.debugDescription())
+    }
+    do {
+        try failWithAnything()
+    } catch {
+        print("\(error.description()) \(error.source == none)")
+    }
+    print(told(Boom.Bang) + " " + told(Context(cause: Boom.Bang, doing: "testing")))
+}
+
+@main
+fn main() {
+    gettersAreReadEveryWay()
+    anyErrorReachesErrorsRequirements()
+}
+//=== a-default-getter-is-read-through-an-existential
+module Test
+// a-default-getter-is-read-through-an-existential
+protocol Shape {
+    var area: Int { get }
+    var summary: String { get => "\(Reflect.typeName(self)) of \(area)" }
+}
+
+struct Square: Shape {
+    var side: Int
+    var area: Int { get => side * side }
+    var summary: String { get => "Square of \(side): \(area)" }
+}
+
+struct Circle: Shape {
+    var area: Int { get => 3 }
+}
+
+fn aDefaultGetterIsReadThroughAnExistential() {
+    let shapes: (any Shape)[>..] = [Square { side: 2 }, Circle {}]
+    print(shapes[0].summary)
+    print(shapes[1].summary == "Circle of 3" ? "round" : shapes[1].summary)
+}
+
+@main
+fn main() {
+    aDefaultGetterIsReadThroughAnExistential()
+}
+//=== a-witness-of-an-existential-made-here-is-called-directly
+module Test
+protocol Shape {
+    fn area() -> F64
+    fn name() -> String
+}
+
+struct Circle: Shape {
+    var r: F64
+    fn area() -> F64 { return 3.0 * r * r }
+    fn name() -> String { return "circle" }
+}
+
+fn describe(_ r: F64) -> F64 {
+    let s: any Shape = Circle { r: r }
+    return s.area() + F64(s.name().count)
+}
+@main
+fn main() {
+    var total = 0.0
+    var i = 0
+    while i < 10 {
+        total = total + describe(F64(i))
+        i = i + 1
+    }
+    print(total)
+}
+//=== an-error-is-asked-what-it-is
+module P
+
+struct Plain: Error { }
+
+union Coded: Error {
+    Code(n: Int)
+}
+
+fn ask(_ body: () throws -> Void) {
+    do {
+        try body()
+    } catch {
+        print("\(error is Plain) \(error is Coded)")
+    }
+}
+
+@main
+fn main() {
+    ask { throw Plain { } }
+    ask { throw Coded.Code(n: 3) }
+}
+//=== a-do-catches-what-is-thrown-before-a-closure
+module P
+
+struct Early: Error { }
+
+struct Late: Error { }
+
+fn early() throws(Early) { throw Early { } }
+
+fn late(_ body: () -> Void) throws(Late) {
+    body()
+    throw Late { }
+}
+
+@main
+fn main() {
+    do {
+        try early()
+        try late { print("late") }
+    } catch {
+        print("caught \(error)")
+    }
+}
+//=== an-opened-function-sorts-its-integers-specialised
+//@ env: SABLE_GENERICS=specialised
+module Test
+protocol Named {
+    fn name() -> String
+}
+
+struct Label: Named {
+    var text: String
+    fn name() -> String => text
+}
+
+fn fill<T: Named>(_ value: T, _ into: inout Int[>..], _ round: Int) {
+    into.removeAll(keepingCapacity: true)
+    into.append(round % 7)
+    into.append(value.name().count)
+    into.append(round % 3)
+    into.sortUnstable()
+    into.sort()
+}
+@main
+fn main() {
+    let held: any Named = Label(text: "four")
+    var into: Int[>..] = []
+    var total = 0
+    for round in 0..<1000 {
+        fill(held, &into, round)
+        total = total + into[0] * 100 + into[1] * 10 + into[2]
+    }
+    print(total)
+}
+//=== an-opened-function-sorts-its-integers-unspecialised
+//@ env: SABLE_GENERICS=unspecialised
+module Test
+protocol Named {
+    fn name() -> String
+}
+
+struct Label: Named {
+    var text: String
+    fn name() -> String => text
+}
+
+fn fill<T: Named>(_ value: T, _ into: inout Int[>..], _ round: Int) {
+    into.removeAll(keepingCapacity: true)
+    into.append(round % 7)
+    into.append(value.name().count)
+    into.append(round % 3)
+    into.sortUnstable()
+    into.sort()
+}
+@main
+fn main() {
+    let held: any Named = Label(text: "four")
+    var into: Int[>..] = []
+    var total = 0
+    for round in 0..<1000 {
+        fill(held, &into, round)
+        total = total + into[0] * 100 + into[1] * 10 + into[2]
+    }
+    print(total)
+}

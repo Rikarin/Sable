@@ -56,16 +56,24 @@ internal sealed class ShadowedLocalLint : Lint {
 
     /// <summary>
     ///     Where a local can be named: the rest of its block for a <c>let</c>
-    ///     or <c>var</c>, the loop's body for a loop variable. Null for a
-    ///     binding of a condition or a pattern, whose reach is not a block of
-    ///     its own here.
+    ///     or <c>var</c>, the loop's body for a loop variable, a name of a
+    ///     <c>for (a, b) in</c> loop's pattern among them. Null for a binding
+    ///     of a condition or a pattern, whose reach is not a block of its own
+    ///     here.
     /// </summary>
     static SyntaxNode? ScopeOf(LocalSymbol local, LocalOrigin origin) =>
         origin switch {
+            LocalOrigin.Destructuring when LoopOf(local.DeclaringSyntax[0]) is { } loop => loop.Body,
             LocalOrigin.Declaration or LocalOrigin.Destructuring => BlockOf(local.DeclaringSyntax[0]),
             LocalOrigin.Loop => BodyFacts.AncestorsAndSelf(local.DeclaringSyntax[0]).OfType<ForStatementSyntax>().FirstOrDefault()?.Body,
             _ => null,
         };
+
+    /// <summary>The <c>for</c> loop whose pattern a name is declared in: <c>for (a, b) in</c> takes its element apart for each turn.</summary>
+    static ForStatementSyntax? LoopOf(SyntaxNode node) =>
+        BodyFacts.AncestorsAndSelf(node).OfType<ForStatementSyntax>().FirstOrDefault() is { } loop && loop.Pattern.Span.Contains(node.Span.Start)
+            ? loop
+            : null;
 }
 
 /// <summary><c>self_assignment</c>: <c>x = x</c>, which changes nothing.</summary>

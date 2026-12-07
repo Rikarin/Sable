@@ -74,6 +74,42 @@ public sealed class MoreLintTests {
         Assert.Empty(Messages(source, ErrorCode.LNT_ShadowedLocal));
     }
 
+    /// <summary>
+    ///     The names a <c>for (a, b) in</c> loop takes its element apart into
+    ///     are the loop's, as a single loop variable is: a later sibling may
+    ///     use them again, and one in the loop's body hides them.
+    /// </summary>
+    [Fact]
+    public void ALoopsPatternNamesEndWithTheLoop() {
+        const string source = """
+            module M
+            fn f(_ pairs: (Int, Int)[:]) -> Int {
+                var total = 0
+                for (a, b) in pairs {
+                    total += a + b
+                }
+                for x in [1] {
+                    let a = x
+                    total += a
+                }
+                if total > 0 {
+                    for (b, _) in pairs {
+                        total += b
+                    }
+                }
+                for (k, v) in pairs {
+                    if k > 0 {
+                        let v = k
+                        total += v
+                    }
+                }
+                return total
+            }
+            """;
+        var found = Messages(source, ErrorCode.LNT_ShadowedLocal);
+        Assert.StartsWith("'v' hides the local of that name declared on line 16", Assert.Single(found), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AssigningAPlaceItsOwnValue() {
         const string source = """

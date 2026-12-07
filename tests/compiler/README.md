@@ -88,7 +88,11 @@ A file's directives are its first lines, before anything else, a comment
 included. A file of one case is run as it is (its comments too), named after
 the file. A file of several has a `//=== <name>` line before each; the directives above the first apply
 to every case, and directives just after a case's line apply to it alone
-(they replace the file's, except `check` and `env`, which add to them).
+(they replace the file's, except `check`, `env` and `requires`, which add to
+them); a `//@` line after a case's comment is refused, not read. The
+file's `agree:` is for the cases that keep its `run:`: a case
+with a `run:` of its own has the `agree:` it gives, if any, and `//@ agree:`
+with nothing after it takes the file's away.
 
 ```sable
 //@ run: dump tree
@@ -117,22 +121,24 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 
 | Directive | Meaning |
 | --- | --- |
-| `//@ run: <arguments>` | the `sable` command line (required). `{file}` is the case's main file, appended when not written, the case has no `sable.toml`, `package.sb` or `workspace.sb` (a package's command runs on the package in its directory) and no argument names a directory (`run: check .` checks a case's files as one program, `run: check {root}/tests/corpus` a directory of the repository); `{case}` the case's directory, `{root}` the repository's. Split as a POSIX shell splits it. |
+| `//@ run: <arguments>` | the `sable` command line (required, but for `steps`). `{file}` is the case's main file, appended when not written, the case has no `sable.toml`, `package.sb` or `workspace.sb` (a package's command runs on the package in its directory), no argument names a directory (`run: check .` checks a case's files as one program, `run: check {root}/tests/corpus` a directory of the repository) and there is no `no-file`; `{case}` the case's directory, `{root}` the repository's. Split as a POSIX shell splits it. |
+| `//@ no-file` | nothing is appended to the command line: `run: --version`, `run: completions bash`, a package's `run: build` in the case's directory. The main file is still written |
 | `//@ agree: <arguments>` | a second command line, run on its own copy of the case, that must give the same output, standard error and exit status as `run:` (the interpreter beside the native program: `run: run`, `agree: interpret`) |
+| `//@ steps [<path>]` | the case is a script of commands run in turn on one directory (below), rather than one `run:`; the script is that file of the case, or the main text, which is then no file of the case's |
 | `//@ view: <view>` | what of standard output is compared (below; default `stdout`) |
-| `//@ stderr: none` or `grep <regex>` | what of standard error is compared: nothing, or what the `grep` view keeps of it (timings, a list that grows with the library) |
+| `//@ stderr: none` or `grep [-o] <regex>` | what of standard error is compared: nothing, or what the `grep` or `grep -o` view keeps of it (timings, a list that grows with the library) |
 | `//@ check: <check>...` | properties checked besides the output (below) |
 | `//@ stdin` | the main file is given on standard input rather than as an argument (`run: fmt -`) |
 | `//@ stdin: <path>` | that file of the case is given on standard input |
 | `//@ stdin: lsp [<path>]` | the case is an editor's session with a language server (`run: lsp`): the runner plays the client, a line of the session at a time (below). The session is that file of the case, or the main text, which is then no file of the case's |
 | `//@ env: NAME=value...` | variables for the command |
-| `//@ files: <glob>...` | the case runs on each repository file the globs match (from the root, `**` for any depth; `.git`, `bin`, `obj`, `target` left out), a case each named by its path, rather than on its own text; the command's directory is the root. A Markdown file gives each of its ```` ```sable ```` blocks, a case each named `<path>#<n>` |
+| `//@ files: <glob>...` | the case runs on each repository file the globs match (from the root, `**` for any depth; `.git`, `bin`, `obj`, `target` left out), a case each named by its path (after `<case>/` in a file of several cases, so two cases may run on the same files), rather than on its own text; the command's directory is the root, the file named by its path. A Markdown file gives each of its ```` ```sable ```` blocks, a case each named `<path>#<n>`, written as `<path>#<n>.sb` in a directory of its own, the command's |
 | `//@ files: ... !<glob>` | leaves out the files the glob matches |
-| `//@ cuts: <n>` | with `files:`, each file also cut short at 1/n .. (n-1)/n of its length (in characters), a case each named `<path>@k/n`, as an editor sees a file being typed |
-| `//@ batch: <n>` | n cases to one run of the command, which must head each file's output with `=== <file>` as `sable dump` does, or write each file in place (`view: file`); the checks and the output are still each case's. With `files:`, n files to a run; otherwise the cases of the test file with one file, no `stdin` and the same directives, each written as `<n>.sb` in the run's directory. Standard error and the exit status are the whole run's, so a batch suits cases whose command does not fail. |
+| `//@ cuts: <n>` | with `files:`, each file also cut short at 1/n .. (n-1)/n of its length (in characters), a case each named `<path>@k/n`, as an editor sees a file being typed, written as `<path>@k-n.sb` in a directory of its own |
+| `//@ batch: <n>` | n cases to one run of the command, which must head each file's output with `=== <file>` as `sable dump` does, or write each file in place (`view: file`); the checks and the output are still each case's. With `files:`, n files to a run; otherwise the cases of the test file with one file, no `stdin` and the same directives. Each file is written in the run's directory at the path it has when run alone (`<name>.sb`, a repository file's path), so a case's output is the same whatever the batch's size or `--filter`. Standard error and the exit status are the whole run's, so a batch suits cases whose command does not fail. |
 | `//@ no-final-newline` | the case's main file without its last newline |
 | `//@ timeout: <seconds>` | default 300 |
-| `//@ source: <case>` | the case runs on that earlier case's files, its own text being empty: a second command on one program (`dump sil` and `interpret`); the main file is still `<name>.sb` |
+| `//@ source: <case>` | the case runs on that earlier case's files, its own text being empty but for comments: a second command on one program (`dump sil` and `interpret`); the main file is still `<name>.sb` |
 | `//@ requires: <need>...` | skipped, with the need named, on a machine that lacks one: a program on `PATH` (`gdb`, `wasmtime`), `os:linux\|macos\|windows`, `arch:x64\|arm64`, or `env:NAME` (a variable set) |
 | `//@ skip: <reason>` | not run, and counted as skipped with the reason. What a runner may lack is a skip that says so, not a silent pass. |
 | `//@ nightly: <reason>` | too long for every push: left out with `--nightly skip` (CI's shards), run alone with `--nightly only` (the nightly workflow); run like any other case by default (below) |
@@ -184,14 +190,27 @@ Views:
   section alone (`after=lowering`: the SIL as lowered, before any pass).
   Lowering keeps what the entry point reaches, so a function to look at is
   one `main` calls.
-- `grep <regex>`: each distinct text the (Python) regular expression
-  matches, a line each, in the order first found, the rest of the view
-  being the expression, spaces and all: for `--emit llvm-ir` or `dump sil`,
-  whether the instruction a case is about is there, rather than the whole
-  dump, which changes with every change to the library or the registers.
+- `grep <regex>`: the lines of standard output, then those of standard
+  error, that the regular expression (Python's, searched for in each line,
+  the rest of the line after `grep`) matches; standard error is not shown
+  apart. For a part of a long output: `view: grep ^define|call @sable_retain`
+  over `dump ir`, `view: grep allocations` over a program run with
+  `SABLE_STATS=1`. Lines are kept in order, a line once.
+- `grep -o <regex>`: each distinct text the regular expression matches in
+  standard output, a line each, in the order first found (the expression's
+  words joined by single spaces: write ` {2}` for two): for `--emit
+  llvm-ir` or `dump sil`, whether the instruction a case is about is there,
+  without the registers around it. Standard error is shown apart, as
+  `stderr:` says.
 - `none`: nothing is compared; the checks are the test.
 - `claims`: the `//!` claims of the case's files are compared with the
   diagnostics it reported (below).
+
+`sable dump sil` and `dump ir` take `--function <name>` (repeatable): only
+that function of the program, `sil @<name>` or its `define`, to its closing
+brace, with `--each-pass` under each pass's line; a name of no function
+exits 1. It is `view: sil <name>` done by the compiler, and the IR's only
+such filter.
 
 Checks:
 
@@ -255,6 +274,45 @@ written `{case}`, `{root}`, `{temp}`, and their URIs `{case-uri}`,
 `{root-uri}`, `{temp-uri}`; on Windows, a string that named one has its
 `\` written `/`. The server's log, with its timings and its count of
 compilations, is not compared, but for what `log` takes.
+
+### Steps
+
+With `steps`, a case is several commands on one directory: a build, a file
+changed, a second build; `git init` and a commit before a build that reads
+them; `sable cache warm` before a build. The case's files are written, then
+the script's lines run in turn, each one of these (a line starting `//` is
+a comment):
+
+| Line | Meaning |
+| --- | --- |
+| `sable <arguments>` | the `sable` under test, as `run:` gives it (no file appended) |
+| `$ <program> <arguments>` | another program: one on `PATH` (`git`), or with a `/` in its name, one in the current directory (a binary a build made, `target/dev/app`, with `.exe` on Windows) |
+| `... \| <view>` | after a command: its output through that view (`\| grep unit\(s\) compiled`); without it, through the case's `view:`. `\| -` shows nothing of it but an exit status not 0 |
+| `cd <path>` | the following commands run in that directory of the case's |
+| `env NAME=value...` | variables for the following commands, besides the case's `env:` |
+| `write <path> "<text>"` | a file of the case's directory written (the text as JSON writes a string, `{case}` and `{root}` substituted in it) |
+| `copy <from> <to>` | a file (or a directory, with what is in it) copied in the case's directory: a second version of a file, kept as a file of the case (`//--- edits/main.sb`), or one of the repository's (`{root}/...`) |
+| `delete <path>` | a file or a directory of the case's deleted |
+
+`{case}`, `{root}` and (when the script is a file of the case) `{file}` are
+substituted in each line. A command's standard input is empty. The output compared is each command's: a line
+`//--- <the step's line>`, then its output through its view, then its
+standard error and exit status as a case's are written. The commands share
+the case's `timeout:`. A case of `steps` has no `run:`, `agree:`, `check:`,
+`batch:`, `stdin` or `files:`.
+
+```sable
+//=== an-edit-recompiles-one-unit
+//@ steps
+//@ env: SABLE_HOME={case}/home
+sable build --timings | grep unit\(s\) compiled
+$ target/dev/app
+copy edits/lib.sb lib/src/lib.sb
+sable build --timings | grep unit\(s\) compiled
+$ target/dev/app
+//--- sable.toml
+...
+```
 
 ### Claims
 

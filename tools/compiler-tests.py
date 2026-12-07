@@ -60,7 +60,7 @@ CASE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 DIRECTIVE = re.compile(r"^\s*//@\s*([a-z-]+)\s*(?::\s*(.*?))?\s*$")
 CLAIM = re.compile(r"//!\s*([A-Z]\d{4})(?:\s+([^/\n]*))?")
 KNOWN = {"no-final-newline", "run", "agree", "view", "check", "stdin", "env", "files", "cuts", "batch", "skip", "requires", "timeout", "source",
-         "nightly", "stderr"}
+         "nightly", "stderr", "no-file", "steps"}
 WEIGHTS = os.path.join(ROOT, "tools", "ci", "compiler-test-weights.txt")
 RECORDED = re.compile(r"^\s*(\d+(?:\.\d*)?)s?\s+(\S+)\s*$")
 
@@ -76,6 +76,7 @@ class Case:
         self.files = files            # [(relative path, text)], the main file first
         self.text = text              # for 'files:', the text it runs on
         self.repository_file = repository_file  # ...and the repository file that is, if one
+        self.file_name = name         # for 'files:', the name without its case's
 
     @property
     def id(self):
@@ -148,10 +149,29 @@ def read_test(test):
             if not CASE_NAME.match(name) or name in seen:
                 raise BadTest(f"line {start + 1}: bad or repeated case name '{name}'")
             seen.add(name)
+            given = {}
+            body = read_directives(lines, start + 1, given)
+            for line in lines[body:starts[n + 1] if n + 1 < len(starts) else len(lines)]:
+                if not line.startswith("//"):
+                    break
+                if DIRECTIVE.match(line):
+                    raise BadTest(f"{name}: a '//@' line after a comment is not read; directives come first")
             own = {k: (list(v) if isinstance(v, list) else v) for k, v in header.items()}
-            body = read_directives(lines, start + 1, own)
+            if "run" in given and "agree" not in given:
+                # The file's 'agree:' is for the cases that run its 'run:'.
+                own.pop("agree", None)
+            if "steps" in given:
+                # A script of its own: the file's command is not its.
+                for key in ("run", "agree", "batch", "check", "stdin"):
+                    own.pop(key, None)
+            for key, value in given.items():
+                own[key] = own.get(key, []) + value if isinstance(value, list) else value
             end = starts[n + 1] if n + 1 < len(starts) else len(lines)
             cases.append(Case(test, name, own, split_files(name, lines[body:end])))
+    for case in cases:
+        if not case.directives.get("agree", "x").strip():
+            # 'agree:' with nothing after it: the file's is not this case's.
+            case.directives.pop("agree")
 
     by_name = {case.name: case for case in cases}
     for case in cases:
@@ -160,11 +180,16 @@ def read_test(test):
             other = by_name.get(case.directives["source"])
             if other is None or other is case or "source" in other.directives:
                 raise BadTest(f"{case.name}: 'source:' names no earlier case of its own text")
-            if any(text.strip() for _, text in case.files):
-                raise BadTest(f"{case.name}: a case with 'source:' has no text of its own")
+            if any(line.strip() and not line.lstrip().startswith("//") for _, text in case.files for line in text.split("\n")):
+                raise BadTest(f"{case.name}: a case with 'source:' has no text of its own, but comments")
             case.files = [(f"{case.name}.sb", other.files[0][1])] + other.files[1:]
     for case in cases:
-        if "run" not in case.directives:
+        d = case.directives
+        if "steps" in d:
+            if "run" in d or "agree" in d or "check" in d or "batch" in d or "stdin" in d or "files" in d:
+                raise BadTest(f"{case.name}: a case of 'steps' has no 'run:', 'agree:', 'check:', 'batch:', 'stdin' or 'files:'")
+            continue
+        if "run" not in d:
             raise BadTest(f"{case.name}: no '//@ run:' directive")
         if "no-final-newline" in case.directives:
             # The newline before the next case's line is not the case's.
@@ -173,11 +198,14 @@ def read_test(test):
 
     expanded = []
     for case in cases:
-        expanded.extend(files_cases(test, case) if "files" in case.directives else [case])
+        # In a file of several cases, a 'files:' case's names start with its
+        # own: two cases may run on the same files.
+        prefix = case.name + "/" if starts else ""
+        expanded.extend(files_cases(test, case, prefix) if "files" in case.directives else [case])
     return expanded
 
 
-def files_cases(test, case):
+def files_cases(test, case, prefix=""):
     """A `files:` case as a case for each file it matches (and each prefix of it, with `cuts:`)."""
     d = case.directives
     matched = set()
@@ -202,6 +230,9 @@ def files_cases(test, case):
             at = len(each.text) * k // cuts
             if 0 < at < len(each.text):
                 cases.append(Case(test, f"{each.name}@{k}/{cuts}", d, [], text=each.text[:at]))
+    for each in cases:
+        each.file_name = each.name
+        each.name = prefix + each.name
     return cases
 
 
@@ -276,24 +307,25 @@ def run_unit(unit, sable, keep):
     slash = directory.replace("\\", "/")
     try:
         inputs = []  # (case, the path given, its text)
-        if len(unit) > 1:
-            # A batch: each file written out under a short name, so that
-            # thousands fit on a command line.
+        if "steps" in d:
+            return [run_steps(first, sable, directory)]
+        if len(unit) > 1 or (first.text is not None and not first.repository_file):
+            # A batch, a file cut short or a Markdown block: each file written
+            # out under its case's name, relative to the directory, so that
+            # thousands fit on a command line, and a case's output is the
+            # same whatever else is run with it.
             cwd = directory
-            for n, case in enumerate(unit):
+            for case in unit:
                 text = case.text if case.text is not None else case.files[0][1]
-                with open(os.path.join(directory, f"{n}.sb"), "w", encoding="utf-8", newline="") as f:
+                path = case_path(case)
+                full = os.path.join(directory, *path.split("/"))
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8", newline="") as f:
                     f.write(text)
-                inputs.append((case, f"{n}.sb", text))
+                inputs.append((case, path, text))
         elif first.text is not None:
             cwd = ROOT
-            for n, case in enumerate(unit):
-                if case.repository_file:
-                    inputs.append((case, case.repository_file, case.text))
-                else:
-                    with open(os.path.join(directory, f"{n}.sb"), "w", encoding="utf-8", newline="") as f:
-                        f.write(case.text)
-                    inputs.append((case, f"{slash}/{n}.sb", case.text))
+            inputs.append((first, first.repository_file, first.text))
         else:
             cwd = directory
             # An editor's session ('stdin: lsp') is no file of the case's.
@@ -326,7 +358,7 @@ def run_unit(unit, sable, keep):
             stdin = text.encode("utf-8")
         elif len(unit) > 1:
             arguments += [path for _, path, _ in inputs]
-        elif not any("{file}" in a for a in written) and not any(os.path.isdir(os.path.join(cwd, a)) for a in arguments[1:]) \
+        elif "no-file" not in d and not any("{file}" in a for a in written) and not any(os.path.isdir(os.path.join(cwd, a)) for a in arguments[1:]) \
                 and not any(p in PACKAGE_MANIFESTS for p, _ in first.files):
             # An argument that names a directory stands in place of the main
             # file: '.' the case's, with all its files ('run: check .'), or
@@ -359,12 +391,7 @@ def run_unit(unit, sable, keep):
             return [Result(c, failure=f"timed out after {timeout:g}s") for c in unit]
 
         def clean(data):
-            text = data.replace("\r\n", "\n")
-            for path in (directory, os.path.realpath(directory)):
-                text = text.replace(path, "{case}").replace(path.replace("\\", "/"), "{case}")
-            text = text.replace(ROOT, "{root}").replace(ROOT.replace("\\", "/"), "{root}")
-            # A path under them as Windows writes it, with '\': as the others do.
-            return SEPARATED.sub(lambda m: m.group(1) + m.group(2).replace("\\", "/"), text)
+            return cleaned(data, directory)
 
         out = stdout.decode("utf-8", errors="replace")
         err = clean(stderr.decode("utf-8", errors="replace"))
@@ -377,9 +404,10 @@ def run_unit(unit, sable, keep):
             # the checks run once for the whole batch too.
             context.after = {path: read_text(os.path.join(cwd, path)) for path in paths}
             if "same-tree" in checks:
-                os.makedirs(os.path.join(directory, "before"), exist_ok=True)
                 for _, path, text in inputs:
-                    with open(os.path.join(directory, "before", path), "w", encoding="utf-8", newline="") as f:
+                    before = os.path.join(directory, "before", *path.split("/"))
+                    os.makedirs(os.path.dirname(before), exist_ok=True)
+                    with open(before, "w", encoding="utf-8", newline="") as f:
                         f.write(text)
                 befores = ["before/" + path for path in paths]
                 dumped = again(sable, ["dump", "tree", *befores], directory, env, None)
@@ -399,6 +427,198 @@ def run_unit(unit, sable, keep):
             print(f"kept {first.id}: {directory}", file=sys.stderr)
         else:
             shutil.rmtree(directory, ignore_errors=True)
+
+
+def cleaned(data, directory):
+    """What a command printed, with '\n' for newlines and the case's
+    directory and the repository named `{case}` and `{root}`."""
+    text = data.replace("\r\n", "\n")
+    for path in (directory, os.path.realpath(directory)):
+        text = text.replace(path, "{case}").replace(path.replace("\\", "/"), "{case}")
+    text = text.replace(ROOT, "{root}").replace(ROOT.replace("\\", "/"), "{root}")
+    # A path under them as Windows writes it, with '\': as the others do.
+    return SEPARATED.sub(lambda m: m.group(1) + m.group(2).replace("\\", "/"), text)
+
+
+def case_path(case):
+    """The path a case's main file is written at in its directory: `<name>.sb`;
+    a repository file's path; a Markdown block's or a cut file's name, with
+    `@k-n` for `@k/n`, and `.sb`."""
+    if case.text is None:
+        return case.files[0][0]
+    if case.repository_file:
+        return case.repository_file
+    name = re.sub(r"@(\d+)/(\d+)$", r"@\1-\2", case.file_name)
+    return name if name.endswith(".sb") else name + ".sb"
+
+
+def outside_quotes(text, needle):
+    """Where the last `needle` outside quotes ('...' or "...") is in the text, or -1."""
+    found, quote, i = -1, None, 0
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif text.startswith(needle, i):
+            found = i
+        i += 1
+    return found
+
+
+def run_steps(case, sable, directory):
+    """A case of `steps`: its script's commands run in turn in the case's
+    directory, each command's output headed by its line."""
+    d = case.directives
+    source = d["steps"].strip()
+    files = case.files if source else case.files[1:]
+    for path, text in files:
+        full = os.path.join(directory, *path.split("/"))
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+    script = dict(case.files).get(source) if source else case.files[0][1]
+    if script is None:
+        raise BadTest(f"{case.name}: 'steps: {source}' names no file of the case")
+    slash = directory.replace("\\", "/")
+    main = case.files[0][0] if source else None
+
+    def substitute(text):
+        if main is not None:
+            text = text.replace("{file}", main)
+        return text.replace("{case}", slash).replace("{root}", ROOT.replace("\\", "/"))
+
+    def path(relative):
+        given = substitute(relative)
+        # '{root}/...' is the repository's; anything else the case's.
+        return os.path.normpath(given) if os.path.isabs(given) else os.path.join(directory, *given.split("/"))
+
+    env = dict(os.environ)
+    env["NO_COLOR"] = "1"
+    for pair in d.get("env", []):
+        key, _, value = pair.partition("=")
+        env[key] = substitute(value)
+    cwd = directory
+    timeout = float(d.get("timeout") or 300)
+    deadline = time.monotonic() + timeout
+    out = []
+    for line in script.splitlines():
+        text = line.strip()
+        if not text or text.startswith("//"):
+            continue
+        word, _, rest = text.partition(" ")
+        rest = rest.strip()
+        if word == "cd":
+            cwd = path(rest)
+            if not os.path.isdir(cwd):
+                raise BadTest(f"{case.name}: 'cd {rest}': no such directory of the case")
+        elif word == "env":
+            for pair in shlex.split(rest):
+                key, _, value = pair.partition("=")
+                env[key] = substitute(value)
+        elif word == "write":
+            name, _, content = rest.partition(" ")
+            os.makedirs(os.path.dirname(path(name)), exist_ok=True)
+            with open(path(name), "w", encoding="utf-8", newline="") as f:
+                f.write(substitute(json.loads(content)))
+        elif word == "delete":
+            target = path(rest)
+            if os.path.isdir(target):
+                # A repository's objects are read-only on Windows.
+                def writable(function, name, _):
+                    os.chmod(name, 0o700)
+                    function(name)
+                shutil.rmtree(target, onerror=writable)
+            else:
+                os.remove(target)
+        elif word == "copy":
+            source_path, target = (path(p) for p in shlex.split(rest))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if os.path.isdir(source_path):
+                shutil.copytree(source_path, target, dirs_exist_ok=True)
+            else:
+                shutil.copyfile(source_path, target)
+        elif word in ("sable", "$"):
+            bar = outside_quotes(rest, " | ")
+            command, view = (rest[:bar], rest[bar + 3:].strip()) if bar >= 0 else (rest, d.get("view", "stdout"))
+            arguments = [substitute(a) for a in shlex.split(command)]
+            if word == "sable":
+                program = sable + arguments
+            else:
+                if not arguments:
+                    raise BadTest(f"{case.name}: '$' names no program")
+                found = arguments[0]
+                if "/" in found or found.startswith("."):
+                    found = os.path.join(cwd, *found.split("/"))
+                    if os.name == "nt" and not os.path.exists(found) and os.path.exists(found + ".exe"):
+                        found += ".exe"
+                else:
+                    found = shutil.which(found) or found
+                program = [found] + arguments[1:]
+            left = deadline - time.monotonic()
+            try:
+                completed = subprocess.run(program, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           timeout=max(left, 1))
+            except subprocess.TimeoutExpired:
+                return Result(case, failure=f"timed out after {timeout:g}s in '{text}'")
+            except OSError as e:
+                return Result(case, failure=f"'{text}': {e}")
+            stdout = cleaned(completed.stdout.decode("utf-8", errors="replace"), directory)
+            stderr = cleaned(completed.stderr.decode("utf-8", errors="replace"), directory)
+            out.append(f"//--- {text}\n")
+            if view == "-":
+                if completed.returncode != 0:
+                    out.append(f"//--- exit {completed.returncode}\n")
+            else:
+                out.append(shown(case, view, stdout, stderr, completed.returncode))
+        else:
+            raise BadTest(f"{case.name}: unknown step '{text}'")
+    return Result(case, actual="".join(out))
+
+
+def grepped(case, argument, text):
+    """`grep <regex>`: the lines of `text` the regular expression matches;
+    `grep -o <regex>`: each distinct text it matches, a line each, in the
+    order first found (the expression's words joined by single spaces)."""
+    argument = argument.strip()
+    only = argument == "-o" or argument.startswith("-o ")
+    expression = " ".join(argument.split()[1:]) if only else argument
+    try:
+        pattern = re.compile(expression)
+    except re.error as e:
+        raise BadTest(f"{case.name}: 'grep {argument}': {e}")
+    if only:
+        found = {}
+        for match in pattern.finditer(text):
+            found.setdefault(match.group(0), None)
+        return "".join(line + "\n" for line in found)
+    return "".join(line + "\n" for line in text.split("\n") if line and pattern.search(line))
+
+
+def shown(case, view, out, err, status):
+    """The output compared: standard output through the view, then standard
+    error and the exit status where they are not empty or 0. `grep`'s view
+    takes the lines of both that match; `grep -o`'s, the matches in standard
+    output alone."""
+    name, _, argument = view.strip().partition(" ")
+    if name == "grep" and not (argument.strip() == "-o" or argument.strip().startswith("-o ")):
+        actual = grepped(case, argument, out + err)
+        err = ""
+    elif name == "grep":
+        actual = grepped(case, argument, out)
+    elif name in VIEWS:
+        actual = VIEWS[name](out, argument.split())
+    else:
+        raise BadTest(f"{case.name}: unknown view '{name}'")
+    if err:
+        actual = terminated(actual) + "//--- stderr\n" + err
+    if status != 0:
+        return terminated(actual) + f"//--- exit {status}\n"
+    return terminated(actual)
 
 
 def missing(requirements):
@@ -424,7 +644,7 @@ def missing(requirements):
     return None
 
 
-SEPARATED = re.compile(r"(\{case\}|\{root\})((?:\\[^\s\\:'\"`]+)+)")
+SEPARATED = re.compile(r"(\{case\}|\{root\})((?:[\\/][^\s\\/:'\"`]+)*\\[^\s\\:'\"`]+(?:[\\/][^\s\\/:'\"`]+)*)")
 
 
 def split_sections(out, paths):
@@ -461,6 +681,8 @@ def evaluate(case, out, err, status, main, main_text, context):
             failures.append(f"check {check}: {complaint}")
 
     view = d.get("view", "stdout").split()
+    if not view:
+        raise BadTest(f"{case.name}: an empty view")
     if view[0] == "claims":
         claims = collect_claims(case, main, main_text) or []
         complaint = compare_claims(claims, out + err, main, main_text)
@@ -470,21 +692,13 @@ def evaluate(case, out, err, status, main, main_text, context):
     elif view[0] == "none":
         actual = None
     else:
-        if view[0] not in VIEWS:
-            raise BadTest(f"{case.name}: unknown view '{view[0]}'")
-        actual = VIEWS[view[0]](out, view[1:])
         if "stderr" in d:
-            # What of standard error is compared: 'none', or 'grep <regex>' as the view.
-            how = d["stderr"].split()
-            if how[:1] not in (["none"], ["grep"]):
-                raise BadTest(f"{case.name}: stderr is 'none' or 'grep <regex>'")
-            err = "" if how[:1] == ["none"] else view_grep(err, how[1:])
-        if err:
-            actual = terminated(actual) + "//--- stderr\n" + err
-        if status != 0:
-            actual = terminated(actual) + f"//--- exit {status}\n"
-        else:
-            actual = terminated(actual)
+            # What of standard error is compared: 'none', or 'grep [-o] <regex>' as the view.
+            how = d["stderr"].strip()
+            if how != "none" and not how.startswith("grep "):
+                raise BadTest(f"{case.name}: stderr is 'none' or 'grep [-o] <regex>'")
+            err = "" if how == "none" else grepped(case, how[len("grep "):], err)
+        actual = shown(case, d.get("view", "stdout"), out, err, status)
     return Result(case, failure="\n".join(failures) or None, actual=actual)
 
 
@@ -761,17 +975,6 @@ def view_lsp(out, _):
     return out
 
 
-def view_grep(out, arguments):
-    """Each distinct text the regular expression (the rest of the view, spaces
-    and all) matches in the output, a line each, in the order first found:
-    whether '--emit llvm-ir' or 'dump sil' has the instruction a case is
-    about, not the whole dump nor the registers around it."""
-    pattern, found = re.compile(" ".join(arguments)), {}
-    for match in pattern.finditer(out):
-        found.setdefault(match.group(0), None)
-    return "".join(text + "\n" for text in found)
-
-
 SIL_ITEM = re.compile(r"^(sil\w*) [@$\"]?([^\s\"]+)")
 
 
@@ -817,7 +1020,7 @@ def view_sil(out, arguments):
 
 
 VIEWS = {"file": view_stdout, "stdout": view_stdout, "shape": view_shape, "diagnostics": view_diagnostics, "last": view_last,
-         "lsp": view_lsp, "sil": view_sil, "grep": view_grep}
+         "lsp": view_lsp, "sil": view_sil}
 
 
 # ---------------------------------------------------------------------------

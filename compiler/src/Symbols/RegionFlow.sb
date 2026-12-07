@@ -1,0 +1,511 @@
+module Compiler.Symbols
+
+// src/Sable.Symbols/RegionFlow.cs: DataFlowAnalysis and ControlFlowAnalysis
+// for one region of a bound body. The C#'s BitArray states are 'Bool[>..]';
+// its definitions by (block, op) are a table per block, by the op's index.
+
+import Sable.Collections
+
+/// A write that defines a binding: of which, and whether inside the region.
+struct RegionDefinition {
+    let symbol: Symbol
+    let inside: Bool
+}
+
+/// What a region's own text declares, reads, writes and captures, in the
+/// order met.
+struct RegionNames {
+    var declared: Symbol[>..] = []
+    var read: Symbol[>..] = []
+    var written: Symbol[>..] = []
+    var captured: Symbol[>..] = []
+}
+
+struct RegionFlow {
+    /// What a run of statements declares, reads, writes and captures, and
+    /// what flows across its boundary.
+    ///
+    /// Declared, read, written and captured are facts about the region's
+    /// own text, collected by walking it.
+    ///
+    /// Flowing in and out are facts about control flow, so they are
+    /// reaching definitions over the whole body's ControlFlowGraph. A
+    /// binding flows in when a read inside can see a value written outside
+    /// — or the value it had on entry, for a parameter or a capture. It
+    /// flows out when a read outside can see a value written inside,
+    /// wherever that read is: after the region, or before it round a loop.
+    /// A value written before the region and overwritten in it before any
+    /// read does not flow in, and one overwritten after it before any read
+    /// does not flow out.
+    static fn dataFlow(_ statements: BoundStatement[>..], _ body: BoundBlock) -> DataFlowAnalysis {
+        var names = RegionNames()
+        for statement in statements {
+            RegionFlow.collect(statement, &names, false)
+        }
+
+        var inside = Set<BoundNode>()
+        for statement in statements {
+            RegionFlow.addAll(statement, &inside)
+        }
+
+        let (flowsIn, flowsOut) = RegionFlow.flows(ControlFlowGraph.build(body), inside)
+
+        var readIn: Symbol[>..] = []
+        for symbol in names.read {
+            if flowsIn.contains(symbol) {
+                readIn.append(symbol)
+            }
+        }
+
+        var writtenOut: Symbol[>..] = []
+        for symbol in names.written {
+            if flowsOut.contains(symbol) {
+                writtenOut.append(symbol)
+            }
+        }
+
+        return DataFlowAnalysis(
+            variablesDeclared: RegionFlow.unique(names.declared),
+            readInside: RegionFlow.unique(names.read),
+            writtenInside: RegionFlow.unique(names.written),
+            captured: RegionFlow.unique(names.captured),
+            dataFlowsIn: RegionFlow.unique(readIn),
+            dataFlowsOut: RegionFlow.unique(writtenOut),
+            succeeded: true
+        )
+    }
+
+    /// How control enters and leaves a run of statements.
+    static fn controlFlow(_ statements: BoundStatement[>..]) -> ControlFlowAnalysis {
+        let graph = ControlFlowGraph.build(RegionFlow.asOne(statements))
+
+        let exits = RegionFlow.byStart(graph.exitingJumps)
+        var returns: BoundStatement[>..] = []
+        for jump in exits {
+            if jump is BoundReturn {
+                returns.append(jump)
+            }
+        }
+
+        return ControlFlowAnalysis(exitPoints: exits, returnStatements: returns, endPointIsReachable: graph.endIsReachable, succeeded: true)
+    }
+
+    /// Statements by where they start, in the order given where they tie:
+    /// a stable sort, as the C#'s OrderBy.
+    static fn byStart(_ statements: BoundStatement[>..]) -> BoundStatement[>..] {
+        var sorted: BoundStatement[>..] = []
+        for statement in statements {
+            var at = sorted.count
+            while at > 0 && sorted[at - 1].syntax.span.start > statement.syntax.span.start {
+                at -= 1
+            }
+
+            sorted.insert(statement, at: at)
+        }
+
+        return sorted
+    }
+
+    /// A run of statements as one, so a graph can be built for it.
+    static fn asOne(_ statements: BoundStatement[>..]) -> BoundStatement {
+        if statements.count == 1 {
+            return statements[0]
+        }
+
+        return BoundBlock(statements[0].syntax, [], statements)
+    }
+
+    static fn addAll(_ node: BoundNode, _ into: inout Set<BoundNode>) {
+        into.insert(node)
+        for child in node.children {
+            RegionFlow.addAll(child, &into)
+        }
+
+        // A catch clause's pieces are not among a 'do''s children.
+        if let doStatement = node as? BoundDo {
+            for clause in doStatement.catches {
+                if let pattern = clause.pattern {
+                    RegionFlow.addAll(pattern, &into)
+                }
+
+                if let guarded = clause.guardExpression {
+                    RegionFlow.addAll(guarded, &into)
+                }
+            }
+        }
+    }
+
+    /// Reaching definitions over the graph, then the reads that cross the
+    /// region's boundary.
+    static fn flows(_ graph: ControlFlowGraph, _ inside: Set<BoundNode>) -> (Set<Symbol>, Set<Symbol>) {
+        // Every write is a definition. A binding the body never declares — a
+        // parameter, or a capture from outside — also has one on entry, which
+        // is outside any region.
+        var definitions: RegionDefinition[>..] = []
+        var definitionAt: Int[>..][>..] = []
+        for block in graph.blocks {
+            definitionAt.append(Int[>..](repeating: -1, count: block.ops.count))
+        }
+
+        var declaredHere = Set<Symbol>()
+        var symbols: Symbol[>..] = []
+        var symbolsSeen = Set<Symbol>()
+
+        let ops = graph.allOps()
+        for at in ops {
+            guard let symbol = at.op.symbol else {
+                continue
+            }
+
+            if !symbolsSeen.contains(symbol) {
+                symbolsSeen.insert(symbol)
+                symbols.append(symbol)
+            }
+
+            if at.op.kind == .Declare {
+                declaredHere.insert(symbol)
+            }
+
+            if at.op.kind == .Write {
+                definitionAt[at.block.ordinal][at.index] = definitions.count
+                definitions.append(RegionDefinition(symbol: symbol, inside: inside.contains(at.op.node)))
+            }
+        }
+
+        // A closure's or local function's own parameters are written where
+        // its body starts, not on entry to the function around it.
+        var nestedParameters = Set<Symbol>()
+        for at in ops {
+            if at.op.kind == .Write, let parameter = at.op.symbol as? ParameterSymbol, at.op.node is BoundClosure || at.op.node is BoundLocalFunction {
+                nestedParameters.insert(parameter)
+            }
+        }
+
+        var entryDefinitions: Int[>..] = []
+        for symbol in symbols {
+            if nestedParameters.contains(symbol) {
+                continue
+            }
+
+            if symbol is ParameterSymbol || !declaredHere.contains(symbol) {
+                entryDefinitions.append(definitions.count)
+                definitions.append(RegionDefinition(symbol: symbol, inside: false))
+            }
+        }
+
+        var bySymbol: Dictionary<Symbol, Int[>..]> = [:]
+        var d = 0
+        while d < definitions.count {
+            let symbol = definitions[d].symbol
+            var list = bySymbol[symbol] ?? []
+            list.append(d)
+            bySymbol[symbol] = list
+            d += 1
+        }
+
+        let reachable = graph.reachable()
+        let count = definitions.count
+        var outSets: Bool[>..][>..] = []
+        for _ in graph.blocks {
+            outSets.append(Bool[>..](repeating: false, count: count))
+        }
+
+        // A "may" problem: union at joins, iterated to a fixpoint.
+        var changed = true
+        while changed {
+            changed = false
+            for block in graph.blocks {
+                if !reachable[block.ordinal] {
+                    continue
+                }
+
+                var state = RegionFlow.inOf(block, graph, entryDefinitions, reachable, outSets, count)
+                var i = 0
+                while i < block.ops.count {
+                    let op = block.ops[i]
+                    if let symbol = op.symbol {
+                        if op.kind == .Declare || op.kind == .Write {
+                            RegionFlow.kill(&state, bySymbol[symbol])
+                        }
+
+                        if op.kind == .Write {
+                            state[definitionAt[block.ordinal][i]] = true
+                        }
+                    }
+
+                    i += 1
+                }
+
+                if state != outSets[block.ordinal] {
+                    outSets[block.ordinal] = state
+                    changed = true
+                }
+            }
+        }
+
+        var flowsIn = Set<Symbol>()
+        var flowsOut = Set<Symbol>()
+
+        for block in graph.blocks {
+            if !reachable[block.ordinal] {
+                continue
+            }
+
+            var state = RegionFlow.inOf(block, graph, entryDefinitions, reachable, outSets, count)
+            var i = 0
+            while i < block.ops.count {
+                let op = block.ops[i]
+                i += 1
+                guard let symbol = op.symbol else {
+                    continue
+                }
+
+                if op.kind == .Read {
+                    let readInside = inside.contains(op.node)
+                    for definition in bySymbol[symbol] ?? [] {
+                        if !state[definition] {
+                            continue
+                        }
+
+                        if readInside && !definitions[definition].inside {
+                            flowsIn.insert(symbol)
+                        } else if !readInside && definitions[definition].inside {
+                            flowsOut.insert(symbol)
+                        }
+                    }
+                } else if op.kind == .Declare {
+                    RegionFlow.kill(&state, bySymbol[symbol])
+                } else if op.kind == .Write {
+                    RegionFlow.kill(&state, bySymbol[symbol])
+                    state[definitionAt[block.ordinal][i - 1]] = true
+                }
+            }
+        }
+
+        // An 'inout' or 'out' parameter is read by the caller when the
+        // function ends, so a value written inside that reaches the end
+        // flows out too.
+        for exit in [graph.end, graph.returnBlock] {
+            if !reachable[exit.ordinal] {
+                continue
+            }
+
+            let state = RegionFlow.inOf(exit, graph, entryDefinitions, reachable, outSets, count)
+            var definition = 0
+            while definition < count {
+                if state[definition] && definitions[definition].inside, let parameter = definitions[definition].symbol as? ParameterSymbol,
+                    parameter.modifier == .InOut || parameter.modifier == .Out {
+                    flowsOut.insert(parameter)
+                }
+
+                definition += 1
+            }
+        }
+
+        return (flowsIn, flowsOut)
+    }
+
+    static fn inOf(_ block: BasicBlock, _ graph: ControlFlowGraph, _ entryDefinitions: Int[>..], _ reachable: Bool[>..], _ outSets: Bool[>..][>..], _ count: Int) -> Bool[>..] {
+        var state = Bool[>..](repeating: false, count: count)
+        if block === graph.entry {
+            for definition in entryDefinitions {
+                state[definition] = true
+            }
+        }
+
+        for predecessor in block.predecessors {
+            if reachable[predecessor.ordinal] {
+                let from = outSets[predecessor.ordinal]
+                var i = 0
+                while i < count {
+                    if from[i] {
+                        state[i] = true
+                    }
+
+                    i += 1
+                }
+            }
+        }
+
+        return state
+    }
+
+    static fn kill(_ state: inout Bool[>..], _ definitions: Int[>..]?) {
+        for definition in definitions ?? [] {
+            state[definition] = false
+        }
+    }
+
+    static fn unique(_ symbols: Symbol[>..]) -> Symbol[>..] {
+        var seen = Set<Symbol>()
+        var result: Symbol[>..] = []
+        for symbol in symbols {
+            if !seen.contains(symbol) {
+                seen.insert(symbol)
+                result.append(symbol)
+            }
+        }
+
+        return result
+    }
+
+    static fn collect(_ node: BoundNode, _ names: inout RegionNames, _ insideClosure: Bool) {
+        if let declaration = node as? BoundLocalDeclaration {
+            names.declared.append(declaration.local)
+            if let initializer = declaration.initializer {
+                names.written.append(declaration.local)
+                RegionFlow.collect(initializer, &names, insideClosure)
+            }
+
+            return
+        }
+
+        if let declaration = node as? BoundPatternDeclaration {
+            RegionFlow.collect(declaration.initializer, &names, insideClosure)
+            RegionFlow.declarePattern(declaration.pattern, &names)
+            return
+        }
+
+        if let access = node as? BoundLocalAccess {
+            names.read.append(access.local)
+            // A name the closure declared itself is not a capture.
+            if insideClosure && !names.declared.contains(access.local) {
+                names.captured.append(access.local)
+            }
+
+            return
+        }
+
+        if let access = node as? BoundParameterAccess {
+            names.read.append(access.parameter)
+            if insideClosure && !names.declared.contains(access.parameter) {
+                names.captured.append(access.parameter)
+            }
+
+            return
+        }
+
+        if let assignment = node as? BoundAssignment {
+            RegionFlow.collect(assignment.value, &names, insideClosure)
+
+            var target: Symbol? = none
+            if let local = assignment.target as? BoundLocalAccess {
+                target = local.local
+            } else if let parameter = assignment.target as? BoundParameterAccess {
+                target = parameter.parameter
+            } else {
+                // 'q.x = 1' writes q, since a struct's field is part of it;
+                // the receiver itself is still evaluated.
+                target = RegionFlow.baseBinding(assignment.target)
+            }
+
+            guard let written = target else {
+                RegionFlow.collect(assignment.target, &names, insideClosure)
+                return
+            }
+
+            names.written.append(written)
+            if insideClosure && !names.declared.contains(written) {
+                names.captured.append(written)
+            }
+
+            return
+        }
+
+        if let closure = node as? BoundClosure {
+            for parameter in closure.symbol.parameters {
+                names.declared.append(parameter)
+                names.written.append(parameter)
+            }
+
+            for capture in closure.captures {
+                if let value = capture.initializer {
+                    RegionFlow.collect(value, &names, insideClosure)
+                }
+
+                // '[copied = n]' declares a name of its own.
+                if capture.captureKind == .ByValue, let introduced = capture.symbol as? LocalSymbol {
+                    names.declared.append(introduced)
+                    names.written.append(introduced)
+                }
+
+                names.captured.append(capture.symbol)
+            }
+
+            RegionFlow.collect(closure.body, &names, true)
+            return
+        }
+
+        if let loop = node as? BoundForEach {
+            if let element = loop.element {
+                names.declared.append(element)
+                names.written.append(element)
+            }
+        } else if let binding = node as? BoundConditionBinding {
+            if let bound = binding.local {
+                names.declared.append(bound)
+                names.written.append(bound)
+            }
+
+            if let conditionPattern = binding.pattern {
+                RegionFlow.declarePattern(conditionPattern, &names)
+            }
+        } else if let matched = node as? BoundMatch {
+            for arm in matched.arms {
+                for pattern in arm.patterns {
+                    RegionFlow.declarePattern(pattern, &names)
+                }
+            }
+        }
+
+        for child in node.children {
+            RegionFlow.collect(child, &names, insideClosure)
+        }
+    }
+
+    /// The binding a member or element access ultimately reads from.
+    static fn baseBinding(_ expression: BoundExpression) -> Symbol? {
+        if let local = expression as? BoundLocalAccess {
+            return local.local
+        }
+
+        if let parameter = expression as? BoundParameterAccess {
+            return parameter.parameter
+        }
+
+        if let field = expression as? BoundFieldAccess {
+            guard let receiver = field.receiver else {
+                return none
+            }
+
+            return RegionFlow.baseBinding(receiver)
+        }
+
+        if let index = expression as? BoundIndexAccess {
+            return RegionFlow.baseBinding(index.receiver)
+        }
+
+        if let tuple = expression as? BoundTupleElementAccess {
+            return RegionFlow.baseBinding(tuple.receiver)
+        }
+
+        return none
+    }
+
+    /// Records every name a pattern brings into scope.
+    static fn declarePattern(_ pattern: BoundPattern, _ names: inout RegionNames) {
+        if let binding = pattern as? BoundBindingPattern {
+            names.declared.append(binding.local)
+            names.written.append(binding.local)
+        } else if let test = pattern as? BoundTypeTestPattern, let tested = test.local {
+            names.declared.append(tested)
+            names.written.append(tested)
+        }
+
+        for child in pattern.children {
+            if let nested = child as? BoundPattern {
+                RegionFlow.declarePattern(nested, &names)
+            }
+        }
+    }
+}

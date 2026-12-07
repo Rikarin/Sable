@@ -5,8 +5,8 @@ module Compiler.Symbols
 //
 // The questions the tooling asks are SemanticModelTooling.sb.
 //
-// TODO(#496): what is not here yet, each where the C# has it: data and
-// control flow (AnalyzeDataFlow, AnalyzeControlFlow).
+// Data and control flow over a region (AnalyzeDataFlow, AnalyzeControlFlow)
+// are RegionFlow.sb's.
 
 import Compiler.Syntax
 import Sable.Collections
@@ -31,7 +31,10 @@ public final class SemanticModel {
 
     var diagnostics: SableDiagnostic[>..] = []
     var bound: Dictionary<SyntaxNode, BoundNode> = [:]
-    var bodiesBound: Bool = false
+
+    /// Whether the file's bodies have been bound, every one of them, by
+    /// this model.
+    public private(set) var bodiesBound: Bool = false
 
     /// Each accessor's function, made once (keyed by the accessor's node):
     /// shared by a file's model and its member models, so that each asks
@@ -343,6 +346,110 @@ public final class SemanticModel {
         }
 
         return node
+    }
+
+    /// What a statement does with the names around it: what it declares,
+    /// reads, writes and captures, and what would have to cross the
+    /// boundary if it were pulled out into a function of its own.
+    public fn analyzeDataFlow(_ statement: StatementSyntax) -> DataFlowAnalysis {
+        return analyzeDataFlow(statement, statement)
+    }
+
+    /// The same for a run of statements in one block, from 'first' to
+    /// 'last' inclusive: the selection an "extract method" refactoring
+    /// works on.
+    public fn analyzeDataFlow(_ first: StatementSyntax, _ last: StatementSyntax) -> DataFlowAnalysis {
+        ensureBound()
+        guard let statements = regionOf(first.node, last.node), let body = functionBody(first.node) else {
+            return DataFlowAnalysis.failed
+        }
+
+        return RegionFlow.dataFlow(statements, body)
+    }
+
+    /// How control enters and leaves a statement.
+    public fn analyzeControlFlow(_ statement: StatementSyntax) -> ControlFlowAnalysis {
+        return analyzeControlFlow(statement, statement)
+    }
+
+    /// How control enters and leaves a run of statements in one block.
+    public fn analyzeControlFlow(_ first: StatementSyntax, _ last: StatementSyntax) -> ControlFlowAnalysis {
+        ensureBound()
+        guard let statements = regionOf(first.node, last.node) else {
+            return ControlFlowAnalysis.failed
+        }
+
+        return RegionFlow.controlFlow(statements)
+    }
+
+    /// The bound statements from 'first' to 'last', or none unless both sit
+    /// in the same block in that order.
+    fn regionOf(_ first: SyntaxNode, _ last: SyntaxNode) -> BoundStatement[>..]? {
+        if first == last {
+            guard let single = bound[first] as? BoundStatement else {
+                return none
+            }
+
+            return [single]
+        }
+
+        guard let parent = Compilation.syntaxParent(first), let block = BlockSyntax.cast(parent), let other = Compilation.syntaxParent(last), other == parent else {
+            return none
+        }
+
+        var statements: BoundStatement[>..] = []
+        var inside = false
+        for each in block.statements {
+            let statement = each.node
+            if statement == first {
+                inside = true
+            }
+
+            if inside {
+                guard let boundStatement = bound[statement] as? BoundStatement else {
+                    return none
+                }
+
+                statements.append(boundStatement)
+            }
+
+            if statement == last {
+                return inside ? statements : none
+            }
+        }
+
+        return none
+    }
+
+    /// The bound body of the function a statement sits in: the outermost
+    /// bound block above it, so that a closure's statements are analysed
+    /// against the whole function around them.
+    fn functionBody(_ statement: SyntaxNode) -> BoundBlock? {
+        var outermost: BoundBlock? = none
+        var at = Compilation.syntaxParent(statement)
+        while let node = at {
+            if let body = bound[node] as? BoundBlock {
+                outermost = body
+            }
+
+            // A local function's statements belong to the function around
+            // it; any other declaration — a type member, a method of a
+            // local type — is a body of its own.
+            let parent = Compilation.syntaxParent(node)
+            if DeclarationSyntax.cast(node) != none && !(parent.map { DeclarationStatementSyntax.cast($0) != none } ?? false) {
+                break
+            }
+
+            at = parent
+        }
+
+        return outermost
+    }
+
+    /// The bound body of a function declaration, binding it if needed.
+    public fn getBoundBody(_ declaration: FunctionDeclarationSyntax) -> BoundBlock? {
+        ensureBound()
+        return bound[declaration.node] as? BoundBlock
     }
 
     /// A stored property's initial value, bound and converted to its type.

@@ -1,0 +1,560 @@
+module Main
+
+// src/Sable.Driver/Commands/DiagCommand.cs's Trace, and
+// DiagnosticsClient.cs's TraceFile and TraceSamples: 'sable diag trace',
+// the program's events and samples of its counters as a Chrome trace, and
+// samples of its threads' stacks as a speedscope file. Both are written as
+// .NET's Utf8JsonWriter writes them, with its default encoder
+// (JsonText.quoted); the program's events, a JSON object a line, are read
+// and written again as JsonDocument.Parse and WriteTo would: without
+// whitespace, each string escaped again, each number as it was written.
+// A lone surrogate escaped in an event's string is read as U+FFFD, where
+// .NET keeps it and writes it escaped again; the runtime writes none.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Text
+import Sable.Time
+
+/// The samples of a trace's answer: each named frame, and each sample's
+/// time and frames, the innermost first. TraceSamples.
+struct DiagTraceSamples {
+    var frames: [String: String] = [:]
+    var samples: (microseconds: Int, frames: String[>..])[>..] = []
+
+    /// The calls a thread blocks in, waiting: a sample whose innermost
+    /// frames are in one is of a thread that does nothing.
+    static let waits: String[>..] = [
+        "pthread_cond_wait", "pthread_cond_timedwait", "__psynch_cvwait", "epoll_wait", "kevent", "poll", "accept", "nanosleep", "__ulock_wait",
+        "sem_wait", "read +", "recv", "SleepConditionVariable", "WaitForSingleObject", "WaitForMultipleObjects", "NtWait", "ZwWait",
+        "NtDelayExecution", "ConnectNamedPipe", "ReadFile", "NtReadFile", "GetQueuedCompletionStatus", "NtRemoveIoCompletion",
+    ]
+
+    /// The "frame" and "sample" lines of a "trace-stop" answer
+    /// (runtime/diagnostics.c's samples_write).
+    static fn parse(_ answer: String) -> DiagTraceSamples {
+        var read = DiagTraceSamples()
+        for line in answer.split(separator: '\n') {
+            if line.isEmpty {
+                continue
+            }
+
+            let parts = line.split("\t", maxSplits: Int.max, omittingEmpty: false).map { String($0) }
+            if parts.count == 3 && parts[0] == "frame" {
+                read.frames[parts[1]] = parts[2]
+            } else if parts.count >= 3 && parts[0] == "sample", let time = DiagCommand.parseDigits(parts[1]) {
+                var frames: String[>..] = []
+                for i in 2..<parts.count {
+                    frames.append(parts[i])
+                }
+
+                read.samples.append((microseconds: time, frames: frames))
+            }
+        }
+
+        return read
+    }
+
+    /// Whether a sample is of a thread waiting: one of its three innermost
+    /// frames is a call that blocks.
+    fn isWaiting(_ sample: (microseconds: Int, frames: String[>..])) -> Bool {
+        var i = 0
+        while i < sample.frames.count && i < 3 {
+            if let name = frames[sample.frames[i]] {
+                for wait in DiagTraceSamples.waits {
+                    if name.hasPrefix(wait) {
+                        return true
+                    }
+                }
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    /// The samples as a speedscope file (https://www.speedscope.app): one
+    /// sampled profile, each sample's stack from its outermost frame, each
+    /// weighing the interval they were taken at; those of threads waiting
+    /// left out unless 'waiting'.
+    fn speedscope(_ pid: Int, _ interval: Int, _ waiting: Bool) -> String {
+        var kept: (microseconds: Int, frames: String[>..])[>..] = []
+        for sample in samples {
+            if waiting || !isWaiting(sample) {
+                kept.append(sample)
+            }
+        }
+
+        var index: [String: Int] = [:]
+        var names: String[>..] = []
+        var stacks: Int[>..][>..] = []
+        for sample in kept {
+            var stack: Int[>..] = []
+            var i = sample.frames.count - 1
+            while i >= 0 {
+                let address = sample.frames[i]
+                let name = frames[address] ?? "0x" + address
+                if let at = index[name] {
+                    stack.append(at)
+                } else {
+                    index[name] = names.count
+                    stack.append(names.count)
+                    names.append(name)
+                }
+
+                i -= 1
+            }
+
+            stacks.append(stack)
+        }
+
+        let json = TextBuilder()
+        json.append("{\"$schema\":\"https://www.speedscope.app/file-format-schema.json\",\"name\":\(JsonText.quoted("Sable program \(pid)")),\"shared\":{\"frames\":[")
+        for (i, name) in names.enumerated() {
+            json.append(i == 0 ? "" : ",")
+            json.append("{\"name\":\(JsonText.quoted(name))}")
+        }
+
+        var start = 0
+        var end = 0
+        for (i, sample) in kept.enumerated() {
+            if i == 0 || sample.microseconds < start {
+                start = sample.microseconds
+            }
+
+            if i == 0 || sample.microseconds > end {
+                end = sample.microseconds
+            }
+        }
+
+        json.append("]},\"profiles\":[{\"type\":\"sampled\",\"name\":\(JsonText.quoted("every thread of \(pid)")),\"unit\":\"microseconds\",\"startValue\":\(start),\"endValue\":\(end),\"samples\":[")
+        for (i, stack) in stacks.enumerated() {
+            json.append(i == 0 ? "[" : ",[")
+            for (j, frame) in stack.enumerated() {
+                json.append(j == 0 ? "\(frame)" : ",\(frame)")
+            }
+
+            json.append("]")
+        }
+
+        // Each sample stands for the time to the next of its thread: the interval.
+        json.append("],\"weights\":[")
+        for i in 0..<kept.count {
+            json.append(i == 0 ? "\(interval)" : ",\(interval)")
+        }
+
+        json.append("]}]}")
+        return json.build()
+    }
+}
+
+extension DiagCommand {
+    /// 'sable diag trace': the program traced for 'duration' seconds, its
+    /// counters sampled every 'interval', its threads' stacks every
+    /// 'sampleEvery' milliseconds (none for 0). DiagCommand.Trace.
+    static fn trace(_ pid: Int, _ duration: F64, _ interval: F64, _ output: String, _ sampleEvery: F64, _ samplesOutput: String, _ allThreads: Bool) throws(DiagUnavailable) -> Int {
+        let microseconds = Int.clamping((sampleEvery * 1000.0).rounded(RoundingRule.ToNearestOrEven))
+        _ = try DiagCommand.ask(pid, microseconds > 0 ? "trace-start \(microseconds)" : "trace-start")
+        var samples: (time: Int, counters: DiagCounter[>..])[>..] = []
+        let clock = TestRunner.now()
+        Lines.error("sable diag: tracing \(pid) for \(SilPrinter.roundTrip(duration))s")
+        while true {
+            let counters = DiagCommand.parseCounters(try DiagCommand.ask(pid, "counters"))
+            var time = 0
+            var kept: DiagCounter[>..] = []
+            var timed = false
+            for counter in counters {
+                if counter.name == "clock.microseconds" && !timed {
+                    time = counter.value
+                    timed = true
+                }
+
+                if !counter.name.hasPrefix("clock.") {
+                    kept.append(counter)
+                }
+            }
+
+            samples.append((time: time, counters: kept))
+            let left = duration - F64.converting(TestRunner.now() - clock) / 1e9
+            if left <= 0 {
+                break
+            }
+
+            Thread.sleep(Duration.seconds(interval < left ? interval : left))
+        }
+
+        let answer = try DiagCommand.ask(pid, "trace-stop")
+        if (try? File.write(output, DiagCommand.traceFile(pid, answer, samples))) == none {
+            Lines.error("sable: cannot write '\(output)'")
+            return 1
+        }
+
+        var events = 0
+        for line in answer.split("\n", maxSplits: Int.max, omittingEmpty: false) {
+            if line.hasPrefix("{") {
+                events += 1
+            }
+        }
+
+        Lines.error("sable diag: \(events) event(s) and \(samples.count) sample(s) of the counters written to \(output)")
+        if microseconds > 0 {
+            let stacks = DiagTraceSamples.parse(answer)
+            if (try? File.write(samplesOutput, stacks.speedscope(pid, microseconds, allThreads))) == none {
+                Lines.error("sable: cannot write '\(samplesOutput)'")
+                return 1
+            }
+
+            var working = 0
+            for sample in stacks.samples {
+                if allThreads || !stacks.isWaiting(sample) {
+                    working += 1
+                }
+            }
+
+            let left = allThreads ? "" : " (\(stacks.samples.count - working) of threads waiting left out)"
+            Lines.error("sable diag: \(working) sample(s) of the threads' stacks written to \(samplesOutput)\(left)")
+        }
+
+        return 0
+    }
+
+    /// A trace in the Chrome trace format (what Perfetto,
+    /// 'chrome://tracing' and speedscope open): the program's events, a
+    /// JSON object a line, and each sample of its counters as counter events
+    /// at the time it was taken, a group of counters ('tasks.spawned',
+    /// 'tasks.running') an event. DiagnosticsClient.TraceFile.
+    static fn traceFile(_ pid: Int, _ events: String, _ samples: (time: Int, counters: DiagCounter[>..])[>..]) -> String {
+        let json = TextBuilder()
+        json.append("{\"displayTimeUnit\":\"ms\",\"traceEvents\":[")
+        var first = true
+        for line in events.split(separator: '\n') {
+            if !line.hasPrefix("{") {
+                continue
+            }
+
+            guard let again = DiagJson.rewritten(String(line)) else {
+                continue
+            }
+
+            json.append(first ? "" : ",")
+            json.append(again)
+            first = false
+        }
+
+        for (time, counters) in samples {
+            // Grouped by the name's first part, in the order each first comes.
+            var groups: String[>..] = []
+            for counter in counters {
+                let group = DiagCommand.groupOf(counter.name)
+                if !groups.contains(group) {
+                    groups.append(group)
+                }
+            }
+
+            for group in groups {
+                json.append(first ? "" : ",")
+                first = false
+                json.append("{\"ph\":\"C\",\"name\":\(JsonText.quoted(group)),\"ts\":\(SilPrinter.roundTrip(F64.converting(time))),\"pid\":\(pid),\"args\":{")
+                var wrote = false
+                for counter in counters {
+                    if DiagCommand.groupOf(counter.name) != group {
+                        continue
+                    }
+
+                    let name = counter.name.count > group.count ? counter.name.slice(from: group.count + 1, to: counter.name.count) : ""
+                    json.append(wrote ? "," : "")
+                    json.append("\(JsonText.quoted(name)):\(counter.value)")
+                    wrote = true
+                }
+
+                json.append("}}")
+            }
+        }
+
+        json.append("]}")
+        return json.build()
+    }
+
+    /// A counter's name up to its first '.'.
+    static fn groupOf(_ name: String) -> String {
+        return String(name.split(".", maxSplits: Int.max, omittingEmpty: false)[0])
+    }
+}
+
+/// JSON text read and written again as JsonDocument.Parse and
+/// JsonElement.WriteTo do: no whitespace, each string (and name) with its
+/// escapes read and written again by the default encoder, each number and
+/// literal as it was. None for what does not parse.
+struct DiagJson {
+    static fn rewritten(_ text: String) -> String? {
+        let bytes = text.utf8Bytes()
+        var at = 0
+        let written = TextBuilder()
+        if !DiagJson.value(bytes, &at, written) {
+            return none
+        }
+
+        DiagJson.skipSpace(bytes, &at)
+        return at == bytes.count ? written.build() : none
+    }
+
+    static fn skipSpace(_ bytes: U8[>..], _ at: inout Int) {
+        while at < bytes.count && (bytes[at] == 0x20 || bytes[at] == 0x09 || bytes[at] == 0x0A || bytes[at] == 0x0D) {
+            at += 1
+        }
+    }
+
+    static fn value(_ bytes: U8[>..], _ at: inout Int, _ written: TextBuilder) -> Bool {
+        DiagJson.skipSpace(bytes, &at)
+        if at >= bytes.count {
+            return false
+        }
+
+        let b = bytes[at]
+        if b == 0x7B {
+            at += 1
+            written.append("{")
+            DiagJson.skipSpace(bytes, &at)
+            if at < bytes.count && bytes[at] == 0x7D {
+                at += 1
+                written.append("}")
+                return true
+            }
+
+            while true {
+                DiagJson.skipSpace(bytes, &at)
+                guard let name = DiagJson.string(bytes, &at) else {
+                    return false
+                }
+
+                written.append(JsonText.quoted(name))
+                DiagJson.skipSpace(bytes, &at)
+                if at >= bytes.count || bytes[at] != 0x3A {
+                    return false
+                }
+
+                at += 1
+                written.append(":")
+                if !DiagJson.value(bytes, &at, written) {
+                    return false
+                }
+
+                DiagJson.skipSpace(bytes, &at)
+                if at < bytes.count && bytes[at] == 0x2C {
+                    at += 1
+                    written.append(",")
+                } else if at < bytes.count && bytes[at] == 0x7D {
+                    at += 1
+                    written.append("}")
+                    return true
+                } else {
+                    return false
+                }
+            }
+        }
+
+        if b == 0x5B {
+            at += 1
+            written.append("[")
+            DiagJson.skipSpace(bytes, &at)
+            if at < bytes.count && bytes[at] == 0x5D {
+                at += 1
+                written.append("]")
+                return true
+            }
+
+            while true {
+                if !DiagJson.value(bytes, &at, written) {
+                    return false
+                }
+
+                DiagJson.skipSpace(bytes, &at)
+                if at < bytes.count && bytes[at] == 0x2C {
+                    at += 1
+                    written.append(",")
+                } else if at < bytes.count && bytes[at] == 0x5D {
+                    at += 1
+                    written.append("]")
+                    return true
+                } else {
+                    return false
+                }
+            }
+        }
+
+        if b == 0x22 {
+            guard let read = DiagJson.string(bytes, &at) else {
+                return false
+            }
+
+            written.append(JsonText.quoted(read))
+            return true
+        }
+
+        for literal in ["true", "false", "null"] {
+            let spelled = literal.utf8Bytes()
+            if at + spelled.count <= bytes.count {
+                var same = true
+                for i in 0..<spelled.count {
+                    if bytes[at + i] != spelled[i] {
+                        same = false
+                        break
+                    }
+                }
+
+                if same {
+                    at += spelled.count
+                    written.append(literal)
+                    return true
+                }
+            }
+        }
+
+        // A number, as it was written.
+        let start = at
+        while at < bytes.count && (bytes[at] == 0x2D || bytes[at] == 0x2B || bytes[at] == 0x2E || bytes[at] == 0x65 || bytes[at] == 0x45 || (bytes[at] >= 0x30 && bytes[at] <= 0x39)) {
+            at += 1
+        }
+
+        if at == start {
+            return false
+        }
+
+        var number: U8[>..] = []
+        for i in start..<at {
+            number.append(bytes[i])
+        }
+
+        written.append(String.fromUtf8Lossy(number))
+        return true
+    }
+
+    /// A string's value, its escapes read; 'at' on its opening quote.
+    static fn string(_ bytes: U8[>..], _ at: inout Int) -> String? {
+        if at >= bytes.count || bytes[at] != 0x22 {
+            return none
+        }
+
+        at += 1
+        var raw: U8[>..] = []
+        let built = TextBuilder()
+        var pending: Int? = none
+        while at < bytes.count {
+            let b = bytes[at]
+            if b == 0x22 {
+                at += 1
+                DiagJson.flush(&raw, built)
+                if pending != none {
+                    built.append(Char.fromCodePoint(value: 0xFFFD)!)
+                }
+
+                return built.build()
+            }
+
+            if b != 0x5C {
+                if pending != none {
+                    built.append(Char.fromCodePoint(value: 0xFFFD)!)
+                    pending = none
+                }
+
+                raw.append(b)
+                at += 1
+                continue
+            }
+
+            DiagJson.flush(&raw, built)
+            at += 1
+            if at >= bytes.count {
+                return none
+            }
+
+            let e = bytes[at]
+            at += 1
+            var code: Int? = none
+            if e == 0x6E {
+                code = 0x0A
+            } else if e == 0x74 {
+                code = 0x09
+            } else if e == 0x72 {
+                code = 0x0D
+            } else if e == 0x62 {
+                code = 0x08
+            } else if e == 0x66 {
+                code = 0x0C
+            } else if e == 0x22 || e == 0x5C || e == 0x2F {
+                code = Int(e)
+            } else if e == 0x75 {
+                if at + 4 > bytes.count {
+                    return none
+                }
+
+                var unit = 0
+                for i in 0..<4 {
+                    guard let digit = DiagJson.hexDigit(bytes[at + i]) else {
+                        return none
+                    }
+
+                    unit = unit * 16 + digit
+                }
+
+                at += 4
+                if unit >= 0xD800 && unit < 0xDC00 {
+                    if pending != none {
+                        built.append(Char.fromCodePoint(value: 0xFFFD)!)
+                    }
+
+                    pending = unit
+                    continue
+                }
+
+                if unit >= 0xDC00 && unit < 0xE000 {
+                    if let high = pending {
+                        code = 0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00)
+                        pending = none
+                    } else {
+                        code = 0xFFFD
+                    }
+                } else {
+                    code = unit
+                }
+            } else {
+                return none
+            }
+
+            if pending != none {
+                built.append(Char.fromCodePoint(value: 0xFFFD)!)
+                pending = none
+            }
+
+            built.append(Char.fromCodePoint(value: code!)!)
+        }
+
+        return none
+    }
+
+    static fn flush(_ raw: inout U8[>..], _ built: TextBuilder) {
+        if !raw.isEmpty {
+            built.append(String.fromUtf8Lossy(raw))
+            raw = []
+        }
+    }
+
+    static fn hexDigit(_ b: U8) -> Int? {
+        if b >= 0x30 && b <= 0x39 {
+            return Int(b) - 0x30
+        }
+
+        if b >= 0x61 && b <= 0x66 {
+            return Int(b) - 0x61 + 10
+        }
+
+        if b >= 0x41 && b <= 0x46 {
+            return Int(b) - 0x41 + 10
+        }
+
+        return none
+    }
+}

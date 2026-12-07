@@ -24,8 +24,9 @@ module Main
 //   compiled now is lowered, not checked, as Pipeline.sb's compile takes
 //   it to check cleanly;
 // - deferred trees;
-// - plugins, hot reload and patches, '--emit staticlib|dylib' (a unit
-//   leading a library): their settings are kept, and refused before a build.
+// - '--emit staticlib|dylib' (a unit leading a library C links: only a
+//   plugin's or a patch's unit leads one here): its setting is kept, and
+//   refused before a build.
 
 import Compiler.CodeGen
 import Compiler.SIL
@@ -1114,7 +1115,14 @@ struct IncrementalBuild {
             var objects: (name: String, ir: String, objectPath: String)[>..] = []
             for unit in ordered {
                 let entry = unit === own[0]
-                let lowered = IncrementalBuild.lower(compilation, index, unit.trees, unit.isLibrary, unit.isLibrary ? settings.forLibrary : settings, embedded, timings, written: entry ? sources : none)
+                // A plugin's units start with the plugin; a patch's sets up
+                // no global: the program's are live (#243, #324).
+                let leads = settings.library != none && entry && !settings.hotPatch
+                let lowered = IncrementalBuild.lower(
+                    compilation, index, unit.trees, unit.isLibrary, unit.isLibrary ? settings.forLibrary : settings, embedded, timings, written: entry ? sources : none,
+                    leads: leads, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none,
+                    hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary
+                )
                 if lowered.alone {
                     // A unit sees less than the whole program: what it reports,
                     // the whole program's compilation says authoritatively.
@@ -1196,10 +1204,63 @@ struct IncrementalBuild {
         started = BuildTimings.start(timings)
         // The program's units' objects, then the libraries' archives, the
         // runtime's last: a linker takes from an archive only the members
-        // what came before it needs.
+        // what came before it needs. A plugin: its units — the libraries'
+        // first, its own last — and their start, with no runtime: the
+        // program's serves it. A program that loads plugins: its runtime's
+        // symbols, for them.
+        if let manifest = settings.pluginManifest {
+            // A patch has its own units alone: the program has the rest.
+            var names: String[>..] = settings.hotPatch ? [] : [standard.name]
+            var k = own.count - 1
+            while k >= 1 {
+                names.append(own[k].name)
+                k -= 1
+            }
+
+            names.append(own[0].name)
+            let glue = LlvmEmitter.pluginGlue(manifest, names, target)
+            let gluePath = Path.join(objects, "plugin-" + IncrementalBuild.hash(glue).slice(from: 0, to: 16) + (target.platform == .Windows ? ".obj" : ".o"))
+            var compiledGlue = NativeBuildResult(true, "")
+            if !File.exists(gluePath) {
+                compiledGlue = NativeObjects.compileIr(glue, gluePath, settings.native)
+            }
+
+            if !compiledGlue.succeeded {
+                BuildTimings.end(timings, "link", started)
+                return BuildOutcome.failed(["the plugin did not link:\n\(compiledGlue.output)"])
+            }
+
+            var parts: String[>..] = [gluePath]
+            for unit in units {
+                if !settings.hotPatch || !unit.isLibrary {
+                    parts.append(unit.linked)
+                }
+            }
+
+            let made = NativeObjects.linkLibrary(parts, executable, .Dynamic, settings.native, thinLtoCache: Path.join(cacheDirectory, "thinlto"))
+            BuildTimings.end(timings, "link", started)
+            if !made.succeeded {
+                return BuildOutcome.failed(["the plugin did not link:\n\(made.output)"])
+            }
+
+            var outcome = BuildOutcome(true, [], "incremental", stale.count, units.count - stale.count)
+            outcome.warnings = warnings
+            return outcome
+        }
+
         var linked: String[>..] = []
         for unit in units {
             linked.append(unit.linked)
+        }
+
+        if let hostManifest = settings.native.pluginHostManifest {
+            let (made, object) = NativeBuild.pluginHostObject(settings.native, hostManifest, cache, objects)
+            if !made.succeeded {
+                BuildTimings.end(timings, "link", started)
+                return BuildOutcome.failed(["internal error: the table of the runtime's symbols did not compile:\n\(made.output)"])
+            }
+
+            linked.append(object)
         }
 
         linked.append(runtime.archive)
@@ -1368,7 +1429,8 @@ struct IncrementalBuild {
     /// their interfaces as written.
     static fn lower(
         _ compilation: Compilation, _ index: SilProgram, _ trees: SourceFile[>..], _ library: Bool, _ settings: BuildSettings,
-        _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, written: ProgramSources? = none
+        _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, written: ProgramSources? = none,
+        leads: Bool = false, pluginUnit: String? = none, hot: String? = none, patch: Bool = false
     ) -> LoweredUnit {
         var owned = Set<SourceFile>()
         for tree in trees {
@@ -1383,8 +1445,11 @@ struct IncrementalBuild {
         }
 
         let optimisedBefore = SilGen.useOptimised(settings.optimisedProgram)
-        let (silModule, lowering) = SilGen.lowerUnit(compilation, unit, program: index, denyReflection: settings.denyReflection)
+        let (silModule, lowering) = SilGen.lowerUnit(compilation, unit, program: index, denyReflection: settings.denyReflection, library: leads, patch: patch)
         _ = SilGen.useOptimised(optimisedBefore)
+        silModule.pluginUnit = pluginUnit
+        silModule.hotManifest = hot
+        silModule.hotPatch = patch
         silModule.checkExclusivity = settings.exclusivity
         silModule.checkArc = settings.arcChecks
         if !settings.overflowChecks {

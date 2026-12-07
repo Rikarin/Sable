@@ -403,10 +403,13 @@ A plugin unit's imports (`LlvmEmitterPlugins.sb`) and the host object of
 its symbols (`NativeBuildPlugins.sb`, linked when the options carry a
 plugin host manifest) are ported, and give the C#'s text for the IR of
 `examples/07-plugins`, `04-async-service`, `01-hello` and
-`tests/programs/json`, on Windows and Linux; but no driver path reaches
-them yet: `--emit plugin`, `--plugin-host`, `--hot` and patches need
-separate units (`IncrementalBuild`) and `PluginManifest` (an interface's
-fingerprint), not ported. `-O1` and above
+`tests/programs/json`, on Windows and Linux. The driver reaches them:
+`--emit plugin`, `--emit patch`, `--shared`, `--plugin-host`, `--hot` and
+`sable run --hot` build through separate units (`IncrementalBuild.sb`),
+with `PluginManifest.sb` (each shared module's interface fingerprint) and
+`BuildCommandPlugins.sb` (the manifests, and the hot run that rebuilds a
+patch when the file changes). Not ported yet, marked `TODO(#496)`: the
+rest of `Coverage.cs`. `-O1` and above
 are as Step 3 says. Building and linking are Step 5.
 The C# keeps each aggregate's layout in a weak table by the type object;
 the port keeps it by a serial each SilType has, for as long as the
@@ -527,6 +530,18 @@ errors are the C#'s. The usage text and the errors of `--target`,
 package's run under `--release`, `-q`, `-j` and a profile of its own
 (overflow checks off, leak check on).
 
+Plugins and hot reload (`plugincmp.py`: the scenarios of the C#'s
+`PluginTests` and `HotReloadTests` built by the C# driver and by the port,
+the host run, stdout, stderr and exit status compared), on Windows x86_64:
+a host built with `--plugin-host --shared` and its plugins built with
+`--emit plugin --shared`, at `-O0` and `-O2` (loading, calling, unloading,
+a plugin built against another interface refused), and a hot host whose
+patch is built with `--emit patch` and loaded while it runs: 3 of 3 agree,
+with `SABLE_GENERICS=unspecialised` too. `sable run --hot` was run by
+hand (a program printing a value, edited while it ran): both drivers
+rebuilt and loaded the patch and printed the new value; it is not in a
+script, since its outcome hangs on when the edit lands.
+
 Packages (`packagecmp.py`: each case's packages written twice, the same
 `sable tree`, `build` and `run` commands run in them by the C# driver and
 by the port, each with its own `$SABLE_HOME` and a registry that is not
@@ -620,9 +635,8 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
   compiled by clang at once, as many as `-j` says (one a core by
   default), after the units are lowered one after another; the C# lowers
   them at once too.
-- `--shared`, `--plugin-host`, `--hot`, `--emit plugin|patch` and
-  `sable run --hot` are refused; so are coloured diagnostics
-  and `--message-format json`. The compiler's warnings are not written.
+- Coloured diagnostics and `--message-format json` are refused. The
+  compiler's warnings are not written.
 - `Toolchains.cs` (a workspace's pinned toolchain, `sable toolchain`)
   and `Sysroots.cs` (`sable target add`) are not ported.
 - Packages: git dependencies (`GitSource`, refused); dependencies'

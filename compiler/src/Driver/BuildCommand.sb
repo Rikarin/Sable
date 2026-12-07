@@ -6,9 +6,10 @@ module Main
 // deriving from BuildCommand, are two structs here sharing 'parse' and
 // 'build'.
 //
+// Plugins and hot reload ('--shared', '--plugin-host', '--hot', '--emit
+// plugin|patch', 'sable run --hot') are in BuildCommandPlugins.sb.
+//
 // TODO(#496): not ported:
-// - '--shared', '--plugin-host', '--hot', '--emit plugin|patch' (plugins
-//   and hot reload): each is refused, saying so; 'sable run --hot';
 // - the compiler's warnings.
 
 import Compiler.CodeGen
@@ -38,6 +39,17 @@ struct BuildOptions {
 
     /// '--deny-reflection' (docs/06 §6.1).
     var denyReflection: Bool = false
+
+    /// '--shared': files of the modules a plugin shares with the program
+    /// that loads it (#243).
+    var shared: String[>..] = []
+
+    /// '--plugin-host': a program that loads plugins.
+    var pluginHost: Bool = false
+
+    /// '--hot': a program whose functions a patch ('--emit patch') may
+    /// replace as it runs (#324).
+    var hot: Bool = false
 
     /// '--deny-unsafe' (SYNTAX.md §23).
     var denyUnsafe: Bool = false
@@ -177,7 +189,9 @@ struct BuildCommand {
         var runtime: String? = none
         var profileGenerate: String? = none
         var profileUse: String? = none
-        var unportedFlag: String? = none
+        var shared: String[>..] = []
+        var pluginHost = false
+        var hot = false
         var arguments: String[>..] = []
         var i = 0
         while i < args.count {
@@ -230,12 +244,12 @@ struct BuildCommand {
                 i += 1
                 profileUse = args[i]
             } else if argument == "--shared" && hasValue {
-                // TODO(#496): plugins (#243).
-                unportedFlag = unportedFlag ?? argument
                 i += 1
-            } else if argument == "--plugin-host" || argument == "--hot" {
-                // TODO(#496): plugins, hot reload (#324).
-                unportedFlag = unportedFlag ?? argument
+                shared.append(args[i])
+            } else if argument == "--plugin-host" {
+                pluginHost = true
+            } else if argument == "--hot" {
+                hot = true
             } else if argument == "--vectorize-report" && !takesProgramArguments {
                 emit = "vectorize-report"
             } else {
@@ -290,14 +304,6 @@ struct BuildCommand {
             profile = parsed
         }
 
-        if let flag = unportedFlag {
-            return (none, BuildCommand.unported(flag))
-        }
-
-        if let emitted = emit, emitted == "plugin" || emitted == "patch" {
-            return (none, BuildCommand.unported("--emit \(emitted)"))
-        }
-
         // A debug build is unoptimised unless it asks for a level: then the
         // passes run, and the debugger sees what they leave. A
         // vectorisation report is of the optimised build.
@@ -310,6 +316,9 @@ struct BuildCommand {
         options.runtime = profile
         options.profileGenerate = profileGenerate
         options.profileUse = profileUse
+        options.shared = shared
+        options.pluginHost = pluginHost
+        options.hot = hot
         return (options, none)
     }
 
@@ -392,9 +401,26 @@ struct BuildCommand {
         }
 
         let target = options.target ?? NativeTarget.host
+        for file in options.shared {
+            if !File.exists(file) {
+                BuildCommand.fail("sable: no such file '\(file)'")
+                return 1
+            }
+        }
+
         let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([options.optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
         let tree = SourceFile(Path.fileName(options.input), ParsedFile.parse(Library.source(options.input), parseOptions))
         tree.directory = BuildCommand.directoryOf(options.input)
+
+        // A plugin, or a program that loads plugins (#243): what each says
+        // of the modules they share, which the other is checked against.
+        let shared = BuildCommand.sharedTrees(options, parseOptions)
+        let (manifest, refused) = BuildCommand.pluginManifest(options, target, tree, shared)
+        if let code = refused {
+            return code
+        }
+
+        let plugin = options.hot || options.emit == "plugin" || options.emit == "patch"
         if options.denyUnsafe {
             let denied = Pipeline.unsafeDenied([tree])
             if !denied.isEmpty {
@@ -423,8 +449,9 @@ struct BuildCommand {
         // the standard library's archive in the build cache, compiled by the
         // first build that needed it; optimised, the program is compiled
         // whole, the library with it, so that the SIL passes see all of it.
-        if !options.optimise && options.emit == none && target.hasRuntime {
-            return BuildCommand.buildSeparately(options, executable, target)
+        // A plugin, a patch and a hot program are always built so.
+        if plugin || !options.optimise && options.emit == none && target.hasRuntime {
+            return BuildCommand.buildSeparately(options, executable, target, manifest)
         }
 
         // Counting the calls, or guessing from what was counted
@@ -452,8 +479,10 @@ struct BuildCommand {
         // LLVM's remarks their places in the source.
         let report = options.emit == "vectorize-report"
         let library = BuildCommand.libraryKindOf(options.emit)
+        var trees: SourceFile[>..] = [tree]
+        trees.append(contentsOf: shared)
         let (sil, compiled, failed) = Pipeline.compile(
-            [tree],
+            trees,
             false,
             optLevel: options.optLevel,
             printing: options.emit == "sil",
@@ -536,7 +565,9 @@ struct BuildCommand {
         if let kind = library {
             build = NativeBuild.buildLibrary(llvmIr, executable, kind, options.native)
         } else {
-            build = NativeBuild.build(llvmIr, executable, options.native)
+            var native = options.native
+            native.pluginHostManifest = options.pluginHost ? manifest : none
+            build = NativeBuild.build(llvmIr, executable, native)
         }
 
         if !build.succeeded {
@@ -551,7 +582,7 @@ struct BuildCommand {
     /// (IncrementalBuild): the file is its own unit, and the standard
     /// library and the runtime are archives from the build cache. Nothing of
     /// the file's is kept between builds.
-    static fn buildSeparately(_ options: BuildOptions, _ executable: String, _ target: NativeTarget) -> Int? {
+    static fn buildSeparately(_ options: BuildOptions, _ executable: String, _ target: NativeTarget, _ manifest: String? = none) -> Int? {
         if !NativeObjects.compilerAvailable {
             BuildCommand.fail("sable: \(NativeBuild.missingCompilerMessage)")
             return 1
@@ -559,7 +590,17 @@ struct BuildCommand {
 
         let input = NativeBuild.fullPath(options.input)
         var settings = BuildSettings("file", false, options.debug ? Path.directory(input) : none, options.exclusivity ?? true)
-        settings.nativeGiven = options.native
+        var native = options.native
+        native.pluginHostManifest = options.pluginHost || options.hot ? manifest : none
+        settings.library = BuildCommand.libraryKindOf(options.emit)
+        settings.pluginManifest = options.emit == "plugin" || options.emit == "patch" ? manifest : none
+        settings.hotManifest = options.hot ? manifest : none
+        settings.hotPatch = options.emit == "patch"
+        if settings.library != none {
+            native.positionIndependent = true
+        }
+
+        settings.nativeGiven = native
         settings.denyReflection = options.denyReflection
         let unique = "\(UUID.random())".replacing("-", with: "")
         let cache = Path.join("\(Environment.temporaryDirectory)", "sable-file-\(unique)")
@@ -586,7 +627,18 @@ struct BuildCommand {
             sources.append(PlannedFile(path, LibraryGenerators.nameOf(file), []))
         }
 
-        let outcome = IncrementalBuild.build([UnitPlan("main", sources)], settings, NativeBuild.fullPath(executable), cache)
+        // The shared modules' files, a unit of their own.
+        var plans: UnitPlan[>..] = [UnitPlan("main", sources)]
+        if !options.shared.isEmpty {
+            var files: PlannedFile[>..] = []
+            for file in options.shared {
+                files.append(PlannedFile(NativeBuild.fullPath(file), Path.fileName(file), []))
+            }
+
+            plans.append(UnitPlan("shared", files))
+        }
+
+        let outcome = IncrementalBuild.build(plans, settings, NativeBuild.fullPath(executable), cache)
         BuildCommand.report(outcome.warnings)
         if !outcome.succeeded {
             BuildCommand.report(outcome.errors)
@@ -594,7 +646,7 @@ struct BuildCommand {
         }
 
         // The file's object goes with the temporary cache.
-        if options.debug {
+        if options.debug && options.emit != "staticlib" {
             NativeBuild.gatherDebugInfo(NativeBuild.fullPath(executable), target)
         }
 
@@ -664,6 +716,10 @@ struct RunCommand {
 
         if let failure = BuildCommand.build(options, executable) {
             return failure > 0 ? failure : 0
+        }
+
+        if options.hot && !target.runsOnDevice {
+            return BuildCommand.runHot(options, executable)
         }
 
         if !target.runsOnDevice {

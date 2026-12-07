@@ -85,6 +85,8 @@ extension LanguageServer {
             if report(document, analysis, analysis.diagnosticsOf(document.file), false) {
                 changedAny = true
             }
+
+            analyses.bound(analysis)
         }
 
         forgetRemoved(snapshot)
@@ -94,11 +96,16 @@ extension LanguageServer {
 
         changedAny = false
         for (document, analysis) in diagnosed {
-            if interrupted {
+            // It gives way before lowering a package for its checks, the
+            // slow part, not before reporting what a lowered one found: the
+            // C#'s round, which no request stops, reports its documents
+            // the moment it has lowered it, so a pull that sees the checks
+            // of one of them finds the others reported too.
+            if interrupted && rootSummariesIfDone(analysis) == none {
                 return
             }
 
-            let all = allDiagnostics(analysis, document)
+            let all = allDiagnostics(analysis, document, waitForChecks: true)
             if report(document, analysis, all, true) {
                 changedAny = true
             }
@@ -119,14 +126,19 @@ extension LanguageServer {
 
     /// Everything wrong with a document: its type errors, then — once it
     /// has none — its lints, and what the checks on SIL found in its
-    /// package.
-    fn allDiagnostics(_ analysis: Analysis, _ document: LspDocument) -> SableDiagnostic[>..] {
+    /// package. Those last are lowered for, or taken only if they are
+    /// done.
+    fn allDiagnostics(_ analysis: Analysis, _ document: LspDocument, waitForChecks: Bool) -> SableDiagnostic[>..] {
         var found = analysis.diagnosticsOf(document.file)
         if lints {
             found.append(contentsOf: analysis.lintsOf(document.file))
         }
 
-        found.append(contentsOf: rootSummaries(analysis).checksOf(document.file))
+        let checks = waitForChecks ? rootSummaries(analysis) : rootSummariesIfDone(analysis)
+        if let done = checks {
+            found.append(contentsOf: done.checksOf(document.file))
+        }
+
         return byStart(distinctDiagnostics(found))
     }
 
@@ -250,7 +262,9 @@ extension LanguageServer {
     }
 
     /// 'textDocument/diagnostic': a document's diagnostics, as of the
-    /// request, the SIL checks included.
+    /// request. The SIL checks are included once its package is lowered;
+    /// a client that takes a refresh is not kept waiting for them: the
+    /// round lowering it refreshes the client when done.
     fn documentDiagnostics(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let uri = Lsp.string(Lsp.get(parameters, "textDocument"), "uri") ?? ""
         guard let document = snapshot.find(uri) else {
@@ -258,7 +272,7 @@ extension LanguageServer {
         }
 
         let analysis = analysisOf(snapshot, document)
-        let made = reportOf(document, analysis, allDiagnostics(analysis, document), true)
+        let made = reportOf(document, analysis, allDiagnostics(analysis, document, waitForChecks: !refresh), true)
         if Lsp.string(parameters, "previousResultId") == made.resultId {
             return object([member("kind", text("unchanged")), member("resultId", text(made.resultId))])
         }

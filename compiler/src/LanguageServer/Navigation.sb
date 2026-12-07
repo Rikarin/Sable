@@ -2,12 +2,9 @@ module Main
 
 // src/Sable.LanguageServer/Navigation.cs: hover, definition, references,
 // rename, the outline of a file; and Hierarchy.cs's type definition.
-//
-// TODO(#496): not ported: hover through the edit context (Completion.sb
-// editContext) and body edits (BodyEdit.cs), with which the C# answers
-// hover, references and rename from an older compilation and a speculative
-// model of the member being edited; here every request waits for the
-// compilation of its snapshot, which answers the same, later.
+// Hover binds through the edit context (Completion.sb editContext), and
+// references and rename answer from an older analysis when the edits since
+// are inside members' bodies (BodyEdit.sb), as the C#'s do.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -21,14 +18,32 @@ extension LanguageServer {
     // Hover
     // -----------------------------------------------------------------------
 
-    /// 'textDocument/hover': the symbol a name there names, or an
-    /// expression's type.
+    /// 'textDocument/hover'. Like a completion, it does not wait for a
+    /// compilation of the text as it is now: the member under the cursor is
+    /// bound as it is, against the newest compilation there is. Only what
+    /// that cannot answer — a name declared since, say — waits for this
+    /// snapshot's compilation.
     fn hover(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let (document, offset) = try locate(snapshot, parameters)
-        let analysis = analysisOf(snapshot, document)
-        let model = analysis.model(document.file)
-        guard let token = SemanticModel.findToken(document.file.root, offset) else {
+        let context = editContext(snapshot, document, offset)
+        if let quick = hoverOf(context.analysis, context.speculative ? context.model : none, document, offset) {
+            return quick
+        }
+
+        if !context.speculative {
             return null()
+        }
+
+        return hoverOf(analysisOf(snapshot, document), none, document, offset) ?? null()
+    }
+
+    /// What to show over a position: the symbol a name there names, or an
+    /// expression's type: by the speculative model of the member there, if
+    /// there is one, else by the analysis's own model.
+    fn hoverOf(_ analysis: Analysis, _ speculative: SemanticModel?, _ document: LspDocument, _ offset: Int) -> JsonValue? {
+        let model = speculative ?? analysis.model(document.file)
+        guard let token = SemanticModel.findToken(document.file.root, offset) else {
+            return none
         }
 
         let markdown = TextBuilder()
@@ -46,12 +61,13 @@ extension LanguageServer {
                 markdown.append("\n\n---\n\n")
                 markdown.append(documentation)
             }
-        } else if let expression = LanguageServer.expressionAt(token), SemanticModel.findMember(document.file.root, offset) != none, let type = model.getTypeOf(expression), !type.isError {
+        } else if let expression = LanguageServer.expressionAt(token), speculative != none || SemanticModel.findMember(document.file.root, offset) != none,
+            let type = model.getTypeOf(expression), !type.isError {
             markdown.append("```sable\n")
             markdown.append(SymbolDisplay.type(type))
             markdown.append("\n```")
         } else {
-            return null()
+            return none
         }
 
         return object([
@@ -192,20 +208,49 @@ extension LanguageServer {
     // References and rename
     // -----------------------------------------------------------------------
 
+    /// The analysis references and rename are answered from: one of
+    /// exactly this snapshot, or one older by edits inside members' bodies
+    /// (BodyEdits), which answers the same and needs no compilation built
+    /// first. The one with the most files bound is tried first, since a
+    /// search binds every file that names what it looks for — and the one
+    /// a search used stays bound for the next.
+    fn referenceAnalysis(_ snapshot: LspSnapshot, _ document: LspDocument) -> (analysis: Analysis, edits: BodyEdits?) {
+        let key = snapshot.keyOf(snapshot.find(document.uri) ?? document)
+        if let warm = analyses.warmOf(key) {
+            let (answers, edits) = BodyEdits.between(warm, snapshot)
+            if answers {
+                return (analysis: warm, edits: edits)
+            }
+
+            analyses.cold(warm)
+        }
+
+        if let latest = analyses.latestOf(key) {
+            let (answers, edits) = BodyEdits.between(latest, snapshot)
+            if answers {
+                return (analysis: latest, edits: edits)
+            }
+        }
+
+        return (analysis: analysisOf(snapshot, document), edits: none)
+    }
+
     fn references(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let (document, offset) = try locate(snapshot, parameters)
-        let analysis = analysisOf(snapshot, document)
+        let (analysis, edits) = referenceAnalysis(snapshot, document)
         var includeDeclaration = true
         if let context = Lsp.get(parameters, "context"), let given = Lsp.get(context, "includeDeclaration"), let on = asBool(given) {
             includeDeclaration = on
         }
 
-        guard let symbol = LanguageServer.symbolAt(analysis, document, offset).symbol else {
+        guard let symbol = LanguageServer.symbolAt(analysis, document, offset, edits).symbol else {
             return null()
         }
 
         var locations: JsonValue[>..] = []
-        for found in LanguageServer.referencesOf(analysis, symbol, document) {
+        let references = LanguageServer.referencesOf(analysis, symbol, document, edits)
+        analyses.bound(analysis)
+        for found in references {
             if includeDeclaration || !found.isDeclaration {
                 locations.append(object([member("uri", text(found.document.uri)), member("range", Lsp.range(found.document.lines.rangeOf(found.span)))]))
             }
@@ -215,9 +260,21 @@ extension LanguageServer {
     }
 
     /// The token at an offset of a document as it is, and the symbol it names.
-    static fn symbolAt(_ analysis: Analysis, _ document: LspDocument, _ offset: Int) -> (token: SyntaxToken?, symbol: Symbol?) {
+    static fn symbolAt(_ analysis: Analysis, _ document: LspDocument, _ offset: Int, _ edits: BodyEdits? = none) -> (token: SyntaxToken?, symbol: Symbol?) {
         guard let token = SemanticModel.findToken(document.file.root, offset) else {
             return (token: none, symbol: none)
+        }
+
+        if let edit = edits?.ofCurrent(document) {
+            if let member = edit.newMemberAt(token.span.start) {
+                return (token: token, symbol: edit.speculativeModel(analysis, member).getSymbolOfToken(token))
+            }
+
+            guard let old = SemanticModel.findToken(edit.old.file.root, edit.toOld(token.span.start)) else {
+                return (token: token, symbol: none)
+            }
+
+            return (token: token, symbol: analysis.model(edit.old.file).getSymbolOfToken(old))
         }
 
         guard let same = analysis.snapshot.find(document.uri), same.file === document.file else {
@@ -230,8 +287,13 @@ extension LanguageServer {
     /// Every reference to a symbol in the workspace's documents, its
     /// declaration included. A local can only be named in its own file,
     /// and so can a parameter — but one whose label is its name is also
-    /// named by the label of each argument for it, in any file.
-    static fn referencesOf(_ analysis: Analysis, _ symbol: Symbol, _ given: LspDocument) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[>..] {
+    /// named by the label of each argument for it, in any file. Anything
+    /// else is looked for in each file whose text mentions it. With
+    /// 'edits', an edited document is searched as it is: its edited members
+    /// bound again, the rest as the analysis has it, moved by the edits.
+    static fn referencesOf(
+        _ analysis: Analysis, _ symbol: Symbol, _ given: LspDocument, _ edits: BodyEdits? = none
+    ) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[>..] {
         var labelled: ParameterSymbol? = none
         if let parameter = symbol as? ParameterSymbol, parameter.label == none, let function = parameter.containingSymbol as? FunctionSymbol, function.functionKind != .Accessor {
             labelled = parameter
@@ -243,30 +305,87 @@ extension LanguageServer {
         // Where the symbol is declared, in the documents as they are.
         var declaration: SyntaxToken? = none
         var declaredIn: LspDocument? = none
+        var declarationSpan: TextSpan? = none
         if !symbol.declarations.isEmpty {
             declaration = Symbol.nameTokenOf(symbol, symbol.declarations[0])
             declaredIn = analysis.documentOf(symbol.declarations[0])
+            declarationSpan = declaration?.span
+            if let all = edits {
+                if let at = declaredIn, let moved = all.ofOld(at) {
+                    declaredIn = moved.document
+                    if let span = declarationSpan {
+                        declarationSpan = moved.toNew(span)
+                    }
+                } else if declaredIn == none, let edited = all.containing(symbol.declarations[0]) {
+                    declaredIn = edited.document
+                }
+            }
         }
 
         let documents: LspDocument[>..] = local ? [origin] : analysis.documents
         var found: (document: LspDocument, span: TextSpan, isDeclaration: Bool)[>..] = []
+        let add = { (document: LspDocument, span: TextSpan) -> Void in
+            var isDeclaration = false
+            if let at = declaredIn, at === document, let name = declarationSpan, name == span {
+                isDeclaration = true
+            }
+
+            found.append((document: document, span: span, isDeclaration: isDeclaration))
+        }
+
         for document in documents {
-            if !document.file.parsed.text.contains(symbol.name) {
+            let edit = edits?.ofOld(document)
+            var mentioned = document.file.parsed.text.contains(symbol.name)
+            if !mentioned, let changed = edit {
+                mentioned = changed.document.file.parsed.text.contains(symbol.name)
+            }
+
+            if !mentioned {
                 continue
             }
 
-            var spans = analysis.model(document.file).findReferences(symbol)
-            if let parameter = labelled {
-                spans.append(contentsOf: LanguageServer.argumentLabels(analysis.model(document.file), document.file.root, parameter))
-            }
-
-            for span in spans {
-                var isDeclaration = false
-                if let at = declaredIn, at === document, let name = declaration, name.span == span {
-                    isDeclaration = true
+            let model = analysis.model(document.file)
+            let spans = model.findReferences(symbol)
+            analysis.boundTrees.insert(document.file)
+            guard let changed = edit else {
+                for span in spans {
+                    add(document, span)
                 }
 
-                found.append((document: document, span: span, isDeclaration: isDeclaration))
+                if let parameter = labelled {
+                    for span in LanguageServer.argumentLabels(document.file.root, { _ in model }, parameter) {
+                        add(document, span)
+                    }
+                }
+
+                continue
+            }
+
+            // An edited document: the old text's references outside the
+            // edited members, where they are now, and theirs as they are.
+            let current = changed.document
+            for span in spans {
+                if !changed.inOldMember(span) {
+                    add(current, changed.toNew(span))
+                }
+            }
+
+            for member in changed.newMembers {
+                for span in changed.speculativeModel(analysis, member).findReferences(symbol) {
+                    add(current, span)
+                }
+            }
+
+            if let parameter = labelled {
+                for span in LanguageServer.argumentLabels(document.file.root, { member in changed.inOldMember(member.span) ? none : model }, parameter) {
+                    add(current, changed.toNew(span))
+                }
+
+                for edited in changed.newMembers {
+                    for span in LanguageServer.argumentLabels(edited, { member in member == edited ? changed.speculativeModel(analysis, member) : none }, parameter) {
+                        add(current, span)
+                    }
+                }
             }
         }
 
@@ -284,8 +403,9 @@ extension LanguageServer {
     }
 
     /// The labels of the arguments for a parameter in calls to its
-    /// function — 'x' in 'f(x: 1)' — under a node.
-    static fn argumentLabels(_ model: SemanticModel, _ root: SyntaxNode, _ parameter: ParameterSymbol) -> TextSpan[>..] {
+    /// function — 'x' in 'f(x: 1)' — under a node, each call bound by the
+    /// model 'modelOf' gives for its member; none skips it.
+    static fn argumentLabels(_ root: SyntaxNode, _ modelOf: (SyntaxNode) -> SemanticModel?, _ parameter: ParameterSymbol) -> TextSpan[>..] {
         let function = parameter.containingSymbol as! FunctionSymbol
         var found: TextSpan[>..] = []
         for node in root.descendantNodes() {
@@ -297,7 +417,7 @@ extension LanguageServer {
                 continue
             }
 
-            if SemanticModel.findMember(root, call.span.start) == none {
+            guard let member = SemanticModel.findMember(root, call.span.start), let model = modelOf(member) else {
                 continue
             }
 
@@ -311,24 +431,30 @@ extension LanguageServer {
 
     fn prepareRename(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let (document, offset) = try locate(snapshot, parameters)
-        let analysis = analysisOf(snapshot, document)
-        let (token, symbol) = LanguageServer.symbolAt(analysis, document, offset)
-        try LanguageServer.checkRenamable(analysis, symbol)
+        let (analysis, edits) = referenceAnalysis(snapshot, document)
+        let (token, symbol) = LanguageServer.symbolAt(analysis, document, offset, edits)
+        try LanguageServer.checkRenamable(analysis, symbol, edits)
         return object([member("range", Lsp.range(document.lines.rangeOf(token!.span))), member("placeholder", text(token!.text))])
     }
 
     /// Refuses what cannot be renamed: nothing, what the compiler made up,
     /// and anything the library declares.
-    static fn checkRenamable(_ analysis: Analysis, _ found: Symbol?) throws(LspError) {
+    static fn checkRenamable(_ analysis: Analysis, _ found: Symbol?, _ edits: BodyEdits? = none) throws(LspError) {
         guard let symbol = found else {
             throw LspError(LspError.requestFailed, "there is nothing here to rename")
         }
 
-        if symbol.declarations.isEmpty || analysis.treeOf(symbol.declarations[0]) == none {
+        // A local of the member being edited is declared in its new text.
+        var inEdit = false
+        if let all = edits, !symbol.declarations.isEmpty, all.containing(symbol.declarations[0]) != none {
+            inEdit = true
+        }
+
+        if !inEdit && (symbol.declarations.isEmpty || analysis.treeOf(symbol.declarations[0]) == none) {
             throw LspError(LspError.requestFailed, "'\(symbol.name)' is built into the compiler and cannot be renamed")
         }
 
-        if analysis.isLibrary(analysis.treeOf(symbol.declarations[0])!) || analysis.documentOf(symbol.declarations[0]) == none {
+        if !inEdit && (analysis.isLibrary(analysis.treeOf(symbol.declarations[0])!) || analysis.documentOf(symbol.declarations[0]) == none) {
             throw LspError(LspError.requestFailed, "'\(symbol.name)' is declared in the standard library and cannot be renamed")
         }
 
@@ -370,27 +496,29 @@ extension LanguageServer {
             throw LspError(LspError.invalidParams, "'\(newName)' is not a name")
         }
 
-        let analysis = analysisOf(snapshot, document)
-        let symbol = LanguageServer.symbolAt(analysis, document, offset).symbol
-        try LanguageServer.checkRenamable(analysis, symbol)
+        let (analysis, edits) = referenceAnalysis(snapshot, document)
+        let symbol = LanguageServer.symbolAt(analysis, document, offset, edits).symbol
+        try LanguageServer.checkRenamable(analysis, symbol, edits)
 
         // Grouped by document, in the order each is first met, as LINQ's
         // GroupBy keeps them.
         var uris: String[>..] = []
-        var edits: Dictionary<String, JsonValue[>..]> = [:]
-        for found in LanguageServer.referencesOf(analysis, symbol!, document) {
+        var renames: Dictionary<String, JsonValue[>..]> = [:]
+        let references = LanguageServer.referencesOf(analysis, symbol!, document, edits)
+        analyses.bound(analysis)
+        for found in references {
             let uri = found.document.uri
-            if edits[uri] == none {
+            if renames[uri] == none {
                 uris.append(uri)
-                edits[uri] = []
+                renames[uri] = []
             }
 
-            edits[uri]!.append(object([member("range", Lsp.range(found.document.lines.rangeOf(found.span))), member("newText", text(newName))]))
+            renames[uri]!.append(object([member("range", Lsp.range(found.document.lines.rangeOf(found.span))), member("newText", text(newName))]))
         }
 
         var changes: Member[>..] = []
         for uri in uris {
-            changes.append(member(uri, array(edits[uri]!)))
+            changes.append(member(uri, array(renames[uri]!)))
         }
 
         return object([member("changes", object(changes))])

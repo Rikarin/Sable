@@ -323,9 +323,7 @@ program's bodies. `sable dump diagnostics` is ported (`Driver/PipelineCheck.sb`,
 the C#'s `Pipeline.Diagnose`). Not ported yet, each marked `TODO(#496)` where
 it goes: the library checked once for the generators' own compile
 (`SourceGenerators.cs`, which asks `Library.CheckFor`; the port takes the
-library to check cleanly there); a generator's effects checked (`CheckEffects`, whose
-`SemanticModel.getSymbolOf` and `ManifestEvaluator.effectOf` are ported
-with the package model); a generator's diagnostics kept by file;
+library to check cleanly there); a generator's diagnostics kept by file;
 the editor's and test cases' generator runs (`ForEditor`, `ForTestCase`).
 Dependencies' generators run as the C#'s do: one `GeneratorEngine`, in
 `PackageGenerators.sb`, for a build's runs (kept) and the editor's.
@@ -906,11 +904,15 @@ with the debug build of the port, 17 seconds for `examples/01-hello.sb`
 and 7 minutes for `examples/10-orders-controllers.sb`, whose library is
 lowered whole (the C#'s times were not measured).
 
-Completion, its resolve and signature help (`Completion.sb`) bind the
-member at the caret alone (`SemanticModel.getMemberModel`), or its new
-text over the newest compilation when that is of an older text
-(`getSpeculativeModel`, the binder recording the names in scope at the
-caret for `lookupSymbols`). `lspcmp.py` asks them first in each pass, so
+Completion, its resolve, signature help and hover (`Completion.sb`,
+`Navigation.sb`) bind the member at the caret alone
+(`SemanticModel.getMemberModel`), or its new text over the newest
+compilation when that is of an older text (`getSpeculativeModel`, the
+binder recording the names in scope at the caret for `lookupSymbols`).
+References, rename and the code lenses' counts answer from the warm
+analysis (the one with the most files bound) or the newest, when every
+edit since is inside members' bodies (`BodyEdit.sb`): the edited members
+bound speculatively, the rest of their files moved by the edits. `lspcmp.py` asks them first in each pass, so
 after the edit the port answers from the speculative model: over ten files
 of `tests/corpus` and `examples`, 256 completions, 402 resolves and 76
 signature helps the same, none different.
@@ -918,12 +920,6 @@ signature helps the same, none different.
 Not ported yet, each marked `TODO(#496)` or refused saying so (the
 capabilities announced are the C#'s, so an editor sees one server):
 
-- The speculative models of hover and the searches: those bind the whole
-  file's model and wait for their snapshot's compilation, where the C#
-  answers from an older compilation and the member being edited
-  (`BodyEdit.cs`); the answers are the same, later. Completion and
-  signature help have theirs (`Completion.sb`, `SemanticModel.getSpeculativeModel`,
-  the binder's capture position).
 - The warm-up compilation; the library's index built in the background:
   it is built the first time a fix asks, or the first time completion
   needs it once a round of diagnostics has ended, when the C# starts

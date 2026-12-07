@@ -5,10 +5,8 @@ module Compiler.Syntax
 //
 // The C# lexer reads UTF-16 and this one UTF-8, so positions here are
 // bytes; where C# steps over one char this steps over one scalar, and its
-// spans cover the same characters. C# sees a scalar beyond the Basic
-// Multilingual Plane as two surrogates, neither a letter (SyntaxFacts);
-// outside a string or a comment, where it is an error, this reports one
-// unexpected character where C# reports two.
+// spans cover the same characters; C# reads a surrogate pair as one
+// character, as this reads a scalar.
 
 import Sable.Diagnostics
 import Sable.Syntax
@@ -405,10 +403,10 @@ public final class Lexer {
             position += c.utf8Length
         }
 
-        // C# normalises the name to NFC before it looks for a keyword; no
-        // name of other scalars is a keyword's, '_' or a reserved word's in
-        // NFC, so the text is looked for as it is.
-        let name = textBetween(start, position)
+        let text = textBetween(start, position)
+        let name = isTriviallyNfc(start, position) ? text : text.normalized(.NFC)
+
+        // A lone '_' is the wildcard, not an identifier (spec/lexical.md §3).
         if name == "_" {
             return Scanned(.UnderscoreToken)
         }
@@ -419,6 +417,10 @@ public final class Lexer {
             value = .Boolean(true)
         } else if kind == .FalseKeyword {
             value = .Boolean(false)
+        } else if kind == .IdentifierToken && name != text {
+            // A name spelled other than in NFC carries its NFC form, as an
+            // escaped identifier carries its name without the backticks.
+            value = .Text(name)
         }
 
         if kind == .IdentifierToken && SyntaxFacts.isFutureReserved(name) {
@@ -426,6 +428,22 @@ public final class Lexer {
         }
 
         return Scanned(kind, value)
+    }
+
+    /// Whether the text between the offsets has no scalar from U+0300 on,
+    /// below which nothing decomposes or combines: its first byte would be
+    /// 0xCC or more.
+    fn isTriviallyNfc(_ start: Int, _ end: Int) -> Bool {
+        var i = start
+        while i < end {
+            if bytes[i] >= 0xCC {
+                return false
+            }
+
+            i += 1
+        }
+
+        return true
     }
 
     fn scanEscapedIdentifier() -> Scanned {
@@ -1290,10 +1308,14 @@ public final class Lexer {
         }
     }
 
+    /// Reports the scalar at the offset as unexpected, the whole of it; a
+    /// control or format character is named by its code point alone.
     fn unexpected(_ at: Int) -> SableKind {
         let c = scalarAt(at)
         position = at + c.utf8Length
-        report(.ERR_UnexpectedCharacter, TextSpan(from: at, to: position), "unexpected character '\(c)' (U+\(Lexer.hex(c.codePoint, 4)))")
+        let category = c.generalCategory
+        let message = category == .Control || category == .Format ? "unexpected character U+\(Lexer.hex(c.codePoint, 4))" : "unexpected character '\(c)' (U+\(Lexer.hex(c.codePoint, 4)))"
+        report(.ERR_UnexpectedCharacter, TextSpan(from: at, to: position), message)
         return .BadToken
     }
 

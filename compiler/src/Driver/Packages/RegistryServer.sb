@@ -8,11 +8,11 @@ module Main
 //
 // It checks what it is given as a client would, and more: the token, the
 // namespace, the owner's signature, the checksum, and that the archive's
-// 'sable.toml' is the package and version its entry claims.
-//
-// TODO(#496): not ported: writes serialised against each other (the C#'s
-// lock): requests are answered one after another only as the server takes
-// them; and a '--listen' URL with a path (the server answers at '/').
+// 'sable.toml' is the package and version its entry claims. Writes to the
+// store (publish, yank, owners) are made one at a time (the C#'s lock on
+// '_writing'). A '--listen' URL with a path serves under it: a request's
+// path is taken relative to it, as the C#'s is; one outside it, which
+// HttpListener would not take, is routed by its path alone.
 
 import Sable.Collections
 import Sable.Concurrency
@@ -124,6 +124,9 @@ struct RegistryServer {
     /// The largest archive accepted: a registry is for source.
     static var maximumArchive: Int => 32 * 1024 * 1024
 
+    /// Held while the store is written: one write at a time.
+    static let writing: Mutex<Int> = Mutex(0)
+
     /// Serves the registry under 'root' at 'address' until the process is
     /// stopped, each request logged ('PUT /api/v1/packages 200') to
     /// standard output.
@@ -139,10 +142,11 @@ struct RegistryServer {
         }
 
         let host = RegistryServer.hostOf(address)
+        let basePath = RegistryServer.basePathOf(address)
         let endpoint = host == "127.0.0.1" || host == "localhost" ? ServerEndpoint.loopback(port: port) : ServerEndpoint.any(port: port)
         let failure: String? = Thread.blockOn {
             let server = HttpServer(options: HttpServerOptions(endpoints: [endpoint])) { request in
-                let reply = await RegistryServer.handle(root, request)
+                let reply = await RegistryServer.handle(root, basePath, request)
                 var headers = HttpHeaders()
                 headers.add("Content-Type", reply.type)
                 return HttpResponse(HttpStatus(code: reply.status), headers: headers, body: HttpBody(bytes: reply.body, contentType: reply.type))
@@ -186,6 +190,22 @@ struct RegistryServer {
         return rest
     }
 
+    /// The path the address serves under, '/' and the path's own:
+    /// '/' for 'http://127.0.0.1:8742/', '/sable/' for
+    /// 'http://127.0.0.1:8742/sable/'.
+    static fn basePathOf(_ address: String) -> String {
+        var rest = address
+        if address.hasPrefix("http://") {
+            rest = String(address.dropFirst(7))
+        }
+
+        guard let slash = SemVersion.indexOf(rest, '/') else {
+            return "/"
+        }
+
+        return RegistryServer.unescape(SemVersion.after(rest, slash - 1))
+    }
+
     static fn portOf(_ address: String) -> Int? {
         if !address.hasPrefix("http://") {
             return none
@@ -204,10 +224,18 @@ struct RegistryServer {
     }
 
     /// One request answered, and logged.
-    static async fn handle(_ root: String, _ request: HttpServerRequest) -> RegistryReply {
+    static async fn handle(_ root: String, _ basePath: String, _ request: HttpServerRequest) -> RegistryReply {
         var reply: RegistryReply
         do {
-            let path = RegistryServer.unescape(request.path.hasPrefix("/") ? String(request.path.dropFirst(1)) : request.path)
+            var path = RegistryServer.unescape(request.path)
+            if path.hasPrefix(basePath) {
+                path = String(path.dropFirst(basePath.count))
+            } else {
+                while path.hasPrefix("/") {
+                    path = String(path.dropFirst(1))
+                }
+            }
+
             var body: U8[>..] = []
             if request.method.name == "PUT" || request.method.name == "POST" {
                 body = try await request.body.bytes(limit: RegistryServer.maximumArchive * 2)
@@ -308,7 +336,7 @@ struct RegistryServer {
             }
 
             try RegistryServer.checkArchive(entry, archive)
-            _ = try store.publishSigned(entry, archive)
+            _ = try RegistryServer.writing.withLock { (_: inout Int) throws in try store.publishSigned(entry, archive) }
             return RegistryServer.json(RegistryJson.object([("published", RegistryJson.string("\(entry.name) \(entry.version.description)"))]))
         }
 
@@ -319,7 +347,10 @@ struct RegistryServer {
                 throw RegistryRefusal(status: 400, message: "a malformed request: no version or yanked")
             }
 
-            try store.yankSigned(try RegistryServer.field(body, "name"), version, yanked, try RegistryServer.field(body, "key"), try RegistryServer.field(body, "signature"))
+            let name = try RegistryServer.field(body, "name")
+            let key = try RegistryServer.field(body, "key")
+            let signature = try RegistryServer.field(body, "signature")
+            try RegistryServer.writing.withLock { (_: inout Int) throws in try store.yankSigned(name, version, yanked, key, signature) }
             return RegistryServer.json(RegistryJson.object([("ok", RegistryJson.bool(true))]))
         }
 
@@ -331,7 +362,11 @@ struct RegistryServer {
                 throw RegistryRefusal(status: 400, message: "'\(action)' is not add or remove")
             }
 
-            try store.changeOwnerSigned(try RegistryServer.field(body, "name"), try RegistryServer.field(body, "owner"), action == "add", try RegistryServer.field(body, "key"), try RegistryServer.field(body, "signature"))
+            let name = try RegistryServer.field(body, "name")
+            let owner = try RegistryServer.field(body, "owner")
+            let key = try RegistryServer.field(body, "key")
+            let signature = try RegistryServer.field(body, "signature")
+            try RegistryServer.writing.withLock { (_: inout Int) throws in try store.changeOwnerSigned(name, owner, action == "add", key, signature) }
             return RegistryServer.json(RegistryJson.object([("ok", RegistryJson.bool(true))]))
         }
 

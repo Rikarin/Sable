@@ -1,0 +1,1080 @@
+//@ run: run
+//=== a-case-named-none-is-the-types-own
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+enum Mode {
+    `none`
+    all
+}
+
+@flags
+enum Perm: U32 {
+    `none` = 0
+    read = 1
+}
+
+union Pick<T> {
+    `none`
+    one(T)
+}
+
+fn name(_ m: Mode) -> String {
+    return match m {
+        case .none => "none"
+        case .all => "all"
+    }
+}
+
+fn pick(_ p: Pick<Int>) -> Int {
+    return match p {
+        case .none => 0
+        case .one(let x) => x
+    }
+}
+
+fn wrapped(_ m: Mode?) -> String {
+    return match m {
+        case none => "absent"
+        case .Some(.none) => "present"
+        case .Some(_) => "other"
+    }
+}
+
+fn perm(_ p: Perm) -> String {
+    return match p {
+        case .none => "flag"
+        default => "set"
+    }
+}
+@main
+fn main() {
+    print(name(.none))
+    print(name(Mode.all))
+    print(pick(.none))
+    print(pick(.one(4)))
+    let m: Mode = .none
+    if case .none = m { print("eq") }
+    print(wrapped(none))
+    print(wrapped(Mode.none))
+    print(wrapped(.all))
+    print(perm(.none))
+}
+//=== a-comparison-with-none-narrows-the-optional
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+class Node {
+    var v: Int
+    init(v: Int) { self.v = v }
+}
+fn f(_ s: String) { print(s) }
+fn g(_ s: String?) {
+    if s == none {
+        return
+    }
+    f(s)
+    print(s.count)
+}
+fn h(_ n: Node?) -> Int {
+    if n == none { return -1 } else { return n.v }
+}
+@main
+fn main() {
+    var x: String? = none
+    if x == none { print("none") } else { f(x) }
+    x = "yo"
+    if x == none { print("none") } else { f(x) }
+    g("abc")
+    g(none)
+    print(h(Node(v: 4)))
+    print(h(none))
+    let i: Int? = 5
+    if i != none { print(i + 1) }
+}
+//=== a-mutating-call-through-a-chain-changes-the-optional-where-it-is
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+struct Inner {
+    var items: Int[>..] = []
+    mutating fn add(_ v: Int) -> Int {
+        items.append(v)
+        return items.count
+    }
+}
+struct Holder {
+    var items: Int[>..]? = []
+    var inner: Inner? = Inner()
+}
+fn change(_ h: inout Holder) {
+    h.items?.append(1)
+    h.inner?.items.append(1)
+}
+fn grow<T>(_ xs: inout T[>..]?, _ v: T) {
+    xs?.append(v)
+}
+@main
+fn main() {
+    var h = Holder()
+    h.items?.append(5)
+    let added = h.inner?.add(7)
+    print("\(h.items!.count) \(added ?? -1)")
+    change(&h)
+    print("\(h.items!.count) \(h.inner!.items.count)")
+    var empty: Int[>..]? = none
+    empty?.append(1)
+    let gone = empty?.removeLast()
+    print(empty == none && gone == none)
+    var a: Inner?[>..] = [Inner(), none]
+    a[0]?.items.append(4)
+    a[1]?.items.append(4)
+    print("\(a[0]!.items.count) \(a[1] == none)")
+    var s: String[>..]? = ["a"]
+    grow(&s, "b")
+    print(s!.count)
+}
+//=== a-narrowed-optional-compares-coalesces-and-unwraps-as-an-optional
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+fn probe(_ p: Int?) -> String {
+    if p == none {
+        return "none"
+    } else {
+        var unwrapped = 0
+        if let q = p { unwrapped = q }
+        return "\(p == none) \(none != p) \(p ?? 0) \(unwrapped)"
+    }
+}
+fn early(_ p: Int?) -> Int {
+    if p == none { return -1 }
+    return (p ?? 0) &+ 2
+}
+@main
+fn main() {
+    print(probe(7))
+    print(early(7))
+}
+//=== a-nested-conditional-with-a-none-branch-is-an-optional
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+struct Stroke {
+    var width: F32
+}
+
+fn record(_ label: String, stroke: Stroke?) {
+    print("\(label): \(stroke == none ? "none" : "\(stroke!.width)")")
+}
+@main
+fn main() {
+    let selected = false
+    let hasBorder = true
+    let border = Stroke(width: 1)
+    record("issue", stroke: selected ? Stroke(width: 2) : (hasBorder ? border : none))
+    record("unparenthesised", stroke: selected ? Stroke(width: 2) : hasBorder ? border : none)
+    record("none first", stroke: selected ? Stroke(width: 2) : (!hasBorder ? none : border))
+    record("none outer", stroke: selected ? (hasBorder ? none : border) : (hasBorder ? none : border))
+    record("deeper", stroke: selected ? border : (hasBorder ? (selected ? none : Stroke(width: 3)) : none))
+    record("deepest none", stroke: selected ? border : (!hasBorder ? border : (selected ? border : none)))
+    record("both nested", stroke: !selected ? (hasBorder ? border : none) : (hasBorder ? none : border))
+    let bound = selected ? Stroke(width: 2) : (hasBorder ? border : none)
+    record("bound", stroke: bound)
+    let missing: Stroke? = none
+    record("coalesced", stroke: missing ?? (hasBorder ? border : none))
+    let declared: Stroke? = selected ? none : (hasBorder ? Stroke(width: 4) : none)
+    record("declared", stroke: declared)
+}
+//=== a-recursive-union-and-narrowing-after-a-return
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+alias Json = Bool | F64 | String | Json[] | [String: Json]
+
+fn leaves(_ j: Json) -> Int {
+    if j is Json[] {
+        var n = 0
+        for x in j { n = n + leaves(x) }
+        return n
+    }
+    if j is [String: Json] {
+        var n = 0
+        for (k, v) in j { n = n + leaves(v) }
+        return n
+    }
+    return 1
+}
+
+fn render(_ j: Json) -> String {
+    if j is Bool { return "bool" }
+    if j is F64 { return "num" }
+    if j is String { return j }
+    if j is Json[] { return "[\(j.count)]" }
+    return "{\(j.count)}"
+}
+@main
+fn main() {
+    let inner: Json = [1.5, "x", false]
+    let object: Json = ["a": inner, "b": "y"]
+    let all: Json = [object, inner, true]
+    print(leaves(all))
+    print(render(all))
+    print(render(object))
+    print(render(1.5))
+}
+//=== a-short-circuit-narrows-its-right-side
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+fn check(_ i: Int?) -> String {
+    if i != none && i > 3 { return "big \(i + 1)" }
+    if i == none || i < 0 { return "none or negative" }
+    return "small"
+}
+fn first(_ s: String?, _ n: Int?) -> Int {
+    guard s != none, n != none, s.count > n else { return -1 }
+    return s.count - n
+}
+fn word(_ v: Int | String) -> Bool { return v is String && v.count > 2 }
+@main
+fn main() {
+    print(check(5))
+    print(check(2))
+    print(check(none))
+    print(check(-4))
+    print(first("hello", 2))
+    print(first(none, 2))
+    print(first("hi", 5))
+    print(word("abc"))
+    print(word(7))
+    let o: Int? = 9
+    if o != none, o > 3 { print("cond list \(o)") }
+    let b = o != none && o % 2 == 1
+    print(b)
+}
+//=== a-store-through-an-unwrap-changes-the-optional-where-it-is
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+struct Entry { var key: String, var value: Int }
+struct Holder { var xs: Int[4], var name: String }
+struct Pair<T> { var a: T, var n: Int }
+fn renumber<T>(_ p: inout Pair<T>?, _ n: Int) {
+    p!.n = n
+    p?.n = n + 1
+}
+fn bump(_ x: inout Int) { x = x + 100 }
+@main
+fn main() {
+    var a: Entry?[>..] = [Entry { key: "x", value: 1 }, none]
+    a[0]!.value = 5
+    a[1]?.value = 7
+    print("\(a[0]!.value) \(a[0]!.key)")
+    a[0]!.value += 11
+    print("\(a[0]!.value) \(a[0]!.key)")
+    bump(&a[0]!.value)
+    a[0]?.key = "z"
+    a[1]?.key = "w"
+    print("\(a[0]!.value) \(a[0]!.key)")
+    print(a[1] == none)
+    var flag: Bool? = true
+    flag! = false
+    var ch: Char? = 'a'
+    ch! = 'b'
+    var s: String? = "s"
+    s! = "t"
+    print("\(flag!) \(ch!) \(s!)")
+    var h: Holder? = Holder { xs: [1, 2, 3, 4], name: "h" }
+    h!.name = "held"
+    h?.name = "chained"
+    h!.xs[1] = 9
+    print("\(h!.name) \(h!.xs[1])")
+    var p: Pair<String>? = Pair { a: "x", n: 0 }
+    renumber(&p, 4)
+    print("\(p!.a) \(p!.n)")
+}
+//=== an-optional-of-an-empty-struct-holds-it
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+protocol P { }
+struct Empty: P { }
+struct Full: P { var n: Int }
+@main
+fn main() {
+    let all: (any P)[>..] = [Full(n: 1), Empty()]
+    var count = 0
+    for a in all {
+        if let e = a as? Empty { count += 1 }
+    }
+    print(count)
+    let o: Empty? = Empty()
+    print(o == none ? "none" : "some")
+}
+//=== an-optionals-own-members-are-reached-with-a-dot
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+extension Optional {
+    fn describe() -> String {
+        return match self {
+            case .Some(_) => "yes"
+            case .None => "no"
+        }
+    }
+}
+@main
+fn main() {
+    let three: Int? = 3
+    let absent: Optional<Int> = none
+    print(three.describe())
+    print(absent.describe())
+    print(three.map({ v in v * 2 }) ?? 0)
+    print(three.map({ v in "n\(v + 1)" }) ?? "")
+    let text: String? = "42"
+    print(text.flatMap({ t in t.toInt() }) ?? 0)
+    print(absent.map({ v in "\(v)" }) ?? "none")
+    var slot: Int? = 5
+    print(slot.take() ?? 0)
+    print(slot.isNone)
+    print(slot.unwrap(or: 9))
+}
+//=== an-outcome-catches-and-rethrows
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+fn parse(_ s: String) throws(String) -> Int {
+    guard let n = s.toInt() else { throw "not \(s)" }
+    return n
+}
+@main
+fn main() {
+    let good = Outcome.catching({ try parse("12") })
+    let bad = Outcome<Int, String>.catching({ try parse("x") })
+    print(good.ok ?? 0)
+    print(bad.error ?? "")
+    print(good.map({ v in v + 1 }).debugDescription())
+    print(bad == Outcome<Int, String>.Err("not x"))
+    do {
+        let v = try Outcome<Int, String>.catching({ try parse("y") }).get()
+        print(v)
+    } catch {
+        print("caught \(error)")
+    }
+}
+//=== chains-through-optional-members-calls-and-stores
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+struct Address { var city: String }
+struct Point { var x: Int, var y: Int }
+class User {
+    var address: Address?
+    init(address: Address?) { self.address = address }
+}
+class Node {
+    var v: Int
+    var next: Node?
+    init(v: Int, next: Node?) { self.v = v; self.next = next }
+}
+fn city(_ user: User?) -> String { return user?.address?.city ?? "unknown" }
+fn plusOne(_ x: Int!) -> Int { return x + 1 }
+@main
+fn main() {
+    print(city(User(address: Address { city: "Prague" })))
+    print(city(User(address: none)))
+    let f: ((Int) -> Int)? = (x: Int) => x * 2
+    print(f?(21) ?? 0)
+    let g: (() -> Int)? = none
+    print(g?() ?? 7)
+    let a = Node(v: 1, next: Node(v: 2, next: none))
+    a.next?.v = 9
+    print(a.next?.v ?? 0)
+    a.next?.next = Node(v: 3, next: none)
+    print(a.next?.next?.v ?? 0)
+    var p: Point? = Point { x: 1, y: 2 }
+    p?.x = 10
+    print(p?.x ?? 0)
+    print(plusOne(3))
+}
+//=== enums-in-niches-and-small-tags-keep-every-case
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+union Color {
+    Red
+    Green
+    Blue
+}
+
+union Shape {
+    Circle(r: F64)
+    Square(n: I32)
+    Flag(f: Bool)
+    Named(t: String)
+    Empty
+}
+
+union Small {
+    A(f: Bool)
+    B(n: U8)
+    C
+}
+
+struct Fields {
+    var flag: Bool?
+    var letter: Char?
+    var name: String?
+    var color: Color
+}
+
+fn describe(_ b: Bool?) -> String {
+    if let v = b {
+        return v ? "yes" : "no"
+    }
+    return "none"
+}
+
+fn letter(_ c: Char?) -> String {
+    if let v = c {
+        return String.fromChar(v)
+    }
+    return "-"
+}
+
+fn name(_ s: String?) -> String { return s ?? "anon" }
+
+fn area(_ s: Shape) -> String {
+    return match s {
+        case .Circle(let r) => "circle \(r)"
+        case .Square(let n) => "square \(n)"
+        case .Flag(let f) => "flag \(f)"
+        case .Named(let t) => "named " + t
+        case .Empty => "empty"
+    }
+}
+
+fn small(_ s: Small) -> String {
+    return match s {
+        case .A(let f) => "a \(f)"
+        case .B(let n) => "b \(n)"
+        case .C => "c"
+    }
+}
+@main
+fn main() {
+    var line = ""
+    let bools: Bool?[>..] = [true, false, none]
+    for b in bools {
+        line = line + (line.count > 0 ? " " : "") + describe(b)
+    }
+    print(line)
+    line = ""
+    let chars: Char?[>..] = ['x', none, 'é', '\u{10FFFF}']
+    for c in chars {
+        line = line + (line.count > 0 ? " " : "") + letter(c)
+    }
+    print(line)
+    var names: String?[>..] = ["a", none]
+    names.append("c")
+    print(name(names[0]) + " " + name(names[1]) + " " + name(names[2]))
+    let shapes: Shape[>..] = [Shape.Circle(r: 1.5), Shape.Square(n: 7), Shape.Flag(f: true), Shape.Named(t: "x"), Shape.Empty]
+    line = ""
+    for s in shapes {
+        line = line + (line.count > 0 ? " " : "") + area(s)
+    }
+    print(line)
+    print(small(Small.A(f: false)) + " " + small(Small.B(n: 200)) + " " + small(Small.C))
+    let f = Fields(flag: none, letter: 'q', name: "n", color: Color.Blue)
+    print(describe(f.flag) + letter(f.letter) + name(f.name))
+    let colors: Color[>..] = [Color.Red, Color.Green, Color.Blue]
+    let t: Bool? = true
+    let w: Char? = none
+    print("\(colors[2] == Color.Blue) \(t == true) \(t == none) \(w == none)")
+}
+//=== expect-of-none-stops-with-its-message-at-the-caller
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() {
+    print("4".toInt().expect("a number"))
+    print("x".toInt().expect("a number"))
+}
+//=== generic-code-over-never-carries-nothing
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+union Poll<E, F> {
+    Value(E)
+    Failed(F)
+    Empty
+}
+
+enum Broken: Error {
+    Down
+}
+
+struct Holder<F: Error> {
+    var failure: F? = none
+
+    init() { }
+
+    mutating fn poll() -> Poll<Int, F> {
+        if let failure = failure {
+            self.failure = none
+            return .Failed(failure)
+        }
+        return .Empty
+    }
+}
+
+final class Sink<E: Error> {
+    var last: E? = none
+
+    init() { }
+
+    fn take(_ error: E) {
+        last = error
+        print("took")
+    }
+}
+
+fn drain<S: Sequence>(_ values: S, _ sink: Sink<S.Failure>) {
+    do {
+        for try _ in values { }
+    } catch {
+        sink.take(error)
+    }
+}
+
+fn describe<F: Error>(_ poll: Poll<Int, F>) -> String {
+    return match poll {
+        case .Value(let v) => "\(v)"
+        case .Failed(_) => "failed"
+        case .Empty => "empty"
+    }
+}
+
+fn pass<E: Error>(_ sink: Sink<E>, _ error: E?) {
+    if let error = error {
+        sink.take(error)
+    } else {
+        print("none")
+    }
+}
+@main
+fn main() {
+    var never = Holder<Never>()
+    print(describe(never.poll()))
+    pass(Sink<Never>(), none)
+    var broken = Holder<Broken>()
+    broken.failure = .Down
+    print(describe(broken.poll()))
+    drain([1, 2], Sink<Never>())
+    pass(Sink<Broken>(), .Down)
+}
+//=== promotion-through-a-literal-or-a-union
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() {
+    let xs: Int[>..]? = [9, 8]
+    print(xs?.count ?? 0)
+    let u: (Int | String)? = "x"
+    if let v = u {
+        if v is String { print(v) }
+    }
+    print((none as Int?) ?? 7)
+}
+//=== reaches-a-tuple-element-through-an-optional
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() {
+    let p: (String, Int)? = ("a", 1)
+    let q: (String, Int)? = none
+    print(p?.0 ?? "none")
+    print(q?.1 ?? -1)
+    let r: (Int?, Int)? = (none, 2)
+    let s: (Int?, Int)? = (5, 2)
+    print(r?.0 ?? 9)
+    print(s?.0 ?? 9)
+}
+//=== a-conditional-of-no-type-is-reported-by-the-binder-1
+//@ run: build -O0
+module Test
+struct Stroke {
+    var width: F32
+}
+
+fn record(_ label: String, stroke: Stroke?) {
+    print("\(label): \(stroke == none ? "none" : "\(stroke!.width)")")
+}
+@main
+fn main() {
+    let hasBorder = true
+    let s: Stroke = hasBorder ? Stroke(width: 1) : (hasBorder ? none : Stroke(width: 2))
+    _ = s
+}
+//=== a-conditional-of-no-type-is-reported-by-the-binder-2
+//@ run: build -O0
+module Test
+struct Stroke {
+    var width: F32
+}
+
+fn record(_ label: String, stroke: Stroke?) {
+    print("\(label): \(stroke == none ? "none" : "\(stroke!.width)")")
+}
+@main
+fn main() {
+    let hasBorder = true
+    let s: Stroke = hasBorder ? Stroke(width: 1) : none
+    _ = s
+}
+//=== a-conditional-of-no-type-is-reported-by-the-binder-3
+//@ run: build -O0
+module Test
+struct Stroke {
+    var width: F32
+}
+
+fn record(_ label: String, stroke: Stroke?) {
+    print("\(label): \(stroke == none ? "none" : "\(stroke!.width)")")
+}
+@main
+fn main() {
+    let hasBorder = true
+    let s = hasBorder ? none : (hasBorder ? none : none)
+    _ = s
+}
+//=== a-conditional-of-no-type-is-reported-by-the-binder-4
+//@ run: build -O0
+module Test
+struct Stroke {
+    var width: F32
+}
+
+fn record(_ label: String, stroke: Stroke?) {
+    print("\(label): \(stroke == none ? "none" : "\(stroke!.width)")")
+}
+@main
+fn main() {
+    let hasBorder = true
+    let s = hasBorder ? none : none
+    _ = s
+}
+//=== enums-take-the-least-room-their-cases-allow--ir
+//@ run: build --emit llvm-ir -O0
+//@ view: grep @"sable\.Test\.(?:describe|~\w+)"\(i8 %p0\)|@"sable\.Test\.letter"\(i32 %p0\)|@"sable\.Test\.name"\(ptr %p0\)|@"sable\.Test\.area"\(\{ i8, \[1 x i64\] \} %p0\)|@"sable\.Test\.small"\(\{ i8, \[1 x i8\] \} %p0\)|\{ i8, i32, ptr, \{ i8 \} \}
+module Test
+union Color {
+    Red
+    Green
+    Blue
+}
+
+union Shape {
+    Circle(r: F64)
+    Square(n: I32)
+    Flag(f: Bool)
+    Named(t: String)
+    Empty
+}
+
+union Small {
+    A(f: Bool)
+    B(n: U8)
+    C
+}
+
+struct Fields {
+    var flag: Bool?
+    var letter: Char?
+    var name: String?
+    var color: Color
+}
+
+fn describe(_ b: Bool?) -> String {
+    if let v = b {
+        return v ? "yes" : "no"
+    }
+    return "none"
+}
+
+fn letter(_ c: Char?) -> String {
+    if let v = c {
+        return String.fromChar(v)
+    }
+    return "-"
+}
+
+fn name(_ s: String?) -> String { return s ?? "anon" }
+
+fn area(_ s: Shape) -> String {
+    return match s {
+        case .Circle(let r) => "circle \(r)"
+        case .Square(let n) => "square \(n)"
+        case .Flag(let f) => "flag \(f)"
+        case .Named(let t) => "named " + t
+        case .Empty => "empty"
+    }
+}
+
+fn small(_ s: Small) -> String {
+    return match s {
+        case .A(let f) => "a \(f)"
+        case .B(let n) => "b \(n)"
+        case .C => "c"
+    }
+}
+@main
+fn main() {
+    let f = Fields(flag: none, letter: none, name: none, color: Color.Red)
+    print(describe(f.flag) + letter(f.letter) + name(f.name) + area(Shape.Empty) + small(Small.C))
+}
+//=== a-forced-cast-to-an-optional-asks-for-the-optional-1
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+class Animal { }
+class Dog: Animal { }
+@main
+fn main() {
+    let four: Int? = 4
+    let empty: Int? = none
+    let a: any Any = four
+    let n: any Any = empty
+    print((a as! Int?)!)
+    print((n as! Int?) == none)
+    print((a as! Int?) ?? 0)
+    let v: (any Any)? = a
+    let w: (any Any)? = none
+    print((v as! Int?)!)
+    print((w as! Int?) == none)
+    print(a as? Int ?? -1)
+    if let held = a as? Int? { print(held!) }
+    let pet: Animal? = Dog()
+    let boxed: any Any = pet
+    print((boxed as! Animal?) != none)
+    let other: any Any = 3
+    _ = other as! String?
+}
+//=== a-forced-cast-to-an-optional-asks-for-the-optional-2
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_GENERICS=unspecialised
+module Test
+class Animal { }
+class Dog: Animal { }
+@main
+fn main() {
+    let four: Int? = 4
+    let empty: Int? = none
+    let a: any Any = four
+    let n: any Any = empty
+    print((a as! Int?)!)
+    print((n as! Int?) == none)
+    print((a as! Int?) ?? 0)
+    let v: (any Any)? = a
+    let w: (any Any)? = none
+    print((v as! Int?)!)
+    print((w as! Int?) == none)
+    print(a as? Int ?? -1)
+    if let held = a as? Int? { print(held!) }
+    let pet: Animal? = Dog()
+    let boxed: any Any = pet
+    print((boxed as! Animal?) != none)
+    let other: any Any = 3
+    _ = other as! String?
+}
+//=== a-conditional-cast-to-an-optional-is-an-optional-of-it-1
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+fn convert(_ n: Int) -> (any Any)? {
+    if n == 0 {
+        return none
+    }
+    if n == 1 {
+        let empty: Int? = none
+        let value: any Any = empty
+        return value
+    }
+    if n == 2 {
+        let value: any Any = "two"
+        return value
+    }
+    let value: any Any = 42
+    return value
+}
+
+fn show(_ x: Int??) -> String {
+    if let held = x {
+        if let value = held {
+            return "some(some(\(value)))"
+        }
+        return "some(none)"
+    }
+    return "none"
+}
+@main
+fn main() {
+    let none0 = convert(0) as? Int?
+    print(show(none0))
+    print(show(convert(1) as? Int?))
+    print(show(convert(2) as? Int?))
+    let held = convert(3) as? Int?
+    print(show(held))
+    let five: Int? = 5
+    let empty: Int? = none
+    print(show(five as? Int?))
+    print(show(empty as? Int?))
+    let nested: Int?? = empty
+    print(show(nested as? Int?))
+    print((convert(3) as? Int?)!! + 1)
+}
+//=== a-conditional-cast-to-an-optional-is-an-optional-of-it-2
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_GENERICS=unspecialised
+module Test
+fn convert(_ n: Int) -> (any Any)? {
+    if n == 0 {
+        return none
+    }
+    if n == 1 {
+        let empty: Int? = none
+        let value: any Any = empty
+        return value
+    }
+    if n == 2 {
+        let value: any Any = "two"
+        return value
+    }
+    let value: any Any = 42
+    return value
+}
+
+fn show(_ x: Int??) -> String {
+    if let held = x {
+        if let value = held {
+            return "some(some(\(value)))"
+        }
+        return "some(none)"
+    }
+    return "none"
+}
+@main
+fn main() {
+    let none0 = convert(0) as? Int?
+    print(show(none0))
+    print(show(convert(1) as? Int?))
+    print(show(convert(2) as? Int?))
+    let held = convert(3) as? Int?
+    print(show(held))
+    let five: Int? = 5
+    let empty: Int? = none
+    print(show(five as? Int?))
+    print(show(empty as? Int?))
+    let nested: Int?? = empty
+    print(show(nested as? Int?))
+    print((convert(3) as? Int?)!! + 1)
+}
+//=== an-optional-kept-in-an-any-is-cast-back-1
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+final class Box<T> {
+    var stored: any Any
+
+    init(_ value: T) {
+        stored = value
+    }
+
+    fn keep(_ value: any Any) {
+        stored = value
+    }
+
+    fn read() -> T => stored as! T
+}
+
+class Animal {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+}
+
+class Dog: Animal { }
+@main
+fn main() {
+    print("generic: \(Box<Int?>(5).read())")
+    print("generic none: \(Box<Int?>(none).read())")
+    print("generic text: \(Box<String?>("a").read() ?? "-")")
+    print("generic object: \(Box<Animal?>(Dog("rex")).read()?.name ?? "-")")
+    let value: Int? = 5
+    let boxed: any Any = value
+    print("direct: \(boxed as! Int?)")
+    let plain: any Any = 6
+    print("direct flat: \(plain as! Int?)")
+    let word: any Any = "w"
+    print("direct text: \((word as! String?) ?? "-")")
+    let pet: any Any = Dog("max")
+    print("direct object: \((pet as! Animal?)?.name ?? "-")")
+    print("asked: \(plain as? Int ?? -1)")
+    _ = plain as! String?
+}
+//=== an-optional-kept-in-an-any-is-cast-back-2
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_GENERICS=unspecialised
+module Test
+final class Box<T> {
+    var stored: any Any
+
+    init(_ value: T) {
+        stored = value
+    }
+
+    fn keep(_ value: any Any) {
+        stored = value
+    }
+
+    fn read() -> T => stored as! T
+}
+
+class Animal {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+}
+
+class Dog: Animal { }
+@main
+fn main() {
+    print("generic: \(Box<Int?>(5).read())")
+    print("generic none: \(Box<Int?>(none).read())")
+    print("generic text: \(Box<String?>("a").read() ?? "-")")
+    print("generic object: \(Box<Animal?>(Dog("rex")).read()?.name ?? "-")")
+    let value: Int? = 5
+    let boxed: any Any = value
+    print("direct: \(boxed as! Int?)")
+    let plain: any Any = 6
+    print("direct flat: \(plain as! Int?)")
+    let word: any Any = "w"
+    print("direct text: \((word as! String?) ?? "-")")
+    let pet: any Any = Dog("max")
+    print("direct object: \((pet as! Animal?)?.name ?? "-")")
+    print("asked: \(plain as? Int ?? -1)")
+    _ = plain as! String?
+}
+//=== a-value-kept-in-an-any-is-read-back-as-an-optional-1
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+final class Box<T> {
+    var stored: any Any
+
+    init(_ value: T) {
+        stored = value
+    }
+
+    fn keep(_ value: any Any) {
+        stored = value
+    }
+
+    fn read() -> T => stored as! T
+}
+
+class Animal {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+}
+
+class Dog: Animal { }
+struct Pair {
+    var a: Int
+    var b: String
+}
+@main
+fn main() {
+    let box = Box<Int?>(5)
+    box.keep(7)
+    let text = Box<String?>(none)
+    text.keep("b")
+    let pet = Box<Animal?>(none)
+    pet.keep(Dog("rex"))
+    let flag = Box<Bool?>(none)
+    flag.keep(true)
+    let pair = Box<Pair?>(none)
+    pair.keep(Pair(a: 1, b: "two"))
+    print("\(box.read()!) \(text.read() ?? "-") \(pet.read()?.name ?? "-") \(flag.read()!) \(pair.read()?.b ?? "-")")
+    box.keep("no")
+    _ = box.read()
+}
+//=== a-value-kept-in-an-any-is-read-back-as-an-optional-2
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_GENERICS=unspecialised
+module Test
+final class Box<T> {
+    var stored: any Any
+
+    init(_ value: T) {
+        stored = value
+    }
+
+    fn keep(_ value: any Any) {
+        stored = value
+    }
+
+    fn read() -> T => stored as! T
+}
+
+class Animal {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+}
+
+class Dog: Animal { }
+struct Pair {
+    var a: Int
+    var b: String
+}
+@main
+fn main() {
+    let box = Box<Int?>(5)
+    box.keep(7)
+    let text = Box<String?>(none)
+    text.keep("b")
+    let pet = Box<Animal?>(none)
+    pet.keep(Dog("rex"))
+    let flag = Box<Bool?>(none)
+    flag.keep(true)
+    let pair = Box<Pair?>(none)
+    pair.keep(Pair(a: 1, b: "two"))
+    print("\(box.read()!) \(text.read() ?? "-") \(pet.read()?.name ?? "-") \(flag.read()!) \(pair.read()?.b ?? "-")")
+    box.keep("no")
+    _ = box.read()
+}

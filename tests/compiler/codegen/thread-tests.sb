@@ -1,0 +1,319 @@
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-binding-keeps-its-value-until-it-ends
+//@ run: run
+//@ agree: interpret
+module P
+import Sable.Concurrency
+
+struct Refused: Error {}
+
+@immutable
+final class Marked: Sendable {
+    let name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("gone \(name)") }
+}
+
+fn named(_ local: TaskLocal<Marked?>) -> String => local.value?.name ?? "-"
+
+@main
+fn main() async {
+    let local: TaskLocal<Marked?> = TaskLocal(none)
+    await local.withValue(Marked("outer")) {
+        print(named(local))
+        local.withValue(Marked("inner")) { print(named(local)) }
+        print(await Task.spawn { named(local) }.value)
+        do {
+            try local.withValue(Marked("thrown")) { () throws(Refused) -> Void in throw Refused {} }
+        } catch {
+            print("caught \(named(local))")
+        }
+    }
+    print(named(local))
+}
+//=== a-misuse-traps-1
+//@ run: run
+//@ agree: interpret
+module P
+import Sable.Concurrency
+@main
+fn main() {
+    parallelFor(0..<4, degree: -1) { i in }
+}
+//=== a-misuse-traps-2
+//@ run: run
+//@ agree: interpret
+module P
+import Sable.Concurrency
+@main
+fn main() {
+    let local = ThreadLocal { 0 }
+    local.withValue { $0 = local.value }
+}
+//=== a-misuse-traps-3
+//@ run: run
+//@ agree: interpret
+module P
+import Sable.Concurrency
+@main
+fn main() {
+    var kept: ThreadScope? = none
+    Thread.scope { s in kept = s }
+    kept!.spawn { }
+}
+//=== a-misuse-traps-4
+//@ run: run
+//@ agree: interpret
+module P
+import Sable.Concurrency
+@main
+fn main() {
+    let h = Thread.spawn { 1 }
+    h.detach()
+    h.join()
+}
+//=== a-misuse-traps-5
+//@ run: run
+//@ agree: interpret
+module P
+import Sable.Concurrency
+@main
+fn main() {
+    var xs = [1, 2]
+    xs.parallelModifyChunks(of: 1) { chunk in chunk[1] = 0 }
+}
+//=== a-trap-on-a-thread-stops-the-program
+//@ run: run
+module P
+import Sable.Concurrency
+@main
+fn main() {
+    let xs = [1]
+    Thread.spawn { xs[xs.count] }.join()
+    print("not reached")
+}
+//=== a-worker-does-not-block-on-a-task
+//@ run: run
+//@ env: SABLE_WORKERS=2
+module P
+import Sable.Concurrency
+@main
+fn main() async {
+    print(await Task.spawn { Thread.blockOn { 1 } }.value)
+}
+//=== the-interpreter-and-the-native-code-agree
+//@ run: run
+//@ agree: interpret
+module P
+import Sable.Concurrency
+import Sable.Time
+
+struct Refused: Error { let code: Int }
+
+class Marked {
+    let name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("gone \(name)") }
+}
+
+@main
+fn main() async {
+    let thread = Thread.spawn(name: "worker") { Thread.current.name ?? "-" }
+    print(thread.join())
+    print(thread.thread.name ?? "-")
+    print(await thread.value())
+    print(thread.isFinished)
+    do {
+        _ = try Thread.spawn { () throws(Refused) -> Int in throw Refused { code: 7 } }.join()
+    } catch {
+        print(error.code)
+    }
+    print(Thread.current.name ?? "-")
+
+    var sum = 0
+    var text = ""
+    let numbers = [1, 2, 3]
+    Thread.scope { s in
+        s.spawn { sum = numbers.reduce(0) { $0 + $1 } }
+        s.spawn { text = "\(numbers.count)" }
+    }
+    print("\(sum) \(text)")
+
+    let first = ThreadLocal { Marked("first") }
+    let second = ThreadLocal { Marked("second") }
+    Thread.spawn {
+        _ = first.value
+        _ = second.value
+    }.join()
+    let count = ThreadLocal { 40 }
+    count.value += 1
+    print(count.withValue { $0 += 1; return $0 })
+
+    let request = TaskLocal("none")
+    let seen = await request.withValue("bound") {
+        await Task.spawn { request.value }.value
+    }
+    print("\(seen) \(request.value)")
+
+    Thread.current.unpark()
+    Thread.park()
+    print(Thread.park(atMost: Duration.milliseconds(1)))
+
+    let xs = (0..<1000).toArray()
+    print(xs.parallel.map { $0 * 2 }.parallel.filter { $0 % 100 == 0 }.count)
+    print(xs.parallel.sum())
+    print(xs.parallel.first { $0 > 500 } ?? -1)
+    var ys = xs.parallel.sorted(by: { $0 > $1 })
+    ys.parallelModify { $0 -= 1 }
+    print("\(ys[0]) \(ys[999])")
+    let total = Atomic(0)
+    parallelFor(0..<10) { i in
+        parallelFor(0..<10) { j in total.add(i * j) }
+    }
+    print(total.load())
+    do {
+        try parallelFor(0..<10) { (i: Int) throws(Refused) -> Void in
+            if i == 3 {
+                throw Refused { code: 3 }
+            }
+        }
+    } catch {
+        print(error.code)
+    }
+    print(Thread.blockOn { await Task.spawn { 42 }.value })
+    try! await parallelForEach(1...4, degree: 2) { n in total.add(n) }
+    print(total.load())
+}
+//=== the-interpreter-traps-on-a-park-no-other-thread-could-end
+//@ run: interpret --steps 10000000
+module P
+import Sable.Concurrency
+@main
+fn main() {
+    Thread.spawn { Thread.park() }.join()
+}
+//=== the-main-threads-locals-are-destroyed-as-the-program-ends
+//@ run: run
+//@ agree: interpret
+module P
+import Sable.Concurrency
+
+class Marked {
+    let name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("gone \(name)") }
+}
+
+let first: ThreadLocal<Marked> = ThreadLocal { Marked("first") }
+let second: ThreadLocal<Marked> = ThreadLocal { Marked("second") }
+
+@main
+fn main() {
+    _ = first.value
+    _ = second.value
+    print("ends")
+}
+//=== the-program-waits-for-its-threads-1
+//@ run: run
+//@ env: SABLE_WORKERS=0
+module P
+import Sable.Concurrency
+import Sable.Time
+@main
+fn main() {
+    Thread.spawn {
+        Thread.sleep(Duration.milliseconds(20))
+        print("thread")
+        _ = Task.spawn {
+            await Task.yield()
+            print("task")
+        }
+    }.detach()
+    print("main")
+}
+//=== the-program-waits-for-its-threads-2
+//@ run: run
+//@ env: SABLE_WORKERS=2
+module P
+import Sable.Concurrency
+import Sable.Time
+@main
+fn main() {
+    Thread.spawn {
+        Thread.sleep(Duration.milliseconds(20))
+        print("thread")
+        _ = Task.spawn {
+            await Task.yield()
+            print("task")
+        }
+    }.detach()
+    print("main")
+}
+//=== what-threads-and-loops-share-is-counted-so-1
+//@ run: run
+//@ env: SABLE_WORKERS=4 SABLE_CHECK_SHARED=1
+module P
+import Sable.Concurrency
+
+class Node {
+    var next: Node? = none
+    let text: String
+    init(_ text: String) { self.text = text }
+}
+
+struct Holder: Sendable { var texts: String[>..] }
+
+@main
+fn main() {
+    var holder = Holder { texts: ["a"] }
+    let kept = holder
+    for round in 0..<10 {
+        Thread.scope { s in
+            s.spawn {
+                for i in 0..<100 {
+                    holder.texts.append("text \(i) of \(round)")
+                }
+            }
+            s.spawn { (0..<100).parallel.sum { $0 + kept.texts.count } }
+        }
+    }
+    let lengths = holder.texts.parallel.map { $0 + "!" }.parallel.sum { $0.count }
+    print("\(holder.texts.count) \(kept.texts.count) \(lengths)")
+    let local = ThreadLocal { Node("n") }
+    Thread.spawn { local.value.next = Node("m") }.join()
+    print(local.value.text)
+}
+//=== what-threads-and-loops-share-is-counted-so-2
+//@ run: run
+//@ env: SABLE_WORKERS=0 SABLE_CHECK_SHARED=1
+module P
+import Sable.Concurrency
+
+class Node {
+    var next: Node? = none
+    let text: String
+    init(_ text: String) { self.text = text }
+}
+
+struct Holder: Sendable { var texts: String[>..] }
+
+@main
+fn main() {
+    var holder = Holder { texts: ["a"] }
+    let kept = holder
+    for round in 0..<10 {
+        Thread.scope { s in
+            s.spawn {
+                for i in 0..<100 {
+                    holder.texts.append("text \(i) of \(round)")
+                }
+            }
+            s.spawn { (0..<100).parallel.sum { $0 + kept.texts.count } }
+        }
+    }
+    let lengths = holder.texts.parallel.map { $0 + "!" }.parallel.sum { $0.count }
+    print("\(holder.texts.count) \(kept.texts.count) \(lengths)")
+    let local = ThreadLocal { Node("n") }
+    Thread.spawn { local.value.next = Node("m") }.join()
+    print(local.value.text)
+}

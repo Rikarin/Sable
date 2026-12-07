@@ -1,0 +1,509 @@
+//@ run: run
+//=== a-cancellation-handler-runs-as-its-task-is-cancelled
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+fn napper(_ name: String) async -> String {
+    do {
+        try await Task.sleep(nanoseconds: 10_000_000_000)
+        return "\(name) woke"
+    } catch {
+        return "\(name): \(error.description())"
+    }
+}
+@main
+fn main() async {
+    let handled = Task.spawn {
+        return await withTaskCancellationHandler(operation: {
+            await napper("handled")
+        }, onCancel: {
+            print("handler ran")
+        })
+    }
+    await Task.yield()
+    handled.cancel()
+    print(await handled.value)
+
+    // Cancelled already: the handler runs as it is installed.
+    let late = Task.spawn {
+        await Task.yield()
+        return await withTaskCancellationHandler(operation: {
+            "late woke"
+        }, onCancel: {
+            print("handler ran at once")
+        })
+    }
+    late.cancel()
+    print(await late.value)
+}
+//=== a-check-for-cancellation-throws-once-the-task-is-cancelled
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+
+@main
+fn main() async {
+    let task = Task.spawn {
+        var said: String[>..] = []
+        for _ in 0..<2 {
+            do {
+                try Task.checkCancellation()
+                said.append("fine")
+            } catch {
+                said.append(error.description())
+            }
+            await Task.yield()
+        }
+        return said
+    }
+    await Task.yield()
+    task.cancel()
+    for line in await task.value {
+        print(line)
+    }
+}
+//=== a-child-takes-its-parents-priority-unless-given-one
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() async {
+    print(Task.currentPriority.rawValue)
+    let high = Task.detached(priority: .high) {
+        let child = Task.spawn { Task.currentPriority }
+        let low = Task.spawn(priority: .background) { Task.currentPriority }
+        return "\(Task.currentPriority.rawValue) \((await child.value).rawValue) \((await low.value).rawValue)"
+    }
+    print(await high.value)
+    let plain = Task.detached { Task.currentPriority == TaskPriority.medium ? 21 : 0 }
+    print(await plain.value)
+}
+//=== a-detached-task-is-not-cancelled-with-the-task-that-spawned-it
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() async {
+    let outer = Task.spawn {
+        // Not before it is cancelled: else it may be done
+        // before 'cancel' is called, on a loaded runner.
+        while !Task.isCancelled {
+            await Task.yield()
+        }
+        let free = Task.detached {
+            await Task.yield()
+            return Task.isCancelled
+        }
+        let child = Task.spawn {
+            await Task.yield()
+            return Task.isCancelled
+        }
+        return "\(await child.value) \(await free.value)"
+    }
+    outer.cancel()
+    print(await outer.value)
+}
+//=== a-group-gives-its-childrens-results-as-they-finish
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() async {
+    let total = await withTaskGroup(of: Int.self) { group in
+        for n in 1...3 {
+            group.spawn {
+                try? await Task.sleep(nanoseconds: (4 - n) * 20_000_000)
+                return n * 10
+            }
+        }
+        var sum = 0
+        for await part in group {
+            print("got \(part)")
+            sum += part
+        }
+        return sum
+    }
+    print(total)
+}
+//=== a-group-waits-at-the-end-of-its-scope-for-the-children-left
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+
+@main
+fn main() async {
+    let taken = await withTaskGroup(of: Int.self) { group in
+        group.spawn {
+            await Task.yield()
+            await Task.yield()
+            print("slow done")
+            return 1
+        }
+        group.spawn { 2 }
+        let first = await group.next() ?? 0
+        print("body done")
+        return first
+    }
+    print("after \(taken)")
+}
+//=== a-task-finishes-only-once-its-children-have
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@main
+fn main() async {
+    let parent = Task.spawn {
+        let child = Task.spawn {
+            await Task.yield()
+            await Task.yield()
+            print("child done")
+        }
+        print("parent's body done")
+        return 1
+    }
+    print(await parent.value)
+}
+//=== a-throwing-group-throws-a-childs-error-in-its-turn
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+union Bad: Error {
+    Odd(n: Int)
+}
+
+fn check(_ n: Int) async throws -> Int {
+    // Far enough apart that a loaded machine still finishes them in order: 20, 80 and 125 ms.
+    try await Task.sleep(nanoseconds: n * n * 5_000_000)
+    if n % 2 == 1 {
+        throw Bad.Odd(n: n)
+    }
+    return n
+}
+@main
+fn main() async {
+    do {
+        let sum = try await withThrowingTaskGroup(of: Int.self) { group in
+            for n in [4, 2, 5] {
+                group.spawn { try await check(n) }
+            }
+            var sum = 0
+            for try await n in group {
+                print("got \(n)")
+                sum += n
+            }
+            return sum
+        }
+        print(sum)
+    } catch {
+        print("caught \(error.description())")
+    }
+    let failed = try? await withThrowingTaskGroup(of: Int.self) { group in
+        group.spawn { 7 }
+        group.spawn { try await check(5) }
+        try await group.waitForAll()
+        return 1
+    }
+    print(failed == none)
+}
+//=== a-throwing-groups-body-that-throws-cancels-its-children
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Time
+union Bad: Error {
+    Odd(n: Int)
+}
+
+fn check(_ n: Int) async throws -> Int {
+    // Far enough apart that a loaded machine still finishes them in order: 20, 80 and 125 ms.
+    try await Task.sleep(nanoseconds: n * n * 5_000_000)
+    if n % 2 == 1 {
+        throw Bad.Odd(n: n)
+    }
+    return n
+}
+@main
+fn main() async {
+    let start = Instant.now()
+    do {
+        let _ = try await withThrowingTaskGroup(of: Int.self) { group in
+            group.spawn {
+                try await Task.sleep(nanoseconds: 10_000_000_000)
+                return 1
+            }
+            group.spawn { try await check(1) }
+            return try await group.next() ?? 0
+        }
+    } catch {
+        print("caught \(error.description())")
+    }
+    print(start.elapsed < Duration.seconds(5))
+}
+//=== an-async-lets-child-is-cancelled-and-waited-for-as-its-scope-ends
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+import Sable.Time
+union Bad: Error {
+    Odd(n: Int)
+}
+
+fn work(_ name: String, _ turns: Int) async -> String {
+    for i in 0..<turns {
+        print("\(name) \(i)")
+        await Task.yield()
+    }
+    return name
+}
+
+fn risky(_ n: Int) async throws -> Int {
+    await Task.yield()
+    if n % 2 == 1 {
+        throw Bad.Odd(n: n)
+    }
+    return n
+}
+
+fn nap() async -> String {
+    do {
+        try await Task.sleep(nanoseconds: 10_000_000_000)
+        return "woke"
+    } catch {
+        print("nap cancelled")
+        return "cancelled"
+    }
+}
+fn unused() async {
+    async let sleeper = nap()
+    print("leaving")
+}
+
+fn early(_ leave: Bool) async throws -> Int {
+    async let a = risky(2)
+    async let b = nap()
+    if leave {
+        throw Bad.Odd(n: 99)
+    }
+    return try await a
+}
+@main
+fn main() async {
+    let start = Instant.now()
+    await unused()
+    print("after")
+    do {
+        print(try await early(false))
+        print(try await early(true))
+    } catch {
+        print("caught \(error.description())")
+    }
+    print(start.elapsed < Duration.seconds(5))
+}
+//=== an-async-lets-child-runs-alongside-its-parent
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+union Bad: Error {
+    Odd(n: Int)
+}
+
+fn work(_ name: String, _ turns: Int) async -> String {
+    for i in 0..<turns {
+        print("\(name) \(i)")
+        await Task.yield()
+    }
+    return name
+}
+
+fn risky(_ n: Int) async throws -> Int {
+    await Task.yield()
+    if n % 2 == 1 {
+        throw Bad.Odd(n: n)
+    }
+    return n
+}
+
+fn nap() async -> String {
+    do {
+        try await Task.sleep(nanoseconds: 10_000_000_000)
+        return "woke"
+    } catch {
+        print("nap cancelled")
+        return "cancelled"
+    }
+}
+@main
+fn main() async {
+    async let a = work("a", 3)
+    async let b = work("b", 2)
+    print("both started")
+    print(await a)
+    print(await b)
+    print(await a + await b)
+    let names = ["x", "y"]
+    async let joined: String = "\(names[0])\(names[1])"
+    print(await joined)
+}
+//=== an-async-lets-child-throws-where-it-is-read
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+union Bad: Error {
+    Odd(n: Int)
+}
+
+fn work(_ name: String, _ turns: Int) async -> String {
+    for i in 0..<turns {
+        print("\(name) \(i)")
+        await Task.yield()
+    }
+    return name
+}
+
+fn risky(_ n: Int) async throws -> Int {
+    await Task.yield()
+    if n % 2 == 1 {
+        throw Bad.Odd(n: n)
+    }
+    return n
+}
+
+fn nap() async -> String {
+    do {
+        try await Task.sleep(nanoseconds: 10_000_000_000)
+        return "woke"
+    } catch {
+        print("nap cancelled")
+        return "cancelled"
+    }
+}
+@main
+fn main() async {
+    async let good = risky(4)
+    async let bad = risky(3)
+    do {
+        print(try await good)
+        print(try await bad)
+    } catch {
+        print("caught \(error.description())")
+    }
+}
+//=== cancelling-a-task-cancels-its-children
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+fn napper(_ name: String) async -> String {
+    do {
+        try await Task.sleep(nanoseconds: 10_000_000_000)
+        return "\(name) woke"
+    } catch {
+        return "\(name): \(error.description())"
+    }
+}
+@main
+fn main() async {
+    print(Task.isCancelled)
+    let parent = Task.spawn {
+        let child = Task.spawn { await napper("child") }
+        let mine = await napper("parent")
+        return "\(mine); \(await child.value)"
+    }
+    await Task.yield()
+    parent.cancel()
+    print(await parent.value)
+}
+//=== tasks-that-can-never-go-on-are-dropped-as-the-program-ends
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+class Box {
+    var task: Task<Int>? = none
+}
+
+class Noisy {
+    let name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("\(name) gone") }
+}
+
+async fn ticks(_ blocker: Task<Int>) -> some AsyncSequence<Int> {
+    let held = Noisy("generator's")
+    defer { print("ticks left") }
+    yield 1
+    let n = await blocker.value
+    yield n + held.name.count
+}
+
+fn deep(_ level: Int, _ blocker: Task<Int>) async -> Int {
+    let mine = Noisy("level \(level)")
+    if level == 0 {
+        var total = 0
+        for await t in ticks(blocker) {
+            print("tick \(t)")
+            total += t
+        }
+        return total
+    }
+    let below = await deep(level - 1, blocker)
+    return below + mine.name.count
+}
+@main
+fn main() async {
+    let box = Box()
+    let a = Task.detached {
+        // Shared on purpose, on one thread: the cycle dropped here.
+        var other: Task<Int>? = none
+        unsafe {
+            other = box.task
+            box.task = none
+        }
+        return await deep(2, other!)
+    }
+    let b = Task.detached {
+        let n = await a.value
+        return n
+    }
+    box.task = b
+    print("main ends")
+}
+//=== reading-an-async-let-whose-child-may-throw-needs-try
+//@ run: check
+module Test
+union Bad: Error {
+    Odd(n: Int)
+}
+
+fn work(_ name: String, _ turns: Int) async -> String {
+    for i in 0..<turns {
+        print("\(name) \(i)")
+        await Task.yield()
+    }
+    return name
+}
+
+fn risky(_ n: Int) async throws -> Int {
+    await Task.yield()
+    if n % 2 == 1 {
+        throw Bad.Odd(n: n)
+    }
+    return n
+}
+
+fn nap() async -> String {
+    do {
+        try await Task.sleep(nanoseconds: 10_000_000_000)
+        return "woke"
+    } catch {
+        print("nap cancelled")
+        return "cancelled"
+    }
+}
+@main
+fn main() async {
+    async let n = risky(1)
+    print(await n)
+}

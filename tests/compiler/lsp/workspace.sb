@@ -1,0 +1,184 @@
+//@ run: lsp
+//@ stdin: lsp
+//@ view: lsp
+// From tests/Sable.LanguageServer.Tests/WorkspaceTests.cs: the workspace as
+// the editor has it (#196): several folders, added and removed; saves,
+// settings and watched files; formatting a range, and a file with a syntax
+// error.
+
+//=== every-folder-is-loaded
+// A name in the second folder is found from the first.
+{"id":1,"method":"initialize","params":{"processId":null,"workspaceFolders":[{"uri":"{case-uri}/first","name":"first"},{"uri":"{case-uri}/second","name":"second"}],"capabilities":{}}} | -
+{"method":"initialized","params":{}}
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/second/broken.sb","version":null,"diagnostics":[{}]}} | params.diagnostics[].code
+open first/main.sb
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/first/main.sb","version":1,"diagnostics":[]}}
+{"id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"{case-uri}/first/main.sb"},"position":{"line":3,"character":10}}}
+//--- first/main.sb
+module App
+
+fn main() {
+    print(helper())
+}
+//--- second/helper.sb
+module App
+
+fn helper() -> Int {
+    return 1
+}
+//--- second/broken.sb
+module App
+
+fn broken() -> Int {
+    let s: String = 1
+    return 2
+}
+//=== a-change-to-a-document-never-opened-is-refused
+// #531: a file read from disk but not opened is held closed; an edit to it
+// would be lost on the next reload, so it is not taken.
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}/app","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/app/a.sb","version":null,"diagnostics":[{}]}} | -
+{"method":"textDocument/didChange","params":{"textDocument":{"uri":"{case-uri}/app/a.sb","version":2},"contentChanges":[{"text":"module App\n\nfn edited() {\n}\n"}]}}
+{"id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"{case-uri}/app/a.sb"}}} | result[].name
+log "is not open"
+//--- app/a.sb
+module App
+
+fn broken() -> Int {
+    let s: String = 1
+    return 2
+}
+//=== folders-are-added-and-removed
+// The folder kept keeps its diagnostics.
+{"id":1,"method":"initialize","params":{"processId":null,"workspaceFolders":[{"uri":"{case-uri}/first","name":"first"}],"capabilities":{}}} | result.capabilities.workspace.workspaceFolders
+{"method":"initialized","params":{}}
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/first/kept.sb","version":null,"diagnostics":[{}]}} | params.diagnostics[].code
+{"method":"workspace/didChangeWorkspaceFolders","params":{"event":{"added":[{"uri":"{case-uri}/second","name":"second"}],"removed":[]}}}
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/second/added.sb","version":null,"diagnostics":[{}]}} | params.diagnostics[].code
+{"method":"workspace/didChangeWorkspaceFolders","params":{"event":{"added":[],"removed":[{"uri":"{case-uri}/second","name":"second"}]}}}
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/second/added.sb","version":null,"diagnostics":[]}}
+none {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/first/kept.sb","diagnostics":[]}}
+//--- first/kept.sb
+module App
+
+fn broken() -> Int {
+    let s: String = 1
+    return 2
+}
+//--- second/added.sb
+module App
+
+fn other() -> Int {
+    let s: String = 1
+    return 2
+}
+//=== saving-a-manifest-reads-the-packages-again
+// Each reading of the packages is logged as a loading. (That saving any
+// other file reads nothing is not shown: the C# test counted the readings.)
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}/root","capabilities":{}}} | result.capabilities.textDocumentSync.save
+{"method":"initialized","params":{}}
+log "loaded"
+write root/sable.toml "[package]\nname = \"x\"\nversion = \"0.1.0\"\n"
+{"method":"textDocument/didSave","params":{"textDocument":{"uri":"{case-uri}/root/sable.toml"}}}
+log "loaded"
+write root/x.sb "module App\n"
+{"method":"textDocument/didSave","params":{"textDocument":{"uri":"{case-uri}/root/x.sb"}}}
+//--- root/.keep
+
+//=== a-setting-turns-off-the-files-nobody-opened
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}/root","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/root/closed.sb","version":null,"diagnostics":[{}]}} | params.diagnostics[].code
+open root/open.sb
+{"method":"workspace/didChangeConfiguration","params":{"settings":{"sable":{"diagnostics":{"workspace":false}}}}}
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/root/closed.sb","version":null,"diagnostics":[]}}
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/root/open.sb","version":1,"diagnostics":[{}]}} | params.diagnostics[].code
+{"method":"workspace/didChangeConfiguration","params":{"settings":{"sable":{"diagnostics":{"workspace":true}}}}}
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/root/closed.sb","version":null,"diagnostics":[{}]}} | params.diagnostics[].code
+//--- root/closed.sb
+module App
+
+fn broken() -> Int {
+    let s: String = 1
+    return 2
+}
+//--- root/open.sb
+module App
+
+fn shown() -> Int {
+    let s: String = 1
+    return 2
+}
+//=== the-client-is-asked-to-watch-the-files
+// TheClientIsAskedToWatchTheFilesAndShownTheLoading: the watching. (Whether
+// the loading is shown depends on how soon it ends: not tested here.)
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}/root","capabilities":{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}},"window":{"workDoneProgress":true}}}} | -
+{"method":"initialized","params":{}}
+wait {"method":"client/registerCapability"} | params.registrations[].registerOptions.watchers[].globPattern
+//--- root/a.sb
+module App
+//=== hover-sees-what-was-just-typed
+// HoverSeesWhatWasJustTypedWithoutWaitingForACompilation: what it is
+// answered. That it did not wait for a compilation is not shown.
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open hover-typing.sb
+{"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/hover-typing.sb"},"position":{"line":3,"character":8}}} | result.contents.value
+{"method":"textDocument/didChange","params":{"textDocument":{"uri":"{case-uri}/hover-typing.sb","version":2},"contentChanges":[{"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":0}},"text":"    let fresh = \"x\"\n    print(fresh)\n"}]}}
+{"id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/hover-typing.sb"},"position":{"line":5,"character":10}}} | result.contents.value
+//--- hover-typing.sb
+module App
+
+fn main() {
+    let a = 1
+    print(a)
+}
+//=== a-range-is-formatted-alone
+// Part of the second function's body: its lines, no more. Then the whole
+// file, as 'sable fmt' formats it.
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | result.capabilities.documentRangeFormattingProvider
+open range.sb
+{"id":2,"method":"textDocument/rangeFormatting","params":{"textDocument":{"uri":"{case-uri}/range.sb"},"range":{"start":{"line":7,"character":3},"end":{"line":7,"character":5}},"options":{"tabSize":4,"insertSpaces":true}}}
+{"id":3,"method":"textDocument/rangeFormatting","params":{"textDocument":{"uri":"{case-uri}/range.sb"},"range":{"start":{"line":0,"character":0},"end":{"line":100,"character":0}},"options":{"tabSize":4,"insertSpaces":true}}}
+//--- range.sb
+module App
+
+fn first()->Int{
+return   1
+}
+
+fn second()->Int{
+return   2
+}
+//=== a-file-with-a-syntax-error-has-its-whole-declarations-formatted
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open half-broken.sb
+{"id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":"{case-uri}/half-broken.sb"},"options":{"tabSize":4,"insertSpaces":true}}}
+//--- half-broken.sb
+module App
+
+fn first()->Int{
+return   1
+}
+
+fn second()->Int{
+return   2
+}
+
+fn third( -> Int {
+return   3
+}
+//=== a-typed-brace-formats-what-it-closes
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open on-type.sb
+{"id":2,"method":"textDocument/onTypeFormatting","params":{"textDocument":{"uri":"{case-uri}/on-type.sb"},"position":{"line":8,"character":1},"ch":"}","options":{"tabSize":4,"insertSpaces":true}}}
+//--- on-type.sb
+module App
+
+fn first()->Int{
+return   1
+}
+
+fn second()->Int{
+return   2
+}

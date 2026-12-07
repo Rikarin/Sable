@@ -76,7 +76,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 | `//@ check: <check>...` | properties checked besides the output (below) |
 | `//@ stdin` | the main file is given on standard input rather than as an argument (`run: fmt -`) |
 | `//@ stdin: <path>` | that file of the case is given on standard input |
-| `//@ stdin: lsp <path>` | each line of that file is a JSON message, framed as a language server reads it (`run: lsp`); a line starting `//` is a comment |
+| `//@ stdin: lsp [<path>]` | the case is an editor's session with a language server (`run: lsp`): the runner plays the client, a line of the session at a time (below). The session is that file of the case, or the main text, which is then no file of the case's |
 | `//@ env: NAME=value...` | variables for the command |
 | `//@ files: <glob>...` | the case runs on each repository file the globs match (from the root, `**` for any depth; `.git`, `bin`, `obj`, `target` left out), a case each named by its path, rather than on its own text; the command's directory is the root. A Markdown file gives each of its ```` ```sable ```` blocks, a case each named `<path>#<n>` |
 | `//@ files: ... !<glob>` | leaves out the files the glob matches |
@@ -120,7 +120,7 @@ Views:
   ExpressionStatement` is the last local's initializer, or else the last
   expression statement's expression: its kind, span, type and what it settled
   (`BinaryOperator 38..43 : U8 Add`).
-- `lsp`: a language server's messages, a line of JSON each, keys sorted.
+- `lsp`: with `stdin: lsp`, what the session showed (below), a line each.
 - `file`: the case's main file as the command left it, for a command that
   writes it in place (`run: fmt`).
 - `sil <glob>...`: of `dump sil`, the items whose names a glob matches, in
@@ -156,6 +156,49 @@ Checks:
   `run: dump roundtrip`, which prints nothing for a file whose tree gives
   back its text and tiles, this is `roundtrip` and `tiles` checked by the
   compiler itself, without writing the tree out (`roundtrip-corpus.sb`).
+
+### A language server's session
+
+With `stdin: lsp`, the runner is the editor: it starts the command, sends
+the session's lines in turn, and waits where the session says, so that
+what is shown does not depend on how fast the server is. Each line is one
+of these (a line starting `//` is a comment):
+
+| Line | Meaning |
+| --- | --- |
+| `{...}` | a message, sent (`"jsonrpc"` is added). A request (`id` and `method`) is answered before the next line is sent, and its answer shown |
+| `{...} until <pattern>` | a request asked again, a tenth of a second apart, until its answer matches (at most 300 times): for what the server does in the background, such as indexing the library |
+| `... \| <selector>` | after a request or a `wait`: only that part of the message is shown, as `<selector> = <json>`; `\| -` shows nothing |
+| `wait <pattern>` | the first message from the server, not taken by an earlier `wait`, that matches; shown |
+| `none <pattern>` | no message from the server so far, not taken, matches |
+| `log "<text>"` | the server logs (on standard error) a line with the text, not taken by an earlier `log`; shown from the text on, with `<n> ms` as `{n} ms` |
+| `open <path>` | `textDocument/didOpen` of that file of the case, version 1, with its text |
+| `write <path> "<text>"`, `delete <path>`, `copy <from> <to>` | a file of the case's directory written, deleted, or copied there (a directory with what is in it) |
+| `raw "<text>"` | the text written to the server as it is, unframed |
+
+A pattern is JSON that a message matches when it has what the pattern has:
+an object, each of its keys (`null` for a key absent or null); an array,
+an element matching each of its elements (`[]`, only an empty array);
+anything else, itself. A selector names part of a message: `a.b` a key's
+value (`"a.b"` quoted), `[]` each element's, `[n]` the n-th element,
+`[key=v1,v2]` the elements whose key is one of the values, `(a,b)` an
+object of those keys alone: `result.items[label=x,sum][].label`. A string
+`"{{<id>:<selector>}}"` in a message sent is that part of the answer to
+request `<id>` (a completion item to resolve, a hierarchy's item).
+
+`{case-uri}` and `{root-uri}` in the session are the file URIs of the
+case's directory and the repository. A request of the server's (to watch
+files, to apply an edit) is answered with a null result, as an editor
+would. A session that sends no `exit` ends with `shutdown` and `exit`,
+whose answers are not shown. A request not answered, or a `wait` or `log`
+not met, within a minute fails the case.
+
+What is shown is masked one way: in every string of a message (keys too),
+the case's directory, the repository and the temporary directory are
+written `{case}`, `{root}`, `{temp}`, and their URIs `{case-uri}`,
+`{root-uri}`, `{temp-uri}`; on Windows, a string that named one has its
+`\` written `/`. The server's log, with its timings and its count of
+compilations, is not compared, but for what `log` takes.
 
 ### Claims
 

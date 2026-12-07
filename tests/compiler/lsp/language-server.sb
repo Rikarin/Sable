@@ -1,0 +1,779 @@
+//@ run: lsp
+//@ stdin: lsp
+//@ view: lsp
+// From tests/Sable.LanguageServer.Tests/LanguageServerTests.cs: the server
+// through its message loop, as an editor drives it: initialise, open, edit,
+// and ask.
+
+//=== initialize-announces-what-the-server-does
+// Shut down properly, it exits 0.
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | result.capabilities.(positionEncoding,textDocumentSync,hoverProvider,renameProvider,inlayHintProvider)
+//=== exit-without-shutdown-is-an-error
+// The exit status is 1.
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+{"method":"exit"}
+//=== a-request-before-initialize-is-refused
+{"id":1,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/x.sb"},"position":{"line":0,"character":0}}}
+//=== an-unknown-method-is-method-not-found
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+{"id":2,"method":"textDocument/nonsense","params":{}}
+//=== cancelling-is-harmless
+// Cancelling a request already answered, and one never sent, is harmless:
+// the server carries on. (Whether a cancel lands before an answer is a race,
+// which the C# test allowed either way; it is not tested here.)
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open cancel.sb
+{"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/cancel.sb"},"position":{"line":3,"character":12}}}
+{"method":"$/cancelRequest","params":{"id":2}}
+{"method":"$/cancelRequest","params":{"id":999}}
+{"id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/cancel.sb"},"position":{"line":3,"character":12}}}
+//--- cancel.sb
+module App
+
+fn main() {
+    let p = origin()
+    let total = p.sum()
+    print(total)
+}
+//=== diagnostics-are-published-and-cleared-by-an-edit
+// Fixed with an incremental edit: '1' replaced with '"one"'.
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open broken.sb
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/broken.sb","version":1,"diagnostics":[{}]}}
+{"method":"textDocument/didChange","params":{"textDocument":{"uri":"{case-uri}/broken.sb","version":2},"contentChanges":[{"range":{"start":{"line":3,"character":21},"end":{"line":3,"character":22}},"text":"\"one\""}]}}
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/broken.sb","version":2,"diagnostics":[]}}
+//--- broken.sb
+module App
+
+fn f() -> Int {
+    let _s: String = 1
+    return 2
+}
+//=== a-use-after-move-is-published
+// Move checking runs on SIL, which only a build used to lower (#130).
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open moved.sb
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/moved.sb","version":1,"diagnostics":[{"code":"S3057"}]}}
+//--- moved.sb
+module App
+
+@noncopy struct H { var v: Int }
+
+fn take(_ h: consuming H) -> Int { return h.v }
+
+fn f() -> Int {
+    let h = H(v: 1)
+    let a = take(h)
+    return a + take(h)
+}
+//=== a-signature-problem-is-published-in-its-file
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open signature.sb
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/signature.sb","version":1,"diagnostics":[{}]}}
+//--- signature.sb
+module App
+
+fn f(_ x: Nowhere) -> Int {
+    return 1
+}
+//=== a-declaration-problem-is-published-in-its-file-alone
+// A declaration diagnostic carries a span but not its file. One whose span
+// starts where a token of another file does was published in that file too,
+// so this other file lines a token up with it.
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open extension.sb
+open innocent.sb
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/extension.sb","version":1,"diagnostics":[{}]}}
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/innocent.sb","version":1}}
+//--- extension.sb
+module App
+
+extension Int {
+    init(_ n: Int) { }
+}
+//--- innocent.sb
+module App
+                     fn g() -> Int { return 1 }
+//=== manifests-are-checked-each-on-its-own
+// Two members' package.sb, each declaring 'let manifest': in modules of
+// their own, so they neither clash nor reach the packages' code.
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open a/package.sb
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/a/package.sb","version":1,"diagnostics":[]}}
+{"method":"textDocument/didChange","params":{"textDocument":{"uri":"{case-uri}/a/package.sb","version":2},"contentChanges":[{"range":{"start":{"line":0,"character":0},"end":{"line":6,"character":0}},"text":"import Sable.Build\n\nlet manifest = Package {\n    name: \"a\",\n    version: 1,\n}\n"}]}}
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/a/package.sb","version":2,"diagnostics":[{}]}}
+//--- a/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "a",
+    version: "0.1.0",
+}
+//--- b/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "b",
+    version: "0.1.0",
+}
+//=== a-bad-content-length-is-a-parse-error-and-the-server-goes-on-letters
+// #535: it threw FormatException (or OverflowException) and the server
+// died. Its body, ending with a line break, is passed over.
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+raw "Content-Length: abc\r\n\r\n{}\r\n"
+wait {"id":null,"error":{}}
+//=== a-bad-content-length-is-a-parse-error-and-the-server-goes-on-too-long
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+raw "Content-Length: 99999999999\r\n\r\n{}\r\n"
+wait {"id":null,"error":{}}
+//=== a-bad-content-length-is-a-parse-error-and-the-server-goes-on-negative
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+raw "Content-Length: -1\r\n\r\n{}\r\n"
+wait {"id":null,"error":{}}
+//=== a-parse-error-is-published
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open parse.sb
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/parse.sb","version":1,"diagnostics":[{}]}}
+//--- parse.sb
+module App
+
+fn f( {
+//=== hover-shows-the-signature-and-the-doc-comment
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open main.sb
+{"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":4,"character":19}}}
+{"id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":3,"character":8}}}
+//--- geometry.sb
+module App
+
+/// A point in the plane.
+public struct Point {
+    public var x: Int
+    public var y: Int
+
+    /// The sum of the coordinates.
+    public fn sum() -> Int {
+        return x + y
+    }
+}
+
+public fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+//--- main.sb
+module App
+
+fn main() {
+    let p = origin()
+    let total = p.sum()
+    print(total)
+}
+//=== hover-on-an-array-member-shows-its-sable-declaration
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open arrays.sb
+{"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/arrays.sb"},"position":{"line":4,"character":8}}}
+{"id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/arrays.sb"},"position":{"line":5,"character":15}}}
+//--- arrays.sb
+module App
+
+fn f(_ xs: Int[>..]) -> Bool {
+    var ys = xs
+    ys.append(1)
+    return ys.contains(2)
+}
+//=== hover-on-an-unsafe-function-says-it-is-unsafe
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open unsafe.sb
+{"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/unsafe.sb"},"position":{"line":8,"character":16}}}
+//--- unsafe.sb
+module App
+
+unsafe static fn peek() -> Int {
+    return 1
+}
+
+fn f() -> Int {
+    unsafe {
+        return peek()
+    }
+}
+//=== hover-shows-a-reference-as-t-ampersand
+// One reference type (#292): a 'T&' parameter and result show as written.
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open references.sb
+{"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/references.sb"},"position":{"line":9,"character":12}}}
+//--- references.sb
+module App
+
+struct Node { var value: Int }
+
+fn pick(_ a: Node&, _ b: Node&) -> Node& {
+    return a.value >= b.value ? a : b
+}
+
+fn f(_ n: Node) -> Int {
+    return pick(n, n).value
+}
+//=== completion-no-longer-offers-ref-or-borrowing
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open keywords.sb
+{"id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"{case-uri}/keywords.sb"},"position":{"line":3,"character":4}}} | result.items[label=inout,ref,borrowing][].label
+//--- keywords.sb
+module App
+
+fn f() {
+    
+}
+//=== definition-crosses-files
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open main.sb
+{"id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":3,"character":14}}}
+//--- geometry.sb
+module App
+
+/// A point in the plane.
+public struct Point {
+    public var x: Int
+    public var y: Int
+
+    /// The sum of the coordinates.
+    public fn sum() -> Int {
+        return x + y
+    }
+}
+
+public fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+//--- main.sb
+module App
+
+fn main() {
+    let p = origin()
+    let total = p.sum()
+    print(total)
+}
+//=== definition-of-a-library-function-opens-a-copy-of-the-library
+// The copy is written under the temporary directory.
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open main.sb
+{"id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":5,"character":5}}} | result.uri
+//--- geometry.sb
+module App
+
+/// A point in the plane.
+public struct Point {
+    public var x: Int
+    public var y: Int
+
+    /// The sum of the coordinates.
+    public fn sum() -> Int {
+        return x + y
+    }
+}
+
+public fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+//--- main.sb
+module App
+
+fn main() {
+    let p = origin()
+    let total = p.sum()
+    print(total)
+}
+//=== references-find-every-use-in-every-file
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open main.sb
+{"id":2,"method":"textDocument/references","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":4,"character":19},"context":{"includeDeclaration":true}}}
+{"id":3,"method":"textDocument/references","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":4,"character":19},"context":{"includeDeclaration":false}}}
+{"id":4,"method":"textDocument/references","params":{"textDocument":{"uri":"{case-uri}/geometry.sb"},"position":{"line":3,"character":15},"context":{"includeDeclaration":true}}}
+//--- geometry.sb
+module App
+
+/// A point in the plane.
+public struct Point {
+    public var x: Int
+    public var y: Int
+
+    /// The sum of the coordinates.
+    public fn sum() -> Int {
+        return x + y
+    }
+}
+
+public fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+//--- main.sb
+module App
+
+fn main() {
+    let p = origin()
+    let total = p.sum()
+    print(total)
+}
+//=== rename-edits-every-file
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open main.sb
+{"id":2,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":3,"character":14}}}
+{"id":3,"method":"textDocument/rename","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":3,"character":14},"newName":"start"}}
+//--- geometry.sb
+module App
+
+/// A point in the plane.
+public struct Point {
+    public var x: Int
+    public var y: Int
+
+    /// The sum of the coordinates.
+    public fn sum() -> Int {
+        return x + y
+    }
+}
+
+public fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+//--- main.sb
+module App
+
+fn main() {
+    let p = origin()
+    let total = p.sum()
+    print(total)
+}
+//=== references-after-an-edit-in-a-body
+// ReferencesAfterAnEditInABodyNeedNoNewCompilation: references and a rename
+// after edits to bodies, in two files, then to a declaration. That no new
+// compilation was built for the edits to bodies is not shown by the protocol.
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open main.sb
+{"id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":3,"character":14}}}
+{"method":"textDocument/didChange","params":{"textDocument":{"uri":"{case-uri}/main.sb","version":2},"contentChanges":[{"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":0}},"text":"    let twice = p.sum() + p.sum()\n"}]}}
+{"id":3,"method":"textDocument/references","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":4,"character":19},"context":{"includeDeclaration":false}}}
+{"id":4,"method":"textDocument/rename","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":4,"character":9},"newName":"doubled"}}
+open geometry.sb
+{"method":"textDocument/didChange","params":{"textDocument":{"uri":"{case-uri}/geometry.sb","version":2},"contentChanges":[{"range":{"start":{"line":9,"character":0},"end":{"line":9,"character":0}},"text":"        let again = sum()\n"}]}}
+{"method":"textDocument/didChange","params":{"textDocument":{"uri":"{case-uri}/geometry.sb","version":3},"contentChanges":[{"range":{"start":{"line":15,"character":0},"end":{"line":15,"character":0}},"text":"    let spare = 1\n"}]}}
+{"id":5,"method":"textDocument/references","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":4,"character":19},"context":{"includeDeclaration":true}}}
+{"method":"textDocument/didChange","params":{"textDocument":{"uri":"{case-uri}/main.sb","version":3},"contentChanges":[{"range":{"start":{"line":2,"character":7},"end":{"line":2,"character":7}},"text":"Program"}]}}
+{"id":6,"method":"textDocument/references","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":4,"character":19},"context":{"includeDeclaration":false}}}
+//--- geometry.sb
+module App
+
+/// A point in the plane.
+public struct Point {
+    public var x: Int
+    public var y: Int
+
+    /// The sum of the coordinates.
+    public fn sum() -> Int {
+        return x + y
+    }
+}
+
+public fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+//--- main.sb
+module App
+
+fn main() {
+    let p = origin()
+    let total = p.sum()
+    print(total)
+}
+//=== rename-refuses-the-library-and-keywords
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open main.sb
+{"id":2,"method":"textDocument/prepareRename","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":5,"character":5}}}
+{"id":3,"method":"textDocument/rename","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":4,"character":9},"newName":"while"}}
+//--- geometry.sb
+module App
+
+/// A point in the plane.
+public struct Point {
+    public var x: Int
+    public var y: Int
+
+    /// The sum of the coordinates.
+    public fn sum() -> Int {
+        return x + y
+    }
+}
+
+public fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+//--- main.sb
+module App
+
+fn main() {
+    let p = origin()
+    let total = p.sum()
+    print(total)
+}
+//=== completion-offers-members-after-a-dot
+// 'p.' typed on a new line, incrementally, and completed at once.
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open main.sb
+{"method":"textDocument/didChange","params":{"textDocument":{"uri":"{case-uri}/main.sb","version":2},"contentChanges":[{"range":{"start":{"line":5,"character":0},"end":{"line":5,"character":0}},"text":"    p.\n"}]}}
+{"id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":5,"character":6}}} | result.items[label=x,sum,let,total][].label
+//--- geometry.sb
+module App
+
+/// A point in the plane.
+public struct Point {
+    public var x: Int
+    public var y: Int
+
+    /// The sum of the coordinates.
+    public fn sum() -> Int {
+        return x + y
+    }
+}
+
+public fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+//--- main.sb
+module App
+
+fn main() {
+    let p = origin()
+    let total = p.sum()
+    print(total)
+}
+//=== completion-offers-locals-in-scope-keywords-and-types
+// The second is filtered by what has been typed.
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open main.sb
+{"id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":5,"character":4}}} | result.items[label=p,total,Point,origin,print,let][].label
+{"id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":5,"character":12}}} | result.items[label=total,p][].label
+//--- geometry.sb
+module App
+
+/// A point in the plane.
+public struct Point {
+    public var x: Int
+    public var y: Int
+
+    /// The sum of the coordinates.
+    public fn sum() -> Int {
+        return x + y
+    }
+}
+
+public fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+//--- main.sb
+module App
+
+fn main() {
+    let p = origin()
+    let total = p.sum()
+    print(total)
+}
+//=== completion-sees-what-was-just-typed
+// CompletionSeesWhatWasJustTypedWithoutWaitingForACompilation: what it
+// is answered. That it did not wait for a compilation is not shown.
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open typing.sb
+{"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/typing.sb"},"position":{"line":13,"character":10}}} | result.contents.kind
+{"method":"textDocument/didChange","params":{"textDocument":{"uri":"{case-uri}/typing.sb","version":2},"contentChanges":[{"range":{"start":{"line":20,"character":0},"end":{"line":20,"character":0}},"text":"    let fresh = 3\n    fr"}]}}
+{"id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"{case-uri}/typing.sb"},"position":{"line":21,"character":6}}} | result.items[label=fresh][].label
+//--- typing.sb
+module App
+
+/// A point in the plane.
+public struct Point {
+    public var x: Int
+    public var y: Int
+
+    /// The sum of the coordinates.
+    public fn sum() -> Int {
+        return x + y
+    }
+}
+
+public fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+
+fn main() {
+    let p = origin()
+    let total = p.sum()
+    print(total)
+}
+//=== completion-after-import-offers-modules
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open imports.sb
+{"id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"{case-uri}/imports.sb"},"position":{"line":1,"character":15}}} | result.items[label=Sable.Collections,Sable.Concurrency,Sable.Text][].label
+//--- imports.sb
+module App
+import Sable.Co
+//=== signature-help-shows-the-parameter-being-typed
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open signature-help.sb
+{"id":2,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"{case-uri}/signature-help.sb"},"position":{"line":5,"character":19}}}
+//--- signature-help.sb
+module App
+
+fn add(_ a: Int, to b: Int) -> Int => a + b
+
+fn main() {
+    let n = add(1, 2)
+}
+//=== signature-help-and-hover-say-a-parameter-is-an-autoclosure
+// An '@autoclosure' parameter's argument is written as the value it gives,
+// which the signature has to say, or a '() -> Bool' reads as wanting a
+// closure (#289).
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open autoclosure.sb
+{"id":2,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"{case-uri}/autoclosure.sb"},"position":{"line":5,"character":18}}}
+{"id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/autoclosure.sb"},"position":{"line":2,"character":51}}}
+//--- autoclosure.sb
+module App
+
+fn check(_ ok: @autoclosure () -> Bool) -> Bool => ok()
+
+fn main() {
+    let n = check(1 < 2)
+}
+//=== signature-help-and-hover-say-escaping-on-the-type
+// '@escaping' is part of the parameter's type, and is said where the type
+// is, as it is written (S1014).
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open escaping.sb
+{"id":2,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"{case-uri}/escaping.sb"},"position":{"line":7,"character":17}}}
+{"id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/escaping.sb"},"position":{"line":3,"character":11}}}
+//--- escaping.sb
+module App
+
+fn keep(_ f: @escaping () -> Int) -> () -> Int {
+    return f
+}
+
+fn main() {
+    let g = keep({ 1 })
+}
+//=== a-call-that-captures-its-expression-is-the-call
+// A call given '#expression' is bound inside what captures it, and is the
+// call all the same (#73).
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open captured.sb
+{"id":2,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"{case-uri}/captured.sb"},"position":{"line":12,"character":10}}} | result.activeSignature
+{"id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"{case-uri}/captured.sb"},"position":{"line":12,"character":5}}}
+{"id":4,"method":"textDocument/hover","params":{"textDocument":{"uri":"{case-uri}/captured.sb"},"position":{"line":12,"character":11}}}
+{"id":5,"method":"textDocument/references","params":{"textDocument":{"uri":"{case-uri}/captured.sb"},"position":{"line":8,"character":22},"context":{"includeDeclaration":false}}}
+//--- captured.sb
+module App
+
+final class Told {
+    static fn begin() -> Told { return Told() }
+    fn note<T>(_ text: String, _ value: T) -> T { return value }
+}
+
+fn check(_ no: Int) { }
+fn check(_ ok: Bool, why: String = "", told: Told = #expression) { }
+
+fn main() {
+    let count = 1
+    check(count == 2, why: "no")
+}
+//=== the-librarys-own-source-in-the-workspace-is-the-library
+// The compiler's own repository open in an editor: lib/ is in the workspace,
+// and it is the library, not a second copy of it beside the embedded one,
+// which made every call into it ambiguous between two identical declarations.
+copy {root}/lib/Sable.Core lib/Sable.Core
+copy {root}/lib/Sable.Text lib/Sable.Text
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open main.sb
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/main.sb","version":1}}
+{"id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"position":{"line":5,"character":26}}} | result.uri
+//--- main.sb
+module App
+
+import Sable.Text
+
+fn main() {
+    let a = "  padded  ".trimmed()
+    let b = Html.escape(a)
+    print(b)
+}
+//=== formatting-rewrites-only-the-lines-that-change
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open format.sb
+{"id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":"{case-uri}/format.sb"},"options":{"tabSize":2,"insertSpaces":false}}}
+//--- format.sb
+module App
+
+fn first() -> Int {
+    return 1
+}
+
+fn second()->Int{
+return   2
+}
+
+fn third() -> Int {
+    return 3
+}
+//=== formatting-leaves-a-formatted-or-broken-document-alone
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open formatted.sb
+open broken.sb
+{"id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":"{case-uri}/formatted.sb"},"options":{"tabSize":4,"insertSpaces":true}}}
+{"id":3,"method":"textDocument/formatting","params":{"textDocument":{"uri":"{case-uri}/broken.sb"},"options":{"tabSize":4,"insertSpaces":true}}}
+//--- formatted.sb
+module App
+
+/// A point in the plane.
+public struct Point {
+    public var x: Int
+    public var y: Int
+
+    /// The sum of the coordinates.
+    public fn sum() -> Int {
+        return x + y
+    }
+}
+
+public fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+//--- broken.sb
+module App
+
+fn f( -> Int {
+return   1
+//=== document-symbols-outline-the-file
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open outline.sb
+{"id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"{case-uri}/outline.sb"}}}
+//--- outline.sb
+module App
+
+/// A point in the plane.
+public struct Point {
+    public var x: Int
+    public var y: Int
+
+    /// The sum of the coordinates.
+    public fn sum() -> Int {
+        return x + y
+    }
+}
+
+public fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+//=== an-outline-selects-the-name-not-a-keyword-it-ends-with
+// #536: the keyword is a suffix of each name, and was selected.
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open suffixes.sb
+{"id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"{case-uri}/suffixes.sb"}}}
+//--- suffixes.sb
+module P
+
+struct Mystruct {
+    var avar: Int
+
+    fn mfn() {
+    }
+}
+
+fn xfn() {
+}
+
+var gvar = 1
+//=== inlay-hints-show-inferred-types
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open main.sb
+{"id":2,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"{case-uri}/main.sb"},"range":{"start":{"line":0,"character":0},"end":{"line":100,"character":0}}}}
+//--- geometry.sb
+module App
+
+/// A point in the plane.
+public struct Point {
+    public var x: Int
+    public var y: Int
+
+    /// The sum of the coordinates.
+    public fn sum() -> Int {
+        return x + y
+    }
+}
+
+public fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+//--- main.sb
+module App
+
+fn main() {
+    let p = origin()
+    let total = p.sum()
+    print(total)
+}
+//=== inlay-hints-show-inferred-roots
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open roots.sb
+{"id":2,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"{case-uri}/roots.sb"},"range":{"start":{"line":0,"character":0},"end":{"line":100,"character":0}}}}
+//--- roots.sb
+module Test
+
+struct Pair {
+    var name: String
+    var count: Int
+}
+
+fn longest(a: String&, b: String&) -> String& {
+    return a.count >= b.count ? a : b
+}
+
+fn nameOf(_ p: Pair&) -> String& {
+    return &p.name
+}
+
+fn main() {
+    var p = Pair { name: "n", count: 2 }
+    let q = &p
+    let x = "hello"
+    let y = "hi"
+    print(longest(x, y))
+    print(nameOf(q))
+}
+//=== positions-count-utf16-code-units
+// An emoji is two UTF-16 code units: the column of 'shout' after it is
+// counted in those (29), not in characters or bytes; and an edit after an
+// emoji lands where the client meant it.
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open utf16.sb
+{"id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"{case-uri}/utf16.sb"},"position":{"line":5,"character":29}}}
+{"method":"textDocument/didChange","params":{"textDocument":{"uri":"{case-uri}/utf16.sb","version":2},"contentChanges":[{"range":{"start":{"line":5,"character":28},"end":{"line":5,"character":33}},"text":"shout2"}]}}
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/utf16.sb","version":2,"diagnostics":[{"code":"S2002"}]}}
+//--- utf16.sb
+module App
+
+fn shout() -> String => "😀" + "!"
+
+fn main() {
+    let s = "😀😀"; let t = shout()
+}

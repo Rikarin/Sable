@@ -259,7 +259,8 @@ def run_unit(unit, sable, keep):
                     inputs.append((case, f"{slash}/{n}.sb", case.text))
         else:
             cwd = directory
-            for path, text in first.files:
+            # An editor's session ('stdin: lsp') is no file of the case's.
+            for path, text in first.files[1 if d.get("stdin", "").strip() == "lsp" else 0:]:
                 full = os.path.join(directory, *path.split("/"))
                 os.makedirs(os.path.dirname(full), exist_ok=True)
                 with open(full, "w", encoding="utf-8", newline="") as f:
@@ -274,14 +275,18 @@ def run_unit(unit, sable, keep):
         written = shlex.split(d["run"])
         arguments = [substitute(a) for a in written]
         stdin = None
-        if "stdin" in d:
+        session = None
+        if d.get("stdin", "").split()[:1] == ["lsp"]:
             if len(unit) > 1:
                 raise BadTest("a batch cannot be given on standard input")
-            spec = d["stdin"].split()
-            lsp = spec[:1] == ["lsp"]
-            source = spec[1 if lsp else 0:]
+            source = d["stdin"].split()[1:]
+            session = main_text if not source else dict(first.files)[source[0]]
+        elif "stdin" in d:
+            if len(unit) > 1:
+                raise BadTest("a batch cannot be given on standard input")
+            source = d["stdin"].split()
             text = substitute(main_text if not source else dict(first.files)[source[0]])
-            stdin = frame_lsp(text) if lsp else text.encode("utf-8")
+            stdin = text.encode("utf-8")
         elif len(unit) > 1:
             arguments += [path for _, path, _ in inputs]
         elif not any("{file}" in a for a in written) and not any(os.path.isdir(os.path.join(cwd, a)) for a in arguments[1:]):
@@ -297,6 +302,15 @@ def run_unit(unit, sable, keep):
             env[key] = substitute(value)
 
         timeout = float(d.get("timeout") or 300)
+        if session is not None:
+            # An editor's session with a language server: what it was
+            # answered, masked; the server's log is not compared.
+            masks = Masks(directory)
+            out, problems, status = LspSession(sable + arguments, cwd, env, masks).run(substitute(masks.substitute(session)), timeout)
+            result = evaluate(first, out, "", status, main, main_text, Context(sable, arguments, cwd, env, None))
+            if problems:
+                result.failure = "\n".join(filter(None, [result.failure, *problems]))
+            return [result]
         try:
             completed = subprocess.run(
                 sable + arguments, cwd=cwd, env=env, input=stdin,
@@ -670,14 +684,8 @@ def view_last(out, kinds):
 
 
 def view_lsp(out, _):
-    """The messages a language server wrote, a line of JSON each."""
-    lines, data = [], out.encode("utf-8")
-    while data:
-        header, _, data = data.partition(b"\r\n\r\n")
-        length = int(re.search(rb"Content-Length: (\d+)", header).group(1))
-        body, data = data[:length], data[length:]
-        lines.append(json.dumps(json.loads(body), ensure_ascii=False, sort_keys=True))
-    return "".join(line + "\n" for line in lines)
+    """What an editor's session ('stdin: lsp') was answered: written a line each already."""
+    return out
 
 
 SIL_ITEM = re.compile(r"^(sil\w*) [@$\"]?([^\s\"]+)")
@@ -728,14 +736,327 @@ VIEWS = {"file": view_stdout, "stdout": view_stdout, "shape": view_shape, "diagn
          "lsp": view_lsp, "sil": view_sil}
 
 
-def frame_lsp(text):
-    """Each non-empty line, a JSON message, as a language server reads it."""
-    data = b""
-    for line in text.splitlines():
-        if line.strip() and not line.lstrip().startswith("//"):
-            body = json.dumps(json.loads(line), ensure_ascii=False).encode("utf-8")
-            data += b"Content-Length: %d\r\n\r\n" % len(body) + body
-    return data
+# ---------------------------------------------------------------------------
+# An editor's session with a language server ('stdin: lsp'): the runner is the
+# client, and sends each line of the session in turn, waiting for what it
+# says to wait for, so that what it is answered does not depend on timing.
+
+LSP_PATIENCE = 60  # seconds a request's answer, a 'wait' or a 'log' is waited for
+LSP_TRIES = 300    # times an 'until' request is asked, a tenth of a second apart
+
+
+class Masks:
+    """The case's directory, the repository and the temporary directory, as
+    paths and as file URIs, and what each is written as in the output."""
+
+    def __init__(self, directory):
+        import pathlib
+        self.pairs = []
+        for path, name in ((directory, "case"), (ROOT, "root"), (tempfile.gettempdir(), "temp")):
+            for each in dict.fromkeys([path, os.path.realpath(path)]):
+                uri = pathlib.Path(each).as_uri()
+                self.pairs += [(uri, "{" + name + "-uri}"), (each, "{" + name + "}"), (each.replace("\\", "/"), "{" + name + "}")]
+        self.uris = {"{case-uri}": pathlib.Path(directory).as_uri(), "{root-uri}": pathlib.Path(ROOT).as_uri()}
+
+    def substitute(self, text):
+        for name, uri in self.uris.items():
+            text = text.replace(name, uri)
+        return text
+
+    def mask(self, value):
+        """A message as the output shows it: in every string (keys too), each
+        directory written as its name; then, on Windows, '\\' as '/' in a string
+        that named one, so that a path reads the same on every platform."""
+        if isinstance(value, dict):
+            return {self.mask(k): self.mask(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.mask(v) for v in value]
+        if not isinstance(value, str):
+            return value
+        masked = value
+        for found, name in self.pairs:
+            masked = masked.replace(found, name)
+        if masked != value and os.name == "nt":
+            masked = masked.replace("\\", "/")
+        return masked
+
+
+def lsp_matches(pattern, value):
+    """Whether a message has what a pattern says: an object, its keys (null
+    for a key absent or null); an array of patterns, an element matching each
+    ('[]': an empty array); anything else, itself."""
+    if isinstance(pattern, dict):
+        return isinstance(value, dict) and all(
+            value.get(k) is None if p is None else lsp_matches(p, value.get(k)) for k, p in pattern.items())
+    if isinstance(pattern, list):
+        if not isinstance(value, list):
+            return False
+        return value == [] if pattern == [] else all(any(lsp_matches(p, v) for v in value) for p in pattern)
+    return type(pattern) is type(value) and pattern == value
+
+
+SELECTOR = re.compile(r'"([^"]*)"|([^.\[\]()"\s]+)|\[([^\]]*)\]|\(([^)]*)\)|(\.)')
+
+
+def lsp_select(value, selector):
+    """The part of a message a selector names: 'a.b' a key's value, '[]' each
+    element's, '[n]' the n-th, '[key=v1,v2]' the elements whose key is one of
+    the values, '(a,b)' an object of those keys alone; a key may be quoted."""
+    steps = []
+    for quoted, name, index, keys, dot in SELECTOR.findall(selector):
+        if quoted or name:
+            steps.append(("key", quoted or name))
+        elif keys:
+            steps.append(("keys", [k.strip() for k in keys.split(",")]))
+        elif not dot:
+            steps.append(("index", index))
+
+    def apply(value, steps):
+        if not steps:
+            return value
+        (kind, argument), rest = steps[0], steps[1:]
+        if kind == "key":
+            return apply(value.get(argument) if isinstance(value, dict) else None, rest)
+        if kind == "keys":
+            return apply({k: value[k] for k in argument if k in value} if isinstance(value, dict) else None, rest)
+        if not isinstance(value, list):
+            return None
+        if argument == "":
+            return [apply(v, rest) for v in value]
+        if argument.lstrip("-").isdigit():
+            n = int(argument)
+            return apply(value[n] if -len(value) <= n < len(value) else None, rest)
+        key, _, wanted = argument.partition("=")
+        wanted = {w.strip() for w in wanted.split(",")}
+        text = lambda v: v if isinstance(v, str) else json.dumps(v)
+        return apply([v for v in value if isinstance(v, dict) and text(v.get(key.strip())) in wanted], rest)
+
+    return apply(value, steps)
+
+
+class LspSession:
+    """A language server, and the client the runner plays."""
+
+    def __init__(self, command, cwd, env, masks):
+        import threading
+        self.cwd, self.masks = cwd, masks
+        self.process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.received, self.taken, self.log, self.logged = [], set(), [], set()
+        self.changed = threading.Condition()
+        self.writing = threading.Lock()
+        self.ended = False
+        for target in (self.read_messages, self.read_log):
+            threading.Thread(target=target, daemon=True).start()
+
+    def read_messages(self):
+        stream = self.process.stdout
+        try:
+            while True:
+                length = None
+                while True:
+                    line = stream.readline()
+                    if not line:
+                        return
+                    if line in (b"\r\n", b"\n"):
+                        break
+                    name, _, value = line.decode("ascii", "replace").partition(":")
+                    if name.strip().lower() == "content-length":
+                        length = int(value.strip())
+                message = json.loads(stream.read(length or 0).decode("utf-8"))
+                if isinstance(message, dict) and "method" in message and "id" in message:
+                    # A request of the server's (to watch files, to show
+                    # progress, to apply an edit) is agreed to, as an editor would.
+                    self.write({"jsonrpc": "2.0", "id": message["id"], "result": None})
+                with self.changed:
+                    self.received.append(message)
+                    self.changed.notify_all()
+        except (OSError, ValueError):
+            pass
+        finally:
+            with self.changed:
+                self.ended = True
+                self.changed.notify_all()
+
+    def read_log(self):
+        for line in self.process.stderr:
+            with self.changed:
+                self.log.append(line.decode("utf-8", "replace").rstrip("\r\n"))
+                self.changed.notify_all()
+
+    def write(self, message=None, raw=None):
+        data = raw if raw is not None else json.dumps(message, ensure_ascii=False).encode("utf-8")
+        if raw is None:
+            data = b"Content-Length: %d\r\n\r\n" % len(data) + data
+        with self.writing:
+            try:
+                self.process.stdin.write(data)
+                self.process.stdin.flush()
+            except OSError:
+                pass
+
+    def take(self, wanted, patience=LSP_PATIENCE):
+        """The first message received and not yet taken that is wanted, once there is one."""
+        deadline = time.monotonic() + patience
+        with self.changed:
+            while True:
+                for n, message in enumerate(self.received):
+                    if n not in self.taken and wanted(message):
+                        self.taken.add(n)
+                        return message
+                left = deadline - time.monotonic()
+                if left <= 0 or self.ended:
+                    return None
+                self.changed.wait(left)
+
+    def ask(self, message):
+        self.write(message)
+        return self.take(lambda m: "method" not in m and m.get("id") == message["id"])
+
+    def shown(self, value, selector):
+        value = self.masks.mask(value)
+        text = json.dumps(value if selector is None else lsp_select(value, selector), ensure_ascii=False, sort_keys=True)
+        return text if selector is None else f"{selector} = {text}"
+
+    def run(self, script, timeout):
+        """Plays the session; returns the output, the problems found and the exit status."""
+        out, problems, exited = [], [], False
+        decoder = json.JSONDecoder()
+
+        def tail(rest):
+            # '<json> [until <pattern>] [| <selector>]'
+            rest, until, selector = rest.strip(), None, None
+            if rest.startswith("until"):
+                until, end = decoder.raw_decode(rest[5:].strip())
+                rest = rest[5:].strip()[end:].strip()
+            if rest.startswith("|"):
+                selector = rest[1:].strip()
+            elif rest:
+                raise BadTest(f"session: cannot read '{rest}'")
+            return until, selector
+
+        def show(value, selector):
+            if selector != "-":
+                out.append(self.shown(value, selector))
+
+        answers = {}
+
+        def answered(value):
+            # '"{{<id>:<selector>}}"': that part of the answer to request <id>.
+            if isinstance(value, dict):
+                return {k: answered(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [answered(v) for v in value]
+            reference = re.fullmatch(r"\{\{([^:{}]+):(.*)\}\}", value) if isinstance(value, str) else None
+            if reference is None:
+                return value
+            key = reference.group(1).strip()
+            key = int(key) if key.lstrip("-").isdigit() else key
+            if key not in answers:
+                raise BadTest(f"session: no answer to request {key} yet")
+            return lsp_select(answers[key], reference.group(2).strip())
+
+        def path(relative):
+            return os.path.join(self.cwd, *relative.split("/"))
+
+        started = time.monotonic()
+        try:
+            for line in script.splitlines():
+                text = line.strip()
+                if not text or text.startswith("//"):
+                    continue
+                if time.monotonic() - started > timeout:
+                    problems.append(f"session: timed out after {timeout:g}s")
+                    break
+                word, _, rest = text.partition(" ")
+                if text.startswith("{"):
+                    message, end = decoder.raw_decode(text)
+                    until, selector = tail(text[end:])
+                    message = answered(message)
+                    message.setdefault("jsonrpc", "2.0")
+                    if "id" not in message or "method" not in message:
+                        self.write(message)
+                        exited |= message.get("method") == "exit"
+                        continue
+                    for attempt in range(LSP_TRIES if until is not None else 1):
+                        answer = self.ask(message)
+                        if answer is None or until is None or lsp_matches(until, answer):
+                            break
+                        time.sleep(0.1)
+                    if answer is None:
+                        problems.append(f"session: no answer to {message['method']} (id {message['id']})")
+                        break
+                    answers[message["id"]] = answer
+                    if until is not None and not lsp_matches(until, answer):
+                        problems.append(f"session: {message['method']} never answered {json.dumps(until)}")
+                    show(answer, selector)
+                elif word == "wait":
+                    pattern, end = decoder.raw_decode(rest)
+                    _, selector = tail(rest[end:])
+                    found = self.take(lambda m: lsp_matches(pattern, m))
+                    if found is None:
+                        problems.append(f"session: nothing matched {json.dumps(self.masks.mask(pattern))}")
+                        break
+                    show(found, selector)
+                elif word == "none":
+                    pattern = json.loads(rest)
+                    found = self.take(lambda m: lsp_matches(pattern, m), patience=0)
+                    if found is not None:
+                        problems.append(f"session: unexpected {json.dumps(self.masks.mask(found))}")
+                elif word == "log":
+                    wanted = json.loads(rest)
+                    deadline = time.monotonic() + LSP_PATIENCE
+                    with self.changed:
+                        while True:
+                            n = next((n for n in range(len(self.log)) if n not in self.logged and wanted in self.log[n]), None)
+                            if n is not None or time.monotonic() > deadline or self.ended:
+                                break
+                            self.changed.wait(deadline - time.monotonic())
+                    if n is None:
+                        problems.append(f"session: the server logged nothing with {json.dumps(wanted)}")
+                        break
+                    self.logged.add(n)
+                    logged = self.masks.mask(self.log[n])
+                    out.append("log " + re.sub(r"\b\d+ ms\b", "{n} ms", logged[logged.find(wanted):]))
+                elif word == "open":
+                    with open(path(rest), encoding="utf-8", newline="") as f:
+                        self.write({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {
+                            "uri": self.masks.uris["{case-uri}"] + "/" + rest, "languageId": "sable", "version": 1, "text": f.read()}}})
+                elif word == "write":
+                    name, _, content = rest.partition(" ")
+                    os.makedirs(os.path.dirname(path(name)), exist_ok=True)
+                    with open(path(name), "w", encoding="utf-8", newline="") as f:
+                        f.write(json.loads(content))
+                elif word == "delete":
+                    os.remove(path(rest))
+                elif word == "copy":
+                    source, target = rest.split()
+                    shutil.copytree(source, path(target)) if os.path.isdir(source) else shutil.copy(source, path(target))
+                elif word == "raw":
+                    self.write(raw=json.loads(rest).encode("utf-8"))
+                else:
+                    raise BadTest(f"session: unknown line '{text}'")
+            else:
+                if not exited:
+                    # Ended as an editor ends it.
+                    if self.ask({"jsonrpc": "2.0", "id": "end", "method": "shutdown"}) is None:
+                        problems.append("session: no answer to shutdown")
+                    self.write({"jsonrpc": "2.0", "method": "exit"})
+            try:
+                self.process.stdin.close()
+            except OSError:
+                pass
+            status = self.process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            problems.append("session: the server did not exit")
+            status = None
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+                status = self.process.wait()
+        if problems and self.log:
+            problems.append("the server logged:\n" + "\n".join(self.log[-30:]))
+        return "".join(line + "\n" for line in out), problems, status
 
 
 # ---------------------------------------------------------------------------

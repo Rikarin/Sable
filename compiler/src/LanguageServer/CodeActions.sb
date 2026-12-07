@@ -1,0 +1,441 @@
+module Main
+
+// src/Sable.LanguageServer/CodeActions.cs: 'textDocument/codeAction', quick
+// fixes for what the lints report — the fix each one's message suggests,
+// and turning the lint off for the declaration with '@allow'. Those of the
+// older lints are worked out from the text alone; any other lint's are the
+// fixes it carried when it ran over the document's compilation. The
+// compiler's own errors get the fixes they carry ('try', a match's missing
+// cases, a protocol's stubs), an import for a name no module in scope
+// declares, and the label a call's parameter has; and the whole file gets
+// 'source.fixAll', every first fix at once (Commands.cs FixAllAsync). And
+// src/Sable.LanguageServer/LibraryIndex.cs: the public names of every
+// library module, for the import a name needs.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Serialize
+import Sable.Syntax
+import Sable.Text
+
+/// A public type, function or alias of a library module.
+struct LibraryEntry {
+    let moduleName: String
+    let symbol: Symbol
+}
+
+extension LanguageServer {
+    static var lintName: Regex => try! Regex(#"\[([a-z_]+)\]$"#)
+
+    static var quotedIdentifier: Regex => try! Regex("'([A-Za-z_][A-Za-z0-9_]*)'")
+
+    static var wrongLabel: Regex => try! Regex("argument (\\d+) is labelled '([A-Za-z_][A-Za-z0-9_]*)', and the parameter is '([A-Za-z_][A-Za-z0-9_]*)'")
+
+    fn codeActions(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let document = try documentOf(snapshot, parameters)
+        var actions: JsonValue[>..] = []
+        let context = Lsp.get(parameters, "context")
+        let only = Lsp.get(context, "only")
+        var restricted = false
+        if let given = only {
+            restricted = kindOf(given) == "array"
+        }
+
+        let wanted = { (kind: String) -> Bool in
+            if !restricted {
+                return true
+            }
+
+            for asked in Lsp.items(only) {
+                if let name = asText(asked), kind.hasPrefix(name) || name.isEmpty {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if wanted("source.fixAll.sable") && restricted {
+            let all = fixAll(snapshot, document)
+            if !all.isEmpty {
+                actions.append(object([
+                    member("title", text("Fix everything that has a fix")),
+                    member("kind", text("source.fixAll.sable")),
+                    member("edit", object([member("changes", object([member(document.uri, array(all))]))])),
+                ]))
+            }
+        }
+
+        if !wanted("quickfix") {
+            return array(actions)
+        }
+
+        var lints: SableDiagnostic[>..]? = none
+        var errors: SableDiagnostic[>..]? = none
+        for diagnostic in Lsp.items(Lsp.get(context, "diagnostics")) {
+            guard Lsp.string(diagnostic, "source") == "sable", let code = Lsp.string(diagnostic, "code"), let range = Lsp.get(diagnostic, "range") else {
+                continue
+            }
+
+            let r = Lsp.readRange(range)
+            let start = document.lines.offsetOf(r.start)
+            let end = document.lines.offsetOf(r.end)
+            let span = TextSpan(from: start, to: end > start ? end : start)
+            let message = Lsp.string(diagnostic, "message") ?? ""
+            guard let lint = LanguageServer.lintName.captures(in: message), let lintGroup = lint[1] else {
+                let analysis = analysisOf(snapshot, document)
+                if errors == none {
+                    if let known = analysis.snapshot.find(document.uri), known.file === document.file {
+                        errors = analysis.diagnosticsOf(document.file)
+                    } else {
+                        errors = []
+                    }
+                }
+
+                var preferred = true
+                for error in errors! {
+                    if error.id != code || error.span != span || error.message != message {
+                        continue
+                    }
+
+                    for fix in error.fixes {
+                        actions.append(LanguageServer.action(document, fix.title, diagnostic, fix.changes.map({ LanguageServer.textEdit(document, $0.span, $0.newText) }), preferred))
+                        preferred = false
+                    }
+                }
+
+                for (fixTitle, fixEdits) in errorFixes(analysis, document, code, span, message) {
+                    actions.append(LanguageServer.action(document, fixTitle, diagnostic, fixEdits, false))
+                }
+
+                continue
+            }
+
+            let lintNamed = String(lintGroup)
+            if let (title, edits) = LanguageServer.fixOf(document, code, span, message), !edits.isEmpty {
+                actions.append(LanguageServer.action(document, title, diagnostic, edits, true))
+            } else {
+                if lints == none {
+                    lints = analysisOf(snapshot, document).lintsOf(document.file)
+                }
+
+                var taken = false
+                for found in lints! {
+                    if taken || found.id != code || found.span != span || found.message != message || found.fixes.isEmpty {
+                        continue
+                    }
+
+                    let fix = found.fixes[0]
+                    actions.append(LanguageServer.action(document, fix.title, diagnostic, fix.changes.map({ LanguageServer.textEdit(document, $0.span, $0.newText) }), true))
+                    taken = true
+                }
+            }
+
+            if let allow = LanguageServer.allowOf(document, span, lintNamed) {
+                actions.append(LanguageServer.action(document, "Allow '\(lintNamed)' in this declaration", diagnostic, [allow], false))
+            }
+        }
+
+        return array(actions)
+    }
+
+    /// Fixes the compiler does not carry, worked out here: the import of
+    /// each module — the workspace's, or the library's, imported or not —
+    /// with a public name a file could not find, and the label a call's
+    /// parameter has where its argument says another.
+    fn errorFixes(_ analysis: Analysis, _ document: LspDocument, _ code: String, _ span: TextSpan, _ message: String) -> (title: String, edits: JsonValue[>..])[>..] {
+        var fixes: (title: String, edits: JsonValue[>..])[>..] = []
+        if code == "S2002", let quoted = LanguageServer.quotedIdentifier.captures(in: message), let quotedName = quoted[1], let unit = CompilationUnitSyntax.cast(document.file.root) {
+            let name = String(quotedName)
+            var own: String? = none
+            if let declared = unit.moduleName {
+                own = declared.name.node.text.trimmed()
+            }
+
+            var imported = Set<String>()
+            for importing in unit.imports {
+                imported.insert(importing.name.node.text.trimmed())
+            }
+
+            var modules = Set<String>()
+            for declared in analysis.compilation.modules {
+                if declared.members.contains(where: { $0.name == name && $0.declaredAccessibility == .Public }) {
+                    modules.insert(declared.name)
+                }
+            }
+
+            for entry in libraryIndex() {
+                if entry.symbol.name == name {
+                    modules.insert(entry.moduleName)
+                }
+            }
+
+            var sorted: String[>..] = []
+            for named in modules {
+                sorted.append(named)
+            }
+
+            sorted.sort(by: { compareText($0, $1) < 0 })
+            let line = LanguageServer.importLineOf(document)
+            for named in sorted {
+                if named.isEmpty || named == own || named == CoreLibrary.moduleName || imported.contains(named) {
+                    continue
+                }
+
+                let at = document.lines.offsetOf(LspPosition(line, 0))
+                fixes.append((title: "Import \(named)", edits: [LanguageServer.textEdit(document, TextSpan(start: at, length: 0), "import \(named)\n")]))
+            }
+        } else if code == "S3007", let wrong = LanguageServer.wrongLabel.captures(in: message), let indexText = wrong[1], let labelled = wrong[2], let expectedText = wrong[3] {
+            let index = (indexText.toInt() ?? 0) - 1
+            var call: InvocationExpressionSyntax? = none
+            var node = SemanticModel.findToken(document.file.root, span.start)?.parent
+            while let at = node, call == none {
+                call = InvocationExpressionSyntax.cast(at)
+                node = at.parent
+            }
+
+            if let invocation = call, let list = invocation.argumentList, index >= 0 && index < list.arguments.count {
+                if let label = list.arguments[index].nameToken, label.text == String(labelled) {
+                    let expected = String(expectedText)
+                    fixes.append((title: "Label it '\(expected)'", edits: [LanguageServer.textEdit(document, label.span, expected)]))
+                }
+            }
+        }
+
+        return fixes
+    }
+
+    static fn action(_ document: LspDocument, _ title: String, _ diagnostic: JsonValue, _ edits: JsonValue[>..], _ preferred: Bool) -> JsonValue {
+        return object([
+            member("title", text(title)),
+            member("kind", text("quickfix")),
+            member("diagnostics", array([diagnostic])),
+            member("isPreferred", boolean(preferred)),
+            member("edit", object([member("changes", object([member(document.uri, array(edits))]))])),
+        ])
+    }
+
+    static fn textEdit(_ document: LspDocument, _ span: TextSpan, _ newText: String) -> JsonValue {
+        return object([member("range", Lsp.range(document.lines.rangeOf(span))), member("newText", text(newText))])
+    }
+
+    /// What a lint's message says to do, as edits; none for a lint whose
+    /// fix is not mechanical.
+    static fn fixOf(_ document: LspDocument, _ code: String, _ span: TextSpan, _ message: String) -> (title: String, edits: JsonValue[>..])? {
+        let tokens = LanguageServer.tokensIn(document, span)
+        var name: String? = none
+        if let quoted = LanguageServer.quotedIdentifier.captures(in: message), let found = quoted[1] {
+            name = String(found)
+        }
+
+        // unused_local: '_' before the name says nobody reads it.
+        if code == "S3300", let named = name {
+            if let local = tokens.first(where: { $0.kind == SableKind.IdentifierToken.raw && $0.text == named }) {
+                return (title: "Prefix '\(named)' with '_'", edits: [LanguageServer.textEdit(document, TextSpan(start: local.span.start, length: 0), "_")])
+            }
+
+            return none
+        }
+
+        // unused_parameter: the name, not the label callers write.
+        if code == "S3301" && name != none {
+            for token in tokens {
+                guard let parent = token.parent, let parameter = ParameterSyntax.cast(parent) else {
+                    continue
+                }
+
+                let identifier = parameter.identifier
+                let renamed = "_" + identifier.text
+                if let label = parameter.label, !label.isMissing {
+                    return (title: "Name the parameter '\(renamed)'", edits: [LanguageServer.textEdit(document, identifier.span, renamed)])
+                }
+
+                return (title: "Name the parameter '\(renamed)', keeping its label", edits: [LanguageServer.textEdit(document, identifier.span, "\(identifier.text) \(renamed)")])
+            }
+
+            return none
+        }
+
+        // unused_import: the whole line goes.
+        if code == "S3302" {
+            for token in tokens {
+                guard let parent = token.parent, let importing = ImportDeclarationSyntax.cast(parent) else {
+                    continue
+                }
+
+                let lines = document.lines
+                let first = lines.positionOf(importing.node.span.start).line
+                let last = lines.positionOf(importing.node.span.end).line
+                let whole = TextSpan(from: lines.offsetOf(LspPosition(first, 0)), to: lines.offsetOf(LspPosition(last + 1, 0)))
+                return (title: "Remove the import", edits: [LanguageServer.textEdit(document, whole, "")])
+            }
+
+            return none
+        }
+
+        // var_never_mutated: 'let'.
+        if code == "S3303" {
+            if let keyword = tokens.first(where: { $0.kind == SableKind.VarKeyword.raw }) {
+                return (title: "Declare it with 'let'", edits: [LanguageServer.textEdit(document, keyword.span, "let")])
+            }
+
+            return none
+        }
+
+        return none
+    }
+
+    /// The tokens a span covers, or the one it starts at.
+    static fn tokensIn(_ document: LspDocument, _ span: TextSpan) -> SyntaxToken[>..] {
+        var found: SyntaxToken[>..] = []
+        for token in document.file.root.descendantTokens() {
+            if token.span.start >= span.start && token.span.end <= span.end && token.span.length > 0 {
+                found.append(token)
+            } else if token.span.start > span.end {
+                break
+            }
+        }
+
+        if found.isEmpty, let at = SemanticModel.findToken(document.file.root, span.start) {
+            found.append(at)
+        }
+
+        return found
+    }
+
+    /// '@allow(lint)' on its own line before the declaration around a span.
+    static fn allowOf(_ document: LspDocument, _ span: TextSpan, _ lint: String) -> JsonValue? {
+        guard let declaration = SemanticModel.findMember(document.file.root, span.start) else {
+            return none
+        }
+
+        let start = declaration.span.start
+        let position = document.lines.positionOf(start)
+        let lineStart = document.lines.offsetOf(LspPosition(position.line, 0))
+        var indent = TextSpan(from: lineStart, to: start).of(document.file.parsed.text)
+        if indent.contains(where: { !$0.isWhitespace }) {
+            indent = " ".repeated(position.character)
+        }
+
+        return LanguageServer.textEdit(document, TextSpan(start: start, length: 0), "@allow(\(lint))\n\(indent)")
+    }
+
+    /// The line an import goes on: after the last import, or the module
+    /// declaration, or the first (Completion.cs ImportLineOf).
+    static fn importLineOf(_ document: LspDocument) -> Int {
+        guard let unit = CompilationUnitSyntax.cast(document.file.root) else {
+            return 0
+        }
+
+        var last: SyntaxNode? = none
+        for importing in unit.imports {
+            last = importing.node
+        }
+
+        if last == none, let declared = unit.moduleName {
+            last = declared.node
+        }
+
+        guard let node = last else {
+            return 0
+        }
+
+        return document.lines.positionOf(node.span.end).line + 1
+    }
+
+    /// The first fix of each diagnostic of a document — its type errors'
+    /// and its lints' — leaving out any that would overlap one already
+    /// taken: the edits of the 'source.fixAll' code action (Commands.cs
+    /// FixAllAsync).
+    fn fixAll(_ snapshot: LspSnapshot, _ given: LspDocument) -> JsonValue[>..] {
+        let analysis = analysisOf(snapshot, given)
+        let document = analysis.snapshot.find(given.uri) ?? given
+        var diagnostics = analysis.diagnosticsOf(document.file)
+        diagnostics.append(contentsOf: analysis.lintsOf(document.file))
+        var taken: TextSpan[>..] = []
+        var edits: JsonValue[>..] = []
+        for diagnostic in diagnostics {
+            if diagnostic.fixes.isEmpty {
+                continue
+            }
+
+            let fix = diagnostic.fixes[0]
+            var clashes = false
+            for change in fix.changes {
+                if taken.contains(where: { $0.start == change.span.start || ($0.start < change.span.end && change.span.start < $0.end) }) {
+                    clashes = true
+                    break
+                }
+            }
+
+            if clashes {
+                continue
+            }
+
+            for change in fix.changes {
+                taken.append(change.span)
+                edits.append(LanguageServer.textEdit(document, change.span, change.newText))
+            }
+        }
+
+        return edits
+    }
+
+    /// The public names of every library module, compiled once, the first
+    /// time a fix asks (LibraryIndex.cs, which the C# builds in the
+    /// background after the first diagnostics). A package's compilation
+    /// holds only the library modules its files import, so a name from one
+    /// no file imports yet is found here. Every signature is bound as it is
+    /// read; the C# binds every body too first (GetDiagnostics), which
+    /// gives the same names.
+    fn libraryIndex() -> LibraryEntry[>..] {
+        if let known = library {
+            return known
+        }
+
+        var modules = Library.moduleNames()
+        modules.sort(by: { compareText($0, $1) < 0 })
+        var entries: LibraryEntry[>..] = []
+        if !modules.isEmpty {
+            let source = TextBuilder()
+            source.append("module SableLibraryIndex\n\n")
+            for named in modules {
+                source.append("import \(named)\n")
+            }
+
+            let tree = LspWorkspace.parse("<library index>", source.build())
+            var files: SourceFile[>..] = [tree]
+            files.append(contentsOf: LspLibrary.forProgram([tree]))
+            files.append(contentsOf: LspLibrary.core)
+            let compilation = Compilation(files, LspWorkspace.options)
+            var wanted = Set<String>()
+            for named in modules {
+                wanted.insert(named)
+            }
+
+            var ordered = compilation.modules
+            ordered.sort(by: { compareText($0.name, $1.name) < 0 })
+            for declared in ordered {
+                if !wanted.contains(declared.name) || declared.name == CoreLibrary.moduleName {
+                    continue
+                }
+
+                for symbol in declared.members {
+                    var listed = symbol as? NamedTypeSymbol != none || symbol as? AliasSymbol != none
+                    if let function = symbol as? FunctionSymbol, function.functionKind == .Ordinary {
+                        listed = true
+                    }
+
+                    if listed && symbol.declaredAccessibility == Accessibility.Public {
+                        _ = SymbolDisplay.signature(symbol)
+                        entries.append(LibraryEntry(moduleName: declared.name, symbol: symbol))
+                    }
+                }
+            }
+        }
+
+        library = entries
+        return entries
+    }
+}

@@ -12,15 +12,14 @@ module Main
 // - member models: a file's diagnostics come from its whole model, bound at
 //   once, where the C# binds member by member, letting a completion in
 //   between (one thread here, so nothing waits on it);
-// - packages and their dependencies (Workspace.sb), the lints
-//   (Symbols.Lints is not ported: none are reported, which the server logs
-//   once), and what failed in a build kept until a file changes (the C#'s
-//   _failed: a build here cannot fail but by a panic).
+// - packages and their dependencies (Workspace.sb), so every file is
+//   linted at the default levels (no '[lints]' table).
 
 import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Serialize
 import Sable.Syntax
@@ -188,6 +187,7 @@ final class Analysis {
     var generatedTrees: SourceFile[>..] = []
     var generatorDiagnostics: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
     var diagnostics: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
+    var lints: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
     var unplaced: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
     var boundTrees = Set<SourceFile>()
 
@@ -384,6 +384,47 @@ final class Analysis {
         return own == documents.count
     }
 
+    /// Whether two snapshots have the same files of a package: the same
+    /// trees, none added and none removed (Analysis.cs SameSources; with no
+    /// packages, no layout or dependencies to compare).
+    static fn sameSources(_ before: LspSnapshot, _ now: LspSnapshot, _ key: String) -> Bool {
+        for (path, document) in now.documents {
+            if now.keyOf(document) == key {
+                guard let was = before.documents[path], was.file === document.file else {
+                    return false
+                }
+            }
+        }
+
+        for (path, document) in before.documents {
+            if before.keyOf(document) == key && now.documents[path] == none {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// What the lints (docs/05 §5.7) report in a file, at their default
+    /// levels and the file's '@allow' / '@warn'. 'sable check' lints only a
+    /// program that type-checks; here a file is linted once it has no
+    /// errors of its own, so its warnings do not wait for every other file
+    /// to be right, while a lint over code that does not bind would only
+    /// add noise.
+    fn lintsOf(_ tree: SourceFile) -> SableDiagnostic[>..] {
+        if diagnosticsOf(tree).contains(where: { $0.severity == .Error }) {
+            return []
+        }
+
+        if let known = lints[tree] {
+            return known
+        }
+
+        let found = Lints.run(compilation, LintConfiguration.`default`, [tree])
+        lints[tree] = found
+        return found
+    }
+
     /// The semantic model of a tree of this compilation.
     fn model(_ tree: SourceFile) -> SemanticModel => compilation.getSemanticModel(tree)
 
@@ -521,21 +562,39 @@ final class AnalysisCache {
     var latest: Dictionary<String, Analysis> = [:]
     var built: Int = 0
 
+    /// A build that panicked, by package: it panics again until a file it
+    /// compiles changes, as each request, each round, would otherwise try
+    /// it anew (the C#'s _failed).
+    var failed: Dictionary<String, (snapshot: LspSnapshot, panic: PanicInfo)> = [:]
+
     /// The newest analysis of a package built, of whatever snapshot.
     fn latestOf(_ key: String) -> Analysis? => latest[key]
 
     /// The analysis of a package in exactly this snapshot, building it if
-    /// no one has.
-    /// TODO(#496): Task.catchingPanic around the build (Analysis.cs 509 catches a
-    /// failed compilation, logs it and answers from none).
+    /// no one has. A build that panics is kept as failed and its panic
+    /// raised again, for the request or the round to catch (Analysis.cs
+    /// 509 rethrows the exception).
     fn get(_ snapshot: LspSnapshot, _ key: String, _ log: (String) -> Void) -> Analysis {
         if let known = latest[key], known.snapshot.generation == snapshot.generation || known.isCurrentIn(snapshot) {
             return known
         }
 
+        if let failure = failed[key], Analysis.sameSources(failure.snapshot, snapshot, key) {
+            fatalError(failure.panic.message)
+        }
+
         built += 1
         let started = Runtime.monotonicNanoseconds()
-        let analysis = Analysis.build(snapshot, key)
+        var made: Analysis? = none
+        do {
+            made = try Task.catchingPanic({ Analysis.build(snapshot, key) })
+        } catch {
+            failed[key] = (snapshot: snapshot, panic: error)
+            fatalError(error.message)
+        }
+
+        let analysis = made!
+        failed[key] = none
         log("compiled \(key.isEmpty ? "the loose files" : key) in \((Runtime.monotonicNanoseconds() - started) / 1000000) ms")
         if let known = latest[key], known.snapshot.generation > snapshot.generation {
             return analysis

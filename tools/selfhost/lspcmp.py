@@ -7,9 +7,11 @@ scripted sessions and compares their answers, byte for byte (#496).
 
 Run from the repository root. Each path (a .sb file or a directory; by
 default examples/ and a few of lib/'s files) is opened alone in both servers,
-started with no workspace folder and the lints off, and asked the same
-requests: the outline, folding, selection ranges, semantic tokens and the
-pulled diagnostics of the file; and, at N names spread over it, hover,
+started with no workspace folder and the lints off (on with --lints), and
+asked the same requests: the outline, folding, selection ranges, semantic
+tokens and the pulled diagnostics of the file, the code actions of each
+diagnostic the C# reported and the file's source.fixAll; and, at N names
+spread over it, hover,
 definition, declaration, type definition, references, highlights and
 prepare-rename. Then the file is edited — a line added at its top, sent as
 an incremental change — and the file's requests are asked again, against
@@ -182,7 +184,7 @@ class Comparison:
             print(f"DIFF {where} {method}\n  C#:   {a[:600]}\n  port: {b[:600]}", flush=True)
 
 
-def file_requests(servers, comparison, path, uri, text, positions):
+def file_requests(servers, comparison, path, uri, text, positions, actions):
     document = {"textDocument": {"uri": uri}}
     asked = [
         ("textDocument/documentSymbol", document),
@@ -202,6 +204,7 @@ def file_requests(servers, comparison, path, uri, text, positions):
             asked.append((method, at))
         asked.append(("textDocument/references", dict(at, context={"includeDeclaration": True})))
 
+    diagnostics = []
     for method, params in asked:
         where = f"{path}"
         if "position" in params:
@@ -209,6 +212,21 @@ def file_requests(servers, comparison, path, uri, text, positions):
             where += f":{p['line'] + 1}:{p['character'] + 1}"
         answers = [server.request(method, params) for server in servers]
         comparison.check(where, method, answers[0], answers[1])
+        if method == "textDocument/diagnostic" and answers[0] is not None:
+            diagnostics = (json.loads(answers[0]).get("result") or {}).get("items") or []
+
+    # The code actions of what the C# reported: each diagnostic's quick
+    # fixes, then the whole file's source.fixAll.
+    for item in diagnostics[:actions]:
+        params = {"textDocument": {"uri": uri}, "range": item["range"], "context": {"diagnostics": [item]}}
+        where = f"{path}:{item['range']['start']['line'] + 1}:{item['range']['start']['character'] + 1} {item.get('code')}"
+        answers = [server.request("textDocument/codeAction", params) for server in servers]
+        comparison.check(where, "textDocument/codeAction", answers[0], answers[1])
+    if diagnostics:
+        params = {"textDocument": {"uri": uri}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                  "context": {"diagnostics": [], "only": ["source.fixAll"]}}
+        answers = [server.request("textDocument/codeAction", params) for server in servers]
+        comparison.check(path + " source.fixAll", "textDocument/codeAction", answers[0], answers[1])
 
 
 def main():
@@ -220,6 +238,8 @@ def main():
     parser.add_argument("--timeout", type=int, default=900, help="seconds a request may take (the first diagnostics of a file lower it to SIL)")
     parser.add_argument("--jobs", type=int, default=1, help="sessions run at once, two servers each")
     parser.add_argument("--shown", type=int, default=20, help="differences printed in full")
+    parser.add_argument("--lints", action="store_true", help="start the servers with the lints on")
+    parser.add_argument("--actions", type=int, default=20, help="diagnostics asked for their code actions per file")
     parser.add_argument("paths", nargs="*")
     arguments = parser.parse_args()
 
@@ -242,14 +262,14 @@ def main():
         uri = uri_of(path)
         servers = [Server(arguments.reference, root), Server(arguments.port, root)]
         try:
-            initialize = {"processId": None, "rootUri": None, "capabilities": {}, "initializationOptions": {"lints": False}}
+            initialize = {"processId": None, "rootUri": None, "capabilities": {}, "initializationOptions": {"lints": arguments.lints}}
             replies = [server.request("initialize", initialize, timeout=60) for server in servers]
             comparison.check(path, "initialize", replies[0], replies[1])
             for server in servers:
                 server.notify("initialized", {})
                 server.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sable", "version": 1, "text": text}})
 
-            file_requests(servers, comparison, path, uri, text, arguments.positions)
+            file_requests(servers, comparison, path, uri, text, arguments.positions, arguments.actions)
 
             # An edit: a line added at the top, as an incremental change.
             added = "// edited\n"
@@ -257,7 +277,7 @@ def main():
                       "contentChanges": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "text": added}]}
             for server in servers:
                 server.notify("textDocument/didChange", change)
-            file_requests(servers, comparison, path + " (edited)", uri, added + text, max(1, arguments.positions // 3))
+            file_requests(servers, comparison, path + " (edited)", uri, added + text, max(1, arguments.positions // 3), arguments.actions)
 
             replies = [server.request("workspace/symbol", {"query": os.path.basename(path)[:2]}) for server in servers]
             comparison.check(path, "workspace/symbol", replies[0], replies[1])

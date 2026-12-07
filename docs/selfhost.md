@@ -818,7 +818,21 @@ given way to any message, with the SIL checks; hover, definition and
 declaration (a library file shown as a copy under the temporary
 directory), type definition, references, document highlights, prepare
 rename and rename, the outline, workspace symbols, folding and selection
-ranges and semantic tokens. One thread reads the frames, the loop handles
+ranges and semantic tokens; the lints (once a file has no errors of its own) and code
+actions: a lint's fix and its '@allow', an error's carried fixes, the import
+of a module (the library's index, `LibraryIndex.cs`, built the first time a
+fix asks) and a call's label, and `source.fixAll`. A panic in a handler, a
+round, an analysis or loading a folder is caught (`Task.catchingPanic`),
+logged and answered InternalError, as the C# catches an exception; an
+analysis that panicked panics again until a file it compiles changes. With
+the lints on (`lspcmp.py --lints`, which also asks the code actions of each
+diagnostic the C# reports and the file's `source.fixAll`), over the 153
+files of `examples` (but `vulkan`), `tests/corpus` and `tests/negative`:
+12,854 answers the same and 40 different, 2,488 of 2,490 code actions the
+same; every difference is the port binding or parsing the file otherwise
+(`06-shop`, `10-orders-controllers`, `19-syntax-coverage`,
+`99-explicit-type-arguments`, `99-identity-of-type-parameters`) or a
+related location's file (`04-conformance`), none the lints'. One thread reads the frames, the loop handles
 them; the C#'s tasks and cancellation tokens are not needed for that.
 
 Where it stands (`tools/selfhost/lspcmp.py`: both servers started from the
@@ -838,23 +852,19 @@ lowered whole (the C#'s times were not measured).
 Not ported yet, each marked `TODO(#496)` or refused saying so (the
 capabilities announced are the C#'s, so an editor sees one server):
 
-- Completion and its resolve, signature help, code actions and the
-  fix-all command, code lenses, document links, inlay hints, formatting,
-  implementation and the call and type hierarchies (they need the
-  formatter, the lints, `LookupSymbols` and `GetMembersOf`, not ported):
-  answered RequestFailed, "'<method>' is not ported to the compiler in
-  Sable yet (#496)".
+- Completion and its resolve, signature help, the fix-all command
+  (`workspace/executeCommand`, which waits for the client's
+  `workspace/applyEdit`), code lenses, document links, inlay hints,
+  formatting, implementation and the call and type hierarchies: answered
+  RequestFailed, "'<method>' is not ported to the compiler in Sable yet
+  (#496)".
 - Packages: a folder's files are all loose files, as if it had no
-  manifest; the server says so once for a folder that has one. The lints:
-  none is reported, which the server logs once.
+  manifest; the server says so once for a folder that has one. The lints
+  run at their default levels (no `[lints]` table).
 - The member and speculative models: a request binds the whole file's
   model and waits for its snapshot's compilation, where the C# answers a
   hover or a search from an older compilation and the member being edited
   (`BodyEdit.cs`); the answers are the same, later.
-- Surviving a crash (gap 5): where the C# catches an exception of a
-  handler, a round, an analysis or a folder to stay alive, a
-  `TODO(#496)` names `Task.catchingPanic`, which is on master and not yet
-  on the branch this port was made on; a panic ends the server.
 - Related locations of a diagnostic are taken to be in its own file; the
   work done progress of loading; the warm-up compilation.
 
@@ -1095,9 +1105,9 @@ casts: in Sable a `union` of value kinds.
    (#578).
 4. **Weak-keyed caches** (`ConditionalWeakTable`, 15 files; #578).
 5. **Surviving a crash**: 88 `catch (Exception)`, 16 in the language server,
-   keep it alive after a bug in analysis. A Sable panic cannot be caught, and
-   `Task.catchingPanic` (spec/SYNTAX.md §18) is not in lib/ (#579). The
-   port's language server marks each place it goes with `TODO(#496)`.
+   keep it alive after a bug in analysis. `Task.catchingPanic`
+   (Sable.Diagnostics, #579) catches a panic on the calling thread; the
+   port's language server uses it where the C# catches.
 6. Smaller: regexes compiled at build time, an enum's cases listed,
    redirecting the console, socket readiness (the interpreter polls), a
    dynamic library's symbol as an address (`DynamicLibrary` calls it but

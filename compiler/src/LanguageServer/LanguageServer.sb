@@ -17,19 +17,13 @@ module Main
 // '$/cancelRequest' names before it is handled is answered "cancelled".
 //
 // TODO(#496): not ported:
-// - surviving a panic (docs/selfhost.md, gap 5): the C# catches what a
-//   handler throws, logs it and answers InternalError; a panic here ends
-//   the server. Task.catchingPanic (#579) is on master, not on the branch
-//   this port is on; 'guarded' below is where it goes;
-// - completion, completionItem/resolve, signature help, code actions and
-//   the fix-all command, code lenses, document links, inlay hints,
-//   formatting, implementation and the call and type hierarchies
-//   (Completion.cs, CodeActions.cs, Commands.cs, InlayHints.cs,
-//   Formatting.cs, BodyEdit.cs, LibraryIndex.cs, Hierarchy.cs but its type
-//   definition; they need SyntaxFormatter, the lints, LookupSymbols and
-//   GetMembersOf, none of them ported): each is refused with
-//   RequestFailed, saying it is not ported; the capabilities say what the
-//   C#'s say, so that an editor sees one server;
+// - completion, completionItem/resolve, signature help, the fix-all
+//   command, code lenses, document links, inlay hints, formatting,
+//   implementation and the call and type hierarchies (Completion.cs,
+//   Commands.cs, InlayHints.cs, Formatting.cs, BodyEdit.cs, Hierarchy.cs
+//   but its type definition): each is refused with RequestFailed, saying
+//   it is not ported; the capabilities say what the C#'s say, so that an
+//   editor sees one server;
 // - the speculative member models a completion and a hover bind against
 //   the newest compilation (an analysis of the snapshot is built instead),
 //   and the warm analyses a search reuses (BodyEdits);
@@ -40,6 +34,7 @@ import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Serialize
 import Sable.Syntax
@@ -116,7 +111,6 @@ final class LanguageServer {
 
     /// The editor's 'lints.enable'.
     var lints: Bool = true
-    var lintsSaid: Bool = false
 
     /// The documents' latest reports, by LspWorkspace.keyOf.
     var reports: Dictionary<String, DiagnosticReport> = [:]
@@ -140,6 +134,9 @@ final class LanguageServer {
     /// Counts the requests the server sends.
     var requests: Int = 0
 
+    /// The library's public names, once a fix has asked (LibraryIndex).
+    var library: LibraryEntry[>..]? = none
+
     /// How long the workspace must be quiet before diagnostics are recomputed.
     let diagnosticsDelay: Int = 250000000
 
@@ -154,19 +151,33 @@ final class LanguageServer {
         errors.write("sable-lsp: \(message)\n")
     }
 
-    /// Runs a handler.
-    ///
-    /// TODO(#496): Task.catchingPanic (master 7e96a7a1, not on this branch)
-    /// goes here, where the C# catches any exception of a handler to stay
-    /// alive (LanguageServer.cs 305, a request, answered InternalError; 353,
-    /// a notification, logged). Its other catches, for code not ported
-    /// here, are each marked where it would go: the diagnostics round
-    /// (Diagnostics.cs 87, around 'diagnose' in 'run'), building an analysis
-    /// (Analysis.cs 509, AnalysisCache.get) and loading a folder
-    /// (Folders.cs 150, 193, 'load'). Until then a panic in a handler ends
-    /// the server, and the editor restarts it.
-    fn guarded<T>(_ body: () throws(LspError) -> T) throws(LspError) -> T {
-        return try body()
+    /// Runs a handler; a panic in it is caught, logged and thrown as
+    /// InternalError with its message, where the C# catches any exception of
+    /// a handler to stay alive (LanguageServer.cs 305 and 353). What the
+    /// handler held is leaked, not unwound (Task.catchingPanic): the
+    /// snapshots it read do not change, and an analysis it was building is
+    /// not kept.
+    fn guarded<T>(_ method: String, _ body: () throws(LspError) -> T) throws(LspError) -> T {
+        var result: T? = none
+        var failure: LspError? = none
+        do {
+            try Task.catchingPanic({ () -> Void in
+                do {
+                    result = try body()
+                } catch {
+                    failure = error
+                }
+            })
+        } catch {
+            log("\(method) failed: \(error.description(backtrace: true))")
+            throw LspError(LspError.internalError, error.message)
+        }
+
+        if let failed = failure {
+            throw failed
+        }
+
+        return result!
     }
 
     /// The frames that have arrived, waiting no longer than 'nanoseconds'
@@ -223,8 +234,15 @@ final class LanguageServer {
                 taken = take(within: wait)
                 if taken.isEmpty {
                     loaded = false
-                    // TODO(#496): Task.catchingPanic here (Diagnostics.cs 87 catches a round's failure and logs it).
-                    diagnose()
+                    // A round that panics is logged and given up until the
+                    // next change (Diagnostics.cs 87).
+                    do {
+                        try Task.catchingPanic({ self.diagnose() })
+                    } catch {
+                        log("diagnostics failed: \(error.description(backtrace: true))")
+                        due = false
+                    }
+
                     continue
                 }
             } else {
@@ -280,9 +298,12 @@ final class LanguageServer {
             }
 
             do {
-                try guarded({ () throws(LspError) -> Void in try handleNotification(method, parameters) })
+                try guarded(method, { () throws(LspError) -> Void in try handleNotification(method, parameters) })
             } catch {
-                log("\(method) failed: \(error.message)")
+                // A panic was logged where it was caught.
+                if error.code != LspError.internalError {
+                    log("\(method) failed: \(error.message)")
+                }
             }
 
             return true
@@ -329,7 +350,7 @@ final class LanguageServer {
         // the request, and none sent after.
         let snapshot = workspace.current
         do {
-            let result = try guarded({ () throws(LspError) -> JsonValue in try dispatch(method, snapshot, parameters) })
+            let result = try guarded(method, { () throws(LspError) -> JsonValue in try dispatch(method, snapshot, parameters) })
             respond(id, result)
         } catch {
             sendError(id, error.code, error.message)
@@ -407,6 +428,10 @@ final class LanguageServer {
 
         if method == "textDocument/documentSymbol" {
             return try documentSymbols(snapshot, parameters)
+        }
+
+        if method == "textDocument/codeAction" {
+            return try codeActions(snapshot, parameters)
         }
 
         if method == "textDocument/diagnostic" {

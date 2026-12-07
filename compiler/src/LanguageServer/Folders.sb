@@ -13,6 +13,7 @@ module Main
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Serialize
 import Sable.Syntax
@@ -111,46 +112,54 @@ extension LanguageServer {
 
     /// Reads the source files of 'added' into the workspace, as the C#
     /// reads them after the packages of every folder. Diagnostics are then
-    /// due at once.
-    /// TODO(#496): Task.catchingPanic around reading each folder (Folders.cs
-    /// 150 and 193 catch a folder that fails and log it).
+    /// due at once. Reading that panics is logged and adds nothing, as the
+    /// C# logs a load that throws (Folders.cs 193).
     fn load(_ added: String[>..]) {
         let started = Runtime.monotonicNanoseconds()
-        var files: (path: String, file: SourceFile)[>..] = []
-        var seen = Set<String>()
-        for folder in added {
-            if !Directory.exists(folder) {
-                continue
-            }
+        var count = 0
+        do {
+            try Task.catchingPanic({ () -> Void in
+                var files: (path: String, file: SourceFile)[>..] = []
+                var seen = Set<String>()
+                for folder in added {
+                    if !Directory.exists(folder) {
+                        continue
+                    }
 
-            for found in LspWorkspace.sourceFilesUnder(folder) {
-                let path = LspWorkspace.fullPath(found)
-                if !seen.insert(path) {
-                    continue
+                    for found in LspWorkspace.sourceFilesUnder(folder) {
+                        let path = LspWorkspace.fullPath(found)
+                        if !seen.insert(path) {
+                            continue
+                        }
+
+                        let name = Path.fileName(path)
+                        if name == "package.sb" || name == "workspace.sb" {
+                            self.showOnce("packages:\(folder)", "packages",
+                                "Packages are not ported to the compiler in Sable yet (#496): the files under \(folder) are compiled as loose files, without their packages' features and dependencies.")
+                        }
+
+                        files.append((path: path, file: LspWorkspace.parse(path, Library.source(path))))
+                    }
                 }
 
-                let name = Path.fileName(path)
-                if name == "package.sb" || name == "workspace.sb" {
-                    showOnce("packages:\(folder)", "packages",
-                        "Packages are not ported to the compiler in Sable yet (#496): the files under \(folder) are compiled as loose files, without their packages' features and dependencies.")
+                self.workspace.addFromDisk(files)
+                count = files.count
+            })
+
+            if !added.isEmpty {
+                let names = TextBuilder()
+                for (i, folder) in added.enumerated() {
+                    if i > 0 {
+                        names.append(", ")
+                    }
+
+                    names.append(folder)
                 }
 
-                files.append((path: path, file: LspWorkspace.parse(path, Library.source(path))))
+                log("loaded \(count) file(s) from \(names.build()) in \((Runtime.monotonicNanoseconds() - started) / 1000000) ms")
             }
-        }
-
-        workspace.addFromDisk(files)
-        if !added.isEmpty {
-            let names = TextBuilder()
-            for (i, folder) in added.enumerated() {
-                if i > 0 {
-                    names.append(", ")
-                }
-
-                names.append(folder)
-            }
-
-            log("loaded \(files.count) file(s) from \(names.build()) in \((Runtime.monotonicNanoseconds() - started) / 1000000) ms")
+        } catch {
+            log("loading failed: \(error.description(backtrace: true))")
         }
 
         loaded = true

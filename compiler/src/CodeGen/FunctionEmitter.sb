@@ -291,17 +291,53 @@ extension FunctionEmitter {
     fn frameArray(_ value: SilValue) -> BuiltinInst? => frameArrays.holders[value]
 
     /// The layout of a headerless array lent to a function: a header, of which that function reads the count and the elements' address, and the elements.
-    fn lentArrayType(_ literal: BuiltinInst) -> String => "{ %SableArrayHeader, [\(literal.operands.count) x \(LlvmEmitter.type((literal.type as! ArrayType).element))] }"
+    fn lentArrayType(_ literal: BuiltinInst) -> String => "{ %SableArrayHeader, [\(frameCapacity(literal)) x \(LlvmEmitter.type((literal.type as! ArrayType).element))] }"
 
-    /// The elements of a headerless array, where the value or a slot holding it points: past its header, for one lent.
+    /// The elements a headerless array has room for: its own, and one for each append to it.
+    fn frameCapacity(_ literal: BuiltinInst) -> Int => literal.operands.count + (frameArrays.appended[literal] ?? 0)
+
+    /// The layout of a headerless array appended to: its count, and its
+    /// elements with room for as many more as it is appended to.
+    fn countedArrayType(_ literal: BuiltinInst) -> String => "{ i64, [\(frameCapacity(literal)) x \(LlvmEmitter.type((literal.type as! ArrayType).element))] }"
+
+    /// The elements of a headerless array, where the value or a slot holding
+    /// it points: past its header, for one lent, or its count, for one
+    /// appended to.
     fn frameElements(_ literal: BuiltinInst, _ array: String) -> String {
-        if !frameArrays.lent.contains(literal) {
+        var layout: String
+        if frameArrays.lent.contains(literal) {
+            layout = lentArrayType(literal)
+        } else if frameArrays.appended[literal] != none {
+            layout = countedArrayType(literal)
+        } else {
             return array
         }
 
         let elements = fresh()
-        line("\(elements) = getelementptr inbounds \(lentArrayType(literal)), ptr \(array), i32 0, i32 1")
+        line("\(elements) = getelementptr inbounds \(layout), ptr \(array), i32 0, i32 1")
         return elements
+    }
+
+    /// The count of a headerless array: the literal's, or for one appended to, what it holds.
+    fn frameCount(_ literal: BuiltinInst, _ array: String) -> String {
+        if frameArrays.appended[literal] == none {
+            return "\(literal.operands.count)"
+        }
+
+        let count = fresh()
+        line("\(count) = load i64, ptr \(frameCountAddress(literal, array)), !tbaa \(LlvmEmitter.tbaaHeader)")
+        return count
+    }
+
+    /// Where a headerless array appended to keeps its count: first, or in the header of one lent.
+    fn frameCountAddress(_ literal: BuiltinInst, _ array: String) -> String {
+        if !frameArrays.lent.contains(literal) {
+            return array
+        }
+
+        let field = fresh()
+        line("\(field) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
+        return field
     }
 
     /// An element's address in a headerless array: its index checked against the literal's count, unless proved in range.
@@ -309,7 +345,7 @@ extension FunctionEmitter {
         let element = (literal.type as! ArrayType).element
         let elements = frameElements(literal, array)
         if check {
-            indexTraps(index, "\(literal.operands.count)", 1)
+            indexTraps(index, frameCount(literal, array), 1)
         }
 
         let address = fresh()
@@ -341,12 +377,38 @@ extension FunctionEmitter {
         }
 
         let elements = frameElements(literal, array)
-        for i in 0..<literal.operands.count {
+        if frameArrays.appended[literal] != none {
+            // As many as it holds: a loop over them.
+            let count = frameCount(literal, array)
+            let entry = currentLabel
+            let head = newLabel("releasehead")
+            let body = newLabel("releasebody")
+            let after = newLabel("released")
+            line("br label %\(head)")
+            continueAt(head)
+            let index = fresh()
+            let next = fresh()
+            let more = fresh()
+            line("\(index) = phi i64 [ 0, %\(entry) ], [ \(next), %\(body) ]")
+            line("\(more) = icmp slt i64 \(index), \(count)")
+            line("br i1 \(more), label %\(body), label %\(after)")
+            continueAt(body)
             let at = fresh()
             let value = fresh()
-            line("\(at) = \(elementAt(element, elements, "\(i)"))")
+            line("\(at) = \(elementAt(element, elements, index))")
             line("\(value) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
             own(false, element, value)
+            line("\(next) = add nuw nsw i64 \(index), 1")
+            line("br label %\(head)")
+            continueAt(after)
+        } else {
+            for i in 0..<literal.operands.count {
+                let at = fresh()
+                let value = fresh()
+                line("\(at) = \(elementAt(element, elements, "\(i)"))")
+                line("\(value) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
+                own(false, element, value)
+            }
         }
 
         if let done = done {

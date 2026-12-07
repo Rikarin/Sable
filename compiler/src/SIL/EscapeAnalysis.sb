@@ -72,10 +72,14 @@ public final class PromoteToStack: SilPass {
                         made.rename("inline_new_stack")
                         promoted.append((made: made as SilInstruction, holders: found.holders))
                     }
-                } else if let literal = instruction as? BuiltinInst, literal.name == "array_literal", literal.type is ArrayType, !SilBuiltins.isConstantArray(literal) {
+                } else if let literal = instruction as? BuiltinInst, literal.name == "array_literal", literal.type is ArrayType, !SilBuiltins.isConstantArray(literal) || PromoteToStack.changedInPlace(literal, uses) {
                     // An array literal: its header and its elements together. A
                     // slice of it is followed as a copy is: a counted reference
                     // to the header in the frame, which may not outlive it.
+                    // One of constants is a constant of the program, made
+                    // nowhere, unless it is changed where it is kept: then the
+                    // first change copied it to the heap, and the frame holds
+                    // it instead.
                     let found = PromoteToStack.promotable(literal, inLoop, uses, summaries, function, &dominators, followViews: true)
                     if found.promotable {
                         literal.rename("array_literal_stack")
@@ -972,6 +976,8 @@ public final class PromoteToStack: SilPass {
             case "crypto_cipher", "crypto_cipher_in_place" => return !(builtin.operands[0] === value)
             // The runtime keeps the hook it is given, for as long as the program runs.
             case "trap_hook_set", "trap_hook_take" => return false
+            // Task.catchingPanic's closure is run, and kept not.
+            case "panic_catch" => return true
             case "string_count", "string_at", "string_slice", "string_contains", "string_index_of", "string_trimmed", "string_split", "string_concat", "string_concat_many",
                 "array_count", "array_get", "array_get_borrowed", "print_String" => return true
             default => {
@@ -990,6 +996,42 @@ public final class PromoteToStack: SilPass {
 
                 return signature.consumed.isEmpty && builtin.type.isTrivial && !builtin.operands.contains(where: { o in o.type is AddressType })
             }
+        }
+    }
+
+    /// Whether an array literal is changed in a slot it is stored in —
+    /// written, addressed or appended to — with every append outside a
+    /// loop, so that the appends are counted and room is left for them
+    /// (StackHeaders.room): made in the frame, it changes there with no copy
+    /// to the heap.
+    static fn changedInPlace(_ literal: BuiltinInst, _ uses: Uses) -> Bool {
+        var changed = false
+        for user in uses.of(literal) {
+            guard let store = user as? StoreInst, let slot = store.address as? AllocStackInst, store.value === literal else {
+                continue
+            }
+
+            for use in uses.of(slot) {
+                guard let change = use as? BuiltinInst, PromoteToStack.changes(change.name), change.operands[0] === slot else {
+                    continue
+                }
+
+                if change.name == "array_append" && PromoteToStack.inLoop(change.block!) {
+                    return false
+                }
+
+                changed = true
+            }
+        }
+
+        return changed
+    }
+
+    /// The builtins that change an array in the slot they are given.
+    static fn changes(_ name: String) -> Bool {
+        match name {
+            case "array_append", "array_set", "array_set_unique", "array_element_addr", "array_element_addr_unique" => return true
+            default                                                                                                 => return false
         }
     }
 

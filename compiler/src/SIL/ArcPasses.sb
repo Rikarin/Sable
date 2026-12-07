@@ -1000,6 +1000,12 @@ public final class ForwardCopies: SilPass {
                         break
                     }
 
+                    if let unsafeRead = instruction as? StrongCopyUnownedValueInst, !unsafeRead.borrowed, let storage = unsafeRead.value.type as? UnownedStorageType, storage.isUnsafe,
+                        ForwardCopies.tryBorrowedUnsafeRead(block, i, unsafeRead, uses) {
+                        changed = true
+                        break
+                    }
+
                     guard let copy = instruction as? CopyValueInst else {
                         i += 1
                         continue
@@ -1019,6 +1025,150 @@ public final class ForwardCopies: SilPass {
                 }
             }
         }
+    }
+
+    /// An object read out of an 'unowned(unsafe)' reference only to be
+    /// looked at, or passed borrowed to a call, then destroyed in the same
+    /// block, is read without a retain: a red node's fields, read through
+    /// the handle that holds it so, and the node asked for a child
+    /// (docs/02 §2.2). The program vouches that the object outlives what
+    /// reads it; nothing else between the read and the destroy may release
+    /// anything, and nothing borrowed from it is used after.
+    static fn tryBorrowedUnsafeRead(_ block: SilBlock, _ index: Int, _ read: StrongCopyUnownedValueInst, _ uses: Uses) -> Bool {
+        var found: DestroyValueInst? = none
+        for user in uses.of(read) {
+            if !SilEdit.same(user.block, block) {
+                return false
+            }
+
+            if let destroy = user as? DestroyValueInst, !destroy.uncounted, found == none {
+                found = destroy
+                continue
+            }
+
+            if user.isTerminator || Uses.consumes(user, read) {
+                return false
+            }
+        }
+
+        guard let destroy = found else {
+            return false
+        }
+
+        // A copy loaded out of the object's own fields may be let go: the
+        // object still holds what it copied.
+        let end = SilEdit.indexOf(block.instructions, destroy)
+        var ownFields: LoadInst[>..] = []
+        var k = index + 1
+        while k < end {
+            let between = block.instructions[k]
+            k += 1
+            if let fieldCopy = between as? LoadInst, fieldCopy.kind == .Copy, let field = fieldCopy.address as? RefElementAddrInst, field.reference === read {
+                ownFields.append(fieldCopy)
+                continue
+            }
+
+            // Arithmetic, which may trap but releases nothing, too.
+            if ForwardCopies.inert(between) {
+                continue
+            }
+
+            if let load = between as? LoadInst, load.kind == .Copy {
+                continue
+            }
+
+            if let builtin = between as? BuiltinInst {
+                if builtin.name == "array_get" || builtin.name == "array_count" || builtin.operands.allSatisfy({ $0.type.isTrivial }) {
+                    continue
+                }
+            }
+
+            if between is ApplyInst && ForwardCopies.passes(between, read) {
+                continue
+            }
+
+            if let released = between as? DestroyValueInst, !released.uncounted, let copied = released.value as? LoadInst, ownFields.contains(where: { $0 === copied }) {
+                continue
+            }
+
+            return false
+        }
+
+        // What is borrowed from it, or an address in it, is used before the
+        // destroy and in the block; a copy loaded from it lives on its own.
+        var borrowed: SilValue[>..] = [read]
+        var n = 0
+        while n < borrowed.count {
+            for user in uses.of(borrowed[n]) {
+                if user === destroy {
+                    continue
+                }
+
+                if !SilEdit.same(user.block, block) || SilEdit.indexOf(block.instructions, user) > end || user.isTerminator {
+                    return false
+                }
+
+                if (user.type is AddressType || SilVerifier.ownershipOf(user) == .Guaranteed) && !SilEdit.holds(borrowed, user) {
+                    borrowed.append(user)
+                }
+            }
+
+            n += 1
+        }
+
+        read.borrowed = true
+        SilEdit.remove(block, destroy)
+
+        // A copy of a 'let' field of it, only lent and let go before the read
+        // would have been, is borrowed where it is: nothing writes the field,
+        // and the object outlives it.
+        for load in ownFields {
+            let field = load.address as! RefElementAddrInst
+            guard let type = field.reference.type as? ClassType, type.letFields.contains(field.fieldIndex) else {
+                continue
+            }
+
+            let loadUses = uses.of(load)
+            var released: DestroyValueInst[>..] = []
+            for u in loadUses {
+                if let destroyed = u as? DestroyValueInst {
+                    released.append(destroyed)
+                }
+            }
+
+            if released.count != 1 || released[0].uncounted || !SilEdit.same(released[0].block, block) || SilEdit.indexOf(block.instructions, released[0]) > end {
+                continue
+            }
+
+            let letGo = released[0]
+            let letGoAt = SilEdit.indexOf(block.instructions, letGo)
+            if loadUses.contains(where: { u in
+                !SilEdit.same(u.block, block) || u.isTerminator || u !== letGo && (Uses.consumes(u, load) || SilEdit.indexOf(block.instructions, u) > letGoAt)
+            }) {
+                continue
+            }
+
+            let borrow = SilEdit.placed(LoadBorrowInst(field), block, load.location)
+            block.instructions[SilEdit.indexOf(block.instructions, load)] = borrow
+            Uses.replace(block.function, load, borrow)
+            block.instructions[SilEdit.indexOf(block.instructions, letGo)] = SilEdit.placed(EndBorrowInst(borrow), block, letGo.location)
+        }
+
+        return true
+    }
+
+    /// Whether a call passes the value: an operand of it past the callee.
+    static fn passes(_ call: SilInstruction, _ value: SilValue) -> Bool {
+        var i = 1
+        while i < call.operands.count {
+            if call.operands[i] === value {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
     }
 
     /// A struct made only to be read and destroyed — a view of a string's

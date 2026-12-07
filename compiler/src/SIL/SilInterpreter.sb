@@ -431,6 +431,19 @@ public final class SilInterpreter {
     /// default report.
     var trapHook: ClosureValue? = none
 
+    /// How deep the interpreter is in a task's step, a thread or a parallel
+    /// loop: a trap is caught ('panic_catch') only where it is as deep as it
+    /// was as the catch began, as the runtime's 'panic_barrier' has it.
+    var panicBarrier: Int = 0
+
+    /// How many panics 'panic_catch' caught: what their calls held is
+    /// leaked by design, and counted in 'liveObjects'.
+    public var panicsCaught: Int = 0
+
+    /// The last object's 'object_address' (SilInterpreterRaw.sb): each is 16
+    /// past it, as allocations are aligned natively.
+    var nextIdentity: Int = 0x1000
+
     // SilInterpreterHeap.sb: the number each object made while a watch was
     // open was made with; the number of the last object made before each
     // open watch opened, innermost last; and how many have been made.
@@ -687,6 +700,9 @@ final class HeapObject: Counted {
     /// The entry its weak references share, made when the first is.
     var side: WeakEntry? = none
 
+    /// Its 'object_address', given when first asked for; 0 until then.
+    var identity: Int = 0
+
     init(_ type: ClassType) {
         self.type = type
         fields = AnyValue[>..](repeating: none, count: type.fields.count)
@@ -896,7 +912,7 @@ extension SilInterpreter {
     /// What an unsafe unowned reference reads as: the object (or the
     /// optional of it), retained. One that is gone traps here, where
     /// natively reading it is undefined.
-    fn unsafeUnowned(_ type: SilType, _ held: AnyValue) throws(SilTrap) -> AnyValue {
+    fn unsafeUnowned(_ type: SilType, _ held: AnyValue, retain: Bool = true) throws(SilTrap) -> AnyValue {
         var target = held
         if let optional = held as? EnumValue {
             target = optional.payload
@@ -906,7 +922,10 @@ extension SilInterpreter {
             throw SilTrap("read an unowned(unsafe) reference to an object that is gone")
         }
 
-        try retain(type, held)
+        if retain {
+            try self.retain(type, held)
+        }
+
         return held
     }
 
@@ -1203,9 +1222,13 @@ extension SilInterpreter {
                 }
             }
 
+            // A field held without being owned (BorrowCaptures) is not released.
             var i = instance.fields.count - 1
             while i >= 0 {
-                try release(instance.type.fields[i].type, instance.fields[i], depth)
+                if !instance.type.unmanagedFields.contains(i) {
+                    try release(instance.type.fields[i].type, instance.fields[i], depth)
+                }
+
                 i -= 1
             }
 
@@ -2054,7 +2077,7 @@ extension SilInterpreter {
                     // traps here, as natively it would be undefined.
                     frame.values[unsafeCopy] = frame.get(unsafeCopy.value)
                 } else if let unsafeRead = instruction as? StrongCopyUnownedValueInst, SilInterpreter.isUnsafeUnowned(unsafeRead.value.type) {
-                    frame.values[unsafeRead] = try unsafeUnowned(unsafeRead.type, frame.get(unsafeRead.value))
+                    frame.values[unsafeRead] = try unsafeUnowned(unsafeRead.type, frame.get(unsafeRead.value), retain: !unsafeRead.borrowed)
                 } else if let unsafeLoad = instruction as? LoadUnownedInst, SilInterpreter.isUnsafeUnownedAddress(unsafeLoad.address.type) {
                     frame.values[unsafeLoad] = try unsafeUnowned(unsafeLoad.type, try SilInterpreter.reference(frame.get(unsafeLoad.address)).get())
                 } else if let unsafeStore = instruction as? StoreUnownedInst, SilInterpreter.isUnsafeUnownedAddress(unsafeStore.address.type) {
@@ -2527,6 +2550,18 @@ extension SilInterpreter {
                 }
 
                 return allocate(HeapString(joined.build()))
+            }
+
+            // A number for each object, given when first asked for, that no
+            // other has: an address, natively (ObjectIdentity).
+            case "object_address" => {
+                let identified = try SilInterpreter.alive(operands[0]! as! HeapObject)
+                if identified.identity == 0 {
+                    nextIdentity += 16
+                    identified.identity = nextIdentity
+                }
+
+                return identified.identity
             }
 
             case "ref_identical" => return (try SilInterpreter.alive(operands[0]! as! HeapObject)) === (try SilInterpreter.alive(operands[1]! as! HeapObject))
@@ -3016,6 +3051,33 @@ extension SilInterpreter {
                 return SilInterpreter.boxed(taken)
             }
 
+            // Task.catchingPanic: the closure run, borrowed, and a trap in it
+            // with a place in the source caught, as the runtime's
+            // sable_panic_catch does — none past a task's step, a thread or a
+            // parallel loop it ran (panicBarrier) — and given as its message,
+            // its place and no frames. What the frames dropped held is
+            // leaked; the accesses they began end.
+            case "panic_catch" => {
+                let accessCount = accesses.count
+                let barrier = panicBarrier
+                do {
+                    let (body, passed) = try callee(operands[0]! as! ClosureValue, [])
+                    _ = try call(body, passed, depth + 1)
+                    return allocate(HeapArray(ArrayType(SilType.string), []))
+                } catch {
+                    if !error.located || error.exits || error.exitStatus != 134 || panicBarrier != barrier {
+                        throw error
+                    }
+
+                    while accesses.count > accessCount {
+                        _ = accesses.removeLast()
+                    }
+
+                    panicsCaught += 1
+                    return allocate(HeapArray(ArrayType(SilType.string), [allocate(HeapString(error.message)), allocate(HeapString(error.site ?? ""))]))
+                }
+            }
+
             // Nothing debugs the interpreted program, as a debugger traces a process.
             case "debugger_attached" => return false
 
@@ -3179,7 +3241,8 @@ extension SilInterpreter {
 
             case "system_number" => {
                 let which = SilInterpreter.integer(operands[0])
-                return which >= 0 && which <= 2 ? Runtime.systemNumber(which) : 0
+                // 3, the baseline's registers: the interpreter's vector_bytes.
+                return which >= 0 && which <= 2 ? Runtime.systemNumber(which) : which == 3 ? 16 : 0
             }
 
             // Nothing is counted but what the machine itself does, and its

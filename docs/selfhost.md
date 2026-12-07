@@ -283,6 +283,14 @@ templates, reflection, SIMD) and every pass `-O0` runs are ported
 bound (its signatures forced, as asking for its diagnostics does), lowered
 by file with the library lowered only where the program reaches it,
 verified, its unreachable functions dropped, then the passes.
+Master's SIL to 55ef18fb is in: `BorrowCaptures` (`unmanaged(…)` fields),
+BorrowLets through a struct's `let` and a local of it, frame arrays
+appended to a counted number of times (`HeaderlessArrays.appended`, laid
+out by the emitter as a count and room), `strong_copy_unowned_value
+[borrowed]`, TakePayloads' trap-only cases, `object_address` and
+`panic_catch` (interpreted and emitted). Not
+yet: `unsafe { … }` as a value (SilGen's `UnsafeValue`, `TODO(#496)`),
+which waits for the binder's `BoundUnsafeExpression`.
 
 Where it stands: all 37 programs in `tests/corpus` and `examples` give
 byte for byte what the C# driver gives, after lowering and after each

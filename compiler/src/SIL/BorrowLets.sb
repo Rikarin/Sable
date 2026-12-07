@@ -588,26 +588,93 @@ public final class BorrowLets: SilPass {
         return false
     }
 
+    /// An object the caller keeps alive for the whole call: a parameter it
+    /// lends; an object a field of one holds — a struct's, as 'self.tree' in
+    /// a method of 'struct Pass { let tree: Tree }', or an object's 'let';
+    /// or what a local holds every store of which is one of these,
+    /// 'let tree = p.tree' (#568). Which object it is matters not to what
+    /// may write its fields: ObjectWrites names a field by its class,
+    /// whatever reaches it.
     static fn lent(_ reference: SilValue, _ function: SilFunction) -> Bool {
+        var seen = Set<SilValue>()
+        return BorrowLets.lent(reference, function, &seen)
+    }
+
+    static fn lent(_ reference: SilValue, _ function: SilFunction, _ seen: inout Set<SilValue>) -> Bool {
         if let argument = reference as? SilArgument {
             return argument.block === function.entry && SilVerifier.ownershipOf(argument) == .Guaranteed
         }
 
         if let upcast = reference as? UpcastInst {
-            return BorrowLets.lent(upcast.value, function)
+            return BorrowLets.lent(upcast.value, function, &seen)
         }
 
         if let cast = reference as? UncheckedRefCastInst {
-            return BorrowLets.lent(cast.value, function)
+            return BorrowLets.lent(cast.value, function, &seen)
+        }
+
+        if let copy = reference as? CopyValueInst {
+            return BorrowLets.lent(copy.value, function, &seen)
+        }
+
+        // A field of a struct or a tuple the caller lends.
+        if let extract = reference as? StructExtractInst {
+            return BorrowLets.lent(extract.value, function, &seen)
+        }
+
+        if let extract = reference as? TupleExtractInst {
+            return BorrowLets.lent(extract.value, function, &seen)
         }
 
         // An object held in a 'let' field of what is lent, as a closure's
         // context holds what it captured: alive, and the same, for the call.
         if let borrow = reference as? LoadBorrowInst, let held = borrow.address as? RefElementAddrInst, let field = BorrowHeld.letField(held), field === held {
-            return BorrowLets.lent(held.reference, function)
+            return BorrowLets.lent(held.reference, function, &seen)
+        }
+
+        if let borrow = reference as? LoadBorrowInst, let slot = borrow.address as? AllocStackInst {
+            return BorrowLets.slotLent(slot, function, &seen)
+        }
+
+        if let load = reference as? LoadInst, load.kind == .Copy, let slot = load.address as? AllocStackInst {
+            return BorrowLets.slotLent(slot, function, &seen)
         }
 
         return false
+    }
+
+    /// True when a stack slot holds only what is lent: stored, each time
+    /// with a lent value, and otherwise only read, destroyed or let go. What
+    /// is read from it is then one of those values.
+    static fn slotLent(_ slot: AllocStackInst, _ function: SilFunction, _ seen: inout Set<SilValue>) -> Bool {
+        if !seen.insert(slot) {
+            return false
+        }
+
+        var stored = false
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if !SilEdit.holds(instruction.operands, slot) {
+                    continue
+                }
+
+                if let store = instruction as? StoreInst, store.address === slot, store.value !== slot {
+                    if !BorrowLets.lent(store.value, function, &seen) {
+                        return false
+                    }
+
+                    stored = true
+                } else if instruction is LoadBorrowInst || instruction is DestroyAddrInst || instruction is DeallocStackInst {
+                    continue
+                } else if let load = instruction as? LoadInst, load.kind == .Copy {
+                    continue
+                } else {
+                    return false
+                }
+            }
+        }
+
+        return stored
     }
 }
 

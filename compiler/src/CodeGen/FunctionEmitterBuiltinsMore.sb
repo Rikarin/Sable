@@ -240,6 +240,14 @@ extension FunctionEmitter {
 
             case "trap_expected" => line("call void @sable_trap_expected()")
 
+            case "panic_catch" => {
+                let code = fresh()
+                let context = fresh()
+                line("\(code) = extractvalue { ptr, ptr } \(operands[0]), 0")
+                line("\(context) = extractvalue { ptr, ptr } \(operands[0]), 1")
+                line("\(result()) = call ptr @sable_panic_catch(ptr \(code), ptr \(context))")
+            }
+
             case "watchdog" => line("call void @sable_watchdog(i64 \(operands[0]), i64 \(operands[1]), ptr \(operands[2]))")
 
             case "debugger_attached" => line("\(result()) = call zeroext i1 @sable_debugger_attached()")
@@ -543,10 +551,17 @@ extension FunctionEmitter {
                 line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 1")
                 line("store i64 \(operands.count), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
                 line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 2")
-                line("store i64 \(operands.count), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                line("store i64 \(frameCapacity(builtin)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
                 line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 3")
                 line("store ptr \(memory), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
                 names[builtin] = lent
+            } else if frameArrays.appended[builtin] != none {
+                // Appended to: its count before its elements and their room.
+                let countedArray = scratch(countedArrayType(builtin), align: LlvmEmitter.heapAlign)
+                line("store i64 \(operands.count), ptr \(countedArray), !tbaa \(LlvmEmitter.tbaaHeader)")
+                memory = fresh()
+                line("\(memory) = getelementptr inbounds \(countedArrayType(builtin)), ptr \(countedArray), i32 0, i32 1")
+                names[builtin] = countedArray
             } else {
                 memory = scratch("[\(operands.count) x \(LlvmEmitter.type(element))]", align: LlvmEmitter.heapAlign)
                 names[builtin] = memory
@@ -563,7 +578,26 @@ extension FunctionEmitter {
 
         if name == "array_count" {
             if let inFrame = frameArray(builtin.operands[0]) {
-                names[builtin] = "\(inFrame.operands.count)"
+                names[builtin] = frameCount(inFrame, operands[0])
+                return true
+            }
+        }
+
+        // Appended to where it is: the room for it was left when it was
+        // made, one element for each append, none in a loop.
+        if name == "array_append" {
+            if let appended = frameArray(builtin.operands[0]) {
+                let element = (appended.type as! ArrayType).element
+                let array = fresh()
+                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+                let count = frameCount(appended, array)
+                let elements = frameElements(appended, array)
+                let at = fresh()
+                line("\(at) = \(elementAt(element, elements, count))")
+                storeElement(element, operands[1], at)
+                let grown = fresh()
+                line("\(grown) = add nuw nsw i64 \(count), 1")
+                line("store i64 \(grown), ptr \(frameCountAddress(appended, array)), !tbaa \(LlvmEmitter.tbaaHeader)")
                 return true
             }
         }

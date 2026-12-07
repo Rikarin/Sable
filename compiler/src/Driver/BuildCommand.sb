@@ -12,9 +12,7 @@ module Main
 //   the build cache, IncrementalBuild); this compiles it whole, the library
 //   with it, as the C# does an optimised build;
 // - '--shared', '--plugin-host', '--hot', '--emit plugin|patch' (plugins
-//   and hot reload) and '--vectorize-report': each is refused, saying so;
-// - an iOS app bundle and a program run on a device, by wasmtime or by
-//   Node (DeviceRun): refused, saying so; 'sable run --hot';
+//   and hot reload): each is refused, saying so; 'sable run --hot';
 // - the compiler's warnings.
 
 import Compiler.CodeGen
@@ -239,10 +237,11 @@ struct BuildCommand {
                 // TODO(#496): plugins (#243).
                 unportedFlag = unportedFlag ?? argument
                 i += 1
-            } else if argument == "--plugin-host" || argument == "--hot" || argument == "--vectorize-report" && !takesProgramArguments {
-                // TODO(#496): plugins, hot reload (#324), and the
-                // vectorisation report (NativeBuild.Remarks).
+            } else if argument == "--plugin-host" || argument == "--hot" {
+                // TODO(#496): plugins, hot reload (#324).
                 unportedFlag = unportedFlag ?? argument
+            } else if argument == "--vectorize-report" && !takesProgramArguments {
+                emit = "vectorize-report"
             } else {
                 if input != none || argument.hasPrefix("-") {
                     return (none, none)
@@ -299,13 +298,14 @@ struct BuildCommand {
             return (none, BuildCommand.unported(flag))
         }
 
-        if let emitted = emit, emitted == "plugin" || emitted == "patch" || emitted == "vectorize-report" {
-            return (none, BuildCommand.unported(emitted == "vectorize-report" ? "--vectorize-report" : "--emit \(emitted)"))
+        if let emitted = emit, emitted == "plugin" || emitted == "patch" {
+            return (none, BuildCommand.unported("--emit \(emitted)"))
         }
 
         // A debug build is unoptimised unless it asks for a level: then the
-        // passes run, and the debugger sees what they leave.
-        let optLevel = level ?? (debug ? "0" : "2")
+        // passes run, and the debugger sees what they leave. A
+        // vectorisation report is of the optimised build.
+        let optLevel = level ?? (debug && emit != "vectorize-report" ? "0" : "2")
         var options = BuildOptions(input: file, output: output, emit: emit, optLevel: optLevel, debug: debug, exclusivity: exclusivity, programArguments: arguments)
         options.target = target
         options.sysroot = sysroot
@@ -348,9 +348,13 @@ struct BuildCommand {
         }
 
         // An iOS program is an app: its executable, packaged and signed
-        // beside it. TODO(#496): DeviceRun.AppBundle.
+        // beside it.
         if target.platform == .IOS && options.emit == none {
-            return BuildCommand.unported("an iOS app bundle (--target \(target.triple))")
+            let (app, error) = DeviceRun.appBundle(output, target)
+            if app == none {
+                BuildCommand.fail("sable: \(error ?? "")")
+                return 1
+            }
         }
 
         return 0
@@ -439,15 +443,18 @@ struct BuildCommand {
         }
 
         // Dynamic exclusivity checks: on in a debug build, off in a release
-        // one, unless asked for (docs/02 §2.3).
+        // one, unless asked for (docs/02 §2.3). A vectorisation report is
+        // of the optimised build, with the debug information that gives
+        // LLVM's remarks their places in the source.
+        let report = options.emit == "vectorize-report"
         let library = BuildCommand.libraryKindOf(options.emit)
         let (sil, compiled, failed) = Pipeline.compile(
             [tree],
             false,
             optLevel: options.optLevel,
             printing: options.emit == "sil",
-            debug: options.debug,
-            checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise),
+            debug: options.debug || report,
+            checkExclusivity: options.exclusivity ?? ((options.debug && !report) || !options.optimise),
             denyReflection: options.denyReflection,
             library: library != none,
             paragraphs: true,
@@ -469,7 +476,7 @@ struct BuildCommand {
             return 1
         }
 
-        let llvmIr = options.debug
+        let llvmIr = options.debug || report
             ? LlvmEmitter.emitWithDebugInfo(silModule, BuildCommand.directoryOf(options.input), target: target, optimised: options.optimise, sources: Pipeline.embedded)
             : LlvmEmitter.emit(silModule, target: target)
         if options.emit == "llvm-ir" {
@@ -482,6 +489,22 @@ struct BuildCommand {
         if !NativeBuild.isAvailable() {
             BuildCommand.fail("sable: \(NativeBuild.missingCompilerMessage)")
             return 1
+        }
+
+        if report {
+            var native = options.native
+            native.debugInfo = false
+            let remarks = NativeBuild.remarks(llvmIr, native, VectorizationReport.flags)
+            if !remarks.succeeded {
+                BuildCommand.fail("internal error: compiling for \(target.triple) failed:")
+                var errors = StandardError()
+                errors.write(remarks.output)
+                return 1
+            }
+
+            var stdout = StandardOutput()
+            stdout.write(VectorizationReport.format(VectorizationReport.parse(remarks.output)))
+            return -1
         }
 
         // An object file needs no runtime: it is what another machine's
@@ -585,12 +608,16 @@ struct RunCommand {
             return failure > 0 ? failure : 0
         }
 
-        // TODO(#496): DeviceRun: a program for a phone, for WASI (wasmtime)
-        // or for the browser (Node), run there.
-        if target.runsOnDevice {
-            return BuildCommand.unported("running a program for \(target.triple)")
+        if !target.runsOnDevice {
+            return BuildCommand.execute(executable, options.programArguments)
         }
 
-        return BuildCommand.execute(executable, options.programArguments)
+        let (outcome, error) = DeviceRun.run(target, executable, options.programArguments, [], capture: false)
+        guard let ran = outcome else {
+            BuildCommand.fail("sable: \(error ?? "")")
+            return 1
+        }
+
+        return ran.exitCode
     }
 }

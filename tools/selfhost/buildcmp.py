@@ -19,6 +19,9 @@ Options:
     --flag <option>       one more option of 'sable build' (repeatable), as
                           --flag=-g or --flag=--deny-reflection
     --timeout <seconds>   how long a program may run (default 60)
+    --printed             compare what the build itself prints (its exit
+                          status, standard output and standard error), and
+                          run nothing: for --flag=--vectorize-report
     --keep-going          compare everything and count, rather than stopping
                           at the first difference
 
@@ -68,7 +71,7 @@ def programs(paths):
 
 def build(compiler, program, executable, options):
     done = subprocess.run(command(compiler) + ["build", program, "-o", executable, *options], cwd=ROOT, capture_output=True)
-    return done.returncode, done.stderr
+    return done.returncode, done.stderr, done.stdout
 
 
 def execute(executable, timeout):
@@ -103,6 +106,7 @@ def main(argv):
     flags = []
     timeout = 60
     keep_going = False
+    printed = False
     paths = []
     i = 0
     while i < len(argv):
@@ -125,6 +129,8 @@ def main(argv):
             timeout, i = int(value), i + 1
         elif option == "--keep-going":
             keep_going = True
+        elif option == "--printed":
+            printed = True
         elif not option.startswith("-"):
             paths.append(option)
         else:
@@ -148,8 +154,10 @@ def main(argv):
                     executable = os.path.join(scratch, who + suffix)
                     if os.path.exists(executable):
                         os.remove(executable)
-                    code, errors = build(compiler, name, executable, options)
-                    if code != 0:
+                    code, errors, printed_out = build(compiler, name, executable, options)
+                    if printed:
+                        outputs.append(f"exit {code}".encode() + b"\n--- stdout\n" + printed_out + b"\n--- stderr\n" + errors)
+                    elif code != 0:
                         outputs.append(f"build failed: exit {code}".encode() + b"\n" + errors)
                     else:
                         outputs.append(b"built\n" + execute(executable, timeout))

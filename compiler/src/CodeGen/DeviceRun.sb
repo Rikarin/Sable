@@ -1,0 +1,504 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/DeviceRun.cs: running a program built for a phone
+// (docs/05 §5.2.13), for WASI or for the browser, and an iOS program's app.
+//
+// The C#'s IReadOnlyDictionary of variables is a list of pairs here, in the
+// order given. A program that cannot be started is none from 'exec', and
+// the run says so, where the C#'s Process.Start throws.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Serialize
+import Sable.Text
+
+/// What a run gave back: its status, and what it wrote when that was asked
+/// for.
+public struct DeviceOutcome {
+    public let exitCode: Int
+    public let stdout: String
+    public let stderr: String
+}
+
+/// An iOS program is packaged as an app ('appBundle'): its executable and
+/// an 'Info.plist', signed ad hoc by Xcode's 'codesign', which is all the
+/// simulator asks. It is installed, and the executable the simulator
+/// installed is started with 'simctl spawn', which waits for it and gives
+/// its status, as 'simctl launch' ('launch') does not. The app has a 'main'
+/// that runs and returns: no 'UIApplication', which is later work.
+///
+/// An Android program is an executable pushed to '/data/local/tmp', where
+/// the shell user may run what it puts, and run by 'adb shell', whose
+/// status is the program's. An APK with a JNI entry is later work (docs/05
+/// §5.2.13 has the plan).
+///
+/// A WebAssembly module is run by wasmtime ('wasmtime'), given this
+/// directory and the network, and with threads where the target has them
+/// ('wasmtimeArguments').
+///
+/// A browser's module is run by Node ('node'), which stands in for the
+/// page: the loader a page imports ('runtime/browser/sable.mjs')
+/// instantiates it, and 'run.mjs' calls its 'main' and exits with what that
+/// returns ('nodeArguments'). It has the standard streams, the clocks and
+/// random bytes, as a page does, and no files; a JavaScript function it
+/// imports that no page is there to give stops it when called.
+public struct DeviceRun {
+    /// Runs 'executable', built for 'target', on the simulator or device
+    /// found for it, with 'arguments' and the variables 'environment'. With
+    /// 'capture' what it writes is given back; without, it is this
+    /// process's output. None, with why, when there is nowhere to run it.
+    public static fn run(_ target: NativeTarget, _ executable: String, _ arguments: String[>..], _ environment: (name: String, value: String)[>..], capture: Bool) -> (DeviceOutcome?, String?) {
+        let platform = target.platform
+        if platform == .IOS {
+            if !target.isSimulator {
+                return (none, "a program for an iOS device is installed by Xcode, signed with a team's certificate: build for arm64-apple-ios-simulator to run it here")
+            }
+
+            guard let device = DeviceRun.bootedSimulator() else {
+                return (none, "running for the iOS simulator needs one booted: 'xcrun simctl boot <device>', or name it with SABLE_IOS_SIMULATOR")
+            }
+
+            let (made, error) = DeviceRun.appBundle(executable, target)
+            guard let app = made else {
+                return (none, error)
+            }
+
+            defer {
+                _ = try? Directory.remove(app, recursive: true)
+            }
+
+            return DeviceRun.runOnSimulator(device, app, arguments, environment, capture)
+        }
+
+        if platform == .Android {
+            guard let adb = DeviceRun.adb() else {
+                return (none, "running for Android needs adb: the SDK's platform-tools (ANDROID_HOME), on the path, or named with ADB")
+            }
+
+            guard let serial = DeviceRun.androidDevice(adb) else {
+                return (none, "running for Android needs a device or a booted emulator that adb lists: 'emulator -avd <name> -no-window', or name it with ANDROID_SERIAL")
+            }
+
+            return DeviceRun.runOnAndroid(adb, serial, executable, arguments, environment, capture)
+        }
+
+        if platform == .Wasi {
+            guard let wasmtime = DeviceRun.wasmtime() else {
+                return (none, "running a WebAssembly module needs wasmtime: on the path, or named with WASMTIME")
+            }
+
+            var all = DeviceRun.wasmtimeArguments(target, environment)
+            all.append(executable)
+            all.append(contentsOf: arguments)
+            return DeviceRun.outcome(wasmtime, all, [], capture)
+        }
+
+        if platform == .Browser {
+            guard let node = DeviceRun.node() else {
+                return (none, "running a browser's module here needs Node, which stands in for the page: on the path, or named with NODE")
+            }
+
+            guard let made = try? Temp.directory(startingWith: "sable-browser-") else {
+                return (none, "could not make a temporary directory")
+            }
+
+            defer {
+                _ = try? made.remove()
+            }
+
+            let directory = "\(made.path)"
+            let runner = Path.join(directory, "run.mjs")
+            do {
+                try File.write(runner, NativeBuild.browserRunner)
+                try File.write(Path.join(directory, NativeBuild.browserLoaderName), NativeBuild.browserLoader)
+            } catch {
+                return (none, "could not write '\(runner)': \(error)")
+            }
+
+            return DeviceRun.outcome(node, DeviceRun.nodeArguments(runner, executable, arguments, environment), [], capture)
+        }
+
+        return (none, "\(target.triple) runs on this machine, not on a device")
+    }
+
+    /// A run's outcome, or why there is none: the program could not start.
+    static fn outcome(_ program: String, _ arguments: String[>..], _ environment: (name: String, value: String)[>..], _ capture: Bool) -> (DeviceOutcome?, String?) {
+        guard let (exitCode, output, said) = DeviceRun.exec(program, arguments, environment, capture) else {
+            return (none, "could not start \(program)")
+        }
+
+        return (DeviceOutcome(exitCode: exitCode, stdout: output, stderr: said), none)
+    }
+
+    // =======================================================================
+    // iOS
+    // =======================================================================
+
+    /// The simulator to run on: '$SABLE_IOS_SIMULATOR' (a name or UDID),
+    /// else the first booted one 'simctl' lists; none when none is booted,
+    /// or this is no Mac with Xcode.
+    public static fn bootedSimulator() -> String? {
+        if let named = Environment.variable("SABLE_IOS_SIMULATOR"), !named.isEmpty {
+            return named
+        }
+
+        if NativeTarget.host.platform != .MacOS {
+            return none
+        }
+
+        // No Xcode, or simctl said something else: none.
+        guard let (exitCode, output, _) = DeviceRun.exec("xcrun", ["simctl", "list", "devices", "booted", "--json"], [], true), exitCode == 0 else {
+            return none
+        }
+
+        guard let json = try? parse(output), let devices = field(json, "devices") else {
+            return none
+        }
+
+        for runtime in membersOf(devices) {
+            if !runtime.key.contains("iOS") {
+                continue
+            }
+
+            for device in itemsOf(runtime.value) {
+                if let state = field(device, "state"), asText(state) == "Booted" {
+                    if let udid = field(device, "udid"), let text = asText(udid) {
+                        return text
+                    }
+
+                    return none
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The bundle identifier an executable's app is given: 'dev.sable.' and
+    /// its name, as an identifier may be written.
+    public static fn bundleIdentifier(_ executable: String) -> String {
+        let name = TextBuilder()
+        for c in Path.withoutExtension(Path.fileName(executable)) {
+            name.append(c.isAsciiAlphanumeric || c == '-' || c == '.' ? c : '-')
+        }
+
+        let trimmed = name.build().trimmed(where: { c in c == '-' || c == '.' })
+        return "dev.sable." + (trimmed.isEmpty ? "program" : trimmed)
+    }
+
+    /// An iOS app of 'executable', beside it: '<name>.app/' with the
+    /// executable and an 'Info.plist' that names it, its identifier
+    /// ('bundleIdentifier'), the oldest iOS it is for and, for the
+    /// simulator, that platform; signed ad hoc with 'codesign -s -'. None,
+    /// with why, when it cannot be made.
+    public static fn appBundle(_ executable: String, _ target: NativeTarget) -> (String?, String?) {
+        let name = Path.withoutExtension(Path.fileName(executable))
+        let app = Path.join(Path.directory(NativeBuild.fullPath(executable)), name + ".app")
+        if Directory.exists(app) {
+            _ = try? Directory.remove(app, recursive: true)
+        }
+
+        do {
+            try Directory.create(app, recursive: true)
+            try File.copy(from: executable, to: Path.join(app, name), overwrite: true)
+            try File.write(Path.join(app, "Info.plist"), DeviceRun.infoPlist(name, DeviceRun.bundleIdentifier(executable), target))
+        } catch {
+            return (none, "could not write \(app): \(error)")
+        }
+
+        guard let (exitCode, output, said) = DeviceRun.exec("codesign", ["--force", "--sign", "-", "--timestamp=none", app], [], true) else {
+            _ = try? Directory.remove(app, recursive: true)
+            return (none, "signing an iOS app needs Xcode's codesign")
+        }
+
+        if exitCode != 0 {
+            _ = try? Directory.remove(app, recursive: true)
+            return (none, "codesign could not sign \(app) ad hoc:\n\(output)\(said)")
+        }
+
+        return (app, none)
+    }
+
+    /// The app's 'Info.plist': what iOS reads of an app before it starts
+    /// it.
+    public static fn infoPlist(_ name: String, _ identifier: String, _ target: NativeTarget) -> String {
+        var minimum = "17.0"
+        if let version = target.minimumOs {
+            minimum = "\(version.major).\(version.minor)"
+        }
+
+        let platform = target.isSimulator ? "iPhoneSimulator" : "iPhoneOS"
+        return """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+            \t<key>CFBundleExecutable</key>
+            \t<string>\(DeviceRun.escape(name))</string>
+            \t<key>CFBundleIdentifier</key>
+            \t<string>\(DeviceRun.escape(identifier))</string>
+            \t<key>CFBundleName</key>
+            \t<string>\(DeviceRun.escape(name))</string>
+            \t<key>CFBundlePackageType</key>
+            \t<string>APPL</string>
+            \t<key>CFBundleShortVersionString</key>
+            \t<string>1.0</string>
+            \t<key>CFBundleVersion</key>
+            \t<string>1</string>
+            \t<key>CFBundleSupportedPlatforms</key>
+            \t<array>
+            \t\t<string>\(platform)</string>
+            \t</array>
+            \t<key>MinimumOSVersion</key>
+            \t<string>\(minimum)</string>
+            \t<key>LSRequiresIPhoneOS</key>
+            \t<true/>
+            \t<key>UIDeviceFamily</key>
+            \t<array>
+            \t\t<integer>1</integer>
+            \t\t<integer>2</integer>
+            \t</array>
+            </dict>
+            </plist>
+
+            """
+    }
+
+    static fn escape(_ text: String) -> String => text.replacing("&", with: "&amp;").replacing("<", with: "&lt;").replacing(">", with: "&gt;")
+
+    /// Installs 'app' on the simulator and runs the executable it
+    /// installed, waiting for it: its status is the program's. The
+    /// variables reach it as 'SIMCTL_CHILD_' ones, the way simctl passes a
+    /// variable on.
+    static fn runOnSimulator(_ device: String, _ app: String, _ arguments: String[>..], _ environment: (name: String, value: String)[>..], _ capture: Bool) -> (DeviceOutcome?, String?) {
+        let (placed, error) = DeviceRun.install(device, app)
+        guard let installed = placed else {
+            return (none, error)
+        }
+
+        let executable = Path.join(installed, Path.withoutExtension(Path.fileName(app)))
+        var variables: (name: String, value: String)[>..] = []
+        for variable in environment {
+            variables.append((name: "SIMCTL_CHILD_" + variable.name, value: variable.value))
+        }
+
+        var all: String[>..] = ["simctl", "spawn", device, executable]
+        all.append(contentsOf: arguments)
+        return DeviceRun.outcome("xcrun", all, variables, capture)
+    }
+
+    /// Installs 'app' on the simulator 'device': where it went; none, with
+    /// why, when it could not.
+    public static fn install(_ device: String, _ app: String) -> (String?, String?) {
+        let identifier = DeviceRun.bundleIdentifier(app)
+        let (exitCode, output, said) = DeviceRun.exec("xcrun", ["simctl", "install", device, app], [], true) ?? (-1, "", "could not start xcrun")
+        if exitCode != 0 {
+            return (none, "simctl could not install \(app) on \(device):\n\(output)\(said)")
+        }
+
+        let (found, container, saidAgain) = DeviceRun.exec("xcrun", ["simctl", "get_app_container", device, identifier, "app"], [], true) ?? (-1, "", "could not start xcrun")
+        let path = container.trimmed()
+        if found != 0 || path.isEmpty {
+            return (none, "simctl installed \(identifier) but cannot say where:\n\(container)\(saidAgain)")
+        }
+
+        return (path, none)
+    }
+
+    // =======================================================================
+    // WASI
+    // =======================================================================
+
+    /// A program, as the variable 'variable' names it or found on the path;
+    /// none when there is none.
+    static fn named(_ variable: String, _ program: String) -> String? {
+        if let named = Environment.variable(variable), !named.isEmpty {
+            return named
+        }
+
+        return DeviceRun.onPath(program)
+    }
+
+    /// 'program' in a directory of the path, as the platform names an
+    /// executable; none when no directory has it.
+    static fn onPath(_ program: String) -> String? {
+        let windows = NativeTarget.host.platform == .Windows
+        let name = windows ? program + ".exe" : program
+        let path = Environment.variable("PATH") ?? ""
+        for directory in path.split(windows ? ";" : ":", maxSplits: Int.max, omittingEmpty: true) {
+            let candidate = Path.join(directory, name)
+            if File.exists(candidate) {
+                return candidate
+            }
+        }
+
+        return none
+    }
+
+    /// wasmtime, as '$WASMTIME' names it or found on the path; none when
+    /// there is none.
+    public static fn wasmtime() -> String? => DeviceRun.named("WASMTIME", "wasmtime")
+
+    /// What 'wasmtime run' is told before the module: this directory, where
+    /// a test finds its data by relative paths; the network, which a module
+    /// has none of unless given (wasi:sockets, for 'wasm32-wasip2'), and
+    /// names to look up; threads on a shared memory where the target has
+    /// them, which wasmtime makes only when asked; and the variables
+    /// 'environment'.
+    public static fn wasmtimeArguments(_ target: NativeTarget, _ environment: (name: String, value: String)[>..]) -> String[>..] {
+        var arguments: String[>..] = ["run", "--dir=.", "-S", "inherit-network=y,allow-ip-name-lookup=y"]
+        if target.hasThreads {
+            arguments.append(contentsOf: ["-W", "threads=y,shared-memory=y", "-S", "threads=y"])
+        }
+
+        for variable in environment {
+            arguments.append(contentsOf: ["--env", "\(variable.name)=\(variable.value)"])
+        }
+
+        return arguments
+    }
+
+    // =======================================================================
+    // The browser
+    // =======================================================================
+
+    /// Node, as '$NODE' names it or found on the path; none when there is
+    /// none.
+    public static fn node() -> String? => DeviceRun.named("NODE", "node")
+
+    /// What Node is told: the runner, each variable the module is given
+    /// ('--env NAME=value', as wasmtime is), the module, and the program's
+    /// arguments after it.
+    public static fn nodeArguments(_ runner: String, _ wasm: String, _ arguments: String[>..], _ environment: (name: String, value: String)[>..]) -> String[>..] {
+        var all: String[>..] = [runner]
+        for variable in environment {
+            all.append(contentsOf: ["--env", "\(variable.name)=\(variable.value)"])
+        }
+
+        all.append(wasm)
+        all.append(contentsOf: arguments)
+        return all
+    }
+
+    // =======================================================================
+    // Android
+    // =======================================================================
+
+    /// adb: '$ADB', the SDK's platform-tools, or on the path; none when
+    /// there is none.
+    public static fn adb() -> String? {
+        if let named = Environment.variable("ADB"), !named.isEmpty {
+            return named
+        }
+
+        let name = NativeTarget.host.platform == .Windows ? "adb.exe" : "adb"
+        let home = Environment.homeDirectory.map { "\($0)" } ?? ""
+        let sdks: String[>..] = [
+            Environment.variable("ANDROID_HOME") ?? "",
+            Environment.variable("ANDROID_SDK_ROOT") ?? "",
+            Path.join(Path.join(Path.join(home, "Library"), "Android"), "sdk"),
+            Path.join(Path.join(home, "Android"), "Sdk"),
+        ]
+        for sdk in sdks {
+            if !sdk.isEmpty {
+                let path = Path.join(Path.join(sdk, "platform-tools"), name)
+                if File.exists(path) {
+                    return path
+                }
+            }
+        }
+
+        return DeviceRun.onPath("adb")
+    }
+
+    /// The device to run on: '$ANDROID_SERIAL', else the first that 'adb
+    /// devices' lists as ready, an emulator or a phone; none for none.
+    public static fn androidDevice(_ adb: String) -> String? {
+        if let named = Environment.variable("ANDROID_SERIAL"), !named.isEmpty {
+            return named
+        }
+
+        guard let (exitCode, output, _) = DeviceRun.exec(adb, ["devices"], [], true), exitCode == 0 else {
+            return none
+        }
+
+        var first = true
+        for line in output.split("\n", maxSplits: Int.max, omittingEmpty: false) {
+            if first {
+                first = false
+                continue
+            }
+
+            let parts = line.trimmed().split("\t", maxSplits: Int.max, omittingEmpty: false)
+            if parts.count == 2 && parts[1] == "device" {
+                return parts[0]
+            }
+        }
+
+        return none
+    }
+
+    /// Pushes the executable to '/data/local/tmp', runs it there with 'adb
+    /// shell' — whose status is the program's, and which keeps its output
+    /// and errors apart — and removes it.
+    static fn runOnAndroid(_ adb: String, _ serial: String, _ executable: String, _ arguments: String[>..], _ environment: (name: String, value: String)[>..], _ capture: Bool) -> (DeviceOutcome?, String?) {
+        let unique = "\(UUID.random())".replacing("-", with: "")
+        let remote = "/data/local/tmp/sable-\(unique)"
+        let (exitCode, output, said) = DeviceRun.exec(adb, ["-s", serial, "push", executable, remote], [], true) ?? (-1, "", "could not start \(adb)")
+        if exitCode != 0 {
+            return (none, "adb could not push \(executable) to \(serial):\n\(output)\(said)")
+        }
+
+        defer {
+            _ = DeviceRun.exec(adb, ["-s", serial, "shell", "rm", "-f", remote], [], true)
+        }
+
+        let command = TextBuilder("cd /data/local/tmp && chmod 700 \(remote) && ")
+        for variable in environment {
+            command.append("\(variable.name)=\(DeviceRun.shellQuote(variable.value)) ")
+        }
+
+        command.append(remote)
+        for argument in arguments {
+            command.append(" " + DeviceRun.shellQuote(argument))
+        }
+
+        return DeviceRun.outcome(adb, ["-s", serial, "shell", command.build()], [], capture)
+    }
+
+    /// A word for Android's shell, 'mksh': in single quotes, a quote in it
+    /// closed, escaped and opened again.
+    public static fn shellQuote(_ text: String) -> String => "'" + text.replacing("'", with: "'\\''") + "'"
+
+    /// Runs 'program' to its end: its status, and with 'capture' what it
+    /// wrote, as UTF-8; without, it writes to this process's streams. None
+    /// when it cannot be started.
+    static fn exec(_ program: String, _ arguments: String[>..], _ environment: (name: String, value: String)[>..], _ capture: Bool) -> (Int, String, String)? {
+        var command = Command(program).arguments(arguments)
+        for variable in environment {
+            command = command.environment(variable.name, variable.value)
+        }
+
+        let started = command
+        do {
+            if !capture {
+                let status = try Thread.blockOn {
+                    try await started.status()
+                }
+
+                return (status.shellStatus, "", "")
+            }
+
+            let done = try Thread.blockOn {
+                try await started.output()
+            }
+
+            return (done.status.shellStatus, done.output, done.errors)
+        } catch {
+            return none
+        }
+    }
+}

@@ -1,0 +1,302 @@
+module Compiler.CodeGen
+
+// src/Sable.CodeGen/VectorizationReport.cs: what LLVM's loop vectoriser
+// made of a program's loops, in Sable's terms ('sable build
+// --vectorize-report'), and NativeBuild.Remarks (NativeBuild.cs:461), which
+// asks clang for them.
+//
+// The C#'s regular expression is scanned for by hand ('remark'), as a line
+// of scalars, where the C# indexes a string.
+
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+/// Why a loop was not vectorised, and the place in it that LLVM blames.
+public struct VectorizationReason: Equatable {
+    public let place: String
+    public let text: String
+
+    public init(_ place: String, _ text: String) {
+        self.place = place
+        self.text = text
+    }
+
+    public operator == (lhs: VectorizationReason, rhs: VectorizationReason) -> Bool => lhs.place == rhs.place && lhs.text == rhs.text
+}
+
+/// One loop: where it is, whether it was vectorised, how (width and
+/// interleaving), or the reasons it was not.
+public struct VectorizedLoop {
+    public let file: String
+    public let line: Int
+    public let column: Int
+    public let vectorized: Bool
+    public let how: String?
+    public let reasons: VectorizationReason[>..]
+
+    public var place: String => line == 0 ? "(no source place)" : "\(file):\(line):\(column)"
+}
+
+/// Vectorising is left to LLVM, and much of what Sable checks — overflow,
+/// bounds, ARC — can stop it. This reads the remarks clang gives for
+/// '-Rpass=loop-vectorize' and its '-missed' and '-analysis' kinds, which
+/// carry the source places the debug information gives the IR, so that
+/// whether a loop vectorises is something to look at rather than to guess.
+public struct VectorizationReport {
+    /// The flags that make clang say what the vectoriser did.
+    public static var flags: String[>..] => ["-Rpass=loop-vectorize", "-Rpass-missed=loop-vectorize", "-Rpass-analysis=loop-vectorize"]
+
+    /// A remark's parts, as the C#'s
+    /// '^(remark: )?(?<file>[^:]*?):(?<line>\d+):(?<column>\d+): (remark: )?(?<text>.*?) \[-Rpass(?<kind>(-missed|-analysis)?)=loop-vectorize\]\s*$'
+    /// takes them (clang puts the place first for source it compiled, and
+    /// after "remark:" for IR it was given); none for any other line.
+    static fn remark(_ given: String) -> (file: String, line: String, column: String, text: String, kind: String)? {
+        var line = LlvmEmitter.scalarsOf(given)
+        while line.count > 0 && line[line.count - 1] == '\r' {
+            line.removeLast()
+        }
+
+        // '\s*$', then the kind's bracket.
+        var end = line.count
+        while end > 0 && line[end - 1].isWhitespace {
+            end -= 1
+        }
+
+        let tail = LlvmEmitter.scalarsOf("=loop-vectorize]")
+        if end < tail.count || LlvmEmitter.indexOf(line, tail, end - tail.count) != end - tail.count {
+            return none
+        }
+
+        var kind = ""
+        var bracket = -1
+        for (candidate, spelled) in [("", " [-Rpass"), ("-missed", " [-Rpass-missed"), ("-analysis", " [-Rpass-analysis")] {
+            let opening = LlvmEmitter.scalarsOf(spelled)
+            let at = end - tail.count - opening.count
+            if at >= 0 && LlvmEmitter.indexOf(line, opening, at) == at {
+                kind = candidate
+                bracket = at
+            }
+        }
+
+        if bracket < 0 {
+            return none
+        }
+
+        // '(remark: )?', then the file: up to its first ':', which no file
+        // here has in it.
+        let remarkWord = LlvmEmitter.scalarsOf("remark: ")
+        var start = 0
+        if LlvmEmitter.indexOf(line, remarkWord, 0) == 0 {
+            start = remarkWord.count
+        }
+
+        var colon = start
+        while colon < bracket && line[colon] != ':' {
+            colon += 1
+        }
+
+        if colon >= bracket {
+            return none
+        }
+
+        let file = LlvmEmitter.scalarText(line, start, colon)
+        // ':<line>:<column>: '
+        var i = colon + 1
+        let lineStart = i
+        while i < bracket && line[i].isAsciiDigit {
+            i += 1
+        }
+
+        if i == lineStart || i >= bracket || line[i] != ':' {
+            return none
+        }
+
+        let lineText = LlvmEmitter.scalarText(line, lineStart, i)
+        i += 1
+        let columnStart = i
+        while i < bracket && line[i].isAsciiDigit {
+            i += 1
+        }
+
+        if i == columnStart || i + 1 >= line.count || line[i] != ':' || line[i + 1] != ' ' || i + 2 > bracket {
+            return none
+        }
+
+        let columnText = LlvmEmitter.scalarText(line, columnStart, i)
+        i += 2
+        // '(remark: )?' again, taken where the text after it still ends
+        // before the bracket.
+        if i + remarkWord.count <= bracket && LlvmEmitter.indexOf(line, remarkWord, i) == i {
+            i += remarkWord.count
+        }
+
+        return (file: file, line: lineText, column: columnText, text: LlvmEmitter.scalarText(line, i, bracket), kind: kind)
+    }
+
+    /// The loops clang's remarks describe. The analysis remarks for a loop
+    /// come before the remark that says whether it was vectorised, so each
+    /// loop takes those since the one before. A loop inlined into several
+    /// callers is reported once for each; the same report twice is kept
+    /// once.
+    public static fn parse(_ output: String) -> VectorizedLoop[>..] {
+        var loops: VectorizedLoop[>..] = []
+        var pending: VectorizationReason[>..] = []
+        for line in output.split("\n", maxSplits: Int.max, omittingEmpty: false) {
+            guard let found = VectorizationReport.remark(line) else {
+                continue
+            }
+
+            let number = (try? Int.parse(found.line)) ?? 0
+            let place = number == 0 ? "(no source place)" : "\(found.file):\(found.line):\(found.column)"
+            let text = found.text
+            if found.kind == "-analysis" {
+                let lead = "loop not vectorized: "
+                pending.append(VectorizationReason(place, text.hasPrefix(lead) ? text.slice(from: lead.count, to: text.count) : text))
+                continue
+            }
+
+            let vectorized = found.kind == ""
+            if vectorized && !text.hasPrefix("vectorized loop") || !vectorized && !text.hasPrefix("loop not vectorized") {
+                continue
+            }
+
+            var how: String? = none
+            if vectorized {
+                let scalars = LlvmEmitter.scalarsOf(text)
+                var openAt = -1
+                var closeAt = -1
+                for (i, c) in scalars.enumerated() {
+                    if c == '(' && openAt < 0 {
+                        openAt = i
+                    }
+
+                    if c == ')' {
+                        closeAt = i
+                    }
+                }
+
+                if openAt >= 0 {
+                    how = LlvmEmitter.scalarText(scalars, openAt + 1, closeAt > openAt ? closeAt : scalars.count)
+                }
+            }
+
+            var reasons: VectorizationReason[>..] = []
+            if !vectorized {
+                for reason in pending {
+                    if !reasons.contains(reason) {
+                        reasons.append(reason)
+                    }
+                }
+            }
+
+            let loop = VectorizedLoop(file: found.file, line: number, column: (try? Int.parse(found.column)) ?? 0, vectorized: vectorized, how: how, reasons: reasons)
+            if !loops.contains(where: { VectorizationReport.same($0, loop) }) {
+                loops.append(loop)
+            }
+
+            pending.removeAll()
+        }
+
+        return loops
+    }
+
+    static fn same(_ a: VectorizedLoop, _ b: VectorizedLoop) -> Bool => a.place == b.place && a.vectorized == b.vectorized && a.how == b.how && a.reasons == b.reasons
+
+    /// Whether 'a' comes before 'b': in source order, those with no place
+    /// last; equal ones in the order found (the C#'s OrderBy is stable).
+    static fn before(_ a: (loop: VectorizedLoop, index: Int), _ b: (loop: VectorizedLoop, index: Int)) -> Bool {
+        let noPlaceA = a.loop.line == 0
+        let noPlaceB = b.loop.line == 0
+        if noPlaceA != noPlaceB {
+            return !noPlaceA
+        }
+
+        if a.loop.file != b.loop.file {
+            return a.loop.file < b.loop.file
+        }
+
+        if a.loop.line != b.loop.line {
+            return a.loop.line < b.loop.line
+        }
+
+        if a.loop.column != b.loop.column {
+            return a.loop.column < b.loop.column
+        }
+
+        return a.index < b.index
+    }
+
+    /// The loops in source order, one line each, and below a loop that was
+    /// not vectorised, its reasons.
+    public static fn format(_ loops: VectorizedLoop[>..]) -> String {
+        var ordered: (loop: VectorizedLoop, index: Int)[>..] = []
+        for (i, loop) in loops.enumerated() {
+            ordered.append((loop: loop, index: i))
+        }
+
+        ordered.sort(by: { a, b in VectorizationReport.before(a, b) })
+        let text = TextBuilder()
+        var vectorized = 0
+        for entry in ordered {
+            let loop = entry.loop
+            if loop.vectorized {
+                vectorized += 1
+                text.append("\(loop.place): vectorized")
+                if let how = loop.how {
+                    text.append(" (\(how))\n")
+                } else {
+                    text.append("\n")
+                }
+
+                continue
+            }
+
+            text.append("\(loop.place): not vectorized\n")
+            for reason in loop.reasons {
+                text.append(reason.place == loop.place ? "    \(reason.text)\n" : "    \(reason.text) (at \(reason.place))\n")
+            }
+        }
+
+        text.append("\(vectorized) of \(loops.count) loop\(loops.count == 1 ? "" : "s") vectorized\n")
+        return text.build()
+    }
+}
+
+extension NativeBuild {
+    /// What clang says, with 'flags', as it compiles the program's IR
+    /// optimised as the options say (NativeBuild.Remarks): its remarks, in
+    /// what is given back.
+    public static fn remarks(_ llvmIr: String, _ options: NativeOptions, _ flags: String[>..]) -> NativeBuildResult {
+        let target = options.targetOrHost
+        guard let made = try? Temp.directory(startingWith: "sable-remarks-") else {
+            return NativeBuildResult(false, "could not make a temporary directory")
+        }
+
+        defer {
+            _ = try? made.remove()
+        }
+
+        let directory = "\(made.path)"
+        let irPath = Path.join(directory, "program.ll")
+        do {
+            try File.write(irPath, NativeBuild.forTarget(llvmIr, target))
+        } catch {
+            return NativeBuildResult(false, "could not write '\(irPath)': \(error)")
+        }
+
+        var arguments: String[>..] = []
+        arguments.append(contentsOf: target.clangFlags)
+        arguments.append(contentsOf: NativeBuild.sysrootFlags(options))
+        arguments.append("-O\(options.optLevel)")
+        arguments.append("-fno-color-diagnostics")
+        arguments.append(contentsOf: flags)
+        arguments.append(contentsOf: target.irFlags)
+        arguments.append(contentsOf: ["-c", irPath, "-o", Path.join(directory, "program.o")])
+        guard let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) else {
+            return NativeBuildResult(false, NativeBuild.missingCompilerMessage)
+        }
+
+        return NativeBuildResult(exitCode == 0, output)
+    }
+}

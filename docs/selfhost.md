@@ -501,6 +501,14 @@ both since mended (`build-ir` above); at `-O0`, where the C# builds
 separately, the C# writes the errors with no excerpt of the source. A package of a library and two binaries builds
 to the same programs as the C# builds, and `sable run --bin` runs one.
 
+`--vectorize-report` (`buildcmp.py --printed`: the build's exit status,
+stdout and stderr compared, nothing run): the 23 files at `-O2` and `-O3`
+print the C#'s report, 46 of 46. An iOS app bundle and a program run for
+another machine (`DeviceRun.sb`: the simulator through `simctl`, Android
+through `adb`, WASI through wasmtime, the browser target through Node)
+are ported but were not run: this Windows machine has no simulator, adb,
+wasmtime or WASI and browser sysroot.
+
 The options are held to the C#'s by `compare.py build-ir` (`sable build
 <file> --emit llvm-ir` at each level, with `--target` and `--flag`):
 the 50 files of `examples`, `tests/programs` and `tests/corpus` give the
@@ -585,8 +593,7 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
   takes several seconds more than the C# Debug driver's, and the times of
   the larger ones were not measured apart from the C#'s warm caches.
 - `--shared`, `--plugin-host`, `--hot`, `--emit plugin|patch` and
-  `--vectorize-report` are refused; so are an iOS app bundle and running a program for another
-  machine (`DeviceRun`: a phone, wasmtime, Node), coloured diagnostics
+  `sable run --hot` are refused; so are coloured diagnostics
   and `--message-format json`. `-j` is taken and has no effect. The
   compiler's warnings are not written.
 - A package is compiled whole in every profile; the C# compiles a

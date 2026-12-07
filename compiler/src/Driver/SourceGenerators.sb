@@ -14,11 +14,7 @@ module Main
 // by SHA-256 hashes as the C#'s are, and the library's runs on disk
 // (GeneratorRuns).
 //
-// Not ported, each marked where it would go:
-// - TODO(#496): CheckEffects (SourceGenerators.cs:529), which asks the
-//   semantic model what a name in a generator refers to
-//   (SemanticModel.getSymbolOf) and what effect it has
-//   (ManifestEvaluator.effectOf).
+// Not ported, marked where it would go:
 // - TODO(#496): the diagnostics of compiling the generator program by file
 //   (Compilation.GetAllDiagnosticsByFile, SourceGenerators.cs:369): the
 //   port puts those of declaring on the program's first file.
@@ -286,8 +282,7 @@ struct SourceGenerators {
     /// What is wrong with a generator program, as the editor shows it on
     /// the program's files (docs/08 §8.7): the rules of §8.5 and the
     /// generators' names. The compiler's own errors are the editor's
-    /// analysis's to report. (No caller yet: the language server is not
-    /// ported.)
+    /// analysis's to report.
     static fn check(_ generatorSet: GeneratorSet) -> PlacedDiagnostic[>..] {
         var diagnostics: PlacedDiagnostic[>..] = []
         _ = SourceGenerators.visible([generatorSet], &diagnostics)
@@ -585,6 +580,14 @@ struct SourceGenerators {
             return CompiledGenerators(none, diagnostics)
         }
 
+        for tree in generatorSet.files {
+            SourceGenerators.checkEffects(compilation, tree, &diagnostics)
+        }
+
+        if !diagnostics.isEmpty {
+            return CompiledGenerators(none, diagnostics)
+        }
+
         let (silModule, lowering) = SilGen.lowerByFile(compilation, onDemand: standard)
         for placed in lowering {
             if placed.diagnostic.severity != .Error {
@@ -766,6 +769,33 @@ struct SourceGenerators {
         }
 
         return moduleName.name == SourceGenerators.libraryModule && named.name == name
+    }
+
+    /// Nothing a generator names may read, write or wait, nor talk to the
+    /// compiler for itself.
+    static fn checkEffects(_ compilation: Compilation, _ tree: SourceFile, _ diagnostics: inout PlacedDiagnostic[>..]) {
+        let model = compilation.getSemanticModel(tree)
+        var reported = Set<Int>()
+        for node in tree.root.descendantNodes() {
+            if IdentifierNameSyntax.cast(node) == none && MemberAccessExpressionSyntax.cast(node) == none {
+                continue
+            }
+
+            guard let symbol = model.getSymbolOf(node) else {
+                continue
+            }
+
+            var found = ManifestEvaluator.effectOf(symbol)
+            if found == none, symbol is FunctionSymbol, symbol.name == "readGeneratorRequest" || symbol.name == "writeGeneratorOutput",
+                let owner = symbol.containingSymbol as? ModuleSymbol, owner.name == SourceGenerators.libraryModule {
+                found = symbol.name
+            }
+
+            if let used = found, !reported.contains(node.span.start) {
+                reported.insert(node.span.start)
+                diagnostics.append((diagnostic: SourceGenerators.rule(node.span, "a generator cannot use '\(used)': it may not read, write or wait, so that it gives the same output on every machine (docs/08 §8.5)"), tree: tree))
+            }
+        }
     }
 
     static fn rule(_ span: TextSpan, _ message: String) -> SableDiagnostic => SableDiagnostic.error(.ERR_GeneratorRule, span, message)

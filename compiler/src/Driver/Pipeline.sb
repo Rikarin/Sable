@@ -3,9 +3,8 @@ module Main
 // src/Sable.Driver/Pipeline.cs, Compile: a program's files checked, lowered
 // to SIL and through the passes of its opt-level, then to LLVM IR.
 //
-// TODO(#496): not ported: the library's own bodies checked where the
-// program reaches into it (Library.CheckFor gives no check: the library's
-// files are taken to check cleanly); call profiles.
+// What it lowers depends on whether the standard library is known to check
+// cleanly yet (LibraryCheck.sb).
 
 import Compiler.SIL
 import Compiler.Symbols
@@ -95,6 +94,12 @@ struct Pipeline {
     /// 'denyReflection' '--deny-reflection', and 'library' a library C
     /// links: no entry point, lowered whole from its exports. 'paragraphs':
     /// the errors as a build reports them (Pipeline.report).
+    ///
+    /// A compile that had to check and lower the standard library whole,
+    /// not knowing yet that it checks cleanly (LibraryCheck), and
+    /// succeeded, is made again, now that it is known, so that what comes
+    /// back is always what a program lowered with the library on demand
+    /// gives (the C#'s DumpCommand and CheckedLibraryWhole).
     static fn compile(
         _ given: SourceFile[>..],
         _ eachPass: Bool,
@@ -109,6 +114,31 @@ struct Pipeline {
         paragraphs: Bool = false,
         profile: (any SilPass)? = none
     ) -> (String, SilModule?, Bool) {
+        var result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile)
+        if result.3 && !result.2 {
+            result = Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile)
+        }
+
+        return (result.0, result.1, result.2)
+    }
+
+    /// One compile of 'compile''s — its output, module and whether it
+    /// failed — and whether it checked the standard library whole, not
+    /// knowing yet that it checks cleanly.
+    static fn compileOnce(
+        _ given: SourceFile[>..],
+        _ eachPass: Bool,
+        _ optLevel: String,
+        _ printing: Bool,
+        _ debug: Bool,
+        _ checkExclusivity: Bool,
+        _ checkOverflow: Bool,
+        _ checkArc: Bool,
+        _ denyReflection: Bool,
+        _ library: Bool,
+        _ paragraphs: Bool,
+        _ profile: (any SilPass)?
+    ) -> (String, SilModule?, Bool, Bool) {
         // Each error a line, as 'sable dump' writes them; or a paragraph, as
         // a build reports them (BuildCommand.Report).
         let end = paragraphs ? Platform.newline + Platform.newline : Platform.newline
@@ -127,7 +157,7 @@ struct Pipeline {
         let (program, reported, _) = LibraryGenerators.expand(given)
         if !reported.isEmpty {
             Pipeline.report(reported, paragraphs)
-            return ("", none, true)
+            return ("", none, true, false)
         }
 
         var files = program
@@ -137,28 +167,27 @@ struct Pipeline {
             Pipeline.embedded = Pipeline.embeddedSources(files, program)
         }
 
-        // The program's bodies, and every signature, bound and checked, as
-        // the C#'s asking for every diagnostic binds them
-        // (GetAllDiagnosticsByFile, the library's bodies left out): what an
-        // extension conforms a type to is known only then.
-        let checked = compilation.getAllDiagnosticsByFile({ file in
-            program.contains(where: { $0 === file })
-        })
+        // The standard library's bodies, once it is known to check cleanly
+        // with a program that cannot change that, are neither checked again
+        // nor lowered beyond what the program reaches (Library.CheckFor);
+        // until then, or for a program that reaches into it, they are bound
+        // and lowered whole with the program's, as asking for every
+        // diagnostic binds them (GetAllDiagnosticsByFile). A library C links
+        // starts from its exports, and is lowered whole.
+        let check = library ? none : LibraryCheck.checkFor(compilation, program)
+        let standard = check?.skipped
+        let checkedWhole = check != none && standard == none
+        let checked = standard.map({ skipped in
+            compilation.getAllDiagnosticsByFile(bodiesOf: { !skipped($0) })
+        }) ?? compilation.getAllDiagnosticsByFile()
 
         let checkErrors = Pipeline.formatted(checked, program)
         if !checkErrors.isEmpty {
             Pipeline.report(checkErrors, paragraphs)
-            return ("", none, true)
+            return ("", none, true, checkedWhole)
         }
 
-        // A program that reaches into the library (Library.CheckFor gives no
-        // check) has it lowered whole, its unreachable functions dropped
-        // after; any other only where the program reaches it.
-        let onDemand: ((SourceFile) -> Bool)? = library || compilation.reachesIntoLibrary(program) ? none : { file in
-            !program.contains(where: { $0 === file })
-        }
-
-        let (silModule, diagnostics) = library ? SilGen.lowerLibraryByFile(compilation, denyReflection: denyReflection) : SilGen.lowerByFile(compilation, denyReflection: denyReflection, onDemand: onDemand)
+        let (silModule, diagnostics) = library ? SilGen.lowerLibraryByFile(compilation, denyReflection: denyReflection) : SilGen.lowerByFile(compilation, denyReflection: denyReflection, onDemand: standard)
         silModule.checkExclusivity = checkExclusivity
         silModule.checkArc = checkArc
         if !checkOverflow {
@@ -168,7 +197,7 @@ struct Pipeline {
         let loweringErrors = Pipeline.formatted(diagnostics, program)
         if !loweringErrors.isEmpty {
             Pipeline.report(loweringErrors, paragraphs)
-            return ("", none, true)
+            return ("", none, true, checkedWhole)
         }
 
         let problems = SilVerifier.verify(silModule)
@@ -177,12 +206,12 @@ struct Pipeline {
                 errors.write("internal error: SIL verification failed: \(problem)\(end)")
             }
 
-            return ("", none, true)
+            return ("", none, true, checkedWhole)
         }
 
         if silModule.entryPoint == none && !library {
             Pipeline.report(["error: no entry point: mark a function '@main' or name one 'main'"], paragraphs)
-            return ("", none, true)
+            return ("", none, true, checkedWhole)
         }
 
         // The SIL passes the opt-level asks for, over what the program can
@@ -194,7 +223,11 @@ struct Pipeline {
                 output.append(SilPrinter.print(silModule))
             }
 
-            return (output.build(), silModule, false)
+            if checkedWhole {
+                check?.passed()
+            }
+
+            return (output.build(), silModule, false, checkedWhole)
         }
 
         SilPassManager.removeUnreachable(silModule)
@@ -210,14 +243,20 @@ struct Pipeline {
             } : none)
         } catch {
             errors.write("internal error: \(error)\(end)")
-            return (output.build(), none, true)
+            return (output.build(), none, true, checkedWhole)
         }
 
         if !eachPass && printing {
             output.append(SilPrinter.print(silModule))
         }
 
-        return (output.build(), silModule, false)
+        // It was checked and lowered whole with the program, and all went
+        // well: so the library checks cleanly.
+        if checkedWhole {
+            check?.passed()
+        }
+
+        return (output.build(), silModule, false, checkedWhole)
     }
 
     /// The files of the last compile with debug information whose text

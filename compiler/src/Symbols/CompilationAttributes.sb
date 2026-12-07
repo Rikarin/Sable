@@ -734,10 +734,57 @@ extension Compilation {
             return
         }
 
-        // TODO(#496): bind the arguments as the type's initialiser
-        // (Binder.BindAttribute), report what binding finds and an argument
-        // that is not a constant (S3093, FirstNonConstant), and keep the
-        // value for UserAttributesOf, src/Sable.Symbols/Compilation.Attributes.cs:509
+        let binder = Binder(self, scope, attributeContext(attribute) ?? scope.moduleSymbol)
+        let value = binder.bindAttribute(attribute, type)
+        for diagnostic in binder.diagnostics {
+            declarationDiagnostics.append((diagnostic, none))
+        }
+
+        if value.hasError {
+            return
+        }
+
+        // What reflection gives back is made again each time it is asked
+        // for, so it can be nothing but constants.
+        if let call = value as? BoundCall, let variable = Compilation.firstNonConstant(call.arguments) {
+            reportDeclaration(.ERR_AttributeArgumentNotConstant, variable.syntax.span, "an argument of '@\(name)' is a constant — a literal, a case, or an array or tuple of them — and this is not")
+            return
+        }
+
+        userAttributes[attribute.node] = (type: type, value: value)
+    }
+
+    /// The first of the arguments that is not a constant: a literal, a
+    /// type, a case, or an array or tuple of them, through the conversions
+    /// that change nothing of that.
+    static fn firstNonConstant(_ arguments: BoundExpression[>..]) -> BoundExpression? {
+        for argument in arguments {
+            var bad: BoundExpression? = argument
+            if argument is BoundLiteral || argument is BoundMetatype {
+                bad = none
+            } else if let conversion = argument as? BoundConversion {
+                let kind = conversion.conversionKind
+                if kind == .Identity || kind == .LiteralTyping || kind == .OptionalWrap || kind == .UnionInjection || kind == .Existential {
+                    bad = Compilation.firstNonConstant([conversion.operand])
+                }
+            } else if let unary = argument as? BoundUnaryOperator, unary.method == none {
+                bad = Compilation.firstNonConstant([unary.operand])
+            } else if let binary = argument as? BoundBinaryOperator, binary.method == none {
+                bad = Compilation.firstNonConstant([binary.left, binary.right])
+            } else if let array = argument as? BoundArray {
+                bad = Compilation.firstNonConstant(array.elements)
+            } else if let tuple = argument as? BoundTuple {
+                bad = Compilation.firstNonConstant(tuple.elements)
+            } else if let construction = argument as? BoundUnionCaseConstruction {
+                bad = Compilation.firstNonConstant(construction.arguments)
+            }
+
+            if let found = bad {
+                return found
+            }
+        }
+
+        return none
     }
 
     /// What an attribute's name names, if it is a type.
@@ -1255,9 +1302,8 @@ extension Compilation {
     /// The program's own attributes written on a declaration, each its
     /// struct and the value its arguments make, in the order written.
     //
-    // TODO(#496): none is kept yet: checkUserAttribute does not bind the
-    // arguments (src/Sable.Symbols/Compilation.Attributes.cs:509). A library
-    // taken from its interface has none, but the port takes none so.
+    // A library taken from its interface would have none (LibrarySymbols),
+    // but the port takes none so.
     public fn userAttributesOf(_ symbol: Symbol) -> (type: NamedTypeSymbol, value: BoundExpression)[>..] {
         var definition = symbol
         if let named = symbol as? NamedTypeSymbol {
@@ -1291,7 +1337,7 @@ extension Compilation {
     /// unless the use is in code that is itself only for those platforms or
     /// versions, or checked by 'if #available'. 'at' is where the use is,
     /// for the '#available' checks around it.
-    fn reportUse(_ diagnostics: DiagnosticBag, _ used: Symbol, _ span: TextSpan, _ context: Symbol?, _ scope: FileScope?, _ at: SyntaxNode? = none) {
+    fn reportUse(_ diagnostics: Compiler.Syntax.DiagnosticBag, _ used: Symbol, _ span: TextSpan, _ context: Symbol?, _ scope: FileScope?, _ at: SyntaxNode? = none) {
         let (deprecation, availability) = attributeFactsOf(used)
         if deprecation == none && availability == none {
             return

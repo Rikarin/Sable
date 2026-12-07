@@ -224,8 +224,46 @@ extension Compilation {
         derivedBodiesBuilt.insert(derivation.function)
     }
 
-    // TODO(#496): BindBitPacking and BitsOf bind a derived BitPackable's
-    // members (Binder.BitPackable.cs), src/Sable.Symbols/Compilation.Derive.cs:194
+    /// Binds a derived 'BitPackable' member, each field's '@bits' bound
+    /// where it is written (Compilation.Derive.cs:194, BindBitPacking).
+    fn bindBitPacking(_ derivation: Derivation, _ scope: FileScope) {
+        let type = derivation.type
+        let selfType = type.isGenericDefinition ? type.construct(type.typeParameters.map({ $0 as TypeSymbol })) : type
+        var fields: (field: FieldSymbol, bits: AttributeSyntax?)[>..] = []
+        for field in DerivedConformance.storedFields(type) {
+            fields.append((field: field, bits: Compilation.bitsOf(field)))
+        }
+
+        let binder = Binder(self, scope, derivation.function)
+        let body = binder.bindBitPacking(derivation, selfType, fields, serializeType("BitPackable")!)
+
+        // Each '@bits' is bound by four members; what is wrong with one is
+        // said once.
+        for diagnostic in binder.diagnostics {
+            let key = "\(diagnostic.span.start):\(diagnostic.span.length):\(diagnostic.message)"
+            if bitsReported.insert(key) {
+                declarationDiagnostics.append((diagnostic, none))
+            }
+        }
+
+        derivedBodies[derivation.function] = body
+        derivedBodiesBuilt.insert(derivation.function)
+    }
+
+    /// A field's '@bits(…)', if it has one.
+    static fn bitsOf(_ field: FieldSymbol) -> AttributeSyntax? {
+        guard field.declaringSyntax.count == 1, let declaration = FieldDeclarationSyntax.cast(field.declaringSyntax[0]) else {
+            return none
+        }
+
+        for attribute in Compilation.attributesOf(declaration.node) {
+            if Compilation.attributeName(attribute) == "bits" {
+                return attribute
+            }
+        }
+
+        return none
+    }
 
     /// The attributes of a field that are rules: those that are nothing
     /// else.
@@ -580,9 +618,11 @@ extension Compilation {
             // After the type's own base list is bound, which replaces the list.
             typeBinder.defer({ Compilation.addBaseType(type, proto) })
 
-            // TODO(#496): a field's '@bits' is bound where it is written, as
-            // part of the body (BindBitPacking, deferred late),
-            // src/Sable.Symbols/Compilation.Derive.cs:504
+            // A field's '@bits' is bound where it is written, as part of the body.
+            if packs {
+                let packScope = getFileScope(tree)
+                typeBinder.deferLate({ self.bindBitPacking(derivation, packScope) })
+            }
 
             // Its fields conform to nothing; its attributes are its body.
             if member == .Rules {

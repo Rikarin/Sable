@@ -3,81 +3,11 @@ module Compiler.Symbols
 // src/Sable.Symbols/TypeBinder.cs: resolves type syntax to type symbols,
 // and binds the signatures of declarations.
 //
-// The methods are in the C#'s order. What the C# reaches in layers not
-// ported yet (Visibility, Copyability, generators, ...) has a stand-in at
-// the end of this file, each marked TODO(#496) with the C# it stands for.
+// The methods are in the C#'s order.
 
 import Compiler.Syntax
 import Sable.Collections
 import Sable.Syntax
-
-/// A mutable, ordered collection of diagnostics found during a step of a
-/// compilation, each with the node of the file it is about.
-///
-/// TODO(#496): src/Sable.Syntax/Diagnostics.cs:434 DiagnosticBag, which
-/// belongs in Compiler.Syntax beside SableDiagnostic, with the anchor on the
-/// diagnostic itself (Diagnostic.Anchor) rather than in 'anchors' here.
-public final class DiagnosticBag {
-    /// What was added, in order.
-    public var items: SableDiagnostic[>..] = []
-
-    /// The node of the file each of 'items' is about, if known.
-    public var anchors: SyntaxNode?[>..] = []
-
-    var suppressed: Int = 0
-
-    /// How many errors were held back while suppressed.
-    public var suppressedErrors: Int = 0
-
-    /// The node of the file being reported about, if any: a diagnostic
-    /// added without an anchor of its own takes this one.
-    public var anchor: SyntaxNode? = none
-
-    public init() { }
-
-    public var count: Int => items.count
-
-    public var hasErrors: Bool => items.contains(where: { $0.severity == .Error })
-
-    /// Anchors what is added to 'node''s file, until 'restore' is given
-    /// what this returns (the C#'s 'using var _ = AnchoredAt(node)'). With
-    /// none, the anchor stays as it is.
-    public fn anchoredAt(_ node: SyntaxNode?) -> SyntaxNode? {
-        let previous = anchor
-        if let given = node {
-            anchor = given
-        }
-
-        return previous
-    }
-
-    /// Puts back the anchor 'anchoredAt' replaced.
-    public fn restore(_ previous: SyntaxNode?) {
-        anchor = previous
-    }
-
-    /// Stops recording until 'unsuppress'.
-    public fn suppress() {
-        suppressed += 1
-    }
-
-    public fn unsuppress() {
-        suppressed -= 1
-    }
-
-    public fn add(_ diagnostic: SableDiagnostic) {
-        if suppressed == 0 {
-            items.append(diagnostic)
-            anchors.append(anchor)
-        } else if diagnostic.severity == .Error {
-            suppressedErrors += 1
-        }
-    }
-
-    public fn error(_ code: ErrorCode, _ span: TextSpan, _ message: String) {
-        add(SableDiagnostic.error(code, span, message))
-    }
-}
 
 /// Resolves type syntax to type symbols, and binds the signatures of
 /// declarations.
@@ -101,7 +31,7 @@ public final class TypeBinder {
 
     unowned let compilation: Compilation
 
-    let diagnosticBag: DiagnosticBag = DiagnosticBag()
+    let diagnosticBag: Compiler.Syntax.DiagnosticBag = Compiler.Syntax.DiagnosticBag()
     var forcers: (() -> Void)[>..] = []
     var late: (() -> Void)[>..] = []
 
@@ -110,9 +40,6 @@ public final class TypeBinder {
     }
 
     public var diagnostics: SableDiagnostic[>..] => diagnosticBag.items
-
-    /// The node of the file each of 'diagnostics' is about, if known.
-    public var diagnosticAnchors: SyntaxNode?[>..] => diagnosticBag.anchors
 
     /// What each type name written in the source resolved to, by syntax:
     /// the semantic model's answer for a name in a type's place.
@@ -1331,7 +1258,7 @@ public final class TypeBinder {
                             "a const-generic predicate is made of the value generic parameters (\(valueNames.sorted().joined(separator: ", "))), "
                             + "whole numbers, 'true', 'false' and operators, and '\(part.node.text.trimmed())' is none of those"
                         )
-                    } else if let bound = TypeBinder.bindValuePredicate(predicate.expression) {
+                    } else if let bound = ValuePredicate.bind(predicate.expression) {
                         declaring.valuePredicates.append(bound)
                     }
                 } else {
@@ -1496,7 +1423,7 @@ public final class TypeBinder {
                 continue
             }
 
-            if let refusal = TypeBinder.copyabilityRefusal(parameter, arguments[i], definition.name) {
+            if let refusal = Copyability.refusal(parameter, arguments[i], definition.name) {
                 diagnosticBag.error(.ERR_NoncopyableTypeArgument, span, refusal)
             }
 
@@ -1548,7 +1475,7 @@ public final class TypeBinder {
 
             if order.count == valueParameters {
                 for predicate in definition.valuePredicates {
-                    let holds = TypeBinder.evaluateValuePredicate(predicate, values)
+                    let holds = predicate.evaluate(values)
                     if holds == true {
                         continue
                     }
@@ -1763,7 +1690,7 @@ public final class TypeBinder {
 
             made.isRethrows = isRethrows
             made.inOutParameters = FunctionTypeSymbol.inOutOf(inOut)
-            made.escapingParameters = TypeBinder.escapingOf(escaping, parameterTypes)
+            made.escapingParameters = FunctionTypeSymbol.escapingOf(escaping, parameterTypes)
             return made
         }
 
@@ -1872,7 +1799,7 @@ public final class TypeBinder {
                 return conforming
             }
 
-            return TypeBinder.extendedSelf(enclosing)
+            return enclosing.extendedSelf
         }
 
         return ErrorTypeSymbol.instance
@@ -1955,7 +1882,7 @@ public final class TypeBinder {
             }
 
             // Naming the module does not get past what it keeps to itself.
-            if !isVisible(member, scope) {
+            if !Visibility.isVisible(member, scope, compilation) {
                 reportHidden(member, right.node.span)
             }
 
@@ -2357,7 +2284,7 @@ public final class TypeBinder {
                 continue
             }
 
-            if isVisible(member, scope) {
+            if Visibility.isVisible(member, scope, compilation) {
                 visible.append(member)
             } else if hidden == none {
                 hidden = member
@@ -2371,7 +2298,7 @@ public final class TypeBinder {
         diagnosticBag.error(
             .ERR_NotAccessible,
             span,
-            "'\(symbol.name)' is \(TypeBinder.describe(symbol, symbol.declaredAccessibility))"
+            "'\(symbol.name)' is \(Visibility.describe(symbol, symbol.declaredAccessibility))"
         )
     }
 
@@ -2565,7 +2492,7 @@ public final class TypeBinder {
             }
 
             for candidate in ownerType.members(named: qualified.right.identifier.text) {
-                if let field = candidate as? FieldSymbol, field.isConstant && isVisible(field, scope) {
+                if let field = candidate as? FieldSymbol, field.isConstant && Visibility.isVisible(field, scope, compilation) {
                     return field
                 }
             }
@@ -2835,368 +2762,6 @@ public final class TypeBinder {
         }
 
         return none
-    }
-
-    // -----------------------------------------------------------------------
-    // Stand-ins for what later layers, or model files, will hold
-    // -----------------------------------------------------------------------
-
-    /// TODO(#496): NamedTypeSymbol.ExtendedSelf (src/Sable.Symbols/TypeSymbol.cs:213),
-    /// which belongs on NamedTypeSymbol in TypeSymbol.sb: what 'self' is in a
-    /// member of the type.
-    static fn extendedSelf(_ type: NamedTypeSymbol) -> TypeSymbol {
-        if let array = type.extendedArray {
-            return array
-        }
-
-        if let optional = type.extendedOptional {
-            return optional
-        }
-
-        return TypeBinder.ownConstruction(type)
-    }
-
-    /// TODO(#496): FunctionTypeSymbol.EscapingOf (src/Sable.Symbols/TypeSymbol.cs:813),
-    /// which belongs on FunctionTypeSymbol in TypeSymbol.sb: which parameters
-    /// are '@escaping', of the ones of function type; empty when none is.
-    static fn escapingOf(_ escaping: Bool[>..], _ types: TypeSymbol[>..]) -> Bool[>..] {
-        var flags: Bool[>..] = []
-        for i in 0..<escaping.count {
-            flags.append(escaping[i] && i < types.count && types[i] is FunctionTypeSymbol)
-        }
-
-        return FunctionTypeSymbol.inOutOf(flags)
-    }
-
-    /// TODO(#496): Copyability.IsNoncopyable (src/Sable.Symbols/TypeSymbol.cs:684),
-    /// which belongs in TypeSymbol.sb.
-    static fn isNoncopyable(_ type: TypeSymbol) -> Bool {
-        if let named = type as? NamedTypeSymbol {
-            return named.isNoncopyable || named.originalDefinition.isNoncopyable
-        }
-
-        if let parameter = type as? TypeParameterSymbol {
-            return parameter.allowsNoncopyable
-        }
-
-        if let optional = type as? OptionalTypeSymbol {
-            return TypeBinder.isNoncopyable(optional.underlyingType)
-        }
-
-        if let tuple = type as? TupleTypeSymbol {
-            return tuple.elementTypes.contains(where: { TypeBinder.isNoncopyable($0) })
-        }
-
-        return false
-    }
-
-    /// TODO(#496): Copyability.Refusal (src/Sable.Symbols/TypeSymbol.cs:698),
-    /// which belongs in TypeSymbol.sb: the message for a move-only type given
-    /// to a parameter that copies, or none when it may have it.
-    static fn copyabilityRefusal(_ parameter: TypeParameterSymbol, _ argument: TypeSymbol, _ owner: String) -> String? {
-        if parameter.allowsNoncopyable || !parameter.isDeclared || !TypeBinder.isNoncopyable(argument) {
-            return none
-        }
-
-        let what = argument is TypeParameterSymbol ? "may be @noncopy ('~Copyable')" : "is @noncopy"
-        return "'\(argument.toDisplayString())' \(what), "
-            + "so it cannot be '\(parameter.name)' of '\(owner)', which is implicitly Copyable; "
-            + "declare it '\(parameter.name): ~Copyable' to take a move-only type"
-    }
-
-    /// TODO(#496): ValuePredicate.Bind (src/Sable.Symbols/ValuePredicate.cs:35),
-    /// which belongs beside ValuePredicate in ExtensionSymbol.sb: the
-    /// predicate an expression is, or none when it is not one.
-    static fn bindValuePredicate(_ expression: ExpressionSyntax) -> ValuePredicate? {
-        guard let root = TypeBinder.bindPredicateNode(expression) else {
-            return none
-        }
-
-        return ValuePredicate(expression.node.text.trimmed(), root)
-    }
-
-    static fn bindPredicateNode(_ expression: ExpressionSyntax) -> ValuePredicateNode? {
-        let node = expression.node
-        if let literal = LiteralExpressionSyntax.cast(node) {
-            if literal.token.kind == SableKind.TrueKeyword.raw {
-                return .Truth(true)
-            }
-
-            if literal.token.kind == SableKind.FalseKeyword.raw {
-                return .Truth(false)
-            }
-
-            if let number = try? I64.parse(literal.token.text.replacing("_", with: "")) {
-                return .Number(number)
-            }
-
-            return none
-        }
-
-        if let name = IdentifierNameSyntax.cast(node) {
-            return .Parameter(name.identifier.text)
-        }
-
-        if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
-            return TypeBinder.bindPredicateNode(parenthesized.expression)
-        }
-
-        if let unary = PrefixUnaryExpressionSyntax.cast(node) {
-            guard let operand = TypeBinder.bindPredicateNode(unary.operand) else {
-                return none
-            }
-
-            return .Unary(unary.operatorToken.text, operand)
-        }
-
-        if let binary = BinaryExpressionSyntax.cast(node) {
-            guard let left = TypeBinder.bindPredicateNode(binary.left), let right = TypeBinder.bindPredicateNode(binary.right) else {
-                return none
-            }
-
-            return .Binary(binary.operatorToken.text, left, right)
-        }
-
-        return none
-    }
-
-    /// TODO(#496): ValuePredicate.Evaluate (src/Sable.Symbols/ValuePredicate.cs:56),
-    /// which belongs beside ValuePredicate in ExtensionSymbol.sb: whether it
-    /// holds for the values given; none when it has none — it divides by
-    /// zero, overflows, names a value not given, or is not true or false.
-    /// The C#'s values are numbers or truths; here each part is asked for
-    /// the one its operator gives.
-    static fn evaluateValuePredicate(_ predicate: ValuePredicate, _ values: Dictionary<String, I64>) -> Bool? {
-        return TypeBinder.predicateTruth(predicate.root, values)
-    }
-
-    static fn predicateNumber(_ node: ValuePredicateNode, _ values: Dictionary<String, I64>) -> I64? {
-        match node {
-            case .Number(let value) => {
-                return value
-            }
-            case .Truth(let truth) => {
-                return none
-            }
-            case .Parameter(let name) => {
-                return values[name]
-            }
-            case .Unary(let op, let operand) => {
-                guard op == "-", let value = TypeBinder.predicateNumber(operand, values) else {
-                    return none
-                }
-
-                return value.checkedNeg()
-            }
-            case .Binary(let op, let left, let right) => {
-                guard let l = TypeBinder.predicateNumber(left, values), let r = TypeBinder.predicateNumber(right, values) else {
-                    return none
-                }
-
-                if op == "+" {
-                    return l.checkedAdd(r)
-                }
-
-                if op == "-" {
-                    return l.checkedSub(r)
-                }
-
-                if op == "*" {
-                    return l.checkedMul(r)
-                }
-
-                if op == "/" && r != 0 {
-                    return l.checkedDiv(r)
-                }
-
-                if op == "%" && r != 0 {
-                    return l.checkedRem(r)
-                }
-
-                return none
-            }
-        }
-    }
-
-    static fn predicateTruth(_ node: ValuePredicateNode, _ values: Dictionary<String, I64>) -> Bool? {
-        match node {
-            case .Number(let value) => {
-                return none
-            }
-            case .Truth(let truth) => {
-                return truth
-            }
-            case .Parameter(let name) => {
-                return none
-            }
-            case .Unary(let op, let operand) => {
-                guard op == "!", let value = TypeBinder.predicateTruth(operand, values) else {
-                    return none
-                }
-
-                return !value
-            }
-            case .Binary(let op, let left, let right) => {
-                if op == "&&" || op == "||" {
-                    guard let l = TypeBinder.predicateTruth(left, values), let r = TypeBinder.predicateTruth(right, values) else {
-                        return none
-                    }
-
-                    return op == "&&" ? l && r : l || r
-                }
-
-                if let l = TypeBinder.predicateNumber(left, values), let r = TypeBinder.predicateNumber(right, values) {
-                    if op == "==" {
-                        return l == r
-                    }
-
-                    if op == "!=" {
-                        return l != r
-                    }
-
-                    if op == "<" {
-                        return l < r
-                    }
-
-                    if op == "<=" {
-                        return l <= r
-                    }
-
-                    if op == ">" {
-                        return l > r
-                    }
-
-                    if op == ">=" {
-                        return l >= r
-                    }
-
-                    return none
-                }
-
-                if op == "==" || op == "!=" {
-                    guard let l = TypeBinder.predicateTruth(left, values), let r = TypeBinder.predicateTruth(right, values) else {
-                        return none
-                    }
-
-                    return op == "==" ? l == r : l != r
-                }
-
-                return none
-            }
-        }
-    }
-
-    /// TODO(#496): Visibility.ModuleOf (src/Sable.Symbols/Visibility.cs:18):
-    /// the module that decides who sees a symbol, its own or its extension's.
-    static fn moduleOf(_ symbol: Symbol) -> ModuleSymbol? {
-        var at: Symbol? = symbol
-        while let here = at {
-            if let ext = here as? ExtensionSymbol, let unit = ext.declaringModule {
-                return unit
-            }
-
-            if let unit = here as? ModuleSymbol {
-                return unit
-            }
-
-            at = here.containingSymbol
-        }
-
-        return none
-    }
-
-    /// TODO(#496): Visibility.FileOf (src/Sable.Symbols/Visibility.cs:32).
-    fn fileOf(_ symbol: Symbol) -> SourceFile? {
-        var at: Symbol? = symbol
-        while let here = at {
-            if here.isDeclared {
-                return compilation.treeOf(here.declarations[0])
-            }
-
-            at = here.containingSymbol
-        }
-
-        return none
-    }
-
-    /// Visibility.IsVisible (src/Sable.Symbols/Visibility.cs:48).
-    fn isVisible(_ symbol: Symbol, _ scope: FileScope?) -> Bool {
-        guard let fileScope = scope else {
-            return true
-        }
-
-        match symbol.declaredAccessibility {
-            case .Public => {
-                return true
-            }
-            case .Package => {
-                guard let declared = fileOf(symbol) else {
-                    return true
-                }
-
-                // The workspace a file belongs to is part of how it was
-                // parsed; the files of one workspace see each other's
-                // package members, and the standard library's modules each
-                // other's.
-                return declared.workspace == fileScope.tree.workspace
-                    || CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(declared)) && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(fileScope.tree))
-            }
-            case .Internal => {
-                guard let unit = TypeBinder.moduleOf(symbol) else {
-                    return true
-                }
-
-                return unit === fileScope.moduleSymbol
-            }
-            case .Private => {
-                // At the top level the enclosing declaration is the file. A test
-                // harness's is written to call what its module's files declare.
-                if !(symbol.containingSymbol is ModuleSymbol) || fileScope.tree.path.hasPrefix("<harness:") {
-                    return true
-                }
-
-                guard let file = fileOf(symbol) else {
-                    return true
-                }
-
-                return file === fileScope.tree
-            }
-        }
-    }
-
-    /// TODO(#496): Visibility.Describe (src/Sable.Symbols/Visibility.cs:80):
-    /// how an access level is named in a diagnostic.
-    static fn describe(_ symbol: Symbol, _ accessibility: Accessibility) -> String {
-        match accessibility {
-            case .Private => {
-                if symbol.containingSymbol is ModuleSymbol {
-                    return "private to its file"
-                }
-
-                return "private to '\(TypeBinder.ownerName(symbol))'"
-            }
-            case .Internal => {
-                return "internal to '\(TypeBinder.moduleOf(symbol)?.name ?? TypeBinder.ownerName(symbol))'"
-            }
-            case .Package => {
-                return "visible only within its workspace"
-            }
-            case .Public => {
-                return "visible"
-            }
-        }
-    }
-
-    static fn ownerName(_ symbol: Symbol) -> String {
-        guard let container = symbol.containingSymbol else {
-            return "its module"
-        }
-
-        if let ext = container as? ExtensionSymbol {
-            return ext.extendedType.name
-        }
-
-        return container.name
     }
 }
 

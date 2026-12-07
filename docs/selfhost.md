@@ -235,18 +235,16 @@ Where it stands: the port answers `sable dump symbols`. Declaring is ported:
 `Compilation*.sb`, `TypeBinder.sb`, `TypeSubstitution.sb`, `TypeEquivalence.sb`,
 `AssociatedTypes.sb`, `Conversions.sb`, `Sendability.sb`, `PlainData.sb`,
 `Availability.sb`, and the late checks (`ConformanceChecker.sb`,
-`VarianceChecker.sb`, `LayoutChecker.sb`, `CycleChecker.sb`). The port reads
-lib/ from the directory it runs in, not by `#embed` yet. Over examples/,
-tests/corpus, tests/negative and tests/programs, 145 of 147 files are
-identical to the C# compiler's at `-O0`. The other two, examples/06-shop and
-10-orders-controllers, need the library's generators (`@injectable`,
-`@controller`). The C# `dump symbols` expands them first
-(`LibraryGenerators.Expand`), and a generator is a Sable program: it is
-bound, lowered to SIL and run by `SilInterpreter`
-(`SourceGenerators.Execute`). So the port runs them once it has bodies, SIL
-and the interpreter; until then these two files are expected to differ, and
-nothing stands in for the generators' output. What else is left is marked `TODO(#496)` where it would go:
-quick fixes on diagnostics and the program's own attributes' values.
+`VarianceChecker.sb`, `LayoutChecker.sb`, `CycleChecker.sb`). The port
+carries lib/ with `#embed` (`Library.sb`). Over examples/,
+tests/corpus, tests/negative and tests/programs, all 160 files are
+identical to the C# compiler's at `-O0`, the library's generators
+(`@injectable`, `@controller`) run as the C# runs them
+(`LibraryGenerators.Expand`), and a manifest's module named by its full
+path as the C#'s is. Quick fixes on diagnostics
+(`QuickFixes.sb`), the values of the program's own attributes
+(`Binder.bindAttribute`) and `@derive(BitPackable)` with `@bits`
+(`BinderBitPackable.sb`) are ported.
 
 `sable dump bound` is ported: `BoundTree.sb`, `BoundDump.sb`,
 `SemanticModel.sb` (the roots and their order, parameter defaults, lazy and
@@ -258,12 +256,13 @@ statements, patterns and `match`, literals, closures, effects (`try`,
 builtins, actors and tasks (`BinderActors.sb`), generators, and the checks
 run once a body is bound (flow, definite assignment, escapes, scopes).
 `CompilationTesting.sb` checks `@test`, `@bench` and `@fuzz` functions, and
-`BinderLogMessage.sb` writes `@logMessage` bodies. Over the same 147 files,
-145 and 2,105 of 2,107 bodies are identical to the C# compiler's at `-O0`.
-The other two are examples/06-shop and 10-orders-controllers, which need
-the library's generators (above). What is left in the binder is marked
-`TODO(#496)` in its files' headers: quick fixes, the comptime blocks
-lowering runs, and the tooling's questions.
+`BinderLogMessage.sb` writes `@logMessage` bodies. Over the same 160 files,
+`bound` and `diagnostics` are identical to the C# compiler's at `-O0`
+(`diagnostics` is `sable check`'s output, byte for byte). What is left in the binder is marked
+`TODO(#496)` where it goes: what the interface carries of attributes and
+accessors, and the tooling's questions (`GetSymbolOf`, a closure's
+`CaptureScope`); an expression the binder does not know is refused
+(ERR_NotSupportedYet), never bound wrong.
 
 TypeEquivalence's union-find is a list searched with `equals`, because types
 hash by identity here.
@@ -300,10 +299,15 @@ in the tenth (attributes misplaced) the C#'s incremental build writes the
 errors with no excerpt of the source, which the port's whole build
 writes.
 
-Not ported yet, each marked `TODO(#496)` where it goes: the check of the
-library's bodies in `Library.CheckFor` (the port decides as the C# does
-whether the library is lowered whole or on demand, but takes the library
-to check cleanly); a generator's effects checked (`CheckEffects`, whose
+The check of the library's bodies is ported (`Driver/LibraryCheck.sb`, the
+C#'s `Library.CheckFor`): the first compile with a program that cannot change
+the library binds and lowers it whole, and once that succeeds a record under
+`$SABLE_HOME/cache/library-checked/<identity>` lets later ones check only the
+program's bodies. `sable dump diagnostics` is ported (`Driver/PipelineCheck.sb`,
+the C#'s `Pipeline.Diagnose`). Not ported yet, each marked `TODO(#496)` where
+it goes: the library checked once for the generators' own compile
+(`SourceGenerators.cs`, which asks `Library.CheckFor`; the port takes the
+library to check cleanly there); a generator's effects checked (`CheckEffects`, whose
 `SemanticModel.getSymbolOf` and `ManifestEvaluator.effectOf` are ported
 with the package model); a generator's diagnostics kept by file;
 dependencies' generators (a dependency with any is refused, saying so);
@@ -648,8 +652,6 @@ Not ported yet, each marked `TODO(#496)` or refused saying so:
   projects (`LanguageProjects`); `ToolBuilder` (a package's `[tools]` are
   resolved and locked, not built); the prebuilt entries a release
   carries (`sable cache warm --into`).
-- The library is read from the nearest directory at or above the current
-  one that has `lib/Sable.Core`, not carried with `#embed` yet.
 
 ### `sable bindgen`
 
@@ -909,7 +911,8 @@ bytes rather than text (no file the compiler carries needs them), and
 inside the compiler (S3690). The C# `sable check` of a package reports
 S3690 for every `#embed` in it (its files are parsed with no directory,
 where `sable build` gives them theirs), so `sable check` in `compiler/`
-fails on `NativeBuild.sb` and `LibraryTiers.sb` while the build succeeds.
+fails on `NativeBuild.sb`, `LibraryTiers.sb` and `Library.sb` while the build
+succeeds.
 
 ## The baseline
 

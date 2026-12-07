@@ -6,6 +6,7 @@ module Compiler.Symbols
 
 import Compiler.Syntax
 import Sable.Collections
+import Sable.IO
 import Sable.Syntax
 import Sable.Text
 
@@ -63,6 +64,10 @@ public final class Compilation {
     /// The program's own attributes, each its struct and the value its
     /// arguments make, by the attribute's node (userAttributesOf).
     var userAttributes: Dictionary<SyntaxNode, (type: NamedTypeSymbol, value: BoundExpression)> = [:]
+
+    /// What binding a derived BitPackable's '@bits' has reported, by its
+    /// place and message: four members bind each, and it is said once.
+    var bitsReported = Set<String>()
 
     /// The parsed files by their roots: which file a node is in.
     var treesByRoot: Dictionary<SyntaxNode, SourceFile> = [:]
@@ -242,44 +247,6 @@ public final class Compilation {
         return all
     }
 
-    /// Every diagnostic with its file, in the order the C#'s
-    /// GetAllDiagnosticsByFile gives them: each file's parse errors, then
-    /// the bodies 'bodiesOf' picks, bound and checked, then the declarations'
-    /// and the signatures'.
-    ///
-    /// TODO(#496): the C# places a signature's diagnostic by the node it was
-    /// reported at (FileOf, Diagnostic.Anchor); the port's diagnostics carry
-    /// no node, so these have none.
-    public fn getAllDiagnosticsByFile(bodiesOf: (SourceFile) -> Bool) -> (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] {
-        var all: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
-        for tree in syntaxTrees {
-            let placed: SourceFile? = tree
-            for diagnostic in tree.diagnostics {
-                all.append((diagnostic: diagnostic, tree: placed))
-            }
-        }
-
-        for tree in syntaxTrees {
-            if fileScopes[tree] != none && bodiesOf(tree) {
-                let placed: SourceFile? = tree
-                for diagnostic in getSemanticModel(tree).getDiagnostics() {
-                    all.append((diagnostic: diagnostic, tree: placed))
-                }
-            }
-        }
-
-        typeBinder.forceAll()
-        for (diagnostic, tree) in declarationDiagnostics {
-            all.append((diagnostic: diagnostic, tree: tree))
-        }
-
-        for diagnostic in typeBinder.diagnostics {
-            all.append((diagnostic: diagnostic, tree: none))
-        }
-
-        return all
-    }
-
     /// Whether the files given — a program's own — can change how the
     /// compilation's other files, the standard library's, bind or lower: by
     /// extending one of the library's types or protocols (which adds members
@@ -380,11 +347,17 @@ public final class Compilation {
         return name == "package.sb" || name == "workspace.sb" || name.hasPrefix("<")
     }
 
-    /// The module a manifest's declarations go in: one per directory.
+    /// The module a manifest's declarations go in: one per directory, so
+    /// that a workspace's manifests, compiled together in the editor, do not
+    /// clash, and no package's code can see one. The directory is named by
+    /// its full path, as .NET's Path.GetFullPath writes it: '' between the
+    /// parts on Windows.
     static fn manifestModule(_ tree: SourceFile) -> String {
-        let name = tree.fileName
-        // TODO(#496): the C# takes the full path of the directory.
-        let directory = tree.path.utf8Count > name.utf8Count ? String(tree.path.dropLast(name.count + 1)) : ""
+        let full = Path.normalized("\(FilePath(tree.path).absolute())")
+        var directory = Path.directory(full)
+        #if os(windows)
+        directory = directory.replacing("/", with: "\\")
+        #endif
         return "Manifest:" + directory
     }
 

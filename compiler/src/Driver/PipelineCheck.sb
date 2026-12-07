@@ -1,13 +1,9 @@
 module Main
 
 // src/Sable.Driver/Pipeline.cs: type-checking without generating code
-// ('sable check'): Diagnose, CheckAndLint, ConstantErrors, Errors and
-// Warnings, and the library check Library.CheckFor decides on.
-//
-// TODO(#496): Library.CheckFor keeps a record of a library that checked
-// cleanly ($SABLE_HOME/cache/library-checked); here the library is taken
-// to be known to check cleanly whenever the C# would look for that record,
-// as Pipeline.compile does.
+// ('sable check', 'sable dump diagnostics'): Diagnose, CheckAndLint,
+// ConstantErrors, Errors and Warnings, and the library check
+// Library.CheckFor decides on (LibraryCheck.sb).
 
 import Compiler.SIL
 import Compiler.Symbols
@@ -40,22 +36,7 @@ extension Pipeline {
     /// to be checked: a program that reaches into the library, one with
     /// no library besides its own files, or $SABLE_CHECK_LIBRARY set.
     static fn libraryChecked(_ compilation: Compilation, _ own: SourceFile[>..]) -> ((SourceFile) -> Bool)? {
-        if own.isEmpty || (Environment.variable("SABLE_CHECK_LIBRARY") ?? "") != "" {
-            return none
-        }
-
-        var library = Set<SourceFile>()
-        for tree in compilation.syntaxTrees {
-            if !own.contains(where: { $0 === tree }) {
-                library.insert(tree)
-            }
-        }
-
-        if library.isEmpty || compilation.reachesIntoLibrary(own) {
-            return none
-        }
-
-        return { tree in library.contains(tree) }
+        return LibraryCheck.checkFor(compilation, own)?.skipped
     }
 
     /// A compilation of the program with the standard library it uses
@@ -122,7 +103,7 @@ extension Pipeline {
     /// that run on SIL say (moves, overlapping accesses, roots). Pipeline.Errors.
     static fn errorsOf(_ compilation: Compilation, _ program: SourceFile[>..]) -> String[>..] {
         let standard = Pipeline.libraryChecked(compilation, program)
-        let found = compilation.getAllDiagnosticsByFile(Pipeline.bodiesOf(standard))
+        let found = compilation.getAllDiagnosticsByFile(bodiesOf: Pipeline.bodiesOf(standard))
         let errors = Pipeline.formatted(found, program)
         if !errors.isEmpty {
             return errors
@@ -172,7 +153,7 @@ extension Pipeline {
     /// file, in the program's order of files, then by place. Pipeline.Warnings.
     static fn warningsOf(_ compilation: Compilation, _ program: SourceFile[>..]) -> String[>..] {
         var found: (order: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile)[>..] = []
-        let all = compilation.getAllDiagnosticsByFile({ tree in
+        let all = compilation.getAllDiagnosticsByFile(bodiesOf: { tree in
             program.contains(where: { $0 === tree })
         })
 
@@ -206,5 +187,46 @@ extension Pipeline {
         }
 
         return warnings
+    }
+
+    /// The warnings — unreachable code, a 'try' on nothing that throws,
+    /// '#warning' — in the program's own files, each formatted against its
+    /// file. The standard library's are not the program's to act on, and
+    /// only the program's bodies are bound for them (Pipeline.Warnings).
+    static fn warnings(_ compilation: Compilation, _ program: SourceFile[>..]) -> String[>..] {
+        var found: (order: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile)[>..] = []
+        let isOwn = { (tree: SourceFile) -> Bool in
+            program.contains(where: { $0 === tree })
+        }
+
+        for (diagnostic, placed) in compilation.getAllDiagnosticsByFile(bodiesOf: isOwn) {
+            guard diagnostic.severity == .Warning, let tree = placed, let order = program.firstIndex(where: { $0 === tree }) else {
+                continue
+            }
+
+            found.append((order: order, start: diagnostic.span.start, index: found.count, diagnostic: diagnostic, tree: tree))
+        }
+
+        found.sort(by: Pipeline.inOrder)
+        var texts: String[>..] = []
+        for each in found {
+            texts.append(LibraryGenerators.format(each.diagnostic, each.tree))
+        }
+
+        return texts
+    }
+
+    /// By file in the program's order, then by place, then as found: the
+    /// C#'s OrderBy and ThenBy, which are stable.
+    static fn inOrder(_ a: (order: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile), _ b: (order: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile)) -> Bool {
+        if a.order != b.order {
+            return a.order < b.order
+        }
+
+        if a.start != b.start {
+            return a.start < b.start
+        }
+
+        return a.index < b.index
     }
 }

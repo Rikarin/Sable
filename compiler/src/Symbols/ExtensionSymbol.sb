@@ -102,3 +102,185 @@ public union ValuePredicateNode {
     /// 'a op b', by its operator's text.
     Binary(String, ValuePredicateNode, ValuePredicateNode)
 }
+
+extension ValuePredicate {
+    /// The predicate an expression is, or none when it is not one
+    /// (ValuePredicate.cs:35, Bind).
+    static fn bind(_ expression: ExpressionSyntax) -> ValuePredicate? {
+        guard let root = ValuePredicate.bindNode(expression) else {
+            return none
+        }
+
+        return ValuePredicate(expression.node.text.trimmed(), root)
+    }
+
+    static fn bindNode(_ expression: ExpressionSyntax) -> ValuePredicateNode? {
+        let node = expression.node
+        if let literal = LiteralExpressionSyntax.cast(node) {
+            if literal.token.kind == SableKind.TrueKeyword.raw {
+                return .Truth(true)
+            }
+
+            if literal.token.kind == SableKind.FalseKeyword.raw {
+                return .Truth(false)
+            }
+
+            if let number = try? I64.parse(literal.token.text.replacing("_", with: "")) {
+                return .Number(number)
+            }
+
+            return none
+        }
+
+        if let name = IdentifierNameSyntax.cast(node) {
+            return .Parameter(name.identifier.text)
+        }
+
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
+            return ValuePredicate.bindNode(parenthesized.expression)
+        }
+
+        if let unary = PrefixUnaryExpressionSyntax.cast(node) {
+            guard let operand = ValuePredicate.bindNode(unary.operand) else {
+                return none
+            }
+
+            return .Unary(unary.operatorToken.text, operand)
+        }
+
+        if let binary = BinaryExpressionSyntax.cast(node) {
+            guard let left = ValuePredicate.bindNode(binary.left), let right = ValuePredicate.bindNode(binary.right) else {
+                return none
+            }
+
+            return .Binary(binary.operatorToken.text, left, right)
+        }
+
+        return none
+    }
+
+    /// Whether it holds for the values given; none when it has none — it
+    /// divides by zero, overflows, names a value not given, or is not true
+    /// or false (ValuePredicate.cs:56, Evaluate). The C#'s values are
+    /// numbers or truths; here each part is asked for the one its operator
+    /// gives.
+    fn evaluate(_ values: Dictionary<String, I64>) -> Bool? {
+        return ValuePredicate.truth(root, values)
+    }
+
+    static fn number(_ node: ValuePredicateNode, _ values: Dictionary<String, I64>) -> I64? {
+        match node {
+            case .Number(let value) => {
+                return value
+            }
+            case .Truth(let truth) => {
+                return none
+            }
+            case .Parameter(let name) => {
+                return values[name]
+            }
+            case .Unary(let op, let operand) => {
+                guard op == "-", let value = ValuePredicate.number(operand, values) else {
+                    return none
+                }
+
+                return value.checkedNeg()
+            }
+            case .Binary(let op, let left, let right) => {
+                guard let l = ValuePredicate.number(left, values), let r = ValuePredicate.number(right, values) else {
+                    return none
+                }
+
+                if op == "+" {
+                    return l.checkedAdd(r)
+                }
+
+                if op == "-" {
+                    return l.checkedSub(r)
+                }
+
+                if op == "*" {
+                    return l.checkedMul(r)
+                }
+
+                if op == "/" && r != 0 {
+                    return l.checkedDiv(r)
+                }
+
+                if op == "%" && r != 0 {
+                    return l.checkedRem(r)
+                }
+
+                return none
+            }
+        }
+    }
+
+    static fn truth(_ node: ValuePredicateNode, _ values: Dictionary<String, I64>) -> Bool? {
+        match node {
+            case .Number(let value) => {
+                return none
+            }
+            case .Truth(let truth) => {
+                return truth
+            }
+            case .Parameter(let name) => {
+                return none
+            }
+            case .Unary(let op, let operand) => {
+                guard op == "!", let value = ValuePredicate.truth(operand, values) else {
+                    return none
+                }
+
+                return !value
+            }
+            case .Binary(let op, let left, let right) => {
+                if op == "&&" || op == "||" {
+                    guard let l = ValuePredicate.truth(left, values), let r = ValuePredicate.truth(right, values) else {
+                        return none
+                    }
+
+                    return op == "&&" ? l && r : l || r
+                }
+
+                if let l = ValuePredicate.number(left, values), let r = ValuePredicate.number(right, values) {
+                    if op == "==" {
+                        return l == r
+                    }
+
+                    if op == "!=" {
+                        return l != r
+                    }
+
+                    if op == "<" {
+                        return l < r
+                    }
+
+                    if op == "<=" {
+                        return l <= r
+                    }
+
+                    if op == ">" {
+                        return l > r
+                    }
+
+                    if op == ">=" {
+                        return l >= r
+                    }
+
+                    return none
+                }
+
+                if op == "==" || op == "!=" {
+                    guard let l = ValuePredicate.truth(left, values), let r = ValuePredicate.truth(right, values) else {
+                        return none
+                    }
+
+                    return op == "==" ? l == r : l != r
+                }
+
+                return none
+            }
+        }
+    }
+}

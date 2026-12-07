@@ -8,15 +8,6 @@ module Compiler.Symbols
 // innermost first, then the containing function's parameters, then the
 // members of the enclosing type, then the module, then imports, then
 // Sable.Core.
-//
-// TODO(#496): ported so far, the first slice of body binding: function and
-// expression bodies, initial values, blocks, local declarations of one
-// name, expression statements, 'return', literals, interpolated strings,
-// names of locals and parameters, parentheses, and Convert. What a body
-// holds beyond that is bound to a BoundError, without a diagnostic, where
-// the C#'s BindStatementCore and BindExpressionCore would go on; and the
-// checks run after binding (flow, definite assignment, escapes,
-// generators) are not run.
 
 import Compiler.Syntax
 import Sable.Collections
@@ -51,7 +42,7 @@ public final class Binder {
     let compilation: Compilation
     let scope: FileScope
     var conversions: Conversions
-    let diagnosticBag = DiagnosticBag()
+    let diagnosticBag: Compiler.Syntax.DiagnosticBag = Compiler.Syntax.DiagnosticBag()
     var locals: NameScope[>..] = []
     var bound: Dictionary<SyntaxNode, BoundNode> = [:]
 
@@ -617,6 +608,44 @@ public final class Binder {
     // Scopes
     // -----------------------------------------------------------------------
 
+    /// An attribute of the program's own, bound as a call to its type's
+    /// initialiser (Binder.BindAttribute).
+    public fn bindAttribute(_ attribute: AttributeSyntax, _ type: NamedTypeSymbol) -> BoundExpression {
+        pushScope()
+        var syntaxes: ExpressionSyntax[>..] = []
+        var labels: String?[>..] = []
+        if let list = attribute.argumentList {
+            for argument in list.arguments {
+                syntaxes.append(argument.expression)
+                labels.append(argument.nameToken?.text)
+            }
+        }
+
+        var arguments: BoundExpression[>..] = []
+        for syntax in syntaxes {
+            arguments.append(bindExpression(syntax))
+        }
+
+        var initializers: FunctionSymbol[>..] = []
+        for member in type.members(named: "init") {
+            if let initializer = member as? FunctionSymbol, initializer.isSynthesized || isAccessible(initializer) {
+                initializers.append(initializer)
+            }
+        }
+
+        var bound: BoundExpression
+        if initializers.isEmpty {
+            error(.ERR_MalformedAttribute, attribute.node.span, "'\(type.toDisplayString())' has no initialiser here, so '@\(type.name)' cannot make one")
+            bound = BoundError(attribute.node, arguments)
+        } else {
+            let group = BoundFunctionGroup(attribute.node, BoundTypeExpression(attribute.name.node, type), initializers)
+            bound = bindCallToGroup(attribute.node, group, arguments, labels, syntaxes, type)
+        }
+
+        popScope()
+        return bound
+    }
+
     fn pushScope() {
         locals.append(NameScope())
     }
@@ -819,7 +848,6 @@ public final class Binder {
             return BoundBlock(node, [], [])
         }
 
-        // TODO(#496): the other statements of BindStatementCore.
         return BoundErrorStatement(node)
     }
 
@@ -1315,8 +1343,12 @@ public final class Binder {
             return bindTry(tried, expectedType)
         }
 
-        // TODO(#496): the other expressions of BindExpressionCore.
-        return BoundError(node)
+        return unsupported(expression)
+    }
+
+    fn unsupported(_ expression: ExpressionSyntax) -> BoundExpression {
+        error(.ERR_NotSupportedYet, expression.node.span, "'\(SyntaxDump.kindName(expression.node.kind))' is not bound yet")
+        return BoundError(expression.node)
     }
 
     fn bindLiteral(_ literal: LiteralExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {

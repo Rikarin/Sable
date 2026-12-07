@@ -6,8 +6,8 @@ module Main
 // imports the module, and for files in no package.
 //
 // The C# carries them as resources (Library.Generators, Library.cs:38);
-// the port reads them from lib/ where Library finds it ('Library.root'),
-// as it reads the rest of the library.
+// the port with '#embed', as it carries the rest of the library
+// ('Library.files').
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -40,27 +40,15 @@ struct LibraryGenerators {
     /// The library's generator files, 'lib/<Module>/generators/*.sb', by
     /// module in ordinal order, each module's in ordinal order.
     static fn files() -> (String, (name: String, text: String)[>..])[>..] {
-        let root = Library.root
-        var paths: String[>..] = []
-        do {
-            for try entry in try Directory.glob(root + "lib", "*/generators/*.sb") {
-                let found = (entry.path.string ?? "").replacing("\\", with: "/")
-                paths.append(found.hasPrefix(root) ? found.slice(from: root.count, to: found.count) : found)
-            }
-        } catch {
-            return []
-        }
-
-        paths.sort()
         var modules: (String, (name: String, text: String)[>..])[>..] = []
-        for path in paths {
-            let parts = path.split(separator: '/')
-            if parts.count != 4 {
+        for embedded in Library.files {
+            let parts = embedded.path.split(separator: '/')
+            if parts.count != 3 || parts[1] != "generators" {
                 continue
             }
 
-            let moduleName: String = parts[1]
-            let file = (name: path, text: Library.source(root + path))
+            let moduleName: String = parts[0]
+            let file = (name: "lib/" + embedded.path, text: embedded.text)
             if !modules.isEmpty && modules[modules.count - 1].0 == moduleName {
                 modules[modules.count - 1].1.append(file)
             } else {
@@ -134,19 +122,38 @@ struct LibraryGenerators {
 
     /// A diagnostic as Diagnostic.Format writes it (src/Sable.Syntax/Diagnostics.cs:397):
     /// its level, code and message, then its line with a caret under it.
-    /// Lines end at LF, CR LF or CR (SourceText.ComputeLineStarts);
-    /// columns and the caret's width count UTF-16 units, as the C#'s do.
+    /// The text is UTF-8 and spans are in bytes, where the C#'s are in
+    /// UTF-16 units: its columns and the caret's width count those, and a
+    /// line ends at a line feed, a carriage return or both
+    /// (SourceText.GetLinePosition).
     static fn format(_ diagnostic: SableDiagnostic, _ tree: SourceFile) -> String {
         let bytes = tree.parsed.text.utf8Bytes()
         let start = diagnostic.span.start < bytes.count ? diagnostic.span.start : bytes.count
         var line = 1
         var lineStart = 0
-        for i in 0..<start {
-            // A CR followed by LF ends its line at the LF.
-            if bytes[i] == 0x0A || (bytes[i] == 0x0D && (i + 1 >= bytes.count || bytes[i + 1] != 0x0A)) {
-                line += 1
-                lineStart = i + 1
+        var i = 0
+        while i < bytes.count {
+            var next = -1
+            if bytes[i] == 0x0D {
+                if i + 1 < bytes.count && bytes[i + 1] == 0x0A {
+                    i += 1
+                }
+
+                next = i + 1
+            } else if bytes[i] == 0x0A {
+                next = i + 1
             }
+
+            if next >= 0 {
+                if next > start {
+                    break
+                }
+
+                line += 1
+                lineStart = next
+            }
+
+            i += 1
         }
 
         var lineEnd = lineStart
@@ -155,32 +162,36 @@ struct LibraryGenerators {
         }
 
         var lineBytes: U8[>..] = []
-        for i in lineStart..<lineEnd {
-            lineBytes.append(bytes[i])
+        for k in lineStart..<lineEnd {
+            lineBytes.append(bytes[k])
         }
 
+        let spanEnd = start + diagnostic.span.length < bytes.count ? start + diagnostic.span.length : bytes.count
         let lineText = String.fromUtf8Lossy(lineBytes)
         let column = LibraryGenerators.utf16Count(bytes, lineStart, start) + 1
         let gutter = "\(line)"
         let pad = LibraryGenerators.repeated(" ", gutter.utf8Count)
         let caretPad = LibraryGenerators.repeated(" ", column - 1 > 0 ? column - 1 : 0)
-        let room = LibraryGenerators.utf16Count(bytes, start, lineEnd)
-        let end = start + diagnostic.span.length < bytes.count ? start + diagnostic.span.length : bytes.count
-        let length = LibraryGenerators.utf16Count(bytes, start, end)
+        let room = LibraryGenerators.utf16Count(bytes, lineStart, lineEnd) - column + 1
+        let length = LibraryGenerators.utf16Count(bytes, start, spanEnd)
         let width = length < room ? length : room
         let caret = LibraryGenerators.repeated("^", width > 1 ? width : 1)
         let level = diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info"
         return "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(tree.path):\(line):\(column)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(caretPad)\(caret)"
     }
 
-    /// How many UTF-16 units the UTF-8 bytes from 'start' to 'end' make.
+    /// How many UTF-16 units the UTF-8 bytes from 'start' to 'end' are:
+    /// one for each scalar, two for one past U+FFFF.
     static fn utf16Count(_ bytes: U8[>..], _ start: Int, _ end: Int) -> Int {
         var count = 0
-        for i in start..<end {
-            let byte = bytes[i]
+        var k = start
+        while k < end {
+            let byte = bytes[k]
             if (byte & 0xC0) != 0x80 {
                 count += byte >= 0xF0 ? 2 : 1
             }
+
+            k += 1
         }
 
         return count

@@ -181,6 +181,48 @@ public sealed class ClassTests {
             ).Stdout
         );
 
+    /// <summary>
+    ///     An abstract member of a class nothing in its module subclasses is
+    ///     still called through the vtable: it has no body to call directly
+    ///     (#647).
+    /// </summary>
+    [Fact]
+    public void AnAbstractMemberOfAClassWithNoSubclassIsCalledThroughTheVTable() =>
+        Assert.Equal(
+            "done\n",
+            AssertAgree(
+                """
+                module Repro
+
+                public abstract class Gate {
+                    public init() { }
+                    public abstract fn check(_ x: Int) -> Int
+                    public abstract var label: String { get }
+                }
+
+                final class Holder {
+                    var gate: Gate? = none
+                    init() { }
+                }
+
+                fn use(_ g: Gate) -> Int {
+                    return g.check(1)
+                }
+
+                fn named(_ holder: Holder) -> String {
+                    if let g = holder.gate {
+                        return g.label + "\(g.check(2))"
+                    }
+                    return ""
+                }
+
+                fn main() {
+                    print("done\(named(Holder()))")
+                }
+                """
+            ).Stdout
+        );
+
     [Theory]
     [InlineData("    let c = Counter()\n    c.value = 5", "'value' can be read here but not written: its setter is private")]
     [InlineData("    print(1)", "'later' needs a type annotation")]

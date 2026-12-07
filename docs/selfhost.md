@@ -631,6 +631,20 @@ Debug driver's 3.0 s: the library is still declared and bound from its
 source each time (no `LibraryInterface` yet), only its lowering and
 compiling are kept.
 
+`sable test --affected <base>` is ported (`Build/AffectedScopes`,
+`Build/AffectedTests`, `TestCommandAffected.sb`; `UnitGraph.direct` and
+its aliased imports, `[tests]` in the manifest, `GitSource.run`): the
+changed files from git, the units of the workspace, the selection, its
+`--list` and `--list --json`, and the runs it makes, each through
+`sable test`. In the scenarios of `AffectedTestsTests` (a package in a git
+repository of its own: body, interface, committed, global input, data,
+unmapped, rename, deleted, no merge base, one system, listed modules,
+aliases, test programs) and on the repository's own tests from `lib/`
+with made-up changes, it prints what the C# prints, with the same exit
+status. Its runs say the same (which harness, how many selected); the
+harness they build was not compared, since the port's front end does not
+yet compile the standard library's `WeakKeyDictionary`.
+
 Not ported yet, each marked `TODO(#496)` or refused saying so:
 
 - Of separate and incremental builds (`compiler/src/Driver/Build`): a

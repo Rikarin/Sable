@@ -1,0 +1,303 @@
+module Main
+
+// src/Sable.Driver/Build/AffectedScopes.cs: where AffectedTests gets what
+// it selects from — the files changed since a base, from git, and the units
+// of a workspace's packages, from their files and manifests.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+
+struct AffectedScopes {
+    /// The root of the git repository holding 'directory'; none when it is
+    /// in none. It is reached from the directory as written (git's
+    /// '--show-cdup'), not as git resolves it: through a link (macOS's
+    /// '/var', which is '/private/var') the packages' paths and the root's
+    /// must start alike to be compared.
+    static fn root(_ directory: String) throws(PackageError) -> String? {
+        let (code, output, _) = try GitSource.run(directory, ["rev-parse", "--show-cdup"])
+        if code != 0 {
+            return none
+        }
+
+        return AffectedScopes.trimmedSeparator(NativeBuild.fullPath(output.isEmpty ? directory : Path.join(directory, output)))
+    }
+
+    /// A full path without a separator at its end, but a root's.
+    static fn trimmedSeparator(_ path: String) -> String {
+        var trimmed = path
+        while (trimmed.hasSuffix("/") || trimmed.hasSuffix(Workspace.separator)) && trimmed.count > 1 && !(trimmed.count == 3 && trimmed.hasSuffix(":" + Workspace.separator)) {
+            trimmed = String(trimmed.dropLast(1))
+        }
+
+        return trimmed
+    }
+
+    /// The files changed since the merge base of 'HEAD' and 'base',
+    /// relative to 'root' with '/': the commits since, staged and unstaged
+    /// edits, new files not ignored, deleted ones; a rename is both of its
+    /// paths. With no merge base, none, and 'problem' says why.
+    static fn changes(_ root: String, _ base: String) throws(PackageError) -> (changes: AffectedChange[>..]?, problem: String?) {
+        let (code, mergeBase, error) = try GitSource.run(root, ["merge-base", "HEAD", base])
+        if code != 0 || mergeBase.isEmpty {
+            let said = SemVersion.splitAll(error.trimmed(), '\n')[0]
+            return (changes: none, problem: "HEAD and \(base) have no merge base\(said.isEmpty ? "" : " (\(said))"): a shallow checkout needs more history (fetch-depth: 0)")
+        }
+
+        var files = SortedSet<String>()
+        // The working tree against the merge base: commits, staged and
+        // unstaged edits at once.
+        let diff = try AffectedScopes.git(root, ["-c", "core.quotepath=off", "diff", "--name-status", "-M", "-z", mergeBase])
+        let fields = AffectedScopes.fields(diff)
+        var i = 0
+        while i < fields.count {
+            let status = fields[i]
+            let paths = status.hasPrefix("R") || status.hasPrefix("C") ? 2 : 1
+            var j = 0
+            while j < paths && i + 1 < fields.count {
+                i += 1
+                files.insert(fields[i])
+                j += 1
+            }
+
+            i += 1
+        }
+
+        for file in AffectedScopes.fields(try AffectedScopes.git(root, ["-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard", "-z"])) {
+            files.insert(file)
+        }
+
+        var changes: AffectedChange[>..] = []
+        for file in files {
+            changes.append(file.hasSuffix(".sb") ? try AffectedScopes.source(root, mergeBase, file) : AffectedChange(path: file))
+        }
+
+        return (changes: changes, problem: none)
+    }
+
+    /// Fields split at NUL, the empty ones dropped.
+    static fn fields(_ text: String) -> String[>..] {
+        var kept: String[>..] = []
+        for field in SemVersion.splitAll(text, '\u{0}') {
+            if !field.isEmpty {
+                kept.append(field)
+            }
+        }
+
+        return kept
+    }
+
+    /// A changed source file: the systems it is built for, as it is now, or
+    /// as it was if it is gone, with the module it declared then.
+    static fn source(_ root: String, _ mergeBase: String, _ file: String) throws(PackageError) -> AffectedChange {
+        let path = Path.join(root, file)
+        if File.exists(path) {
+            return AffectedChange(path: file, platforms: AffectedTests.platforms(Library.source(path)))
+        }
+
+        let (code, text, _) = try GitSource.run(root, ["show", "\(mergeBase):\(file)"])
+        if code != 0 {
+            return AffectedChange(path: file, platforms: [], goneModule: none, gone: true)
+        }
+
+        let tree = SourceFile(file, ParsedFile.parse(text, AffectedScopes.parseOptions))
+        return AffectedChange(path: file, platforms: AffectedTests.platforms(text), goneModule: UnitFacts.of(tree).moduleName, gone: true)
+    }
+
+    static fn git(_ root: String, _ arguments: String[>..]) throws(PackageError) -> String {
+        let (code, output, error) = try GitSource.run(root, arguments)
+        if code != 0 {
+            throw PackageError("git \(arguments.joined(separator: " ")) failed:\n\(error.trimmedEnd())")
+        }
+
+        return output
+    }
+
+    /// What the files are parsed with: Pipeline.ParseOptionsFor(false), for
+    /// the host with 'DEBUG' defined.
+    static var parseOptions: ParseOptions => ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set<String>(["DEBUG"]))
+
+    /// The units of 'packages', with paths relative to 'root': each library
+    /// module (a package of many keeps each in the directory of its name),
+    /// executable, test module under 'tests/' and test program ('[tests]
+    /// programs'); and the global inputs, the manifests, the lock file and
+    /// the toolchain's pin among them.
+    static fn of(_ root: String, _ workspaceRoot: String, _ packages: LocalPackage[>..]) -> AffectedScope {
+        var units: AffectedUnit[>..] = []
+        var inputs: PathPatterns[>..] = [
+            PathPatterns(directory: "", patterns: ["/" + Toolchains.pinFile]),
+            PathPatterns(directory: AffectedScopes.relative(root, workspaceRoot), patterns: ["/" + ManifestFiles.workspaceFile, "/" + Workspace.lockName, "/" + Toolchains.pinFile]),
+        ]
+        for owner in packages {
+            let directory = AffectedScopes.relative(root, owner.directory)
+            let tests = owner.manifest.tests
+            var patterns: String[>..] = ["/" + ManifestFiles.packageFile, "/" + ManifestFiles.tomlFile]
+            patterns.append(contentsOf: tests.inputs)
+            inputs.append(PathPatterns(directory: directory, patterns: patterns))
+
+            // The library: a listed module kept in the directory of its name
+            // (the standard library's lib/Sable.Text/) is that directory; the
+            // rest of its files, wherever the package keeps them (src/, or
+            // src/Text/ for a listed module that has no directory of its
+            // name), by the module each declares.
+            var kept: String[>..] = []
+            for listed in owner.manifest.modules {
+                let moduleDirectory = Path.join(owner.directory, listed.name)
+                if Directory.exists(moduleDirectory) {
+                    units.append(AffectedScopes.unit(root, owner, directory, listed.name, .Library, AffectedScopes.sources(moduleDirectory), moduleDirectory, [listed.name]))
+                    kept.append(NativeBuild.fullPath(moduleDirectory) + Workspace.separator)
+                }
+            }
+
+            var rest: String[>..] = []
+            for file in owner.librarySources() {
+                let full = NativeBuild.fullPath(file)
+                if !kept.contains(where: { full.hasPrefix($0) }) {
+                    rest.append(full)
+                }
+            }
+
+            for (moduleName, files) in AffectedScopes.byModule(rest) {
+                units.append(AffectedScopes.unit(root, owner, directory, moduleName, .Library, files, none, []))
+            }
+
+            for bin in owner.bins {
+                if File.exists(bin.path) {
+                    units.append(AffectedScopes.unit(root, owner, directory, bin.name, .Executable, [NativeBuild.fullPath(bin.path)], none, []))
+                }
+            }
+
+            let testDirectory = Path.join(owner.directory, "tests")
+            if Directory.exists(testDirectory) {
+                for (moduleName, files) in AffectedScopes.byModule(AffectedScopes.sources(testDirectory)) {
+                    units.append(AffectedScopes.unit(root, owner, directory, moduleName, .Tests, files, none, []))
+                }
+            }
+
+            for program in AffectedScopes.programs(owner.directory, tests.programs) {
+                units.append(AffectedScopes.unit(root, owner, directory, AffectedScopes.relative(root, program), .Program, AffectedScopes.sources(program), program, []))
+            }
+        }
+
+        return AffectedScope(units: units, inputs: inputs, packages: packages.map { AffectedScopes.relative(root, $0.directory) })
+    }
+
+    /// One unit of a package, its files read.
+    static fn unit(_ root: String, _ owner: LocalPackage, _ directory: String, _ name: String, _ kind: AffectedKind, _ files: String[>..], _ owned: String?, _ modules: String[>..]) -> AffectedUnit {
+        var trees: (tree: SourceFile, text: String)[>..] = []
+        for file in files {
+            let text = Library.source(file)
+            trees.append((tree: SourceFile(file, ParsedFile.parse(text, AffectedScopes.parseOptions)), text: text))
+        }
+
+        let (facts, hasTests, hasExamples) = AffectedTests.read(trees, modules)
+        let tests = owner.manifest.tests
+        let dataName = kind == .Program ? Path.fileName(owned!) : name
+        var data = PathPatterns.nothing
+        if let patterns = tests.data[dataName] {
+            data = PathPatterns(directory: directory, patterns: patterns)
+        }
+
+        var ownedRelative: String? = none
+        if let given = owned {
+            ownedRelative = AffectedScopes.relative(root, given)
+        }
+
+        return AffectedUnit(name, owner.name, kind, files.map { AffectedScopes.relative(root, $0) }, ownedRelative, facts, hasTests, hasExamples, data)
+    }
+
+    /// The directories '[tests] programs' names, each holding a source
+    /// file; a trailing '/*' takes every one there.
+    static fn programs(_ owner: String, _ patterns: String[>..]) -> String[>..] {
+        var found = SortedSet<String>()
+        for pattern in patterns {
+            let every = pattern.hasSuffix("/*")
+            var named = every ? String(pattern.dropLast(2)) : pattern
+            while !every && named.hasSuffix("/") {
+                named = String(named.dropLast(1))
+            }
+
+            let directory = NativeBuild.fullPath(Path.join(owner, named))
+            var candidates: String[>..] = []
+            if Directory.exists(directory) {
+                if every {
+                    if let names = try? Directory.list(directory) {
+                        for name in names {
+                            let candidate = Path.join(directory, name)
+                            if Directory.exists(candidate) {
+                                candidates.append(candidate)
+                            }
+                        }
+                    }
+                } else {
+                    candidates.append(directory)
+                }
+            }
+
+            for candidate in candidates {
+                if !AffectedScopes.sources(candidate).isEmpty {
+                    found.insert(NativeBuild.fullPath(candidate))
+                }
+            }
+        }
+
+        var all: String[>..] = []
+        for program in found {
+            all.append(program)
+        }
+
+        return all
+    }
+
+    /// Every '.sb' file under 'directory', full paths, in order.
+    static fn sources(_ directory: String) -> String[>..] {
+        var files: String[>..] = []
+        do {
+            for try entry in try Directory.glob(directory, "**/*.sb") {
+                files.append(NativeBuild.fullPath("\(entry.path)"))
+            }
+        } catch {
+            return []
+        }
+
+        files.sort()
+        return files
+    }
+
+    /// Files grouped by the module each declares; one declaring none is a
+    /// unit of its own, by its name. The groups by name, each group's files
+    /// in the order given.
+    static fn byModule(_ files: String[>..]) -> (moduleName: String, files: String[>..])[>..] {
+        var groups: Dictionary<String, String[>..]> = [:]
+        var names: String[>..] = []
+        for file in files {
+            let tree = SourceFile(file, ParsedFile.parse(Library.source(file), AffectedScopes.parseOptions))
+            let name = UnitFacts.of(tree).moduleName ?? Path.withoutExtension(Path.fileName(file))
+            if var list = groups[name] {
+                list.append(file)
+                groups[name] = list
+            } else {
+                groups[name] = [file]
+                names.append(name)
+            }
+        }
+
+        names.sort()
+        return names.map { (moduleName: $0, files: groups[$0]!) }
+    }
+
+    /// A path relative to the root, with '/'; empty for the root itself.
+    static fn relative(_ root: String, _ path: String) -> String {
+        let full = NativeBuild.fullPath(path)
+        let base = NativeBuild.fullPath(root)
+        if full == base {
+            return ""
+        }
+
+        let relative = (Path.relative(full, to: base) ?? full).replacing("\\", with: "/")
+        return relative == "." ? "" : relative
+    }
+}

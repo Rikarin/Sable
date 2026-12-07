@@ -12,30 +12,38 @@ import Sable.Text
 
 /// What a unit declares and names of the program's modules, from which the
 /// units it depends on are found ('UnitGraph'): the modules its files
-/// declare, those they import by the names written, and the dotted names
-/// they write, any of which may start with a module's name.
+/// declare, those they import by the names written, the dotted names they
+/// write, any of which may start with a module's name, and the imports
+/// written with 'as', whose alias reaches the modules under the one
+/// imported ('S.Math').
 struct UnitFacts {
     let modules: Set<String>
     let imports: Set<String>
     let references: Set<String>
+    var aliased: Set<String> = Set<String>()
 
-    /// The module a file declares and those it imports, read from its first
-    /// lines.
-    static fn of(_ tree: SourceFile) -> (moduleName: String?, imports: String[>..]) {
+    /// The module a file declares, those it imports, and the imports it
+    /// gives an alias, read from its first lines.
+    static fn of(_ tree: SourceFile) -> (moduleName: String?, imports: String[>..], aliased: String[>..]) {
         guard let unit = CompilationUnitSyntax.cast(tree.root) else {
-            return (moduleName: none, imports: [])
+            return (moduleName: none, imports: [], aliased: [])
         }
 
         var imports: String[>..] = []
+        var aliased: String[>..] = []
         for importing in unit.imports {
-            imports.append(UnitFacts.name(importing.name.node))
+            let name = UnitFacts.name(importing.name.node)
+            imports.append(name)
+            if let given = importing.aliasName, !given.text.isEmpty {
+                aliased.append(name)
+            }
         }
 
         guard let declaration = unit.moduleName else {
-            return (moduleName: none, imports: imports)
+            return (moduleName: none, imports: imports, aliased: aliased)
         }
 
-        return (moduleName: UnitFacts.name(declaration.name.node), imports: imports)
+        return (moduleName: UnitFacts.name(declaration.name.node), imports: imports, aliased: aliased)
     }
 
     /// A name as written, its tokens' text run together.
@@ -65,54 +73,7 @@ struct UnitGraph {
     /// For each unit, the others it depends on, directly or not, in order;
     /// the first unit is the program's entry.
     static fn dependencies(_ units: UnitFacts[>..]) -> Int[>..][>..] {
-        var declaring: Dictionary<String, Int[>..]> = [:]
-        var moduleOrder: String[>..] = []
-        for i in 0..<units.count {
-            for moduleName in units[i].modules {
-                if var list = declaring[moduleName] {
-                    list.append(i)
-                    declaring[moduleName] = list
-                } else {
-                    declaring[moduleName] = [i]
-                    moduleOrder.append(moduleName)
-                }
-            }
-        }
-
-        var direct: Set<Int>[>..] = []
-        for i in 0..<units.count {
-            var found = Set<Int>()
-            for moduleName in units[i].modules {
-                UnitGraph.add(moduleName, declaring, &found)
-            }
-
-            // An import names a module, or the start of one's name: an alias
-            // of 'Sable' reaches 'Sable.Math' as 'S.Math'.
-            for importing in units[i].imports {
-                UnitGraph.add(importing, declaring, &found)
-                for moduleName in moduleOrder {
-                    if moduleName.hasPrefix(importing + ".") {
-                        UnitGraph.add(moduleName, declaring, &found)
-                    }
-                }
-            }
-
-            // A dotted name may start with a module's: each of its prefixes.
-            for reference in units[i].references {
-                let bytes = reference.utf8Bytes()
-                for at in 0..<bytes.count {
-                    if bytes[at] == 0x2E {
-                        UnitGraph.add(String.fromUtf8Lossy(bytes[0..<at]), declaring, &found)
-                    }
-                }
-
-                UnitGraph.add(reference, declaring, &found)
-            }
-
-            found.remove(i)
-            direct.append(found)
-        }
-
+        var direct = UnitGraph.direct(units)
         if units.count > 0 {
             for i in 1..<units.count {
                 direct[0].insert(i)
@@ -150,10 +111,75 @@ struct UnitGraph {
         return closure
     }
 
-    static fn add(_ moduleName: String, _ declaring: Dictionary<String, Int[>..]>, _ found: inout Set<Int>) {
+    /// For each unit, the units it depends on directly: those declaring a
+    /// module it declares, imports or names in full. With 'sees', only the
+    /// units 'sees(unit, other)' allows: a program's unit does not see
+    /// another program's.
+    static fn direct(_ units: UnitFacts[>..], _ sees: ((Int, Int) -> Bool)? = none) -> Set<Int>[>..] {
+        var declaring: Dictionary<String, Int[>..]> = [:]
+        var moduleOrder: String[>..] = []
+        for i in 0..<units.count {
+            for moduleName in units[i].modules {
+                if var list = declaring[moduleName] {
+                    list.append(i)
+                    declaring[moduleName] = list
+                } else {
+                    declaring[moduleName] = [i]
+                    moduleOrder.append(moduleName)
+                }
+            }
+        }
+
+        var direct: Set<Int>[>..] = []
+        for i in 0..<units.count {
+            var found = Set<Int>()
+            for moduleName in units[i].modules {
+                UnitGraph.add(moduleName, declaring, i, sees, &found)
+            }
+
+            // An import names a module, and that module alone: 'import App'
+            // does not bring 'App.Geo' in scope, and 'App.Geo.x' written in
+            // full is a reference, below. An alias reaches the modules under
+            // the one imported: 'import Sable as S' writes 'Sable.Math' as
+            // 'S.Math', which no reference shows.
+            for importing in units[i].imports {
+                UnitGraph.add(importing, declaring, i, sees, &found)
+                if !units[i].aliased.contains(importing) {
+                    continue
+                }
+
+                for moduleName in moduleOrder {
+                    if moduleName.hasPrefix(importing + ".") {
+                        UnitGraph.add(moduleName, declaring, i, sees, &found)
+                    }
+                }
+            }
+
+            // A dotted name may start with a module's: each of its prefixes.
+            for reference in units[i].references {
+                let bytes = reference.utf8Bytes()
+                for at in 0..<bytes.count {
+                    if bytes[at] == 0x2E {
+                        UnitGraph.add(String.fromUtf8Lossy(bytes[0..<at]), declaring, i, sees, &found)
+                    }
+                }
+
+                UnitGraph.add(reference, declaring, i, sees, &found)
+            }
+
+            found.remove(i)
+            direct.append(found)
+        }
+
+        return direct
+    }
+
+    static fn add(_ moduleName: String, _ declaring: Dictionary<String, Int[>..]>, _ unit: Int, _ sees: ((Int, Int) -> Bool)?, _ found: inout Set<Int>) {
         if let list = declaring[moduleName] {
-            for unit in list {
-                found.insert(unit)
+            for other in list {
+                if sees == none || sees(unit, other) {
+                    found.insert(other)
+                }
             }
         }
     }

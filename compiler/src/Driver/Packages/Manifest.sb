@@ -12,7 +12,9 @@ module Main
 import Compiler.CodeGen
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
+import Sable.Process
 import Sable.Text
 
 /// One thing wrong with a manifest: where, which key, and why.
@@ -44,7 +46,7 @@ final class PackageError {
     }
 
     static fn manifest(_ errors: ManifestError[>..]) -> PackageError =>
-        PackageError(errors.map { "error: \($0.description)" }.joined(separator: "\n"), errors: errors)
+        PackageError(errors.map { "error: \($0.description)" }.joined(separator: Platform.newline), errors: errors)
 
     static fn resolution(_ explanation: String) -> PackageError => PackageError(explanation, isResolution: true)
 
@@ -253,6 +255,36 @@ struct TargetSettings {
     let minimumOs: String?
 }
 
+/// '[tests]' (docs/05 §5.2.17): what 'sable test --affected' cannot see
+/// through imports. Each pattern is a FileGlob relative to the package, which
+/// may start with '../'. The C#'s TestSettings ('TestSettings' here is the
+/// runner's).
+struct ManifestTestSettings {
+    /// Files a change to which selects every test of the package: CI
+    /// scripts, data every test reads.
+    var inputs: String[>..] = []
+
+    /// Directories each of which is a test program of its own, built and run
+    /// apart ('sable test <directory>'); a trailing '/*' takes every
+    /// directory there.
+    var programs: String[>..] = []
+
+    /// For a test module (or a program, by its directory's name), the files
+    /// it reads as it runs: fixtures, test vectors.
+    var data: Dictionary<String, String[>..]> = [:]
+
+    /// Why 'pattern' is not one; none when it is. It may go up out of the
+    /// package first, as '../tests/lib/*'.
+    static fn problem(_ pattern: String) -> String? {
+        var rest = pattern
+        while rest.hasPrefix("../") {
+            rest = String(rest.dropFirst(3))
+        }
+
+        return rest.isEmpty ? "a pattern names files, not only the directories above the package" : FileGlob.problem(rest)
+    }
+}
+
 /// '[build]': a build script and what it may touch (docs/05 §5.6).
 struct BuildSpec {
     let script: String
@@ -340,6 +372,9 @@ final class Manifest {
 
     /// '[generators] inputs' (docs/08 §8.3).
     var generatorInputs: String[>..] = []
+
+    /// '[tests]': what 'sable test --affected' cannot see through imports.
+    var tests: ManifestTestSettings = ManifestTestSettings()
 
     /// '[modules]': each module of a package of many and its tier.
     var modules: (name: String, tier: String)[>..] = []
@@ -458,6 +493,7 @@ final class Manifest {
         made.registryPath = registryPath
         made.lints = lints
         made.generatorInputs = generatorInputs
+        made.tests = tests
         made.modules = modules
         made.targets = targets
         made.platforms = platforms
@@ -573,7 +609,7 @@ final class ManifestReader {
     }
 
     fn read(_ root: TomlValue) throws(PackageError) -> Manifest {
-        let known = ["package", "lib", "bin", "dependencies", "dev-dependencies", "build-dependencies", "tools", "features", "profile", "workspace", "targets", "build", "registry", "lints", "generators", "modules", "platforms"]
+        let known = ["package", "lib", "bin", "dependencies", "dev-dependencies", "build-dependencies", "tools", "features", "profile", "workspace", "targets", "build", "registry", "lints", "generators", "tests", "modules", "platforms"]
         for key in root.keys {
             if known.contains(key) {
                 continue
@@ -760,6 +796,11 @@ final class ManifestReader {
             generatorInputs = strings(g, "inputs", "generators.inputs") ?? []
         }
 
+        var tests = ManifestTestSettings()
+        if let testTable = table(root, "tests", "tests") {
+            tests = readTests(testTable)
+        }
+
         var modules: (name: String, tier: String)[>..] = []
         if let m = table(root, "modules", "modules") {
             for key in m.keys {
@@ -817,6 +858,7 @@ final class ManifestReader {
         manifest.registryPath = registry
         manifest.lints = lints
         manifest.generatorInputs = generatorInputs
+        manifest.tests = tests
         manifest.modules = modules
         manifest.warnings = warnings
         manifest.inheritsFromWorkspace = inherits
@@ -858,6 +900,36 @@ final class ManifestReader {
         }
 
         return resolved
+    }
+
+    /// '[tests]': its inputs, programs and each module's data, every
+    /// pattern checked.
+    fn readTests(_ testTable: TomlValue) -> ManifestTestSettings {
+        warnUnknown(testTable, "tests", ["inputs", "programs", "data"])
+        var data: Dictionary<String, String[>..]> = [:]
+        if let modules = table(testTable, "data", "tests.data") {
+            for moduleName in modules.keys {
+                data[moduleName] = patterns(modules, moduleName, "tests.data.\(moduleName)")
+            }
+        }
+
+        var settings = ManifestTestSettings()
+        settings.inputs = patterns(testTable, "inputs", "tests.inputs")
+        settings.programs = patterns(testTable, "programs", "tests.programs")
+        settings.data = data
+        return settings
+    }
+
+    /// The patterns under 'key', each one checked.
+    fn patterns(_ owner: TomlValue, _ key: String, _ path: String) -> String[>..] {
+        let found = strings(owner, key, path) ?? []
+        for pattern in found {
+            if let problem = ManifestTestSettings.problem(pattern) {
+                error(owner, key, path, "'\(pattern)': \(problem)")
+            }
+        }
+
+        return found
     }
 
     fn table(_ parent: TomlValue, _ key: String, _ path: String) -> TomlValue? {
@@ -1522,8 +1594,9 @@ final class ManifestReader {
     }
 }
 
-/// src/Sable.Driver/Packages/GitSource.cs, what a manifest needs of it:
-/// whether text is a git repository's URL.
+/// src/Sable.Driver/Packages/GitSource.cs, what a manifest and 'sable test
+/// --affected' need of it: whether text is a git repository's URL, and git
+/// run without a prompt.
 ///
 /// TODO(#496): not ported: fetching and checking out git dependencies
 /// (GitSource, GitCheckout); a git dependency is refused when the graph is
@@ -1532,4 +1605,32 @@ struct GitSource {
     static var urlPattern: Regex => try! Regex(#"^((https?|ssh|git|file)://\S+|[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:\S+)$"#)
 
     static fn isUrl(_ text: String) -> Bool => GitSource.urlPattern.isMatch(text)
+
+    /// Runs git (in 'directory', if given) without a prompt: its exit code,
+    /// its output trimmed, and its errors. Throws when there is no git to
+    /// run.
+    static fn run(_ directory: String?, _ arguments: String[>..]) throws(PackageError) -> (code: Int, output: String, error: String) {
+        var all: String[>..] = []
+        if let given = directory {
+            all.append("-C")
+            all.append(given)
+        }
+
+        all.append(contentsOf: arguments)
+        let passed = all
+        do {
+            // Never wait on a prompt for credentials nobody will type.
+            let completed = try Thread.blockOn {
+                try await Command("git").arguments(passed).environment("GIT_TERMINAL_PROMPT", "0").environment("GCM_INTERACTIVE", "never").output()
+            }
+
+            return (code: completed.status.shellStatus, output: completed.output.trimmed(), error: completed.errors)
+        } catch {
+            if case .NotFound(let program) = error, program == "git" {
+                throw PackageError("this needs git, and there is no 'git' on PATH")
+            }
+
+            throw PackageError("could not start git: \(error)")
+        }
+    }
 }

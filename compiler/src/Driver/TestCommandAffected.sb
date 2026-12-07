@@ -1,0 +1,515 @@
+module Main
+
+// src/Sable.Driver/Commands/TestCommand.Affected.cs: 'sable test --affected
+// <base>', the tests a change can reach (AffectedTests), listed or run.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+
+/// What one run of the selection builds: a package's harness, filtered, or a
+/// directory of files.
+struct AffectedRun {
+    let label: String
+    let arguments: String[>..]
+}
+
+extension TestCommand {
+    /// The longest file filter a harness is given: Windows starts no process
+    /// whose command line is past 32,767 characters, and the harness's path,
+    /// the user's filter and options share it.
+    static var affectedFilterBudget: Int => 8192
+
+    /// The arguments with an '--affected' run's '--json' taken out where it
+    /// asks for the selection as JSON: bare, or '-' beside '--list'. A
+    /// '--json' with a path is the results'. Whether it was taken out.
+    static fn affectedListing(_ arguments: String[>..]) -> (arguments: String[>..], json: Bool) {
+        var end = arguments.count
+        for i in 0..<arguments.count {
+            if arguments[i] == "--" {
+                end = i
+                break
+            }
+        }
+
+        var own: String[>..] = []
+        for k in 0..<end {
+            own.append(arguments[k])
+        }
+
+        if !own.contains("--affected") || !own.contains("--list") {
+            return (arguments: arguments, json: false)
+        }
+
+        var json = false
+        var kept: String[>..] = []
+        var i = 0
+        while i < own.count {
+            if own[i] == "--json" && (i + 1 == own.count || own[i + 1] == "-" || own[i + 1].hasPrefix("-")) {
+                json = true
+                if i + 1 < own.count && own[i + 1] == "-" {
+                    i += 1
+                }
+            } else {
+                kept.append(own[i])
+            }
+
+            i += 1
+        }
+
+        for k in end..<arguments.count {
+            kept.append(arguments[k])
+        }
+
+        return (arguments: kept, json: json)
+    }
+
+    /// The runner's own options taken out of the arguments, as
+    /// TestCommand.Run takes them before it looks for '--affected': those
+    /// options, the rest, and the exit code of a usage it refuses, having
+    /// said why. Only 'reporting' says anything: without it, a usage
+    /// refused ends the rest where it is, and nothing is checked.
+    static fn runnerOptions(_ arguments: String[>..], reporting: Bool) -> (runner: String[>..], rest: String[>..], refused: Int?) {
+        var runner: String[>..] = []
+        var rest: String[>..] = []
+        var i = 0
+        while i < arguments.count {
+            let argument = arguments[i]
+            let hasValue = i + 1 < arguments.count
+            if (argument == "-j" || argument == "--jobs" || argument == "--max-parallel") && hasValue, let jobs = arguments[i + 1].toInt(), jobs > 0 {
+                runner.append(argument)
+                runner.append(arguments[i + 1])
+                i += 1
+            } else if argument == "--timeout" && hasValue, let seconds = try? F64.parse(arguments[i + 1]), seconds > 0 {
+                runner.append(argument)
+                runner.append(arguments[i + 1])
+                i += 1
+            } else if argument == "--coverage" {
+                runner.append(argument)
+            } else if argument == "--cover" && hasValue {
+                if reporting && TestCommand.libraryFiles(arguments[i + 1]) == none {
+                    return (runner: runner, rest: rest, refused: 2)
+                }
+
+                runner.append(argument)
+                runner.append(arguments[i + 1])
+                i += 1
+            } else if (argument == "--lcov" || argument == "--cobertura" || argument == "--attachments") && hasValue {
+                runner.append(argument)
+                runner.append(arguments[i + 1])
+                i += 1
+            } else if (argument == "--json" || argument == "--junit" || argument == "--trx") && hasValue {
+                // TODO(#496): the results' reports (TestReport.cs) are not ported.
+                return (runner: runner, rest: rest, refused: reporting ? BuildCommand.unported(argument) : 1)
+            } else if argument == "-j" || argument == "--jobs" || argument == "--max-parallel" || argument == "--timeout" || argument == "--cover" || argument == "--lcov" || argument == "--cobertura" || argument == "--attachments" || argument == "--junit" || argument == "--trx" || argument == "--json" {
+                return (runner: runner, rest: rest, refused: reporting ? TestCommand.badUsage() : 2)
+            } else if argument == "--" {
+                while i < arguments.count {
+                    rest.append(arguments[i])
+                    i += 1
+                }
+
+                break
+            } else {
+                rest.append(argument)
+            }
+
+            i += 1
+        }
+
+        return (runner: runner, rest: rest, refused: none)
+    }
+
+    /// Whether the arguments ask for '--affected': before any '--' (after
+    /// it, the harness's own).
+    static fn asksAffected(_ arguments: String[>..]) -> Bool {
+        for argument in arguments {
+            if argument == "--" {
+                return false
+            }
+
+            if argument == "--affected" {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// 'sable test --affected <base> ...': the runner's options taken out,
+    /// then the selection listed or run, each run with them.
+    static fn affected(_ arguments: String[>..], json: Bool) -> Int {
+        let (runner, rest, refused) = TestCommand.runnerOptions(arguments, reporting: true)
+        if let code = refused {
+            return code
+        }
+
+        var since: String? = none
+        var packageName: String? = none
+        var filter: String? = none
+        var list = false
+        var doc = false
+        var passed: String[>..] = []
+        var i = 0
+        while i < rest.count {
+            let argument = rest[i]
+            if argument == "--" {
+                while i < rest.count {
+                    passed.append(rest[i])
+                    i += 1
+                }
+
+                break
+            }
+
+            if (argument == "--affected" || argument == "-p" || argument == "--package" || argument == "--filter") && i + 1 >= rest.count {
+                return TestCommand.badUsage()
+            }
+
+            if argument == "--affected" {
+                i += 1
+                since = rest[i]
+            } else if argument == "-p" || argument == "--package" {
+                i += 1
+                packageName = rest[i]
+            } else if argument == "--filter" {
+                i += 1
+                filter = rest[i]
+            } else if argument == "--list" {
+                list = true
+            } else if argument == "--doc" {
+                doc = true
+            } else if argument.hasSuffix(".sb") || Directory.exists(argument) {
+                var errors = StandardError()
+                errors.write("sable: --affected selects from the package's tests, not from files named ('\(argument)')\(Platform.newline)")
+                return 2
+            } else {
+                passed.append(argument)
+                // An option's value goes with it.
+                if let option = TestCommand.harnessOptions.first(where: { $0.0 == argument }), option.1 && i + 1 < rest.count {
+                    i += 1
+                    passed.append(rest[i])
+                }
+            }
+
+            i += 1
+        }
+
+        if json && !list {
+            return TestCommand.badUsage()
+        }
+
+        let base = since!
+        var selection: AffectedSelection
+        var every: AffectedSelection
+        var members: LocalPackage[>..]
+        var changes: AffectedChange[>..]
+        var root: String
+        do {
+            let workspace = try Workspace.load(NativeBuild.fullPath("."))
+            members = try PackageBuilder.selected(workspace, packageName)
+            guard let found = try AffectedScopes.root(workspace.root) else {
+                var errors = StandardError()
+                errors.write("sable: --affected compares with git, and \(workspace.root) is not in a git repository\(Platform.newline)")
+                return 1
+            }
+
+            root = found
+            let (changed, problem) = try AffectedScopes.changes(root, base)
+            changes = changed ?? []
+            // Every member is in the graph, for one to reach another's tests;
+            // the members tested are those selected.
+            let scope = AffectedScopes.of(root, workspace.root, workspace.members)
+            var why: String? = none
+            if let said = problem {
+                why = "\(said); every test is selected"
+            }
+
+            selection = AffectedTests.select(scope, changes, why)
+            every = selection.everything == none ? AffectedTests.select(scope, [], "every test") : selection
+        } catch {
+            return PackageCommand.report(error)
+        }
+
+        var names = Set<String>()
+        for member in members {
+            names.insert(member.name)
+        }
+
+        let tests = selection.tests(doc).filter { names.contains($0.unit.packageName) }
+        if list {
+            if json {
+                TestCommand.writeAffectedJson(base, changes, selection, tests, doc)
+            } else {
+                TestCommand.writeAffected(base, changes, selection, tests, doc, briefly: false)
+            }
+
+            return 0
+        }
+
+        var runs: AffectedRun[>..] = []
+        do {
+            runs = try TestCommand.affectedRuns(root, members, every.tests(doc), tests, doc, filter, passed, TestCommand.affectedFilterBudget)
+        } catch {
+            return PackageCommand.report(error)
+        }
+
+        TestCommand.writeAffected(base, changes, selection, tests, doc, briefly: true)
+        if runs.isEmpty {
+            return 0
+        }
+
+        var code = 0
+        var said = StandardOutput()
+        for run in runs {
+            said.write("\(Platform.newline)\(run.label):\(Platform.newline)")
+            var arguments = runner
+            arguments.append(contentsOf: run.arguments)
+            let ran = TestCommand.run(arguments)
+            if ran > code {
+                code = ran
+            }
+        }
+
+        return code
+    }
+
+    /// The runs that test the selection: each member's harness, filtered to
+    /// the files of its selected units; each program's directory; each
+    /// module of a package of many, by its directory. A harness whose units
+    /// are all selected runs with no file filter. Otherwise the filter names
+    /// the selected files or, where shorter, excludes those not selected;
+    /// where even that is past 'budget' characters, the harness runs every
+    /// test: more than was selected, never fewer, and a command line Windows
+    /// starts. 'all' is every test unit of the scope; 'tests', those
+    /// selected.
+    static fn affectedRuns(_ root: String, _ members: LocalPackage[>..], _ all: AffectedEntry[>..], _ tests: AffectedEntry[>..], _ doc: Bool, _ filter: String?, _ passed: String[>..], _ budget: Int) throws(PackageError) -> AffectedRun[>..] {
+        var runs: AffectedRun[>..] = []
+        for member in members {
+            let own = tests.filter { $0.unit.packageName == member.name }
+            let selected = own.filter { $0.unit.directory == none }.map { $0.unit }
+            if !selected.isEmpty {
+                // A unit is known by its name within its package.
+                var chosen = Set<String>()
+                for unit in selected {
+                    chosen.insert(unit.name)
+                }
+
+                let unselected = all.filter { $0.unit.packageName == member.name && $0.unit.directory == none && !chosen.contains($0.unit.name) }.map { $0.unit }
+                // A test's file is named from the workspace's root, as the
+                // harness's files are: matched whole, by a pattern.
+                let workspaceRoot = AffectedScopes.relative(root, try Workspace.load(member.directory).root)
+                var files: String? = none
+                var label = "\(member.name): \(selected.count) selected"
+                if !unselected.isEmpty {
+                    let named = TestCommand.affectedTerms(workspaceRoot, selected)
+                    let excluded = "!(\(TestCommand.affectedTerms(workspaceRoot, unselected)))"
+                    let shorter = TestCommand.utf16Length(excluded) < TestCommand.utf16Length(named) ? excluded : named
+                    if TestCommand.utf16Length(shorter) > budget {
+                        files = none
+                        label += ", every test run: the filter would be too long for a command line"
+                    } else {
+                        files = shorter
+                    }
+                }
+
+                var arguments: String[>..] = doc ? ["--doc"] : []
+                arguments.append(contentsOf: ["-p", member.name])
+                arguments.append(contentsOf: TestCommand.affectedFilter(files, filter))
+                arguments.append(contentsOf: passed)
+                runs.append(AffectedRun(label: label, arguments: arguments))
+            }
+
+            for entry in own {
+                guard let unitDirectory = entry.unit.directory else {
+                    continue
+                }
+
+                let full = NativeBuild.fullPath(Path.join(root, unitDirectory))
+                let here = NativeBuild.fullPath(".")
+                let directory = full == here ? "." : (Path.relative(full, to: here) ?? full)
+                let withDoc = entry.unit.kind == .Library && doc
+                var arguments: String[>..] = withDoc ? ["--doc"] : []
+                arguments.append(directory)
+                arguments.append(contentsOf: TestCommand.affectedFilter(none, filter))
+                arguments.append(contentsOf: passed)
+                runs.append(AffectedRun(label: "\(entry.unit.name)\(withDoc ? " (with its doc examples)" : "")", arguments: arguments))
+            }
+        }
+
+        return runs
+    }
+
+    /// The '--filter' of a run: the files chosen, the one given, or both.
+    static fn affectedFilter(_ chosen: String?, _ own: String?) -> String[>..] {
+        if let files = chosen {
+            if let given = own {
+                return ["--filter", "(\(given)) & (\(files))"]
+            }
+
+            return ["--filter", files]
+        }
+
+        if let given = own {
+            return ["--filter", given]
+        }
+
+        return []
+    }
+
+    /// The units' files as 'file:' terms, one of which matches.
+    static fn affectedTerms(_ workspaceRoot: String, _ units: AffectedUnit[>..]) -> String {
+        var terms: String[>..] = []
+        for unit in units {
+            for file in unit.files {
+                terms.append("file:\"\(AffectedTests.relative(workspaceRoot, file))*\"")
+            }
+        }
+
+        return terms.joined(separator: " | ")
+    }
+
+    /// How long a string is in UTF-16 units, as .NET counts it.
+    static fn utf16Length(_ text: String) -> Int {
+        var length = 0
+        for _ in text.utf16 {
+            length += 1
+        }
+
+        return length
+    }
+
+    static fn describe(_ entry: AffectedEntry, _ doc: Bool) -> String {
+        let unit = entry.unit
+        if unit.kind == .Program {
+            return "program"
+        }
+
+        if unit.kind == .Tests {
+            return "test module"
+        }
+
+        if unit.hasTests && doc && unit.hasExamples {
+            return "tests, doc examples"
+        }
+
+        return unit.hasTests ? "tests" : "doc examples"
+    }
+
+    /// The selection, a line a test with the changed file that reached it,
+    /// and what was not run or not mapped.
+    static fn writeAffected(_ since: String, _ changes: AffectedChange[>..], _ selection: AffectedSelection, _ tests: AffectedEntry[>..], _ doc: Bool, briefly: Bool) {
+        var said = StandardOutput()
+        let newline = Platform.newline
+        said.write("affected since \(since): \(changes.count) changed file\(changes.count == 1 ? "" : "s"), \(tests.count) test unit\(tests.count == 1 ? "" : "s") selected\(newline)")
+        if let why = selection.everything {
+            said.write("  every test: \(why)\(newline)")
+        }
+
+        if tests.isEmpty {
+            said.write("  nothing to test: no test depends on what changed\(newline)")
+        }
+
+        if !briefly || selection.everything == none {
+            var width = 0
+            for entry in tests {
+                if TestCommand.utf16Length(entry.unit.name) > width {
+                    width = TestCommand.utf16Length(entry.unit.name)
+                }
+            }
+
+            for entry in tests {
+                let on = entry.platforms.isEmpty ? "" : " [\(entry.platforms.joined(separator: ", "))]"
+                var name = entry.unit.name
+                for _ in TestCommand.utf16Length(name)..<width {
+                    name += " "
+                }
+
+                said.write("  \(name)  \(TestCommand.describe(entry, doc))\(on)  <- \(selection.everything == none ? entry.reason : "every test")\(newline)")
+            }
+        }
+
+        if !selection.unmapped.isEmpty {
+            said.write("unmapped (declare them in [tests] inputs or data, or they reach no test):\(newline)")
+            for line in selection.unmapped {
+                said.write("  \(line)\(newline)")
+            }
+        }
+    }
+
+    /// The selection as one JSON object, for CI to build its jobs from: the
+    /// tests, each with its kind, directory, package, the changed file that
+    /// reached it and the systems it is for; the systems the whole needs;
+    /// the changed files and those mapped to nothing.
+    static fn writeAffectedJson(_ since: String, _ changes: AffectedChange[>..], _ selection: AffectedSelection, _ tests: AffectedEntry[>..], _ doc: Bool) {
+        let json = JsonText(relaxed: true)
+        json.startObject()
+        json.string("base", since)
+        if let why = selection.everything {
+            json.string("everything", why)
+        } else {
+            json.null("everything")
+        }
+
+        json.number("count", tests.count)
+        json.startArray("platforms")
+        // None but those named, when every test is for some systems alone.
+        if !tests.isEmpty && !tests.contains(where: { $0.platforms.isEmpty }) {
+            var platforms = SortedSet<String>()
+            for entry in tests {
+                for platform in entry.platforms {
+                    platforms.insert(platform)
+                }
+            }
+
+            for platform in platforms {
+                json.stringValue(platform)
+            }
+        } else if !tests.isEmpty {
+            json.stringValue("all")
+        }
+
+        json.endArray()
+        json.startArray("tests")
+        for entry in tests {
+            let unit = entry.unit
+            json.startObject()
+            json.string("name", unit.name)
+            json.string("package", unit.packageName)
+            json.string("kind", unit.kind == .Program ? "program" : unit.kind == .Tests ? "tests" : "library")
+            if let directory = unit.directory {
+                json.string("directory", directory)
+            } else {
+                json.null("directory")
+            }
+
+            json.boolean("tests", unit.kind != .Library || unit.hasTests)
+            json.boolean("docExamples", doc && unit.kind == .Library && unit.hasExamples)
+            json.string("reason", entry.reason)
+            json.startArray("platforms")
+            for platform in entry.platforms {
+                json.stringValue(platform)
+            }
+
+            json.endArray()
+            json.endObject()
+        }
+
+        json.endArray()
+        json.startArray("changed")
+        for change in changes {
+            json.stringValue(change.path)
+        }
+
+        json.endArray()
+        json.startArray("unmapped")
+        for line in selection.unmapped {
+            json.stringValue(line)
+        }
+
+        json.endArray()
+        json.endObject()
+        var output = StandardOutput()
+        output.write(json.text.build() + "\n")
+    }
+}

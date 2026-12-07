@@ -1,0 +1,515 @@
+module Main
+
+// src/Sable.Driver/Build/AffectedTests.cs: 'sable test --affected <base>'
+// (docs/05 §5.2.17), the tests a change since 'base' can reach. The changed
+// files map to units; the units that depend on those, directly or through
+// others, are affected, by the whole of what they depend on, not its
+// interface; and the tests of the affected units are selected. A global
+// input selects every unit; a changed file under a package that maps to
+// nothing is said to be unmapped, never passed over in silence.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What a unit of 'AffectedTests' is.
+enum AffectedKind {
+    /// A module of a package's library (or of the standard library, in its
+    /// own repository).
+    Library
+
+    /// A test module: the files under a package's 'tests/' declaring one
+    /// module, built into its harness.
+    Tests
+
+    /// A test program of its own, a directory built and run apart ('[tests]
+    /// programs').
+    Program
+
+    /// An executable of a package, which its tests may run.
+    Executable
+}
+
+/// Patterns (FileGlob, which may start with '../') relative to a directory,
+/// itself relative to the repository's root.
+struct PathPatterns {
+    let directory: String
+    let patterns: String[>..]
+
+    static var nothing: PathPatterns => PathPatterns(directory: "", patterns: [])
+
+    /// Whether one of the patterns matches 'path', a file relative to the
+    /// root with '/'.
+    fn matches(_ path: String) -> Bool => !patterns.isEmpty && FileGlob.matchesAny(patterns, AffectedTests.relative(directory, path))
+}
+
+/// A unit 'sable test --affected' selects or passes over: its name (the
+/// module's; a program's directory), its package, its source files
+/// (relative to the root with '/'), a directory every file under which is
+/// the unit's (a program's, a module's of a package of many) or none, what
+/// it declares, imports and names, whether it declares '@test' functions or
+/// '@suite's, whether its doc comments hold '```sable' examples, and the
+/// files it reads as it runs ('[tests.data]').
+final class AffectedUnit {
+    let name: String
+    let packageName: String
+    let kind: AffectedKind
+    let files: String[>..]
+    let directory: String?
+    let facts: UnitFacts
+    let hasTests: Bool
+    let hasExamples: Bool
+    let data: PathPatterns
+
+    init(_ name: String, _ packageName: String, _ kind: AffectedKind, _ files: String[>..], _ directory: String?, _ facts: UnitFacts, _ hasTests: Bool, _ hasExamples: Bool, _ data: PathPatterns) {
+        self.name = name
+        self.packageName = packageName
+        self.kind = kind
+        self.files = files
+        self.directory = directory
+        self.facts = facts
+        self.hasTests = hasTests
+        self.hasExamples = hasExamples
+        self.data = data
+    }
+}
+
+/// What the selection is made from: every unit of the packages; each
+/// package's global inputs (its manifest, the lock file, the toolchain's
+/// pin, and its '[tests] inputs'); and each package's directory, relative
+/// to the root, under which a changed file that maps to nothing is
+/// unmapped.
+struct AffectedScope {
+    let units: AffectedUnit[>..]
+    let inputs: PathPatterns[>..]
+    let packages: String[>..]
+}
+
+/// A file changed since the base, the systems it is built for (none: every
+/// one), and, for a source file now gone, the module it declared.
+struct AffectedChange {
+    let path: String
+    var platforms: String[>..] = []
+    var goneModule: String? = none
+    var gone: Bool = false
+}
+
+/// A unit selected, the first changed file (in order) that reached it, and
+/// the systems it is selected on (none: every one).
+struct AffectedEntry {
+    let unit: AffectedUnit
+    let reason: String
+    let platforms: String[>..]
+}
+
+/// What a change selects: the units it reaches, in the scope's order; the
+/// changed files under a package that map to no unit and no declared input,
+/// each with why; and why every unit is selected, when it is (a global
+/// input changed, there is no merge base).
+struct AffectedSelection {
+    let units: AffectedEntry[>..]
+    let unmapped: String[>..]
+    let everything: String?
+
+    /// The selected units that are tests to run: test modules and programs,
+    /// and library modules declaring tests; with 'doc', those with doc
+    /// examples too.
+    fn tests(_ doc: Bool) -> AffectedEntry[>..] {
+        return units.filter { e in
+            e.unit.kind == .Tests || e.unit.kind == .Program || (e.unit.kind == .Library && (e.unit.hasTests || (doc && e.unit.hasExamples)))
+        }
+    }
+}
+
+struct AffectedTests {
+    /// The units 'changes' reach in 'scope'; every unit, with 'everything'
+    /// as why, when that is given.
+    static fn select(_ scope: AffectedScope, _ changes: AffectedChange[>..], _ given: String? = none) -> AffectedSelection {
+        let units = scope.units
+        var everything = given
+        if everything == none {
+            for change in changes {
+                if scope.inputs.contains(where: { $0.matches(change.path) }) {
+                    everything = "\(change.path) is an input of every test"
+                    break
+                }
+            }
+        }
+
+        if let why = everything {
+            return AffectedSelection(units: units.map { AffectedEntry(unit: $0, reason: why, platforms: []) }, unmapped: [], everything: why)
+        }
+
+        // Which units depend on which: a library module is seen by every
+        // unit; a test module, by its package's others; a program's files,
+        // by its own alone.
+        let direct = UnitGraph.direct(units.map { $0.facts }, { unit, other in AffectedTests.sees(units[unit], units[other]) })
+        var dependents: Int[>..][>..] = []
+        for _ in 0..<units.count {
+            dependents.append([])
+        }
+
+        for i in 0..<units.count {
+            for dependency in direct[i] {
+                dependents[dependency].append(i)
+            }
+        }
+
+        var byFile: Dictionary<String, Int[>..]> = [:]
+        for i in 0..<units.count {
+            for file in units[i].files {
+                var list = byFile[file] ?? []
+                list.append(i)
+                byFile[file] = list
+            }
+        }
+
+        var reasons: String?[>..] = []
+        var platforms: SortedSet<String>?[>..] = []
+        for _ in 0..<units.count {
+            reasons.append(none)
+            platforms.append(none)
+        }
+
+        var unmapped: String[>..] = []
+        for change in changes {
+            let (touched, why) = AffectedTests.touched(scope, change, byFile)
+            guard let reached = touched else {
+                return AffectedTests.select(scope, changes, why)
+            }
+
+            if reached.isEmpty {
+                if let said = why {
+                    unmapped.append(said)
+                }
+
+                continue
+            }
+
+            // The units touched, and every unit depending on one of them.
+            var seen = Set<Int>()
+            let pending = Deque<Int>()
+            for unit in reached {
+                pending.append(unit)
+            }
+
+            while let next = pending.removeFirst() {
+                if seen.contains(next) {
+                    continue
+                }
+
+                seen.insert(next)
+                if reasons[next] == none {
+                    reasons[next] = change.path
+                }
+
+                // Already on every system, or now so.
+                if let known = platforms[next] {
+                    if !known.isEmpty {
+                        if change.platforms.isEmpty {
+                            platforms[next] = SortedSet<String>()
+                        } else {
+                            var more = SortedSet<String>()
+                            for platform in known {
+                                more.insert(platform)
+                            }
+
+                            for platform in change.platforms {
+                                more.insert(platform)
+                            }
+
+                            platforms[next] = more
+                        }
+                    }
+                } else {
+                    var first = SortedSet<String>()
+                    for platform in change.platforms {
+                        first.insert(platform)
+                    }
+
+                    platforms[next] = first
+                }
+
+                for dependent in dependents[next] {
+                    pending.append(dependent)
+                }
+
+                // An executable is what its package's tests may run.
+                if units[next].kind == .Executable {
+                    for i in 0..<units.count {
+                        if units[i].packageName == units[next].packageName && units[i].kind == .Tests {
+                            pending.append(i)
+                        }
+                    }
+                }
+            }
+        }
+
+        var selected: AffectedEntry[>..] = []
+        for i in 0..<units.count {
+            if let reason = reasons[i] {
+                var on: String[>..] = []
+                if let known = platforms[i] {
+                    for platform in known {
+                        on.append(platform)
+                    }
+                }
+
+                selected.append(AffectedEntry(unit: units[i], reason: reason, platforms: on))
+            }
+        }
+
+        return AffectedSelection(units: selected, unmapped: unmapped, everything: none)
+    }
+
+    /// The units a changed file belongs to; none, with why when it is under
+    /// a package, for a file nothing claims; none at all ('touched' none),
+    /// with why, when it could be any unit's.
+    static fn touched(_ scope: AffectedScope, _ change: AffectedChange, _ files: Dictionary<String, Int[>..]>) -> (touched: Int[>..]?, why: String?) {
+        let all = scope.units
+        let path = change.path
+        var found = Set<Int>()
+        for unit in files[path] ?? [] {
+            found.insert(unit)
+        }
+
+        for i in 0..<all.count {
+            var under = false
+            if let directory = all[i].directory {
+                under = AffectedTests.under(path, directory)
+            }
+
+            if under || all[i].data.matches(path) {
+                found.insert(i)
+            }
+        }
+
+        if !found.isEmpty {
+            return (touched: AffectedTests.ordered(found), why: none)
+        }
+
+        // The deepest package the file is under, the first of those as deep.
+        var owner: String? = none
+        for candidate in scope.packages {
+            if AffectedTests.under(path, candidate) && (owner == none || candidate.count > owner.count) {
+                owner = candidate
+            }
+        }
+
+        if owner == none {
+            return (touched: [], why: none)
+        }
+
+        // A deleted source file: what declares or uses its module is
+        // touched; with its module not known, the units of the files beside
+        // it.
+        if let gone = change.goneModule {
+            for i in 0..<all.count {
+                let facts = all[i].facts
+                if facts.modules.contains(gone) || facts.imports.contains(gone) || facts.references.contains(where: { $0 == gone || $0.hasPrefix(gone + ".") }) {
+                    found.insert(i)
+                }
+            }
+
+            return (touched: AffectedTests.ordered(found), why: none)
+        }
+
+        if change.gone && path.hasSuffix(".sb") {
+            let beside = AffectedTests.parent(path)
+            for i in 0..<all.count {
+                if all[i].files.contains(where: { AffectedTests.parent($0) == beside }) {
+                    found.insert(i)
+                }
+            }
+
+            if !found.isEmpty {
+                return (touched: AffectedTests.ordered(found), why: none)
+            }
+
+            return (touched: none, why: "\(path) is gone, and no unit is left beside it to say what it was")
+        }
+
+        // A file still there that no unit has (a bench, a script, a
+        // document) is unmapped, a source file too.
+        return (touched: [], why: "\(path): no unit has it, and no [tests] inputs or data name it")
+    }
+
+    static fn ordered(_ found: Set<Int>) -> Int[>..] {
+        var list: Int[>..] = []
+        for unit in found {
+            list.append(unit)
+        }
+
+        list.sort()
+        return list
+    }
+
+    static fn sees(_ unit: AffectedUnit, _ other: AffectedUnit) -> Bool {
+        return other.kind == .Library
+            || (other.kind == .Tests && unit.kind == .Tests && other.packageName == unit.packageName)
+            || (other.kind == .Program && unit.kind == .Program && other.directory == unit.directory)
+    }
+
+    static fn under(_ path: String, _ directory: String) -> Bool => directory.isEmpty || path.hasPrefix(directory + "/")
+
+    static fn parent(_ path: String) -> String {
+        let parts = SemVersion.splitAll(path, '/')
+        return parts.count == 1 ? "" : parts.prefix(parts.count - 1).joined(separator: "/")
+    }
+
+    /// 'path' relative to 'directory', both relative to the root, with '/':
+    /// '../tests/lib/x.sb' from 'lib'.
+    static fn relative(_ directory: String, _ path: String) -> String {
+        if directory.isEmpty {
+            return path
+        }
+
+        let from = SemVersion.splitAll(directory, '/')
+        let to = SemVersion.splitAll(path, '/')
+        var common = 0
+        while common < from.count && common < to.count - 1 && from[common] == to[common] {
+            common += 1
+        }
+
+        var parts: String[>..] = []
+        for _ in 0..<(from.count - common) {
+            parts.append("..")
+        }
+
+        for i in common..<to.count {
+            parts.append(to[i])
+        }
+
+        return parts.joined(separator: "/")
+    }
+
+    /// A unit's facts and what it holds, from its files' text: the modules
+    /// declared and imported, the dotted names written (any of which may
+    /// start with a module's), and whether it declares tests or has doc
+    /// examples.
+    static fn read(_ trees: (tree: SourceFile, text: String)[>..], _ modules: String[>..]) -> (facts: UnitFacts, hasTests: Bool, hasExamples: Bool) {
+        var declared = Set<String>()
+        for moduleName in modules {
+            declared.insert(moduleName)
+        }
+
+        var imports = Set<String>()
+        var aliased = Set<String>()
+        var references = Set<String>()
+        var tests = false
+        var examples = false
+        for (tree, text) in trees {
+            let (moduleName, imported, aliases) = UnitFacts.of(tree)
+            if let name = moduleName {
+                declared.insert(name)
+            }
+
+            for name in imported {
+                imports.insert(name)
+            }
+
+            for name in aliases {
+                aliased.insert(name)
+            }
+
+            if text.contains("```sable") {
+                examples = true
+            }
+
+            var tokens: SyntaxToken[>..] = []
+            for token in tree.root.descendantTokens() {
+                tokens.append(token)
+            }
+
+            let identifier = SableKind.IdentifierToken.raw
+            let dot = SableKind.DotToken.raw
+            for i in 0..<tokens.count {
+                if tokens[i].kind == SableKind.AtToken.raw && i + 1 < tokens.count && (tokens[i + 1].text == "test" || tokens[i + 1].text == "suite") {
+                    tests = true
+                }
+
+                // 'A.B.c': each name written with dots, whole.
+                if tokens[i].kind != identifier || (i > 0 && tokens[i - 1].kind == dot) {
+                    continue
+                }
+
+                var name = tokens[i].text
+                var j = i
+                while j + 2 < tokens.count && tokens[j + 1].kind == dot && tokens[j + 2].kind == identifier {
+                    name += "." + tokens[j + 2].text
+                    j += 2
+                }
+
+                if j > i {
+                    references.insert(name)
+                }
+            }
+        }
+
+        return (facts: UnitFacts(modules: declared, imports: imports, references: references, aliased: aliased), hasTests: tests, hasExamples: examples)
+    }
+
+    /// The systems a file is built for, when the whole of it after its
+    /// module and imports is one '#if os(a) || os(b)' without an '#else';
+    /// none (every system) otherwise.
+    static fn platforms(_ text: String) -> String[>..] {
+        let lines = SemVersion.splitAll(text, '\n').map { $0.trimmed() }
+        var first = -1
+        for i in 0..<lines.count {
+            let line = lines[i]
+            if !line.isEmpty && !line.hasPrefix("//") && !line.hasPrefix("module ") && !line.hasPrefix("import ") {
+                first = i
+                break
+            }
+        }
+
+        if first < 0 || !lines[first].hasPrefix("#if ") {
+            return []
+        }
+
+        var systems: String[>..] = []
+        for term in String(lines[first].dropFirst(4)).split("||", maxSplits: Int.max, omittingEmpty: false) {
+            let os = String(term).trimmed()
+            if !os.hasPrefix("os(") || !os.hasSuffix(")") || os.count < 4 {
+                return []
+            }
+
+            systems.append(String(os.dropFirst(3).dropLast(1)).trimmed())
+        }
+
+        var depth = 0
+        for i in first..<lines.count {
+            let line = lines[i]
+            if line.hasPrefix("#if ") {
+                depth += 1
+            } else if line.hasPrefix("#endif") {
+                depth -= 1
+                if depth == 0 {
+                    // Nothing but comments after it.
+                    for k in (i + 1)..<lines.count {
+                        if !lines[k].isEmpty && !lines[k].hasPrefix("//") {
+                            return []
+                        }
+                    }
+
+                    var distinct = SortedSet<String>()
+                    for system in systems {
+                        distinct.insert(system)
+                    }
+
+                    var sorted: String[>..] = []
+                    for system in distinct {
+                        sorted.append(system)
+                    }
+
+                    return sorted
+                }
+            } else if depth == 1 && (line.hasPrefix("#else") || line.hasPrefix("#elseif")) {
+                return []
+            }
+        }
+
+        return []
+    }
+}

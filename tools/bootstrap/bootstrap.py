@@ -254,7 +254,7 @@ def elf_contents(data):
 
 def pe_contents(data):
     """A PE executable's sections, with its debug directory (the link's
-    time, the PDB's GUID, age and path) zeroed."""
+    time, the PDB's GUID, age and path, and the size of that record) zeroed."""
     pe = u32(data, 0x3C)
     if data[pe:pe + 4] != b"PE\0\0":
         raise ValueError("not a PE file")
@@ -279,6 +279,7 @@ def pe_contents(data):
             image[entry + 4:entry + 8] = bytes(4)  # TimeDateStamp
             size, raw = u32(data, entry + 16), u32(data, entry + 24)
             image[raw:raw + size] = bytes(size)  # the CodeView record: GUID, age, PDB path
+            image[entry + 16:entry + 20] = bytes(4)  # SizeOfData: the PDB path's length varies with the linking process's id
     return [(name, address, size, bytes(image[raw:raw + size])) for name, address, size, raw in headers]
 
 

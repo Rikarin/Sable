@@ -522,8 +522,9 @@ is a worse match than no label: `find(x)` is `find(_ x: Int)` rather than
 `find(x: Int)`.
 
 Two overloads that differ only in whether a closure they take is async are
-told apart by the closure: one that awaits is passed to the async one,
-`await measure { await work() }`, and any other to the one that is not.
+told apart by the closure: one that awaits or says `async` is passed to the
+async one, `await measure { await work() }`, and any other to the one that is
+not.
 
 ---
 
@@ -1890,6 +1891,12 @@ withLock(mutex) {
 // 'rethrows': a closure's type says what it throws.
 let parse = { (s: String) throws(ParseError) -> Int in try Int.parse(s) }
 let check = (s: String) throws(ParseError) => try validate(s)
+
+// A closure is async where the context wants an async function, or where it
+// says 'async' before 'throws', as a function type does: then it is async
+// even if it never awaits, and converts to no function type that is not.
+let next  = { (x: Int) async throws(E) -> Int in try await step(x) }
+let ready = () async => true
 
 // After the first trailing closure, more, each with its parameter's label,
 // starting on the line the one before ends on

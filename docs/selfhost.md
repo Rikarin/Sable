@@ -1269,6 +1269,7 @@ The last C# release is 0.9.3. Then:
 
    and set the version in `CompilerIdentity.version`
    (`compiler/src/CodeGen/BuildCache.sb`), which the tag must match.
+   Done (0.10.0).
 4. Delete src/, in one commit (with the C# tests' replacements below
    decided first), and everything that needs it. Each item says what
    replaces it; "the port" is compiler/ built by the pinned release
